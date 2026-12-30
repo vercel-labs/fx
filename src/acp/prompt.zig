@@ -759,10 +759,7 @@ const AcpContext = struct {
     }
 
     fn sendUpdate(self: *AcpContext, update_json: []const u8) !void {
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer mem_utils.deinit_writer_allocating(&out);
-        try acp_types.writeSessionUpdate(&out.writer, self.session_id, update_json);
-        try self.state.writer.writeNotification(self.alloc, "session/update", out.writer.buffered());
+        try sendSessionUpdate(self.state, self.alloc, self.session_id, update_json);
     }
 
     fn assistantMessageId(self: *AcpContext) []const u8 {
@@ -858,23 +855,6 @@ const AcpContext = struct {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer mem_utils.deinit_writer_allocating(&out);
         try acp_types.writeNotice(&out.writer, @tagName(severity), title);
-        try self.sendUpdate(out.writer.buffered());
-    }
-
-    fn sendModelRecoveryStatus(
-        self: *AcpContext,
-        status: types.RouteRecoveryStatus,
-    ) !void {
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer mem_utils.deinit_writer_allocating(&out);
-        try acp_types.writeModelRecoveryInfoUpdate(&out.writer, status);
-        try self.sendUpdate(out.writer.buffered());
-    }
-
-    fn clearModelRecoveryStatus(self: *AcpContext) !void {
-        var out: std.Io.Writer.Allocating = .init(self.alloc);
-        defer mem_utils.deinit_writer_allocating(&out);
-        try acp_types.writeModelRecoveryInfoUpdate(&out.writer, null);
         try self.sendUpdate(out.writer.buffered());
     }
 
@@ -2879,7 +2859,7 @@ fn titleFromRecentMessages(
     // A provider with no title model needs no sign-in to say so.
     if (!providerNamesTitles(state, session)) return .{ .kept = .{ .why = session_title_generation.no_title_model_text } };
     if (launch_sign_in_failure) |err| return titleWithoutSignIn(err);
-    const signed_in = server.selectCredentialForProvider(state, session.provider) catch |err| return titleWithoutSignIn(err);
+    const signed_in = server.selectCredentialForProvider(state, session.provider, null) catch |err| return titleWithoutSignIn(err);
     if (!signed_in) return .{ .kept = .{ .why = session_title_generation.needs_sign_in_text } };
     var sign_in = try TurnSignIn.capture(alloc, state, session);
     defer sign_in.deinit(alloc);
@@ -2972,6 +2952,46 @@ const PromptExitScope = struct {
     }
 };
 
+fn sendSessionUpdate(state: *server.ServerState, alloc: Allocator, session_id: []const u8, update_json: []const u8) !void {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer mem_utils.deinit_writer_allocating(&out);
+    try acp_types.writeSessionUpdate(&out.writer, session_id, update_json);
+    try state.writer.writeNotification(alloc, "session/update", out.writer.buffered());
+}
+
+fn sendRecoveryUpdate(state: *server.ServerState, alloc: Allocator, session_id: []const u8, status: ?types.RouteRecoveryStatus) !void {
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer mem_utils.deinit_writer_allocating(&out);
+    try acp_types.writeModelRecoveryInfoUpdate(&out.writer, status);
+    try sendSessionUpdate(state, alloc, session_id, out.writer.buffered());
+}
+
+noinline fn selectPromptCredential(state: *server.ServerState, alloc: Allocator, session: *server.ActiveSessionState) !bool {
+    var retry: auth_runtime.RefreshRetry = .{};
+    const Sink = struct {
+        state: *server.ServerState,
+        alloc: Allocator,
+        session_id: []const u8,
+        emitted: bool = false,
+        fn emit(raw: *anyopaque, status: types.RouteRecoveryStatus) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            try sendRecoveryUpdate(self.state, self.alloc, self.session_id, status);
+            self.emitted = true;
+        }
+    };
+    var sink: Sink = .{ .state = state, .alloc = alloc, .session_id = session.session_id };
+    defer if (sink.emitted) sendRecoveryUpdate(state, alloc, session.session_id, null) catch {}; // safe: client transport already closed
+    while (true) {
+        const selected = server.selectCredentialForProvider(state, session.provider, &session.cancel_flag) catch |err| {
+            if (!auth_runtime.isTemporaryPreparationError(err)) return err;
+            if (!try auth_runtime.waitForRefreshRetry(&retry, &session.cancel_flag, &sink, Sink.emit)) return err;
+            continue;
+        };
+        if (session.cancel_flag.load(.seq_cst)) return error.Cancelled;
+        return selected;
+    }
+}
+
 pub fn handlePromptWithInputId(
     state: *server.ServerState,
     alloc: Allocator,
@@ -3002,7 +3022,7 @@ pub fn handlePromptWithInputId(
     // the sign-in for its own title request (`titleFromRecentMessages`).
     const renames = classified == .command and classified.command.renames();
     if (!renames) {
-        const selected = server.selectCredentialForProvider(state, session.provider) catch |err|
+        const selected = selectPromptCredential(state, alloc, session) catch |err|
             return turnSignInFailure(alloc, err, session.provider);
         if (!selected) return .{ .rpc_error = server.missingSignInError(alloc, session.provider) };
         if (!ultrafastPromptAllowed(state, session)) {
@@ -6393,7 +6413,7 @@ fn pushEvent(raw_ctx: *anyopaque, event: worker_runtime.WorkerEvent) !void {
     // push_event takes the event, so it frees it on every return.
     defer worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
     switch (event) {
-        .clear_route_recovery_status => try ctx.clearModelRecoveryStatus(),
+        .clear_route_recovery_status => try sendRecoveryUpdate(ctx.state, ctx.alloc, ctx.session_id, null),
         // A libfx steer cuts a streaming reply short, as in the fx CLI, but
         // waits once the model streams a tool call's arguments.
         .turn_phase_update => |update| if (ctx.state.cfg.minimalKernel()) switch (update.phase) {
@@ -6415,7 +6435,7 @@ fn pushRouteRecoveryStatus(
     if (status.kind == .content_filter) {
         ctx.content_filter_diagnostic = if (status.has_refusal_explanation) status.diagnostic orelse .{} else .{};
     }
-    try ctx.sendModelRecoveryStatus(status);
+    try sendRecoveryUpdate(ctx.state, ctx.alloc, ctx.session_id, status);
 }
 
 fn pushText(raw_ctx: *anyopaque, emission: agent_runtime.TextEmission) !void {

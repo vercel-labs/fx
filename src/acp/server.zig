@@ -32,6 +32,7 @@ const builtin_tools = @import("../builtins/tools.zig");
 const credentials = @import("../core/auth/credentials.zig");
 const secret = @import("../core/auth/secret.zig");
 const auth_runtime = @import("../core/auth/auth_runtime.zig");
+const oauth_transport = @import("../core/auth/oauth_transport.zig");
 const google_oauth = @import("../core/auth/google_oauth.zig");
 const startup_credential_read = @import("../core/auth/startup_credential_read.zig");
 const command_auth = if (build_options.libfx) struct {} else @import("../core/auth/command_auth.zig");
@@ -954,8 +955,9 @@ noinline fn rejectIfAuthorityChangedLocked(
 noinline fn prepareForAdmission(
     state: *ServerState,
     provider: model_provider.ProviderId,
+    transport: oauth_transport.Provider,
 ) RouteCredentialError!?credentials.Credential {
-    var prepared = (prepareCredentialForProviderWithPolicy(state, provider, false) catch |err| {
+    var prepared = (prepareCredentialForProviderWithPolicy(state, provider, false, transport) catch |err| {
         if (isTerminalCredentialError(err)) clearServerCredential(state, provider, null, null);
         return err;
     }) orelse return null;
@@ -995,11 +997,24 @@ fn pointWebSearchAtSession(state: *ServerState) void {
     configureWebSearch(state, session.api_key, session.credential_source, state.gateway_team, session.model);
 }
 
+const RefreshTransport = struct {
+    inner: oauth_transport.Provider,
+    unavailable: bool = false,
+    fn execute(raw: ?*anyopaque, alloc: Allocator, req: oauth_transport.Request) anyerror!oauth_transport.Response {
+        const self: *@This() = @ptrCast(@alignCast(raw.?));
+        return self.inner.execute(alloc, req) catch |err| {
+            if (err == error.OAuthTransportUnavailable) self.unavailable = true;
+            return err;
+        };
+    }
+};
+
 /// Ensures the process and active ACP session use a credential authorized for
 /// the final model route. Returns false when that route has no credential.
 pub noinline fn selectCredentialForProvider(
     state: *ServerState,
     provider: model_provider.ProviderId,
+    cancel: ?*std.atomic.Value(bool),
 ) !bool {
     if (state.cfg.auth_mode == .host_managed) {
         lockAuthority(state);
@@ -1019,12 +1034,18 @@ pub noinline fn selectCredentialForProvider(
         }
         return true;
     }
-    var prepared = (prepareForAdmission(state, provider) catch |err| {
+    var guard: RefreshTransport = .{ .inner = state.cfg.gateway_provider.oauth_transport };
+    var cancellable: oauth_transport.Cancellable = undefined;
+    const transport = if (cancel) |flag| blk: {
+        cancellable = .{ .inner = .{ .context = &guard, .execute_fn = RefreshTransport.execute }, .cancel_flag = flag, .cancel_until_sent = true };
+        break :blk cancellable.provider();
+    } else state.cfg.gateway_provider.oauth_transport;
+    var prepared = (prepareForAdmission(state, provider, transport) catch |err| {
         if (err == error.ProviderCredentialUnavailable) {
             traceAdmit(provider, "missing");
             return false;
         }
-        return err;
+        return if (guard.unavailable and isTemporaryPreparationError(err)) error.OAuthTransportUnavailable else err;
     }) orelse return true;
     defer deinitCredential(state.alloc, &prepared);
     lockAuthority(state);
@@ -1077,13 +1098,14 @@ const CredentialInUse = subagent_agent_adapter.CredentialInUse;
 /// Stages authorization without changing any in-flight credential storage.
 /// The caller owns a non-null credential; null retains the current authorization.
 pub fn prepareCredentialForProvider(state: *ServerState, provider: model_provider.ProviderId) RouteCredentialError!?credentials.Credential {
-    return prepareCredentialForProviderWithPolicy(state, provider, true);
+    return prepareCredentialForProviderWithPolicy(state, provider, true, state.cfg.gateway_provider.oauth_transport);
 }
 
 noinline fn prepareCredentialForProviderWithPolicy(
     state: *ServerState,
     provider: model_provider.ProviderId,
     allow_verified_stamp: bool,
+    transport: oauth_transport.Provider,
 ) RouteCredentialError!?credentials.Credential {
     if (hostDecision(state.cfg, provider)) |decision| return decision.credential();
     var in_use_source: ?types.CredentialSource = null;
@@ -1091,7 +1113,7 @@ noinline fn prepareCredentialForProviderWithPolicy(
         traceAdmit(provider, "reused_live");
         return null;
     }
-    return try makeCredentialForRoute(state, state.alloc, state.cfg.gateway_provider.oauth_transport, provider, in_use_source);
+    return try makeCredentialForRoute(state, state.alloc, transport, provider, in_use_source);
 }
 
 /// A subagent's credential for `provider`, by the main agent's rule, except
@@ -3879,7 +3901,7 @@ pub fn withdrawUnusedV2Input(session: *ActiveSessionState, maybe_id: ?u64) void 
 /// launch credential, which the setup replies did not wait for, and the
 /// catalog. Once the turn runs, the reader leaves both alone.
 fn prepareTurn(state: *ServerState, alloc: Allocator) !void {
-    try settleStartupCredential(state);
+    settleStartupCredential(state) catch |err| try deferTemporaryStartup(state, err);
     try catalog_update.beforePrompt(state, alloc);
 }
 
@@ -4463,7 +4485,7 @@ fn launchStartModel(state: *const ServerState) bool {
 /// reply waits for the catalog; both need the credential.
 pub fn settleStartupCredentialForSessionStart(state: *ServerState, start_model: bool) !void {
     if (state.client_config_option_updates and !start_model) return;
-    try settleStartupCredential(state);
+    settleStartupCredential(state) catch |err| try deferTemporaryStartup(state, err);
 }
 
 /// Waits for the Token Pass check and catalog for a session whose own pair says
@@ -5088,7 +5110,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             // A damaged Google login is one to make again, so the reply
             // offers the login and `session/new` names it (`signInRequiredError`).
             if (!classified.damaged_google_session) {
-                if (auth_runtime.preparationError(classified)) |err| return err;
+                if (auth_runtime.preparationError(classified)) |err| if (failure.err == error.OAuthTransportUnavailable or failure.err == error.Cancelled or !isTemporaryPreparationError(err)) return err;
             }
         }
     }
@@ -5241,12 +5263,13 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             // Startup has usually just read this credential; preparing that
             // read spares a second Keychain helper before the reply.
             var startup_read = startup.takeCredentialRead(state.provider, preferred, .refresh_if_needed);
+            var init_guard: RefreshTransport = .{ .inner = state.cfg.gateway_provider.oauth_transport };
             const prepared = if (startup_read) |*read|
                 auth_runtime.prepareReadCredential(alloc, state.provider, read)
             else
                 auth_runtime.prepareCredential(
                     alloc,
-                    state.cfg.gateway_provider.oauth_transport,
+                    .{ .context = &init_guard, .execute_fn = RefreshTransport.execute },
                     state.cfg.secret_store,
                     state.provider,
                     preferred,
@@ -5255,7 +5278,11 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
             // first request that needs one names it (`signInRequiredError`).
             routed_credential = prepared catch |err| switch (err) {
                 error.GoogleSignInRequired, error.GoogleSessionDamaged => break :routed null,
-                else => return err,
+                else => {
+                    const read_missing = startup_read != null and startup_read.?.failure != null and startup_read.?.failure.?.err == error.OAuthTransportUnavailable;
+                    if (!init_guard.unavailable and !read_missing and isTemporaryPreparationError(err)) break :routed null;
+                    return err;
+                },
             };
             if (routed_credential == null) break :routed null;
             break :routed &routed_credential.?;
@@ -5291,8 +5318,7 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         settleStartupCredential(state) catch |err| {
             // A read that found no usable sign-in leaves this launch signed
             // out, so the reply offers the login.
-            if (signInRequiredError(alloc, err, state.provider) == null) return err;
-            dropStartupCredential(state);
+            if (signInRequiredError(alloc, err, state.provider) == null) try deferTemporaryStartup(state, err) else dropStartupCredential(state);
         };
     }
     // Whether a sign-in is in hand, so the catalog and Token Pass starts
@@ -5471,7 +5497,7 @@ fn handleAuthenticate(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
     }
     // The sign-in runs in another process, so the launch's read is stale.
     supersedeStartupCredential(state);
-    var credential = (prepareForAdmission(state, state.provider) catch |err|
+    var credential = (prepareForAdmission(state, state.provider, state.cfg.gateway_provider.oauth_transport) catch |err|
         return state.writer.writeError(alloc, msg.id, signInRequiredError(alloc, err, state.provider) orelse return err)) orelse
         return state.writer.writeResponse(alloc, msg.id, "{}");
     defer deinitCredential(state.alloc, &credential);
@@ -5696,6 +5722,13 @@ pub fn supersedeStartupCredential(state: *ServerState) void {
     if (read.isFinished()) return read.deinit();
     std.debug.assert(state.abandoned_startup_read == null);
     state.abandoned_startup_read = read;
+}
+
+pub const isTemporaryPreparationError = auth_runtime.isTemporaryPreparationError;
+
+pub noinline fn deferTemporaryStartup(state: *ServerState, err: anyerror) !void {
+    if (!isTemporaryPreparationError(err)) return err;
+    supersedeStartupCredential(state);
 }
 
 /// Waits for `read` to end, or for EOF or a cancel of the request.
@@ -6549,7 +6582,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                         });
                     }
                 }
-                const selected = selectCredentialForProvider(state, session.provider) catch |err|
+                const selected = selectCredentialForProvider(state, session.provider, null) catch |err|
                     return state.writer.writeError(alloc, msg.id, signInRequiredError(alloc, err, session.provider) orelse return err);
                 if (!selected) return state.writer.writeError(alloc, msg.id, missingSignInError(alloc, session.provider));
             }
@@ -9057,6 +9090,42 @@ test "a Keychain read kept aside and still running at shutdown is freed when it 
     // it and frees it; the testing allocator fails the test on a leak.
 }
 
+test "deferTemporaryStartup supersedes only temporary errors and preserves awaiting_first_sign_in" {
+    var state: ServerState = .{ .alloc = std.testing.allocator, .cfg = prompt_handler.testServerConfig(), .writer = jsonrpc.Writer.initCallback(null, discardReply) };
+    defer state.deinit();
+    state.initialized = true;
+    for ([_]anyerror{ error.CredentialTemporarilyUnavailable, error.FxLoginAccountCheckUnavailable }) |err| {
+        state.awaiting_first_sign_in = null;
+        state.startup_credential = .{ .read = null, .preferred = null, .model_source = .compiled_default };
+        try deferTemporaryStartup(&state, err);
+        try std.testing.expect(state.startup_credential == null);
+        try std.testing.expectEqual(@as(?config_runtime.ModelSource, .compiled_default), state.awaiting_first_sign_in);
+    }
+    state.awaiting_first_sign_in = null;
+    try deferTemporaryStartup(&state, error.CredentialTemporarilyUnavailable);
+    try std.testing.expect(state.awaiting_first_sign_in == null);
+    for ([_]anyerror{
+        error.CredentialStorageUnavailable,
+        error.CredentialRefreshUnavailable,
+        error.CredentialRefreshRejected,
+        error.CredentialAuthorityChanged,
+        error.ChatGptAccountChanged,
+        error.GrokAccountChanged,
+        error.GoogleAccountChanged,
+        error.SessionChanged,
+        error.InvalidGrant,
+        error.GoogleSignInRequired,
+        error.OAuthTransportUnavailable,
+        error.Cancelled,
+        error.OutOfMemory,
+    }) |err| {
+        state.startup_credential = .{ .read = null, .preferred = null, .model_source = .compiled_default };
+        try std.testing.expectError(err, deferTemporaryStartup(&state, err));
+        try std.testing.expect(state.startup_credential != null);
+        try std.testing.expect(state.awaiting_first_sign_in == null);
+    }
+}
+
 test "an fx login the Keychain holds but does not hand over fails the first prompt with the error initialize gave before" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -11168,7 +11237,11 @@ fn writeAcpSub(dir: std.Io.Dir, codex: bool, b: u1, tok: []const u8) !void {
 
 test "ACP admission revalidates and clears stale credentials" {
     const t = std.testing;
-    const sel = selectCredentialForProvider;
+    const sel = struct {
+        fn run(st: *ServerState, p: model_provider.ProviderId) !bool {
+            return selectCredentialForProvider(st, p, null);
+        }
+    }.run;
     const chk = struct {
         fn run(tr: *debug_trace.TestTraceFile, cur: *usize, no: []const u8, yes: []const []const u8) !void {
             const b = try tr.read(t.allocator, 65536);
@@ -11409,11 +11482,11 @@ test "cache warming stop: ACP credential and config commits stop stale warming" 
     defer if (prev_team) |v| alloc.free(v);
     rearm(active, warmer);
     state.cfg.auth_mode = .host_managed;
-    try std.testing.expect(try selectCredentialForProvider(&state, .gateway));
+    try std.testing.expect(try selectCredentialForProvider(&state, .gateway, null));
     try std.testing.expect(!warmer.state.armed);
     const epoch_hm = active.session_rt.warmingEpoch();
     rearm(active, warmer);
-    try std.testing.expect(try selectCredentialForProvider(&state, .gateway));
+    try std.testing.expect(try selectCredentialForProvider(&state, .gateway, null));
     try std.testing.expect(warmer.state.armed);
     try std.testing.expectEqual(epoch_hm, active.session_rt.warmingEpoch());
 
