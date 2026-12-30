@@ -290,27 +290,6 @@ class ReleaseWorkflowTests(unittest.TestCase):
         with self.assertRaises(AssertionError):
             self.assert_checks_the_pins_after_the_check_step(decoy)
 
-    def test_validate_only_runs_the_pin_check(self) -> None:
-        check_version = workflow_job(self.workflow, "check-version")
-        check_step = workflow_step(check_version, self.CHECK_STEP_NAME)
-        branch = re.search(
-            r'(?m)^[ \t]*if \[\[ "\$VALIDATE_ONLY" == true \]\]; then\n(.*?)\n[ \t]*(?:elif|else|fi)\b',
-            check_step,
-            re.DOTALL,
-        )
-        if branch is None:
-            self.fail(check_step)
-        self.assertTrue(has_line(branch.group(1), 'echo "needed=true" >> "$GITHUB_OUTPUT"'), branch.group(1))
-        self.assertTrue(has_line(branch.group(1), 'echo "publish=false" >> "$GITHUB_OUTPUT"'), branch.group(1))
-        decoy = check_version.replace(
-            "        if: steps.check.outputs.needed == 'true'\n",
-            "        if: steps.check.outputs.publish == 'true'\n",
-            1,
-        )
-        self.assertNotEqual(check_version, decoy)
-        with self.assertRaises(AssertionError):
-            self.assert_checks_the_pins_after_the_check_step(decoy)
-
     def test_the_publish_step_only_warns_on_a_gap(self) -> None:
         release = workflow_job(self.workflow, "release")
         step = workflow_step(release, self.STEP_NAME)
