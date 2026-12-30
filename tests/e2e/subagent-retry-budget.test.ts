@@ -1143,22 +1143,6 @@ class RawChaosGateway implements GatewayHandle {
       });
       return;
     }
-    if (req.method === "POST" && pathname === "/v4/ai/evaluation-model") {
-      this.writeJson(socket, 200, {
-        answers: {
-          decision: {
-            type: "choice",
-            choice: "clear",
-            probabilities: { clear: 0.99, caution: 0.01 },
-          },
-        },
-        rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
-        usage: { inputTokens: 100, outputTokens: 10 },
-        warnings: [],
-        providerMetadata: { typesafe: { confidence: { decision: 0.97 } } },
-      });
-      return;
-    }
     if (req.method === "POST" && pathname === "/v4/ai/language-model") {
       if (req.body.includes('"permission_decision"')) {
         this.writeSse(socket, [

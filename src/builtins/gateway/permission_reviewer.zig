@@ -7,10 +7,10 @@ const types = @import("../../core/shared/types.zig");
 const vercel_protocol = @import("../../gateway/vercel_protocol.zig");
 const vercel_model_policy = @import("../../gateway/vercel_model_policy.zig");
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
-const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig");
 const token_pass = @import("../../core/gateway/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 const refusal_reason = @import("refusal_reason.zig");
+const config_runtime = @import("../../core/config/config_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -71,22 +71,17 @@ fn reviewGatewayWithStream(
     stream_fn: StreamFn,
 ) anyerror!permission_auto_classifier.ParseOutcome {
     // AI Gateway gets only a sign-in it takes, even from a caller that
-    // skips `Classifier.withProvider` (RULES S3). The Jev route below can send
-    // the same sign-in through AI Gateway, so the check comes first.
+    // skips `Classifier.withProvider` (RULES S3).
     if (permission_auto_classifier.refusedSignIn(.gateway, input.credential_source)) |refused| return refused;
     // The review_model setting (or FX_REVIEW_MODEL) overrides the reviewer
-    // model. typesafeai/jev selects the TypeSafe System One reviewer; any
-    // other value stays on this gateway chat path with that model id. Every
-    // composition site selects this provider, so the override covers
-    // interactive, ask, and subagent reviews uniformly. Without one, a
-    // session on a Token Pass model of a team with Token Pass is reviewed by
-    // a Token Pass model, so its reviews stay on Token Pass credit too.
+    // model on this gateway chat path. Every composition site selects this
+    // provider, so the override covers interactive, ask, and subagent reviews
+    // uniformly. Without one, a session on a Token Pass model of a team with
+    // Token Pass is reviewed by a Token Pass model, so its reviews stay on
+    // Token Pass credit too.
     const team = token_pass_team.snapshot();
-    const selected = selectedReviewerModel(input.reviewer_model, request.review_turn.model, &team);
-    if (typesafe_permission_reviewer.isJevModelId(selected)) {
-        debug_trace.logf("permission", "event=auto_review_provider_selected provider={s}", .{typesafe_permission_reviewer.review_model_id});
-        return typesafe_permission_reviewer.review(null, alloc, input, request);
-    }
+    const override = if (config_runtime.isRemovedReviewerModel(input.reviewer_model)) "" else input.reviewer_model;
+    const selected = selectedReviewerModel(override, request.review_turn.model, &team);
     return reviewGatewayConfig(.{
         .api_key = if (input.credential_source == .host_managed) null else input.credential,
         .credential_source = input.credential_source,
@@ -102,6 +97,16 @@ fn reviewGatewayWithStream(
 fn selectedReviewerModel(override: []const u8, session_model: []const u8, team: *const token_pass.Team) []const u8 {
     if (override.len > 0) return override;
     return token_pass.modelForSideCall(.review, session_model, reviewer_model, team);
+}
+
+test "removed TypeSafe reviewer model ids are refused before sending" {
+    const isRemovedReviewerModel = config_runtime.isRemovedReviewerModel;
+    try std.testing.expect(isRemovedReviewerModel("typesafeai/jev"));
+    try std.testing.expect(isRemovedReviewerModel("typesafe-ai/jev"));
+    try std.testing.expect(isRemovedReviewerModel(" TypeSafe-AI/jev-1.16.0 "));
+    try std.testing.expect(!isRemovedReviewerModel("openai/gpt-5.6-luna"));
+    try std.testing.expect(!isRemovedReviewerModel("openai/gpt-6-luna"));
+    try std.testing.expect(!isRemovedReviewerModel("typesafeai"));
 }
 
 test "the reviewer follows the override, then Token Pass, then the default" {
@@ -272,8 +277,8 @@ fn mapTransportError(
     };
     debug_trace.logf(
         "permission",
-        "event=auto_review_transport result=failed kind={s} reason=transport_error error={s}",
-        .{ @tagName(failure.kind), @errorName(err) },
+        "event=auto_review_transport result=failed kind={s} reason=transport_error error={t}",
+        .{ @tagName(failure.kind), err },
     );
     return .{ .failed = failure };
 }

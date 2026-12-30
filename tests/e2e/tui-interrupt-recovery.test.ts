@@ -1828,6 +1828,159 @@ while :; do sleep 1; done
     expect(trace).not.toContain("synced_before_send");
   }, TIMEOUT * 3);
 
+  test("Ctrl+D exits immediately after Esc+Esc cancels a slow-exiting tool, while non-empty composer and active stream stay open", async () => {
+    // 1. Esc+Esc cancels a 400 ms SIGTERM-trap shell, draws Cancelled on an empty composer,
+    //    and a single Ctrl+D exits cleanly without leaking the shell process.
+    {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ctrl-d-cancel-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(home); mkdirSync(workspace);
+      const ready = join(root, "ready"), pidFile = join(root, "shell.pid"), tracePath = join(root, "trace.log");
+      const cmd = `echo $$ > ${shellQuote(pidFile)}; trap 'sleep 0.4; exit 0' TERM; touch ${shellQuote(ready)}; sleep 60`;
+      gateway = startFakeGateway([
+        fakeGatewayToolCall("c0", "shell", { action: "run", command: cmd, yield_time_ms: 30_000 }),
+        fakeGatewayFinalText("AFTER_TOOL"),
+      ]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        isolated: true,
+        remainOnExit: true,
+        width: 120,
+        height: 36,
+        env: {
+          HOME: home, AI_GATEWAY_API_KEY: "fake-key", VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: "full-access", FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input,interrupt,worker,shutdown",
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Run the slow-exit shell.");
+      await waitForCondition(() => existsSync(ready), "slow-exit shell ready");
+      const shellPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+      await session.sendInterruptEscapePair(TIMEOUT);
+      await session.waitForPane((p) => p.includes("▪ Cancelled · What can fx do differently?") && !p.includes("Cancelling"), TIMEOUT);
+      await session.sendKeys("C-d");
+      await session.waitForPane(() => session!.paneStatus().dead, 5_000);
+      await waitForCondition(() => !processExists(shellPid), `shell pid ${shellPid} stopped`);
+      await session.kill(); session = null;
+      gateway.stop(); gateway = null;
+      rmSync(root, { recursive: true, force: true }); root = null;
+    }
+
+    // 2. Control: Ctrl+D during a normal (non-cancelled) active stream does not exit,
+    //    and Ctrl+D with a non-empty composer after Esc+Esc deletes forward instead of exiting.
+    {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ctrl-d-controls-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(home); mkdirSync(workspace);
+      const ready = join(root, "ready"), tracePath = join(root, "trace.log");
+      const cmd = `trap 'sleep 0.4; exit 0' TERM; touch ${shellQuote(ready)}; sleep 60`;
+      gateway = startFakeGateway([
+        fakeGatewayToolCall("c1", "shell", { action: "run", command: cmd, yield_time_ms: 30_000 }),
+        fakeGatewayFinalText("AFTER_TOOL"),
+      ]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        isolated: true,
+        remainOnExit: true,
+        width: 120,
+        height: 36,
+        env: {
+          HOME: home, AI_GATEWAY_API_KEY: "fake-key", VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: "full-access", FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input,interrupt,worker,shutdown",
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Run active shell.");
+      await waitForCondition(() => existsSync(ready), "control shell ready");
+      // Ctrl+D during a normal running turn must not exit.
+      await session.sendKeys("C-d");
+      await session.sendLiteral("abc");
+      await session.waitForPane((p) => (lastComposerLine(p) ?? "").includes("abc"), TIMEOUT);
+      expect(session.paneStatus().dead).toBe(false);
+      // Cancel with Esc+Esc while composer holds "abc"; Ctrl+D at start deletes 'a' and does not exit.
+      await session.sendKeys("C-a");
+      await session.sendInterruptEscapePair(TIMEOUT);
+      await session.waitForPane((p) => p.includes("▪ Cancelled · What can fx do differently?") && !p.includes("Cancelling"), TIMEOUT);
+      await session.sendKeys("C-d");
+      await session.waitForPane((p) => {
+        const line = lastComposerLine(p) ?? "";
+        return line.includes("bc") && !line.includes("abc");
+      }, TIMEOUT);
+      expect(session.paneStatus().dead).toBe(false);
+    }
+  }, TIMEOUT * 3);
+
+  test("fixed-seed fuzz: Ctrl+D exits cleanly across 20 teardown delays (0-800 ms) after Esc+Esc cancel", async () => {
+    const SEED = 0x4c7d_9105;
+    const TRIALS = 20;
+    let state = SEED >>> 0;
+    const nextRand = () => {
+      state = (state + 0x6d2b_79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+    };
+    const cases = Array.from({ length: TRIALS }, (_, idx) => ({
+      idx,
+      delayMs: Math.floor(nextRand() * 801),
+      mode: nextRand() < 0.5 ? "auto" : "full-access",
+    }));
+
+    const runOne = async (c: { idx: number; delayMs: number; mode: string }) => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-cd-fuzz-${c.idx}-`)));
+      const home = join(dir, "home"), workspace = join(dir, "workspace");
+      mkdirSync(home); mkdirSync(workspace);
+      const ready = join(dir, "ready"), pidFile = join(dir, "sh.pid"), tracePath = join(dir, "trace.log");
+      const delaySec = (c.delayMs / 1000).toFixed(3);
+      const cmd = `echo $$ > ${shellQuote(pidFile)}; trap 'sleep ${delaySec}; exit 0' TERM; touch ${shellQuote(ready)}; sleep 60`;
+      const gw = startFakeGateway([
+        fakeGatewayToolCall(`fc_${c.idx}`, "shell", { action: "run", command: cmd, yield_time_ms: 30_000 }),
+        fakeGatewayFinalText(`ACK_${c.idx}`),
+      ]);
+      let s: TmuxSession | undefined;
+      try {
+        s = await TmuxSession.create({
+          cwd: workspace,
+          isolated: true,
+          remainOnExit: true,
+          width: 120,
+          height: 36,
+          env: {
+            HOME: home, AI_GATEWAY_API_KEY: "fake-key", VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: c.mode, FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_GATEWAY_BASE_URL: gw.baseUrl, FX_GATEWAY_CHAT_URL: gw.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input,interrupt,worker,shutdown",
+          },
+        });
+        await s.waitForComposer(TIMEOUT);
+        await s.sendText(`Start fuzz ${c.idx}.`);
+        await waitForCondition(() => existsSync(ready), `fuzz ${c.idx} ready`);
+        const pid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+        await s.sendInterruptEscapePair(TIMEOUT);
+        await s.waitForPane((p) => p.includes("▪ Cancelled · What can fx do differently?") && !p.includes("Cancelling"), TIMEOUT);
+        await s.sendKeys("C-d");
+        try {
+          await s.waitForPane(() => s!.paneStatus().dead, 5_000);
+        } catch (err) {
+          throw new Error(`seed=0x${SEED.toString(16)} trial=${c.idx} delayMs=${c.delayMs} mode=${c.mode}: ${err}\nTRACE:\n${readTrace(tracePath).slice(-2000)}`);
+        }
+        await waitForCondition(() => !processExists(pid), `fuzz ${c.idx} pid ${pid} stopped`);
+      } finally {
+        gw.stop();
+        if (s) await s.kill();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    for (let i = 0; i < cases.length; i += 4) {
+      await Promise.all(cases.slice(i, i + 4).map(runOne));
+    }
+  }, TIMEOUT * 4);
+
 });
 
 function heldPartialResponse(state: HoldState): Response {

@@ -346,6 +346,15 @@ pub const FileIndex = struct {
     /// Digest of the roots whose persisted cache this process already consumed.
     /// A scope switch to different roots may load its own cache.
     cache_attempted_digest: ?[sha256_digest_len]u8 = null,
+    /// Optional loop-wake callback copied into each loader thread so the UI
+    /// loop wakes when a load ends instead of waiting for its idle poll.
+    wake: ?*const fn () void = null,
+
+    /// `wake` wakes the terminal loop when a background load publishes a
+    /// terminal state. Copied into each loader thread at spawn.
+    pub fn wakeLoopOnLoad(self: *FileIndex, wake: *const fn () void) void {
+        self.wake = wake;
+    }
 
     pub fn requestStop(self: *FileIndex) void {
         self.stop_requested.store(true, .seq_cst);
@@ -428,7 +437,7 @@ pub const FileIndex = struct {
         const generation_id = self.generation + 1;
         const loading = Generation.create(alloc, generation_id) catch |err| {
             if (self.active_generation == null) self.initial_failed = true;
-            debug_trace.logf("core", "file index generation allocation failed generation={d} err={s}", .{ generation_id, @errorName(err) });
+            debug_trace.logf("core", "file index generation allocation failed generation={d} err={t}", .{ generation_id, err });
             return false;
         };
         loading.scope_epoch = self.scope_epoch;
@@ -441,11 +450,12 @@ pub const FileIndex = struct {
             self.roots,
             &self.stop_requested,
             allow_cache,
+            self.wake,
         }) catch |err| {
             self.loading_generation = null;
             loading.destroy(alloc);
             if (self.active_generation == null) self.initial_failed = true;
-            debug_trace.logf("core", "file index generation spawn failed generation={d} err={s}", .{ generation_id, @errorName(err) });
+            debug_trace.logf("core", "file index generation spawn failed generation={d} err={t}", .{ generation_id, err });
             return false;
         };
         debug_trace.logf("core", "file index generation started generation={d} caller_thread={d} from_cache={}", .{ generation_id, std.Thread.getCurrentId(), allow_cache });
@@ -512,7 +522,7 @@ pub const FileIndex = struct {
     /// immutable roots and receives one owned, coalesced replacement snapshot.
     pub fn refreshScopeEpoch(self: *FileIndex, alloc: Allocator, scope: workspace_access.AccessScope, epoch: u64) void {
         const roots = activeRootsAlloc(alloc, scope) catch |err| {
-            debug_trace.logf("core", "file index scope snapshot failed generation={d} err={s}", .{ self.generation, @errorName(err) });
+            debug_trace.logf("core", "file index scope snapshot failed generation={d} err={t}", .{ self.generation, err });
             return;
         };
         self.refreshOwnedRoots(alloc, roots, epoch);
@@ -770,10 +780,12 @@ fn loaderThreadMain(
     roots: []const []const u8,
     stop_requested: *std.atomic.Value(bool),
     allow_cache: bool,
+    wake: ?*const fn () void,
 ) void {
     debug_trace.logf("core", "file index loader entered generation={d} worker_thread={d}", .{ generation.id, std.Thread.getCurrentId() });
     const outcome = loadGeneration(generation, alloc, roots, stop_requested, allow_cache);
     publishLoaderOutcomeAfterCleanup(generation, outcome);
+    if (wake) |notify| notify();
 }
 
 fn loadGeneration(
@@ -828,7 +840,7 @@ fn loadGeneration(
     if (snapshot_path) |path| {
         if (refreshed.scans.len > 0 and refreshed.trees.len == roots.len) {
             indexer.saveSnapshot(arena, path, refreshed.trees) catch |err| {
-                debug_trace.logf("core", "file index cache not saved generation={d} err={s}", .{ generation.id, @errorName(err) });
+                debug_trace.logf("core", "file index cache not saved generation={d} err={t}", .{ generation.id, err });
             };
         }
     }
@@ -925,7 +937,7 @@ fn refreshTrees(
         }
         const result = indexer.scan(alloc, root, .{ .candidate_cap = max_indexed_files }, stop_requested) catch |err| switch (err) {
             error.RootUnavailable => {
-                debug_trace.logf("core", "file index root discovery omitted root={d} err={s}", .{ root_index, @errorName(err) });
+                debug_trace.logf("core", "file index root discovery omitted root={d} err={t}", .{ root_index, err });
                 continue;
             },
             else => |e| return e,
@@ -1022,7 +1034,7 @@ fn isPlainRelativePath(path: []const u8) bool {
 fn publishLoaderOutcomeAfterCleanup(generation: *Generation, outcome: LoaderOutcome) void {
     switch (outcome) {
         .ready => debug_trace.logf("core", "file index generation ready generation={d} count={d} worker_cleanup=complete", .{ generation.id, generation.count() }),
-        .failed => |failure| debug_trace.logf("core", "file index generation failed generation={d} stage={s} err={s} worker_cleanup=complete", .{ generation.id, @tagName(failure.stage), @errorName(failure.err) }),
+        .failed => |failure| debug_trace.logf("core", "file index generation failed generation={d} stage={s} err={t} worker_cleanup=complete", .{ generation.id, @tagName(failure.stage), failure.err }),
         .canceled => debug_trace.logf("core", "file index generation canceled generation={d} worker_cleanup=complete", .{generation.id}),
     }
     generation.finish(outcome.terminalState());
@@ -4900,4 +4912,176 @@ test "snapshot path lives in FX_HOME when FX_HOME is set" {
     try std.testing.expect(std.mem.startsWith(u8, moved, "/tmp/fx-profile/file-index/"));
     try std.testing.expect(!std.mem.startsWith(u8, moved, "/home/u/.fx/"));
     try std.testing.expectEqualStrings(default_path[default_path.len - 68 ..], moved[moved.len - 68 ..]);
+}
+
+test "file index wake fires once after terminal state and stays exact across seeded sequences" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Spy = struct {
+        var calls: std.atomic.Value(usize) = .init(0);
+        var index: std.atomic.Value(?*const FileIndex) = .init(null);
+        var saw_terminal: std.atomic.Value(usize) = .init(0);
+        var saw_loading: std.atomic.Value(usize) = .init(0);
+        var woken: std.Io.Event = .unset;
+
+        fn reset() void {
+            calls.store(0, .seq_cst);
+            index.store(null, .seq_cst);
+            saw_terminal.store(0, .seq_cst);
+            saw_loading.store(0, .seq_cst);
+            woken = .unset;
+        }
+
+        fn wake() void {
+            if (index.load(.acquire)) |current| {
+                const gen_terminal = if (current.loading_generation) |gen| gen.currentState() != .loading else false;
+                if (current.currentState() != .loading and gen_terminal) {
+                    _ = saw_terminal.fetchAdd(1, .seq_cst);
+                } else {
+                    _ = saw_loading.fetchAdd(1, .seq_cst);
+                }
+            }
+            _ = calls.fetchAdd(1, .seq_cst);
+            woken.set(io_mod.getIo());
+        }
+
+        fn createFiles(dir: std.Io.Dir, sub: []const u8, names: []const []const u8, file_alloc: Allocator) ![]u8 {
+            const zio = io_mod.getIo();
+            try dir.createDirPath(zio, sub);
+            var child = try dir.openDir(zio, sub, .{});
+            defer child.close(zio);
+            for (names) |name| {
+                var file = try child.createFile(zio, name, .{ .truncate = true });
+                file.close(zio);
+            }
+            return io_mod.dirRealpathAlloc(file_alloc, child, ".");
+        }
+
+        fn drainLoads(current: *FileIndex, load_alloc: Allocator, wait_on_wake: bool) !usize {
+            var completed: usize = 0;
+            while (current.thread != null) {
+                const loading = current.loading_generation.?;
+                if (wait_on_wake and completed == 0) {
+                    if (!testing_event.setInTime(&woken)) return error.TestUnexpectedResult;
+                }
+                if (!testing_event.setInTime(&loading.test_done)) return error.TestUnexpectedResult;
+                _ = current.joinThreadIfDone(load_alloc);
+                completed += 1;
+            }
+            return completed;
+        }
+    };
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const home = try Spy.createFiles(tmp.dir, "home", &.{}, alloc);
+    defer alloc.free(home);
+    const root_a = try Spy.createFiles(tmp.dir, "a", &.{"one.txt"}, alloc);
+    defer alloc.free(root_a);
+    const root_b = try Spy.createFiles(tmp.dir, "b", &.{ "one.txt", "two.txt" }, alloc);
+    defer alloc.free(root_b);
+    const roots_pool = [_][]const u8{ root_a, root_b };
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+    profile_paths.resetFxHomeForTest();
+
+    // Ready background load fires wake once after state leaves .loading.
+    {
+        Spy.reset();
+        var index: FileIndex = .{};
+        defer index.deinit(alloc);
+        index.wakeLoopOnLoad(Spy.wake);
+        Spy.index.store(&index, .release);
+        index.ensureScopeEpoch(alloc, workspace_access.AccessScope.primaryOnly(root_a), 1);
+        const loading = index.loading_generation.?;
+        if (!testing_event.setInTime(&loading.test_done)) return error.TestUnexpectedResult;
+        // Join before asserting wake count because test_done is set before wake runs.
+        try std.testing.expect(index.joinThreadIfDone(alloc));
+        try std.testing.expectEqual(@as(usize, 1), Spy.calls.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 1), Spy.saw_terminal.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 0), Spy.saw_loading.load(.seq_cst));
+        try std.testing.expectEqual(State.ready, index.currentState());
+
+        // Synchronous buildFromSource must not invoke the loader wake callback.
+        try index.buildFromSource(alloc, .{ .typed = .{
+            .candidates = &.{.{ .path = "sync.txt", .kind = .file }},
+            .indices = null,
+        } });
+        try std.testing.expectEqual(@as(usize, 1), Spy.calls.load(.seq_cst));
+    }
+
+    // Canceled load publishes .canceled before invoking wake once.
+    {
+        Spy.reset();
+        var index: FileIndex = .{};
+        defer index.deinit(alloc);
+        index.wakeLoopOnLoad(Spy.wake);
+        const generation = try Generation.create(alloc, 1);
+        index.loading_generation = generation;
+        index.stop_requested.store(true, .seq_cst);
+        Spy.index.store(&index, .release);
+        const roots = [_][]const u8{root_a};
+        loaderThreadMain(generation, alloc, &roots, &index.stop_requested, false, index.wake);
+        try std.testing.expectEqual(GenerationState.canceled, generation.currentState());
+        try std.testing.expectEqual(State.failed, index.currentState());
+        try std.testing.expectEqual(@as(usize, 1), Spy.calls.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 1), Spy.saw_terminal.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 0), Spy.saw_loading.load(.seq_cst));
+    }
+
+    // Null wake callback completes ready loads without firing the spy.
+    {
+        Spy.reset();
+        var index: FileIndex = .{};
+        defer index.deinit(alloc);
+        index.ensureScopeEpoch(alloc, workspace_access.AccessScope.primaryOnly(root_a), 1);
+        _ = try Spy.drainLoads(&index, alloc, false);
+        try std.testing.expectEqual(@as(usize, 0), Spy.calls.load(.seq_cst));
+    }
+
+    // Seeded load, sync-build, null-wake, and early-cancel sequences.
+    const seeds = [_]u64{ 0x2468ace0, 0x13579bdf, 0x0fedcba9, 0x89abcdef };
+    for (seeds) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rand = prng.random();
+        var expected_wakes: usize = 0;
+        Spy.reset();
+
+        for (0..12) |step| {
+            const use_wake = rand.boolean();
+            const cancel_early = rand.boolean();
+            const wait_via_wake = use_wake and !cancel_early and rand.boolean();
+            const root = roots_pool[rand.uintLessThan(usize, roots_pool.len)];
+
+            Spy.woken = .unset;
+            var index: FileIndex = .{};
+            defer index.deinit(alloc);
+            if (use_wake) index.wakeLoopOnLoad(Spy.wake);
+            Spy.index.store(&index, .release);
+
+            if (step % 4 == 0) {
+                try index.buildFromSource(alloc, .{ .typed = .{ .candidates = &.{}, .indices = null } });
+                index.refreshScopeEpoch(alloc, workspace_access.AccessScope.primaryOnly(root), step + 1);
+            } else {
+                index.ensureScopeEpoch(alloc, workspace_access.AccessScope.primaryOnly(root), step + 1);
+            }
+
+            if (cancel_early) {
+                index.requestStop();
+                if (use_wake) expected_wakes += 1;
+            } else {
+                const loads = try Spy.drainLoads(&index, alloc, wait_via_wake);
+                if (use_wake) expected_wakes += loads;
+            }
+        }
+
+        try std.testing.expectEqual(expected_wakes, Spy.calls.load(.seq_cst));
+        try std.testing.expectEqual(expected_wakes, Spy.saw_terminal.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 0), Spy.saw_loading.load(.seq_cst));
+    }
 }

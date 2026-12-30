@@ -9,8 +9,8 @@
 // rule the model states for it: ShownWhenFree (the card is the tree's oldest
 // live item while the view is free), OneAtATime (the sign-in a card's Sign in
 // or a subagent's expired login opens is the view's own prompt, so no card is
-// lent while it shows), CardYieldsToPicker (no card for the child
-// whose picker is open), ActionReachesOwner and ModelChosen (the choice
+// lent while it shows), CardYieldsToPicker (no card from the answer that asks
+// for a picker until that picker closes, for its child or another), ActionReachesOwner and ModelChosen (the choice
 // reaches the child and its request continues on the model it took),
 // NoStaleShown (a stop never lends the card again), HeldUnderAltScreen, and
 // InstanceScope. A step the model does not allow fails with the rule's name.
@@ -144,8 +144,15 @@ async function signInSetup() {
   };
 }
 
+/** The title of the wait card a refused request draws. */
+const REFUSED_CARD_TITLE = "The provider rejected this request. What should fx do?";
+
 /** A card drawn for `name` with the refused reason. */
-const cardShows = (pane: string, name: string) => pane.includes(`${name}: The provider rejected this request`);
+const cardShows = (pane: string, name: string) =>
+  pane.includes(REFUSED_CARD_TITLE) && pane.includes(`Open ${name}'s screen`);
+
+/** The refused card for `name`, as a pattern for `matches`. */
+const refusedCard = (name: string) => new RegExp(`The provider rejected this request\\. What should fx do\\?[\\s\\S]*Open ${name}'s screen`);
 
 /** Runs the check a rule stands for, so a failure starts with the rule's name
  * (`tests/tla/subagent/ViewWaits.tla`). The check itself is unchanged. */
@@ -346,7 +353,7 @@ test("ViewWaits: a hidden wait is lent as a card, and its answer reaches that su
     await view.text("VW_MAIN_DONE");
     // ShownWhenFree: the refused wait is the tree's oldest live item, so the
     // view shows it as a card named for the subagent.
-    const pane = await view.matches(/reviewer: The provider rejected this request/, "ShownWhenFree: the refused wait is shown as its card");
+    const pane = await view.matches(refusedCard("reviewer"), "ShownWhenFree: the refused wait is shown as its card");
     rule("FooterQuietForShown: no needs you for the shown card", () => expect(pane).not.toContain("reviewer needs you"));
     const lent = await view.watch([CARD_LENT], "ShownWhenFree: the card's lend in the trace");
     rule("ShownWhenFree: the lend names the child", () => expect(lent.some((obs) => obs.line.includes("agent="))).toBe(true));
@@ -394,14 +401,18 @@ test("ViewWaits: the picker a subagent's answer opens holds its card, and the ch
     await view.text("VW_MAIN_DONE");
     const question = await view.matches(/Switch to another model/, "ShownWhenFree: the out-of-credits picker is shown");
     rule("FooterQuietForShown: no needs you for the shown picker", () => expect(question).not.toContain("payer needs you"));
-    // CardYieldsToPicker: from the answer that queues the picker, the card is
-    // not lent for the child whose picker is open.
+    // CardYieldsToPicker: from the answer on, before the child's worker has
+    // even queued the picker (PickerAnswered), the card is not lent for the
+    // child whose picker comes.
     view.newMark();
     await view.keys(cardDigit(question, "Switch to another model"));
     // The out-of-credits picker is the child's own question prompt, lent, so
     // its answer is recorded there and what opens is the model picker.
     const picker = await view.text("/model", 30_000, "CardYieldsToPicker: the model picker opens");
-    rule("CardYieldsToPicker: no card under the picker", () => expect(picker).not.toContain("payer: Out of credits"));
+    rule("CardYieldsToPicker: no card under the picker", () => {
+      expect(picker).not.toContain("Out of credits. What should fx do?");
+      expect(picker).not.toContain("Open payer's screen");
+    });
     // The picker's own list is drawn, so the frame that could have lent the
     // card has run with the picker holding the item.
     await view.matches(/openai\/gpt-5-mini/, "CardYieldsToPicker: the picker's own list is drawn", 25_000);
@@ -431,6 +442,77 @@ test("ViewWaits: the picker a subagent's answer opens holds its card, and the ch
   }
 }, TIMEOUT);
 
+/** A view with two waits: `payer` asks what to do about its credits, and then
+ * `later`'s refused request waits behind that question. */
+function twoWaits(helpers: Helpers) {
+  let refuseLater!: () => void;
+  const laterRefused = new Promise<void>((resolve) => (refuseLater = resolve));
+  const view = new View(helpers, async (body) => {
+    if (roleOf(body) === "payer") return outOfCredits();
+    if (roleOf(body) === "later") {
+      await laterRefused;
+      return refused();
+    }
+    if (!body.includes('"vw_two_payer"')) return spawnTool(helpers, "vw_two_payer", "payer", "VW_TWO_PAYER_TASK");
+    if (!body.includes('"vw_two_later"')) return spawnTool(helpers, "vw_two_later", "later", "VW_TWO_LATER_TASK");
+    return text(helpers, "main_done", "VW_MAIN_DONE");
+  });
+  const ask = async (): Promise<string> => {
+    await view.start();
+    await view.session!.sendText("VW_MAIN start both");
+    await view.text("VW_MAIN_DONE");
+    await view.matches(/Switch to another model/, "ShownWhenFree: payer's question is shown");
+    refuseLater();
+    return await view.matches(/Message from later[\s\S]*Switch to another model/, "OldestFirst: later waits behind payer's question");
+  };
+  return { view, ask, refuseLater };
+}
+
+test("ViewWaits: from the answer until its picker closes the view lends no subagent's card, and then the oldest comes back", async () => {
+  const helpers = await targetHelpers();
+  const { view, ask, refuseLater } = twoWaits(helpers);
+  try {
+    const question = await ask();
+    view.newMark();
+    await view.keys(cardDigit(question, "Switch to another model"));
+    const picker = await view.matches(/openai\/gpt-5-mini/, "CardYieldsToPicker: the picker's own list is drawn");
+    rule("CardYieldsToPicker: no card beside the picker", () => expect(picker).not.toMatch(/Open (payer|later)'s screen/));
+    rule("CardYieldsToPicker, OneAtATime: no card lent from the answer until the picker is open", () =>
+      expect(view.sinceMark().filter((line) => line.includes(CARD_LENT))).toEqual([]));
+    // PickerCloses, then OldestFirst: payer still waits, and its wait is older.
+    await view.keys("Escape");
+    await view.matches(/Out of credits\. What should fx do\?[\s\S]*payer asks/, "OldestFirst: payer's card comes back once its picker closes");
+    const lent = await view.watch([CARD_LENT], "OldestFirst: the lend after the picker");
+    rule("OldestFirst: one card is lent", () => expect(lent.length).toBe(1));
+  } catch (err) {
+    await view.dump("CardYieldsToPicker: two waits and a picker");
+    throw err;
+  } finally {
+    refuseLater();
+    await view.stop();
+  }
+}, TIMEOUT);
+
+test("ViewWaits: an answer that ends the subagent's turn lends its old wait no more, and the next wait shows", async () => {
+  const helpers = await targetHelpers();
+  const { view, ask, refuseLater } = twoWaits(helpers);
+  try {
+    const question = await ask();
+    view.newMark();
+    await view.keys(cardDigit(question, "Cancel this turn"));
+    // ChildEnds: payer's turn ends on its failure, and later's card is next.
+    await view.matches(/The provider rejected this request\. What should fx do\?[\s\S]*later asks/, "ShownWhenFree: later's card shows once payer's turn ended");
+    const lent = await view.watch([CARD_LENT], "ShownWhenFree: later's lend");
+    rule("NoStaleShown: the ended wait's card was never lent", () => expect(lent.length).toBe(1));
+  } catch (err) {
+    await view.dump("NoStaleShown: an answer that ends the turn");
+    throw err;
+  } finally {
+    refuseLater();
+    await view.stop();
+  }
+}, TIMEOUT);
+
 test("ViewWaits: a stop while the card is lent takes it away for good", async () => {
   const helpers = await targetHelpers();
   const view = new View(helpers, (body) => {
@@ -444,13 +526,13 @@ test("ViewWaits: a stop while the card is lent takes it away for good", async ()
     await view.start();
     await view.session!.sendText("VW_MAIN start it");
     await view.text("VW_MAIN_DONE");
-    const pane = await view.matches(/stuck: The provider rejected this request/, "ShownWhenFree: stuck's card is shown");
+    const pane = await view.matches(refusedCard("stuck"), "ShownWhenFree: stuck's card is shown");
     view.newMark();
     await view.keys(cardDigit(pane, "Stop stuck"));
     // NoStaleShown: the card's stop closes the child, and the card is gone and
     // never lent again for it.
     const after = await view.matches(
-      /^(?!.*stuck: The provider rejected this request)(?!.*Open stuck's screen).*$/s,
+      /^(?!.*The provider rejected this request\. What should fx do\?)(?!.*Open stuck's screen).*$/s,
       "NoStaleShown: the card leaves after the stop",
     );
     rule("NoStaleShown: the stopped child's card is gone", () => expect(cardShows(after, "stuck")).toBe(false));
@@ -481,7 +563,7 @@ test("ViewWaits: the alternate screen hides the card, and it comes back", async 
     await view.start();
     await view.session!.sendText("VW_MAIN start it");
     await view.text("VW_MAIN_DONE");
-    await view.matches(/hidden: The provider rejected this request/, "ShownWhenFree: hidden's card is shown");
+    await view.matches(refusedCard("hidden"), "ShownWhenFree: hidden's card is shown");
     // HeldUnderAltScreen: Ctrl+O draws the transcript with no card.
     await view.keys("C-o");
     const transcript = await view.text("esc close · pgup/pgdn scroll", 30_000, "HeldUnderAltScreen: the transcript owns the alternate screen");
@@ -489,7 +571,7 @@ test("ViewWaits: the alternate screen hides the card, and it comes back", async 
     rule("HeldUnderAltScreen: no card's stop under the transcript", () => expect(transcript).not.toContain("Stop hidden"));
     await view.keys("C-o");
     // And the card returns once the alternate screen closes.
-    await view.matches(/hidden: The provider rejected this request/, "HeldUnderAltScreen: the card returns when the alternate screen closes");
+    await view.matches(refusedCard("hidden"), "HeldUnderAltScreen: the card returns when the alternate screen closes");
   } catch (err) {
     await view.dump("HeldUnderAltScreen: the alternate screen over the card");
     throw err;
@@ -515,7 +597,7 @@ test("ViewWaits: an instance's child shows in that instance's view only", async 
     await view.keys("Down", "Enter");
     await view.session!.sendText("VW_MAIN start it");
     await view.text("VW_MAIN_DONE");
-    await view.matches(/scoped: The provider rejected this request/, "InstanceScope: fx 2 shows its child's card");
+    await view.matches(refusedCard("scoped"), "InstanceScope: fx 2 shows its child's card");
     // Back on fx 1: InstanceScope, nothing of fx 2's item shows there.
     await view.keys("C-x");
     await view.text("enter switch", 10_000);
@@ -526,7 +608,7 @@ test("ViewWaits: an instance's child shows in that instance's view only", async 
     await view.keys("C-x");
     await view.text("enter switch", 10_000);
     await view.keys("Down", "Enter");
-    await view.matches(/scoped: The provider rejected this request/, "InstanceScope: fx 2 shows its card again");
+    await view.matches(refusedCard("scoped"), "InstanceScope: fx 2 shows its card again");
   } catch (err) {
     await view.dump("InstanceScope: an instance's child");
     throw err;
@@ -549,7 +631,7 @@ test("ViewWaits: Sign in on a card opens the view's own sign-in over it, and the
     await view.start();
     await view.session!.sendText("VW_MAIN start it");
     await view.text("VW_MAIN_DONE");
-    const card = await view.matches(/signer: The provider rejected this request/, "ShownWhenFree: signer's card is shown");
+    const card = await view.matches(refusedCard("signer"), "ShownWhenFree: signer's card is shown");
     view.newMark();
     await view.keys(cardDigit(card, "Sign in"));
     // OneAtATime: the sign-in is the view's own prompt, so it shows alone.
@@ -598,7 +680,7 @@ test("ViewWaits: a subagent's expired login opens the sign-in first, and its car
       expect(view.sinceMark().filter((line) => line.includes(CARD_LENT)).length).toBeLessThanOrEqual(0));
     // Esc closes the sign-in only: the child still waits, so its card is lent.
     await view.keys("Escape");
-    const back = await view.matches(/expired: Sign-in expired/, "ShownWhenFree: the card shows after the sign-in closes");
+    const back = await view.matches(/Sign-in expired\. What should fx do\?[\s\S]*Open expired's screen/, "ShownWhenFree: the card shows after the sign-in closes");
     rule("ShownWhenFree: the child was not stopped", () => expect(back).not.toContain("expired was cancelled"));
   } catch (err) {
     await view.dump("OneAtATime: a subagent's expired login");
@@ -701,7 +783,7 @@ test("ViewWaits: Sign in on a card while main's turn runs shows the sign-in over
   try {
     await view.start();
     await view.session!.sendText("VW_MAIN start it");
-    const card = await view.matches(/signer: The provider rejected this request/, "ShownWhenFree: signer's card shows while main's turn runs");
+    const card = await view.matches(refusedCard("signer"), "ShownWhenFree: signer's card shows while main's turn runs");
     view.newMark();
     await view.keys(cardDigit(card, "Sign in"));
     // OneAtATime: the sign-in is the view's own prompt, over main's turn too.
@@ -750,7 +832,7 @@ for (const mainRuns of [false, true]) {
       await view.start();
       await view.session!.sendText("VW_MAIN start it");
       if (!mainRuns) await view.text("VW_MAIN_DONE");
-      const card = await view.matches(/signer: The provider rejected this request/, "ShownWhenFree: signer's card is shown");
+      const card = await view.matches(refusedCard("signer"), "ShownWhenFree: signer's card is shown");
       view.newMark();
       await view.keys(cardDigit(card, "Sign in"));
       await view.matches(/TEST-CODE/, "OneAtATime: the card's Sign in shows its sign-in");

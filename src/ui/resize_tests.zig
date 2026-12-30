@@ -4,7 +4,6 @@
 const std = @import("std");
 
 const question_prompt = @import("../core/agent/question_prompt.zig");
-const wait_card = @import("../core/agent/wait_card.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const diagnostics = @import("../core/workspace/diagnostics.zig");
 const display_width = @import("../core/shared/display_width.zig");
@@ -297,14 +296,6 @@ pub const Harness = struct {
         defer if (prepared) |*paint| paint.deinit(self.alloc);
         var resolved_target: ?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget = null;
         const activity = frameActivityState(self, &measurement);
-        const tracked_entry_id = switch (measurement.activity_projection) {
-            .tool_slot => |slot| slot.entry_id,
-            .none, .turn_thinking => null,
-        };
-        const omitted_entry_id = switch (measurement.activity_projection) {
-            .tool_slot => |slot| if (slot.thinking_label != null) slot.entry_id else null,
-            .none, .turn_thinking => null,
-        };
         const prev_tail_max = self.shell.tail_preview_max_rows;
         defer self.shell.tail_preview_max_rows = prev_tail_max;
         self.shell.tail_preview_max_rows = render_engine.frame_layout.replyAreaCapacity(
@@ -314,12 +305,10 @@ pub const Harness = struct {
         );
         var source = if (self.shell.fullTranscriptActive())
             try self.prepareFullTranscriptSource()
-        else if (omitted_entry_id) |entry_id|
-            try source_preparation.prepareTranscriptSourceInterruptible(&self.shell, self.alloc, null, null, entry_id, null)
         else if (self.cached_frame_source)
             try self.shell.cachedTranscriptSource(self.alloc)
         else
-            try self.shell.prepareTranscriptSource(self.alloc, tracked_entry_id);
+            try self.shell.prepareTranscriptSource(self.alloc, null);
         defer source.deinit(self.alloc);
         const fixed_point = try solveTestFrame(
             self,
@@ -334,15 +323,8 @@ pub const Harness = struct {
         );
 
         const footer_rows = measurement.frameLayoutRows(self.shell.layout.rows, fixed_point.layout.footer_area.top);
-        const activity_placement = render_engine.activity_placement.resolve(
-            measurement.activity_projection,
-            activity,
-            fixed_point.layout,
-        );
-        const activity_hides_cursor = switch (activity_placement) {
-            .transient_row => true,
-            .none => false,
-        };
+        const live_band = fixed_point.layout.placeActivity(activity);
+        const activity_hides_cursor = live_band != null;
         const viewport = if (resolved_target) |target|
             target.selection()
         else if (prepared) |*paint|
@@ -370,7 +352,7 @@ pub const Harness = struct {
         const plan = fixed_point.layout.toPaintPlan(.{
             .footer_rows = footer_rows,
             .viewport = viewport,
-            .activity = activity_placement,
+            .activity = live_band,
             .cursor_target = cursor_target,
             .reset_terminal = self.shell.terminal_reset_pending,
         });
@@ -480,7 +462,7 @@ const ReservedTranscriptSolveContext = struct {
 fn solveTestFrame(
     h: *Harness,
     measurement: *const surface_frame.SurfaceFooterMeasurement,
-    activity: render_engine.frame_layout.ActivityState,
+    activity: ?render_engine.paint_plan.LiveBand,
     source: *const TranscriptPreparationSource,
     prepared: *?transcript_painter.PreparedTranscriptSurfacePaint,
     resolved_target: *?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget,
@@ -526,7 +508,7 @@ const TestFrameSolveContext = struct {
     prepared: *?transcript_painter.PreparedTranscriptSurfacePaint,
     resolved_target: *?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget,
     measurement: *const surface_frame.SurfaceFooterMeasurement,
-    activity: render_engine.frame_layout.ActivityState,
+    activity: ?render_engine.paint_plan.LiveBand,
     footer_reservation_changed: bool,
     replay_displaced_footer_history: bool,
     attempt_invalidations: render_engine.paint_plan.FrameInvalidationSet,
@@ -582,18 +564,13 @@ const TestFrameSolveContext = struct {
         }
         const prepared = if (self.prepared.*) |*value| value else return error.MissingTranscriptPaint;
         const scroll_facts = self.scroll_facts orelse return error.MissingTranscriptScrollFacts;
-        const activity = render_engine.activity_placement.resolve(
-            self.measurement.activity_projection,
-            self.activity,
-            candidate,
-        );
         var candidate_plan = candidate.toPaintPlan(.{
             .footer_rows = self.measurement.frameLayoutRows(
                 self.h.shell.layout.rows,
                 candidate.footer_area.top,
             ),
             .viewport = prepared.selection,
-            .activity = activity,
+            .activity = self.activity,
             .cursor_target = .{
                 .row = prepared.cursor.cursor_row,
                 .col = prepared.cursor.cursor_col,
@@ -628,28 +605,13 @@ const TestFrameSolveContext = struct {
 fn frameActivityState(
     h: *const Harness,
     measurement: *const surface_frame.SurfaceFooterMeasurement,
-) render_engine.frame_layout.ActivityState {
-    return switch (measurement.activity_projection) {
-        .none => .none,
-        .tool_slot => |slot| if (slot.active)
-            transientActivityState(h, measurement.activity_projection, slot.thinking_label != null)
-        else
-            .none,
-        .turn_thinking => transientActivityState(h, measurement.activity_projection, false),
+) ?render_engine.paint_plan.LiveBand {
+    const row = measurement.live_row orelse return null;
+    return .{
+        .gap_above = h.shell.transientAssistantGapRows(),
+        .row_count = row.rowCount(h.shell.layout.cols),
+        .gap_below = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
     };
-}
-
-fn transientActivityState(
-    h: *const Harness,
-    projection: activity_runtime.ActivityProjection,
-    tool_before_activity: bool,
-) render_engine.frame_layout.ActivityState {
-    return .{ .thinking = .{
-        .gap_above_activity = h.shell.transientAssistantGapRows(),
-        .activity_rows = render_input.activityProjectionRows(projection, h.shell.layout.cols),
-        .footer_gap_after_activity = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
-        .tool_before_activity = tool_before_activity,
-    } };
 }
 
 const TestFramePaintContext = struct {
@@ -658,7 +620,6 @@ const TestFramePaintContext = struct {
     footer_frame: ?*const surface_frame.SurfaceFooterFrame = null,
     activity_result: render_engine.paint_plan.ActivityPaintResult = .{
         .painted = false,
-        .overlay = false,
     },
 
     fn paintBody(ctx: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) anyerror!void {
@@ -677,10 +638,15 @@ const TestFramePaintContext = struct {
     fn paintActivity(ctx: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) anyerror!void {
         const self: *TestFramePaintContext = @ptrCast(@alignCast(ctx));
         const frame = self.footer_frame orelse return;
-        self.activity_result = try shimmer_runtime.paintActivityIntoSurface(surface, .{
+        const row = frame.live_row orelse return;
+        self.activity_result = try shimmer_runtime.paintLiveRow(surface, .{
             .label = frame.label(),
-            .tool_label = frame.toolLabel(),
             .shimmer_pos = frame.shimmer_pos,
+            .tone = row.tone,
+            .max_rows = row.max_rows,
+            .dim_from = row.dim_from,
+            .blink = row.blink,
+            .clip_ellipsis = row.kind == .waiting_on,
         });
     }
 };
@@ -773,10 +739,7 @@ fn commitTestFrame(
             surface_frame.commitSurfaceFooterFrame(h.alloc, &h.shell, frame, footer_measurement);
         }
         h.shell.shimmer_active = paint_ctx.activity_result.painted;
-        h.shell.shimmer_is_overlay = paint_ctx.activity_result.overlay;
-        if (paint_ctx.activity_result.overlay) {
-            h.shell.invalidateTranscriptAnchor("test_transcript_activity_overlay_commit");
-        }
+        h.shell.live_row_beat_clock = null;
         h.shell.transcript_band_dirty = false;
         h.shell.footer_viewport.clearExternalInvalidation();
     }
@@ -818,7 +781,7 @@ fn transcriptOnlyPlan(
         .layout = shell.layout,
         .viewport = selection,
         .footer = footerRowsForLayout(shell.layout),
-        .activity = .none,
+        .activity = null,
         .preserved_band = preserved_band,
         .transcript_band = .{
             .top = selection.top_row,
@@ -933,19 +896,6 @@ fn defaultFooterContext(input: *const InputRuntime) render_input.RenderContext {
         .model = "test-model",
         .input = input,
     };
-}
-
-fn setToolActivity(
-    ctx: *render_input.RenderContext,
-    entry_id: u32,
-    label: []const u8,
-) void {
-    ctx.activity = activity_runtime.ActivityProjection{ .tool_slot = .{
-        .entry_id = entry_id,
-        .fallback_label = label,
-        .active = true,
-        .kind = .read,
-    } };
 }
 
 fn appendCompletedToolStatus(h: *Harness, label: []const u8) !u32 {
@@ -2431,10 +2381,11 @@ test "streamed inline code color survives shrink and grow" {
         .{ .light = false, .fg = 255 },
         .{ .light = true, .fg = 235 },
     };
-    defer assistant_presentation.applyTheme(shared_theme.builtin(false));
+    const saved = shared_theme.current();
+    defer shared_theme.activate(saved);
 
     for (cases) |case| {
-        assistant_presentation.applyTheme(shared_theme.builtin(case.light));
+        shared_theme.activate(shared_theme.builtin(case.light));
 
         var h = try Harness.init(std.testing.allocator, 40, 40, 4);
         defer h.deinit();
@@ -4698,135 +4649,6 @@ test "a 49-row open table committing mid-growth into a code block never loses vi
     try std.testing.expectEqual(@as(usize, 49), after_finish);
 }
 
-test "entry-bound shimmer resolves to the painted status row without moving footer" {
-    var h = try Harness.init(std.testing.allocator, 80, 22, 4);
-    defer h.deinit();
-
-    var input = InputRuntime{};
-    defer input.deinit(h.alloc);
-    var approval: approval_prompt.ApprovalPrompt = .{};
-    defer approval.deinit(h.alloc);
-
-    try h.shell.initViewport(&h.metrics, 12);
-    _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "first\n\n", .unknown_raw);
-    const status_id = try h.shell.appendRawTranscriptEntryClassified(h.alloc, "Writing index.html\n", .unknown_raw);
-    h.frame_redraw = true;
-    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
-    try h.flush();
-
-    const painted_status_row = try findRowContaining(&h, "Writing index.html");
-    const footer_before = try findFirstDividerRowAfter(&h, 1);
-
-    var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Writing index.html");
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-
-    const shimmer_row = try findRowContaining(&h, "Writing index.html");
-    const footer_after = try findFirstDividerRowAfter(&h, 1);
-    try std.testing.expectEqual(painted_status_row, shimmer_row);
-    try std.testing.expectEqual(footer_before, footer_after);
-}
-
-test "entry-bound shimmer overlays status row without moving footer" {
-    var h = try Harness.init(std.testing.allocator, 80, 22, 4);
-    defer h.deinit();
-
-    var input = InputRuntime{};
-    defer input.deinit(h.alloc);
-    var approval: approval_prompt.ApprovalPrompt = .{};
-    defer approval.deinit(h.alloc);
-
-    try h.shell.initViewport(&h.metrics, 12);
-    const status_id = try appendCompletedToolStatus(&h, "running tests");
-    h.frame_redraw = true;
-    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
-    try h.flush();
-
-    const footer_before = try findFirstDividerRowAfter(&h, 1);
-
-    var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "running tests");
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-
-    const footer_during = try findFirstDividerRowAfter(&h, 1);
-    try std.testing.expectEqual(footer_before, footer_during);
-}
-
-test "moving entry-bound shimmer restores the previous transcript row" {
-    var h = try Harness.init(std.testing.allocator, 80, 22, 4);
-    defer h.deinit();
-
-    var input = InputRuntime{};
-    defer input.deinit(h.alloc);
-    var approval: approval_prompt.ApprovalPrompt = .{};
-    defer approval.deinit(h.alloc);
-
-    try h.shell.initViewport(&h.metrics, 12);
-    const first_id = try appendCompletedToolStatus(&h, "status-one complete");
-    const second_id = try appendCompletedToolStatus(&h, "status-two pending");
-    h.frame_redraw = true;
-    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
-    try h.flush();
-
-    const first_row = try findRowContaining(&h, "status-one complete");
-    const second_row = try findRowContaining(&h, "status-two pending");
-
-    var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, first_id, "Reading alpha");
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-    try std.testing.expectEqual(first_row, try findRowContaining(&h, "status-one complete"));
-    try expectGridNotContains(&h, "Reading alpha");
-
-    setToolActivity(&ctx, second_id, "Reading beta");
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-
-    try std.testing.expectEqual(first_row, try findRowContaining(&h, "status-one complete"));
-    try std.testing.expectEqual(second_row, try findRowContaining(&h, "status-two pending"));
-    try expectGridNotContains(&h, "Reading beta");
-}
-
-test "clearing entry-bound shimmer restores the transcript row" {
-    var h = try Harness.init(std.testing.allocator, 80, 22, 4);
-    defer h.deinit();
-
-    var input = InputRuntime{};
-    defer input.deinit(h.alloc);
-    var approval: approval_prompt.ApprovalPrompt = .{};
-    defer approval.deinit(h.alloc);
-
-    try h.shell.initViewport(&h.metrics, 12);
-    const status_id = try appendCompletedToolStatus(&h, "status survives overlay");
-    h.frame_redraw = true;
-    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
-    try h.flush();
-
-    const status_row = try findRowContaining(&h, "status survives overlay");
-
-    var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Loading overlay");
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-    try std.testing.expectEqual(status_row, try findRowContaining(&h, "status survives overlay"));
-    try expectGridNotContains(&h, "Loading overlay");
-
-    ctx.activity = .none;
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-
-    try std.testing.expectEqual(status_row, try findRowContaining(&h, "status survives overlay"));
-    try expectGridNotContains(&h, "Loading overlay");
-}
-
 test "entry-bound shimmer is suppressed when footer banner covers its row" {
     var h = try Harness.init(std.testing.allocator, 80, 12, 4);
     defer h.deinit();
@@ -4837,7 +4659,7 @@ test "entry-bound shimmer is suppressed when footer banner covers its row" {
     defer approval.deinit(h.alloc);
 
     try h.shell.initViewport(&h.metrics, h.shell.layout.content_bottom);
-    const status_id = try appendCompletedToolStatus(&h, "bottom status row");
+    _ = try appendCompletedToolStatus(&h, "bottom status row");
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -4846,12 +4668,10 @@ test "entry-bound shimmer is suppressed when footer banner covers its row" {
     try std.testing.expect(status_row < try findFirstDividerRowAfter(&h, status_row));
 
     var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Overlay should fit");
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
     try std.testing.expectEqual(status_row, try findRowContaining(&h, "bottom status row"));
-    try expectGridNotContains(&h, "Overlay should fit");
 
     ctx.steering_messages = &.{"pending steering"};
     ctx.steering_waits_for_boundary = true;
@@ -4860,7 +4680,6 @@ test "entry-bound shimmer is suppressed when footer banner covers its row" {
     try h.flush();
 
     try expectGridContains(&h, "pending steering");
-    try expectGridNotContains(&h, "Overlay should fit");
     try std.testing.expect(!h.shell.shimmer_active);
 }
 
@@ -4874,11 +4693,10 @@ test "footer banner keeps a gap after entry-bound activity" {
     defer approval.deinit(h.alloc);
 
     try h.shell.initViewport(&h.metrics, 6);
-    const status_id = try appendCompletedToolStatus(&h, "Opening file");
+    _ = try appendCompletedToolStatus(&h, "Opening file");
     try h.renderTranscriptFrame();
 
     var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Overlay should be hidden by banner");
     ctx.steering_messages = &.{"pending steering"};
     ctx.steering_waits_for_boundary = true;
     h.frame_redraw = true;
@@ -4888,7 +4706,6 @@ test "footer banner keeps a gap after entry-bound activity" {
     const activity_row = try findRowContaining(&h, "Opening file");
     const banner_row = try findRowContaining(&h, "pending steering");
     try expectExactlyOneBlankRowBetween(&h, activity_row, banner_row);
-    try expectGridNotContains(&h, "Overlay should be hidden by banner");
     try std.testing.expect(!h.shell.shimmer_active);
 }
 
@@ -4909,7 +4726,7 @@ test "footer banner reserves blank row after bottom entry-bound activity" {
         try filler.appendSlice(h.alloc, "paragraph line\n");
     }
     _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, filler.items, .subagent_status);
-    const status_id = try appendCompletedToolStatus(&h, "Creating project");
+    _ = try appendCompletedToolStatus(&h, "Creating project");
     try h.renderTranscriptFrame();
     try h.flush();
 
@@ -4917,7 +4734,6 @@ test "footer banner reserves blank row after bottom entry-bound activity" {
     try std.testing.expectEqual(h.shell.layout.content_bottom, bottom_activity_row);
 
     var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Creating project");
     ctx.steering_messages = &.{"pending steering"};
     ctx.steering_waits_for_boundary = true;
     h.frame_redraw = true;
@@ -4956,12 +4772,11 @@ test "banner-suppressed overlay restore keeps reserved footer gap" {
         try filler.appendSlice(h.alloc, "paragraph line\n");
     }
     _ = try h.shell.appendRawTranscriptEntryClassified(h.alloc, filler.items, .subagent_status);
-    const status_id = try appendCompletedToolStatus(&h, "Creating project");
+    _ = try appendCompletedToolStatus(&h, "Creating project");
     try h.renderTranscriptFrame();
     try h.flush();
 
     var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Creating project");
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -5115,12 +4930,11 @@ test "active tool status stays above the thinking slot" {
     defer approval.deinit(h.alloc);
 
     try h.shell.initViewport(&h.metrics, 6);
-    const status_id = try appendCompletedToolStatus(&h, "Running read_file");
+    _ = try appendCompletedToolStatus(&h, "Running read_file");
     try h.renderTranscriptFrame();
 
     var ctx = defaultFooterContext(&input);
     ctx.stream.active = true;
-    setToolActivity(&ctx, status_id, "Running read_file");
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -5219,11 +5033,10 @@ test "assistant paragraph and next tool keep one gap after inspected tool" {
         &h.metrics,
         "\nassistant paragraph after inspect\nwith more detail\nand a final line",
     );
-    const creating_id = try appendCompletedToolStatus(&h, "Creating project");
+    _ = try appendCompletedToolStatus(&h, "Creating project");
     try h.renderTranscriptFrameIfDirty();
 
     ctx.stream.active = false;
-    setToolActivity(&ctx, creating_id, "Creating project");
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -6175,7 +5988,8 @@ test "a lent wait card stays in the visible pane while main's turn streams" {
     defer input.deinit(alloc);
     var approval = approval_prompt.ApprovalPrompt{};
     defer approval.deinit(alloc);
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(alloc);
 
     try h.shell.initViewport(&h.metrics, 1);
     try h.renderTranscriptFrame();
@@ -6204,12 +6018,13 @@ test "a lent wait card stays in the visible pane while main's turn streams" {
     try h.flush();
 
     // ship's request was rejected, so the card is lent mid-turn.
-    _ = card.sync(
+    _ = try card.syncFromWait(
+        alloc,
         1,
         testWaitCardStatus(.rejected, "The provider rejected this request \u{b7} press Esc"),
         "ship",
     );
-    ctx.wait_card = &card;
+    ctx.question = card.projection();
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -6228,10 +6043,638 @@ test "a lent wait card stays in the visible pane while main's turn streams" {
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
 
-    try expectGridContains(&h, "The provider rejected this request");
+    try expectGridContains(&h, "The provider rejected this request. What should fx do?");
     try expectGridContains(&h, "Open ship's screen");
-    try expectGridContains(&h, "\u{2191}\u{2193} choose");
+    try expectGridContains(&h, "1\u{2013}5 choose now    \u{2191}\u{2193} options    enter answer    esc cancel");
+    try expectGridContains(&h, "ship asks");
     try std.testing.expectEqual(@as(u16, 0), h.last_frame.unplanned_scroll_rows);
+}
+
+fn cardWaitStatus(
+    need: @FieldType(types.RouteRecoveryStatus, "need"),
+    comptime text: []const u8,
+    comptime model_missing: []const u8,
+) types.RouteRecoveryStatus {
+    var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = need };
+    @memcpy(status.text.bytes[0..text.len], text);
+    status.text.len = text.len;
+    if (model_missing.len > 0) {
+        @memcpy(status.model_missing.bytes[0..model_missing.len], model_missing);
+        status.model_missing.len = model_missing.len;
+    }
+    return status;
+}
+
+const WaitCardScreenCase = struct {
+    name: []const u8,
+    status: types.RouteRecoveryStatus,
+    heading: []const u8,
+    labels: []const []const u8,
+    description: ?[]const u8 = null,
+};
+
+fn waitCardScreenCases() [8]WaitCardScreenCase {
+    return .{
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc", ""),
+            .heading = "The provider rejected this request. What should fx do?",
+            .labels = &.{ "Retry", "Sign in", "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc", "google/gemini-4-neon-unknown"),
+            .heading = "Model 'google/gemini-4-neon-unknown' not found. What should fx do?",
+            .labels = &.{ "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 0s \u{b7} next try in 3m 00s", ""),
+            .heading = "Sign-in expired. What should fx do?",
+            .labels = &.{ "Retry", "Sign in", "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+            .description = "waiting 0s \u{b7} next try in 3m 00s",
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.quota, "Out of credits", ""),
+            .heading = "Out of credits. What should fx do?",
+            .labels = &.{ "Retry", "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.daily_limit, "Usage limit reached \u{b7} resets in 1 h 30 min", ""),
+            .heading = "Usage limit reached. What should fx do?",
+            .labels = &.{ "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.too_long, "Still too long after compacting \u{b7} press Esc and shorten your message", ""),
+            .heading = "Still too long after compacting. What should fx do?",
+            .labels = &.{ "Retry", "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.content_filter, "Blocked by the content filter \u{b7} press Esc and rephrase", ""),
+            .heading = "Blocked by the content filter. What should fx do?",
+            .labels = &.{ "Retry", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+        .{
+            .name = "watch-build-queue",
+            .status = cardWaitStatus(.rejected, "Not sent: network down \u{b7} Enter to send again, \u{2191} to edit, Esc to stop", ""),
+            .heading = "Not sent: network down. What should fx do?",
+            .labels = &.{ "Retry", "Sign in", "Change model", "Open watch-build-queue's screen", "Stop watch-build-queue" },
+        },
+    };
+}
+
+fn waitCardStyleFromEscape(alloc: Allocator, escape: []const u8) !vt_emulator.Style {
+    var grid = try vt_emulator.Grid.init(alloc, 1, 1);
+    defer grid.deinit();
+    try grid.feed(escape);
+    try grid.feed("x");
+    return grid.cellAt(1, 1).?.style;
+}
+
+fn expectWaitCardOptionStyle(h: *Harness, row: u16, selected: bool) !void {
+    const cell = h.vt.cellAt(row, 5) orelse return error.TestUnexpectedResult;
+    const expected = try waitCardStyleFromEscape(h.alloc, if (selected) ui_render.selected_completion_style else ui_render.dim_style);
+    try std.testing.expect(cell.style.eql(expected));
+}
+
+fn expectWaitCardDivider(h: *Harness, row: u16) !void {
+    var col: u16 = 1;
+    while (col <= h.vt.cols) : (col += 1) {
+        try std.testing.expectEqual(@as(u21, 0x2500), h.vt.cellAt(row, col).?.codepoint);
+    }
+}
+
+fn hintThatFits(widest: []const u8, variants: []const []const u8, width: usize) ?[]const u8 {
+    if (widest.len > 0 and display_width.visibleWidth(widest) <= width) return widest;
+    for (variants) |variant| {
+        if (display_width.visibleWidth(variant) <= width) return variant;
+    }
+    return null;
+}
+
+/// The exact footer hint row for a wait card with `option_count` options,
+/// named `asker`, as the existing question hint code draws it.
+fn expectedWaitCardHintRow(alloc: Allocator, cols: u16, option_count: usize, asker: []const u8) ![]u8 {
+    var widest_buf: [128]u8 = undefined;
+    const widest_text = try std.mem.print(&widest_buf, "1\u{2013}{d} choose now    \u{2191}\u{2193} options    enter answer    esc cancel", .{option_count});
+    const variants = [_][]const u8{
+        "\u{2191}\u{2193} options · enter answer · esc cancel",
+        "enter answer · esc cancel",
+    };
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    if (asker.len > 0) {
+        var counter_buf: [96]u8 = undefined;
+        const counter = try std.mem.print(&counter_buf, "{s} asks", .{asker});
+        const counter_width = display_width.visibleWidth(counter);
+        const room = @as(usize, cols) -| (counter_width + 2);
+        if (hintThatFits(widest_text, &variants, room)) |hint| {
+            try out.appendSlice(alloc, hint);
+            try out.appendNTimes(alloc, ' ', cols - display_width.visibleWidth(hint) - counter_width);
+            try out.appendSlice(alloc, counter);
+            return out.toOwnedSlice(alloc);
+        }
+    }
+    const hint = hintThatFits(widest_text, &variants, cols) orelse variants[variants.len - 1];
+    try out.appendSlice(alloc, hint);
+    return out.toOwnedSlice(alloc);
+}
+
+fn expectWaitCardOptionRow(
+    h: *Harness,
+    row: u16,
+    index: usize,
+    label: []const u8,
+    selected: bool,
+    description: ?[]const u8,
+) !void {
+    var expected: std.ArrayList(u8) = .empty;
+    defer expected.deinit(h.alloc);
+    try expected.print(h.alloc, "    {d}) {s}", .{ index + 1, label });
+    if (description) |desc| {
+        try std.testing.expect(h.vt.cols >= 72);
+        const indent: usize = 38 - 1;
+        const visible = display_width.visibleWidth(expected.items);
+        if (visible < indent) try expected.appendNTimes(h.alloc, ' ', indent - visible);
+        try expected.appendSlice(h.alloc, desc);
+    }
+    try expectRowTrimmedEquals(h, row, expected.items);
+    try expectWaitCardOptionStyle(h, row, selected);
+}
+
+fn renderWaitCardFooter(
+    h: *Harness,
+    approval: *const approval_prompt.ApprovalPrompt,
+    ctx: render_input.RenderContext,
+) !void {
+    h.frame_redraw = true;
+    try renderTestFooterWithContext(h, approval, &h.frame_redraw, ctx);
+    try h.flush();
+}
+
+/// Every non-empty grid row, trimmed at both ends and joined with one space.
+fn gridRowsJoinedTrimmed(alloc: Allocator, h: *Harness) ![]u8 {
+    var joined: std.ArrayList(u8) = .empty;
+    errdefer joined.deinit(alloc);
+    var row_buf: std.ArrayList(u8) = .empty;
+    defer row_buf.deinit(alloc);
+    var row: u16 = 1;
+    while (row <= h.vt.rows) : (row += 1) {
+        row_buf.clearRetainingCapacity();
+        try h.vt.rowTextTrimmed(row, &row_buf);
+        const text = std.mem.trim(u8, row_buf.items, " ");
+        if (text.len == 0) continue;
+        if (joined.items.len > 0) try joined.append(alloc, ' ');
+        try joined.appendSlice(alloc, text);
+    }
+    return joined.toOwnedSlice(alloc);
+}
+
+test "each wait card kind draws through the question panel at 153x39 and 80 columns" {
+    const alloc = std.testing.allocator;
+    for (waitCardScreenCases()) |case| {
+        for ([_]u16{ 153, 80 }) |cols| {
+            var h = try Harness.init(alloc, cols, 39, 4);
+            defer h.deinit();
+            var input = InputRuntime{};
+            defer input.deinit(alloc);
+            var approval = approval_prompt.ApprovalPrompt{};
+            defer approval.deinit(alloc);
+            var card: question_prompt.QuestionPrompt = .{};
+            defer card.deinit(alloc);
+            try h.shell.initViewport(&h.metrics, 1);
+            try h.renderTranscriptFrame();
+            try h.flush();
+
+            _ = try card.syncFromWait(alloc, 1, case.status, case.name);
+            var ctx = defaultFooterContext(&input);
+            ctx.question = card.projection();
+            if (ctx.question != null) ctx.question = card.projection();
+            try renderWaitCardFooter(&h, &approval, ctx);
+
+            const panel_rows: u16 = @intCast(2 + 1 + case.labels.len);
+            const footer = h.shell.committed_frame_layout.footer_area;
+            try std.testing.expectEqual(footer.bottom, footer.top + panel_rows + 2);
+
+            var row = footer.top;
+            try expectWaitCardDivider(&h, row);
+            row += 1;
+            const heading = try std.mem.concat(alloc, u8, &.{ "  ", case.heading });
+            defer alloc.free(heading);
+            try expectRowTrimmedEquals(&h, row, heading);
+            const bold_cell = h.vt.cellAt(row, 3).?.style;
+            try std.testing.expect(bold_cell.eql(try waitCardStyleFromEscape(alloc, ui_render.bold_style)));
+            row += 1;
+            try expectRowEmpty(&h, row);
+            row += 1;
+            for (case.labels, 0..) |label, index| {
+                try expectWaitCardOptionRow(&h, row, index, label, index == 0, if (index == 0) case.description else null);
+                row += 1;
+            }
+            try expectRowEmpty(&h, row);
+            row += 1;
+            try expectWaitCardDivider(&h, row);
+            row += 1;
+            const hint = try expectedWaitCardHintRow(alloc, cols, case.labels.len, case.name);
+            defer alloc.free(hint);
+            try expectRowTrimmedEquals(&h, row, hint);
+        }
+    }
+}
+
+test "wait card: the missing-model and five-option cards fit 40 columns, and 60x12 keeps every option reachable" {
+    const alloc = std.testing.allocator;
+    const cases = waitCardScreenCases();
+    // At 40 columns the missing-model and five-option cards keep every option.
+    for ([_]usize{ 0, 1 }) |case_index| {
+        const case = cases[case_index];
+        var h = try Harness.init(alloc, 40, 39, 4);
+        defer h.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        var card: question_prompt.QuestionPrompt = .{};
+        defer card.deinit(alloc);
+        try h.shell.initViewport(&h.metrics, 1);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        _ = try card.syncFromWait(alloc, 1, case.status, case.name);
+        var ctx = defaultFooterContext(&input);
+        ctx.question = card.projection();
+        if (ctx.question != null) ctx.question = card.projection();
+        try renderWaitCardFooter(&h, &approval, ctx);
+
+        const heading_rows: u16 = 2;
+        const panel_rows = 2 + heading_rows + @as(u16, @intCast(case.labels.len));
+        const footer = h.shell.committed_frame_layout.footer_area;
+        try std.testing.expectEqual(footer.bottom, footer.top + panel_rows + 2);
+        var row = footer.top;
+        try expectWaitCardDivider(&h, row);
+        row += 1;
+        if (case_index == 1) {
+            try expectRowTrimmedEquals(&h, row, "  Model 'google/gemini-4-neon-unknown'");
+            row += 1;
+            try expectRowTrimmedEquals(&h, row, "  not found. What should fx do?");
+            row += 1;
+        } else {
+            try expectRowTrimmedEquals(&h, row, "  The provider rejected this request.");
+            row += 1;
+            try expectRowTrimmedEquals(&h, row, "  What should fx do?");
+            row += 1;
+        }
+        try expectRowEmpty(&h, row);
+        row += 1;
+        for (case.labels, 0..) |label, index| {
+            try expectWaitCardOptionRow(&h, row, index, label, index == 0, null);
+            row += 1;
+        }
+        try expectRowEmpty(&h, row);
+        row += 1;
+        try expectWaitCardDivider(&h, row);
+        row += 1;
+        const hint = try expectedWaitCardHintRow(alloc, 40, case.labels.len, case.name);
+        defer alloc.free(hint);
+        try expectRowTrimmedEquals(&h, row, hint);
+        try expectGridNotContains(&h, "watch-build-queue asks");
+    }
+
+    // At 60x12 every option is reachable: stepping the selection shows each
+    // option highlighted, and the card keeps 60 columns wide.
+    for ([_]usize{ 0, 1 }) |case_index| {
+        const case = cases[case_index];
+        var h = try Harness.init(alloc, 60, 12, 4);
+        defer h.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        var card: question_prompt.QuestionPrompt = .{};
+        defer card.deinit(alloc);
+        try h.shell.initViewport(&h.metrics, 1);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        _ = try card.syncFromWait(alloc, 1, case.status, case.name);
+        var ctx = defaultFooterContext(&input);
+        ctx.question = card.projection();
+        for (0..case.labels.len) |step| {
+            if (ctx.question != null) ctx.question = card.projection();
+            try renderWaitCardFooter(&h, &approval, ctx);
+            const selected_label = case.labels[step];
+            const label_row = try findRowContaining(&h, selected_label);
+            try expectWaitCardOptionStyle(&h, label_row, true);
+            const hint = try expectedWaitCardHintRow(alloc, 60, case.labels.len, case.name);
+            defer alloc.free(hint);
+            try expectRowTrimmedEquals(&h, h.shell.committed_frame_layout.footer_area.bottom, hint);
+            card.moveChoice(1);
+        }
+        // Every option's label shows somewhere on the 60x12 screen.
+        if (ctx.question != null) ctx.question = card.projection();
+        try renderWaitCardFooter(&h, &approval, ctx);
+        for (case.labels) |label| {
+            try expectGridContains(&h, label);
+        }
+        try expectGridNotContains(&h, "more");
+    }
+}
+
+test "wait card: the sign-in card shows the countdown beside Retry and updates it" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 80, 39, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.renderTranscriptFrame();
+    try h.flush();
+
+    var status = cardWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 0s \u{b7} next try in 3m 00s", "");
+    _ = try card.syncFromWait(alloc, 3, status, "watch-build-queue");
+    var ctx = defaultFooterContext(&input);
+    ctx.question = card.projection();
+    if (ctx.question != null) ctx.question = card.projection();
+    try renderWaitCardFooter(&h, &approval, ctx);
+
+    const top = h.shell.committed_frame_layout.footer_area.top;
+    const option_row = top + 3;
+    try expectWaitCardOptionRow(&h, option_row, 0, "Retry", true, "waiting 0s \u{b7} next try in 3m 00s");
+    const desc_cell = h.vt.cellAt(option_row, 38).?;
+    try std.testing.expectEqual(@as(u21, 'w'), desc_cell.codepoint);
+    try std.testing.expect(desc_cell.style.eql(try waitCardStyleFromEscape(alloc, ui_render.dim_style)));
+
+    status = cardWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 3s \u{b7} next try in 2m 57s", "");
+    try std.testing.expect(try card.syncFromWait(alloc, 3, status, "watch-build-queue"));
+    if (ctx.question != null) ctx.question = card.projection();
+    try renderWaitCardFooter(&h, &approval, ctx);
+    try expectWaitCardOptionRow(&h, option_row, 0, "Retry", true, "waiting 3s \u{b7} next try in 2m 57s");
+    try expectGridNotContains(&h, "waiting 0s");
+}
+
+test "a wait card survives a resize while open, and closes leaving no card and the draft back" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 30, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(alloc);
+    try input.edit_state.input.appendSlice(alloc, "DRAFT_KEEP_42");
+    input.edit_state.cursor = input.edit_state.input.items.len;
+
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.renderTranscriptFrame();
+    try h.flush();
+
+    _ = try card.syncFromWait(alloc, 1, cardWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc", "google/gemini-4-neon-unknown"), "worker");
+    var ctx = defaultFooterContext(&input);
+    ctx.question = card.projection();
+    if (ctx.question != null) ctx.question = card.projection();
+    try renderWaitCardFooter(&h, &approval, ctx);
+    try expectGridContains(&h, "Model 'google/gemini-4-neon-unknown' not found. What should fx do?");
+    try expectGridNotContains(&h, "DRAFT_KEEP_42");
+
+    // Resize while the card is open: the card redraws at the new size.
+    try h.driveResize(70, 20, 4, true);
+    if (ctx.question != null) ctx.question = card.projection();
+    try renderWaitCardFooter(&h, &approval, ctx);
+    const footer = h.shell.committed_frame_layout.footer_area;
+    try expectGridContains(&h, "Model 'google/gemini-4-neon-unknown' not found. What should fx do?");
+    try expectGridContains(&h, "1) Change model");
+    try expectGridContains(&h, "3) Stop worker");
+    const hint = try expectedWaitCardHintRow(alloc, 70, 3, "worker");
+    defer alloc.free(hint);
+    try expectRowTrimmedEquals(&h, footer.bottom, hint);
+    try expectGridNotContains(&h, "DRAFT_KEEP_42");
+
+    // Close the card: nothing of it is left, and the draft returns.
+    card.discard(alloc, "test");
+    ctx.question = null;
+    if (ctx.question != null) ctx.question = card.projection();
+    try renderWaitCardFooter(&h, &approval, ctx);
+    try expectGridNotContains(&h, "What should fx do?");
+    try expectGridNotContains(&h, "Change model");
+    try expectGridNotContains(&h, "Stop worker");
+    try expectGridNotContains(&h, "Open worker's screen");
+    try expectGridNotContains(&h, "worker asks");
+    try expectGridNotContains(&h, "enter answer");
+    try expectGridContains(&h, "DRAFT_KEEP_42");
+}
+
+test "wait card: the selection survives a status update that changes nothing and resets when the choices change" {
+    const alloc = std.testing.allocator;
+    var h = try Harness.init(alloc, 100, 39, 4);
+    defer h.deinit();
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var approval = approval_prompt.ApprovalPrompt{};
+    defer approval.deinit(alloc);
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(alloc);
+    try h.shell.initViewport(&h.metrics, 1);
+    try h.renderTranscriptFrame();
+    try h.flush();
+
+    // A sign-in card, with the second option (Sign in) selected.
+    const sign_in = cardWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 0s \u{b7} next try in 3m 00s", "");
+    _ = try card.syncFromWait(alloc, 5, sign_in, "worker");
+    card.moveChoice(1);
+    try std.testing.expectEqual(question_prompt.WaitChoice.sign_in, card.waitChoiceAt(card.entries.items[0].choice_index).?);
+    var ctx = defaultFooterContext(&input);
+    ctx.question = card.projection();
+    if (ctx.question != null) ctx.question = card.projection();
+    try renderWaitCardFooter(&h, &approval, ctx);
+    var top = h.shell.committed_frame_layout.footer_area.top;
+    try expectWaitCardOptionRow(&h, top + 3, 0, "Retry", false, "waiting 0s \u{b7} next try in 3m 00s");
+    try expectWaitCardOptionRow(&h, top + 4, 1, "Sign in", true, null);
+
+    // The same status again changes nothing and keeps the selection.
+    try std.testing.expect(!(try card.syncFromWait(alloc, 5, sign_in, "worker")));
+    if (ctx.question != null) ctx.question = card.projection();
+    try renderWaitCardFooter(&h, &approval, ctx);
+    top = h.shell.committed_frame_layout.footer_area.top;
+    try expectWaitCardOptionRow(&h, top + 4, 1, "Sign in", true, null);
+
+    // The sign-in wait's own retry gets a 404: the choices change to the
+    // three-option missing-model list, and the first option is selected.
+    const missing = cardWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc", "google/gemini-4-neon-unknown");
+    try std.testing.expect(try card.syncFromWait(alloc, 5, missing, "worker"));
+    try std.testing.expectEqual(@as(usize, 0), @as(usize, card.entries.items[0].choice_index));
+    if (ctx.question != null) ctx.question = card.projection();
+    try renderWaitCardFooter(&h, &approval, ctx);
+    top = h.shell.committed_frame_layout.footer_area.top;
+    try expectWaitCardOptionRow(&h, top + 3, 0, "Change model", true, null);
+    try expectWaitCardOptionRow(&h, top + 4, 1, "Open worker's screen", false, null);
+    try expectWaitCardOptionRow(&h, top + 5, 2, "Stop worker", false, null);
+    try expectGridNotContains(&h, "1) Retry");
+    try expectGridNotContains(&h, "2) Sign in");
+}
+
+test "wait card: long, multi-byte, and hostile agent names and model IDs draw safe text in the terminal" {
+    const alloc = std.testing.allocator;
+    var long_name: [64]u8 = @splat('n');
+    var long_model: [85 * 3]u8 = undefined;
+    for (0..85) |index| @memcpy(long_model[index * 3 ..][0..3], "日");
+    var multi_name: [30 * 3]u8 = undefined;
+    for (0..30) |index| @memcpy(multi_name[index * 3 ..][0..3], "日");
+    const cases = [_]struct { name: []const u8, model: []const u8 }{
+        .{ .name = "evil\x1b[2Jname\nEND", .model = "plain-model" },
+        .{ .name = "plain-model", .model = "evil\x1b[31mModel\nX" },
+        .{ .name = "模型名前-é", .model = "模型名前-é" },
+        .{ .name = long_name[0..], .model = long_model[0..] },
+        .{ .name = multi_name[0..], .model = "provider/model." },
+    };
+    for (cases) |case| {
+        for ([_]u16{ 80, 40 }) |cols| {
+            var h = try Harness.init(alloc, cols, 39, 4);
+            defer h.deinit();
+            var input = InputRuntime{};
+            defer input.deinit(alloc);
+            var approval = approval_prompt.ApprovalPrompt{};
+            defer approval.deinit(alloc);
+            var card: question_prompt.QuestionPrompt = .{};
+            defer card.deinit(alloc);
+            try h.shell.initViewport(&h.metrics, 1);
+            try h.renderTranscriptFrame();
+            try h.flush();
+            var status = cardWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc", "");
+            const mlen = @min(case.model.len, status.model_missing.bytes.len);
+            @memcpy(status.model_missing.bytes[0..mlen], case.model[0..mlen]);
+            status.model_missing.len = @intCast(mlen);
+            _ = try card.syncFromWait(alloc, 1, status, case.name);
+            var ctx = defaultFooterContext(&input);
+            ctx.question = card.projection();
+            if (ctx.question != null) ctx.question = card.projection();
+            try renderWaitCardFooter(&h, &approval, ctx);
+
+            // Every cell is visible text, every row is valid UTF-8 and holds
+            // no cell past the terminal, and the selected row still shows.
+            var selected_found = false;
+            const selected_style = try waitCardStyleFromEscape(alloc, ui_render.selected_completion_style);
+            var row: u16 = 1;
+            while (row <= h.vt.rows) : (row += 1) {
+                var buf: std.ArrayList(u8) = .empty;
+                defer buf.deinit(alloc);
+                try h.vt.rowTextTrimmed(row, &buf);
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(buf.items) <= cols);
+                try std.testing.expect(std.unicode.utf8ValidateSlice(buf.items));
+                var col: u16 = 1;
+                while (col <= h.vt.cols) : (col += 1) {
+                    const cell = h.vt.cellAt(row, col).?;
+                    if (cell.codepoint != 0) try std.testing.expect(cell.codepoint >= 0x20);
+                    if (cell.style.eql(selected_style)) selected_found = true;
+                }
+            }
+            try std.testing.expect(selected_found);
+            const joined = try gridRowsJoinedTrimmed(alloc, &h);
+            defer alloc.free(joined);
+            try std.testing.expect(std.mem.find(u8, joined, "What should fx do?") != null);
+            try std.testing.expect(std.mem.find(u8, joined, ".. What should fx do?") == null);
+            if (std.mem.find(u8, case.name, "\x1b") != null or std.mem.find(u8, case.model, "\x1b") != null) {
+                try expectGridContains(&h, "\\x1b");
+            }
+            if (std.mem.find(u8, case.model, "日") != null) {
+                try expectGridContains(&h, "日");
+                try expectGridNotContains(&h, "\\xe6");
+                try expectGridNotContains(&h, "\\xe5");
+            }
+            if (std.mem.find(u8, case.name, "日") != null) {
+                try expectGridContains(&h, "日");
+                try expectGridNotContains(&h, "\\xe5");
+                try expectGridNotContains(&h, "\\x97");
+            }
+            if (std.mem.find(u8, case.name, "é") != null) {
+                try expectGridContains(&h, "é");
+                try expectGridNotContains(&h, "\\xc3");
+            }
+        }
+    }
+}
+
+test "wait card fuzz: random names, model IDs, kinds, and terminal sizes obey the card laws" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(20261228);
+    const random = prng.random();
+    const chunks = [_][]const u8{
+        "a",      "Z",        " ",         "q",        "'",    ".",   "\"", "\\", "0",  "9",
+        "\u{e9}", "\u{65e5}", "\u{1f600}", "\u{0301}", "\x1b", "[2J", "\n", "\r", "\t", "\xff",
+        "\xc3",
+    };
+    var chunk_buf: [240]u8 = undefined;
+    const cases = waitCardScreenCases();
+    const selected_style = try waitCardStyleFromEscape(alloc, ui_render.selected_completion_style);
+    for (0..24) |iteration| {
+        var len: usize = 0;
+        const want_len = random.intRangeAtMost(usize, 0, 120);
+        while (len < want_len) {
+            const chunk = chunks[random.uintLessThan(usize, chunks.len)];
+            if (len + chunk.len > chunk_buf.len) break;
+            @memcpy(chunk_buf[len..][0..chunk.len], chunk);
+            len += chunk.len;
+        }
+        const raw = chunk_buf[0..len];
+        const name = raw[0..random.intRangeAtMost(usize, 0, len)];
+        const model_id = raw[0..random.intRangeAtMost(usize, 0, len)];
+        const case = cases[random.uintLessThan(usize, cases.len)];
+        var status = case.status;
+        if (status.model_missing.len > 0) {
+            const mlen = @min(model_id.len, status.model_missing.bytes.len);
+            @memcpy(status.model_missing.bytes[0..mlen], model_id[0..mlen]);
+            status.model_missing.len = @intCast(mlen);
+        }
+        const cols: u16 = @intCast(random.intRangeAtMost(usize, 40, 170));
+        const rows: u16 = @intCast(random.intRangeAtMost(usize, 12, 50));
+        var h = try Harness.init(alloc, cols, rows, 4);
+        defer h.deinit();
+        var input = InputRuntime{};
+        defer input.deinit(alloc);
+        var approval = approval_prompt.ApprovalPrompt{};
+        defer approval.deinit(alloc);
+        var card: question_prompt.QuestionPrompt = .{};
+        defer card.deinit(alloc);
+        try h.shell.initViewport(&h.metrics, 1);
+        try h.renderTranscriptFrame();
+        try h.flush();
+        _ = try card.syncFromWait(alloc, iteration + 1, status, name);
+        var ctx = defaultFooterContext(&input);
+        ctx.question = card.projection();
+        if (ctx.question != null) ctx.question = card.projection();
+        try renderWaitCardFooter(&h, &approval, ctx);
+        const footer = h.shell.committed_frame_layout.footer_area;
+        errdefer std.debug.print("iter {d} cols={d} rows={d} top={d} bottom={d}\n", .{ iteration, cols, rows, footer.top, footer.bottom });
+        // Nothing of the card spills above its top divider.
+        var row: u16 = 1;
+        while (row < footer.top) : (row += 1) {
+            try expectRowEmpty(&h, row);
+        }
+        var selected_found = false;
+        while (row <= footer.bottom) : (row += 1) {
+            var buf: std.ArrayList(u8) = .empty;
+            defer buf.deinit(alloc);
+            try h.vt.rowTextTrimmed(row, &buf);
+            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(buf.items) <= cols);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(buf.items));
+            try std.testing.expect(std.mem.find(u8, buf.items, ".. What should fx do?") == null);
+            var col: u16 = 1;
+            while (col <= cols) : (col += 1) {
+                const cell = h.vt.cellAt(row, col).?;
+                if (cell.codepoint != 0) try std.testing.expect(cell.codepoint >= 0x20);
+                if (cell.style.eql(selected_style)) selected_found = true;
+            }
+        }
+        try std.testing.expect(selected_found);
+        try expectWaitCardDivider(&h, footer.top);
+        try expectWaitCardDivider(&h, footer.bottom - 1);
+    }
 }
 
 test "resized question cancellation keeps the footer in place through a repaint and the first edit" {
@@ -7251,7 +7694,7 @@ test "long live command output keeps running tool visible with stable footer" {
     try h.shell.initViewport(&h.metrics, 1);
     const prompt = try h.alloc.dupe(u8, "run the streaming command");
     _ = try transcript_store.appendUserTurnOwnedForTest(&h.shell, h.alloc, .{ .text = prompt, .images = &.{} });
-    const status_id = try appendCompletedToolStatus(&h, "Running python stream");
+    _ = try appendCompletedToolStatus(&h, "Running python stream");
 
     var line_index: usize = 1;
     while (line_index <= 18) : (line_index += 1) {
@@ -7262,8 +7705,6 @@ test "long live command output keeps running tool visible with stable footer" {
 
     var ctx = defaultFooterContext(&input);
     ctx.stream = .{ .active = true, .command_count = 1, .last_activity_kind = .command };
-    setToolActivity(&ctx, status_id, "Running python stream");
-    ctx.activity.tool_slot.kind = .command;
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -7302,7 +7743,7 @@ test "resize keeps transcript-owned active command above output and thinking" {
     try h.shell.initViewport(&h.metrics, 1);
     const prompt = try h.alloc.dupe(u8, "resize the active tool");
     _ = try transcript_store.appendUserTurnOwnedForTest(&h.shell, h.alloc, .{ .text = prompt, .images = &.{} });
-    const status_id = try appendCompletedToolStatus(&h, "Resize activity active");
+    _ = try appendCompletedToolStatus(&h, "Resize activity active");
     var line_index: usize = 1;
     while (line_index <= 18) : (line_index += 1) {
         const line = try h.alloc.print("resize-line-{d}\n", .{line_index});
@@ -7323,8 +7764,6 @@ test "resize keeps transcript-owned active command above output and thinking" {
         .command_count = 1,
         .last_activity_kind = .command,
     };
-    setToolActivity(&ctx, status_id, "Resize activity active");
-    ctx.activity.tool_slot.kind = .command;
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
@@ -7336,7 +7775,7 @@ test "resize keeps transcript-owned active command above output and thinking" {
     try std.testing.expect(status_row < thinking_row);
     try expectGridNotContains(&h, "resize-line-2");
     try std.testing.expect(h.shell.shimmer_active);
-    try std.testing.expect(!h.shell.shimmer_is_overlay);
+    try std.testing.expect(h.shell.live_row_beat_clock == null);
 
     try h.driveResize(80, 40, 4, true);
     h.frame_redraw = true;
@@ -7350,7 +7789,7 @@ test "resize keeps transcript-owned active command above output and thinking" {
     try expectGridOccurrenceCount(&h, "Working", 1);
     try expectGridOccurrenceCount(&h, "Resize activity active", 1);
     try std.testing.expect(h.shell.shimmer_active);
-    try std.testing.expect(!h.shell.shimmer_is_overlay);
+    try std.testing.expect(h.shell.live_row_beat_clock == null);
 }
 
 test "resize preserves normalized gaps across mixed block types" {
@@ -7863,7 +8302,7 @@ test "render engine preserves transcript footer activity behavior" {
 
     _ = try h.shell.appendRawTranscriptEntryClassified(alloc, "\x1b[2m  │ subagent done | checked rendering\n\x1b[0m", .subagent_status);
 
-    const status_id = try appendCompletedToolStatus(&h, "Writing render-engine-plan");
+    _ = try appendCompletedToolStatus(&h, "Writing render-engine-plan");
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -7907,22 +8346,17 @@ test "render engine preserves transcript footer activity behavior" {
     try std.testing.expect(!h.shell.last_visible_transcript_split_active);
 
     ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Overlay writing render-engine-plan");
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
     try std.testing.expect(!h.shell.shimmer_active);
-    try expectGridNotContains(&h, "Overlay writing render-engine-plan");
     try std.testing.expectEqual(status_row, try findRowContaining(&h, "Writing render-engine-plan"));
 
     ctx.steering_messages = &.{"pending steering"};
     ctx.steering_waits_for_boundary = true;
-    setToolActivity(&ctx, status_id, "Overlay hidden by banner");
     h.frame_redraw = true;
     try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
     try h.flush();
-    try expectGridNotContains(&h, "Overlay hidden by banner");
-    try expectGridNotContains(&h, "Overlay writing render-engine-plan");
     try std.testing.expect(!h.shell.shimmer_active);
     const restored_status_row = try findRowContaining(&h, "Writing render-engine-plan");
     const banner_row = try findRowContaining(&h, "pending steering");
@@ -7960,7 +8394,7 @@ test "runtime decomposition preserves command output state and replaceable paint
     try h.shell.writeCommandOutputChunk(h.alloc, &h.metrics, commandOutputStyles(), .stdout, "hidden\n", true);
     try h.shell.flushCommandOutputSummary(h.alloc, &h.metrics, commandOutputStyles(), true);
     const status_id = try h.shell.appendReplaceableTranscriptLineClassified(h.alloc, &h.metrics, "Running tests\n", .subagent_status);
-    try std.testing.expect(try transcript_store.replaceTrailingTranscriptLine(&h.shell, h.alloc, &h.metrics, "Tests passed\n"));
+    try std.testing.expect(try h.shell.updateRawBytesEntry(h.alloc, status_id, "Tests passed\n"));
     h.frame_redraw = true;
     try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
     try h.flush();
@@ -8357,47 +8791,6 @@ test "conversation tail takes priority over pinned welcome" {
     try std.testing.expect(!h.shell.last_visible_transcript_split_active);
     try expectGridContains(&h, "user message must stay visible");
     try expectGridContains(&h, "assistant response line 4");
-}
-
-test "entry-bound shimmer resolves inside pinned welcome tail selection" {
-    var h = try Harness.init(std.testing.allocator, 96, 43, 4);
-    defer h.deinit();
-
-    var input = InputRuntime{};
-    defer input.deinit(h.alloc);
-    var approval: approval_prompt.ApprovalPrompt = .{};
-    defer approval.deinit(h.alloc);
-
-    try h.shell.initViewportWithReservedRows(&h.metrics, 6, ui_render.welcome_message_reserved_rows);
-    const welcome = try ui_render.welcomeMessage(h.alloc);
-    defer h.alloc.free(welcome);
-    try h.shell.writeTranscriptClassified(h.alloc, &h.metrics, welcome, true, .welcome);
-
-    var body: std.ArrayList(u8) = .empty;
-    defer body.deinit(h.alloc);
-    var i: usize = 0;
-    while (i < 28) : (i += 1) {
-        const line = try h.alloc.print("content line {d}\n", .{i});
-        defer h.alloc.free(line);
-        try body.appendSlice(h.alloc, line);
-    }
-    try h.shell.writeTranscriptClassified(h.alloc, &h.metrics, body.items, true, .subagent_status);
-    const status_id = try appendCompletedToolStatus(&h, "tail status line");
-    h.frame_redraw = true;
-    try renderTestFooter(&h, &input, &approval, &h.frame_redraw);
-    try h.flush();
-
-    const status_row = try findRowContaining(&h, "tail status line");
-    try expectGridContains(&h, "𝒇x v");
-
-    var ctx = defaultFooterContext(&input);
-    setToolActivity(&ctx, status_id, "Reading pinned tail");
-    h.frame_redraw = true;
-    try renderTestFooterWithContext(&h, &approval, &h.frame_redraw, ctx);
-    try h.flush();
-
-    try std.testing.expectEqual(status_row, try findRowContaining(&h, "tail status line"));
-    try expectGridNotContains(&h, "Reading pinned tail");
 }
 
 test "long transcript overflow does not start or end on orphan gap rows" {
@@ -11309,14 +11702,17 @@ test "replaceable line survives a replay_viewport pass" {
 
     try h.shell.initViewport(&h.metrics, 6);
     try h.shell.writeTranscript(h.alloc, &h.metrics, "start\n", true);
-    _ = try transcript_store.appendReplaceableTranscriptLine(&h.shell, h.alloc, &h.metrics, "progress one\n");
+    const line_id = try transcript_store.appendReplaceableTranscriptLine(&h.shell, h.alloc, &h.metrics, "progress one\n");
     try h.flush();
 
     try h.driveResize(40, 10, 4, true);
 
+    try std.testing.expect(h.shell.notebook.replaceable_last_line);
+    try std.testing.expectEqual(line_id, transcript_store.replaceableEntryId(&h.shell).?);
     try std.testing.expect(
-        try transcript_store.replaceTrailingTranscriptLine(&h.shell, h.alloc, &h.metrics, "progress two\n"),
+        try h.shell.updateRawBytesEntry(h.alloc, line_id, "progress two\n"),
     );
+    try std.testing.expect(h.shell.notebook.replaceable_last_line);
     try std.testing.expectEqualStrings(
         "start\n\nprogress two\n",
         h.shell.notebook.transcript.items,
@@ -11648,13 +12044,13 @@ test "multi-row replaceable line clears every old visual row on replace" {
 
     try h.shell.initViewport(&h.metrics, 2);
     try h.shell.writeTranscript(alloc, &h.metrics, "header\n", true);
-    _ = try transcript_store.appendReplaceableTranscriptLine(&h.shell, alloc, &h.metrics, "line-alpha\nline-beta\nline-gamma\n");
+    const line_id = try transcript_store.appendReplaceableTranscriptLine(&h.shell, alloc, &h.metrics, "line-alpha\nline-beta\nline-gamma\n");
     try h.flush();
 
-    _ = try transcript_store.replaceTrailingTranscriptLine(&h.shell, alloc, &h.metrics, "done\n");
+    _ = try h.shell.updateRawBytesEntry(alloc, line_id, "done\n");
     try h.flush();
 
-    try std.testing.expectEqualStrings("header\ndone\n", h.shell.notebook.transcript.items);
+    try std.testing.expectEqualStrings("header\n\ndone\n", h.shell.notebook.transcript.items);
 
     var r: u16 = 1;
     while (r <= h.vt.rows) : (r += 1) {
@@ -12515,7 +12911,6 @@ test "snapshot paint survives direct-backing mutation after snapshot" {
 const CapacityWritePath = enum {
     write_transcript,
     append_replaceable,
-    replace_trailing,
     entries_rebuild,
 };
 
@@ -12542,10 +12937,6 @@ fn assertCapacityInvariantUnderWrites(path: CapacityWritePath) !void {
         switch (path) {
             .write_transcript => try h.shell.writeTranscript(h.alloc, &h.metrics, chunk, true),
             .append_replaceable => _ = try transcript_store.appendReplaceableTranscriptLineSilent(&h.shell, h.alloc, chunk),
-            .replace_trailing => {
-                if (i == 0) _ = try transcript_store.appendReplaceableTranscriptLineSilent(&h.shell, h.alloc, chunk);
-                _ = try transcript_store.replaceTrailingTranscriptLineSilent(&h.shell, h.alloc, chunk);
-            },
             .entries_rebuild => {
                 try h.shell.writeTranscript(h.alloc, &h.metrics, chunk, true);
                 try h.renderTranscriptFrameIfDirty();
@@ -12562,10 +12953,6 @@ test "transcript capacity stable across writeTranscript" {
 
 test "transcript capacity stable across appendReplaceableTranscriptLine" {
     try assertCapacityInvariantUnderWrites(.append_replaceable);
-}
-
-test "transcript capacity stable across replaceTrailingTranscriptLine" {
-    try assertCapacityInvariantUnderWrites(.replace_trailing);
 }
 
 test "transcript capacity stable across entries-rebuild paint path" {
@@ -16394,6 +16781,7 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
     var frame_due = true;
     var live: usize = 0;
     var cancel_line: u32 = 0;
+    var tail_line: u32 = 0;
     while (frames < 200) : (frames += 1) {
         if (frames > last_step and try fillWritten(&h)) break;
         // What lands before this frame asks for it as it does in fx.
@@ -16423,8 +16811,8 @@ fn expectFillStepsOver(history_rows: usize, steps: []const FillStepAt) !void {
                 .cancelled => try h.shell.finishTurnCancelling(alloc, &h.metrics, cancel_line, .ask),
             }
             if (step.invalidate) h.shell.invalidateTranscriptAnchor("fill_step");
-            if (step.tail_append) |text| _ = try transcript_store.appendReplaceableTranscriptLine(&h.shell, alloc, &h.metrics, text);
-            if (step.tail) |text| try std.testing.expect(try transcript_store.replaceTrailingTranscriptLine(&h.shell, alloc, &h.metrics, text));
+            if (step.tail_append) |text| tail_line = try transcript_store.appendReplaceableTranscriptLine(&h.shell, alloc, &h.metrics, text);
+            if (step.tail) |text| try std.testing.expect(try h.shell.updateRawBytesEntry(alloc, tail_line, text));
             if (step.published) {
                 // A rewrite that a published projection holds defers its
                 // invalidation, and the deferral keeps the rows owed behind

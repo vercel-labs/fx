@@ -351,7 +351,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             admit_context_compaction(app, agent) catch |err| {
                 settle_pending_compaction(agent, if (err == error.WorkerBusy) .{ .outcome = .busy } else compaction_activity.failure(err, .preparation, false));
                 clear_context_compaction(app, agent, "admission_failed");
-                debug_trace.logf("input", "manual compaction admission failed err={s}", .{@errorName(err)});
+                debug_trace.logf("input", "manual compaction admission failed err={t}", .{err});
                 app.shell.render_requests.request(.footer);
             };
         }
@@ -418,7 +418,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 if (comptime @hasDecl(Input, "composerHoldsInput") and @hasDecl(Input, "textReplacementState") and @hasDecl(Input, "insertionState")) {
                     for (0..agent.submission.held.items.len + 1) |i| {
                         const draft: *const PendingPromptDraft = if (i == 0) &pending.draft else &agent.submission.held.items[i - 1];
-                        restorePendingDraftToComposer(app, agent, draft) catch |err| debug_trace.logf("input", "event=pending_prompt_restore_failed err={s}", .{@errorName(err)});
+                        restorePendingDraftToComposer(app, agent, draft) catch |err| debug_trace.logf("input", "event=pending_prompt_restore_failed err={t}", .{err});
                     }
                 }
             };
@@ -588,8 +588,8 @@ pub fn SubmitRuntime(comptime App: type) type {
                     "input",
                     "pending_prompt_adoption_retry",
                     .{ .turn_id = pending.draft.turn_id },
-                    "err={s}",
-                    .{@errorName(err)},
+                    "err={t}",
+                    .{err},
                 );
             };
         }
@@ -660,7 +660,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 .tone = .warning,
                 .body = "the first prompt of the launch was not sent: its instance was closed",
             }, true) catch |err| {
-                debug_trace.logf("input", "event=launch_prompt_notice_dropped reason=first_instance_closed err={s}", .{@errorName(err)});
+                debug_trace.logf("input", "event=launch_prompt_notice_dropped reason=first_instance_closed err={t}", .{err});
             };
         }
 
@@ -736,8 +736,8 @@ pub fn SubmitRuntime(comptime App: type) type {
                         "input",
                         "pending_prompt_adoption_retry",
                         .{ .turn_id = pending.draft.turn_id },
-                        "err={s}",
-                        .{@errorName(err)},
+                        "err={t}",
+                        .{err},
                     );
                     return;
                 };
@@ -968,7 +968,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 std.mem.print(&body_buf, "{d} queued prompts were not sent ({s}).", .{ count, @errorName(err) });
             const body = printed catch "Queued prompts were not sent.";
             app.writeDomainNotice(.{ .topic = "prompt", .tone = .@"error", .body = body }, true) catch |notice_err| {
-                debug_trace.logf("input", "held prompt failure notice output failed err={s}", .{@errorName(notice_err)});
+                debug_trace.logf("input", "held prompt failure notice output failed err={t}", .{notice_err});
             };
         }
 
@@ -1183,11 +1183,19 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (!promoteHeldPrompt(app, agent)) agent.worker.releaseTurnStartHold();
         }
 
+        fn flushPendingSummaryForSubmit(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "shell") or !@hasDecl(@TypeOf(app.shell), "flushPendingTurnSummary")) return;
+            if (agent != agents.screenAgentOf(app) or agent.stream.active) return;
+            // Best-effort: `begin_*` retries the flush before writing the prompt on OOM.
+            _ = app.shell.flushPendingTurnSummary(app.alloc) catch {};
+        }
+
         /// Makes the first held prompt the pending one. It keeps the turn-start hold the cleared prompt had, so no
         /// turn starts between them. Returns false when no prompt is held.
         fn promoteHeldPrompt(app: *App, agent: *AppAgent) bool {
             const held = &agent.submission.held;
             if (held.items.len == 0) return false;
+            flushPendingSummaryForSubmit(app, agent);
             const draft = held.orderedRemove(0);
             agent.submission.pending = PendingSubmission.init(draft);
             // The held prompt's own clock starts now: it waited behind another prompt, not on its own setup.
@@ -1310,8 +1318,8 @@ pub fn SubmitRuntime(comptime App: type) type {
             ) catch |notice_err| {
                 debug_trace.logf(
                     "input",
-                    "pending prompt failure notice allocation failed err={s}",
-                    .{@errorName(notice_err)},
+                    "pending prompt failure notice allocation failed err={t}",
+                    .{notice_err},
                 );
                 clearPendingSubmission(app, agent, "finalization_failure");
                 return;
@@ -1324,16 +1332,16 @@ pub fn SubmitRuntime(comptime App: type) type {
             }, true) catch |notice_err| {
                 debug_trace.logf(
                     "input",
-                    "pending prompt failure notice output failed err={s}",
-                    .{@errorName(notice_err)},
+                    "pending prompt failure notice output failed err={t}",
+                    .{notice_err},
                 );
             };
             debug_trace.eventf(
                 "input",
                 "pending_prompt_finalization_failed",
                 .{ .turn_id = turn_id },
-                "err={s}",
-                .{@errorName(err)},
+                "err={t}",
+                .{err},
             );
             clearPendingSubmission(app, agent, "finalization_failure");
         }
@@ -1493,7 +1501,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             // only once the text is queued.
             const own_turn = if (comptime @hasDecl(App, "prepareSubagentOnScreen"))
                 app.prepareSubagentOnScreen(agents.screenAgentOf(app)) catch |err| {
-                    debug_trace.logf("host", "own turn refused agent={s} reason={s}", .{ app.screenAgentId(), @errorName(err) });
+                    debug_trace.logf("host", "own turn refused agent={s} reason={t}", .{ app.screenAgentId(), err });
                     var name_buf: [32]u8 = undefined;
                     var body_buf: [160]u8 = undefined;
                     const home = homeHint(app, &name_buf);
@@ -2068,6 +2076,7 @@ pub fn SubmitRuntime(comptime App: type) type {
             );
             draft.prompt_only = prompt_only;
             recordDraftAccepted(agent, &draft);
+            flushPendingSummaryForSubmit(app, agent);
             agent.submission.pending = PendingSubmission.init(draft);
             // The activity row counts from this Enter.
             agent.submission.pending.?.startClock(wallNowMs(app));
@@ -2265,8 +2274,8 @@ pub fn SubmitRuntime(comptime App: type) type {
             ) catch |notice_err| {
                 debug_trace.logf(
                     "prompt_history",
-                    "warning allocation failed err={s}",
-                    .{@errorName(notice_err)},
+                    "warning allocation failed err={t}",
+                    .{notice_err},
                 );
                 return;
             };
@@ -2278,8 +2287,8 @@ pub fn SubmitRuntime(comptime App: type) type {
             }, true) catch |notice_err| {
                 debug_trace.logf(
                     "prompt_history",
-                    "warning output failed err={s}",
-                    .{@errorName(notice_err)},
+                    "warning output failed err={t}",
+                    .{notice_err},
                 );
                 return;
             };
@@ -2343,8 +2352,8 @@ pub fn SubmitRuntime(comptime App: type) type {
             ) catch |err| {
                 debug_trace.logf(
                     "input",
-                    "composer history record skipped err={s}",
-                    .{@errorName(err)},
+                    "composer history record skipped err={t}",
+                    .{err},
                 );
             };
         }

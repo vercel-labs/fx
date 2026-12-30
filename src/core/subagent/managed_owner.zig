@@ -496,7 +496,7 @@ pub const Owner = struct {
         var lock = self.state_store.acquireLock();
         defer lock.release();
         return self.state_store.setRunningReportRule(child_id, rule) catch |err| {
-            debug_trace.logf("subagent", "report rule not set child_id={s} rule={s} err={s}", .{ child_id, @tagName(rule), @errorName(err) });
+            debug_trace.logf("subagent", "report rule not set child_id={s} rule={s} err={t}", .{ child_id, @tagName(rule), err });
             return false;
         };
     }
@@ -1899,6 +1899,7 @@ fn slotMain(slot: *Slot) void {
             .started_by = outcome.started_by,
             .unrun_messages = outcome.unrun_messages,
             .recovered_from_retry = outcome.outcome == .completed and outcome.recovered_from_retry,
+            .refusal_fallback = outcome.refusal_fallback,
             .cause = if (slot.closed_by_user and (outcome.outcome == .cancelled or outcome.outcome == .completed))
                 .user_close
             else
@@ -1968,6 +1969,7 @@ const OneOutcome = struct {
     /// began.
     unrun_messages: ?usize = null,
     recovered_from_retry: bool = false,
+    refusal_fallback: types.OpusFallback = .{},
 
     fn deinit(self: OneOutcome, alloc: Allocator) void {
         alloc.free(self.work_id);
@@ -2123,15 +2125,18 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
                 turn.failureDiagnostic() orelse execution.failureDiagnosticValue("agent_execution", @errorName(err))
             else
                 null,
+            .refusal_fallback = turn.refusal_fallback,
         };
     };
     if (interruptedByTeardown(slot)) return .{
         .work_id = work_id,
         .outcome = .interrupted,
+        .refusal_fallback = turn.refusal_fallback,
     };
     if (slot.cancel.load(.seq_cst)) return .{
         .work_id = work_id,
         .outcome = .cancelled,
+        .refusal_fallback = turn.refusal_fallback,
     };
     return .{
         .work_id = work_id,
@@ -2140,6 +2145,7 @@ fn runOneSnapshot(slot: *Slot, snapshot: *const RunSnapshot, work_id: []u8) OneO
             .awaiting_approval, .paused => .interrupted,
         },
         .recovered_from_retry = result == .completed and turn.recovered_from_retry,
+        .refusal_fallback = turn.refusal_fallback,
     };
 }
 
@@ -2608,7 +2614,7 @@ fn refusedStart(slot: *Slot, work_id: []u8, err: anyerror) OneOutcome {
         defer slot.owner.mutex.unlock(io_mod.getIo());
         break :blk slot.begun_messages;
     };
-    debug_trace.eventf("mailbox", "start_refused", .{}, "child={s} work_id={s} messages={d} error={s}", .{ slot.child_id, work_id, messages, @errorName(err) });
+    debug_trace.eventf("mailbox", "start_refused", .{}, "child={s} work_id={s} messages={d} error={t}", .{ slot.child_id, work_id, messages, err });
     return .{
         .work_id = work_id,
         .outcome = .failed,
@@ -2674,8 +2680,8 @@ fn failedOutcome(work_id: []u8, stage: []const u8, err: anyerror) OneOutcome {
 fn unstartedFailure(child_id: []const u8, work_id: ?[]const u8, stage: []const u8, err: anyerror) void {
     debug_trace.logf(
         "subagent",
-        "failed start could not be ended child_id={s} work_id={s} stage={s} err={s}: the work may still be marked running in the registry, and the child may refuse messages until fx restarts",
-        .{ child_id, work_id orelse "unknown", stage, @errorName(err) },
+        "failed start could not be ended child_id={s} work_id={s} stage={s} err={t}: the work may still be marked running in the registry, and the child may refuse messages until fx restarts",
+        .{ child_id, work_id orelse "unknown", stage, err },
     );
 }
 

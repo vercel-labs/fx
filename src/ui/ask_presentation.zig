@@ -284,7 +284,7 @@ pub fn settleOpenPasteAtExitOn(fd: std.posix.fd_t) void {
     if (giveback.stop_waiting.load(.acquire)) return dropQueuedInputTraced(fd, "cancel");
     if (terminal_hangup.terminalHungUp(fd)) return;
     const wake = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| {
-        debug_trace.logf("ask", "open paste at exit not read err={s}: queued input is dropped", .{@errorName(err)});
+        debug_trace.logf("ask", "open paste at exit not read err={t}: queued input is dropped", .{err});
         return dropQueuedInputTraced(fd, "no wake pipe");
     };
     defer {
@@ -390,11 +390,11 @@ fn readOpenPasteToEnd(
         // A terminal that takes no mode is read as it is: the wait still
         // ends at the end marker, a stop, or the end of the input.
         io_mod.tcsetattr(fd, .NOW, reading) catch |err| {
-            debug_trace.logf("ask", "terminal mode for the open paste read not set err={s}", .{@errorName(err)});
+            debug_trace.logf("ask", "terminal mode for the open paste read not set err={t}", .{err});
         };
     }
     defer if (own) |mode| io_mod.tcsetattr(fd, .NOW, mode) catch |err| {
-        debug_trace.logf("ask", "terminal mode not put back after an open paste at exit err={s}", .{@errorName(err)});
+        debug_trace.logf("ask", "terminal mode not put back after an open paste at exit err={t}", .{err});
     };
     // It says once what it waits for: a paste, then a line that the paste's
     // text left open.
@@ -695,7 +695,7 @@ pub const Runtime = struct {
         // waits for the first push, or for `finish`.
         self.takers = 1;
         self.wake_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| blk: {
-            debug_trace.logf("ask", "wake pipe not made err={s}: a wait for the terminal cannot be woken", .{@errorName(err)});
+            debug_trace.logf("ask", "wake pipe not made err={t}: a wait for the terminal cannot be woken", .{err});
             break :blk .{ -1, -1 };
         };
         // A Ctrl+C that came before, during the probe, stays: the Ctrl+C
@@ -730,25 +730,43 @@ pub const Runtime = struct {
         held: HeldColors,
         owed: ?*transcript_io.OwedBytes,
     ) !Runtime {
-        var self = Runtime{
-            .alloc = alloc,
-            .shell = .{
-                .stdout_file = stdout_file,
-                .sync_updates_enabled = sync_updates_enabled,
-                .collapse_tool_calls = collapse_tool_calls,
-                .history_reset_uses_ris = shell_runtime.detectHistoryResetUsesRis(alloc),
-                .frame_presentation = if (no_color) .neutral else .styled,
-                .layout = layout,
-                .notebook = .{ .transcript_release = .{ .policy = .append_only } },
-                .tail_last_line = .open,
-                .keeps_held_screen = true,
-                // fx ask is append-only with no interactive composer or Ctrl+O
-                // during streaming; never paint the tail ahead of earlier rows.
-                .inline_burst_defer_bytes = std.math.maxInt(usize),
-            },
-            .no_color = no_color,
-            .activity_row = .hidden,
-        };
+        var self: Runtime = undefined;
+        self.shell.initInto();
+        self.shell.stdout_file = stdout_file;
+        self.shell.sync_updates_enabled = sync_updates_enabled;
+        self.shell.collapse_tool_calls = collapse_tool_calls;
+        self.shell.history_reset_uses_ris = shell_runtime.detectHistoryResetUsesRis(alloc);
+        self.shell.frame_presentation = if (no_color) .neutral else .styled;
+        self.shell.layout = layout;
+        self.shell.notebook.transcript_release.policy = .append_only;
+        self.shell.tail_last_line = .open;
+        self.shell.keeps_held_screen = true;
+        // fx ask is append-only with no interactive composer or Ctrl+O
+        // during streaming; never paint the tail ahead of earlier rows.
+        self.shell.inline_burst_defer_bytes = std.math.maxInt(usize);
+        self.alloc = alloc;
+        self.metrics = .{};
+        self.no_color = no_color;
+        self.activity_row = .hidden;
+        self.shown_phase = .working;
+        self.terminal_prepared = false;
+        self.finished = false;
+        self.freed = false;
+        self.restarted_below_prompt = false;
+        self.pending_error = null;
+        self.theme_notice = undefined;
+        self.theme_notice.len = 0;
+        self.command_rows = null;
+        self.live_place = .known;
+        self.split = .{};
+        self.end = null;
+        self.takers = 0;
+        self.room = .stopped;
+        self.room_task = null;
+        self.room_retired = null;
+        self.room_stopped = .init;
+        self.wake_pipe = .{ -1, -1 };
+        self.mutex = .init;
         errdefer self.deinit();
 
         try self.shell.initBacking(alloc);
@@ -946,10 +964,7 @@ pub const Runtime = struct {
     /// the row of a failure the turn ended on says why (RULES A1). `fx ask`
     /// shows no turn summary, so the mark paints nothing.
     fn markTurnEnd(self: *Runtime) !void {
-        const bytes = try self.alloc.dupe(u8, "\n");
-        errdefer self.alloc.free(bytes);
-        const entry_id = try self.shell.appendRawBytesEntryClassifiedAt(self.alloc, bytes, .turn_summary, io_mod.milliTimestamp());
-        _ = self.shell.hideEntryInline(entry_id);
+        try self.shell.appendTurnEndMark(self.alloc, io_mod.milliTimestamp());
     }
 
     pub fn pushNotice(self: *Runtime, notice: types.SemanticNotice) !void {
@@ -1068,7 +1083,7 @@ pub const Runtime = struct {
         const layout = self.shell.layout;
         // Read before the owed bytes go: they say which rows the terminal lacks.
         const lacked = self.shell.lackedRows(self.alloc, &self.metrics) catch |err| blk: {
-            debug_trace.logf("ask", "rows the terminal lacks not found err={s}: the new area starts empty", .{@errorName(err)});
+            debug_trace.logf("ask", "rows the terminal lacks not found err={t}: the new area starts empty", .{err});
             break :blk transcript_runtime.TranscriptRuntime.LackedRows{ .bytes = &.{}, .first_row = 0 };
         };
         var seed = lacked.bytes;
@@ -1153,7 +1168,7 @@ pub const Runtime = struct {
             .stopped => {},
         }
         self.room_task = std.Io.concurrent(io_mod.getIo(), roomWait, .{self}) catch |err| {
-            debug_trace.logf("ask", "room wait not started err={s}: what waits goes out with the next push", .{@errorName(err)});
+            debug_trace.logf("ask", "room wait not started err={t}: what waits goes out with the next push", .{err});
             return;
         };
         self.room = .running;
@@ -1405,12 +1420,10 @@ pub const Runtime = struct {
         var invalidations = attempt.snapshot.invalidations;
         self.shell.normalizeFrameInvalidations(&invalidations);
 
-        const activity_state: render_engine.frame_layout.ActivityState = if (self.activity_row != .hidden)
-            .{ .thinking = .{
-                .gap_above_activity = self.shell.transientAssistantGapRows(),
-            } }
+        const activity_state: ?render_engine.paint_plan.LiveBand = if (self.activity_row != .hidden)
+            .{ .gap_above = self.shell.transientAssistantGapRows() }
         else
-            .none;
+            null;
 
         var solve_context = SolveContext{
             .runtime = self,
@@ -1436,23 +1449,13 @@ pub const Runtime = struct {
         const paint = if (prepared) |*value| value else return error.MissingTranscriptPaint;
         const target = resolved_target orelse return error.MissingResolvedTranscriptTarget;
 
-        const activity_placement: render_engine.activity_overlay.ActivityPlacement = if (self.activity_row != .hidden)
-            if (fixed.layout.activity_row) |row|
-                .{ .transient_row = .{
-                    .row = row,
-                    .row_count = @max(fixed.layout.activity_rows, 1),
-                    .gap_above_rows = activity_state.thinking.gap_above_activity,
-                } }
-            else
-                .none
-        else
-            .none;
+        const live_band = fixed.layout.placeActivity(activity_state);
 
-        const resting = self.restingPlace(paint, target, activity_placement);
+        const resting = self.restingPlace(paint, target, live_band);
         var plan = fixed.layout.toPaintPlan(.{
             .footer_rows = zeroFooterRows(self.shell.layout.rows),
             .viewport = target.selection(),
-            .activity = activity_placement,
+            .activity = live_band,
             .invalidation = invalidations,
             .synchronized_update = self.shell.sync_updates_enabled,
             .cursor_target = .{ .row = resting.at.row, .col = resting.at.col, .visible = false },
@@ -1484,7 +1487,7 @@ pub const Runtime = struct {
                 .document_append = transition.document_append,
                 .proven_clear_floor = transition.clear_floor,
                 .body_painter = .{ .ctx = &paint_context, .paint = PaintContext.paint },
-                .activity_painter = if (activity_placement != .none)
+                .activity_painter = if (live_band != null)
                     .{ .ctx = &paint_context, .paint = PaintContext.paintActivity }
                 else
                     null,
@@ -1574,7 +1577,7 @@ pub const Runtime = struct {
         self: *const Runtime,
         paint: *const transcript_painter.PreparedTranscriptSurfacePaint,
         target: transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget,
-        activity: render_engine.activity_overlay.ActivityPlacement,
+        activity: ?render_engine.paint_plan.LiveBand,
     ) Resting {
         const end: Cell = .{ .row = target.cursorRow(), .col = target.cursorCol() };
         const top = @max(self.shell.owned_top_row, 1);
@@ -1604,8 +1607,8 @@ pub const Runtime = struct {
             };
         }
         const finished = self.finishedTranscript();
-        if (activity.reservedTopRow()) |row| return .{
-            .at = .{ .row = @max(row, top), .col = 1 },
+        if (activity) |band| return .{
+            .at = .{ .row = @max(band.topRow(), top), .col = 1 },
             .split = .{ .rest = .first_unfinished_row, .kept = finished },
             .end = end,
         };
@@ -1987,11 +1990,11 @@ const PaintContext = struct {
             .thinking => activity_status.markedTurnPhaseLabel(.thinking),
             .held_block => |held| activity_status.formatHeldBlockLabel(&held_buf, held),
         };
-        _ = try shimmer_runtime.paintActivityIntoSurface(surface, .{
+        _ = try shimmer_runtime.paintLiveRow(surface, .{
             .label = label,
             .shimmer_pos = 0,
-            .style = .live,
-            .thinking_blink = .lit,
+            .tone = .live,
+            .blink = .lit,
         });
     }
 };
@@ -2026,7 +2029,7 @@ fn holdForLateAnswers(terminal: *shell_runtime.TerminalState, asked_background: 
     giveback.quiet_held.store(true, .release);
     late_answers.holdQuietMode(terminal.stdin_fd, quiet) catch |err| {
         giveback.quiet_held.store(false, .release);
-        debug_trace.logf("ask", "late probe answers not held err={s}: the terminal's own mode goes back", .{@errorName(err)});
+        debug_trace.logf("ask", "late probe answers not held err={t}: the terminal's own mode goes back", .{err});
         return false;
     };
     terminal.raw_enabled = false;
@@ -2081,7 +2084,7 @@ fn releaseLateAnswers() void {
     // Without dropping unread input: keys typed after the answers stay for
     // the shell or the prompt.
     io_mod.tcsetattr(std.posix.STDIN_FILENO, .NOW, own) catch |err| {
-        debug_trace.logf("ask", "terminal mode not put back after late probe answers err={s}", .{@errorName(err)});
+        debug_trace.logf("ask", "terminal mode not put back after late probe answers err={t}", .{err});
     };
 }
 
@@ -2154,7 +2157,7 @@ const ThemeNotice = struct {
         var writer: std.Io.Writer = .fixed(&self.buf);
         const wrote = themes.writeFallbackNotice(&writer, origin, name, resolved, null) catch |err| {
             // The notice only explains the colors; the reply still prints.
-            debug_trace.logf("theme", "ask_theme_notice_dropped err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "ask_theme_notice_dropped err={t}", .{err});
             return;
         };
         self.len = if (wrote) writer.buffered().len else 0;

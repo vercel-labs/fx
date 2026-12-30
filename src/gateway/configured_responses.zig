@@ -396,6 +396,23 @@ test "configured responses refuses what the connection cannot send" {
     try std.testing.expectError(error.InvalidToolSelection, build_request(alloc, request, .{ .provider = &provider }));
 }
 
+test "configured responses ignores omit reasoning summary" {
+    const alloc = std.testing.allocator;
+    const provider = test_provider();
+    for ([_]bool{ false, true }) |include_reasoning| {
+        errdefer std.debug.print("failed case: include_reasoning={}\n", .{include_reasoning});
+        const req_false = test_request();
+        var req_true = test_request();
+        req_true.provider_options.omit_reasoning_summary = true;
+        const body_false = try build_request(alloc, req_false, .{ .provider = &provider, .include_reasoning = include_reasoning });
+        defer alloc.free(body_false);
+        const body_true = try build_request(alloc, req_true, .{ .provider = &provider, .include_reasoning = include_reasoning });
+        defer alloc.free(body_true);
+        try std.testing.expectEqualStrings(body_false, body_true);
+        try std.testing.expect(std.mem.find(u8, body_true, "reasoningSummary") == null);
+    }
+}
+
 test "configured responses sends a structured reply's schema" {
     const alloc = std.testing.allocator;
     const provider = test_provider();
