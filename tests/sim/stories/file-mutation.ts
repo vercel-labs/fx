@@ -56,4 +56,58 @@ export default [
       `);
     },
   },
+  {
+    name: "FM-2: write_file to a sibling relative path in full-access mode writes ../sibling.txt",
+    setup: { mode: "full-access" },
+    async run(fx, check) {
+      fx.model.calls("write_file", { path: "../sibling.txt", content: "hello sibling\n" });
+      fx.model.says("DONE");
+      await fx.open();
+      await fx.type("Write ../sibling.txt.");
+      await fx.until("trace.prompt_finish", 1, 30);
+      await fx.shows("DONE", 10);
+      await fx.look();
+
+      const exists = (await fx.box.run("test -f /data/sibling.txt")).code === 0;
+      check.result("/data/sibling.txt exists", exists);
+      const contents = exists ? await fx.box.read("/data/sibling.txt") : "";
+      check.result("/data/sibling.txt contains hello sibling", contents === "hello sibling\n");
+
+      const secondRequest = fx.all("model.request")[1];
+      const toolResults = JSON.stringify(secondRequest?.data.toolResults ?? []);
+      check.result(
+        "tool result reports sibling.txt without target mismatch",
+        toolResults.includes("sibling.txt") && !toolResults.includes("no longer matches"),
+      );
+
+      const drawn = await fx.screens();
+      check.screens(drawn, ["DONE"]);
+      check.result(
+        "no screen shows target mismatch",
+        drawn.every((screen) => !screen.includes("no longer matches")),
+      );
+
+      const trace = await fx.box.read("/box/run/trace");
+      check.way(
+        "trace records committed file result",
+        trace.includes("result_kind=committed_file"),
+      );
+      check.tree(`
+        turn
+          step 1
+            chat saved
+            request sent
+            model answered: tool-calls
+            tool write_file
+              permission: once
+              tool starts
+              tool ends
+          step 2
+            chat saved
+            request sent
+            model answered: stop
+          turn ends
+      `);
+    },
+  },
 ] satisfies Story[];
