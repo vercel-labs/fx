@@ -264,6 +264,8 @@ pub const Journal = struct {
         self.dropPendingResume(session_alloc);
         self.pending_resume = owned;
         self.pending_resume_yielded = true;
+        // A yield leaves the same turn open; keep its crash count for the next resume.
+        self.pending_resume_crashes = self.open_crashes;
         self.quiesce.stop_at_ms = null;
     }
 
@@ -1414,6 +1416,78 @@ test "a journal open gives the pending resume the crash count its events fold to
 
     state.dropPendingResume(alloc);
     try std.testing.expectEqual(@as(u8, 0), state.pending_resume_crashes);
+}
+
+test "a journal keepYielded preserves the open turn crash count on yield" {
+    const alloc = std.testing.allocator;
+    var capture: TestCapture = .{};
+    defer capture.frames.deinit(alloc);
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+
+    var events: std.Io.Writer.Allocating = .init(alloc);
+    defer events.deinit();
+    try events.writer.writeByte('[');
+    var cursor: journal.Cursor = .{};
+    cursor = try cursor.write(&events.writer, .{ .turn_progress = .{ .checkpoint = progress } });
+    try events.writer.writeByte(',');
+    _ = try cursor.write(&events.writer, .{ .turn_resumed = 2 });
+    try events.writer.writeByte(']');
+
+    var runtime = session_runtime.SessionRuntime.init(10);
+    defer runtime.deinit(alloc);
+    var staged: session_codec.StagedImages = .{};
+    defer staged.deinit(alloc);
+    var images: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &staged };
+    defer images.deinit();
+    var state, const opened = try open(alloc, alloc, capture.wire(), &runtime, events.written(), null, false, &images, false, .{});
+    defer state.deinit(alloc);
+    try std.testing.expect(opened.resumable);
+    try std.testing.expectEqual(@as(u8, 2), state.pending_resume_crashes);
+
+    try state.keepYielded(alloc, progress);
+    try std.testing.expect(state.pending_resume_yielded);
+    try std.testing.expectEqual(@as(u8, 2), state.open_crashes);
+    try std.testing.expectEqual(@as(u8, 2), state.pending_resume_crashes);
+
+    state.dropPendingResume(alloc);
+    try std.testing.expectEqual(@as(u8, 0), state.pending_resume_crashes);
+    try state.keepYielded(alloc, progress);
+    try std.testing.expectEqual(@as(u8, 2), state.pending_resume_crashes);
+}
+
+test "a journal keepYielded preserves crash counts across repeated yields" {
+    const alloc = std.testing.allocator;
+    var capture: TestCapture = .{};
+    defer capture.frames.deinit(alloc);
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+
+    var counts: [256]u8 = undefined;
+    for (&counts, 0..) |*slot, i| slot.* = @intCast(i);
+    var prng = std.Random.DefaultPrng.init(0x7969_656c_6401);
+    const random = prng.random();
+    random.shuffle(u8, &counts);
+
+    var session: Journal = .{ .wire = capture.wire() };
+    defer session.deinit(alloc);
+    for (counts) |crashes| {
+        capture.frames.clearRetainingCapacity();
+        const progress_mark = try session.appendProgress(alloc, alloc, "session", progress, "fake/model");
+        if (progress_mark) |mark| try std.testing.expect(mark == .journal);
+        const resumed_mark = try session.noteResumed(alloc, "session", crashes);
+        try std.testing.expect(resumed_mark == .journal);
+        const yields = random.intRangeAtMost(usize, 1, 5);
+        for (0..yields) |_| {
+            if (random.boolean()) session.dropPendingResume(alloc);
+            try session.keepYielded(alloc, progress);
+            try std.testing.expect(session.pending_resume_yielded);
+            try std.testing.expectEqual(crashes, session.open_crashes);
+            try std.testing.expectEqual(crashes, session.pending_resume_crashes);
+        }
+        try session.clearProgress(alloc, "session");
+        try std.testing.expectEqual(@as(u8, 0), session.open_crashes);
+    }
 }
 
 test "a journal noteResumed appends a barrier turn_resumed event with its count" {
