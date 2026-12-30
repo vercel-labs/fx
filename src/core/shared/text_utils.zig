@@ -3977,36 +3977,26 @@ fn isC1Control(codepoint: u21) bool {
     return codepoint >= 0x80 and codepoint <= 0x9f;
 }
 
-/// Unicode bidirectional controls: directional marks ALM (U+061C), LRM, and
-/// RLM (U+200E to U+200F), plus the explicit formatting controls
-/// `isBidiFormattingControl` matches. `.non_printing` escapes all of them,
-/// while `.controls` escapes only `isBidiFormattingControl` so joiners such as
-/// U+200D and ordinary directional marks stay intact.
-pub fn isBidiControl(codepoint: u21) bool {
-    return codepoint == 0x061c or
-        (codepoint >= 0x200e and codepoint <= 0x200f) or
-        isBidiFormattingControl(codepoint);
-}
-
 /// Unicode bidirectional formatting controls that embed, override, or isolate
 /// text: U+202A to U+202E and U+2066 to U+2069. Ordinary directional marks
 /// (U+061C, U+200E, U+200F) stay outside this set so prose in scripts such as
 /// Arabic and Hebrew keeps them intact.
-fn isBidiFormattingControl(codepoint: u21) bool {
+pub fn isBidiFormattingControl(codepoint: u21) bool {
     return (codepoint >= 0x202a and codepoint <= 0x202e) or
         (codepoint >= 0x2066 and codepoint <= 0x2069);
 }
 
 /// The tags block (U+E0000 to U+E007F) and the supplementary variation
 /// selectors (U+E0100 to U+E01EF) draw nothing, so text can hide words in
-/// them, such as in an approval's command; they show as escapes too.
+/// them, such as in an approval's command; they show as escapes too. The
+/// Arabic letter mark (U+061C) is a bidirectional control like the marks
+/// from U+200E, so it shows as an escape with them.
 pub fn isNonPrintingCodepoint(codepoint: u21) bool {
     return isC1Control(codepoint) or
-        isBidiControl(codepoint) or
-        (codepoint >= 0x200b and codepoint <= 0x200d) or
-        (codepoint >= 0x2028 and codepoint <= 0x2029) or
-        (codepoint >= 0x2060 and codepoint <= 0x2065) or
-        (codepoint >= 0x206a and codepoint <= 0x206f) or
+        codepoint == 0x061c or
+        (codepoint >= 0x200b and codepoint <= 0x200f) or
+        (codepoint >= 0x2028 and codepoint <= 0x202e) or
+        (codepoint >= 0x2060 and codepoint <= 0x206f) or
         codepoint == 0xfeff or
         (codepoint >= 0xe0000 and codepoint <= 0xe007f) or
         (codepoint >= 0xe0100 and codepoint <= 0xe01ef);

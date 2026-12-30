@@ -18691,6 +18691,63 @@ describe("fx session --id bidi escaping", () => {
       cleanupIsolatedTestHome(home);
     }
   }, 60_000);
+
+  test("fx ask on a PTY keeps directional-mark entities decoded while leaving &#x202e; literal", async () => {
+    const home = createIsolatedTestHome("ask-bidi-entities");
+    const ws = mkdtempSync(join(tmpdir(), "fx-ask-bidi-entities-ws-"));
+    const ptyDir = join(home, "pty");
+    mkdirSync(ptyDir);
+    const traceLog = join(home, "trace.log");
+    const reply = "safe \u202etxet\u202c html&#x202e;h ent&#x200f;m dec&#8207;k lrm&#x200e;a alm&#x061c;b";
+    const gateway = startFakeGateway([fakeGatewayFinalText(reply)]);
+    let pty: PtySession | null = null;
+    try {
+      pty = await PtySession.launch({
+        bin: FX_BIN,
+        args: ["ask", "--no-save", "--no-color", "hi"],
+        cwd: ws,
+        dir: ptyDir,
+        cols: 120,
+        rows: 30,
+        env: {
+          HOME: home,
+          PATH: "/usr/bin:/bin",
+          TERM: "xterm-256color",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_NO_OPEN_BROWSER: "1",
+          FX_TRACE_LOG: traceLog,
+          AI_GATEWAY_API_KEY: "test-bidi-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_MODEL: FAKE_GATEWAY_MODEL,
+        },
+      });
+      const exit = await pty.waitForExit(15_000);
+      expect(exit, `trace: ${traceLog} stderr: ${pty.stderr()}`).toEqual({ code: 0, signal: null });
+      await pty.waitForOutput((o) => o.includes("alm"), 5_000);
+      // Strip ANSI CSI/OSC sequences so cursor positioning never splits a token.
+      const shown = pty.output().replace(/\x1b(?:\[[0-9;?]*[A-Za-z]|\][^\x1b\x07]*(?:\x1b\\|\x07))/g, "");
+      const ctx = `trace: ${traceLog} shown: ${JSON.stringify(shown)}`;
+      expect(shown, ctx).toContain("safe \\u{202e}txet\\u{202c}");
+      expect(shown, ctx).toContain("html&#x202e;h");
+      expect(shown, ctx).toContain("ent\u200fm");
+      expect(shown, ctx).toContain("dec\u200fk");
+      expect(shown, ctx).toContain("lrm\u200ea");
+      expect(shown, ctx).toContain("alm\u061cb");
+      expect(shown, ctx).not.toContain("\u202e");
+      expect(shown, ctx).not.toContain("\u202c");
+      for (const literal of ["&#x200f;", "&#8207;", "&#x200e;", "&#x061c;"]) {
+        expect(shown, ctx).not.toContain(literal);
+      }
+    } finally {
+      if (pty) await pty.dispose();
+      gateway.stop();
+      rmSync(ws, { recursive: true, force: true });
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
 });
 
 describe("cli: ask stream events", () => {

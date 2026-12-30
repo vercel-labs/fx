@@ -1779,9 +1779,9 @@ fn decodeEntity(text: []const u8, start: usize) ?DecodedEntity {
         const digits = if (hex) name[2..] else name[1..];
         if (digits.len == 0) return null;
         const value = std.fmt.parseInt(u21, digits, if (hex) 16 else 10) catch return null;
-        // Control and bidirectional control characters would reach the terminal
-        // unescaped, so the reference stays literal instead of decoding.
-        if (value != 0 and (value < 0x20 or (value >= 0x7F and value <= 0x9F) or text_utils.isBidiControl(value))) return null;
+        // Control and bidirectional formatting control characters would reach
+        // the terminal unescaped, so the reference stays literal instead of decoding.
+        if (value != 0 and (value < 0x20 or (value >= 0x7F and value <= 0x9F) or text_utils.isBidiFormattingControl(value))) return null;
         codepoint = if (value == 0 or (value >= 0xD800 and value <= 0xDFFF)) 0xFFFD else value;
     } else {
         codepoint = for (named_entities) |entry| {
@@ -2359,34 +2359,47 @@ test "committed mode keeps unclosed marks, brackets, and backticks as text" {
     }
 }
 
-test "numeric entities for bidirectional controls stay literal" {
+test "numeric entities for bidirectional formatting controls stay literal while directional marks decode" {
     const alloc = std.testing.allocator;
     const bidi_entities = [_][]const u8{
-        "&#x061c;", "&#X61C;",   "&#1564;",
-        "&#x200e;", "&#8206;",   "&#x200f;",
-        "&#8207;",  "&#x202a;",  "&#8234;",
-        "&#x202b;", "&#8235;",   "&#x202c;",
-        "&#8236;",  "&#x202d;",  "&#8237;",
-        "&#x202e;", "&#X202E;",  "&#x00202e;",
-        "&#8238;",  "&#008238;", "&#x2066;",
-        "&#8294;",  "&#x2067;",  "&#8295;",
-        "&#x2068;", "&#8296;",   "&#x2069;",
+        "&#x202a;",  "&#8234;",  "&#x202b;",   "&#8235;",
+        "&#x202c;",  "&#8236;",  "&#x202d;",   "&#8237;",
+        "&#x202e;",  "&#X202E;", "&#x00202e;", "&#8238;",
+        "&#008238;", "&#x2066;", "&#8294;",    "&#x2067;",
+        "&#8295;",   "&#x2068;", "&#8296;",    "&#x2069;",
         "&#8297;",
     };
     for (bidi_entities) |entity| {
         try std.testing.expect(decodeEntity(entity, 0) == null);
     }
+    const mark_cases = [_]struct { entity: []const u8, expected: []const u8 }{
+        .{ .entity = "&#x061c;", .expected = "\u{061c}" },
+        .{ .entity = "&#X61C;", .expected = "\u{061c}" },
+        .{ .entity = "&#1564;", .expected = "\u{061c}" },
+        .{ .entity = "&#x200e;", .expected = "\u{200e}" },
+        .{ .entity = "&#8206;", .expected = "\u{200e}" },
+        .{ .entity = "&#x200f;", .expected = "\u{200f}" },
+        .{ .entity = "&#8207;", .expected = "\u{200f}" },
+    };
+    for (mark_cases) |case| {
+        const decoded = decodeEntity(case.entity, 0) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(case.expected, decoded.utf8[0..decoded.len]);
+    }
     for (named_entities) |entry| {
-        try std.testing.expect(!text_utils.isBidiControl(entry.codepoint));
+        try std.testing.expect(!text_utils.isBidiFormattingControl(entry.codepoint));
     }
 
-    const literal = "&#x061c; &#1564; &#x200e; &#x200f; &#x202e; &#8238; &#x2066; &#8294; &#x2069;";
+    const literal = "&#x202e; &#8238; &#x2066; &#8294; &#x2069;";
     var safe: std.ArrayList(u8) = .empty;
     defer safe.deinit(alloc);
     try text_utils.appendTerminalSafeText(alloc, &safe, literal);
     const rendered = try renderMode(alloc, safe.items, false);
     defer alloc.free(rendered);
     try std.testing.expectEqualStrings(literal, rendered);
+
+    const marks_rendered = try renderMode(alloc, "ent&#x200f;m dec&#8207;k lrm&#x200e;a alm&#x061c;b", false);
+    defer alloc.free(marks_rendered);
+    try std.testing.expectEqualStrings("ent\u{200f}m dec\u{200f}k lrm\u{200e}a alm\u{061c}b", marks_rendered);
 
     const link_rendered = try renderMode(alloc, "[&#x202e;name](https://example.com)", false);
     defer alloc.free(link_rendered);
