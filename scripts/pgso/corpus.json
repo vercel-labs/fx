@@ -1620,6 +1620,18 @@
       ],
       "test_file": "tui-mail-yield-shell-wait.test.ts",
       "requires_tmux": true
+    },
+    {
+      "name": "verify-tty-observe-drain-fuzz",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tty-observe-drain-fuzz.test.ts"
+      ],
+      "test_file": "tty-observe-drain-fuzz.test.ts",
+      "requires_tmux": false
     }
   ]
 }
