@@ -5134,8 +5134,7 @@ const BearerFileTestEnv = struct {
 };
 
 test "host-managed stream skips configured bearer_file while endpoint stream loads it" {
-    const builtin = @import("builtin");
-    if (comptime builtin.single_threaded or @import("build_options").libfx or (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux)) return error.SkipZigTest;
+    if (comptime @import("builtin").single_threaded or @import("build_options").libfx) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const Ignore = struct {
         fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
@@ -5201,8 +5200,7 @@ test "host-managed stream skips configured bearer_file while endpoint stream loa
 }
 
 test "host-managed credits skip configured bearer_file while endpoint credits load it" {
-    const builtin = @import("builtin");
-    if (comptime builtin.single_threaded or @import("build_options").libfx or (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux)) return error.SkipZigTest;
+    if (comptime @import("builtin").single_threaded or @import("build_options").libfx) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const ok_answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", "{\"balance\":\"7\",\"token_pass\":null}");
     defer alloc.free(ok_answer);
@@ -5250,8 +5248,7 @@ test "host-managed credits skip configured bearer_file while endpoint credits lo
 }
 
 test "host-managed catalog skips configured bearer_file while endpoint catalog loads it" {
-    const builtin = @import("builtin");
-    if (comptime builtin.single_threaded or @import("build_options").libfx or (builtin.target.os.tag != .macos and builtin.target.os.tag != .linux)) return error.SkipZigTest;
+    if (comptime @import("builtin").single_threaded or @import("build_options").libfx) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const ok_answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", loaded_catalog_json);
     defer alloc.free(ok_answer);
