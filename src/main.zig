@@ -22112,7 +22112,7 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     // The loop applies the start: the message's row joins the transcript and
     // the turn's own row takes the waiting row's place, so the composer and
     // the footer stay where they were.
-    const message = try subagent_reports.messageText(alloc, "astra", "astra", "Astra has a note.", 4096, null, &.{});
+    const message = try subagent_reports.messageText(alloc, "astra", "astra", "Astra has a note.", 4096, null, &.{}, false);
     defer alloc.free(message);
     try app.main_agent.worker.pushEvent(gpa, .{
         .begin_prompt = &.{ .text = message, .images = &.{}, .author = .child },

@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const model_contract = @import("../../core/subagent/model_contract.zig");
 const refusal = @import("../../core/subagent/refusal.zig");
@@ -381,6 +382,7 @@ pub fn call(
             if (request.override().effort) |effort| effort.label() else "none",
         },
     );
+    if ((comptime experiment_build.native) and request.toParent()) request.message.progress = true;
     const result = try provider.execute(
         ctx.allocator,
         request,

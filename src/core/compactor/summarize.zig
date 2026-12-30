@@ -3229,6 +3229,39 @@ test "another agent's report that opened a turn is summarized, sets no rule, and
     try testing.expect(std.mem.find(u8, rules[1].text, "not the user's exact words") != null);
 }
 
+test "consecutive silent child progress turns keep every message in the summary input" {
+    const agent_frame = @import("../shared/agent_frame.zig");
+    var model = FakeModel{ .reply = "Turn 1\nIn between: none\n\nTurn 2\nIn between: lander sent one.\n\nTurn 3\nIn between: scout sent two.\n\nTurn 4\nIn between: lander sent three.\n\nTurn 5\nIn between: none\n" };
+    defer model.deinit();
+    var store = MemoryStore{ .alloc = testing.allocator };
+    defer store.deinit();
+    const tail = "\",\"next\":\"" ++ agent_frame.progress_next ++ "\"}\n";
+    const one = agent_frame.message_header ++ "{\"agent\":\"lander\",\"child_id\":\"c1\",\"message\":\"PROGRESS_ONE" ++ tail;
+    const two = agent_frame.message_header ++ "{\"agent\":\"scout\",\"child_id\":\"c2\",\"message\":\"PROGRESS_TWO" ++ tail;
+    const three = agent_frame.message_header ++ "{\"agent\":\"lander\",\"child_id\":\"c1\",\"message\":\"PROGRESS_THREE" ++ tail;
+    const turns = [_]Turn{
+        .{ .user = "Start the workers.", .items = &.{.{ .assistant = "Started." }} },
+        // Silent turns omit empty assistant messages with null replay (`compactor.zig:820`).
+        .{ .user = one, .author = .child, .items = &.{} },
+        .{ .user = two, .author = .child, .items = &.{} },
+        .{ .user = three, .author = .child, .items = &.{} },
+        .{ .user = "What happened?", .items = &.{.{ .assistant = "All three arrived." }} },
+    };
+    var result = try compact(testing.allocator, .{ .model = "m", .turns = &turns }, model.model(), store.store());
+    defer result.deinit();
+
+    const seen = model.seen_user.items;
+    for ([_][]const u8{ one, two, three }, 1..) |msg, index| {
+        try testing.expect(std.mem.find(u8, seen, msg) != null);
+        try testing.expectEqualStrings(msg, result.compacted.turns[index].users[0]);
+        try testing.expectEqualStrings("", result.compacted.turns[index].final);
+        try testing.expect(std.mem.find(u8, result.text, msg) != null);
+    }
+    try testing.expect(std.mem.find(u8, seen, "- M2:") == null);
+    try testing.expect(std.mem.find(u8, seen, "- M3:") == null);
+    try testing.expect(std.mem.find(u8, seen, "- M4:") == null);
+}
+
 test "another agent's report stays whole where its turn is saved nowhere" {
     var model = FakeModel{ .reply = "Turn 1\nIn between: The reviewer reported it.\n" };
     defer model.deinit();

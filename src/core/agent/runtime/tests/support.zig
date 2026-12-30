@@ -1087,6 +1087,9 @@ pub const FakeAgentRuntimeDeps = struct {
     handoff_wait: ?HandoffWait = null,
     handoff_wait_calls: usize = 0,
     handoff_wait_bound_ms: i64 = 0,
+    /// Whether a subagent still runs or mail/work waits for this agent
+    /// (`AgentRuntimeDeps.has_pending_child_work`).
+    pending_child_work: bool = true,
 
     pub const WorkerSteer = struct {
         text: []const u8,
@@ -1326,6 +1329,7 @@ pub const FakeAgentRuntimeDeps = struct {
             else
                 null,
             .wait_for_handoff_mail = if (self.handoff_wait != null) waitForHandoffMail else null,
+            .has_pending_child_work = hasPendingChildWork,
             .format_tool_execution_error = formatError,
             .record_tool_call_rejected = recordRejected,
             .record_tool_call_failed = recordFailed,
@@ -1349,6 +1353,11 @@ pub const FakeAgentRuntimeDeps = struct {
             self.handoff_wait.?.mail = null;
         }
         return wait.answer;
+    }
+
+    fn hasPendingChildWork(raw: *anyopaque) bool {
+        const self: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+        return self.pending_child_work;
     }
 
     fn clearRecoveryCheckpoint(raw: *anyopaque) !void {

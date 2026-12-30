@@ -41,7 +41,11 @@ export class Fx {
 
   readonly model = {
     says: (say: string, seconds = 0) => void this.answers.push({ say, seconds }),
-    subagentSays: (say: string) => void this.answers.push({ say, chat: "subagent" }),
+    empty: (chat: "main" | "subagent" = "main", gate?: string) => void this.answers.push({ finish: "stop", chat, ...(gate ? { gate } : {}) }),
+    subagentSays: (say: string, gate?: string) => void this.answers.push({ say, chat: "subagent", ...(gate ? { gate } : {}) }),
+    subagentCalls: (tool: string, input: object, gate?: string) => void this.answers.push({ tool, input, chat: "subagent", ...(gate ? { gate } : {}) }),
+    /// Lets any queued answer waiting on `gate` go out.
+    release: async (gate: string) => { await this.box.run(`touch ${quote(`/box/run/gate-${gate}`)}`); },
     calls: (tool: string, input: object, providerMetadata?: Record<string, unknown>) => void this.answers.push({ tool, input, ...(providerMetadata ? { providerMetadata } : {}) }),
     callsBatch: (list: { tool: string; input: object; id?: string }[]) => void this.answers.push({ calls: list }),
     runs: (command: string) => void this.answers.push({ tool: "shell", input: { request: { action: "run", command } } }),
@@ -57,7 +61,7 @@ export class Fx {
 
   /// Opens fx in a terminal of 120 by 40.
   async open(args = "") {
-    await this.box.run("mkdir -p /box/run; if [ -f /box/run/model.pid ]; then kill $(cat /box/run/model.pid); fi; rm -f /box/run/seen /box/run/trace /box/run/tape /box/run/model.pid /box/run/code /box/run/req-*.json");
+    await this.box.run("mkdir -p /box/run; if [ -f /box/run/model.pid ]; then kill $(cat /box/run/model.pid); fi; rm -f /box/run/seen /box/run/trace /box/run/tape /box/run/model.pid /box/run/code /box/run/req-*.json /box/run/gate-*");
     await this.box.write("/box/run/answers.json", JSON.stringify({ answers: this.answers.splice(0), pingSeconds: this.setup.pingSeconds ?? 0, reviewerQuotes: this.setup.reviewerQuotes, ...(this.modelList ? { models: this.modelList } : {}), ...(this.setup.recordResults ? { recordResults: true } : {}), ...(this.setup.saveRequests ? { saveRequests: true } : {}) }));
     await this.box.run("(bun /box/model.ts > /box/run/model.log 2>&1 & echo $! > /box/run/model.pid)");
     if (!(await this.until("model.ready"))) throw new Error(`the fake model did not start: ${(await this.box.run("cat /box/run/model.log")).out}`);

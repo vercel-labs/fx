@@ -169,6 +169,7 @@ PR_CI_ONLY_E2E_TESTS = (
     "tui-imitated-turn.test.ts",
     "gateway-replay.test.ts",
     "subagent-failure-diagnostics.test.ts",
+    "subagent-progress-turns.test.ts",
     "tui-subagent-failure-diagnostics.test.ts",
     "shell-action-repair.test.ts",
     "cloud-files.test.ts",

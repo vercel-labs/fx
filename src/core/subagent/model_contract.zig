@@ -172,6 +172,8 @@ pub const Request = union(Action) {
         model: ?[]u8 = null,
         effort: ?types.ReasoningEffort = null,
         profile: ?[]u8 = null,
+        /// Internal: set only by the `subagent` tool when messaging `"parent"`.
+        progress: bool = false,
     },
     /// Waits until a report or a message arrives.
     wait,

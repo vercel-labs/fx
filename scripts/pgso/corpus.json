@@ -1491,6 +1491,17 @@
       "requires_tmux": false
     },
     {
+      "name": "verify-subagent-progress-turns",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./subagent-progress-turns.test.ts"
+      ],
+      "test_file": "subagent-progress-turns.test.ts"
+    },
+    {
       "name": "verify-tui-subagent-failure-diagnostics",
       "argv": [
         "bun",

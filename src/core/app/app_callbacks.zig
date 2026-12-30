@@ -1,5 +1,6 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const experiment_build = @import("../config/experiment_build.zig");
 const agents = @import("../agents/agents.zig");
 const session_sink = @import("../session/session_sink.zig");
 const session_callbacks = @import("../agent/runtime/session_callbacks.zig");
@@ -474,6 +475,7 @@ pub fn Bindings(comptime App: type) type {
                 .withdraw_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "withdrawModelRequest")) agentWithdrawModelRequest else null,
                 .confirm_model_request = if (comptime @hasDecl(@TypeOf(agent.worker), "confirmModelRequest")) agentConfirmModelRequest else null,
                 .wait_for_handoff_mail = if (comptime @hasField(App, "child_handoffs") and @hasDecl(@TypeOf(agent.worker), "waitForJoinedMail")) agentWaitForHandoffMail else null,
+                .has_pending_child_work = if (comptime experiment_build.native and @hasField(App, "child_handoffs") and @hasDecl(@TypeOf(agent.worker), "queuedPromptCount")) agentHasPendingChildWork else null,
                 .append_runtime_context = agentAppendRuntimeContext,
                 .append_static_context = agentAppendStaticContext,
                 .snapshot_mcp_definition = agentSnapshotMcpDefinition,
@@ -1116,6 +1118,14 @@ pub fn Bindings(comptime App: type) type {
                 }
             }
             return if (waited) .delivered else .none;
+        }
+
+        /// Checks `host -> child_handoffs -> worker.queued_prompts` in forward
+        /// delivery order without holding two locks at once.
+        fn agentHasPendingChildWork(ctx: *anyopaque) bool {
+            const agent: *AppAgent = @ptrCast(@alignCast(ctx));
+            if (app_session_runtime.Runtime(App).ownSubagentHost(agent)) |host| if (!host.quiet()) return true;
+            return app_agents_runtime.Runtime(App).handoffMailWaiting(appOf(agent), agent) or agent.worker.queuedPromptCount() > 0;
         }
 
         fn agentAdmitModelRequest(ctx: *anyopaque, turn_id: u64) bool {
