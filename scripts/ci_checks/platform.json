@@ -170,6 +170,7 @@
         "scripts/zig_platform_code.py",
         "scripts/zig_text.py",
         "scripts/zig_verbose.py",
+        "tests/e2e/ask-presentation.test.ts",
         "tests/e2e/ci-retry-filter.ts",
         "tests/e2e/ci-shards.ts",
         "tests/e2e/cli.test.ts",
