@@ -3284,7 +3284,7 @@ pub fn Runtime(comptime App: type) type {
                         null,
                     .models_path = app.model_cache.models_path,
                     .candidate = candidate,
-                    .team_session = if (agent.stream.active) null else selection.session,
+                    .team_session = if (agent.stream.active or provider_runtime.providerOf(app, agent) != .gateway) null else selection.session,
                 });
                 return false;
             } else {
@@ -3418,7 +3418,7 @@ pub fn Runtime(comptime App: type) type {
             };
             const team_model: ?[]const u8 = if (pass_change != .keep) tokenPassChangeTarget(pass_change, "") else validation.accepted.model;
             if (comptime provider_runtime.supported(App)) {
-                if (team_model) |selected_model| {
+                if (if (provider_runtime.providerOf(app, agent) == .gateway) team_model else null) |selected_model| {
                     const model_changed = !std.mem.eql(u8, provider_runtime.model(app), selected_model);
                     try provider_runtime.replaceModel(app, selected_model);
                     if (same_team and model_changed) {
@@ -9717,4 +9717,64 @@ test "late cancel before post-gate save failure surfaces the save error instead 
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Could not change the Vercel team") != null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Changed Vercel team") == null);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "Team change cancelled") == null);
+}
+
+test "screen change cancels provider-switching team choice and keeps other chat provider intact" {
+    if (@import("builtin").single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const leased_lock = @import("../shared/leased_lock.zig");
+    const testing_event = @import("../shared/testing_event.zig");
+    const slt = @import("../auth/stored_login_testing.zig");
+    const R = Runtime(SignInSwitchApp);
+
+    var home: slt.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("tok", "team_a", slt.far_future_ms);
+
+    var app: SignInSwitchApp = .{ .workspace_root = home.home, .provider_selection = .init(alloc) };
+    defer app.deinit();
+    try std.testing.expectEqual(@as(?bool, true), try app.auth.selectSource(alloc, .fx_login));
+
+    // A: cross-provider team choice stays open/cancellable and leaves disk & provider untouched.
+    try app.provider_selection.replaceSelection(.codex, "codex-other");
+    try testAdoptTeamPair(alloc, &app.auth);
+    try std.testing.expect(!try R.applyTeamChoice(&app, &app.main_agent, 1));
+    const sw_task = app.auth.provider_preparation.?;
+    try testWaitPreparationDone(sw_task);
+    try std.testing.expect(sw_task.team_selected == null);
+    try std.testing.expectEqual(login_flow.CommitState.open, sw_task.team_commit.load(.acquire));
+    R.dropPreparationForScreenChange(&app, &app.main_agent);
+    try std.testing.expect(!app.auth.providerPreparationPending());
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Provider not changed") != null);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, provider_runtime.provider(&app));
+    try testExpectStoredTeam(alloc, "team_a");
+
+    // B: same-provider saving team switch finishing after moving to a non-gateway chat keeps its provider/model.
+    var save_waits: std.Io.Event = .unset;
+    defer leased_lock.test_busy_event.store(null, .release);
+    try app.provider_selection.replaceSelection(.gateway, "stale-gateway-model");
+    try testAdoptTeamPair(alloc, &app.auth);
+    var fx_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(home.tmp.dir, ".fx");
+    defer fx_dir.close();
+    var idx_lock = (try leased_lock.acquire(&fx_dir, "logins.lock", io_mod.awakeMilliTimestamp(), 0, .{}, "test", "index")).lock;
+    var idx_held = true;
+    defer if (idx_held) idx_lock.release();
+
+    leased_lock.test_busy_event.store(&save_waits, .release);
+    try std.testing.expect(!try R.applyTeamChoice(&app, &app.main_agent, 1));
+    try std.testing.expect(testing_event.setInTime(&save_waits));
+    const task = app.auth.provider_preparation.?;
+    try std.testing.expectEqual(login_flow.CommitState.saving, task.team_commit.load(.acquire));
+    R.dropPreparationForScreenChange(&app, &app.main_agent);
+    try app.provider_selection.replaceSelection(.codex, "codex-other");
+    idx_lock.release();
+    idx_held = false;
+    try testWaitPreparationDone(task);
+    try R.collectProviderPreparationFacts(&app, &app.main_agent);
+    try std.testing.expectEqual(model_provider.ProviderId.codex, provider_runtime.provider(&app));
+    try std.testing.expectEqualStrings("codex-other", provider_runtime.model(&app));
+    try std.testing.expect(app.auth.loadedTeamSelection() == null);
+    try std.testing.expectEqualStrings("team_b", app.auth.selected_credential.?.team_id.?);
+    try testExpectStoredTeam(alloc, "team_b");
 }

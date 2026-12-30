@@ -2142,7 +2142,7 @@ pub const ProviderPreparation = struct {
     }
 
     fn commitTeamSelection(self: *ProviderPreparation) void {
-        if (self.team_commit.load(.acquire) == .cancelled or self.input.intent != .team) return;
+        if (self.team_commit.load(.acquire) == .cancelled or self.input.intent != .team or self.input.intent.team.activate_gateway) return;
         const session = self.input.team_session orelse return;
         const cred = self.credential orelse return;
         if (!teamCatalogPermitsSelect(self.failure, self.catalog, self.input.intent.team.activate_gateway)) return;
@@ -10754,18 +10754,19 @@ test "teamCatalogPermitsSelect and ProviderPreparation commitTeamSelection gate 
     defer saved.deinit(alloc);
     try std.testing.expectEqualStrings("team_b", saved.team_id.?);
     try std.testing.expectError(error.FileNotFound, home.tmp.dir.statFile(io_mod.getIo(), ".fx/logins/team_c.json", .{ .follow_symlinks = false }));
-    for ([_]struct { m: @FieldType(Cat, "mode"), act: bool }{ .{ .m = .refused, .act = false }, .{ .m = .busy, .act = true }, .{ .m = .cancelled, .act = false }, .{ .m = .oom, .act = false } }) |sc| {
+    for ([_]struct { m: @FieldType(Cat, "mode"), act: bool }{ .{ .m = .refused, .act = false }, .{ .m = .ok, .act = true }, .{ .m = .busy, .act = true }, .{ .m = .cancelled, .act = false }, .{ .m = .oom, .act = false } }) |sc| {
         cat.mode = sc.m;
         try startTeam(&rt, alloc, &cat, saved, "team_c", "slug-c", sc.act);
         try waitDone(&rt.provider_preparation.?.done);
         const task = rt.takeProviderPreparation().?;
         defer task.deinit();
         try std.testing.expect(task.team_selected == null);
+        try std.testing.expectEqual(login_flow.CommitState.open, task.team_commit.load(.acquire));
     }
     gateway_endpoint.setForTest("http://127.0.0.1:8787", "a.key");
     defer gateway_endpoint.resetForTest();
     cat.mode = .ok;
-    try startTeam(&rt, alloc, &cat, saved, "team_c", "slug-c", true);
+    try startTeam(&rt, alloc, &cat, saved, "team_c", "slug-c", false);
     try waitDone(&rt.provider_preparation.?.done);
     const gw_task = rt.takeProviderPreparation().?;
     defer gw_task.deinit();
