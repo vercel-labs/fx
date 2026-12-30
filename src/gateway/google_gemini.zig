@@ -882,7 +882,7 @@ pub fn streamPrepared(
 /// cause when it closed the connection first, wins over the stream's own
 /// result. A failure the stream reported is masked before it leaves. Takes
 /// ownership of `consumed`; caller owns the result.
-fn finishConsumedStream(
+pub fn finishConsumedStream(
     alloc: Allocator,
     consumed: stream_provider.Result,
     watch_error: ?anyerror,

@@ -205,6 +205,7 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 RELEASE_BUILDS = (
     ".github/actions/setup-llvm/action.yml",
     ".github/workflows/_release-build.yml",
+    ".github/workflows/publish-libfx.yml",
     ".github/workflows/release.yml",
     ".github/workflows/release-dry-run.yml",
 )
@@ -531,11 +532,11 @@ class ZigCacheTests(unittest.TestCase):
         files = release_files()
         self.assertEqual([], release_cache_problems(files))
         # The rule reads every release workflow and tool install, so it cannot pass on none.
-        self.assertEqual(3, len(RELEASE_WORKFLOWS))
-        self.assertEqual(3, sum(name in RELEASE_WORKFLOWS for name in files))
-        self.assertEqual(2, sum(text.lower().count("mlugg/setup-zig@") for text in files.values()))
-        self.assertEqual(0, sum(text.lower().count("oven-sh/setup-bun@") for text in files.values()))
-        self.assertEqual(0, sum(text.count(f"{BUN_NO_CACHE}\n") for text in files.values()))
+        self.assertEqual(4, len(RELEASE_WORKFLOWS))
+        self.assertEqual(4, sum(name in RELEASE_WORKFLOWS for name in files))
+        self.assertEqual(4, sum(text.lower().count("mlugg/setup-zig@") for text in files.values()))
+        self.assertEqual(1, sum(text.lower().count("oven-sh/setup-bun@") for text in files.values()))
+        self.assertEqual(1, sum(text.count(f"{BUN_NO_CACHE}\n") for text in files.values()))
 
     def test_a_cache_key_back_in_release_build_fails(self) -> None:
         files = release_files()
@@ -598,7 +599,7 @@ class ZigCacheTests(unittest.TestCase):
     def test_another_setup_zig_action_fails(self) -> None:
         files = release_files()
         # Every Zig install there today is the pinned line.
-        self.assertEqual(2, sum(text.count(f"{ZIG_USES}\n") for text in files.values()))
+        self.assertEqual(4, sum(text.count(f"{ZIG_USES}\n") for text in files.values()))
         tail = '  with:\n    version: "0.17.1"\n'
         cases = {
             "goto-bus-stop/setup-zig, which caches by default": "- name: Zig\n  uses: goto-bus-stop/setup-zig@v2\n  with:\n    version: 0.17.1\n",

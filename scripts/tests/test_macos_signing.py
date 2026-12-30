@@ -1162,7 +1162,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         checked, mutable_references, external_references = self._collect_workflow_uses(
             PUBLISH_LIBFX_WORKFLOW_PATH
         )
-        for action_name in ("setup-zig", "setup-llvm", "save-zig-cache"):
+        for action_name in ("setup-llvm",):
             self.assertIn(
                 REPO_ROOT / ".github" / "actions" / action_name / "action.yml",
                 checked,

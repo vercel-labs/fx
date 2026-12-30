@@ -94,7 +94,8 @@ export async function chatgptSignIn(pastedAddress: string): Promise<FxProviderCr
   const polled: FxProviderCredentials | null = await pollDeviceSignIn(device);
   const waited: FxProviderCredentials = await completeDeviceSignIn(device, { signal: AbortSignal.timeout(900_000) });
   const code: ChatgptSignInErrorCode = "LIBFX_CHATGPT_SIGN_IN_EXPIRED";
-  void polled; void waited; void code;
+  const changed: ChatgptSignInErrorCode = "LIBFX_CHATGPT_ACCOUNT_CHANGED";
+  void polled; void waited; void code; void changed;
   return refreshCredentials(credentials);
 }
 
