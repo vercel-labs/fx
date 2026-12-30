@@ -3718,11 +3718,12 @@ describe("[dev-experiment:run_in_background] shell run_in_background", () => {
           step1.push({ id: name, bg, yieldMs, isGated, name, rel, token, input });
         }
 
-        const expectedRuns: Array<{ id: string; bg: boolean; requestedMs: number; solo: boolean }> = step1.map((r) => ({
+        const expectedRuns: Array<{ id: string; bg: boolean; requestedMs: number; solo: boolean; firstShell: boolean }> = step1.map((r, k) => ({
           id: r.id,
           bg: r.bg === true,
           requestedMs: r.yieldMs === undefined ? 30_000 : Math.min(r.yieldMs, 120_000),
           solo: step1.length === 1,
+          firstShell: k === 0,
         }));
         const invalidIds: string[] = [];
         const canaries: string[] = [];
@@ -3768,7 +3769,7 @@ describe("[dev-experiment:run_in_background] shell run_in_background", () => {
                 const fastInput: Record<string, unknown> = { action: "run", command: `printf FAST_${tag}` };
                 if (fastBg !== undefined) fastInput.run_in_background = fastBg;
                 ops.push({ id: fastId, name: "shell", input: fastInput });
-                expectedRuns.push({ id: fastId, bg: false, requestedMs: 30_000, solo: false });
+                expectedRuns.push({ id: fastId, bg: false, requestedMs: 30_000, solo: false, firstShell: true });
               }
               if (i % 2 === 0) {
                 const badId = `${tag}_bad`;
@@ -3829,7 +3830,9 @@ describe("[dev-experiment:run_in_background] shell run_in_background", () => {
         });
 
         try {
+          const runStartMs = performance.now();
           const run = await runBgAsk(fixture, gateway, `Fuzz ${tag}.`);
+          const runElapsedMs = Math.ceil(performance.now() - runStartMs);
           if (failure !== undefined) throw failure;
           expect(run.code, `stderr=${run.stderr}`).toBe(0);
           expect(run.stderr).not.toMatch(/panic|SIGSEGV|SIGABRT|fatal/i);
@@ -3854,12 +3857,16 @@ describe("[dev-experiment:run_in_background] shell run_in_background", () => {
             if (exp.bg) {
               expect(eff, `${exp.id} effective_ms`).toBe(0);
               expect(f.deferred, `${exp.id} deferred`).toBe("false");
-            } else if (exp.solo) {
-              const wantEff = exp.requestedMs > 0 && exp.requestedMs < 10_000 ? 10_000 : exp.requestedMs;
-              expect(eff, `${exp.id} solo effective_ms`).toBe(wantEff);
             } else {
-              const okEff = eff === exp.requestedMs || (exp.requestedMs > 0 && exp.requestedMs < 10_000 && eff === 10_000);
-              expect(okEff, `${exp.id} batch effective_ms=${eff} req=${exp.requestedMs}`).toBe(true);
+              const candidates = exp.solo
+                ? [exp.requestedMs > 0 && exp.requestedMs < 10_000 ? 10_000 : exp.requestedMs]
+                : exp.requestedMs > 0 && exp.requestedMs < 10_000
+                  ? [exp.requestedMs, 10_000]
+                  : [exp.requestedMs];
+              // A later shell call in the same step is clamped by the remaining 120 s step-wait budget.
+              const minBudget = exp.firstShell ? 120_000 : Math.max(0, 120_000 - runElapsedMs - 5);
+              const okEff = candidates.some((want) => eff >= Math.min(want, minBudget) && eff <= want);
+              expect(okEff, `${exp.id} effective_ms=${eff} req=${exp.requestedMs} minBudget=${minBudget} firstShell=${exp.firstShell}`).toBe(true);
             }
           }
           for (const badId of invalidIds) {
