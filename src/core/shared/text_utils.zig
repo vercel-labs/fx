@@ -11,8 +11,31 @@ pub const containsIgnoreCase = ascii_case.containsIgnoreCase;
 pub const hasMajorVersionAtLeast = ascii_case.hasMajorVersionAtLeast;
 pub const hasWordIgnoreCase = ascii_case.hasWordIgnoreCase;
 
+/// Writes `value` as a JSON string, replacing each byte outside a valid UTF-8
+/// sequence with `\ufffd` so the output stays valid UTF-8 (RFC 8259 section 8.1).
 pub noinline fn writeJsonString(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
-    return std.json.Stringify.encodeJsonString(value, .{}, writer);
+    if (std.unicode.utf8ValidateSlice(value)) {
+        return std.json.Stringify.encodeJsonString(value, .{}, writer);
+    }
+    try writer.writeByte('"');
+    var start: usize = 0;
+    var index: usize = 0;
+    while (index < value.len) {
+        if (validUtf8SequenceLength(value, index)) |sequence_len| {
+            index += sequence_len;
+            continue;
+        }
+        if (index > start) {
+            try std.json.Stringify.encodeJsonStringChars(value[start..index], .{}, writer);
+        }
+        try writer.writeAll("\\ufffd");
+        index += 1;
+        start = index;
+    }
+    if (start < value.len) {
+        try std.json.Stringify.encodeJsonStringChars(value[start..], .{}, writer);
+    }
+    return writer.writeByte('"');
 }
 
 noinline fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) std.Io.Writer.Error!void {
@@ -10836,4 +10859,96 @@ test "writeJsonCompact matches std.json.Stringify.value across string and value 
     );
     defer parsed.deinit();
     try expectSame(alloc, parsed.value);
+}
+
+test "writeJsonString replaces invalid UTF-8 bytes with \\ufffd" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        input: []const u8,
+        expected_json: []const u8,
+        expected_decoded: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .input = "", .expected_json = "\"\"", .expected_decoded = "" },
+        .{ .input = "hello \"world\"\nΩ界\u{fffd}", .expected_json = "\"hello \\\"world\\\"\\nΩ界\u{fffd}\"", .expected_decoded = "hello \"world\"\nΩ界\u{fffd}" },
+        .{ .input = "\xff", .expected_json = "\"\\ufffd\"", .expected_decoded = "\u{fffd}" },
+        .{ .input = "\xfe", .expected_json = "\"\\ufffd\"", .expected_decoded = "\u{fffd}" },
+        .{ .input = "\xff\xfe", .expected_json = "\"\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}" },
+        .{ .input = "\x80", .expected_json = "\"\\ufffd\"", .expected_decoded = "\u{fffd}" },
+        .{ .input = "\xc3", .expected_json = "\"\\ufffd\"", .expected_decoded = "\u{fffd}" },
+        .{ .input = "\xe2\x82", .expected_json = "\"\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}" },
+        .{ .input = "\xc0\xaf", .expected_json = "\"\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}" },
+        .{ .input = "\xe0\x80\xaf", .expected_json = "\"\\ufffd\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}\u{fffd}" },
+        .{ .input = "\xed\xa0\x80", .expected_json = "\"\\ufffd\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}\u{fffd}" },
+        .{ .input = "\xf4\x90\x80\x80", .expected_json = "\"\\ufffd\\ufffd\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}\u{fffd}\u{fffd}" },
+        .{ .input = "a\xff\"b\n\xc3", .expected_json = "\"a\\ufffd\\\"b\\n\\ufffd\"", .expected_decoded = "a\u{fffd}\"b\n\u{fffd}" },
+        .{ .input = "caf\xc3\xa9\xff\x00Ω", .expected_json = "\"caf\xc3\xa9\\ufffd\\u0000Ω\"", .expected_decoded = "caf\xc3\xa9\u{fffd}\x00Ω" },
+    };
+
+    for (cases) |case| {
+        var actual: std.Io.Writer.Allocating = .init(alloc);
+        defer actual.deinit();
+        try writeJsonString(&actual.writer, case.input);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(actual.written()));
+        try std.testing.expectEqualStrings(case.expected_json, actual.written());
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, actual.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(case.expected_decoded, parsed.value.string);
+
+        var compact: std.Io.Writer.Allocating = .init(alloc);
+        defer compact.deinit();
+        try writeJsonCompact(case.input, &compact.writer);
+        try std.testing.expectEqualStrings(case.expected_json, compact.written());
+
+        if (std.unicode.utf8ValidateSlice(case.input)) {
+            var expected: std.Io.Writer.Allocating = .init(alloc);
+            defer expected.deinit();
+            try std.json.Stringify.value(case.input, .{}, &expected.writer);
+            try std.testing.expectEqualStrings(expected.written(), actual.written());
+        }
+    }
+}
+
+test "seeded fuzz writeJsonString always emits valid UTF-8 JSON matching std for valid UTF-8" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7461_f022);
+    const rng = prng.random();
+    const interesting = [_]u8{ 0x00, 0x08, 0x0a, 0x0d, 0x1f, '"', '\\', '/', 0x7f, 0x80, 0xbf, 0xc0, 0xc2, 0xc3, 0xa9, 0xe0, 0xe2, 0x82, 0xac, 0xed, 0xa0, 0xf0, 0x9f, 0x98, 0x80, 0xf4, 0x90, 0xfe, 0xff };
+    var buf: [64]u8 = undefined;
+
+    for (0..2000) |_| {
+        const len = rng.intRangeAtMost(usize, 0, buf.len);
+        for (buf[0..len]) |*b| {
+            b.* = if (rng.boolean()) interesting[rng.uintLessThan(usize, interesting.len)] else rng.int(u8);
+        }
+        const input = buf[0..len];
+        var actual: std.Io.Writer.Allocating = .init(alloc);
+        defer actual.deinit();
+        try writeJsonString(&actual.writer, input);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(actual.written()));
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, actual.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value == .string);
+
+        var expected_decoded: std.ArrayList(u8) = .empty;
+        defer expected_decoded.deinit(alloc);
+        var i: usize = 0;
+        while (i < input.len) {
+            if (validUtf8SequenceLength(input, i)) |seq_len| {
+                try expected_decoded.appendSlice(alloc, input[i .. i + seq_len]);
+                i += seq_len;
+            } else {
+                try expected_decoded.appendSlice(alloc, "\u{fffd}");
+                i += 1;
+            }
+        }
+        try std.testing.expectEqualStrings(expected_decoded.items, parsed.value.string);
+        if (std.unicode.utf8ValidateSlice(input)) {
+            var expected: std.Io.Writer.Allocating = .init(alloc);
+            defer expected.deinit();
+            try std.json.Stringify.encodeJsonString(input, .{}, &expected.writer);
+            try std.testing.expectEqualStrings(expected.written(), actual.written());
+        }
+    }
 }
