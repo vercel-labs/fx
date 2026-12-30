@@ -55,6 +55,7 @@
   { "file": "tui-usage.test.ts", "weight": 47 },
   { "file": "tui-decision-prompts.test.ts", "weight": 205 },
   { "file": "tui-deferred-shell-run-fuzz.test.ts", "weight": 60 },
+  { "file": "tui-deferred-shell-interact-fuzz.test.ts", "weight": 60 },
   { "file": "tui-deferred-shell-run.test.ts", "weight": 90 },
   { "file": "tui-control-dir.test.ts", "weight": 52 },
   { "file": "tui-direct-write-audit.test.ts", "weight": 6 },
@@ -131,6 +132,13 @@
   { "file": "gateway-replay.test.ts", "weight": 3 },
   { "file": "subagent-failure-diagnostics.test.ts", "weight": 15 },
   { "file": "tui-subagent-failure-diagnostics.test.ts", "weight": 45 },
+  { "file": "tui-subagent-wait-card-fuzz.test.ts", "weight": 45 },
+  { "file": "tui-subagent-typing-gate-fuzz.test.ts", "weight": 45 },
+  { "file": "tui-subagent-retry-row-fuzz.test.ts", "weight": 45 },
   { "file": "shell-action-repair.test.ts", "weight": 25 },
-  { "file": "subagent-authority-memory.test.ts", "weight": 5 }
+  { "file": "subagent-authority-memory.test.ts", "weight": 5 },
+  { "file": "read-file-zero-size-and-cap-fuzz.test.ts", "weight": 30 },
+  { "file": "tty-output-preserve.test.ts", "weight": 15 },
+  { "file": "tty-output-preserve-fuzz.test.ts", "weight": 20 },
+  { "file": "tui-mail-yield-shell-wait.test.ts", "weight": 60 }
 ]

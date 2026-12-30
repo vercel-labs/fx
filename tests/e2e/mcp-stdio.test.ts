@@ -856,7 +856,9 @@ describe("modern MCP stdio compatibility", () => {
     );
     expect(trusted.code).toBe(0);
     // It says what the approved server runs, as the file writes it.
-    expect(trusted.stdout).toBe("Approved fixture, which runs: '${WORKSPACE_MCP_COMMAND}' '${WORKSPACE_MCP_FIXTURE}'\n");
+    expect(trusted.stdout).toBe(
+      "Approved fixture, which runs: '${WORKSPACE_MCP_COMMAND}' '${WORKSPACE_MCP_FIXTURE}'\n  env: FX_MCP_RESULT_TEXT, FX_MCP_WIRE_LOG, FX_MCP_PID_PATH, FX_MCP_MODE\n",
+    );
     settings = readFileSync(join(root.home, ".fx", "settings.json"), "utf8");
     expect(settings).toContain("enabledMcpjsonServers");
 

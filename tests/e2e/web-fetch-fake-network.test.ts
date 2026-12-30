@@ -1635,3 +1635,214 @@ describe("web_fetch zstd window wrapping", () => {
     TIMEOUT * 2 + 10_000,
   );
 });
+
+describe("web_fetch html_to_markdown raw-text mode", () => {
+  let fixtureDir: string | null = null;
+  let interposerLib: string | null = null;
+  let caPath: string | null = null;
+  let tlsCert = "";
+  let tlsKey = "";
+
+  beforeAll(() => {
+    if (!SUPPORTS_NET_INTERPOSER) return;
+    fixtureDir = mkdtempSync(join(tmpdir(), "fx-web-fetch-html-"));
+    const ca = makePrivateCa(fixtureDir, "DNS:example.com");
+    caPath = ca.caPath;
+    tlsCert = ca.cert;
+    tlsKey = ca.key;
+    const isDarwin = process.platform === "darwin";
+    const srcPath = join(fixtureDir, "html-interposer.c");
+    interposerLib = join(fixtureDir, isDarwin ? "libhtml-interposer.dylib" : "libhtml-interposer.so");
+    writeFileSync(srcPath, LOOPBACK_HTTPS_INTERPOSER_C);
+    const args = isDarwin
+      ? ["cc", "-dynamiclib", "-O2", "-Wall", "-Wextra", srcPath, "-o", interposerLib]
+      : ["cc", "-shared", "-fPIC", "-O2", "-Wall", "-Wextra", srcPath, "-o", interposerLib, "-ldl"];
+    const built = Bun.spawnSync(args, { stdout: "pipe", stderr: "pipe" });
+    if (built.exitCode !== 0) {
+      throw new Error(`failed to compile loopback net interposer: ${built.stderr.toString("utf8")}`);
+    }
+  });
+
+  afterAll(() => {
+    if (fixtureDir) rmSync(fixtureDir, { recursive: true, force: true });
+    fixtureDir = null;
+  });
+
+  function toolResultText(body: string, toolCallId: string): string {
+    const req = JSON.parse(body) as {
+      prompt: Array<{
+        role: string;
+        content: unknown;
+      }>;
+    };
+    for (const msg of req.prompt) {
+      if (msg.role !== "tool" || !Array.isArray(msg.content)) continue;
+      for (const part of msg.content as Array<{ type?: string; toolCallId?: string; output?: { value?: string } }>) {
+        if (part.type === "tool-result" && part.toolCallId === toolCallId) {
+          return part.output?.value ?? "";
+        }
+      }
+    }
+    throw new Error(`missing tool-result for ${toolCallId}`);
+  }
+
+  test.skipIf(!SUPPORTS_NET_INTERPOSER)(
+    "web_fetch skips raw text inside script and style and handles omitted </head>",
+    async () => {
+      const html =
+        '<head><title>Real</title><script>for (let i = 0; i < n; i++) {} const s = "<script><!--<title>Fake</title></svg>";</script><style>a:before{content:"<"}</style><p>BODY_OK_1</p>';
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
+      const tracePath = join(root.root, "trace.jsonl");
+      const tlsServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: tlsCert, key: tlsKey },
+        fetch() {
+          return new Response(html, {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        },
+      });
+      const gateway = startFakeGateway([
+        outerWebFetchCall({ url: "https://example.com/html-raw-text" }),
+        outerText("html ok"),
+      ]);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Fetch the HTML page."],
+          {
+            cwd: root.workspace,
+            timeoutMs: TIMEOUT,
+            env: fakeGatewayEnv(root, gateway, {
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "tool",
+              SSL_CERT_FILE: caPath!,
+              FX_TEST_LOOPBACK_TLS_PORT: String(tlsServer.port),
+              [PRELOAD_KEY]: interposerLib!,
+            }),
+          },
+        );
+        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("html ok");
+        expect(parsed.tool_calls[0]?.status, `stderr=${result.stderr} trace=${tracePath}`).toBe("success");
+        expect(gateway.requests).toHaveLength(2);
+        const toolResult = toolResultText(gateway.requests[1]!.body, "fetch_outer_1");
+        expect(toolResult, `trace: ${tracePath}`).toContain("# Real");
+        expect(toolResult, `trace: ${tracePath}`).toContain("BODY_OK_1");
+        expect(toolResult, `trace: ${tracePath}`).not.toContain("Fake");
+        expect(toolResult, `trace: ${tracePath}`).not.toContain("content:");
+        expect(toolResult, `trace: ${tracePath}`).not.toContain("let i");
+      } finally {
+        gateway.stop();
+        tlsServer.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(!SUPPORTS_NET_INTERPOSER)(
+    "web_fetch preserves body across 20 fixed-seed randomized HTML pages",
+    async () => {
+      const seeds = [
+        0x1001, 0x1002, 0x1003, 0x1004, 0x1005,
+        0x1006, 0x1007, 0x1008, 0x1009, 0x100a,
+        0x2011, 0x2022, 0x2033, 0x2044, 0x2055,
+        0x3066, 0x3077, 0x3088, 0x3099, 0x30aa,
+      ] as const;
+      const kinds = [
+        { open: "<script>", closes: ["</script>", "</SCRIPT >", "</script\r\n>"] },
+        { open: "<style>", closes: ["</style>", "</STYLE >"] },
+        { open: "<noscript>", closes: ["</noscript>", "</NOSCRIPT/>"] },
+      ] as const;
+      const tricks = [
+        "for (let i = 0; i < n; i++) {}",
+        "a < b",
+        "\"<script>\"",
+        "\"<style>\"",
+        "\"<svg>\"",
+        "\"</svg>\"",
+        "\"<!--\"",
+        "\"</scriptx>\"",
+        "\"</stylex>\"",
+        "\"<title>Bad</title>\"",
+        "content: \"<\";",
+      ] as const;
+      const pages = new Map<string, string>();
+      for (const seed of seeds) {
+        const rng = { value: seed >>> 0 };
+        const key = seed.toString(16);
+        const parts: string[] = [];
+        const withHead = (nextU32(rng) & 1) === 0;
+        const closeHead = (nextU32(rng) & 1) === 0;
+        if (withHead) parts.push("<head>");
+        if ((nextU32(rng) & 1) === 0) parts.push("<title>Page</title>");
+        const count = 1 + (nextU32(rng) % 3);
+        for (let b = 0; b < count; b++) {
+          const kind = kinds[nextU32(rng) % kinds.length]!;
+          const trick = tricks[nextU32(rng) % tricks.length]!;
+          const close = kind.closes[nextU32(rng) % kind.closes.length]!;
+          parts.push(`${kind.open}${trick} JS_LEAK_${key}${close}`);
+        }
+        if (withHead && closeHead) parts.push("</head>");
+        parts.push(`<p>BODY_SENTINEL_${key}</p>`);
+        pages.set(key, parts.join(""));
+      }
+
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
+      const tracePath = join(root.root, "trace.jsonl");
+      const tlsServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: tlsCert, key: tlsKey },
+        fetch(req) {
+          const key = new URL(req.url).searchParams.get("seed") ?? "";
+          return new Response(pages.get(key) ?? "", {
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        },
+      });
+      const responses = [
+        ...seeds.map((seed, i) =>
+          outerToolCalls([{ id: `html_${i}`, name: "web_fetch", input: { url: `https://example.com/html-fuzz?seed=${seed.toString(16)}` } }]),
+        ),
+        outerText("all html ok"),
+      ];
+      const gateway = startFakeGateway(responses);
+      try {
+        const result = await runFx(
+          ["ask", "--auto", "--json", "--no-save", "Fetch the randomized HTML pages."],
+          {
+            cwd: root.workspace,
+            timeoutMs: TIMEOUT * 2,
+            env: fakeGatewayEnv(root, gateway, {
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "tool",
+              SSL_CERT_FILE: caPath!,
+              FX_TEST_LOOPBACK_TLS_PORT: String(tlsServer.port),
+              [PRELOAD_KEY]: interposerLib!,
+            }),
+          },
+        );
+        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("all html ok");
+        expect(parsed.tool_calls).toHaveLength(seeds.length);
+        for (let i = 0; i < seeds.length; i++) {
+          const key = seeds[i]!.toString(16);
+          expect(parsed.tool_calls[i]?.status, `seed=${key} trace=${tracePath}`).toBe("success");
+          const toolResult = toolResultText(gateway.requests[i + 1]!.body, `html_${i}`);
+          expect(toolResult, `seed=${key} trace=${tracePath}`).toContain(`BODY_SENTINEL_${key}`);
+          expect(toolResult, `seed=${key} trace=${tracePath}`).not.toContain(`JS_LEAK_${key}`);
+          expect(toolResult, `seed=${key} trace=${tracePath}`).not.toContain("Bad");
+        }
+      } finally {
+        gateway.stop();
+        tlsServer.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2 + 10_000,
+  );
+});
