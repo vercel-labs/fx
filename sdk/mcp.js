@@ -92,7 +92,7 @@ export async function createMcpAdapter(client, options = {}) {
     return {
       name,
       description,
-      inputSchema,
+      inputSchema: JSON.parse(schemaJson),
       // The server's hints are not trusted: a call is never run twice on its
       // own. A host that knows a tool is safe to repeat can set this to true.
       idempotent: false,

@@ -173,6 +173,33 @@ const makeTool = (name, extra = {}) => ({
       (error) => error instanceof TypeError && /JSON-serializable/.test(error.message),
     );
   }
+
+  // Stateful toJSON() and getters on inputSchema are read once and cannot expand after bounds checks.
+  const expanded = { type: "object", pad: "x".repeat(maxSchemaBytes) };
+  let toJsonCalls = 0;
+  const statefulToJson = {
+    toJSON() {
+      toJsonCalls += 1;
+      return toJsonCalls === 1 ? { type: "object" } : expanded;
+    },
+  };
+  const fromToJson = await createMcpAdapter(pagedClient([[makeTool("s5", { inputSchema: statefulToJson })]]));
+  assert.equal(JSON.stringify(fromToJson.tools[0].inputSchema), '{"type":"object"}');
+  assert.equal(toJsonCalls, 1);
+  assert.deepEqual(fromToJson.tools[0].inputSchema, { type: "object" });
+
+  let getterCalls = 0;
+  const statefulGetter = {
+    type: "object",
+    get pad() {
+      getterCalls += 1;
+      return getterCalls === 1 ? undefined : expanded.pad;
+    },
+  };
+  const fromGetter = await createMcpAdapter(pagedClient([[makeTool("s6", { inputSchema: statefulGetter })]]));
+  assert.equal(JSON.stringify(fromGetter.tools[0].inputSchema), '{"type":"object"}');
+  assert.equal(getterCalls, 1);
+  assert.deepEqual(fromGetter.tools[0].inputSchema, { type: "object" });
 }
 
 // Total serialized catalog byte cap (4 MiB), including JSON-escaped expansion.
