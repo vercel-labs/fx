@@ -5643,19 +5643,27 @@ test "detectStaleShellHandles handles mixed legacy JSON and plain headers and ig
     });
     defer alive.deinit(alloc);
 
+    const out1 = "{\"session_id\":\"shell-1\",\"state\":\"running\"}";
+    const out2 = "state=completed exit_code=0\n\nsession_id=shell-999 {\"session_id\":\"shell-999\"}";
+    const out3 = "state=running session_id=shell-2 backend=tty persistence=session";
+
     // Alive legacy JSON shell-1 + spoofed stdout on completed plain shell -> false.
     var safe_results = [_]core_types.PersistedToolResult{
         .{
             .tool_call_id = @constCast("c1"),
             .tool_name = @constCast("shell"),
             .status = .success,
-            .output = @constCast("{\"session_id\":\"shell-1\",\"state\":\"running\"}"),
+            .output = @constCast(out1),
+            .output_bytes = out1.len,
+            .stored_output_bytes = out1.len,
         },
         .{
             .tool_call_id = @constCast("c2"),
             .tool_name = @constCast("shell"),
             .status = .success,
-            .output = @constCast("state=completed exit_code=0\n\nsession_id=shell-999 {\"session_id\":\"shell-999\"}"),
+            .output = @constCast(out2),
+            .output_bytes = out2.len,
+            .stored_output_bytes = out2.len,
         },
     };
     var safe_steps = [_]core_types.ToolExecutionStep{.{ .tool_results = safe_results[0..] }};
@@ -5673,7 +5681,9 @@ test "detectStaleShellHandles handles mixed legacy JSON and plain headers and ig
             .tool_call_id = @constCast("c3"),
             .tool_name = @constCast("shell"),
             .status = .success,
-            .output = @constCast("state=running session_id=shell-2 backend=tty persistence=session"),
+            .output = @constCast(out3),
+            .output_bytes = out3.len,
+            .stored_output_bytes = out3.len,
         },
     };
     var stale_steps = [_]core_types.ToolExecutionStep{.{ .tool_results = stale_results[0..] }};
