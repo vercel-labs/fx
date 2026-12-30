@@ -38,15 +38,15 @@ const Deps = struct {
 /// A turn stops at its next step and goes on after the restart, unless it
 /// cannot stop there, such as a turn on a provider other than the gateway,
 /// which runs to its end (`orchestrator.zig` `canStopForRestart`).
-const restart_waits_notice = "fx restarts for the update when the turn pauses; Ctrl+G cancels";
-const restart_cancelled_notice = "restart cancelled; Ctrl+G restarts for the update later";
+const restart_waits_notice = "fx restarts for the update when the turn pauses; ctrl+g cancels";
+const restart_cancelled_notice = "restart cancelled; ctrl+g restarts for the update later";
 const restart_releasing_notice = "fx is restarting for the update now";
 /// What a prompt sent in the moment after the held turns were let go for an
 /// update's restart gets: they stopped for the relaunch, which comes once the
 /// composer is empty (`finishWaitingRestart`).
 const restart_held_submit_notice = "fx restarts for the update once the prompt is empty; clear it, or send it after the restart";
 /// What Ctrl+G says when stopping now would lose or cut off work.
-const restart_when_idle_notice = "fx restarts for the update when idle; Ctrl+G cancels";
+const restart_when_idle_notice = "fx restarts for the update when idle; ctrl+g cancels";
 
 /// Quiet time after the last key press before an idle automatic update restart
 /// starts (`collectUpgradeFacts`).
@@ -349,7 +349,7 @@ pub fn Runtime(comptime App: type) type {
                 app.upgrader.cancelRestart();
                 debug_trace.logf("upgrade", "event=restart_cancelled reason=handoff_unavailable err={t}", .{err});
                 const notice = app.alloc.print(
-                    "restart for the update cancelled because this conversation is not safely resumable: {s}; press Ctrl+G to try again",
+                    "restart for the update cancelled because this conversation is not safely resumable: {s}; press ctrl+g to try again",
                     .{@errorName(err)},
                 ) catch return false;
                 defer app.alloc.free(notice);
@@ -1909,7 +1909,7 @@ test "app_upgrade_runtime says when the waiting restart comes and how to cancel 
     const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
     try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
     try std.testing.expectEqualStrings(
-        "fx restarts for the update when the turn pauses; Ctrl+G cancels",
+        "fx restarts for the update when the turn pauses; ctrl+g cancels",
         app.notices.items,
     );
 }

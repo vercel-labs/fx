@@ -62,7 +62,7 @@ cd your-project
 fx
 ```
 
-Type what you want done and press Enter. `/help` lists the slash commands. If something doesn't work, run `fx doctor --all` to check your setup, or name one part, such as `fx doctor mcp`.
+Type what you want done and press enter. `/help` lists the slash commands. If something doesn't work, run `fx doctor --all` to check your setup, or name one part, such as `fx doctor mcp`.
 
 To send one request without the interactive shell, use `fx ask`. Add `--json` when a script needs to read the result:
 
