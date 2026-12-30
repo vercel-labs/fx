@@ -98,7 +98,7 @@ pub fn streamModelCompletion(
     request.admission = .{ .context = &admission, .admit_fn = InvocationAdmission.admit };
     // Only the owned result escapes. HTTP and parser scratch is released after
     // every attempt, including transport failure and cancellation.
-    var scratch = std.heap.ArenaAllocator.init(std.heap.c_allocator);
+    var scratch = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer scratch.deinit();
     const request_alloc = scratch.allocator();
     var result = provider.stream(request_alloc, request) catch |err| {
