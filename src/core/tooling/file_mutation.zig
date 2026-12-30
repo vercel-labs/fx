@@ -3577,6 +3577,122 @@ test "prepare resolves relative external paths against workspace root and reject
     }
 }
 
+test "seeded fuzz prepare matches policy evaluation on relative paths and rejects different roots" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const zio = std.testing.io;
+    try tmp.dir.createDirPath(zio, "ws/sub");
+    try tmp.dir.createDirPath(zio, "external/x");
+    try tmp.dir.createDirPath(zio, "other/sub");
+    var has_link = false;
+    if (builtin.target.os.tag != .windows) {
+        if (tmp.dir.symLink(zio, "../external/x", "ws/lnk", .{ .is_directory = true })) {
+            has_link = true;
+        } else |err| switch (err) {
+            error.AccessDenied, error.PermissionDenied => {},
+            else => return err,
+        }
+    }
+
+    const alloc = std.testing.allocator;
+    const parent = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(parent);
+    const parent_prefix = try fmt_rt.allocPrint(alloc, "{s}/", .{parent});
+    defer alloc.free(parent_prefix);
+    const ws = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ws");
+    defer alloc.free(ws);
+    const ws_sub = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "ws/sub");
+    defer alloc.free(ws_sub);
+    const external = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external");
+    defer alloc.free(external);
+    const other = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "other");
+    defer alloc.free(other);
+    const wrong_roots = [_][]const u8{ parent, ws_sub, external, other };
+
+    const parts = [_][]const u8{ "..", ".", "sub", "x", "lnk", "ws", "external", "other", "" };
+    var prng = std.Random.DefaultPrng.init(0x7757_f022);
+    const rng = prng.random();
+    var evaluated_count: usize = 0;
+    var external_count: usize = 0;
+
+    for (0..400) |iter| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var rel_buf: std.ArrayList(u8) = .empty;
+        const depth = rng.intRangeAtMost(usize, 1, 5);
+        var up: i32 = 0;
+        var used_link = false;
+        if (rng.boolean()) {
+            try rel_buf.appendSlice(arena, "../");
+            up -= 1;
+        }
+        for (0..depth) |_| {
+            const seg = parts[rng.uintLessThan(usize, parts.len)];
+            if (std.mem.eql(u8, seg, "lnk")) {
+                if (!has_link) continue;
+                used_link = true;
+            }
+            if (std.mem.eql(u8, seg, "..")) {
+                if (used_link) continue;
+                if (up <= -1) continue;
+                up -= 1;
+            } else if (seg.len > 0 and !std.mem.eql(u8, seg, ".")) {
+                up += 1;
+            }
+            try rel_buf.appendSlice(arena, seg);
+            try rel_buf.append(arena, '/');
+        }
+        var name_buf: [24]u8 = undefined;
+        const name = std.mem.print(&name_buf, "f{d}.txt", .{iter}) catch unreachable;
+        try rel_buf.appendSlice(arena, name);
+
+        const id = try fmt_rt.allocPrint(arena, "fz-{d}", .{iter});
+        const args = try writeArgumentsJson(arena, rel_buf.items, "ok\n");
+        const call: types.ToolCall = .{ .id = id, .name = "write_file", .arguments_json = args };
+        const input = try decodeTestMutationInput(arena, call);
+        const eval_result = try testing_permissions.evaluateFileMutationTargets(
+            arena,
+            ws,
+            input,
+            .ask,
+            .{},
+            &.{},
+            &.{},
+        );
+        const policy = switch (eval_result) {
+            .evaluated => |value| value,
+            .target_resolution_failure, .policy_denied => continue,
+        };
+        if (!std.mem.startsWith(u8, policy.canonical_target_path, parent_prefix)) continue;
+
+        evaluated_count += 1;
+        if (policy.anchor.scope == .external) external_count += 1;
+
+        const prepared = switch (try prepare(arena, ws, call, input, policy, .plain)) {
+            .prepared => |value| value,
+            .semantic_failure => |msg| {
+                std.debug.print("iter={d} rel={s} msg={s}\n", .{ iter, rel_buf.items, msg });
+                return error.UnexpectedSemanticFailure;
+            },
+        };
+        try std.testing.expectEqualStrings(policy.canonical_target_path, prepared.target_path);
+
+        for (wrong_roots) |wrong_root| {
+            switch (try prepare(arena, wrong_root, call, input, policy, .plain)) {
+                .prepared => |other_prepared| {
+                    try std.testing.expectEqualStrings(policy.canonical_target_path, other_prepared.target_path);
+                    try std.testing.expectEqual(policy.anchor.scope, other_prepared.policy_targets.anchor.scope);
+                },
+                .semantic_failure => {},
+            }
+        }
+    }
+    try std.testing.expect(evaluated_count >= 100);
+    try std.testing.expect(external_count >= 40);
+}
+
 test "preimage read of a target swapped for a FIFO after the stat fails as changed without hanging" {
     if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const fifo_c = struct {

@@ -13,7 +13,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, dirname, join, resolve as resolvePath } from "node:path";
 import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
@@ -2746,6 +2746,105 @@ describe("filesystem path handling", () => {
       }
     },
     TIMEOUT + 5_000,
+  );
+
+  test(
+    "seeded outside fuzz: --yolo relative writes land exactly at the path resolved from the workspace",
+    async () => {
+      const parts = ["..", ".", "sub", "x", "lnk", "workspace", "external", ""];
+      let totalSuccess = 0;
+      let totalOutside = 0;
+      for (let seed = 1; seed <= 20; seed += 1) {
+        let s = (seed * 2654435761) >>> 0;
+        const rnd = (n: number) => {
+          s ^= s << 13;
+          s >>>= 0;
+          s ^= s >>> 17;
+          s ^= s << 5;
+          s >>>= 0;
+          return s % n;
+        };
+        const root = createIsolatedRoot();
+        const trace = join(root.home, "relative-fuzz-trace.log");
+        mkdirSync(join(root.workspace, "sub"), { recursive: true });
+        mkdirSync(join(root.external, "x"), { recursive: true });
+        symlinkSync(join(root.external, "x"), join(root.workspace, "lnk"), "dir");
+        const calls: Array<{ id: string; path: string }> = [];
+        let tries = 0;
+        for (let i = 0; i < 6; i += 1) {
+          const depth = 1 + rnd(5);
+          const segs: string[] = [];
+          for (let d = 0; d < depth; d += 1) segs.push(parts[rnd(parts.length)]!);
+          if (rnd(2) === 0) segs.unshift("..");
+          segs.push(`f${seed}_${i}.txt`);
+          const candidate = segs.join("/");
+          if (!resolvePath(root.workspace, candidate).startsWith(`${root.root}/`)) {
+            tries += 1;
+            if (tries > 500) throw new Error("relative path fuzz generator stuck");
+            i -= 1;
+            continue;
+          }
+          calls.push({ id: `z${seed}_${i}`, path: candidate });
+        }
+        const outs: Record<string, string> = {};
+        const steps: Array<(body: string) => Response> = calls.map((cl, i) => (body: string) => {
+          if (i > 0) outs[calls[i - 1]!.id] = toolResultOutput(body, calls[i - 1]!.id) || toolResultReason(body, calls[i - 1]!.id);
+          return toolCall(cl.id, "write_file", { path: cl.path, content: `${cl.id}\n` });
+        });
+        steps.push((body: string) => {
+          outs[calls[calls.length - 1]!.id] = toolResultOutput(body, calls[calls.length - 1]!.id) || toolResultReason(body, calls[calls.length - 1]!.id);
+          return finalText("fuzz done");
+        });
+        const gateway = startFakeGateway(steps);
+        try {
+          const result = await runFx(["ask", "--yolo", "--json", "--no-save", "Run the calls."], {
+            cwd: root.workspace,
+            env: gatewayEnv(root, gateway, root.home, { FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "tool,permission" }),
+            timeoutMs: TIMEOUT,
+          });
+          const json = parseFxJson(result);
+          const found = new Map<string, string>();
+          const walk = (dir: string) => {
+            for (const e of readdirSync(dir, { withFileTypes: true })) {
+              const p = join(dir, e.name);
+              if (e.isSymbolicLink()) continue;
+              if (e.isDirectory()) {
+                if (p !== root.home) walk(p);
+                continue;
+              }
+              if (/^f(\d+)_(\d+)\.txt$/.test(e.name)) found.set(realpathSync(p), readFileSync(p, "utf8"));
+            }
+          };
+          walk(root.root);
+          const wsRealPrefix = `${realpathSync(root.workspace)}/`;
+          calls.forEach((cl, i) => {
+            const out = outs[cl.id] ?? "";
+            expect(out, `seed=${seed} path=${cl.path} trace=${trace}`).not.toContain("no longer matches");
+            const lexical = resolvePath(root.workspace, cl.path);
+            let expected: string | null = null;
+            try {
+              expected = join(realpathSync(dirname(lexical)), basename(lexical));
+            } catch {
+              expected = null;
+            }
+            const where = [...found.entries()].filter(([, v]) => v === `${cl.id}\n`).map(([k]) => k);
+            const succeeded = json.tool_calls[i]?.status === "success";
+            const ok = where.length === 0 ? !succeeded : where.length === 1 && where[0] === expected;
+            expect(ok, `seed=${seed} path=${cl.path} where=${where} expected=${expected} out=${out} trace=${trace}`).toBe(true);
+            if (succeeded) {
+              totalSuccess += 1;
+              if (!where[0]!.startsWith(wsRealPrefix)) totalOutside += 1;
+            }
+          });
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+      expect(totalSuccess).toBeGreaterThan(20);
+      expect(totalOutside).toBeGreaterThan(10);
+    },
+    240_000,
   );
 
   test(
