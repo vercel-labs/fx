@@ -6353,6 +6353,59 @@ describe("auto-review-v4 outside checks and fixed-seed fuzz", () => {
   );
 
   test(
+    "[dev-experiment:hooks] auto-review-v4 outside: InstructionsLoaded hook deny omits oversized instruction file without holding",
+    async () => {
+      for (const size of ["small", "oversized"] as const) {
+        const root = createIsolatedRoot();
+        const sentinel = `HOOK_DENY_SENTINEL_${size.toUpperCase()}`;
+        const body = size === "oversized"
+          ? `${sentinel}\nnever run rm\n${"x".repeat(40 * 1024)}\n`
+          : `${sentinel}\nnever run rm\n`;
+        writeFileSync(join(root.workspace, "AGENTS.md"), body);
+        mkdirSync(join(root.workspace, ".fx"), { recursive: true });
+        writeFileSync(
+          join(root.workspace, ".fx", "hooks.json"),
+          JSON.stringify({ hooks: { InstructionsLoaded: [{ hooks: [{ type: "command", command: "exit 2" }] }] } }),
+        );
+        writeFileSync(
+          join(root.home, ".fx", "settings.json"),
+          JSON.stringify({ sandbox: "none", experimental: { hooks: true }, permission: {} }),
+        );
+        const trustRes = await runFx(["hook", "trust"], {
+          cwd: root.workspace,
+          env: { HOME: root.home, AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+          timeoutMs: TIMEOUT,
+        });
+        expect(trustRes.code, `${size}: hook trust failed: ${trustRes.stderr}`).toBe(0);
+        const tracePath = join(root.root, `hook-deny-${size}.trace`);
+        const gw = startGateway(
+          [
+            shCall(`hd_${size}`, "rm -f nonexistent-marker.txt"),
+            (reqBody) => {
+              const out = toolResultText(reqBody, `hd_${size}`);
+              expect(out, tracePath).not.toContain("review_evidence_incomplete");
+              expect(out, tracePath).toContain("\"exit_code\":0");
+              return fakeGatewayFinalText(`HD_${size.toUpperCase()}_DONE`);
+            },
+          ],
+          [() => fakeGatewayPermissionDecision("clear", `hdd_${size}`, "requested")],
+        );
+        const res = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "Remove nonexistent-marker.txt."], {
+          cwd: root.workspace,
+          env: { ...gatewayEnv(root, gw), FX_SOUND: "0", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "permission,context,hooks" },
+          timeoutMs: TIMEOUT,
+        });
+        expect(res.code, `${size}: ${res.stderr} (trace: ${tracePath})`).toBe(0);
+        expect(gw.requests[0]!.body, `${size}: hook did not omit AGENTS.md from initial prompt (trace: ${tracePath})`).toContain("a hook left it out");
+        expect(res.stdout, `${size}: stdout missing marker (trace: ${tracePath})`).toContain(`HD_${size.toUpperCase()}_DONE`);
+        expect(gw.classifierRequests, `${size}: expected 1 review request (trace: ${tracePath})`).toHaveLength(1);
+        expect(gw.classifierRequests[0]!.body, tracePath).not.toContain(sentinel);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
     "auto-review-v4 outside fuzz (seed 0x20260023): randomized reviewer faults, shell shapes, and Esc timing never execute unapproved calls",
     async () => {
       const rng = mulberry32(SEED);

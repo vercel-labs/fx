@@ -13835,6 +13835,7 @@ noinline fn buildReviewTurnContext(
     user_hooks: *runtime_user_hooks.TurnHooks,
     review_wait_line: *runtime_tool_admission.ReviewWaitLine,
     credential_refresher: *ReviewCredentialRefresher,
+    review_agents: context_contract.ReviewInstructions,
 ) permission_auto_classifier.ReviewTurnContext {
     const trusted_root_context = auto_classifier_context.rootUserRequestContext(
         root_user_intent_context,
@@ -13860,6 +13861,9 @@ noinline fn buildReviewTurnContext(
         .wait_status = review_wait_line.status(),
         .review_cancel_flag = config.review_cancel_flag,
         .credential_refresher = credential_refresher.asCallback(),
+        .global_agents_md = review_agents.global,
+        .project_agents_md = review_agents.project,
+        .agents_md_incomplete = review_agents.incomplete,
     };
 }
 
@@ -20608,6 +20612,15 @@ fn processQueuedPromptLoop(
         var pf: PrefetchState = if (comptime PrefetchState != void) .{} else {};
         defer if (comptime PrefetchState != void) pf.deinit();
         if (comptime PrefetchState == void) _ = &pf;
+        const review_agents: context_contract.ReviewInstructions = if (comptime !host_target.is_wasm and !build_options.libfx) blk: {
+            const child_live = if (live_tool_authority_built) (if (deps.live_tool_authority) |p| p.livePermissionMode(arena) else null) else null;
+            if (prepared_tool_calls.len == 0 or permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), child_live) != .auto) break :blk .{};
+            const registry = deps.context_registry orelse break :blk .{};
+            if (registry.instruction_files != .filesystem) break :blk .{};
+            var review_read_check: InstructionReadCheck = .{ .deps = deps, .workspace_root = config.workspace_root, .captured_permission_mode = job.permission_mode, .local_grants = &local_grants, .force_auto = true };
+            const trusted = try tooling_tool_admission.isWorkspaceTrusted(arena, io_mod.homeDir() orelse "", config.workspace_root);
+            break :blk try registry.defaultProvider().load_review_instructions_fn(arena, config.workspace_root, trusted, 32 * 1024, review_read_check.policy(), instruction_filter_state.filter());
+        } else .{};
         if (comptime PrefetchState != void) if (permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null) == .auto and prepared_tool_calls.len > 1 and deps.live_tool_authority == null) {
             var pf_refresher: ReviewCredentialRefresher = .{ .deps = deps, .job = &job, .job_arena = arena, .active_api_key = &active_api_key, .owned_api_key = &owned_refreshed_api_key, .trace_ctx = step_ctx };
             for (prepared_tool_calls, 0..) |pc, pi| {
@@ -20616,7 +20629,7 @@ fn processQueuedPromptLoop(
                 for (0..pi) |pj| dup = dup or (std.mem.eql(u8, (toolbox_subjects[pj] orelse prepared_tool_calls[pj].call()).name, (toolbox_subjects[pi] orelse pc.call()).name) and std.mem.eql(u8, (toolbox_subjects[pj] orelse prepared_tool_calls[pj].call()).arguments_json, (toolbox_subjects[pi] orelse pc.call()).arguments_json));
                 if (!context_deferred_calls[pi] and !dup and pc != .blocked and (toolbox_subjects[pi] orelse pc.call()).provenance != .provider_executed and hook_permissions[pi] != .ask and (toolbox_subjects[pi] orelse pc.call()).mcp_permission == null and turn_review_cache.cached(toolbox_subjects[pi] orelse pc.call()) == null) {
                     pf.slots[pf.count] = .{ .call_index = pi };
-                    var rc = buildReviewTurnContext(&config, successful_gateway_model, root_user_intent_context, within_turn_suffix.items, &pending_assistant, active_api_key, &job, (toolbox_subjects[pi] orelse pc.call()).id, true, hook_permissions[pi], &user_hooks, &review_wait_line, &pf_refresher);
+                    var rc = buildReviewTurnContext(&config, successful_gateway_model, root_user_intent_context, within_turn_suffix.items, &pending_assistant, active_api_key, &job, (toolbox_subjects[pi] orelse pc.call()).id, true, hook_permissions[pi], &user_hooks, &review_wait_line, &pf_refresher, review_agents);
                     rc.prefetch_capture = &pf.slots[pf.count].capture;
                     _ = deps.request_tool_permission(deps.ctx, pf.slots[pf.count].arena.allocator(), toolbox_subjects[pi] orelse pc.call(), rc, .auto, local_grants.items, null, null, advertised_dynamic_tool_names, null) catch {};
                     if (pf.slots[pf.count].capture.captured) pf.count += 1 else mem_utils.deinit_arena_ref(&pf.slots[pf.count].arena);
@@ -20920,6 +20933,7 @@ fn processQueuedPromptLoop(
                         &user_hooks,
                         &review_wait_line,
                         &parallel_review_refresher,
+                        review_agents,
                     );
                     if (comptime PrefetchState != void) parallel_review_context.prefetched_review = pf.find(tool_call_index + group_index);
                     if (parallel_preserved_review_hold) |hold| {
@@ -21049,6 +21063,7 @@ fn processQueuedPromptLoop(
                                 &user_hooks,
                                 &review_wait_line,
                                 &parallel_review_refresher,
+                                review_agents,
                             );
                             const revalidated = (try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(slot.call), slot.call, slot.target_override, &barrier_review_context, &active_api_key, &job, &slot.live_authority, &slot.permission_outcome, current_live.authority.generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx)) orelse {
                                 try parallel_cancel.finish(admitted_len, slot.call);
@@ -22000,6 +22015,7 @@ fn processQueuedPromptLoop(
                 &user_hooks,
                 &review_wait_line,
                 &review_refresher,
+                review_agents,
             );
             if (comptime PrefetchState != void) review_context.prefetched_review = pf.find(tool_call_index);
             const tool_execution_root_user_context = try buildToolExecutionRootUserContext(

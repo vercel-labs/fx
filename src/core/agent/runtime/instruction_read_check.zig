@@ -20,6 +20,7 @@ pub const InstructionReadCheck = struct {
     workspace_root: []const u8,
     captured_permission_mode: types.PermissionMode,
     local_grants: *const std.ArrayList(types.PermissionGrant),
+    force_auto: bool = false,
 
     /// Null when the host cannot check a read, so no file outside the
     /// workspace loads.
@@ -53,7 +54,7 @@ pub const InstructionReadCheck = struct {
             live_authority = resolved.authority;
         }
         const root_live: ?types.PermissionMode = if (self.deps.snapshot_root_permission_mode) |snapshot| snapshot(self.deps.ctx) else null;
-        const mode = deps_mod.permissionModeForAction(
+        const mode = if (self.force_auto) .auto else deps_mod.permissionModeForAction(
             self.captured_permission_mode,
             root_live,
             if (live_authority) |authority| authority.permission_mode else null,
