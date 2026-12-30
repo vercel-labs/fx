@@ -109,7 +109,7 @@ if [ -n "${RUNNER_TEMP:-}" ]; then
   tmux_root="${RUNNER_TEMP}/fx-e2e-tmux"
 else
   tmux_base="${TMPDIR:-/tmp}"
-  if ! tmux_real="$(CDPATH='' cd -P -- "$tmux_base" 2>/dev/null && pwd -P)"; then
+  if ! tmux_real="$(CDPATH='' cd -- "$tmux_base" 2>/dev/null && pwd -P)"; then
     tmux_real="$tmux_base"
   fi
   # macOS sun_path is 103 bytes and tmux resolves /var and /tmp via /private;
