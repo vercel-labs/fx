@@ -11,7 +11,6 @@ import {
   testEnvironment,
   worktree,
 } from "./context";
-import { interpret } from "../shell_command/scenarios";
 
 function extractZigConstString(source: string, name: string): string {
   const pattern = new RegExp(`(?:pub\\s+)?const\\s+${name}\\s*=\\s*([\\s\\S]*?);`);
@@ -153,12 +152,6 @@ describe("parseToolResultJson", () => {
       `${payload}\n\n<scoped-rules from="sub/AGENTS.md" scope="sub">\nRule.\n</scoped-rules>\n\n` +
       `<context_limit name="project_instruction_file_bytes" action="truncated" source_file="sub/AGENTS.md" observed_bytes="999" effective_bytes="100" source="default" override="--context-limit project_instruction_file_bytes=BYTES|off" />\n${repoNote}`;
     expect(stripCarriedContextNotes(truncatedRuleSample)).toBe(payload);
-
-    // shell_command/scenarios.ts interpret() must also tolerate carried context updates.
-    const shellWithUpdate =
-      `{"state":"completed","exit_code":0,"backend":"captured","output_delta":"FXT:bash\\n"}\n\n` +
-      `<fx-context-update>\n<fx-turn-context>\ndate_utc: 2026-12-23\n</fx-turn-context>\n</fx-context-update>`;
-    expect(interpret(shellWithUpdate, null)).toEqual({ executed: true, decoded: "run_bash", outcome: "ok" });
   });
 
   test("parses a real fx shell tool result when fx appends <fx-context-update> mid-turn", async () => {
