@@ -392,7 +392,7 @@ pub const Runtime = struct {
             return;
         };
         const line = runLogLine(self.alloc, ev, outcome) catch |err| {
-            debug_trace.logf("hooks", "dropped hook run log line: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped hook run log line: {t}", .{err});
             return;
         };
         defer self.alloc.free(line);
@@ -409,7 +409,7 @@ pub const Runtime = struct {
                 debug_trace.logf("hooks", "dropped kind=run log line bytes={d} reason=not a regular file", .{line.len});
                 return;
             }
-            debug_trace.logf("hooks", "dropped hook run log line: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped hook run log line: {t}", .{err});
         };
     }
 
@@ -454,7 +454,7 @@ pub const Runtime = struct {
             self.detached_running -= 1;
             job.arena.deinit();
             self.alloc.destroy(job);
-            debug_trace.logf("hooks", "dropped background {s} hooks: {s}", .{ label, @errorName(err) });
+            debug_trace.logf("hooks", "dropped background {s} hooks: {t}", .{ label, err });
             return;
         };
     }
@@ -767,7 +767,7 @@ pub const Runtime = struct {
         if (entry.info.surface == .subagent) return;
         if (!self.enabled) return;
         const project = project_dir catch |err| {
-            debug_trace.logf("hooks", "dropped SessionEnd hooks for {s}: {s}", .{ entry.info.session_id, @errorName(err) });
+            debug_trace.logf("hooks", "dropped SessionEnd hooks for {s}: {t}", .{ entry.info.session_id, err });
             return;
         };
         var arena = std.heap.ArenaAllocator.init(self.alloc);
@@ -794,7 +794,7 @@ pub const Runtime = struct {
         // Only an exit reaches here: the early return above took every other end, so the deadline is set.
         var budget = ExitBudget{ .inner = self.native.host(), .deadline_ms = deadline.? };
         const outcome = self.dispatchOn(arena.allocator(), event, entry.info.trust_required, null, budget.host()) catch |err| {
-            debug_trace.logf("hooks", "dropped SessionEnd hooks for {s}: {s}", .{ entry.info.session_id, @errorName(err) });
+            debug_trace.logf("hooks", "dropped SessionEnd hooks for {s}: {t}", .{ entry.info.session_id, err });
             return;
         };
         // No surface can show a notice once its session has ended, so each notice is traced instead.
@@ -1086,7 +1086,7 @@ fn detachedMain(self: *Runtime, job: *DetachedJob) void {
     defer run_arena.deinit();
     // The exit cancels a background run (see `deinit`), so exit does not wait out the hook's timeout.
     const maybe_outcome = self.dispatch(run_arena.allocator(), job.event, job.trust_required, &self.exiting) catch |err| {
-        debug_trace.logf("hooks", "dropped background {s} hooks: {s}", .{ label, @errorName(err) });
+        debug_trace.logf("hooks", "dropped background {s} hooks: {t}", .{ label, err });
         return;
     };
     const outcome = maybe_outcome orelse return;
@@ -1292,7 +1292,7 @@ test "a disabled runtime runs only builtins" {
     try std.testing.expectEqual(@as(usize, 0), counts.problems);
 }
 
-fn dingRun(ctx: *anyopaque, ev: *const hooks.Event) hooks.Answer {
+fn dingRun(ctx: *anyopaque, ev: *const hooks.Event) hooks.answer.Answer {
     _ = ctx;
     _ = ev;
     return .{ .system_message = "ding" };
@@ -1412,7 +1412,7 @@ test "trust decides which hooks run" {
 
     var trusted_only = (try runtime.dispatch(alloc, event, true, null)).?;
     defer trusted_only.deinit(alloc);
-    try std.testing.expectEqual(hooks.Decision.deny, trusted_only.decision);
+    try std.testing.expectEqual(hooks.answer.Decision.deny, trusted_only.decision);
     try std.testing.expectEqualStrings("no", trusted_only.reason.?);
     try std.testing.expectEqual(@as(usize, 1), trusted_only.ran);
     // The project file came after the trust step, so its hook waits: a run that needs trust skips it.
@@ -1455,7 +1455,7 @@ test "a hook whose file changed after the load does not start, and a run that ne
     defer second.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), second.ran);
     try std.testing.expectEqual(@as(usize, 1), second.changed);
-    try std.testing.expectEqual(hooks.Decision.deny, second.decision);
+    try std.testing.expectEqual(hooks.answer.Decision.deny, second.decision);
     try std.testing.expectEqualStrings("hook guard changed since you trusted this folder. Run /trust or fx hook trust to review it.", second.reason.?);
     try std.testing.expectEqual(hooks.answer.NoticeKind.changed, second.notices[0].kind);
     const after = try readRunLog(alloc, marks);
@@ -1492,7 +1492,7 @@ test "a hook whose folder lost its trust after the load waits: it does not start
         defer outcome.deinit(alloc);
         try std.testing.expectEqual(@as(usize, 0), outcome.ran);
         try std.testing.expectEqual(@as(usize, 0), outcome.changed);
-        try std.testing.expectEqual(hooks.Decision.proceed, outcome.decision);
+        try std.testing.expectEqual(hooks.answer.Decision.proceed, outcome.decision);
     }
 }
 
@@ -1523,7 +1523,7 @@ test "a hook from a snapshot older than the file does not start, even after the 
     var stale = (try runtime.dispatch(alloc, event, true, null)).?;
     defer stale.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), stale.ran);
-    try std.testing.expectEqual(hooks.Decision.deny, stale.decision);
+    try std.testing.expectEqual(hooks.answer.Decision.deny, stale.decision);
     try std.testing.expectError(error.FileNotFound, readRunLog(alloc, marks));
 
     // The next refresh loads the approved hooks, and they run.
@@ -1568,7 +1568,7 @@ test "a hook run writes one log line" {
     const fields = [_]hooks.Field{.{ .key = "tool_name", .value = .{ .string = "shell" } }};
     var outcome = (try runtime.dispatch(alloc, testEvent(fixture.workspace, &fields), false, null)).?;
     defer outcome.deinit(alloc);
-    try std.testing.expectEqual(hooks.Decision.deny, outcome.decision);
+    try std.testing.expectEqual(hooks.answer.Decision.deny, outcome.decision);
 
     const path = try logPath(alloc, fixture.home);
     defer alloc.free(path);

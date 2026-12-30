@@ -128,6 +128,11 @@ pub const Failure = struct {
     /// `step` call; text longer than `max_cause_text_bytes` is left out. The
     /// record never holds them, so a resumed request names its kind.
     cause_text: ?[]const u8 = null,
+    /// With `rejected`: the ID of the model fx requested, when the provider
+    /// said the model does not exist (`gateway_error_format.namesModelNotFound`).
+    /// The card builds its reason from this ID, never from the provider's
+    /// wording. Borrowed for the `step` call and never saved.
+    model_missing: ?[]const u8 = null,
 
     /// The failure reflects a local route or address change (such as
     /// `LocalAddressGone`), so backoff resets to the first jittered slot.
@@ -202,6 +207,9 @@ pub const Status = struct {
     text: Text = .{},
     /// A form that fits 46 columns; empty when `text` already does.
     short: Text = .{},
+    /// With `need_user` and a rejected request whose model is missing: the ID
+    /// of the model fx requested. Empty otherwise.
+    model_missing: Text = .{},
 
     pub const Kind = enum { clear, waiting, retrying, need_user };
 
@@ -388,8 +396,6 @@ const sign_in_poll_ms: u64 = 180_000;
 /// fits: 999 hours and 59 minutes.
 const max_sign_in_wait_seconds: u64 = 999 * 3600 + 59 * 60;
 const record_version: u8 = 1;
-/// Short forms must fit a 48-column row after the two-column status sign.
-const short_columns = 46;
 /// The longest `Failure.cause_text` the status line shows. A custom
 /// connection's longest one is 147 bytes: a 64-byte name, a bound such as
 /// `86399999 ms`, and its setting.
@@ -515,7 +521,7 @@ fn onFailed(state: *State, failure: Failure, now_ms: u64) Plan {
         .rejected => if (failure.updates_refused and !state.no_effort_updates)
             resendWithoutEffortUpdates(state, now_ms)
         else
-            askUser(state, .rejected, now_ms),
+            askUserNaming(state, .rejected, failure.model_missing, now_ms),
         // The user signed in while a resend with the old login was on the
         // wire: resend at once with theirs.
         .sign_in => if (signed_in)
@@ -889,15 +895,39 @@ fn askDailyLimit(state: *State, reset_after_ms: ?u32, now_ms: u64) Plan {
 }
 
 fn askUser(state: *State, need: Status.Need, now_ms: u64) Plan {
+    return askUserNaming(state, need, null, now_ms);
+}
+
+/// `askUser`, with the ID of the model the provider says is missing, so the
+/// status can name it.
+fn askUserNaming(state: *State, need: Status.Need, model_missing: ?[]const u8, now_ms: u64) Plan {
     if (need == .sign_in) return askSignIn(state, null, now_ms);
     noteCause(state, needCause(need), null);
     state.phase = .need_user;
     state.need = need;
     state.flowing = false;
+    var status = needStatus(need);
+    if (model_missing) |model_id| copyTextSafe(&status.model_missing, model_id);
     return .{
         .save = encode(state, now_ms),
-        .status = show(state, needStatus(need)),
+        .status = show(state, status),
     };
+}
+
+/// Copies `raw` into `dest` as whole characters. When `raw` does not fit,
+/// the copy ends in `...` and never splits a UTF-8 character.
+fn copyTextSafe(dest: *Text, raw: []const u8) void {
+    if (raw.len <= dest.bytes.len) {
+        @memcpy(dest.bytes[0..raw.len], raw);
+        dest.len = @intCast(raw.len);
+        return;
+    }
+    const marker = "...";
+    var end = dest.bytes.len - marker.len;
+    while (end > 0 and raw[end] & 0xc0 == 0x80) end -= 1;
+    @memcpy(dest.bytes[0..end], raw[0..end]);
+    @memcpy(dest.bytes[end..][0..marker.len], marker);
+    dest.len = @intCast(end + marker.len);
 }
 
 /// Waits for the person after fx itself failed to send the request. It asks
@@ -1474,6 +1504,72 @@ test "a request waits for the user only at a question, never while it waits for 
     try testing.expect(!waitsForUser(&signing));
     _ = step(&signing, .{ .failed = .{ .kind = .server } }, sign_in_poll_ms);
     try testing.expect(waitsForUser(&signing));
+}
+
+test "a rejected request whose model is missing names its ID for the card and sends only on the answer" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    const model = "google/gemini-4-neon-unknown";
+    const asked = step(&state, .{ .failed = .{ .kind = .rejected, .model_missing = model } }, 1_000);
+    try testing.expect(asked.send == null);
+    try testing.expect(asked.save != null);
+    try testing.expectEqual(Status.Kind.need_user, asked.status.?.kind);
+    try testing.expectEqual(Status.Need.rejected, asked.status.?.need.?);
+    try testing.expectEqualStrings("The provider rejected this request \u{b7} press Esc", asked.status.?.text.slice());
+    try testing.expectEqualStrings(model, asked.status.?.model_missing.slice());
+    try testing.expect(waitsForUser(&state));
+
+    // Time alone does not send the request again.
+    const ticked = step(&state, .tick, 61_000);
+    try testing.expect(ticked.send == null);
+    try testing.expect(ticked.status == null);
+
+    // The person's model pick sends it once, and not again on a tick.
+    const picked = step(&state, .model_picked, 62_000);
+    try testing.expect(picked.send != null);
+    try testing.expectEqual(Status.Kind.retrying, picked.status.?.kind);
+    try testing.expectEqual(@as(u8, 0), picked.status.?.model_missing.len);
+    try testing.expect(step(&state, .tick, 63_000).send == null);
+
+    // Another rejected request, and every other kind, leave the field empty.
+    const plain = step(&state, .{ .failed = .{ .kind = .rejected } }, 64_000);
+    try testing.expectEqual(@as(u8, 0), plain.status.?.model_missing.len);
+    try testing.expect(plain.send == null);
+}
+
+test "recovery: a rejected wait with a missing model uses the one askUser transition" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    const model = "google/gemini-4-neon-unknown";
+    const asked = askUserNaming(&state, .rejected, model, 1_000);
+    try testing.expect(asked.send == null);
+    try testing.expect(asked.save != null);
+    try testing.expectEqual(Status.Kind.need_user, asked.status.?.kind);
+    try testing.expectEqual(Status.Need.rejected, asked.status.?.need.?);
+    try testing.expectEqualStrings("The provider rejected this request \u{b7} press Esc", asked.status.?.text.slice());
+    try testing.expectEqualStrings(model, asked.status.?.model_missing.slice());
+}
+
+test "a missing model ID too long for the status stops at whole characters" {
+    var state: State = .{};
+    _ = startNew(&state, 0, false);
+    // 83 three-byte characters and two four-byte ones: the 255-byte cut with
+    // its marker lands inside the first four-byte character.
+    var raw: [83 * 3 + 2 * 4]u8 = undefined;
+    for (0..83) |index| @memcpy(raw[index * 3 ..][0..3], "\u{65e5}");
+    @memcpy(raw[83 * 3 ..][0..4], "\u{1f600}");
+    @memcpy(raw[83 * 3 + 4 ..][0..4], "\u{1f600}");
+    const plan = step(&state, .{ .failed = .{ .kind = .rejected, .model_missing = &raw } }, 1_000);
+    const shown = plan.status.?.model_missing.slice();
+    try testing.expect(shown.len <= 255);
+    try testing.expect(std.mem.endsWith(u8, shown, "..."));
+    try testing.expect(std.unicode.utf8ValidateSlice(shown));
+    // 83 whole three-byte characters and the marker.
+    try testing.expectEqual(@as(usize, 83 * 3 + 3), shown.len);
+    var index: usize = 0;
+    while (index < 83 * 3) : (index += 3) {
+        try testing.expectEqualStrings("\u{65e5}", shown[index..][0..3]);
+    }
 }
 
 test "a failure's own words name it in the wait and the resend, and a failure without them keeps its kind's name" {
@@ -2225,7 +2321,7 @@ test "hours of sign-in resends keep the status, the attempt count, and the recor
         try testing.expectEqual(Status.Need.sign_in, polled.status.?.need.?);
         const again = fail(&state, .sign_in, now_ms);
         try testing.expect(again.send == null);
-        try testing.expect(columns(again.status.?.short.slice()) <= short_columns);
+        try testing.expect(columns(again.status.?.short.slice()) <= 46);
         try testing.expect(!std.mem.eql(u8, "Recovering", again.status.?.text.slice()));
         try testing.expect(decode(again.save.?) != null);
     }
@@ -2502,9 +2598,9 @@ test "every status fits, and every short form fits 46 columns" {
         const status = needStatus(need);
         try testing.expect(status.text.len > 0);
         if (status.short.len == 0) {
-            try testing.expect(columns(status.text.slice()) <= short_columns);
+            try testing.expect(columns(status.text.slice()) <= 46);
         } else {
-            try testing.expect(columns(status.short.slice()) <= short_columns);
+            try testing.expect(columns(status.short.slice()) <= 46);
         }
     }
     var state: State = .{
@@ -2531,7 +2627,7 @@ test "every status fits, and every short form fits 46 columns" {
         const longest: State = .{ .phase = .need_user, .need = .sign_in, .polling = polling, .wait_until_ms = std.math.maxInt(u64) };
         const status = signInStatus(&longest, std.math.maxInt(u64));
         try testing.expect(!std.mem.eql(u8, "Recovering", status.text.slice()));
-        try testing.expect(columns(status.short.slice()) <= short_columns);
+        try testing.expect(columns(status.short.slice()) <= 46);
     }
 }
 
@@ -2717,7 +2813,7 @@ test "a blocked reply is resent at once three times, then the request needs the 
             try std.mem.print(&expected, "Blocked by the content filter · retrying ({d}/3)", .{count}),
             resend.status.?.text.slice(),
         );
-        try testing.expect(columns(resend.status.?.text.slice()) <= short_columns);
+        try testing.expect(columns(resend.status.?.text.slice()) <= 46);
         try testing.expectEqual(@as(u16, @intCast(count + 1)), state.attempt);
         now_ms += 500;
     }
@@ -2918,7 +3014,7 @@ const SimHost = struct {
                 .waiting, .retrying, .need_user => try testing.expect(status.text.len > 0),
             }
             try testing.expectEqual(status.kind == .need_user, status.need != null);
-            try testing.expect(columns(status.short.slice()) <= short_columns);
+            try testing.expect(columns(status.short.slice()) <= 46);
             try testing.expect(std.mem.find(u8, status.text.slice(), "Failed") == null);
             try testing.expect(std.mem.findScalar(u8, status.text.slice(), '_') == null);
         }
@@ -3381,7 +3477,7 @@ test "stage_changed formats retry transport stages with elapsed seconds and stay
     // tick updates elapsed seconds while stage is active.
     const ticked = step(&state, .tick, t0 + 45_000);
     try testing.expectEqualStrings("Waiting for reply (42s) · try 2", ticked.status.?.text.slice());
-    try testing.expect(columns(ticked.status.?.text.slice()) <= short_columns);
+    try testing.expect(columns(ticked.status.?.text.slice()) <= 46);
 
     // First byte clears and suppresses later stage updates.
     const cleared = step(&state, .responding, t0 + 45_200);

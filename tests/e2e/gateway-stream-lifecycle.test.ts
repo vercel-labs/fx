@@ -73,6 +73,7 @@ import {
   fakeGatewayFinalText,
   fakeGatewaySse,
   fakeGatewaySerializedToolCall,
+  fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
   hasEmptyComposer,
   heldFakeGatewayFinalText,
@@ -1662,7 +1663,7 @@ describe("gateway stream lifecycle", () => {
       expectOnlyLeadingSystemMessages(gateway.requests[0]!.body);
       expect(contentText(request.prompt[1]?.content)).toBe(WEB_SEARCH_GUIDANCE);
       expect(toolByName(oracleRequest, "shell")?.description).toBe(
-        `Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use \`${DETACH_COMMAND}\` and check it is ready in that call. To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.`,
+        `Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use \`${DETACH_COMMAND}\` and check it is ready in that call. All calls in one step run in parallel; for order, chain with && or use a later step. To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.`,
       );
       expect(toolByName(oracleRequest, "toolbox")).toBeUndefined();
       expect(toolByName(oracleRequest, "ask_user_question")).toBeUndefined();
@@ -5385,8 +5386,26 @@ describe("gateway stream lifecycle", () => {
       fakeGatewayToolCall("late_scope_reissue", "read_file", { path: "pkg/nested/data.txt" }),
       fakeGatewayFinalText("late scoped read complete"),
     ];
-    const gateway = startGateway(() =>
-      responses.shift() ?? new Response("unexpected request", { status: 500 })
+    // Materialize the nested rule and target during call #1's auto-review (after step prep,
+    // before read_file checks) because deferred shell(run) does not finish before read_file runs.
+    let createdNested = false;
+    const gateway = startDynamicFakeGateway(
+      () => responses.shift() ?? new Response("unexpected request", { status: 500 }),
+      {
+        models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+        classifierResponses: [
+          (body) => {
+            if (!createdNested && body.includes("LATE_SCOPED_READ")) {
+              mkdirSync(join(root.workspace, "pkg", "nested"), { recursive: true });
+              writeFileSync(join(root.workspace, "pkg", "nested", "AGENTS.md"), `${nestedRule}\n`);
+              writeFileSync(join(root.workspace, "pkg", "nested", "data.txt"), `${payload}\n`);
+              createdNested = true;
+            }
+            return fakeGatewayPermissionDecision("clear");
+          },
+          () => fakeGatewayPermissionDecision("clear"),
+        ],
+      },
     );
 
     try {
@@ -5613,7 +5632,7 @@ describe("gateway stream lifecycle", () => {
           type: "tool-call",
           toolCallId: "external_write",
           toolName: "shell",
-          input: { action: "run", command: `printf '%s' '${sentinel}' > '${externalPath}'` },
+          input: { action: "run", command: `sleep 0.1 && printf '%s' '${sentinel}' > '${externalPath}'` },
         },
         {
           type: "tool-call",
@@ -5626,6 +5645,7 @@ describe("gateway stream lifecycle", () => {
           finishReason: { unified: "tool-calls", raw: "tool-calls" },
         },
       ]),
+      fakeGatewayToolCall("external_read_retry", "read_file", { path: externalPath }),
       fakeGatewayFinalText("same-batch external read complete"),
     ];
     const gateway = startGateway(() =>
@@ -5643,7 +5663,7 @@ describe("gateway stream lifecycle", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests).toHaveLength(3);
       expect(gateway.classifierRequests).toHaveLength(0);
       expect(readFileSync(externalPath, "utf8")).toBe(sentinel);
       const results = parseGatewayRequest(gateway.requests[1]!.body).prompt
@@ -5654,10 +5674,16 @@ describe("gateway stream lifecycle", () => {
         expect.objectContaining({ toolCallId: "external_read", toolName: "read_file" }),
       ]);
       const readOutput = toolResultOutput(gateway.requests[1]!.body, "external_read");
-      expect(readOutput).toContain(externalPath);
-      expect(readOutput).toContain(sentinel);
+      expect(readOutput).toContain(`Path not found: ${externalPath}`);
+      expect(readOutput).toContain(
+        "Calls in the same step start together; if an earlier call in this step creates this path, retry in the next step.",
+      );
       expect(readOutput).not.toContain("Not executed");
+      const retryOutput = toolResultOutput(gateway.requests[2]!.body, "external_read_retry");
+      expect(retryOutput).toContain(externalPath);
+      expect(retryOutput).toContain(sentinel);
       expect(withoutCallDetails(parseAskJson(result.stdout).tool_calls)).toEqual([
+        expect.objectContaining({ name: "read_file", status: "error" }),
         expect.objectContaining({ name: "shell", status: "success" }),
         expect.objectContaining({ name: "read_file", status: "success" }),
       ]);
@@ -5681,7 +5707,7 @@ describe("gateway stream lifecycle", () => {
           toolName: "shell",
           input: {
             action: "run",
-            command: `mkdir made-in-batch && printf '%s\\n' '${marker}' > made-in-batch/found.txt`,
+            command: `sleep 0.1 && mkdir made-in-batch && printf '%s\\n' '${marker}' > made-in-batch/found.txt`,
           },
         },
         {
@@ -5693,6 +5719,24 @@ describe("gateway stream lifecycle", () => {
         {
           type: "tool-call",
           toolCallId: "grep_made",
+          toolName: "grep_files",
+          input: { pattern: marker, path: createdDir },
+        },
+        {
+          type: "finish",
+          finishReason: { unified: "tool-calls", raw: "tool-calls" },
+        },
+      ]),
+      fakeGatewaySse([
+        {
+          type: "tool-call",
+          toolCallId: "glob_made_retry",
+          toolName: "glob_files",
+          input: { pattern: "*.txt", path: createdDir },
+        },
+        {
+          type: "tool-call",
+          toolCallId: "grep_made_retry",
           toolName: "grep_files",
           input: { pattern: marker, path: createdDir },
         },
@@ -5718,7 +5762,7 @@ describe("gateway stream lifecycle", () => {
       );
 
       expect(result.code).toBe(0);
-      expect(gateway.requests).toHaveLength(2);
+      expect(gateway.requests).toHaveLength(3);
       expect(gateway.classifierRequests).toHaveLength(0);
       const results = parseGatewayRequest(gateway.requests[1]!.body).prompt
         .filter((message) => message.role === "tool");
@@ -5728,17 +5772,31 @@ describe("gateway stream lifecycle", () => {
         expect.objectContaining({ toolCallId: "glob_made", toolName: "glob_files" }),
         expect.objectContaining({ toolCallId: "grep_made", toolName: "grep_files" }),
       ]);
+      const retryHint =
+        "Calls in the same step start together; if an earlier call in this step creates this path, retry in the next step.";
       const globOutput = toolResultOutput(gateway.requests[1]!.body, "glob_made");
-      expect(globOutput).toContain("made-in-batch/found.txt");
+      expect(globOutput).toContain(`Path not found: ${createdDir}`);
+      expect(globOutput).toContain(retryHint);
       expect(globOutput).not.toContain("Not executed");
       const grepOutput = toolResultOutput(gateway.requests[1]!.body, "grep_made");
-      expect(grepOutput).toContain(`made-in-batch/found.txt\n  1: ${marker}`);
+      expect(grepOutput).toContain(`Path not found: ${createdDir}`);
+      expect(grepOutput).toContain(retryHint);
       expect(grepOutput).not.toContain("Not executed");
-      expect(withoutCallDetails(parseAskJson(result.stdout).tool_calls)).toEqual([
-        expect.objectContaining({ name: "shell", status: "success" }),
-        expect.objectContaining({ name: "glob_files", status: "success" }),
-        expect.objectContaining({ name: "grep_files", status: "success" }),
-      ]);
+      const globRetry = toolResultOutput(gateway.requests[2]!.body, "glob_made_retry");
+      expect(globRetry).toContain("made-in-batch/found.txt");
+      const grepRetry = toolResultOutput(gateway.requests[2]!.body, "grep_made_retry");
+      expect(grepRetry).toContain(`made-in-batch/found.txt\n  1: ${marker}`);
+      const askCalls = parseAskJson(result.stdout).tool_calls;
+      expect(askCalls).toHaveLength(5);
+      expect(
+        Object.fromEntries(askCalls.map((c: any) => [c.call_id, { name: c.name, status: c.status }])),
+      ).toEqual({
+        make_dir: { name: "shell", status: "success" },
+        glob_made: { name: "glob_files", status: "error" },
+        grep_made: { name: "grep_files", status: "error" },
+        glob_made_retry: { name: "glob_files", status: "success" },
+        grep_made_retry: { name: "grep_files", status: "success" },
+      });
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -10016,6 +10074,98 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
     }
 
     expect(issues).toEqual([]);
+  }, 30_000);
+
+  const waitCapDesc = (body: string) =>
+    ((toolByName(parseGatewayRequest(body), "shell")?.inputSchema as { properties?: { yield_time_ms?: { description?: string } } } | undefined)?.properties?.yield_time_ms?.description) ?? "";
+  const waitCapCall = (id: string, input: Record<string, unknown>) => ({ type: "tool-call" as const, toolCallId: id, toolName: "shell", input });
+  const waitCapBatch = (list: object[]) => fakeGatewaySse([...list, { type: "finish" as const, finishReason: { unified: "tool-calls", raw: "tool-calls" } }]);
+  const waitCapCmd = (gate: string, head = "PART1", tail = "PART2") =>
+    `printf '${head}\\n'; i=0; while [ $i -lt 200 ] && [ ! -f ${shellQuote(gate)} ]; do sleep 0.05; i=$((i+1)); done; printf '${tail}\\n'`;
+  async function runWaitCapAsk(tag: string, steps: Array<(body: string, gates: string[]) => Response>, gateCount = 1, extraEnv: Record<string, string> = {}) {
+    const root = createFixtureRoot(tag), tracePath = join(root.root, "trace.log");
+    const gates = Array.from({ length: gateCount }, (_, i) => join(root.root, `gate${i}`));
+    const { gateway, failures } = scriptedGateway(steps.map((fn) => (body: string) => fn(body, gates)));
+    try {
+      const env = { ...fixtureEnv(root, gateway, tracePath), FX_SOUND: "0", FX_TRACE_SCOPES: "tool,shell,managed-execution,core", ...extraEnv };
+      const res = await runFx(["ask", "--json", "--yolo", "Verify shell wait cap."], { cwd: root.workspace, env, timeoutMs: 30_000 });
+      expect(failures).toEqual([]);
+      expect(res.code, res.stderr).toBe(0);
+      return { res, trace: readFileSync(tracePath, "utf8") };
+    } finally { for (const g of gates) writeFileSync(g, "cleanup\n"); gateway.stop(); rmSync(root.root, { recursive: true, force: true }); }
+  }
+
+  test("shell yield_time_ms advertises 120000 cap and paired yield-interact preserves output", async () => {
+    let desc = "", part1 = "", part2 = "", state1 = "", state3 = "", quiet = "", exit3: number | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const { res, trace } = await runWaitCapAsk("shell-wait-cap", [
+        (body, [gate]) => {
+          desc = waitCapDesc(body);
+          return waitCapBatch([
+            waitCapCall("c1", { action: "run", command: waitCapCmd(gate!), profile: "clean", yield_time_ms: 500, timeout_ms: 180_000 }),
+            waitCapCall("c2", { action: "run", command: "printf 'OK\\n'", profile: "clean", yield_time_ms: 10_000 }),
+          ]);
+        },
+        (body, [gate]) => {
+          const r1 = shellResult(body, "c1");
+          state1 = r1.state; part1 = r1.output_delta; quiet = r1.quiet_notice ?? "";
+          timer = setTimeout(() => writeFileSync(gate!, "go\n"), 50);
+          return waitCapBatch([waitCapCall("c3", { action: "interact", session_id: r1.session_id, yield_time_ms: 300_000 })]);
+        },
+        (body) => { const r3 = shellResult(body, "c3"); state3 = r3.state; exit3 = r3.exit_code; part2 = r3.output_delta; return fakeGatewayFinalText("WAIT_CAP_DONE"); },
+      ], 1, { FX_TEST_SHELL_QUIET_NOTICE_MS: "150" });
+      expect([parseAskJson(res.stdout).output, state1, state3, exit3, part1 + part2]).toEqual(["WAIT_CAP_DONE", "running", "completed", 0, "PART1\nPART2\n"]);
+      expect(quiet).toContain("No output");
+      for (const id of ["c1", "c2", "c3"]) { const s = trace.search(new RegExp(`\\[tool\\] event=execution_start .*call_id=${id}\\b`)); expect(s).toBeGreaterThanOrEqual(0); expect(s).toBeLessThan(trace.search(new RegExp(`\\[tool\\] event=execution_result .*call_id=${id}\\b`))); }
+      expect(trace).toContain("[shell] shell run yield floored requested_ms=500 effective_ms=500 trailing=true");
+      expect(trace).not.toMatch(/shell interact yield floored|yielded for steering|source=timeout/);
+      expect([!desc.includes("up to 120000") && "missing up to 120000", !desc.includes("30000 to 120000") && "missing 30000 to 120000", !desc.includes("10000 ms") && "missing 10000 ms", !desc.includes("solo non-tty run") && "missing solo non-tty run", desc.includes("300000") && "contains 300000", /expected time/i.test(desc) && "contains expected time", !(desc.includes("interact") && desc.includes("stop") && desc.includes("stuck or too slow")) && "missing still-running guidance"].filter(Boolean), `desc=${desc}`).toEqual([]);
+    } finally { if (timer) clearTimeout(timer); }
+  }, 30_000);
+
+  // Minute-scale blocking waits cannot be fuzzed in real time; unit tests cover the 120 s cutoff.
+  test("shell yield_time_ms fixed-seed outside fuzz covers valid, broken, and shuffled waits", async () => {
+    let seed = 0x5eed1201 >>> 0;
+    const next = () => (seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0);
+    const shuffle = <T>(xs: T[]) => { for (let i = xs.length - 1; i > 0; i--) { const j = next() % (i + 1); [xs[i], xs[j]] = [xs[j]!, xs[i]!]; } return xs; };
+    const valid: Array<number | string> = [0, 120_000, 120_001, 300_000, 999_999, "120001", ...Array.from({ length: 6 }, () => next() % 1_000_000)];
+    const broken: unknown[] = [-1, 1.5, 4_294_967_296, "abc", true];
+    let desc = "", timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const { res, trace } = await runWaitCapAsk("shell-wait-cap-fuzz", [
+        (body, [gA]) => {
+          desc = waitCapDesc(body);
+          return waitCapBatch(shuffle([
+            ...valid.map((ms, i) => waitCapCall(`v${i}`, { action: "run", command: "printf ok", profile: "clean", yield_time_ms: ms })),
+            ...broken.map((ms, i) => waitCapCall(`b${i}`, { action: "run", command: "printf RAN_BAD", profile: "clean", yield_time_ms: ms })),
+            waitCapCall("ga", { action: "run", command: waitCapCmd(gA!, "A1", "A2"), profile: "clean", yield_time_ms: 0 }),
+          ]));
+        },
+        (body, [gA, gB]) => {
+          valid.forEach((ms, i) => { const r = shellResult(body, `v${i}`); if (ms === 0) expect(["running", "completed"]).toContain(r.state); else expect([r.state, r.exit_code, r.output_delta]).toEqual(["completed", 0, "ok"]); });
+          broken.forEach((_, i) => { const raw = toolResultOutput(body, `b${i}`); expect(raw).not.toContain("RAN_BAD"); expect(raw).not.toContain('"state":"completed"'); });
+          const sidA = shellResult(body, "ga").session_id;
+          expect(sidA).toBeTruthy();
+          timer = setTimeout(() => writeFileSync(gA!, "go\n"), 40);
+          return waitCapBatch(shuffle([
+            waitCapCall("ia", { action: "interact", session_id: sidA, yield_time_ms: 300_000 }),
+            waitCapCall("gb", { action: "run", command: waitCapCmd(gB!, "B1", "B2"), profile: "clean", yield_time_ms: 0 }),
+            waitCapCall("cmp", { action: "run", command: "printf ok", profile: "clean", yield_time_ms: 120_000 }),
+          ]));
+        },
+        (body) => {
+          expect([shellResult(body, "ia").state, shellResult(body, "cmp").output_delta]).toEqual(["completed", "ok"]);
+          const sidB = shellResult(body, "gb").session_id;
+          expect(sidB).toBeTruthy();
+          return waitCapBatch([waitCapCall("sb", { action: "stop", session_id: sidB })]);
+        },
+        (body) => { expect(["stopped", "completed"]).toContain(shellResult(body, "sb").state); return fakeGatewayFinalText("FUZZ_CAP_DONE"); },
+      ], 2);
+      expect(parseAskJson(res.stdout).output).toBe("FUZZ_CAP_DONE");
+      expect(trace).not.toMatch(/yielded for steering|source=timeout/);
+      expect([desc.match(/up to (\d+)/)?.[1], desc.match(/\d+ to (\d+)/)?.[1]]).toEqual(["120000", "120000"]);
+    } finally { if (timer) clearTimeout(timer); }
   }, 30_000);
 
   test("shell output_terminal_safe preserves newlines, tabs, and truncation marker newlines while escaping NUL, invalid UTF-8, and ESC", async () => {
@@ -21478,8 +21628,8 @@ test("a message whose optional fields are all empty starts a subagent, and a sec
   // Both calls set instructions, report, model, effort, and profile to empty
   // strings. Each means the field is absent: the first message starts
   // `worker`, and the second reaches it while it works. A present
-  // `instructions` would get `child_busy` there, and a present `model`
-  // `override_after_create`. A status call with an empty `agent` then lists
+  // `instructions` would get `child_busy` there, and a present `model` would
+  // add the kept settings to the reply. A status call with an empty `agent` then lists
   // the subagents, as it does with no `agent`.
   const { result, state, heldMarker } = await runStartGap("start-then-message-empty-fields", { releaseWhenWaiting: true, emptyOptionalFields: true });
   expect(state.statusAnswer).toContain("\"ok\":true");
@@ -21491,7 +21641,7 @@ test("a message whose optional fields are all empty starts a subagent, and a sec
   expect(state.noteAnswer).toContain("\"ok\":true");
   expect(state.noteAnswer).toContain("Sent into the subagent's running turn");
   expect(state.noteAnswer).not.toContain("child_busy");
-  expect(state.noteAnswer).not.toContain("override_after_create");
+  expect(state.noteAnswer).not.toContain("keeps its own settings");
   expect(result.code).toBe(0);
   expect(state.noteJoined).toBe(1);
   expect(state.noteTurns).toBe(0);
@@ -22002,6 +22152,196 @@ function waitForFileCreated(dir: string, name: string, watchers: Set<FSWatcher>,
   });
 }
 
+interface YieldPinCase {
+  prefix: string;
+  command: string;
+  yieldTimeMs: number;
+  force: boolean;
+  stopWhileHeld: boolean;
+}
+
+function makeGate(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void;
+  const promise = new Promise<void>((r) => {
+    resolve = r;
+  });
+  return { promise, resolve };
+}
+
+function awaitGate(gate: Promise<void>, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const finish = () => {
+      signal.removeEventListener("abort", finish);
+      resolve();
+    };
+    signal.addEventListener("abort", finish, { once: true });
+    gate.then(finish);
+  });
+}
+
+async function runYieldPinCase(opts: YieldPinCase): Promise<void> {
+  const root = createFixtureRoot(opts.prefix);
+  const tracePath = join(root.root, "trace.log");
+  const heldPath = join(root.root, "yield-held");
+  const releasePath = join(root.root, "yield-release");
+  const watchers = new Set<FSWatcher>();
+  const abort = new AbortController();
+  const returnGate = makeGate();
+  const stopGate = makeGate();
+  const ev = "event=execution.entry.";
+  let heldObserved = false;
+  let childStopState = "";
+  let beforeRelease = "";
+
+  const gateway = startDynamicFakeGateway(
+    async (body) => {
+      if (isSubagentRequest(body, "worker")) {
+        if (hasCurrentToolResult(body, "child-stop")) {
+          childStopState = shellResult(body, "child-stop").state ?? "";
+          if (opts.stopWhileHeld) {
+            beforeRelease = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+            writeFileSync(releasePath, "go");
+          }
+          stopGate.resolve();
+          return fakeGatewayFinalText("WORKER-DONE");
+        }
+        const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(15_000)]);
+        await waitForFileCreated(root.root, "yield-held", watchers, signal);
+        heldObserved = existsSync(heldPath);
+        if (!opts.stopWhileHeld) {
+          beforeRelease = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+          writeFileSync(releasePath, "go");
+          await awaitGate(returnGate.promise, signal);
+        }
+        return fakeGatewayToolCall("child-stop", "shell", {
+          request: { action: "stop", session_id: "shell-1", force: opts.force },
+        });
+      }
+      if (hasToolResultAnywhere(body, "main-run")) {
+        if (!opts.stopWhileHeld) {
+          returnGate.resolve();
+          const signal = AbortSignal.any([abort.signal, AbortSignal.timeout(15_000)]);
+          await awaitGate(stopGate.promise, signal);
+        }
+        return fakeGatewayFinalText("MAIN-DONE");
+      }
+      if (hasToolResultAnywhere(body, "main-spawn")) {
+        return pairedShellRun("main-run", opts.command, opts.yieldTimeMs);
+      }
+      return fakeGatewayToolCall("main-spawn", "subagent", {
+        request: { action: "message", agent: "worker", message: "Stop shell-1 once held.", report: "never" },
+      });
+    },
+    { classifierDecision: "clear", models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] },
+  );
+
+  try {
+    const result = await runFx(["ask", "--json", "--full-access", "Start worker then run the shell step."], {
+      cwd: root.workspace,
+      timeoutMs: 30_000,
+      env: {
+        ...fixtureEnv(root, gateway, tracePath),
+        FX_SOUND: "0",
+        FX_TRACE_SCOPES: "managed-execution,shell",
+        FX_TEST_SHELL_YIELD_HELD: heldPath,
+        FX_TEST_SHELL_YIELD_RELEASE: releasePath,
+      },
+    });
+    const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+    const ctx =
+      `case=${JSON.stringify(opts)} code=${result.code} signal=${result.signal} trace=${tracePath}\n` +
+      `stderr=${result.stderr}\nstdout=${result.stdout}\ntrace=${trace}`;
+    expect(heldObserved, ctx).toBe(true);
+    expect(childStopState, ctx).toBe("stopped");
+    expect(result.timedOut, ctx).toBe(false);
+    expect(result.signal, ctx).toBeNull();
+    expect(/panic|segmentation|reached unreachable/i.test(result.stderr), ctx).toBe(false);
+    if (opts.stopWhileHeld) {
+      expect(result.code, ctx).toBe(1);
+      expect(parseAskJson(result.stdout), ctx).toMatchObject({ exit_code: 1, error: "UnknownReservation" });
+    } else {
+      expect(result.code, ctx).toBe(0);
+    }
+    const destroyedBefore = /execution\.entry\.(released v=1 id=shell-1 [^\n]*destroy=true|destroyed v=1 id=shell-1\b)/;
+    expect(beforeRelease, ctx).toContain(`${ev}admitted v=1 id=shell-1 created=true active_operations=1`);
+    expect(beforeRelease, ctx).toContain(`${ev}released v=1 id=shell-1 active_operations=0 pending_delete=false`);
+    expect(trace, ctx).not.toMatch(/execution\.entry\.admitted [^\n]*active_operations=0\b/);
+    if (opts.stopWhileHeld) {
+      expect(destroyedBefore.test(beforeRelease), ctx).toBe(false);
+      expect(beforeRelease, ctx).toMatch(/execution\.entry\.delete_marked v=1 id=shell-1 active_operations=[1-9]\d*/);
+      expect(beforeRelease, ctx).toMatch(/execution\.entry\.released v=1 id=shell-1 [^\n]*pending_delete=true/);
+      const tail = trace.slice(beforeRelease.length);
+      const finalRel = `${ev}released v=1 id=shell-1 active_operations=0 pending_delete=true destroy=true`;
+      const finalRelease = tail.indexOf(finalRel);
+      expect(finalRelease, ctx).toBeGreaterThanOrEqual(0);
+      expect(destroyedBefore.test(tail.slice(0, finalRelease)), ctx).toBe(false);
+      expect(tail.indexOf(`${ev}destroyed v=1 id=shell-1`), ctx).toBeGreaterThan(finalRelease);
+    } else {
+      // Once main-run commits running, stopping retains a tombstone rather than live-destroying the entry.
+      expect(destroyedBefore.test(trace), ctx).toBe(false);
+      expect(trace, ctx).not.toContain(`${ev}delete_marked v=1 id=shell-1`);
+      expect(trace, ctx).not.toMatch(/execution\.entry\.released v=1 id=shell-1 [^\n]*pending_delete=true/);
+    }
+  } finally {
+    // Best-effort unblock of timed yield hold before teardown so fx cannot stall.
+    try { writeFileSync(releasePath, "go"); } catch {}
+    abort.abort();
+    for (const watcher of watchers) watcher.close();
+    await gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}
+
+test("parent shell timed yield stays pinned across concurrent subagent stop and commit", async () => {
+  await runYieldPinCase({
+    prefix: "yield-stop-pin",
+    command: "exec sleep 60",
+    yieldTimeMs: 1,
+    force: true,
+    stopWhileHeld: true,
+  });
+}, 45_000);
+
+test("parent shell timed yield fixed-seed randomized trials preserve admission pinning", async () => {
+  const isNightly = process.env.GITHUB_EVENT_NAME === "schedule" || process.env.GITHUB_WORKFLOW === "Nightly";
+  const allSeeds = [
+    0x5eedc0de, 0x300bb6e6, 0x5c83dceb, 0x1ea809b1, 0xb41ba3c0, 0x74148114, 0xa5343548, 0xaaa6801d, 0x66534fc5, 0x58efbf49,
+    0x50733b33, 0xfe86e034, 0xc21aaca7, 0xf8ae340a, 0x2d541a0f, 0x50a8a646, 0x68459f38, 0x901d028d, 0x7575866e, 0x31f58409,
+    0x55534d4c, 0xc533dbb2, 0x15873261, 0x8712421b, 0xb22b9cc3, 0x331ab73b, 0xc5a1b562, 0x660c4466, 0x08a48322, 0x4353f681,
+    0x9a9bb847, 0x352d9ee6, 0x3cab9271, 0xf8596d44, 0xc5367e02, 0x7e0405f4, 0x159f4264, 0x22342e25, 0x1b517c46, 0x2465db01,
+    0x74ab3df3, 0x2e4b9cca, 0xc0a30f86, 0x63c66cd0, 0xfa0dd1fd, 0x586c48c9, 0xd4f7a651, 0x4b292e19, 0x081760d0, 0xf20cccd1,
+    0x26e8c934, 0x71666ecb, 0xc9b5d049, 0xce61fef4, 0x0a8a5ba9, 0xe1fc374d, 0x61f15c17, 0x3a8dd77d, 0x59ae3b30, 0x27bf0654,
+  ] as const;
+  const seeds = isNightly ? allSeeds : allSeeds.slice(0, 20);
+  const commands = ["exec sleep 60", "exec sleep 45", "printf ready; exec sleep 60"] as const;
+  const yields = [1, 5, 15, 25] as const;
+  for (const seed of seeds) {
+    let state = seed >>> 0;
+    const nextU32 = () => {
+      state ^= (state << 13) >>> 0;
+      state ^= state >>> 17;
+      state ^= (state << 5) >>> 0;
+      return state >>> 0;
+    };
+    const hex = seed.toString(16).padStart(8, "0");
+    const step = {
+      command: commands[nextU32() % commands.length]!,
+      yieldTimeMs: yields[nextU32() % yields.length]!,
+      force: (nextU32() & 1) === 1,
+      stopWhileHeld: (nextU32() & 1) === 1,
+    };
+    try {
+      await runYieldPinCase({ prefix: `yield-stop-pin-rand-${hex}`, ...step });
+    } catch (err) {
+      throw new Error(
+        `seed=0x${hex} steps=${JSON.stringify([step])}\n${err instanceof Error ? err.message : String(err)}`,
+        { cause: err },
+      );
+    }
+  }
+}, 180_000);
+
 async function runIdleQuietRelayReportCase(report: "never" | "final" | "every_turn") {
   const root = createFixtureRoot(`quiet-relay-${report}`);
   const tracePath = join(root.root, "trace.log");
@@ -22443,10 +22783,58 @@ test("a repeated subagent message with the same model and effort is delivered an
     });
     expect(result.code).toBe(0);
     expect(secondSendToolResult).toContain('"ok":true');
-    expect(secondSendToolResult).not.toContain("override_after_create");
+    expect(secondSendToolResult).not.toContain("keeps its own settings");
     const json = parseAskJson(result.stdout);
     expect(parentReplies.at(-1)).toBe("ALL_REVIEWS_DONE");
     expect(json.final_output).toBe(parentReplies.join("\n\n"));
+  } finally {
+    gateway.stop();
+    rmSync(root.root, { recursive: true, force: true });
+  }
+}, 60_000);
+
+test("a message that names another model, effort, or profile reaches an idle subagent, which keeps its own", async () => {
+  const root = createFixtureRoot("subagent-keeps-settings");
+  const childModel = "anthropic/claude-opus-4.6";
+  const named: Array<Record<string, string>> = [
+    { model: childModel, effort: "low" },
+    { model: MODEL },
+    { effort: "high" },
+    { model: "no-such/model" },
+    { profile: "no-such-profile" },
+  ];
+  const results: string[] = [];
+  const gateway = startDynamicFakeGateway((body) => {
+    if (!body.includes('"name":"subagent"')) return fakeGatewayFinalText(`KEPT_DONE_${latestUserText(body).match(/KEPT_TASK_(\d)/)?.[1]}`);
+    const sent = results.length;
+    if (hasCurrentToolResult(body, `kept_${sent}`)) {
+      results.push(toolResultOutput(body, `kept_${sent}`));
+      return fakeGatewayFinalText(`KEPT_SENT_${sent}`);
+    }
+    if (sent === named.length || (sent > 0 && !allReports(body).some((report) => String(report.output).includes(`KEPT_DONE_${sent - 1}`)))) return fakeGatewayFinalText("KEPT_END");
+    return fakeGatewayToolCall(`kept_${sent}`, "subagent", { request: { action: "message", agent: "reviewer", message: `KEPT_TASK_${sent}`, ...named[sent] } });
+  }, {
+    models: [MODEL, childModel].map((id) => ({ id, type: "language", tags: ["tool-use", "reasoning"], reasoning_options: [{ type: "effort", values: ["low", "high"] }] })),
+  });
+  try {
+    const run = await runFx(["ask", "--yolo", "--json", "--", "Send five tasks to reviewer."], {
+      cwd: root.workspace,
+      env: fixtureEnv(root, gateway, join(root.root, "trace.log")),
+      timeoutMs: 40_000,
+    });
+    expect(run.code, run.stderr).toBe(0);
+    expect(results.length, results.join("\n")).toBe(named.length);
+    expect(results[0]).not.toContain("keeps its own settings");
+    for (const result of results) expect(result).toContain('"ok":true');
+    for (const result of results.slice(1)) {
+      expect(result).toContain(`The message was delivered, but reviewer keeps its own settings: model ${childModel}, effort low, profile main.`);
+    }
+    const children = gateway.requests.filter((request) => /KEPT_TASK_\d/.test(latestUserText(request.body)) && !request.body.includes('"name":"subagent"'));
+    expect(children.map((request) => latestUserText(request.body).match(/KEPT_TASK_(\d)/)![1])).toEqual(["0", "1", "2", "3", "4"]);
+    for (const request of children) {
+      expect(request.headers.get("ai-language-model-id")).toBe(childModel);
+      expect((JSON.parse(request.body) as { reasoning?: string }).reasoning).toBe("low");
+    }
   } finally {
     gateway.stop();
     rmSync(root.root, { recursive: true, force: true });
@@ -22792,8 +23180,26 @@ test("symlink retarget mid-step explains why read_file did not run and lets the 
     fakeGatewayToolCall("retarget_read_reissue", "read_file", { path: "link/target.txt" }),
     fakeGatewayFinalText("retargeted read complete"),
   ];
-  const gateway = startGateway(() =>
-    responses.shift() ?? new Response("unexpected request", { status: 500 })
+  // Retarget link -> new during call #1's auto-review (after step prep resolved link -> old,
+  // before read_file checks) because deferred shell(run) does not finish before read_file runs.
+  let retargeted = false;
+  const gateway = startDynamicFakeGateway(
+    () => responses.shift() ?? new Response("unexpected request", { status: 500 }),
+    {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+      classifierResponses: [
+        (body) => {
+          if (!retargeted && body.includes("ln -sfn new link")) {
+            const tmpLink = join(root.workspace, "link.tmp");
+            symlinkSync("new", tmpLink, "dir");
+            renameSync(tmpLink, join(root.workspace, "link"));
+            retargeted = true;
+          }
+          return fakeGatewayPermissionDecision("clear");
+        },
+        () => fakeGatewayPermissionDecision("clear"),
+      ],
+    },
   );
 
   try {

@@ -185,6 +185,7 @@ pub fn consume(alloc: Allocator, reader: *std.Io.Reader, request: stream_provide
     defer reducer.deinit(alloc);
     reducer.requested_model = request.model;
     reducer.secrets = secrets;
+    reducer.retain_reasoning_text = true;
     var lines: sse.Reader = .{ .max_event_bytes = max_event_bytes, .max_total_bytes = max_stream_bytes, .progress = progress };
     defer lines.deinit(alloc);
     const callbacks = responses_protocol.StreamCallbacks{
@@ -518,6 +519,56 @@ test "configured responses reasoning start: an encrypted reasoning item with no 
     try std.testing.expect(!recorded.failed);
     try std.testing.expectEqualStrings("reasoning_started;content_delta;", recorded.kinds.items);
     try std.testing.expectEqualStrings("hello", recorded.content.items);
+}
+
+test "configured responses retains plaintext reasoning_text without encrypted_content and replays it before tool calls" {
+    const alloc = std.testing.allocator;
+    const item = "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"status\":\"completed\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"check file\"}]}";
+    const wire =
+        "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"status\":\"in_progress\",\"summary\":[],\"content\":[]}}\n\n" ++
+        "data: {\"type\":\"response.reasoning_text.delta\",\"item_id\":\"rs_1\",\"output_index\":0,\"content_index\":0,\"delta\":\"check file\"}\n\n" ++
+        "data: {\"type\":\"response.content_part.done\",\"item_id\":\"rs_1\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"reasoning_text\",\"text\":\"check file\"}}\n\n" ++
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ item ++ "}\n\n" ++
+        comptime test_function_call("1", ",\"call_id\":\"call_1\"") ++
+            "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[" ++ item ++ ",{\"type\":\"function_call\",\"call_id\":\"call_1\",\"name\":\"read_file\",\"arguments\":\"{}\"}]}}\n\n";
+    var recorded: RecordedEvents = .{};
+    defer recorded.deinit();
+    var result = try test_consume(alloc, wire, &recorded);
+    defer result.deinit(alloc);
+    try std.testing.expect(!recorded.failed);
+    const completion = result.completed.completion;
+    try std.testing.expectEqualStrings("[" ++ item ++ "]", completion.provider_state_json orelse "");
+
+    const provider = test_provider();
+    const request = test_request();
+    var follow_up = request;
+    follow_up.messages = &.{
+        .{ .role = .user, .content = "hi" },
+        .{
+            .role = .assistant,
+            .tool_calls = completion.tool_calls,
+            .provider_replay = .{ .source = .{ .provider = provider, .model = request.model }, .parts_json = completion.provider_state_json.? },
+        },
+        .{ .role = .tool, .tool_call_id = "call_1", .tool_name = "read_file", .content = "ok" },
+    };
+    const body = try build_request(alloc, follow_up, .{ .provider = &provider });
+    defer alloc.free(body);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    const input = parsed.value.object.get("input").?.array.items;
+    try std.testing.expectEqualStrings("reasoning", input[2].object.get("type").?.string);
+    try std.testing.expectEqualStrings("check file", input[2].object.get("content").?.array.items[0].object.get("text").?.string);
+    try std.testing.expectEqualStrings("function_call", input[3].object.get("type").?.string);
+
+    // Summary-only reasoning without encrypted_content or reasoning_text stays omitted.
+    const summary_only =
+        "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"id\":\"rs_sum\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"brief\"}]}}\n\n" ++
+        test_completed;
+    var summary_recorded: RecordedEvents = .{};
+    defer summary_recorded.deinit();
+    var summary_result = try test_consume(alloc, summary_only, &summary_recorded);
+    defer summary_result.deinit(alloc);
+    try std.testing.expectEqual(@as(?[]const u8, null), summary_result.completed.completion.provider_state_json);
 }
 
 test "configured responses gives a call the id an earlier step used an fx id" {

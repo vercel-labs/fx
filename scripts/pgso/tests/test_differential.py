@@ -15,9 +15,6 @@ from scripts.pgso import differential, distributed
 from scripts.pgso.model import BuildIdentity, PgsoError
 from scripts.tests.workflow_text import WORKFLOWS, workflow_job
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
-RELEASE_DRAFT_PATH = REPO_ROOT / ".github" / "release-draft" / "release.yml"
-
 
 def _make_fake_corpus(root: pathlib.Path) -> pgso_corpus.Corpus:
     scenarios = (
@@ -680,7 +677,7 @@ class DifferentialTests(unittest.TestCase):
         with self.assertRaisesRegex(PgsoError, "missing log.jsonl"):
             differential.normalize_workload_snapshot(broken)
 
-    def test_pgso_workflows_and_release_draft_replace_behavior_with_differential(self) -> None:
+    def test_pgso_workflows_replace_behavior_with_differential(self) -> None:
         from scripts.tests.workflow_text import workflow_jobs
 
         for wf_name, target, has_driver_tests in (
@@ -719,40 +716,91 @@ class DifferentialTests(unittest.TestCase):
                 self.assertIn("--unit-test-shards 7", agg_job)
                 self.assertNotIn("--behavior-dir", agg_job)
 
-        draft = RELEASE_DRAFT_PATH.read_text(encoding="utf-8")
-        draft_jobs = workflow_jobs(draft)
-        for prefix, target, has_driver_tests in (
-            ("pgso-linux-arm64", "aarch64-linux", True),
-            ("pgso-linux-x86_64", "x86_64-linux", True),
-            ("pgso-macos-arm64", "aarch64-macos", False),
-        ):
-            with self.subTest(draft_target=prefix):
-                self.assertNotIn(f"{prefix}-behavior", draft_jobs)
-                unit_job = workflow_job(draft, f"{prefix}-unit-tests")
-                self.assertIn("shard: [1, 2, 3, 4, 5, 6, 7]", unit_job)
-                self.assertIn(f"--target {target}", unit_job)
-                if has_driver_tests:
-                    self.assertIn('PGSO_BUILD_WORKERS: "2"', unit_job)
-                    self.assertNotIn("unittest discover", unit_job)
-                    driver_job = workflow_job(draft, f"{prefix}-driver-tests")
-                    self.assertIn("python3 -m unittest discover -s scripts/pgso/tests -v", driver_job)
-                else:
-                    self.assertNotIn('PGSO_BUILD_WORKERS: "2"', unit_job)
-                diff_job = workflow_job(draft, f"{prefix}-differential")
-                self.assertIn("python3 -m scripts.pgso.distributed differential", diff_job)
-                if "linux" in prefix:
-                    self.assertIn("Install zsh", diff_job)
-                seed_job = workflow_job(draft, f"{prefix}-seed")
-                self.assertNotIn("plan --phase behavior", seed_job)
-                agg_job = workflow_job(draft, f"{prefix}-aggregate")
-                self.assertIn(
-                    f"needs: [{prefix}-driver-tests, {prefix}-unit-tests, {prefix}-candidate, {prefix}-benchmark-relink, {prefix}-differential, {prefix}-measure]",
-                    agg_job,
-                )
-                self.assertIn("--differential-dir", agg_job)
-                self.assertIn("--unit-tests-dir", agg_job)
-                self.assertIn("--unit-test-shards 7", agg_job)
-                self.assertNotIn("--behavior-dir", agg_job)
+    def test_summary_preview_cut_without_output_truncated_normalizes_tail_shift(self) -> None:
+        # Exact 4096-byte preview pair from workload-markdown-long-transcript
+        # (non-output-truncated shell output whose preview was cut at
+        # result_store.summary_preview_bytes = 4096): 1-digit vs 2-digit
+        # duration_ms shifts the tail from `module_10.zig` to `module_10.zi`.
+        rows = "".join(
+            f"\\u001b[36m[row {i:03d}]\\u001b[0m \\u001b[1mmodule_{i % 16:02d}.zig\\u001b[0m "
+            f"https://example.com/logs/{i:03d} long_wrapped_payload_token_alpha_beta_gamma_delta_epsilon_{i:03d}\\n"
+            for i in range(30)
+        )
+        ctrl_preview = ('{"state":"completed","exit_code":0,"duration_ms":9,"output_delta":"' + rows)[:4096]
+        cand_preview = ('{"state":"completed","exit_code":0,"duration_ms":10,"output_delta":"' + rows)[:4096]
+        self.assertTrue(ctrl_preview.endswith("module_10.zig"))
+        self.assertTrue(cand_preview.endswith("module_10.zi"))
+        self.assertNotIn('"output_truncated":true', ctrl_preview)
+
+        for field in ("preview", "text"):
+            with self.subTest(case="inline-4096-cut", field=field):
+                ctrl_norm = differential.normalize_json_value({field: ctrl_preview}, id_map={})
+                cand_norm = differential.normalize_json_value({field: cand_preview}, id_map={})
+                self.assertEqual([], differential.diff_values(ctrl_norm, cand_norm))
+                self.assertTrue(ctrl_norm[field].endswith("<TRUNCATED_TAIL>"))
+
+        # Old output-truncated case still passes for both preview and text.
+        handle_a = "fx-command-replay-0123456789ab-" + "a" * 64 + ".bin"
+        handle_b = "fx-command-replay-fedcba987654-" + "b" * 64 + ".bin"
+        ctrl_trunc = (
+            f'{{"state":"completed","output_truncated":true,"full_output_handle":"{handle_a}",'
+            f'"exit_code":0,"duration_ms":8,"output_delta":"' + rows
+        )[:4096]
+        cand_trunc = (
+            f'{{"state":"completed","output_truncated":true,"full_output_handle":"{handle_b}",'
+            f'"exit_code":0,"duration_ms":12,"output_delta":"' + rows
+        )[:4096]
+        for field in ("preview", "text"):
+            with self.subTest(case="output-truncated-4096-cut", field=field):
+                ctrl_norm = differential.normalize_json_value({field: ctrl_trunc}, id_map={})
+                cand_norm = differential.normalize_json_value({field: cand_trunc}, id_map={})
+                self.assertEqual([], differential.diff_values(ctrl_norm, cand_norm))
+                self.assertTrue(ctrl_norm[field].endswith("<TRUNCATED_TAIL>"))
+
+        # Multibyte UTF-8 preview cut just below 4096 bytes on a UTF-8 boundary.
+        utf8_body = "─" * 1400
+        ctrl_utf8 = ('{"duration_ms":9,"out":"' + utf8_body).encode("utf-8")[:4096].decode("utf-8", errors="ignore")
+        cand_utf8 = ('{"duration_ms":100,"out":"' + utf8_body).encode("utf-8")[:4096].decode("utf-8", errors="ignore")
+        self.assertGreaterEqual(len(ctrl_utf8.encode("utf-8")), 4093)
+        self.assertLessEqual(len(ctrl_utf8.encode("utf-8")), 4096)
+        self.assertNotEqual(len(ctrl_utf8), len(cand_utf8))
+        ctrl_norm = differential.normalize_json_value({"preview": ctrl_utf8}, id_map={})
+        cand_norm = differential.normalize_json_value({"preview": cand_utf8}, id_map={})
+        self.assertEqual([], differential.diff_values(ctrl_norm, cand_norm))
+        self.assertTrue(ctrl_norm["preview"].endswith("<TRUNCATED_TAIL>"))
+
+    def test_summary_preview_normalization_still_catches_real_content_differences(self) -> None:
+        rows = "".join(
+            f"\\u001b[36m[row {i:03d}]\\u001b[0m \\u001b[1mmodule_{i % 16:02d}.zig\\u001b[0m "
+            f"https://example.com/logs/{i:03d} long_wrapped_payload_token_alpha_beta_gamma_delta_epsilon_{i:03d}\\n"
+            for i in range(30)
+        )
+        ctrl_preview = ('{"state":"completed","exit_code":0,"duration_ms":9,"output_delta":"' + rows)[:4096]
+        # Real difference inside the first 4000 bytes must still fail.
+        for offset in (100, 3950):
+            with self.subTest(case="diff-within-4000", offset=offset):
+                mutated = ctrl_preview[:offset] + ("X" if ctrl_preview[offset] != "X" else "Y") + ctrl_preview[offset + 1:]
+                ctrl_norm = differential.normalize_json_value({"preview": ctrl_preview}, id_map={})
+                cand_norm = differential.normalize_json_value({"preview": mutated}, id_map={})
+                mismatches = differential.diff_values(ctrl_norm, cand_norm)
+                self.assertEqual(1, len(mismatches))
+                self.assertEqual("$.preview", mismatches[0].path)
+
+        # Uncut long text (>4096 bytes, e.g. assistant markdown output) must not
+        # be clamped even if it contains an ephemeral token.
+        long_a = '{"duration_ms":9,"body":"' + ("a" * 8000) + 'TAIL_A"}'
+        long_b = '{"duration_ms":10,"body":"' + ("a" * 8000) + 'TAIL_B"}'
+        ctrl_long = differential.normalize_json_value({"text": long_a}, id_map={})
+        cand_long = differential.normalize_json_value({"text": long_b}, id_map={})
+        self.assertFalse(ctrl_long["text"].endswith("<TRUNCATED_TAIL>"))
+        self.assertEqual(1, len(differential.diff_values(ctrl_long, cand_long)))
+
+        # Deterministic 4096-byte preview with no ephemeral tokens compares all 4096 bytes.
+        det_a = "a" * 4095 + "1"
+        det_b = "a" * 4095 + "2"
+        ctrl_det = differential.normalize_json_value({"preview": det_a}, id_map={})
+        cand_det = differential.normalize_json_value({"preview": det_b}, id_map={})
+        self.assertEqual(1, len(differential.diff_values(ctrl_det, cand_det)))
 
 
 if __name__ == "__main__":

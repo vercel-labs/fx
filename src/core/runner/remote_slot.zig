@@ -104,10 +104,6 @@ pub const Slot = struct {
 
     /// Keeps the login that passed the user check (R5): its token's hash and its user id. The copy is
     /// made before the mutex is taken, and the copy it replaces is freed under the mutex.
-    pub fn storeChecked(self: *Slot, token_hash: TokenHash, user_id: []const u8) std.mem.Allocator.Error!void {
-        return self.storeCheckedUser(token_hash, user_id, null);
-    }
-
     pub fn storeCheckedUser(
         self: *Slot,
         token_hash: TokenHash,

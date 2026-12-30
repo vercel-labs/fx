@@ -27,10 +27,6 @@ const GeometryError = error{
     InvalidFooterInvalidationGeometry,
 };
 
-const RecordError = GeometryError || error{
-    InvalidFrameInvalidationRange,
-};
-
 const FooterExtraChange = struct {
     update: FooterExtraUpdate,
     top: u16,
@@ -59,13 +55,6 @@ fn logFooterExtraChange(shell: *const TranscriptRuntime, change: FooterExtraChan
             if (change.update.show_picker) "true" else "false",
         },
     );
-}
-
-fn applyFooterExtraChange(shell: *TranscriptRuntime, force_redraw: *bool, change: FooterExtraChange) void {
-    shell.extra_input_rows = change.update.footer_extra;
-    shell.footer_reserved_base_rows = change.update.footer_reserved_base_rows;
-    shell.footer_viewport.invalidateAfterExternalClear();
-    force_redraw.* = true;
 }
 
 fn footerExtraInvalidationTop(shell: *const TranscriptRuntime) u16 {
@@ -131,18 +120,6 @@ fn appendVisibleFooterInvalidation(
     footer_paint_plan.appendFooterFrameInvalidation(&plan.invalidation, range);
 }
 
-fn recordVisibleExternalClearInvalidation(
-    shell: *TranscriptRuntime,
-    top: u16,
-    rows: u16,
-) RecordError!void {
-    const range = try visibleFooterInvalidation(.external_clear, top, rows) orelse {
-        logSkippedFooterInvalidation(.external_clear, top, rows);
-        return;
-    };
-    try shell.recordFrameInvalidation(range);
-}
-
 pub fn appendMeasuredFooterExtraInvalidation(
     shell: *TranscriptRuntime,
     plan: *PaintPlan,
@@ -161,43 +138,6 @@ pub fn appendMeasuredFooterExtraInvalidation(
     );
     plan.footer_clean_allowed = false;
     force_redraw.* = true;
-}
-
-pub fn applyReservationFooterExtraUpdate(
-    shell: *TranscriptRuntime,
-    force_redraw: *bool,
-    update: FooterExtraUpdate,
-) RecordError!bool {
-    const change = detectFooterExtraChange(shell, update) orelse return false;
-
-    logFooterExtraChange(shell, change);
-    try recordVisibleExternalClearInvalidation(shell, change.top, shell.layout.rows);
-    applyFooterExtraChange(shell, force_redraw, change);
-    return true;
-}
-
-pub fn frameFooterExtraInvalidation(
-    shell: *const TranscriptRuntime,
-    update: FooterExtraUpdate,
-) GeometryError!?paint_plan.FrameInvalidationRange {
-    const change = detectFooterExtraChange(shell, update) orelse return null;
-    return try visibleFooterInvalidation(
-        footerExtraInvalidationReason(shell, change.update),
-        change.top,
-        shell.layout.rows,
-    );
-}
-
-pub fn applyFrameFooterExtraUpdate(
-    shell: *TranscriptRuntime,
-    force_redraw: *bool,
-    update: FooterExtraUpdate,
-) bool {
-    const change = detectFooterExtraChange(shell, update) orelse return false;
-
-    logFooterExtraChange(shell, change);
-    applyFooterExtraChange(shell, force_redraw, change);
-    return true;
 }
 
 pub fn mergeAttemptInvalidations(invalidations: FrameInvalidationSet, plan: *PaintPlan) void {
@@ -276,8 +216,6 @@ fn surfaceTestPlan() PaintPlan {
             .content_bottom = 4,
             .divider_top_row = 5,
             .input_row = 6,
-            .divider_bottom_row = 7,
-            .hint_row = 8,
         },
         .viewport = .{
             .top_row = 2,
@@ -308,8 +246,6 @@ fn surfaceTestPlan() PaintPlan {
         .footer_clean_allowed = true,
         .synchronized_update = true,
         .cursor_target = .{ .row = 6, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
@@ -350,19 +286,6 @@ test "footer invalidation wrappers skip stale rows and record visible ranges" {
     try appendVisibleFooterInvalidation(&plan, .reserved_gap_clear, 5, 6, true);
     try std.testing.expect(surfaceHasInvalidation(plan.invalidation, .reserved_gap_clear, 5, 6));
     try std.testing.expectError(error.InvalidFooterInvalidationGeometry, appendVisibleFooterInvalidation(&plan, .reserved_gap_clear, 0, 6, true));
-
-    var shell = TranscriptRuntime{};
-    defer shell.deinit(std.testing.allocator);
-
-    try recordVisibleExternalClearInvalidation(&shell, 9, 6);
-    try std.testing.expect(shell.render_requests.pendingInvalidations().isEmpty());
-    try std.testing.expectError(error.InvalidFooterInvalidationGeometry, recordVisibleExternalClearInvalidation(&shell, 5, 0));
-
-    try recordVisibleExternalClearInvalidation(&shell, 5, 6);
-    var merged_plan = surfaceTestPlan();
-    mergeAttemptInvalidations(shell.render_requests.pendingInvalidations(), &merged_plan);
-    try merged_plan.validate();
-    try std.testing.expect(surfaceHasInvalidation(merged_plan.invalidation, .external_clear, 5, 6));
 }
 
 test "footer clear below a compact frame defers to owned band invalidation" {
@@ -370,8 +293,6 @@ test "footer clear below a compact frame defers to owned band invalidation" {
     plan.layout.content_bottom = 1;
     plan.layout.divider_top_row = 2;
     plan.layout.input_row = 3;
-    plan.layout.divider_bottom_row = 4;
-    plan.layout.hint_row = 5;
     plan.viewport = .{
         .top_row = 1,
         .bottom_row = 1,
@@ -518,83 +439,6 @@ test "reserved gap invalidation collapses instead of dropping when the plan is f
     );
 }
 
-test "footer shape invalidates when only composer top chrome changes" {
-    var shell = TranscriptRuntime{
-        .layout = .{
-            .rows = 24,
-            .cols = 80,
-            .content_bottom = 20,
-            .divider_top_row = 21,
-            .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
-        },
-        .cursor_row = 7,
-        .cursor_col = 1,
-        .extra_input_rows = 0,
-        .footer_reserved_base_rows = 3,
-    };
-    defer shell.deinit(std.testing.allocator);
-    shell.footer_viewport.has_frame = true;
-    shell.footer_viewport.geometry.top = 21;
-
-    const update: FooterExtraUpdate = .{
-        .footer_extra = 0,
-        .footer_reserved_base_rows = 2,
-        .input_extra = 0,
-        .banner_active = false,
-        .picker_rows = 0,
-        .show_picker = false,
-    };
-
-    const invalidation = (try frameFooterExtraInvalidation(&shell, update)).?;
-    try std.testing.expectEqual(paint_plan.FrameInvalidationReason.reserved_gap_clear, invalidation.reason);
-    try std.testing.expectEqual(@as(u16, 21), invalidation.top);
-    try std.testing.expectEqual(@as(u16, 24), invalidation.bottom);
-
-    var force_redraw = false;
-    try std.testing.expect(applyFrameFooterExtraUpdate(&shell, &force_redraw, update));
-    try std.testing.expectEqual(@as(u16, 0), shell.extra_input_rows);
-    try std.testing.expectEqual(@as(u16, 2), shell.footer_reserved_base_rows);
-    try std.testing.expect(shell.footer_viewport.externally_invalidated);
-    try std.testing.expect(force_redraw);
-}
-
-test "footer picker collapse destructively clears the previous footer band" {
-    var shell = TranscriptRuntime{
-        .layout = .{
-            .rows = 24,
-            .cols = 80,
-            .content_bottom = 11,
-            .divider_top_row = 12,
-            .input_row = 13,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
-        },
-        .cursor_row = 7,
-        .cursor_col = 1,
-        .extra_input_rows = 9,
-        .footer_reserved_base_rows = 2,
-    };
-    defer shell.deinit(std.testing.allocator);
-    shell.footer_viewport.has_frame = true;
-    shell.footer_viewport.geometry.top = 12;
-
-    const update: FooterExtraUpdate = .{
-        .footer_extra = 0,
-        .footer_reserved_base_rows = 2,
-        .input_extra = 0,
-        .banner_active = false,
-        .picker_rows = 0,
-        .show_picker = false,
-    };
-
-    const invalidation = (try frameFooterExtraInvalidation(&shell, update)).?;
-    try std.testing.expectEqual(paint_plan.FrameInvalidationReason.external_clear, invalidation.reason);
-    try std.testing.expectEqual(@as(u16, 12), invalidation.top);
-    try std.testing.expectEqual(@as(u16, 24), invalidation.bottom);
-}
-
 test "candidate invalidations match final footer invalidations" {
     var shell = TranscriptRuntime{
         .layout = surfaceTestPlan().layout,
@@ -652,8 +496,6 @@ test "measured footer picker collapse destructively clears the previous footer b
             .content_bottom = 11,
             .divider_top_row = 12,
             .input_row = 13,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
         .cursor_row = 7,
         .cursor_col = 1,
@@ -706,8 +548,6 @@ test "footer extra invalidation top prefers committed footer geometry" {
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
         .cursor_row = 7,
         .cursor_col = 1,

@@ -1,4 +1,5 @@
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
@@ -16,7 +17,7 @@ const Allocator = std.mem.Allocator;
 const IpAddress = std.Io.net.IpAddress;
 const posix = std.posix;
 
-pub const max_body_bytes: usize = 10 * 1024 * 1024;
+const max_body_bytes: usize = 10 * 1024 * 1024;
 const max_redirect_hops: usize = 10;
 const default_hop_timeout_ms: i64 = 60 * 1000;
 const max_header_bytes: usize = 64 * 1024;
@@ -373,13 +374,13 @@ fn cloneUrl(alloc: Allocator, source: url_policy.ValidatedUrl) !url_policy.Valid
 fn hostHeader(alloc: Allocator, target: url_policy.ValidatedUrl) ![]u8 {
     const host = try hostForHeader(alloc, target.canonical_host);
     defer alloc.free(host);
-    if (target.explicit_port) |port| return alloc.print("{s}:{d}", .{ host, port });
+    if (target.explicit_port) |port| return fmt_rt.allocPrint(alloc, "{s}:{d}", .{ host, port });
     return alloc.dupe(u8, host);
 }
 
 fn hostForHeader(alloc: Allocator, canonical_host: []const u8) ![]u8 {
     if (std.mem.findScalar(u8, canonical_host, ':') == null) return alloc.dupe(u8, canonical_host);
-    return alloc.print("[{s}]", .{canonical_host});
+    return fmt_rt.allocPrint(alloc, "[{s}]", .{canonical_host});
 }
 
 fn isRedirectStatus(status: std.http.Status) bool {
@@ -803,7 +804,8 @@ fn fetchTls(alloc: Allocator, fd: posix.fd_t, target: PinnedTarget, options: Fet
 
 fn writeRequest(writer: *std.Io.Writer, target: PinnedTarget, options: FetchOptions) !void {
     try checkControl(options);
-    try writer.print(
+    try fmt_rt.print(
+        writer,
         "GET {s} HTTP/1.1\r\n" ++
             "Host: {s}\r\n" ++
             "User-Agent: fx (web_fetch; +https://github.com/vercel-labs/fx)\r\n" ++
@@ -941,7 +943,6 @@ fn readSome(reader: *std.Io.Reader, scratch: []u8, options: FetchOptions) !usize
 }
 
 const ParsedHead = struct {
-    version: HttpVersion,
     status: std.http.Status,
     framing: BodyFraming,
     location: ?[]u8 = null,
@@ -954,7 +955,6 @@ const ParsedHead = struct {
         if (self.content_encoding) |encoding| alloc.free(encoding);
         if (self.content_type) |mime| alloc.free(mime);
         self.* = .{
-            .version = .http_1_1,
             .status = .ok,
             .framing = .close_delimited,
         };
@@ -1055,7 +1055,6 @@ fn parseHead(alloc: Allocator, header: []const u8) !ParsedHead {
     const status = try parseStatusLine(status_line);
 
     var parsed: ParsedHead = .{
-        .version = status.version,
         .status = status.status,
         .framing = .close_delimited,
     };
@@ -1622,16 +1621,16 @@ fn closeFd(fd: posix.fd_t) void {
 fn traceFailure(stage: FailureStage, err: anyerror) void {
     debug_trace.logf(
         "tool",
-        "web_fetch transport failed stage={s} err={s}",
-        .{ @tagName(stage), @errorName(err) },
+        "web_fetch transport failed stage={s} err={t}",
+        .{ @tagName(stage), err },
     );
 }
 
 fn traceDialFailure(attempt_index: usize, attempt_count: usize, err: anyerror) void {
     debug_trace.logf(
         "tool",
-        "web_fetch dial failed stage=connect attempt={d}/{d} err={s}",
-        .{ attempt_index + 1, attempt_count, @errorName(err) },
+        "web_fetch dial failed stage=connect attempt={d}/{d} err={t}",
+        .{ attempt_index + 1, attempt_count, err },
     );
 }
 
@@ -1809,7 +1808,7 @@ const default_read_syscall: ReadSyscall = .{
     .read_fn = readDefault,
 };
 
-fn classifyReadErrno(err: posix.E) SyscallErrorAction {
+fn classifyErrno(err: posix.E, fallback: anyerror) SyscallErrorAction {
     return switch (err) {
         .AGAIN, .INTR => .retry,
         .CONNRESET => .{ .failure = error.ConnectionResetByPeer },
@@ -1821,24 +1820,16 @@ fn classifyReadErrno(err: posix.E) SyscallErrorAction {
         .BADF => .{ .failure = error.InvalidDescriptor },
         .CANCELED => .{ .failure = error.Canceled },
         .TIMEDOUT => .{ .failure = error.Timeout },
-        else => .{ .failure = error.ReadFailed },
+        else => .{ .failure = fallback },
     };
 }
 
+fn classifyReadErrno(err: posix.E) SyscallErrorAction {
+    return classifyErrno(err, error.ReadFailed);
+}
+
 fn classifyWriteErrno(err: posix.E) SyscallErrorAction {
-    return switch (err) {
-        .AGAIN, .INTR => .retry,
-        .CONNRESET => .{ .failure = error.ConnectionResetByPeer },
-        .PIPE => .{ .failure = error.BrokenPipe },
-        .NOTCONN => .{ .failure = error.SocketUnconnected },
-        .NETDOWN => .{ .failure = error.NetworkDown },
-        .NOBUFS, .NOMEM => .{ .failure = error.SystemResources },
-        .IO => .{ .failure = error.InputOutput },
-        .BADF => .{ .failure = error.InvalidDescriptor },
-        .CANCELED => .{ .failure = error.Canceled },
-        .TIMEDOUT => .{ .failure = error.Timeout },
-        else => .{ .failure = error.WriteFailed },
-    };
+    return classifyErrno(err, error.WriteFailed);
 }
 
 fn rawRead(fd: posix.fd_t, buf: []u8, options: FetchOptions) !usize {

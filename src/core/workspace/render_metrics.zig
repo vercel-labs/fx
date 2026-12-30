@@ -1,5 +1,6 @@
 //! Bounded, always-on renderer breadcrumbs for the user-initiated /trace report.
 //! Callers supply internal state and counters, never transcript or input payloads.
+const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 
@@ -81,7 +82,8 @@ pub fn snapshot(out: []Event) usize {
     return ring.snapshot(out);
 }
 
-pub fn reset() void {
+pub fn resetForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
@@ -107,8 +109,8 @@ test "render diagnostic ring retains the newest events in order" {
 }
 
 test "render diagnostics are bounded and reset without enabling file tracing" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     record(.source_rewrite, "view={d} history={d}", .{ 20, 17 });
     const oversized: [max_detail_bytes + 10]u8 = @splat('x');
     record(.transition, "{s}", .{oversized});
@@ -118,7 +120,7 @@ test "render diagnostics are bounded and reset without enabling file tracing" {
     try std.testing.expect(!events[0].truncated);
     try std.testing.expect(events[1].truncated);
     try std.testing.expect(events[1].detail_len <= max_detail_bytes);
-    reset();
+    resetForTest();
     try std.testing.expectEqual(@as(usize, 0), snapshot(&events));
     record(.reset, "terminal_reset", .{});
     try std.testing.expectEqual(@as(usize, 1), snapshot(&events));
@@ -126,8 +128,8 @@ test "render diagnostics are bounded and reset without enabling file tracing" {
 }
 
 test "render diagnostics keep the frame_error line for the crash report" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
     record(.commit, "frame_error err={s} reasons={s} pending_reasons={d}", .{ "TestPreparationFailure", "footer", 2 });
     var events: [1]Event = undefined;
     try std.testing.expectEqual(@as(usize, 1), snapshot(&events));

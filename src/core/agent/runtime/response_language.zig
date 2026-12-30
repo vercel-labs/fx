@@ -15,7 +15,7 @@ const minimum_clause_words: usize = 3;
 pub const probe_limit_bytes: usize = 4096;
 
 pub const Script = language_script.Script;
-pub const Evidence = language_script.Profile;
+const Evidence = language_script.Profile;
 
 pub const Decision = enum {
     accept,
@@ -30,7 +30,6 @@ const DecisionInput = struct {
     candidate: Evidence,
     correction_attempted: bool = false,
     has_tool_calls: bool = false,
-    cancelled: bool = false,
 };
 
 /// The script of a reply, or no script when the text is not clearly in one.
@@ -87,7 +86,6 @@ pub noinline fn infer_expectation(prompt: []const u8) ?Script {
 }
 
 pub fn decide(input: DecisionInput) Decision {
-    if (input.cancelled) return .undecidable;
     const expected = input.expected orelse return .undecidable;
     const actual = input.candidate.script orelse return .undecidable;
     if (actual == expected) return .accept;
@@ -750,11 +748,6 @@ test "response language decision is pure conservative and bounded" {
         .expected = expected,
         .candidate = mismatching,
         .has_tool_calls = true,
-    }));
-    try std.testing.expectEqual(Decision.undecidable, decide(.{
-        .expected = expected,
-        .candidate = mismatching,
-        .cancelled = true,
     }));
     try std.testing.expectEqual(Decision.undecidable, decide(.{
         .expected = expected,

@@ -11,10 +11,11 @@ const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
 const io_mod = @import("../../core/shared/io.zig");
+const hold_marker = @import("../../core/shared/hold_marker.zig");
 
 const release_env_key = "FX_TEST_HISTORY_FILL_RELEASE";
 const isolated_gateway_env_key = "FX_TEST_GATEWAY_CHAT_URL";
-const max_hold_ms: i64 = 60_000;
+const max_hold_ms: i64 = hold_marker.max_hold_ms;
 
 pub const ReleaseReason = enum {
     release_file,
@@ -24,29 +25,21 @@ pub const ReleaseReason = enum {
 
 /// Per-screen non-blocking gate for resumed-history catch-up slices.
 pub const Hold = struct {
-    state: State = .uninitialized,
-    deadline_ms: i64 = 0,
-    traced: bool = false,
-
-    const State = enum {
-        uninitialized,
-        disabled,
-        active,
-    };
+    inner: hold_marker.ReleaseHold = .{},
 
     /// Resolves env opt-in once at viewport init without filesystem I/O when
     /// unset.
     pub fn armFromEnv(self: *Hold) void {
         if (comptime build_options.libfx or builtin.is_test) {
-            self.state = .disabled;
+            self.inner.state = .disabled;
             return;
         }
-        if (self.state != .uninitialized) return;
+        if (self.inner.state != .uninitialized) return;
         _ = self.shouldHoldWith(
             io_mod.getenvAbsolutePath(release_env_key),
             hasIsolatedTestGateway(),
             io_mod.milliTimestamp(),
-            pathExists,
+            hold_marker.pathExists,
         );
     }
 
@@ -54,15 +47,13 @@ pub const Hold = struct {
     /// unreleased.
     pub fn isHeld(self: *const Hold) bool {
         if (comptime build_options.libfx or builtin.is_test) return false;
-        return self.state == .active;
+        return self.inner.state == .active;
     }
 
     /// Returns true once per active hold so callers trace entering the hold
     /// without emitting a duplicate trace line on every frame while held.
     pub fn claimHoldTrace(self: *Hold) bool {
-        if (self.state != .active or self.traced) return false;
-        self.traced = true;
-        return true;
+        return self.inner.claimHoldTrace();
     }
 
     /// Checks whether an active hold has just been released (by the release
@@ -71,21 +62,21 @@ pub const Hold = struct {
     /// and request the next catch-up frame.
     pub fn pollReleased(self: *Hold) ?ReleaseReason {
         if (comptime build_options.libfx or builtin.is_test) return null;
-        if (self.state == .uninitialized) self.armFromEnv();
-        if (self.state != .active) return null;
+        if (self.inner.state == .uninitialized) self.armFromEnv();
+        if (self.inner.state != .active) return null;
         return self.pollReleasedWith(
             io_mod.getenvAbsolutePath(release_env_key),
             hasIsolatedTestGateway(),
             io_mod.milliTimestamp(),
-            pathExists,
+            hold_marker.pathExists,
         );
     }
 
     /// Permanently disables this hold (for example, on interactive exit).
     /// Returns true once if an active hold was released.
     pub fn release(self: *Hold) bool {
-        const was_active = self.state == .active;
-        self.state = .disabled;
+        const was_active = self.inner.state == .active;
+        self.inner.state = .disabled;
         return was_active;
     }
 
@@ -96,23 +87,7 @@ pub const Hold = struct {
         now_ms: i64,
         existsFn: *const fn ([]const u8) bool,
     ) bool {
-        if (self.state == .disabled) return false;
-        const path = if (has_test_gateway) release_path orelse {
-            self.state = .disabled;
-            return false;
-        } else {
-            self.state = .disabled;
-            return false;
-        };
-        if (self.state == .uninitialized) {
-            self.state = .active;
-            self.deadline_ms = now_ms + max_hold_ms;
-        }
-        if (now_ms >= self.deadline_ms or existsFn(path)) {
-            self.state = .disabled;
-            return false;
-        }
-        return true;
+        return self.inner.shouldHoldWith(release_path, has_test_gateway, now_ms, existsFn);
     }
 
     fn pollReleasedWith(
@@ -122,20 +97,20 @@ pub const Hold = struct {
         now_ms: i64,
         existsFn: *const fn ([]const u8) bool,
     ) ?ReleaseReason {
-        if (self.state != .active) return null;
-        if (now_ms >= self.deadline_ms) {
-            self.state = .disabled;
+        if (self.inner.state != .active) return null;
+        if (now_ms >= self.inner.deadline_ms) {
+            self.inner.state = .disabled;
             return .timeout;
         }
         const path = if (has_test_gateway) release_path orelse {
-            self.state = .disabled;
+            self.inner.state = .disabled;
             return .release_file;
         } else {
-            self.state = .disabled;
+            self.inner.state = .disabled;
             return .release_file;
         };
         if (existsFn(path)) {
-            self.state = .disabled;
+            self.inner.state = .disabled;
             return .release_file;
         }
         return null;
@@ -145,11 +120,6 @@ pub const Hold = struct {
 fn hasIsolatedTestGateway() bool {
     const url = io_mod.getenv(isolated_gateway_env_key) orelse return false;
     return url.len > 0;
-}
-
-fn pathExists(path: []const u8) bool {
-    std.Io.Dir.accessAbsolute(io_mod.getIo(), path, .{}) catch return false;
-    return true;
 }
 
 test "a test build never reads environment or holds history fill" {

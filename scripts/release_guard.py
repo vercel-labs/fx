@@ -35,10 +35,14 @@ REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 DEFAULT_CORPUS = distributed.DEFAULT_CORPUS
 DEFAULT_VERSION_FILE = REPO_ROOT / "src" / "version.zig"
 DEFAULT_BINARY_RATCHET = REPO_ROOT / "scripts" / "release-binary-ratchet.json"
+DEFAULT_SPLIT_OPT_BASELINE = REPO_ROOT / "scripts" / "split_opt_artifact_baseline.json"
+DEFAULT_BINARY_CEILINGS = REPO_ROOT / "scripts" / "binary-size-ceilings.json"
 
 PGSO_TARGETS = ("aarch64-linux", "x86_64-linux", "aarch64-macos")
+SPLIT_OPT_TARGETS = ("aarch64-linux", "x86_64-linux", "aarch64-macos")
 ALL_RELEASE_TARGETS = (*PGSO_TARGETS, "x86_64-macos")
-RELEASE_MODES = ("full", "fast")
+PGSO_RELEASE_MODES = ("full", "fast")
+RELEASE_MODES = ("full", "fast", "split-opt")
 FAST_INTERACTIVE_WORKLOADS = qualify.INTERACTIVE_WORKLOADS
 FAST_REQUIRED_EVIDENCE = (
     "identity",
@@ -85,6 +89,7 @@ MACOS_PRE_SIGN_RATCHET_MARGIN_BYTES = 16 * 1024
 
 _HEX64 = re.compile(r"^[0-9a-f]{64}$")
 _HEX40 = re.compile(r"^[0-9a-f]{40}$")
+_HEX_LOWER = re.compile(r"^[0-9a-f]+$")
 _SEMVER = re.compile(r"^v?((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))$")
 _VERSION_ZIG = re.compile(r'^pub const version = "((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*))";', re.MULTILINE)
 _SHA256_LINE = re.compile(r"^([0-9a-fA-F]{64}) [ *](.+)$")
@@ -165,8 +170,32 @@ def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _path_present(path: pathlib.Path) -> bool:
+    try:
+        path.stat()
+    except (FileNotFoundError, NotADirectoryError, ValueError):
+        return False
+    return True
+
+
+def _path_is_file(path: pathlib.Path) -> bool:
+    return _path_present(path) and path.is_file()
+
+
+def _path_is_dir(path: pathlib.Path) -> bool:
+    return _path_present(path) and path.is_dir()
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _load_json(path: pathlib.Path, label: str) -> dict[str, object]:
-    if not model.checked_is_file(path):
+    if not _path_is_file(path):
         raise ReleaseGuardError(f"{label} does not exist: {path}")
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
@@ -177,7 +206,13 @@ def _load_json(path: pathlib.Path, label: str) -> dict[str, object]:
     return payload
 
 
-def check_binary_format(data: bytes, target: str, label: str) -> list[str]:
+def check_binary_format(
+    data: bytes,
+    target: str,
+    label: str,
+    *,
+    check_markers: bool = True,
+) -> list[str]:
     """Check executable header, CPU architecture, profile sections, and stable markers."""
     errors: list[str] = []
     if not data:
@@ -190,9 +225,10 @@ def check_binary_format(data: bytes, target: str, label: str) -> list[str]:
     else:
         errors.append(f"{label}: unsupported target {target!r}")
 
-    markers = [marker.decode("ascii", errors="replace") for marker in check_stable.MARKERS if marker in data]
-    if markers:
-        errors.append(f"{label}: contains experimental markers: {', '.join(markers)}")
+    if check_markers:
+        markers = [marker.decode("ascii", errors="replace") for marker in check_stable.MARKERS if marker in data]
+        if markers:
+            errors.append(f"{label}: contains experimental markers: {', '.join(markers)}")
     return errors
 
 
@@ -1003,7 +1039,7 @@ def verify_manifest(
     corpus_path: pathlib.Path | None = DEFAULT_CORPUS,
 ) -> tuple[str | None, int | None, list[str]]:
     """Validate a PGSO manifest and return (candidate_sha256, size_bytes, errors)."""
-    if mode not in RELEASE_MODES:
+    if mode not in PGSO_RELEASE_MODES:
         return None, None, [f"{label}: unsupported release mode {mode!r}"]
     errors: list[str] = []
     if target not in PGSO_TARGETS:
@@ -1152,6 +1188,523 @@ def verify_manifest(
     return cand_sha, cand_size, errors
 
 
+def _load_split_opt_baseline_limit(
+    baseline_path: pathlib.Path,
+    target: str,
+) -> tuple[int | None, list[str]]:
+    try:
+        doc = _load_json(baseline_path, "split-opt artifact baseline")
+    except ReleaseGuardError as error:
+        return None, [str(error)]
+    entry = doc.get(target)
+    if not isinstance(entry, dict):
+        return None, [f"{target}: missing from split-opt artifact baseline {baseline_path}"]
+    limit = entry.get("max_binary_bytes")
+    if type(limit) is not int or limit <= 0:
+        return None, [
+            f"{target}: split-opt artifact baseline max_binary_bytes must be a positive integer, got {limit!r}"
+        ]
+    return limit, []
+
+
+def _load_binary_ceiling(
+    ceilings_path: pathlib.Path,
+    target: str,
+) -> tuple[int | None, list[str]]:
+    if not _path_is_file(ceilings_path):
+        return None, []
+    try:
+        doc = _load_json(ceilings_path, "binary size ceilings")
+    except ReleaseGuardError as error:
+        return None, [str(error)]
+    if target not in doc:
+        return None, []
+    entry = doc[target]
+    limit = entry.get("bytes") if isinstance(entry, dict) else None
+    if type(limit) is not int or limit <= 0:
+        return None, [f"{target}: binary size ceiling bytes must be a positive integer, got {limit!r}"]
+    return limit, []
+
+
+def _verify_split_opt_summary(
+    summary: Mapping[str, object],
+    *,
+    target: str,
+    commit_sha: str | None,
+    version: str | None,
+    label: str,
+) -> tuple[str | None, int | None, str | None, str | None, list[str]]:
+    """Validate an enriched split-opt summary.json object."""
+    errors: list[str] = []
+    if summary.get("artifact") != "fx":
+        errors.append(f"{label}: summary artifact is {summary.get('artifact')!r}, expected 'fx'")
+    if summary.get("target") != target:
+        errors.append(f"{label}: summary target is {summary.get('target')!r}, expected {target!r}")
+    if summary.get("optimize") != "ReleaseSafe":
+        errors.append(f"{label}: summary optimize is {summary.get('optimize')!r}, expected 'ReleaseSafe'")
+    if summary.get("skip_link") is not False:
+        errors.append(f"{label}: summary skip_link is {summary.get('skip_link')!r}, expected false")
+
+    source_sha = summary.get("source_sha")
+    if not isinstance(source_sha, str) or _HEX40.fullmatch(source_sha) is None:
+        errors.append(f"{label}: summary source_sha must be 40 lowercase hex chars, got {source_sha!r}")
+    elif commit_sha is not None and source_sha != commit_sha:
+        errors.append(f"{label}: summary source_sha {source_sha!r} != expected commit {commit_sha!r}")
+
+    app_version = summary.get("app_version")
+    if not isinstance(app_version, str) or not app_version:
+        errors.append(f"{label}: summary app_version must be a non-empty string, got {app_version!r}")
+    elif version is not None and app_version != version:
+        errors.append(f"{label}: summary app_version {app_version!r} != expected {version!r}")
+
+    if "git_commit" in summary and summary["git_commit"] is not None:
+        git_commit = summary["git_commit"]
+        valid_hex = (
+            isinstance(git_commit, str)
+            and _HEX_LOWER.fullmatch(git_commit) is not None
+            and 7 <= len(git_commit) <= 40
+        )
+        matches_commit = commit_sha is None or (valid_hex and commit_sha.startswith(git_commit))
+        if not valid_hex or not matches_commit:
+            expected_desc = commit_sha if commit_sha is not None else "expected commit"
+            errors.append(
+                f"{label}: summary git_commit {git_commit!r} must be a lowercase hex commit "
+                f"(length >= 7) matching {expected_desc!r}"
+            )
+
+    raw_zig = summary.get("zig_version")
+    zig_version: str | None = None
+    if not isinstance(raw_zig, str) or not raw_zig.strip():
+        errors.append(f"{label}: summary zig_version must be a non-empty string, got {raw_zig!r}")
+    else:
+        zig_version = raw_zig
+
+    raw_llvm = summary.get("llvm_version")
+    llvm_version: str | None = None
+    if not isinstance(raw_llvm, str) or not raw_llvm.strip():
+        errors.append(f"{label}: summary llvm_version must be a non-empty string, got {raw_llvm!r}")
+    else:
+        llvm_version = raw_llvm
+
+    raw_sha = summary.get("output_sha256")
+    output_sha: str | None = None
+    if not isinstance(raw_sha, str) or _HEX64.fullmatch(raw_sha) is None:
+        errors.append(f"{label}: summary output_sha256 must be 64 lowercase hex chars, got {raw_sha!r}")
+    else:
+        output_sha = raw_sha
+
+    sizes = summary.get("sizes_bytes")
+    output_size: int | None = None
+    if not isinstance(sizes, dict):
+        errors.append(f"{label}: summary sizes_bytes must be a JSON object")
+    else:
+        raw_size = sizes.get("output_binary")
+        if type(raw_size) is not int or raw_size <= 0:
+            errors.append(f"{label}: summary sizes_bytes.output_binary must be a positive integer, got {raw_size!r}")
+        else:
+            output_size = raw_size
+
+    return output_sha, output_size, zig_version, llvm_version, errors
+
+
+def _resolve_split_opt_summary_path(
+    manifests_dir: pathlib.Path,
+    target: str,
+) -> tuple[pathlib.Path | None, list[str]]:
+    candidates = (
+        manifests_dir / target / "summary.json",
+        manifests_dir / f"{target}.summary.json",
+        manifests_dir / f"fx-{target}.summary.json",
+    )
+    found = [path for path in candidates if _path_is_file(path)]
+    if len(found) == 1:
+        return found[0], []
+    if len(found) > 1:
+        names = ", ".join(str(path) for path in found)
+        return None, [f"{target}: ambiguous split-opt summary files: {names}"]
+    return None, [f"{target}: missing split-opt summary at {candidates[0]}"]
+
+
+def _verify_signed_macos_split_opt(
+    *,
+    data: bytes,
+    target: str,
+    label: str,
+    reported_sha: str | None,
+    reported_size: int | None,
+    actual_sha: str,
+    actual_size: int,
+    proofs_dir: pathlib.Path | None,
+    actual_archive_sha: str | None,
+) -> list[str]:
+    errors = check_macos_developer_id_signature(data, target, label)
+    if reported_sha is not None and actual_sha == reported_sha:
+        errors.append(
+            f"{target}: fx SHA-256 equals pre-sign split-opt candidate {reported_sha}; binary was not signed"
+        )
+    if reported_size is not None:
+        min_signed = reported_size - MACOS_SIGN_MAX_SHRINK_BYTES
+        max_signed = reported_size + MACOS_SIGN_MAX_GROWTH_BYTES
+        if not (min_signed <= actual_size <= max_signed):
+            errors.append(
+                f"{target}: signed fx size {actual_size} B is outside expected signing range "
+                f"[{min_signed}, {max_signed}] for pre-sign split-opt candidate {reported_size} B"
+            )
+    if proofs_dir is not None:
+        errors.extend(
+            _verify_macos_signing_proof(
+                proof_path=proofs_dir / TARGET_TO_PROOF[target],
+                target=target,
+                expected_pre_sign_sha=reported_sha,
+                expected_pre_sign_size=reported_size,
+                actual_fx_sha=actual_sha,
+                actual_fx_size=actual_size,
+                actual_archive_sha=actual_archive_sha,
+            )
+        )
+    return errors
+
+
+def check_split_opt_candidate(
+    summary_path: pathlib.Path,
+    binary_path: pathlib.Path,
+    target: str,
+    commit_sha: str,
+    version: str,
+    *,
+    baseline_path: pathlib.Path = DEFAULT_SPLIT_OPT_BASELINE,
+    check_baseline: bool = True,
+    expected_sha256: str | None = None,
+    check_markers: bool = True,
+) -> dict[str, object]:
+    """Verify one split-opt candidate binary against its enriched summary.json."""
+    errors: list[str] = []
+    commit: str | None = None
+    try:
+        commit = require_commit_sha(commit_sha)
+    except ReleaseGuardError as error:
+        errors.append(str(error))
+
+    semver: str | None = None
+    try:
+        semver = normalize_version(version)
+    except ReleaseGuardError as error:
+        errors.append(str(error))
+
+    exp_sha: str | None = None
+    if expected_sha256 is not None:
+        try:
+            exp_sha = require_sha256(expected_sha256, "expected SHA-256")
+        except ReleaseGuardError as error:
+            errors.append(str(error))
+
+    valid_target = target in SPLIT_OPT_TARGETS
+    if not valid_target:
+        errors.append(f"unsupported split-opt target {target!r}")
+
+    reported_sha: str | None = None
+    reported_size: int | None = None
+    zig_version: str | None = None
+    llvm_version: str | None = None
+    try:
+        summary = _load_json(summary_path, f"{target} split-opt summary")
+    except ReleaseGuardError as error:
+        errors.append(str(error))
+    else:
+        reported_sha, reported_size, zig_version, llvm_version, summary_errors = _verify_split_opt_summary(
+            summary,
+            target=target,
+            commit_sha=commit,
+            version=semver,
+            label=target,
+        )
+        errors.extend(summary_errors)
+
+    actual_sha: str | None = None
+    actual_size: int | None = None
+    if not _path_is_file(binary_path):
+        if _path_present(binary_path):
+            errors.append(f"{target}: binary is not a regular file: {binary_path}")
+        else:
+            errors.append(f"{target}: binary does not exist: {binary_path}")
+    else:
+        try:
+            data = binary_path.read_bytes()
+        except OSError as error:
+            errors.append(f"{target}: could not read binary {binary_path}: {error}")
+        else:
+            actual_size = len(data)
+            if actual_size == 0:
+                errors.append(f"{target}: binary is empty: {binary_path}")
+            else:
+                actual_sha = _sha256_bytes(data)
+                if reported_sha is not None and actual_sha != reported_sha:
+                    errors.append(f"{target}: binary SHA-256 {actual_sha} != summary output_sha256 {reported_sha}")
+                if exp_sha is not None and actual_sha != exp_sha:
+                    errors.append(f"{target}: binary SHA-256 {actual_sha} != expected {exp_sha}")
+                if reported_size is not None and actual_size != reported_size:
+                    errors.append(
+                        f"{target}: binary size {actual_size} B != summary sizes_bytes.output_binary {reported_size} B"
+                    )
+                if valid_target:
+                    errors.extend(check_binary_format(data, target, target, check_markers=check_markers))
+
+    max_binary_bytes: int | None = None
+    if check_baseline and valid_target:
+        max_binary_bytes, baseline_errors = _load_split_opt_baseline_limit(baseline_path, target)
+        errors.extend(baseline_errors)
+        if max_binary_bytes is not None and actual_size is not None and actual_size > max_binary_bytes:
+            over = actual_size - max_binary_bytes
+            errors.append(
+                f"{target}: binary size {actual_size} B exceeds split-opt baseline "
+                f"max_binary_bytes {max_binary_bytes} B (+{over} B)"
+            )
+
+    if errors:
+        raise ReleaseGuardError("; ".join(errors))
+
+    result: dict[str, object] = {
+        "status": "passed",
+        "mode": "split-opt",
+        "target": target,
+        "commit_sha": commit,
+        "version": semver,
+        "size_bytes": actual_size,
+        "sha256": actual_sha,
+        "zig_version": zig_version,
+        "llvm_version": llvm_version,
+    }
+    if check_baseline and max_binary_bytes is not None and actual_size is not None:
+        result["max_binary_bytes"] = max_binary_bytes
+        result["headroom_bytes"] = max_binary_bytes - actual_size
+    return result
+
+
+def check_split_opt_release(
+    artifacts_dir: pathlib.Path,
+    commit_sha: str,
+    version: str,
+    *,
+    baseline_path: pathlib.Path = DEFAULT_SPLIT_OPT_BASELINE,
+    check_baseline: bool = True,
+    unsigned_macos: bool = False,
+    proofs_dir: pathlib.Path | None = None,
+    ceilings_path: pathlib.Path | None = DEFAULT_BINARY_CEILINGS,
+    check_markers: bool = True,
+) -> dict[str, object]:
+    """Verify raw split-opt release artifacts across all four release targets."""
+    commit = require_commit_sha(commit_sha)
+    semver = normalize_version(version)
+    if not _path_is_dir(artifacts_dir):
+        raise ReleaseGuardError(f"artifacts directory does not exist: {artifacts_dir}")
+
+    errors: list[str] = []
+    targets_summary: dict[str, dict[str, object]] = {}
+
+    for target in SPLIT_OPT_TARGETS:
+        target_dir = artifacts_dir / target
+        binary_path = target_dir / "fx"
+        summary_path = target_dir / "summary.json"
+        sha_path = target_dir / "fx.sha256"
+
+        sidecar_sha: str | None = None
+        if _path_is_file(binary_path):
+            sidecar_sha, sha_errors = _verify_sha256_file(
+                binary_path, sha_path, kind="binary", label=f"{target}/fx"
+            )
+            errors.extend(sha_errors)
+        elif not _path_is_file(sha_path):
+            errors.append(f"{target}/fx: missing checksum file {sha_path.name}")
+
+        if target != "aarch64-macos" or unsigned_macos:
+            try:
+                cand_result = check_split_opt_candidate(
+                    summary_path=summary_path,
+                    binary_path=binary_path,
+                    target=target,
+                    commit_sha=commit,
+                    version=semver,
+                    baseline_path=baseline_path,
+                    check_baseline=check_baseline,
+                    expected_sha256=sidecar_sha,
+                    check_markers=check_markers,
+                )
+            except ReleaseGuardError as error:
+                errors.append(str(error))
+            else:
+                targets_summary[target] = cand_result
+            continue
+
+        # Signed aarch64-macos verification.
+        reported_sha: str | None = None
+        reported_size: int | None = None
+        zig_version: str | None = None
+        llvm_version: str | None = None
+        target_errors: list[str] = []
+        try:
+            summary = _load_json(summary_path, f"{target} split-opt summary")
+        except ReleaseGuardError as error:
+            target_errors.append(str(error))
+        else:
+            reported_sha, reported_size, zig_version, llvm_version, summary_errors = _verify_split_opt_summary(
+                summary,
+                target=target,
+                commit_sha=commit,
+                version=semver,
+                label=target,
+            )
+            target_errors.extend(summary_errors)
+
+        actual_sha: str | None = None
+        actual_size: int | None = None
+        if not _path_is_file(binary_path):
+            if _path_present(binary_path):
+                target_errors.append(f"{target}: binary is not a regular file: {binary_path}")
+            else:
+                target_errors.append(f"{target}: binary does not exist: {binary_path}")
+        else:
+            try:
+                data = binary_path.read_bytes()
+            except OSError as error:
+                target_errors.append(f"{target}: could not read binary {binary_path}: {error}")
+            else:
+                actual_size = len(data)
+                if actual_size == 0:
+                    target_errors.append(f"{target}: binary is empty: {binary_path}")
+                else:
+                    actual_sha = _sha256_bytes(data)
+                    if sidecar_sha is not None and actual_sha != sidecar_sha:
+                        target_errors.append(f"{target}: binary SHA-256 {actual_sha} != sidecar {sidecar_sha}")
+                    target_errors.extend(check_binary_format(data, target, target, check_markers=check_markers))
+                    target_errors.extend(
+                        _verify_signed_macos_split_opt(
+                            data=data,
+                            target=target,
+                            label=target,
+                            reported_sha=reported_sha,
+                            reported_size=reported_size,
+                            actual_sha=actual_sha,
+                            actual_size=actual_size,
+                            proofs_dir=proofs_dir,
+                            actual_archive_sha=None,
+                        )
+                    )
+
+        max_binary_bytes: int | None = None
+        if check_baseline:
+            max_binary_bytes, baseline_errors = _load_split_opt_baseline_limit(baseline_path, target)
+            target_errors.extend(baseline_errors)
+            if max_binary_bytes is not None and reported_size is not None and reported_size > max_binary_bytes:
+                over = reported_size - max_binary_bytes
+                target_errors.append(
+                    f"{target}: pre-sign binary size {reported_size} B exceeds split-opt baseline "
+                    f"max_binary_bytes {max_binary_bytes} B (+{over} B)"
+                )
+
+        if target_errors:
+            errors.extend(target_errors)
+        else:
+            mac_entry: dict[str, object] = {
+                "status": "passed",
+                "mode": "split-opt",
+                "target": target,
+                "commit_sha": commit,
+                "version": semver,
+                "size_bytes": actual_size,
+                "sha256": actual_sha,
+                "pre_sign_size_bytes": reported_size,
+                "pre_sign_sha256": reported_sha,
+                "zig_version": zig_version,
+                "llvm_version": llvm_version,
+            }
+            if check_baseline and max_binary_bytes is not None and reported_size is not None:
+                mac_entry["max_binary_bytes"] = max_binary_bytes
+                mac_entry["headroom_bytes"] = max_binary_bytes - reported_size
+            targets_summary[target] = mac_entry
+
+    # Plain x86_64-macos artifact verification.
+    intel_target = "x86_64-macos"
+    intel_dir = artifacts_dir / intel_target
+    intel_bin = intel_dir / "fx"
+    intel_sha_path = intel_dir / "fx.sha256"
+    intel_errors: list[str] = []
+    intel_sidecar_sha: str | None = None
+    if not _path_is_file(intel_bin):
+        if _path_present(intel_bin):
+            intel_errors.append(f"{intel_target}: binary is not a regular file: {intel_bin}")
+        else:
+            intel_errors.append(f"{intel_target}: binary does not exist: {intel_bin}")
+        if not _path_is_file(intel_sha_path):
+            intel_errors.append(f"{intel_target}/fx: missing checksum file {intel_sha_path.name}")
+    else:
+        intel_sidecar_sha, sha_errors = _verify_sha256_file(
+            intel_bin, intel_sha_path, kind="binary", label=f"{intel_target}/fx"
+        )
+        intel_errors.extend(sha_errors)
+        try:
+            intel_data = intel_bin.read_bytes()
+        except OSError as error:
+            intel_errors.append(f"{intel_target}: could not read binary {intel_bin}: {error}")
+        else:
+            intel_size = len(intel_data)
+            if intel_size == 0:
+                intel_errors.append(f"{intel_target}: binary is empty: {intel_bin}")
+            else:
+                intel_sha = _sha256_bytes(intel_data)
+                if intel_sidecar_sha is not None and intel_sha != intel_sidecar_sha:
+                    intel_errors.append(f"{intel_target}: binary SHA-256 {intel_sha} != sidecar {intel_sidecar_sha}")
+                intel_errors.extend(
+                    check_binary_format(intel_data, intel_target, intel_target, check_markers=check_markers)
+                )
+                if not unsigned_macos:
+                    intel_errors.extend(check_macos_developer_id_signature(intel_data, intel_target, intel_target))
+                    if proofs_dir is not None:
+                        intel_errors.extend(
+                            _verify_macos_signing_proof(
+                                proof_path=proofs_dir / TARGET_TO_PROOF[intel_target],
+                                target=intel_target,
+                                expected_pre_sign_sha=None,
+                                expected_pre_sign_size=None,
+                                actual_fx_sha=intel_sha,
+                                actual_fx_size=intel_size,
+                                actual_archive_sha=None,
+                            )
+                        )
+                ceiling_bytes: int | None = None
+                if ceilings_path is not None:
+                    ceiling_bytes, ceil_errors = _load_binary_ceiling(ceilings_path, intel_target)
+                    intel_errors.extend(ceil_errors)
+                    if ceiling_bytes is not None and intel_size > ceiling_bytes:
+                        over = intel_size - ceiling_bytes
+                        intel_errors.append(
+                            f"{intel_target}: binary size {intel_size} B exceeds ceiling {ceiling_bytes} B (+{over} B)"
+                        )
+                if not intel_errors:
+                    intel_entry: dict[str, object] = {
+                        "status": "passed",
+                        "target": intel_target,
+                        "size_bytes": intel_size,
+                        "sha256": intel_sha,
+                    }
+                    if ceiling_bytes is not None:
+                        intel_entry["ceiling_bytes"] = ceiling_bytes
+                        intel_entry["headroom_bytes"] = ceiling_bytes - intel_size
+                    targets_summary[intel_target] = intel_entry
+
+    errors.extend(intel_errors)
+
+    if errors:
+        raise ReleaseGuardError("\n".join(f"- {err}" for err in errors))
+
+    return {
+        "status": "passed",
+        "mode": "split-opt",
+        "commit_sha": commit,
+        "version": semver,
+        "targets": targets_summary,
+    }
+
+
 def check_candidate(
     *,
     manifest_path: pathlib.Path,
@@ -1161,7 +1714,19 @@ def check_candidate(
     version: str,
     corpus_path: pathlib.Path | None = DEFAULT_CORPUS,
     mode: str = "full",
+    baseline_path: pathlib.Path = DEFAULT_SPLIT_OPT_BASELINE,
+    check_baseline: bool = True,
 ) -> dict[str, object]:
+    if mode == "split-opt":
+        return check_split_opt_candidate(
+            summary_path=manifest_path,
+            binary_path=binary_path,
+            target=target,
+            commit_sha=commit_sha,
+            version=version,
+            baseline_path=baseline_path,
+            check_baseline=check_baseline,
+        )
     commit = require_commit_sha(commit_sha)
     semver = normalize_version(version)
     corpus_sha = model.read_sha256(corpus_path, "corpus manifest") if corpus_path is not None else None
@@ -1848,25 +2413,35 @@ def write_signing_proof(
     return proof
 
 
-def _verify_sha256_file(archive_path: pathlib.Path, sha_path: pathlib.Path) -> tuple[str | None, list[str]]:
-    if not model.checked_is_file(sha_path):
-        return None, [f"{archive_path.name}: missing checksum file {sha_path.name}"]
+def _verify_sha256_file(
+    archive_path: pathlib.Path,
+    sha_path: pathlib.Path,
+    *,
+    kind: str = "archive",
+    label: str | None = None,
+) -> tuple[str | None, list[str]]:
+    display_name = archive_path.name if label is None else label
+    if not _path_is_file(sha_path):
+        return None, [f"{display_name}: missing checksum file {sha_path.name}"]
     try:
         lines = [line for line in sha_path.read_text(encoding="utf-8").splitlines() if line.strip()]
     except (OSError, UnicodeDecodeError) as error:
-        return None, [f"{archive_path.name}: could not read {sha_path.name}: {error}"]
+        return None, [f"{display_name}: could not read {sha_path.name}: {error}"]
     if len(lines) != 1:
-        return None, [f"{archive_path.name}: {sha_path.name} must contain exactly one checksum line"]
+        return None, [f"{display_name}: {sha_path.name} must contain exactly one checksum line"]
     match = _SHA256_LINE.fullmatch(lines[0])
     if match is None:
-        return None, [f"{archive_path.name}: invalid checksum line in {sha_path.name}: {lines[0]!r}"]
+        return None, [f"{display_name}: invalid checksum line in {sha_path.name}: {lines[0]!r}"]
     recorded_hash = match.group(1).lower()
     recorded_name = match.group(2).strip()
     if recorded_name != archive_path.name:
-        return None, [f"{archive_path.name}: {sha_path.name} names {recorded_name!r}, expected {archive_path.name!r}"]
-    actual_hash = model.sha256_file(archive_path)
+        return None, [f"{display_name}: {sha_path.name} names {recorded_name!r}, expected {archive_path.name!r}"]
+    try:
+        actual_hash = _sha256_file(archive_path)
+    except OSError as error:
+        return None, [f"{display_name}: could not read {kind}: {error}"]
     if actual_hash != recorded_hash:
-        return None, [f"{archive_path.name}: archive SHA-256 {actual_hash} != {sha_path.name} {recorded_hash}"]
+        return None, [f"{display_name}: {kind} SHA-256 {actual_hash} != {sha_path.name} {recorded_hash}"]
     return actual_hash, []
 
 
@@ -1914,7 +2489,7 @@ def _verify_macos_signing_proof(
     actual_fx_size: int,
     actual_archive_sha: str | None,
 ) -> list[str]:
-    if not model.checked_is_file(proof_path):
+    if not _path_is_file(proof_path):
         return [f"{target}: missing signing proof {proof_path.name}"]
     try:
         proof = _load_json(proof_path, f"{target} signing proof")
@@ -1961,6 +2536,165 @@ def _verify_macos_signing_proof(
     return errors
 
 
+def _check_split_opt_release_archives(
+    *,
+    archives_dir: pathlib.Path,
+    manifests_dir: pathlib.Path,
+    commit_sha: str,
+    version: str,
+    proofs_dir: pathlib.Path | None = None,
+    intel_sha256: str | None = None,
+    binary_ratchet_path: pathlib.Path | None = DEFAULT_BINARY_RATCHET,
+    baseline_path: pathlib.Path = DEFAULT_SPLIT_OPT_BASELINE,
+    check_baseline: bool = True,
+) -> dict[str, object]:
+    commit = require_commit_sha(commit_sha)
+    semver = normalize_version(version)
+    expected_intel_sha = require_sha256(intel_sha256, "Intel SHA-256") if intel_sha256 is not None else None
+    if expected_intel_sha is not None and proofs_dir is None:
+        raise ReleaseGuardError("intel_sha256 requires proofs_dir")
+
+    if not _path_is_dir(archives_dir):
+        raise ReleaseGuardError(f"archives directory does not exist: {archives_dir}")
+    if not _path_is_dir(manifests_dir):
+        raise ReleaseGuardError(f"manifests directory does not exist: {manifests_dir}")
+
+    errors: list[str] = []
+    present_archives = sorted(p.name for p in archives_dir.glob("fx-*.tar.gz"))
+    expected_archives = sorted(ARCHIVE_TO_TARGET)
+    missing_archives = sorted(set(expected_archives) - set(present_archives))
+    extra_archives = sorted(set(present_archives) - set(expected_archives))
+    if missing_archives:
+        errors.append(f"missing release archives: {', '.join(missing_archives)}")
+    if extra_archives:
+        errors.append(f"unexpected release archives: {', '.join(extra_archives)}")
+
+    present_sha256s = sorted(p.name for p in archives_dir.glob("fx-*.tar.gz.sha256"))
+    expected_sha256s = [f"{name}.sha256" for name in expected_archives]
+    extra_sha256s = sorted(set(present_sha256s) - set(expected_sha256s))
+    if extra_sha256s:
+        errors.append(f"unexpected release checksum files: {', '.join(extra_sha256s)}")
+
+    summary: dict[str, dict[str, object]] = {}
+
+    for archive_name in expected_archives:
+        target = ARCHIVE_TO_TARGET[archive_name]
+        archive_path = archives_dir / archive_name
+        if not _path_is_file(archive_path):
+            continue
+        archive_sha, sha_errors = _verify_sha256_file(archive_path, archives_dir / f"{archive_name}.sha256")
+        errors.extend(sha_errors)
+
+        fx_bytes, tar_errors = _extract_archive_fx(archive_path)
+        errors.extend(tar_errors)
+        if fx_bytes is None:
+            continue
+
+        actual_fx_sha = _sha256_bytes(fx_bytes)
+        actual_fx_size = len(fx_bytes)
+        if binary_ratchet_path is not None:
+            try:
+                check_binary_ratchet_size(actual_fx_size, target, ratchet_path=binary_ratchet_path)
+            except ReleaseGuardError as error:
+                errors.append(str(error))
+        errors.extend(check_binary_format(fx_bytes, target, f"{archive_name} ({target})"))
+
+        if target in SPLIT_OPT_TARGETS:
+            max_binary_bytes: int | None = None
+            if check_baseline:
+                max_binary_bytes, baseline_errors = _load_split_opt_baseline_limit(baseline_path, target)
+                errors.extend(baseline_errors)
+            if target in ("aarch64-linux", "x86_64-linux") and max_binary_bytes is not None and actual_fx_size > max_binary_bytes:
+                over = actual_fx_size - max_binary_bytes
+                errors.append(
+                    f"{target}: packaged fx size {actual_fx_size} B exceeds split-opt baseline "
+                    f"max_binary_bytes {max_binary_bytes} B (+{over} B)"
+                )
+            summary_path, path_errors = _resolve_split_opt_summary_path(manifests_dir, target)
+            errors.extend(path_errors)
+            if summary_path is not None:
+                try:
+                    summary_doc = _load_json(summary_path, f"{target} split-opt summary")
+                except ReleaseGuardError as error:
+                    errors.append(str(error))
+                else:
+                    cand_sha, cand_size, _zig_ver, _llvm_ver, s_errors = _verify_split_opt_summary(
+                        summary_doc,
+                        target=target,
+                        commit_sha=commit,
+                        version=semver,
+                        label=target,
+                    )
+                    errors.extend(s_errors)
+                    if target in ("aarch64-linux", "x86_64-linux"):
+                        if cand_sha is not None and actual_fx_sha != cand_sha:
+                            errors.append(
+                                f"{target}: packaged fx SHA-256 {actual_fx_sha} != split-opt summary {cand_sha}"
+                            )
+                        if cand_size is not None and actual_fx_size != cand_size:
+                            errors.append(
+                                f"{target}: packaged fx size {actual_fx_size} B != split-opt summary {cand_size} B"
+                            )
+                    elif target == "aarch64-macos":
+                        errors.extend(
+                            _verify_signed_macos_split_opt(
+                                data=fx_bytes,
+                                target=target,
+                                label=f"{archive_name} ({target})",
+                                reported_sha=cand_sha,
+                                reported_size=cand_size,
+                                actual_sha=actual_fx_sha,
+                                actual_size=actual_fx_size,
+                                proofs_dir=proofs_dir,
+                                actual_archive_sha=archive_sha,
+                            )
+                        )
+                        if max_binary_bytes is not None and cand_size is not None and cand_size > max_binary_bytes:
+                            over = cand_size - max_binary_bytes
+                            errors.append(
+                                f"{target}: pre-sign binary size {cand_size} B exceeds split-opt baseline "
+                                f"max_binary_bytes {max_binary_bytes} B (+{over} B)"
+                            )
+            elif target == "aarch64-macos":
+                errors.extend(check_macos_developer_id_signature(fx_bytes, target, f"{archive_name} ({target})"))
+        else:
+            errors.extend(check_macos_developer_id_signature(fx_bytes, target, f"{archive_name} ({target})"))
+            if expected_intel_sha is not None and actual_fx_sha == expected_intel_sha:
+                errors.append(
+                    f"{target}: packaged fx SHA-256 equals pre-sign Intel binary {expected_intel_sha}; binary was not signed"
+                )
+            if proofs_dir is not None:
+                errors.extend(
+                    _verify_macos_signing_proof(
+                        proof_path=proofs_dir / TARGET_TO_PROOF[target],
+                        target=target,
+                        expected_pre_sign_sha=expected_intel_sha,
+                        expected_pre_sign_size=None,
+                        actual_fx_sha=actual_fx_sha,
+                        actual_fx_size=actual_fx_size,
+                        actual_archive_sha=archive_sha,
+                    )
+                )
+
+        summary[target] = {
+            "archive": archive_name,
+            "archive_sha256": archive_sha,
+            "fx_sha256": actual_fx_sha,
+            "fx_size_bytes": actual_fx_size,
+        }
+
+    if errors:
+        raise ReleaseGuardError("\n".join(f"- {err}" for err in errors))
+
+    return {
+        "status": "passed",
+        "mode": "split-opt",
+        "commit_sha": commit,
+        "version": semver,
+        "targets": summary,
+    }
+
+
 def check_release(
     *,
     archives_dir: pathlib.Path,
@@ -1972,9 +2706,23 @@ def check_release(
     intel_sha256: str | None = None,
     mode: str = "full",
     binary_ratchet_path: pathlib.Path | None = DEFAULT_BINARY_RATCHET,
+    baseline_path: pathlib.Path = DEFAULT_SPLIT_OPT_BASELINE,
+    check_baseline: bool = True,
 ) -> dict[str, object]:
     if mode not in RELEASE_MODES:
         raise ReleaseGuardError(f"unsupported release mode {mode!r}")
+    if mode == "split-opt":
+        return _check_split_opt_release_archives(
+            archives_dir=archives_dir,
+            manifests_dir=manifests_dir,
+            commit_sha=commit_sha,
+            version=version,
+            proofs_dir=proofs_dir,
+            intel_sha256=intel_sha256,
+            binary_ratchet_path=binary_ratchet_path,
+            baseline_path=baseline_path,
+            check_baseline=check_baseline,
+        )
     commit = require_commit_sha(commit_sha)
     semver = normalize_version(version)
     corpus_sha = model.read_sha256(corpus_path, "corpus manifest") if corpus_path is not None else None
@@ -2147,6 +2895,8 @@ def _parser() -> argparse.ArgumentParser:
     cand.add_argument("--version-file", type=pathlib.Path, default=DEFAULT_VERSION_FILE)
     cand.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
     cand.add_argument("--mode", choices=RELEASE_MODES, default="full")
+    cand.add_argument("--baseline", type=pathlib.Path, default=DEFAULT_SPLIT_OPT_BASELINE)
+    cand.add_argument("--no-check-baseline", action="store_true")
     cand.add_argument("--json", action="store_true")
 
     fast = sub.add_parser("fast-verify", help="verify a scripts.pgso train candidate and stage fast-release evidence")
@@ -2182,7 +2932,22 @@ def _parser() -> argparse.ArgumentParser:
     proof.add_argument("--archive", required=True, type=pathlib.Path)
     proof.add_argument("--output", required=True, type=pathlib.Path)
 
-    rel = sub.add_parser("check-release", help="verify all four release archives against qualified PGSO manifests")
+    split_rel = sub.add_parser(
+        "check-split-opt-release",
+        help="verify raw split-opt release artifacts across all four release targets",
+    )
+    split_rel.add_argument("--artifacts-dir", required=True, type=pathlib.Path)
+    split_rel.add_argument("--commit", required=True)
+    split_rel.add_argument("--version", default=None)
+    split_rel.add_argument("--version-file", type=pathlib.Path, default=DEFAULT_VERSION_FILE)
+    split_rel.add_argument("--baseline", type=pathlib.Path, default=DEFAULT_SPLIT_OPT_BASELINE)
+    split_rel.add_argument("--no-check-baseline", action="store_true")
+    split_rel.add_argument("--unsigned-macos", action="store_true")
+    split_rel.add_argument("--proofs-dir", type=pathlib.Path, default=None)
+    split_rel.add_argument("--ceilings", type=pathlib.Path, default=DEFAULT_BINARY_CEILINGS)
+    split_rel.add_argument("--json", action="store_true")
+
+    rel = sub.add_parser("check-release", help="verify all four release archives against qualified PGSO or split-opt manifests")
     rel.add_argument("--archives-dir", required=True, type=pathlib.Path)
     rel.add_argument("--manifests-dir", required=True, type=pathlib.Path)
     rel.add_argument("--proofs-dir", type=pathlib.Path, default=None)
@@ -2192,6 +2957,8 @@ def _parser() -> argparse.ArgumentParser:
     rel.add_argument("--version-file", type=pathlib.Path, default=DEFAULT_VERSION_FILE)
     rel.add_argument("--corpus", type=pathlib.Path, default=DEFAULT_CORPUS)
     rel.add_argument("--mode", choices=RELEASE_MODES, default="full")
+    rel.add_argument("--baseline", type=pathlib.Path, default=DEFAULT_SPLIT_OPT_BASELINE)
+    rel.add_argument("--no-check-baseline", action="store_true")
     rel.add_argument("--json", action="store_true")
 
     return parser
@@ -2209,6 +2976,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 version=_resolve_version(arguments),
                 corpus_path=arguments.corpus,
                 mode=arguments.mode,
+                baseline_path=arguments.baseline,
+                check_baseline=not arguments.no_check_baseline,
             )
             if arguments.json:
                 show(sys.stdout, json_result(result, indent=2, sort_keys=True))
@@ -2283,6 +3052,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 output_path=arguments.output,
             )
             show(sys.stdout, f"release_guard: wrote signing proof for {result['target']}\n")
+        elif arguments.command == "check-split-opt-release":
+            result = check_split_opt_release(
+                artifacts_dir=arguments.artifacts_dir,
+                commit_sha=arguments.commit,
+                version=_resolve_version(arguments),
+                baseline_path=arguments.baseline,
+                check_baseline=not arguments.no_check_baseline,
+                unsigned_macos=arguments.unsigned_macos,
+                proofs_dir=arguments.proofs_dir,
+                ceilings_path=arguments.ceilings,
+            )
+            if arguments.json:
+                show(sys.stdout, json_result(result, indent=2, sort_keys=True))
+            else:
+                show(
+                    sys.stdout,
+                    f"release_guard: split-opt release v{result['version']} ({str(result['commit_sha'])[:12]}) "
+                    f"verified across all 4 targets\n",
+                )
         elif arguments.command == "check-release":
             result = check_release(
                 archives_dir=arguments.archives_dir,
@@ -2293,6 +3081,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 version=_resolve_version(arguments),
                 corpus_path=arguments.corpus,
                 mode=arguments.mode,
+                baseline_path=arguments.baseline,
+                check_baseline=not arguments.no_check_baseline,
             )
             if arguments.json:
                 show(sys.stdout, json_result(result, indent=2, sort_keys=True))

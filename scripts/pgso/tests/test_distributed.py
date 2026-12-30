@@ -342,24 +342,6 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}", test_step)
         self.assertIn("needs: [driver-tests, unit-tests, candidate, benchmark-relink, differential, measure]", aggregate)
 
-        release_draft = (REPO_ROOT / ".github/release-draft/release.yml").read_text()
-        draft_driver_tests = _job(release_draft, "pgso-macos-arm64-driver-tests")
-        draft_seed = _job(release_draft, "pgso-macos-arm64-seed")
-        draft_aggregate = _job(release_draft, "pgso-macos-arm64-aggregate")
-        self.assertIn("    needs: check-version\n", draft_driver_tests)
-        self.assertNotIn("pgso-macos-arm64-seed", draft_driver_tests)
-        self.assertNotIn("unittest discover", draft_seed)
-        draft_setup = workflow_step(draft_driver_tests, "      - name: Setup pinned tools\n")
-        self.assertIn('llvm: "true"', draft_setup)
-        self.assertIn('tmux: "true"', draft_setup)
-        draft_test_step = workflow_step(draft_driver_tests, "      - name: Test the PGSO driver\n")
-        self.assertIn("python3 -m unittest discover -s scripts/pgso/tests -v", draft_test_step)
-        self.assertIn("FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}", draft_test_step)
-        self.assertIn(
-            "needs: [pgso-macos-arm64-driver-tests, pgso-macos-arm64-unit-tests, pgso-macos-arm64-candidate, pgso-macos-arm64-benchmark-relink, pgso-macos-arm64-differential, pgso-macos-arm64-measure]",
-            draft_aggregate,
-        )
-
     def test_workflows_enable_parallel_build_workers_where_runner_memory_allows(self) -> None:
         for name in ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
             workflow = (self.workflows / name).read_text()
@@ -374,23 +356,7 @@ class WorkflowContractTests(unittest.TestCase):
         macos_cand_step = workflow_step(_job(macos, "candidate"), "      - name: Build the one production candidate\n")
         self.assertIn('PGSO_BUILD_WORKERS: "2"', macos_cand_step)
 
-        release_draft = (REPO_ROOT / ".github/release-draft/release.yml").read_text()
-        for prefix in ("pgso-linux-arm64", "pgso-linux-x86_64"):
-            with self.subTest(release_draft=prefix):
-                seed_step = workflow_step(_job(release_draft, f"{prefix}-seed"), "      - name: Build immutable seed artifacts\n")
-                cand_step = workflow_step(_job(release_draft, f"{prefix}-candidate"), "      - name: Build the one production candidate\n")
-                self.assertIn('PGSO_BUILD_WORKERS: "2"', seed_step)
-                self.assertIn('PGSO_BUILD_WORKERS: "2"', cand_step)
-
-        self.assertNotIn('PGSO_BUILD_WORKERS: "2"', _job(release_draft, "pgso-macos-arm64-seed"))
-        draft_macos_cand = workflow_step(
-            _job(release_draft, "pgso-macos-arm64-candidate"),
-            "      - name: Build the one production candidate\n",
-        )
-        self.assertIn('PGSO_BUILD_WORKERS: "2"', draft_macos_cand)
-
     def test_benchmarks_seed_beside_seed_and_relink_off_candidate_on_all_workflows(self) -> None:
-        release_draft = (self.workflows.parent / "release-draft" / "release.yml").read_text()
         for name, prefix, target_prefix, extra_agg in (
             ("pgso-linux-arm64.yml", "pgso-linux-arm64-", "", "driver-tests, unit-tests"),
             ("pgso-linux-x86_64.yml", "pgso-linux-x86_64-", "", "driver-tests, unit-tests"),
@@ -439,32 +405,6 @@ class WorkflowContractTests(unittest.TestCase):
                 )
                 self.assertIn(f"pattern: {prefix}benchmark-relink-${{{{ github.sha }}}}-*", aggregate)
                 self.assertIn('--benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks"', aggregate)
-
-        # Mirror contract in .github/release-draft/release.yml for all 3 inlined targets.
-        for job_prefix, art_prefix in (
-            ("pgso-linux-arm64-", "pgso-linux-arm64-"),
-            ("pgso-linux-x86_64-", "pgso-linux-x86_64-"),
-            ("pgso-macos-arm64-", "pgso-"),
-        ):
-            with self.subTest(release_draft=job_prefix):
-                bseed = _job(release_draft, f"{job_prefix}benchmark-seed")
-                brelink = _job(release_draft, f"{job_prefix}benchmark-relink")
-                cand = _job(release_draft, f"{job_prefix}candidate")
-                measure = _job(release_draft, f"{job_prefix}measure")
-                agg = _job(release_draft, f"{job_prefix}aggregate")
-
-                self.assertNotIn(f"{job_prefix}seed", bseed)
-                self.assertIn("benchmark: [file_index, ui_activity, approval_review]", bseed)
-                self.assertIn("scripts.pgso.distributed benchmark-seed", bseed)
-                self.assertIn(f"{job_prefix}benchmark-seed", cand)
-                self.assertIn('--benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-seeds"', cand)
-                self.assertIn(f"needs: [{job_prefix}benchmark-seed, {job_prefix}candidate]", brelink)
-                self.assertIn("scripts.pgso.distributed benchmark-relink", brelink)
-                self.assertIn(f"{job_prefix}benchmark-relink", measure)
-                self.assertIn('--benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks"', measure)
-                self.assertIn(f"{job_prefix}benchmark-relink", agg)
-                self.assertIn('--benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks"', agg)
-                self.assertIn(f"pattern: {art_prefix}benchmark-relink-${{{{ github.sha }}}}-*", agg)
 
     def test_linux_shards_carry_the_startup_profiles_and_the_control_link(self) -> None:
         for name in ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
@@ -2883,6 +2823,140 @@ class DifferentialAndRefreshRegressionTests(unittest.TestCase):
                     self.assertEqual({"shared_fn", "startup_cold"}, captured[0]["allowed_functions"])
                 else:
                     self.assertNotIn("allowed_functions", captured[0])
+
+    def test_distributed_candidate_and_heavy_relink_cold_pre_minsize_callers(self) -> None:
+        from unittest import mock
+        from scripts.pgso import pipeline, qualify
+        from scripts.pgso.model import BuildIdentity
+        from scripts.pgso.pipeline import PipelinePaths
+
+        class _Stop(Exception):
+            pass
+
+        # 1. Full distributed mode (distributed.py:2003): selector="fx" must keep cold-pre-minsize off.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            seed_paths = PipelinePaths.create(root / "seed")
+            seed_paths.control_binary.parent.mkdir(parents=True, exist_ok=True)
+            seed_paths.control_binary.write_bytes(b"ctrl")
+            seed_paths.merged_profile.write_bytes(b"prof")
+            seed_paths.bitcode.write_bytes(b"BC\xc0\xde")
+            bench_prof = root / "bench.profdata"
+            bench_prof.write_bytes(b"bench")
+            shards_dir = root / "shards"
+            shards_dir.mkdir()
+            (shards_dir / "profile.profdata").write_bytes(b"shard")
+            (shards_dir / "manifest.json").write_text(
+                json.dumps({"profile_sha256": hashlib.sha256(b"shard").hexdigest()}),
+                encoding="utf-8",
+            )
+            identity = BuildIdentity(
+                source_sha="a" * 40,
+                target="aarch64-linux",
+                host_arch="aarch64",
+                zig_version="0.17.1",
+                llvm_version="22.1.8",
+                bitcode_sha256=hashlib.sha256(b"BC\xc0\xde").hexdigest(),
+                corpus_sha256="c" * 64,
+                update_channel="stable",
+                generation_flags=(),
+            )
+            seed_evidence = {"instrumented": {"sha256": "d" * 64}, "control": {"sha256": "e" * 64}}
+            fake_tc = mock.Mock(
+                target="aarch64-linux",
+                platform=mock.Mock(
+                    STARTUP_SCENARIOS=("direct-help",),
+                    STARTUP_EXCLUDE_SCENARIOS=("direct-help",),
+                    control_identity_from_evidence=mock.Mock(return_value={"arch": "aarch64"}),
+                ),
+            )
+            fake_corpus = mock.Mock(scenarios=(), manifest_sha256=identity.corpus_sha256)
+            linked = {"file_index": mock.Mock(pair=mock.Mock(merged_profile=bench_prof))}
+            seen_fx: list[tuple[str, bool]] = []
+
+            def fake_apply(_tc, paths, _sha, **kwargs):
+                explicit = kwargs.get("enable_cold_pre_minsize")
+                effective = (
+                    pipeline.cold_pre_minsize_enabled(paths.selector)
+                    if explicit is None
+                    else explicit
+                )
+                seen_fx.append((paths.selector, bool(effective)))
+                raise _Stop()
+
+            args = distributed._parser().parse_args([
+                "candidate",
+                "--seed-dir", str(root / "seed"),
+                "--shards-dir", str(shards_dir),
+                "--output-dir", str(root / "out"),
+                "--llvm-bin", "/tmp/llvm/bin",
+            ])
+            with (
+                mock.patch.object(distributed, "load_corpus", return_value=fake_corpus),
+                mock.patch.object(distributed, "_load_seed", return_value=(seed_paths, seed_evidence, identity)),
+                mock.patch.object(distributed.Toolchain, "discover", return_value=fake_tc),
+                mock.patch.object(distributed, "_validate_toolchain"),
+                mock.patch.object(distributed, "aggregate_scenario_shards", return_value={}),
+                mock.patch.object(distributed, "merge_profile_batch", return_value=1),
+                mock.patch.object(distributed, "collect_startup_profiles", return_value={}),
+                mock.patch.object(distributed, "build_profile_linked_benchmarks", return_value=linked),
+                mock.patch.object(distributed, "exempt_cold_startup_functions", return_value={}),
+                mock.patch.object(distributed, "collect_no_merge_functions", return_value=None),
+                mock.patch.object(distributed, "collect_cold_rodata_exclude_functions", return_value=None),
+                mock.patch.object(distributed, "apply_profile", side_effect=fake_apply),
+                self.assertRaises(_Stop),
+            ):
+                distributed.run_candidate(args)
+            self.assertEqual([("fx", False)], seen_fx)
+
+        # 2. Heavy benchmark relink (qualify.py:1111): selector="ui_activity" must keep cold-pre-minsize on.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            prod_paths = PipelinePaths.create(root / "prod")
+            prod_paths.merged_profile.write_bytes(b"prod-prof")
+            pair_paths = PipelinePaths.create(root / "prod/heavy/ui_activity", selector="ui_activity")
+            pair_paths.bitcode.write_bytes(b"BC\xc0\xde")
+            plan = next(p for p in qualify.BENCHMARK_PLANS if p.selector == "ui_activity")
+            pair = qualify.BenchmarkPair(
+                selector=plan.selector,
+                control_binary=pair_paths.control_binary,
+                candidate_binary=pair_paths.candidate_binary,
+                bitcode_sha256=hashlib.sha256(b"BC\xc0\xde").hexdigest(),
+                merged_raw_profiles=1,
+                merged_profile=pair_paths.merged_profile,
+                profile_use_ir=pair_paths.profile_use_ir,
+                candidate_profile=pair_paths.merged_profile,
+                bitcode=pair_paths.bitcode,
+            )
+            supp_path = root / "supp.proftext"
+            supp_path.write_text("", encoding="utf-8")
+            supp = qualify.ProfileSupplement(
+                text="",
+                function_names=("fx;ui.activity.step",),
+                total_counter_value=10,
+                source_function_names=(f"{plan.profile_module};ui.activity.step",),
+            )
+            linked_bench = qualify.ProfileLinkedBenchmark(pair=pair, supplement_path=supp_path, supplement=supp)
+            seen_heavy: list[tuple[str, bool]] = []
+
+            def fake_heavy_apply(_tc, paths, _sha, **kwargs):
+                explicit = kwargs.get("enable_cold_pre_minsize")
+                effective = (
+                    pipeline.cold_pre_minsize_enabled(paths.selector)
+                    if explicit is None
+                    else explicit
+                )
+                seen_heavy.append((paths.selector, bool(effective)))
+                raise _Stop()
+
+            mapped = mock.Mock(compatible_function_names=("ui.activity.step",))
+            with (
+                mock.patch.object(qualify, "create_mapped_benchmark_profile", return_value=mapped),
+                mock.patch.object(qualify, "apply_profile", side_effect=fake_heavy_apply),
+                self.assertRaises(_Stop),
+            ):
+                qualify.relink_profile_linked_benchmark(mock.Mock(), prod_paths, plan, linked_bench)
+            self.assertEqual([("ui_activity", True)], seen_heavy)
 
 
 if __name__ == "__main__":

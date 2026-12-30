@@ -173,7 +173,6 @@ fn jsonResult(
     updated_input_max_depth: usize,
     value: std.json.Value,
 ) std.mem.Allocator.Error!answer.Result {
-    if (value != .object) return invalidOutput("stdout must be one JSON object");
     const object = value.object;
     var a = answer.Answer{};
 

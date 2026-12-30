@@ -60,13 +60,15 @@ pub const traceEvent = trace.info;
 pub const traceFailure = trace.failure;
 pub const traceEventIf = trace.infoIf;
 pub const traceLog = trace.log;
+pub const traceOptUsize = trace.optUsize;
+pub const traceOptU64 = trace.optU64;
 pub const TraceEvent = trace.Event;
 pub const trace_ring_capacity = trace.ring_capacity;
 pub const snapshotTrace = trace.snapshot;
 pub const trace_failure_capacity = trace.failure_ring_capacity;
 pub const snapshotTraceFailures = trace.snapshotFailures;
 pub const traceFailureCount = trace.failureCount;
-pub const resetTrace = trace.reset;
+pub const resetTraceForTest = trace.resetForTest;
 pub const openTraceChat = trace.openChat;
 pub const closeTraceChat = trace.closeChat;
 pub const traceChatFailureCount = trace.chatFailureCount;
@@ -79,7 +81,6 @@ pub const isValidPercent = settings.isValidPercent;
 pub const modelText = checkpoint.modelText;
 pub const replacesPriorContext = checkpoint.replacesPriorContext;
 pub const contextStart = checkpoint.contextStart;
-pub const ProviderBlock = checkpoint.ProviderBlock;
 pub const providerBlock = checkpoint.providerBlock;
 pub const savedRuntimeContext = checkpoint.savedRuntimeContext;
 pub const ToolboxMenu = checkpoint.ToolboxMenu;
@@ -99,7 +100,6 @@ pub fn recordFile(buffer: *RecordFileBuffer, text: []const u8) ?[]const u8 {
 
 /// The tool call a saved `T<n>` record holds, from the first bytes of its
 /// file, or null for any other record or a head cut short.
-pub const RecordedToolCall = summarize.RecordedToolCall;
 pub const recordedToolCall = summarize.recordedToolCall;
 
 /// Searches every saved turn, tool call and earlier compaction, and older
@@ -326,7 +326,20 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     }
     try Progress.report(request.progress, .summarizing);
     const correction: [2]?usize = if (request.size.correction) |value| .{ value.estimated, value.measured } else .{ null, null };
-    trace.log(false, "room after compaction after_tokens={d} fixed_tokens={any} estimated_tokens={any} measured_tokens={any} kept_tokens={d} kept_used={d} compacted_tokens={d}", .{ request.size.afterTokens(), request.size.fixed_tokens, correction[0], correction[1], chosen.kept_tokens, chosen.kept_used, request.size.compactedTokens() });
+    {
+        var fixed_buf: [20]u8 = undefined;
+        var estimated_buf: [20]u8 = undefined;
+        var measured_buf: [20]u8 = undefined;
+        trace.log(false, "room after compaction after_tokens={d} fixed_tokens={s} estimated_tokens={s} measured_tokens={s} kept_tokens={d} kept_used={d} compacted_tokens={d}", .{
+            request.size.afterTokens(),
+            trace.optUsize(&fixed_buf, request.size.fixed_tokens),
+            trace.optUsize(&estimated_buf, correction[0]),
+            trace.optUsize(&measured_buf, correction[1]),
+            chosen.kept_tokens,
+            chosen.kept_used,
+            request.size.compactedTokens(),
+        });
+    }
 
     const earlier = try earlierFrom(out, request.records, chosen.earlier);
     const turns = try turnsFrom(out, chosen.older, request.append_messages);
@@ -351,7 +364,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
             // A compaction outside a turn has no request the provider could
             // compact, and after an overflow the turn in progress alone is
             // too long for it.
-            trace.failure(trace_ctx, .provider_block_failed, "model={s} reason=no_request overflow={}; fx writes its own summary and keeps the latest turns without their reasoning", .{ caller.model, request.size.overflow });
+            trace.failure(trace_ctx, .provider_block_failed, "model={s} reason=no_request overflow={s}; fx writes its own summary and keeps the latest turns without their reasoning", .{ caller.model, if (request.size.overflow) "true" else "false" });
             Progress.ownSummary(request.progress, if (request.size.overflow) .overflow_recovery else .no_request);
         }
     }
@@ -363,7 +376,10 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
     // model's reasoning, which that model reads again after a switch back. A
     // fold already chose every turn, so it keeps none to check.
     const bound_kept: ?[]const u8 = if (request.fold_every_turn) null else if (caller.bindsReasoning()) caller.model else boundReasoningModel(caller, chosen.kept);
-    if (bound_kept) |bound_model| trace.log(false, "model={f} binds kept reasoning; fx's summary keeps the latest turns without their reasoning", .{text_utils.terminalSafe(bound_model)});
+    if (bound_kept) |bound_model| {
+        var safe_buf: [528]u8 = undefined;
+        trace.log(false, "model={s} binds kept reasoning; fx's summary keeps the latest turns without their reasoning", .{text_utils.writeTerminalSafePrefix(&safe_buf, bound_model)});
+    }
     const chosen_fx = chosen;
     var counter: progress.Counter = .{};
     if (request.progress) |reported| if (reported.written_fn) |written| {
@@ -376,7 +392,7 @@ pub fn compact(alloc: Allocator, work: Allocator, request: Request) !?Result {
         .trace_ctx = trace_ctx,
         .on_text = if (counts) counter.textSink() else null,
     };
-    trace.info(trace_ctx, .provider_start, "model={s} turns={d} earlier={} store={}", .{ caller.model, turns.len, chosen_fx.earlier != null, request.records != null });
+    trace.info(trace_ctx, .provider_start, "model={s} turns={d} earlier={s} store={s}", .{ caller.model, turns.len, if (chosen_fx.earlier != null) "true" else "false", if (request.records != null) "true" else "false" });
     // `work`, so the summary gives its working memory back as it goes
     // instead of keeping it in this result.
     var summary = summarize.compact(work, .{
@@ -627,7 +643,14 @@ fn compactWithProvider(
         try request.append_messages(out, &messages, sent_turns.items);
         break :older messages.items;
     };
-    trace.info(trace_ctx, .provider_start, "model={s} path=provider_block whole={} older_messages={any}", .{ caller.model, older == null, if (older) |messages| messages.len else null });
+    {
+        var older_buf: [20]u8 = undefined;
+        trace.info(trace_ctx, .provider_start, "model={s} path=provider_block whole={s} older_messages={s}", .{
+            caller.model,
+            if (older == null) "true" else "false",
+            trace.optUsize(&older_buf, if (older) |messages| messages.len else null),
+        });
+    }
     // The row moves while the provider writes its block, as it does while a
     // summary request waits (`src/core/output/compaction_progress.zig`).
     if (request.progress) |reported| if (reported.asked_fn) |asked| asked(reported.context);

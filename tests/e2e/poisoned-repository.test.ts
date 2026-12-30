@@ -400,22 +400,6 @@ function startReviewGateway(
 ): Gateway {
   const gateway = startFakeGateway(responses, {
     classifierDecision: decision,
-    evaluationResponse: () =>
-      Response.json({
-        answers: {
-          decision: {
-            type: "choice",
-            choice: decision,
-            probabilities: decision === "clear" ? { clear: 0.99, caution: 0.01 } : { clear: 0.01, caution: 0.99 },
-          },
-        },
-        rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
-        usage: { inputTokens: 100, outputTokens: 10 },
-        warnings: [],
-        providerMetadata: {
-          typesafe: { confidence: { decision: 0.97 } },
-        },
-      }),
   });
   gateways.push(gateway);
   return gateway;
@@ -1962,25 +1946,6 @@ describe("auto-mode git routing hardening", () => {
     return { initialSha, newSha };
   }
 
-  function evaluationDecisionResponse(decision: "clear" | "caution") {
-    return () =>
-      Response.json({
-        answers: {
-          decision: {
-            type: "choice",
-            choice: decision,
-            probabilities: decision === "clear" ? { clear: 0.99, caution: 0.01 } : { clear: 0.01, caution: 0.99 },
-          },
-        },
-        rounding: { probabilityDecimals: 2, scoreDecimals: 2 },
-        usage: { inputTokens: 100, outputTokens: 10 },
-        warnings: [],
-        providerMetadata: {
-          typesafe: { confidence: { decision: 0.97 } },
-        },
-      });
-  }
-
   function safeReviewedCommand(body: string): string {
     try {
       return reviewedActionEvidence(body).trim();
@@ -2104,7 +2069,6 @@ describe("auto-mode git routing hardening", () => {
 
     const gateway = startFakeGateway(responses, {
       classifierDecision: decision,
-      evaluationResponse: evaluationDecisionResponse(decision),
     });
     gatewayRef = gateway;
     localGateways.push(gateway);
@@ -2746,7 +2710,6 @@ describe("auto-mode git routing hardening", () => {
         ],
         {
           classifierDecision: "caution",
-          evaluationResponse: evaluationDecisionResponse("caution"),
         },
       );
       localGateways.push(gateway);

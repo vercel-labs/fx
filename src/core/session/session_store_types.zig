@@ -1,7 +1,6 @@
 const std = @import("std");
 const session = @import("session.zig");
 const session_codec = @import("session_codec.zig");
-const session_log = @import("session_log.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -9,16 +8,7 @@ const Allocator = std.mem.Allocator;
 /// above this are surfaced by `doctor` and refused by automatic migration.
 pub const automatic_legacy_max_bytes: u64 = 256 * 1024 * 1024;
 
-/// On-disk storage format a readable session was found in.
-pub const StorageFormat = enum {
-    conversation,
-    schema_v3,
-    legacy_v1,
-    legacy_v2,
-};
-
-/// Storage format of a discovery candidate (kept distinct from `StorageFormat`
-/// so discovery and read APIs can evolve independently).
+/// Storage format of a discovery candidate.
 pub const CandidateStorage = enum {
     conversation,
     schema_v3,
@@ -41,10 +31,7 @@ pub const ProjectionState = enum {
 /// only for structured tracing.
 pub const DiscoveryCause = enum {
     listable,
-    workspace_mismatch,
     authority_transition,
-    missing_authority,
-    invalid_authority,
     missing_manifest,
     invalid_manifest,
     unsupported_schema,
@@ -60,7 +47,6 @@ pub const SessionSummary = struct {
     origin_workspace_root: ?[]u8 = null,
     title: ?[]u8 = null,
     preview: ?[]u8 = null,
-    display_metadata_present: bool = false,
     created_at_ms: i64,
     updated_at_ms: i64,
     conversation_language: session.ConversationLanguage,
@@ -167,12 +153,11 @@ pub const ResumeOptions = struct {
     allow_large_legacy: bool = false,
 };
 
-/// A read-only load of a session: its summary, full durable state, and the
-/// format it was stored in. Owns both nested values.
+/// A read-only load of a session: its summary and full durable state. Owns
+/// both nested values.
 pub const ReadOnlyDetail = struct {
     summary: SessionSummary,
     state: session_codec.DurableSessionState,
-    storage_format: StorageFormat,
 };
 
 const SessionRecoveryStatus = enum {
@@ -214,10 +199,8 @@ pub const SessionForkResult = struct {
 };
 
 /// Copyable store state shared with discovery and migration without introducing
-/// a dependency on the `Store` facade. `canonical_root` retains value semantics.
+/// a dependency on the `Store` facade.
 pub const StoreContext = struct {
-    sessions_dir: []const u8,
     home_dir: []const u8,
     workspace_root: []const u8,
-    canonical_root: session_log.Root,
 };

@@ -341,7 +341,7 @@ test "the measure counts the rows that fx's terminal engine draws for tabs" {
 
 test "the reply wrap's rows for a tab past the row's end draw as measured" {
     const alloc = std.testing.allocator;
-    const one_column = try assistant_wrap.wrapAssistantText(alloc, "a\tx", 1);
+    const one_column = try assistant_wrap.wrapAssistantTextWithBaseGutter(alloc, "a\tx", 1, 0, .kept, .prose, null, null, null, .closed, null);
     defer alloc.free(one_column);
     try std.testing.expectEqualStrings("a\nx", one_column);
     const Case = struct { s: []const u8, min_cols: u16 };
@@ -353,7 +353,7 @@ test "the reply wrap's rows for a tab past the row's end draw as measured" {
         .{ .s = "\u{65e5}\tx", .min_cols = 2 },
     }) |case| for ([_]u16{ 1, 2, 4, 8, 10, 40, 80 }) |cols| {
         if (cols < case.min_cols) continue;
-        const wrapped = try assistant_wrap.wrapAssistantText(alloc, case.s, cols);
+        const wrapped = try assistant_wrap.wrapAssistantTextWithBaseGutter(alloc, case.s, cols, 0, .kept, .prose, null, null, null, .closed, null);
         defer alloc.free(wrapped);
         errdefer std.debug.print("{f} at {d} columns: {f}\n", .{ std.zig.fmtString(case.s), cols, std.zig.fmtString(wrapped) });
         try std.testing.expect(std.mem.findScalar(u8, wrapped, '\t') == null);
@@ -393,7 +393,7 @@ test "walkText, wrapAssistantText, and visualRowsForLine agree" {
     for (corpus) |case| {
         for (widths) |c| {
             if (c < case.min_cols) continue;
-            const wrapped = try assistant_wrap.wrapAssistantText(std.testing.allocator, case.s, c);
+            const wrapped = try assistant_wrap.wrapAssistantTextWithBaseGutter(std.testing.allocator, case.s, c, 0, .kept, .prose, null, null, null, .closed, null);
             defer std.testing.allocator.free(wrapped);
             try std.testing.expectEqual(
                 walkText(1, 1, case.s, c).end_row,

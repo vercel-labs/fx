@@ -5,20 +5,30 @@ import { existsSync, writeFileSync } from "node:fs";
 
 const { symbols: system } = dlopen("libSystem.B.dylib", {
   clock_gettime_nsec_np: { args: ["u32"], returns: "u64" },
-  mach_absolute_time: { args: [], returns: "u64" },
   proc_pid_rusage: { args: ["i32", "i32", "ptr"], returns: "i32" },
+  proc_pidinfo: { args: ["i32", "i32", "u64", "ptr", "i32"], returns: "i32" },
 });
 const uptime = () => BigInt(system.clock_gettime_nsec_np(8)); // CLOCK_UPTIME_RAW
 
-/// The time now in the unit of `usage().cpu`.
-export const ticks = () => BigInt(system.mach_absolute_time());
-
 /// What macOS counted for one process (struct rusage_info_v4), or nothing when
 /// it has ended. A virtual Mac counts no instructions: they are 0.
-export function usage(pid: number): { cpu: bigint; peakBytes: bigint; instructions: bigint } | undefined {
+export function usage(pid: number): { peakBytes: bigint; instructions: bigint } | undefined {
   const all = new BigUint64Array(64); // the first two are an ID
   if (!pid || system.proc_pid_rusage(pid, 4, all)) return;
-  return { cpu: all[2]! + all[3]!, peakBytes: all[2 + 28]!, instructions: all[2 + 29]! };
+  return { peakBytes: all[2 + 28]!, instructions: all[2 + 29]! };
+}
+
+const threads = new BigUint64Array(512), thread = new Int32Array(28); // struct proc_threadinfo
+/// Whether every thread of the process waits for something. A thread that is
+/// ready to run, or that waits for the disk, is at work: a slow Mac shows there
+/// as no CPU time at all.
+export function idle(pid: number): boolean {
+  const bytes = pid ? system.proc_pidinfo(pid, 6, 0, threads, threads.byteLength) : 0; // PROC_PIDLISTTHREADS
+  for (let i = 0; i < bytes / 8; i++) {
+    const known = system.proc_pidinfo(pid, 5, threads[i]!, thread, thread.byteLength) > 0; // PROC_PIDTHREADINFO
+    if (known && thread[6] !== 3) return false; // TH_STATE_WAITING
+  }
+  return true;
 }
 
 const second = 1_000_000_000n;

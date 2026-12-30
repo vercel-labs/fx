@@ -221,21 +221,21 @@ pub const PasteReplyFilter = struct {
         }
     };
 
-    pub const StrippedKind = enum {
+    const StrippedKind = enum {
         cpr_pair,
         osc11_background,
         da1,
         color_scheme_report,
     };
 
-    pub const Consumed = struct {
+    const Consumed = struct {
         kind: StrippedKind,
         bytes: usize,
     };
 
     const max_cpr_half_bytes = 16;
 
-    pub const ForwardBytes = struct {
+    const ForwardBytes = struct {
         storage: [max_cpr_half_bytes + max_buf_bytes + 1]u8 = undefined,
         len: u8 = 0,
 
@@ -250,7 +250,7 @@ pub const PasteReplyFilter = struct {
         }
     };
 
-    pub const FeedResult = union(enum) {
+    const FeedResult = union(enum) {
         /// Fast path: ordinary non-ESC byte (or no queries outstanding) with no buffered candidate.
         pass,
         /// Byte held while classifying a candidate reply prefix for an outstanding query.
@@ -267,7 +267,7 @@ pub const PasteReplyFilter = struct {
     cpr_first_len: u8 = 0,
     cpr_first_row: u16 = 0,
 
-    pub fn hasPending(self: *const PasteReplyFilter) bool {
+    fn hasPending(self: *const PasteReplyFilter) bool {
         return self.len > 0 or self.cpr_first_len > 0;
     }
 
@@ -277,7 +277,7 @@ pub const PasteReplyFilter = struct {
         self.cpr_first_row = 0;
     }
 
-    pub fn flush(self: *PasteReplyFilter) ForwardBytes {
+    fn flush(self: *PasteReplyFilter) ForwardBytes {
         var out: ForwardBytes = .{};
         if (self.cpr_first_len > 0) {
             out.appendSlice(self.cpr_first[0..self.cpr_first_len]);
