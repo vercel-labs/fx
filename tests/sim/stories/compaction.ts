@@ -38,9 +38,9 @@ export default [{
   async run(fx, check) {
     await writeFixtures(fx);
     fx.model.models(catalog);
-    fx.model.calls("read_file", { path: "a.txt" }, { inputTokens: 4_000 });
-    fx.model.calls("read_file", { path: "b.txt" }, { inputTokens: 17_000 });
-    fx.model.calls("read_file", { path: "small.txt" }, { inputTokens: 31_316, encryptedReasoningBytes: 54_000 });
+    fx.model.calls("read_file", { path: "a.txt" }, undefined, { inputTokens: 4_000 });
+    fx.model.calls("read_file", { path: "b.txt" }, undefined, { inputTokens: 17_000 });
+    fx.model.calls("read_file", { path: "small.txt" }, undefined, { inputTokens: 31_316, encryptedReasoningBytes: 54_000 });
     fx.model.says("ALL DONE", 0, { inputTokens: 31_450 });
     await fx.open();
     check.way("the model catalog loaded", await fx.until("trace.model_catalog_load", 1, 30));
@@ -81,8 +81,8 @@ export default [{
   async run(fx, check) {
     await writeFixtures(fx);
     fx.model.models(catalog);
-    fx.model.calls("read_file", { path: "a.txt" }, { inputTokens: 4_000 });
-    fx.model.calls("read_file", { path: "b.txt" }, { inputTokens: 17_000 });
+    fx.model.calls("read_file", { path: "a.txt" }, undefined, { inputTokens: 4_000 });
+    fx.model.calls("read_file", { path: "b.txt" }, undefined, { inputTokens: 17_000 });
     fx.model.says("TURN ONE DONE", 0, { inputTokens: 31_316, encryptedReasoningBytes: 54_000 });
     await fx.open();
     check.way("the model catalog loaded", await fx.until("trace.model_catalog_load", 1, 30));

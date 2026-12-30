@@ -1,21 +1,21 @@
 // The fake outside world, inside the box: the model, and the sign-in service.
 // It answers from /box/run/answers.json and writes each thing it sees to
 // /box/run/seen, one JSON object on each line.
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
 // On a Mac the clock of the box is a file (mac/clock.ts).
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
-type Answer = { say?: string; tool?: string; input?: object; seconds?: number; chat?: string; status?: number; body?: object; finish?: string; inputTokens?: number; encryptedReasoningBytes?: number };
+type Answer = { say?: string; tool?: string; input?: object; providerMetadata?: Record<string, unknown>; seconds?: number; chat?: string; status?: number; body?: object; finish?: string; inputTokens?: number; encryptedReasoningBytes?: number };
 type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
-const { answers, pingSeconds, reviewerQuotes, models: listedModels }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: ModelSpec[] } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
+const { answers, pingSeconds, reviewerQuotes, models: listedModels, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: ModelSpec[]; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const usageOf = (a?: Answer) => a?.inputTokens === undefined ? usage : { inputTokens: { total: a.inputTokens, noCache: a.inputTokens, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
 const sse = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
 const end = (raw: string, a?: Answer) => ({ type: "finish", finishReason: { unified: raw, raw }, usage: usageOf(a) });
 const reasoningOf = (a: Answer, id: string) => a.encryptedReasoningBytes ? [{ type: "reasoning-start", id }, { type: "reasoning-end", id, providerMetadata: { openai: { reasoningEncryptedContent: "Q".repeat(a.encryptedReasoningBytes) } } }] : [];
-const call = (toolCallId: string, toolName: string, input: object, a?: Answer) => sse(...(a ? reasoningOf(a, `r_${toolCallId}`) : []), { type: "tool-call", toolCallId, toolName, input }, end("tool-calls", a));
+const call = (toolCallId: string, toolName: string, input: object, a?: Answer) => sse(...(a ? reasoningOf(a, `r_${toolCallId}`) : []), { type: "tool-call", toolCallId, toolName, input, ...(a?.providerMetadata ? { providerMetadata: a.providerMetadata } : {}) }, end("tool-calls", a));
 const defaultModels = ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5"].map((id) => ({
   id, type: "language", owned_by: "anthropic", tags: ["explicit-caching", "reasoning", "tool-use", "vision", "file-input"], context_window: 1_000_000, max_tokens: 64_000,
   reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
@@ -101,6 +101,7 @@ Bun.serve({
       return sse(end("stop"));
     }
     requests.push({ rest, headers });
+    if (saveRequests) writeFileSync(`/box/run/req-${requests.length}.json`, body);
     const at = answers.findIndex((a) => (a.chat ?? "main") === chat);
     const answer: Answer = at < 0 ? { say: "NO MORE ANSWERS" } : answers.splice(at, 1)[0]!;
     const toolResults = toolResultsOf(body);
