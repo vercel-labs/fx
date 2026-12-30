@@ -6510,11 +6510,11 @@ fn mainC(c_argc: c_int, c_argv: [*][*:0]c_char, c_envp: [*:null]?[*:0]c_char) !v
 /// fx before it reads or writes anything there.
 fn useFxHomeFromEnv(raw_env: RawEnviron) !void {
     const value = io_mod.getenvFromRaw(raw_env, "FX_HOME") orelse return;
-    profile_paths.useFxHome(value, io_mod.getenvFromRaw(raw_env, "HOME")) catch |err| {
+    selectFxHome(value, io_mod.getenvFromRaw(raw_env, "HOME")) catch |err| {
         try writeStderrFast(switch (err) {
             error.FxHomeNotAbsolute => "fx: FX_HOME must be an absolute path\n",
             error.FxHomeIsRoot => "fx: FX_HOME can't be the root folder\n",
-            error.FxHomeIsHome => "fx: FX_HOME can't be your home folder; fx keeps its folder private\n",
+            error.FxHomeIsHome => "fx: FX_HOME can't be your home folder or a folder above it; fx keeps its folder private\n",
         });
         exitFast(1);
     };
@@ -6525,6 +6525,46 @@ fn useFxHomeFromEnv(raw_env: RawEnviron) !void {
     // fx creates its own folder on first use, but opens the folder that holds
     // it directly, so that one has to exist.
     if (profile_paths.fxHomeParent()) |parent| createFolderPathRaw(parent);
+}
+
+noinline fn selectFxHome(value: []const u8, home: ?[]const u8) profile_paths.FxHomeError!void {
+    if (value.len == 0) return;
+    var bufs: [3][std.Io.Dir.max_path_bytes]u8 = undefined;
+    const norm_val = profile_paths.normalizeAbsolutePosix(value, &bufs[0]) orelse return error.FxHomeNotAbsolute;
+    if (std.mem.eql(u8, norm_val, "/")) return error.FxHomeIsRoot;
+    const real_home: ?[]const u8 = if (home) |h| (if (h.len > 0 and h[0] == '/' and std.mem.findScalar(u8, h, 0) == null) realPathPrefix(h, &bufs[1]) orelse return error.FxHomeIsHome else null) else null;
+    for ([_][]const u8{ value, norm_val }) |candidate| {
+        const real_val = realPathPrefix(candidate, &bufs[2]) orelse return error.FxHomeNotAbsolute;
+        if (std.mem.eql(u8, real_val, "/")) return error.FxHomeIsRoot;
+        if (real_home) |rh| if (profile_paths.isSameOrAncestor(real_val, rh)) return error.FxHomeIsHome;
+    }
+    try profile_paths.useFxHome(value, home);
+}
+
+/// Resolves the deepest existing prefix of absolute POSIX `path` with libc
+/// `realpath`, appends the remaining tail, and normalizes lexically into `out`.
+/// Runs before fx's I/O is set up.
+noinline fn realPathPrefix(path: []const u8, out: *[std.Io.Dir.max_path_bytes]u8) ?[]const u8 {
+    var c_buf: [std.Io.Dir.max_path_bytes + 1]u8 = undefined;
+    var join_buf: [std.Io.Dir.max_path_bytes * 2]u8 = undefined;
+    var end = path.len;
+    while (true) {
+        const trimmed = std.mem.trimEnd(u8, path[0..end], "/");
+        const prefix = if (trimmed.len == 0) "/" else trimmed;
+        if (prefix.len < c_buf.len) {
+            @memcpy(c_buf[0..prefix.len], prefix);
+            c_buf[prefix.len] = 0;
+            if (std.c.realpath(c_buf[0..prefix.len :0].ptr, join_buf[0..std.Io.Dir.max_path_bytes])) |ptr| {
+                const rlen = std.mem.sliceTo(ptr, 0).len;
+                const tail = path[end..];
+                if (rlen + tail.len > join_buf.len) return null;
+                @memcpy(join_buf[rlen..][0..tail.len], tail);
+                return profile_paths.normalizeAbsolutePosix(join_buf[0 .. rlen + tail.len], out);
+            }
+        }
+        if (trimmed.len == 0) return null;
+        end = std.mem.findScalarLast(u8, trimmed, '/') orelse 0;
+    }
 }
 
 /// Whether `path` is a file, or a path through one, rather than a folder or
@@ -6592,6 +6632,83 @@ test "FX_HOME creates missing parent folders without replacing existing files" {
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "nested/profiles/keep", .data = "x" });
     createFolderPathRaw(parent);
     try tmp.dir.access(io_mod.getIo(), "nested/profiles/keep", .{});
+}
+
+test "FX_HOME resolves symlinks and rejects aliases to root, home, or ancestors" {
+    defer profile_paths.resetFxHomeForTest();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    const alloc = std.testing.allocator;
+    try tmp.dir.createDirPath(io, "root/home/sub");
+    try tmp.dir.createDirPath(io, "root/other/deep");
+    try tmp.dir.createDirPath(io, "outside");
+    const base = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(base);
+    const root = try std.Io.Dir.path.join(alloc, &.{ base, "root" });
+    defer alloc.free(root);
+    const home = try std.Io.Dir.path.join(alloc, &.{ root, "home" });
+    defer alloc.free(home);
+    const home_sub = try std.Io.Dir.path.join(alloc, &.{ home, "sub" });
+    defer alloc.free(home_sub);
+    const other_deep = try std.Io.Dir.path.join(alloc, &.{ root, "other", "deep" });
+    defer alloc.free(other_deep);
+
+    try tmp.dir.symLink(io, home, "root/link-home", .{ .is_directory = true });
+    try tmp.dir.symLink(io, root, "root/link-root", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "/", "root/link-fs", .{ .is_directory = true });
+    try tmp.dir.symLink(io, other_deep, "root/link-other", .{ .is_directory = true });
+    try tmp.dir.symLink(io, home_sub, "outside/link-home-sub", .{ .is_directory = true });
+    try tmp.dir.symLink(io, root, "outside/link-root-out", .{ .is_directory = true });
+
+    const home_cases = [_][]const u8{
+        "root/link-home",
+        "root/link-home/.",
+        "root/link-home/missing/..",
+        "root/link-root",
+        "root/link-root/home",
+        "root/link-other/..",
+        "outside/link-home-sub/..",
+    };
+    for (home_cases) |rel| {
+        const path = try std.Io.Dir.path.join(alloc, &.{ base, rel });
+        defer alloc.free(path);
+        try std.testing.expectError(error.FxHomeIsHome, selectFxHome(path, home));
+    }
+
+    const link_fs = try std.Io.Dir.path.join(alloc, &.{ base, "root/link-fs" });
+    defer alloc.free(link_fs);
+    try std.testing.expectError(error.FxHomeIsRoot, selectFxHome(link_fs, home));
+    try std.testing.expectError(error.FxHomeIsRoot, selectFxHome(link_fs, null));
+
+    const link_root_out = try std.Io.Dir.path.join(alloc, &.{ base, "outside/link-root-out" });
+    defer alloc.free(link_root_out);
+    const linked_home = try std.Io.Dir.path.join(alloc, &.{ link_root_out, "home" });
+    defer alloc.free(linked_home);
+    try std.testing.expectError(error.FxHomeIsHome, selectFxHome(home, linked_home));
+
+    // Symlinked unrelated directory or symlinked parent + new child stays allowed, keeping lexical spelling.
+    const allowed_other = try std.Io.Dir.path.join(alloc, &.{ base, "root/link-other" });
+    defer alloc.free(allowed_other);
+    try selectFxHome(allowed_other, home);
+    try std.testing.expectEqualStrings("link-other", profile_paths.rootName());
+
+    const allowed_child = try std.Io.Dir.path.join(alloc, &.{ link_root_out, "new-profile" });
+    defer alloc.free(allowed_child);
+    try selectFxHome(allowed_child, home);
+    try std.testing.expectEqualStrings(link_root_out, profile_paths.rootParent(home));
+    try std.testing.expectEqualStrings("new-profile", profile_paths.rootName());
+
+    // realPathPrefix resolves symlinked parent and collapses missing tail.
+    var out: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const probe = try std.Io.Dir.path.join(alloc, &.{ base, "root/link-home/missing/.." });
+    defer alloc.free(probe);
+    try std.testing.expectEqualStrings(home, realPathPrefix(probe, &out).?);
+
+    // Failed selectFxHome does not clear an earlier accepted FX_HOME or activate a rejected one.
+    profile_paths.resetFxHomeForTest();
+    try std.testing.expectError(error.FxHomeIsHome, selectFxHome(home, home));
+    try std.testing.expect(!profile_paths.fxHomeActive());
 }
 
 fn writeTopLevelHelpFast(raw_env: RawEnviron) !void {

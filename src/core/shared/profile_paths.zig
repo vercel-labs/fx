@@ -42,21 +42,53 @@ const review_records_dir_name = "review-records";
 /// The folder `FX_HOME` names, set once at startup by `useFxHome` before any
 /// other thread runs. Null means fx keeps its files in `~/.fx`.
 var fx_home: ?[]const u8 = null;
+var fx_home_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
 
-const FxHomeError = error{ FxHomeNotAbsolute, FxHomeIsRoot, FxHomeIsHome };
+pub const FxHomeError = error{ FxHomeNotAbsolute, FxHomeIsRoot, FxHomeIsHome };
+
+/// Collapses `//`, `.`, and `..` in an absolute POSIX path into `out`.
+/// Returns null if `path` is not absolute, holds a NUL byte, or overflows `out`.
+pub fn normalizeAbsolutePosix(path: []const u8, out: []u8) ?[]const u8 {
+    if (path.len == 0 or path[0] != '/' or !std.Io.Dir.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return null;
+    var len: usize = 0;
+    var parts = std.mem.splitScalar(u8, path, '/');
+    while (parts.next()) |part| {
+        if (part.len == 0 or std.mem.eql(u8, part, ".")) continue;
+        if (std.mem.eql(u8, part, "..")) {
+            len = std.mem.findScalarLast(u8, out[0..len], '/') orelse 0;
+        } else {
+            if (len + 1 + part.len > out.len) return null;
+            out[len] = '/';
+            @memcpy(out[len + 1 ..][0..part.len], part);
+            len += 1 + part.len;
+        }
+    }
+    return if (len == 0) "/" else out[0..len];
+}
+
+/// Whether `candidate` equals `target` or names a folder above it.
+/// Both arguments must be lexically normalized absolute POSIX paths.
+pub fn isSameOrAncestor(candidate: []const u8, target: []const u8) bool {
+    return std.mem.eql(u8, candidate, "/") or std.mem.eql(u8, candidate, target) or (target.len > candidate.len and std.mem.startsWith(u8, target, candidate) and target[candidate.len] == '/');
+}
 
 /// Points every profile path at `value`, which must be an absolute path
-/// other than `/` and other than `home`: fx keeps its folder private, which
-/// would close the home folder to everyone else. Trailing slashes are
-/// ignored, and an empty value leaves the default. `value` must outlive the
-/// process, as an environment string does.
+/// other than `/`, `home`, or a folder above `home`: fx keeps its folder
+/// private, which would close the home folder to everyone else. The path is
+/// stored lexically normalized without `//`, `.`, `..`, or a trailing `/`.
+/// An empty value leaves the default.
 pub fn useFxHome(value: []const u8, home: ?[]const u8) FxHomeError!void {
-    const trimmed = std.mem.trimEnd(u8, value, "/");
     if (value.len == 0) return;
-    if (!std.Io.Dir.path.isAbsolute(value)) return error.FxHomeNotAbsolute;
-    if (trimmed.len == 0) return error.FxHomeIsRoot;
-    if (home) |path| if (std.mem.eql(u8, trimmed, std.mem.trimEnd(u8, path, "/"))) return error.FxHomeIsHome;
-    fx_home = trimmed;
+    var norm_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+    const norm_val = normalizeAbsolutePosix(value, &norm_buf) orelse return error.FxHomeNotAbsolute;
+    if (std.mem.eql(u8, norm_val, "/")) return error.FxHomeIsRoot;
+    if (home) |path| if (path.len > 0 and path[0] == '/' and std.Io.Dir.path.isAbsolute(path) and std.mem.findScalar(u8, path, 0) == null) {
+        var home_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+        const norm_home = normalizeAbsolutePosix(path, &home_buf) orelse return error.FxHomeIsHome;
+        if (isSameOrAncestor(norm_val, norm_home)) return error.FxHomeIsHome;
+    };
+    @memcpy(fx_home_buf[0..norm_val.len], norm_val);
+    fx_home = fx_home_buf[0..norm_val.len];
 }
 
 /// Clears the FX_HOME override for tests, which must restore the default.
@@ -358,4 +390,139 @@ test "agent profiles and host records follow FX_HOME" {
     const moved_hosts = try hostsDir(alloc, "/h");
     defer alloc.free(moved_hosts);
     try std.testing.expectEqualStrings("/tmp/fx-profile/hosts", moved_hosts);
+}
+
+test "FX_HOME normalizes lexical segments and rejects root, home, ancestors, and NUL" {
+    defer resetFxHomeForTest();
+    const home = "/home/example";
+
+    try std.testing.expect(isSameOrAncestor("/home/example", "/home/example"));
+    try std.testing.expect(isSameOrAncestor("/home", "/home/example"));
+    try std.testing.expect(isSameOrAncestor("/", "/home/example"));
+    try std.testing.expect(!isSameOrAncestor("/home/example", "/home/example-other"));
+    try std.testing.expect(!isSameOrAncestor("/home/example/.fx", "/home/example"));
+
+    for ([_][]const u8{ "/", "///", "/.", "/..", "/a/..", "/a/b/../.." }) |bad| {
+        try std.testing.expectError(error.FxHomeIsRoot, useFxHome(bad, home));
+        try std.testing.expectError(error.FxHomeIsRoot, useFxHome(bad, null));
+    }
+    for ([_][]const u8{
+        "/home/example",
+        "/home/example/",
+        "/home/example/.",
+        "/home/example/./",
+        "/home/example/sub/..",
+        "/home/example/..",
+        "/home",
+        "//home//example",
+        "/home/./example/a/..",
+    }) |bad| {
+        try std.testing.expectError(error.FxHomeIsHome, useFxHome(bad, home));
+    }
+    try std.testing.expectError(error.FxHomeNotAbsolute, useFxHome("relative", home));
+    try std.testing.expectError(error.FxHomeNotAbsolute, useFxHome("/tmp/fx\x00home", home));
+    try std.testing.expect(!fxHomeActive());
+
+    // Relative home and NUL home do not block valid absolute FX_HOME; overlong home fails closed.
+    try useFxHome("/tmp/fx-ok", "relative/home");
+    try std.testing.expectEqualStrings("fx-ok", rootName());
+    try std.testing.expectError(error.FxHomeIsRoot, useFxHome("/.", home));
+    try std.testing.expectEqualStrings("fx-ok", rootName());
+
+    var long_home: [std.Io.Dir.max_path_bytes + 8]u8 = @splat('a');
+    long_home[0] = '/';
+    try std.testing.expectError(error.FxHomeIsHome, useFxHome("/tmp/fx-ok", &long_home));
+
+    var long_val: [std.Io.Dir.max_path_bytes + 8]u8 = @splat('b');
+    long_val[0] = '/';
+    try std.testing.expectError(error.FxHomeNotAbsolute, useFxHome(&long_val, home));
+
+    // Normalized allowed paths never keep "." or ".." as rootName().
+    const allowed = [_]struct { raw: []const u8, parent: []const u8, name: []const u8 }{
+        .{ .raw = "/home/example/.fx", .parent = "/home/example", .name = ".fx" },
+        .{ .raw = "/home/example/custom", .parent = "/home/example", .name = "custom" },
+        .{ .raw = "/home/example-other", .parent = "/home", .name = "example-other" },
+        .{ .raw = "/tmp/fx-profile/", .parent = "/tmp", .name = "fx-profile" },
+        .{ .raw = "/fx", .parent = "/", .name = "fx" },
+        .{ .raw = "/tmp/sub/../fx", .parent = "/tmp", .name = "fx" },
+        .{ .raw = "/tmp/fx/.", .parent = "/tmp", .name = "fx" },
+        .{ .raw = "//tmp///a//./../fx/.", .parent = "/tmp", .name = "fx" },
+    };
+    for (allowed) |case| {
+        try useFxHome(case.raw, home);
+        try std.testing.expectEqualStrings(case.parent, rootParent(home));
+        try std.testing.expectEqualStrings(case.name, rootName());
+    }
+
+    // HOME=/ allows any non-root FX_HOME.
+    try useFxHome("/tmp/fx", "/");
+    try std.testing.expectEqualStrings("fx", rootName());
+}
+
+test "fixed-seed fuzz: FX_HOME matches reference normalization and containment" {
+    defer resetFxHomeForTest();
+    var prng = std.Random.DefaultPrng.init(0x2026_1230);
+    const rand = prng.random();
+    const tokens = [_][]const u8{ "", ".", "..", "home", "example", "example-other", "sub", "fx", "a", "b" };
+    const home_norm = "/home/example";
+    var raw_buf: [256]u8 = undefined;
+    var ref_buf: [256]u8 = undefined;
+    var segs: [32][]const u8 = undefined;
+
+    for (0..512) |_| {
+        resetFxHomeForTest();
+        var raw_len: usize = 0;
+        var seg_len: usize = 0;
+        const count = 1 + rand.uintLessThan(usize, 8);
+        for (0..count) |_| {
+            const slashes: usize = if (rand.boolean()) 1 else 2;
+            for (0..slashes) |_| {
+                raw_buf[raw_len] = '/';
+                raw_len += 1;
+            }
+            const tok = tokens[rand.uintLessThan(usize, tokens.len)];
+            @memcpy(raw_buf[raw_len..][0..tok.len], tok);
+            raw_len += tok.len;
+            if (tok.len == 0 or std.mem.eql(u8, tok, ".")) continue;
+            if (std.mem.eql(u8, tok, "..")) {
+                if (seg_len > 0) seg_len -= 1;
+                continue;
+            }
+            segs[seg_len] = tok;
+            seg_len += 1;
+        }
+        var ref_len: usize = 0;
+        if (seg_len == 0) {
+            ref_buf[0] = '/';
+            ref_len = 1;
+        } else {
+            for (segs[0..seg_len]) |seg| {
+                ref_buf[ref_len] = '/';
+                ref_len += 1;
+                @memcpy(ref_buf[ref_len..][0..seg.len], seg);
+                ref_len += seg.len;
+            }
+        }
+        const raw = raw_buf[0..raw_len];
+        const expected = ref_buf[0..ref_len];
+        const is_root = std.mem.eql(u8, expected, "/");
+        const is_home_or_anc = std.mem.eql(u8, expected, home_norm) or
+            std.mem.eql(u8, expected, "/home");
+        if (is_root) {
+            try std.testing.expectError(error.FxHomeIsRoot, useFxHome(raw, home_norm));
+            try std.testing.expect(!fxHomeActive());
+        } else if (is_home_or_anc) {
+            try std.testing.expectError(error.FxHomeIsHome, useFxHome(raw, home_norm));
+            try std.testing.expect(!fxHomeActive());
+        } else {
+            try useFxHome(raw, home_norm);
+            const leaf = rootName();
+            try std.testing.expect(!std.mem.eql(u8, leaf, "."));
+            try std.testing.expect(!std.mem.eql(u8, leaf, ".."));
+            try std.testing.expectEqualStrings(segs[seg_len - 1], leaf);
+            const full = try std.Io.Dir.path.join(std.testing.allocator, &.{ rootParent(home_norm), leaf });
+            defer std.testing.allocator.free(full);
+            try std.testing.expectEqualStrings(expected, full);
+        }
+    }
 }
