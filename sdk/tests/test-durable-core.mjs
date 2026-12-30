@@ -1657,7 +1657,7 @@ test("an outage while a cancel waits does not halt the session", async () => {
   await agent.close();
 });
 
-test("a prompt after a failed open turn uses its own context and does not resume the failed turn", async () => {
+test("a prompt after a failed open turn uses its own context and closes the failed turn cancelled", async () => {
   const opens = [];
   const resumed = [];
   let openCount = 0;
@@ -1684,7 +1684,7 @@ test("a prompt after a failed open turn uses its own context and does not resume
               return session.prompt(input, opts);
             },
             resume: (opts) => {
-              resumed.push(session.openTurn?.id ?? null);
+              resumed.push({ id: session.openTurn?.id ?? null, cancelled: opts?.cancelled === true });
               return session.resume(opts);
             },
             get openTurn() { return session.openTurn; },
@@ -1705,7 +1705,14 @@ test("a prompt after a failed open turn uses its own context and does not resume
     const next = await second.prompt("after-fail", { messageId: "turn-after-fail" }).result;
     assert.equal(next.stopReason, "end_turn");
     assert.deepEqual(opens[2], { user: "second" }, "the engine reopened with the next prompt's context");
-    assert.deepEqual(resumed, [], "the failed open turn was not resumed");
+    assert.deepEqual(resumed, [{ id: "turn-open-fail", cancelled: true }], "the failed open turn was closed once as cancelled");
+    const lines = await readLines(first.stream(0), 64, 100);
+    assert.deepEqual(lines.filter((line) => line.type === "turn_resume" && line.messageId === "turn-open-fail"), [], "no turn_resume emitted for the failed open turn");
+    assert.deepEqual(
+      lines.filter((line) => line.type === "turn_end" && line.messageId === "turn-open-fail").map((line) => line.stopReason),
+      ["error"],
+      "no duplicate turn_end emitted for the failed open turn",
+    );
   } finally {
     await agent.close();
   }
@@ -3781,6 +3788,354 @@ if (durabilityKind === "memory") {
         assert.deepEqual(appended.filter((entry) => entry.k === "ended" && entry.messageId === "p1"), [], `no ended entry written for ${kind}`);
         assert.deepEqual(uiLines.filter((line) => line.type === "turn_end" && line.messageId === "p1"), [], `no turn_end emitted for ${kind}`);
       } finally {
+        holders.delete(rival);
+        await agent.close();
+      }
+    }
+  });
+
+  test("closing a failed open turn keeps held steers, stays quiet, and does not end the next turn early", async () => {
+    for (const { withCancel, withSteer } of [
+      { withCancel: false, withSteer: true },
+      { withCancel: true, withSteer: true },
+      { withCancel: false, withSteer: false },
+    ]) {
+      const tag = `cancel=${withCancel},steer=${withSteer}`;
+      const uiLines = [];
+      const marks = [];
+      const resumed = [];
+      const routedSteers = [];
+      let rawLog = null;
+      const { durability } = changedMemory((log) => {
+        rawLog = log;
+        return {
+          ...log,
+          async append(entry) {
+            const cursor = await log.append(entry);
+            if (entry.k === "record" && entry.marks?.length) marks.push(...entry.marks);
+            return cursor;
+          },
+          ui: {
+            ...log.ui,
+            async write(lines) {
+              for (const line of lines) {
+                try { uiLines.push(JSON.parse(line)); } catch {}
+              }
+              return log.ui.write(lines);
+            },
+          },
+        };
+      });
+      let p2YieldedOnce = false;
+      let key = 0;
+      const create = createDurableAgentFactory({
+        harness: () => ({
+          open: async ({ store }) => {
+            const loaded = await store.load();
+            let openId = null;
+            for (const record of loaded.journal) {
+              const parsed = JSON.parse(decoder.decode(record.data));
+              if (parsed.start) openId = parsed.turnId;
+              if (parsed.end) openId = null;
+            }
+            const write = (data, m) => store.append({ idempotencyKey: `k:${key++}`, data: encoder.encode(JSON.stringify(data)), marks: m });
+            return {
+              get openTurn() { return openId ? { id: openId } : null; },
+              resume: (opts) => {
+                const targetId = openId;
+                resumed.push({ id: targetId, cancelled: opts?.cancelled === true });
+                const turn = scriptedTurn(async (push) => {
+                  if (opts?.cancelled) {
+                    push({ type: "text_delta", delta: "must-stay-hidden" });
+                    if (withSteer) await write({ turnId: targetId, withdrawn: "s1" }, [{ withdrawn: "s1" }]);
+                    await write({ turnId: targetId, end: true }, [{ end: true }]);
+                    openId = null;
+                    return { stopReason: "cancelled" };
+                  }
+                  await write({ turnId: targetId, end: true }, [{ end: true }]);
+                  openId = null;
+                  return { stopReason: "end_turn" };
+                }, () => {});
+                turn.steer = async (input, id) => { if (targetId === "p1") routedSteers.push({ input, id }); };
+                return turn;
+              },
+              prompt: (_input, { turnId }) => scriptedTurn(async () => {
+                // Simulate a harness that closes an unclosed prior turn when
+                // prompt() runs directly over it (without withdrawing s1).
+                if (openId) {
+                  await write({ turnId: openId, end: true }, [{ end: true }]);
+                  openId = null;
+                }
+                await write({ turnId, start: true }, [{ start: turnId }]);
+                if (turnId === "p2" && !p2YieldedOnce) {
+                  p2YieldedOnce = true;
+                  await write({ turnId, yield: true }, [{ yield: true }]);
+                  return { stopReason: "yielded" };
+                }
+                await write({ turnId, end: true }, [{ end: true }]);
+                return { stopReason: "end_turn" };
+              }, () => {}),
+              settled: async () => {},
+              saveCheckpoint: async () => {},
+              exportCheckpoint: async () => new Uint8Array(),
+              close: async () => {},
+            };
+          },
+        }),
+        defaultDurability: async () => memory(),
+      });
+      const agent = create({ durability });
+      try {
+        const id = await agent.newSessionId();
+        const log = await agent[Symbol.for("libfx.durableInternals")].openLog(id);
+        let head = await log.append({ k: "lease", a: null, holder: "wkr-old", epoch: 1, expiresAt: Date.now() - 1000 });
+        await log.append({ k: "input", key: "prompt:p1", type: "prompt", messageId: "p1", input: "first" });
+        head = await log.append({ k: "record", a: head, key: "r1", data: Buffer.from(JSON.stringify({ turnId: "p1", start: true })).toString("base64"), marks: [{ start: "p1" }] });
+        if (withSteer) {
+          await log.append({ k: "input", key: "steer:s1", type: "steer", messageId: "s1", input: "held-steer" });
+          head = await log.append({ k: "record", a: head, key: "r2", data: Buffer.from(JSON.stringify({ turnId: "p1", accepted: "s1" })).toString("base64"), marks: [{ accepted: "s1" }] });
+        }
+        await log.append({ k: "release", a: head, holder: "wkr-old" });
+        await log.append({ k: "failed", messageId: "p1", error: { name: "Error", message: "no engine" } });
+        await log.ui.write([JSON.stringify({ type: "turn_end", messageId: "p1", stopReason: "error", usage: {}, error: { name: "Error", message: "no engine" }, epoch: 1 })]);
+        if (withCancel) {
+          await log.append({ k: "input", key: "cancel:c1", type: "cancel", messageId: "c1", target: "p1" });
+        }
+        marks.length = 0;
+        uiLines.length = 0;
+        const result = await agent.session(id).prompt("second", { messageId: "p2" }).result;
+        assert.equal(result.stopReason, "end_turn", `p2 finished cleanly (${tag})`);
+        assert.deepEqual(resumed.filter((call) => call.id === "p1"), [{ id: "p1", cancelled: true }], `p1 closed once as cancelled (${tag})`);
+        assert.deepEqual(resumed.filter((call) => call.id === "p2"), [{ id: "p2", cancelled: false }], `p2 resumed after yield (${tag})`);
+        assert.deepEqual(routedSteers, [], `no steers routed to closing p1 (${tag})`);
+        assert.deepEqual(uiLines.filter((line) => line.messageId === "p1"), [], `no UI lines emitted while closing p1 (${tag})`);
+        if (withSteer) {
+          assert.ok(marks.some((mark) => mark.withdrawn === "s1"), `s1 was withdrawn (${tag})`);
+          assert.deepEqual(uiLines.filter((line) => line.type === "turn_end" && line.messageId === "s1").map((line) => line.stopReason), ["end_turn"], `s1 ran as its own turn (${tag})`);
+        }
+        assert.deepEqual(uiLines.filter((line) => line.type === "turn_yield" && line.messageId === "p2").length, 1, `p2 yielded once without early turn_end (${tag})`);
+        assert.deepEqual(uiLines.filter((line) => line.type === "turn_end" && line.messageId === "p2").map((line) => line.stopReason), ["end_turn"], `p2 ended only once (${tag})`);
+        assert.equal(foldSessionLog(await rawLog.read()).openTurn, null, `no turn left open (${tag})`);
+      } finally {
+        await agent.close();
+      }
+    }
+  });
+
+  test("endTurn re-reads the log after ui.settle even without a chained end record", async () => {
+    const holders = globalThis[Symbol.for("libfx.liveHolders")];
+    for (const mode of ["rival", "rival-with-p2", "new-prompt"]) {
+      const rival = `wkr-rival-settle-${mode}`;
+      let rawLog = null;
+      let heldUi = false;
+      let uiReleased = false;
+      let readsAfterUi = 0;
+      let opens = 0;
+      let uiEntered;
+      const onUiEntered = new Promise((resolve) => { uiEntered = resolve; });
+      let releaseUi;
+      const onReleaseUi = new Promise((resolve) => { releaseUi = resolve; });
+      const { durability } = changedMemory((log) => {
+        rawLog = log;
+        return {
+          ...log,
+          async read() {
+            const entries = await log.read();
+            if (uiReleased) readsAfterUi += 1;
+            return entries;
+          },
+          ui: {
+            ...log.ui,
+            async write(lines) {
+              const parsed = lines.map((line) => JSON.parse(line));
+              if (!heldUi && parsed.some((line) => line.type === "turn_end" && line.messageId === "p1")) {
+                heldUi = true;
+                uiEntered();
+                await onReleaseUi;
+                uiReleased = true;
+                // Keep the line off the stream in rival modes so only tellEnded
+                // could drop the prompt's abort listener.
+                if (mode.startsWith("rival")) return;
+              }
+              return log.ui.write(lines);
+            },
+          },
+        };
+      });
+      const ranPrompts = [];
+      const create = createDurableAgentFactory({
+        harness: () => ({
+          open: async () => {
+            opens += 1;
+            return {
+              prompt: (_input, { turnId }) => {
+                ranPrompts.push(turnId);
+                return scriptedTurn(async () => ({ stopReason: "error", error: { name: "Error", message: "refused" } }), () => {});
+              },
+              resume: () => null,
+              openTurn: null,
+              settled: async () => {},
+              saveCheckpoint: async () => {},
+              exportCheckpoint: async () => new Uint8Array(),
+              close: async () => {},
+            };
+          },
+        }),
+        defaultDurability: async () => memory(),
+      });
+      let fencedNow;
+      const fenced = new Promise((resolve) => { fencedNow = resolve; });
+      const agent = create({ durability, onEvent: (event) => { if (event.type === "session.fenced") fencedNow(); } });
+      try {
+        const controller = new AbortController();
+        if (mode === "rival-with-p2") {
+          const id = await agent.newSessionId();
+          const log = await agent[Symbol.for("libfx.durableInternals")].openLog(id);
+          await log.append({ k: "input", key: "prompt:p1", type: "prompt", messageId: "p1", input: "first" });
+          await log.append({ k: "input", key: "cancel:c1", type: "cancel", messageId: "c1", target: "p1" });
+          await log.append({ k: "input", key: "prompt:p2", type: "prompt", messageId: "p2", input: "second" });
+          await agent.session(id).resume().accepted;
+        } else {
+          const turn = agent.session().prompt("refuse", { messageId: "p1", signal: controller.signal });
+          turn.result.catch(() => {});
+        }
+        await Promise.race([onUiEntered, sleep(5000).then(() => { throw new Error(`timed out waiting for ui.write (${mode})`); })]);
+        if (mode.startsWith("rival")) {
+          if (mode === "rival") assert.equal(getEventListeners(controller.signal, "abort").length, 1);
+          await rivalTakeOver(rawLog, rival);
+          releaseUi();
+          await Promise.race([fenced, sleep(5000).then(() => { throw new Error(`timed out waiting for session.fenced (${mode})`); })]);
+          assert.ok(readsAfterUi >= 1, `re-read log after ui.settle (${mode})`);
+          if (mode === "rival") {
+            assert.equal(getEventListeners(controller.signal, "abort").length, 1, "did not drop abort listener after losing lease during ui.settle");
+          } else {
+            assert.deepEqual(ranPrompts, [], "did not start p2 after losing lease during ui.settle");
+          }
+        } else {
+          await rawLog.append({ k: "input", key: "prompt:p2", type: "prompt", messageId: "p2", input: "second" });
+          releaseUi();
+          const deadline = Date.now() + 5000;
+          while (!ranPrompts.includes("p2") && Date.now() < deadline) await sleep(10);
+          assert.deepEqual(ranPrompts, ["p1", "p2"], "ran p2 arriving during ui.settle");
+          assert.equal(opens, 1, "saw p2 without releasing and reopening the harness");
+        }
+      } finally {
+        releaseUi?.();
+        holders.delete(rival);
+        await agent.close();
+      }
+    }
+  });
+
+  test("endTurn still emits turn_end after an end record lands even if the lease later fails", async () => {
+    const holders = globalThis[Symbol.for("libfx.liveHolders")];
+    for (const kind of ["mark-end-transient", "mark-end-fenced", "ended-then-rival"]) {
+      const rival = `wkr-rival-after-end-${kind}`;
+      const uiLines = [];
+      let rawLog = null;
+      let failRenew = false;
+      let endSeen = false;
+      let endLanded;
+      const onEndLanded = new Promise((resolve) => { endLanded = resolve; });
+      let renewFailed;
+      const onRenewFailed = new Promise((resolve) => { renewFailed = resolve; });
+      let settledEntered;
+      const onSettledEntered = new Promise((resolve) => { settledEntered = resolve; });
+      let releaseSettled;
+      const onReleaseSettled = new Promise((resolve) => { releaseSettled = resolve; });
+      const { durability, backend } = changedMemory((log) => {
+        rawLog = log;
+        return {
+          ...log,
+          async append(entry) {
+            if (entry.k === "lease" && failRenew) {
+              failRenew = false;
+              setTimeout(() => renewFailed(), 0);
+              throw new Error("transient lease error");
+            }
+            try {
+              const cursor = await log.append(entry);
+              if (entry.k === "record" && entry.marks?.some((mark) => mark.end === true)) {
+                endSeen = true;
+                endLanded();
+              }
+              if (kind === "ended-then-rival" && entry.k === "ended" && entry.messageId === "p1") {
+                await rivalTakeOver(log, rival);
+              }
+              return cursor;
+            } catch (error) {
+              if (entry.k === "lease" && endSeen) renewFailed();
+              throw error;
+            }
+          },
+          ui: {
+            ...log.ui,
+            async write(lines) {
+              for (const line of lines) {
+                try { uiLines.push(JSON.parse(line)); } catch {}
+              }
+              return log.ui.write(lines);
+            },
+          },
+        };
+      });
+      if (kind.startsWith("mark-end-")) {
+        backend.livenessKnown = false;
+        backend.leaseMs = 15;
+      }
+      const create = createDurableAgentFactory({
+        harness: () => ({
+          open: async ({ store }) => ({
+            prompt: (_input, { turnId }) => scriptedTurn(async () => {
+              if (kind.startsWith("mark-end-")) {
+                await store.append({ idempotencyKey: `s:${turnId}`, data: encoder.encode("{}"), marks: [{ start: turnId }] });
+                await store.append({ idempotencyKey: `e:${turnId}`, data: encoder.encode("{}"), marks: [{ end: true }] });
+                return { stopReason: "end_turn" };
+              }
+              return { stopReason: "error", error: { name: "Error", message: "refused" } };
+            }, () => {}),
+            resume: () => null,
+            openTurn: null,
+            settled: async () => {
+              if (kind.startsWith("mark-end-")) {
+                settledEntered();
+                await onReleaseSettled;
+              }
+            },
+            saveCheckpoint: async () => {},
+            exportCheckpoint: async () => new Uint8Array(),
+            close: async () => {},
+          }),
+        }),
+        defaultDurability: async () => memory(),
+      });
+      let fencedNow;
+      const fenced = new Promise((resolve) => { fencedNow = resolve; });
+      const agent = create({ durability, onEvent: (event) => { if (event.type === "session.fenced") fencedNow(); } });
+      try {
+        const turn = agent.session().prompt(kind === "ended-then-rival" ? "refuse" : "alpha", { messageId: "p1" });
+        turn.result.catch(() => {});
+        if (kind.startsWith("mark-end-")) {
+          await Promise.all([onSettledEntered, onEndLanded]);
+          if (kind === "mark-end-transient") failRenew = true;
+          else await rivalTakeOver(rawLog, rival);
+          await Promise.race([onRenewFailed, sleep(5000).then(() => { throw new Error(`timed out waiting for renewal failure (${kind})`); })]);
+          await sleep(0);
+          releaseSettled();
+        }
+        if (kind !== "mark-end-transient") {
+          await Promise.race([fenced, sleep(5000).then(() => { throw new Error(`timed out waiting for session.fenced (${kind})`); })]);
+        } else {
+          const deadline = Date.now() + 5000;
+          while (!uiLines.some((line) => line.type === "turn_end" && line.messageId === "p1") && Date.now() < deadline) {
+            if (agent[Symbol.for("libfx.durableInternals")].liveWorkers() === 0) break;
+            await sleep(10);
+          }
+          await sleep(50);
+        }
+        assert.equal(uiLines.filter((line) => line.type === "turn_end" && line.messageId === "p1").length, 1, `turn_end emitted once after end record landed (${kind})`);
+      } finally {
+        releaseSettled?.();
         holders.delete(rival);
         await agent.close();
       }

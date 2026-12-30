@@ -2333,8 +2333,9 @@ class SessionWorker {
     // held the session: then no other worker runs them, whether or not their
     // end lines reached the stream. A replaced worker's end, which readers
     // never see, lets no prompt's signal go.
+    const ownsLease = (read) => read.lastLease?.holder === lease.holder && read.lastLease?.epoch === lease.epoch;
     const tellEnded = (read, ended = ui.takeEnds()) => {
-      if (failed || read.lastLease?.holder !== this.holder) return;
+      if (failed || !ownsLease(read)) return;
       for (const messageId of ended) turnEnded(this.backend, this.sessionId, messageId);
     };
     // When the lease runs out, as this worker last renewed it.
@@ -2508,7 +2509,6 @@ class SessionWorker {
         return broken();
       }
       const yieldAt = deadline === null ? undefined : Math.max(1, deadline - this.backend.reserveMs);
-      const ownsLease = (read) => read.lastLease?.holder === lease.holder && read.lastLease?.epoch === lease.epoch;
       const owns = async () => {
         if (!(await ready) || failed) return false;
         state = this.fold(await log.read());
@@ -2517,16 +2517,14 @@ class SessionWorker {
       const endTurn = async (messageId, event, unstarted = true, recorded = false) => {
         if (!recorded) {
           if (!(await owns())) return false;
-          if (unstarted && !state.taken(messageId)) {
-            await log.append({ k: "ended", messageId });
-            if (!(await owns())) return false;
-          }
-        } else if (failed) return false;
+          if (unstarted && !state.taken(messageId)) await log.append({ k: "ended", messageId });
+        }
         ui.push(event);
         await ui.settle();
-        if (recorded && !(await owns())) return false;
-        tellEnded(state);
-        return !failed;
+        const owned = await owns();
+        if (owned) tellEnded(state);
+        else ui.takeEnds();
+        return owned;
       };
       for (;;) {
         if (failed) return broken();
@@ -2544,27 +2542,28 @@ class SessionWorker {
         let messageId = null;
         let fresh = false;
         let spent = false;
-        if (open?.id && !(state.openFailed && !state.cancelOpen && state.openTurn?.id === open.id)) {
+        const closing = Boolean(open?.id && state.openFailed && state.openTurn?.id === open.id);
+        if (open?.id) {
           // A call left running reruns only when running it twice is safe.
           // Any other call is never run again: the model is told it may have
           // partly run, and the turn goes on.
           messageId = open.id;
-          ui.push({ type: "turn_resume", messageId, sessionId: this.sessionId });
+          if (!closing) ui.push({ type: "turn_resume", messageId, sessionId: this.sessionId });
           // It lands before the turn goes on, so any line the replaced
           // worker writes after it ranks below it and stays hidden.
-          await ui.settle();
+          if (!closing) await ui.settle();
           // A step the deadline cut off maxCutoffs times in a row would be
           // cut off forever. A cut-off call is not run again, so the model
           // hears it may have partly run; a model request ends the turn,
           // cancelled, as a turn whose engine keeps stopping does.
-          spent = state.openTurn?.id === messageId && state.cutoffs >= maxCutoffs;
+          spent = !closing && state.openTurn?.id === messageId && state.cutoffs >= maxCutoffs;
           try {
             // A previous worker cut this turn off at its deadline: a close, not a crash.
-            const cutOff = state.previousCutoff === messageId;
+            const cutOff = !closing && state.previousCutoff === messageId;
             // A cancel the log holds ends the turn as cancelled, with no
             // model request: a resume and then a cancel would let one go out
             // (`tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`).
-            const cancelled = state.cancelOpen && state.openTurn?.id === messageId;
+            const cancelled = closing || (state.cancelOpen && state.openTurn?.id === messageId);
             turn = harness.resume({ yieldAt, ...(spent ? { rerun: false } : {}), ...(cutOff ? { afterCutoff: true } : {}), ...(cancelled ? { cancelled: true } : {}) });
           } catch (error) {
             await log.append({ k: "stopped", messageId });
@@ -2620,8 +2619,8 @@ class SessionWorker {
         else if (spent && !(open.calls?.length > 0)) turn.cancel();
         else if (this.handingOff) this.yielding = askToYield(turn);
         // A new turn takes the steers sent while it waited to start.
-        const joining = fresh ? { ...state, steers: state.pending[0]?.joiners ?? [], endOpen: state.pending[0]?.ends === true } : state;
-        const outcome = await this.drive(log, harness, turn, messageId, joining, ui, () => endsStored > endsBefore, disarm);
+        const joining = closing ? { inputKeys: [], maxCursor: 0, steers: [] } : fresh ? { ...state, steers: state.pending[0]?.joiners ?? [], endOpen: state.pending[0]?.ends === true } : state;
+        const outcome = await this.drive(log, harness, turn, messageId, joining, closing ? null : ui, () => endsStored > endsBefore, disarm);
         turnNow = null;
         if (outcome === "fenced") return "fenced";
         if (outcome === "yielded" || outcome === "cutoff") {
@@ -2645,6 +2644,7 @@ class SessionWorker {
           await chain;
           if (!(await owns())) return failed ? broken() : "fenced";
           if (state.openTurn?.id !== messageId && state.taken(messageId)) {
+            if (closing) return unusable(outcome.stopped);
             // Its end landed before its engine stopped, so it ended, though
             // how is unknown.
             ui.push({ type: "turn_end", messageId, stopReason: "unknown", usage: {} });
@@ -2657,7 +2657,7 @@ class SessionWorker {
         const { result } = outcome;
         const event = { type: "turn_end", messageId, stopReason: result.stopReason, usage: result.usage ?? {}, ...(result.error ? { error: result.error } : {}) };
         const unstarted = fresh && !started.has(messageId);
-        if (!(await endTurn(messageId, event, unstarted, !unstarted && endsStored > endsBefore))) return failed ? broken() : "fenced";
+        if (closing ? !(await owns()) : !(await endTurn(messageId, event, unstarted, !unstarted && endsStored > endsBefore))) return failed ? broken() : "fenced";
         if (!fresh && !failed && harness.openTurn?.id === messageId) {
           // A harness that leaves a turn open after it ended would run it
           // again forever; the worker stops instead.
@@ -2779,13 +2779,13 @@ class SessionWorker {
     // An open turn whose engine kept stopping is cancelled the way a user
     // would, so the prompts behind it can run.
     if (state.cancelOpen || (state.stuck && state.openTurn?.id === messageId)) turn.cancel();
-    const unregisterReader = registerSteerReader(this.backend, this.sessionId, apply);
-    const unwatch = log.watch?.(() => { void apply(); });
-    const timer = this.backend.pollMs ? setInterval(() => { void apply(); }, this.backend.pollMs) : null;
-    void apply();
+    const unregisterReader = ui ? registerSteerReader(this.backend, this.sessionId, apply) : () => {};
+    const unwatch = ui ? log.watch?.(() => { void apply(); }) : undefined;
+    const timer = ui && this.backend.pollMs ? setInterval(() => { void apply(); }, this.backend.pollMs) : null;
+    if (ui) void apply();
     let result;
     try {
-      for await (const event of turn) ui.push({ ...event, messageId });
+      for await (const event of turn) ui?.push({ ...event, messageId });
       result = await turn.result;
     } catch (error) {
       if (isFenced(error)) return "fenced";
@@ -2816,8 +2816,8 @@ class SessionWorker {
     // A turn handed back at the deadline continues in the next delivery,
     // like one that yielded, unless its end already landed in the log.
     if (!endedInLog() && (result.stopReason === "yielded" || (this.stopping && result.stopReason === "cancelled"))) {
-      ui.push({ type: "turn_yield", messageId });
-      await ui.settle();
+      ui?.push({ type: "turn_yield", messageId });
+      await ui?.settle();
       return result.stopReason === "yielded" ? "yielded" : "cutoff";
     }
     return { result };
