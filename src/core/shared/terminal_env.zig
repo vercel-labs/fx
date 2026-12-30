@@ -3,7 +3,6 @@
 //! `fx ask`, and the interactive session agree. `SSH_CONNECTION` and
 //! `SSH_TTY` say that the terminal is on another machine.
 
-const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("io.zig");
 
@@ -39,7 +38,6 @@ pub fn colorDisabled() bool {
 
 /// Whether stdout is a terminal, not a pipe or a file.
 pub fn stdoutIsTerminal() bool {
-    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return false;
     return std.c.isatty(std.posix.STDOUT_FILENO) != 0;
 }
 
@@ -55,8 +53,6 @@ pub fn stderrColumns() ?usize {
 }
 
 fn terminalColumns(fd: std.posix.fd_t) ?usize {
-    if (comptime builtin.target.os.tag == .windows or !builtin.link_libc) return null;
-
     var ws: std.posix.winsize = .{ .row = 0, .col = 0, .xpixel = 0, .ypixel = 0 };
     const req: c_int = @intCast(std.c.T.IOCGWINSZ);
     const rc = std.c.ioctl(fd, req, &ws);

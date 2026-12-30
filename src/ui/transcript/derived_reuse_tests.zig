@@ -20,8 +20,6 @@ fn testRuntime() TranscriptRuntime {
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
         .owned_top_row = 1,
         .has_committed_frame = true,

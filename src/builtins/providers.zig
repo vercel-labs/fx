@@ -23,7 +23,6 @@ pub const native = provider_set.Set{
     .codex = .{
         .capabilities = openai_codex.bundle_capabilities,
         .presentation = provider_catalog.find(.codex),
-        .auth_strategy = .chatgpt,
         .title_model = openai_codex_models.title_model,
         .agent_stream = openai_codex.agent_stream_provider,
         .cli_model_catalog = openai_codex_models.cli_model_catalog_provider,
@@ -32,7 +31,6 @@ pub const native = provider_set.Set{
     },
     .grok = .{
         .presentation = provider_catalog.find(.grok),
-        .auth_strategy = .grok,
         .title_model = xai_grok_models.title_model,
         .agent_stream = xai_grok.agent_stream_provider,
         .cli_model_catalog = xai_grok_models.cli_model_catalog_provider,

@@ -136,7 +136,7 @@ class ShellcheckListTests(unittest.TestCase):
         workflow = (
             "    steps:\n"
             "      - run: ./scripts/check-public-surface.sh\n"
-            "      - run: scripts/pgso/collect-crash-reports.sh out\n"
+            "      - run: scripts/sub/check-b.sh out\n"
             '      - run: TLA2TOOLS_JAR="$jar" tests/tla/acp/check.sh --ci\n'
             "      - run: tests/tla/drivers/deep/check.sh\n"
             "      - run: ./benchmarks/startup.sh --ci\n"
@@ -146,7 +146,7 @@ class ShellcheckListTests(unittest.TestCase):
         self.assertEqual(
             {
                 "scripts/check-public-surface.sh",
-                "scripts/pgso/collect-crash-reports.sh",
+                "scripts/sub/check-b.sh",
                 "tests/tla/acp/check.sh",
                 "tests/tla/drivers/deep/check.sh",
                 "benchmarks/startup.sh",

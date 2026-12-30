@@ -29,7 +29,7 @@ const runner_threaded_io: Io = Io.Threaded.global_single_threaded.io();
 /// catching SIGSEGV/SIGBUS/SIGABRT/SIGILL formats the full line on the stack
 /// (with UTF-8-safe truncation) and emits it in a single raw `write(2)` before
 /// chaining to Zig's handler or restoring `SIG_DFL` and re-raising.
-const FatalSignal = if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) struct {
+const FatalSignal = if (builtin.target.os.tag != .wasi) struct {
     const posix = std.posix;
     const sigs = [_]posix.SIG{ .SEGV, .BUS, .ABRT, .ILL };
     const line_cap = 1024;

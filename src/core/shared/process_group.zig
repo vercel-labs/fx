@@ -77,7 +77,7 @@ const experiments = @import("../config/experiments.zig");
 const process_tree = @import("../execution/process_tree.zig");
 
 /// The `std.process.RunOptions` fields that fx's callers set.
-pub const Options = struct {
+const Options = struct {
     argv: []const []const u8,
     cwd: std.process.Child.Cwd = .inherit,
     environ_map: ?*const std.process.Environ.Map = null,
@@ -161,7 +161,7 @@ pub fn run(gpa: std.mem.Allocator, io: std.Io, options: Options) std.process.Run
 }
 
 /// How a listed entry stops, fixed when it is listed.
-pub const Stop = enum(u3) {
+const Stop = enum(u3) {
     /// It runs in fx's own process group, or in another's: only its pid is
     /// killed, so a signal never reaches fx's own group.
     process = 1,
@@ -193,7 +193,7 @@ pub const Owner = u32;
 pub const owner_limit: Owner = 1 << 28;
 
 /// What a start asks of the door besides `std.process.spawn`'s options.
-pub const How = struct {
+const How = struct {
     /// The child is a foreground supervisor (`Stop.supervisor`).
     supervisor: bool = false,
     /// The child is a terminal's launcher (`Stop.terminal`).
@@ -210,7 +210,7 @@ pub const Slot = struct {
 
 /// One list entry. wasm32 has no 64-bit atomics and starts no process, so
 /// there the word is never packed.
-pub const Word = if (@bitSizeOf(usize) >= 64) u64 else usize;
+const Word = if (@bitSizeOf(usize) >= 64) u64 else usize;
 
 pub const Spawned = struct {
     child: std.process.Child,
@@ -345,7 +345,7 @@ pub fn killAndReap(child: *std.process.Child, slot: Slot, label: []const u8) voi
         // Any other failure could leave the reap blocked forever, so the child is not waited for.
         else => {
             release(slot);
-            debug_trace.logf("process", "{s} child kill failed pid={d} err={s}", .{ label, pid, @errorName(err) });
+            debug_trace.logf("process", "{s} child kill failed pid={d} err={t}", .{ label, pid, err });
             return;
         },
     };
@@ -404,7 +404,6 @@ var child_defaults_mutex: std.Io.Mutex = .init;
 /// macOS fx spawns with posix_spawn, whose attributes set the same signals
 /// (`darwin_process_spawn.zig`).
 fn setChildDefaults(io: std.Io) void {
-    if (comptime !builtin.link_libc) return;
     if (child_defaults_set.load(.acquire)) return;
     child_defaults_mutex.lockUncancelable(io);
     defer child_defaults_mutex.unlock(io);
@@ -501,7 +500,7 @@ fn withoutBridgeNamesOf(
         environment = readOwn(arena) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                debug_trace.logf("process_group", "child not started: fx's environment holds the fx mcp call names and was not read err={s}", .{@errorName(err)});
+                debug_trace.logf("process_group", "child not started: fx's environment holds the fx mcp call names and was not read err={t}", .{err});
                 return error.AccessDenied;
             },
         };
@@ -814,8 +813,9 @@ fn unlockConnections() void {
     connection_lock.store(false, .release);
 }
 
-/// How many children are listed now.
+/// Test-only: how many children are listed now.
 pub fn listedCount() usize {
+    if (comptime !builtin.is_test) @compileError("listedCount is test-only");
     var count: usize = 0;
     for (&entries) |*entry| {
         const value = entry.load(.seq_cst);
@@ -1087,8 +1087,8 @@ fn isListed(pid: std.posix.pid_t) bool {
     return false;
 }
 
-/// How many children can be listed at once.
-pub const capacity = max_children;
+/// Test-only: how many children can be listed at once.
+pub const capacity = if (builtin.is_test) max_children else @compileError("capacity is test-only");
 
 /// Test-only: lists a pid no process has in every free entry, so a start
 /// finds the list full, and returns how many it took; the test gives each

@@ -77,7 +77,7 @@ pub const Store = struct {
     home: []const u8,
     backend: Backend,
 
-    pub fn selectBackend(
+    fn selectBackend(
         os_tag: std.Target.Os.Tag,
         disable_switch: ?[]const u8,
         default_keychain_available: bool,
@@ -193,7 +193,7 @@ pub const Store = struct {
     /// `Snapshot.droppedReason`.
     pub fn droppedRecord(s: Store, alloc: Allocator, key: Key) ?dropped_logins.Record {
         var locked = s.lock() catch |err| {
-            debug_trace.logf("mcp", "MCP dropped login not read err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP dropped login not read err={t}", .{err});
             return null;
         };
         defer locked.release();
@@ -378,7 +378,7 @@ pub const Store = struct {
         return Doc.parse(alloc, bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                debug_trace.logf("mcp", "MCP credential store unreadable, left as it is err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp", "MCP credential store unreadable, left as it is err={t}", .{err});
                 return error.CredentialStoreUnreadable;
             },
         };
@@ -495,7 +495,7 @@ fn readDropped(alloc: Allocator, dir: *io_mod.VerifiedDir) !dropped_logins.Doc {
 /// say why a login went, so a status without them is still true.
 fn readDroppedOrEmpty(alloc: Allocator, dir: *io_mod.VerifiedDir) dropped_logins.Doc {
     return readDropped(alloc, dir) catch |err| {
-        debug_trace.logf("mcp", "MCP dropped logins not read err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "MCP dropped logins not read err={t}", .{err});
         return .{};
     };
 }
@@ -503,20 +503,20 @@ fn readDroppedOrEmpty(alloc: Allocator, dir: *io_mod.VerifiedDir) dropped_logins
 /// Records why the login under `record.key` was dropped. A failure loses only
 /// those words, so it is logged, not returned.
 fn recordDropped(alloc: Allocator, dir: *io_mod.VerifiedDir, record: dropped_logins.Record) void {
-    var doc = readDropped(alloc, dir) catch |err| return debug_trace.logf("mcp", "MCP dropped login not recorded err={s}", .{@errorName(err)});
+    var doc = readDropped(alloc, dir) catch |err| return debug_trace.logf("mcp", "MCP dropped login not recorded err={t}", .{err});
     defer doc.deinit(alloc);
-    doc.put(alloc, record) catch |err| return debug_trace.logf("mcp", "MCP dropped login not recorded err={s}", .{@errorName(err)});
-    writeDropped(alloc, dir, &doc) catch |err| debug_trace.logf("mcp", "MCP dropped login not recorded err={s}", .{@errorName(err)});
+    doc.put(alloc, record) catch |err| return debug_trace.logf("mcp", "MCP dropped login not recorded err={t}", .{err});
+    writeDropped(alloc, dir, &doc) catch |err| debug_trace.logf("mcp", "MCP dropped login not recorded err={t}", .{err});
 }
 
 /// Forgets why the last login under `key` was dropped. A record that stays
 /// after a failure says nothing while a login is saved under its key
 /// (`Snapshot.droppedReason`), so a failure is logged, not returned.
 fn clearDropped(alloc: Allocator, dir: *io_mod.VerifiedDir, key: Key) void {
-    var doc = readDropped(alloc, dir) catch |err| return debug_trace.logf("mcp", "MCP dropped login not cleared err={s}", .{@errorName(err)});
+    var doc = readDropped(alloc, dir) catch |err| return debug_trace.logf("mcp", "MCP dropped login not cleared err={t}", .{err});
     defer doc.deinit(alloc);
     if (!doc.clear(dropped_logins.keyHex(keyDigest(key)))) return;
-    writeDropped(alloc, dir, &doc) catch |err| debug_trace.logf("mcp", "MCP dropped login not cleared err={s}", .{@errorName(err)});
+    writeDropped(alloc, dir, &doc) catch |err| debug_trace.logf("mcp", "MCP dropped login not cleared err={t}", .{err});
 }
 
 /// Replaces the file atomically, private to the user like the store's.
@@ -537,7 +537,7 @@ fn readFile(alloc: Allocator, dir: *io_mod.VerifiedDir, s: Store) !?[]u8 {
     var wiping: secret.Wiping = .init(alloc);
     return store_file.read(wiping.allocator(), dir.dir, file_name, s.place(&place_buffer), .secret, max_store_bytes + 1) catch |err| switch (err) {
         error.DurablePathUnsafe, error.CredentialFileRefused => {
-            debug_trace.logf("mcp", "MCP credential store refused, left as it is err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP credential store refused, left as it is err={t}", .{err});
             return error.CredentialStoreUnreadable;
         },
         else => return err,
@@ -768,7 +768,7 @@ fn writeV1(home: []const u8) !void {
         \\"token_endpoint_auth_method":"none","authorization_endpoint":"https://linear.app/oauth/authorize",
         \\"token_endpoint":"https://linear.app/oauth/token","revocation_endpoint":null,"expires_at_ms":null
     ;
-    try io_mod.durableReplaceVerified(testing.allocator, &dir, profile_paths.mcp_credentials_file_name, "{\"version\":1,\"credentials\":[" ++
+    try io_mod.durableReplaceVerified(testing.allocator, &dir, "credentials.json", "{\"version\":1,\"credentials\":[" ++
         "{\"server_identity\":\"linear\",\"token_type\":\"Bearer\"," ++ entry ++ "}," ++
         "{\"server_identity\":\"bound\",\"token_type\":\"DPoP\"," ++ entry ++ "}]}");
 }

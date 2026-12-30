@@ -77,7 +77,7 @@ pub fn openWake(state: *server.ServerState, reader: *const jsonrpc.Reader) void 
     // macOS does not poll some devices; such an input is read as a callback's.
     var probe = [_]std.posix.pollfd{.{ .fd = input, .events = std.posix.POLL.IN, .revents = 0 }};
     _ = std.posix.poll(&probe, 0) catch |err| {
-        debug_trace.logf("acp", "event=catalog_update_wake_unavailable err={s}", .{@errorName(err)});
+        debug_trace.logf("acp", "event=catalog_update_wake_unavailable err={t}", .{err});
         return;
     };
     if (probe[0].revents & std.posix.POLL.NVAL != 0) {
@@ -85,7 +85,7 @@ pub fn openWake(state: *server.ServerState, reader: *const jsonrpc.Reader) void 
         return;
     }
     const fds = std.Io.Threaded.pipe2(.{ .CLOEXEC = true, .NONBLOCK = true }) catch |err| {
-        debug_trace.logf("acp", "event=catalog_update_wake_unavailable err={s}", .{@errorName(err)});
+        debug_trace.logf("acp", "event=catalog_update_wake_unavailable err={t}", .{err});
         return;
     };
     state.catalog_wake = .{ .fds = fds };
@@ -161,7 +161,7 @@ pub fn afterSetupReply(state: *server.ServerState, alloc: Allocator, sent: []con
     // read: the load starts once the read ends, and the update follows it.
     if (server.startupCredentialPending(state) and state.catalog_wake.isOpen()) {
         remember(state, request.session_id, sent) catch |err| {
-            debug_trace.logf("acp", "event=catalog_update outcome=dropped session={s} reason={s}", .{ request.session_id, @errorName(err) });
+            debug_trace.logf("acp", "event=catalog_update outcome=dropped session={s} reason={t}", .{ request.session_id, err });
         };
         return;
     }
@@ -170,13 +170,13 @@ pub fn afterSetupReply(state: *server.ServerState, alloc: Allocator, sent: []con
         state.capability_resolver.startLoad(state.alloc, request.provider, request.input);
         if (loadWaitsForReader(state)) {
             remember(state, request.session_id, sent) catch |err| {
-                debug_trace.logf("acp", "event=catalog_update outcome=dropped session={s} reason={s}", .{ request.session_id, @errorName(err) });
+                debug_trace.logf("acp", "event=catalog_update outcome=dropped session={s} reason={t}", .{ request.session_id, err });
             };
             return;
         }
     }
     server.refreshModelCatalogForOptions(state) catch |err| {
-        debug_trace.logf("acp", "event=catalog_update outcome=dropped session={s} reason={s}", .{ request.session_id, @errorName(err) });
+        debug_trace.logf("acp", "event=catalog_update outcome=dropped session={s} reason={t}", .{ request.session_id, err });
         return;
     };
     sendIfChanged(state, alloc, sent);
@@ -409,7 +409,7 @@ pub fn waitForInputOrLoad(state: *server.ServerState, reader: *const jsonrpc.Rea
     _ = std.posix.poll(&fds, -1) catch |err| {
         // The read that follows blocks as before; the update goes out at the
         // next line instead.
-        debug_trace.logf("acp", "event=catalog_update poll_failed err={s}", .{@errorName(err)});
+        debug_trace.logf("acp", "event=catalog_update poll_failed err={t}", .{err});
         return false;
     };
     if (fds[1].revents == 0) return false;
@@ -450,7 +450,7 @@ fn sendIfChanged(state: *server.ServerState, alloc: Allocator, sent: []const u8)
         return;
     }
     send(state, alloc, sent) catch |err| {
-        debug_trace.logf("acp", "event=catalog_update outcome=dropped session={s} reason={s}", .{ active.session_id, @errorName(err) });
+        debug_trace.logf("acp", "event=catalog_update outcome=dropped session={s} reason={t}", .{ active.session_id, err });
     };
 }
 

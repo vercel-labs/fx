@@ -62,7 +62,7 @@ pub const State = struct {
         view.vertical_navigation.* = self.vertical_navigation;
         view.composer_history.restoreNavigation(alloc, &self.history_nav);
         view.picker.putDraft(alloc, &self.lists);
-        self.* = .{};
+        self.initInto();
     }
 
     /// True when the stash holds something the person typed or attached,
@@ -100,7 +100,7 @@ pub const State = struct {
 
     /// Puts `text` into a stash that holds no input as one fresh edit: Undo,
     /// Down, and the next typed key find nothing from before it.
-    pub fn fillEmpty(self: *State, alloc: Allocator, text: []const u8) Allocator.Error!void {
+    fn fillEmpty(self: *State, alloc: Allocator, text: []const u8) Allocator.Error!void {
         try self.edit.setText(alloc, text);
         self.edit_history.reset(alloc);
         self.vertical_navigation.reset();
@@ -147,13 +147,22 @@ pub const State = struct {
         return true;
     }
 
+    pub fn initInto(self: *State) void {
+        const state_info = @typeInfo(State).@"struct";
+        inline for (state_info.field_names, state_info.field_types, state_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "lists")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.lists.initInto();
+    }
+
     pub fn deinit(self: *State, alloc: Allocator) void {
         self.edit.deinit(alloc);
         self.entities.deinit(alloc);
         self.edit_history.deinit(alloc);
         self.history_nav.deinit(alloc);
         self.lists.deinit(alloc);
-        self.* = .{};
+        self.initInto();
     }
 };
 

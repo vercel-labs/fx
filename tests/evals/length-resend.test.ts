@@ -173,7 +173,6 @@ describe.skipIf(!HAS_API_KEY)(`eval: length-cut resend (${EVAL_MODEL})`, () => {
             FX_SOUND: "0",
             FX_MODEL: EVAL_MODEL,
             FX_AUTO_UPGRADE: "0",
-            FX_SKIP_ONBOARDING: "1",
             FX_GATEWAY_CHAT_URL: `${proxy.url}/v4/ai/language-model`,
             FX_GATEWAY_BASE_URL: proxy.url,
           },

@@ -53,7 +53,7 @@ pub fn sync(marks: Marks, running: bool, waiting: bool, now_ms: i64) Marks {
 /// Milliseconds the clock shows at `now_ms`: frozen at the start of a wait,
 /// and never below zero when the wall clock moved back. Null when there is no
 /// clock or `now_ms` is before its start.
-pub fn elapsedMs(marks: Marks, now_ms: i64) ?i64 {
+fn elapsedMs(marks: Marks, now_ms: i64) ?i64 {
     if (marks.started_ms <= 0 or now_ms < marks.started_ms) return null;
     const reading = if (marks.waiting_since_ms > 0 and marks.waiting_since_ms < now_ms) marks.waiting_since_ms else now_ms;
     return @max(reading - marks.started_ms, 0);

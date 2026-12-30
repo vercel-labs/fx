@@ -22,7 +22,7 @@ pub const CommandResult = struct {
     stdout_file: ?[]const u8 = null,
     stderr_file: ?[]const u8 = null,
 
-    pub fn writeJson(self: CommandResult, writer: *std.Io.Writer) !void {
+    fn writeJson(self: CommandResult, writer: *std.Io.Writer) !void {
         try writeCommandJson(self, writer);
     }
 

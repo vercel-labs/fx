@@ -8,7 +8,7 @@ const std = @import("std");
 const debug_trace = @import("debug_trace.zig");
 const io_mod = @import("io.zig");
 
-pub const Phase = enum {
+const Phase = enum {
     /// The wait for input, which the pass's work time leaves out.
     wait,
     collect,
@@ -55,7 +55,7 @@ pub fn endPass() void {
     endPassOver(slow_pass_ns);
 }
 
-pub const Span = struct {
+const Span = struct {
     phase: Phase,
     start_ns: ?i128,
 
@@ -162,35 +162,21 @@ fn writeEventSummary(writer: *std.Io.Writer) std.Io.Writer.Error!void {
 /// A test's own trace file for the `loop` scope. `read` stops the trace and
 /// returns what it wrote, owned by the caller.
 const TestTraceFile = struct {
-    tmp: std.testing.TmpDir,
-    path: []u8,
+    file: debug_trace.TestTraceFile,
 
     fn start(alloc: std.mem.Allocator) !TestTraceFile {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-        defer alloc.free(root);
-        const path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
-        errdefer alloc.free(path);
-        debug_trace.resetForTest();
-        try debug_trace.configureForTestWithScopes(alloc, path, "loop");
-        return .{ .tmp = tmp, .path = path };
+        return .{ .file = try debug_trace.TestTraceFile.start(alloc, "trace.log", "loop") };
     }
 
     fn read(self: *const TestTraceFile, alloc: std.mem.Allocator) ![]u8 {
-        debug_trace.shutdown();
-        var file = std.Io.Dir.openFileAbsolute(std.testing.io, self.path, .{}) catch |err| switch (err) {
-            error.FileNotFound => return alloc.dupe(u8, ""),
-            else => return err,
+        return self.file.finish(alloc, 4096) catch |err| switch (err) {
+            error.FileNotFound => alloc.dupe(u8, ""),
+            else => err,
         };
-        defer file.close(std.testing.io);
-        return io_mod.readFileToEnd(alloc, &file, 4096);
     }
 
     fn deinit(self: *TestTraceFile, alloc: std.mem.Allocator) void {
-        debug_trace.resetForTest();
-        alloc.free(self.path);
-        self.tmp.cleanup();
+        self.file.deinit(alloc);
     }
 };
 
