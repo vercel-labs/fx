@@ -5894,8 +5894,8 @@ const HeldCommandOutput = struct {
     }
 };
 
-/// The longest line the JSON modes hold back; a longer one shows in parts,
-/// each cut as free text.
+/// The longest unended line the JSON modes hold back; a longer one is omitted
+/// with the rest of the command.
 const held_command_line_max_bytes = 64 * 1024;
 const command_stderr_max_bytes: usize = 256 * 1024;
 
@@ -5924,20 +5924,19 @@ fn writeHeldCommandOutput(ctx: *AskContext, call_id: []const u8, chunk: []const 
     var rest = chunk;
     var next_nl = if (ctx.output_mode.capturesJson() and !held.isCapped()) std.mem.findScalar(u8, rest, '\n') else null;
     while (rest.len > 0 and !held.cut and !held.isCapped()) {
-        const complete = if (next_nl) |nl| held.pending.items.len == 0 or nl < held_command_line_max_bytes else false;
+        const complete = if (next_nl) |nl| held.pending.items.len == 0 or nl <= held_command_line_max_bytes -| held.pending.items.len else false;
         const cap = if (complete) next_nl.? + 1 else @min(rest.len, held_command_line_max_bytes -| held.pending.items.len);
         const part = rest[0..if (!ctx.output_mode.capturesJson() and cap < rest.len) @max(cap - 3, text_utils.utf8PrefixByBytes(rest, cap).len) else cap];
         rest = rest[part.len..];
         next_nl = if (complete) std.mem.findScalar(u8, rest, '\n') else if (next_nl) |nl| nl - part.len else null;
-        if (!ctx.output_mode.capturesJson()) try writeCappedStderr(ctx, held, part) else if (complete and held.pending.items.len == 0) try writeHeldCommandOutputLine(ctx, held, part) else {
+        if (!ctx.output_mode.capturesJson()) try writeCappedStderr(ctx, held, part) else if (complete and held.pending.items.len == 0) try writeHeldCommandOutputLine(ctx, held, part) else if (!complete and rest.len > 0) {
+            held.dropped_bytes +|= held.pending.items.len +| part.len;
+            held.pending.clearRetainingCapacity();
+        } else {
             try held.pending.appendSlice(ctx.alloc, part);
-            if (!complete and held.pending.items.len < held_command_line_max_bytes) break;
-            const n = held.pending.items.len;
-            // Keep 32 unemitted tail bytes across partial-line flushes so no secret keyword splits.
-            const flush_len = if (complete) n else @max(n - 35, text_utils.utf8PrefixByBytes(held.pending.items, n - 32).len);
-            defer if (!held.cut) held.pending.shrinkRetainingCapacity(n - flush_len);
-            defer if (!held.cut and flush_len < n) @memmove(held.pending.items[0 .. n - flush_len], held.pending.items[flush_len..]);
-            try writeHeldCommandOutputLine(ctx, held, held.pending.items[0..flush_len]);
+            if (!complete) break;
+            defer if (!held.cut) held.pending.clearRetainingCapacity();
+            try writeHeldCommandOutputLine(ctx, held, held.pending.items);
         }
     }
     if (held.cut or !held.isCapped()) return;
@@ -14935,24 +14934,30 @@ test "CLI ask caps per-command stderr at 256 KiB and sanitizes control bytes" {
         try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, marker_tail) == null);
     }
 
-    // Secrets spanning the 64 KiB boundary still cut in one chunk, two chunks, or an unended flush.
+    // Single-chunk lines spanning 64 KiB check whole; buffered lines past 64 KiB omit the rest of the command.
     {
-        comptime std.debug.assert(text_utils.secret_key_word_max_bytes <= 32);
+        const exact_len = held_command_line_max_bytes;
         const pad = try alloc.alloc(u8, 65533);
         defer alloc.free(pad);
         @memset(pad, 'a');
+
+        const exact_plain = try alloc.alloc(u8, exact_len);
+        defer alloc.free(exact_plain);
+        @memset(exact_plain, 'a');
+
+        const exact_secret = try alloc.dupe(u8, exact_plain);
+        defer alloc.free(exact_secret);
+        @memcpy(exact_secret[65501..][0.."PASSWORD=opaque-exact".len], "PASSWORD=opaque-exact");
+
         const single = try std.mem.concat(alloc, u8, &.{ pad, "PASSWORD=synth-split-64k\n" });
         defer alloc.free(single);
-        const split_tail = try std.mem.concat(alloc, u8, &.{ pad[0..4093], "PASSWORD=synth-split-2\n" });
-        defer alloc.free(split_tail);
-        const open_head = try std.mem.concat(alloc, u8, &.{ pad, "PAS" });
-        defer alloc.free(open_head);
-        const cases = [_][]const []const u8{
+
+        const cut_cases = [_][]const []const u8{
             &.{single},
-            &.{ pad[0..61440], split_tail },
-            &.{ open_head, "SWORD=synth-split-3\n" },
+            &.{exact_secret},
+            &.{ exact_secret, "\n" },
         };
-        for (cases) |chunks| {
+        for (cut_cases) |chunks| {
             var out: TestCapture = .{};
             defer out.deinit(alloc);
             var err_cap: TestCapture = .{};
@@ -14960,10 +14965,79 @@ test "CLI ask caps per-command stderr at 256 KiB and sanitizes control bytes" {
             var ctx = Helper.initCtx(alloc, .json, &out, &err_cap);
             defer ctx.deinit();
             for (chunks) |chunk| try onCommandOutputChunk(&ctx, null, .stdout, chunk);
+            if (chunks.len == 1 and chunks[0].len == exact_len) {
+                try std.testing.expectEqual(@as(usize, 0), err_cap.bytes.items.len);
+            }
             try pushCommandOutputComplete(&ctx, null);
-            try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, ask_tool_call_json.secret_cut_marker) != null);
-            try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, "synth-split-") == null);
+            try std.testing.expectEqualStrings(ask_tool_call_json.secret_cut_marker ++ "]\n", err_cap.bytes.items);
+        }
+
+        // Exact 65,536 plain bytes followed by a newline are checked whole and emitted without omitting.
+        {
+            var out: TestCapture = .{};
+            defer out.deinit(alloc);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(alloc);
+            var ctx = Helper.initCtx(alloc, .json, &out, &err_cap);
+            defer ctx.deinit();
+            try onCommandOutputChunk(&ctx, null, .stdout, exact_plain);
+            try std.testing.expectEqual(@as(usize, 0), err_cap.bytes.items.len);
+            try onCommandOutputChunk(&ctx, null, .stdout, "\n");
+            try pushCommandOutputComplete(&ctx, null);
+            try std.testing.expect(std.mem.endsWith(u8, err_cap.bytes.items, "…[61441 more bytes]\n"));
+            try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, ask_tool_call_json.secret_cut_marker) == null);
             try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, marker_tail) == null);
+        }
+
+        const over_65537_504 = try alloc.alloc(u8, exact_len + 1);
+        defer alloc.free(over_65537_504);
+        @memset(over_65537_504, 'a');
+        @memcpy(over_65537_504[65501..][0.."PASSWORD=opaque-over".len], "PASSWORD=opaque-over");
+
+        const over_65537_533 = try alloc.alloc(u8, exact_len + 1);
+        defer alloc.free(over_65537_533);
+        @memset(over_65537_533, 'a');
+        @memcpy(over_65537_533[65517..][0.."PASSWORD=opaque-over".len], "PASSWORD=opaque-over");
+
+        const over_70000_504 = try alloc.alloc(u8, 70_000);
+        defer alloc.free(over_70000_504);
+        @memset(over_70000_504, 'a');
+        @memcpy(over_70000_504[65501..][0.."PASSWORD=opaque-over".len], "PASSWORD=opaque-over");
+
+        const over_70000_533 = try alloc.alloc(u8, 70_000);
+        defer alloc.free(over_70000_533);
+        @memset(over_70000_533, 'a');
+        @memcpy(over_70000_533[65530..][0.."PASSWORD=opaque-over".len], "PASSWORD=opaque-over");
+
+        const split_tail = try std.mem.concat(alloc, u8, &.{ pad[0..4093], "PASSWORD=synth-split-2\n" });
+        defer alloc.free(split_tail);
+        const open_head = try std.mem.concat(alloc, u8, &.{ pad, "PAS" });
+        defer alloc.free(open_head);
+
+        const omit_cases = [_]struct { chunks: []const []const u8, expected: []const u8 }{
+            .{ .chunks = &.{over_65537_504}, .expected = "…[65537 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ over_65537_504, "later\n" }, .expected = "…[65543 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ over_65537_533, "later\n" }, .expected = "…[65543 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ over_70000_504[0..61440], over_70000_504[61440..] }, .expected = "…[70000 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ over_70000_533[0..65536], over_70000_533[65536..] }, .expected = "…[70000 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ over_70000_533[0..65536], over_70000_533[65536..], "tail\n" }, .expected = "…[70005 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ exact_secret, "x" }, .expected = "…[65537 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ exact_plain, "x" }, .expected = "…[65537 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ exact_plain, "x\n" }, .expected = "…[65538 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ pad[0..61440], split_tail }, .expected = "…[65556 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ open_head, "SWORD=synth-split-3\n" }, .expected = "…[65556 bytes omitted from stderr]\n" },
+        };
+        for (omit_cases) |case| {
+            var out: TestCapture = .{};
+            defer out.deinit(alloc);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(alloc);
+            var ctx = Helper.initCtx(alloc, .json, &out, &err_cap);
+            defer ctx.deinit();
+            for (case.chunks) |chunk| try onCommandOutputChunk(&ctx, null, .stdout, chunk);
+            try std.testing.expectEqual(@as(usize, 0), err_cap.bytes.items.len);
+            try pushCommandOutputComplete(&ctx, null);
+            try std.testing.expectEqualStrings(case.expected, err_cap.bytes.items);
         }
     }
 
