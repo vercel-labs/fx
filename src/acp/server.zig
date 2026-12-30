@@ -3588,6 +3588,14 @@ fn handleKernelJournalOpen(
         }
         try response.writer.writeByte(']');
     }
+    if (opened.open_input_ids.len > 0) {
+        try response.writer.writeAll(",\"openInputIds\":[");
+        for (opened.open_input_ids, 0..) |id, index| {
+            if (index > 0) try response.writer.writeByte(',');
+            try writeJsonStr(id, &response.writer);
+        }
+        try response.writer.writeByte(']');
+    }
     try response.writer.writeAll(",\"followUps\":[");
     for (follow_ups, 0..) |follow_up, index| {
         if (index > 0) try response.writer.writeByte(',');

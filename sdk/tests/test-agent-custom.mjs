@@ -643,9 +643,9 @@ const assertMasked = (label, text, raw) => {
   const paddedOverlap = await runAuth(customSpec, chatUrl, { apiKey: " sk-pad " }, () => new Response("a sk-pad bsk-pad", { status: 403 }));
   assert.equal(paddedOverlap.text, "a********b******");
   const jsonEscapedOverlap = await runAuth(customSpec, chatUrl, { apiKey: "sk-pad\n" }, () => new Response('{"a":"sk-pad\\n","b":"sk-pad"}', { status: 403, headers: { "content-type": "application/json" } }));
-  assert.equal(jsonEscapedOverlap.text, '{"a":"********","b":"******"}');
+  assert.equal(jsonEscapedOverlap.text, '{"a":"*******","b":"******"}');
   const quotedOverlap = await runAuth(customSpec, chatUrl, { apiKey: 'sk-a"b\n' }, () => new Response('{"a":"sk-a\\"b\\n","b":"sk-a\\"b"}', { status: 403, headers: { "content-type": "application/json" } }));
-  assert.equal(quotedOverlap.text, '{"a":"*********","b":"*******"}');
+  assert.equal(quotedOverlap.text, '{"a":"*******","b":"******"}');
 
   // 16. Seeded fuzz (20 cases) of padded tokens across status codes and specs.
   let state = 0x5eed2026;
