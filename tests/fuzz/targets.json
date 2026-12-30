@@ -1991,6 +1991,12 @@
       "module": "fx",
       "test": "step_wait_budget preserves monotonicity, rollback safety, overflow safety, and yield clamping",
       "iterations": 200000
+    },
+    {
+      "name": "commit_gate_history",
+      "module": "fx",
+      "test": "commit_gate_history keeps history and owed invariants across fuzzed turn interleavings",
+      "iterations": 20000
     }
   ]
 }
