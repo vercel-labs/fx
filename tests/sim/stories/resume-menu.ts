@@ -3,10 +3,11 @@
 // the rendered row layout and ordering.
 import type { Story } from "../run";
 
-// A Mac runs fx at full speed; Linux QEMU uses a smaller count so steady frames
-// stay well below the slow_pass threshold while quadratic scaling still trips.
+// A Mac runs fx at full speed; Linux QEMU uses a smaller count so quadratic
+// scaling still trips well above the composition budget.
 const SESSION_COUNT = process.platform === "darwin" ? 1_000 : 500;
-const MAX_COMPOSITION_US = 15_000;
+// Linux QEMU runs -icount shift=2 (4 ns virtual time per instruction; measured ~55 ms with fix vs ~1,894 ms on baseline at N=500).
+const MAX_COMPOSITION_US = process.platform === "darwin" ? 15_000 : 250_000;
 
 const SEED_SCRIPT = `
 import { mkdirSync, realpathSync, statSync, utimesSync, writeFileSync } from "node:fs";
@@ -130,10 +131,17 @@ const story: Story = {
     for (const key of keys) {
       if (await pressAndWait(key)) movedCount += 1;
     }
-    const questionCleared = await fx.box.waitFor(
-      "! tmux capture-pane -p -t fx | grep -qF 'Restart fx there?'",
-      30,
-    );
+    const questionDropped = await fx.until("trace.picker_folder_question_dropped", 1, 30);
+    let questionCleared = false;
+    const clearDeadline = Date.now() + 5_000;
+    while (questionDropped) {
+      if (!(await fx.screen()).includes("Restart fx there?")) {
+        questionCleared = true;
+        break;
+      }
+      if (Date.now() >= clearDeadline) break;
+      await Bun.sleep(50);
+    }
     check.result("moving off the foreign session clears the folder question", questionCleared);
     check.way(`each of ${keys.length} navigation keys committed a frame`, movedCount === keys.length);
 
