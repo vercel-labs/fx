@@ -10662,7 +10662,7 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .tool_input_progress => |progress| runtime_assistant_stream.onStreamToolInputProgress(ctx.stream, progress.id, progress.arguments),
         .tool_started => |tool| {
             const blocks = runtime_assistant_stream.noteStreamToolStartForSteering(ctx.stream, tool.name, tool.provider_executed);
-            if (comptime experiment_build.early_start_built) if (tool.name.len > 0) if (ctx.early) |e| if (e.len > 0 and !e.hasId(tool.id)) e.advance(e.len);
+            if (comptime experiment_build.early_start_built) if (tool.name.len > 0 and tool.provider_executed != true) if (ctx.early) |e| if (e.len > 0 and !e.hasId(tool.id)) e.advance(e.len);
             if (tool.name.len == 0 or
                 (tool.provider_executed == true and tool.id.len == 0) or
                 (tool.early_request and !ctx.stream.hooks.early_tool_request_notices))
@@ -15467,7 +15467,7 @@ const PendingCallScope = struct {
 
     noinline fn execAwait(self: *PendingCallScope, slot: *const PendingCallSlot, action: @FieldType(runtime_tool_contracts.AwaitCall, "action"), since_seq: u64, steer_immediate: bool) !ToolExecutionResult {
         const await_c: runtime_tool_contracts.AwaitCall = .{ .call = slot.pending, .action = action, .since_seq = since_seq };
-        return execToolBase(self.deps, self.arena, &slot.execution_call, &.ordinary, null, "", &.{}, &.{}, null, self.advertised_dynamic_tool_names, &.{}, self.turn_id, self.step_ctx, self.provisional_statuses.presentation_group_id, slot.has_trailing_ready_call, false, steer_immediate, &await_c);
+        return execToolBase(self.deps, self.arena, &slot.execution_call, &.ordinary, null, "", &.{}, &.{}, null, self.advertised_dynamic_tool_names, &.{}, self.turn_id, self.step_ctx, self.provisional_statuses.presentation_group_id, slot.has_trailing_ready_call, false, steer_immediate, null, &await_c);
     }
 
     fn findByHandle(self: *const PendingCallScope, handle_id: []const u8) ?usize {
@@ -15704,8 +15704,8 @@ const PendingCallScope = struct {
     }
 };
 
-noinline fn execToolBase(deps: *const AgentRuntimeDeps, alloc: Allocator, call: *const ToolCall, authority: *const command_admission.ToolExecutionAuthority, mode: ?types.PermissionMode, root_ctx: []const u8, msgs: []const ChatMessage, grants: []const PermissionGrant, live: ?*const runtime_tool_contracts.LiveToolAuthority, adv_names: []const []const u8, settings: *const @FieldType(QueuedPrompt, "agent_settings"), turn_id: u64, step_ctx: TraceContext, group_id: @FieldType(runtime_tool_contracts.ToolExecutionRequest, "presentation_group_id"), has_trailing: bool, defer_wait: bool, steer_immediate: bool, await_call: ?*const runtime_tool_contracts.AwaitCall) !ToolExecutionResult {
-    return deps.executeToolCall(.{ .call_allocator = alloc, .result_allocator = alloc, .handoff_allocator = alloc, .call = call.*, .authority = authority.*, .permission_mode = mode, .root_user_intent_context = root_ctx, .current_turn_messages = msgs, .session_grants = grants, .live_authority = if (live) |l| l.* else null, .advertised_dynamic_tool_names = adv_names, .agent_settings = settings.*, .lifecycle_id = .{ .turn_id = turn_id, .step_id = step_ctx.step_id, .call_id = call.id }, .presentation_group_id = group_id, .trace_turn_id = step_ctx.turn_id, .trace_step_id = step_ctx.step_id, .has_trailing_ready_call = has_trailing, .defer_wait = defer_wait, .steer_yield_immediate = steer_immediate, .await_call = await_call });
+noinline fn execToolBase(deps: *const AgentRuntimeDeps, alloc: Allocator, call: *const ToolCall, authority: *const command_admission.ToolExecutionAuthority, mode: ?types.PermissionMode, root_ctx: []const u8, msgs: []const ChatMessage, grants: []const PermissionGrant, live: ?*const runtime_tool_contracts.LiveToolAuthority, adv_names: []const []const u8, settings: *const @FieldType(QueuedPrompt, "agent_settings"), turn_id: u64, step_ctx: TraceContext, group_id: @FieldType(runtime_tool_contracts.ToolExecutionRequest, "presentation_group_id"), has_trailing: bool, defer_wait: bool, steer_immediate: bool, max_wait_ms: ?u32, await_call: ?*const runtime_tool_contracts.AwaitCall) !ToolExecutionResult {
+    return deps.executeToolCall(.{ .call_allocator = alloc, .result_allocator = alloc, .handoff_allocator = alloc, .call = call.*, .authority = authority.*, .permission_mode = mode, .root_user_intent_context = root_ctx, .current_turn_messages = msgs, .session_grants = grants, .live_authority = if (live) |l| l.* else null, .advertised_dynamic_tool_names = adv_names, .agent_settings = settings.*, .lifecycle_id = .{ .turn_id = turn_id, .step_id = step_ctx.step_id, .call_id = call.id }, .presentation_group_id = group_id, .trace_turn_id = step_ctx.turn_id, .trace_step_id = step_ctx.step_id, .has_trailing_ready_call = has_trailing, .defer_wait = defer_wait, .steer_yield_immediate = steer_immediate, .max_wait_ms = max_wait_ms, .await_call = await_call });
 }
 
 noinline fn noteToolExecStart(deps: *const AgentRuntimeDeps, call: *const ToolCall, step_ctx: TraceContext) void {
@@ -15732,6 +15732,8 @@ const CarriedStreak = struct {
         rr.state.fast = fast;
         rr.state.fallback_switches = switches;
         rr.state.shown = 0;
+        rr.send.no_fast = rr.state.flags.no_fast;
+        rr.send.no_effort_updates = rr.state.no_effort_updates;
         rr.unreadable_replies = s.unreadable_replies;
         rr.unnamed_os_errors = s.unnamed_os_errors;
         malformed.* = s.malformed;
@@ -15824,7 +15826,7 @@ const EarlyCalls = struct {
         }
         slot.* = .{ .call_index = i, .execution_call = exec_call.*, .status_started = try runtime_tool_presentation.startToolVisibleLifecycle(sc.deps, sc.arena, sc.turn_id, self.stream.provisional_statuses.presentation_group_id, exec_call.*, null, self.adv_names), .has_trailing_ready_call = true, .pending = undefined };
         noteToolExecStart(sc.deps, exec_call, sc.step_ctx);
-        if (execToolBase(sc.deps, sc.arena, exec_call, &authority, mode, root_ctx, sc.within_turn_suffix.items, grants, if (live) |*r| &r.authority else null, self.adv_names, &sc.job.agent_settings, sc.turn_id, sc.step_ctx, self.stream.provisional_statuses.presentation_group_id, true, true, false, null)) |result| {
+        if (execToolBase(sc.deps, sc.arena, exec_call, &authority, mode, root_ctx, sc.within_turn_suffix.items, grants, if (live) |*r| &r.authority else null, self.adv_names, &sc.job.agent_settings, sc.turn_id, sc.step_ctx, self.stream.provisional_statuses.presentation_group_id, true, true, false, initialStepWaitBudgetMs(), null)) |result| {
             if (result.pending_call) |pending| slot.pending = pending else slot.finished = result;
         } else |err| {
             if (err == error.OutOfMemory or err == error.TerminalHungUp) self.blocked = true;
@@ -15880,9 +15882,8 @@ const EarlyCalls = struct {
 
     noinline fn keptBy(self: *const EarlyCalls, effective: []const ToolCall, prepared: []const PreparedToolCall, deferred: []const bool) bool {
         if (self.started > effective.len) return false;
-        for (self.calls[0..self.started], 0..) |call, i| {
+        for (self.calls[0..self.started], 0..) |call, i|
             if (prepared[i] != .ready or deferred[i] or !std.mem.eql(u8, effective[i].id, call.id) or !std.mem.eql(u8, effective[i].name, call.name) or !std.mem.eql(u8, effective[i].arguments_json, call.arguments_json)) return false;
-        }
         return true;
     }
 
@@ -19923,7 +19924,7 @@ fn processQueuedPromptLoop(
             provider_replay;
 
         if (output_limit_action == .end_turn) {
-            _ = try finalization.carryEarly();
+            if (try finalization.carryEarly() != null) completion.content = null;
             noteFallbackAnswered(finalization, &fallback);
             const calls = cut_reply.?;
             diagnostics.recordOutputLimitStop(.{
