@@ -1050,6 +1050,12 @@ function toolSchemaHash(descriptors) {
   return hash.toString(16).padStart(8, "0");
 }
 
+// Matches max_tools, max_description_bytes, and max_schema_bytes in host_tool_runtime.zig.
+const maxHostTools = 1024;
+const maxHostToolDescriptionBytes = 64 * 1024;
+const maxHostToolSchemaBytes = 64 * 1024;
+const boundedUtf8Length = (text, max) => (text.length > max ? max + 1 : encoder.encode(text).length);
+
 // `tools` is an array of descriptors, or an object of descriptors keyed by
 // name. What `idempotent` and `writes` mean after a crash and for calls that
 // run together is modeled in `tests/tla/durable/ToolReplay.tla`, whose
@@ -1061,9 +1067,14 @@ function normalizeHostTools(value) {
   // return anything, and a keyed tool's fields once.
   let entries;
   if (Array.isArray(value)) {
-    entries = Array.from({ length: value.length }, (_, index) => value[index]);
+    const length = Number(value.length);
+    if (length > maxHostTools) throw new RangeError(`tools exceed the ${maxHostTools} tool libfx limit`);
+    entries = Array.from({ length }, (_, index) => value[index]);
   } else if (value && typeof value === "object") {
-    entries = Object.entries(value).map(([key, tool]) => {
+    const keys = Object.keys(value);
+    if (keys.length > maxHostTools) throw new RangeError(`tools exceed the ${maxHostTools} tool libfx limit`);
+    entries = keys.map((key) => {
+      const tool = value[key];
       if (!tool || typeof tool !== "object") throw new TypeError(`tool ${key} must be an object`);
       const fields = hostToolFields(tool);
       if (fields.name !== undefined && fields.name !== key) throw new TypeError(`tool ${key} has a different name: ${fields.name}`);
@@ -1075,6 +1086,7 @@ function normalizeHostTools(value) {
   const descriptors = [];
   const executors = new Map();
   const names = new Set();
+  let totalBytes = 0;
   for (const [index, tool] of entries.entries()) {
     if (!tool || typeof tool !== "object") throw new TypeError(`tool ${index} must be an object`);
     const { name, description, inputSchema, execute, providerExecuted, writes, idempotent } = tool;
@@ -1092,16 +1104,23 @@ function normalizeHostTools(value) {
       continue;
     }
     if (typeof description !== "string") throw new TypeError(`tool ${name} requires a description`);
+    const descriptionBytes = boundedUtf8Length(description, maxHostToolDescriptionBytes);
+    if (descriptionBytes > maxHostToolDescriptionBytes) throw new RangeError(`tool ${name} description exceeds the ${maxHostToolDescriptionBytes} byte libfx limit`);
     if (typeof execute !== "function") throw new TypeError(`tool ${name} requires execute()`);
     if (writes !== undefined && typeof writes !== "boolean") throw new TypeError(`tool ${name} writes must be a boolean`);
     if (idempotent !== undefined && typeof idempotent !== "boolean") throw new TypeError(`tool ${name} idempotent must be a boolean`);
     if (!inputSchema || typeof inputSchema !== "object" || Array.isArray(inputSchema)) {
       throw new TypeError(`tool ${name} requires an object inputSchema`);
     }
-    let schema;
-    try { schema = JSON.parse(JSON.stringify(inputSchema)); } catch {
+    let schemaJson;
+    try { schemaJson = JSON.stringify(inputSchema); if (typeof schemaJson !== "string") throw new TypeError(); } catch {
       throw new TypeError(`tool ${name} inputSchema must be JSON-serializable`);
     }
+    const schemaBytes = boundedUtf8Length(schemaJson, maxHostToolSchemaBytes);
+    if (schemaBytes > maxHostToolSchemaBytes) throw new RangeError(`tool ${name} inputSchema exceeds the ${maxHostToolSchemaBytes} byte libfx limit`);
+    totalBytes += descriptionBytes + schemaBytes;
+    if (totalBytes > maxPromptFrameBytes) throw new RangeError(`initialize frame exceeds the ${maxPromptFrameBytes} byte libfx frame limit`);
+    const schema = JSON.parse(schemaJson);
     descriptors.push({
       name,
       description,
@@ -1251,6 +1270,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   if (typeof runtimeFactory !== "function") throw new TypeError("createFxEngine() needs a runtimeFactory");
   const hostTools = normalizeHostTools(options.tools);
   const instructions = normalizeInstructions(options.instructions);
+  const initializeParams = {
+    protocolVersion: 1,
+    clientCapabilities: hostTools.descriptors.length || instructions ? { libfx: { tools: hostTools.descriptors, instructions } } : {},
+  };
+  const initializeFrame = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: initializeParams });
+  if (boundedUtf8Length(initializeFrame, maxPromptFrameBytes - 1) + 1 > maxPromptFrameBytes) {
+    throw new RangeError(`initialize frame exceeds the ${maxPromptFrameBytes} byte libfx frame limit`);
+  }
   // Recorded in every checkpoint this agent saves, so a later one can tell
   // it continues with another libfx, other tools, or another model.
   const checkpointMeta = {
@@ -1932,14 +1959,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     if (message.error) waiter.reject(agentRpcError(message.error)); else waiter.resolve(message.result);
   }
   try {
-    await request("initialize", {
-      protocolVersion: 1,
-      clientCapabilities: {
-        ...(hostTools.descriptors.length || instructions
-          ? { libfx: { tools: hostTools.descriptors, instructions } }
-          : {}),
-      },
-    });
+    await request("initialize", initializeParams);
 
     const loaded = persistence ? await loadPersistence(persistence) : null;
     const requestedSessionId = options.sessionId ?? null;
