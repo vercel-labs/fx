@@ -1,5 +1,6 @@
 //! A bottom overlay for the selected /btw exchange and its recent history.
 const std = @import("std");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const side = @import("../../core/input/side_chat_view.zig");
 const display = @import("../../core/shared/display_width.zig");
 const row_text = @import("row_text.zig");
@@ -128,7 +129,7 @@ pub const Rows = struct {
             var hint: [128]u8 = undefined;
             const close = "esc twice to close";
             const configured = if (pane.double_esc_to_close)
-                std.mem.print(&hint, "{s}{s}", .{ keys[0 .. std.mem.find(u8, keys, "esc") orelse keys.len], close }) catch close
+                fmt_rt.bufPrint(&hint, "{s}{s}", .{ keys[0 .. std.mem.find(u8, keys, "esc") orelse keys.len], close }) catch close
             else
                 keys;
             try append(alloc, &out, "  ", if (pane.notice.len > 0) pane.notice else configured, width, render.hint_style);

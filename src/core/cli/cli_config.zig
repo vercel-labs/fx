@@ -782,14 +782,14 @@ const resolved_keys = includedKeys(&.{
 /// Keys `fx config` shows as the files set them: objects fx checks with its
 /// own rules, model choices, editor hints, and values fx manages itself.
 const files_only_keys = includedKeys(&.{
-    "$schema",                    "additional_directories", "codex_model",
-    "context_limits",             "credential_source",      "disabledMcpjsonServers",
-    "enableAllProjectMcpServers", "enabledMcpjsonServers",  "env_allow",
-    "fast_mode_model_bound",      "fast_talker",            "gateway_endpoint",
-    "grok_model",                 "model",                  "models",
-    "permission",                 "providers",              "shortcuts",
-    "skill_symlink_authorities",  "tool_placement",         "workspaces",
-    "yolo_acknowledged",
+    "$schema",                "additional_directories",     "btw_double_esc_to_close",
+    "codex_model",            "context_limits",             "credential_source",
+    "disabledMcpjsonServers", "enableAllProjectMcpServers", "enabledMcpjsonServers",
+    "env_allow",              "fast_mode_model_bound",      "fast_talker",
+    "gateway_endpoint",       "grok_model",                 "model",
+    "models",                 "permission",                 "providers",
+    "shortcuts",              "skill_symlink_authorities",  "tool_placement",
+    "workspaces",             "yolo_acknowledged",
 });
 
 /// The value a run uses for `key`, read from a state that

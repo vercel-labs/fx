@@ -6,6 +6,8 @@ const gateway = @import("../agent/runtime/gateway_step.zig");
 const provider = @import("../agent/stream_provider.zig");
 const capabilities = @import("../config/model_capabilities.zig");
 const io = @import("../shared/io.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const types = @import("../shared/types.zig");
 
 const Allocator = std.mem.Allocator;
@@ -431,7 +433,7 @@ pub const Job = struct {
     question: []const u8,
     context: []const u8,
     prior: []const Exchange = &.{},
-    thread: std.Thread,
+    future: std.Io.Future(void),
     cancel_requested: std.atomic.Value(bool) = .init(false),
     finished: std.atomic.Value(bool) = .init(false),
     answer: ?[]const u8 = null,
@@ -440,7 +442,7 @@ pub const Job = struct {
         const job = try alloc.create(Job);
         errdefer alloc.destroy(job);
         var arena = std.heap.ArenaAllocator.init(alloc);
-        errdefer arena.deinit();
+        errdefer mem_utils.deinit_arena_ref(&arena);
         const owned = arena.allocator();
         const session_id = try owned.dupe(u8, input.session_id);
         const model = try owned.dupe(u8, input.model);
@@ -450,6 +452,7 @@ pub const Job = struct {
         // Bound how much side history rides with a follow-up, independently of what the UI retains.
         for (input.prior[input.prior.len -| 3..]) |exchange| {
             const answer = exchange.answer orelse continue;
+            // check_alloc_literals: the job arena owns both copies.
             try prior.append(owned, .{
                 .question = try owned.dupe(u8, text_utils.utf8PrefixByBytes(exchange.question, context_piece_bytes)),
                 .answer = try owned.dupe(u8, text_utils.utf8PrefixByBytes(answer, context_piece_bytes)),
@@ -459,6 +462,7 @@ pub const Job = struct {
         for (input.routing.order, order) |slug, *slot| slot.* = try owned.dupe(u8, slug);
         const credential: types.CredentialLease = switch (input.credential) {
             .host_managed => .host_managed,
+            // check_alloc_literals: the job arena owns every copy.
             .direct => |direct| .{ .direct = .{
                 .source = direct.source,
                 .account_id = if (direct.account_id) |value| try owned.dupe(u8, value) else null,
@@ -477,9 +481,9 @@ pub const Job = struct {
             .question = question,
             .context = context,
             .prior = prior.items,
-            .thread = undefined,
+            .future = undefined,
         };
-        job.thread = try std.Thread.spawn(.{}, runJob, .{job});
+        job.future = try io.getIo().concurrent(runJob, .{job});
         return job;
     }
 
@@ -493,9 +497,9 @@ pub const Job = struct {
 
     pub fn destroy(self: *Job) void {
         self.cancel();
-        self.thread.join();
+        self.future.await(io.getIo());
         wipeCredential(self.credential);
-        self.arena.deinit();
+        mem_utils.deinit_arena_ref(&self.arena);
         alloc.destroy(self);
     }
 
@@ -515,7 +519,7 @@ fn answerQuestion(job: *Job) !?[]const u8 {
         .raw = .fromMilliseconds(timeout_ms),
     });
     const system = [_]types.ChatMessage{.{ .role = .system, .content = instructions }};
-    const question = try job.arena.allocator().print("Conversation context:\n{s}\n\nOne-off question:\n{s}", .{ job.context, job.question });
+    const question = try fmt_rt.allocPrint(job.arena.allocator(), "Conversation context:\n{s}\n\nOne-off question:\n{s}", .{ job.context, job.question });
     var messages: std.ArrayList(types.ChatMessage) = .empty;
     const owned = job.arena.allocator();
     for (job.prior) |exchange| {
@@ -645,7 +649,7 @@ test "side question request is one shot with no tools or resumable response" {
         .routing = .{},
         .question = "What are we doing?",
         .context = "Current user message: Build the docs\n",
-        .thread = undefined,
+        .future = undefined,
     };
     defer job.arena.deinit();
     try std.testing.expectEqualStrings("Building the docs.", (try answerQuestion(&job)) orelse return error.MissingAnswer);
