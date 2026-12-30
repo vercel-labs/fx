@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
 import { processAlive as isRunning } from "./process-alive";
-import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, watch, writeFileSync } from "node:fs";
 import { type AddressInfo, createServer } from "node:net";
 import { dirname, join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, runFx } from "../evals/eval-helpers";
@@ -4304,4 +4304,220 @@ describe("fx mcp leading-dash and empty server names", () => {
       expect(rejected.includes(rejectedTarget), `round=${round} mode=${mode} missing=${rejectedTarget} rejected=${JSON.stringify(rejected)}`).toBe(true);
     }
   }, 60_000);
+
+  function seededU32(seed: number): () => number {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+  }
+
+  function delayMs(ms: number): Promise<void> {
+    return ms === 0 ? Promise.resolve() : new Promise((resolve) => setTimeout(resolve, ms));
+  }
+
+  async function pinOfServer(project: unknown, name: string): Promise<string> {
+    const scratch = createIsolatedCase({ project });
+    const approved = await runMcp(scratch, "approve", name);
+    expect(approved.code, `name=${name} stderr=${approved.stderr}`).toBe(0);
+    const saved = readEnabledServers(scratch.settingsPath, scratch.workspace);
+    const entry = saved.find((v) => v.startsWith(name) && v.length === name.length + 17);
+    expect(entry, JSON.stringify(saved)).toBeDefined();
+    return entry!.slice(name.length + 1);
+  }
+
+  test("seeded saved choices with legacy and pinned entries never admit a server without a literal match", async () => {
+    const hex = "0123456789abcdef";
+    const names = ["docs", `docs@${hex}`, "web", "web@0000000000000000"];
+    const project = { mcpServers: Object.fromEntries(names.map((n) => [n, { command: "/usr/bin/true", args: [n] }])) };
+    const fps = new Map<string, string>();
+    for (const n of names) fps.set(n, await pinOfServer(project, n));
+    const seeds = [0x20261231, 0x20261230, 0xdeadbeef, 0xcafebabe, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
+    for (const seed of seeds) {
+      const next = seededU32(seed);
+      const pick = <T,>(xs: T[]) => xs[next() % xs.length]!;
+      const approved: string[] = [];
+      const rejected: string[] = [];
+      for (let k = 0; k < 1 + (next() % 5); k += 1) {
+        const n = pick(names);
+        const fp = fps.get(n)!;
+        approved.push(pick([n, `${n}@${fp}`, `${n}\t${fp}`, `${n}@${hex}`, `${n}\t${hex}`, `${n}@${fps.get(pick(names))}`]));
+      }
+      if (next() % 2) rejected.push(pick([...names, `docs\t${hex}`, `docs@${hex}`]));
+      const c = createIsolatedCase({ project });
+      writeFileSync(
+        c.settingsPath,
+        JSON.stringify({ workspaces: { [c.workspace]: { enabledMcpjsonServers: [...new Set(approved)], disabledMcpjsonServers: [...new Set(rejected)] } } }),
+      );
+      const listed = await runMcp(c, "list", "--json");
+      expect(listed.code, `seed=0x${seed.toString(16)} stderr=${listed.stderr}`).toBe(0);
+      const st = new Map((JSON.parse(listed.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status]));
+      for (const n of names) {
+        const literal = (!/@[0-9a-f]{16}$/.test(n) && approved.includes(n)) || approved.includes(`${n}\t${fps.get(n)}`);
+        const why = `seed=0x${seed.toString(16)} name=${n} approved=${JSON.stringify(approved)} rejected=${JSON.stringify(rejected)} got=${st.get(n)}`;
+        if (rejected.includes(n)) expect(st.get(n), why).toBe("rejected");
+        else if (st.get(n) === "idle") expect(literal, why).toBe(true);
+      }
+    }
+  }, 120_000);
+
+  test.skipIf(!tmuxAvailable())("tmux: concurrent reject or approve during legacy pin migration is enforced on next turn without looping", async () => {
+    const plan: readonly { mode: "reject" | "approve"; runs: number; seed: number }[] = [
+      { mode: "reject", runs: 4, seed: 0x20261232 },
+      { mode: "approve", runs: 2, seed: 0x20261239 },
+    ];
+    const fillCount = 400;
+    const maxDelayMs = 60;
+    const launchLeadMs = 30;
+    const failures: string[] = [];
+
+    for (const { mode, runs, seed } of plan) {
+      const next = seededU32(seed);
+      const want = mode === "approve";
+      for (let i = 0; i < runs; i += 1) {
+        const c = createIsolatedCase();
+        const rawHome = cleanupHomes[cleanupHomes.length - 1]!;
+        const { home, fxHome, workspace: ws, settingsPath: settings, projectPath } = c;
+        const trace = join(home, "trace.log");
+        const pidsA = join(home, "a.pids");
+        const scriptA = join(home, "a.mjs");
+        writeFileSync(
+          scriptA,
+          `import { appendFileSync } from "node:fs";\nappendFileSync(${JSON.stringify(pidsA)}, process.pid + " " + Date.now() + "\\n");\nawait import(${JSON.stringify(`file://${MODERN_FIXTURE}`)});\n`,
+        );
+        const servers: Record<string, unknown> = {
+          A: { command: process.execPath, args: [scriptA], shared: false },
+          B: { command: process.execPath, args: [MODERN_FIXTURE], shared: false },
+        };
+        for (let k = 0; k < fillCount; k += 1) {
+          servers[`f${k}`] = { command: "/usr/bin/true", args: ["x".repeat(120), String(k)], enabled: false };
+        }
+        writeFileSync(projectPath, JSON.stringify({ mcpServers: servers }));
+        const env: Record<string, string | undefined> = {
+          ...c.env,
+          FX_TEST_SKIP_ONBOARDING: "1",
+          FX_TRACE_LOG: trace,
+          FX_TRACE_SCOPES: "mcp",
+        };
+        const gw = startFakeGateway(
+          [
+            fakeGatewayToolCall("s1", "toolbox", { search: "", server: "A" }),
+            fakeGatewayFinalText("OK_TURN_ONE"),
+            fakeGatewayFinalText("OK_TURN_TWO"),
+          ],
+          { models: [{ id: TUI_MODEL, type: "language", tags: ["tool-use"] }] },
+        );
+        gateway = gw;
+        const events: string[] = [];
+        let lastKey = "";
+        let e0 = Date.now();
+        const watcher = watch(fxHome, () => {
+          try {
+            const w = JSON.parse(readFileSync(settings, "utf8")).workspaces?.[ws] ?? {};
+            const key = `Arej=${(w.disabledMcpjsonServers ?? []).includes("A")} Bpin=${(w.enabledMcpjsonServers ?? []).some((e: string) => e.startsWith("B\t") && e.length === 18)}`;
+            if (key !== lastKey) events.push(`${Date.now() - e0}:${key}`);
+            lastKey = key;
+          } catch {}
+        });
+        let session: TmuxSession | null = null;
+        let choiceP: Promise<{ res: Awaited<ReturnType<typeof runFx>>; s0: number; end: number }> | null = null;
+        try {
+          if (mode === "reject") {
+            const pre = await runFx(["mcp", "approve", "A"], { cwd: ws, env, timeoutMs: 30_000 });
+            expect(pre.code, `pre-approve stderr=${pre.stderr}`).toBe(0);
+          }
+          // Seed B as a bare legacy approval so startup migrates it to a pinned entry.
+          const saved = JSON.parse(readFileSync(settings, "utf8")) as {
+            workspaces?: Record<string, { enabledMcpjsonServers?: string[] }>;
+          };
+          const wsEntry = ((saved.workspaces ??= {})[ws] ??= {});
+          wsEntry.enabledMcpjsonServers = [...(wsEntry.enabledMcpjsonServers ?? []), "B"];
+          writeFileSync(settings, JSON.stringify(saved));
+          writeFileSync(trace, "");
+          writeFileSync(pidsA, "");
+          events.length = 0;
+          lastKey = "";
+          e0 = Date.now();
+
+          const delay = next() % maxDelayMs;
+          choiceP = delayMs(delay).then(async () => {
+            const s0 = Date.now() - e0;
+            const res = await runFx(["mcp", mode, "A"], { cwd: ws, env, timeoutMs: 30_000 });
+            return { res, s0, end: Date.now() - e0 };
+          });
+          await delayMs(launchLeadMs);
+          session = await TmuxSession.create({
+            cwd: ws,
+            isolated: true,
+            width: 120,
+            height: 30,
+            startupWaitMs: 0,
+            env: {
+              ...env,
+              FX_GATEWAY_BASE_URL: gw.baseUrl,
+              FX_GATEWAY_CHAT_URL: gw.chatUrl,
+              FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+              FX_MODEL: TUI_MODEL,
+            },
+          });
+          tui = session;
+          const composerReady = session.waitForComposer(20_000);
+          const { res: choice, s0: choiceStart, end: choiceEnd } = await choiceP;
+          await composerReady;
+
+          const countReloads = () => (readFileSync(trace, "utf8").match(/MCP config reload started/g) ?? []).length;
+          const reloadsBefore = countReloads();
+          await session.sendText("hi");
+          await session.sendKeys("Enter");
+          await session.waitForReplyAndTurnEnd("OK_TURN_ONE", 20_000);
+
+          const toolReq = [...gw.requests].reverse().find((req) => req.body.includes('"toolCallId":"s1"'))?.body ?? "";
+          const at = toolReq.lastIndexOf('"toolCallId":"s1"');
+          const toolMsg = at >= 0 ? toolReq.slice(at, at + 700) : "";
+          const modelSeesA = /mcp_A_|"A"[^}]*echo|echo[^}]*server A/.test(toolMsg) && !/reject|not available|isn't available|waiting|unknown/i.test(toolMsg);
+
+          let procState = "";
+          for (let poll = 0; poll < 50; poll += 1) {
+            const pids = existsSync(pidsA) ? readFileSync(pidsA, "utf8").trim().split("\n").filter(Boolean).map((l) => Number(l.split(" ")[0])) : [];
+            const anyAlive = pids.some((pid) => isRunning(pid));
+            procState = `pidsA=${pids.length} aliveA=${anyAlive}`;
+            if (anyAlive === want) break;
+            await delayMs(100);
+          }
+
+          const reloadsAfterTurn = countReloads();
+          await session.sendText("next");
+          await session.sendKeys("Enter");
+          await session.waitForReplyAndTurnEnd("OK_TURN_TWO", 20_000);
+          const reloadsIdle = countReloads();
+          const noLoop = reloadsIdle === reloadsAfterTurn && reloadsIdle <= 2;
+
+          if (modelSeesA !== want || !noLoop || choice.code !== 0) {
+            const traceExcerpt = existsSync(trace) ? readFileSync(trace, "utf8").split("\n").slice(0, 40).join("\n") : "";
+            failures.push(
+              `mode=${mode} run=${i} delay=${delay}ms ${mode}=${choiceStart}-${choiceEnd}ms code=${choice.code} want=${want} modelSeesA=${modelSeesA} ${procState} reloads=${reloadsBefore}/${reloadsAfterTurn}/${reloadsIdle} ev=${JSON.stringify(events)} trace=${trace}\n${traceExcerpt}`,
+            );
+          }
+        } finally {
+          try {
+            if (session) await session.kill();
+          } finally {
+            session = null;
+            tui = null;
+            if (choiceP) await choiceP.catch(() => {});
+            watcher.close();
+            gw.stop();
+            gateway = null;
+            const idx = cleanupHomes.indexOf(rawHome);
+            if (idx >= 0) cleanupHomes.splice(idx, 1);
+            cleanupIsolatedTestHome(rawHome);
+          }
+        }
+      }
+    }
+    expect(failures.join("\n---\n")).toBe("");
+  }, 300_000);
 });
