@@ -17388,7 +17388,7 @@ fn processQueuedPromptLoop(
             runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, .changed) catch |progress_err| {
                 debug_trace.logf("agent", "token progress publication failed source=gateway_prepare err={t}", .{progress_err});
             };
-            if (job.provider == .gateway) {
+            if (job.provider == .gateway or ((comptime builtin.is_test or build_options.libfx_kernel) and deps.recovery_checkpoint != null)) {
                 try persistRecoveryCheckpoint(
                     deps,
                     finalization,
