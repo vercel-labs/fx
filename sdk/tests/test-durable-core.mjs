@@ -3707,6 +3707,188 @@ if (durabilityKind === "world" || durabilityKind === "queue") {
     await first.close();
     await second.close();
   });
+
+  test("inline backstop redelivery: a cross-process prompt retry does not steal a live lease, while its queue backstop still takes over", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-inline-retry-"));
+    dirs.push(dir);
+    const internals = (agent) => agent[Symbol.for("libfx.durableInternals")];
+    const holders = globalThis[Symbol.for("libfx.liveHolders")];
+    const secondWaited = [];
+    const { durability: firstDurability, broker } = await queueWorldAt(dir, {
+      queueLeases: true,
+      runInRequest: true,
+      maxDurationMs: 600_000,
+      holderInfo: () => ({ pid: 1001, host: "proc-a" }),
+    });
+    const { durability: secondBase, broker: theirs } = await queueWorldAt(dir, {
+      queueLeases: true,
+      runInRequest: true,
+      maxDurationMs: 600_000,
+      holderInfo: () => ({ pid: 2002, host: "proc-b" }),
+      waitUntil: (work) => secondWaited.push(work),
+    });
+    // Share the idempotent queue send so a cross-process retry gets the same backstop id.
+    const secondDurability = {
+      ...secondBase,
+      world: async () => {
+        const instance = await secondBase.world();
+        return Object.assign(Object.create(instance), { queue: broker.queue });
+      },
+    };
+    const fenced = [];
+    const first = createAgent({ durability: firstDurability, onEvent: (event) => { if (event.type === "session.fenced") fenced.push(event); } });
+    const second = createAgent({ durability: secondDurability });
+    await first.newSessionId();
+    await second.newSessionId();
+    const leasesOf = async (sessionId) => (await logEntries(firstDurability, sessionId)).filter((entry) => entry.k === "lease");
+    const waitUntil = async (done, what) => {
+      for (let tries = 0; !(await done()); tries += 1) {
+        assert.ok(tries < 300, what);
+        await sleep(10);
+      }
+    };
+    let held;
+    let heldTakeover;
+    let savedHolders = [];
+    try {
+      const messageId = "turn-inline-retry";
+      held = holdStep("inlineretry-1");
+      const before = ran.length;
+      const session = first.session();
+      const turn = session.prompt("inlineretry", { messageId });
+      await turn.accepted;
+      await held.holding;
+      const [backstop] = broker.sent.filter((message) => message.payload?.input?.messageId === messageId);
+      assert.ok(backstop, "the inline prompt queued a backstop");
+      assert.deepEqual((await internals(first).lastLease(session.id)).delivery, { messageId: backstop.id, attempt: 0 });
+      // Simulate a second process that cannot see the first worker's live holder set.
+      savedHolders = [...holders];
+      for (const holder of savedHolders) holders.delete(holder);
+      const retry = second.session(session.id).prompt("inlineretry", { messageId });
+      void retry.result.catch(() => {});
+      await retry.accepted;
+      let secondSettled = false;
+      void Promise.all(secondWaited).then(() => { secondSettled = true; });
+      await waitUntil(async () => secondSettled || (await leasesOf(session.id)).length > 1, "the retrying inline worker did not settle");
+      assert.equal((await leasesOf(session.id)).length, 1, "a cross-process inline retry with attempt 0 must not steal a live lease");
+      assert.equal(secondSettled, true, "the retrying inline worker backed off instead of claiming");
+      for (const holder of savedHolders) holders.add(holder);
+      savedHolders = [];
+      held.release();
+      const { text, result } = await textOf(turn);
+      assert.equal(result.stopReason, "end_turn");
+      assert.equal(text, "inlineretry-0 inlineretry-1 inlineretry-2");
+      assert.equal(fenced.length, 0, "the live worker finished without being fenced");
+      assert.equal((await leasesOf(session.id)).length, 1, "only one lease was written for the turn");
+      assert.deepEqual(ran.slice(before).filter((step) => step.startsWith(`${messageId}:`)), [0, 1, 2].map((step) => `${messageId}:${step}`), "each step ran once");
+      const lines = await readLines(session.stream(0), 32);
+      assert.equal(lines.filter((line) => line.type === "turn_end").length, 1, "the turn ended once");
+
+      // An actual queue delivery of the backstop (attempt 1) still takes over once the first process dies.
+      const takeoverId = "turn-inline-takeover";
+      heldTakeover = holdStep("psi-1");
+      const beforeTakeover = ran.length;
+      const takeoverSession = first.session();
+      const takeoverTurn = takeoverSession.prompt("psi", { messageId: takeoverId });
+      void takeoverTurn.result.catch(() => {});
+      await takeoverTurn.accepted;
+      await heldTakeover.holding;
+      const [takeoverBackstop] = broker.sent.filter((message) => message.payload?.input?.messageId === takeoverId);
+      assert.deepEqual((await internals(first).lastLease(takeoverSession.id)).delivery, { messageId: takeoverBackstop.id, attempt: 0 });
+      for (const holder of [...holders]) holders.delete(holder);
+      holds.delete("psi-1");
+      const delivered = theirs.adopt(takeoverBackstop);
+      assert.equal(delivered.attempt, 1);
+      await waitUntil(() => ran.slice(beforeTakeover).filter((step) => step.startsWith(`${takeoverId}:`)).length === 3, "the queue backstop did not take over");
+      assert.deepEqual(ran.slice(beforeTakeover).filter((step) => step.startsWith(`${takeoverId}:`)), [0, 1, 2].map((step) => `${takeoverId}:${step}`), "each step ran once on takeover");
+      heldTakeover.release();
+      await waitUntil(() => fenced.length === 1, "the replaced worker was not fenced at its next write");
+      const takeoverLines = await readLines(second.session(takeoverSession.id).stream(0), 32);
+      assert.equal(takeoverLines.filter((line) => line.type === "turn_end").length, 1, "the taken-over turn ended once");
+    } finally {
+      for (const holder of savedHolders) holders.add(holder);
+      held?.release();
+      heldTakeover?.release();
+      await first.close();
+      await second.close();
+    }
+  });
+
+  test("inline backstop redelivery: non-positive and non-integer delivery attempts never steal a live lease", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-inline-attempts-"));
+    dirs.push(dir);
+    const internals = (agent) => agent[Symbol.for("libfx.durableInternals")];
+    const holders = globalThis[Symbol.for("libfx.liveHolders")];
+    const { durability: firstDurability, broker } = await queueWorldAt(dir, {
+      queueLeases: true,
+      runInRequest: true,
+      maxDurationMs: 600_000,
+      holderInfo: () => ({ pid: 1001, host: "proc-a" }),
+    });
+    const { durability: secondDurability } = await queueWorldAt(dir, {
+      queueLeases: true,
+      runInRequest: true,
+      maxDurationMs: 600_000,
+      holderInfo: () => ({ pid: 2002, host: "proc-b" }),
+    });
+    const fenced = [];
+    const first = createAgent({ durability: firstDurability, onEvent: (event) => { if (event.type === "session.fenced") fenced.push(event); } });
+    const second = createAgent({ durability: secondDurability });
+    await first.newSessionId();
+    await second.newSessionId();
+    const leasesOf = async (sessionId) => (await logEntries(firstDurability, sessionId)).filter((entry) => entry.k === "lease");
+    const attempts = [0, -0, -1, 0.5, 1.5, NaN, Infinity, -Infinity, null, undefined, "1", Number.MAX_SAFE_INTEGER + 1, Number.MIN_SAFE_INTEGER - 1];
+    let seed = 0x12345678;
+    const nextRand = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed / 0x1_0000_0000;
+    };
+    for (let i = 0; i < 20; i += 1) {
+      const r = nextRand();
+      attempts.push(i % 2 === 0 ? -Math.floor(r * 1000) : Math.floor(r * 20) - 5 + 0.25 + (i % 3) * 0.25);
+    }
+    let held;
+    let savedHolders = [];
+    try {
+      const messageId = "turn-invalid-attempts";
+      held = holdStep("xi-1");
+      const session = first.session();
+      const turn = session.prompt("xi", { messageId });
+      await turn.accepted;
+      await held.holding;
+      const [backstop] = broker.sent.filter((message) => message.payload?.input?.messageId === messageId);
+      assert.deepEqual((await internals(first).lastLease(session.id)).delivery, { messageId: backstop.id, attempt: 0 });
+      savedHolders = [...holders];
+      for (const holder of savedHolders) holders.delete(holder);
+      for (const attempt of attempts) {
+        let done = false;
+        let outcome;
+        const delivery = internals(second).deliver(
+          { type: "prompt", sessionId: session.id, messageId, agent: second.name },
+          { messageId: backstop.id, attempt },
+        ).then((value) => { outcome = value; done = true; });
+        for (let tries = 0; !done && (await leasesOf(session.id)).length === 1; tries += 1) {
+          assert.ok(tries < 300, `delivery with attempt ${String(attempt)} stalled`);
+          await sleep(10);
+        }
+        assert.equal((await leasesOf(session.id)).length, 1, `attempt ${String(attempt)} must not steal a live lease`);
+        await delivery;
+        assert.ok(outcome?.timeoutSeconds > 0, `attempt ${String(attempt)} must wait instead of claiming`);
+      }
+      for (const holder of savedHolders) holders.add(holder);
+      savedHolders = [];
+      held.release();
+      const { result } = await textOf(turn);
+      assert.equal(result.stopReason, "end_turn");
+      assert.equal(fenced.length, 0);
+      assert.equal((await leasesOf(session.id)).length, 1);
+    } finally {
+      for (const holder of savedHolders) holders.add(holder);
+      held?.release();
+      await first.close();
+      await second.close();
+    }
+  });
 }
 
 if (durabilityKind === "queue") {

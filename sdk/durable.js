@@ -773,8 +773,11 @@ function deliveryOf(meta) {
 // and its next write is fenced.
 function redelivers(delivery, lease) {
   const held = lease?.delivery;
+  // Inline backstop leases carry attempt 0 before any queue delivery; only a
+  // real queue delivery (attempt >= 1) can replace a standing lease.
   return Boolean(delivery && held && held.messageId === delivery.messageId &&
-    Number.isSafeInteger(held.attempt) && delivery.attempt >= held.attempt);
+    Number.isSafeInteger(delivery.attempt) && delivery.attempt > 0 &&
+    Number.isSafeInteger(held.attempt) && held.attempt >= 0 && delivery.attempt >= held.attempt);
 }
 
 // ---------------------------------------------------------------------------
