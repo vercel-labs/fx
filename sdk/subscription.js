@@ -84,36 +84,43 @@ async function withoutCredentials(response, ...credentialList) {
   if (response.status === 200 || response.body == null) return response;
   const raw = await boundedText(response, maxErrorBodyBytes);
   let body = raw ?? "Provider error details exceeded the local limit";
-  let isJson = false;
-  if (raw !== null && /^\s*[[{"]/.test(raw)) {
+  const json = raw !== null && /^\s*[[{"]/.test(raw), forms = new Set(); let minLen = Infinity;
+  for (const c of credentialList) for (const s of [c?.accessToken, c?.refreshToken]) if (s) { forms.add(s); minLen = Math.min(minLen, s.length); if (!json) forms.add(JSON.stringify(s).slice(1, -1)); }
+  const patterns = [...forms].map((f) => {
+    const pi = new Int32Array(f.length);
+    for (let i = 1, k = 0; i < f.length; i++) { while (k > 0 && f.charCodeAt(i) !== f.charCodeAt(k)) k = pi[k - 1]; if (f.charCodeAt(i) === f.charCodeAt(k)) pi[i] = ++k; }
+    return [f, pi];
+  });
+  const mask = (text) => {
+    if (text.length < minLen) return text;
+    const masked = new Uint8Array(text.length), pos = [];
+    const view = text.includes("\\u00") ? text.replace(/\\u00([2-6][0-9a-fA-F]|7[0-9a-eA-E])|[\s\S]/g, (m, h, i) => (pos.push(i), h ? String.fromCharCode(parseInt(h, 16)) : m)) : null;
+    const views = view !== null ? (pos.push(text.length), [[text], [view, pos]]) : [[text]];
+    for (const [str, map] of views) for (const [f, pi] of patterns) for (let i = 0, k = 0, end = 0; f.length <= str.length && i < str.length; i++) {
+      while (k > 0 && str.charCodeAt(i) !== f.charCodeAt(k)) k = pi[k - 1];
+      if (str.charCodeAt(i) !== f.charCodeAt(k) || ++k !== f.length) continue;
+      const from = map ? map[i - f.length + 1] : i - f.length + 1, to = map ? map[i + 1] : i + 1;
+      if (to > end) { masked.fill(1, Math.max(from, end), to); end = to; }
+      k = pi[k - 1];
+    }
+    return masked.includes(1) ? text.split("").map((ch, i) => (masked[i] ? "*" : ch)).join("") : text;
+  };
+  if (json) {
     try {
-      body = JSON.stringify(JSON.parse(raw));
-      isJson = true;
+      const out = [JSON.parse(raw)];
+      for (const stack = [[out, out]]; stack.length; ) {
+        const [src, dst] = stack.pop(), arr = Array.isArray(src);
+        for (const k of arr ? src.keys() : Object.keys(src)) {
+          const v = src[k], dk = arr ? k : mask(k);
+          if (v && typeof v === "object") stack.push([v, (dst[dk] = Array.isArray(v) ? v : Object.create(null))]);
+          else dst[dk] = typeof v === "string" ? mask(v) : v;
+        }
+      }
+      body = JSON.stringify(out[0]);
     } catch {
       body = "Provider error details could not be decoded";
     }
-  }
-  const forms = new Set();
-  for (const credentials of credentialList) {
-    for (const secret of [credentials?.accessToken, credentials?.refreshToken]) if (secret) forms.add(secret).add(JSON.stringify(secret).slice(1, -1));
-  }
-  const ordered = [...forms].sort((a, b) => b.length - a.length);
-  if (body && ordered.length) {
-    const masked = new Uint8Array(body.length);
-    let hit = false;
-    const mark = (text, pos) => ordered.forEach((f) => {
-      for (let at = -1; (at = text.indexOf(f, at + 1)) !== -1; hit = true) masked.fill(1, pos ? pos[at] : at, pos ? pos[at + f.length] : at + f.length);
-    });
-    mark(body);
-    if (body.includes(isJson ? "\\\\u00" : "\\u00")) {
-      const pos = [];
-      const re = isJson ? /\\\\u00([2-6][0-9a-fA-F]|7[0-9a-eA-E])|[\s\S]/g : /\\u00([2-6][0-9a-fA-F]|7[0-9a-eA-E])|[\s\S]/g;
-      const view = body.replace(re, (m, hex, i) => { pos.push(i); return hex ? String.fromCharCode(parseInt(hex, 16)) : m; });
-      pos.push(body.length);
-      mark(view, pos);
-    }
-    if (hit) body = body.split("").map((ch, i) => (masked[i] ? "*" : ch)).join("");
-  }
+  } else if (raw !== null) body = mask(raw);
   const headers = new Headers(response.headers);
   headers.delete("content-length");
   headers.delete("content-encoding");
@@ -247,7 +254,7 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
     const best = descendants.get(keyOf(spec, supplied.accessToken)) ?? supplied;
     const used = needsRefresh(best, now()) ? await refresh(spec, supplied, best, sessionId, signal) : best;
     if (used !== supplied && sessionId !== undefined) await save(spec, used, sessionId);
-    return { supplied, used };
+    return { supplied, best, used };
   };
 
   // A request with credentials never follows a redirect: Fetch would send a
@@ -266,13 +273,13 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
     /** Sends one request with credentials, refreshing once after a 401. */
     async fetch(spec, endpoint, hostFetch, input, init = {}) {
       const sessionId = spec.sessionId(new Headers(init.headers)) || undefined;
-      const { supplied, used } = await current(spec, sessionId, init.signal);
+      const { supplied, best, used } = await current(spec, sessionId, init.signal);
       const response = await hostFetch(input, withCredentials(spec, endpoint, init, used));
       // An answer the host's fetch reached by a redirect is not the
       // provider's, so it goes back as it is, for the engine to fail. It never
       // spends a refresh token or sends new credentials through that fetch.
       if (redirectStatus(response) === 0) return response;
-      if (response.status !== 401 || used.refreshToken === undefined) return withoutCredentials(response, used, supplied);
+      if (response.status !== 401 || used.refreshToken === undefined) return withoutCredentials(response, used, best, supplied);
       await response.body?.cancel().catch(() => {});
       // Another request may have replaced these credentials while this one was
       // out. Only a rejection of the newest ones spends a refresh token.
@@ -282,7 +289,7 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
         : await refresh(spec, latest.supplied, used, sessionId, init.signal);
       const resent = await hostFetch(input, withCredentials(spec, endpoint, init, next));
       if (redirectStatus(resent) === 0) return resent;
-      return withoutCredentials(resent, next, used, supplied, latest.used, latest.supplied);
+      return withoutCredentials(resent, next, used, best, supplied, latest.used, latest.best, latest.supplied);
     },
   };
 }

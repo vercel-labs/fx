@@ -32,13 +32,27 @@ function decodePrintableUnicode(text, isJson) {
 }
 
 function assertMasked(text, secrets, { isJson = false, label }) {
+  const strings = [];
   if (isJson) {
-    assert.doesNotThrow(() => JSON.parse(text), `${label}: JSON must stay parseable: ${text}`);
+    let parsed;
+    assert.doesNotThrow(() => { parsed = JSON.parse(text); }, `${label}: JSON must stay parseable: ${text}`);
+    for (const stack = [parsed]; stack.length; ) {
+      const node = stack.pop();
+      if (typeof node === "string") strings.push(node);
+      else if (Array.isArray(node)) for (const item of node) stack.push(item);
+      else if (node && typeof node === "object") {
+        for (const key of Object.keys(node)) { strings.push(key); stack.push(node[key]); }
+      }
+    }
+  } else {
+    strings.push(text);
   }
-  const decoded = decodePrintableUnicode(text, isJson);
-  for (const secret of secrets) {
-    assert.equal(text.includes(secret), false, `${label}: raw secret survived (${secret})`);
-    assert.equal(decoded.includes(secret), false, `${label}: escaped secret survived (${secret})`);
+  for (const str of strings) {
+    const decoded = decodePrintableUnicode(str, false);
+    for (const secret of secrets) {
+      assert.equal(str.includes(secret), false, `${label}: raw secret survived (${secret}) in ${str}`);
+      assert.equal(decoded.includes(secret), false, `${label}: escaped secret survived (${secret}) in ${str}`);
+    }
   }
 }
 
@@ -282,7 +296,7 @@ await check("overlapping secrets mask whole union", async () => {
   const escaped = await (await runFetch(auth, async () => new Response("tok\\u005fabc\\u005f1\\u005fdef", { status: 400 }))).text();
   assert.equal(escaped, "*".repeat("tok\\u005fabc\\u005f1\\u005fdef".length));
   const json = await (await runFetch(auth, async () => new Response('{"e":"tok\\\\u005fabc\\\\u005f1\\\\u005fdef"}', { status: 400 }))).text();
-  assert.equal(JSON.parse(json).e, "*".repeat("tok\\\\u005fabc\\\\u005f1\\\\u005fdef".length));
+  assert.equal(JSON.parse(json).e, "*".repeat("tok\\u005fabc\\u005f1\\u005fdef".length));
 
   // Substring: shorter token never leaves longer token's tail exposed.
   const sub = { accessToken: "tok_short", refreshToken: "tok_short_and_longer" };
@@ -308,7 +322,7 @@ await check("benign unicode escapes preserved verbatim", async () => {
   const jsonAlone = '{"msg":"keep \\\\u0041 stays"}';
   assert.equal(await (await runFetch(auth, async () => new Response(jsonAlone, { status: 400 }))).text(), jsonAlone);
   const jsonMixed = '{"msg":"keep \\\\u0041 hide tok\\\\u005fsecret_9"}';
-  assert.equal(await (await runFetch(auth, async () => new Response(jsonMixed, { status: 400 }))).text(), '{"msg":"keep \\\\u0041 hide ******************"}');
+  assert.equal(await (await runFetch(auth, async () => new Response(jsonMixed, { status: 400 }))).text(), '{"msg":"keep \\\\u0041 hide *****************"}');
 });
 
 // 10. Non-printable, invalid, uppercase-U, and truncated escapes are untouched.
@@ -333,7 +347,7 @@ await check("surrogate pairs preserve masking offsets", async () => {
   assert.equal(plainOut, "😀🎉 *********** and **************** end");
   const json = '{"e":"😀 tok\\\\u005femoji_1"}';
   const jsonOut = await (await runFetch(auth, async () => new Response(json, { status: 400 }))).text();
-  assert.equal(jsonOut, '{"e":"😀 *****************"}');
+  assert.equal(jsonOut, '{"e":"😀 ****************"}');
 });
 
 // 12. 200, bodiless, redirects, literal backslash-u secret, and malformed JSON.
@@ -357,27 +371,31 @@ await check("boundary responses and literal escape token", async () => {
   assert.equal(badJson, "Provider error details could not be decoded");
 });
 
-// 13. Fixed-seed fuzz test: 500 iterations of random tokens, escapes, and rotations.
-await check("seeded fuzz (500 iterations)", async () => {
+// 13. Fixed-seed fuzz test: 2000 iterations including quotes, backslashes, and rotations.
+await check("seeded fuzz (2000 iterations)", async () => {
   let seed = 0x5eed1234;
   const nextRand = () => {
     seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
     return seed;
   };
-  const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-+/=:~";
-  const randToken = () => {
-    const len = 10 + (nextRand() % 19);
+  const alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-+/=:~"\\';
+  const denseAlphabet = 'abcXYZ012_~""\\\\';
+  const randToken = (dense = false) => {
+    const chars = dense ? denseAlphabet : alphabet;
+    const len = (dense ? 7 : 10) + (nextRand() % 19);
     let out = "";
-    for (let i = 0; i < len; i += 1) out += alphabet[nextRand() % alphabet.length];
+    for (let i = 0; i < len; i += 1) out += chars[nextRand() % chars.length];
     return out;
   };
-  const escapeSome = (token, slashes) => {
+  const escapeSome = (token, slashes, isJson) => {
     const prefix = "\\".repeat(slashes) + "u00";
     let out = "";
     for (const ch of token) {
       if ((nextRand() & 3) === 0) {
         const hex = ch.charCodeAt(0).toString(16).padStart(2, "0");
         out += prefix + ((nextRand() & 1) === 0 ? hex : hex.toUpperCase());
+      } else if (isJson && (ch === '"' || ch === "\\")) {
+        out += "\\" + ch;
       } else {
         out += ch;
       }
@@ -385,13 +403,14 @@ await check("seeded fuzz (500 iterations)", async () => {
     return out;
   };
   const nowMs = 1_700_000_000_000;
-  for (let i = 0; i < 500; i += 1) {
+  for (let i = 0; i < 2000; i += 1) {
     const mode = i % 3;
-    const t1 = randToken();
+    const dense = (i & 1) === 1;
+    const t1 = randToken(dense);
     const overlap = (nextRand() & 3) === 0;
-    const r1 = overlap ? t1.slice(4) + randToken().slice(0, 8) : randToken();
-    const t2 = (nextRand() & 3) === 0 ? t1.slice(3) + randToken().slice(0, 8) : randToken();
-    const r2 = randToken();
+    const r1 = overlap ? t1.slice(3) + randToken(dense).slice(0, 6) : randToken(dense);
+    const t2 = (nextRand() & 3) === 0 ? t1.slice(2) + randToken(dense).slice(0, 6) : randToken(dense);
+    const r2 = randToken(dense);
     const prior = { accessToken: t1, refreshToken: r1, expiresAt: mode === 2 ? nowMs + 60_000 : nowMs + 3_600_000 };
     const next = { accessToken: t2, refreshToken: r2, expiresAt: nowMs + 3_600_000 };
     const auth = createSubscriptionAuthorizer([makeSpec(async () => next)], {
@@ -399,16 +418,16 @@ await check("seeded fuzz (500 iterations)", async () => {
       now: () => nowMs,
     });
     const activeSecrets = mode === 0 ? [t1, r1] : [t1, r1, t2, r2];
-    const picked = overlap ? t1 + r1.slice(t1.length - 4) : activeSecrets[nextRand() % activeSecrets.length];
+    const picked = overlap ? t1 + r1.slice(t1.length - 3) : activeSecrets[nextRand() % activeSecrets.length];
     const second = activeSecrets[nextRand() % activeSecrets.length];
     const isJson = (nextRand() & 1) === 0;
     const slashes = isJson ? ((nextRand() & 1) === 0 ? 2 : 1) : 1;
     const lead = (nextRand() & 1) === 0 ? "😀 " : "";
     const status = [302, 400, 403, 429, 500][nextRand() % 5];
-    const noise = isJson ? "\\\\u0041 \\\\u001f \\\\u007f \\\\u00zz \\\\u00" : "\\u0041 \\u001f \\u007f \\u00zz \\u00";
+    const noise = isJson ? "\\\\u0041 \\\\u001f \\\\u007f \\\\u00zz \\\\u00" : "\\u0041 \\u001f \\\\u007f \\u00zz \\u00";
     const wire = isJson
-      ? `{"e":"${lead}${escapeSome(picked, slashes)} ${noise} ${escapeSome(second, slashes)}"}`
-      : `${lead}${escapeSome(picked, 1)} ${noise} ${escapeSome(second, 1)}`;
+      ? `{"e":"${lead}${escapeSome(picked, slashes, true)} ${noise} ${escapeSome(second, slashes, true)}","tail":"${escapeSome(picked.slice(0, -1), slashes, true)}"}`
+      : `${lead}${escapeSome(picked, 1, false)} ${noise} ${escapeSome(second, 1, false)}`;
     let calls = 0;
     const res = await runFetch(auth, async () => {
       calls += 1;
@@ -426,6 +445,185 @@ await check("seeded fuzz (500 iterations)", async () => {
       assert.equal(benignOut, benign, `fuzz benign iter=${i}`);
     }
   }
+});
+
+// 14. Hybrid escapes in double-escaped JSON, JSON object keys, and plain-text JSON fragments.
+await check("hybrid escapes in JSON, keys, and plain-text fragments", async () => {
+  const hybridCases = [
+    ['a"b"c', '{"e":"a\\"b\\\\u0022c"}'],
+    ['a"b\\c', '{"e":"a\\"b\\\\u005cc"}'],
+    ["a\\b\\c", '{"e":"a\\\\b\\\\u005cc"}'],
+    ['tok\t"a', '{"e":"tok\\t\\\\u0022a"}'],
+    ['a"b"c', '{"a\\"b\\\\u0022c":"ok"}'],
+    ["tok_key_1", '{"tok\\\\u005fkey_1":"v","tok_key_1":"w"}'],
+  ];
+  for (const [secret, wire] of hybridCases) {
+    const auth = createSubscriptionAuthorizer([makeSpec(async () => ({ accessToken: secret }))], { credentials: () => ({ accessToken: secret }) });
+    const body = await (await runFetch(auth, async () => new Response(wire, { status: 400 }))).text();
+    assertMasked(body, [secret], { isJson: true, label: `hybrid ${secret}` });
+  }
+  // Plain-text (non-JSON-prefixed) fragment still masks JSON-escaped copies.
+  const fragSecret = 'tok"frag\\1';
+  const fragAuth = createSubscriptionAuthorizer([makeSpec(async () => ({ accessToken: fragSecret }))], { credentials: () => ({ accessToken: fragSecret }) });
+  const fragBody = await (await runFetch(fragAuth, async () => new Response('HTTP 400: {"e":"tok\\"frag\\\\1"}', { status: 400 }))).text();
+  assert.equal(fragBody, 'HTTP 400: {"e":"************"}');
+});
+
+// 15. Quote/backslash secrets never corrupt valid JSON into invalid JSON.
+await check("quote and backslash secrets keep JSON valid", async () => {
+  const cases = [
+    ['tok_"', '{"e":"tok\\\\u005f"}', false],
+    ['tok_"', '{"e":"tok\\\\u005f\\""}', true],
+    ["tok_\\", '{"e":"tok\\\\u005f\\""}', false],
+    ["tok_\\", '{"e":"tok\\\\u005f\\\\"}', true],
+    ['"/a\\', '{"e":"\\"/a\\\\"}', true],
+    ['"\\a_', '{"e":"\\"\\\\a\\\\u005f"}', true],
+    ['tok"', '{"e":"tok"}', false],
+    ['tok"', '{"e":"tok\\""}', true],
+    ["tok\\", '{"e":"tok\\\\"}', true],
+    ['"tok', '{"e":"tok"}', false],
+    ['"tok', '{"e":"\\"tok"}', true],
+    ["\\", '{"e":"a\\\\b\\\\u005cc"}', true],
+  ];
+  for (const [secret, wire, shouldMask] of cases) {
+    const auth = createSubscriptionAuthorizer([makeSpec(async () => ({ accessToken: secret }))], { credentials: () => ({ accessToken: secret }) });
+    const body = await (await runFetch(auth, async () => new Response(wire, { status: 400 }))).text();
+    const parsed = JSON.parse(body);
+    if (shouldMask) assertMasked(body, [secret], { isJson: true, label: `valid-json ${secret}` });
+    else assert.equal(typeof parsed.e, "string");
+  }
+});
+
+// 16. __proto__ key stays an own data property without touching Object.prototype.
+await check("__proto__ key handled safely without prototype mutation", async () => {
+  const secret = "tok_a";
+  const auth = createSubscriptionAuthorizer([makeSpec(async () => ({ accessToken: secret }))], { credentials: () => ({ accessToken: secret }) });
+  const wire = '{"__proto__":{"e":"tok\\\\u005fa"}}';
+  const body = await (await runFetch(auth, async () => new Response(wire, { status: 400 }))).text();
+  assert.equal(Object.prototype.e, undefined);
+  assertMasked(body, [secret], { isJson: true, label: "__proto__ nested" });
+  const parsed = JSON.parse(body);
+  assert.equal(Object.prototype.hasOwnProperty.call(parsed, "__proto__"), true);
+  assert.equal(parsed["__proto__"].e, "*".repeat("tok\\u005fa".length));
+
+  const flat = await (await runFetch(auth, async () => new Response('{"__proto__":"tok\\\\u005fa"}', { status: 400 }))).text();
+  assertMasked(flat, [secret], { isJson: true, label: "__proto__ flat" });
+});
+
+// 17. Deeply nested JSON does not overflow the call stack.
+await check("deeply nested JSON masked iteratively", async () => {
+  const depth = 2000;
+  const secret = "tok_a";
+  const auth = createSubscriptionAuthorizer([makeSpec(async () => ({ accessToken: secret }))], { credentials: () => ({ accessToken: secret }) });
+  const arrWire = "[".repeat(depth) + '"tok\\\\u005fa"' + "]".repeat(depth);
+  const arrBody = await (await runFetch(auth, async () => new Response(arrWire, { status: 400 }))).text();
+  assertMasked(arrBody, [secret], { isJson: true, label: "deep array" });
+  assert.equal(arrBody.startsWith("[".repeat(depth)), true);
+
+  const objWire = '{"a":'.repeat(depth) + '"tok\\\\u005fa"' + "}".repeat(depth);
+  const objBody = await (await runFetch(auth, async () => new Response(objWire, { status: 400 }))).text();
+  assertMasked(objBody, [secret], { isJson: true, label: "deep object" });
+});
+
+// 18. Intermediate cached expired best and latest.best tokens are masked.
+await check("intermediate best and latest.best tokens masked", async () => {
+  // T0 -> T1 (cached in memory), then T1 expires and refreshes to T2 on first error.
+  {
+    let nowMs = 1_700_000_000_000;
+    const t0 = { accessToken: "at-t0-stale", refreshToken: "rt-t0-stale", expiresAt: nowMs + 60_000 };
+    const t1 = { accessToken: "at-t1-best", refreshToken: "rt-t1-best", expiresAt: nowMs + 600_000 };
+    const t2 = { accessToken: "at-t2-used", refreshToken: "rt-t2-used", expiresAt: nowMs + 3_600_000 };
+    const auth = createSubscriptionAuthorizer([
+      makeSpec(async (c) => (c.accessToken === t0.accessToken ? t1 : t2)),
+    ], { credentials: () => t0, now: () => nowMs, memory: createCredentialMemory() });
+    assert.equal((await runFetch(auth, async () => new Response("ok", { status: 200 }))).status, 200);
+    nowMs += 500_000;
+    const secrets = [t0, t1, t2].flatMap((c) => [c.accessToken, c.refreshToken]);
+    const body = await (await runFetch(auth, async () => new Response(secrets.join(" "), { status: 500 }))).text();
+    assertMasked(body, secrets, { label: "best first error" });
+  }
+  // T0 -> T1 -> T2 (proactive) -> T3 (on 401 retry).
+  {
+    let nowMs = 1_700_000_000_000;
+    const t0 = { accessToken: "at-r0-stale", refreshToken: "rt-r0-stale", expiresAt: nowMs + 60_000 };
+    const t1 = { accessToken: "at-r1-best", refreshToken: "rt-r1-best", expiresAt: nowMs + 600_000 };
+    const t2 = { accessToken: "at-r2-used", refreshToken: "rt-r2-used", expiresAt: nowMs + 3_600_000 };
+    const t3 = { accessToken: "at-r3-next", refreshToken: "rt-r3-next", expiresAt: nowMs + 7_200_000 };
+    const auth = createSubscriptionAuthorizer([
+      makeSpec(async (c) => (c.accessToken === t0.accessToken ? t1 : c.accessToken === t1.accessToken ? t2 : t3)),
+    ], { credentials: () => t0, now: () => nowMs, memory: createCredentialMemory() });
+    assert.equal((await runFetch(auth, async () => new Response("ok", { status: 200 }))).status, 200);
+    nowMs += 500_000;
+    const secrets = [t0, t1, t2, t3].flatMap((c) => [c.accessToken, c.refreshToken]);
+    let calls = 0;
+    const body = await (await runFetch(auth, async () => {
+      calls += 1;
+      return calls === 1 ? new Response("expired", { status: 401 }) : new Response(secrets.join(" "), { status: 403 });
+    })).text();
+    assert.equal(calls, 2);
+    assertMasked(body, secrets, { label: "best 401 retry" });
+  }
+  // latest.best on 401 retry: H0 rejected, host flips to H1 whose cached descendant D1 refreshes to D2.
+  {
+    let nowMs = 1_700_000_000_000;
+    const h0 = { accessToken: "at-h0-first", refreshToken: "rt-h0-first", expiresAt: nowMs + 3_600_000 };
+    const h1 = { accessToken: "at-h1-next-host", refreshToken: "rt-h1-next-host", expiresAt: nowMs + 60_000 };
+    const d1 = { accessToken: "at-d1-latest-best", refreshToken: "rt-d1-latest-best", expiresAt: nowMs + 600_000 };
+    const d2 = { accessToken: "at-d2-latest-used", refreshToken: "rt-d2-latest-used", expiresAt: nowMs + 3_600_000 };
+    let active = h1;
+    const auth = createSubscriptionAuthorizer([
+      makeSpec(async (c) => (c.accessToken === h1.accessToken ? d1 : d2)),
+    ], { credentials: () => active, now: () => nowMs, memory: createCredentialMemory() });
+    // Seed memory with H1 -> D1.
+    assert.equal((await runFetch(auth, async () => new Response("ok", { status: 200 }))).status, 200);
+    nowMs += 500_000;
+    active = h0;
+    const secrets = [h0, h1, d1, d2].flatMap((c) => [c.accessToken, c.refreshToken]);
+    let calls = 0;
+    const body = await (await runFetch(auth, async () => {
+      calls += 1;
+      if (calls === 1) { active = h1; return new Response("expired", { status: 401 }); }
+      return new Response(secrets.join(" "), { status: 500 });
+    })).text();
+    assert.equal(calls, 2);
+    assertMasked(body, secrets, { label: "latest.best 401 retry" });
+  }
+});
+
+// 19. Periodic long secrets run in linear time and mask completely.
+await check("periodic 64KB body vs 8 distinct ~32KB secrets stays fast", async () => {
+  let nowMs = 1_700_000_000_000;
+  const mk = (n, exp) => ({ accessToken: "a".repeat(32768 + n), refreshToken: "a".repeat(32769 + n), expiresAt: exp });
+  const t0 = mk(0, nowMs + 60_000);
+  const t1 = mk(2, nowMs + 600_000);
+  const t2 = mk(4, nowMs + 3_600_000);
+  const t3 = mk(6, nowMs + 7_200_000);
+  const auth = createSubscriptionAuthorizer([
+    makeSpec(async (c) => (c.accessToken === t0.accessToken ? t1 : c.accessToken === t1.accessToken ? t2 : t3)),
+  ], { credentials: () => t0, now: () => nowMs, memory: createCredentialMemory() });
+  assert.equal((await runFetch(auth, async () => new Response("ok", { status: 200 }))).status, 200);
+  nowMs += 500_000;
+  const payload = "a".repeat(65536);
+  let calls = 0;
+  const start = performance.now();
+  const res = await runFetch(auth, async () => {
+    calls += 1;
+    return calls === 1 ? new Response("expired", { status: 401 }) : new Response(payload, { status: 500 });
+  });
+  const body = await res.text();
+  const elapsedMs = performance.now() - start;
+  assert.equal(calls, 2);
+  assert.equal(body, "*".repeat(65536));
+  assert.ok(elapsedMs < 500, `periodic masking too slow: ${elapsedMs.toFixed(1)} ms`);
+
+  // Many tiny JSON strings vs 8 long secrets also stays fast.
+  const tinyJson = "[" + Array(15000).fill('"a"').join(",") + "]";
+  const tinyStart = performance.now();
+  const tinyBody = await (await runFetch(auth, async () => new Response(tinyJson, { status: 500 }))).text();
+  const tinyMs = performance.now() - tinyStart;
+  assert.equal(tinyBody, tinyJson);
+  assert.ok(tinyMs < 500, `tiny JSON masking too slow: ${tinyMs.toFixed(1)} ms`);
+  if (process.env.PRINT_TIMING === "1") console.log(`periodic=${elapsedMs.toFixed(1)}ms tinyJson=${tinyMs.toFixed(1)}ms`);
 });
 
 if (failures.length > 0) {
