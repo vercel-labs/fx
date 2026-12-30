@@ -1790,9 +1790,9 @@ fn dropEmptyOldRecord(alloc: Allocator) void {
 
 /// Why a sign-in is refused for the login index, with the file's place and
 /// what to do, held in `buffer`, at least `store_file.fix_text_bytes`: a
-/// newer fx's index (RULES H2), one larger than fx reads, or one that is not a
-/// plain file of one link. Null when the index reads, is missing, or is one
-/// a sign-in rebuilds (`LoginStore.readIndexForChange`).
+/// newer fx's index (RULES H2), one larger than fx reads, one that is not a
+/// plain file of one link, or one open to group or other users. Null when the
+/// index reads, is missing, or is one a sign-in rebuilds (`LoginStore.readIndexForChange`).
 pub fn loginIndexRefusalText(buffer: []u8) ?[]const u8 {
     if (comptime host_target.is_wasm or without_login_store) return null;
     const home = io_mod.homeDir() orelse return null;
@@ -1807,7 +1807,7 @@ pub fn loginIndexRefusalText(buffer: []u8) ?[]const u8 {
         return switch (err) {
             error.NewerLoginIndex => std.mem.print(buffer, "{s} was saved by a newer fx, so this fx does not change it. Sign in with the newer fx, or move the file away, then try again.", .{place}) catch null,
             error.LoginIndexTooLarge => std.mem.print(buffer, "{s} is larger than fx reads, so fx does not change it. Move the file away, then try again.", .{place}) catch null,
-            error.InsecureAuthFile => store_file.refusalTextIn(buffer, home, login_index_file_name, .record),
+            error.InsecureAuthFile => store_file.refusalTextIn(buffer, home, login_index_file_name, .secret),
             else => null,
         };
     };
@@ -5728,6 +5728,9 @@ test "login store: index and entry reject group or world permissions and accept 
             try file.setPermissions(std.testing.io, .fromMode(mode));
         }
         try std.testing.expectError(error.InsecureAuthFile, store.readIndexBytes(alloc));
+        var refusal_buf: [store_file.fix_text_bytes]u8 = undefined;
+        const why = loginIndexRefusalText(&refusal_buf) orelse return error.TestExpectedRefusal;
+        try std.testing.expect(std.mem.find(u8, why, "chmod 600") != null);
     }
     {
         var file = try home.tmp.dir.openFile(std.testing.io, index_path, .{});
