@@ -351,23 +351,18 @@ class WorkflowTests(unittest.TestCase):
 
     def test_prepare_refreshes_origin_main_before_listing_commits(self) -> None:
         fetch_cmd = 'timeout 60 git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"'
-        for text, job_name in (
-            (self.dispatch, "prepare"),
-            ((WORKFLOWS.parent / "release-draft" / "release.yml").read_text(encoding="utf-8"), "bisect-prepare"),
-        ):
-            with self.subTest(job=job_name):
-                job = workflow_jobs(text)[job_name]
-                checkout_line = "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n"
-                list_line = "      - name: List the first-parent commits from good to bad\n"
-                self.assertLess(step_index(job, checkout_line), step_index(job, list_line))
-                script = run_script(workflow_step(job, list_line), "        ")
-                lines = [line.strip() for line in script.splitlines()]
-                self.assertIn("set -euo pipefail", lines)
-                fetch_idx = lines.index(fetch_cmd)
-                commits_idx = next(
-                    i for i, line in enumerate(lines) if line.startswith("python3 -m scripts.pgso.nightly_bisect commits ")
-                )
-                self.assertLess(fetch_idx, commits_idx)
+        job = workflow_jobs(self.dispatch)["prepare"]
+        checkout_line = "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n"
+        list_line = "      - name: List the first-parent commits from good to bad\n"
+        self.assertLess(step_index(job, checkout_line), step_index(job, list_line))
+        script = run_script(workflow_step(job, list_line), "        ")
+        lines = [line.strip() for line in script.splitlines()]
+        self.assertIn("set -euo pipefail", lines)
+        fetch_idx = lines.index(fetch_cmd)
+        commits_idx = next(
+            i for i, line in enumerate(lines) if line.startswith("python3 -m scripts.pgso.nightly_bisect commits ")
+        )
+        self.assertLess(fetch_idx, commits_idx)
 
 
 RUN_WHILE_PREPARED = "${{ !cancelled() && needs.prepare.result == 'success' }}"

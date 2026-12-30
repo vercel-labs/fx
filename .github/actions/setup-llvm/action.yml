@@ -1,7 +1,8 @@
 name: Setup LLVM
 description: >-
   Install the pinned LLVM 22 tools, profile runtime, and C library that
-  scripts/pgso uses, on macOS or Linux. Zig is set up by the caller.
+  scripts/split_opt and scripts/pgso use, on macOS or Linux. Zig is set up by
+  the caller.
 
 outputs:
   llvm-bin:
@@ -20,9 +21,11 @@ runs:
         llvm_bin="$(brew --prefix llvm@22)/bin"
         "$llvm_bin/opt" --version | grep -F "version 22.1.8"
         echo "path=$llvm_bin" >> "$GITHUB_OUTPUT"
+        echo "$llvm_bin" >> "$GITHUB_PATH"
 
-    # The Linux release ships no libLLVM.so, which scripts/pgso/ir_size.py
-    # loads, so this links one from the release's own static archives.
+    # The Linux release ships no libLLVM.so, which scripts/split_opt/ir_size.py
+    # and scripts/pgso/ir_size.py load, so this links one from the release's
+    # own static archives.
     - name: Install pinned LLVM
       id: llvm-linux
       if: runner.os == 'Linux'
@@ -76,3 +79,4 @@ runs:
           -Wl,--no-whole-archive "${deps[@]}" "${system[@]}" -Wl,--no-undefined
         python3 -c 'import ctypes, sys; ctypes.CDLL(sys.argv[1]).LLVMParseBitcodeInContext2' "$llvm/lib/libLLVM.so"
         echo "path=$llvm/bin" >> "$GITHUB_OUTPUT"
+        echo "$llvm/bin" >> "$GITHUB_PATH"

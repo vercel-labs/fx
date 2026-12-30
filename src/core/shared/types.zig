@@ -273,6 +273,7 @@ pub const TurnPresentationOutcome = enum {
     paused,
 };
 
+pub const OpusFallback = recovery.OpusFallback;
 pub const TurnFinished = struct {
     turn_id: u64,
     outcome: TurnPresentationOutcome,
@@ -285,6 +286,7 @@ pub const TurnFinished = struct {
     failure: ?ModelFailureDiagnostic = null,
     /// True when a completed turn recovered from at least one automatic retry.
     recovered_from_retry: bool = false,
+    refusal_fallback: OpusFallback = .{},
 };
 
 /// Why a turn failed when its reply was cut off at the output limit, in the
@@ -870,6 +872,7 @@ pub fn knownErrorText(raw: []const u8) ?[]const u8 {
         .{ "OpenJobLimitReached", "too many pending connections" },
         .{ "LocalAddressGone", "network changed" },
         .{ "TlsInitializationFailed", "couldn't make a secure connection" },
+        .{ "TlsCertificateKeyUsageNotAllowed", tls_roots.cert_key_usage_text },
         .{ "TlsConnectionTruncated", "secure connection ended early" },
         .{ "TlsAlert", "secure connection closed with an alert" },
         .{ "TlsBadRecordMac", "corrupted secure reply" },
@@ -950,6 +953,10 @@ test "knownErrorText gives fx's phrase for an error name and null for a name it 
     try std.testing.expectEqualStrings("corrupted secure reply", knownErrorText("TlsBadRecordMac").?);
     try std.testing.expectEqualStrings("secure connection error", knownErrorText("TlsDecodeError").?);
     try std.testing.expectEqualStrings(tls_roots.unusable_file_text, knownErrorText("SslCertFileUnusable").?);
+    try std.testing.expectEqualStrings(
+        "the server's certificate does not allow digital signatures",
+        knownErrorText("TlsCertificateKeyUsageNotAllowed") orelse "",
+    );
     try std.testing.expect(knownErrorText("OAuthRequestFailed") == null);
     try std.testing.expect(knownErrorText("a provider's own message") == null);
     var buf: [64]u8 = undefined;
@@ -1017,6 +1024,8 @@ pub const RouteRecoveryStatus = struct {
     failure: ?recovery.Failure.Kind = null,
     cause: ?ModelRecoveryCause = null,
     diagnostic: ?ModelFailureDiagnostic = null,
+    /// A terminal content-filter diagnostic the provider supplied for display.
+    has_refusal_explanation: bool = false,
     /// Set with `retrying` for a send the module made on its own after a
     /// failure (`recovery.nextAutomaticTry`). Not reported.
     own_resend: bool = false,
@@ -2229,6 +2238,7 @@ pub const RequestEstimate = struct {
     /// later request that only adds images. Null when an fx from before it
     /// saved the estimate, or the request had too many images to order.
     image_order: ?ImageOrderDigest = null,
+    opaque_bytes: ?u64 = null,
 
     /// An image identity is a hash, which is seldom UTF-8, so `std.json`
     /// writes it as an array of numbers, which the session log's text-only
@@ -2243,6 +2253,7 @@ pub const RequestEstimate = struct {
             image_identity: ?[32]u8 = null,
             compaction_count: ?u64 = null,
             image_order: ?ImageOrderDigest = null,
+            opaque_bytes: ?u64 = null,
         };
         const wire = try json_decode.innerParse(Wire, alloc, source, options);
         var estimate: RequestEstimate = undefined;
@@ -3580,6 +3591,7 @@ test "Provider service tier parser recognizes Gateway tiers" {
     }
 }
 
+pub const RefusalFallback = enum { allow, stop, no_fallback };
 pub const ModelCompletion = struct {
     content: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
@@ -3608,6 +3620,9 @@ pub const ModelCompletion = struct {
     /// The provider's own words for the failure, at most
     /// `provider_failure_detail_max_bytes`.
     provider_failure_detail: ?[]const u8 = null,
+    /// The detail is the provider's user-facing refusal explanation, not an earlier error.
+    has_refusal_explanation: bool = false,
+    refusal_fallback: RefusalFallback = .allow,
     /// Provider-owned opaque response items for the next stateless request in this turn.
     provider_state_json: ?[]const u8 = null,
     finish_reason: ?ProviderFinishReason = null,

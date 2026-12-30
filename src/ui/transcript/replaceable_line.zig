@@ -1,5 +1,5 @@
-//! The replaceable line: the tail line of a transcript notebook that the next
-//! trailing replace rewrites (`replaceTrailingTranscriptLine` in `store.zig`).
+//! The replaceable line: the tail line of a transcript notebook marked by
+//! `appendReplaceableTranscriptLine*` (and kept across `updateRawBytesEntry`).
 //! Only the replace and its own append set it. Every other write that puts
 //! another entry at the tail, moves one there, removes the replace's own
 //! line, or rewrites a tail line that the replace did not write ends it here,

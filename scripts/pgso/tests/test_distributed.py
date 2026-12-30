@@ -342,24 +342,6 @@ class WorkflowContractTests(unittest.TestCase):
         self.assertIn("FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}", test_step)
         self.assertIn("needs: [driver-tests, unit-tests, candidate, benchmark-relink, differential, measure]", aggregate)
 
-        release_draft = (REPO_ROOT / ".github/release-draft/release.yml").read_text()
-        draft_driver_tests = _job(release_draft, "pgso-macos-arm64-driver-tests")
-        draft_seed = _job(release_draft, "pgso-macos-arm64-seed")
-        draft_aggregate = _job(release_draft, "pgso-macos-arm64-aggregate")
-        self.assertIn("    needs: check-version\n", draft_driver_tests)
-        self.assertNotIn("pgso-macos-arm64-seed", draft_driver_tests)
-        self.assertNotIn("unittest discover", draft_seed)
-        draft_setup = workflow_step(draft_driver_tests, "      - name: Setup pinned tools\n")
-        self.assertIn('llvm: "true"', draft_setup)
-        self.assertIn('tmux: "true"', draft_setup)
-        draft_test_step = workflow_step(draft_driver_tests, "      - name: Test the PGSO driver\n")
-        self.assertIn("python3 -m unittest discover -s scripts/pgso/tests -v", draft_test_step)
-        self.assertIn("FX_PGSO_LLVM_BIN: ${{ steps.setup.outputs.llvm-bin }}", draft_test_step)
-        self.assertIn(
-            "needs: [pgso-macos-arm64-driver-tests, pgso-macos-arm64-unit-tests, pgso-macos-arm64-candidate, pgso-macos-arm64-benchmark-relink, pgso-macos-arm64-differential, pgso-macos-arm64-measure]",
-            draft_aggregate,
-        )
-
     def test_workflows_enable_parallel_build_workers_where_runner_memory_allows(self) -> None:
         for name in ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
             workflow = (self.workflows / name).read_text()
@@ -374,23 +356,7 @@ class WorkflowContractTests(unittest.TestCase):
         macos_cand_step = workflow_step(_job(macos, "candidate"), "      - name: Build the one production candidate\n")
         self.assertIn('PGSO_BUILD_WORKERS: "2"', macos_cand_step)
 
-        release_draft = (REPO_ROOT / ".github/release-draft/release.yml").read_text()
-        for prefix in ("pgso-linux-arm64", "pgso-linux-x86_64"):
-            with self.subTest(release_draft=prefix):
-                seed_step = workflow_step(_job(release_draft, f"{prefix}-seed"), "      - name: Build immutable seed artifacts\n")
-                cand_step = workflow_step(_job(release_draft, f"{prefix}-candidate"), "      - name: Build the one production candidate\n")
-                self.assertIn('PGSO_BUILD_WORKERS: "2"', seed_step)
-                self.assertIn('PGSO_BUILD_WORKERS: "2"', cand_step)
-
-        self.assertNotIn('PGSO_BUILD_WORKERS: "2"', _job(release_draft, "pgso-macos-arm64-seed"))
-        draft_macos_cand = workflow_step(
-            _job(release_draft, "pgso-macos-arm64-candidate"),
-            "      - name: Build the one production candidate\n",
-        )
-        self.assertIn('PGSO_BUILD_WORKERS: "2"', draft_macos_cand)
-
     def test_benchmarks_seed_beside_seed_and_relink_off_candidate_on_all_workflows(self) -> None:
-        release_draft = (self.workflows.parent / "release-draft" / "release.yml").read_text()
         for name, prefix, target_prefix, extra_agg in (
             ("pgso-linux-arm64.yml", "pgso-linux-arm64-", "", "driver-tests, unit-tests"),
             ("pgso-linux-x86_64.yml", "pgso-linux-x86_64-", "", "driver-tests, unit-tests"),
@@ -439,32 +405,6 @@ class WorkflowContractTests(unittest.TestCase):
                 )
                 self.assertIn(f"pattern: {prefix}benchmark-relink-${{{{ github.sha }}}}-*", aggregate)
                 self.assertIn('--benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks"', aggregate)
-
-        # Mirror contract in .github/release-draft/release.yml for all 3 inlined targets.
-        for job_prefix, art_prefix in (
-            ("pgso-linux-arm64-", "pgso-linux-arm64-"),
-            ("pgso-linux-x86_64-", "pgso-linux-x86_64-"),
-            ("pgso-macos-arm64-", "pgso-"),
-        ):
-            with self.subTest(release_draft=job_prefix):
-                bseed = _job(release_draft, f"{job_prefix}benchmark-seed")
-                brelink = _job(release_draft, f"{job_prefix}benchmark-relink")
-                cand = _job(release_draft, f"{job_prefix}candidate")
-                measure = _job(release_draft, f"{job_prefix}measure")
-                agg = _job(release_draft, f"{job_prefix}aggregate")
-
-                self.assertNotIn(f"{job_prefix}seed", bseed)
-                self.assertIn("benchmark: [file_index, ui_activity, approval_review]", bseed)
-                self.assertIn("scripts.pgso.distributed benchmark-seed", bseed)
-                self.assertIn(f"{job_prefix}benchmark-seed", cand)
-                self.assertIn('--benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-seeds"', cand)
-                self.assertIn(f"needs: [{job_prefix}benchmark-seed, {job_prefix}candidate]", brelink)
-                self.assertIn("scripts.pgso.distributed benchmark-relink", brelink)
-                self.assertIn(f"{job_prefix}benchmark-relink", measure)
-                self.assertIn('--benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks"', measure)
-                self.assertIn(f"{job_prefix}benchmark-relink", agg)
-                self.assertIn('--benchmarks-dir "$RUNNER_TEMP/fx-pgso-benchmark-relinks"', agg)
-                self.assertIn(f"pattern: {art_prefix}benchmark-relink-${{{{ github.sha }}}}-*", agg)
 
     def test_linux_shards_carry_the_startup_profiles_and_the_control_link(self) -> None:
         for name in ("pgso-linux-arm64.yml", "pgso-linux-x86_64.yml"):
