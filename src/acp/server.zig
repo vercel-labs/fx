@@ -85,6 +85,8 @@ const Allocator = std.mem.Allocator;
 const ErrorCode = jsonrpc.ErrorCode;
 const writeJsonStr = jsonrpc.writeJsonStr;
 const legacy_url_completion_timeout_ms: i64 = 10 * 60 * 1000;
+// Matches sdk/core-output.js maxInstructionsBytes.
+const max_libfx_instructions_bytes: usize = 512 * 1024;
 const libfx_provider_tools = [_]tool_dispatch.Tool{
     host_tool_runtime.providerProjection(builtin_tools.web_search),
 };
@@ -4363,7 +4365,12 @@ fn parseInitializeRequest(
             );
             errdefer request.host_tools.deinit();
             if (libfx.object.get("instructions")) |instructions| {
-                if (instructions != .string or instructions.string.len > 64 * 1024) {
+                if (instructions != .string) return error.InvalidInitializeParams;
+                if (instructions.string.len > max_libfx_instructions_bytes) {
+                    debug_trace.logf("acp", "libfx instructions rejected bytes={d} limit={d}", .{
+                        instructions.string.len,
+                        max_libfx_instructions_bytes,
+                    });
                     return error.InvalidInitializeParams;
                 }
                 request.host_instructions = try alloc.dupe(u8, instructions.string);
@@ -4413,6 +4420,116 @@ test "ordinary ACP ignores private libfx capabilities" {
     defer request.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), request.host_tools.tools.len);
     try std.testing.expectEqual(@as(usize, 0), request.host_instructions.len);
+}
+
+fn parseLibfxInstructionsJson(alloc: Allocator, value_json: []const u8, allow_libfx: bool) !InitializeRequest {
+    const params = try alloc.print("{{\"protocolVersion\":1,\"clientCapabilities\":{{\"libfx\":{{\"instructions\":{s}}}}}}}", .{value_json});
+    defer alloc.free(params);
+    return parseInitializeRequest(alloc, params, allow_libfx);
+}
+fn fillUtf8Unit(buf: []u8, unit: []const u8) []const u8 {
+    var i: usize = 0;
+    while (i + unit.len <= buf.len) : (i += unit.len) @memcpy(buf[i..][0..unit.len], unit);
+    @memset(buf[i..], 'a');
+    return buf;
+}
+fn expectLibfxInstructions(alloc: Allocator, raw: []const u8, limit: usize, expanded: bool) !void {
+    const encoded = try std.json.Stringify.valueAlloc(alloc, raw, .{});
+    defer alloc.free(encoded);
+    if (expanded) try std.testing.expect(encoded.len > limit);
+    if (raw.len > limit) return std.testing.expectError(error.InvalidInitializeParams, parseLibfxInstructionsJson(alloc, encoded, true));
+    var req = try parseLibfxInstructionsJson(alloc, encoded, true);
+    defer req.deinit(alloc);
+    try std.testing.expectEqualSlices(u8, raw, req.host_instructions);
+}
+
+test "ACP initialize libfx instructions boundary and trace" {
+    const alloc = std.testing.allocator;
+    const limit = max_libfx_instructions_bytes;
+    try std.testing.expectEqual(@as(usize, 512 * 1024), max_libfx_instructions_bytes);
+    const buf = try alloc.alloc(u8, limit + 1);
+    defer alloc.free(buf);
+    @memset(buf, 'x');
+    for ([_]usize{ 0, 65_536, 65_537, limit, limit + 1 }) |n| try expectLibfxInstructions(alloc, buf[0..n], limit, false);
+    for ([_][]const u8{ "\xc3\xa9", "\xe4\xb8\xad", "\xf0\x9f\x98\x80", "\"", "\x00" }) |unit|
+        for ([_]usize{ limit, limit + 1 }) |n| try expectLibfxInstructions(alloc, fillUtf8Unit(buf[0..n], unit), limit, unit[0] == '"' or unit[0] == 0);
+    for ([_][]const u8{ "\"\\ud800\"", "null", "123", "[]", "{}" }) |bad| try std.testing.expectError(error.InvalidInitializeParams, parseLibfxInstructionsJson(alloc, bad, true));
+    const marker = "SENSITIVE_TOKEN_DO_NOT_LOG";
+    @memset(buf, 's');
+    @memcpy(buf[0..marker.len], marker);
+    const over_json = try std.json.Stringify.valueAlloc(alloc, buf, .{});
+    defer alloc.free(over_json);
+    var ignored = try parseLibfxInstructionsJson(alloc, over_json, false);
+    defer ignored.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 0), ignored.host_instructions.len);
+    const Src = struct {
+        bytes: []const u8,
+        pos: usize = 0,
+        fn read(ctx: ?*anyopaque, dst: []u8) usize {
+            const s: *@This() = @ptrCast(@alignCast(ctx.?));
+            const n = @min(s.bytes.len - s.pos, dst.len);
+            @memcpy(dst[0..n], s.bytes[s.pos..][0..n]);
+            s.pos += n;
+            return n;
+        }
+    };
+    const max_frame = jsonrpc.Reader.frame_resource_byte_limit;
+    const frame = try alloc.alloc(u8, max_frame + 2);
+    defer alloc.free(frame);
+    const head = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"libfx\":{\"instructions\":\"";
+    for ([_]usize{ max_frame, max_frame + 1 }) |n| {
+        @memset(frame[0..n], 'a');
+        @memcpy(frame[0..head.len], head);
+        @memcpy(frame[n - 5 .. n], "\"}}}}");
+        frame[n] = '\n';
+        var src: Src = .{ .bytes = frame[0 .. n + 1] };
+        var reader = jsonrpc.Reader.initCallback(&src, Src.read);
+        defer reader.deinit();
+        const got = (try reader.readLine(alloc)).?;
+        const got_len: ?usize = if (got == .line) got.line.len else null;
+        if (got == .line) alloc.free(got.line);
+        try std.testing.expectEqual(if (n == max_frame) max_frame else null, got_len);
+    }
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "t.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "acp");
+    try std.testing.expectError(error.InvalidInitializeParams, parseLibfxInstructionsJson(alloc, over_json, true));
+    debug_trace.shutdown();
+    var tf = try tmp.dir.openFile(io_mod.getIo(), "t.log", .{});
+    defer tf.close(io_mod.getIo());
+    const trace = try io_mod.readFileToEnd(alloc, &tf, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "libfx instructions rejected bytes=524289 limit=524288") != null);
+    try std.testing.expect(std.mem.find(u8, trace, marker) == null);
+}
+
+test "ACP initialize libfx instructions fuzz across seeds" {
+    const alloc = std.testing.allocator;
+    const limit = max_libfx_instructions_bytes;
+    const units = [_][]const u8{ "a", "\xc3\xa9", "\xe4\xb8\xad", "\xf0\x9f\x98\x80", "\"", "\\", "\x00", "\n" };
+    const buf = try alloc.alloc(u8, limit + 4096);
+    defer alloc.free(buf);
+    for ([_]u64{ 0x1111_2222, 0x3333_4444, 0x5555_6666, 0x7777_8888 }, 0..) |seed, si| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rand = prng.random();
+        for ([_][]const u8{ "\"\\ud800\"", ([_][]const u8{ "null", "123", "[]", "{}" })[si] }) |bad| try std.testing.expectError(error.InvalidInitializeParams, parseLibfxInstructionsJson(alloc, bad, true));
+        for (0..20) |_| {
+            const n = ([_]usize{ 0, rand.intRangeAtMost(usize, 64 * 1024 - 8, 64 * 1024 + 8), rand.intRangeAtMost(usize, limit - 8, limit + 8), rand.intRangeAtMost(usize, 0, limit + 4096) })[rand.uintLessThan(u8, 4)];
+            if (n >= 4 and rand.uintLessThan(u8, 4) == 0) {
+                const a = rand.intRangeAtMost(usize, 0, n - 4);
+                const b = rand.intRangeAtMost(usize, 0, n - 4 - a);
+                @memset(buf[0..n], '\n');
+                for ([_][2]usize{ .{ 0, a }, .{ a + 2, b }, .{ a + 4 + b, n - 4 - a - b } }) |p| _ = fillUtf8Unit(buf[p[0]..][0..p[1]], units[rand.uintLessThan(usize, units.len)]);
+            } else _ = fillUtf8Unit(buf[0..n], units[rand.uintLessThan(usize, units.len)]);
+            try expectLibfxInstructions(alloc, buf[0..n], limit, false);
+        }
+    }
 }
 
 /// Asks whether the credential's team has Token Pass. A team with Token Pass

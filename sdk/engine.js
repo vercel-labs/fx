@@ -1,7 +1,7 @@
 // The fx engine: options, sessions, journals and checkpoints, prompts,
 // tools, and errors. It runs on the runtime its caller supplies, the native
 // addon or the WebAssembly host, and loads neither itself.
-import { maxCoreMessageBytes } from "./core-output.js";
+import { maxCoreMessageBytes, maxInstructionsBytes } from "./core-output.js";
 import { codexSubscription } from "./chatgpt.js";
 import { customProviderDefinition, customProviderSpec } from "./custom-provider.js";
 import { googleApiKeySpec, googlePlanSpec } from "./google.js";
@@ -18,7 +18,6 @@ const apiKeyProviders = new Set(["google"]);
 const encoder = new TextEncoder();
 const decoder = new TextDecoder();
 const strictDecoder = new TextDecoder("utf-8", { fatal: true });
-const maxInstructionsBytes = 64 * 1024;
 const maxApiKeyBytes = 64 * 1024;
 const maxModelBytes = 1024;
 // Matches the kernel's ReasoningEffort.max_name_bytes.

@@ -37,6 +37,7 @@ export interface McpAdapterOptions {
 export interface McpAdapter {
   /** Each tool has `idempotent: false`; set it to `true` on a tool known to be safe to run twice. */
   tools: FxAgentHostTool[];
+  /** Joined MCP resource and prompt text, up to 512 KiB (524,288 bytes) of UTF-8. */
   instructions: string;
   /** Closes the client once. */
   close(): Promise<void>;

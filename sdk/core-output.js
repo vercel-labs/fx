@@ -1,4 +1,6 @@
 export const maxCoreMessageBytes = 64 * 1024 * 1024;
+// Matches max_libfx_instructions_bytes in src/acp/server.zig.
+export const maxInstructionsBytes = 512 * 1024;
 
 // One ordered writer per core; a pending handler holds admission of the next message.
 export class CoreOutput {

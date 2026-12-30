@@ -1,5 +1,5 @@
+import { maxInstructionsBytes } from "./core-output.js";
 const maxPages = 64;
-const maxInstructionsBytes = 64 * 1024;
 
 function contentText(content, mode = "tool") {
   if (typeof content === "string") return content;

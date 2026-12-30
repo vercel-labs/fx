@@ -190,8 +190,8 @@ try {
       error.message.includes("--experimental-wasm-jspi"),
   );
   await assert.rejects(
-    createFxEngine({ nativeAddon: realNativeAddon, apiKey: "loader-key", instructions: "x".repeat(65_537) }),
-    (error) => error instanceof RangeError && error.message.includes("65536"),
+    createFxEngine({ nativeAddon: realNativeAddon, apiKey: "loader-key", instructions: "x".repeat(524_289) }),
+    (error) => error instanceof RangeError && error.message.includes("524288"),
   );
   await assert.rejects(
     createFxEngine({

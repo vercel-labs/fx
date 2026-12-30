@@ -466,7 +466,7 @@ fx's ACP server puts its extra data under `_meta.fx.<key>` today, and it reads t
 | `_meta.fx.systemPrompt` | `session/new` params | - | removed | A copy of `systemPrompt`. Clients send ACP's standard `systemPrompt`, which ACP v1 defines as `{ "mode", "content" }`. fx reads only a bare array of text blocks as its value until it reads that object form |
 | `systemPromptMode` | `session/new` params, a custom field at the root | - | removed | How fx combines the system prompt with its own. ACP v1 puts it in `systemPrompt.mode` |
 | `clientCapabilities.libfx.tools` | the `initialize` request | `sh.fx/hostTools` | capability | The tools that the client runs for fx, as `{ "tools": [...] }` in the capability's value |
-| `clientCapabilities.libfx.instructions` | the `initialize` request | - | removed | Text that the client adds to fx's system prompt. fx reads it today as a string of up to 64 KiB and rejects anything else. The client sends it instead as ACP's standard `systemPrompt` with `mode` set to `append`, once fx reads that object form. Until then, fx reads only a bare array of text blocks as the `systemPrompt` value |
+| `clientCapabilities.libfx.instructions` | the `initialize` request | - | removed | Text that the client adds to fx's system prompt. fx reads it today as a string of up to 512 KiB and rejects anything else. The client sends it instead as ACP's standard `systemPrompt` with `mode` set to `append`, once fx reads that object form. Until then, fx reads only a bare array of text blocks as the `systemPrompt` value |
 
 The keys and capabilities move with the method names, under the same rules: for some releases fx also accepts the old forms, and it sends a client the old ones unless the client lists the extension's capability.
 

@@ -307,6 +307,8 @@ await mcp.close();
 
 libfx doesn't own the MCP connection. You create the client, handle its auth and close it after the agent. `loadSkillFile()` reads one `SKILL.md` and nothing it references.
 
+`instructions` (on `createFxAgent()`, `createFxEngine()`, `agent.session()`, and each `createMcpAdapter()` / `createSkillsAdapter()` result) is capped at 512 KiB (524,288 bytes) of UTF-8, not UTF-16 code units; when combining sources (such as `[mcp.instructions, skills.instructions]`), the joined result must also fit within 512 KiB. The full `initialize` JSON-RPC frame (carrying `instructions`, host `tools` descriptors, framing, and the trailing newline on the native input queue) is capped at 8 MiB; JSON escaping can expand control characters up to 6× (up to ~3 MiB for 512 KiB of instructions alone), leaving room for host tools.
+
 Every MCP tool comes with `idempotent: false`, since a server's hints can't be trusted. Set it to `true` on a tool you know is safe to run twice. A skill's tools set `idempotent` themselves.
 
 ## Models

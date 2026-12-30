@@ -1,5 +1,5 @@
+import { maxInstructionsBytes } from "./core-output.js";
 const maxSkills = 64;
-const maxInstructionsBytes = 64 * 1024;
 
 function escapeAttribute(value) {
   return value.replaceAll("&", "&amp;").replaceAll('"', "&quot;").replaceAll("<", "&lt;");
