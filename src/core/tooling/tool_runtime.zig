@@ -516,7 +516,7 @@ noinline fn awaitPendingCall(ctx: *const Context, request: *const tool_contracts
     var pending_slot: ?*tool_dispatch.PendingCall = null;
     dispatch_ctx.pending_call_sink = &pending_slot;
     const call_dir = workspace_access.AccessScope.primaryDirectoryOf(ctx.access_scope, ctx.workspace_root);
-    const dispatched = shell_impl.awaitDeferred(&dispatch_ctx, await_call) catch |err| {
+    const dispatched = (if (await_call.call.await_fn) |f| f(&dispatch_ctx, await_call) else shell_impl.awaitDeferred(&dispatch_ctx, await_call)) catch |err| {
         if (result_commit_token) |token| token.cancel();
         recordToolDiag(ctx, request, await_call.call.started_at_ms, call_dir, "", classifyToolExecutionError(err), false);
         return err;

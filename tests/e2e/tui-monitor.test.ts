@@ -1,17 +1,19 @@
 // The `monitor` tool in the terminal UI: a command the agent starts once, whose
 // output reaches it as messages from the command, with no model call while the
 // command is quiet. The fake gateway scripts the model; the commands are real.
-import { expect, test } from "bun:test";
+import { describe, expect, test } from "bun:test";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
 import { ignoresFileModes } from "./file-modes";
 import { SeededRng } from "./net-sandbox/prng";
-import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
+import { pidWrittenTo, processAlive, signalableProcessId, signalProcess } from "./process-alive";
 import { readTapeFrames } from "./render-lab/tape";
 import { Profile } from "./shell-sessions";
-import { fakeGatewayFinalText, fakeGatewayToolCall, fakeShellRun, heldFakeGatewayFinalText, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
+import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, fakeShellRun, heldFakeGatewayFinalText, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
+
+const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
 
 const TIMEOUT = 120_000;
 // A poller that records its pid and prints one line a second.
@@ -5300,3 +5302,490 @@ test.skipIf(!tmuxAvailable())(
   },
   180_000,
 );
+
+const DEFER_TRACE_SCOPES = "wiring,agent,tool,monitor,shell,managed-execution";
+
+function fakeGatewayBatch(calls: ReadonlyArray<{ id: string; name: string; input: object }>) {
+  return fakeGatewaySse([
+    ...calls.map((c) => ({ type: "tool-call", toolCallId: c.id, toolName: c.name, input: c.input })),
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
+function deferredEnv(profile: Profile): Record<string, string> {
+  return {
+    FX_HOME: join(profile.home, ".fx"),
+    FX_PERMISSION_MODE: "full-access",
+    FX_SOUND: "0",
+    FX_TRACE_LOG: profile.wiring,
+    FX_TRACE_SCOPES: DEFER_TRACE_SCOPES,
+  };
+}
+
+function readPidIfPresent(path: string): number | null {
+  if (!existsSync(path)) return null;
+  const text = readFileSync(path, "utf8");
+  const pid = /^\d+\n$/.test(text) ? Number(text) : NaN;
+  return signalableProcessId(pid) ? pid : null;
+}
+
+function killTrackedPid(pid: number) {
+  if (!signalableProcessId(pid)) return;
+  try {
+    signalProcess(pid, "SIGKILL");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error;
+  }
+}
+
+function cleanupTrackedPids(pids: Iterable<number>, files: Iterable<string> = []) {
+  for (const file of files) {
+    const pid = readPidIfPresent(file);
+    if (pid !== null) killTrackedPid(pid);
+  }
+  for (const pid of pids) killTrackedPid(pid);
+}
+
+function parsedToolResult(profile: Profile, id: string): { type: string; value: string } {
+  const raw = toolResult(profile, id);
+  if (!raw) throw new Error(`missing tool result for call_id=${id} (trace: ${profile.wiring})`);
+  const parsed = JSON.parse(raw) as unknown;
+  if (typeof parsed === "string") return { type: "text", value: parsed };
+  if (parsed && typeof parsed === "object") {
+    const obj = parsed as { type?: unknown; value?: unknown };
+    const type = typeof obj.type === "string" ? obj.type : "unknown";
+    const value = typeof obj.value === "string" ? obj.value : JSON.stringify(obj.value ?? obj);
+    return { type, value };
+  }
+  return { type: typeof parsed, value: String(parsed) };
+}
+
+function toolEventMs(profile: Profile, event: "execution_start" | "execution_result", callId: string): number {
+  const text = existsSync(profile.wiring) ? readFileSync(profile.wiring, "utf8") : "";
+  const idToken = new RegExp(`(?:^|\\s)call_id=${callId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?:\\s|$)`);
+  const line = text
+    .split("\n")
+    .find((entry) => entry.includes("[tool]") && entry.includes(`event=${event} `) && idToken.test(entry));
+  if (!line) throw new Error(`missing [tool] event=${event} call_id=${callId} in ${profile.wiring}`);
+  const match = /^(\d+)\s/.exec(line);
+  if (!match) throw new Error(`unparseable trace timestamp in ${line}`);
+  return Number(match[1]);
+}
+
+function promptFinishCount(profile: Profile): number {
+  if (!existsSync(profile.wiring)) return 0;
+  return readFileSync(profile.wiring, "utf8")
+    .split("\n")
+    .filter((line) => line.includes("[agent]") && line.includes("event=prompt_finish ")).length;
+}
+
+describe.skipIf(!tmuxAvailable())("deferred monitor firstLook", () => {
+  test("stream monitor(start) with trailing read_file does not block read_file behind 2 s firstLook", async () => {
+    const profile = new Profile("defer-mon-read", BIN);
+    const trackedPids = new Set<number>();
+    const pidFile = join(profile.workspace, "mon.pid");
+    let passed = false;
+    try {
+      profile.settings(ON);
+      writeFileSync(join(profile.workspace, "note.txt"), "DEFER_NOTE_BODY\n");
+      profile.script("Start background monitor and read note.", [
+        () =>
+          fakeGatewayBatch([
+            {
+              id: "m1",
+              name: "monitor",
+              input: { action: "start", command: "printf '%s\\n' $$ > mon.pid; exec sleep 30", label: "bg" },
+            },
+            { id: "r1", name: "read_file", input: { path: "note.txt" } },
+          ]),
+        () => fakeGatewayFinalText("DEFER_READ_DONE"),
+      ]);
+      const shell = await profile.launch({ env: deferredEnv(profile) });
+      await shell.session.sendText("Start background monitor and read note.");
+      await shell.session.waitForReplyAndTurnEnd("DEFER_READ_DONE", 30_000);
+
+      const readRes = parsedToolResult(profile, "r1");
+      const monRes = parsedToolResult(profile, "m1");
+      expect(readRes.type, `read_file output=${readRes.value}`).not.toBe("error-text");
+      expect(readRes.value).toContain("DEFER_NOTE_BODY");
+      expect(monRes.type, `monitor output=${monRes.value}`).not.toBe("error-text");
+      expect(monRes.value).toContain("started.");
+      const monId = stopIdOf(toolResult(profile, "m1"));
+      expect(monId).toBe("mon-1");
+
+      const monPid = await pidWrittenTo(pidFile);
+      trackedPids.add(monPid);
+      expect(processAlive(monPid), `monitor pid ${monPid} should stay alive`).toBe(true);
+      expect(monitorTrace(profile, "event=start id=mon-1")).toHaveLength(1);
+
+      const monStart = toolEventMs(profile, "execution_start", "m1");
+      const monEnd = toolEventMs(profile, "execution_result", "m1");
+      const readEnd = toolEventMs(profile, "execution_result", "r1");
+      const readDelta = readEnd - monStart;
+      const monDelta = monEnd - monStart;
+      const ctx = `readDelta=${readDelta}ms monDelta=${monDelta}ms trace=${profile.wiring}`;
+      expect(readDelta, ctx).toBeLessThan(1_000);
+      expect(monDelta, ctx).toBeGreaterThanOrEqual(1_500);
+      expect(shell.stderrText()).toBe("");
+      await shell.quit();
+      passed = true;
+    } finally {
+      cleanupTrackedPids(trackedPids, [pidFile]);
+      await profile.close(!passed);
+    }
+  }, TIMEOUT);
+
+  test("stream monitor(start) that exits immediately still fails when deferred behind trailing read_file", async () => {
+    const profile = new Profile("defer-mon-fail", BIN);
+    let passed = false;
+    try {
+      profile.settings(ON);
+      writeFileSync(join(profile.workspace, "note.txt"), "DEFER_FAIL_NOTE\n");
+      profile.script("Start failing monitor and read note.", [
+        () =>
+          fakeGatewayBatch([
+            {
+              id: "m_bad",
+              name: "monitor",
+              input: { action: "start", command: "echo BOOM_ERR >&2; exit 1", label: "bad" },
+            },
+            { id: "r_ok", name: "read_file", input: { path: "note.txt" } },
+          ]),
+        () => fakeGatewayFinalText("DEFER_FAIL_DONE"),
+      ]);
+      const shell = await profile.launch({ env: deferredEnv(profile) });
+      await shell.session.sendText("Start failing monitor and read note.");
+      await shell.session.waitForReplyAndTurnEnd("DEFER_FAIL_DONE", 30_000);
+
+      const readRes = parsedToolResult(profile, "r_ok");
+      const monRes = parsedToolResult(profile, "m_bad");
+      const ctx = `monRes=${JSON.stringify(monRes)} trace=${profile.wiring}`;
+      expect(readRes.type, `readRes=${JSON.stringify(readRes)}`).not.toBe("error-text");
+      expect(readRes.value).toContain("DEFER_FAIL_NOTE");
+      expect(monRes.type, ctx).toBe("error-text");
+      expect(monRes.value, ctx).toContain("monitor not started");
+      expect(monRes.value, ctx).toContain("exited with code 1");
+      expect(monRes.value, ctx).toContain("BOOM_ERR");
+      expect(monitorTrace(profile, "event=start "), ctx).toHaveLength(0);
+      expect(await shell.session.capturePane(), ctx).not.toMatch(/\b1 monitor\b/);
+      expect(shell.stderrText()).toBe("");
+      await shell.quit();
+      passed = true;
+    } finally {
+      await profile.close(!passed);
+    }
+  }, TIMEOUT);
+
+  test("Esc Esc during deferred stream monitor(start) firstLook cancels and leaves no orphan process", async () => {
+    const profile = new Profile("defer-mon-cancel", BIN);
+    const trackedPids = new Set<number>();
+    const monPidFile = join(profile.workspace, "mon.pid");
+    const shPidFile = join(profile.workspace, "sh.pid");
+    let passed = false;
+    try {
+      profile.settings(ON);
+      profile.script("Start monitor and long shell.", [
+        () =>
+          fakeGatewayBatch([
+            {
+              id: "m_cancel",
+              name: "monitor",
+              input: { action: "start", command: "printf '%s\\n' $$ > mon.pid; exec sleep 60", label: "cancelme" },
+            },
+            {
+              id: "s_cancel",
+              name: "shell",
+              input: { request: { action: "run", command: "printf '%s\\n' $$ > sh.pid; exec sleep 60", yield_time_ms: 30_000 } },
+            },
+          ]),
+        () => fakeGatewayFinalText("UNEXPECTED_AFTER_CANCEL"),
+      ]);
+      const shell = await profile.launch({ env: deferredEnv(profile) });
+      await shell.session.sendText("Start monitor and long shell.");
+
+      const monPid = await pidWrittenTo(monPidFile, { timeoutMs: 20_000 });
+      trackedPids.add(monPid);
+      const monStart = toolEventMs(profile, "execution_start", "m_cancel");
+      const escStart = Date.now();
+      await shell.session.sendKeys("Escape");
+      await shell.session.waitForPane((pane) => /esc again/i.test(pane), 400).catch(() => {});
+      await shell.session.sendKeys("Escape");
+      const cancelElapsed = Date.now() - monStart;
+
+      await waitFor(
+        () => promptFinishCount(profile) >= 1,
+        `turn cancellation after Esc Esc (escStartDelta=${escStart - monStart}ms cancelElapsed=${cancelElapsed}ms trace=${profile.wiring})`,
+        15_000,
+      );
+      const pane = await shell.session.waitForPane((p) => /Cancelled|Interrupted/i.test(p), 10_000);
+
+      const shPid = readPidIfPresent(shPidFile);
+      if (shPid !== null) trackedPids.add(shPid);
+
+      const ctx = `monPid=${monPid} shPid=${shPid ?? "none"} cancelElapsed=${cancelElapsed}ms trace=${profile.wiring}`;
+      expect(cancelElapsed, `Esc Esc must fire inside the 2 s firstLook window (${ctx})`).toBeLessThan(2_000);
+      await waitFor(() => !processAlive(monPid), `monitor pid ${monPid} to exit after cancel (${ctx})`, 5_000);
+      trackedPids.delete(monPid);
+      if (shPid !== null) {
+        await waitFor(() => !processAlive(shPid), `shell pid ${shPid} to exit after cancel (${ctx})`, 5_000);
+        trackedPids.delete(shPid);
+      }
+      expect(monitorTrace(profile, "event=start "), ctx).toHaveLength(0);
+      expect(pane, ctx).not.toContain("Waiting on 1 monitor");
+      expect(pane, ctx).not.toContain("UNEXPECTED_AFTER_CANCEL");
+      expect(shell.stderrText()).toBe("");
+      await shell.quit();
+      passed = true;
+    } finally {
+      cleanupTrackedPids(trackedPids, [monPidFile, shPidFile]);
+      await profile.close(!passed);
+    }
+  }, TIMEOUT);
+
+  test("two concurrent deferred stream monitor(start) calls at 15/16 cap allow only one and stop the other", async () => {
+    const profile = new Profile("defer-mon-cap", BIN);
+    const trackedPids = new Set<number>();
+    const pid16File = join(profile.workspace, "m16.pid");
+    const pid17File = join(profile.workspace, "m17.pid");
+    let passed = false;
+    try {
+      profile.settings(ON);
+      const reminders = Array.from({ length: 15 }, (_, i) => ({
+        id: `rem_${i + 1}`,
+        name: "monitor",
+        input: { action: "start", every: "1h", prompt: "ping", label: `r${i + 1}` },
+      }));
+      profile.script("Register fifteen reminders.", [
+        () => fakeGatewayBatch(reminders),
+        () => fakeGatewayFinalText("FIFTEEN_READY"),
+      ]);
+      profile.script("Start two concurrent monitors at cap.", [
+        () =>
+          fakeGatewayBatch([
+            {
+              id: "m16",
+              name: "monitor",
+              input: { action: "start", command: "printf '%s\\n' $$ > m16.pid; exec sleep 60", label: "m16" },
+            },
+            {
+              id: "m17",
+              name: "monitor",
+              input: { action: "start", command: "printf '%s\\n' $$ > m17.pid; exec sleep 60", label: "m17" },
+            },
+          ]),
+        () => fakeGatewayToolCall("list_after", "monitor", { action: "list" }),
+        () => fakeGatewayFinalText("CAP_BATCH_DONE"),
+      ]);
+
+      const shell = await profile.launch({ env: deferredEnv(profile) });
+      await shell.session.sendText("Register fifteen reminders.");
+      await shell.session.waitForReplyAndTurnEnd("FIFTEEN_READY", 60_000);
+      expect(monitorTrace(profile, "event=start kind=reminder")).toHaveLength(15);
+
+      await shell.session.sendText("Start two concurrent monitors at cap.");
+      await shell.session.waitForReplyAndTurnEnd("CAP_BATCH_DONE", 30_000);
+
+      const res16 = parsedToolResult(profile, "m16");
+      const res17 = parsedToolResult(profile, "m17");
+      const entries = [
+        { id: "m16", file: pid16File, res: res16 },
+        { id: "m17", file: pid17File, res: res17 },
+      ];
+      const ctx = `m16=${JSON.stringify(res16)} m17=${JSON.stringify(res17)} trace=${profile.wiring}`;
+      const isOk = (r: { type: string; value: string }) => r.type !== "error-text" && r.value.includes("started.");
+      const isCapFail = (r: { type: string; value: string }) =>
+        r.type === "error-text" && /monitor limit reached: 16|TooManyMonitors/i.test(r.value);
+      const winners = entries.filter((e) => isOk(e.res));
+      const losers = entries.filter((e) => isCapFail(e.res));
+      expect(winners, ctx).toHaveLength(1);
+      expect(losers, ctx).toHaveLength(1);
+
+      const winner = winners[0]!;
+      const loser = losers[0]!;
+      const winnerPid = await pidWrittenTo(winner.file);
+      trackedPids.add(winnerPid);
+      expect(processAlive(winnerPid), `surviving ${winner.id} pid ${winnerPid} must be alive (${ctx})`).toBe(true);
+
+      const loserPid = readPidIfPresent(loser.file);
+      if (loserPid !== null) {
+        trackedPids.add(loserPid);
+        await waitFor(() => !processAlive(loserPid), `rejected ${loser.id} pid ${loserPid} must exit (${ctx})`, 5_000);
+        trackedPids.delete(loserPid);
+      }
+
+      const sessionId = shell.current()!;
+      expect(sessionId, ctx).not.toBeNull();
+      await waitFor(() => existsSync(recordPath(profile, sessionId)), "monitor snapshot record");
+      const saved = JSON.parse(readFileSync(recordPath(profile, sessionId), "utf8")) as { monitors: unknown[] };
+      expect(saved.monitors, ctx).toHaveLength(16);
+      expect(monitorTrace(profile, "event=start "), ctx).toHaveLength(16);
+      const winnerStopId = stopIdOf(toolResult(profile, winner.id));
+      expect(winnerStopId, ctx).not.toBe("");
+      expect(parsedToolResult(profile, "list_after").value, ctx).toContain(winnerStopId);
+      expect(shell.stderrText()).toBe("");
+      await shell.quit();
+      passed = true;
+    } finally {
+      cleanupTrackedPids(trackedPids, [pid16File, pid17File]);
+      await profile.close(!passed);
+    }
+  }, TIMEOUT);
+
+  test(
+    "fixed-seed outside fuzz across 20 random batches of deferred monitor(start) and sibling calls",
+    async () => {
+      type Kind = "mon_ok" | "mon_fail" | "read" | "shell";
+      const kinds: readonly Kind[] = ["mon_ok", "mon_fail", "read", "shell"];
+      const rng = new SeededRng(0x2b4d6f81);
+      const batches: Kind[][] = Array.from({ length: 20 }, () => {
+        const count = rng.int(2, 4);
+        return Array.from({ length: count }, () => kinds[rng.int(0, kinds.length - 1)]!);
+      });
+
+      const workerCount = 3;
+      const chunks: Array<Array<{ batchIdx: number; kinds: Kind[] }>> = Array.from({ length: workerCount }, () => []);
+      batches.forEach((b, idx) => chunks[idx % workerCount]!.push({ batchIdx: idx, kinds: b }));
+
+      let stopAll = false;
+      const runWorker = async (workerIdx: number, items: Array<{ batchIdx: number; kinds: Kind[] }>): Promise<number> => {
+        const profile = new Profile(`defer-fuzz-${workerIdx}`, BIN);
+        const trackedPids = new Set<number>();
+        const pidFiles: string[] = [];
+        let passed = false;
+        let fastReadChecks = 0;
+        try {
+          profile.settings(ON);
+          writeFileSync(join(profile.workspace, "note.txt"), `FUZZ_NOTE_${workerIdx}\n`);
+          const shell = await profile.launch({ env: deferredEnv(profile) });
+
+          for (const { batchIdx, kinds: batchKinds } of items) {
+            if (stopAll) break;
+            const specs = batchKinds.map((kind, callIdx) => {
+              const id = `b${batchIdx}_c${callIdx}_${kind}`;
+              const pidName = `b${batchIdx}_c${callIdx}.pid`;
+              return { kind, id, pidName, pidPath: join(profile.workspace, pidName) };
+            });
+            for (const s of specs) if (s.kind === "mon_ok") pidFiles.push(s.pidPath);
+
+            const runPrompt = `FUZZ_RUN_W${workerIdx}_B${batchIdx}_END`;
+            const runDone = `FUZZ_OK_W${workerIdx}_B${batchIdx}_END`;
+            profile.script(runPrompt, [
+              () =>
+                fakeGatewayBatch(
+                  specs.map((s) => {
+                    switch (s.kind) {
+                      case "mon_ok":
+                        return {
+                          id: s.id,
+                          name: "monitor",
+                          input: { action: "start", command: `printf '%s\\n' $$ > ${s.pidName}; exec sleep 30`, label: s.id },
+                        };
+                      case "mon_fail":
+                        return {
+                          id: s.id,
+                          name: "monitor",
+                          input: { action: "start", command: `echo ERR_${s.id} >&2; exit 1`, label: s.id },
+                        };
+                      case "read":
+                        return { id: s.id, name: "read_file", input: { path: "note.txt" } };
+                      case "shell":
+                        return {
+                          id: s.id,
+                          name: "shell",
+                          input: { request: { action: "run", command: `echo ok_${s.id}`, yield_time_ms: 30_000 } },
+                        };
+                    }
+                  }),
+                ),
+              () => fakeGatewayFinalText(runDone),
+            ]);
+
+            await shell.session.sendText(runPrompt);
+            await shell.session.waitForReplyAndTurnEnd(runDone, 45_000);
+
+            const batchCtx = `worker=${workerIdx} batch=${batchIdx} kinds=${JSON.stringify(batchKinds)} trace=${profile.wiring}`;
+            const surviving: Array<{ monId: string; pid: number }> = [];
+            for (const s of specs) {
+              const res = parsedToolResult(profile, s.id);
+              if (s.kind === "mon_ok") {
+                expect(res.type, `${batchCtx} ${s.id}=${JSON.stringify(res)}`).not.toBe("error-text");
+                expect(res.value, batchCtx).toContain("started.");
+                const monId = stopIdOf(toolResult(profile, s.id));
+                expect(monId, batchCtx).not.toBe("");
+                const pid = await pidWrittenTo(s.pidPath);
+                trackedPids.add(pid);
+                expect(processAlive(pid), `${batchCtx} pid ${pid} should be alive`).toBe(true);
+                surviving.push({ monId, pid });
+              } else if (s.kind === "mon_fail") {
+                expect(res.type, `${batchCtx} ${s.id}=${JSON.stringify(res)}`).toBe("error-text");
+                expect(res.value, batchCtx).toContain("monitor not started");
+              } else if (s.kind === "read") {
+                expect(res.type, `${batchCtx} ${s.id}=${JSON.stringify(res)}`).not.toBe("error-text");
+                expect(res.value, batchCtx).toContain(`FUZZ_NOTE_${workerIdx}`);
+              } else {
+                expect(res.type, `${batchCtx} ${s.id}=${JSON.stringify(res)}`).not.toBe("error-text");
+                expect(res.value, batchCtx).toContain(`ok_${s.id}`);
+              }
+            }
+
+            for (let i = 0; i < specs.length; i += 1) {
+              if (specs[i]!.kind !== "mon_ok") continue;
+              const leadStart = toolEventMs(profile, "execution_start", specs[i]!.id);
+              for (let j = i + 1; j < specs.length; j += 1) {
+                if (specs[j]!.kind !== "read") continue;
+                if (!specs.slice(i, j).every((s) => s.kind !== "shell")) continue;
+                const readStart = toolEventMs(profile, "execution_start", specs[j]!.id);
+                const delta = readStart - leadStart;
+                expect(delta, `${batchCtx} mon=${specs[i]!.id} read=${specs[j]!.id} delta=${delta}ms`).toBeLessThan(1_000);
+                fastReadChecks += 1;
+              }
+            }
+
+            if (surviving.length > 0) {
+              const stopPrompt = `FUZZ_STOP_W${workerIdx}_B${batchIdx}_END`;
+              const stopDone = `FUZZ_STOPPED_W${workerIdx}_B${batchIdx}_END`;
+              profile.script(stopPrompt, [
+                () =>
+                  fakeGatewayBatch(
+                    surviving.map((m, idx) => ({
+                      id: `b${batchIdx}_stop_${idx}`,
+                      name: "monitor",
+                      input: { action: "stop", id: m.monId },
+                    })),
+                  ),
+                () => fakeGatewayFinalText(stopDone),
+              ]);
+              await shell.session.sendText(stopPrompt);
+              await shell.session.waitForReplyAndTurnEnd(stopDone, 30_000);
+              for (const m of surviving) {
+                await waitFor(() => !processAlive(m.pid), `${batchCtx} stopped pid ${m.pid} to exit`, 5_000);
+                trackedPids.delete(m.pid);
+              }
+            }
+          }
+
+          expect(shell.stderrText()).toBe("");
+          await shell.quit();
+          passed = true;
+          return fastReadChecks;
+        } catch (error) {
+          stopAll = true;
+          throw error;
+        } finally {
+          cleanupTrackedPids(trackedPids, pidFiles);
+          await profile.close(!passed);
+        }
+      };
+
+      const settled = await Promise.allSettled(chunks.map((items, workerIdx) => runWorker(workerIdx, items)));
+      const firstError = settled.find((r): r is PromiseRejectedResult => r.status === "rejected");
+      if (firstError) throw firstError.reason;
+      const totalChecks = settled.reduce(
+        (sum, r) => sum + (r.status === "fulfilled" ? r.value : 0),
+        0,
+      );
+      expect(totalChecks).toBeGreaterThan(0);
+    },
+    180_000,
+  );
+});
