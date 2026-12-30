@@ -47,56 +47,6 @@ pub fn questionPanelRowsForLayout(
     return @min(questionPanelRowCount(rowCount(question), options.total), @max(max_rows, 1));
 }
 
-/// The panel as plain drawing input: a heading, numbered options, the
-/// selected one, and the asker named on the right of the hint row. Other
-/// drawers construct this instead of the question prompt's own projection, so
-/// they need no import of the prompt module.
-pub const Panel = struct {
-    heading: []const u8,
-    options: []const PanelOption = &.{},
-    choice_index: usize = 0,
-    asker: []const u8 = "",
-};
-
-pub const PanelOption = question_prompt.OwnedQuestionOption;
-
-pub fn panelProjection(panel: Panel) question_prompt.Projection {
-    return .{
-        .current_entry = .{
-            .question = panel.heading,
-            .question_markdown = false,
-            .options = panel.options,
-            .choice_index = panel.choice_index,
-            .freeform_buffer = "",
-            .freeform_cursor = 0,
-        },
-        .current_index = 0,
-        .entry_count = 1,
-        .asker = panel.asker,
-    };
-}
-
-/// The panel rows for `panel`, as newline-terminated rows. The caller owns
-/// the returned slice.
-pub fn composePanelText(
-    alloc: Allocator,
-    panel: Panel,
-    cols: u16,
-    max_rows: u16,
-) ![]u8 {
-    return composeQuestionPanelText(alloc, panelProjection(panel), cols, max_rows);
-}
-
-/// The rows the panel needs for `panel`, never more than `max_rows`.
-pub fn panelRowsForLayout(
-    alloc: Allocator,
-    panel: Panel,
-    cols: u16,
-    max_rows: u16,
-) !u16 {
-    return questionPanelRowsForLayout(alloc, panelProjection(panel), cols, max_rows);
-}
-
 /// Rows of the whole panel: the question, a blank row, the options, and a
 /// blank row.
 fn questionPanelRowCount(question_rows: usize, option_rows: usize) u16 {

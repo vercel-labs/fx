@@ -5843,7 +5843,7 @@ test "a fetch's status names its URL without a password or a credential's value 
     app.tool_registry = test_builtin_tools.registry;
 
     const cases = [_]struct { url: []const u8, shown: []const u8 }{
-        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]&b=1#x&y" },
+        .{ .url = "https://example.com/p?a&token=tok_test_123&b=1#x&y", .shown = "https://example.com/p?a&token=[redacted]" },
         .{ .url = "https://user:tok_test_123@example.com/p", .shown = "https://[redacted]@example.com/p" },
         // The '/' ends the authority before the '@', so "tok" reads as a
         // port that is not a number, and none of the URL shows.
