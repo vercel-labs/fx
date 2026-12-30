@@ -119,6 +119,9 @@ pub const ProvisionalToolStatuses = struct {
         arguments_sent: bool = false,
         /// Preserved fail-closed steering flag so argument-progress updates do not drop or weaken it.
         blocks_steering: bool = true,
+        /// Latched when the wire explicitly reports `providerExecuted: false`,
+        /// keeping subsequent argument updates and unmatched-start cleanup local.
+        force_local: bool = false,
 
         fn deinit(self: *TrackedStatus, alloc: Allocator) void {
             alloc.free(self.id);
@@ -212,6 +215,24 @@ pub const ProvisionalToolStatuses = struct {
         arguments_json: ?[]const u8,
         step_order: ?types.ToolStepOrder,
         blocks_steering: bool,
+    ) !void {
+        return self.publishWithProvenance(hooks, alloc, turn_id, tool_id, tool_name, activity_kind, action_label, label_value, arguments_json, step_order, blocks_steering, null);
+    }
+
+    pub fn publishWithProvenance(
+        self: *ProvisionalToolStatuses,
+        hooks: *const AgentRuntimeDeps,
+        alloc: Allocator,
+        turn_id: u64,
+        tool_id: []const u8,
+        tool_name: []const u8,
+        activity_kind: types.ToolActivityKind,
+        action_label: []const u8,
+        label_value: ?[]const u8,
+        arguments_json: ?[]const u8,
+        step_order: ?types.ToolStepOrder,
+        blocks_steering: bool,
+        wire_provider_executed: ?bool,
     ) !void {
         if (tool_id.len == 0) {
             debug_trace.logf(
@@ -386,13 +407,16 @@ pub const ProvisionalToolStatuses = struct {
         if (observed_label != null) self.tracked.items[index].runs_mcp = observed_kind == .mcp;
         if (step_order) |order| self.tracked.items[index].step_order = order;
         self.tracked.items[index].blocks_steering = if (recorded) blocks_steering else self.tracked.items[index].blocks_steering or blocks_steering;
+        const may_be_provider = !is_toolbox and streamStartMayHaveExecutedAtProvider(hooks.tool_registry, shown_tool_name);
+        const became_local = !recorded and may_be_provider and wire_provider_executed == false and !self.tracked.items[index].force_local;
+        self.tracked.items[index].force_local = self.tracked.items[index].force_local or wire_provider_executed == false;
         const provisional_arguments: ?[]const u8 = if (try wholeArguments(scratch.allocator(), shown_arguments_json)) |whole|
             try execution_memory.redactToolArgumentsJson(scratch.allocator(), shown_tool_name, whole)
         else
             null;
         if (!recorded and provisional_arguments == null) {
             if (self.tracked.items[index].last_progress_label) |previous| {
-                if (std.mem.eql(u8, previous, label)) return;
+                if (!became_local and std.mem.eql(u8, previous, label)) return;
             }
         }
         const owned_progress_label = try alloc.dupe(u8, label);
@@ -400,7 +424,7 @@ pub const ProvisionalToolStatuses = struct {
         self.tracked.items[index].shown = true;
         if (provisional_arguments != null) self.tracked.items[index].arguments_sent = true;
         const tracked = self.tracked.items[index];
-        const provider_executed = !is_toolbox and streamStartMayHaveExecutedAtProvider(hooks.tool_registry, shown_tool_name);
+        const provider_executed = may_be_provider and !tracked.force_local;
         const lifecycle_id: types.ToolLifecycleId = .{
             .turn_id = turn_id,
             .step_id = if (self.step_id != 0) self.step_id else if (tracked.step_order) |order| order.step_id else 0,
@@ -849,7 +873,7 @@ pub const ProvisionalToolStatuses = struct {
             index -= 1;
             const status = &self.tracked.items[index];
             if (trackedStatusMatchesCalls(status.*, recovered_calls)) continue;
-            if (streamStartMayHaveExecutedAtProvider(
+            if (!status.force_local and streamStartMayHaveExecutedAtProvider(
                 hooks.tool_registry,
                 status.tool_name,
             )) continue;
@@ -3022,6 +3046,185 @@ test "stream start execution certainty follows provider ownership" {
         test_tool_registry,
         "parallel_search",
     ));
+}
+
+test "publishWithProvenance latches explicit false across updates and unmatched settlement" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // web_search with explicit false stays false across observeArguments, publishWithOrder,
+    // and later true, and is settled by finishUnmatchedRecoveryStarts.
+    {
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses: ProvisionalToolStatuses = .{};
+        defer statuses.deinit(alloc);
+
+        try statuses.publishWithProvenance(&hooks, alloc, 1, "ws_1", "web_search", .read, "Searching", null, null, null, true, false);
+        try statuses.observeArguments(&hooks, alloc, 1, "ws_1", "{\"query\":\"alpha\"");
+        try statuses.publishWithOrder(&hooks, alloc, 1, "ws_1", "web_search", .read, "Searching", "alpha", "{\"query\":\"alpha\"}", null, true);
+        try statuses.publishWithProvenance(&hooks, alloc, 1, "ws_1", "web_search", .read, "Searching", "alpha", "{\"query\":\"alpha\"}", null, true, true);
+
+        var seen: usize = 0;
+        for (capture.events.items) |event| {
+            if (event == .provisional) {
+                try std.testing.expect(!event.provisional.provider_executed);
+                seen += 1;
+            }
+        }
+        try std.testing.expect(seen >= 3);
+
+        try statuses.finishUnmatchedRecoveryStarts(&hooks, alloc, arena, 1, &.{});
+        try std.testing.expect(statuses.findTracked("ws_1") == null);
+        try std.testing.expectEqual(.terminal, std.meta.activeTag(capture.events.items[capture.events.items.len - 1]));
+        try std.testing.expectEqual(.failed, capture.events.items[capture.events.items.len - 1].terminal.outcome.kind);
+    }
+
+    // web_search with null or true remains provider_executed=true and stays unsettled.
+    for ([_]?bool{ null, true }) |flag| {
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses: ProvisionalToolStatuses = .{};
+        defer statuses.deinit(alloc);
+
+        try statuses.publishWithProvenance(&hooks, alloc, 2, "ws_2", "web_search", .read, "Searching", null, null, null, true, flag);
+        try std.testing.expect(capture.events.items[0].provisional.provider_executed);
+        try statuses.finishUnmatchedRecoveryStarts(&hooks, alloc, arena, 2, &.{});
+        try std.testing.expect(statuses.findTracked("ws_2") != null);
+    }
+
+    // Starting null then transitioning to false with identical label/null args emits a false
+    // provisional even without new arguments, and deduplicates subsequent false calls.
+    {
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses: ProvisionalToolStatuses = .{};
+        defer statuses.deinit(alloc);
+
+        try statuses.publishWithProvenance(&hooks, alloc, 3, "ws_3", "web_search", .read, "Searching", null, null, null, true, null);
+        try statuses.publishWithProvenance(&hooks, alloc, 3, "ws_3", "web_search", .read, "Searching", null, null, null, true, false);
+        try statuses.publishWithProvenance(&hooks, alloc, 3, "ws_3", "web_search", .read, "Searching", null, null, null, true, false);
+
+        var flags: [4]bool = undefined;
+        var count: usize = 0;
+        for (capture.events.items) |event| {
+            if (event == .provisional) {
+                flags[count] = event.provisional.provider_executed;
+                count += 1;
+            }
+        }
+        try std.testing.expectEqualSlices(bool, &.{ true, false }, flags[0..count]);
+        try statuses.finishCutStarts(&hooks, alloc, arena, 3, &.{});
+        try std.testing.expect(statuses.findTracked("ws_3") == null);
+    }
+}
+
+test "fuzz provisional provider_executed latch across 200 seeded sequences" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    const tool_names = [_][]const u8{ "web_search", "exa_search", "read_file", toolbox.tool_name };
+    const slot_ids = [_][]const u8{ "c0", "c1", "c2" };
+    const flags = [_]?bool{ null, true, false };
+
+    var prng = std.Random.DefaultPrng.init(0x5eed4f01);
+    const rand = prng.random();
+
+    for (0..200) |seq| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses: ProvisionalToolStatuses = .{};
+        defer statuses.deinit(alloc);
+
+        var slot_tool: [slot_ids.len][]const u8 = undefined;
+        var active: [slot_ids.len]bool = @splat(false);
+        var seen_false: [slot_ids.len]bool = @splat(false);
+        var already_terminal: [slot_ids.len]bool = @splat(false);
+        for (0..slot_ids.len) |s| slot_tool[s] = tool_names[rand.uintLessThan(usize, tool_names.len)];
+
+        for (0..12) |step| {
+            const before_len = capture.events.items.len;
+            const op = rand.uintLessThan(u8, 4);
+            if (op <= 2) {
+                const s = rand.uintLessThan(usize, slot_ids.len);
+                const id = slot_ids[s];
+                const name = slot_tool[s];
+                const is_tb = toolbox.isCall(name);
+                const args_mode = rand.uintLessThan(u8, 4);
+                const args: ?[]const u8 = switch (args_mode) {
+                    0 => null,
+                    1 => if (is_tb) "{\"run\":\"web_search\"," else if (std.mem.eql(u8, name, "read_file")) "{\"path\":\"a.txt\"" else "{\"query\":\"q\"",
+                    2 => if (is_tb) "{\"run\":\"web_search\",\"arguments\":{\"query\":\"q\"}}" else if (std.mem.eql(u8, name, "read_file")) "{\"path\":\"a.txt\"}" else "{\"query\":\"q\"}",
+                    else => "{\"query\":\"partial",
+                };
+                if (op == 0) {
+                    const flag = flags[rand.uintLessThan(usize, flags.len)];
+                    if (flag == false) seen_false[s] = true;
+                    active[s] = true;
+                    try statuses.publishWithProvenance(&hooks, alloc, seq + 1, id, name, .read, "Searching", null, args, null, true, flag);
+                } else if (op == 1) {
+                    active[s] = true;
+                    try statuses.publishWithOrder(&hooks, alloc, seq + 1, id, name, .read, "Searching", null, args, null, true);
+                } else {
+                    try statuses.observeArguments(&hooks, alloc, seq + 1, id, args orelse "{}");
+                }
+                for (capture.events.items[before_len..]) |event| {
+                    if (event == .provisional) {
+                        const expected = !seen_false[s] and !is_tb and streamStartMayHaveExecutedAtProvider(registry, name);
+                        errdefer std.debug.print("seq={d} step={d} id={s} tool={s} seen_false={}\n", .{ seq, step, id, name, seen_false[s] });
+                        try std.testing.expectEqual(expected, event.provisional.provider_executed);
+                    }
+                }
+            } else {
+                const matched_slot = rand.uintLessThan(usize, slot_ids.len + 1);
+                var matched_buf: [1]ToolCall = undefined;
+                const matched: []const ToolCall = if (matched_slot < slot_ids.len) blk: {
+                    matched_buf[0] = testToolCall(slot_ids[matched_slot], slot_tool[matched_slot]);
+                    break :blk matched_buf[0..1];
+                } else &.{};
+
+                const finish_kind = rand.uintLessThan(u8, 3);
+                switch (finish_kind) {
+                    0 => try statuses.finishUnmatchedRecoveryStarts(&hooks, alloc, arena, seq + 1, matched),
+                    1 => try statuses.finishCutStarts(&hooks, alloc, arena, seq + 1, matched),
+                    else => try statuses.finishImitatedStarts(&hooks, alloc, arena, seq + 1),
+                }
+                for (0..slot_ids.len) |s| {
+                    if (!active[s]) continue;
+                    const is_matched = finish_kind != 2 and matched_slot == s;
+                    const may_provider = streamStartMayHaveExecutedAtProvider(registry, slot_tool[s]);
+                    const should_settle = !is_matched and (seen_false[s] or !may_provider);
+                    if (should_settle) {
+                        try std.testing.expect(statuses.findTracked(slot_ids[s]) == null);
+                        if (!already_terminal[s]) {
+                            var found_term = false;
+                            for (capture.events.items[before_len..]) |event| {
+                                if (event == .terminal and std.mem.eql(u8, event.terminal.id.call_id, slot_ids[s])) {
+                                    try std.testing.expectEqual(.failed, event.terminal.outcome.kind);
+                                    found_term = true;
+                                }
+                            }
+                            try std.testing.expect(found_term);
+                        }
+                        active[s] = false;
+                        seen_false[s] = false;
+                        already_terminal[s] = true;
+                    } else {
+                        try std.testing.expect(statuses.findTracked(slot_ids[s]) != null);
+                    }
+                }
+            }
+        }
+    }
 }
 
 test "only a provider-run tool that reads is safe to run again" {
