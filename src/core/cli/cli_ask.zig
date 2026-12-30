@@ -32,6 +32,7 @@ const process_provider = @import("../execution/process_provider.zig");
 const host = @import("../hosts/host.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 const decision_line = @import("decision_line.zig");
 const process_group = @import("../shared/process_group.zig");
 const signal_disposition = @import("../shared/signal_disposition.zig");
@@ -5797,11 +5798,15 @@ fn pushCommandOutputComplete(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId) !v
     if (ctx.output_mode.isTerminal()) return;
     ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.command_output_mutex.unlock(io_mod.getIo());
-    if (ctx.output_mode.capturesJson()) {
-        if (heldCommandOutputIndex(ctx, if (id) |value| value.call_id else "")) |index| {
-            var held = ctx.held_command_output.swapRemove(index);
-            defer held.deinit(ctx.alloc);
-            if (!held.cut and held.pending.items.len > 0) try writeHeldCommandOutputLine(ctx, &held, held.pending.items);
+    if (heldCommandOutputIndex(ctx, if (id) |value| value.call_id else "")) |index| {
+        var held = ctx.held_command_output.swapRemove(index);
+        defer held.deinit(ctx.alloc);
+        if (!held.cut and held.pending.items.len > 0) try writeHeldCommandOutputLine(ctx, &held, held.pending.items);
+        if (!held.cut and held.dropped_bytes > 0) {
+            var buf: [64]u8 = undefined;
+            try ctx.writeStderr(fmt_rt.bufPrint(&buf, "{s}…[{d} bytes omitted from stderr]\n", .{ if (ctx.command_output_line_open) "\n" else "", held.dropped_bytes }) catch unreachable);
+            ctx.command_output_line_open = false;
+            debug_trace.logf("cli_ask", "event=ask_command_stderr_capped written_bytes={d} max_bytes={d} dropped_bytes={d}", .{ held.written_bytes, command_stderr_max_bytes, held.dropped_bytes });
         }
     }
     if (!ctx.command_output_line_open) return;
@@ -5863,9 +5868,7 @@ fn onCommandOutputChunk(raw_ctx: *anyopaque, id: ?types.ToolLifecycleId, _: comm
     if (ctx.output_mode.isTerminal()) return;
     ctx.command_output_mutex.lockUncancelable(io_mod.getIo());
     defer ctx.command_output_mutex.unlock(io_mod.getIo());
-    if (ctx.output_mode.capturesJson()) return writeHeldCommandOutput(ctx, if (id) |value| value.call_id else "", chunk);
-    try ctx.writeStderr(chunk);
-    if (chunk.len > 0) ctx.command_output_line_open = chunk[chunk.len - 1] != '\n';
+    return writeHeldCommandOutput(ctx, if (id) |value| value.call_id else "", chunk);
 }
 
 /// One command's output that the JSON modes hold back from stderr: the line
@@ -5875,6 +5878,12 @@ const HeldCommandOutput = struct {
     call_id: []u8,
     pending: std.ArrayList(u8) = .empty,
     cut: bool = false,
+    written_bytes: usize = 0,
+    dropped_bytes: usize = 0,
+
+    fn isCapped(self: HeldCommandOutput) bool {
+        return self.dropped_bytes > 0 or self.written_bytes >= command_stderr_max_bytes;
+    }
 
     fn deinit(self: *HeldCommandOutput, alloc: Allocator) void {
         mem_utils.free(alloc, self.call_id);
@@ -5882,9 +5891,10 @@ const HeldCommandOutput = struct {
     }
 };
 
-/// The longest line the JSON modes hold back; a longer one shows in parts,
-/// each cut as free text.
+/// The longest unended line the JSON modes hold back; a longer one is omitted
+/// with the rest of the command.
 const held_command_line_max_bytes = 64 * 1024;
+const command_stderr_max_bytes: usize = 256 * 1024;
 
 fn heldCommandOutputIndex(ctx: *AskContext, call_id: []const u8) ?usize {
     for (ctx.held_command_output.items, 0..) |held, index| {
@@ -5908,16 +5918,27 @@ fn writeHeldCommandOutput(ctx: *AskContext, call_id: []const u8, chunk: []const 
     };
     const held = &ctx.held_command_output.items[index];
     if (held.cut) return;
-    try held.pending.appendSlice(ctx.alloc, chunk);
-    while (std.mem.findScalar(u8, held.pending.items, '\n')) |line_end| {
-        try writeHeldCommandOutputLine(ctx, held, held.pending.items[0 .. line_end + 1]);
-        if (held.cut) return;
-        held.pending.replaceRangeAssumeCapacity(0, line_end + 1, &.{});
+    var rest = chunk;
+    var next_nl = if (ctx.output_mode.capturesJson() and !held.isCapped()) std.mem.findScalar(u8, rest, '\n') else null;
+    while (rest.len > 0 and !held.cut and !held.isCapped()) {
+        const complete = if (next_nl) |nl| held.pending.items.len == 0 or nl <= held_command_line_max_bytes -| held.pending.items.len else false;
+        const cap = if (complete) next_nl.? + 1 else @min(rest.len, held_command_line_max_bytes -| held.pending.items.len);
+        const part = rest[0..if (!ctx.output_mode.capturesJson() and cap < rest.len) @max(cap - 3, text_utils.utf8PrefixByBytes(rest, cap).len) else cap];
+        rest = rest[part.len..];
+        next_nl = if (complete) std.mem.findScalar(u8, rest, '\n') else if (next_nl) |nl| nl - part.len else null;
+        if (!ctx.output_mode.capturesJson()) try writeCappedStderr(ctx, held, part) else if (complete and held.pending.items.len == 0) try writeHeldCommandOutputLine(ctx, held, part) else if (!complete and rest.len > 0) {
+            held.dropped_bytes +|= held.pending.items.len +| part.len;
+            held.pending.clearRetainingCapacity();
+        } else {
+            try held.pending.appendSlice(ctx.alloc, part);
+            if (!complete) break;
+            defer if (!held.cut) held.pending.clearRetainingCapacity();
+            try writeHeldCommandOutputLine(ctx, held, held.pending.items);
+        }
     }
-    if (held.pending.items.len > held_command_line_max_bytes) {
-        try writeHeldCommandOutputLine(ctx, held, held.pending.items);
-        held.pending.clearRetainingCapacity();
-    }
+    if (held.cut or !held.isCapped()) return;
+    held.dropped_bytes +|= held.pending.items.len +| rest.len;
+    held.pending.clearRetainingCapacity();
 }
 
 fn writeHeldCommandOutputLine(ctx: *AskContext, held: *HeldCommandOutput, line: []const u8) !void {
@@ -5931,8 +5952,17 @@ fn writeHeldCommandOutputLine(ctx: *AskContext, held: *HeldCommandOutput, line: 
     }
     const shown = try ask_tool_call_json.maskFreeText(ctx.alloc, line);
     defer mem_utils.free(ctx.alloc, shown);
-    try ctx.writeStderr(shown);
-    if (shown.len > 0) ctx.command_output_line_open = shown[shown.len - 1] != '\n';
+    try writeCappedStderr(ctx, held, shown);
+}
+
+noinline fn writeCappedStderr(ctx: *AskContext, held: *HeldCommandOutput, text: []const u8) !void {
+    const owned = if (text_utils.isTerminalSafeText(text)) null else try text_utils.dupeTerminalSafeText(ctx.alloc, text);
+    defer if (owned) |buf| mem_utils.free(ctx.alloc, buf);
+    const kept = text_utils.utf8PrefixByBytes(owned orelse text, command_stderr_max_bytes -| held.written_bytes);
+    if (kept.len > 0) try ctx.writeStderr(kept);
+    if (kept.len > 0) ctx.command_output_line_open = kept[kept.len - 1] != '\n';
+    held.written_bytes += kept.len;
+    held.dropped_bytes +|= (owned orelse text).len - kept.len;
 }
 
 fn onMcpProgress(raw_ctx: *anyopaque, lifecycle_id: types.ToolLifecycleId, text: []const u8) void {
@@ -15074,6 +15104,542 @@ test "CLI command output completion terminates only an open display line" {
         "no-final\nwith-final\n",
         stderr_capture.bytes.items,
     );
+}
+
+test "CLI ask caps per-command stderr at 256 KiB and sanitizes control bytes" {
+    const alloc = std.testing.allocator;
+    const cap_bytes: usize = 256 * 1024;
+    const marker_prefix = "…[";
+    const marker_tail = " bytes omitted from stderr]";
+    const marker_suffix = " bytes omitted from stderr]\n";
+    const marker_slack: usize = 128;
+    const sample_line = "stderr-probe-alpha-0123456789-abcdefghijklmnopqrstuvwxyz-012345\n";
+    comptime std.debug.assert(sample_line.len == 64);
+
+    const Helper = struct {
+        fn initCtx(
+            a: Allocator,
+            mode: OutputMode,
+            stdout_capture: *TestCapture,
+            stderr_capture: *TestCapture,
+        ) AskContext {
+            var ctx = AskContext.init(
+                a,
+                testConfig(),
+                testPromptRunDeps(stdout_capture, stderr_capture, testPresentKeyStartup),
+                "/tmp/workspace",
+            );
+            ctx.output_mode = mode;
+            return ctx;
+        }
+
+        fn fillLines(a: Allocator, line: []const u8, count: usize) ![]u8 {
+            const buf = try a.alloc(u8, line.len * count);
+            for (0..count) |i| @memcpy(buf[i * line.len ..][0..line.len], line);
+            return buf;
+        }
+
+        fn parseOmittedMarker(stderr: []const u8) !usize {
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, stderr, marker_tail));
+            const suffix_at = std.mem.find(u8, stderr, marker_suffix) orelse return error.TestExpectedMarker;
+            const prefix_at = std.mem.findLast(u8, stderr[0..suffix_at], marker_prefix) orelse return error.TestExpectedMarker;
+            try std.testing.expect(prefix_at == 0 or stderr[prefix_at - 1] == '\n');
+            const digits = stderr[prefix_at + marker_prefix.len .. suffix_at];
+            return try std.fmt.parseInt(usize, digits, 10);
+        }
+
+        fn openTrace(
+            a: Allocator,
+            arena: Allocator,
+            root: []const u8,
+            seq: *usize,
+            name_buf: *[32]u8,
+        ) ![]const u8 {
+            seq.* += 1;
+            const name = try std.mem.print(name_buf, "trace-{d}.log", .{seq.*});
+            const trace_path = try std.Io.Dir.path.join(arena, &.{ root, name });
+            debug_trace.resetForTest();
+            try debug_trace.configureForTestWithScopes(a, trace_path, "cli_ask");
+            return name;
+        }
+
+        fn expectSingleCapTrace(trace: []const u8, forbidden: []const u8) !void {
+            const tag = "event=ask_command_stderr_capped";
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, tag));
+            const start = std.mem.find(u8, trace, tag).?;
+            const end_rel = std.mem.findScalar(u8, trace[start..], '\n') orelse (trace.len - start);
+            const line = trace[start .. start + end_rel];
+            try std.testing.expect(std.mem.find(u8, line, "written_bytes=") != null);
+            try std.testing.expect(std.mem.find(u8, line, "max_bytes=262144") != null);
+            const drop_key = "dropped_bytes=";
+            const drop_at = std.mem.find(u8, line, drop_key) orelse return error.TestExpectedEqual;
+            const after = line[drop_at + drop_key.len ..];
+            const num_end = std.mem.findScalar(u8, after, ' ') orelse after.len;
+            const dropped = try std.fmt.parseInt(usize, after[0..num_end], 10);
+            try std.testing.expect(dropped > 0);
+            try std.testing.expect(std.mem.find(u8, trace, forbidden) == null);
+        }
+    };
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    defer debug_trace.resetForTest();
+    var trace_seq: usize = 0;
+    var name_buf: [32]u8 = undefined;
+
+    // Terminal modes stay silent.
+    for ([_]OutputMode{ .terminal, .terminal_no_color }) |mode| {
+        var out: TestCapture = .{};
+        defer out.deinit(alloc);
+        var err_cap: TestCapture = .{};
+        defer err_cap.deinit(alloc);
+        var ctx = Helper.initCtx(alloc, mode, &out, &err_cap);
+        defer ctx.deinit();
+        try onCommandOutputChunk(&ctx, null, .stdout, sample_line);
+        try pushCommandOutputComplete(&ctx, null);
+        try std.testing.expectEqual(@as(usize, 0), err_cap.bytes.items.len);
+    }
+
+    const chunk_4k = try Helper.fillLines(alloc, sample_line, 64);
+    defer alloc.free(chunk_4k);
+    try std.testing.expectEqual(@as(usize, 4096), chunk_4k.len);
+
+    const chunk_512k = try Helper.fillLines(alloc, sample_line, 8192);
+    defer alloc.free(chunk_512k);
+    try std.testing.expectEqual(@as(usize, 512 * 1024), chunk_512k.len);
+
+    for ([_]OutputMode{ .json, .stream_events, .raw, .quiet }) |mode| {
+        errdefer std.debug.print("failed stderr cap mode={t}\n", .{mode});
+
+        // Exact 256 KiB emits without a cap marker or cap trace event.
+        {
+            const trace_name = try Helper.openTrace(alloc, arena, root, &trace_seq, &name_buf);
+            var out: TestCapture = .{};
+            defer out.deinit(alloc);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(alloc);
+            var ctx = Helper.initCtx(alloc, mode, &out, &err_cap);
+            defer ctx.deinit();
+            for (0..64) |_| try onCommandOutputChunk(&ctx, null, .stdout, chunk_4k);
+            try pushCommandOutputComplete(&ctx, null);
+            try std.testing.expectEqual(cap_bytes, err_cap.bytes.items.len);
+            try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, marker_tail) == null);
+            debug_trace.shutdown();
+            const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), trace_name, arena, .limited(1 << 16));
+            try std.testing.expectEqual(@as(usize, 0), std.mem.count(u8, trace, "event=ask_command_stderr_capped"));
+        }
+
+        // Many 4 KiB chunks totaling 512 KiB.
+        {
+            const trace_name = try Helper.openTrace(alloc, arena, root, &trace_seq, &name_buf);
+            var out: TestCapture = .{};
+            defer out.deinit(alloc);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(alloc);
+            var ctx = Helper.initCtx(alloc, mode, &out, &err_cap);
+            defer ctx.deinit();
+            for (0..128) |_| try onCommandOutputChunk(&ctx, null, .stdout, chunk_4k);
+            try pushCommandOutputComplete(&ctx, null);
+            try std.testing.expect(err_cap.bytes.items.len <= cap_bytes + marker_slack);
+            try std.testing.expect((try Helper.parseOmittedMarker(err_cap.bytes.items)) > 0);
+            try std.testing.expect(text_utils.isTerminalSafeText(err_cap.bytes.items));
+            debug_trace.shutdown();
+            const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), trace_name, arena, .limited(1 << 16));
+            try Helper.expectSingleCapTrace(trace, "stderr-probe-alpha");
+        }
+
+        // One single 512 KiB chunk.
+        {
+            const trace_name = try Helper.openTrace(alloc, arena, root, &trace_seq, &name_buf);
+            var out: TestCapture = .{};
+            defer out.deinit(alloc);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(alloc);
+            var ctx = Helper.initCtx(alloc, mode, &out, &err_cap);
+            defer ctx.deinit();
+            try onCommandOutputChunk(&ctx, null, .stdout, chunk_512k);
+            try pushCommandOutputComplete(&ctx, null);
+            try std.testing.expect(err_cap.bytes.items.len <= cap_bytes + marker_slack);
+            try std.testing.expect((try Helper.parseOmittedMarker(err_cap.bytes.items)) > 0);
+            debug_trace.shutdown();
+            const trace = try tmp.dir.readFileAlloc(io_mod.getIo(), trace_name, arena, .limited(1 << 16));
+            try Helper.expectSingleCapTrace(trace, "stderr-probe-alpha");
+        }
+
+        // Raw NUL and ESC are escaped while tabs and newlines stay intact.
+        {
+            var out: TestCapture = .{};
+            defer out.deinit(alloc);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(alloc);
+            var ctx = Helper.initCtx(alloc, mode, &out, &err_cap);
+            defer ctx.deinit();
+            try onCommandOutputChunk(&ctx, null, .stdout, "a\x00b\x1b[31mred\x1b[0m\tc\r\nd\n");
+            try pushCommandOutputComplete(&ctx, null);
+            const stderr = err_cap.bytes.items;
+            try std.testing.expect(std.mem.findScalar(u8, stderr, 0x00) == null);
+            try std.testing.expect(std.mem.findScalar(u8, stderr, 0x1b) == null);
+            try std.testing.expect(text_utils.isTerminalSafeText(stderr));
+            try std.testing.expect(std.mem.findScalar(u8, stderr, '\t') != null);
+            try std.testing.expect(std.mem.find(u8, stderr, "red") != null);
+            try std.testing.expect(std.mem.find(u8, stderr, "\tc\nd\n") != null);
+        }
+
+        // Sequential reset after completion lets the next command emit.
+        {
+            var out: TestCapture = .{};
+            defer out.deinit(alloc);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(alloc);
+            var ctx = Helper.initCtx(alloc, mode, &out, &err_cap);
+            defer ctx.deinit();
+            try onCommandOutputChunk(&ctx, null, .stdout, chunk_512k);
+            try pushCommandOutputComplete(&ctx, null);
+            const after_first = err_cap.bytes.items.len;
+            try onCommandOutputChunk(&ctx, null, .stdout, "ok\n");
+            try pushCommandOutputComplete(&ctx, null);
+            try std.testing.expect(err_cap.bytes.items.len > after_first);
+            try std.testing.expect(std.mem.endsWith(u8, err_cap.bytes.items, "ok\n"));
+        }
+
+        // Two interleaved call_ids keep independent 256 KiB budgets.
+        {
+            var out: TestCapture = .{};
+            defer out.deinit(alloc);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(alloc);
+            var ctx = Helper.initCtx(alloc, mode, &out, &err_cap);
+            defer ctx.deinit();
+            const c1: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "c1" };
+            const c2: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "c2" };
+            for (0..64) |_| try onCommandOutputChunk(&ctx, c1, .stdout, chunk_4k);
+            try onCommandOutputChunk(&ctx, c2, .stdout, "hello\n");
+            for (0..64) |_| try onCommandOutputChunk(&ctx, c1, .stdout, chunk_4k);
+            try pushCommandOutputComplete(&ctx, c1);
+            try pushCommandOutputComplete(&ctx, c2);
+            try std.testing.expect(err_cap.bytes.items.len <= cap_bytes + marker_slack + "hello\n".len + 1);
+            try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, "hello\n") != null);
+            try std.testing.expect((try Helper.parseOmittedMarker(err_cap.bytes.items)) > 0);
+        }
+    }
+
+    // 20,000 short lines in one chunk complete cleanly without quadratic shifts.
+    {
+        const many_lines = try Helper.fillLines(alloc, "a\n", 20_000);
+        defer alloc.free(many_lines);
+        for ([_]OutputMode{ .json, .raw }) |mode| {
+            var out: TestCapture = .{};
+            defer out.deinit(alloc);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(alloc);
+            var ctx = Helper.initCtx(alloc, mode, &out, &err_cap);
+            defer ctx.deinit();
+            try onCommandOutputChunk(&ctx, null, .stdout, many_lines);
+            try pushCommandOutputComplete(&ctx, null);
+            try std.testing.expectEqualStrings(many_lines, err_cap.bytes.items);
+        }
+    }
+
+    // A secret split across chunks near the cap still cuts without an omitted-bytes marker.
+    {
+        var out: TestCapture = .{};
+        defer out.deinit(alloc);
+        var err_cap: TestCapture = .{};
+        defer err_cap.deinit(alloc);
+        var ctx = Helper.initCtx(alloc, .json, &out, &err_cap);
+        defer ctx.deinit();
+        const near_cap = try Helper.fillLines(alloc, sample_line, 4000);
+        defer alloc.free(near_cap);
+        try onCommandOutputChunk(&ctx, null, .stdout, near_cap);
+        try onCommandOutputChunk(&ctx, null, .stdout, "API_");
+        try onCommandOutputChunk(&ctx, null, .stdout, "KEY=synth-cap-secret\n");
+        for (0..8) |_| try onCommandOutputChunk(&ctx, null, .stdout, chunk_4k);
+        try pushCommandOutputComplete(&ctx, null);
+        try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, "synth-cap-secret") == null);
+        try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, ask_tool_call_json.secret_cut_marker) != null);
+        try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, marker_tail) == null);
+    }
+
+    // Single-chunk lines spanning 64 KiB check whole; buffered lines past 64 KiB omit the rest of the command.
+    {
+        const exact_len = held_command_line_max_bytes;
+        const pad = try alloc.alloc(u8, 65533);
+        defer alloc.free(pad);
+        @memset(pad, 'a');
+
+        const exact_plain = try alloc.alloc(u8, exact_len);
+        defer alloc.free(exact_plain);
+        @memset(exact_plain, 'a');
+
+        const exact_secret = try alloc.dupe(u8, exact_plain);
+        defer alloc.free(exact_secret);
+        @memcpy(exact_secret[65501..][0.."PASSWORD=opaque-exact".len], "PASSWORD=opaque-exact");
+
+        const single = try std.mem.concat(alloc, u8, &.{ pad, "PASSWORD=synth-split-64k\n" });
+        defer alloc.free(single);
+
+        const cut_cases = [_][]const []const u8{
+            &.{single},
+            &.{exact_secret},
+            &.{ exact_secret, "\n" },
+        };
+        for (cut_cases) |chunks| {
+            var out: TestCapture = .{};
+            defer out.deinit(alloc);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(alloc);
+            var ctx = Helper.initCtx(alloc, .json, &out, &err_cap);
+            defer ctx.deinit();
+            for (chunks) |chunk| try onCommandOutputChunk(&ctx, null, .stdout, chunk);
+            if (chunks.len == 1 and chunks[0].len == exact_len) {
+                try std.testing.expectEqual(@as(usize, 0), err_cap.bytes.items.len);
+            }
+            try pushCommandOutputComplete(&ctx, null);
+            try std.testing.expectEqualStrings(ask_tool_call_json.secret_cut_marker ++ "]\n", err_cap.bytes.items);
+        }
+
+        // Exact 65,536 plain bytes followed by a newline are checked whole and emitted without omitting.
+        {
+            var out: TestCapture = .{};
+            defer out.deinit(alloc);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(alloc);
+            var ctx = Helper.initCtx(alloc, .json, &out, &err_cap);
+            defer ctx.deinit();
+            try onCommandOutputChunk(&ctx, null, .stdout, exact_plain);
+            try std.testing.expectEqual(@as(usize, 0), err_cap.bytes.items.len);
+            try onCommandOutputChunk(&ctx, null, .stdout, "\n");
+            try pushCommandOutputComplete(&ctx, null);
+            try std.testing.expect(std.mem.endsWith(u8, err_cap.bytes.items, "…[61441 more bytes]\n"));
+            try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, ask_tool_call_json.secret_cut_marker) == null);
+            try std.testing.expect(std.mem.find(u8, err_cap.bytes.items, marker_tail) == null);
+        }
+
+        const over_65537_504 = try alloc.alloc(u8, exact_len + 1);
+        defer alloc.free(over_65537_504);
+        @memset(over_65537_504, 'a');
+        @memcpy(over_65537_504[65501..][0.."PASSWORD=opaque-over".len], "PASSWORD=opaque-over");
+
+        const over_65537_533 = try alloc.alloc(u8, exact_len + 1);
+        defer alloc.free(over_65537_533);
+        @memset(over_65537_533, 'a');
+        @memcpy(over_65537_533[65517..][0.."PASSWORD=opaque-over".len], "PASSWORD=opaque-over");
+
+        const over_70000_504 = try alloc.alloc(u8, 70_000);
+        defer alloc.free(over_70000_504);
+        @memset(over_70000_504, 'a');
+        @memcpy(over_70000_504[65501..][0.."PASSWORD=opaque-over".len], "PASSWORD=opaque-over");
+
+        const over_70000_533 = try alloc.alloc(u8, 70_000);
+        defer alloc.free(over_70000_533);
+        @memset(over_70000_533, 'a');
+        @memcpy(over_70000_533[65530..][0.."PASSWORD=opaque-over".len], "PASSWORD=opaque-over");
+
+        const split_tail = try std.mem.concat(alloc, u8, &.{ pad[0..4093], "PASSWORD=synth-split-2\n" });
+        defer alloc.free(split_tail);
+        const open_head = try std.mem.concat(alloc, u8, &.{ pad, "PAS" });
+        defer alloc.free(open_head);
+
+        const omit_cases = [_]struct { chunks: []const []const u8, expected: []const u8 }{
+            .{ .chunks = &.{over_65537_504}, .expected = "…[65537 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ over_65537_504, "later\n" }, .expected = "…[65543 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ over_65537_533, "later\n" }, .expected = "…[65543 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ over_70000_504[0..61440], over_70000_504[61440..] }, .expected = "…[70000 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ over_70000_533[0..65536], over_70000_533[65536..] }, .expected = "…[70000 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ over_70000_533[0..65536], over_70000_533[65536..], "tail\n" }, .expected = "…[70005 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ exact_secret, "x" }, .expected = "…[65537 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ exact_plain, "x" }, .expected = "…[65537 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ exact_plain, "x\n" }, .expected = "…[65538 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ pad[0..61440], split_tail }, .expected = "…[65556 bytes omitted from stderr]\n" },
+            .{ .chunks = &.{ open_head, "SWORD=synth-split-3\n" }, .expected = "…[65556 bytes omitted from stderr]\n" },
+        };
+        for (omit_cases) |case| {
+            var out: TestCapture = .{};
+            defer out.deinit(alloc);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(alloc);
+            var ctx = Helper.initCtx(alloc, .json, &out, &err_cap);
+            defer ctx.deinit();
+            for (case.chunks) |chunk| try onCommandOutputChunk(&ctx, null, .stdout, chunk);
+            try std.testing.expectEqual(@as(usize, 0), err_cap.bytes.items.len);
+            try pushCommandOutputComplete(&ctx, null);
+            try std.testing.expectEqualStrings(case.expected, err_cap.bytes.items);
+        }
+    }
+
+    // A stderr write error on line 2 never replays line 1 when completion flushes.
+    {
+        const FailSecondWrite = struct {
+            bytes: std.ArrayList(u8) = .empty,
+            calls: usize = 0,
+
+            fn write(raw_ctx: ?*anyopaque, text: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw_ctx.?));
+                self.calls += 1;
+                if (self.calls == 2) return error.WouldBlock;
+                try self.bytes.appendSlice(std.testing.allocator, text);
+            }
+        };
+        const cases = [_]struct { prefix: ?[]const u8, chunk: []const u8 }{
+            .{ .prefix = null, .chunk = "line1\nline2\n" },
+            .{ .prefix = "li", .chunk = "ne1\nline2\n" },
+        };
+        for (cases) |case| {
+            var out: TestCapture = .{};
+            defer out.deinit(alloc);
+            var err_cap: TestCapture = .{};
+            defer err_cap.deinit(alloc);
+            var writer: FailSecondWrite = .{};
+            defer writer.bytes.deinit(alloc);
+            var deps = testPromptRunDeps(&out, &err_cap, testPresentKeyStartup);
+            deps.stderr_ctx = &writer;
+            deps.write_stderr = FailSecondWrite.write;
+            var ctx = AskContext.init(alloc, testConfig(), deps, "/tmp/workspace");
+            defer ctx.deinit();
+            ctx.output_mode = .json;
+            if (case.prefix) |prefix| try onCommandOutputChunk(&ctx, null, .stdout, prefix);
+            try std.testing.expectError(error.WouldBlock, onCommandOutputChunk(&ctx, null, .stdout, case.chunk));
+            try pushCommandOutputComplete(&ctx, null);
+            try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, writer.bytes.items, "line1\n"));
+        }
+    }
+}
+
+test "CLI ask stderr cap and sanitization fuzz preserves invariants" {
+    const alloc = std.testing.allocator;
+    const per_cmd_bound: usize = 256 * 1024 + 128;
+    const modes = [_]OutputMode{ .json, .stream_events, .raw, .quiet };
+    const call_ids = [_]?types.ToolLifecycleId{
+        null,
+        .{ .turn_id = 1, .call_id = "f1" },
+        .{ .turn_id = 1, .call_id = "f2" },
+        .{ .turn_id = 1, .call_id = "f3" },
+    };
+    const alphabet = [_]u8{
+        'a',  'b',  'c',  'x',  ' ',  '\n', '\t', '\r',
+        0x00, 0x1b, 0x07, 0x7f, 0x80, 0xc2, 0x9b, 0xc3,
+        0xa9, 0xf0, 0x9f, 0xff,
+    };
+    const secret_line = "API_KEY=synth-fuzz\n";
+    var prng = std.Random.DefaultPrng.init(0x1f83_d9ab_fb41_bd6b);
+    const rand = prng.random();
+    var chunk_buf: std.ArrayList(u8) = .empty;
+    defer chunk_buf.deinit(alloc);
+
+    for (0..200) |iter| {
+        const mode = modes[rand.uintLessThan(usize, modes.len)];
+        var out: TestCapture = .{};
+        defer out.deinit(alloc);
+        var err_cap: TestCapture = .{};
+        defer err_cap.deinit(alloc);
+        var ctx = AskContext.init(
+            alloc,
+            testConfig(),
+            testPromptRunDeps(&out, &err_cap, testPresentKeyStartup),
+            "/tmp/workspace",
+        );
+        defer ctx.deinit();
+        ctx.output_mode = mode;
+
+        const num_slots = rand.intRangeAtMost(usize, 1, call_ids.len);
+        var active = [_]bool{ false, false, false, false };
+        var commands_started: usize = 0;
+        var sent_huge = false;
+        const steps = rand.intRangeAtMost(usize, 3, 18);
+
+        for (0..steps) |_| {
+            const slot = rand.uintLessThan(usize, num_slots);
+            const id = call_ids[slot];
+            if (active[slot] and rand.uintLessThan(u8, 6) == 0) {
+                try pushCommandOutputComplete(&ctx, id);
+                active[slot] = false;
+                continue;
+            }
+            if (!active[slot]) {
+                active[slot] = true;
+                commands_started += 1;
+            }
+
+            if (iter % 8 == 0 and !sent_huge) {
+                sent_huge = true;
+                const total = rand.intRangeAtMost(usize, 260 * 1024, 340 * 1024);
+                chunk_buf.clearRetainingCapacity();
+                try chunk_buf.resize(alloc, total);
+                const mixed = rand.boolean();
+                for (chunk_buf.items, 0..) |*byte, i| {
+                    if (i % 64 == 63) {
+                        byte.* = '\n';
+                    } else if (mixed and i % 11 == 0) {
+                        byte.* = if (i % 2 == 0) 0x00 else 0x1b;
+                    } else {
+                        byte.* = 'a' + @as(u8, @intCast(i % 26));
+                    }
+                }
+                try onCommandOutputChunk(&ctx, id, .stdout, chunk_buf.items);
+                continue;
+            }
+
+            if (iter % 5 == 1 and rand.uintLessThan(u8, 3) == 0) {
+                chunk_buf.clearRetainingCapacity();
+                try chunk_buf.resize(alloc, 32 * 1024);
+                for (chunk_buf.items, 0..) |*byte, i| {
+                    byte.* = if (i % 64 == 63) '\n' else 'm';
+                }
+                for (0..9) |_| try onCommandOutputChunk(&ctx, id, .stdout, chunk_buf.items);
+                continue;
+            }
+
+            switch (rand.uintLessThan(u8, 4)) {
+                0, 1 => {
+                    const len = rand.uintLessThan(usize, 513);
+                    chunk_buf.clearRetainingCapacity();
+                    try chunk_buf.resize(alloc, len);
+                    for (chunk_buf.items) |*byte| {
+                        byte.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+                    }
+                    try onCommandOutputChunk(&ctx, id, .stdout, chunk_buf.items);
+                },
+                2 => {
+                    const sample = "pre\r\ncaf\xc3\xa9\x1b[31m\x00\xc2\x9bpost";
+                    const cut = rand.intRangeAtMost(usize, 1, sample.len - 1);
+                    try onCommandOutputChunk(&ctx, id, .stdout, sample[0..cut]);
+                    try onCommandOutputChunk(&ctx, id, .stdout, sample[cut..]);
+                },
+                else => {
+                    const cut = rand.intRangeAtMost(usize, 1, secret_line.len - 1);
+                    try onCommandOutputChunk(&ctx, id, .stdout, "\n");
+                    try onCommandOutputChunk(&ctx, id, .stdout, secret_line[0..cut]);
+                    try onCommandOutputChunk(&ctx, id, .stdout, secret_line[cut..]);
+                },
+            }
+        }
+
+        // Occasionally leave one slot unfinished to exercise ctx.deinit cleanup.
+        const leave_one = iter % 19 == 0;
+        for (0..num_slots) |slot| {
+            if (!active[slot]) continue;
+            if (leave_one and slot == 0) continue;
+            try pushCommandOutputComplete(&ctx, call_ids[slot]);
+            if (rand.uintLessThan(u8, 4) == 0) {
+                try pushCommandOutputComplete(&ctx, call_ids[slot]);
+            }
+        }
+
+        const stderr = err_cap.bytes.items;
+        errdefer std.debug.print(
+            "stderr fuzz failed iter={d} mode={t} stderr_len={d} commands={d}\n",
+            .{ iter, mode, stderr.len, commands_started },
+        );
+        try std.testing.expect(stderr.len <= commands_started * per_cmd_bound);
+        try std.testing.expect(text_utils.isTerminalSafeText(stderr));
+        if (mode.capturesJson()) {
+            try std.testing.expect(std.mem.find(u8, stderr, "synth-fuzz") == null);
+        }
+    }
 }
 
 test "CLI nonterminal progress preserves distinct not-run labels without duplicates" {
