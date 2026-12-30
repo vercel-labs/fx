@@ -1167,7 +1167,7 @@ const StepCancel = struct {
     /// turn keeps for a stop.
     fn answeredNothing(self: *const StepCancel, stream_ctx: *const runtime_assistant_stream.StreamChunkContext) bool {
         if (comptime !build_options.libfx) if (self.finalization.hasRecordedSearches()) return false;
-        if (self.finalization.hasEarlyCalls()) return false;
+        if (comptime experiment_build.early_start_built) if (self.finalization.early != null) return false;
         const wrote = stream_ctx.raw_text.items.len > 0 or stream_ctx.interruption_source_or("").len > 0 or self.stop_state.retained_candidate != null;
         return nothingAnsweredYet(self.step, self.within_turn_suffix.items, wrote, stream_ctx.saw_tool_start);
     }
@@ -1250,7 +1250,6 @@ const StepCancel = struct {
         // waits for the next turn (RULES.md D9), so the turn never goes on
         // without the prompt it gave back.
         const given_back = self.prompt_return.finalization.given_back;
-        _ = try self.finalization.carryEarly();
         if (steering_allowed and !given_back and try self.joinSteering(partial_assistant)) return .steered;
         if ((give_back or given_back) and self.prompt_return.giveBackWhole(self.job)) {
             try self.finalization.finish(.interrupted, null, null);
@@ -1355,7 +1354,7 @@ const StepCancel = struct {
     ) !ResendWait {
         // No tool call of the failed attempt runs, so the person's message
         // ends the wait at once, also after the attempt streamed one.
-        _ = try self.finalization.carryEarly();
+        if (try self.finalization.carryEarly() != null) partial_assistant.* = "";
         runtime_assistant_stream.endToolsPhase(stream_ctx);
         var steered = false;
         const can_yield = self.job.provider == .gateway and self.deps.mark_turn_yielded != null;
@@ -10632,7 +10631,7 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .reasoning_delta, .reasoning_started => ctx.stream.own_reply.partEnded(),
         .tool_input_delta, .tool_input_progress, .tool_started, .provider_tool_result => {
             if (ctx.stream.own_reply.cut) {
-                if (comptime experiment_build.early_start_built) if (ctx.early) |e| e.block();
+                if ((comptime experiment_build.early_start_built) and ctx.early != null) ctx.early.?.blocked = true;
                 // Keep steering and `.uncertain` provider-tool evidence even after hiding an
                 // imitated suffix so a later steer or stream cut cannot re-run or drop it (`RULES.md` D5).
                 switch (event) {
@@ -10663,7 +10662,7 @@ fn onProviderEvent(raw: *anyopaque, event: agent_stream_provider.Event) void {
         .tool_input_progress => |progress| runtime_assistant_stream.onStreamToolInputProgress(ctx.stream, progress.id, progress.arguments),
         .tool_started => |tool| {
             const blocks = runtime_assistant_stream.noteStreamToolStartForSteering(ctx.stream, tool.name, tool.provider_executed);
-            if (comptime experiment_build.early_start_built) if (tool.name.len > 0) if (ctx.early) |e| if (e.len > 0 and !std.mem.eql(u8, tool.id, e.calls[e.len - 1].id)) e.advance(e.len);
+            if (comptime experiment_build.early_start_built) if (tool.name.len > 0) if (ctx.early) |e| if (e.len > 0 and !e.hasId(tool.id)) e.advance(e.len);
             if (tool.name.len == 0 or
                 (tool.provider_executed == true and tool.id.len == 0) or
                 (tool.early_request and !ctx.stream.hooks.early_tool_request_notices))
@@ -15314,6 +15313,7 @@ const StepExitScope = struct {
         if (comptime experiment_build.early_start_built) if (self.early) |e| {
             defer self.finalization.early = null;
             _ = e.carry() catch |err| debug_trace.logf("agent", "early_close failed err={t}", .{err});
+            if (e.carried and self.finalization.outcome != .paused) settle_deferred_tool_starts(self.deps, self.stream_ctx.?, self.arena, self.turn_id, self.cancel_flag);
         };
         if (self.settled_vision_ids) |list| mem_utils.deinitList(self.arena, list);
         if (self.preparation_batch) |batch| batch.deinit(self.arena, self.arena);
@@ -15397,10 +15397,6 @@ const PendingCallScope = struct {
     observer_emitted: usize = 0,
     hook_replaced_bits: u64 = 0,
 
-    noinline fn initInto(out: *PendingCallScope, sc: *const StepCancel, exit: *const LoopExitScope, config: *const Config, stream: *runtime_assistant_stream.StreamChunkContext, step_batch: *runtime_tool_batch.StepBatchState, effective_calls: []const ToolCall, step_results_base: usize, adv_names: []const []const u8) void {
-        out.* = .{ .deps = sc.deps, .config = config, .arena = sc.arena, .provisional_statuses = &stream.provisional_statuses, .provisional_alloc = stream.alloc, .within_turn_suffix = sc.within_turn_suffix, .completed_tool_names = exit.completed_tool_names, .step_batch = step_batch, .failure_retry = exit.shell_execution_failure_retry, .effective_calls = effective_calls, .step_results_base = step_results_base, .max_tool_result_bytes = sc.job.agent_settings.max_tool_result_bytes, .turn_id = sc.turn_id, .advertised_dynamic_tool_names = adv_names, .step_ctx = sc.step_ctx };
-    }
-
     fn slotCall(self: *const PendingCallScope, slot: *const PendingCallSlot) ToolCall {
         return self.effective_calls[slot.call_index];
     }
@@ -15437,7 +15433,7 @@ const PendingCallScope = struct {
 
     noinline fn execAwait(self: *PendingCallScope, slot: *const PendingCallSlot, action: @FieldType(runtime_tool_contracts.AwaitCall, "action"), since_seq: u64, steer_immediate: bool) !ToolExecutionResult {
         const await_c: runtime_tool_contracts.AwaitCall = .{ .call = slot.pending, .action = action, .since_seq = since_seq };
-        return self.deps.executeToolCall(.{ .call_allocator = self.arena, .result_allocator = self.arena, .handoff_allocator = self.arena, .call = slot.execution_call, .authority = .ordinary, .root_user_intent_context = "", .current_turn_messages = &.{}, .session_grants = &.{}, .advertised_dynamic_tool_names = self.advertised_dynamic_tool_names, .agent_settings = .{}, .lifecycle_id = .{ .turn_id = self.turn_id, .step_id = self.step_ctx.step_id, .call_id = slot.execution_call.id }, .presentation_group_id = self.provisional_statuses.presentation_group_id, .trace_turn_id = self.step_ctx.turn_id, .trace_step_id = self.step_ctx.step_id, .has_trailing_ready_call = slot.has_trailing_ready_call, .steer_yield_immediate = steer_immediate, .await_call = &await_c });
+        return execToolBase(self.deps, self.arena, &slot.execution_call, &.ordinary, null, "", &.{}, &.{}, null, self.advertised_dynamic_tool_names, &.{}, self.turn_id, self.step_ctx, self.provisional_statuses.presentation_group_id, slot.has_trailing_ready_call, false, steer_immediate, &await_c);
     }
 
     fn findByHandle(self: *const PendingCallScope, handle_id: []const u8) ?usize {
@@ -15668,30 +15664,42 @@ const PendingCallScope = struct {
     }
 };
 
-noinline fn initToolExecRequest(out: *runtime_tool_contracts.ToolExecutionRequest, sc: *const StepCancel, call_alloc: Allocator, call: ToolCall, authority: command_admission.ToolExecutionAuthority, mode: types.PermissionMode, root_ctx: []const u8, grants: []const PermissionGrant, live: ?runtime_tool_contracts.LiveToolAuthority, adv_names: []const []const u8, group_id: @FieldType(runtime_tool_contracts.ToolExecutionRequest, "presentation_group_id"), has_trailing: bool, defer_wait: bool) void {
-    out.* = .{ .call_allocator = call_alloc, .result_allocator = sc.arena, .handoff_allocator = call_alloc, .call = call, .authority = authority, .permission_mode = mode, .root_user_intent_context = root_ctx, .current_turn_messages = sc.within_turn_suffix.items, .session_grants = grants, .live_authority = live, .advertised_dynamic_tool_names = adv_names, .agent_settings = sc.job.agent_settings, .lifecycle_id = .{ .turn_id = sc.turn_id, .step_id = sc.step_ctx.step_id, .call_id = call.id }, .presentation_group_id = group_id, .trace_turn_id = sc.step_ctx.turn_id, .trace_step_id = sc.step_ctx.step_id, .has_trailing_ready_call = has_trailing, .defer_wait = defer_wait };
+noinline fn execToolBase(deps: *const AgentRuntimeDeps, alloc: Allocator, call: *const ToolCall, authority: *const command_admission.ToolExecutionAuthority, mode: ?types.PermissionMode, root_ctx: []const u8, msgs: []const ChatMessage, grants: []const PermissionGrant, live: ?*const runtime_tool_contracts.LiveToolAuthority, adv_names: []const []const u8, settings: *const @FieldType(QueuedPrompt, "agent_settings"), turn_id: u64, step_ctx: TraceContext, group_id: @FieldType(runtime_tool_contracts.ToolExecutionRequest, "presentation_group_id"), has_trailing: bool, defer_wait: bool, steer_immediate: bool, await_call: ?*const runtime_tool_contracts.AwaitCall) !ToolExecutionResult {
+    return deps.executeToolCall(.{ .call_allocator = alloc, .result_allocator = alloc, .handoff_allocator = alloc, .call = call.*, .authority = authority.*, .permission_mode = mode, .root_user_intent_context = root_ctx, .current_turn_messages = msgs, .session_grants = grants, .live_authority = if (live) |l| l.* else null, .advertised_dynamic_tool_names = adv_names, .agent_settings = settings.*, .lifecycle_id = .{ .turn_id = turn_id, .step_id = step_ctx.step_id, .call_id = call.id }, .presentation_group_id = group_id, .trace_turn_id = step_ctx.turn_id, .trace_step_id = step_ctx.step_id, .has_trailing_ready_call = has_trailing, .defer_wait = defer_wait, .steer_yield_immediate = steer_immediate, .await_call = await_call });
+}
+
+noinline fn noteToolExecStart(deps: *const AgentRuntimeDeps, call: *const ToolCall, step_ctx: TraceContext) void {
+    debug_trace.eventf("tool", "before_tool_execution", step_ctx, "call_id={s} name={s}", .{ call.id, call.name });
+    debug_trace.eventf("tool", "execution_start", step_ctx, "call_id={s} name={s}", .{ call.id, call.name });
+    recordToolActivity(deps, call.*, .started, step_ctx);
 }
 
 const CarriedStreak = struct {
-    kind: @FieldType(@FieldType(runtime_request_recovery.RequestRecovery, "state"), "streak_kind"),
-    streak: u8,
-    attempt: u16,
-    first_failure_ms: ?u64,
+    state: @FieldType(runtime_request_recovery.RequestRecovery, "state"),
+    unreadable_replies: u8,
+    unnamed_os_errors: u8,
     malformed: usize,
+    repetition: RepetitionRetryState,
 
-    noinline fn restore(slot: *?CarriedStreak, rr: *runtime_request_recovery.RequestRecovery, malformed: *usize) void {
+    noinline fn restore(slot: *?CarriedStreak, rr: *runtime_request_recovery.RequestRecovery, malformed: *usize, repetition: *RepetitionRetryState) void {
         const s = slot.* orelse return;
         slot.* = null;
-        rr.state.streak_kind = s.kind;
-        rr.state.streak = s.streak;
-        rr.state.attempt = s.attempt;
-        rr.state.first_failure_ms = s.first_failure_ms;
+        rr.mutex.lockUncancelable(io_mod.getIo());
+        defer rr.mutex.unlock(io_mod.getIo());
+        const fast = rr.state.fast;
+        const switches = rr.state.fallback_switches;
+        rr.state = s.state;
+        rr.state.fast = fast;
+        rr.state.fallback_switches = switches;
+        rr.state.shown = 0;
+        rr.unreadable_replies = s.unreadable_replies;
+        rr.unnamed_os_errors = s.unnamed_os_errors;
         malformed.* = s.malformed;
+        repetition.* = s.repetition;
     }
 };
 
 const EarlyCalls = struct {
-    const max = PendingCallScope.max_pending;
     sc: *const StepCancel,
     exit: *const LoopExitScope,
     config: *const Config,
@@ -15702,8 +15710,8 @@ const EarlyCalls = struct {
     adv_tools: []const agent_stream_provider.DynamicFunctionTool,
     model: []const u8,
     unwrap: bool,
-    calls: [max]ToolCall = undefined,
-    slots: [max]*PendingCallSlot = undefined,
+    calls: [PendingCallScope.max_pending]ToolCall = undefined,
+    slots: [PendingCallScope.max_pending]*PendingCallSlot = undefined,
     len: usize = 0,
     started: usize = 0,
     saved_text_len: usize = 0,
@@ -15719,36 +15727,35 @@ const EarlyCalls = struct {
         pe.early = self;
     }
 
-    fn block(self: *EarlyCalls) void {
-        self.blocked = true;
+    fn hasId(self: *const EarlyCalls, id: []const u8) bool {
+        for (self.calls[0..self.len]) |c| if (std.mem.eql(u8, c.id, id)) return true;
+        return false;
     }
 
     noinline fn complete(self: *EarlyCalls, call: ToolCall) void {
-        if (self.blocked or self.len == max) return;
-        self.calls[self.len] = types.dupeToolCall(self.sc.arena, call) catch return self.block();
+        if (self.blocked or self.len == PendingCallScope.max_pending) return;
+        self.calls[self.len] = types.dupeToolCall(self.sc.arena, call) catch {
+            self.blocked = true;
+            return;
+        };
         self.len += 1;
         if (self.len >= 2) self.advance(self.len - 1);
     }
 
     noinline fn advance(self: *EarlyCalls, target: usize) void {
         while (!self.blocked and self.started < target) {
-            if (self.stream.own_reply.cut) return self.block();
-            if (!(self.start(self.started) catch |err| blk: {
+            if (self.stream.own_reply.cut or !(self.start(self.started) catch |err| blk: {
                 debug_trace.logf("agent", "early_start skipped err={t}", .{err});
                 break :blk false;
-            })) return self.block();
+            })) self.blocked = true;
         }
     }
 
     noinline fn start(self: *EarlyCalls, i: usize) !bool {
         const sc = self.sc;
         const cfg = self.config;
-        if (cfg.cancel_flag.load(.seq_cst) or self.pe.saved_running_search or !std.mem.eql(u8, self.calls[i].name, "shell")) return false;
-        if (sc.deps.tool_registry.lookup("shell")) |t| {
-            if (t.provider_executed) return false;
-        } else return false;
-        const norm = try normalize_terminal_request_tool_calls(sc.arena, sc.deps.tool_registry, self.unwrap, self.calls[i .. i + 1]);
-        const rep = try repair_builtin_tool_calls(sc.arena, sc.deps.tool_registry, self.unwrap, self.model, sc.step_ctx, cfg.workspace_root, cfg.access_scope, norm);
+        if (cfg.cancel_flag.load(.seq_cst) or self.pe.saved_running_search or self.stream.saw_provider_tool_start or !std.mem.eql(u8, self.calls[i].name, "shell") or (sc.deps.tool_registry.lookup("shell") orelse return false).provider_executed) return false;
+        const rep = try repair_builtin_tool_calls(sc.arena, sc.deps.tool_registry, self.unwrap, self.model, sc.step_ctx, cfg.workspace_root, cfg.access_scope, try normalize_terminal_request_tool_calls(sc.arena, sc.deps.tool_registry, self.unwrap, self.calls[i .. i + 1]));
         if (!try captured_command.isToolCall(sc.arena, "shell", rep[0].arguments_json)) return false;
         const exec_call = &self.calls[i];
         exec_call.arguments_json = rep[0].arguments_json;
@@ -15768,22 +15775,20 @@ const EarlyCalls = struct {
         const authority = outcome.execution_authority orelse return false;
         if (runtime_tool_presentation.commandPlacementFromAuthority(authority)) |p| exec_call.command_placement = p;
         exec_call.step_order = .{ .step_id = sc.step_ctx.step_id, .ordinal = @intCast(i) };
-        if (sc.deps.append_turn_piece != null) {
-            const text = self.stream.raw_text.items;
-            try saveRunningCalls(sc.deps, sc.finalization, sc.job, sc.within_turn_suffix.items, self.calls[i .. i + 1], if (text.len > self.saved_text_len) text else null);
-            self.saved_text_len = text.len;
-            try syncBefore(sc.deps, sc.step_ctx, .tools);
-        }
         const root_ctx = try buildToolExecutionRootUserContext(sc.arena, self.root_ctx, sc.within_turn_suffix.items, &.{});
         const slot = try sc.arena.create(PendingCallSlot);
+        if (sc.deps.append_turn_piece != null) {
+            try saveRunningCalls(sc.deps, sc.finalization, sc.job, sc.within_turn_suffix.items, self.calls[i .. i + 1], if (self.stream.raw_text.items.len > self.saved_text_len) self.stream.raw_text.items else null);
+            self.saved_text_len = self.stream.raw_text.items.len;
+            try syncBefore(sc.deps, sc.step_ctx, .tools);
+        }
         slot.* = .{ .call_index = i, .execution_call = exec_call.*, .status_started = try runtime_tool_presentation.startToolVisibleLifecycle(sc.deps, sc.arena, sc.turn_id, self.stream.provisional_statuses.presentation_group_id, exec_call.*, null, self.adv_names), .has_trailing_ready_call = true, .pending = undefined };
-        var req: runtime_tool_contracts.ToolExecutionRequest = undefined;
-        initToolExecRequest(&req, sc, sc.arena, exec_call.*, authority, mode, root_ctx, grants, if (live) |r| r.authority else null, self.adv_names, self.stream.provisional_statuses.presentation_group_id, true, true);
-        if (sc.deps.executeToolCall(req)) |result| {
+        noteToolExecStart(sc.deps, exec_call, sc.step_ctx);
+        if (execToolBase(sc.deps, sc.arena, exec_call, &authority, mode, root_ctx, sc.within_turn_suffix.items, grants, if (live) |*r| &r.authority else null, self.adv_names, &sc.job.agent_settings, sc.turn_id, sc.step_ctx, self.stream.provisional_statuses.presentation_group_id, true, true, false, null)) |result| {
             if (result.pending_call) |pending| slot.pending = pending else slot.finished = result;
         } else |err| {
-            if (err == error.OutOfMemory or err == error.TerminalHungUp) return err;
-            slot.finished = .{ .status = .failure, .model_output = try sc.deps.format_tool_execution_error(sc.deps.ctx, sc.arena, "shell", err) };
+            if (err == error.OutOfMemory or err == error.TerminalHungUp) self.blocked = true;
+            slot.finished = .{ .status = .failure, .model_output = sc.deps.format_tool_execution_error(sc.deps.ctx, sc.arena, "shell", err) catch "Tool execution failed." };
         }
         self.slots[i] = slot;
         self.started = i + 1;
@@ -15793,23 +15798,20 @@ const EarlyCalls = struct {
     }
 
     noinline fn carry(self: *EarlyCalls) !bool {
-        const n = self.started;
-        if (n == 0) return false;
+        if (self.started == 0) return false;
         const sc = self.sc;
         var batch: runtime_tool_batch.StepBatchState = .{};
-        var scope: PendingCallScope = undefined;
-        scope.initInto(sc, self.exit, self.config, self.stream, &batch, self.calls[0..n], sc.within_turn_suffix.items.len, self.adv_names);
+        var scope: PendingCallScope = .{ .deps = sc.deps, .config = self.config, .arena = sc.arena, .provisional_statuses = &self.stream.provisional_statuses, .provisional_alloc = self.stream.alloc, .within_turn_suffix = sc.within_turn_suffix, .completed_tool_names = self.exit.completed_tool_names, .step_batch = &batch, .failure_retry = self.exit.shell_execution_failure_retry, .effective_calls = self.calls[0..self.started], .step_results_base = sc.within_turn_suffix.items.len, .max_tool_result_bytes = sc.job.agent_settings.max_tool_result_bytes, .turn_id = sc.turn_id, .advertised_dynamic_tool_names = self.adv_names, .step_ctx = sc.step_ctx };
         defer scope.cancelAllAndJoin();
-        _ = self.handoff(&scope);
-        const text = self.stream.raw_text.items;
-        try runtime_tool_batch.appendAssistantToolCallStep(sc.arena, sc.within_turn_suffix, if (text.len > 0) try sc.arena.dupe(u8, text) else null, self.calls[0..n], null);
+        const n = self.handoff(&scope);
+        try runtime_tool_batch.appendAssistantToolCallStep(sc.arena, sc.within_turn_suffix, if (self.stream.raw_text.items.len > 0) try sc.arena.dupe(u8, self.stream.raw_text.items) else null, self.calls[0..n], null);
+        self.stream.raw_text.clearRetainingCapacity();
         scope.step_results_base = sc.within_turn_suffix.items.len;
         self.carried = true;
         self.exit.shell_execution_failure_retry.beginBatch();
         var steered = false;
         if (!self.config.cancel_flag.load(.seq_cst)) try scope.flushPendingCalls(.all, 0, &steered);
         if (scope.len > 0) _ = try scope.cancelAndPrepend(&.{});
-        settle_deferred_tool_starts(sc.deps, self.stream, sc.arena, sc.turn_id, self.config.cancel_flag);
         try runtime_tool_batch.drainPendingUserSuffix(sc.arena, &batch, sc.within_turn_suffix);
         self.markContinue();
         debug_trace.eventf("agent", "early_carried", .{}, "count={d}", .{n});
@@ -15817,26 +15819,29 @@ const EarlyCalls = struct {
     }
 
     fn markContinue(self: *EarlyCalls) void {
+        if (self.sc.within_turn_suffix.items.len > 0 and self.sc.within_turn_suffix.getLast().recovery_prompt) return;
         if (self.sc.resend.strategy.* != .reconcile_tool and self.sc.resend.tool_evidence.* != .uncertain) {
             self.sc.resend.strategy.* = .continue_after_confirmed_tool;
             self.sc.resend.tool_evidence.* = .none;
         }
     }
 
-    noinline fn carryForNextStep(self: *EarlyCalls, saved: *?CarriedStreak, rr: *const runtime_request_recovery.RequestRecovery, malformed: usize) !bool {
+    noinline fn carryForNextStep(self: *EarlyCalls, saved: *?CarriedStreak, rr: *runtime_request_recovery.RequestRecovery, malformed: usize, repetition: RepetitionRetryState) !bool {
         const did = (try self.carry()) or self.carried;
         self.carried = false;
         if (!did) return false;
+        settle_deferred_tool_starts(self.sc.deps, self.stream, self.sc.arena, self.sc.turn_id, self.config.cancel_flag);
         self.markContinue();
-        saved.* = .{ .kind = rr.state.streak_kind, .streak = rr.state.streak, .attempt = rr.state.attempt, .first_failure_ms = rr.state.first_failure_ms, .malformed = malformed };
+        rr.mutex.lockUncancelable(io_mod.getIo());
+        defer rr.mutex.unlock(io_mod.getIo());
+        if (rr.state.attempt > 0) saved.* = .{ .state = rr.state, .unreadable_replies = rr.unreadable_replies, .unnamed_os_errors = rr.unnamed_os_errors, .malformed = malformed, .repetition = repetition };
         return true;
     }
 
     noinline fn keptBy(self: *const EarlyCalls, effective: []const ToolCall, prepared: []const PreparedToolCall, deferred: []const bool) bool {
         if (self.started > effective.len) return false;
         for (self.calls[0..self.started], 0..) |call, i| {
-            const got = effective[i];
-            if (prepared[i] != .ready or deferred[i] or !std.mem.eql(u8, got.id, call.id) or !std.mem.eql(u8, got.name, call.name) or !std.mem.eql(u8, got.arguments_json, call.arguments_json)) return false;
+            if (prepared[i] != .ready or deferred[i] or !std.mem.eql(u8, effective[i].id, call.id) or !std.mem.eql(u8, effective[i].name, call.name) or !std.mem.eql(u8, effective[i].arguments_json, call.arguments_json)) return false;
         }
         return true;
     }
@@ -16615,7 +16620,7 @@ fn processQueuedPromptLoop(
         // The turn passed the crash-loop guard as it started, so this start
         // never stops for it.
         const first_send = try request_recovery.start(route_fast_mode, earlier_run.takeResume());
-        if (comptime experiment_build.early_start_built) CarriedStreak.restore(&carried_streak, &request_recovery, &malformed_tool_call_feedbacks);
+        if (comptime experiment_build.early_start_built) CarriedStreak.restore(&carried_streak, &request_recovery, &malformed_tool_call_feedbacks, &repetition_retry);
         if (first_send == null) {
             // The module asks before resending a resumed request. The turn
             // reaches the log now, with the question's record, so Esc ends
@@ -16666,7 +16671,6 @@ fn processQueuedPromptLoop(
         var attempt_arena_state = std.heap.ArenaAllocator.init(overlay_arena_state.child_allocator);
         defer mem_utils.deinit_arena_ref(&attempt_arena_state);
         attempt: while (true) {
-            if (comptime experiment_build.early_start_built) if (step_scope.early) |e| if (try e.carryForNextStep(&carried_streak, &request_recovery, malformed_tool_call_feedbacks)) continue :agent_steps_loop;
             preflight_refusal = .none;
             _ = attempt_arena_state.reset(.retain_capacity);
             const attempt_arena = attempt_arena_state.allocator();
@@ -16691,6 +16695,7 @@ fn processQueuedPromptLoop(
                 .interrupted => return,
             };
             sign_in_detail = null;
+            if ((comptime experiment_build.early_start_built) and step_scope.early != null and ((try step_scope.early.?.carry()) or step_scope.early.?.carried)) reset_stream_for_next_attempt = false;
             if (reset_stream_for_next_attempt) {
                 try stream_ctx.beginRecoveryAttempt();
                 reset_stream_for_next_attempt = false;
@@ -16775,6 +16780,7 @@ fn processQueuedPromptLoop(
                 // steering that joins there keeps none of the refused one's.
                 if (read_cancelled) continue :attempt;
             }
+            if (comptime experiment_build.early_start_built) if (step_scope.early) |e| if (try e.carryForNextStep(&carried_streak, &request_recovery, malformed_tool_call_feedbacks, repetition_retry)) continue :agent_steps_loop;
             gateway_model = job.model;
             // A resend without Fast keeps it off for the rest of this request.
             const attempt_fast_mode = route_fast_mode and !request_recovery.send.no_fast;
@@ -17905,8 +17911,8 @@ fn processQueuedPromptLoop(
                         if (provider_events.saved_running_search) step_saved_running_search = true;
                     }
                     if (stream_guard_abort) {
-                        _ = try finalization.carryEarly();
                         try stream_ctx.discardRepetitiveAttempt();
+                        _ = try finalization.carryEarly();
                         runtime_assistant_stream.endToolsPhase(&stream_ctx);
                         provider_events.saved_search_text_len = 0;
                         if (comptime !build_options.libfx) {
@@ -18038,6 +18044,7 @@ fn processQueuedPromptLoop(
                     }
                     try runtime_assistant_stream.flushAssistantStream(&stream_ctx);
                     try showPendingReplyNotices(deps, &stream_ctx, &reply_notices);
+                    _ = try finalization.carryEarly();
                     const failed_assistant_source = stream_ctx.interruption_source_or("");
                     if (stop_state.retained_candidate != null) {
                         try copyLatestStopPartial(
@@ -18046,7 +18053,6 @@ fn processQueuedPromptLoop(
                             failed_assistant_source,
                         );
                     }
-                    _ = try finalization.carryEarly();
                     if (!recovery_has_unexecuted_tool_start and
                         stream_ctx.saw_tool_start and
                         !stream_ctx.saw_provider_tool_start)
@@ -18753,6 +18759,7 @@ fn processQueuedPromptLoop(
             if (config.cancel_flag.load(.seq_cst)) {
                 // The reply came, so its own calls are the ones to settle.
                 try request_recovery.cancel();
+                const carried_early = try finalization.carryEarly() != null;
                 try finishPendingCancelledCalls(
                     deps,
                     &stream_ctx.provisional_statuses,
@@ -18774,7 +18781,7 @@ fn processQueuedPromptLoop(
                 // Esc on a request a model refused before it answered gives
                 // the prompt back in place of an interrupted turn.
                 switch (try step_cancel.endOrGiveBack(
-                    stream_ctx.interruption_source_or(attempt_completion.content orelse ""),
+                    if (carried_early) "" else stream_ctx.interruption_source_or(attempt_completion.content orelse ""),
                     .turn,
                     steering_joins_this_step or agent_steps.allowsStep(config.agent_step_limit, step + 1),
                     cancelled_model_rejection,
@@ -19150,6 +19157,7 @@ fn processQueuedPromptLoop(
                         break :retry;
                     }
                     try request_recovery.cancel();
+                    if (try finalization.carryEarly() != null) unjoined_partial = "";
                     try finishPendingCancelledCalls(
                         deps,
                         &stream_ctx.provisional_statuses,
@@ -19345,10 +19353,10 @@ fn processQueuedPromptLoop(
             content
         else
             "";
-        const partial_assistant = current_partial_assistant;
+        var partial_assistant = current_partial_assistant;
 
         if (streamFailure(stream_result)) |failure| {
-            _ = try finalization.carryEarly();
+            if (try finalization.carryEarly() != null) partial_assistant = "";
             // Every exit below returns normally, so the request reports its
             // end here rather than through the step's errdefer.
             request_recovery.endWithError();
@@ -19549,11 +19557,12 @@ fn processQueuedPromptLoop(
         imitated_replies = if (reply_imitated) imitated_replies + 1 else 0;
         if (reply_imitated) {
             const carried_early = try finalization.carryEarly() != null;
+            if (carried_early) partial_assistant = "";
             try stream_ctx.provisional_statuses.finishImitatedStarts(deps, stream_ctx.alloc, arena, turn_id);
             const step_left = agent_steps.allowsStep(config.agent_step_limit, step + 1);
             if (imitated_turn.decide(imitated_replies - 1, step_left) == .continue_turn) {
                 output_limit_cuts = 0;
-                if (!carried_early and std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) {
+                if (std.mem.trim(u8, partial_assistant, " \t\r\n").len > 0) {
                     try continued_answer.begin(arena, within_turn_suffix.items.len, partial_assistant);
                     try within_turn_suffix.append(arena, .{
                         .role = .assistant,
@@ -19568,28 +19577,28 @@ fn processQueuedPromptLoop(
         }
 
         if (disposition == .completed and completion.tool_calls.len > 0) {
+            if (tool_admission != .admitted) {
+                _ = try finalization.carryEarly();
+                if (tool_admission != .reject_malformed_provider_arguments) try stream_ctx.provisional_statuses.finishRejectedCompletions(deps, stream_ctx.alloc, arena, turn_id, completion.tool_calls, advertised_dynamic_tool_names);
+            }
             switch (tool_admission) {
                 .admitted => reportProviderExecutedUsage(deps, completion.tool_calls),
                 .reject_duplicate_identity => {
-                    try stream_ctx.provisional_statuses.finishRejectedCompletions(deps, arena, turn_id, completion.tool_calls, advertised_dynamic_tool_names);
                     debug_trace.eventf("agent", "authoritative_tool_admission_rejected", step_ctx, "failure=duplicate", .{});
                     finish_trace.finish("duplicate_tool_identity");
                     return error.MalformedAuthoritativeToolIdentity;
                 },
                 .reject_malformed_identity => |failure| {
-                    try stream_ctx.provisional_statuses.finishRejectedCompletions(deps, arena, turn_id, completion.tool_calls, advertised_dynamic_tool_names);
                     debug_trace.eventf("agent", "authoritative_tool_admission_rejected", step_ctx, "failure={s} provenance=fx_local", .{@tagName(failure)});
                     finish_trace.finish("malformed_tool_identity");
                     return error.MalformedAuthoritativeToolIdentity;
                 },
                 .reject_unstorable_identity => |failure| {
-                    try stream_ctx.provisional_statuses.finishRejectedCompletions(deps, arena, turn_id, completion.tool_calls, advertised_dynamic_tool_names);
                     debug_trace.eventf("agent", "authoritative_tool_admission_rejected", step_ctx, "field={s} failure={s}", .{ @tagName(failure.field), @tagName(failure.reason) });
                     finish_trace.finish("unstorable_tool_identity");
                     return error.MalformedAuthoritativeToolIdentity;
                 },
                 .reject_malformed_provider_result => |failure| {
-                    try stream_ctx.provisional_statuses.finishRejectedCompletions(deps, arena, turn_id, completion.tool_calls, advertised_dynamic_tool_names);
                     debug_trace.eventf("agent", "authoritative_tool_admission_rejected", step_ctx, "failure={s} provenance=provider_executed", .{@tagName(failure)});
                     finish_trace.finish("malformed_provider_result");
                     return error.MalformedProviderResultIdentity;
@@ -19822,7 +19831,7 @@ fn processQueuedPromptLoop(
                     // The cut calls' rows settle as calls that never ran, and
                     // the note follows the complete calls' results in the
                     // next request.
-                    try stream_ctx.provisional_statuses.finishRejectedCompletions(deps, arena, turn_id, calls.cut_listed, advertised_dynamic_tool_names);
+                    try stream_ctx.provisional_statuses.finishRejectedCompletions(deps, stream_ctx.alloc, arena, turn_id, calls.cut_listed, advertised_dynamic_tool_names);
                     try stream_ctx.provisional_statuses.finishCutStarts(deps, stream_ctx.alloc, arena, turn_id, completion.tool_calls);
                     try pending_context_notes.append(arena, .{ .role = .user, .content = note, .recovery_prompt = true });
                     provider_replay = try cutReplyReplay(deps, arena, provider_replay, calls.complete, true);
@@ -19830,7 +19839,7 @@ fn processQueuedPromptLoop(
                 },
                 .ask_smaller_steps, .continue_text, .act_now => {
                     const carried_early = try finalization.carryEarly() != null;
-                    try stream_ctx.provisional_statuses.finishRejectedCompletions(deps, arena, turn_id, completion.tool_calls, advertised_dynamic_tool_names);
+                    try stream_ctx.provisional_statuses.finishRejectedCompletions(deps, stream_ctx.alloc, arena, turn_id, completion.tool_calls, advertised_dynamic_tool_names);
                     try stream_ctx.provisional_statuses.finishCutStarts(deps, stream_ctx.alloc, arena, turn_id, completion.tool_calls);
                     if (action == .continue_text and !carried_early) try continued_answer.begin(arena, within_turn_suffix.items.len, partial_assistant);
                     // The model sees the text it wrote before the cut, so it
@@ -19954,7 +19963,7 @@ fn processQueuedPromptLoop(
         }
 
         if (completion.tool_calls.len == 0) {
-            if (comptime experiment_build.early_start_built) if (step_scope.early) |e| if (try e.carryForNextStep(&carried_streak, &request_recovery, malformed_tool_call_feedbacks)) continue :agent_steps_loop;
+            if ((comptime experiment_build.early_start_built) and !reply_imitated) if (step_scope.early) |e| if (try e.carryForNextStep(&carried_streak, &request_recovery, malformed_tool_call_feedbacks, repetition_retry)) continue :agent_steps_loop;
             // No tool runs here, also when the provider ran one, so a steer
             // during the Stop hooks below asks the turn to stop at once, as
             // after any reply.
@@ -20668,7 +20677,7 @@ fn processQueuedPromptLoop(
                 );
             };
         }
-        if (comptime experiment_build.early_start_built) if (step_scope.early) |e| if (!e.keptBy(effective_tool_calls, prepared_tool_calls, context_deferred_calls) and try e.carryForNextStep(&carried_streak, &request_recovery, malformed_tool_call_feedbacks)) continue :agent_steps_loop;
+        if (comptime experiment_build.early_start_built) if (step_scope.early) |e| if (!e.keptBy(effective_tool_calls, prepared_tool_calls, context_deferred_calls) and try e.carryForNextStep(&carried_streak, &request_recovery, malformed_tool_call_feedbacks, repetition_retry)) continue :agent_steps_loop;
         try runtime_tool_batch.appendAssistantToolCallStep(
             arena,
             &within_turn_suffix,
@@ -20731,8 +20740,7 @@ fn processQueuedPromptLoop(
         const step_results_base = within_turn_suffix.items.len;
         var parallel_skip_until: usize = 0;
         var steering_yielded = false;
-        var pending_scope: PendingCallScope = undefined;
-        pending_scope.initInto(&step_cancel, &outer_scope.exit, &config, &stream_ctx, &step_batch, effective_tool_calls, step_results_base, advertised_dynamic_tool_names);
+        var pending_scope: PendingCallScope = .{ .deps = deps, .config = &config, .arena = arena, .provisional_statuses = &stream_ctx.provisional_statuses, .provisional_alloc = stream_ctx.alloc, .within_turn_suffix = &within_turn_suffix, .completed_tool_names = &completed_tool_names, .step_batch = &step_batch, .failure_retry = &shell_execution_failure_retry, .effective_calls = effective_tool_calls, .step_results_base = step_results_base, .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes, .turn_id = turn_id, .advertised_dynamic_tool_names = advertised_dynamic_tool_names, .step_ctx = step_ctx };
         defer pending_scope.cancelAllAndJoin();
         parallel_skip_until = if (comptime experiment_build.early_start_built) (if (step_scope.early) |e| e.handoff(&pending_scope) else 0) else 0;
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
@@ -21213,21 +21221,7 @@ fn processQueuedPromptLoop(
                         return;
                     }
                     for (executable_calls.items) |executable_call| {
-                        debug_trace.eventf(
-                            "tool",
-                            "before_tool_execution",
-                            step_ctx,
-                            "call_id={s} name={s}",
-                            .{ executable_call.id, executable_call.name },
-                        );
-                        debug_trace.eventf(
-                            "tool",
-                            "execution_start",
-                            step_ctx,
-                            "call_id={s} name={s}",
-                            .{ executable_call.id, executable_call.name },
-                        );
-                        recordToolActivity(deps, executable_call, .started, step_ctx);
+                        noteToolExecStart(deps, &executable_call, step_ctx);
                     }
                     if (!has_ask_read_only) parallel_scope.beginGroup(parallel_group.kind, executable_calls.items.len, step_ctx);
                     const parallel_execution_root_user_context = try buildToolExecutionRootUserContext(
@@ -22558,9 +22552,7 @@ fn processQueuedPromptLoop(
             }
 
             if (pending_scope.len > 0 and try pending_scope.syncForCall(call_allocator, execution_call, true, &steering_yielded, finalization, &job, partial_assistant, &interrupted_persisted, stop_state, &finish_trace, effective_tool_calls[tool_call_index..])) return;
-            debug_trace.eventf("tool", "before_tool_execution", step_ctx, "call_id={s} name={s}", .{ tool_call.id, tool_call.name });
-            debug_trace.eventf("tool", "execution_start", step_ctx, "call_id={s} name={s}", .{ tool_call.id, tool_call.name });
-            recordToolActivity(deps, tool_call, .started, step_ctx);
+            noteToolExecStart(deps, &tool_call, step_ctx);
             const execution_lifecycle_id = types.ToolLifecycleId{ .turn_id = turn_id, .step_id = step_ctx.step_id, .call_id = execution_call.id };
             const execution_is_command = runtime_tool_presentation.activityKindForCall(deps.tool_registry, tool_call) == .command;
             const expected_mcp_binding = for (advertised_dynamic_tools) |tool| {
@@ -22574,25 +22566,43 @@ fn processQueuedPromptLoop(
                 deps.tool_registry.lookup(execution_call.name) == null)
             blk: {
                 break :blk try unavailableMcpExecutionResult(arena, execution_call.name, execution_call.mcp_tool);
-            } else req_blk: {
-                var req: runtime_tool_contracts.ToolExecutionRequest = undefined;
-                initToolExecRequest(&req, &step_cancel, call_allocator, execution_call, execution_authority, action_permission_mode, tool_execution_root_user_context, execution_grants, if (live_authority) |resolved| resolved.authority else null, advertised_dynamic_tool_names, stream_ctx.provisional_statuses.presentation_group_id, has_trailing, defer_wait);
-                req.skill_locations = if (skills.catalog) |catalog| &catalog.locations else null;
-                req.credential = activeCredentialLease(active_api_key, &job);
-                req.root_user_evidence_complete = true;
-                req.authorized_image_catalog = job.authorized_image_catalog;
-                req.toolbox_behind = config.toolbox_behind;
-                req.toolbox_mcp_servers = config.toolbox_mcp_servers;
-                req.expected_mcp_runtime_generation = expected_mcp_runtime_generation;
-                req.expected_mcp_binding = expected_mcp_binding;
-                req.classification_complete = if (preparation_batch.preparations[tool_call_index]) |preparation| switch (preparation) {
-                    .candidate => |candidate| preparedCandidateClassificationComplete(candidate),
-                    .terminal => false,
-                } else false;
-                req.steer_yield_immediate = steering_yielded;
-                req.expected_read_identity = permission_result.expected_read_identity;
-                break :req_blk deps.executeToolCall(req);
-            } catch |err| blk: {
+            } else deps.executeToolCall(.{
+                .skill_locations = if (skills.catalog) |catalog| &catalog.locations else null,
+                .call_allocator = call_allocator,
+                .result_allocator = arena,
+                .handoff_allocator = call_allocator,
+                .call = execution_call,
+                .authority = execution_authority,
+                .credential = activeCredentialLease(active_api_key, &job),
+                .permission_mode = action_permission_mode,
+                .root_user_intent_context = tool_execution_root_user_context,
+                .root_user_evidence_complete = true,
+                .authorized_image_catalog = job.authorized_image_catalog,
+                .current_turn_messages = within_turn_suffix.items,
+                .session_grants = execution_grants,
+                .live_authority = if (live_authority) |resolved| resolved.authority else null,
+                .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
+                .agent_settings = job.agent_settings,
+                .toolbox_behind = config.toolbox_behind,
+                .toolbox_mcp_servers = config.toolbox_mcp_servers,
+                .expected_mcp_runtime_generation = expected_mcp_runtime_generation,
+                .expected_mcp_binding = expected_mcp_binding,
+                .classification_complete = if (preparation_batch.preparations[tool_call_index]) |preparation|
+                    switch (preparation) {
+                        .candidate => |candidate| preparedCandidateClassificationComplete(candidate),
+                        .terminal => false,
+                    }
+                else
+                    false,
+                .lifecycle_id = execution_lifecycle_id,
+                .presentation_group_id = stream_ctx.provisional_statuses.presentation_group_id,
+                .trace_turn_id = step_ctx.turn_id,
+                .trace_step_id = step_ctx.step_id,
+                .has_trailing_ready_call = has_trailing,
+                .defer_wait = defer_wait,
+                .steer_yield_immediate = steering_yielded,
+                .expected_read_identity = permission_result.expected_read_identity,
+            }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
                 if (err == error.TerminalHungUp) return error.TerminalHungUp;
                 if (err == error.Cancelled and try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) {

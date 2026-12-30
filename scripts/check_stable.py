@@ -35,6 +35,7 @@ MARKERS = (
     b"\n\nsimple",
     b"event=offered session=",
     b"Record the repository's state at each turn's start",
+    b"earlier started calls were kept above",
 )
 
 

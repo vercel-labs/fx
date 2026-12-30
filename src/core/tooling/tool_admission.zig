@@ -2713,9 +2713,7 @@ fn readFilePathArgForSuggestion(arena: Allocator, call: ToolCall) Allocator.Erro
 
 fn requestPermissionOutcomeResolved(input: Input, arena: Allocator, call: ToolCall, permission_mode: PermissionMode, local_grants: []const PermissionGrant, prior: ?RevalidatedApproval, dynamic_availability: ?tool_mcp_runtime.ToolAvailability, lookup_why: ?[]const u8) !command_admission.PermissionOutcome {
     var eff = input;
-    if (comptime experiment_build.early_start_built) if (input.permission_review_turn) |rt| if (rt.no_prompt_or_review) {
-        eff.permission_prompter = null;
-    };
+    if ((comptime experiment_build.early_start_built) and input.permission_review_turn != null and input.permission_review_turn.?.no_prompt_or_review) eff.permission_prompter = null;
     var expected_read_identity: ?*const file_mutation_contract.FileIdentity = null;
     var outcome = try requestPermissionOutcomeResolvedInner(eff, arena, call, permission_mode, local_grants, prior, dynamic_availability, lookup_why, &expected_read_identity);
     if (!outcome.decision.isDenied() and outcome.tool_failure == null) outcome.expected_read_identity = expected_read_identity;

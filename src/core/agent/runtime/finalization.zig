@@ -481,10 +481,6 @@ pub const TurnFinalizationGuard = struct {
         return if (self.early) |e| try e.carry(e.ctx) else null;
     }
 
-    pub inline fn hasEarlyCalls(self: *const TurnFinalizationGuard) bool {
-        return if (comptime experiment_build.early_start_built) self.early != null else false;
-    }
-
     pub fn finish(
         self: *TurnFinalizationGuard,
         outcome: types.TurnPresentationOutcome,

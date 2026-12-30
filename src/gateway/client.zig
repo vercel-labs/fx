@@ -7045,6 +7045,7 @@ const SseStreamScope = struct {
     streamed_tool_inputs_live: bool = false,
     tool_accumulators: std.ArrayList(SseToolCallAccumulator) = .empty,
     tool_accumulators_live: bool = false,
+    early_local_blocked: bool = false,
     finish_resolved_provider: ?[]const u8 = null,
     finish_routed_model: ?[]const u8 = null,
     generation_id: ?[]u8 = null,
@@ -7588,7 +7589,7 @@ fn consumeSseStreamBounded(
             if (comptime experiment_build.early_start_built) if (on_provider_tool_result) |callback| {
                 const done = &scope.tool_accumulators.items[scope.tool_accumulators.items.len - 1];
                 const trimmed = std.mem.trimStart(u8, done.arguments.items, " \t\r\n");
-                if (done.provenance == .fx_local and done.final_identity == .valid and done.argument_integrity == .valid and !duplicate_final_id and provider_result_identity_failure == null and final_name_compatible and done.name.items.len > 0 and trimmed.len > 0 and trimmed[0] == '{' and (if (scope.call_ids) |*ids| !ids.reply.sent_again.contains(done.id.items) else true) and try replyAdmittedSoFar(alloc, scope.tool_accumulators.items)) callback(callback_ctx, done.borrowedCall());
+                if (!scope.early_local_blocked and done.provenance == .fx_local and done.final_identity == .valid and done.argument_integrity == .valid and !duplicate_final_id and provider_result_identity_failure == null and final_name_compatible and done.name.items.len > 0 and trimmed.len > 0 and trimmed[0] == '{' and (if (scope.call_ids) |*ids| !ids.reply.sent_again.contains(done.id.items) else true) and try replyAdmittedSoFar(alloc, scope.tool_accumulators.items)) callback(callback_ctx, done.borrowedCall()) else scope.early_local_blocked = true;
             };
             if (stream_index) |index| {
                 scope.streamed_tool_inputs.items[index].state = .finalized;

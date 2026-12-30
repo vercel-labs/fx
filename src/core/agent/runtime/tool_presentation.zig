@@ -545,8 +545,9 @@ pub const ProvisionalToolStatuses = struct {
     }
 
     pub fn finishRejectedCompletions(
-        self: *const ProvisionalToolStatuses,
+        self: *ProvisionalToolStatuses,
         hooks: *const AgentRuntimeDeps,
+        alloc: Allocator,
         arena: Allocator,
         turn_id: u64,
         calls: []const ToolCall,
@@ -554,16 +555,7 @@ pub const ProvisionalToolStatuses = struct {
     ) !void {
         for (calls) |call| {
             if (!self.has(call.id)) continue;
-            try finishDeniedToolStatus(
-                hooks,
-                arena,
-                turn_id,
-                self.withStepId(call),
-                true,
-                null,
-                "Failed",
-                advertised_dynamic_tool_names,
-            );
+            _ = try self.finishDeniedCall(hooks, alloc, arena, turn_id, call, true, null, "Failed", advertised_dynamic_tool_names);
         }
     }
 
@@ -3980,12 +3972,12 @@ test "rejected completion ignores a tracked provisional id when final id is untr
         .name = "read_file",
         .arguments_json = "{}",
     }};
-    try statuses.finishRejectedCompletions(&hooks, arena, 1, &calls, &.{});
+    try statuses.finishRejectedCompletions(&hooks, alloc, arena, 1, &calls, &.{});
 
     try std.testing.expectEqual(@as(usize, 0), capture.events.items.len);
 
     _ = try statuses.recordTracked(alloc, "final_read", "", null);
-    try statuses.finishRejectedCompletions(&hooks, arena, 1, &calls, &.{});
+    try statuses.finishRejectedCompletions(&hooks, alloc, arena, 1, &calls, &.{});
     try std.testing.expectEqual(@as(usize, 1), capture.events.items.len);
     switch (capture.events.items[0]) {
         .terminal => |terminal| try std.testing.expectEqualStrings("final_read", terminal.id.call_id),

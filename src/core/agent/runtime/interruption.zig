@@ -227,7 +227,7 @@ fn persistInterruptedTurnWithPresentation(
     hooks: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     job: *const QueuedPrompt,
-    partial_assistant: ?[]const u8,
+    given_partial_assistant: ?[]const u8,
     given_active_call: ?ToolCall,
     completed_tool_names: [][]u8,
     persisted: *bool,
@@ -242,6 +242,7 @@ fn persistInterruptedTurnWithPresentation(
 ) !void {
     if (persisted.*) return;
     const carried = try finalization.carryEarly();
+    const partial_assistant = if (carried != null) null else given_partial_assistant;
     const current_turn_messages = carried orelse given_turn_messages;
     const active_tool_call: ?ToolCall = if (given_active_call) |call| (if (carried != null and runtime_execution_memory.hasToolResultForCall(current_turn_messages, call.id)) null else call) else null;
 
@@ -411,9 +412,10 @@ pub fn persistFailedTurnOnce(
 ) !void {
     if (persisted.*) return;
 
+    const carried = try finalization.carryEarly();
     const full_execution = try runtime_execution_memory.buildInterruptedExecutionMemory(
         std.heap.c_allocator,
-        (try finalization.carryEarly()) orelse current_turn_messages,
+        carried orelse current_turn_messages,
         null,
     );
     defer types.freeExecutionMemory(std.heap.c_allocator, full_execution);
@@ -421,7 +423,7 @@ pub fn persistFailedTurnOnce(
         hooks,
         finalization,
         job,
-        partial_assistant,
+        if (carried != null) "" else partial_assistant,
         persisted,
         trace_ctx,
         full_execution,

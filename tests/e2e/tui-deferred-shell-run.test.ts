@@ -9,6 +9,7 @@ import {
   releaseGates, runAsk, saveScreen, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, verifyTraceOverlap, isSubagentReq, type Fixture, type Gateway,
 } from "./deferred-shell-helpers";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
+import { imitatedMessage } from "./fixtures/imitated-turn";
 import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 import { processAlive } from "./process-alive";
 import { waitForRootTurnCommitted } from "./saved-sessions";
@@ -992,6 +993,7 @@ const EARLY_IS_DEV = EARLY_BUILD_CHANNEL === "dev";
 
 type EarlySseWriter = {
   send: (event: object) => void;
+  sendRaw: (chunk: string) => void;
   close: () => void;
   abort: (err?: unknown) => void;
 };
@@ -1011,6 +1013,10 @@ function streamedSse(drive: (w: EarlySseWriter) => Promise<void> | void): Respon
           send(event) {
             if (closed) return;
             try { controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)); } catch { closed = true; stopKeepAlive(); }
+          },
+          sendRaw(chunk) {
+            if (closed) return;
+            try { controller.enqueue(encoder.encode(chunk)); } catch { closed = true; stopKeepAlive(); }
           },
           close() {
             if (closed) return;
@@ -1409,6 +1415,7 @@ describe.skipIf(!EARLY_IS_DEV)("[dev-experiment:early_start] early tool start v1
       const diag = `code=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 30)}`;
       expect(startedBeforeFinish, `ask mode without allow rule must not start early\n${diag}`).toBe(false);
       expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(0);
+      expect(readCount(f, "c0"), diag).toBe(0);
     } finally {
       gw.stop();
       cleanupFixture(f);
@@ -1653,6 +1660,155 @@ describe.skipIf(!EARLY_IS_DEV)("[dev-experiment:early_start] early tool start v1
         try { proc.kill("SIGKILL"); } catch {}
         await proc.exited;
       }
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("skipped call 0 with array input blocks call 1 from starting early", async () => {
+    const f = createEarlyFixture("b1-array-skip");
+    writeFileSync(join(f.workspace, "note.txt"), "NOTE\n");
+    const c1Started = join(f.markers, "c1.started");
+    const c1Cmd = earlyGatedCmd(f, "c1", "c1.go", "ES_B1_C1");
+    const chatReqs: string[] = [];
+    let startedBeforeFinish = false;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      chatReqs.push(raw);
+      if (chatReqs.length === 1) {
+        return streamedSse(async (w) => {
+          w.send({ type: "tool-call", toolCallId: "es_b1_0", toolName: "shell", input: ["not-an-object"] });
+          sendStreamedToolCall(w, "es_b1_1", "shell", spacedJson({ action: "run", command: c1Cmd, yield_time_ms: 30_000 }));
+          w.send({ type: "tool-input-start", id: "es_b1_2", toolName: "read_file" });
+          startedBeforeFinish = await waitForCondition(() => existsSync(c1Started), EARLY_NEG_POLL_MS, 10);
+          w.send({ type: "tool-call", toolCallId: "es_b1_2", toolName: "read_file", input: { path: "note.txt" } });
+          w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+          releaseGates(f);
+        });
+      }
+      return fakeGatewayFinalText("ES_B1_DONE");
+    });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--yolo", "Run after array call."], f, gw, { FX_PERMISSION_MODE: "full-access" });
+      const diag = `code=${res.code} reqs=${chatReqs.length} stderr=${res.stderr}\n${traceTail(f.tracePath, 40)}`;
+      expect(startedBeforeFinish, `call 1 must not start early after skipped array-input call 0\n${diag}`).toBe(false);
+      expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(0);
+      if (chatReqs.length >= 2) {
+        expect(assistantToolCalls(chatReqs[1]!).map((c) => c.toolCallId), diag).toContain("es_b1_0");
+      }
+    } finally {
+      releaseGates(f);
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("three consecutive imitated replies carrying an early call end at the cap", async () => {
+    const f = createEarlyFixture("b3-imitated-cap");
+    const chatReqs: string[] = [];
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      const n = chatReqs.length + 1;
+      chatReqs.push(raw);
+      return streamedSse(async (w) => {
+        const cmd = earlyFastCmd(f, `im${n}`, `ES_IM_${n}`);
+        sendStreamedToolCall(w, `es_im_${n}`, "shell", spacedJson({ action: "run", command: cmd, yield_time_ms: 30_000 }));
+        w.send({ type: "tool-input-start", id: `es_im_next_${n}`, toolName: "read_file" });
+        await waitForCondition(() => existsSync(join(f.markers, `im${n}.started`)), EARLY_WAIT_MS, 10);
+        w.send({ type: "text-delta", id: `t_${n}`, delta: `\n\n${imitatedMessage("monitor")}` });
+        w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+      });
+    });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--yolo", "Stop on imitated cap."], f, gw, {
+        FX_PERMISSION_MODE: "full-access",
+        FX_MAX_AGENT_STEPS: "6",
+      });
+      const diag = `code=${res.code} reqs=${chatReqs.length} stderr=${res.stderr}\n${traceTail(f.tracePath, 40)}`;
+      expect(chatReqs.length, diag).toBeGreaterThanOrEqual(1);
+      expect(chatReqs.length, `expected imitated reply cap to stop turn at <= 3 requests\n${diag}`).toBeLessThanOrEqual(3);
+      for (let i = 1; i <= chatReqs.length; i += 1) {
+        expect(readCount(f, `im${i}`), diag).toBe(1);
+      }
+    } finally {
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("rejected batch after early start emits no empty tool_start or duplicate tool_end", async () => {
+    const f = createEarlyFixture("b4-dup-stream");
+    const c0Started = join(f.markers, "c0.started");
+    const c0End = join(f.markers, "c0.end");
+    const c0Cmd = earlyFastCmd(f, "c0", "ES_DUP_OK");
+    let startedBeforeFinish = false;
+    let reqs = 0;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      reqs += 1;
+      if (reqs > 1) return fakeGatewayFinalText("ES_DUP_DONE");
+      return streamedSse(async (w) => {
+        sendStreamedToolCall(w, "es_dup", "shell", spacedJson({ action: "run", command: c0Cmd, yield_time_ms: 30_000 }));
+        w.send({ type: "tool-input-start", id: "es_dup_trig", toolName: "read_file" });
+        startedBeforeFinish = await waitForCondition(() => existsSync(c0Started), EARLY_WAIT_MS, 10);
+        await waitForCondition(() => existsSync(c0End), EARLY_WAIT_MS, 10);
+        w.send({ type: "tool-call", toolCallId: "es_dup_trig", toolName: "read_file", input: { path: "x" } });
+        w.send({ type: "tool-call", toolCallId: "es_bad", toolName: "", input: {} });
+        w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+      });
+    });
+
+    try {
+      const res = await runEarlyAsk(["--stream-events", "--yolo", "Run rejected batch."], f, gw, {
+        FX_PERMISSION_MODE: "full-access",
+        FX_MAX_AGENT_STEPS: "2",
+      });
+      const events = res.stdout.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+      const diag = `code=${res.code} reqs=${reqs} events=${JSON.stringify(events)} stderr=${res.stderr}\n${traceTail(f.tracePath, 40)}`;
+      expect(startedBeforeFinish, diag).toBe(true);
+      expect(events.some((e) => e.type === "tool_start" && e.name === ""), diag).toBe(false);
+      expect(events.filter((e) => e.type === "tool_end" && e.call_id === "es_dup").length, diag).toBe(1);
+      expect(events.filter((e) => e.type === "tool_end" && e.call_id === "es_dup_trig").length, diag).toBe(1);
+      expect(readCount(f, "c0"), diag).toBe(1);
+    } finally {
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("repeated unreadable replies after early start stop at the cap", async () => {
+    const f = createEarlyFixture("m4-unreadable-cap");
+    const chatReqs: string[] = [];
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      const n = chatReqs.length + 1;
+      chatReqs.push(raw);
+      return streamedSse(async (w) => {
+        const cmd = earlyFastCmd(f, `ur${n}`, `ES_UR_${n}`);
+        sendStreamedToolCall(w, `es_ur_${n}`, "shell", spacedJson({ action: "run", command: cmd, yield_time_ms: 30_000 }));
+        w.send({ type: "tool-input-start", id: `es_ur_next_${n}`, toolName: "read_file" });
+        await waitForCondition(() => existsSync(join(f.markers, `ur${n}.started`)), EARLY_WAIT_MS, 10);
+        w.sendRaw("data: {not-json\n\n");
+      });
+    });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--yolo", "Stop on unreadable cap."], f, gw, {
+        FX_PERMISSION_MODE: "full-access",
+        FX_MAX_AGENT_STEPS: "6",
+        FX_TRACE_SCOPES: `${EARLY_TRACE_SCOPES},gateway,recovery`,
+      });
+      const diag = `code=${res.code} reqs=${chatReqs.length} stderr=${res.stderr}\n${traceTail(f.tracePath, 40)}`;
+      expect(res.code, diag).not.toBe(0);
+      expect(chatReqs.length, `expected unreadable reply cap to stop turn at <= 4 requests\n${diag}`).toBeLessThanOrEqual(4);
+      expect(chatReqs.length, diag).toBeGreaterThanOrEqual(3);
+    } finally {
       gw.stop();
       cleanupFixture(f);
     }
