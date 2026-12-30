@@ -90,8 +90,9 @@ export function normalizeObserve(options) {
 
 export async function answerPermission(params, sessionId, turn, isCurrent, onPermission, emit, sendResult) {
   if (!isCurrent(turn) || typeof sessionId !== "string" || params?.sessionId !== sessionId) return;
+  const hasHandler = typeof onPermission === "function";
   let snapshot = null;
-  if (typeof onPermission === "function") {
+  if (hasHandler) {
     const toolCall = params?.toolCall;
     try {
       snapshot = {
@@ -105,14 +106,8 @@ export async function answerPermission(params, sessionId, turn, isCurrent, onPer
   }
   emit("permission.request", { request: params });
   if (!isCurrent(turn)) return;
-  if (typeof onPermission !== "function") {
-    emit("permission.resolve", { optionId: null });
-    if (!isCurrent(turn)) return;
-    sendResult?.({ outcome: { outcome: "cancelled" } });
-    return "deny";
-  }
-  let decision = "deny";
-  if (snapshot !== null) {
+  let decision = hasHandler ? "deny" : null;
+  if (hasHandler && snapshot !== null) {
     const controller = new AbortController();
     turn.toolControllers.add(controller);
     let onAbort;
@@ -132,8 +127,8 @@ export async function answerPermission(params, sessionId, turn, isCurrent, onPer
   }
   emit("permission.resolve", { optionId: decision });
   if (!isCurrent(turn)) return;
-  sendResult?.({ outcome: { outcome: "selected", optionId: decision === "allow_once" ? "allow_once" : "reject_once" } });
-  return decision;
+  sendResult?.({ outcome: hasHandler ? { outcome: "selected", optionId: decision === "allow_once" ? "allow_once" : "reject_once" } : { outcome: "cancelled" } });
+  return decision ?? "deny";
 }
 
 export function askPermission(answerer, isAborted, readText, pendingSet) {
@@ -142,16 +137,10 @@ export function askPermission(answerer, isAborted, readText, pendingSet) {
   let params;
   try { params = JSON.parse(readText()); } catch { return 0; }
   return new Promise((resolve) => {
-    let done = false;
-    const finish = (code) => {
-      if (done) return;
-      done = true;
-      pendingSet.delete(entry);
-      resolve(code);
-    };
+    const finish = (code) => { if (pendingSet.delete(entry)) resolve(code); };
     const entry = { abort() { finish(-1); } };
     pendingSet.add(entry);
-    Promise.resolve().then(() => (done || isAborted() ? undefined : answerer(params))).then(
+    Promise.resolve().then(() => (pendingSet.has(entry) && !isAborted() ? answerer(params) : undefined)).then(
       (decision) => finish(isAborted() || decision === undefined ? -1 : decision === "allow_once" ? 1 : 0),
       () => finish(0),
     );

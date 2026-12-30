@@ -1821,7 +1821,7 @@ const TestHostPermissionAsk = struct {
     }
 };
 
-fn initTestHostPermissionState(alloc: Allocator, tools_json: []const u8) !server.ServerState {
+fn testInitHostPermissionState(alloc: Allocator, tools_json: []const u8) !server.ServerState {
     const host_tool_runtime = @import("../core/tooling/host_tool_runtime.zig");
     var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
     errdefer state.deinit();
@@ -1835,7 +1835,7 @@ test "ACP permission request for host tools preserves name, coerces rawInput, om
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
-    var state = try initTestHostPermissionState(alloc, "[{\"name\":\"exa_search\",\"description\":\"Search\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}}]");
+    var state = try testInitHostPermissionState(alloc, "[{\"name\":\"exa_search\",\"description\":\"Search\",\"inputSchema\":{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\"}}}}]");
     defer state.deinit();
     var writer: TestHostPermissionWriter = .{ .state = &state, .alloc = alloc, .capture_params = true };
     state.writer = jsonrpc.Writer.initCallback(&writer, TestHostPermissionWriter.onFrame);
@@ -1873,7 +1873,7 @@ test "ACP host_permission_ask handles allow, deny, cancel, and pre-cancelled tur
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const alloc = arena_state.allocator();
-    var state = try initTestHostPermissionState(alloc, "[{\"name\":\"lookup\",\"description\":\"Lookup\",\"inputSchema\":{\"type\":\"object\"}}]");
+    var state = try testInitHostPermissionState(alloc, "[{\"name\":\"lookup\",\"description\":\"Lookup\",\"inputSchema\":{\"type\":\"object\"}}]");
     defer state.deinit();
     TestHostPermissionAsk.reset();
     defer TestHostPermissionAsk.reset();
@@ -1931,7 +1931,7 @@ test "ACP host tool permission fencing holds across seeded random outcomes and c
         var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
         defer arena_state.deinit();
         const alloc = arena_state.allocator();
-        var state = try initTestHostPermissionState(alloc, "[{\"name\":\"lookup\",\"description\":\"Lookup\",\"inputSchema\":{\"type\":\"object\"}}]");
+        var state = try testInitHostPermissionState(alloc, "[{\"name\":\"lookup\",\"description\":\"Lookup\",\"inputSchema\":{\"type\":\"object\"}}]");
         defer state.deinit();
         var writer: TestHostPermissionWriter = .{ .state = &state, .alloc = alloc };
         state.writer = jsonrpc.Writer.initCallback(&writer, TestHostPermissionWriter.onFrame);
@@ -5523,85 +5523,6 @@ fn retainAcpBridgeGrant(raw: *anyopaque, tool_name: []const u8, target_path: []c
     return retainAcpGrant(@ptrCast(asker.ctx), tool_name, target_path, shell_epoch);
 }
 
-fn isHostTool(state: *const server.ServerState, name: []const u8) bool {
-    const tool = state.host_tools.toolSet().registry.lookup(name) orelse return false;
-    return tool.executor_kind == .host and !tool.provider_executed;
-}
-
-fn finishDeniedHostToolCard(
-    ctx: *AcpContext,
-    tool_call_id: []const u8,
-    is_host_tool: bool,
-    decision: types.ToolPermissionDecision,
-) void {
-    if (is_host_tool and decision.isDenied() and !server.outboundClosedOrCancelled(ctx.state)) {
-        ctx.sendToolCallError(tool_call_id, "Permission denied") catch |err|
-            debug_trace.logf("acp", "host tool approval card not failed call_id={s} err={t}", .{ tool_call_id, err });
-    }
-}
-
-fn writePermissionRequestParams(
-    writer: *std.Io.Writer,
-    ctx: *AcpContext,
-    request: permission_request.PermissionRequest,
-    call: ToolCall,
-    tool_call_id: []const u8,
-    validated_arguments: []const u8,
-    is_host_tool: bool,
-) !void {
-    try writer.writeAll("{\"sessionId\":");
-    try jsonrpc.writeJsonStr(ctx.session_id, writer);
-    try writer.writeAll(",\"toolCall\":{\"toolCallId\":");
-    try jsonrpc.writeJsonStr(tool_call_id, writer);
-    try writer.writeAll(",\"name\":");
-    try jsonrpc.writeJsonStr(if (is_host_tool) call.name else acpToolName(call.name), writer);
-    try writer.writeAll(",\"title\":");
-    try jsonrpc.writeJsonStr(request.label, writer);
-    try writer.writeAll(",\"kind\":");
-    try jsonrpc.writeJsonStr(mapToolKind(call.name).jsonString(), writer);
-    try writer.writeAll(",\"status\":\"pending\",\"rawInput\":");
-    try writer.writeAll(validated_arguments);
-    // Why fx asks, such as a safety review that gave no decision.
-    if (request.explanation) |explanation| {
-        try writer.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
-        try jsonrpc.writeJsonStr(explanation, writer);
-        try writer.writeAll("}}]");
-    }
-    try writer.writeAll("},\"options\":[");
-    try writePermissionOption(writer, "allow_once", "Allow once", "allow_once");
-    try writer.writeByte(',');
-    if (!is_host_tool) {
-        try writePermissionOption(writer, "allow_always", "Allow for this session", "allow_always");
-        try writer.writeByte(',');
-    }
-    try writePermissionOption(writer, "reject_once", "Reject", "reject_once");
-    try writer.writeAll("]}");
-}
-
-fn askHostPermission(
-    ctx: *AcpContext,
-    alloc: Allocator,
-    pending_arena: Allocator,
-    request: permission_request.PermissionRequest,
-    call: ToolCall,
-    validated_arguments: []const u8,
-    ask_fn: *const fn ([]const u8) host.HostPermissionOutcome,
-) anyerror!permission_request.OwnedPermissionResponse {
-    if (server.outboundClosedOrCancelled(ctx.state)) return error.Cancelled;
-    const tool_call_id = try ctx.sendToolCallPending(pending_arena, call);
-    var params: std.Io.Writer.Allocating = .init(alloc);
-    defer mem_utils.deinit_writer_allocating(&params);
-    try writePermissionRequestParams(&params.writer, ctx, request, call, tool_call_id, validated_arguments, true);
-    const outcome = ask_fn(params.writer.buffered());
-    if (outcome == .cancelled or server.outboundClosedOrCancelled(ctx.state)) {
-        if (outcome == .cancelled) hearHostUserCancel(ctx.state);
-        return error.Cancelled;
-    }
-    const decision: types.ToolPermissionDecision = if (outcome == .allow_once) .once else .deny;
-    finishDeniedHostToolCard(ctx, tool_call_id, true, decision);
-    return permission_request.OwnedPermissionResponse.init(alloc, decision, null);
-}
-
 /// Asks the client, in `ctx`'s turn, whether `call` may run. `bridge` is set
 /// for a command's `fx mcp call`: its question shows only while the turn
 /// that lent `bridge` runs, under a card of its own that this finishes with
@@ -5616,7 +5537,7 @@ fn askAcpPermission(
     var pending_arena = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena_ref(&pending_arena);
     const is_host_tool = (comptime std_builtin.is_test or build_options.libfx_kernel) and
-        isHostTool(ctx.state, asked_call.name);
+        ctx.state.host_tools.toolSet().registry.isHostTool(asked_call.name);
     const raw_arguments = if (is_host_tool)
         try hostToolArguments(pending_arena.allocator(), ctx.state.host_tools.dynamic_tools, asked_call.name, asked_call.arguments_json)
     else
@@ -5631,12 +5552,11 @@ fn askAcpPermission(
     var call = asked_call;
     if (bridge) |asker| call.id = try pending_arena.allocator().print("{s}-turn-{d}", .{ asked_call.id, asker.turn });
 
-    if (comptime std_builtin.is_test or (host_target.is_wasm and build_options.libfx_kernel)) {
-        if (bridge == null) if (ctx.state.cfg.host_permission_ask) |ask_fn| {
-            if (!is_host_tool) return error.PermissionPromptUnavailable;
-            return askHostPermission(ctx, alloc, pending_arena.allocator(), request, call, validated_arguments.written(), ask_fn);
-        };
-    }
+    const host_ask: ?*const fn ([]const u8) host.HostPermissionOutcome = if (comptime std_builtin.is_test or (host_target.is_wasm and build_options.libfx_kernel))
+        if (bridge == null) ctx.state.cfg.host_permission_ask else null
+    else
+        null;
+    if (host_ask != null and !is_host_tool) return error.PermissionPromptUnavailable;
 
     prompt_test_controls.pauseBeforePermissionInsert();
     if (server.outboundClosedOrCancelled(ctx.state)) return error.Cancelled;
@@ -5644,40 +5564,68 @@ fn askAcpPermission(
     // Until the client has the question, a turn end waits to take it back.
     var question_started = bridge != null;
     defer if (question_started) bridge.?.lease.questionShown();
-    const begun = if (bridge != null) server.beginBridgePermissionRequest(ctx.state) else server.beginPermissionRequest(ctx.state);
-    const request_id = begun orelse
-        return if (server.outboundClosedOrCancelled(ctx.state))
-            error.Cancelled
-        else
-            error.PermissionRequestAlreadyPending;
-    errdefer {
-        server.cancelPermissionRequest(ctx.state, request_id);
-        _ = server.awaitPermissionDecision(ctx.state, request_id);
-    }
+    const request_id: ?u64 = if (host_ask != null) null else blk: {
+        const begun = if (bridge != null) server.beginBridgePermissionRequest(ctx.state) else server.beginPermissionRequest(ctx.state);
+        break :blk begun orelse return if (server.outboundClosedOrCancelled(ctx.state)) error.Cancelled else error.PermissionRequestAlreadyPending;
+    };
+    errdefer if (request_id) |id| {
+        server.cancelPermissionRequest(ctx.state, id);
+        _ = server.awaitPermissionDecision(ctx.state, id);
+    };
 
     // A card the call already has (a shell call's) is finished by that
     // call's own transport; a card this check creates is finished here, with
     // the answer.
     const had_card = ctx.hasPublishedToolCall(call.id);
-    const for_subagent = subagentCardAgent(call.id) != null;
+    const for_subagent = host_ask == null and subagentCardAgent(call.id) != null;
     const tool_call_id = try ctx.sendToolCallPending(pending_arena.allocator(), call);
 
     var params: std.Io.Writer.Allocating = .init(alloc);
     defer mem_utils.deinit_writer_allocating(&params);
-    try writePermissionRequestParams(&params.writer, ctx, request, call, tool_call_id, validated_arguments.written(), is_host_tool);
-
-    try ctx.state.writer.writeRequest(
-        alloc,
-        .{ .integer = @intCast(request_id) },
-        "session/request_permission",
-        params.writer.buffered(),
-    );
-    if (question_started) {
-        question_started = false;
-        bridge.?.lease.questionShown();
+    try params.writer.writeAll("{\"sessionId\":");
+    try jsonrpc.writeJsonStr(ctx.session_id, &params.writer);
+    try params.writer.writeAll(",\"toolCall\":{\"toolCallId\":");
+    try jsonrpc.writeJsonStr(tool_call_id, &params.writer);
+    try params.writer.writeAll(",\"name\":");
+    try jsonrpc.writeJsonStr(if (is_host_tool) call.name else acpToolName(call.name), &params.writer);
+    try params.writer.writeAll(",\"title\":");
+    try jsonrpc.writeJsonStr(request.label, &params.writer);
+    try params.writer.writeAll(",\"kind\":");
+    try jsonrpc.writeJsonStr(mapToolKind(call.name).jsonString(), &params.writer);
+    try params.writer.writeAll(",\"status\":\"pending\",\"rawInput\":");
+    try params.writer.writeAll(validated_arguments.written());
+    // Why fx asks, such as a safety review that gave no decision.
+    if (request.explanation) |explanation| {
+        try params.writer.writeAll(",\"content\":[{\"type\":\"content\",\"content\":{\"type\":\"text\",\"text\":");
+        try jsonrpc.writeJsonStr(explanation, &params.writer);
+        try params.writer.writeAll("}}]");
     }
-    const raw_decision = server.awaitPermissionDecision(ctx.state, request_id);
-    const decision: types.ToolPermissionDecision = if (is_host_tool and raw_decision == .always) .deny else raw_decision;
+    try params.writer.writeAll("},\"options\":[");
+    try writePermissionOption(&params.writer, "allow_once", "Allow once", "allow_once");
+    try params.writer.writeByte(',');
+    if (!is_host_tool) {
+        try writePermissionOption(&params.writer, "allow_always", "Allow for this session", "allow_always");
+        try params.writer.writeByte(',');
+    }
+    try writePermissionOption(&params.writer, "reject_once", "Reject", "reject_once");
+    try params.writer.writeAll("]}");
+
+    const decision: types.ToolPermissionDecision = if (host_ask) |ask_fn| blk: {
+        const outcome = ask_fn(params.writer.buffered());
+        if (outcome == .cancelled or server.outboundClosedOrCancelled(ctx.state)) {
+            if (outcome == .cancelled) hearHostUserCancel(ctx.state);
+            return error.Cancelled;
+        }
+        break :blk if (outcome == .allow_once) types.ToolPermissionDecision.once else .deny;
+    } else blk: {
+        try ctx.state.writer.writeRequest(alloc, .{ .integer = @intCast(request_id.?) }, "session/request_permission", params.writer.buffered());
+        if (question_started) {
+            question_started = false;
+            bridge.?.lease.questionShown();
+        }
+        const raw_decision = server.awaitPermissionDecision(ctx.state, request_id.?);
+        break :blk if (is_host_tool and raw_decision == .always) .deny else raw_decision;
+    };
     if (bridge) |asker| if (!had_card) {
         // A failed update costs only the card's status, as below.
         const finished = switch (decision) {
@@ -5699,8 +5647,9 @@ fn askAcpPermission(
                 debug_trace.logf("acp", "approval check card not failed call_id={s} err={t}", .{ tool_call_id, err }),
         }
     }
-    if (had_card or (bridge == null and !for_subagent)) {
-        finishDeniedHostToolCard(ctx, tool_call_id, is_host_tool, decision);
+    if (is_host_tool and decision.isDenied() and (had_card or (bridge == null and !for_subagent)) and !server.outboundClosedOrCancelled(ctx.state)) {
+        ctx.sendToolCallError(tool_call_id, "Permission denied") catch |err|
+            debug_trace.logf("acp", "host tool approval card not failed call_id={s} err={t}", .{ tool_call_id, err });
     }
     return permission_request.OwnedPermissionResponse.init(alloc, decision, null);
 }

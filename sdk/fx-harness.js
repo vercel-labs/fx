@@ -230,19 +230,9 @@ function claimedTools(tools, ready) {
 // Wait for the worker's claim before asking the host for permission; if the
 // claim fails, stay silent until the speculative turn cancels on handoff.
 function claimedPermission(onPermission, ready) {
-  if (ready === undefined || typeof onPermission !== "function") return onPermission;
   return async (request, context) => {
     const signal = context?.signal;
-    if (signal?.aborted) return "deny";
-    let onAbort;
-    const aborted = new Promise((resolve) => { onAbort = () => resolve(false); });
-    signal?.addEventListener("abort", onAbort, { once: true });
-    let claimed;
-    try {
-      claimed = await Promise.race([Promise.resolve(ready).then((value) => Boolean(value), () => false), aborted]);
-    } finally {
-      signal?.removeEventListener("abort", onAbort);
-    }
+    const claimed = await Promise.resolve(ready).catch(() => false);
     if (signal?.aborted) return "deny";
     if (!claimed) {
       if (signal) await new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }));

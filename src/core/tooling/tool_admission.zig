@@ -153,11 +153,6 @@ fn registeredTool(input: Input, name: []const u8) ?*const tool_dispatch.Tool {
     return input.tool_registry.lookup(name);
 }
 
-fn isHostTool(input: Input, name: []const u8) bool {
-    const tool = registeredTool(input, name) orelse return false;
-    return tool.executor_kind == .host and !tool.provider_executed;
-}
-
 fn accessScope(input: Input) workspace_access.AccessScope {
     return input.access_scope orelse workspace_access.AccessScope.primaryOnly(input.workspace_root);
 }
@@ -2830,7 +2825,7 @@ noinline fn requestPermissionOutcomeResolvedInner(input: Input, arena: Allocator
     const hook_permission = hookPermissionOf(input);
     const host_tool_asks = (comptime builtin.is_test or build_options.libfx_kernel) and
         input.ask_host_tools and
-        isHostTool(input, call.name);
+        input.tool_registry.isHostTool(call.name);
     // Full access approves without asking, unless a hook or host tool asks for a person.
     if (permission_mode == .yolo and hook_permission != .ask and !host_tool_asks) {
         return bindVisionPathExecutionAuthority(try permissionOutcomeForDecision(
