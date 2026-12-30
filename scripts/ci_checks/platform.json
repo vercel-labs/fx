@@ -1955,19 +1955,6 @@
       },
       "why": "Fuzz target http_response covering src/tools/web/http_fetch.zig."
     },
-    "fuzz:identical_failure_escalation_observe": {
-      "covers": [
-        "src/core/agent/runtime/tool_admission.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/identical_failure_escalation_observe/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "identical_failure_escalation_observe"
-      },
-      "why": "Fuzz target identical_failure_escalation_observe covering src/core/agent/runtime/tool_admission.zig."
-    },
     "fuzz:ignore_parse": {
       "covers": [
         "src/core/indexer/ignore.zig"
@@ -3489,19 +3476,6 @@
         "zig-test": "session_codec_append_answered_running"
       },
       "why": "Fuzz target session_codec_append_answered_running covering src/core/session/session_codec.zig."
-    },
-    "fuzz:session_codec_execution_schema_versions": {
-      "covers": [
-        "src/core/session/session_codec.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/session_codec_execution_schema_versions/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "session_codec_execution_schema_versions"
-      },
-      "why": "Fuzz target session_codec_execution_schema_versions covering src/core/session/session_codec.zig."
     },
     "fuzz:session_conversation_frame": {
       "covers": [

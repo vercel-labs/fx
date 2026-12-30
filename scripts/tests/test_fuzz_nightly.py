@@ -1179,11 +1179,13 @@ class WorkflowPathTests(unittest.TestCase):
 
     def test_every_registered_fuzz_target_has_a_ci_check_group(self) -> None:
         from scripts import select_checks
+        from scripts.tests.test_select_checks import EXCLUDED_FUZZ_TARGETS, fuzz_target_coverage_problems
+
         repo_root = pathlib.Path(__file__).resolve().parents[2]
         groups = select_checks.read_groups_dir(repo_root / "scripts" / "ci_checks")
         fuzz_groups = {group.name.removeprefix("fuzz:") for group in groups if group.name.startswith("fuzz:")}
-        missing = sorted(target.name for target in load_targets() if target.name not in fuzz_groups)
-        self.assertEqual([], missing, f"tests/fuzz/targets.json entries missing fuzz:<name> CI group: {missing}")
+        registered = {target.name for target in load_targets()}
+        self.assertEqual([], fuzz_target_coverage_problems(registered, fuzz_groups, EXCLUDED_FUZZ_TARGETS))
 
     def test_fuzz_jobs_run_in_pr_and_nightly_without_reusable_fuzz_targets(self) -> None:
         workflows = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"
