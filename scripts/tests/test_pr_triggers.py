@@ -16,8 +16,7 @@ import unittest
 from scripts import ci_check_inventory, pr_label_plan
 from scripts.tests.test_ci_modules import ci_runs_module
 from scripts.tests.test_detect_macos_need import MacosWorkflowConcurrencyTests, _workflow_triggers
-from scripts.tests.test_pgso_concurrency import concurrency
-from scripts.tests.workflow_text import WORKFLOWS, trigger_blocks, workflow_job
+from scripts.tests.workflow_text import WORKFLOWS, concurrency, trigger_blocks, workflow_job
 
 PR_YML = WORKFLOWS / "pr.yml"
 HINT_YML = WORKFLOWS / "pr-retrigger-hint.yml"

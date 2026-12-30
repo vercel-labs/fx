@@ -220,6 +220,9 @@ const CapabilityImpl = struct {
     replace_ops: io_mod.DurableOps,
     lock_ops: io_mod.LockOps,
     allowed_kind: ?ManagedChildKind = null,
+    /// Serializes lazy opening of `terminal_dir` and the cached route slots.
+    /// Leaf lock: never held across `Blobs` calls, callbacks, or other locks.
+    route_mutex: std.Io.Mutex = .init,
     background_records: ?io_mod.VerifiedDir = null,
     background_logs: ?io_mod.VerifiedDir = null,
     logs_parent: ?io_mod.VerifiedDir = null,
@@ -264,6 +267,18 @@ const CapabilityImpl = struct {
         kind: ManagedChildKind,
         create_if_missing: bool,
     ) !?*io_mod.VerifiedDir {
+        const io = io_mod.getIo();
+        self.route_mutex.lockUncancelable(io);
+        defer self.route_mutex.unlock(io);
+        return self.routeLocked(kind, create_if_missing);
+    }
+
+    /// Caller holds `self.route_mutex`.
+    fn routeLocked(
+        self: *CapabilityImpl,
+        kind: ManagedChildKind,
+        create_if_missing: bool,
+    ) !?*io_mod.VerifiedDir {
         if (self.allowed_kind) |allowed| {
             if (kind != allowed) return error.SessionChildStoreFailed;
         }
@@ -285,7 +300,7 @@ const CapabilityImpl = struct {
                 create_if_missing,
             ),
             .background_logs => blk: {
-                const parent = try self.route(
+                const parent = try self.routeLocked(
                     .background_records,
                     create_if_missing,
                 ) orelse break :blk null;
@@ -2156,4 +2171,342 @@ test "rename confirms the recorded target before publication" {
         "target.log",
     ));
     try capability.delete(.command_artifacts, "target.log");
+}
+
+fn openFdsSupportedForTest() !void {
+    const os_tag = @import("builtin").target.os.tag;
+    if (comptime os_tag != .linux and os_tag != .macos) return error.SkipZigTest;
+}
+
+/// Counts open file descriptors whose resolved path equals `root_path` or sits
+/// beneath it. Call while `root_path` still exists (before `tmp.cleanup()`).
+fn countOpenFdsUnderForTest(root_path: []const u8) !usize {
+    const os_tag = @import("builtin").target.os.tag;
+    if (comptime os_tag != .linux and os_tag != .macos) return error.SkipZigTest;
+    const fd_dir_path = comptime switch (os_tag) {
+        .linux => "/proc/self/fd",
+        .macos => "/dev/fd",
+        else => unreachable,
+    };
+    const io = io_mod.getIo();
+    var dir = try std.Io.Dir.openDirAbsolute(io, fd_dir_path, .{ .iterate = true });
+    defer dir.close(io);
+    var total: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(io)) |entry| {
+        const fd = std.fmt.parseInt(std.posix.fd_t, entry.name, 10) catch continue;
+        if (fd == dir.handle) continue;
+        var path_buf: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+        const resolved: []const u8 = comptime_blk: switch (os_tag) {
+            .macos => {
+                if (std.c.fcntl(fd, @as(c_int, 50), @intFromPtr(&path_buf)) == -1) continue;
+                break :comptime_blk std.mem.sliceTo(&path_buf, 0);
+            },
+            .linux => {
+                const len = dir.readLink(io, entry.name, path_buf[0..]) catch continue;
+                const raw = path_buf[0..len];
+                const deleted = " (deleted)";
+                break :comptime_blk if (std.mem.endsWith(u8, raw, deleted)) raw[0 .. raw.len - deleted.len] else raw;
+            },
+            else => unreachable,
+        };
+        if (std.mem.eql(u8, resolved, root_path) or
+            (resolved.len > root_path.len and std.mem.startsWith(u8, resolved, root_path) and resolved[root_path.len] == '/'))
+        {
+            total += 1;
+        }
+    }
+    return total;
+}
+
+fn waitSpinBarrierForTest(
+    arrived: *std.atomic.Value(usize),
+    aborted: *std.atomic.Value(bool),
+    parties: usize,
+) bool {
+    _ = arrived.fetchAdd(1, .acq_rel);
+    while (arrived.load(.acquire) < parties) {
+        if (aborted.load(.acquire)) return false;
+        std.Thread.yield() catch {};
+    }
+    return !aborted.load(.acquire);
+}
+
+test "v2 capability parallel terminal reads on a duplicate do not leak file descriptors" {
+    if (comptime @import("builtin").single_threaded) return error.SkipZigTest;
+    try openFdsSupportedForTest();
+
+    const Worker = struct {
+        fn run(
+            alloc: Allocator,
+            cap: *SessionChildCapability,
+            arrived: *std.atomic.Value(usize),
+            aborted: *std.atomic.Value(bool),
+            state_name: []const u8,
+            proof_name: []const u8,
+            err_out: *?anyerror,
+        ) void {
+            if (!waitSpinBarrierForTest(arrived, aborted, 2)) return;
+
+            var state_file = cap.openFileReadOnly(alloc, .terminal_state, state_name) catch |err| {
+                err_out.* = err;
+                return;
+            };
+            defer state_file.deinit();
+
+            var proof_file = cap.openFileReadOnly(alloc, .terminal_proofs, proof_name) catch |err| {
+                err_out.* = err;
+                return;
+            };
+            defer proof_file.deinit();
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "fx", private_dir_permissions);
+    const fx_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fx");
+    defer alloc.free(fx_path);
+    const terminal_path = try std.Io.Dir.path.join(alloc, &.{ fx_path, "terminal", "subagentOwner1" });
+    defer alloc.free(terminal_path);
+
+    var memory = MemoryBlobsForTesting.init(alloc);
+    defer memory.deinit();
+    var capability = try SessionChildCapability.initBlobs(alloc, memory.blobs(), terminal_path, .writable);
+    defer capability.deinit();
+
+    // Prepare terminal state and proof files for two terminal sessions of the
+    // same subagent, then race two threads against a fresh duplicate whose lazy
+    // directory slots start as null.
+    try capability.atomicReplace(alloc, .terminal_state, "term-1.json", "{}");
+    try capability.atomicReplace(alloc, .terminal_proofs, "term-1.proof", "p1");
+    try capability.atomicReplace(alloc, .terminal_state, "term-2.json", "{}");
+    try capability.atomicReplace(alloc, .terminal_proofs, "term-2.proof", "p2");
+
+    // Sequential reads on a fresh duplicate must observe the newly opened fds
+    // under `terminal_path` and leave the count unchanged once closed.
+    {
+        const seq_before = try countOpenFdsUnderForTest(terminal_path);
+        var dup = try capability.duplicate(alloc);
+        var err_a: ?anyerror = null;
+        var err_b: ?anyerror = null;
+        var ready = std.atomic.Value(usize).init(2);
+        var not_aborted = std.atomic.Value(bool).init(false);
+        Worker.run(alloc, &dup, &ready, &not_aborted, "term-1.json", "term-1.proof", &err_a);
+        Worker.run(alloc, &dup, &ready, &not_aborted, "term-2.json", "term-2.proof", &err_b);
+        const seq_during = try countOpenFdsUnderForTest(terminal_path);
+        dup.deinit();
+        if (err_a) |err| return err;
+        if (err_b) |err| return err;
+        try std.testing.expect(seq_during > seq_before);
+        try std.testing.expectEqual(seq_before, try countOpenFdsUnderForTest(terminal_path));
+    }
+
+    for (0..128) |iter| {
+        const before_fds = try countOpenFdsUnderForTest(terminal_path);
+        {
+            var dup = try capability.duplicate(alloc);
+            defer dup.deinit();
+
+            var arrived = std.atomic.Value(usize).init(0);
+            var aborted = std.atomic.Value(bool).init(false);
+            var peer_err: ?anyerror = null;
+            var main_err: ?anyerror = null;
+
+            const peer = try std.Thread.spawn(.{}, Worker.run, .{
+                alloc,
+                &dup,
+                &arrived,
+                &aborted,
+                "term-1.json",
+                "term-1.proof",
+                &peer_err,
+            });
+            Worker.run(alloc, &dup, &arrived, &aborted, "term-2.json", "term-2.proof", &main_err);
+            peer.join();
+
+            if (peer_err) |err| return err;
+            if (main_err) |err| return err;
+        }
+        const after_fds = try countOpenFdsUnderForTest(terminal_path);
+        if (after_fds != before_fds) {
+            std.debug.print(
+                "capability parallel v2 read leaked fds at iter={d}: before={d} after={d} delta={d}\n",
+                .{ iter, before_fds, after_fds, @as(isize, @intCast(after_fds)) - @as(isize, @intCast(before_fds)) },
+            );
+            try std.testing.expectEqual(before_fds, after_fds);
+        }
+    }
+}
+
+test "fuzz capability parallel duplicate reads never leak file descriptors or crash" {
+    if (comptime @import("builtin").single_threaded) return error.SkipZigTest;
+    try openFdsSupportedForTest();
+
+    const Task = struct {
+        kind: ManagedChildKind = .terminal_state,
+        name_buf: [24]u8 = undefined,
+        name_len: usize = 0,
+        must_fail: bool = false,
+        succeeded: bool = false,
+
+        fn run(
+            self: *@This(),
+            alloc: Allocator,
+            cap: *SessionChildCapability,
+            arrived: *std.atomic.Value(usize),
+            aborted: *std.atomic.Value(bool),
+            parties: usize,
+        ) void {
+            if (!waitSpinBarrierForTest(arrived, aborted, parties)) return;
+            var file = cap.openFileReadOnly(alloc, self.kind, self.name_buf[0..self.name_len]) catch return;
+            file.deinit();
+            self.succeeded = true;
+        }
+    };
+
+    const all_kinds = [_]ManagedChildKind{
+        // Put .background_logs first so seeding creates both parent and child
+        // directories recursively on a cold capability.
+        .background_logs,
+        .background_records,
+        .terminal_state,
+        .terminal_proofs,
+        .tool_results,
+        .command_artifacts,
+        .client_context,
+    };
+    const v2_kinds = [_]ManagedChildKind{ .terminal_state, .terminal_proofs };
+    const valid_names = [_][]const u8{ "a.json", "b.json" };
+    const broken_names = [_][]const u8{ "", ".", "..", "../escape", "a/b", "missing-entry.json", "bad\x00name", "x\xff\xfe" };
+
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root_path);
+
+    var session = try openTestSession(alloc, &tmp);
+    defer session.dir.close(io_mod.getIo());
+    defer alloc.free(session.display_path);
+    var v1_cap = try SessionChildCapability.initForTesting(alloc, session.dir, session.display_path, .writable, .{});
+    defer v1_cap.deinit();
+    for (all_kinds) |kind| {
+        for (valid_names) |name| try v1_cap.atomicReplace(alloc, kind, name, "{}");
+    }
+
+    try tmp.dir.createDir(io_mod.getIo(), "fx", private_dir_permissions);
+    const fx_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "fx");
+    defer alloc.free(fx_path);
+    const terminal_path = try std.Io.Dir.path.join(alloc, &.{ fx_path, "terminal", "fuzzOwner1" });
+    defer alloc.free(terminal_path);
+    var memory = MemoryBlobsForTesting.init(alloc);
+    defer memory.deinit();
+    var v2_cap = try SessionChildCapability.initBlobs(alloc, memory.blobs(), terminal_path, .writable);
+    defer v2_cap.deinit();
+    for (v2_kinds) |kind| {
+        for (valid_names) |name| try v2_cap.atomicReplace(alloc, kind, name, "{}");
+    }
+    try std.testing.expect((try countOpenFdsUnderForTest(root_path)) > 0);
+
+    var prng = std.Random.DefaultPrng.init(0x5eed_ca94_0001_0001);
+    const rng = prng.random();
+
+    for (0..64) |iter| {
+        const use_v2 = if (iter == 0) false else if (iter == 1) true else rng.boolean();
+        const threads = rng.intRangeAtMost(usize, 2, 4);
+        const shared_kind = if (!use_v2 and iter % 4 == 0)
+            ManagedChildKind.background_logs
+        else if (use_v2)
+            v2_kinds[rng.uintLessThan(usize, v2_kinds.len)]
+        else
+            all_kinds[rng.uintLessThan(usize, all_kinds.len)];
+
+        var tasks: [4]Task = @splat(.{});
+        for (tasks[0..threads], 0..) |*task, idx| {
+            const race_same = idx < 2 and rng.boolean();
+            task.kind = if (race_same) shared_kind else all_kinds[rng.uintLessThan(usize, all_kinds.len)];
+            const mode = if (race_same) @as(u8, 0) else rng.uintLessThan(u8, 4);
+            if (mode < 2) {
+                const name = valid_names[rng.uintLessThan(usize, valid_names.len)];
+                @memcpy(task.name_buf[0..name.len], name);
+                task.name_len = name.len;
+                task.must_fail = false;
+            } else if (mode == 2) {
+                const name = broken_names[rng.uintLessThan(usize, broken_names.len)];
+                @memcpy(task.name_buf[0..name.len], name);
+                task.name_len = name.len;
+                task.must_fail = true;
+            } else {
+                task.name_len = rng.intRangeAtMost(usize, 0, 16);
+                rng.bytes(task.name_buf[0..task.name_len]);
+                task.must_fail = false;
+            }
+        }
+
+        const before_fds = try countOpenFdsUnderForTest(root_path);
+        {
+            const base_cap = if (use_v2) &v2_cap else &v1_cap;
+            var dup = try base_cap.duplicate(alloc);
+            defer dup.deinit();
+
+            var arrived = std.atomic.Value(usize).init(0);
+            var aborted = std.atomic.Value(bool).init(false);
+            var peers: [3]std.Thread = undefined;
+            var spawned: usize = 0;
+            errdefer {
+                aborted.store(true, .release);
+                for (peers[0..spawned]) |peer| peer.join();
+            }
+            while (spawned < threads - 1) : (spawned += 1) {
+                peers[spawned] = try std.Thread.spawn(.{}, Task.run, .{
+                    &tasks[spawned],
+                    alloc,
+                    &dup,
+                    &arrived,
+                    &aborted,
+                    threads,
+                });
+            }
+            tasks[threads - 1].run(alloc, &dup, &arrived, &aborted, threads);
+            for (peers[0..spawned]) |peer| peer.join();
+        }
+
+        for (tasks[0..threads]) |task| {
+            if (task.must_fail) try std.testing.expect(!task.succeeded);
+        }
+        const after_fds = try countOpenFdsUnderForTest(root_path);
+        if (after_fds != before_fds) {
+            std.debug.print(
+                "capability parallel fuzz leaked fds at iter={d} v2={} threads={d}: before={d} after={d} delta={d}\n",
+                .{ iter, use_v2, threads, before_fds, after_fds, @as(isize, @intCast(after_fds)) - @as(isize, @intCast(before_fds)) },
+            );
+            try std.testing.expectEqual(before_fds, after_fds);
+        }
+    }
+}
+
+test "v1 capability creates and reads background logs recursively" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    var session = try openTestSession(alloc, &tmp);
+    defer session.dir.close(io_mod.getIo());
+    defer alloc.free(session.display_path);
+    var capability = try SessionChildCapability.initForTesting(alloc, session.dir, session.display_path, .writable, .{});
+    defer capability.deinit();
+
+    // Exercises create_if_missing=true on .background_logs, which recurses into
+    // .background_records inside routeLocked while holding route_mutex.
+    try capability.atomicReplace(alloc, .background_logs, "run.log", "ok");
+
+    var dup = try capability.duplicate(alloc);
+    defer dup.deinit();
+    var file = try dup.openFileReadOnly(alloc, .background_logs, "run.log");
+    defer file.deinit();
+    const bytes = try file.readToEnd(alloc, 16);
+    defer alloc.free(bytes);
+    try std.testing.expectEqualStrings("ok", bytes);
 }

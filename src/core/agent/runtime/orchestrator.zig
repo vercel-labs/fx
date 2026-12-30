@@ -6781,9 +6781,10 @@ const ParallelCancelContext = struct {
             self.remaining_calls[admitted_len..],
             self.advertised_dynamic_tool_names,
         );
+        const pending_siblings: ?[]const ToolCall = if (self.pending_scope.len > 0) try self.pending_scope.cancelAndPrepend(self.remaining_calls[admitted_len..]) else null;
         try runtime_tool_batch.drainPendingUserSuffix(self.arena, self.step_batch, self.within_turn_suffix);
-        if (self.pending_scope.len > 0) {
-            try runtime_interruption.persistInterruptedTurnWithPendingOnce(self.deps, self.finalization, self.job, self.partial_assistant, interrupted_call, self.completed_tool_names.items, self.interrupted_persisted, self.step_ctx, self.within_turn_suffix.items, self.stop_state.retained_candidate, &self.stop_state.terminal_materializing, try self.pending_scope.cancelAndPrepend(self.remaining_calls[admitted_len..]));
+        if (pending_siblings) |siblings| {
+            try runtime_interruption.persistInterruptedTurnWithPendingOnce(self.deps, self.finalization, self.job, self.partial_assistant, interrupted_call, self.completed_tool_names.items, self.interrupted_persisted, self.step_ctx, self.within_turn_suffix.items, self.stop_state.retained_candidate, &self.stop_state.terminal_materializing, siblings);
         } else {
             try runtime_interruption.persistInterruptedTurnOnce(self.deps, self.finalization, self.job.*, self.partial_assistant, interrupted_call, self.completed_tool_names.items, self.interrupted_persisted, self.step_ctx, self.within_turn_suffix.items, self.stop_state.retained_candidate, &self.stop_state.terminal_materializing);
         }
@@ -7633,10 +7634,6 @@ fn armCacheWarming(deps: *const AgentRuntimeDeps, request: CacheWarmingRequest) 
 }
 
 /// The turn's own model request. Its PreModelRequest and PostModelRequest hooks only observe it.
-fn refusedSignedOutGoogleRequest() error{GoogleNoActiveAccount}!runtime_gateway_step.StreamResult {
-    return error.GoogleNoActiveAccount;
-}
-
 fn streamMainCompletion(
     deps: *const AgentRuntimeDeps,
     arena: Allocator,
@@ -8933,6 +8930,7 @@ fn needsUserFailureKind(
     if (failure.needs_account_change) return null;
     if (failure.daily_limit) return .daily_limit;
     if (failure.kind == .quota_exhausted or
+        failure.http_status == .payment_required or
         gateway_error_format.namesOutOfCredits(alloc, failure.detail orelse ""))
     {
         return .quota;
@@ -8999,6 +8997,18 @@ test "an AI Gateway 402 for a balance that is not positive waits as out of credi
             needsUserFailureKind(std.testing.allocator, failure, source),
         );
     }
+}
+
+test "bare HTTP 402 without a quota error code still waits as out of credits" {
+    const failure = agent_stream_provider.Failure{
+        .kind = agent_stream_provider.FailureKind.fromHttpStatus(.payment_required),
+        .http_status = .payment_required,
+        .detail = @constCast("{\"error\":{\"message\":\"Payment required\"}}"),
+    };
+    try std.testing.expectEqual(
+        @as(?runtime_request_recovery.Failure.Kind, .quota),
+        needsUserFailureKind(std.testing.allocator, failure, .ai_gateway_api_key),
+    );
 }
 
 /// The provider's HTTP error detail, clipped, as fx shows it. The clip
@@ -10692,12 +10702,12 @@ fn refreshGatewayCredentialForJobPinned(
     active_api_key: *[]const u8,
     owned_api_key: *?[]u8,
     trace_ctx: TraceContext,
-    no_active_google_account: *bool,
+    refusal: *credential_renewal.PreflightRefusal,
     pin_gateway_team: bool,
 ) !bool {
-    no_active_google_account.* = false;
+    refusal.* = .none;
     var old_fx_login_changed = false;
-    const refreshed = (try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job), mode, trace_ctx, no_active_google_account, &old_fx_login_changed)) orelse {
+    const refreshed = (try credential_renewal.loadBeforeRequest(deps, alloc, jobSignIn(job), mode, trace_ctx, refusal, &old_fx_login_changed)) orelse {
         if (pin_gateway_team and old_fx_login_changed and job.credential_source == .fx_login and job.account_id == null) {
             if (credential_renewal.proveChangedFxLogin(deps, alloc, active_api_key.*, trace_ctx)) |proof| switch (proof) {
                 .same => |proved| {
@@ -10967,6 +10977,7 @@ fn pushTerminalProviderFailureStatus(
             .kind = .content_filter,
             .attempt = request.attempt(),
             .diagnostic = diagnostic,
+            .has_refusal_explanation = completion.has_refusal_explanation,
         });
         return;
     }
@@ -15443,6 +15454,12 @@ const PendingCallScope = struct {
         return self.effective_calls.len;
     }
 
+    fn reorderLastToolResult(self: *PendingCallScope, call_index: usize) void {
+        var at = self.within_turn_suffix.items.len - 1;
+        while (at > self.step_results_base and !(self.within_turn_suffix.items[at - 1].role == .tool and self.callIndexOf(self.within_turn_suffix.items[at - 1].tool_call_id orelse "") <= call_index)) : (at -= 1) {}
+        if (at < self.within_turn_suffix.items.len - 1) self.within_turn_suffix.insertAssumeCapacity(at, self.within_turn_suffix.pop().?);
+    }
+
     noinline fn settleSlot(self: *PendingCallScope, idx: usize, steering_yielded: *bool) !void {
         const slot = self.slots[idx];
         self.removeAt(idx);
@@ -15461,15 +15478,7 @@ const PendingCallScope = struct {
         try runtime_tool_batch.appendOrdinaryExecutedResult(self.deps.tool_registry, self.arena, self.within_turn_suffix, self.completed_tool_names, self.step_batch, call, prepared.model_output, prepared.memory, exec_ptr.*);
         const appended = self.within_turn_suffix.items[self.within_turn_suffix.items.len - 1];
         if (appended.tool_result_memory == null and slot.call_index < 64) self.hook_replaced_bits |= @as(u64, 1) << @intCast(slot.call_index);
-        var insert_at = self.within_turn_suffix.items.len - 1;
-        while (insert_at > self.step_results_base) : (insert_at -= 1) {
-            const prev = self.within_turn_suffix.items[insert_at - 1];
-            if (prev.role == .tool and self.callIndexOf(prev.tool_call_id orelse "") <= slot.call_index) break;
-        }
-        if (insert_at < self.within_turn_suffix.items.len - 1) {
-            const msg = self.within_turn_suffix.pop().?;
-            self.within_turn_suffix.insertAssumeCapacity(insert_at, msg);
-        }
+        self.reorderLastToolResult(slot.call_index);
         if (exec_ptr.result_commit) |c| {
             exec_ptr.result_commit = null;
             try c.commit();
@@ -15554,7 +15563,7 @@ const PendingCallScope = struct {
             try self.flushPendingCalls(.until_index, slot.call_index, steering_yielded);
             return;
         }
-        slot.finished = self.execAwait(slot, .cancel, 0, true) catch |err| blk: {
+        if (slot.finished == null) slot.finished = self.execAwait(slot, .cancel, 0, true) catch |err| blk: {
             if (err == error.OutOfMemory or err == error.TerminalHungUp) return err;
             break :blk ToolExecutionResult{ .status = .failure, .cancelled = true, .model_output = "command cancelled\n" };
         };
@@ -15578,24 +15587,23 @@ const PendingCallScope = struct {
             const slot = self.slots[self.len];
             if (slot.finished) |*exec| {
                 if (exec.result_commit) |c| c.cancel();
+                self.finishCancelledRow(slot);
             } else if (!slot.cancelled) {
                 const res = self.execAwait(slot, .cancel, 0, true) catch null;
                 if (res) |r| if (r.result_commit) |c| c.cancel();
                 self.finishCancelledRow(slot);
             }
         }
-        if (self.saved_observer) |obs| {
-            self.step_batch.observer = obs;
-            self.saved_observer = null;
-        }
+        self.flushObserverEvents();
     }
 
     noinline fn persistCancelled(self: *PendingCallScope, finalization: *TurnFinalizationGuard, job: *const QueuedPrompt, partial_assistant: []const u8, interrupted_persisted: *bool, stop_state: *CommonStopState, finish_trace: *PromptFinishTrace, later: []const ToolCall, mark_later: bool) !void {
         runtime_telemetry.traceCancelObserved(self.step_ctx, true);
         if (mark_later) try finishPendingCancelledCalls(self.deps, self.provisional_statuses, self.provisional_alloc, self.arena, self.config.*, self.max_tool_result_bytes, self.turn_id, later, self.advertised_dynamic_tool_names);
         const remaining = try self.cancelAndPrepend(later);
+        const has_step_result = self.within_turn_suffix.items.len > self.step_results_base;
         try runtime_tool_batch.drainPendingUserSuffix(self.arena, self.step_batch, self.within_turn_suffix);
-        try runtime_interruption.persistInterruptedTurnWithPendingOnce(self.deps, finalization, job, partial_assistant, if (remaining.len > 0) remaining[0] else null, self.completed_tool_names.items, interrupted_persisted, self.step_ctx, self.within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, if (remaining.len > 0) remaining[1..] else &.{});
+        try runtime_interruption.persistInterruptedTurnWithPendingOnce(self.deps, finalization, job, @as(?[]const u8, if (has_step_result) null else partial_assistant), null, self.completed_tool_names.items, interrupted_persisted, self.step_ctx, self.within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, remaining);
         finish_trace.finish("interrupted");
     }
 
@@ -15609,15 +15617,30 @@ const PendingCallScope = struct {
 
     noinline fn cancelAndPrepend(self: *PendingCallScope, later: []const ToolCall) ![]const ToolCall {
         if (self.len == 0) return later;
-        var out = try self.arena.alloc(ToolCall, self.len + later.len);
-        var n: usize = 0;
-        for (self.slots[0..self.len]) |s| if (s.finished == null) {
-            out[n] = self.slotCall(s);
-            n += 1;
+        if (self.config.cancel_flag.load(.seq_cst)) for (self.slots[0..self.len]) |slot| {
+            if (slot.finished != null or slot.cancelled) continue;
+            const res = self.execAwait(slot, .poll, slot.pending.change_seq, true) catch |err| {
+                if (err == error.OutOfMemory or err == error.TerminalHungUp) return err;
+                if (err == error.Cancelled) {
+                    slot.cancelled = true;
+                    self.finishCancelledRow(slot);
+                } else slot.finished = .{ .status = .failure, .model_output = try self.deps.format_tool_execution_error(self.deps.ctx, self.arena, self.slotCall(slot).name, err) };
+                continue;
+            };
+            if (res.pending_call == null) slot.finished = res;
         };
+        var i: usize = 0;
+        var ignored_steer = false;
+        while (i < self.len) {
+            if (self.slots[i].finished != null) try self.settleSlot(i, &ignored_steer) else i += 1;
+        }
+        const aborted = self.slots[0..self.len];
         self.cancelAllAndJoin();
-        @memcpy(out[n .. n + later.len], later);
-        return out[0 .. n + later.len];
+        for (aborted) |slot| {
+            try self.within_turn_suffix.append(self.arena, try runtime_tool_batch.toolResultMessage(self.arena, self.slotCall(slot), session_runtime.aborted_tool_output, null, .failure));
+            self.reorderLastToolResult(slot.call_index);
+        }
+        return later;
     }
 };
 
@@ -15704,10 +15727,52 @@ const ToolCallScope = struct {
     }
 };
 
+const FallbackState = struct { start: ?u2 = null, pos: u2 = 0, switches: u8 = 0, pending_notice: bool = false };
+const NextFallback = struct { idx: u2 = 0, switches: u2 = 0, caps: ?*const model_capabilities.Capabilities = null };
+fn initFallback(provider: model_provider.ProviderId, model: []const u8) FallbackState {
+    const i = if (provider == .gateway) recovery_rules.opusChainIndex(model) else null;
+    return .{ .start = i, .pos = i orelse 0 };
+}
+noinline fn failContentFilter(arena: *const Allocator, rr: *runtime_request_recovery.RequestRecovery, job: *const QueuedPrompt, completion: *const types.ModelCompletion, fb: FallbackState, next_out: *NextFallback) !?recovery_rules.Send {
+    var mode: runtime_request_recovery.Failure.Refusal = if (!std.mem.eql(u8, completion.finish_reason_raw.slice(), "refusal")) .none else if (completion.refusal_fallback == .stop) .stop else if (fb.start == null or job.provider != .gateway) .none else .retry_only;
+    var next_idx: u2 = fb.pos;
+    var fetched: ?*const model_capabilities.Capabilities = null;
+    if (mode == .retry_only and completion.refusal_fallback != .no_fallback and rr.needsRefusalFallback()) for (recovery_rules.opus_chain[@as(usize, fb.pos) + 1 ..], @as(usize, fb.pos) + 1..) |entry, cand| {
+        if (rr.cancel_flag.load(.seq_cst)) return null;
+        const c = rr.deps.resolve_model_capabilities(rr.deps.ctx, arena.*, entry.id) catch |err| if (err == error.Cancelled) break else return err;
+        if (c.catalog_listed) {
+            fetched = &(try arena.dupe(model_capabilities.Capabilities, &.{c}))[0];
+            next_idx = @intCast(cand);
+            mode = .fallback;
+            break;
+        }
+    };
+    if (rr.cancel_flag.load(.seq_cst)) return null;
+    const planned = try rr.failed(.{ .kind = .content_filter, .refusal = mode, .refusal_from = fb.pos, .refusal_to = next_idx });
+    if (planned != null and mode == .fallback and planned.?.fallback_switches > fb.switches) next_out.* = .{ .idx = next_idx, .switches = planned.?.fallback_switches, .caps = fetched };
+    return planned;
+}
+noinline fn advanceFallback(job: *QueuedPrompt, caps: *model_capabilities.Capabilities, img: *image_route.State, cut_limit: *?u32, fb: *FallbackState, next: *const NextFallback, rr: *runtime_request_recovery.RequestRecovery) bool {
+    const prev_id = job.model;
+    fb.* = .{ .start = fb.start, .pos = next.idx, .switches = next.switches, .pending_notice = true };
+    job.model = @constCast(recovery_rules.opus_chain[next.idx].id);
+    caps.* = next.caps.?.*;
+    modelChangedForImages(img, caps.*);
+    cut_limit.* = null;
+    debug_trace.eventf("agent", "refusal_fallback", rr.trace_ctx, "attempt={d} from={s} to={s}", .{ rr.attempt(), prev_id, job.model });
+    return caps.supports_fast_mode;
+}
+noinline fn noteFallbackAnswered(fin: *TurnFinalizationGuard, fb: *FallbackState) void {
+    if (!fb.pending_notice) return;
+    fb.pending_notice = false;
+    fin.refusal_fallback = .{ .from = fb.start.?, .to = fb.pos, .active = true };
+    var buf: [64]u8 = undefined;
+    if (recovery_rules.refusalFallbackNotice(&buf, fin.refusal_fallback)) |text| fin.deps.push_system_notice(fin.deps.ctx, text) catch |err| debug_trace.logf("agent", "refusal fallback notice not shown err={t}", .{err});
+}
+
 noinline fn freeToolCallRef(alloc: Allocator, call: *const types.ToolCall) void {
     types.freeToolCall(alloc, call.*);
 }
-
 fn processQueuedPromptLoop(
     deps: *const AgentRuntimeDeps,
     semantic_presentation: ?runtime_assistant_stream.SemanticPresentationSink,
@@ -15737,6 +15802,7 @@ fn processQueuedPromptLoop(
     // A refresh can move the job to another Vercel team (see
     // `refreshGatewayCredentialForJobPinned`), so the loop keeps its own copy.
     var job = initial_job.*;
+    var fallback = initFallback(job.provider, job.model);
     var request_capabilities = initial_request_capabilities;
     // The image route core's turn state. This loop is its shell: it runs each
     // effect `image_route.step` returns and feeds the result back, and tells
@@ -16279,8 +16345,8 @@ fn processQueuedPromptLoop(
         // Malformed tool calls this step has answered with feedback.
         var malformed_tool_call_feedbacks: usize = 0;
         var skip_next_preflight_refresh = false;
-        // The last credential check found no Google account active.
-        var preflight_no_active_google_account = false;
+        // Outcome of the step's last pre-request credential check.
+        var preflight_refusal: credential_renewal.PreflightRefusal = .none;
         var context_overflow_recovery: ContextOverflowRecoveryState = .ready;
         // Its size becomes the model's learned context window once a request
         // after the compaction is accepted, which proves the length was the cause.
@@ -16318,6 +16384,7 @@ fn processQueuedPromptLoop(
         request_recovery.exit_flag = config.exit_flag;
         request_recovery.resend_wait_flag = config.resend_wait_flag;
         request_recovery.retry_budget_ms = config.recovery_retry_budget_ms;
+        request_recovery.fallback_switches = fallback.switches;
         request_recovery.failure_noted = call_rows.hook();
         if (config.recovery_retry_budget_exhausted) |out| out.* = false;
         step_scope.request_recovery = &request_recovery;
@@ -16376,6 +16443,7 @@ fn processQueuedPromptLoop(
         var attempt_arena_state = std.heap.ArenaAllocator.init(overlay_arena_state.child_allocator);
         defer mem_utils.deinit_arena_ref(&attempt_arena_state);
         attempt: while (true) {
+            preflight_refusal = .none;
             _ = attempt_arena_state.reset(.retain_capacity);
             const attempt_arena = attempt_arena_state.allocator();
             // Every attempt of the request starts here: the first, each
@@ -16412,13 +16480,17 @@ fn processQueuedPromptLoop(
             var picked_settings: ?runtime_deps.PickedSettings = null;
             if (picked_model) {
                 if (config.origin != .root) {
-                    if (try applyContinuedSelection(deps, arena, &job, &request_capabilities, &picked_settings)) modelChangedForImages(&image_route_state, request_capabilities);
+                    if (try applyContinuedSelection(deps, arena, &job, &request_capabilities, &picked_settings)) {
+                        modelChangedForImages(&image_route_state, request_capabilities);
+                        fallback = initFallback(job.provider, job.model);
+                    } else fallback.switches = 0;
                 } else {
                     if (!try applyRootContinuedSelection(deps, arena, &job, &request_capabilities, root_wait_gen, &picked_settings)) {
                         debug_trace.eventf("recovery", "root_model_pick_aborted", step_ctx, "reason=selection_unavailable_or_stale gen={d}", .{root_wait_gen});
                         return error.ModelError;
                     }
                     modelChangedForImages(&image_route_state, request_capabilities);
+                    fallback = initFallback(job.provider, job.model);
                     root_model_pick_retry = true;
                 }
             }
@@ -16496,7 +16568,7 @@ fn processQueuedPromptLoop(
                     &active_api_key,
                     &owned_refreshed_api_key,
                     step_ctx,
-                    &preflight_no_active_google_account,
+                    &preflight_refusal,
                     root_model_pick_retry,
                 ) catch |err| switch (err) {
                     error.IdentityChanged, error.FxLoginAccountUnproven => {
@@ -16510,6 +16582,16 @@ fn processQueuedPromptLoop(
                     else => return err,
                 };
                 credential_reload_pending = false;
+            }
+            // Interactive fx_login keeps its sign-in recovery wait rather than
+            // failing on preflight when a login was retired or another account
+            // signed in.
+            const interactive_fx_login = job.credential_source == .fx_login and request_recovery.canAskUser();
+            switch (preflight_refusal) {
+                .none => {},
+                .google_no_active_account => return error.GoogleNoActiveAccount,
+                .credential_unavailable => if (!interactive_fx_login or credentials.fxLoginSignedOutSinceVerified()) return error.CredentialRefreshUnavailable,
+                .authority_changed => if (!interactive_fx_login or !auth_reason_shown) return error.CredentialAuthorityChanged,
             }
             provider_prompt = try build_provider_prompt_with_response_language_control(
                 attempt_arena,
@@ -16989,7 +17071,7 @@ fn processQueuedPromptLoop(
                             anchored.provider_options = compactionRequestOptions(request_capabilities, request_data.provider_options, effort_anchor, takes_effort_updates, request_recovery.send.no_effort_updates);
                             break :compaction_request anchored;
                         },
-                        .conversation_source = recovery_source_messages,
+                        .conversation_source = try runtime_execution_memory.projectSavedImagesNotice(arena, recovery_source_messages),
                         .renewal_deps = deps,
                     };
                     defer summary_model.deinit();
@@ -17440,11 +17522,8 @@ fn processQueuedPromptLoop(
                 const recovery_steps = request_recovery.backoffSteps();
                 model_request.trace_ctx.backoff_step = recovery_steps.backoff;
                 model_request.trace_ctx.offline_step = recovery_steps.offline;
-                // The step's credential check found that the Google account this
-                // turn holds signed out and no account is active: nothing goes out
-                // with its token, and the turn ends with that error.
-                const streamed = if (preflight_no_active_google_account)
-                    refusedSignedOutGoogleRequest()
+                const streamed = if (preflight_refusal == .authority_changed)
+                    runtime_gateway_step.StreamResult{ .failed = .{ .kind = .unauthorized, .http_status = .unauthorized } }
                 else
                     streamMainCompletion(deps, arena, model_request, if (user_hooks.active()) &user_hooks else null);
                 request_recovery.endSend();
@@ -17777,7 +17856,7 @@ fn processQueuedPromptLoop(
                 const first_failure = streamFailure(stream_result);
                 const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
                 const auth_replay = auth_transition.decideAuthReplay(.{
-                    .authentication_rejected = first_failure != null and first_failure.?.kind == .unauthorized,
+                    .authentication_rejected = preflight_refusal != .authority_changed and first_failure != null and first_failure.?.kind == .unauthorized,
                     .refreshable = renews_on_replay or (if (job.credential_source) |source| credentials.sourceRenewsAfterRejection(source) else false),
                     .delivery_safe = stream_ctx.interruption_source_or("").len == 0 and
                         !stream_ctx.saw_tool_start and
@@ -18740,7 +18819,13 @@ fn processQueuedPromptLoop(
                         types.RouteRecoveryStatus.causeDisplayName(cause)
                     else
                         null;
-                    const resend_now = try request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = stream_cause_text }) != null;
+                    var next_fallback: NextFallback = .{};
+                    const planned_send = try if (content_filtered) failContentFilter(&attempt_arena, &request_recovery, &job, &attempt_completion, fallback, &next_fallback) else request_recovery.failed(.{ .kind = failure_kind.?, .cause_text = stream_cause_text });
+                    if (content_filtered and config.cancel_flag.load(.seq_cst)) {
+                        reset_stream_for_next_attempt = true;
+                        continue :attempt;
+                    }
+                    const resend_now = planned_send != null;
                     if (content_filtered) traceRouteFailure(
                         arena,
                         step_ctx,
@@ -18753,7 +18838,7 @@ fn processQueuedPromptLoop(
                         resend_now,
                     );
                     if (resend_now) {
-                        debug_trace.eventf("agent", "content_filter_resend", step_ctx, "attempt={d} model={s}", .{
+                        if (planned_send.?.fallback_switches > fallback.switches and next_fallback.caps != null) route_fast_mode = advanceFallback(&job, &request_capabilities, &image_route_state, &cut_reply_output_tokens, &fallback, &next_fallback, &request_recovery) and selected_fast_mode else debug_trace.eventf("agent", "content_filter_resend", step_ctx, "attempt={d} model={s}", .{
                             request_recovery.attempt(),
                             gateway_model,
                         });
@@ -18762,7 +18847,14 @@ fn processQueuedPromptLoop(
                     // that can ask waits for them below; on one that cannot,
                     // the turn ends on the content-filter error further
                     // down, as it did before the resends.
-                    if (content_filtered and !resend_now and !request_recovery.canAskUser()) break :retry;
+                    if (content_filtered and !resend_now) {
+                        if (!request_recovery.canAskUser()) break :retry;
+                        if (attempt_completion.has_refusal_explanation) {
+                            deps.pushWarningNotice(diagnostic.view()) catch |err| {
+                                debug_trace.logf("agent", "refusal explanation not shown err={t}", .{err});
+                            };
+                        }
+                    }
                     // The text the failed attempt wrote, until steering that
                     // joins the wait takes it into the turn.
                     var unjoined_partial = partial_assistant;
@@ -19556,6 +19648,7 @@ fn processQueuedPromptLoop(
             provider_replay;
 
         if (output_limit_action == .end_turn) {
+            noteFallbackAnswered(finalization, &fallback);
             const calls = cut_reply.?;
             diagnostics.recordOutputLimitStop(.{
                 .model = job.model,
@@ -19751,6 +19844,7 @@ fn processQueuedPromptLoop(
                 return;
             }
 
+            noteFallbackAnswered(finalization, &fallback);
             if (stopGateClosed(lifecycle, stop_state, &user_hooks)) {
                 if (!has_content) {
                     try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
@@ -19908,6 +20002,7 @@ fn processQueuedPromptLoop(
         // The step works on its tool calls from here, also ones the model
         // sent whole, with no streamed arguments to publish this phase, so a
         // steer waits for the step's tools (`tests/tla/sdk/DurableSteer.tla`).
+        noteFallbackAnswered(finalization, &fallback);
         stream_ctx.saw_blocking_tool_start = true;
         runtime_assistant_stream.publishTurnPhase(&stream_ctx, .running);
 
@@ -21041,8 +21136,9 @@ fn processQueuedPromptLoop(
                         admitted_later_calls,
                         advertised_dynamic_tool_names,
                     );
+                    const pending_siblings = try pending_scope.cancelAndPrepend(admitted_later_calls);
                     try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                    try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, cancelled_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, try pending_scope.cancelAndPrepend(admitted_later_calls));
+                    try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, @as(?[]const u8, if (cancelled_call == null and within_turn_suffix.items.len > pending_scope.step_results_base) null else partial_assistant), cancelled_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, pending_siblings);
                     finish_trace.finish("interrupted");
                     return;
                 }
@@ -21074,8 +21170,9 @@ fn processQueuedPromptLoop(
                     effective_tool_calls[tool_call_index..],
                     advertised_dynamic_tool_names,
                 );
+                const pending_siblings = try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]);
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]));
+                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, pending_siblings);
                 finish_trace.finish("interrupted");
                 return;
             }
@@ -21901,8 +21998,9 @@ fn processQueuedPromptLoop(
                     effective_tool_calls[tool_call_index + 1 ..],
                     advertised_dynamic_tool_names,
                 );
+                const pending_siblings = try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]);
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]));
+                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, pending_siblings);
                 finish_trace.finish("interrupted");
                 return;
             };
@@ -22207,8 +22305,9 @@ fn processQueuedPromptLoop(
                     effective_tool_calls[tool_call_index + 1 ..],
                     advertised_dynamic_tool_names,
                 );
+                const pending_siblings = try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]);
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]));
+                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, pending_siblings);
                 finish_trace.finish("interrupted");
                 return;
             }
@@ -22353,6 +22452,7 @@ fn processQueuedPromptLoop(
                 if (execution_is_command) {
                     try deps.push_command_output_complete(deps.ctx, execution_lifecycle_id);
                 }
+                const pending_siblings = try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]);
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
                 // A wait has no result to name whom it waited for, so the turn
                 // keeps the names its row showed (D102).
@@ -22361,7 +22461,6 @@ fn processQueuedPromptLoop(
                     .{ .waited_for = tool_display_target }
                 else
                     null;
-                const pending_siblings = try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]);
                 const persist_error = if (execution_is_command)
                     runtime_interruption.persistInterruptedCommandTurnOnce(
                         deps,
@@ -24315,4 +24414,268 @@ test "onProviderEvent latches standalone early tool-call without notices, empty 
         }
         try std.testing.expectEqual(@as(usize, 2), running_count);
     }
+}
+
+const PendingCancelTest = struct {
+    const buffer_bytes: usize = 256;
+    const max_started: usize = 6;
+    const max_later: usize = 3;
+    const ids = [_][]const u8{ "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8" };
+    const handles = [_][]const u8{ "shell-1", "shell-2", "shell-3", "shell-4", "shell-5", "shell-6" };
+    const done_out = [_][]const u8{ "DONE_0", "DONE_1", "DONE_2", "DONE_3", "DONE_4", "DONE_5" };
+    const poll_out = [_][]const u8{ "POLL_0", "POLL_1", "POLL_2", "POLL_3", "POLL_4", "POLL_5" };
+    const sync_out = [_][]const u8{ "SYNC_0", "SYNC_1", "SYNC_2", "SYNC_3", "SYNC_4", "SYNC_5" };
+    const CommitToken = @typeInfo(@FieldType(ToolExecutionResult, "result_commit")).optional.child;
+    const PollKind = enum { running, terminal, err, still_pending, delivered };
+    const Expected = enum { sync_done, done, polled_done, polled_err, conflict_cancelled, aborted };
+
+    const ExecState = struct {
+        poll_kind: [max_started]PollKind = @splat(.running),
+        issued: [max_started]bool = @splat(false),
+        commits: [max_started]usize = @splat(0),
+        cancels: [max_started]usize = @splat(0),
+        saw_result: [max_started]bool = @splat(false),
+
+        fn token(self: *ExecState, idx: usize) CommitToken {
+            self.issued[idx] = true;
+            return .{ .context = self, .identity = idx, .commit_fn = commitFn, .cancel_fn = cancelFn };
+        }
+        fn commitFn(raw: *anyopaque, id: u64) anyerror!void {
+            const self: *ExecState = @ptrCast(@alignCast(raw));
+            self.commits[@intCast(id)] += 1;
+        }
+        fn cancelFn(raw: *anyopaque, id: u64) void {
+            const self: *ExecState = @ptrCast(@alignCast(raw));
+            self.cancels[@intCast(id)] += 1;
+        }
+        fn emit(raw: *anyopaque, _: usize, event: observation.Event) void {
+            const self: *ExecState = @ptrCast(@alignCast(raw));
+            if (event != .tool_result) return;
+            for (ids[0..max_started], 0..) |id, k| {
+                if (std.mem.eql(u8, event.tool_result.call.id, id)) self.saw_result[k] = true;
+            }
+        }
+        fn exec(raw: *anyopaque, req: runtime_tool_contracts.ToolExecutionRequest) anyerror!ToolExecutionResult {
+            const self: *ExecState = @ptrCast(@alignCast(raw));
+            const aw = req.await_call orelse return error.UnexpectedNonAwait;
+            const k: usize = for (handles, 0..) |h, i| {
+                if (std.mem.eql(u8, aw.call.handle_id, h)) break i;
+            } else return error.UnknownHandle;
+            if (aw.action == .cancel) return .{ .status = .failure, .cancelled = true, .model_output = "command cancelled\n" };
+            return switch (self.poll_kind[k]) {
+                .terminal => blk: {
+                    self.poll_kind[k] = .delivered;
+                    break :blk .{ .status = .success, .model_output = poll_out[k], .result_commit = self.token(k) };
+                },
+                .err => blk: {
+                    self.poll_kind[k] = .delivered;
+                    break :blk error.TestPollFailure;
+                },
+                .still_pending => .{ .model_output = "", .pending_call = aw.call },
+                .running, .delivered => error.Cancelled,
+            };
+        }
+    };
+
+    fn run(_: void, smith: *std.testing.Smith) !void {
+        const support = @import("tests/support.zig");
+        var buf: [buffer_bytes]u8 = undefined;
+        const ops = buf[0..smith.slice(&buf)];
+        if (ops.len < 2) return;
+        const alloc = std.testing.allocator;
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer mem_utils.deinit_arena_ref(&arena_state);
+        const arena = arena_state.allocator();
+
+        const n_started: usize = 1 + (ops[0] % max_started);
+        const n_later: usize = (ops[0] >> 3) % (max_later + 1);
+        const sync_mask: u8 = ops[1] & 0x3f;
+        const cancel_flag_set: bool = (ops[1] & 0x40) != 0;
+        const use_persist_cancel: bool = (ops[1] & 0x80) != 0;
+        const total = n_started + n_later;
+
+        var calls_buf: [max_started + max_later]ToolCall = undefined;
+        for (0..total) |k| {
+            calls_buf[k] = .{ .id = ids[k], .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"true\"}" };
+        }
+        const effective = calls_buf[0..total];
+        const later = calls_buf[n_started..total];
+
+        var fake_deps = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake_deps.deinit();
+        var state: ExecState = .{};
+        fake_deps.tool_execution_override = .{ .context = &state, .execute_fn = ExecState.exec };
+        var fixture = support.PromptFixture{};
+        var cfg = fixture.config();
+        var deps = fake_deps.deps();
+        var provisional: runtime_tool_presentation.ProvisionalToolStatuses = .{};
+        var suffix: std.ArrayList(ChatMessage) = .empty;
+        try suffix.append(arena, .{ .role = .assistant, .content = "Running.", .tool_calls = effective });
+        var completed_names: std.ArrayList([]u8) = .empty;
+        var obs = observation.Observer{ .sink = .{ .context = &state, .emit_fn = ExecState.emit } };
+        var step_batch: runtime_tool_batch.StepBatchState = .{ .observer = &obs };
+        var failure_retry: runtime_tool_admission.ShellExecutionFailureRetryState = .{};
+        var scope: PendingCallScope = .{
+            .deps = &deps,
+            .config = &cfg,
+            .arena = arena,
+            .provisional_statuses = &provisional,
+            .provisional_alloc = arena,
+            .within_turn_suffix = &suffix,
+            .completed_tool_names = &completed_names,
+            .step_batch = &step_batch,
+            .failure_retry = &failure_retry,
+            .effective_calls = effective,
+            .step_results_base = 1,
+            .max_tool_result_bytes = 64 * 1024,
+            .turn_id = 1,
+            .advertised_dynamic_tool_names = &.{},
+            .step_ctx = .{ .turn_id = 1, .step_id = 1 },
+        };
+
+        var expected: [max_started]Expected = @splat(.aborted);
+        var slot_ptrs: [max_started]?*PendingCallSlot = @splat(null);
+        var pushed_any = false;
+        for (0..n_started) |k| {
+            const is_sync = ((sync_mask >> @intCast(k)) & 1) != 0 and (pushed_any or k + 1 < n_started);
+            if (is_sync) {
+                expected[k] = .sync_done;
+                try suffix.append(arena, try runtime_tool_batch.toolResultMessage(arena, effective[k], sync_out[k], null, .success));
+            } else {
+                const pending = try arena.create(runtime_tool_contracts.PendingCall);
+                pending.* = .{ .handle_id = handles[k], .run = undefined };
+                const slot = try arena.create(PendingCallSlot);
+                slot.* = .{ .call_index = k, .execution_call = effective[k], .status_started = false, .pending = pending };
+                scope.push(slot);
+                slot_ptrs[k] = slot;
+                pushed_any = true;
+            }
+        }
+
+        var steer = false;
+        for (ops[2..]) |b| {
+            const k: usize = @as(usize, b) % n_started;
+            const slot = slot_ptrs[k] orelse continue;
+            if (scope.findByHandle(handles[k]) == null) continue;
+            switch ((b >> 3) & 7) {
+                0 => if (slot.finished == null and !slot.cancelled and !state.issued[k]) {
+                    slot.finished = .{ .status = .success, .model_output = done_out[k], .result_commit = state.token(k) };
+                    expected[k] = .done;
+                },
+                1 => if (slot.finished == null and !slot.cancelled and state.poll_kind[k] == .running) {
+                    state.poll_kind[k] = .terminal;
+                },
+                2 => if (slot.finished == null and !slot.cancelled and state.poll_kind[k] == .running) {
+                    state.poll_kind[k] = .err;
+                },
+                3 => if (slot.finished == null and !slot.cancelled and state.poll_kind[k] == .running) {
+                    state.poll_kind[k] = .still_pending;
+                },
+                4 => if (slot.finished == null and !slot.cancelled) {
+                    slot.cancelled = true;
+                    expected[k] = .aborted;
+                },
+                5 => if (!slot.cancelled) {
+                    const was_finished = slot.finished != null;
+                    try scope.resolveConflict(.{ .handle_id = handles[k], .immediate_stop = true }, &steer);
+                    expected[k] = if (was_finished) .done else .conflict_cancelled;
+                },
+                else => {},
+            }
+        }
+
+        fixture.cancel_flag.store(cancel_flag_set, .seq_cst);
+        for (0..n_started) |k| {
+            const slot = slot_ptrs[k] orelse continue;
+            if (scope.findByHandle(handles[k]) == null) continue;
+            if (slot.finished != null) {
+                expected[k] = .done;
+            } else if (!slot.cancelled and cancel_flag_set) {
+                expected[k] = switch (state.poll_kind[k]) {
+                    .terminal => .polled_done,
+                    .err => .polled_err,
+                    .running, .still_pending, .delivered => .aborted,
+                };
+            } else {
+                expected[k] = .aborted;
+            }
+        }
+
+        if (use_persist_cancel) {
+            var guard = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, cfg.workspace_root));
+            defer guard.deinit();
+            var job = fixture.job();
+            job.turn_id = 1;
+            var persisted = false;
+            var stop_state: CommonStopState = .{};
+            var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = 1, .subagent_id = 0 } };
+            try scope.persistCancelled(&guard, &job, "Running.", &persisted, &stop_state, &finish_trace, later, false);
+            try std.testing.expect(persisted);
+            try std.testing.expectEqual(@as(usize, 1), fake_deps.history_turns.items.len);
+            const interrupted = fake_deps.history_turns.items[0].interrupted;
+            try std.testing.expect(interrupted.tool_call == null);
+            try std.testing.expect(interrupted.assistant == null);
+            try std.testing.expectEqual(later.len, interrupted.cancelled_pending_calls.len);
+            for (later, interrupted.cancelled_pending_calls) |a, r| try std.testing.expectEqualStrings(a.id, r.id);
+        } else {
+            const rem = try scope.cancelAndPrepend(later);
+            try std.testing.expectEqual(later.len, rem.len);
+            for (later, rem) |a, r| try std.testing.expectEqualStrings(a.id, r.id);
+        }
+
+        try std.testing.expectEqual(@as(usize, 0), scope.len);
+        try std.testing.expect(scope.saved_observer == null);
+        try std.testing.expectEqual(&obs, step_batch.observer.?);
+
+        const out_msgs = suffix.items[1..];
+        try std.testing.expectEqual(n_started, out_msgs.len);
+        for (out_msgs, 0..) |msg, k| {
+            try std.testing.expectEqual(types.ChatRole.tool, msg.role);
+            try std.testing.expectEqualStrings(ids[k], msg.tool_call_id.?);
+            switch (expected[k]) {
+                .sync_done => try std.testing.expectEqualStrings(sync_out[k], msg.content.?),
+                .done => {
+                    try std.testing.expectEqual(types.PersistedToolStatus.success, msg.tool_result_status.?);
+                    try std.testing.expectEqualStrings(done_out[k], msg.content.?);
+                },
+                .polled_done => {
+                    try std.testing.expectEqual(types.PersistedToolStatus.success, msg.tool_result_status.?);
+                    try std.testing.expectEqualStrings(poll_out[k], msg.content.?);
+                },
+                .polled_err => try std.testing.expectEqual(types.PersistedToolStatus.failure, msg.tool_result_status.?),
+                .conflict_cancelled => {
+                    try std.testing.expectEqual(types.PersistedToolStatus.failure, msg.tool_result_status.?);
+                    try std.testing.expectEqualStrings("command cancelled\n", msg.content.?);
+                },
+                .aborted => {
+                    try std.testing.expectEqual(types.PersistedToolStatus.failure, msg.tool_result_status.?);
+                    try std.testing.expectEqualStrings(session_runtime.aborted_tool_output, msg.content.?);
+                    try std.testing.expect(!state.saw_result[k]);
+                },
+            }
+            if (state.issued[k]) {
+                try std.testing.expectEqual(@as(usize, 1), state.commits[k] + state.cancels[k]);
+                const should_commit = expected[k] == .done or expected[k] == .polled_done;
+                try std.testing.expectEqual(@as(usize, if (should_commit) 1 else 0), state.commits[k]);
+            }
+        }
+    }
+};
+
+test "pending_cancel_outcomes preserves ordered outcomes, commits, and unstarted suffix on fuzzed sequences" {
+    try std.testing.fuzz({}, PendingCancelTest.run, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            &.{ 2 | (1 << 3), 0x40, 1 | (0 << 3), 0 | (4 << 3), 2 | (4 << 3) },
+            &.{ 2 | (2 << 3), 0x40, 1 | (1 << 3) },
+            &.{ 2 | (0 << 3), 0x40, 1 | (0 << 3), 1 | (5 << 3) },
+            &.{ 2 | (0 << 3), 0x40, 1 | (5 << 3) },
+            &.{ 3 | (1 << 3), 0x02 | 0x40, 2 | (2 << 3), 0 | (3 << 3) },
+            &.{ 2 | (1 << 3), 0x00, 1 | (1 << 3), 0 | (0 << 3) },
+            &.{ 2 | (2 << 3), 0xc0, 1 | (0 << 3) },
+        }) ++ @import("fuzz_corpus").pending_cancel_outcomes.*),
+    });
+}
+
+test "pending_cancel_outcomes saved seeds fit buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").pending_cancel_outcomes, PendingCancelTest.buffer_bytes);
 }
