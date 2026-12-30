@@ -55,9 +55,13 @@ async function one(fx: string, story: Story, id: string): Promise<Run> {
     const missing = texts.find((text) => { const at = drawn.findIndex((s, i) => i >= from && s.includes(text)); from = at; return at < 0; });
     check("screen")(`of ${drawn.length} screens, some show ${texts.join(", then ")}${missing ? `, but "${missing}" is missing there` : ""}`, missing === undefined);
   };
-  const limit = Bun.sleep(240_000).then(() => { throw new Error(`no end after 240 real seconds, at: ${box?.box.doing.slice(0, 150)}`); });
+  const limitMs = Number(process.env.SIM_LIMIT_MS) || 240_000;
+  let timedOut = false;
+  const limit = Bun.sleep(limitMs).then(() => { timedOut = true; throw new Error(`no end after ${Math.round(limitMs / 1000)} real seconds, at: ${box?.box.doing.slice(0, 150) ?? "start"}`); });
   try {
-    box = await Fx.start({ ...story.setup, fx }, id);
+    const started = Fx.start({ ...story.setup, fx }, id);
+    started.then((late) => { if (timedOut) late.stop().catch(() => {}); }, () => {});
+    box = await Promise.race([started, limit]);
     await Promise.race([story.run(box, { result: check("result"), way: check("way"), tree, screens, cost: (what, value, limit) => { costs[what] = value; limits[what] = limit; lines.push(`  cost            ${what}: ${Math.round(value)}`); } }), limit]);
     if (await box.crashed()) check("result")("fx crashed", false); // checked after every story
     if (kinds.size < 2) { ok = false; lines.push("  this story must check the result and the way"); }

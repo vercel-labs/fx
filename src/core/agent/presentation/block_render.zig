@@ -166,9 +166,10 @@ pub fn writeDefinitionLine(
 
 fn writeTaskListMarker(alloc: Allocator, out: *std.ArrayList(u8), task: bp.ParsedTaskListItem) !void {
     if (task.completed) {
-        try out.appendSlice(alloc, ansi.task_completed_open);
+        const task_mark = ansi.taskCompletedMark();
+        try out.appendSlice(alloc, task_mark.open);
         try out.appendSlice(alloc, ansi.task_completed_marker);
-        try out.appendSlice(alloc, ansi.task_completed_close);
+        try out.appendSlice(alloc, task_mark.close);
         if (task.has_separator) try out.append(alloc, ' ');
         return;
     }
@@ -993,7 +994,6 @@ fn registerTestNote(ctx: *anyopaque, _: Allocator, _: []const u8) anyerror!usize
 /// Makes `theme` the theme a render draws in, its code style too. Test helper.
 fn activateTestTheme(theme: shared_theme.Theme) void {
     shared_theme.activate(theme);
-    ansi.applyTheme(theme);
 }
 
 /// `table` drawn in `theme`. Test helper.
