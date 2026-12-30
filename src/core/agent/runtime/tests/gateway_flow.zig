@@ -23373,6 +23373,87 @@ test "oversized rejected tool arguments: write_file over cap uses bounded placeh
     }
 }
 
+test "running tool calls omit blocked and provider-executed siblings in a concurrent batch" {
+    const alloc = std.testing.allocator;
+    const Recorded = struct {
+        var ids: [8][]u8 = undefined;
+        var len: usize = 0;
+        var executed_ok: bool = false;
+
+        fn reset() void {
+            for (ids[0..len]) |id| alloc.free(id);
+            len = 0;
+            executed_ok = false;
+        }
+
+        fn observe(progress: runtime_deps.TurnProgress) !void {
+            for (progress.running_calls) |call| {
+                ids[len] = try alloc.dupe(u8, call.id);
+                len += 1;
+            }
+        }
+
+        fn run(_: *anyopaque, req: ToolExecutionRequest) anyerror!ToolExecutionResult {
+            if (std.mem.eql(u8, req.call.id, "call_ok")) {
+                try std.testing.expectEqual(@as(usize, 1), len);
+                try std.testing.expectEqualStrings("call_ok", ids[0]);
+                executed_ok = true;
+            }
+            return .{ .model_output = "ok" };
+        }
+    };
+    defer Recorded.reset();
+
+    {
+        Recorded.reset();
+        const calls = [_]ToolCall{
+            .{ .id = "call_bad", .name = "read_file", .arguments_json = "{}", .argument_integrity = .malformed_json },
+            .{ .id = "call_ok", .name = "read_file", .arguments_json = "{\"path\":\"ok.txt\"}" },
+        };
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done." },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = Recorded.observe;
+        var dummy: u8 = 0;
+        hooks.execute_delegate = .{ .ctx = &dummy, .run = Recorded.run };
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expect(Recorded.executed_ok);
+        try std.testing.expectEqual(@as(usize, 1), Recorded.len);
+        try std.testing.expectEqualStrings("call_ok", Recorded.ids[0]);
+    }
+    {
+        Recorded.reset();
+        const calls = [_]ToolCall{
+            .{ .id = "call_prov", .name = "provider_tool", .arguments_json = "{}", .provenance = .provider_executed, .provider_result = "{}" },
+            .{ .id = "call_ok", .name = "read_file", .arguments_json = "{\"path\":\"ok.txt\"}" },
+        };
+        const completions = [_]FakeCompletion{
+            .{ .tool_calls = &calls },
+            .{ .content = "Done." },
+        };
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_session_log = true;
+        hooks.on_turn_piece = Recorded.observe;
+        var dummy: u8 = 0;
+        hooks.execute_delegate = .{ .ctx = &dummy, .run = Recorded.run };
+        var fixture = PromptFixture{};
+        try runFakePrompt(&gateway, &hooks, fixture.config(), fixture.job());
+        try std.testing.expect(Recorded.executed_ok);
+        try std.testing.expectEqual(@as(usize, 1), Recorded.len);
+        try std.testing.expectEqualStrings("call_ok", Recorded.ids[0]);
+    }
+}
+
 test "oversized rejected tool arguments: edit_file over cap replaces new_string and old_string arguments" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -24361,4 +24442,122 @@ test "opaque reasoning: live turn, compaction guard, resume, model switch, and l
     try std.testing.expect(est_legacy.estimated_input_tokens > 1);
     try std.testing.expect(est_legacy.text_tokens < 20_000);
     try std.testing.expectEqual(est_legacy.text_tokens, est_legacy.estimated_input_tokens);
+}
+
+test "pre-request recovery checkpoint runs before the first send across providers when enabled" {
+    const alloc = std.testing.allocator;
+    const configured = model_provider.parse("local") orelse return error.TestUnexpectedResult;
+    const providers = [_]model_provider.ProviderId{ .gateway, .codex, .grok, .google, configured };
+    const sources = [_]types.CredentialSource{ .ai_gateway_api_key, .chatgpt_subscription, .grok_subscription, .gemini_api_key, .configured };
+
+    for (providers, sources) |provider, source| {
+        const completions = [_]FakeCompletion{.{ .content = "ok" }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_recovery_checkpoint = true;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.provider = provider;
+        job.credential_source = source;
+        if (source == .chatgpt_subscription or source == .grok_subscription) job.account_id = @constCast("acct-test");
+
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+
+        try std.testing.expect(hooks.recovery_checkpoints.items.len >= 2);
+        const first = hooks.recovery_checkpoints.items[0];
+        try std.testing.expect(first.outstanding_reservation);
+        try std.testing.expectEqual(@as(usize, 0), first.consumed_provider_attempts);
+        try std.testing.expect(first.authority.provider.eql(provider));
+
+        var blocked_gw = FakeGateway.init(alloc, &completions);
+        defer blocked_gw.deinit();
+        var blocked_hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer blocked_hooks.deinit();
+        blocked_hooks.enable_recovery_checkpoint = true;
+        blocked_hooks.recovery_checkpoint_error = error.CheckpointWriteFailed;
+        blocked_hooks.recovery_checkpoint_error_at = 1;
+
+        try std.testing.expectError(error.CheckpointWriteFailed, runFakePrompt(&blocked_gw, &blocked_hooks, fixture.config(), job));
+        try std.testing.expectEqual(@as(usize, 0), blocked_gw.request_bodies.items.len);
+    }
+
+    // Without a recovery checkpoint sink, non-gateway providers skip it and still send.
+    const completions = [_]FakeCompletion{.{ .content = "ok" }};
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.provider = .codex;
+    try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+    try std.testing.expectEqual(@as(usize, 0), hooks.recovery_checkpoint_calls);
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+}
+
+test "non-gateway pre-request recovery checkpoint honors TurnYielded before the next step" {
+    const alloc = std.testing.allocator;
+    const calls = [_]ToolCall{toolCall("call_lookup", "lookup", "{\"key\":\"order-7\"}")};
+    const completions = [_]FakeCompletion{
+        .{ .tool_calls = &calls },
+        .{ .content = "must not run" },
+    };
+    var gateway = FakeGateway.init(alloc, &completions);
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    hooks.enable_recovery_checkpoint = true;
+    hooks.exec_plans = &.{.{ .result = .{ .model_output = "order-7 shipped" } }};
+    // Call 1: pre-request step 1; call 2: post-response step 1; call 3: pre-request step 2.
+    hooks.recovery_checkpoint_error = error.TurnYielded;
+    hooks.recovery_checkpoint_error_at = 3;
+    var fixture = PromptFixture{};
+    var job = fixture.job();
+    job.provider = .codex;
+    job.credential_source = .chatgpt_subscription;
+    job.account_id = @constCast("acct-test");
+
+    try std.testing.expectError(error.TurnYielded, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+}
+
+test "fixed-seed pre-request recovery checkpoint runs across providers" {
+    const alloc = std.testing.allocator;
+    const configured = model_provider.parse("local") orelse return error.TestUnexpectedResult;
+    const providers = [_]model_provider.ProviderId{ .gateway, .codex, .grok, .google, configured };
+    const sources = [_]types.CredentialSource{ .ai_gateway_api_key, .chatgpt_subscription, .grok_subscription, .gemini_api_key, .configured };
+    var prng = std.Random.DefaultPrng.init(0x5a17_c0de);
+    const random = prng.random();
+
+    for (0..16) |_| {
+        const idx = random.uintLessThan(usize, providers.len);
+        const fail_pre = random.boolean();
+        const completions = [_]FakeCompletion{.{ .content = "ok" }};
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.enable_recovery_checkpoint = true;
+        if (fail_pre) {
+            hooks.recovery_checkpoint_error = error.CheckpointWriteFailed;
+            hooks.recovery_checkpoint_error_at = 1;
+        }
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.provider = providers[idx];
+        job.credential_source = sources[idx];
+        if (sources[idx] == .chatgpt_subscription or sources[idx] == .grok_subscription) job.account_id = @constCast("acct-seed");
+
+        if (fail_pre) {
+            try std.testing.expectError(error.CheckpointWriteFailed, runFakePrompt(&gateway, &hooks, fixture.config(), job));
+            try std.testing.expectEqual(@as(usize, 0), gateway.request_bodies.items.len);
+        } else {
+            try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+            try std.testing.expect(hooks.recovery_checkpoints.items.len >= 2);
+            try std.testing.expect(hooks.recovery_checkpoints.items[0].outstanding_reservation);
+            try std.testing.expect(!hooks.recovery_checkpoints.items[1].outstanding_reservation);
+        }
+    }
 }

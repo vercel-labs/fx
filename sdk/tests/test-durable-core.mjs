@@ -7,6 +7,7 @@
 //
 // LIBFX_TEST_ONLY=<part of a name> runs only the tests whose names contain it.
 import { strict as assert } from "node:assert";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { spawn } from "node:child_process";
 import { getEventListeners } from "node:events";
 import { mkdtemp, readdir, readFile, rm, symlink } from "node:fs/promises";
@@ -422,6 +423,200 @@ if (durabilityKind === "world" || durabilityKind === "queue") {
     assert.equal(text, "nadir-0 nadir-1 nadir-2");
     assert.deepEqual(deadlines, [], "a deadline 30 days off cuts no step off");
     await agent.close();
+  });
+
+  function makeDeadlineHarness(worldInstance) {
+    const als = new AsyncLocalStorage();
+    const origCreate = worldInstance.createQueueHandler.bind(worldInstance);
+    worldInstance.createQueueHandler = (prefix, fn) => origCreate(prefix, (message, meta) => als.run(message?.input?.messageId, () => fn(message, meta)));
+    let wave = null;
+    worldInstance.getRuntimeDeadline = () => {
+      const id = als.getStore();
+      if (!wave || !wave.specs.has(id)) return Promise.resolve(undefined);
+      const current = wave;
+      const round = current.calls.get(id) ?? 0;
+      current.calls.set(id, round + 1);
+      let pending = current.rounds.get(round);
+      if (!pending) {
+        pending = new Map();
+        current.rounds.set(round, pending);
+      }
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        if (pending.size === current.specs.size) {
+          for (const target of current.order) {
+            const waiter = pending.get(target);
+            const spec = current.specs.get(target);
+            if (!waiter || !spec) continue;
+            if (spec.error) waiter.reject(spec.error);
+            else waiter.resolve(spec.value);
+          }
+        }
+      });
+    };
+    return {
+      setWave(specs, order) {
+        wave = { specs, order, calls: new Map(), rounds: new Map() };
+      },
+      clearWave() {
+        wave = null;
+      },
+      prompt(agent, messageId) {
+        return als.run(messageId, () => agent.session().prompt("ping", { messageId }));
+      },
+    };
+  }
+
+  function createYieldAgent(recorded, options) {
+    return createDurableAgentFactory({
+      harness: () => {
+        const inner = scriptedHarness({ steps: 1 })();
+        return {
+          async open(args) {
+            const session = await inner.open(args);
+            return {
+              ...session,
+              prompt(input, promptOptions = {}) {
+                recorded.set(promptOptions.turnId, promptOptions.yieldAt);
+                return session.prompt(input, promptOptions);
+              },
+              get openTurn() { return session.openTurn; },
+            };
+          },
+        };
+      },
+      defaultDurability: async () => memory(),
+      name: "createYieldAgent",
+    })(options);
+  }
+
+  test("per-request runtime deadline stays isolated across concurrent deliveries", async () => {
+    const reserveMs = 1_000;
+    const runCases = async (durability, label) => {
+      const worldInstance = durability.world();
+      const dh = makeDeadlineHarness(worldInstance);
+      const recorded = new Map();
+      const agent = createYieldAgent(recorded, { durability });
+      try {
+        await textOf(dh.prompt(agent, `${label}-warmup`));
+        const checkWave = async (tag, offsets, orderIdx) => {
+          const base = Date.now();
+          const ids = offsets.map((_, i) => `${label}-${tag}-${i}`);
+          const specs = new Map(offsets.map((offset, i) => [ids[i], { value: new Date(base + offset) }]));
+          const order = orderIdx.map((i) => ids[i]);
+          dh.setWave(specs, order);
+          await Promise.all(ids.map((id) => textOf(dh.prompt(agent, id))));
+          for (let i = 0; i < ids.length; i += 1) {
+            const expected = base + offsets[i] - reserveMs;
+            assert.equal(recorded.get(ids[i]), expected, `${label} ${tag} ${ids[i]} expected yieldAt ${expected}, got ${recorded.get(ids[i])}`);
+          }
+        };
+        await checkWave("fwd", [60_000, 10_000], [0, 1]);
+        await checkWave("rev", [60_000, 10_000], [1, 0]);
+        for (let seed = 1; seed <= 20; seed += 1) {
+          let s = seed >>> 0;
+          const next = () => {
+            s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+            return s / 0x100000000;
+          };
+          const offsets = [15_000, 45_000, 75_000, 105_000];
+          const orderIdx = [0, 1, 2, 3];
+          for (let i = orderIdx.length - 1; i > 0; i -= 1) {
+            const j = Math.floor(next() * (i + 1));
+            [orderIdx[i], orderIdx[j]] = [orderIdx[j], orderIdx[i]];
+          }
+          await checkWave(`seed${seed}`, offsets, orderIdx);
+        }
+      } finally {
+        dh.clearWave();
+        await agent.close();
+      }
+    };
+    const dir = await mkdtemp(join(tmpdir(), "libfx-core-"));
+    dirs.push(dir);
+    await runCases(await durabilityAt(dir, { reserveMs }), durabilityKind);
+    const inlineDir = await mkdtemp(join(tmpdir(), "libfx-core-"));
+    dirs.push(inlineDir);
+    const { durability: inlineDurability } = await queueWorldAt(inlineDir, { queueLeases: true, runInRequest: true, maxDurationMs: 600_000, reserveMs });
+    await runCases(inlineDurability, "inline");
+  });
+
+  test("per-request runtime deadline ignores Invalid Date without TimeoutNaNWarning", async () => {
+    const reserveMs = 1_000;
+    const warnings = [];
+    const onWarning = (warning) => { warnings.push(warning); };
+    process.on("warning", onWarning);
+    try {
+      const dir1 = await mkdtemp(join(tmpdir(), "libfx-core-"));
+      dirs.push(dir1);
+      const maxDurationMs = 120_000;
+      const d1 = await durabilityAt(dir1, { reserveMs, maxDurationMs });
+      d1.world().getRuntimeDeadline = async () => new Date("not-a-date");
+      const r1 = new Map();
+      const a1 = createYieldAgent(r1, { durability: d1 });
+      const before = Date.now();
+      try {
+        await textOf(a1.session().prompt("ping", { messageId: "inv-fallback" }));
+      } finally {
+        await a1.close();
+      }
+      const after = Date.now();
+      const y1 = r1.get("inv-fallback");
+      assert.equal(typeof y1, "number");
+      assert.ok(Number.isFinite(y1), `expected finite yieldAt, got ${y1}`);
+      assert.ok(y1 >= before + maxDurationMs - reserveMs && y1 <= after + maxDurationMs - reserveMs, `expected fallback near maxDurationMs, got ${y1}`);
+
+      if (durabilityKind === "world") {
+        const dir2 = await mkdtemp(join(tmpdir(), "libfx-core-"));
+        dirs.push(dir2);
+        const d2 = await durabilityAt(dir2, { reserveMs });
+        d2.world().getRuntimeDeadline = async () => new Date(NaN);
+        const r2 = new Map();
+        const a2 = createYieldAgent(r2, { durability: d2 });
+        try {
+          await textOf(a2.session().prompt("ping", { messageId: "inv-null" }));
+        } finally {
+          await a2.close();
+        }
+        assert.equal(r2.get("inv-null"), undefined, "Invalid Date with no maxDurationMs leaves yieldAt undefined");
+      }
+      assert.deepEqual(warnings.filter((w) => w.name === "TimeoutNaNWarning"), [], "no TimeoutNaNWarning emitted");
+    } finally {
+      process.off("warning", onWarning);
+    }
+  });
+
+  test("per-request runtime deadline rejection does not wipe a concurrent delivery's deadline", async () => {
+    const reserveMs = 1_000;
+    const maxDurationMs = 180_000;
+    const dir = await mkdtemp(join(tmpdir(), "libfx-core-"));
+    dirs.push(dir);
+    const durability = await durabilityAt(dir, { reserveMs, maxDurationMs });
+    const dh = makeDeadlineHarness(durability.world());
+    const recorded = new Map();
+    const agent = createYieldAgent(recorded, { durability });
+    try {
+      await textOf(dh.prompt(agent, "rej-warmup"));
+      const base = Date.now();
+      const goodDeadline = base + 60_000;
+      dh.setWave(
+        new Map([
+          ["rej-good", { value: new Date(goodDeadline) }],
+          ["rej-bad", { error: new Error("deadline boom") }],
+        ]),
+        ["rej-good", "rej-bad"],
+      );
+      const before = Date.now();
+      await Promise.all([textOf(dh.prompt(agent, "rej-good")), textOf(dh.prompt(agent, "rej-bad"))]);
+      const after = Date.now();
+      assert.equal(recorded.get("rej-good"), goodDeadline - reserveMs, "valid concurrent deadline was not wiped");
+      const badYield = recorded.get("rej-bad");
+      assert.ok(Number.isFinite(badYield), `expected finite fallback yieldAt, got ${badYield}`);
+      assert.ok(badYield >= before + maxDurationMs - reserveMs && badYield <= after + maxDurationMs - reserveMs, `expected fallback near maxDurationMs, got ${badYield}`);
+    } finally {
+      dh.clearWave();
+      await agent.close();
+    }
   });
 }
 
@@ -9250,6 +9445,233 @@ if (durabilityKind === "memory") {
     }
   });
 }
+
+test("post-write fence falls back on hasMore, lazy payloads, and slot gaps", async () => {
+  const ev = (n) => `evnt_${String(n).padStart(26, "0")}`;
+  const logEv = (n, entry) => ({ eventId: ev(n), eventType: "step_created", eventData: { stepName: "fx.log", input: encoder.encode(JSON.stringify(entry)) } });
+  const rival = (a = "3") => ({ k: "lease", a, holder: "wkr_rival", epoch: 1, expiresAt: Date.now() + 60_000 });
+  const note = (n) => ({ k: "note", n });
+  const ours = (a = "3") => ({ k: "lease", a, holder: "wkr_ours", epoch: 1, expiresAt: Date.now() + 60_000 });
+  let caseId = 0;
+  const runCase = async ({ a = "3", createResult, listEvents }) => {
+    let listCalls = 0;
+    let lastParams = null;
+    const fakeWorld = {
+      events: {
+        async create(_runId, event) {
+          if (event.eventType === "run_created") return { event: { eventId: ev(1) } };
+          if (event.eventType === "run_started") return { event: { eventId: ev(2) } };
+          return createResult;
+        },
+        async list(params) {
+          listCalls += 1;
+          lastParams = params;
+          return { data: listEvents, hasMore: false, cursor: null };
+        },
+      },
+      streams: {},
+      createQueueHandler: (_prefix, fn) => fn,
+      registerHandler: () => {},
+    };
+    const agent = createAgent({ durability: world(() => fakeWorld, { name: "fence", store: `fence-case-${++caseId}` }) });
+    try {
+      const log = await agent[Symbol.for("libfx.durableInternals")].openLog("wrun_0123456789");
+      try {
+        return { value: await log.append(ours(a)), error: null, listCalls, lastParams };
+      } catch (error) {
+        return { value: null, error, listCalls, lastParams };
+      }
+    } finally {
+      await agent.close();
+    }
+  };
+
+  // Truncated page (hasMore: true) hides a rival.
+  const truncated = await runCase({
+    createResult: { event: { eventId: ev(5) }, events: [], hasMore: true },
+    listEvents: [logEv(5, ours()), logEv(4, rival())],
+  });
+  assert.equal(truncated.error?.code, "FX_FENCED", "hasMore with empty events must fall back and fence");
+  assert.equal(truncated.listCalls, 1);
+  assert.equal(truncated.lastParams?.resolveData, "all");
+
+  // hasMore: true still falls back even when a slot count matches.
+  const truncatedFull = await runCase({
+    createResult: { event: { eventId: ev(5) }, events: [logEv(4, note(1))], hasMore: true },
+    listEvents: [logEv(5, ours()), logEv(4, rival())],
+  });
+  assert.equal(truncatedFull.error?.code, "FX_FENCED", "hasMore must not trust reported events");
+  assert.equal(truncatedFull.listCalls, 1);
+
+  // Lazy/unresolved fx.log payload hides a rival.
+  const lazy = await runCase({
+    createResult: {
+      event: { eventId: ev(5) },
+      events: [{ eventId: ev(4), eventType: "step_created", eventData: { stepName: "fx.log", input: { $ref: "blob_4" } } }],
+      hasMore: false,
+    },
+    listEvents: [logEv(5, ours()), logEv(4, rival())],
+  });
+  assert.equal(lazy.error?.code, "FX_FENCED", "lazy payload must fall back and fence");
+  assert.equal(lazy.listCalls, 1);
+  assert.equal(lazy.lastParams?.resolveData, "all");
+
+  // Slot gap (missing slot 4 between after=3 and slot=6).
+  const gap = await runCase({
+    createResult: { event: { eventId: ev(6) }, events: [logEv(5, note(1))], hasMore: false },
+    listEvents: [logEv(6, ours()), logEv(5, note(1)), logEv(4, rival())],
+  });
+  assert.equal(gap.error?.code, "FX_FENCED", "missing slot must fall back and fence");
+  assert.equal(gap.listCalls, 1);
+
+  // Duplicate slot cannot mask a missing slot.
+  const dup = await runCase({
+    createResult: { event: { eventId: ev(6) }, events: [logEv(5, note(1)), logEv(5, note(1))], hasMore: false },
+    listEvents: [logEv(6, ours()), logEv(5, note(1)), logEv(4, rival())],
+  });
+  assert.equal(dup.error?.code, "FX_FENCED", "duplicate slot must not mask a gap");
+  assert.equal(dup.listCalls, 1);
+
+  // Out-of-range slots (after and slot itself) cannot mask a missing slot.
+  const edges = await runCase({
+    createResult: { event: { eventId: ev(5) }, events: [logEv(3, note(0)), logEv(5, ours())], hasMore: false },
+    listEvents: [logEv(5, ours()), logEv(4, rival())],
+  });
+  assert.equal(edges.error?.code, "FX_FENCED", "boundary slots must not mask a gap");
+  assert.equal(edges.listCalls, 1);
+
+  // Complete, resolved events avoid an extra events.list call.
+  const complete = await runCase({
+    createResult: { event: { eventId: ev(6) }, events: [{ eventId: ev(4), eventType: "run_started" }, logEv(5, note(1))] },
+    listEvents: [],
+  });
+  assert.equal(complete.error, null);
+  assert.equal(complete.value, "6");
+  assert.equal(complete.listCalls, 0, "complete resolved events must not trigger events.list");
+
+  // Rival already present alongside hasMore: true throws without listing.
+  const rivalFirst = await runCase({
+    createResult: { event: { eventId: ev(5) }, events: [logEv(4, rival())], hasMore: true },
+    listEvents: [],
+  });
+  assert.equal(rivalFirst.error?.code, "FX_FENCED");
+  assert.equal(rivalFirst.listCalls, 0, "visible rival with hasMore must fence immediately");
+});
+
+test("a closed owned World rejects a late delivery when its queue is durable", async () => {
+  for (const queueDurable of [true, false]) {
+    let registered = null;
+    const fakeWorld = {
+      events: { create: async () => ({}), list: async () => ({ data: [], hasMore: false }) },
+      streams: {},
+      createQueueHandler: (_prefix, fn) => fn,
+      registerHandler: (_prefix, fn) => { registered = fn; },
+    };
+    const agent = createAgent({ durability: world(() => fakeWorld, { name: "owned-close", store: `owned-close-${queueDurable}`, queueDurable }) });
+    const sid = await agent.newSessionId();
+    await agent.close();
+    const payload = { runId: sid, input: { type: "prompt", messageId: "m-late", sessionId: sid, agent: "default" } };
+    const meta = { queueName: "__libfx_wkf_workflow_session", messageId: "q-late", attempt: 1 };
+    if (queueDurable) {
+      await assert.rejects(() => registered(payload, meta), /no libfx agent is listening/);
+    } else {
+      assert.equal(await registered(payload, meta), undefined);
+    }
+  }
+});
+
+test("agent.close() unlistens before draining active work and refuses late deliveries", async () => {
+  for (const { queueDurable, owned, rejects } of [
+    { queueDurable: true, owned: true, rejects: true },
+    { queueDurable: false, owned: true, rejects: false },
+    { queueDurable: false, owned: false, rejects: true },
+  ]) {
+    const base = memory();
+    let unlistened = 0;
+    let lateSessionOpens = 0;
+    let savedListener = null;
+    const durability = {
+      ...base,
+      create: () => {
+        const backend = base.create();
+        const origListen = backend.listen.bind(backend);
+        const origSession = backend.session.bind(backend);
+        return {
+          ...backend,
+          queueDurable,
+          durability: { owned },
+          session(id) {
+            if (id === "other-session") lateSessionOpens += 1;
+            return origSession(id);
+          },
+          listen(fn, name) {
+            savedListener = fn;
+            const stop = origListen(fn, name);
+            return () => {
+              unlistened += 1;
+              stop();
+            };
+          },
+        };
+      },
+    };
+    const agent = createAgent({ durability });
+    const held = holdStep("closewait-1");
+    const turn = textOf(agent.session().prompt("closewait", { messageId: "m-active" }));
+    await held.holding;
+    const closing = agent.close();
+    assert.equal(unlistened, 1, `unlisten must run before draining active work (queueDurable=${queueDurable}, owned=${owned})`);
+    const beforePrompted = prompted.length;
+    const late = { type: "prompt", messageId: "m-late", sessionId: "other-session", agent: "default" };
+    if (rejects) {
+      await assert.rejects(() => savedListener(late, { messageId: "q-late", attempt: 1 }), /agent is closed/);
+    } else {
+      assert.equal(await savedListener(late, { messageId: "q-late", attempt: 1 }), undefined);
+    }
+    assert.equal(lateSessionOpens, 0, "late delivery must not open a worker session on a closing agent");
+    assert.equal(prompted.length, beforePrompted, "late delivery must not run against a closing agent");
+    held.release();
+    await closing;
+    assert.equal((await turn).result.stopReason, "end_turn");
+  }
+
+  // Closing while backend.start() is pending skips listen() and still closes.
+  const base = memory();
+  let releaseStart;
+  let startEntered;
+  const started = new Promise((resolve) => { startEntered = resolve; });
+  let listenCalls = 0;
+  let closeCalls = 0;
+  const pendingDurability = {
+    ...base,
+    create: () => {
+      const backend = base.create();
+      return {
+        ...backend,
+        async start() {
+          startEntered();
+          await new Promise((resolve) => { releaseStart = resolve; });
+        },
+        listen(...args) {
+          listenCalls += 1;
+          return backend.listen(...args);
+        },
+        async close() {
+          closeCalls += 1;
+        },
+      };
+    },
+  };
+  const agent = createAgent({ durability: pendingDurability });
+  const init = agent.newSessionId().catch(() => {});
+  await started;
+  const closing = agent.close();
+  releaseStart();
+  await closing;
+  await init;
+  assert.equal(listenCalls, 0, "listen must not attach after close() began");
+  assert.equal(closeCalls, 1, "backend must still close once start() resolves");
+});
 
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.
 const only = process.env.LIBFX_TEST_ONLY;
