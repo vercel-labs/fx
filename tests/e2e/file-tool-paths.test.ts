@@ -7,6 +7,7 @@ import {
   readFileSync,
   readdirSync,
   realpathSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
@@ -213,7 +214,7 @@ function firstCallToolResponses(args: {
 
 function startFakeGateway(
   responses: GatewayResponse[],
-  options: { classifierDecision?: "clear" | "caution"; model?: string; modelTags?: string[]; contextWindow?: number } = {},
+  options: { classifierDecision?: "clear" | "caution"; onClassifier?: (body: string) => void; model?: string; modelTags?: string[]; contextWindow?: number } = {},
 ) {
   const modelId = options.model ?? MODEL;
   const requests: GatewayRequest[] = [];
@@ -238,6 +239,7 @@ function startFakeGateway(
           return confirmation;
         }
         classifierRequests.push({ body });
+        options.onClassifier?.(body);
         return confirmations.record(body, options.classifierDecision === "caution"
           ? fakeGatewayHeldDecision()(body)
           : permissionDecision(options.classifierDecision));
@@ -2637,33 +2639,6 @@ describe("filesystem path handling", () => {
           },
           (body) => {
             expect(toolResultOutput(body, "new_sibling_write_1"), `trace: ${yoloTracePath}`).toContain(newSiblingFile);
-            return sse([
-              {
-                type: "tool-call",
-                toolCallId: "swap_shell_1",
-                toolName: "shell",
-                input: { action: "run", cwd: root.external, command: "ln -sfn swap-b swap-link" },
-              },
-              {
-                type: "tool-call",
-                toolCallId: "swap_edit_1",
-                toolName: "edit_file",
-                input: {
-                  path: "../external/swap-link/note.txt",
-                  old_string: "FROM_A",
-                  new_string: "MUTATED",
-                },
-              },
-              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
-            ]);
-          },
-          (body) => {
-            const out = toolResultOutput(body, "swap_edit_1");
-            expect(out, `trace: ${yoloTracePath}`).toContain(
-              "Not executed: the file target of this mutation changed after this step was prepared.",
-            );
-            expect(out, `trace: ${yoloTracePath}`).not.toContain(swapA);
-            expect(out, `trace: ${yoloTracePath}`).not.toContain(swapB);
             return finalText("yolo relative sibling handled");
           },
         ]);
@@ -2687,14 +2662,84 @@ describe("filesystem path handling", () => {
           ).toEqual([
             { name: "write_file", status: "success" },
             { name: "write_file", status: "success" },
-            { name: "shell", status: "success" },
           ]);
           expect(readFileSync(siblingFile, "utf8")).toBe("SIBLING_OK\n");
           expect(readFileSync(newSiblingFile, "utf8")).toBe("NEW_SIBLING_OK\n");
+        } finally {
+          yoloGateway.stop();
+        }
+
+        // Retarget swap-link during swap_shell_1's auto-review (after step prep
+        // resolved swap-link -> swap-a, before swap_edit_1 runs) because deferred
+        // shell(run) does not wait before later calls in the same step start.
+        const swapTracePath = join(root.home, "relative-swap-trace.log");
+        let retargeted = false;
+        const swapGateway = startFakeGateway(
+          [
+            sse([
+              {
+                type: "tool-call",
+                toolCallId: "swap_shell_1",
+                toolName: "shell",
+                input: { action: "run", cwd: root.external, command: "ln -sfn swap-b swap-link" },
+              },
+              {
+                type: "tool-call",
+                toolCallId: "swap_edit_1",
+                toolName: "edit_file",
+                input: {
+                  path: "../external/swap-link/note.txt",
+                  old_string: "FROM_A",
+                  new_string: "MUTATED",
+                },
+              },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]),
+            (body) => {
+              const out = toolResultOutput(body, "swap_edit_1");
+              expect(out, `trace: ${swapTracePath}`).toContain(
+                "Not executed: the file target of this mutation changed after this step was prepared.",
+              );
+              expect(out, `trace: ${swapTracePath}`).not.toContain(swapA);
+              expect(out, `trace: ${swapTracePath}`).not.toContain(swapB);
+              return finalText("swap retarget handled");
+            },
+          ],
+          {
+            classifierDecision: "clear",
+            onClassifier(body) {
+              if (!retargeted && body.includes("ln -sfn swap-b swap-link")) {
+                const tmpLink = join(root.external, "swap-link.tmp");
+                symlinkSync("swap-b", tmpLink, "dir");
+                renameSync(tmpLink, join(root.external, "swap-link"));
+                retargeted = true;
+              }
+            },
+          },
+        );
+        try {
+          const result = await runFx(
+            ["ask", "--auto", "--json", "--no-save", "Switch the link and edit the note."],
+            {
+              cwd: root.workspace,
+              env: gatewayEnv(root, swapGateway, root.home, {
+                FX_TRACE_LOG: swapTracePath,
+                FX_TRACE_SCOPES: "tool,permission",
+              }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          const json = parseFxJson(result);
+          expect(retargeted, `trace: ${swapTracePath}`).toBe(true);
+          expect(swapGateway.remainingResponseCount(), `trace: ${swapTracePath}`).toBe(0);
+          expect(
+            json.tool_calls.map(({ name, status }) => ({ name, status })),
+            `trace: ${swapTracePath}`,
+          ).toEqual([{ name: "shell", status: "success" }]);
           expect(readFileSync(swapA, "utf8")).toBe("FROM_A\n");
           expect(readFileSync(swapB, "utf8")).toBe("FROM_A\n");
         } finally {
-          yoloGateway.stop();
+          swapGateway.stop();
         }
       } finally {
         rmSync(root.root, { recursive: true, force: true });
