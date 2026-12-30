@@ -44,12 +44,13 @@ const review_records_dir_name = "review-records";
 var fx_home: ?[]const u8 = null;
 var fx_home_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
 
-pub const FxHomeError = error{ FxHomeNotAbsolute, FxHomeIsRoot, FxHomeIsHome };
+pub const FxHomeError = error{ FxHomeNotAbsolute, FxHomeIsRoot, FxHomeIsHome, FxHomeUnresolvable };
 
 /// Collapses `//`, `.`, and `..` in an absolute POSIX path into `out`.
-/// Returns null if `path` is not absolute, holds a NUL byte, or overflows `out`.
+/// Returns null if `path` is not absolute, holds a NUL byte, or cannot fit
+/// in `out` with a trailing NUL byte.
 pub fn normalizeAbsolutePosix(path: []const u8, out: []u8) ?[]const u8 {
-    if (path.len == 0 or path[0] != '/' or !std.Io.Dir.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return null;
+    if (path.len == 0 or !std.Io.Dir.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return null;
     var len: usize = 0;
     var parts = std.mem.splitScalar(u8, path, '/');
     while (parts.next()) |part| {
@@ -57,7 +58,7 @@ pub fn normalizeAbsolutePosix(path: []const u8, out: []u8) ?[]const u8 {
         if (std.mem.eql(u8, part, "..")) {
             len = std.mem.findScalarLast(u8, out[0..len], '/') orelse 0;
         } else {
-            if (len + 1 + part.len > out.len) return null;
+            if (len + 1 + part.len >= out.len) return null;
             out[len] = '/';
             @memcpy(out[len + 1 ..][0..part.len], part);
             len += 1 + part.len;
@@ -79,12 +80,13 @@ pub fn isSameOrAncestor(candidate: []const u8, target: []const u8) bool {
 /// An empty value leaves the default.
 pub fn useFxHome(value: []const u8, home: ?[]const u8) FxHomeError!void {
     if (value.len == 0) return;
+    if (!std.Io.Dir.path.isAbsolute(value) or std.mem.findScalar(u8, value, 0) != null) return error.FxHomeNotAbsolute;
     var norm_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const norm_val = normalizeAbsolutePosix(value, &norm_buf) orelse return error.FxHomeNotAbsolute;
+    const norm_val = normalizeAbsolutePosix(value, &norm_buf) orelse return error.FxHomeUnresolvable;
     if (std.mem.eql(u8, norm_val, "/")) return error.FxHomeIsRoot;
-    if (home) |path| if (path.len > 0 and path[0] == '/' and std.Io.Dir.path.isAbsolute(path) and std.mem.findScalar(u8, path, 0) == null) {
+    if (home) |path| if (std.Io.Dir.path.isAbsolute(path) and std.mem.findScalar(u8, path, 0) == null) {
         var home_buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
-        const norm_home = normalizeAbsolutePosix(path, &home_buf) orelse return error.FxHomeIsHome;
+        const norm_home = normalizeAbsolutePosix(path, &home_buf) orelse return error.FxHomeUnresolvable;
         if (isSameOrAncestor(norm_val, norm_home)) return error.FxHomeIsHome;
     };
     @memcpy(fx_home_buf[0..norm_val.len], norm_val);
@@ -431,11 +433,21 @@ test "FX_HOME normalizes lexical segments and rejects root, home, ancestors, and
 
     var long_home: [std.Io.Dir.max_path_bytes + 8]u8 = @splat('a');
     long_home[0] = '/';
-    try std.testing.expectError(error.FxHomeIsHome, useFxHome("/tmp/fx-ok", &long_home));
+    try std.testing.expectError(error.FxHomeUnresolvable, useFxHome("/tmp/fx-ok", &long_home));
+
+    var exact_val: [std.Io.Dir.max_path_bytes]u8 = @splat('b');
+    exact_val[0] = '/';
+    try std.testing.expectError(error.FxHomeUnresolvable, useFxHome(&exact_val, home));
+    try std.testing.expectError(error.FxHomeUnresolvable, useFxHome("/tmp/fx-ok", &exact_val));
+
+    var max_ok: [std.Io.Dir.max_path_bytes - 1]u8 = @splat('c');
+    max_ok[0] = '/';
+    try useFxHome(&max_ok, home);
+    try std.testing.expectEqualStrings(max_ok[1..], rootName());
 
     var long_val: [std.Io.Dir.max_path_bytes + 8]u8 = @splat('b');
     long_val[0] = '/';
-    try std.testing.expectError(error.FxHomeNotAbsolute, useFxHome(&long_val, home));
+    try std.testing.expectError(error.FxHomeUnresolvable, useFxHome(&long_val, home));
 
     // Normalized allowed paths never keep "." or ".." as rootName().
     const allowed = [_]struct { raw: []const u8, parent: []const u8, name: []const u8 }{

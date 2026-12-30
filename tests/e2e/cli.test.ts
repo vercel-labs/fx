@@ -6428,7 +6428,11 @@ describe("cli: status", () => {
       };
       const homeErr = "fx: FX_HOME can't be your home folder or a folder above it; fx keeps its folder private\n";
       const rootErr = "fx: FX_HOME can't be the root folder\n";
+      const unresolvableErr = "fx: FX_HOME could not be resolved\n";
       const homeEntriesBefore = readdirSync(home).sort();
+
+      const loopLink = join(root, "loop");
+      symlinkSync("loop", loopLink);
 
       const rejected: Array<[string, string]> = [
         [`${home}/.`, homeErr],
@@ -6443,6 +6447,7 @@ describe("cli: status", () => {
         [`${linkToRoot}/home`, homeErr],
         [linkToRoot, homeErr],
         [linkToRootFs, rootErr],
+        [loopLink, unresolvableErr],
       ];
 
       for (const [fxHome, expectedErr] of rejected) {
@@ -6510,6 +6515,78 @@ describe("cli: status", () => {
       });
       expect(noHomeSt.code).toBe(0);
       expect(JSON.parse(noHomeSt.stdout).fx_home).toBe(noHomeFx);
+
+      if (platform() === "darwin") {
+        const dataHome = `/System/Volumes/Data${home}`;
+        const dataRoot = `/System/Volumes/Data${root}`;
+        const dataLink = join(root, "fl");
+        symlinkSync(dataRoot, dataLink);
+        for (const [envHome, fxHome] of [
+          [home, dataHome],
+          [home, `${dataHome}/.`],
+          [home, `${dataHome}/missing/..`],
+          [home, dataRoot],
+          [dataHome, home],
+          [home, join(dataLink, "home")],
+        ] as const) {
+          const res = await runFx(["config", "set", "theme", "light"], {
+            cwd: workspace,
+            env: { ...baseEnv, HOME: envHome, FX_HOME: fxHome },
+          });
+          expect({ envHome, fxHome, code: res.code, stderr: res.stderr }).toEqual({
+            envHome,
+            fxHome,
+            code: 1,
+            stderr: homeErr,
+          });
+          expect(modeOf(home)).toBe(0o755);
+          expect(modeOf(root)).toBe(0o755);
+        }
+
+        const dataOk = `/System/Volumes/Data${join(root, "data-ok")}`;
+        const dataOkSt = await runFx(["status", "--json"], {
+          cwd: workspace,
+          env: { ...baseEnv, FX_HOME: dataOk },
+        });
+        expect(dataOkSt.code).toBe(0);
+
+        // Exact PATH_MAX (1024 B) path fails closed both directly and through a short symlink.
+        let cur = root;
+        const targetCurLen = 1022;
+        while (cur.length < targetCurLen) {
+          const rem = targetCurLen - cur.length;
+          const segLen = rem <= 65 ? rem - 1 : rem === 66 ? 63 : 64;
+          cur = join(cur, "d".repeat(segLen));
+        }
+        mkdirSync(cur, { recursive: true, mode: 0o755 });
+        const shortDeep = join(root, "s");
+        symlinkSync(cur, shortDeep);
+        const mk = spawnSync("/bin/mkdir", ["-m", "755", "h"], { cwd: cur, encoding: "utf8" });
+        expect(mk.status).toBe(0);
+        const deepHomeViaLink = join(shortDeep, "h");
+        const deepMode = () => spawnSync("/usr/bin/stat", ["-f", "%Lp", "h"], { cwd: cur, encoding: "utf8" }).stdout.trim();
+        try {
+          for (const [envHome, fxHome] of [
+            [`${cur}/h`, `${cur}/H`],
+            [deepHomeViaLink, join(shortDeep, "H")],
+          ] as const) {
+            const res = await runFx(["config", "set", "theme", "light"], {
+              cwd: workspace,
+              env: { ...baseEnv, HOME: envHome, FX_HOME: fxHome },
+            });
+            expect({ envHome, fxHome, code: res.code, stderr: res.stderr }).toEqual({
+              envHome,
+              fxHome,
+              code: 1,
+              stderr: unresolvableErr,
+            });
+            expect(deepMode()).toBe("755");
+          }
+        } finally {
+          spawnSync("/bin/rm", ["-rf", "h"], { cwd: cur });
+        }
+      }
+
       expect(modeOf(home)).toBe(0o755);
       expect(modeOf(root)).toBe(0o755);
     } finally {
