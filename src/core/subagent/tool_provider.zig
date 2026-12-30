@@ -20,7 +20,7 @@ pub const Result = struct {
 
 pub const ExecuteError = Allocator.Error || error{Cancelled};
 
-pub const ExecuteFn = *const fn (
+const ExecuteFn = *const fn (
     ?*anyopaque,
     Allocator,
     *model_contract.Request,

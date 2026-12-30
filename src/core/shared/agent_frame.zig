@@ -44,7 +44,7 @@ pub fn isFrame(text: []const u8) bool {
 }
 
 /// The subagent and work a report came from.
-pub const Sender = struct { child_id: []const u8 = "", work_id: []const u8 = "" };
+const Sender = struct { child_id: []const u8 = "", work_id: []const u8 = "" };
 
 /// The sender of the report framed in `text`, or null when `text` is not a
 /// report or names no child and work. fx writes both as JSON strings, so

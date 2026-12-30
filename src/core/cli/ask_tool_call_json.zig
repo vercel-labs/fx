@@ -34,8 +34,12 @@ pub fn maskArguments(alloc: Allocator, tool_name: []const u8, arguments_json: []
 /// it keeps malformed ones out of its output and traces. The caller owns the
 /// returned text.
 pub fn boundArguments(alloc: Allocator, masked_json: []const u8) Allocator.Error!?[]u8 {
-    if (json_depth.exceeds(masked_json)) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, masked_json, .{}) catch |err| switch (err) {
+    return formatJsonObject(alloc, masked_json, writeBoundObject);
+}
+
+fn formatJsonObject(alloc: Allocator, raw_json: []const u8, comptime write_object: anytype) Allocator.Error!?[]u8 {
+    if (json_depth.exceeds(raw_json)) return null;
+    var parsed = std.json.parseFromSlice(std.json.Value, alloc, raw_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => return null,
     };
@@ -43,10 +47,14 @@ pub fn boundArguments(alloc: Allocator, masked_json: []const u8) Allocator.Error
     if (parsed.value != .object) return null;
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    writeBoundValue(alloc, &out.writer, parsed.value) catch |err| switch (err) {
+    write_object(alloc, &out.writer, parsed.value.object) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
     return try out.toOwnedSlice();
+}
+
+fn writeBoundObject(alloc: Allocator, writer: *std.Io.Writer, object: std.json.ObjectMap) !void {
+    return writeBoundValue(alloc, writer, .{ .object = object });
 }
 
 fn writeBoundValue(alloc: Allocator, writer: *std.Io.Writer, value: std.json.Value) !void {
@@ -113,19 +121,7 @@ const field_mask = "[redacted]";
 /// still shows. Null when it is not a JSON object. The caller owns the
 /// returned text.
 pub fn showCommandResult(alloc: Allocator, command_result_json: []const u8) Allocator.Error!?[]u8 {
-    if (json_depth.exceeds(command_result_json)) return null;
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, command_result_json, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    defer parsed.deinit();
-    if (parsed.value != .object) return null;
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    writeCommandResult(alloc, &out.writer, parsed.value.object) catch |err| switch (err) {
-        error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
-    };
-    return try out.toOwnedSlice();
+    return formatJsonObject(alloc, command_result_json, writeCommandResult);
 }
 
 fn writeCommandResult(alloc: Allocator, writer: *std.Io.Writer, object: std.json.ObjectMap) !void {
@@ -220,7 +216,8 @@ fn showFreeText(alloc: Allocator, text: []const u8) Allocator.Error!ShownText {
         const same = std.mem.findDiff(u8, masked, masked_whole) orelse masked.len;
         if (same < masked.len) kept = masked[0..lineStartBefore(masked, same)];
     }
-    const shown = text_utils.utf8PrefixByBytes(kept, text_max_bytes);
+    var shown = text_utils.utf8PrefixByBytes(kept, text_max_bytes);
+    if (shown.len < kept.len) shown = shown[0 .. secretLineStart(shown) orelse shown.len];
     const hidden = (masked.len - shown.len) + (valid.len - before.len);
     const cut: ShownText.Cut = if (shown.len < kept.len)
         .length
@@ -307,31 +304,39 @@ fn secretLineStartBothWays(text: []const u8, json: JsonReading) ReadResult {
     return .{ .start = earlierStart(plain.start, url.start), .showed_backslash = plain.showed_backslash, .showed_percent = true };
 }
 
-fn secretLineStartRead(text: []const u8, json: JsonReading, url: bool) ReadResult {
+noinline fn secretLineStartRead(text: []const u8, json: JsonReading, url: bool) ReadResult {
     var reader: Reader = .init(text, json, url);
     var breaks: LineBreaks = .init(text);
     var result: ReadResult = .{ .start = null, .showed_backslash = false, .showed_percent = false };
-    var window: [text_utils.secret_key_word_max_bytes]u8 = undefined;
+    var window: [text_utils.max_benign_key_bytes - 1]u8 = undefined;
     var window_len: usize = 0;
+    var overflow = false;
     while (reader.next()) |read| {
-        if (breaks.passTo(read.at)) window_len = 0;
+        const prev_line = breaks.line_start;
+        const word_byte = isWordByte(read.byte);
+        if (breaks.passTo(read.at) or !word_byte) {
+            if (!overflow and window_len > 0 and text_utils.hasSecretKeyPart(window[0..window_len])) {
+                result.start = prev_line;
+                return result;
+            }
+            window_len = 0;
+            overflow = false;
+        }
         result.showed_backslash = result.showed_backslash or read.byte == '\\';
         result.showed_percent = result.showed_percent or read.byte == '%';
-        if (!isWordByte(read.byte)) {
-            window_len = 0;
-            continue;
-        }
-        if (window_len == window.len) {
-            @memmove(window[0 .. window.len - 1], window[1..]);
-            window_len -= 1;
+        if (!word_byte) continue;
+        if (window_len == if (overflow) text_utils.secret_key_word_max_bytes else window.len) {
+            if (!overflow and text_utils.hasRawSecretKeyPart(window[0..window_len])) break;
+            const keep = text_utils.secret_key_word_max_bytes - 1;
+            @memmove(window[0..keep], window[window_len - keep .. window_len]);
+            window_len = keep;
+            overflow = true;
         }
         window[window_len] = read.byte;
         window_len += 1;
-        if (text_utils.endsWithSecretKeyPart(window[0..window_len])) {
-            result.start = breaks.line_start;
-            return result;
-        }
-    }
+        if (overflow and text_utils.endsWithSecretKeyPart(window[0..window_len])) break;
+    } else if (overflow or window_len == 0 or !text_utils.hasSecretKeyPart(window[0..window_len])) return result;
+    result.start = breaks.line_start;
     return result;
 }
 
@@ -1121,6 +1126,224 @@ fn expectNoSecretWordShown(alloc: Allocator, value: std.json.Value) !void {
         .object => |object| for (object.values()) |item| try expectNoSecretWordShown(alloc, item),
         else => {},
     }
+}
+
+test "benign_secret_words: secretLineStart keeps detokenizer.py and matches hasSecretKeyPart across 256-byte boundary" {
+    const alloc = std.testing.allocator;
+
+    const benign = [_][]const u8{
+        "file=detokenizer.py",
+        "detokenizer.py:12: ok",
+        "\"detokenizer.py\"",
+        "--model detokenizer.py",
+        "https://example.com/detokenizer.py?x=1",
+        "tokenizer_config.json",
+        "secretary_report.txt",
+    };
+    for (benign) |sample| {
+        std.testing.expect(!holdsSecretWord(sample)) catch |err| {
+            std.debug.print("expected !holdsSecretWord({s})\n", .{sample});
+            return err;
+        };
+        const preview = try previewResult(alloc, sample);
+        defer preview.deinit(alloc);
+        try std.testing.expect(!preview.truncated);
+        try std.testing.expect(std.mem.find(u8, preview.text, secret_cut_marker) == null);
+    }
+
+    const mixed = "detokenizer.py\napi_token=tok_test_1";
+    try std.testing.expectEqual(@as(?usize, "detokenizer.py\n".len), secretLineStart(mixed));
+    const mixed_preview = try previewResult(alloc, mixed);
+    defer mixed_preview.deinit(alloc);
+    try std.testing.expect(mixed_preview.truncated);
+    try std.testing.expect(std.mem.startsWith(u8, mixed_preview.text, "detokenizer.py\n" ++ secret_cut_marker));
+    try std.testing.expect(std.mem.find(u8, mixed_preview.text, "tok_test_1") == null);
+
+    try std.testing.expectEqual(@as(?usize, 0), secretLineStart("detoken\\nizer"));
+    try std.testing.expectEqual(@as(?usize, "tokenizer\\n".len), secretLineStart("tokenizer\\ntoken"));
+    const esc_preview = try previewResult(alloc, "tokenizer\\ntoken");
+    defer esc_preview.deinit(alloc);
+    try std.testing.expect(esc_preview.truncated);
+    try std.testing.expect(std.mem.startsWith(u8, esc_preview.text, "tokenizer\\n" ++ secret_cut_marker));
+
+    const boundary_255 = text_utils.repeat("a", 246) ++ "tokenizer";
+    const boundary_256 = text_utils.repeat("a", 247) ++ "tokenizer";
+    const boundary_257 = text_utils.repeat("a", 248) ++ "tokenizer";
+    const boundary_258 = text_utils.repeat("a", 253) ++ "token";
+    const boundary_plain = text_utils.repeat("a", 256) ++ "x";
+    const boundary_key = text_utils.repeat("a", 243) ++ "tokenizer_key";
+    try std.testing.expect(!holdsSecretWord(boundary_255));
+    try std.testing.expect(holdsSecretWord(boundary_256));
+    const boundary_256_preview = try previewResult(alloc, boundary_256);
+    defer boundary_256_preview.deinit(alloc);
+    try expectNoSecretWordIn(alloc, boundary_256_preview.text);
+    try std.testing.expect(holdsSecretWord(boundary_257));
+    try std.testing.expect(holdsSecretWord(boundary_258));
+    try std.testing.expect(!holdsSecretWord(boundary_plain));
+    try std.testing.expect(holdsSecretWord(boundary_key));
+
+    const trunc_cases = [_][]const u8{
+        text_utils.repeat(" ", 4091) ++ "tokenizer",
+        text_utils.repeat(" ", 4090) ++ "secretary",
+        text_utils.repeat(" ", 4089) ++ "%74okenizer",
+    };
+    for (trunc_cases) |sample| {
+        const preview = try previewResult(alloc, sample);
+        defer preview.deinit(alloc);
+        try std.testing.expect(preview.truncated);
+        try expectNoSecretWordIn(alloc, preview.text);
+        const masked = try maskFreeText(alloc, sample);
+        defer alloc.free(masked);
+        try expectNoSecretWordIn(alloc, masked);
+    }
+
+    const trunc_multiline = "a\n" ++ text_utils.repeat(" ", 4089) ++ "tokenizer";
+    const trunc_ml_preview = try previewResult(alloc, trunc_multiline);
+    defer trunc_ml_preview.deinit(alloc);
+    try std.testing.expect(trunc_ml_preview.truncated);
+    try std.testing.expectEqualStrings("a\n", trunc_ml_preview.text);
+    try expectNoSecretWordIn(alloc, trunc_ml_preview.text);
+    const trunc_ml_masked = try maskFreeText(alloc, trunc_multiline);
+    defer alloc.free(trunc_ml_masked);
+    try std.testing.expect(std.mem.startsWith(u8, trunc_ml_masked, "a\n"));
+    try expectNoSecretWordIn(alloc, trunc_ml_masked);
+
+    const trunc_plain = text_utils.repeat("x", 4097);
+    const trunc_plain_preview = try previewResult(alloc, trunc_plain);
+    defer trunc_plain_preview.deinit(alloc);
+    try std.testing.expect(trunc_plain_preview.truncated);
+    try std.testing.expectEqualStrings(text_utils.repeat("x", 4096), trunc_plain_preview.text);
+    try expectNoSecretWordIn(alloc, trunc_plain_preview.text);
+    const trunc_plain_masked = try maskFreeText(alloc, trunc_plain);
+    defer alloc.free(trunc_plain_masked);
+    try std.testing.expect(std.mem.startsWith(u8, trunc_plain_masked, text_utils.repeat("x", 4096)));
+    try expectNoSecretWordIn(alloc, trunc_plain_masked);
+
+    const escaped_boundary_hidden = [_][]const u8{
+        "\\n" ++ text_utils.repeat("a", 247) ++ "tokenizer",
+        "\\r" ++ text_utils.repeat("a", 247) ++ "tokenizer",
+        "\\\\\\n" ++ text_utils.repeat("a", 247) ++ "tokenizer",
+        "\\n" ++ text_utils.repeat("a", 247) ++ "secretary",
+        "\\n%61" ++ text_utils.repeat("a", 246) ++ "tokenizer",
+    };
+    for (escaped_boundary_hidden) |sample| {
+        try std.testing.expect(text_utils.hasSecretKeyPart(sample));
+        try std.testing.expect(holdsSecretWord(sample));
+        const preview = try previewResult(alloc, sample);
+        defer preview.deinit(alloc);
+        try expectNoSecretWordIn(alloc, preview.text);
+    }
+
+    const escaped_boundary_benign = "\\n" ++ text_utils.repeat("a", 246) ++ "tokenizer";
+    try std.testing.expect(!text_utils.hasSecretKeyPart(escaped_boundary_benign));
+    try std.testing.expect(!holdsSecretWord(escaped_boundary_benign));
+    const esc_benign_preview = try previewResult(alloc, escaped_boundary_benign);
+    defer esc_benign_preview.deinit(alloc);
+    try expectNoSecretWordIn(alloc, esc_benign_preview.text);
+
+    try std.testing.expect(!hidesMemberValue("detokenizer", .{ .string = "gpt2" }));
+    try std.testing.expect(!hidesMemberValue("tokenizer_config", .{ .string = "cfg.json" }));
+    try std.testing.expect(hidesMemberValue("api_token", .{ .string = "tok_test_1" }));
+    try std.testing.expect(!hidesMemberValue("max_tokens", .{ .integer = 100 }));
+
+    const shown = (try maskArguments(alloc, "read_file", "{\"detokenizer\":\"gpt2\",\"tokenizer_config\":\"cfg.json\",\"api_token\":\"tok_test_1\",\"max_tokens\":100}")).?;
+    defer alloc.free(shown);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, shown, .{});
+    defer parsed.deinit();
+    const obj = parsed.value.object;
+    try std.testing.expectEqualStrings("gpt2", obj.get("detokenizer").?.string);
+    try std.testing.expectEqualStrings("cfg.json", obj.get("tokenizer_config").?.string);
+    try std.testing.expect(std.ascii.eqlIgnoreCase(obj.get("api_token").?.string, "[redacted]"));
+    try std.testing.expectEqual(@as(i64, 100), obj.get("max_tokens").?.integer);
+}
+
+test "benign_secret_words: seeded streaming scan matches hasSecretKeyPart" {
+    const alloc = std.testing.allocator;
+    const atoms = [_][]const u8{
+        "a",
+        "b",
+        "_",
+        "-",
+        ".",
+        " ",
+        "\n",
+        "\r",
+        "\\n",
+        "tokenizer",
+        "detokenizer",
+        "secretary",
+        "token",
+        "secret",
+        "tokenizer_key",
+        "%69",
+        "\\u0069",
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x2026_6019);
+    const rng = prng.random();
+    var buf: [320]u8 = undefined;
+
+    for (0..2_000) |iter| {
+        const target_len = switch (iter % 16) {
+            0 => @as(usize, 0),
+            1 => 255,
+            2 => 256,
+            3 => 257,
+            else => rng.uintAtMost(usize, buf.len),
+        };
+        var len: usize = 0;
+        if (iter % 8 == 4 and target_len >= 255) {
+            const run = 255 + (iter % 3);
+            const fill = @min(run, target_len);
+            @memset(buf[0..fill], 'a');
+            len = fill;
+        }
+        while (len < target_len) {
+            const atom = atoms[rng.uintLessThan(usize, atoms.len)];
+            if (len + atom.len > target_len) {
+                buf[len] = 'a';
+                len += 1;
+                continue;
+            }
+            @memcpy(buf[len .. len + atom.len], atom);
+            len += atom.len;
+        }
+        const sample = buf[0..len];
+
+        const preview = try previewResult(alloc, sample);
+        defer preview.deinit(alloc);
+        try expectNoSecretWordIn(alloc, preview.text);
+
+        var has_escape_or_break = false;
+        var max_word_run: usize = 0;
+        var cur_word_run: usize = 0;
+        for (sample) |ch| {
+            if (ch == '\\' or ch == '%' or ch == '\r' or ch == '\n') has_escape_or_break = true;
+            if (isWordByte(ch)) {
+                cur_word_run += 1;
+                max_word_run = @max(max_word_run, cur_word_run);
+            } else {
+                cur_word_run = 0;
+            }
+        }
+        if (!has_escape_or_break) {
+            const expected = text_utils.hasSecretKeyPart(sample);
+            const actual = holdsSecretWord(sample);
+            if (max_word_run <= 255) {
+                std.testing.expectEqual(expected, actual) catch |err| {
+                    std.debug.print("stream fuzz iter={d} mismatch len={d} expected={} actual={} sample={s}\n", .{ iter, sample.len, expected, actual, sample });
+                    return err;
+                };
+            } else if (expected) {
+                try std.testing.expect(actual);
+            }
+        }
+    }
+
+    std.testing.expect(!holdsSecretWord("detokenizer.py")) catch |err| {
+        std.debug.print("expected !holdsSecretWord(detokenizer.py)\n", .{});
+        return err;
+    };
 }
 
 /// The JSON decodes the oracle reads, as many as the scan reads.

@@ -14,6 +14,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { runTrace, type TraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -37,6 +38,8 @@ import {
 } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 import { waitForCondition } from "./fixtures/shared-helpers";
+import { makePrivateCa } from "./fixtures/private-ca";
+import { seededRandom } from "./shared-login-fakes";
 import { writtenBytesHolding } from "./tape-writes";
 
 const MODEL = "openai/gpt-5";
@@ -3607,6 +3610,208 @@ describe("MCP login", () => {
       internal.stop();
     }
   }, 30_000);
+
+  type ProbeKind = "issuer" | "registration" | "token" | "restore";
+
+  async function withDiscoveryHostHarness(
+    fn: (h: {
+      port: number; origin: string;
+      probe: (url: string, kind: ProbeKind) => Promise<{ signal: string | null; trace: string }>;
+      assertRefused: (url: string, kind: ProbeKind, ctx: string) => Promise<void>;
+    }) => Promise<void>,
+  ) {
+    const sockets = new Set<Socket>();
+    let caDir = "";
+    let sink: ReturnType<typeof Bun.listen> | undefined;
+    let tls: ReturnType<typeof Bun.serve> | undefined;
+    let proxy: ReturnType<typeof createServer> | undefined;
+    try {
+      caDir = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-ca-")));
+      const ca = makePrivateCa(caDir, "DNS:mcp.test");
+      let connections = 0;
+      sink = Bun.listen({
+        hostname: "127.0.0.1", port: 0,
+        socket: { open(s) { connections++; s.end(); }, data() {}, close() {} },
+      });
+      const prm = "/.well-known/oauth-protected-resource/mcp";
+      const asPath = "/.well-known/oauth-authorization-server";
+      let st = { issuer: "", token: "", reg: "", paths: [] as string[], regs: 0, authz: 0, unauthed: 0 };
+      const tlsSrv = Bun.serve({
+        hostname: "127.0.0.1", port: 0, tls: { cert: ca.cert, key: ca.key },
+        fetch(req) {
+          const p = new URL(req.url).pathname;
+          st.paths.push(p);
+          if (p === "/mcp") {
+            if (req.method === "POST" && !req.headers.get("authorization")) st.unauthed++;
+            const www = `Bearer resource_metadata="${origin}${prm}"`;
+            return new Response("", { status: 401, headers: { "www-authenticate": www } });
+          }
+          if (p === prm) return Response.json({ resource: serverUrl, authorization_servers: [st.issuer] });
+          if (p === asPath) {
+            return Response.json({
+              issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: st.token,
+              registration_endpoint: st.reg, code_challenge_methods_supported: ["S256"],
+            });
+          }
+          if (p === "/register") {
+            st.regs++;
+            return Response.json({ error: "invalid_client_metadata" }, { status: 400 });
+          }
+          if (p === "/token") return Response.json({ error: "invalid_grant" }, { status: 400 });
+          if (p === "/authorize") {
+            st.authz++;
+            return new Response("ok");
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      tls = tlsSrv;
+      const serverHost = `mcp.test:${tlsSrv.port}`;
+      const origin = `https://${serverHost}`;
+      const serverUrl = `${origin}/mcp`;
+      const badConnects: string[] = [];
+      const proxySrv = createServer((sock) => {
+        sockets.add(sock);
+        sock.on("close", () => sockets.delete(sock)).on("error", () => {});
+        let buf = Buffer.alloc(0);
+        const onHead = (chunk: Buffer) => {
+          buf = Buffer.concat([buf, chunk]);
+          const end = buf.indexOf("\r\n\r\n");
+          if (end < 0) return;
+          sock.off("data", onHead);
+          const line = buf.subarray(0, end).toString("latin1").split("\r\n")[0] ?? "";
+          const target = line.split(" ")[1] ?? "";
+          if (!line.startsWith("CONNECT ") || target !== serverHost) {
+            badConnects.push(target || line);
+            return void sock.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          }
+          const pending = end + 4 < buf.length ? [buf.subarray(end + 4)] : [];
+          const hold = (d: Buffer) => pending.push(d);
+          sock.on("data", hold);
+          const up = netConnect(tlsSrv.port, "127.0.0.1", () => {
+            sock.off("data", hold);
+            if (sock.destroyed) return void up.destroy();
+            sock.write("HTTP/1.1 200 Connection established\r\n\r\n");
+            pending.forEach((d) => up.write(d));
+            sock.pipe(up).pipe(sock);
+          });
+          up.on("error", () => sock.destroy());
+          sock.on("close", () => up.destroy());
+        };
+        sock.on("data", onHead);
+      });
+      proxy = proxySrv;
+      await new Promise<void>((r) => proxySrv.listen(0, "127.0.0.1", r));
+      const proxyUrl = `http://127.0.0.1:${(proxySrv.address() as AddressInfo).port}`;
+      const clearProxy = {
+        HTTP_PROXY: undefined, http_proxy: undefined, HTTPS_PROXY: proxyUrl, https_proxy: undefined,
+        ALL_PROXY: undefined, all_proxy: undefined, NO_PROXY: undefined, no_proxy: undefined,
+      };
+      const stub = { url: serverUrl, resource: serverUrl } as AuthFixture;
+      const probe = async (url: string, kind: ProbeKind) => {
+        connections = 0;
+        badConnects.length = 0;
+        st = {
+          issuer: kind === "issuer" ? url : origin, token: kind === "token" ? url : `${origin}/token`,
+          reg: kind === "registration" ? url : `${origin}/register`, paths: [], regs: 0, authz: 0, unauthed: 0,
+        };
+        const root = createRoot(stub, false, "http", serverUrl, false);
+        if (kind === "restore") seedV2Credential(root, stub, { expires_at_ms: 0, token_endpoint: url });
+        const env = {
+          ...baseEnv(root), ...clearProxy, FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1",
+          DISPLAY: undefined, FX_TRACE_SCOPES: "mcp,core,proxy", SSL_CERT_FILE: ca.caPath,
+        };
+        const args = kind === "restore"
+          ? ["mcp", "show", "fixture", "--json"]
+          : ["mcp", "login", "--no-browser", "fixture"];
+        const res = await runFx(args, { cwd: root.workspace, env, timeoutMs: 12_000, bin: FX_BIN });
+        const trace = existsSync(root.trace) ? readFileSync(root.trace, "utf8") : "";
+        return { ...res, openLog: root.openLog, tracePath: root.trace, trace };
+      };
+      const assertRefused = async (url: string, kind: ProbeKind, ctx: string) => {
+        const r = await probe(url, kind);
+        const msg = `${ctx} conns=${connections} connects=${JSON.stringify(badConnects)}\n` +
+          `tracePath=${r.tracePath}\nstderr=${JSON.stringify(r.stderr)}\n` +
+          `trace=${JSON.stringify(r.trace.slice(-400))}`;
+        expect(connections, msg).toBe(0);
+        expect(badConnects, msg).toEqual([]);
+        expect(r.signal, msg).toBeNull();
+        expect(existsSync(r.openLog), msg).toBe(false);
+        expect(st.authz, msg).toBe(0);
+        expect(st.regs, msg).toBe(0);
+        if (kind === "restore") {
+          expect(JSON.parse(r.stdout).status, msg).toBe("needs_login");
+          expect(st.unauthed, msg).toBeGreaterThan(0);
+          expect(r.trace, msg).not.toContain("MCP refresh lock taken");
+        } else {
+          expect(st.paths.includes(asPath), msg).toBe(kind !== "issuer");
+          expect(r.code, msg).toBe(1);
+          expect(r.stderr, msg).toContain("its sign-in server points at an internal address fx won't contact");
+          expect(r.trace, msg).toContain(
+            "event=mcp_sign_in_ended v=1 server=fixture kind=sign_in_failed reason=internal_endpoint",
+          );
+        }
+        const lines = r.trace.split("\n");
+        const suffix = `target=${serverHost}`;
+        const okTunnel = (l: string) => l.includes("event=tunnel result=ok status=200") && l.endsWith(suffix);
+        expect(lines.some(okTunnel), msg).toBe(true);
+        const badTunnel = (l: string) => l.includes("event=tunnel") && !l.endsWith(suffix);
+        expect(lines.filter(badTunnel), msg).toEqual([]);
+      };
+      await fn({ port: sink.port, origin, probe, assertRefused });
+    } finally {
+      sockets.forEach((s) => s.destroy());
+      proxy?.close();
+      tls?.stop(true);
+      sink?.stop(true);
+      if (caDir) rmSync(caDir, { recursive: true, force: true });
+    }
+  }
+
+  test("refuses non-canonical and non-public discovery hosts without connecting", async () => {
+    await withDiscoveryHostHarness(async (h) => {
+      const hosts = [
+        "%6cocalhost", "127.0.0.%31", "169.254.169.25%34", "metadata.google.interna%6c",
+        "localhost.", "127.0.0.1.", "127.1", "0", "0x7f000001", "0177.0.0.1", "192.0.2.1",
+        "x.internal", "x.local", "metadata.goog",
+        "[0:0:0:0:0:0:0:1]", "[64:ff9b::7f00:1]", "[::ffff:8.8.8.8]", "[2001:db8::1]",
+      ];
+      for (const host of hosts) await h.assertRefused(`https://${host}:${h.port}`, "issuer", `issuer ${host}`);
+      for (const kind of ["registration", "token", "restore"] as const) {
+        for (const host of ["%6cocalhost", "127.1", "localhost.", "[64:ff9b::7f00:1]"]) {
+          await h.assertRefused(`https://${host}:${h.port}/ep`, kind, `${kind} ${host}`);
+        }
+      }
+      const ctrl = await h.probe(`${h.origin}/token`, "restore");
+      expect(ctrl.signal).toBeNull();
+      expect(ctrl.trace).toContain("MCP refresh lock taken");
+    });
+  }, 120_000);
+
+  test("seeded randomized non-public discovery hosts are refused without connecting", async () => {
+    const seed = 0x2468ace2;
+    const rng = seededRandom(seed);
+    const pick = <T,>(xs: readonly T[]) => xs[Math.floor(rng() * xs.length)]!;
+    const pct = (s: string) => {
+      const i = Math.floor(rng() * s.length);
+      return `${s.slice(0, i)}%${s.charCodeAt(i).toString(16).padStart(2, "0")}${s.slice(i + 1)}`;
+    };
+    const flip = (s: string) => [...s].map((c) => (rng() < 0.5 ? c.toUpperCase() : c)).join("");
+    await withDiscoveryHostHarness(async (h) => {
+      for (let trial = 0; trial < 18; trial++) {
+        const host = pick([
+          () => pct(pick(["localhost", "127.0.0.1", "169.254.169.254", "metadata.google.internal"])),
+          () => pick(["127.1", "10.1", "0", "2130706433", "0x7f000001", "0177.0.0.1", "012.0.0.1"]),
+          () => `${flip(pick(["localhost", "127.0.0.1", "a.internal", "metadata"]))}${pick([".", ".."])}`,
+          () => flip(`h${trial}${pick([".local", ".localdomain", ".internal", ".localhost", ".home.arpa"])}`),
+          () => pick(["[0:0:0:0:0:0:0:1]", "[64:ff9b::7f00:1]", "[::ffff:8.8.8.8]", "[2001:db8::1]"]),
+        ])();
+        const kind = pick(["issuer", "registration", "token", "restore"] as const);
+        const url = `https://${host}:${h.port}${kind === "issuer" ? "" : "/ep"}`;
+        await h.assertRefused(url, kind, `seed=0x${seed.toString(16)} trial=${trial} kind=${kind} url=${url}`);
+      }
+    });
+  }, 120_000);
 
   test("fx mcp login says why the sign-in page refused, in its words", async () => {
     upstream = startModernMcpHttpFixture("json");

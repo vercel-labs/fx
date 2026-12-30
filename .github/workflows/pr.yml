@@ -216,6 +216,7 @@ jobs:
             scripts/sdk-model-check.sh
             scripts/sdk-package-size-base.sh
             scripts/sign-and-notarize-macos.sh
+            scripts/sign-release.sh
             scripts/smoke-binary.sh
             tests/e2e/ci-run-files.sh
             tests/e2e/session-compat/run.sh
@@ -230,6 +231,7 @@ jobs:
             tests/tla/gateway_charge/check.sh
             tests/tla/gateway_open/check.sh
             tests/tla/hooks/check.sh
+            tests/tla/live_row/check.sh
             tests/tla/live_steering/check.sh
             tests/tla/managed_execution/check.sh
             tests/tla/mcp_call/check.sh
@@ -389,6 +391,9 @@ jobs:
       - name: Check CLI shape
         run: python3 -m scripts.check_cli_shape
 
+      - name: Check key spelling
+        run: python3 -m scripts.check_key_spelling
+
       - name: Check that every unit test is in exactly one shard
         run: python3 -m scripts.unit_test_shards check "$UNIT_SHARD_COUNT"
 
@@ -397,6 +402,81 @@ jobs:
 
       - name: Check that no new struct literal leaves an allocation on an error
         run: python3 -m scripts.check_alloc_literals
+
+      - name: Check binary-size source hygiene
+        run: python3 -m scripts.check_binary_size_hygiene
+
+      - name: Check binary-size baselines against base commit
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          git fetch --quiet --no-tags --depth=2 origin "$GITHUB_SHA"
+          base="$(git rev-parse --verify "${GITHUB_SHA}^1^{commit}")"
+          base_dir="$RUNNER_TEMP/base-size-guard"
+          cleanup() {
+            rm -rf "$base_dir"
+          }
+          trap cleanup EXIT
+          rm -rf "$base_dir"
+          if ! git cat-file -e "$base:scripts/check_binary_size_hygiene.py" 2>/dev/null \
+            || ! git cat-file -e "$base:scripts/binary_size_hygiene_baseline.json" 2>/dev/null; then
+            echo "Skipping base-commit binary-size baseline check: base commit $base does not yet include check_binary_size_hygiene."
+            exit 0
+          fi
+          mkdir -p "$base_dir/scripts"
+          for rel in \
+            scripts/__init__.py \
+            scripts/check_binary_size_hygiene.py \
+            scripts/binary_size_hygiene_baseline.json \
+            scripts/check_test_sleeps.py \
+            scripts/child_process.py \
+            scripts/count_baseline.py \
+            scripts/zig_facts.py \
+            scripts/zig_facts.zig \
+            scripts/zig_imports.py \
+            scripts/zig_text.py; do
+            git show "$base:$rel" > "$base_dir/$rel"
+          done
+          has_artifact_base=false
+          if git cat-file -e "$base:scripts/check_split_opt_artifact.py" 2>/dev/null \
+            && git cat-file -e "$base:scripts/split_opt_artifact_baseline.json" 2>/dev/null; then
+            has_artifact_base=true
+            for rel in \
+              scripts/check_split_opt_artifact.py \
+              scripts/split_opt_artifact_baseline.json \
+              scripts/check_forbidden_symbols.py; do
+              git show "$base:$rel" > "$base_dir/$rel"
+            done
+          fi
+          head_dir="$PWD"
+          # Match scripts/binary-size-ceilings.json: allow raising
+          # scripts/split_opt_artifact_baseline.json only in a standalone PR
+          # that touches solely that file (guarded by CODEOWNERS approval).
+          # Any PR touching another file still enforces the base-commit ratchet,
+          # and scripts/binary_size_hygiene_baseline.json may never grow.
+          standalone_artifact_baseline="$(git diff --name-only -z "$base" "$GITHUB_SHA" | python3 -c 'import sys; items = [p for p in sys.stdin.buffer.read().split(b"\0") if p]; print("true" if items == [b"scripts/split_opt_artifact_baseline.json"] else "false")')"
+          (
+            CDPATH='' cd -- "$base_dir"
+            export PYTHONPATH="$base_dir"
+            python3 -B -m scripts.check_binary_size_hygiene \
+              --baseline "$head_dir/scripts/binary_size_hygiene_baseline.json" \
+              --check-baseline-against "$base_dir/scripts/binary_size_hygiene_baseline.json"
+            if [ "$has_artifact_base" = true ]; then
+              if [ "$standalone_artifact_baseline" = true ]; then
+                echo "Standalone scripts/split_opt_artifact_baseline.json PR: validating schema (CODEOWNERS approval required for increases)."
+                python3 -B -m scripts.check_split_opt_artifact \
+                  --baseline "$head_dir/scripts/split_opt_artifact_baseline.json" \
+                  --check-baseline-against "$head_dir/scripts/split_opt_artifact_baseline.json"
+              else
+                python3 -B -m scripts.check_split_opt_artifact \
+                  --baseline "$head_dir/scripts/split_opt_artifact_baseline.json" \
+                  --check-baseline-against "$base_dir/scripts/split_opt_artifact_baseline.json"
+              fi
+            fi
+            python3 -B -m scripts.check_binary_size_hygiene \
+              --root "$head_dir" \
+              --baseline "$base_dir/scripts/binary_size_hygiene_baseline.json"
+          )
 
       - name: Check that no file uses old rule names
         run: python3 -m scripts.rule_ids check
@@ -544,7 +624,7 @@ jobs:
       # one. A native build can emit instructions such as AVX-512 that those
       # runners lack, so target the baseline CPU like the release builds do.
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dupgrade-test-pubkey=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c,8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394
 
       - name: Smoke test fresh binary
         run: scripts/smoke-binary.sh zig-out/bin/fx
@@ -583,8 +663,10 @@ jobs:
 
       - name: Check stable feature set
         run: |
-          zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix zig-out/stable
+          zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dstrip=false --prefix zig-out/stable
+          strip --strip-debug zig-out/stable/bin/fx
           python3 -m scripts.check_stable --run zig-out/stable/bin/fx
+          python3 -m scripts.check_forbidden_symbols --binary zig-out/stable/bin/fx --check-binary-symbols --require-symbols --min-simple-panic 20
 
   unit:
     name: Unit tests (${{ matrix.label }})
@@ -1073,6 +1155,22 @@ jobs:
 
       - name: Walk the compaction row's number along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/compaction_progress/driver.ts --self-check
+
+  tla-live-row:
+    name: TLA+ live row model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-live-row')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the live and finished turn-status row and its planted mutants
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/live_row/check.sh
 
   tla-live-steering:
     name: TLA+ live steering model and driver
@@ -3447,13 +3545,11 @@ jobs:
     # Long enough for the head and base builds and the size attribution's two
     # unstripped builds; one aarch64 ReleaseSafe build takes about 11 minutes.
     timeout-minutes: 60
-    # The PGSO size estimate reads the nightly release dry run's evidence, the
-    # growth label check reads the pull request's labels, and pushes to main
-    # prune stale binary-size base caches.
+    # The PGSO size estimate reads the nightly release dry run's evidence, and
+    # pushes to main prune stale binary-size base caches.
     permissions:
       actions: write
       contents: read
-      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -3466,7 +3562,7 @@ jobs:
       EXPECTED_FILE: ${{ format('ELF 64-bit LSB.*{0}', matrix.arch == 'aarch64' && 'ARM aarch64' || 'x86-64') }}
       EVIDENCE_NAME: linux-${{ matrix.arch }}-${{ github.event.pull_request.number || github.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -3507,7 +3603,7 @@ jobs:
           echo "base=$base_version" >> "$GITHUB_OUTPUT"
 
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: ${{ steps.zig-versions.outputs.head }}
           use-cache: false
@@ -3555,7 +3651,7 @@ jobs:
       - name: Check whether head binary is already cached
         id: head-cache
         if: github.event_name == 'push'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/fx-binary-size-base-bin
           key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
@@ -3563,7 +3659,7 @@ jobs:
 
       - name: Save head binary
         if: github.event_name == 'push' && steps.head-cache.outputs.cache-hit != 'true' && vars.FX_NEW_CI == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/fx-binary-size-base-bin
           key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
@@ -3580,7 +3676,7 @@ jobs:
 
       - name: Restore base binary
         id: base-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/fx-binary-size-base-bin
           key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.base }}-${{ env.BASE_SHA }}
@@ -3589,7 +3685,7 @@ jobs:
       # attribution when the base pins another Zig than the head.
       - name: Setup base Zig
         if: steps.base-cache.outputs.cache-hit != 'true' || steps.zig-versions.outputs.head != steps.zig-versions.outputs.base
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: ${{ steps.zig-versions.outputs.base }}
           use-cache: false
@@ -3645,30 +3741,12 @@ jobs:
           base="$(scripts/ci-diff-base.sh)"
           git diff --name-status -z "$base" HEAD > "$RUNNER_TEMP/fx-binary-size-evidence/changed-files.txt"
 
-      # Read the labels now: a re-run of the job keeps the old event payload,
-      # so a label added after a failed run would not count.
-      - name: Read the size growth label
-        id: growth-label
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          labels="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')"
-          if grep -qxF ci:size-growth <<< "$labels"; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Report Linux binary size
         id: linux-report
         uses: ./.github/actions/binary-size-report
         with:
           has-base: ${{ steps.base-binary.outcome == 'success' }}
           event-name: ${{ github.event_name }}
-          growth-label: ${{ steps.growth-label.outputs.present == 'true' }}
           changed-files: ${{ runner.temp }}/fx-binary-size-evidence/changed-files.txt
           ceilings: scripts/binary-size-ceilings.json
 
@@ -3721,7 +3799,7 @@ jobs:
 
       - name: Upload size growth attribution
         if: ${{ !cancelled() && steps.linux-report.outputs.needs_attribution == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: binary-size-attribution-${{ env.EVIDENCE_NAME }}
           path: |
@@ -4260,7 +4338,7 @@ jobs:
           cache-key: macos-build-ReleaseSafe-baseline
 
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dupgrade-test-pubkey=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c,8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394
 
       - name: Smoke test fresh binary
         run: scripts/smoke-binary.sh zig-out/bin/fx
@@ -4781,6 +4859,37 @@ jobs:
             ${{ runner.temp }}/fx-pgso-stale/logs
           if-no-files-found: warn
           retention-days: 7
+
+  # Runs the shared split-opt LLVM IR and outliner-suffix pass tests against the
+  # pinned LLVM 22 toolchain (and Zig, which native test_ir_size cases invoke).
+  # Uses ubuntu-24.04 for the pinned LLVM linker's libxml2 (like sdk-napi-pgso)
+  # and to run the native x86_64 Linux runtime test in test_ir_size.py.
+  split-opt-ir-tests:
+    name: Split-opt IR pass tests (LLVM 22)
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'split-opt-ir')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
+        with:
+          version: "0.17.1"
+          cache-key: pr-checks
+
+      - name: Setup LLVM
+        id: llvm
+        uses: ./.github/actions/setup-llvm
+
+      - name: Run split-opt IR and outliner-suffix tests
+        env:
+          FX_PGSO_LLVM_BIN: ${{ steps.llvm.outputs.llvm-bin }}
+          FX_PGSO_TEST_LLVM_BIN: ${{ steps.llvm.outputs.llvm-bin }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest -v scripts.split_opt.tests.test_ir_size scripts.split_opt.tests.test_ir_merge_similar scripts.split_opt.tests.test_outliner_suffix
   # ---- area: platform ---- end
 
   # The one check a pull request needs. It passes only when every always-on job
@@ -4809,6 +4918,7 @@ jobs:
       - tla-gateway-open
       - tla-session-title
       - tla-compaction-progress
+      - tla-live-row
       - tla-live-steering
       - tla-talker-model
       - tla-talker-driver
@@ -4885,6 +4995,7 @@ jobs:
       - fuzz-plan
       - fuzz-search
       - pgso-stale-linux-arm64
+      - split-opt-ir-tests
       # ---- area: platform ---- end
     runs-on: ubuntu-latest
     timeout-minutes: 5

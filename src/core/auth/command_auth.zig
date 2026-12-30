@@ -119,13 +119,6 @@ const Entry = struct {
         if (self.failure_message) |old| alloc.free(old);
         self.failure_message = message;
     }
-
-    fn clear(self: *Entry) void {
-        self.clearHeld();
-        self.freeTaskInputs();
-        self.setFailureMessage(null);
-        self.* = .{};
-    }
 };
 
 var mutex: std.Io.Mutex = .init;
@@ -547,7 +540,12 @@ pub fn resetForTest() void {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    for (&entries) |*entry| entry.clear();
+    for (&entries) |*entry| {
+        entry.clearHeld();
+        entry.freeTaskInputs();
+        entry.setFailureMessage(null);
+        entry.* = .{};
+    }
     closing = false;
 }
 

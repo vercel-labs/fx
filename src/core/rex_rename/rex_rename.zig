@@ -9,7 +9,6 @@ pub const rex_cli = @import("rex_cli.zig");
 pub const renamer = @import("renamer.zig");
 
 pub const Renamer = renamer.Renamer;
-pub const Request = renamer.Request;
 
 test {
     _ = plan;

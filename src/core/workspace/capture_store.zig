@@ -81,7 +81,7 @@ const Allocator = std.mem.Allocator;
 
 /// The repository a capture read, as absolute paths with every symlink
 /// resolved, so two spellings of one repository name the same one.
-pub const Repository = struct {
+const Repository = struct {
     /// Root of the worktree being captured.
     work_tree: []const u8,
     /// This worktree's git directory (`.git`, or `.git/worktrees/<name>`).
@@ -128,10 +128,10 @@ pub const Status = enum { complete, partial, failed, unavailable };
 
 /// HEAD as the capture saw it: not read, a repository with no commit yet,
 /// or a commit.
-pub const Head = union(enum) { unknown, unborn, commit: []const u8 };
+const Head = union(enum) { unknown, unborn, commit: []const u8 };
 
 /// Where the untracked listing came from.
-pub const Listing = enum { indexer, git };
+const Listing = enum { indexer, git };
 
 /// How the capture index started: a copy of the user's index, a rebuild
 /// from HEAD (split index), or this worktree's index from a previous capture.
@@ -747,7 +747,7 @@ const Run = struct {
             error.FileNotFound => return null,
             else => {
                 keepCancel(self.io, err);
-                debug_trace.logf("workspace", "event=workspace_capture_index_progress_unreadable err={s}", .{@errorName(err)});
+                debug_trace.logf("workspace", "event=workspace_capture_index_progress_unreadable err={t}", .{err});
                 return null;
             },
         };
@@ -755,7 +755,7 @@ const Run = struct {
         var buf: [64]u8 = undefined;
         const n = file.readPositionalAll(self.io, &buf, 0) catch |err| {
             keepCancel(self.io, err);
-            debug_trace.logf("workspace", "event=workspace_capture_index_progress_unreadable err={s}", .{@errorName(err)});
+            debug_trace.logf("workspace", "event=workspace_capture_index_progress_unreadable err={t}", .{err});
             return null;
         };
         return CatchUp.parse(buf[0..n]);
@@ -773,13 +773,13 @@ const Run = struct {
         std.Io.Dir.cwd().writeFile(self.io, .{ .sub_path = temporary, .data = text, .flags = .{ .permissions = .fromMode(0o600) } }) catch |err| {
             keepCancel(self.io, err);
             removeTemporaryProgress(self.io, temporary);
-            debug_trace.logf("workspace", "event=workspace_capture_index_progress_unsaved err={s}", .{@errorName(err)});
+            debug_trace.logf("workspace", "event=workspace_capture_index_progress_unsaved err={t}", .{err});
             return;
         };
         std.Io.Dir.renameAbsolute(temporary, self.progress_file, self.io) catch |err| {
             keepCancel(self.io, err);
             removeTemporaryProgress(self.io, temporary);
-            debug_trace.logf("workspace", "event=workspace_capture_index_progress_unsaved err={s}", .{@errorName(err)});
+            debug_trace.logf("workspace", "event=workspace_capture_index_progress_unsaved err={t}", .{err});
         };
     }
 
@@ -798,7 +798,7 @@ const Run = struct {
             error.FileNotFound => {},
             else => {
                 keepCancel(self.io, err);
-                debug_trace.logf("workspace", "event=workspace_capture_index_progress_kept err={s}", .{@errorName(err)});
+                debug_trace.logf("workspace", "event=workspace_capture_index_progress_kept err={t}", .{err});
             },
         };
     }
@@ -950,11 +950,11 @@ fn copyableIndex(io: std.Io, path: []const u8) bool {
 
 /// Logs a failure outside git that a capture reports as `io_error`.
 fn logIoError(step: []const u8, path: []const u8, err: anyerror) void {
-    debug_trace.logf("workspace", "event=workspace_capture_failed step={s} path={s} err={s}", .{ step, path, @errorName(err) });
+    debug_trace.logf("workspace", "event=workspace_capture_failed step={s} path={s} err={t}", .{ step, path, err });
 }
 
 /// Whether `path` is `root` or inside it; both absolute and resolved.
-pub fn isWithin(root: []const u8, path: []const u8) bool {
+fn isWithin(root: []const u8, path: []const u8) bool {
     if (!std.mem.startsWith(u8, path, root)) return false;
     return path.len == root.len or root[root.len - 1] == '/' or path[root.len] == '/';
 }
@@ -1279,7 +1279,7 @@ const OwnPacks = struct {
                     io.recancel();
                     return error.Canceled;
                 },
-                else => debug_trace.logf("workspace", "event=workspace_capture_pack_skipped dir={s} name={s} err={s}", .{ pack_dir, entry.name, @errorName(err) }),
+                else => debug_trace.logf("workspace", "event=workspace_capture_pack_skipped dir={s} name={s} err={t}", .{ pack_dir, entry.name, err }),
             }
         }
         return .{ .scratch = scratch, .indexes = indexes.items };
@@ -1328,7 +1328,7 @@ fn removeStaleTemporaryPack(io: std.Io, dir: std.Io.Dir, pack_dir: []const u8, n
         debug_trace.logf("workspace", "event=workspace_capture_temp_pack_removed dir={s} name={s} age_ms={d}", .{ pack_dir, name, age_ms });
     } else |err| {
         keepCancel(io, err);
-        debug_trace.logf("workspace", "event=workspace_capture_temp_pack_remove_failed dir={s} name={s} err={s}", .{ pack_dir, name, @errorName(err) });
+        debug_trace.logf("workspace", "event=workspace_capture_temp_pack_remove_failed dir={s} name={s} err={t}", .{ pack_dir, name, err });
     }
 }
 
@@ -1501,7 +1501,7 @@ fn lossReason(excluded: []const policy.Exclusion) ?policy.Reason {
     return if (best) |i| ranked[i][0] else null;
 }
 
-pub const EncodeError = Allocator.Error || error{InvalidOutcome};
+const EncodeError = Allocator.Error || error{InvalidOutcome};
 
 /// Excluded paths the record names one by one; the rest are only counted.
 const max_sample_paths = 32;
@@ -1875,7 +1875,7 @@ fn removeTemporaryStores(io: std.Io, store_dir: []const u8) void {
                 debug_trace.logf("workspace", "event=workspace_capture_temp_store_removed store={s} name={s}", .{ store_dir, entry.name });
             } else |err| {
                 keepCancel(io, err);
-                debug_trace.logf("workspace", "event=workspace_capture_temp_store_remove_failed store={s} name={s} err={s}", .{ store_dir, entry.name, @errorName(err) });
+                debug_trace.logf("workspace", "event=workspace_capture_temp_store_remove_failed store={s} name={s} err={t}", .{ store_dir, entry.name, err });
             }
         }
     }
@@ -2374,7 +2374,6 @@ const TestRepos = struct {
     env: *std.process.Environ.Map,
 
     fn init(arena: Allocator, dir: std.Io.Dir) !TestRepos {
-        if (builtin.target.os.tag == .windows) return error.SkipZigTest;
         std.Io.Dir.accessAbsolute(testing.io, test_git, .{}) catch return error.SkipZigTest;
         switch (try safe_git.prepareStore(arena, .{})) {
             .ready => {},
@@ -5792,7 +5791,8 @@ test "capture store: retention's gc and repack keep every copied object and take
         .refused => return error.SkipZigTest,
     };
     const store = try refStore(repos.arena, try storeDir(repos.arena, repos.profile, repo.common_dir));
-    for ([_]safe_git.StoreCommand{ .gc, .repack }) |command| {
+    const locked_unix = @divFloor(io_mod.milliTimestamp(), std.time.ms_per_s);
+    for ([_]safe_git.StoreCommand{ .{ .gc_locked = .{ .locked_unix = locked_unix } }, .repack }) |command| {
         switch (try storeOutput(repos.arena, ready, store, command, .{})) {
             .ok => {},
             .failed => |failure| {

@@ -1,5 +1,6 @@
 const std = @import("std");
 const display_width = @import("../../shared/display_width.zig");
+const packed_words = @import("../../shared/packed_words.zig");
 const shared_theme = @import("../../shared/theme.zig");
 const languages = @import("code_highlight_languages.zig");
 
@@ -225,7 +226,7 @@ fn isPunctuation(byte: u8) bool {
 }
 
 /// Control keywords after which the next word is again a command.
-const command_prefixes = languages.packWords(.{ "if", "then", "elif", "else", "while", "until", "do" });
+const command_prefixes = packed_words.pack(.{ "if", "then", "elif", "else", "while", "until", "do" });
 
 /// File descriptors glued to a redirect keep the number color when bare
 /// number arguments stay plain: the 2 in `2>` and the 1 in `>&1`.
@@ -462,41 +463,14 @@ fn identifierEnd(source: []const u8, start: usize) usize {
 }
 
 fn inPackedList(token: []const u8, options: []const u8, keyword_case: languages.KeywordCase) bool {
-    var offset: usize = 0;
-    while (offset < options.len) {
-        const len = options[offset];
-        offset += 1;
-        const end = offset + len;
-        if (len == token.len) {
-            const option = options[offset..end];
-            const matches = switch (keyword_case) {
-                .sensitive => std.mem.eql(u8, token, option),
-                .ascii_insensitive => std.ascii.eqlIgnoreCase(token, option),
-            };
-            if (matches) return true;
-        }
-        offset = end;
-    }
-    return false;
-}
-
-fn stripAnsi(alloc: std.mem.Allocator, text: []const u8) ![]u8 {
-    var plain: std.ArrayList(u8) = .empty;
-    errdefer plain.deinit(alloc);
-    var index: usize = 0;
-    while (index < text.len) {
-        if (text[index] == 0x1b) {
-            index = display_width.ansiSequenceEnd(text, index);
-            continue;
-        }
-        try plain.append(alloc, text[index]);
-        index += 1;
-    }
-    return plain.toOwnedSlice(alloc);
+    return switch (keyword_case) {
+        .sensitive => packed_words.contains(options, token),
+        .ascii_insensitive => packed_words.containsIgnoreCase(options, token),
+    };
 }
 
 test "stripAnsi drops a charset designation with its final byte" {
-    const plain = try stripAnsi(std.testing.allocator, "A\x1b(B\x1b[mC");
+    const plain = try display_width.stripAnsiForTest(std.testing.allocator, "A\x1b(B\x1b[mC");
     defer std.testing.allocator.free(plain);
     try std.testing.expectEqualStrings("AC", plain);
 }
@@ -517,7 +491,7 @@ test "supported source gains balanced colors without changing code bytes" {
     const styled = try highlight(alloc, source, languages.resolve("zig").?, .dark, null);
     defer alloc.free(styled);
 
-    const plain = try stripAnsi(alloc, styled);
+    const plain = try display_width.stripAnsiForTest(alloc, styled);
     defer alloc.free(plain);
     try std.testing.expectEqualStrings(source, plain);
     try std.testing.expect(std.mem.find(u8, styled, "\x1b[38;5;") != null);
@@ -534,7 +508,7 @@ test "light theme uses a readable syntax palette without changing code bytes" {
     const styled = try highlight(alloc, source, languages.resolve("zig").?, .light, null);
     defer alloc.free(styled);
 
-    const plain = try stripAnsi(alloc, styled);
+    const plain = try display_width.stripAnsiForTest(alloc, styled);
     defer alloc.free(plain);
     try std.testing.expectEqualStrings(source, plain);
     try std.testing.expect(std.mem.find(u8, styled, shared_theme.fx_light.syntax.keyword_style ++ "const\x1b[39m") != null);
@@ -579,7 +553,7 @@ test "every registered profile highlights representative source" {
     for (cases) |case| {
         const styled = try highlight(alloc, case.source, languages.resolve(case.label).?, .dark, null);
         defer alloc.free(styled);
-        const plain = try stripAnsi(alloc, styled);
+        const plain = try display_width.stripAnsiForTest(alloc, styled);
         defer alloc.free(plain);
         try std.testing.expectEqualStrings(case.source, plain);
         try std.testing.expect(std.mem.find(u8, styled, "\x1b[38;5;") != null);
@@ -796,12 +770,12 @@ test "an unclosed double quote keeps its last character whole" {
     const unclosed = try highlight(alloc, unclosed_source, languages.resolve("sh").?, .dark, null);
     defer alloc.free(unclosed);
     try std.testing.expect(std.unicode.utf8ValidateSlice(unclosed));
-    const unclosed_plain = try stripAnsi(alloc, unclosed);
+    const unclosed_plain = try display_width.stripAnsiForTest(alloc, unclosed);
     defer alloc.free(unclosed_plain);
     try std.testing.expectEqualStrings(unclosed_source, unclosed_plain);
 
     try std.testing.expect(std.unicode.utf8ValidateSlice(closed));
-    const closed_plain = try stripAnsi(alloc, closed);
+    const closed_plain = try display_width.stripAnsiForTest(alloc, closed);
     defer alloc.free(closed_plain);
     try std.testing.expectEqualStrings("echo \"caf\xc3\xa9\"", closed_plain);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -33,12 +34,6 @@ const corrupt_keep_count: usize = 3;
 pub const OpenMode = enum {
     read_only,
     writable,
-};
-
-pub const Availability = union(enum) {
-    read_only_absent,
-    writable,
-    unavailable,
 };
 
 pub const StatuslineItem = enum {
@@ -274,7 +269,6 @@ const CommittedSettings = struct {
     scope: SettingsScope,
     cleanup: LegacyCleanup = .{},
     permission_rules_removed: usize = 0,
-    authority_reduced: bool = false,
 };
 
 pub const CommitOutcome = union(enum) {
@@ -315,7 +309,6 @@ const RawPrimary = union(enum) {
 
 const PatchApplication = struct {
     changed: bool = false,
-    authority_reduced: bool = false,
     permission_rules_removed: usize = 0,
     legacy_fields_removed: usize = 0,
     legacy_workspaces_changed: usize = 0,
@@ -440,16 +433,15 @@ pub const SavePath = enum { folder, lock, file };
 pub const Store = struct {
     durable_home: ?io_mod.VerifiedDir,
     display_root: []u8,
-    availability: Availability,
     mode: OpenMode,
     /// A read-only open removes group and other write access instead of
     /// refusing it. Only `initFromHomeTighteningReadOnly` sets it.
     tighten_loose_modes: bool = false,
     tightened: Tightened = .{},
-    commit_count: usize = 0,
-    forced_fingerprint_conflicts: usize = 0,
-    fail_parent_sync_after_rename: bool = false,
-    fail_migration_snapshot: bool = false,
+    commit_count: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+    forced_fingerprint_conflicts: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+    fail_parent_sync_after_rename: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    fail_migration_snapshot: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     last_failure_cleanup: LegacyCleanup = .{},
     /// The path the last failed mutation could not use. A failed open is always the folder's, so the caller names it.
     last_failed_path: SavePath = .file,
@@ -458,7 +450,6 @@ pub const Store = struct {
         return .{
             .durable_home = null,
             .display_root = try profile_paths.rootDir(alloc, home_path),
-            .availability = .read_only_absent,
             .mode = .read_only,
         };
     }
@@ -532,7 +523,6 @@ pub const Store = struct {
         return .{
             .durable_home = .{ .dir = durable_home },
             .display_root = try io_mod.dirRealpathAlloc(alloc, durable_home, "."),
-            .availability = .writable,
             .mode = mode,
             .tighten_loose_modes = tighten,
             .tightened = .{ .home = tightened_home },
@@ -613,8 +603,8 @@ pub const Store = struct {
         return self.applyMutationImpl(alloc, mutation, operation, mutation_mode) catch |err| {
             debug_trace.logf(
                 "config",
-                "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=failed error={s}",
-                .{ operation, @tagName(mutation.scope()), mutation_mode, @errorName(err) },
+                "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=failed error={t}",
+                .{ operation, @tagName(mutation.scope()), mutation_mode, err },
             );
             return err;
         };
@@ -661,7 +651,7 @@ pub const Store = struct {
 
             const original_fingerprint = fingerprintOptional(existing);
             var arena_state = std.heap.ArenaAllocator.init(alloc);
-            defer mem_utils.deinit_arena(arena_state);
+            defer mem_utils.deinit_arena_ref(&arena_state);
             const arena = arena_state.allocator();
 
             var root = if (existing) |bytes|
@@ -702,9 +692,11 @@ pub const Store = struct {
             var recovery_paths_owned = recovery_paths.len > 0;
             defer if (recovery_paths_owned) freeRecoveryPaths(alloc, recovery_paths);
 
-            if (self.forced_fingerprint_conflicts > 0) {
-                self.forced_fingerprint_conflicts -= 1;
-                continue;
+            if (builtin.is_test) {
+                if (self.forced_fingerprint_conflicts > 0) {
+                    self.forced_fingerprint_conflicts -= 1;
+                    continue;
+                }
             }
 
             var latest = try self.loadRawPrimary(alloc);
@@ -729,10 +721,13 @@ pub const Store = struct {
             const precommit_fingerprint = fingerprintOptional(precommit_bytes);
             if (!std.mem.eql(u8, &original_fingerprint, &precommit_fingerprint)) continue;
 
-            const durable_ops = if (self.fail_parent_sync_after_rename)
-                io_mod.DurableOps{ .ctx = self, .sync_dir = failStoreParentSync }
+            const durable_ops: io_mod.DurableOps = if (builtin.is_test)
+                if (self.fail_parent_sync_after_rename)
+                    .{ .ctx = self, .sync_dir = failStoreParentSync }
+                else
+                    .{}
             else
-                io_mod.DurableOps{};
+                .{};
             io_mod.durableReplaceVerifiedWithOps(
                 alloc,
                 &self.durable_home.?,
@@ -752,7 +747,7 @@ pub const Store = struct {
                 error.DurableReplacePreRenameFailed => return error.SettingsCommitFailed,
                 else => return err,
             };
-            self.commit_count += 1;
+            if (builtin.is_test) self.commit_count += 1;
             debug_trace.logf(
                 "config",
                 "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=committed legacy_fields_removed={d} legacy_workspaces_changed={d} migration_snapshots_written={d} permission_rules_removed={d} error=none",
@@ -775,7 +770,6 @@ pub const Store = struct {
                     .recovery_paths = recovery_paths,
                 },
                 .permission_rules_removed = application.permission_rules_removed,
-                .authority_reduced = application.authority_reduced,
             } };
         }
         return error.SettingsConcurrentModification;
@@ -916,13 +910,13 @@ pub const Store = struct {
 
     fn createBackupBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {
         self.createSequencedCopy(alloc, "backup", bytes, backup_keep_count) catch |err| {
-            debug_trace.logf("config", "settings backup skipped err={s}", .{@errorName(err)});
+            debug_trace.logf("config", "settings backup skipped err={t}", .{err});
         };
     }
 
     fn copyCorruptBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {
         self.createSequencedCopy(alloc, "corrupt", bytes, corrupt_keep_count) catch |err| {
-            debug_trace.logf("config", "settings corrupt copy skipped err={s}", .{@errorName(err)});
+            debug_trace.logf("config", "settings corrupt copy skipped err={t}", .{err});
         };
     }
 
@@ -959,7 +953,7 @@ pub const Store = struct {
     ) ![]const []const u8 {
         if (migration_fields == 0) return &.{};
         const bytes = existing orelse return error.InvalidSettingsFormat;
-        if (self.fail_migration_snapshot) return error.InjectedMigrationSnapshotFailure;
+        if (builtin.is_test) if (self.fail_migration_snapshot) return error.InjectedMigrationSnapshotFailure;
         var paths: std.ArrayList([]const u8) = .empty;
         errdefer {
             for (paths.items) |path| alloc.free(path);
@@ -1040,17 +1034,18 @@ fn validateMutation(mutation: SettingsMutation) !void {
         .project_mcp => |project_mcp| {
             try validateWorkspaceRoot(project_mcp.workspace_root);
             switch (project_mcp.action) {
-                .approve, .reject => |name| {
-                    if (name.len == 0 or name.len > 1024 or
-                        !std.unicode.utf8ValidateSlice(name) or
-                        std.mem.findScalar(u8, name, 0) != null)
-                    {
-                        return error.InvalidDurableField;
-                    }
-                },
-                .approve_all, .revoke_all, .reset => {},
+                .approve, .reject => |entry| try validateProjectMcpEntry(entry, project_mcp.action == .approve),
+                .approve_all, .pin => |entries| for (entries) |entry| try validateProjectMcpEntry(entry, true),
+                .revoke_all, .reset => {},
             }
         },
+    }
+}
+
+noinline fn validateProjectMcpEntry(entry: []const u8, pinned: bool) !void {
+    const name = if (pinned) project_config.splitEntry(entry).name else entry;
+    if (name.len == 0 or name.len > 1024 or !std.unicode.utf8ValidateSlice(entry) or std.mem.findScalar(u8, entry, 0) != null) {
+        return error.InvalidDurableField;
     }
 }
 
@@ -2143,10 +2138,7 @@ fn applyProjectMcpMutationToRoot(
         changed = workspace.orderedRemove(project_config.enable_all_key) or changed;
     }
     removeWorkspaceIfEmpty(root, mutation.workspace_root);
-    return .{
-        .changed = changed,
-        .authority_reduced = transition.authority_reduced,
-    };
+    return .{ .changed = changed };
 }
 
 fn workspaceObject(
@@ -2520,8 +2512,8 @@ fn validateCandidate(
         // An action that only takes choices away can leave the workspace entry empty, and an empty entry is removed
         // (removeWorkspaceIfEmpty), so its absence is the valid result.
         .project_mcp => |project_mcp| switch (project_mcp.action) {
-            .reset, .revoke_all => true,
-            .approve, .reject, .approve_all => false,
+            .reset, .revoke_all, .approve_all, .pin => true,
+            .approve, .reject => false,
         },
         else => false,
     };
@@ -2798,7 +2790,7 @@ fn pruneSequencedCopies(
         const stat = dir.statFile(io_mod.getIo(), name, .{ .follow_symlinks = false }) catch continue;
         if (stat.kind != .file or stat.nlink != 1) continue;
         dir.deleteFile(io_mod.getIo(), name) catch |err| {
-            debug_trace.logf("config", "settings backup prune skipped err={s}", .{@errorName(err)});
+            debug_trace.logf("config", "settings backup prune skipped err={t}", .{err});
             continue;
         };
         deleted = true;
@@ -4455,7 +4447,6 @@ test "project MCP mutation writes exact workspace keys and classifies reduction"
     });
     defer approved.deinit(alloc);
     try std.testing.expect(approved == .committed);
-    try std.testing.expect(!approved.committed.authority_reduced);
 
     var rejected = try store.applyProjectMcpMutation(alloc, .{
         .workspace_root = workspace,
@@ -4463,7 +4454,6 @@ test "project MCP mutation writes exact workspace keys and classifies reduction"
     });
     defer rejected.deinit(alloc);
     try std.testing.expect(rejected == .committed);
-    try std.testing.expect(rejected.committed.authority_reduced);
     const bytes = try store.readPrimaryForTest(alloc);
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, project_config.disabled_servers_key) != null);
@@ -4476,7 +4466,6 @@ test "project MCP mutation writes exact workspace keys and classifies reduction"
     });
     defer reset.deinit(alloc);
     try std.testing.expect(reset == .committed);
-    try std.testing.expect(!reset.committed.authority_reduced);
     const reset_bytes = try store.readPrimaryForTest(alloc);
     defer alloc.free(reset_bytes);
     try std.testing.expect(std.mem.find(u8, reset_bytes, project_config.enabled_servers_key) == null);
@@ -4514,6 +4503,33 @@ test "indeterminate project MCP rejection may expose reduced settings" {
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, project_config.disabled_servers_key) != null);
     try std.testing.expect(std.mem.find(u8, bytes, project_config.enabled_servers_key) == null);
+}
+
+test "project MCP validation checks reject entries literally and allows tab-pinned 1024-byte approvals" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    const ok_reject = text_utils.repeat("r", 1007) ++ "@0123456789abcdef";
+    const long_at = text_utils.repeat("r", 1008) ++ "@0123456789abcdef";
+    const long_tab = text_utils.repeat("r", 1024) ++ "\t0123456789abcdef";
+    try std.testing.expectError(error.InvalidDurableField, store.applyProjectMcpMutation(alloc, .{ .workspace_root = workspace, .action = .{ .reject = long_at } }));
+    try std.testing.expectError(error.InvalidDurableField, store.applyProjectMcpMutation(alloc, .{ .workspace_root = workspace, .action = .{ .reject = long_tab } }));
+    try std.testing.expectError(error.InvalidDurableField, store.applyProjectMcpMutation(alloc, .{ .workspace_root = workspace, .action = .{ .reject = "a\x00b" } }));
+    var r_ok = try store.applyProjectMcpMutation(alloc, .{ .workspace_root = workspace, .action = .{ .reject = ok_reject } });
+    defer r_ok.deinit(alloc);
+    try std.testing.expect(r_ok == .committed);
+    var a_ok = try store.applyProjectMcpMutation(alloc, .{ .workspace_root = workspace, .action = .{ .approve = long_tab } });
+    defer a_ok.deinit(alloc);
+    try std.testing.expect(a_ok == .committed);
 }
 
 test "indeterminate migration retains recovery metadata for the caller" {
@@ -4574,7 +4590,6 @@ test "read-only settings load under missing home is absent without creating stat
 
     var store = try Store.initFromHome(alloc, home, .read_only);
     defer store.deinit(alloc);
-    try std.testing.expect(store.availability == .read_only_absent);
 
     var loaded = try store.loadPrimary(alloc);
     defer loaded.deinit(alloc);
@@ -5245,7 +5260,7 @@ test "workspace directory add compacts saved aliases before applying effective c
         .get(primary).?.object
         .get("additional_directories").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), directories.len);
-    const retained_identity = try workspace_access.storedDirectoryIdentityAlloc(
+    const retained_identity = try workspace_access.addDirectoryIdentityAlloc(
         alloc,
         primary,
         directories[0].string,
@@ -5501,8 +5516,8 @@ test "an unset removes a reserved entry under another spelling" {
     var store = try Store.initFromHome(alloc, home, .writable);
     defer store.deinit(alloc);
 
-    // The first reserved table entry is Ctrl+C; the file holds it in another case.
-    var outcome = try store.applyUserPatch(alloc, .{ .shortcut = .{ .chord = shortcut_rules.reserved[0].chord, .action_json = null, .check = acceptShortcuts } });
+    // Ctrl+C is reserved; the file holds it in another case.
+    var outcome = try store.applyUserPatch(alloc, .{ .shortcut = .{ .chord = shortcut_rules.reservedEntry("ctrl+c").?.chord, .action_json = null, .check = acceptShortcuts } });
     defer outcome.deinit(alloc);
     try std.testing.expect(outcome == .committed);
     const bytes = try store.readPrimaryForTest(alloc);

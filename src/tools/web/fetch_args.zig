@@ -76,10 +76,6 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
 }
 
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 fn inputDeinit(ptr: *anyopaque, alloc: Allocator) void {
     const input: *Input = @ptrCast(@alignCast(ptr));
     input.deinit(alloc);

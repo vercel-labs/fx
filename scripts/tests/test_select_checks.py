@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import pathlib
+import random
 import re
 import tempfile
 import unittest
@@ -84,6 +85,192 @@ class PlantedPullRequests(unittest.TestCase):
     def test_a_check_the_map_does_not_know_runs_for_any_zig_change(self) -> None:
         own = {**OWN, "e2e:new.test.ts": {"tests/e2e/new.test.ts"}}
         self.assertEqual(chosen(["src/core/session/session.zig"], own=own), (False, ["e2e:new.test.ts", "e2e:resume.test.ts"]))
+
+    def test_zig_source_audits_run_for_any_zig_change_even_with_empty_or_partial_coverage(self) -> None:
+        own = {
+            **OWN,
+            "e2e:tui-direct-write-audit.test.ts": {"tests/e2e/tui-direct-write-audit.test.ts"},
+            "e2e:tmux-helpers.test.ts": {"tests/e2e/tmux-helpers.test.ts"},
+        }
+        coverage = {
+            **MAP,
+            "e2e:tui-direct-write-audit.test.ts": set(),
+            "e2e:tmux-helpers.test.ts": {"src/main.zig"},
+        }
+        selection = select_checks.select(["src/core/session/session.zig"], own, coverage, importers_of)
+        self.assertFalse(selection.all)
+        self.assertEqual(
+            sorted(selection.reasons),
+            ["e2e:resume.test.ts", "e2e:tmux-helpers.test.ts", "e2e:tui-direct-write-audit.test.ts"],
+        )
+        for audit in select_checks.ZIG_SOURCE_AUDITS:
+            self.assertIn("it statically audits Zig source files, and src/core/session/session.zig changed", selection.reasons[audit])
+        # Docs-only changes still do not trigger static Zig source audits.
+        self.assertEqual(chosen(["docs/reference.md", "README.md"], coverage=coverage, own=own), (False, []))
+
+    def test_every_zig_source_audit_exists_and_has_a_shard_weight(self) -> None:
+        checks = select_checks.checks_in(select_checks.REPO_ROOT)
+        manifest = json.loads((select_checks.REPO_ROOT / select_checks.WEIGHTS).read_text(encoding="utf-8"))
+        weighted = {entry["file"] for entry in manifest}
+        self.assertTrue(select_checks.ZIG_SOURCE_AUDITS)
+        for audit in select_checks.ZIG_SOURCE_AUDITS:
+            self.assertIn(audit, checks)
+            self.assertIn(audit.removeprefix("e2e:"), weighted)
+
+    def test_fuzz_zig_source_audits_selection(self) -> None:
+        rng = random.Random(0x20261229)
+        audits = ("e2e:tmux-helpers.test.ts", "e2e:tui-direct-write-audit.test.ts")
+        own = {
+            **OWN,
+            "e2e:tmux-helpers.test.ts": {"tests/e2e/tmux-helpers.test.ts"},
+            "e2e:tui-direct-write-audit.test.ts": {"tests/e2e/tui-direct-write-audit.test.ts"},
+        }
+        owners: dict[str, set[str]] = {}
+        for check, files in own.items():
+            for path in files:
+                owners.setdefault(path, set()).add(check)
+
+        mapped_zig = [
+            "src/core/session/session.zig",
+            "src/core/shared/io.zig",
+            "src/core/cli/doctor_runtime.zig",
+            "src/core/cli/cli_surface.zig",
+            "src/main.zig",
+            "src/core/session/new_part.zig",
+        ]
+        zig_paths = [*mapped_zig, "src/core/unreached.zig"]
+        src_non_zig = [
+            "src/core/themes/dark.json",
+            "src/AGENTS.md",
+            "src/core/recovery/LAWS.md",
+            "src/core/ODD.ZIG",
+        ]
+        docs_and_ignored = [
+            "docs/reference.md",
+            "README.md",
+            ".fx/skills/zig/SKILL.md",
+            "RULES.md",
+            "sdk/engine.js",
+            "benchmarks/startup.sh",
+            "scripts/rule_ids.py",
+        ]
+        test_paths = [
+            "tests/e2e/cli.test.ts",
+            "tests/e2e/resume.test.ts",
+            "tests/e2e/tmux-helpers.ts",
+            "tests/e2e/tmux-helpers.test.ts",
+            "tests/e2e/tui-direct-write-audit.test.ts",
+            "tests/e2e/fixtures/mcp-modern-stdio.mjs",
+            "tests/e2e/AGENTS.md",
+            "tests/e2e/real-path-corpus/cases/notes.md",
+        ]
+        build_paths = [
+            "build.zig",
+            ".github/workflows/pr.yml",
+            "scripts/select_checks.py",
+            "tests/e2e/bun.lock",
+        ]
+        all_paths = zig_paths + src_non_zig + docs_and_ignored + test_paths + build_paths
+
+        saw_zig_partial = 0
+        saw_no_zig_non_all = 0
+        saw_everything = 0
+        saw_guarded = 0
+        saw_odd_case_zig = 0
+
+        for case_idx in range(600):
+            # Bias half the cases away from EVERYTHING/guarded-all triggers so
+            # both partial-selection and full-selection paths get deep coverage.
+            if case_idx % 2 == 0:
+                pool = mapped_zig + docs_and_ignored + [
+                    "src/AGENTS.md",
+                    "src/core/recovery/LAWS.md",
+                    "tests/e2e/cli.test.ts",
+                    "tests/e2e/resume.test.ts",
+                    "tests/e2e/tmux-helpers.ts",
+                    "tests/e2e/AGENTS.md",
+                ]
+            else:
+                pool = all_paths
+            changed = rng.sample(pool, rng.randint(1, 5))
+
+            cov_kind = rng.choice(("empty", "partial", "full", "none"))
+            if cov_kind == "none":
+                coverage: dict[str, set[str]] | None = None
+            elif cov_kind == "empty":
+                coverage = {**MAP, audits[0]: set(), audits[1]: set()}
+            elif cov_kind == "partial":
+                coverage = {
+                    **MAP,
+                    audits[0]: set(rng.sample(mapped_zig, rng.randint(0, 2))),
+                    audits[1]: set(rng.sample(mapped_zig, rng.randint(0, 2))),
+                }
+            else:
+                full_set = set(mapped_zig)
+                coverage = {**MAP, audits[0]: set(full_set), audits[1]: set(full_set)}
+
+            ran_by: dict[str, set[str]] = {}
+            for check, files in (coverage or {}).items():
+                for path in files:
+                    ran_by.setdefault(path, set()).add(check)
+
+            expected_all = False
+            has_src_zig = False
+            for path in set(changed):
+                if select_checks.starts_with(path, select_checks.EVERYTHING):
+                    expected_all = True
+                    saw_everything += 1
+                    continue
+                if path in owners:
+                    continue
+                if path.startswith("src/") and path.endswith(".zig"):
+                    has_src_zig = True
+                    if coverage is None:
+                        expected_all = True
+                        continue
+                    if path not in ran_by:
+                        reached = {c for imp in importers_of(path) for c in ran_by.get(imp, ())}
+                        if not reached:
+                            expected_all = True
+                    continue
+                if (
+                    select_checks.starts_with(path, select_checks.NOTHING)
+                    or pathlib.PurePosixPath(path).name in select_checks.GUIDE_NAMES
+                    or (path.endswith(".md") and not select_checks.starts_with(path, select_checks.GUARDED))
+                ):
+                    continue
+                if select_checks.starts_with(path, select_checks.GUARDED):
+                    expected_all = True
+                    saw_guarded += 1
+                    if path == "src/core/ODD.ZIG":
+                        saw_odd_case_zig += 1
+
+            selection = select_checks.select(changed, own, coverage, importers_of)
+            self.assertEqual(selection.all, expected_all, f"case={case_idx} changed={changed} cov={cov_kind}")
+            if not expected_all:
+                if has_src_zig:
+                    saw_zig_partial += 1
+                else:
+                    saw_no_zig_non_all += 1
+                for audit in audits:
+                    owned_changed = any(p in own[audit] for p in changed)
+                    want_selected = has_src_zig or owned_changed
+                    self.assertEqual(
+                        audit in selection.reasons,
+                        want_selected,
+                        f"case={case_idx} audit={audit} changed={changed} cov={cov_kind}",
+                    )
+                    if has_src_zig:
+                        self.assertTrue(
+                            any("it statically audits Zig source files" in r for r in selection.reasons[audit]),
+                            f"case={case_idx} audit={audit} reasons={selection.reasons.get(audit)}",
+                        )
+
+        self.assertGreater(saw_zig_partial, 100)
+        self.assertGreater(saw_no_zig_non_all, 30)
+        self.assertGreater(saw_everything, 30)
+        self.assertGreater(saw_guarded, 30)
+        self.assertGreater(saw_odd_case_zig, 5)
 
 
 class OutputTests(unittest.TestCase):

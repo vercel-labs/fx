@@ -90,7 +90,7 @@ function withoutCompactionCallLines(full: string): string {
 // notes in the transcript that their saved thinking can drop. It stays there
 // by design; nothing else may speak of compaction. It wraps at any width.
 const THINKING_NOTE = new RegExp(
-  `Compaction can drop the saved thinking of ${FAKE_GATEWAY_MODEL}, so the next reply may miss some context. Press Esc to cancel.`
+  `Compaction can drop the saved thinking of ${FAKE_GATEWAY_MODEL}, so the next reply may miss some context. Press esc to cancel.`
     .split(" ").map((word) => word.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("(?:\\s|\\x1b\\[[0-9;]*m)+"),
   "g",
 );
@@ -1485,7 +1485,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
     }
     await live.sendText(NOTICE_PROMPT);
     if (middle === "provider-error") {
-      await live.waitForPane((pane) => pane.includes(NOTICE_REJECTION) && pane.includes("press Esc"), 15_000);
+      await live.waitForPane((pane) => pane.includes(NOTICE_REJECTION) && pane.includes("press esc"), 15_000);
       await live.sendKeys("Enter");
     } else if (middle === "effort") {
       // The step after the first read keeps the row on Running.
@@ -2007,7 +2007,7 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
     PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
     TERM: "xterm-256color", AI_GATEWAY_API_KEY: "synthetic-reopen-key",
     FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
-    FX_TEST_SKIP_WORKSPACE_TRUST: "1", FX_PERMISSION_MODE: "full-access",
+    FX_PERMISSION_MODE: "full-access",
     FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: FAKE_GATEWAY_MODEL,
     FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
     FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
@@ -2426,6 +2426,7 @@ async function withCompactionTransitionHarness(opts: {
     models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 24_000, max_tokens: 2_048 }],
   });
 
+  const tracePath = join(root, "trace.log");
   const baseEnv: Record<string, string> = {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
     TERM: "xterm-256color",
@@ -2483,7 +2484,7 @@ async function withCompactionTransitionHarness(opts: {
     // PTY (no tmux CLI fork/exec RTT, so <= 200 ms checks are exact).
     proc = bunSpawnFx(["--resume", sessionId], {
       cwd: workspace,
-      env: baseEnv,
+      env: { ...baseEnv, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input,session,worker,interrupt,context_compaction" },
       terminal: pty.terminal,
     });
     const child = proc;
@@ -2496,10 +2497,17 @@ async function withCompactionTransitionHarness(opts: {
     pty.write("\x15");
     await waitForPredicate(() => pty.output().length > clearOff || !isAlive(), 1_000, 1);
 
-    async function quitCleanly() {
+    async function quitCleanly(label = "quitCleanly") {
+      const quitOff = pty.output().length;
       pty.write("\x15/quit\r");
       const exited = await waitForPredicate(() => child.exitCode !== null, TRANSITION_QUIT_TIMEOUT_MS, 5);
-      expect(exited, `fx did not exit on /quit; exitCode=${child.exitCode}`).toBe(true);
+      if (!exited) {
+        const traceTail = existsSync(tracePath) ? readFileSync(tracePath, "utf8").slice(-1600) : "";
+        expect(
+          exited,
+          `${label}: fx did not exit on /quit; exitCode=${child.exitCode} summaries=${summaries} cancelled=${summary2.isCancelled()} checkpoints=${checkpoints(readFileSync(eventsPath))} reqs=${gateway.requests.length} quitTail=${JSON.stringify(pty.plain(quitOff).slice(-240))} plainTail=${JSON.stringify(pty.plain().slice(-320))} traceTail=${JSON.stringify(traceTail)}`,
+        ).toBe(true);
+      }
       expect(child.exitCode).toBe(0);
       expect(pty.plain()).not.toMatch(/panic:|Segmentation fault/);
       expect(existsSync(crashReportPath(home))).toBe(false);
@@ -2876,11 +2884,12 @@ describe.skipIf(typeof Bun.Terminal !== "function")("tui: session transition sta
         if (performance.now() - escStart < 45) {
           await waitForPredicate(() => performance.now() - escStart >= 45 || !h.isAlive(), 100, 1);
         }
-        // If /resume was cancelled back to the picker, Esc once more closes the picker to the composer.
-        if (kind === "resume" && h.pty.plain(escOff).includes("Session change cancelled")) {
-          const closeStart = performance.now();
-          h.pty.write("\x1b");
-          await waitForPredicate(() => performance.now() - closeStart >= 45 || !h.isAlive(), 100, 1);
+        // If /resume was cancelled back to the picker (either while deferred or
+        // while still opening, which prints no "Session change cancelled"
+        // notice), Esc once more closes the picker to the composer. Ctrl+U
+        // flushes any pending bare Esc so back-to-back Esc cannot coalesce.
+        if (kind === "resume" && !settledRe.test(h.pty.plain(cmdOff))) {
+          h.pty.write("\x15\x1b\x15");
         }
         const probeOff = h.pty.output().length;
         const probeStart = performance.now();
@@ -2901,7 +2910,46 @@ describe.skipIf(typeof Bun.Terminal !== "function")("tui: session transition sta
     }, TRANSITION_TEST_TIMEOUT_MS);
   }
 
-  test("session transition stays responsive: fixed-seed fuzz (seed=70092027) /fork and /resume during compaction follow-up", async () => {
+  test("session transition stays responsive: /fork during compaction keeps chosen target across arrows and typing", async () => {
+    const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
+    try {
+      await startHeldCompaction(h);
+      const forkOff = h.pty.output().length;
+      h.pty.write("/fork\r");
+      expect(await waitForPredicate(() => h.pty.plain(forkOff).includes("enter fork"), 3_000, 5)).toBe(true);
+      // Select the newest prompt row (topic 4), then submit and immediately send
+      // two Up arrows + typing while waiting so the fork neither shifts to topic 2 nor drops.
+      h.pty.write("\x1b[A");
+      const cmdOffset = h.pty.output().length;
+      const isSettled = (_plain: string) => savedSessionIds(h.home).length >= 2;
+      h.pty.write("\r\x1b[A\x1b[AMIDWAIT_NO_DROP");
+      await verifyResponsiveAndReleaseIfDeferred(h, {
+        label: "/fork (mid-wait arrows+typing)",
+        cmdOffset,
+        settledPredicate: isSettled,
+        allowResizeProbe: true,
+      });
+
+      const forked = await waitForPredicate(() => savedSessionIds(h.home).length >= 2, TRANSITION_POST_SAVE_TIMEOUT_MS, 5);
+      expect(forked, `/fork dropped by mid-wait arrows/typing; ${compactionDiag(h, cmdOffset)}`).toBe(true);
+      expect(await waitForPredicate(() => h.pty.plain(cmdOffset).includes("topic 4"), TRANSITION_POST_SAVE_TIMEOUT_MS, 5), `/fork shifted away from topic 4; ${compactionDiag(h, cmdOffset)}`).toBe(true);
+
+      h.pty.write("\x15");
+      await verifyComposerEchoes(h, "ALIVE_FORK_TARGET", "/fork target");
+      const pingOff = h.pty.output().length;
+      h.pty.write("PING_TRANSITION_FORK_TARGET\r");
+      expect(await waitForPredicate(() => h.pty.plain(pingOff).includes("PONG_TRANSITION_FORK_TARGET"), 10_000, 10)).toBe(true);
+      const forkId = assertDistinctSessionHasMarker(h.home, h.sessionId, "PING_TRANSITION_FORK_TARGET", "/fork target");
+      const forkLog = readFileSync(join(sessionDir(h.home, forkId), "log.jsonl"), "utf8");
+      expect(forkLog, "/fork shifted before topic 3").toContain("topic 3");
+      expect(forkLog, "/fork did not fork before topic 4").not.toContain("topic 4");
+      await h.quitCleanly();
+    } finally {
+      await h.cleanup();
+    }
+  }, TRANSITION_TEST_TIMEOUT_MS);
+
+  test("session transition stays responsive: fixed-seed fuzz (seed=70092027, 20 rounds) /fork and /resume during compaction follow-up", async () => {
     let state = 70092027 >>> 0;
     const nextU32 = () => {
       state = (state + 0x6d2b79f5) >>> 0;
@@ -2909,9 +2957,19 @@ describe.skipIf(typeof Bun.Terminal !== "function")("tui: session transition sta
       t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
       return (t ^ (t >>> 14)) >>> 0;
     };
-    for (let round = 0; round < 3; round += 1) {
+    const compactionRounds = 20;
+    let completedRounds = 0;
+
+    // 20 randomized compaction follow-up rounds covering /fork (as-it-stands & before-prompt),
+    // /resume, arrows+typing during deferred fork, coalescing, Esc, single/double Ctrl+C,
+    // and resize-before-vs-after action (both pickers require !stream.active, so compaction is
+    // the active-worker state that admits /fork and /resume).
+    for (let round = 0; round < compactionRounds; round += 1) {
       const kind = round === 0 ? "fork" : round === 1 ? "resume" : (nextU32() % 2 === 0 ? "fork" : "resume");
-      const action = nextU32() % 3; // 0: settle, 1: Esc, 2: Ctrl+C
+      const action = round === 0 ? 3 : round === compactionRounds - 1 ? 2 : nextU32() % 5; // 0: settle, 1: Esc, 2: Ctrl+C exit, 3: arrows+typing/coalesce, 4: single Ctrl+C
+      const beforePrompt = kind === "fork" && (action === 3 || (nextU32() % 2) === 0);
+      const upCount = 1 + (nextU32() % 2);
+      const resizeFirst = (nextU32() % 3) === 0;
       const h = await withCompactionTransitionHarness({ holdSecondSummary: true, seedOlderSession: kind === "resume" });
       try {
         await startHeldCompaction(h);
@@ -2921,37 +2979,52 @@ describe.skipIf(typeof Bun.Terminal !== "function")("tui: session transition sta
           () => h.pty.plain(menuOff).includes(kind === "fork" ? "enter fork" : TRANSITION_OLDER_PROMPT),
           3_000,
           5,
-        ), `fuzz round=${round} /${kind}: menu did not open`).toBe(true);
+        ), `fuzz comp round=${round} /${kind}: menu did not open`).toBe(true);
+        if (beforePrompt) h.pty.write("\x1b[A".repeat(upCount));
         const cmdOff = h.pty.output().length;
-        const settledRe = kind === "fork" ? /Forked|Run \/help for commands|TRANSITION_SEED_5/ : new RegExp(TRANSITION_OLDER_REPLY);
-        h.pty.write("\r");
-        if (action === 1) h.pty.write("\x1b");
-        else if (action === 2) h.pty.write("\x03\x03");
+        const settledRe = kind === "fork" ? /Forked|Run \/help for commands|TRANSITION_SEED_5|session with:\s*fx --resume/ : new RegExp(TRANSITION_OLDER_REPLY);
         const resizeOff = h.pty.output().length;
-        h.pty.resize(124, 32, h.proc.pid);
         const wideRule = "─".repeat(124);
+        if (resizeFirst) {
+          h.pty.write("\r");
+          h.pty.resize(124, 32, h.proc.pid);
+        }
+        const prefix = resizeFirst ? "" : "\r";
+        if (action === 1) h.pty.write(`${prefix}\x1b`);
+        else if (action === 2) h.pty.write(`${prefix}\x03\x03`);
+        else if (action === 3) h.pty.write(kind === "fork" ? `${prefix}\x1b[A\x1b[AMW${round}` : `${prefix}/new\r`);
+        else if (action === 4) h.pty.write(`${prefix}\x03`);
+        else if (!resizeFirst) h.pty.write("\r");
+        if (!resizeFirst) h.pty.resize(124, 32, h.proc.pid);
         const alive = await waitForPredicate(
           () => !h.isAlive() || h.pty.plain(resizeOff).includes(wideRule) || settledRe.test(h.pty.plain(cmdOff)),
           TRANSITION_RESIZE_TIMEOUT_MS,
           1,
         );
-        expect(alive, `fuzz round=${round} /${kind} action=${action}: UI froze > ${TRANSITION_RESIZE_TIMEOUT_MS}ms; ${compactionDiag(h, cmdOff)}`).toBe(true);
+        expect(alive, `fuzz comp round=${round} /${kind} action=${action}: UI froze > ${TRANSITION_RESIZE_TIMEOUT_MS}ms; ${compactionDiag(h, cmdOff)}`).toBe(true);
         expect(h.pty.plain()).not.toMatch(/panic:|Segmentation fault/);
         expect(existsSync(crashReportPath(h.home))).toBe(false);
         if (!h.summary2.isCancelled()) h.summary2.release(HANDOFF);
+        if (kind === "fork" && action === 3) {
+          expect(await waitForPredicate(() => savedSessionIds(h.home).length >= 2, TRANSITION_POST_SAVE_TIMEOUT_MS, 5), `fuzz comp round=${round} /fork: dropped by mid-wait arrows/typing`).toBe(true);
+        }
         if (h.isAlive()) {
-          h.pty.write("\x1b");
-          const t0 = performance.now();
-          await waitForPredicate(() => performance.now() - t0 >= 40 || !h.isAlive(), 80, 1);
-          await h.quitCleanly();
+          // Separate each Esc with Ctrl+U (replayed after bare Esc) so a stalled
+          // read cannot coalesce \x1b\x1b\x15 after action=1. /resume needs two
+          // Escs because the first drops an in-flight or deferred open while
+          // keeping the session picker open, and the second closes the picker.
+          h.pty.write(kind === "resume" ? "\x15\x1b\x15\x1b" : "\x15\x1b");
+          await h.quitCleanly(`fuzz comp round=${round} /${kind} action=${action} beforePrompt=${beforePrompt} upCount=${upCount} resizeFirst=${resizeFirst}`);
         } else {
           expect(h.proc.exitCode).toBe(0);
         }
+        completedRounds += 1;
       } finally {
         await h.cleanup();
       }
     }
-  }, TRANSITION_TEST_TIMEOUT_MS);
+    expect(completedRounds, `expected all ${compactionRounds} fuzz rounds to complete`).toBe(compactionRounds);
+  }, 90_000);
 
   test("session transition stays responsive: /new cancels 30s summary follow-up, keeps saved summary, and opens new chat", async () => {
     const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
@@ -3497,10 +3570,7 @@ async function runSubagentPermissionTransition(mode: "unescalated" | "escalated_
     }
     if (body.includes("I wait for your approval") && !body.includes("app_helper")) {
       parentSawApprovalNote = true;
-      if (mode === "escalated_undrained") {
-        return new Promise<Response>((resolve) => { resolveApprove = resolve; });
-      }
-      return fakeGatewayFinalText("PARENT_NOTED_APPROVAL");
+      return new Promise<Response>((resolve) => { resolveApprove = resolve; });
     }
     if (body.includes("app_helper")) return fakeGatewayFinalText("PARENT_AFTER_APPROVE");
     if (body.includes("spawn_helper")) return fakeGatewayFinalText("PARENT_DISPATCHED");
@@ -3553,10 +3623,10 @@ async function runSubagentPermissionTransition(mode: "unescalated" | "escalated_
     const idsBefore = new Set(savedSessionIds(home));
     expect(idsBefore.size).toBeGreaterThanOrEqual(2);
 
+    expect(await waitForPredicate(() => resolveApprove !== null, 5_000, 5)).toBe(true);
     let appPersisted = false;
     let alreadyVisible = false;
     if (mode === "escalated_undrained") {
-      expect(await waitForPredicate(() => resolveApprove !== null, 5_000, 5)).toBe(true);
       const h0 = pty.output().length;
       pty.write("z");
       expect(await waitForPredicate(() => pty.plain(h0).includes("z") || !isAlive(), 5_000, 1)).toBe(true);
@@ -3570,12 +3640,21 @@ async function runSubagentPermissionTransition(mode: "unescalated" | "escalated_
       alreadyVisible = TRANSITION_PROMPT_VISIBLE_RE.test(pty.plain(burstOffset));
       expect(alreadyVisible, "escalated subagent approval card rendered before /new (not undrained)").toBe(false);
     } else {
+      // Keep the composer non-empty while the parent finishes without answering
+      // so the typing gate holds the unanswered approval off-screen instead of
+      // opening a lent approval card whose Enter would approve the command.
+      const draftOff = pty.output().length;
+      pty.write("/new");
+      expect(await waitForPredicate(() => pty.plain(draftOff).includes("/new") || !isAlive(), 5_000, 1)).toBe(true);
+      const done = resolveApprove!;
+      resolveApprove = null;
+      done(fakeGatewayFinalText("PARENT_NOTED_APPROVAL"));
       expect(await waitForPredicate(() => pty.plain().includes("PARENT_NOTED_APPROVAL"), 5_000, 5)).toBe(true);
     }
 
     const afterCmdOffset = pty.output().length;
     const cmdStart = performance.now();
-    pty.write("\x15/new\r");
+    pty.write(mode === "escalated_undrained" ? "\x15/new\r" : "\r");
 
     const responded = await waitForPredicate(
       () => pty.plain(afterCmdOffset).length > 0,
@@ -3791,7 +3870,7 @@ describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition sta
     }
   }
 
-  test("session transition stays responsive: fixed-seed fuzz (seed=70092026) during undrained prompts and compaction", async () => {
+  test("session transition stays responsive: fixed-seed fuzz (seed=70092026, 22 rounds) during undrained prompts and compaction", async () => {
     let state = 70092026 >>> 0;
     const nextU32 = () => {
       state = (state + 0x6d2b79f5) >>> 0;
@@ -3801,24 +3880,30 @@ describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition sta
     };
     const cmds = ["/new", "/clear", "/reset"] as const;
     const kinds = ["shell", "ask_user_question", "route_recovery"] as const;
+    const compactionRounds = 2;
+    const promptRounds = 20;
 
-    // 1. Compaction follow-up round with fuzzed reset command + Esc/Ctrl+C.
-    {
+    // 1. Compaction follow-up rounds with fuzzed reset command + Esc/Ctrl+C/typing order.
+    for (let compIdx = 0; compIdx < compactionRounds; compIdx += 1) {
       const h = await withCompactionTransitionHarness({ holdSecondSummary: true });
       try {
         await startHeldCompaction(h);
         const cmd = cmds[nextU32() % cmds.length]!;
         const off = h.pty.output().length;
+        const sendEsc = (nextU32() % 2) === 0;
+        const sendCtrlC = !sendEsc && (nextU32() % 2) === 0;
+        const typeFirst = (nextU32() % 2) === 0;
         h.pty.write(`${cmd}\r`);
-        if ((nextU32() % 2) === 0) h.pty.write("\x1b");
-        else if ((nextU32() % 2) === 0) h.pty.write("\x03");
-        h.pty.write("KZC");
+        if (typeFirst) h.pty.write(`KZC${compIdx}`);
+        if (sendEsc) h.pty.write("\x1b");
+        else if (sendCtrlC) h.pty.write("\x03");
+        if (!typeFirst) h.pty.write(`KZC${compIdx}`);
         const alive = await waitForPredicate(
-          () => !h.isAlive() || h.pty.plain(off).includes("ZC") || h.pty.plain(off).includes("Run /help for commands"),
+          () => !h.isAlive() || h.pty.plain(off).includes(`ZC${compIdx}`) || h.pty.plain(off).includes("Run /help for commands"),
           TRANSITION_RESPONSE_TIMEOUT_MS,
           1,
         );
-        expect(alive, `fuzz compaction cmd=${cmd}: unresponsive > ${TRANSITION_RESPONSE_TIMEOUT_MS}ms`).toBe(true);
+        expect(alive, `fuzz compaction round=${compIdx} cmd=${cmd}: unresponsive > ${TRANSITION_RESPONSE_TIMEOUT_MS}ms`).toBe(true);
         expect(h.pty.plain()).not.toMatch(/panic:|Segmentation fault/);
         expect(existsSync(crashReportPath(h.home))).toBe(false);
         if (!h.summary2.isCancelled()) h.summary2.release(HANDOFF);
@@ -3890,11 +3975,15 @@ describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition sta
       pty.write("READY_FUZZ");
       expect(await waitForPredicate(() => pty.plain().includes("READY_FUZZ") || !isAlive(), 5_000, 2)).toBe(true);
 
-      for (roundIdx = 0; roundIdx < 4; roundIdx += 1) {
+      let completedRounds = 0;
+      for (roundIdx = 0; roundIdx < promptRounds; roundIdx += 1) {
         roundKind = kinds[nextU32() % kinds.length]!;
         const cmd = cmds[nextU32() % cmds.length]!;
         const sendEsc = (nextU32() % 2) === 0;
         const sendCtrlC = !sendEsc && (nextU32() % 3) === 0;
+        const cmdFirst = (nextU32() % 3) === 0;
+        const typeBeforeCtrl = (nextU32() % 2) === 0;
+        const secondCmd = (nextU32() % 4) === 0 ? cmds[nextU32() % cmds.length]! : null;
         held = null;
         resolveRoute = null;
         routeArrived = false;
@@ -3909,40 +3998,47 @@ describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition sta
 
         const cmdOff = pty.output().length;
         const callId = `fz_${roundIdx}`;
-        if (roundKind === "shell" && held) {
-          held.sendRaw(
-            sseData({ type: "tool-call", toolCallId: callId, toolName: "shell", input: { action: "run", command: `touch ${shellQuote(forbiddenFile)}` } }) +
-            sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 10 }, outputTokens: { total: 10 } } }) +
-            "data: [DONE]\n\n",
-          );
-          held.close();
-        } else if (roundKind === "ask_user_question" && held) {
-          held.sendRaw(
-            sseData({ type: "tool-call", toolCallId: callId, toolName: "ask_user_question", input: { questions: [{ question: "Pick", options: [{ label: "A" }, { label: "B" }] }] } }) +
-            sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 10 }, outputTokens: { total: 10 } } }) +
-            "data: [DONE]\n\n",
-          );
-          held.close();
-        } else if (roundKind === "route_recovery" && resolveRoute) {
-          const done = resolveRoute;
-          resolveRoute = null;
-          done(new Response(JSON.stringify({ error: { code: "credit_card_required", message: "Buy credits." } }), { status: 403, headers: { "content-type": "application/json" } }));
-        }
+        const triggerPrompt = () => {
+          if (roundKind === "shell" && held) {
+            held.sendRaw(
+              sseData({ type: "tool-call", toolCallId: callId, toolName: "shell", input: { action: "run", command: `touch ${shellQuote(forbiddenFile)}` } }) +
+              sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 10 }, outputTokens: { total: 10 } } }) +
+              "data: [DONE]\n\n",
+            );
+            held.close();
+          } else if (roundKind === "ask_user_question" && held) {
+            held.sendRaw(
+              sseData({ type: "tool-call", toolCallId: callId, toolName: "ask_user_question", input: { questions: [{ question: "Pick", options: [{ label: "A" }, { label: "B" }] }] } }) +
+              sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" }, usage: { inputTokens: { total: 10 }, outputTokens: { total: 10 } } }) +
+              "data: [DONE]\n\n",
+            );
+            held.close();
+          } else if (roundKind === "route_recovery" && resolveRoute) {
+            const done = resolveRoute;
+            resolveRoute = null;
+            done(new Response(JSON.stringify({ error: { code: "credit_card_required", message: "Buy credits." } }), { status: 403, headers: { "content-type": "application/json" } }));
+          }
+        };
+        const probe = `KZ${roundIdx}`;
+        if (!cmdFirst) triggerPrompt();
         pty.write(`\x15${cmd}\r`);
+        if (cmdFirst) triggerPrompt();
+        if (secondCmd) pty.write(`${secondCmd}\r`);
+        if (typeBeforeCtrl) pty.write(probe);
         if (sendEsc) pty.write("\x1b");
         if (sendCtrlC) pty.write("\x03");
-        const probe = `KZ${roundIdx}`;
-        pty.write(probe);
+        if (!typeBeforeCtrl) pty.write(probe);
 
         const alive = await waitForPredicate(
           () => !isAlive() || pty.plain(cmdOff).includes(`Z${roundIdx}`) || pty.plain(cmdOff).includes("Run /help for commands"),
           TRANSITION_RESPONSE_TIMEOUT_MS,
           1,
         );
-        expect(alive, `fuzz round=${roundIdx} kind=${roundKind} cmd=${cmd} esc=${sendEsc} cc=${sendCtrlC}: unresponsive > ${TRANSITION_RESPONSE_TIMEOUT_MS}ms`).toBe(true);
+        expect(alive, `fuzz round=${roundIdx} kind=${roundKind} cmd=${cmd} esc=${sendEsc} cc=${sendCtrlC} first=${cmdFirst}: unresponsive > ${TRANSITION_RESPONSE_TIMEOUT_MS}ms`).toBe(true);
         expect(existsSync(forbiddenFile), `fuzz round=${roundIdx}: forbidden shell executed`).toBe(false);
         expect(pty.plain()).not.toMatch(/panic:|Segmentation fault/);
         expect(existsSync(crashReportPath(home))).toBe(false);
+        completedRounds += 1;
 
         if (!isAlive()) break;
         const resetOff = pty.output().length;
@@ -3953,6 +4049,7 @@ describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition sta
         pty.write(`\x15PING_FUZZ_${roundIdx}\r`);
         expect(await waitForPredicate(() => !isAlive() || pty.plain(pingOff).includes(`PONG_FUZZ_${roundIdx}`), 10_000, 5), `fuzz round=${roundIdx}: missing PONG`).toBe(true);
       }
+      expect(completedRounds, `expected all ${promptRounds} fuzz prompt rounds to execute`).toBe(promptRounds);
 
       if (isAlive()) {
         pty.write("\x15/quit\r");
@@ -3965,7 +4062,7 @@ describe.skipIf(typeof Bun.Terminal !== "function")("pty: session transition sta
     } finally {
       await cleanup();
     }
-  }, TRANSITION_TEST_TIMEOUT_MS);
+  }, 60_000);
 
   test("session transition stays responsive: slow /new wait shows debounced wait notice and clears on settle", async () => {
     await runSlowOrFastWaitNotice("slow_settle");

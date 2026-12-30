@@ -160,7 +160,6 @@ fn Runtime(comptime App: type) type {
         /// of its agents the person looks at.
         fn turnEndHeld(app: *App) bool {
             if (app.pacer.hasPending()) return true;
-            if (comptime !@hasDecl(App, "runWorkGoing")) return false;
             return app.runWorkGoing();
         }
 
@@ -171,7 +170,6 @@ fn Runtime(comptime App: type) type {
         /// one.
         fn monitorKeepsRunGoing(app: *App, notification: Notification) bool {
             if (notification.kind != .turn_end or !notification.monitor_events_only) return false;
-            if (comptime !@hasDecl(App, "monitorsRunning")) return false;
             return app.monitorsRunning();
         }
 
@@ -289,8 +287,8 @@ fn Runtime(comptime App: type) type {
             app.main_agent.worker.pushEvent(std.heap.c_allocator, .{ .notification = notification }) catch |err| {
                 debug_trace.logf(
                     "notifications",
-                    "interactive notification enqueue failed kind={s} err={s}",
-                    .{ @tagName(notification.kind), @errorName(err) },
+                    "interactive notification enqueue failed kind={s} err={t}",
+                    .{ @tagName(notification.kind), err },
                 );
             };
         }

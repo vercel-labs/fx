@@ -43,12 +43,8 @@ pub const Fragment = struct {
 /// Copies `value` into `alloc`, which owns the result: the caller frees it by
 /// freeing each key and value and then the field list, or by using an arena.
 /// `reserved` lists the fields fx writes for the connection's protocol.
-pub fn parse(alloc: Allocator, value: std.json.Value, reserved: []const []const u8) Error!Fragment {
-    return parseReporting(alloc, value, reserved, null);
-}
-
-/// `parse`, setting `refused` to the key that made it fail when a key did, so
-/// the person can be told which one. The key borrows `value`.
+/// When a key makes parsing fail, sets `refused` to that key (borrowing
+/// `value`) so the person can be told which one.
 pub fn parseReporting(alloc: Allocator, value: std.json.Value, reserved: []const []const u8, refused: ?*?[]const u8) Error!Fragment {
     if (value != .object) return error.InvalidRequestFields;
     if (value.object.count() > max_fields) return error.LimitExceeded;
@@ -141,7 +137,7 @@ fn testFree(_: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr:
 
 fn testParse(arena: Allocator, json: []const u8, reserved: []const []const u8) !Fragment {
     const value = try std.json.parseFromSliceLeaky(std.json.Value, arena, json, .{});
-    return parse(arena, value, reserved);
+    return parseReporting(arena, value, reserved, null);
 }
 
 fn testBody(arena: Allocator, request: Fragment, level: Fragment) ![]const u8 {
@@ -234,13 +230,13 @@ fn testParseAllocations(alloc: Allocator) !void {
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"a\":{\"b\":[1,2]},\"c\":\"d\",\"model\":1}", .{});
     defer parsed.deinit();
     // The reserved key comes last, after two fields were copied.
-    if (parse(alloc, parsed.value, &.{"model"})) |_| {
+    if (parseReporting(alloc, parsed.value, &.{"model"}, null)) |_| {
         return error.TestUnexpectedResult;
     } else |err| switch (err) {
         error.ReservedRequestField => {},
         else => return err,
     }
-    const fragment = try parse(alloc, parsed.value, &.{});
+    const fragment = try parseReporting(alloc, parsed.value, &.{}, null);
     for (fragment.fields) |field| {
         alloc.free(field.key);
         alloc.free(field.value_json);

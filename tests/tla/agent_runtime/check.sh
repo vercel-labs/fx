@@ -16,6 +16,7 @@
 #   ignore-limit      a nudge sent with no step left                        StepsBounded
 #   placeholder       a second empty reply ends with "Done."                NoPlaceholder
 #   nudge-text        a reply with text that stops for other is nudged      NudgeOnlyAfterEmptyOther
+#   nudge-media       an answer of only an image or other media is nudged   NudgeOnlyAfterEmptyOther
 #   summarize-first   "Summarize what you just did." sent instead           EverySeparateEmptyNudged
 #
 # ImitatedTurn.tla is a reply that goes on past its end with the next message
@@ -90,6 +91,20 @@
 # OutputLimitTrace.tla checks turns of the built fx binary against that
 # model; tests/tla/drivers/agent_runtime/output_limit.ts runs it.
 #
+# PendingCancel.tla checks PendingCallScope cancel, settle, and immediate-stop
+# conflict outcomes (src/core/agent/runtime/orchestrator.zig).
+# pending-cancel-fixed.cfg is the design and must pass. Each
+# pending-cancel-bug-*.cfg plants one defect, and the rule it names must catch
+# it:
+#
+#   drop-finished         cancelAndPrepend skips buffered finished slots       EveryStartedHasExactlyOneOutcome
+#   drop-tail-cancelled   persistCancelled drops remaining[1..] to pending UI  EveryStartedHasExactlyOneOutcome
+#   skip-poll-terminal    cancelAndPrepend skips polling exited_unpolled slots FinishedPreservedAsCompleted
+#   conflict-overwrite    resolveConflict(.immediate_stop) overwrites finished FinishedPreservedAsCompleted
+#
+# pending-cancel-witness-reordered.cfg checks non-vacuity by reaching a cancel
+# of [running, finished, running] plus an unstarted call (NoReorderedWitness).
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -113,6 +128,7 @@ EmptyReply empty-reply-mutation-double-nudge NoDoubleNudge
 EmptyReply empty-reply-mutation-ignore-limit StepsBounded
 EmptyReply empty-reply-mutation-placeholder NoPlaceholder
 EmptyReply empty-reply-mutation-nudge-text NudgeOnlyAfterEmptyOther
+EmptyReply empty-reply-mutation-nudge-media NudgeOnlyAfterEmptyOther
 EmptyReply empty-reply-mutation-summarize-first EverySeparateEmptyNudged
 MalformedToolCall malformed-tool-call -
 MalformedToolCall malformed-tool-call-deep -
@@ -162,5 +178,11 @@ RepetitionBreaker repetition-breaker-mutation-heal-after-provider-tool ToolsOffW
 RepetitionBreaker repetition-breaker-mutation-heal-while-reconciling NoRetryAfterToolViolation
 RepetitionBreaker repetition-breaker-mutation-transport-retry NeverTransportRetry
 RepetitionBreaker repetition-breaker-mutation-raise-max-tokens MaxTokensUnchanged
+PendingCancel pending-cancel-fixed -
+PendingCancel pending-cancel-bug-drop-finished EveryStartedHasExactlyOneOutcome
+PendingCancel pending-cancel-bug-drop-tail-cancelled EveryStartedHasExactlyOneOutcome
+PendingCancel pending-cancel-bug-skip-poll-terminal FinishedPreservedAsCompleted
+PendingCancel pending-cancel-bug-conflict-overwrite FinishedPreservedAsCompleted
+PendingCancel pending-cancel-witness-reordered NoReorderedWitness
 
 VERDICTS

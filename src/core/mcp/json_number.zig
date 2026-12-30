@@ -141,10 +141,6 @@ pub const Number = struct {
         } else magnitude;
     }
 
-    pub fn eql(left: Number, right: Number) bool {
-        return order(left, right) == .eq;
-    }
-
     pub fn toNonNegativeUsize(self: Number) ?usize {
         if (self.negative or !self.isInteger()) return null;
         var result: usize = 0;
@@ -172,7 +168,8 @@ pub const Number = struct {
         else
             0;
         const denominator_zeros = if (delta < 0)
-            std.math.cast(usize, -delta) orelse return error.NumberLimitExceeded
+            std.math.cast(usize, std.math.negate(delta) catch return error.NumberLimitExceeded) orelse
+                return error.NumberLimitExceeded
         else
             0;
         const numerator_len = std.math.add(usize, value.digits.len, numerator_zeros) catch
@@ -184,35 +181,25 @@ pub const Number = struct {
         {
             return error.NumberLimitExceeded;
         }
-
-        const numerator_text = try expandedDigits(alloc, value.digits, numerator_zeros);
-        defer alloc.free(numerator_text);
-        const denominator_text = try expandedDigits(alloc, divisor.digits, denominator_zeros);
-        defer alloc.free(denominator_text);
-
-        var numerator = try std.math.big.int.Managed.init(alloc);
-        defer numerator.deinit();
-        var denominator = try std.math.big.int.Managed.init(alloc);
-        defer denominator.deinit();
-        var quotient = try std.math.big.int.Managed.init(alloc);
-        defer quotient.deinit();
-        var remainder = try std.math.big.int.Managed.init(alloc);
-        defer remainder.deinit();
-        numerator.setString(10, numerator_text) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidNumber,
-        };
-        denominator.setString(10, denominator_text) catch |err| switch (err) {
-            error.OutOfMemory => return error.OutOfMemory,
-            else => return error.InvalidNumber,
-        };
-        try std.math.big.int.Managed.divTrunc(
-            &quotient,
-            &remainder,
-            &numerator,
-            &denominator,
-        );
-        return remainder.eqlZero();
+        if (!isAsciiDigits(value.digits) or !isAsciiDigits(divisor.digits)) {
+            return error.InvalidNumber;
+        }
+        // `Number.parse` strips trailing zeros, so non-zero `value.digits` ends in '1'..'9'
+        // and cannot be divisible by `divisor.digits * 10^(-delta)` (which ends in '0').
+        if (delta < 0) return false;
+        if (numerator_len < denominator_len) return false;
+        if (numerator_len <= 38 and denominator_len <= 38) {
+            const num = parseDecimalU128(value.digits, numerator_zeros);
+            const den = parseDecimalU128(divisor.digits, 0);
+            if (den == 0) return error.InvalidNumber;
+            return num % den == 0;
+        }
+        if (divisor.digits.len <= decimal_limb_digits) {
+            const den: u64 = @intCast(parseDecimalU128(divisor.digits, 0));
+            if (den == 0) return error.InvalidNumber;
+            return isDivisibleBySmall(value.digits, numerator_zeros, den);
+        }
+        return isDivisibleBase1e9(alloc, value.digits, numerator_zeros, divisor.digits);
     }
 };
 
@@ -252,11 +239,170 @@ fn magnitudeOrder(left: Number, right: Number) std.math.Order {
     return .eq;
 }
 
-fn expandedDigits(alloc: Allocator, digits: []const u8, zero_count: usize) Error![]u8 {
-    const output = try alloc.alloc(u8, digits.len + zero_count);
-    @memcpy(output[0..digits.len], digits);
-    @memset(output[digits.len..], '0');
-    return output;
+const decimal_limb_digits: usize = 9;
+const decimal_limb_base: u64 = 1_000_000_000;
+
+fn isAsciiDigits(digits: []const u8) bool {
+    if (digits.len == 0) return false;
+    for (digits) |ch| {
+        if (!std.ascii.isDigit(ch)) return false;
+    }
+    return true;
+}
+
+fn parseDecimalU128(digits: []const u8, trailing_zeros: usize) u128 {
+    var result: u128 = 0;
+    for (digits) |ch| {
+        result = result * 10 + (ch - '0');
+    }
+    for (0..trailing_zeros) |_| {
+        result *= 10;
+    }
+    return result;
+}
+
+fn isDivisibleBySmall(digits: []const u8, trailing_zeros: usize, divisor: u64) bool {
+    var rem: u64 = 0;
+    for (digits) |ch| {
+        rem = (rem * 10 + (ch - '0')) % divisor;
+    }
+    if (rem == 0) return true;
+    var factor: u64 = 10 % divisor;
+    var exp = trailing_zeros;
+    while (exp > 0) : (exp >>= 1) {
+        if ((exp & 1) != 0) rem = (rem * factor) % divisor;
+        factor = (factor * factor) % divisor;
+    }
+    return rem == 0;
+}
+
+fn fillDecimalLimbs(limbs: []u32, digits: []const u8, trailing_zeros: usize) void {
+    const total_len = digits.len + trailing_zeros;
+    for (digits, 0..) |ch, pos| {
+        const idx = (total_len - 1 - pos) / decimal_limb_digits;
+        limbs[idx] = limbs[idx] * 10 + (ch - '0');
+    }
+    var rem_zeros = trailing_zeros % decimal_limb_digits;
+    if (rem_zeros > 0) {
+        var factor: u32 = 1;
+        while (rem_zeros > 0) : (rem_zeros -= 1) factor *= 10;
+        limbs[trailing_zeros / decimal_limb_digits] *= factor;
+    }
+}
+
+fn scaleDecimalLimbs(limbs: []u32, scale: u64) u32 {
+    var carry: u64 = 0;
+    for (limbs) |*limb| {
+        const prod = @as(u64, limb.*) * scale + carry;
+        limb.* = @intCast(prod % decimal_limb_base);
+        carry = prod / decimal_limb_base;
+    }
+    return @intCast(carry);
+}
+
+fn isDivisibleBase1e9(
+    alloc: Allocator,
+    numerator_digits: []const u8,
+    numerator_zeros: usize,
+    divisor_digits: []const u8,
+) Error!bool {
+    const numerator_len = numerator_digits.len + numerator_zeros;
+    const init_n = (numerator_len - 1) / decimal_limb_digits + 1;
+    const init_m = (divisor_digits.len - 1) / decimal_limb_digits + 1;
+    const total_limbs = std.math.add(usize, init_n + 1, init_m) catch
+        return error.NumberLimitExceeded;
+    const buffer = try alloc.alloc(u32, total_limbs);
+    defer alloc.free(buffer);
+    @memset(buffer, 0);
+
+    const u = buffer[0 .. init_n + 1];
+    const v = buffer[init_n + 1 ..];
+    fillDecimalLimbs(u[0..init_n], numerator_digits, numerator_zeros);
+    fillDecimalLimbs(v, divisor_digits, 0);
+
+    var n = init_n;
+    while (n > 0 and u[n - 1] == 0) n -= 1;
+    var m = init_m;
+    while (m > 0 and v[m - 1] == 0) m -= 1;
+    if (m == 0) return error.InvalidNumber;
+    if (n == 0) return true;
+    if (n < m) return false;
+    if (m == 1) {
+        var rem: u64 = 0;
+        var i = n;
+        while (i > 0) {
+            i -= 1;
+            rem = (rem * decimal_limb_base + u[i]) % v[0];
+        }
+        return rem == 0;
+    }
+
+    // Knuth TAOCP Vol. 2 §4.3.1 Algorithm D in base 10^9 (remainder only).
+    const scale = decimal_limb_base / (@as(u64, v[m - 1]) + 1);
+    if (scale > 1) {
+        u[n] = scaleDecimalLimbs(u[0..n], scale);
+        const v_carry = scaleDecimalLimbs(v[0..m], scale);
+        std.debug.assert(v_carry == 0);
+    }
+
+    const v1: u64 = v[m - 1];
+    const v0: u64 = v[m - 2];
+    var j = n - m + 1;
+    while (j > 0) {
+        j -= 1;
+        const top = @as(u64, u[j + m]) * decimal_limb_base + u[j + m - 1];
+        const u_low: u64 = u[j + m - 2];
+        var q_hat = top / v1;
+        var r_hat = top % v1;
+        if (q_hat >= decimal_limb_base) {
+            q_hat = decimal_limb_base - 1;
+            r_hat = top - q_hat * v1;
+        }
+        while (r_hat < decimal_limb_base and q_hat * v0 > decimal_limb_base * r_hat + u_low) {
+            q_hat -= 1;
+            r_hat += v1;
+        }
+
+        var mul_carry: u64 = 0;
+        var sub_borrow: u64 = 0;
+        for (0..m) |i| {
+            const prod = q_hat * @as(u64, v[i]) + mul_carry;
+            mul_carry = prod / decimal_limb_base;
+            const sub = (prod % decimal_limb_base) + sub_borrow;
+            const cur: u64 = u[j + i];
+            if (cur < sub) {
+                u[j + i] = @intCast(cur + decimal_limb_base - sub);
+                sub_borrow = 1;
+            } else {
+                u[j + i] = @intCast(cur - sub);
+                sub_borrow = 0;
+            }
+        }
+        const top_sub = mul_carry + sub_borrow;
+        if (@as(u64, u[j + m]) < top_sub) {
+            var add_carry: u64 = 0;
+            for (0..m) |i| {
+                const sum = @as(u64, u[j + i]) + @as(u64, v[i]) + add_carry;
+                if (sum >= decimal_limb_base) {
+                    u[j + i] = @intCast(sum - decimal_limb_base);
+                    add_carry = 1;
+                } else {
+                    u[j + i] = @intCast(sum);
+                    add_carry = 0;
+                }
+            }
+            std.debug.assert(@as(u64, u[j + m]) + add_carry == top_sub);
+            u[j + m] = 0;
+        } else {
+            u[j + m] = @intCast(@as(u64, u[j + m]) - top_sub);
+            std.debug.assert(u[j + m] == 0);
+        }
+    }
+
+    for (u[0..m]) |limb| {
+        if (limb != 0) return false;
+    }
+    return true;
 }
 
 fn expectEquivalent(left: []const u8, right: []const u8) !void {
@@ -264,7 +410,7 @@ fn expectEquivalent(left: []const u8, right: []const u8) !void {
     defer left_number.deinit(std.testing.allocator);
     var right_number = try Number.parse(std.testing.allocator, right, .{});
     defer right_number.deinit(std.testing.allocator);
-    try std.testing.expect(left_number.eql(right_number));
+    try std.testing.expectEqual(std.math.Order.eq, left_number.order(right_number));
 }
 
 test "exact JSON numbers normalize signed zero exponents and high precision" {
@@ -310,4 +456,227 @@ test "exact JSON numbers order signed magnitudes around zero" {
     try std.testing.expectEqual(std.math.Order.gt, zero.order(negative));
     try std.testing.expectEqual(std.math.Order.gt, positive.order(zero));
     try std.testing.expectEqual(std.math.Order.lt, negative.order(zero));
+}
+
+fn expectMultipleOf(expected: bool, value_text: []const u8, divisor_text: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var value = try Number.parse(alloc, value_text, .{});
+    defer value.deinit(alloc);
+    var divisor = try Number.parse(alloc, divisor_text, .{});
+    defer divisor.deinit(alloc);
+    try std.testing.expectEqual(expected, try value.isMultipleOf(alloc, divisor, .{}));
+}
+
+fn expectMultipleOfError(
+    expected_err: Error,
+    value_text: []const u8,
+    divisor_text: []const u8,
+    limits: Limits,
+) !void {
+    const alloc = std.testing.allocator;
+    var value = try Number.parse(alloc, value_text, .{});
+    defer value.deinit(alloc);
+    var divisor = try Number.parse(alloc, divisor_text, .{});
+    defer divisor.deinit(alloc);
+    try std.testing.expectError(expected_err, value.isMultipleOf(alloc, divisor, limits));
+}
+
+fn mulDecimal(alloc: Allocator, a: []const u8, b: []const u8) ![]u8 {
+    const prod = try alloc.alloc(u32, a.len + b.len);
+    defer alloc.free(prod);
+    @memset(prod, 0);
+    var i = a.len;
+    while (i > 0) {
+        i -= 1;
+        const da: u32 = a[i] - '0';
+        var carry: u32 = 0;
+        var j = b.len;
+        while (j > 0) {
+            j -= 1;
+            const sum = prod[i + j + 1] + da * (b[j] - '0') + carry;
+            prod[i + j + 1] = sum % 10;
+            carry = sum / 10;
+        }
+        prod[i] += carry;
+    }
+    var start: usize = 0;
+    while (start + 1 < prod.len and prod[start] == 0) start += 1;
+    const out = try alloc.alloc(u8, prod.len - start);
+    for (prod[start..], out) |digit, *dst| dst.* = @as(u8, @intCast(digit)) + '0';
+    return out;
+}
+
+fn addOneDecimal(alloc: Allocator, digits: []const u8) ![]u8 {
+    const buf = try alloc.alloc(u8, digits.len + 1);
+    errdefer alloc.free(buf);
+    var carry: u8 = 1;
+    var i = digits.len;
+    while (i > 0) {
+        i -= 1;
+        const sum = (digits[i] - '0') + carry;
+        buf[i + 1] = (sum % 10) + '0';
+        carry = sum / 10;
+    }
+    if (carry != 0) {
+        buf[0] = '1';
+        return buf;
+    }
+    const out = try alloc.dupe(u8, buf[1..]);
+    alloc.free(buf);
+    return out;
+}
+
+fn repeatPatternDecimal(alloc: Allocator, pattern: []const u8, len: usize) ![]u8 {
+    const out = try alloc.alloc(u8, len);
+    for (out, 0..) |*dst, idx| dst.* = pattern[idx % pattern.len];
+    if (out[0] == '0') out[0] = '7';
+    if (out[len - 1] == '0') out[len - 1] = '3';
+    return out;
+}
+
+test "isMultipleOf handles zero, signs, deltas, small divisors, and ordering" {
+    try expectMultipleOfError(error.InvalidNumber, "0", "0", .{});
+    try expectMultipleOfError(error.InvalidNumber, "1", "-0.0e5", .{});
+    try expectMultipleOfError(error.InvalidNumber, "1e1000000", "0", .{});
+    try expectMultipleOf(true, "0", "1");
+    try expectMultipleOf(true, "-0.0", "1e1000000");
+
+    // Verify Number.parse strips leading and trailing zeros for delta < 0 reasoning.
+    {
+        var parsed = try Number.parse(std.testing.allocator, "0.042000e5", .{});
+        defer parsed.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings("42", parsed.digits);
+        try std.testing.expectEqual(@as(i64, 2), parsed.exponent);
+    }
+
+    // 0.1 / 0.3, negative values, delta == 0, delta < 0, delta > 0.
+    try expectMultipleOf(true, "0.3", "0.1");
+    try expectMultipleOf(false, "0.1", "0.3");
+    try expectMultipleOf(true, "-0.3", "0.1");
+    try expectMultipleOf(true, "0.3", "-0.1");
+    try expectMultipleOf(true, "-0.3", "-0.1");
+    try expectMultipleOf(false, "0.12", "0.1");
+    try expectMultipleOf(false, "1e-5", "1e-4");
+    try expectMultipleOf(true, "1e-4", "1e-5");
+    try expectMultipleOf(true, "25", "0.5");
+    try expectMultipleOf(false, "0.5", "25");
+
+    // Single-digit divisors and m == 1 large exponent / large divisor paths.
+    try expectMultipleOf(true, "1e1000", "1");
+    try expectMultipleOf(true, "1e1000", "2");
+    try expectMultipleOf(false, "1e1000", "3");
+    try expectMultipleOf(true, "1e1000", "4");
+    try expectMultipleOf(true, "1e1000", "5");
+    try expectMultipleOf(false, "1e1000", "6");
+    try expectMultipleOf(false, "1e1000", "7");
+    try expectMultipleOf(true, "1e1000", "8");
+    try expectMultipleOf(false, "1e1000", "9");
+    try expectMultipleOf(false, "-1e1000", "7");
+    try expectMultipleOf(false, "1e1000", "999999999");
+
+    // 38-digit u128 boundary vs 39-digit general boundary, and divisor > numerator.
+    const d38 = "12345678901234567890123456789012345678";
+    const d38_plus1 = "12345678901234567890123456789012345679";
+    try expectMultipleOf(true, d38, d38);
+    try expectMultipleOf(false, d38, d38_plus1);
+    try expectMultipleOf(false, d38_plus1, d38);
+    const d39 = "123456789012345678901234567890123456789";
+    const d39_plus1 = "123456789012345678901234567890123456790";
+    try expectMultipleOf(true, d39, d39);
+    try expectMultipleOf(true, "-" ++ d39, d39);
+    try expectMultipleOf(false, d39, d39_plus1);
+    try expectMultipleOf(false, d39_plus1, d39);
+    try expectMultipleOf(false, "99999999999999999999999999999999999999", d39);
+    try expectMultipleOf(false, "1e39", "10000000000000000000000000000000000000001");
+
+    // delta > 0 crossing base-10^9 limb boundaries with m >= 2 divisors (5^20, 5^40, 5^50).
+    try expectMultipleOf(true, "1e40", "95367431640625");
+    try expectMultipleOf(true, "1e40", "9094947017729282379150390625");
+    try expectMultipleOf(false, "1e39", "9094947017729282379150390625");
+    try expectMultipleOf(true, "3e50", "88817841970012523233890533447265625");
+    try expectMultipleOf(false, "3e49", "88817841970012523233890533447265625");
+    try expectMultipleOf(false, "1e1000", "1000000007");
+}
+
+test "isMultipleOf covers Knuth D normalization, q_hat clamp, and add-back" {
+    // q_hat > BASE and q_hat == BASE (m = 2, 3, > 38 digits).
+    try expectMultipleOf(true, "500000000999999998000000001500000008999999993", "500000000999999999");
+    try expectMultipleOf(false, "500000000500000000999999998500000000999999999", "500000000999999999499999999");
+    try expectMultipleOf(false, "999999999500000000000000001999999999999999999", "999999999999999998999999999");
+
+    // Double decrement of q_hat in D3 refinement loop.
+    try expectMultipleOf(true, "500000000000000001999999998999999782000000098", "500000001999999999");
+    try expectMultipleOf(false, "500000000000000001000000000500000000000000001", "500000001999999998000000002499999999");
+
+    // D6 borrow add-back (scale = 1, and maximum scale = BASE / 2).
+    try expectMultipleOf(true, "499999999500000000499999998000000000000000001", "500000000000000000999999999");
+    try expectMultipleOf(true, "1500000000000000000500000002999999995999999998000000002", "500000000000000000500000000999999999");
+    try expectMultipleOf(false, "999999999999999999500000000500000000999999999", "999999999000000000500000000000000001");
+    try expectMultipleOf(true, "999999999000000000000000000999999999000000002", "1000000000000000001");
+    try expectMultipleOf(false, "999999999000000000000000000999999999000000003", "1000000000000000001");
+
+    // Normalization scale = 2 (v[m - 1] = BASE / 2 - 1).
+    try expectMultipleOf(true, "999999999000000000000000011999999974000000008", "499999999000000002999999999");
+    try expectMultipleOf(false, "999999999000000000000000011999999974000000009", "499999999000000002999999999");
+    try expectMultipleOf(true, "-999999999000000000000000011999999974000000008", "499999999000000002999999999");
+}
+
+test "isMultipleOf handles exact 50, 200, and 1000 digit multiples and limits" {
+    const alloc = std.testing.allocator;
+    const shapes = [_]struct { q_len: usize, d_len: usize }{
+        .{ .q_len = 27, .d_len = 23 }, // ~50 digits
+        .{ .q_len = 113, .d_len = 87 }, // ~200 digits
+        .{ .q_len = 617, .d_len = 383 }, // ~1000 digits
+        .{ .q_len = 500, .d_len = 9 }, // m == 1 max limb
+    };
+    for (shapes) |shape| {
+        const q = try repeatPatternDecimal(alloc, "9182736450192837465", shape.q_len);
+        defer alloc.free(q);
+        const d = try repeatPatternDecimal(alloc, "3719284655019283741", shape.d_len);
+        defer alloc.free(d);
+        const prod = try mulDecimal(alloc, q, d);
+        defer alloc.free(prod);
+        const prod_plus1 = try addOneDecimal(alloc, prod);
+        defer alloc.free(prod_plus1);
+
+        try expectMultipleOf(true, prod, d);
+        try expectMultipleOf(false, prod_plus1, d);
+    }
+
+    // Repunit-like 1000 nines divisible by 200 nines and 999999999 (9 does not divide 1000).
+    const nines_1000: [1000]u8 = @splat('9');
+    const nines_999: [999]u8 = @splat('9');
+    const nines_200: [200]u8 = @splat('9');
+    const nines_201: [201]u8 = @splat('9');
+    try expectMultipleOf(true, &nines_1000, &nines_200);
+    try expectMultipleOf(false, &nines_1000, &nines_201);
+    try expectMultipleOf(true, &nines_999, "999999999");
+    try expectMultipleOf(false, &nines_1000, "999999999");
+
+    // Limits checks at max_expanded_digits and max_expanded_digits + 1 (both signs of delta).
+    try expectMultipleOf(true, "1e8191", "1");
+    try expectMultipleOfError(error.NumberLimitExceeded, "1e8192", "1", .{});
+    try expectMultipleOf(false, "1e-8191", "1");
+    try expectMultipleOfError(error.NumberLimitExceeded, "1e-8192", "1", .{});
+    try expectMultipleOfError(error.NumberLimitExceeded, "1", "1", .{ .max_expanded_digits = 0 });
+
+    // Custom max_expanded_digits above default 8192.
+    {
+        var big_val = try Number.parse(alloc, "1e10000", .{});
+        defer big_val.deinit(alloc);
+        var div = try Number.parse(alloc, "1000000007", .{});
+        defer div.deinit(alloc);
+        try std.testing.expectError(error.NumberLimitExceeded, big_val.isMultipleOf(alloc, div, .{}));
+        try std.testing.expect(!try big_val.isMultipleOf(alloc, div, .{ .max_expanded_digits = 10001 }));
+    }
+
+    // Overflow safety when delta == minInt(i64) or subtraction overflows.
+    {
+        var one_buf = "1".*;
+        const min_val: Number = .{ .negative = false, .digits = &one_buf, .exponent = std.math.minInt(i64) };
+        const zero_exp: Number = .{ .negative = false, .digits = &one_buf, .exponent = 0 };
+        const max_val: Number = .{ .negative = false, .digits = &one_buf, .exponent = std.math.maxInt(i64) };
+        try std.testing.expectError(error.NumberLimitExceeded, min_val.isMultipleOf(alloc, zero_exp, .{}));
+        try std.testing.expectError(error.NumberLimitExceeded, max_val.isMultipleOf(alloc, min_val, .{}));
+    }
 }

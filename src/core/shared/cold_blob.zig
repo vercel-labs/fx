@@ -11,13 +11,12 @@ const io_mod = @import("io.zig");
 
 const flate = std.compress.flate;
 
-pub const Span = cold_blobs.Span;
-
 var inflate_mutex: std.Io.Mutex = .init;
-var total_inflations: std.atomic.Value(u32) = .init(0);
+/// Test only: number of distinct cold blobs inflated in this process so far.
+var total_inflations: if (builtin.is_test) std.atomic.Value(u32) else void = if (builtin.is_test) .init(0) else {};
 
-/// Number of distinct cold blobs inflated in this process so far.
 fn inflationCount() u32 {
+    if (comptime !builtin.is_test) @compileError("inflationCount is for tests");
     return total_inflations.load(.acquire);
 }
 
@@ -46,10 +45,6 @@ fn LazyPack(
     return struct {
         const blob = LazyBlob(name, compressed, raw_len);
 
-        pub fn all() []const u8 {
-            return blob.get();
-        }
-
         pub fn slice(index: usize) []const u8 {
             const span = spans[index];
             return blob.get()[span.offset..][0..span.len];
@@ -67,7 +62,7 @@ noinline fn ensureInflated(
     defer inflate_mutex.unlock(io_mod.getIo());
     if (state.load(.acquire) == 2) return out;
     inflateRawInto(compressed, out);
-    _ = total_inflations.fetchAdd(1, .release);
+    if (comptime builtin.is_test) _ = total_inflations.fetchAdd(1, .release);
     state.store(2, .release);
     debug_trace.logf(
         "cold_blob",

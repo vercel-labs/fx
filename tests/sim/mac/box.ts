@@ -7,7 +7,7 @@ import { gunzipSync } from "node:zlib";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import type { Options, Usage } from "../box";
-import { Clock, ticks, usage } from "./clock";
+import { Clock, idle, usage } from "./clock";
 
 const tools = process.env.BOX ?? join(homedir(), ".cache/fx-sim"), code = import.meta.dir;
 const sh = (...cmd: string[]) => { const r = Bun.spawnSync(cmd); if (r.exitCode) throw new Error(`${cmd.join(" ")}: ${r.stderr}`); return r.stdout.toString().trim(); };
@@ -83,14 +83,10 @@ export class Box {
   /// Mac makes nothing late in box time.
   async wait(seconds: number) {
     const end = this.clock.now() + seconds * 1000, fx = this.fxPid(), model = this.modelPid();
-    const work = () => (usage(fx)?.cpu ?? 0n) + (usage(model)?.cpu ?? 0n);
-    let worked = work(), then = ticks();
     this.clock.moving(true);
     while (this.clock.now() < end) {
       await Bun.sleep(4);
-      const done = work(), now = ticks();
-      if ((done - worked) * 4n < now - then) this.clock.step();
-      [worked, then] = [done, now];
+      if (idle(fx) && idle(model)) this.clock.step();
     }
     this.clock.moving(false);
   }

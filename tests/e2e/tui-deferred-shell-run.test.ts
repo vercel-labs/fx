@@ -1,0 +1,960 @@
+import { describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { expectCallDetails } from "./ask-tool-calls";
+import {
+  barrierCmd, cleanupFixture, createFixture, fastCmd, fxEnv, gatedCmd, gwToolResults, mtimeMs, parseTrace, readCount, readPid, readStderr,
+  releaseGates, runAsk, saveScreen, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, verifyTraceOverlap, isSubagentReq, type Fixture, type Gateway,
+} from "./deferred-shell-helpers";
+import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
+import { bunSpawnFx } from "./fx-spawn";
+import { processAlive } from "./process-alive";
+import { waitForRootTurnCommitted } from "./saved-sessions";
+import { fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, startFakeGateway, tmuxAvailable, TmuxSession } from "./tmux-helpers";
+import { contentText, parseToolResultJson } from "./tool-result-json";
+
+const tTui = test.skipIf(!tmuxAvailable());
+const shellCall = (id: string, command: string) => ({ id, name: "shell", input: { action: "run", command, yield_time_ms: 30_000 } });
+
+describe("deferred shell execution", () => {
+  for (const row of [
+    { id: "T1a", surface: "tui" as const, prefix: "c" },
+    { id: "T1b", surface: "ask" as const, prefix: "a" },
+  ]) {
+    const run = row.surface === "tui" ? tTui : test;
+    run(`${row.id}: 3 barrier commands overlap (${row.surface})`, async () => {
+      const f = createFixture(row.id.toLowerCase());
+      const peers = ["s1", "s2", "s3"];
+      const calls = peers.map((n, i) => shellCall(`${row.prefix}_${n}`, barrierCmd(f, n, peers, `TOK_${i + 1}`)));
+      const gw = startFakeGateway([sseCalls(calls, "Running 3 commands."), fakeGatewayFinalText(`${row.id}_DONE`)]);
+      let s: TmuxSession | undefined;
+      try {
+        let sid: string | undefined;
+        if (row.surface === "tui") {
+          s = await startTui(f, gw);
+          await s.sendText("Run 3 shells.");
+          await s.waitForReplyAndTurnEnd(`${row.id}_DONE`, TIMEOUT);
+          await saveScreen(`${row.id}_final`, s);
+          await waitForRootTurnCommitted(f.home, 0, TIMEOUT);
+          expect(await s.capturePane()).not.toMatch(/not executed/i);
+          expect(readStderr(f)).toBe("");
+        } else {
+          const res = await runAsk(["--json", "Run 3 shells."], f, gw);
+          expect(res.code, res.stderr).toBe(0);
+          const json = JSON.parse(res.stdout);
+          expect(json.tool_calls).toHaveLength(3);
+          for (const tc of json.tool_calls) expectCallDetails(tc);
+          sid = json.session_id;
+        }
+        await verifyBindings({ home: f.home, sessionId: sid, requestBody: gw.requests[1]!.body, expected: calls.map((c, i) => ({ id: c.id, toolName: "shell", outputIncludes: `TOK_${i + 1}` })), label: row.id });
+        for (const n of peers) {
+          expect(readCount(f, n)).toBe(1);
+          expect(existsSync(join(f.markers, `${n}.barrier_ok`)), `${n} missed barrier`).toBe(true);
+        }
+        expect(Math.max(...peers.map((n) => mtimeMs(f, `${n}.pid`)))).toBeLessThanOrEqual(Math.min(...peers.map((n) => mtimeMs(f, `${n}.end`))));
+        const ids = calls.map((c) => c.id);
+        verifyTraceOverlap(f.tracePath, ids, ids, ids, row.id);
+      } finally { gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
+    }, TIMEOUT);
+  }
+
+  for (const row of [
+    { id: "T2a", count: 3, mode: "auto", fastLast: true, timeout: 30_000 },
+    { id: "T2b", count: 20, mode: "full-access", fastLast: false, timeout: 45_000 },
+  ]) {
+    tTui(`${row.id}: steer while ${row.count} shells run yields without Not executed`, async () => {
+      const f = createFixture(row.id.toLowerCase());
+      const names = Array.from({ length: row.count }, (_, i) => `c${String(i + 1).padStart(2, "0")}`);
+      const calls = names.map((n, i) => shellCall(n, row.fastLast && i === row.count - 1 ? fastCmd(f, n, `T_${n}`) : gatedCmd(f, n, `rel_${row.id}`, `T_${n}`, 500)));
+      const gw = startFakeGateway([sseCalls(calls, `Starting ${row.count} shells.`), fakeGatewayFinalText(`${row.id}_ACK`)]);
+      let s: TmuxSession | undefined;
+      try {
+        s = await startTui(f, gw, { FX_PERMISSION_MODE: row.mode, FX_TEST_STEER_YIELD_GRACE_MS: "150" });
+        await s.sendText(`Start ${row.count} shells.`);
+        await waitForPath(join(f.markers, `${names[0]}.ready`), TIMEOUT);
+        if (row.fastLast) {
+          const lastDone = await waitForCondition(() => existsSync(join(f.markers, `${names[2]}.end`)), 1_500);
+          if (lastDone) {
+            const pre = await s.waitForPane((p) => p.includes("└ Ran "), TIMEOUT);
+            await saveScreen(`${row.id}_before_steer`, s);
+            expect(pre).not.toContain("└ Running ");
+          }
+        }
+        await s.sendText("status?");
+        await s.waitForReplyAndTurnEnd(`${row.id}_ACK`, TIMEOUT);
+        await saveScreen(`${row.id}_after_steer`, s);
+        await waitForRootTurnCommitted(f.home, 0, TIMEOUT);
+        releaseGates(f);
+        expect(await waitForCondition(() => names.every((n) => !existsSync(join(f.markers, `${n}.pid`)) || existsSync(join(f.markers, `${n}.end`))), 10_000)).toBe(true);
+        expect(readStderr(f)).toBe("");
+
+        const req2 = gw.requests[1]!.body;
+        const pane = row.count > 10 ? await s.captureFullScrollback() : await s.capturePane();
+        expect(req2).toContain("<user_steering>");
+        expect(pane).not.toMatch(/not executed/i);
+        expect(req2).not.toMatch(/not executed/i);
+
+        const { gwMap } = await verifyBindings({ home: f.home, requestBody: req2, expected: calls.map((c) => ({ id: c.id, toolName: "shell" })), label: row.id });
+        let running = 0;
+        for (const n of names) {
+          const p = parseToolResultJson(gwMap.get(n)!.rawOutput);
+          expect(["running", "completed"]).toContain(p.state);
+          if (p.state === "running") { running += 1; expect(typeof p.session_id).toBe("string"); expect(typeof p.steering_notice).toBe("string"); }
+          expect(readCount(f, n), `count ${n}`).toBe(1);
+        }
+        expect(running).toBeGreaterThanOrEqual(row.fastLast ? 2 : 1);
+
+        const { events, idx } = verifyTraceOverlap(f.tracePath, names, names.slice(0, Math.min(row.count, 16)), names.slice(0, row.fastLast ? 2 : 16), row.id);
+        expect(events.some((e) => e.event === "steering_tool_yield_requested")).toBe(true);
+        expect(events.some((e) => e.event === "execution_result" && e.fields.result_kind === "steering_yield_deferred")).toBe(false);
+        if (row.count > 16) {
+          const firstRes16 = Math.min(...names.slice(0, 16).map((id) => idx("execution_result", id)));
+          const firstStartOver = Math.min(...names.slice(16).map((id) => idx("execution_start", id)));
+          expect(firstStartOver, traceTail(f.tracePath)).toBeGreaterThan(firstRes16);
+          expect(events.some((e) => e.message.includes("yielded for steering") && e.fields.grace_ms === "0"), traceTail(f.tracePath)).toBe(true);
+        }
+      } finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
+    }, row.timeout);
+  }
+
+  tTui("T_interleaved: [shell_0, edit_1, shell_2] renders fast siblings done while shell_0 runs", async () => {
+    const f = createFixture("interleaved");
+    const target = join(f.workspace, "interleaved.txt");
+    writeFileSync(target, "BEFORE\n");
+    const gw = startFakeGateway([
+      sseCalls([
+        shellCall("int_s0", gatedCmd(f, "s0", "rel_int", "INT_S0_OK", 500)),
+        { id: "int_e1", name: "edit_file", input: { path: "interleaved.txt", old_string: "BEFORE", new_string: "AFTER" } },
+        shellCall("int_s2", fastCmd(f, "s2", "INT_S2_OK")),
+      ], "Starting interleaved turn."),
+      fakeGatewayFinalText("INT_DONE"),
+    ]);
+    let s: TmuxSession | undefined;
+    try {
+      s = await startTui(f, gw, { FX_PERMISSION_MODE: "full-access" });
+      await s.sendText("Run interleaved calls.");
+      await waitForPath(join(f.markers, "s0.ready"), TIMEOUT);
+      const fastDone = await waitForCondition(() => existsSync(join(f.markers, "s2.end")) && readFileSync(target, "utf8") === "AFTER\n", 1_500);
+      let s0StillRunning = false;
+      if (fastDone) {
+        const mid = await s.waitForPane((p) => p.includes("├ Running ") && p.includes("├ Edited interleaved.txt") && p.includes("└ Ran "), TIMEOUT);
+        s0StillRunning = !existsSync(join(f.markers, "s0.end"));
+        await saveScreen("T_interleaved_mid", s);
+        expect(mid).toContain("└ Ran ");
+      }
+      releaseGates(f);
+      await s.waitForReplyAndTurnEnd("INT_DONE", TIMEOUT);
+      await waitForRootTurnCommitted(f.home, 0, TIMEOUT);
+      expect(readStderr(f)).toBe("");
+      expect(fastDone, "expected edit_1 and shell_2 to finish while shell_0 ran").toBe(true);
+      expect(s0StillRunning, "expected shell_0 still running when └ Ran rendered").toBe(true);
+      const order = ["int_s0", "int_e1", "int_s2"];
+      const res = await verifyBindings({
+        home: f.home, requestBody: gw.requests[1]!.body, label: "T_interleaved",
+        expected: [
+          { id: "int_s0", toolName: "shell", outputIncludes: "INT_S0_OK" },
+          { id: "int_e1", toolName: "edit_file", outputIncludes: "edited interleaved.txt", expectSuccess: true },
+          { id: "int_s2", toolName: "shell", outputIncludes: "INT_S2_OK" },
+        ],
+      });
+      expect(res.gwIds).toEqual(order);
+      expect(res.savedIds).toEqual(order);
+      verifyTraceOverlap(f.tracePath, order, order, ["int_s0"], "T_interleaved");
+    } finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
+  }, TIMEOUT);
+
+  tTui("T_mix_steer: [shell, read, edit, subagent] finishes fast calls and yields shell on steer", async () => {
+    const f = createFixture("mix-steer");
+    writeFileSync(join(f.workspace, "read_target.txt"), "READ_ALPHA\n");
+    const editPath = join(f.workspace, "edit_target.txt");
+    writeFileSync(editPath, "EDIT_BEFORE\n");
+    let step = 0;
+    const gw = startDynamicFakeGateway((raw) => {
+      if (isSubagentReq(raw)) return fakeGatewayFinalText("MIX_HELPER_DONE");
+      step += 1;
+      if (step === 1) return sseCalls([
+        shellCall("mix_sh", gatedCmd(f, "mix", "rel_mix", "MIX_SH_OK", 500)),
+        { id: "mix_rd", name: "read_file", input: { path: "read_target.txt" } },
+        { id: "mix_ed", name: "edit_file", input: { path: "edit_target.txt", old_string: "EDIT_BEFORE", new_string: "EDIT_AFTER" } },
+        { id: "mix_sub", name: "subagent", input: { action: "message", agent: "helper", message: "Report." } },
+      ], "Starting mixed batch.");
+      return fakeGatewayFinalText(raw.includes("MIX_HELPER_DONE") ? "MIX_ACK MIX_ALL_DONE" : "MIX_ACK");
+    });
+    let s: TmuxSession | undefined;
+    try {
+      s = await startTui(f, gw, { FX_TEST_STEER_YIELD_GRACE_MS: "150" });
+      await s.sendText("Run mixed batch.");
+      await waitForPath(join(f.markers, "mix.ready"), TIMEOUT);
+      const fastDone = await waitForCondition(() => readFileSync(editPath, "utf8") === "EDIT_AFTER\n", 1_500);
+      if (fastDone) {
+        await s.waitForPane((p) => p.includes("Read read_target.txt") && p.includes("Edited edit_target.txt") && p.includes("Started helper"), TIMEOUT);
+        await saveScreen("T_mix_steer_mid", s);
+      }
+      await s.sendText("status?");
+      await s.waitForReplyAndTurnEnd(fastDone ? "MIX_ALL_DONE" : "MIX_ACK", TIMEOUT);
+      await waitForRootTurnCommitted(f.home, 0, TIMEOUT);
+      releaseGates(f);
+      expect(readStderr(f)).toBe("");
+      expect(fastDone, "expected read/edit/subagent to finish while shell ran").toBe(true);
+      const pane = await s.captureFullScrollback();
+      expect(pane).not.toMatch(/not executed/i);
+      expect(pane).toContain("helper finished");
+      const req2 = gw.requests.filter((r) => !isSubagentReq(r.body))[1]!.body;
+      expect(req2).toContain("<user_steering>");
+      const order = ["mix_sh", "mix_rd", "mix_ed", "mix_sub"];
+      const res = await verifyBindings({
+        home: f.home, requestBody: req2, label: "T_mix_steer",
+        expected: [
+          { id: "mix_sh", toolName: "shell" },
+          { id: "mix_rd", toolName: "read_file", outputIncludes: "READ_ALPHA", expectSuccess: true },
+          { id: "mix_ed", toolName: "edit_file", outputIncludes: "edited edit_target.txt", expectSuccess: true },
+          { id: "mix_sub", toolName: "subagent", outputIncludes: "Sent to helper", expectSuccess: true },
+        ],
+      });
+      expect(res.gwIds).toEqual(order);
+      expect(parseToolResultJson(res.gwMap.get("mix_sh")!.rawOutput).state).toBe("running");
+      verifyTraceOverlap(f.tracePath, order, order, ["mix_sh"], "T_mix_steer");
+    } finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
+  }, TIMEOUT);
+
+  tTui("T_ask_overlap: ask mode runs shell_1 while shell_2 modal is open and yields both on steer", async () => {
+    const f = createFixture("ask-overlap");
+    const gw = startFakeGateway([
+      sseCalls([shellCall("ask_1", gatedCmd(f, "s1", "rel_ask", "A1", 500)), shellCall("ask_2", gatedCmd(f, "s2", "rel_ask", "A2", 500))], "Running 2 shells."),
+      fakeGatewayFinalText("ASK_DONE"),
+    ]);
+    let s: TmuxSession | undefined;
+    try {
+      s = await startTui(f, gw, { FX_PERMISSION_MODE: "ask", FX_TEST_STEER_YIELD_GRACE_MS: "150" });
+      await s.sendText("Run 2 shells.");
+      await s.waitForPane((p) => p.includes("Permission needed"), TIMEOUT);
+      await s.sendKeys("1");
+      await waitForPath(join(f.markers, "s1.pid"), TIMEOUT);
+      let modal2Open = false;
+      try { await s.waitForPane((p) => p.includes("Permission needed") && p.includes("s2.pid"), 1_500); modal2Open = true; } catch {}
+      if (modal2Open) {
+        expect(existsSync(join(f.markers, "s1.end"))).toBe(false);
+        await s.sendKeys("1");
+        await waitForPath(join(f.markers, "s2.ready"), TIMEOUT);
+        await s.sendText("status?");
+      } else {
+        releaseGates(f);
+        await s.waitForPane((p) => p.includes("Permission needed"), TIMEOUT);
+        await s.sendKeys("1");
+      }
+      await s.waitForReplyAndTurnEnd("ASK_DONE", TIMEOUT);
+      await waitForRootTurnCommitted(f.home, 0, TIMEOUT);
+      releaseGates(f);
+      expect(readStderr(f)).toBe("");
+      expect(modal2Open, "expected shell_2 Permission needed modal while shell_1 ran").toBe(true);
+      expect(await s.capturePane()).not.toMatch(/not executed/i);
+      const { gwMap } = await verifyBindings({ home: f.home, requestBody: gw.requests[1]!.body, expected: [{ id: "ask_1", toolName: "shell" }, { id: "ask_2", toolName: "shell" }], label: "T_ask_overlap" });
+      for (const id of ["ask_1", "ask_2"]) expect(parseToolResultJson(gwMap.get(id)!.rawOutput).state).toBe("running");
+      verifyTraceOverlap(f.tracePath, ["ask_1", "ask_2"], ["ask_1", "ask_2"], ["ask_1", "ask_2"], "T_ask_overlap");
+    } finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
+  }, TIMEOUT);
+
+  tTui("T6a_steer_esc: double-Esc while steered turn streams stops both detached shells (count=2)", async () => {
+    const f = createFixture("steer-esc");
+    const held = heldFakeGatewayFinalText();
+    const gw = startFakeGateway([
+      sseCalls([shellCall("se_1", gatedCmd(f, "se1", "rel_se", "NEVER1", 800)), shellCall("se_2", gatedCmd(f, "se2", "rel_se", "NEVER2", 800))]),
+      () => held.response,
+    ]);
+    let s: TmuxSession | undefined;
+    try {
+      s = await startTui(f, gw, { FX_PERMISSION_MODE: "full-access", FX_TEST_STEER_YIELD_GRACE_MS: "150" });
+      await s.sendText("Start 2 steered shells.");
+      await waitForPath(join(f.markers, "se1.ready"), TIMEOUT);
+      const p1 = readPid(join(f.markers, "se1.pid"))!;
+      await s.sendText("status?");
+      expect(await waitForCondition(() => gw.requests.length >= 2, TIMEOUT), "missing REQ#2").toBe(true);
+      const p2 = readPid(join(f.markers, "se2.pid"));
+      expect(processAlive(p1)).toBe(true);
+      await s.sendInterruptEscapePair(TIMEOUT);
+      await s.waitForPane((p) => p.includes("Cancelled"), TIMEOUT);
+      expect(await waitForCondition(() => !processAlive(p1), 5_000), `PID ${p1} survived Esc`).toBe(true);
+      if (p2 !== null) expect(await waitForCondition(() => !processAlive(p2), 5_000), `PID ${p2} survived Esc`).toBe(true);
+      expect(gw.requests[1]!.body).toContain("<user_steering>");
+      expect(gw.requests[1]!.body).not.toMatch(/not executed/i);
+      expect(p2, "expected shell_2 to start before steer").not.toBeNull();
+      await waitForCondition(
+        () => parseTrace(f.tracePath).some((e) => e.message.includes("steering-detached command stops done")),
+        5_000,
+      );
+      const stops = parseTrace(f.tracePath).filter((e) => e.message.includes("steering-detached command stops done"));
+      expect(stops.some((e) => e.fields.count === "2"), traceTail(f.tracePath)).toBe(true);
+    } finally { releaseGates(f); gw.stop(); if (s) await s.kill(); cleanupFixture(f); }
+  }, TIMEOUT);
+
+  type TtyCancelAction = "stop" | "close";
+  type TtyStopRound = { tag: string; ttyCount: number; yieldMs: number; cancelAction: TtyCancelAction };
+
+  function mulberry32(seed: number): () => number {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function terminalFds(pid: number, home: string): string[] {
+    const prefix = join(realpathSync(home), ".fx", "terminal");
+    if (process.platform === "linux") {
+      const out: string[] = [];
+      for (const entry of readdirSync(`/proc/${pid}/fd`)) {
+        try {
+          const target = readlinkSync(`/proc/${pid}/fd/${entry}`);
+          if (target.startsWith(prefix)) out.push(`${entry}:${target}`);
+        } catch {}
+      }
+      return out;
+    }
+    const raw = execFileSync("lsof", ["-n", "-P", "-Fn", "-p", String(pid)], {
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+      timeout: 10_000,
+    });
+    const out: string[] = [];
+    let fd = "";
+    for (const line of raw.split("\n")) {
+      if (line.startsWith("f")) fd = line.slice(1);
+      else if (line.startsWith("n") && line.slice(1).startsWith(prefix)) out.push(`${fd}:${line.slice(1)}`);
+    }
+    return out;
+  }
+
+  async function runSubagentTtyStopRounds(tagPrefix: string, rounds: readonly TtyStopRound[], closeAfterWarmup: boolean) {
+    const f = createFixture(tagPrefix);
+    const warmup: TtyStopRound = { tag: "r0", ttyCount: 1, yieldMs: 200, cancelAction: "stop" };
+    const allRounds = [warmup, ...rounds];
+    const byTag = new Map(allRounds.map((r) => [r.tag, r]));
+    const state = new Map(allRounds.map((r) => [r.tag, { yielded: false, states: [] as string[], hold: undefined as ReturnType<typeof heldFakeGatewayFinalText> | undefined }]));
+    const routeErrors: string[] = [];
+
+    const gw = startDynamicFakeGateway((raw) => {
+      try {
+        const prompt: any[] = JSON.parse(raw).prompt ?? [];
+        if (isSubagentReq(raw)) {
+          let jobTag: string | null = null;
+          for (const m of prompt) {
+            if (m?.role !== "user") continue;
+            for (const match of contentText(m.content).matchAll(/\bSUB_JOB (r\d+)\b/g)) jobTag = match[1]!;
+          }
+          if (!jobTag || !byTag.has(jobTag)) throw new Error(`missing subagent job tag`);
+          const round = byTag.get(jobTag)!;
+          const st = state.get(jobTag)!;
+          const results = gwToolResults(raw);
+          const roundResults = Array.from({ length: round.ttyCount }, (_, i) => results.find((r) => r.toolCallId === `tty-${jobTag}-${i}`));
+          if (roundResults.some((r) => !r)) {
+            return sseCalls(Array.from({ length: round.ttyCount }, (_, i) => {
+              const pidFile = join(f.markers, `${jobTag}_${i}.pid`);
+              if (!f.pids.includes(pidFile)) f.pids.push(pidFile);
+              return {
+                id: `tty-${jobTag}-${i}`,
+                name: "shell",
+                input: { action: "run", tty: true, command: `printf %s $$ > .m/${jobTag}_${i}.pid; exec sleep 60`, yield_time_ms: round.yieldMs },
+              };
+            }));
+          }
+          st.states = roundResults.map((r) => String(parseToolResultJson(r!.rawOutput).state ?? ""));
+          st.yielded = true;
+          st.hold?.dispose();
+          st.hold = heldFakeGatewayFinalText();
+          return st.hold.response;
+        }
+        const last = prompt.at(-1);
+        if (last?.role === "tool" && Array.isArray(last.content)) {
+          const part = last.content.find((p: any) => p?.type === "tool-result");
+          const id = String(part?.toolCallId ?? "");
+          if (id.startsWith("msg-")) return fakeGatewayFinalText(`SUB_SENT_${id.slice(4)}`);
+          if (id.startsWith("act-")) return fakeGatewayFinalText(`SUB_DONE_${id.slice(4)}`);
+          if (id === "warm-close") return fakeGatewayFinalText("SUB_WARM_CLOSED");
+        }
+        const latestUser = contentText(prompt.findLast((m: any) => m?.role === "user")?.content);
+        const startMatch = /\bSUB_START (r\d+)\b/.exec(latestUser);
+        if (startMatch) {
+          const tag = startMatch[1]!;
+          return sseCalls([{ id: `msg-${tag}`, name: "subagent", input: { action: "message", agent: "worker", message: `SUB_JOB ${tag}` } }]);
+        }
+        const cancelMatch = /\bSUB_CANCEL (r\d+) (stop|close)\b/.exec(latestUser);
+        if (cancelMatch) {
+          return sseCalls([{ id: `act-${cancelMatch[1]!}`, name: "subagent", input: { action: cancelMatch[2]!, agent: "worker" } }]);
+        }
+        if (latestUser.includes("SUB_WARM_CLOSE")) {
+          return sseCalls([{ id: "warm-close", name: "subagent", input: { action: "close", agent: "worker" } }]);
+        }
+        throw new Error(`unexpected parent prompt: ${latestUser}`);
+      } catch (err) {
+        routeErrors.push(String(err));
+        return new Response("route error", { status: 422 });
+      }
+    });
+
+    let s: TmuxSession | undefined;
+    try {
+      // Keep the trace file on for failure diagnostics, but omit the `shell`
+      // scope: its per-worker `stopping steering-detached` log runs right
+      // before `stopDetachedOnce` and serializes stop workers past the race.
+      s = await startTui(f, gw, {
+        FX_PERMISSION_MODE: "full-access",
+        FX_TRACE_LOG: f.tracePath,
+        FX_TRACE_SCOPES: "agent,subagent",
+      });
+      const fxPid = s.processPid();
+
+      const executeRound = async (round: TtyStopRound) => {
+        const st = state.get(round.tag)!;
+        await s!.sendText(`SUB_START ${round.tag}`);
+        await s!.waitForReplyAndTurnEnd(`SUB_SENT_${round.tag}`, TIMEOUT);
+        const pidFiles = Array.from({ length: round.ttyCount }, (_, i) => join(f.markers, `${round.tag}_${i}.pid`));
+        for (const pf of pidFiles) await waitForPath(pf, TIMEOUT);
+        expect(await waitForCondition(() => st.yielded, TIMEOUT), `${round.tag}: subagent did not yield\n${traceTail(f.tracePath)}`).toBe(true);
+        expect(st.states, `${round.tag}: expected all tty calls running`).toEqual(Array(round.ttyCount).fill("running"));
+        const pids = pidFiles.map((pf) => readPid(pf)!);
+        for (const pid of pids) expect(processAlive(pid), `${round.tag}: pid ${pid} died early`).toBe(true);
+
+        await s!.sendText(`SUB_CANCEL ${round.tag} ${round.cancelAction}`);
+        await s!.waitForReplyAndTurnEnd(`SUB_DONE_${round.tag}`, TIMEOUT);
+        expect(await waitForCondition(() => pids.every((pid) => !processAlive(pid)), 10_000), `${round.tag}: pid survived ${round.cancelAction}\n${traceTail(f.tracePath)}`).toBe(true);
+        st.hold?.dispose();
+        expect(routeErrors).toEqual([]);
+      };
+
+      await executeRound(warmup);
+      // Let the warmup stop job close its duplicate fds before reading baseline.
+      await waitForCondition(() => {
+        const cur = terminalFds(fxPid, f.home);
+        return cur.length > 0 && cur.length === new Set(cur.map((e) => e.slice(e.indexOf(":") + 1))).size;
+      }, 1_500);
+      const baseOpenFds = terminalFds(fxPid, f.home);
+      let baseClosedFds = baseOpenFds;
+      if (closeAfterWarmup) {
+        await s.sendText("SUB_WARM_CLOSE");
+        await s.waitForReplyAndTurnEnd("SUB_WARM_CLOSED", TIMEOUT);
+        await waitForCondition(() => terminalFds(fxPid, f.home).length === 0, 1_500);
+        baseClosedFds = terminalFds(fxPid, f.home);
+      }
+
+      for (const round of rounds) {
+        await executeRound(round);
+        const limit = round.cancelAction === "close" ? baseClosedFds : baseOpenFds;
+        await waitForCondition(() => terminalFds(fxPid, f.home).length <= limit.length, 1_500);
+        const afterFds = terminalFds(fxPid, f.home);
+        expect(
+          afterFds.length,
+          `${round.tag} (${round.cancelAction}, tty=${round.ttyCount}): leaked terminal fds (base=${limit.length}, after=${afterFds.length})\nbase=${JSON.stringify(limit)}\nafter=${JSON.stringify(afterFds)}\n${traceTail(f.tracePath)}`,
+        ).toBeLessThanOrEqual(limit.length);
+      }
+      expect(readStderr(f)).toBe("");
+    } finally {
+      for (const st of state.values()) st.hold?.dispose();
+      gw.stop();
+      if (s) await s.kill();
+      cleanupFixture(f);
+    }
+  }
+
+  tTui("T_cap_tty_stop: subagent parallel tty stops do not leak terminal directory fds", async () => {
+    await runSubagentTtyStopRounds("cap-tty-stop", [
+      { tag: "r1", ttyCount: 2, yieldMs: 200, cancelAction: "stop" },
+      { tag: "r2", ttyCount: 2, yieldMs: 200, cancelAction: "stop" },
+      { tag: "r3", ttyCount: 2, yieldMs: 200, cancelAction: "stop" },
+    ], false);
+  }, 60_000);
+
+  tTui("T_cap_tty_fuzz: fuzz subagent parallel tty stops across stop/close never leak terminal directory fds", async () => {
+    const rng = mulberry32(0x5eedca94);
+    const rounds: TtyStopRound[] = Array.from({ length: 20 }, (_, i) => ({
+      tag: `r${i + 1}`,
+      ttyCount: i === 0 ? 2 : 1 + Math.floor(rng() * 3),
+      yieldMs: 150 + Math.floor(rng() * 101),
+      cancelAction: rng() < 0.5 ? "stop" : "close",
+    }));
+    await runSubagentTtyStopRounds("cap-tty-fuzz", rounds, true);
+  }, 120_000);
+});
+
+describe("deferred shell cancel outcomes", () => {
+  const CANCEL_PERMS = [
+    ["A", "B", "C"],
+    ["A", "C", "B"],
+    ["B", "A", "C"],
+    ["B", "C", "A"],
+    ["C", "A", "B"],
+    ["C", "B", "A"],
+  ] as const;
+
+  const CANCEL_DURATIONS: Record<string, string> = { A: "6", B: "0.15", C: "6" };
+
+  function cancelPrng(seed: number): () => number {
+    let a = seed >>> 0;
+    return () => {
+      a = (a + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function installCancelMarkerScript(f: Fixture, labels: readonly string[]): void {
+    const script = join(f.markers, "run.sh");
+    writeFileSync(
+      script,
+      [
+        "#!/bin/sh",
+        'label="$1"',
+        'dur="$2"',
+        'printf \'%s\\n\' "$$" > ".m/$label.pid"',
+        'printf \'RUN\\n\' >> ".m/$label.log"',
+        'sleep "$dur" &',
+        "sp=$!",
+        'trap \'kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null; exit 143\' TERM INT',
+        'wait "$sp"',
+        'printf \'DONE_%s\\n\' "$label"',
+        'printf \'DONE\\n\' > ".m/$label.done"',
+      ].join("\n") + "\n",
+    );
+    chmodSync(script, 0o755);
+    for (const label of labels) {
+      f.pids.push(join(f.markers, `${label}.pid`));
+    }
+  }
+
+  function readLogLines(f: Fixture, label: string): number {
+    const p = join(f.markers, `${label}.log`);
+    if (!existsSync(p)) return 0;
+    return readFileSync(p, "utf8").split("\n").filter((line) => line.length > 0).length;
+  }
+
+  function gwToolCalls(rawBody: string): Array<{ toolCallId: string; toolName: string }> {
+    const out: Array<{ toolCallId: string; toolName: string }> = [];
+    for (const m of JSON.parse(rawBody).prompt ?? []) {
+      if (m?.role !== "assistant" || !Array.isArray(m.content)) continue;
+      for (const p of m.content) {
+        if (p?.type !== "tool-call") continue;
+        out.push({ toolCallId: String(p.toolCallId ?? ""), toolName: String(p.toolName ?? "") });
+      }
+    }
+    return out;
+  }
+
+  const shellCancelCall = (id: string, command: string) => ({
+    id,
+    name: "shell",
+    input: { action: "run", command, yield_time_ms: 30_000, profile: "clean" },
+  });
+
+  function cancelOutcomeEnv(f: Fixture, gw: Gateway): Record<string, string | undefined> {
+    return fxEnv(f, gw, {
+      FX_HOME: join(f.home, ".fx"),
+      FX_SOUND: "0",
+      FX_PERMISSION_MODE: "full-access",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_TRACE: "1",
+      FX_TRACE_LOG: f.tracePath,
+    });
+  }
+
+  function createCancelFixture(tag: string, shellLabels: readonly string[]): Fixture {
+    const f = createFixture(tag);
+    writeFileSync(join(f.home, ".fx", "settings.json"), '{"session_titles":false}\n');
+    installCancelMarkerScript(f, shellLabels);
+    return f;
+  }
+
+  function startCancelOutcomeGateway(
+    f: Fixture,
+    initialCalls: ReadonlyArray<{ id: string; name: string; input: Record<string, unknown> }>,
+    shellLabels: readonly string[],
+  ) {
+    const chatRequests: string[] = [];
+    const reissued: string[] = [];
+    const gw = startDynamicFakeGateway((raw) => {
+      if (isSubagentReq(raw) || raw.includes("Generate a short title")) {
+        return fakeGatewayFinalText("title");
+      }
+      chatRequests.push(raw);
+      if (chatRequests.length === 1) {
+        return sseCalls(initialCalls, "Running tools.");
+      }
+      if (chatRequests.length === 2) {
+        const seen = new Set(gwToolResults(raw).map((r) => r.toolCallId));
+        const missing = shellLabels.filter(
+          (label) => existsSync(join(f.markers, `${label}.log`)) && !seen.has(`call_${label}`),
+        );
+        if (missing.length > 0) {
+          reissued.push(...missing);
+          return sseCalls(
+            missing.map((label) => shellCancelCall(`retry_${label}`, `sh .m/run.sh ${label} 0.05`)),
+            "Retrying missing tools.",
+          );
+        }
+      }
+      return fakeGatewayFinalText("All done.");
+    });
+    return { gw, chatRequests, reissued };
+  }
+
+  async function openCancelTui(
+    f: Fixture,
+    gw: Gateway,
+    extraArgs: readonly string[] = [],
+    stderrPath = f.stderrPath,
+  ): Promise<TmuxSession> {
+    const cmd = [shellQuote(FX_BIN), ...extraArgs.map(shellQuote)].join(" ");
+    const s = await TmuxSession.create({
+      cmd,
+      cwd: f.workspace,
+      width: 110,
+      height: 40,
+      isolated: true,
+      remainOnExit: true,
+      stderrPath,
+      env: cancelOutcomeEnv(f, gw),
+    });
+    await s.waitForComposer(TIMEOUT);
+    return s;
+  }
+
+  function assertSubsequence(actual: readonly string[], fullOrder: readonly string[], diag: string): void {
+    let cursor = 0;
+    for (const id of actual) {
+      const idx = fullOrder.indexOf(id, cursor);
+      expect(idx, `${diag}: ${id} out of order (actual=${JSON.stringify(actual)} expectedOrder=${JSON.stringify(fullOrder)})`).toBeGreaterThanOrEqual(0);
+      cursor = idx + 1;
+    }
+  }
+
+  function formatCancelDiag(
+    label: string,
+    f: Fixture,
+    shellLabels: readonly string[],
+    reqBody: string | undefined,
+    reissued: readonly string[],
+  ): string {
+    const counts = Object.fromEntries(shellLabels.map((l) => [l, readLogLines(f, l)]));
+    const done = shellLabels.filter((l) => existsSync(join(f.markers, `${l}.done`)));
+    const calls = reqBody ? gwToolCalls(reqBody).map((c) => c.toolCallId) : [];
+    const results = reqBody
+      ? gwToolResults(reqBody).map((r) => ({ id: r.toolCallId, type: r.outputType, text: r.outputText.slice(0, 160) }))
+      : [];
+    return `${label}: counts=${JSON.stringify(counts)} done=${JSON.stringify(done)} reissued=${JSON.stringify(reissued)} calls=${JSON.stringify(calls)} results=${JSON.stringify(results)}\n${traceTail(f.tracePath, 30)}`;
+  }
+
+  function assertThreePermOutcomes(
+    label: string,
+    f: Fixture,
+    perm: readonly string[],
+    reqBody: string,
+    reissued: readonly string[],
+  ): void {
+    const diag = formatCancelDiag(label, f, perm, reqBody, reissued);
+    const expectedIds = perm.map((l) => `call_${l}`);
+    const calls = gwToolCalls(reqBody);
+    const results = gwToolResults(reqBody);
+    const callIds = calls.map((c) => c.toolCallId);
+    const resultIds = results.map((r) => r.toolCallId);
+
+    for (const l of perm) {
+      expect(readLogLines(f, l), `${diag}: ${l}.log line count`).toBe(1);
+    }
+    expect(reissued, `${diag}: gateway re-issued missing calls`).toEqual([]);
+    expect(new Set(callIds).size, `${diag}: duplicate tool-call IDs`).toBe(callIds.length);
+    expect(new Set(resultIds).size, `${diag}: duplicate tool-result IDs`).toBe(resultIds.length);
+    expect(callIds, `${diag}: tool-call IDs/order mismatch`).toEqual(expectedIds);
+    expect(resultIds, `${diag}: tool-result IDs/order mismatch`).toEqual(expectedIds);
+
+    const byId = new Map(results.map((r) => [r.toolCallId, r]));
+    for (const l of perm) {
+      const res = byId.get(`call_${l}`)!;
+      expect(res.toolName, `${diag}: call_${l} toolName`).toBe("shell");
+      if (l === "B") {
+        expect(res.outputType, `${diag}: call_B outputType`).not.toMatch(/^error|execution-denied/);
+        expect(res.outputText, `${diag}: call_B must not be aborted`).not.toContain("aborted by user");
+        expect(res.outputText, `${diag}: call_B missing DONE_B`).toContain("DONE_B");
+        expect(parseToolResultJson(res.rawOutput).state, `${diag}: call_B state`).toBe("completed");
+      } else {
+        expect(res.outputType, `${diag}: call_${l} outputType`).toBe("error-text");
+        expect(res.outputText, `${diag}: call_${l} expected aborted by user`).toContain("aborted by user");
+      }
+    }
+  }
+
+  async function waitForAllStartedAndBDone(f: Fixture, label: string): Promise<void> {
+    const started = await waitForCondition(
+      () =>
+        existsSync(join(f.markers, "A.log")) &&
+        existsSync(join(f.markers, "B.log")) &&
+        existsSync(join(f.markers, "C.log")) &&
+        existsSync(join(f.markers, "B.done")),
+      TIMEOUT,
+      20,
+    );
+    expect(started, `${label}: timed out waiting for A/B/C.log and B.done\n${traceTail(f.tracePath, 25)}`).toBe(true);
+    await waitForCondition(() => {
+      const bPid = readPid(join(f.markers, "B.pid"));
+      return bPid === null || !processAlive(bPid);
+    }, 5_000, 15);
+  }
+
+  test("fx ask + --resume last: all 6 permutations of A, B, C preserve outcomes without re-execution", async () => {
+    for (const perm of CANCEL_PERMS) {
+      const tag = `ask-cancel-${perm.join("").toLowerCase()}`;
+      const f = createCancelFixture(tag, perm);
+      const initialCalls = perm.map((l) => shellCancelCall(`call_${l}`, `sh .m/run.sh ${l} ${CANCEL_DURATIONS[l]!}`));
+      const { gw, chatRequests, reissued } = startCancelOutcomeGateway(f, initialCalls, perm);
+      let proc: ReturnType<typeof bunSpawnFx> | undefined;
+      try {
+        proc = bunSpawnFx(["ask", "--json", "--full-access", "Run the tools."], {
+          cwd: f.workspace,
+          env: fxChildEnv(cancelOutcomeEnv(f, gw)),
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+        await waitForAllStartedAndBDone(f, tag);
+        // Pace SIGINT briefly after B.done so the runtime can reap B before cancellation.
+        await Bun.sleep(200);
+        proc.kill("SIGINT");
+        const exited = await Promise.race([proc.exited.then(() => true), Bun.sleep(10_000).then(() => false)]);
+        if (!exited) {
+          proc.kill("SIGKILL");
+          await proc.exited;
+        }
+        expect(exited, `${tag}: fx ask did not exit after SIGINT\n${traceTail(f.tracePath, 25)}`).toBe(true);
+        expect(chatRequests.length, `${tag}: expected 1 request before SIGINT`).toBe(1);
+
+        const resumed = await runAsk(
+          ["--json", "--full-access", "--resume", "last", "--", "Go on."],
+          f,
+          gw,
+          { FX_HOME: join(f.home, ".fx"), FX_SOUND: "0", FX_PERMISSION_MODE: "full-access", FX_TRACE: "1" },
+        );
+        expect(resumed.code, `${tag}: resume failed stderr=${resumed.stderr}\n${formatCancelDiag(tag, f, perm, chatRequests[1], reissued)}`).toBe(0);
+        expect(chatRequests.length, formatCancelDiag(tag, f, perm, chatRequests[1], reissued)).toBeGreaterThanOrEqual(2);
+        assertThreePermOutcomes(tag, f, perm, chatRequests[1]!, reissued);
+        expect(chatRequests.length, `${tag}: expected no follow-up retry request`).toBe(2);
+      } finally {
+        if (proc && proc.exitCode === null) {
+          try { proc.kill("SIGKILL"); } catch {}
+          await proc.exited;
+        }
+        gw.stop();
+        cleanupFixture(f);
+      }
+    }
+  }, 90_000);
+
+  tTui("TUI live + --resume last: all 6 permutations of A, B, C preserve outcomes on Escape cancel", async () => {
+    for (const perm of CANCEL_PERMS) {
+      const permKey = perm.join(",");
+      const checkResume = permKey === "A,B,C" || permKey === "C,B,A";
+      const tag = `tui-cancel-${perm.join("").toLowerCase()}`;
+      const f = createCancelFixture(tag, perm);
+      const initialCalls = perm.map((l) => shellCancelCall(`call_${l}`, `sh .m/run.sh ${l} ${CANCEL_DURATIONS[l]!}`));
+      const { gw, chatRequests, reissued } = startCancelOutcomeGateway(f, initialCalls, perm);
+      let s: TmuxSession | undefined;
+      try {
+        s = await openCancelTui(f, gw);
+        await s.sendText("Run the tools.");
+        await waitForAllStartedAndBDone(f, tag);
+        // Pace Escape briefly after B.done so the runtime processes B's exit before cancelling.
+        await Bun.sleep(300);
+        await s.sendInterruptEscapePair(TIMEOUT);
+        await s.waitForPane((p) => p.includes("Cancelled"), TIMEOUT);
+        const persisted = await waitForCondition(
+          () => {
+            if (!existsSync(f.tracePath)) return false;
+            const text = readFileSync(f.tracePath, "utf8");
+            return text.includes("event=interrupt_persisted") || text.includes("event=prompt_finish ");
+          },
+          TIMEOUT,
+          25,
+        );
+        expect(persisted, `${tag}: interrupted turn did not finish persisting\n${traceTail(f.tracePath, 25)}`).toBe(true);
+
+        await s.sendText("Go on.");
+        await s.waitForReplyAndTurnEnd("All done.", TIMEOUT);
+        expect(chatRequests.length, formatCancelDiag(tag, f, perm, chatRequests[1], reissued)).toBeGreaterThanOrEqual(2);
+        assertThreePermOutcomes(tag, f, perm, chatRequests[1]!, reissued);
+        expect(chatRequests.length, `${tag}: expected no follow-up retry request`).toBe(2);
+
+        if (checkResume) {
+          await waitForRootTurnCommitted(f.home, 0, TIMEOUT);
+          await s.sendText("/quit");
+          expect(await waitForCondition(() => s!.paneStatus().dead, TIMEOUT), `${tag}: TUI did not quit cleanly`).toBe(true);
+          await s.kill();
+          s = undefined;
+
+          s = await openCancelTui(f, gw, ["--resume", "last"], join(f.root, "resume-stderr.log"));
+          await s.waitForPane((p) => p.includes("All done."), TIMEOUT);
+          const screen = await s.captureFullScrollback();
+          const lines = screen.split("\n");
+          const rowFor = (l: string) => lines.filter((line) => line.includes(`run.sh ${l}`));
+
+          const bRows = rowFor("B");
+          expect(bRows.length, `${tag} resume: expected 1 row for B\n${screen}`).toBe(1);
+          expect(bRows[0]!, `${tag} resume: B must show Ran\n${screen}`).toContain("Ran");
+          expect(bRows[0]!, `${tag} resume: B must not show Cancelled\n${screen}`).not.toContain("Cancelled");
+
+          for (const l of ["A", "C"] as const) {
+            const rows = rowFor(l);
+            expect(rows.length, `${tag} resume: expected 1 row for ${l}\n${screen}`).toBe(1);
+            expect(rows[0]!, `${tag} resume: ${l} must show Cancelled\n${screen}`).toContain("Cancelled");
+            expect(rows[0]!, `${tag} resume: ${l} must not show Ran\n${screen}`).not.toContain("Ran");
+          }
+
+          const footerLines = lines.filter((line) => line.includes("Cancelled") && !line.includes("run.sh"));
+          expect(footerLines.length, `${tag} resume: expected single Cancelled footer, got ${JSON.stringify(footerLines)}\n${screen}`).toBe(1);
+        }
+      } finally {
+        gw.stop();
+        if (s) await s.kill();
+        cleanupFixture(f);
+      }
+    }
+  }, 120_000);
+
+  test("fx ask cancel timing fuzz: 20 fixed-seed trials keep started outcomes paired and single-run", async () => {
+    const rng = cancelPrng(0x4a7b2c1d);
+    let sawCompleted = 0;
+    let sawAborted = 0;
+    let sawCancelledTrial = 0;
+
+    for (let trial = 0; trial < 20; trial += 1) {
+      const perm =
+        trial === 0 ? (["A", "B", "C"] as const)
+          : trial === 1 ? (["B", "C", "A"] as const)
+          : trial === 2 ? (["A", "B", "C"] as const)
+          : trial === 3 ? (["C", "B", "A"] as const)
+          : trial === 4 ? (["A", "C", "B"] as const)
+          : CANCEL_PERMS[Math.floor(rng() * CANCEL_PERMS.length)]!;
+
+      const durations: Record<string, string> =
+        trial < 5
+          ? { A: "4.00", B: trial === 4 ? "0.10" : trial <= 1 ? "0.08" : "0.05", C: "4.00" }
+          : {
+              A: (0.05 + rng() * 3.95).toFixed(2),
+              B: (0.05 + rng() * 3.95).toFixed(2),
+              C: (0.05 + rng() * 3.95).toFixed(2),
+            };
+      const cancelDelayMs =
+        trial <= 1 ? 250
+          : trial === 2 ? 0
+          : trial === 3 ? 50
+          : trial === 4 ? 100
+          : Math.floor(rng() * 351);
+
+      const addTrailingRead = trial === 2 || trial === 7;
+      const addTrailingFastShell = trial === 3 || trial === 11;
+      const shellLabels = addTrailingFastShell ? [...perm, "D"] : [...perm];
+      if (addTrailingFastShell) durations.D = "0.05";
+
+      const tag = `fuzz-cancel-t${trial}`;
+      const f = createCancelFixture(tag, shellLabels);
+      if (addTrailingRead) writeFileSync(join(f.workspace, "note.txt"), "TRAILING_NOTE\n");
+
+      const initialCalls: Array<{ id: string; name: string; input: Record<string, unknown> }> = shellLabels.map((l) =>
+        shellCancelCall(`call_${l}`, `sh .m/run.sh ${l} ${durations[l]!}`),
+      );
+      if (addTrailingRead) {
+        initialCalls.push({ id: "call_read", name: "read_file", input: { path: "note.txt" } });
+      }
+      const allCallIds = initialCalls.map((c) => c.id);
+
+      const { gw, chatRequests, reissued } = startCancelOutcomeGateway(f, initialCalls, shellLabels);
+      let proc: ReturnType<typeof bunSpawnFx> | undefined;
+      try {
+        proc = bunSpawnFx(["ask", "--json", "--full-access", "Run the tools."], {
+          cwd: f.workspace,
+          env: fxChildEnv(cancelOutcomeEnv(f, gw)),
+          stdin: "ignore",
+          stdout: "pipe",
+          stderr: "pipe",
+        });
+
+        const anyStarted = await waitForCondition(
+          () => shellLabels.some((l) => existsSync(join(f.markers, `${l}.log`))) || proc!.exitCode !== null,
+          TIMEOUT,
+          10,
+        );
+        expect(anyStarted, `${tag}: timed out waiting for first marker\n${traceTail(f.tracePath, 20)}`).toBe(true);
+
+        if (cancelDelayMs > 0 && proc.exitCode === null) {
+          await Bun.sleep(cancelDelayMs);
+        }
+
+        let cancelledThisTrial = false;
+        if (proc.exitCode === null) {
+          proc.kill("SIGINT");
+          cancelledThisTrial = true;
+        }
+        const exited = await Promise.race([proc.exited.then(() => true), Bun.sleep(10_000).then(() => false)]);
+        if (!exited) {
+          proc.kill("SIGKILL");
+          await proc.exited;
+        }
+        expect(exited, `${tag}: fx ask did not exit\n${traceTail(f.tracePath, 20)}`).toBe(true);
+
+        if (cancelledThisTrial && chatRequests.length === 1) {
+          sawCancelledTrial += 1;
+          const resumed = await runAsk(
+            ["--json", "--full-access", "--resume", "last", "--", "Go on."],
+            f,
+            gw,
+            { FX_HOME: join(f.home, ".fx"), FX_SOUND: "0", FX_PERMISSION_MODE: "full-access", FX_TRACE: "1" },
+          );
+          expect(resumed.code, `${tag}: resume failed stderr=${resumed.stderr}`).toBe(0);
+        }
+
+        const req1 = chatRequests[1];
+        const diag = `${tag} (perm=${perm.join(",")} dur=${JSON.stringify(durations)} delay=${cancelDelayMs}ms) ${formatCancelDiag(tag, f, shellLabels, req1, reissued)}`;
+        expect(req1, `${diag}: missing follow-up request`).toBeDefined();
+
+        const calls = gwToolCalls(req1!);
+        const results = gwToolResults(req1!);
+        const callIds = calls.map((c) => c.toolCallId);
+        const resultIds = results.map((r) => r.toolCallId);
+
+        expect(new Set(callIds).size, `${diag}: duplicate tool-call IDs`).toBe(callIds.length);
+        expect(new Set(resultIds).size, `${diag}: duplicate tool-result IDs`).toBe(resultIds.length);
+        expect(callIds, `${diag}: tool-call and tool-result IDs must match 1:1 in order`).toEqual(resultIds);
+        assertSubsequence(callIds, allCallIds, diag);
+        assertSubsequence(resultIds, allCallIds, diag);
+
+        const startedLabels = shellLabels.filter((l) => existsSync(join(f.markers, `${l}.log`)));
+        expect(startedLabels.length, `${diag}: expected at least one started shell`).toBeGreaterThanOrEqual(1);
+        const resultById = new Map(results.map((r) => [r.toolCallId, r]));
+        for (const l of startedLabels) {
+          const count = readLogLines(f, l);
+          expect(count, `${diag}: started shell ${l} ran ${count} times`).toBe(1);
+          expect(resultById.has(`call_${l}`), `${diag}: started shell call_${l} missing from follow-up request`).toBe(true);
+        }
+        expect(reissued, `${diag}: gateway re-issued missing calls`).toEqual([]);
+
+        for (const r of results) {
+          if (r.toolName !== "shell") continue;
+          const l = r.toolCallId.replace(/^call_/, "");
+          if (r.outputType !== "error-text" && r.outputText.includes(`DONE_${l}`)) sawCompleted += 1;
+          if (r.outputType === "error-text" && r.outputText.includes("aborted by user")) sawAborted += 1;
+        }
+      } finally {
+        if (proc && proc.exitCode === null) {
+          try { proc.kill("SIGKILL"); } catch {}
+          await proc.exited;
+        }
+        gw.stop();
+        cleanupFixture(f);
+      }
+    }
+
+    expect(sawCancelledTrial, "expected most fuzz trials to cancel mid-step").toBeGreaterThanOrEqual(10);
+    expect(sawCompleted, "expected at least one completed shell outcome across fuzz trials").toBeGreaterThanOrEqual(1);
+    expect(sawAborted, "expected at least one aborted shell outcome across fuzz trials").toBeGreaterThanOrEqual(1);
+  }, 180_000);
+});
