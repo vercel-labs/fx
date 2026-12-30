@@ -1985,6 +1985,12 @@
       "module": "fx",
       "test": "pending_cancel_outcomes preserves ordered outcomes, commits, and unstarted suffix on fuzzed sequences",
       "iterations": 20000
+    },
+    {
+      "name": "gateway_reporting",
+      "module": "fx",
+      "test": "fuzz gateway_reporting parses or refuses arbitrary env bytes",
+      "iterations": 200000
     }
   ]
 }

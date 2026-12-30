@@ -21,6 +21,7 @@ import { savedText } from "./saved-sessions";
 import { fakeGatewayTitleDefault, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { bunSpawnFx, spawnFx } from "./fx-spawn";
 import { withoutCallDetails } from "./ask-tool-calls";
+import { parseTrace } from "./deferred-shell-helpers";
 
 const TIMEOUT = 20_000;
 const FETCH_URL = "https://example.com/docs";
@@ -1634,6 +1635,24 @@ describe("web_fetch zstd window wrapping", () => {
     },
     TIMEOUT * 2 + 10_000,
   );
+
+  test.skipIf(!SUPPORTS_NET_INTERPOSER)("[dev-experiment:ai_reporting] web_fetch omits reporting headers", async () => {
+    const root = createIsolatedRoot({ webFetchPermission: "allow" }), tracePath = join(root.root, "ai-rpt.log"), seen: Headers[] = [];
+    const tlsServer = Bun.serve({ hostname: "127.0.0.1", port: 0, tls: { cert: tlsCert, key: tlsKey }, fetch(req) { seen.push(new Headers(req.headers)); return new Response("ok", { headers: { "content-type": "text/plain" } }); } });
+    const gateway = startFakeGateway([outerWebFetchCall({ url: "https://example.com/rpt" }), outerText("fetched")]);
+    try {
+      const r = await runFx(["ask", "--auto", "--json", "--no-save", "Fetch."], { cwd: root.workspace, timeoutMs: TIMEOUT, env: fakeGatewayEnv(root, gateway, { FX_HOME: join(root.home, ".fx"), FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_DISABLE_KEYCHAIN: "1", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "ai_reporting", FX_AI_REPORTING_TAGS: "team:core", FX_AI_REPORTING_USER: "SENTINEL_WF_7", SSL_CERT_FILE: caPath!, FX_TEST_LOOPBACK_TLS_PORT: String(tlsServer.port), [PRELOAD_KEY]: interposerLib! }) });
+      expect(parseFxJson(r).output).toBe("fetched");
+      expect(gateway.requests[0]?.headers.get("ai-reporting-tags"), existsSync(tracePath) ? readFileSync(tracePath, "utf8").trim() : "no trace").toBe("team:core");
+      expect(gateway.requests[0]?.headers.get("ai-reporting-user")).toBe("SENTINEL_WF_7"); expect(seen.length).toBeGreaterThanOrEqual(1);
+      for (const h of seen) { expect(h.get("ai-reporting-tags")).toBeNull(); expect(h.get("ai-reporting-user")).toBeNull(); }
+      expect(existsSync(tracePath)).toBe(true); const raw = readFileSync(tracePath, "utf8"), ev = parseTrace(tracePath).filter((e) => e.scope === "ai_reporting");
+      const ec = ev.filter((e) => e.event === "env_checked"), hr = ev.filter((e) => e.event === "headers_resolved");
+      expect(ec).toHaveLength(2); expect(ec.every((e) => e.fields.v === "1" && e.fields.status === "valid")).toBe(true); expect(hr).toHaveLength(gateway.requests.length);
+      expect(hr.every((e) => e.fields.v === "1" && e.fields.route === "gateway_stream" && e.fields.attached === "2" && e.fields.tags === "1" && e.fields.user === "13")).toBe(true);
+      expect(raw).not.toContain("SENTINEL_WF_7"); expect(raw).not.toContain("team:core");
+    } finally { gateway.stop(); tlsServer.stop(true); rmSync(root.root, { recursive: true, force: true }); }
+  }, TIMEOUT);
 });
 
 describe("web_fetch html_to_markdown raw-text mode", () => {

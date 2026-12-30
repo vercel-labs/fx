@@ -11,6 +11,7 @@ const host_target = @import("../hosts/target.zig");
 const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
 const gateway_base_url = @import("../shared/gateway_base_url.zig");
 const gateway_endpoint = @import("../gateway_endpoint/gateway_endpoint.zig");
+const gateway_reporting = @import("../shared/gateway_reporting.zig");
 const provider_order = @import("../shared/provider_order.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const provider_catalog = @import("../auth/provider_catalog.zig");
@@ -366,6 +367,8 @@ pub const ConfigDiagnosticCause = enum {
     unsupported_proxy,
     refused_gateway_base_url,
     removed_review_model,
+    invalid_ai_reporting_tags_override,
+    invalid_ai_reporting_user_override,
 };
 
 pub const ConfigDiagnostic = struct {
@@ -413,6 +416,7 @@ pub const ConfigDiagnostic = struct {
             .invalid_max_agent_steps_override,
             .invalid_auto_compact_percent_override,
             => false,
+            .invalid_ai_reporting_tags_override, .invalid_ai_reporting_user_override => if (comptime experiment_build.native) false else unreachable,
         };
     }
 
@@ -544,6 +548,7 @@ fn writeDiagnosticProblem(writer: *std.Io.Writer, diagnostic: ConfigDiagnostic) 
         .invalid_max_agent_steps_override,
         .invalid_auto_compact_percent_override,
         => try writer.writeAll(diagnostic.refusedEnvOverride().?.rule()),
+        .invalid_ai_reporting_tags_override, .invalid_ai_reporting_user_override => if (comptime experiment_build.native) try writer.writeAll(diagnostic.refusedEnvOverride().?.rule()) else unreachable,
     }
     if (diagnostic.message) |message| try writer.print("; {s}", .{message});
 }
@@ -1236,6 +1241,11 @@ pub fn loadMergedSettingsDetailedFor(
     if (autoCompactPercentEnvOverride() == .invalid) {
         debug_trace.logf("config", "refusing invalid FX_AUTO_COMPACT_PERCENT value", .{});
         refused.insert(.auto_compact_percent);
+    }
+    if (comptime experiment_build.native) {
+        const reporting = gateway_reporting.validateEnv();
+        if (reporting.tags != .unset and reporting.tags != .valid) refused.insert(.ai_reporting_tags);
+        if (reporting.user != .unset and reporting.user != .valid) refused.insert(.ai_reporting_user);
     }
     var refused_overrides = refused.iterator();
     while (refused_overrides.next()) |override| {

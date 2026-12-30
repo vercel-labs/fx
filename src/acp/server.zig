@@ -5045,6 +5045,12 @@ fn configureUltrafastStartup(state: *ServerState, startup: *const startup_state.
     state.turn_settings.ultrafast_mode = state.process_ultrafast_override orelse state.configured_ultrafast_mode;
 }
 
+fn diagnosticCauseName(cause: config_runtime.ConfigDiagnosticCause) []const u8 {
+    return switch (cause) {
+        .invalid_ai_reporting_tags_override, .invalid_ai_reporting_user_override => |c| if (comptime experiment_build.native) @tagName(c) else unreachable,
+        inline else => |c| @tagName(c),
+    };
+}
 fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message) !void {
     if (state.initialized) {
         return state.writer.writeError(alloc, msg.id, .{
@@ -5117,12 +5123,12 @@ fn handleInitialize(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Message
         if (diagnostic.recovery_path != null) {
             debug_trace.logf("config", "acp startup diagnostic layer={s} cause={s} recovery_available=true", .{
                 @tagName(diagnostic.layer),
-                @tagName(diagnostic.cause),
+                diagnosticCauseName(diagnostic.cause),
             });
         } else {
             debug_trace.logf("config", "acp startup diagnostic layer={s} cause={s}", .{
                 @tagName(diagnostic.layer),
-                @tagName(diagnostic.cause),
+                diagnosticCauseName(diagnostic.cause),
             });
         }
     }

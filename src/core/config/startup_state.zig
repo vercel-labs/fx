@@ -860,6 +860,7 @@ fn loadStartupStateWithKeychainRead(
             },
             .malformed_settings, .settings_too_large, .private_state_permissions_unsupported, .invalid_model_id => true,
             .private_state_permissions_tightened, .ignored_project_user_only_setting, .legacy_workspace_preferences, .manual_backup_available, .retired_skill_match_fuzzy, .invalid_context_limits, .invalid_tool_placement, .older_tool_placement_words, .invalid_shortcuts, .invalid_intercom, .invalid_additional_directories, .invalid_skill_symlink_authorities, .invalid_env_allow, .invalid_ultrafast_mode_override, .invalid_provider_order_override, .invalid_provider_strict_override, .invalid_review_model_override, .invalid_permission_mode_override, .invalid_max_agent_steps_override, .invalid_auto_compact_percent_override, .reserved_provider_id, .unsupported_proxy, .refused_gateway_base_url, .removed_review_model => false,
+            .invalid_ai_reporting_tags_override, .invalid_ai_reporting_user_override => if (comptime experiment_build.native) false else unreachable,
         };
         if (refuse) {
             config_runtime.setProfileRefusal(diagnostic.cause);

@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const testing_allocator = @import("testing_allocator.zig");
 const text_utils = @import("text_utils.zig");
 const durable_model = @import("durable_model.zig");
@@ -738,7 +739,8 @@ test "parseEnvBool reads every word env_bool_words lists, in any case, and nothi
 /// saved one. The settings loader records each refusal as a configuration diagnostic
 /// (`config_runtime.ConfigDiagnostic.refusedEnvOverride`), and fx shows its
 /// rule for the startup error, in `fx doctor`, and in `fx status`.
-pub const RefusedEnvOverride = enum {
+pub const RefusedEnvOverride = if (experiment_build.native) DevRefusedEnvOverride else StableRefusedEnvOverride;
+const StableRefusedEnvOverride = enum {
     provider_order,
     provider_strict,
     review_model,
@@ -746,8 +748,30 @@ pub const RefusedEnvOverride = enum {
     permission_mode,
     max_agent_steps,
     auto_compact_percent,
-
-    const Error = error{
+    pub const variable = refused_env.variable;
+    pub const rule = refused_env.rule;
+    pub const accepts = refused_env.accepts;
+    pub const startupError = refused_env.startupError;
+    pub const fromErrorName = refused_env.fromErrorName;
+};
+const DevRefusedEnvOverride = enum {
+    provider_order,
+    provider_strict,
+    review_model,
+    ultrafast_mode,
+    permission_mode,
+    max_agent_steps,
+    auto_compact_percent,
+    ai_reporting_tags,
+    ai_reporting_user,
+    pub const variable = refused_env.variable;
+    pub const rule = refused_env.rule;
+    pub const accepts = refused_env.accepts;
+    pub const startupError = refused_env.startupError;
+    pub const fromErrorName = refused_env.fromErrorName;
+};
+const refused_env = struct {
+    const Error = (if (experiment_build.native) error{ InvalidAiReportingTagsOverride, InvalidAiReportingUserOverride } else error{}) || error{
         InvalidProviderOrderOverride,
         InvalidProviderStrictOverride,
         InvalidReviewModelOverride,
@@ -756,9 +780,16 @@ pub const RefusedEnvOverride = enum {
         InvalidMaxAgentStepsOverride,
         InvalidAutoCompactPercentOverride,
     };
-
+    fn stableTag(self: RefusedEnvOverride) StableRefusedEnvOverride {
+        return if (comptime !experiment_build.native) self else switch (self) {
+            .ai_reporting_tags, .ai_reporting_user => unreachable,
+            inline else => |t| @field(StableRefusedEnvOverride, @tagName(t)),
+        };
+    }
     pub fn variable(self: RefusedEnvOverride) []const u8 {
-        return switch (self) {
+        if (comptime experiment_build.native) if (self == .ai_reporting_tags) return @import("gateway_reporting.zig").tags_env;
+        if (comptime experiment_build.native) if (self == .ai_reporting_user) return @import("gateway_reporting.zig").user_env;
+        return switch (stableTag(self)) {
             .provider_order => "FX_PROVIDER_ORDER",
             .provider_strict => "FX_PROVIDER_STRICT",
             .review_model => "FX_REVIEW_MODEL",
@@ -779,7 +810,9 @@ pub const RefusedEnvOverride = enum {
 
     /// The values the variable takes, such as "ask, auto, or full-access".
     pub fn accepts(self: RefusedEnvOverride) []const u8 {
-        return switch (self) {
+        if (comptime experiment_build.native) if (self == .ai_reporting_tags) return @import("gateway_reporting.zig").tags_rule;
+        if (comptime experiment_build.native) if (self == .ai_reporting_user) return @import("gateway_reporting.zig").user_rule;
+        return switch (stableTag(self)) {
             .provider_order => provider_order.text_rule,
             .provider_strict, .ultrafast_mode => env_bool_words,
             .review_model => std.fmt.comptimePrint("a model id: UTF-8 text of at most {d} bytes with no control characters", .{durable_model.max_bytes}),
@@ -791,7 +824,9 @@ pub const RefusedEnvOverride = enum {
 
     /// The error startup refuses the value with.
     pub fn startupError(self: RefusedEnvOverride) Error {
-        return switch (self) {
+        if (comptime experiment_build.native) if (self == .ai_reporting_tags) return error.InvalidAiReportingTagsOverride;
+        if (comptime experiment_build.native) if (self == .ai_reporting_user) return error.InvalidAiReportingUserOverride;
+        return switch (stableTag(self)) {
             .provider_order => error.InvalidProviderOrderOverride,
             .provider_strict => error.InvalidProviderStrictOverride,
             .review_model => error.InvalidReviewModelOverride,

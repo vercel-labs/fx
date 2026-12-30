@@ -16,6 +16,8 @@ import { writeFxLogin } from "./fx-login-fakes";
 import { fxLoginCredentialPath, storedKeyedFxLogin } from "./fx-login-store";
 import { fakeGatewayFinalText, TITLE_GENERATION_MARKER } from "./tmux-helpers";
 import { ipv6LoopbackAvailable } from "./fixtures/shared-helpers";
+import { parseTrace } from "./deferred-shell-helpers";
+import { createConfiguredProviderFixture } from "./fixtures/chat-completions";
 
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5.5";
@@ -33,6 +35,7 @@ const CREDITS = "GET /coding-agent/v1/credits";
 /** A fake gateway that answers only the routes a run plans. */
 class StrictGateway {
   readonly routes: string[] = [];
+  readonly headersByRoute: Array<{ route: string; headers: Headers }> = [];
   readonly unplanned: string[] = [];
   /** Every bearer that is not one the key file held, by value. */
   readonly otherBearers: string[] = [];
@@ -54,6 +57,7 @@ class StrictGateway {
         const route = `${req.method} ${new URL(req.url).pathname}`;
         const body = await req.text();
         this.routes.push(route);
+        this.headersByRoute.push({ route, headers: new Headers(req.headers) });
         const authorization = req.headers.get("authorization");
         if (authorization !== null && !this.fileKeys.has(authorization.replace(/^Bearer /, ""))) this.otherBearers.push(authorization);
         if (!this.planned.has(route)) {
@@ -90,6 +94,7 @@ class StrictGateway {
   plan(...routes: string[]): void {
     this.planned = new Set(routes);
     this.routes.length = 0;
+    this.headersByRoute.length = 0;
     this.unplanned.length = 0;
     this.otherBearers.length = 0;
     this.agentChatBearers.length = 0;
@@ -580,4 +585,91 @@ describe("gateway endpoint setting", () => {
     expect(fixture.proxy.tried).toEqual(["CONNECT ai-gateway.vercel.sh:443"]);
     expect(gateway.routes).toEqual([]);
   }, TIMEOUT);
+});
+
+describe("[dev-experiment:ai_reporting] reporting env headers", () => {
+  const TH = "ai-reporting-tags", UH = "ai-reporting-user", TAGS_RULE = "FX_AI_REPORTING_TAGS accepts 1 to 10 comma-separated tags of 1 to 64 printable ASCII bytes with no control characters", USER_RULE = "FX_AI_REPORTING_USER accepts 1 to 256 printable ASCII bytes with no control characters";
+  const trimHT = (s: string) => s.replace(/^[ \t]+|[ \t]+$/g, ""), isPrint = (s: string) => /^[\x20-\x7e]*$/.test(s);
+  const chkTags = (raw?: string) => {
+    if (raw === undefined || trimHT(raw) === "") return { status: "unset", value: null as string | null, count: 0 };
+    const out: string[] = [];
+    for (const piece of trimHT(raw).split(",")) {
+      const x = trimHT(piece), n = Buffer.byteLength(x, "utf8");
+      if (n === 0 || out.length === 10 || n > 64 || !isPrint(x)) return { status: n === 0 ? "empty_tag" : out.length === 10 ? "too_many_tags" : n > 64 ? "tag_too_long" : "invalid_byte", value: null, count: 0 };
+      out.push(x);
+    }
+    return { status: "valid", value: out.join(","), count: out.length };
+  };
+  const chkUser = (raw?: string) => { if (raw === undefined || trimHT(raw) === "") return { status: "unset", value: null as string | null }; const u = trimHT(raw); return Buffer.byteLength(u, "utf8") > 256 ? { status: "too_long", value: null } : !isPrint(u) ? { status: "invalid_byte", value: null } : { status: "valid", value: u }; };
+  const mul32 = (s: number) => { let a = s >>> 0; return () => { a = (a + 0x6d2b79f5) >>> 0; let t = Math.imul(a ^ (a >>> 15), 1 | a); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; }; };
+  const noHdrs = (list: Array<{ headers: Headers }>) => { for (const h of list) { expect(h.headers.get(TH)).toBeNull(); expect(h.headers.get(UH)).toBeNull(); } };
+  const chkEv = (log: string, ts: string, us: string, hrs: { route: string; a: number; t: number; u: number } | null, ban: string[] = []) => {
+    expect(existsSync(log), `missing ${log}`).toBe(true); const raw = readFileSync(log, "utf8"), ev = parseTrace(log).filter((e) => e.scope === "ai_reporting");
+    for (const b of ban) expect(raw, log).not.toContain(b);
+    const ec = ev.filter((e) => e.event === "env_checked"), hr = ev.filter((e) => e.event === "headers_resolved");
+    expect(ec, raw).toHaveLength(2); expect(ec.every((e) => e.fields.v === "1"), raw).toBe(true);
+    expect({ tags: ec.find((e) => e.fields.field === "tags")?.fields.status, user: ec.find((e) => e.fields.field === "user")?.fields.status }, raw).toEqual({ tags: ts, user: us });
+    if (!hrs) expect(hr, raw).toHaveLength(0); else { expect(hr.length, raw).toBeGreaterThanOrEqual(1); expect(hr.every((e) => e.fields.v === "1" && e.fields.route === hrs.route && e.fields.attached === String(hrs.a) && e.fields.tags === String(hrs.t) && e.fields.user === String(hrs.u)), raw).toBe(true); }
+    return { raw, ec, hr };
+  };
+  test("[dev-experiment:ai_reporting] attaches on gateway inference only and refuses invalid", async () => {
+    const { fixture, gateway } = await setUp(); let seq = 0;
+    const tEnv = (e: Record<string, string | undefined>) => { const log = join(fixture.home, `rpt-${seq++}.log`); return { log, env: { FX_TRACE_LOG: log, FX_TRACE_SCOPES: "ai_reporting", ...e } }; };
+    gateway.plan(); const st = await fx(fixture, ["status", "--json"]); expect(st.code, st.stderr).toBe(0); expect(JSON.parse(st.stdout).build_channel).toBe("dev");
+    for (const [envIn, et, eu, a, tc, ub, ban, extra] of [
+      [{ FX_AI_REPORTING_TAGS: " team:core , \t env:dev ", FX_AI_REPORTING_USER: " SENTINEL_RPT_OK_42 " }, "team:core,env:dev", "SENTINEL_RPT_OK_42", 2, 2, 18, ["SENTINEL_RPT_OK_42", "team:core"], true],
+      [{ FX_AI_REPORTING_TAGS: "solo", FX_AI_REPORTING_USER: undefined }, "solo", null, 1, 1, 0, ["solo"], false],
+    ] as const) {
+      gateway.plan(MODELS, CHAT, CREDITS); const v = tEnv(envIn), vr = await fx(fixture, ["ask", "--no-save", "hi"], v.env);
+      const chats = gateway.headersByRoute.filter((x) => x.route === CHAT); expect(vr.code, vr.stderr).toBe(0); expect(chats.length).toBeGreaterThanOrEqual(1);
+      for (const c of chats) { expect(c.headers.get(TH)).toBe(et); expect(c.headers.get(UH)).toBe(eu); }
+      noHdrs(gateway.headersByRoute.filter((x) => x.route !== CHAT));
+      const { ec } = chkEv(v.log, et ? "valid" : "unset", eu ? "valid" : "unset", { route: "gateway_stream", a, t: tc, u: ub }, [...ban]);
+      if (extra) expect(ec.some((e) => e.fields.field === "tags" && e.fields.count === "2" && e.fields.bytes === "17") && ec.some((e) => e.fields.field === "user" && e.fields.bytes === "18")).toBe(true);
+    }
+    for (const [route, args] of [[MODELS, ["models", "--json"]], [CREDITS, ["credits", "--json"]]] as const) {
+      gateway.plan(route); const m = tEnv({ FX_AI_REPORTING_TAGS: "team:core", FX_AI_REPORTING_USER: "u" }), r = await fx(fixture, [...args], m.env);
+      expect(r.code, r.stderr).toBe(0); expect(gateway.headersByRoute.length).toBeGreaterThanOrEqual(1); noHdrs(gateway.headersByRoute); chkEv(m.log, "valid", "valid", null);
+    }
+    for (const blank of [undefined, "", "   ", "\t"]) {
+      gateway.plan(MODELS, CHAT, CREDITS); const b = tEnv({ FX_AI_REPORTING_TAGS: blank, FX_AI_REPORTING_USER: blank }), br = await fx(fixture, ["ask", "--no-save", "hi"], b.env);
+      expect(br.code, br.stderr).toBe(0); expect(gateway.headersByRoute.filter((x) => x.route === CHAT).length).toBeGreaterThanOrEqual(1); noHdrs(gateway.headersByRoute); chkEv(b.log, "unset", "unset", { route: "gateway_stream", a: 0, t: 0, u: 0 });
+    }
+    for (const [envIn, rule, ts, us] of [
+      [{ FX_AI_REPORTING_TAGS: "a,b,c,d,e,f,g,h,i,j,k" }, TAGS_RULE, "too_many_tags", "unset"], [{ FX_AI_REPORTING_TAGS: "a,,b" }, TAGS_RULE, "empty_tag", "unset"],
+      [{ FX_AI_REPORTING_TAGS: "SENTINEL_RPT_BAD_1\r\nX-Evil: 1" }, TAGS_RULE, "invalid_byte", "unset"], [{ FX_AI_REPORTING_USER: "SENTINEL_RPT_BAD_2\x01" }, USER_RULE, "unset", "invalid_byte"],
+      [{ FX_AI_REPORTING_USER: "SENTINEL_RPT_BAD_3\r\nX-E: 1" }, USER_RULE, "unset", "invalid_byte"], [{ FX_AI_REPORTING_USER: "S" + "x".repeat(256) }, USER_RULE, "unset", "too_long"],
+    ] as const) {
+      gateway.plan(); const iv = tEnv(envIn), ir = await fx(fixture, ["ask", "--no-save", "hi"], iv.env);
+      expect(ir.code).toBe(1); expect(ir.stderr).toContain(rule); expect(gateway.routes).toEqual([]); expect(ir.stdout + ir.stderr).not.toContain("SENTINEL_RPT_BAD_"); chkEv(iv.log, ts, us, null, ["SENTINEL_RPT_BAD_"]);
+    }
+    writeFileSync(join(fixture.home, ".fx.json"), JSON.stringify({ ai_reporting_tags: "evil", ai_reporting_user: "evil" }) + "\n"); gateway.plan(MODELS, CHAT, CREDITS);
+    const pt = tEnv({}), pr = await fx(fixture, ["ask", "--no-save", "hi"], pt.env);
+    expect(pr.code, pr.stderr).toBe(0); expect(gateway.headersByRoute.filter((x) => x.route === CHAT).length).toBeGreaterThanOrEqual(1); noHdrs(gateway.headersByRoute); chkEv(pt.log, "unset", "unset", { route: "gateway_stream", a: 0, t: 0, u: 0 });
+    const cp = createConfiguredProviderFixture();
+    try {
+      const ct = tEnv({ FX_AI_REPORTING_TAGS: "a", FX_AI_REPORTING_USER: "u" }), cr = await runFx(["ask", "--no-save", "hi"], { cwd: cp.workspace, timeoutMs: 20_000, env: { ...cp.env, ...ct.env } });
+      expect(cr.code, cr.stderr).toBe(0); expect(cp.requests.length).toBeGreaterThanOrEqual(1); for (const req of cp.requests) { expect(req.headers[TH]).toBeUndefined(); expect(req.headers[UH]).toBeUndefined(); } chkEv(ct.log, "valid", "valid", null);
+    } finally { cp.close(); }
+    gateway.plan(); const acp = tEnv({ FX_AI_REPORTING_TAGS: "a,,b" }), ar = await runFx(["acp"], { cwd: fixture.home, timeoutMs: 20_000, stdin: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: 1, clientCapabilities: {} } }) + "\n", env: fxEnv(fixture, acp.env) });
+    const msg = JSON.parse(ar.stdout.split("\n").find((l) => l.trim().startsWith("{")) ?? "{}");
+    expect(msg.error?.code).toBe(-32600); expect(msg.error?.message).toBe(TAGS_RULE); expect(gateway.routes).toEqual([]); chkEv(acp.log, "empty_tag", "unset", null); expectOnlyTheEndpoint(fixture);
+  }, 60_000);
+  const mkFuzz = (rng: () => number, sen: string, u: boolean) => { const pool = u ? [undefined, "", "  ", "\t", sen, ` \t${sen} `, "u".repeat(256), "u".repeat(257), "a".repeat(256) + "\x01", `${sen}\r\n`, `${sen}\n`, `${sen}\x01`, `${sen}\x7f`, `${sen}\u00e9`] : [undefined, "", "  ", "\t", ` ${sen} , \t b `, "1,2,3,4,5,6,7,8,9,0", "1,2,3,4,5,6,7,8,9,0,1", "a".repeat(64), "a".repeat(65), "a".repeat(65) + ",a,,b", "\x01," + "a,".repeat(10), "a,,b", `${sen}\r\n`, `${sen}\x01`, `${sen}\u00e9`]; return pool[Math.floor(rng() * pool.length)]; };
+  for (const seed of [0x20260001, 0x20260002, 0x20260003, 0x20260004]) {
+    test(`[dev-experiment:ai_reporting] outside fuzz seed 0x${seed.toString(16)}`, async () => {
+      const { fixture, gateway } = await setUp(), rng = mul32(seed);
+      for (let i = 0; i < 6; i++) {
+        const sen = `SENTINEL_RPT_F_${seed}_${i}`, tv = mkFuzz(rng, sen, false), uv = mkFuzz(rng, sen, true), et = chkTags(tv), eu = chkUser(uv);
+        const badT = et.status !== "unset" && et.status !== "valid", badU = eu.status !== "unset" && eu.status !== "valid", log = join(fixture.home, `fz-${seed}-${i}.log`);
+        gateway.plan(MODELS, CHAT, CREDITS); const r = await fx(fixture, ["ask", "--no-save", "hi"], { FX_AI_REPORTING_TAGS: tv, FX_AI_REPORTING_USER: uv, FX_TRACE_LOG: log, FX_TRACE_SCOPES: "ai_reporting" });
+        expect(r.stdout + r.stderr).not.toContain(sen); chkEv(log, et.status, eu.status, badT || badU ? null : { route: "gateway_stream", a: (et.value ? 1 : 0) + (eu.value ? 1 : 0), t: et.count, u: eu.value ? Buffer.byteLength(eu.value, "utf8") : 0 }, [sen]);
+        if (badT || badU) { expect(r.code).toBe(1); expect(r.stderr).toContain(badT ? TAGS_RULE : USER_RULE); expect(gateway.routes).toEqual([]); } else {
+          const cs = gateway.headersByRoute.filter((x) => x.route === CHAT); expect(r.code, r.stderr).toBe(0); expect(cs.length).toBeGreaterThanOrEqual(1);
+          for (const c of cs) { expect(c.headers.get(TH)).toBe(et.value); expect(c.headers.get(UH)).toBe(eu.value); } noHdrs(gateway.headersByRoute.filter((x) => x.route !== CHAT));
+        }
+        expectOnlyTheEndpoint(fixture);
+      }
+    }, 60_000);
+  }
 });

@@ -5,6 +5,14 @@
       "job": "integration",
       "stability": "experimental"
     },
+    "FX_AI_REPORTING_TAGS": {
+      "job": "experimental",
+      "stability": "experimental"
+    },
+    "FX_AI_REPORTING_USER": {
+      "job": "experimental",
+      "stability": "experimental"
+    },
     "FX_AUTH_MODE": {
       "job": "internal",
       "stability": "internal"

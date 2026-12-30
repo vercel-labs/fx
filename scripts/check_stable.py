@@ -35,6 +35,8 @@ MARKERS = (
     b"\n\nsimple",
     b"event=offered session=",
     b"Record the repository's state at each turn's start",
+    b"FX_AI_REPORTING_TAGS", b"FX_AI_REPORTING_USER", b"ai-reporting-tags",
+    b"ai-reporting-user", b"ai_reporting", b"AiReportingTags", b"AiReportingUser",
 )
 
 
@@ -49,8 +51,8 @@ def check_commands(binary: Path, home: Path) -> None:
         FX_DISABLE_KEYCHAIN="1", FX_GATEWAY_BASE_URL="http://127.0.0.1:1", PATH=os.defpath,
     )
 
-    def run(*args: str, status: int = 0) -> str:
-        result = child_process.run([binary, *args], cwd=home, env=env, text=True, timeout_s=15)
+    def run(*args: str, status: int = 0, extra: dict[str, str] | None = None) -> str:
+        result = child_process.run([binary, *args], cwd=home, env=env if extra is None else {**env, **extra}, text=True, timeout_s=15)
         if result.returncode != status or (status == 0 and result.stderr):
             raise ValueError(f"fx {' '.join(args)}: exit {result.returncode}, expected {status}: {result.stderr}")
         return result.stdout
@@ -83,6 +85,10 @@ def check_commands(binary: Path, home: Path) -> None:
         result = json.loads(run("ask", "--json", "test", status=1))
         if result["error"] != "UnsupportedIsolationSetting" or result["steps"] != 0:
             raise ValueError(f"stable did not stop before starting a turn with {name}")
+    settings.write_text("{}")
+    bad_reporting = {"FX_AI_REPORTING_TAGS": "bad\r\n", "FX_AI_REPORTING_USER": "bad\x01"}
+    for args in [("status", "--json"), ("doctor", "config", "--json"), ("permissions", "--json")]:
+        run(*args, extra=bad_reporting)
 
 
 def main() -> None:
