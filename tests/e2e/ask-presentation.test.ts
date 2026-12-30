@@ -5004,6 +5004,316 @@ describe("fx ask benign secret-like words", () => {
   }, TIMEOUT);
 });
 
+describe("narrow_mask: OpenSSH sk key-type literals", () => {
+  type ToolCallRec = {
+    call_id: string;
+    status: string;
+    result?: { text: string; bytes: number; truncated: boolean };
+  };
+
+  function shellCall(id: string, command: string) {
+    return {
+      type: "tool-call",
+      toolCallId: id,
+      toolName: "shell",
+      input: { request: { action: "run", profile: "clean", yield_time_ms: 30_000, command } },
+    };
+  }
+
+  function readCall(id: string, path: string) {
+    return {
+      type: "tool-call",
+      toolCallId: id,
+      toolName: "read_file",
+      input: { path },
+    };
+  }
+
+  const exactLongLiterals = [
+    { lit: "sk-ssh-ed25519-cert-v01@openssh.com", prefix: "sk-ssh-ed25519-cert-v01" },
+    { lit: "sk-ecdsa-sha2-nistp256@openssh.com", prefix: "sk-ecdsa-sha2-nistp256" },
+    { lit: "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com", prefix: "sk-ecdsa-sha2-nistp256-cert-v01" },
+  ] as const;
+
+  const allowedAllLiterals = [
+    ...exactLongLiterals.map((entry) => entry.lit),
+    "sk-ssh-ed25519@openssh.com",
+  ] as const;
+
+  const safeContexts = (lit: string): readonly string[] => [
+    lit,
+    `alg ${lit} ok`,
+    `a,${lit},b`,
+    `(${lit})`,
+    `'${lit}'`,
+    `{"alg":"${lit}"}`,
+  ];
+
+  test("narrow_mask: fx ask --json and --stream-events preserve OpenSSH sk literals while masking mutations", async () => {
+    const primary = exactLongLiterals[0];
+    const synthKey = "sk-proj-" + "SyntheticKey1234567890";
+    const mutations: ReadonlyArray<{ id: string; content: string; needle: string; unique?: boolean; viaShell?: boolean }> = [
+      { id: "m_dot", content: `${primary.lit}.extra`, needle: primary.prefix },
+      { id: "m_dash", content: `${primary.lit}-extra`, needle: primary.prefix },
+      { id: "m_under", content: `${primary.lit}_extra`, needle: primary.prefix },
+      { id: "m_dots", content: `${primary.lit}...`, needle: primary.prefix },
+      { id: "m_ellip", content: `${primary.lit}\u{2026}`, needle: primary.prefix },
+      { id: "m_example", content: `${primary.prefix}@example.com`, needle: primary.prefix },
+      { id: "m_upper_dom", content: `${primary.prefix}@OPENSSH.COM`, needle: primary.prefix },
+      { id: "m_upper_mid", content: "sk-SSH-ed25519-cert-v01@openssh.com", needle: "sk-SSH-ed25519-cert-v01", unique: true },
+      { id: "m_bearer", content: `Bearer ${primary.lit}`, needle: primary.prefix, viaShell: true },
+      { id: "m_assign", content: `API_KEY=${primary.lit}`, needle: primary.prefix, viaShell: true },
+      { id: "m_bare", content: primary.prefix, needle: primary.prefix },
+      { id: "m_synth", content: synthKey, needle: synthKey, unique: true },
+    ];
+
+    for (const mode of ["--json", "--stream-events"] as const) {
+      const root = createRoot();
+      const tracePath = join(root.root, `fx-trace-${mode.slice(2)}.log`);
+      const calls: Array<Record<string, unknown>> = [];
+
+      for (let i = 0; i < allowedAllLiterals.length; i += 1) {
+        const lit = allowedAllLiterals[i]!;
+        const fname = `ok_${i}.txt`;
+        writeFileSync(join(root.workspace, fname), `${safeContexts(lit).join("\n")}\n`);
+        calls.push(readCall(`ok_${i}`, fname));
+      }
+      writeFileSync(join(root.workspace, "ok_shell.txt"), `${allowedAllLiterals.join("\n")}\n`);
+      calls.push(shellCall("ok_shell", "cat ok_shell.txt"));
+
+      for (const mut of mutations) {
+        const fname = `${mut.id}.txt`;
+        writeFileSync(join(root.workspace, fname), `${mut.content}\n`);
+        calls.push(mut.viaShell ? shellCall(mut.id, `cat ${fname}`) : readCall(mut.id, fname));
+      }
+
+      const gateway = startFakeGateway([
+        fakeGatewaySse([
+          ...calls,
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]),
+        fakeGatewayFinalText("NARROW_MASK_DONE\n"),
+      ]);
+      gateways.push(gateway);
+
+      const res = await runFx(["ask", mode, "--no-save", "--no-color", "--full-access", "Check OpenSSH sk masking."], {
+        cwd: root.workspace,
+        env: { ...gatewayEnv(root.home, gateway), FX_TRACE_LOG: tracePath },
+        timeoutMs: TIMEOUT,
+      });
+      expect(res.code, `${mode} trace=${tracePath}: ${res.stderr}`).toBe(0);
+      expect(res.stdout, `${mode} trace=${tracePath}`).toContain("NARROW_MASK_DONE");
+
+      for (const mut of mutations) {
+        if (mut.unique) {
+          expect(res.stdout, `${mode} stdout leaked ${mut.needle} (trace=${tracePath})`).not.toContain(mut.needle);
+          expect(res.stderr, `${mode} stderr leaked ${mut.needle} (trace=${tracePath})`).not.toContain(mut.needle);
+        }
+      }
+
+      let records: ToolCallRec[];
+      const ends = new Map<string, ToolCallRec>();
+      if (mode === "--json") {
+        records = JSON.parse(res.stdout).tool_calls as ToolCallRec[];
+      } else {
+        const events = res.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+        for (const ev of events) {
+          if (ev.type === "tool_end") ends.set(ev.call_id, ev as ToolCallRec);
+        }
+        const finalEvent = events.find((ev) => ev.type === "result");
+        expect(finalEvent, `missing result event (trace=${tracePath})`).toBeDefined();
+        records = finalEvent.tool_calls as ToolCallRec[];
+      }
+      const byId = (id: string) => {
+        const found = records.find((entry) => entry.call_id === id);
+        expect(found, `${mode} missing ${id} (trace=${tracePath})`).toBeDefined();
+        return found!;
+      };
+
+      for (let i = 0; i < allowedAllLiterals.length; i += 1) {
+        const lit = allowedAllLiterals[i]!;
+        const rec = byId(`ok_${i}`);
+        const text = rec.result?.text ?? "";
+        expect(text, `${mode} ok_${i} (${lit}) trace=${tracePath}`).toContain(lit);
+        expect(rec.result?.truncated, `${mode} ok_${i} truncated (trace=${tracePath})`).toBe(false);
+        expect(text, `${mode} ok_${i} cut marker (trace=${tracePath})`).not.toContain(SECRET_CUT_MARKER);
+        expect(text, `${mode} ok_${i} redacted (trace=${tracePath})`).not.toContain("[redacted]");
+        for (const ctx of safeContexts(lit)) {
+          expect(text, `${mode} ok_${i} context ${ctx} (trace=${tracePath})`).toContain(ctx);
+        }
+      }
+
+      const shellRec = byId("ok_shell");
+      const shellDelta = JSON.parse(shellRec.result!.text).output_delta as string;
+      expect(shellRec.result?.truncated, `${mode} ok_shell truncated (trace=${tracePath})`).toBe(false);
+      expect(shellRec.result?.text, `${mode} ok_shell cut marker (trace=${tracePath})`).not.toContain(SECRET_CUT_MARKER);
+      expect(shellRec.result?.text, `${mode} ok_shell redacted (trace=${tracePath})`).not.toContain("[redacted]");
+      for (const lit of allowedAllLiterals) {
+        expect(shellDelta, `${mode} ok_shell literal ${lit} (trace=${tracePath})`).toContain(lit);
+      }
+
+      for (const mut of mutations) {
+        const text = byId(mut.id).result?.text ?? "";
+        expect(text, `${mode} ${mut.id} leaked needle (trace=${tracePath})`).not.toContain(mut.needle);
+        expect(
+          text.includes("[redacted]") || text.includes(SECRET_CUT_MARKER),
+          `${mode} ${mut.id} missing mask marker: ${text} (trace=${tracePath})`,
+        ).toBe(true);
+        const endText = ends.get(mut.id)?.result?.text;
+        if (endText !== undefined) {
+          expect(endText, `${mode} ${mut.id} tool_end leaked needle (trace=${tracePath})`).not.toContain(mut.needle);
+          expect(
+            endText.includes("[redacted]") || endText.includes(SECRET_CUT_MARKER),
+            `${mode} ${mut.id} tool_end missing mask marker: ${endText} (trace=${tracePath})`,
+          ).toBe(true);
+        }
+      }
+    }
+  }, TIMEOUT * 2);
+
+  test("narrow_mask: outside seeded fuzz keeps OpenSSH sk literals visible and masks mutations", async () => {
+    let state = 0xbb67ae85 >>> 0;
+    const nextU32 = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[nextU32() % items.length]!;
+
+    const root = createRoot();
+    const tracePath = join(root.root, "fx-trace-fuzz.log");
+
+    const calls: Array<Record<string, unknown>> = [];
+    const uniqueSecrets: string[] = [];
+    const benignItems: Array<{ id: string; viaShell: boolean; expected: string }> = [];
+    const mutatedItems: Array<{ id: string; needle: string }> = [];
+
+    for (let i = 0; i < 20; i += 1) {
+      const ssh = i < exactLongLiterals.length ? exactLongLiterals[i]! : pick(exactLongLiterals);
+      const ctx = pick(safeContexts(ssh.lit));
+      const bId = `nb_${i}`;
+      const bFile = `b_ssh_${i}.txt`;
+      writeFileSync(join(root.workspace, bFile), `${ctx}\n`);
+      const viaShell = i % 10 === 0;
+      calls.push(viaShell ? shellCall(bId, `cat ${bFile}`) : readCall(bId, bFile));
+      benignItems.push({ id: bId, viaShell, expected: ctx });
+
+      const mId = `nm_${i}`;
+      const mFile = `m_ssh_${i}.txt`;
+      const mSsh = pick(exactLongLiterals);
+      let content: string;
+      let needle: string;
+      const mKind = i % 12;
+      if (mKind === 0) {
+        content = `${mSsh.lit}.extra_${i}`;
+        needle = mSsh.prefix;
+      } else if (mKind === 1) {
+        content = `${mSsh.lit}-extra_${i}`;
+        needle = mSsh.prefix;
+      } else if (mKind === 2) {
+        content = `${mSsh.lit}_extra_${i}`;
+        needle = mSsh.prefix;
+      } else if (mKind === 3) {
+        content = `${mSsh.lit}...`;
+        needle = mSsh.prefix;
+      } else if (mKind === 4) {
+        content = `${mSsh.lit}\u{2026}`;
+        needle = mSsh.prefix;
+      } else if (mKind === 5) {
+        content = `${mSsh.prefix}@example.com`;
+        needle = mSsh.prefix;
+      } else if (mKind === 6) {
+        content = `${mSsh.prefix}@OPENSSH.COM`;
+        needle = mSsh.prefix;
+      } else if (mKind === 7) {
+        const flipped = `sk-${mSsh.prefix.slice(3).toUpperCase()}`;
+        content = `${flipped}@openssh.com`;
+        needle = flipped;
+        uniqueSecrets.push(flipped);
+      } else if (mKind === 8) {
+        content = `Bearer ${mSsh.lit}`;
+        needle = mSsh.prefix;
+      } else if (mKind === 9) {
+        content = `API_KEY=${mSsh.lit}`;
+        needle = mSsh.prefix;
+      } else if (mKind === 10) {
+        content = mSsh.prefix;
+        needle = mSsh.prefix;
+      } else {
+        const synth = "sk-proj-" + `ZZFUZZ_${String(i).padStart(2, "0")}_abcdefgh`;
+        content = synth;
+        needle = synth;
+        uniqueSecrets.push(synth);
+      }
+      writeFileSync(join(root.workspace, mFile), `${content}\n`);
+      calls.push(i % 10 === 5 ? shellCall(mId, `cat ${mFile}`) : readCall(mId, mFile));
+      mutatedItems.push({ id: mId, needle });
+    }
+
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        ...calls,
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("NARROW_MASK_FUZZ_DONE\n"),
+    ]);
+    gateways.push(gateway);
+
+    const res = await runFx(["ask", "--stream-events", "--no-save", "--no-color", "--full-access", "Run OpenSSH sk fuzz checks."], {
+      cwd: root.workspace,
+      env: { ...gatewayEnv(root.home, gateway), FX_TRACE_LOG: tracePath },
+      timeoutMs: TIMEOUT * 2,
+    });
+    expect(res.code, `trace=${tracePath}: ${res.stderr}`).toBe(0);
+    expect(res.stdout, `trace=${tracePath}`).toContain("NARROW_MASK_FUZZ_DONE");
+
+    for (const secret of uniqueSecrets) {
+      expect(res.stdout, `stdout leaked ${secret} (trace=${tracePath})`).not.toContain(secret);
+      expect(res.stderr, `stderr leaked ${secret} (trace=${tracePath})`).not.toContain(secret);
+    }
+
+    const events = res.stdout.split("\n").filter((line) => line.length > 0).map((line) => JSON.parse(line));
+    const ends = new Map<string, ToolCallRec>();
+    for (const ev of events) {
+      if (ev.type === "tool_end") ends.set(ev.call_id, ev as ToolCallRec);
+    }
+    const finalEvent = events.find((ev) => ev.type === "result");
+    expect(finalEvent, `missing result event (trace=${tracePath})`).toBeDefined();
+    const records = finalEvent.tool_calls as ToolCallRec[];
+    const byId = (id: string) => {
+      const found = records.find((entry) => entry.call_id === id);
+      expect(found, `missing ${id} (trace=${tracePath})`).toBeDefined();
+      return found!;
+    };
+
+    for (const item of benignItems) {
+      const rec = byId(item.id);
+      const actual = item.viaShell ? (JSON.parse(rec.result!.text).output_delta as string) : (rec.result?.text ?? "");
+      expect(actual, `${item.id} content (trace=${tracePath})`).toContain(item.expected);
+      expect(rec.result?.truncated, `${item.id} truncated (trace=${tracePath})`).toBe(false);
+      expect(rec.result?.text, `${item.id} cut marker (trace=${tracePath})`).not.toContain(SECRET_CUT_MARKER);
+      expect(rec.result?.text, `${item.id} redacted (trace=${tracePath})`).not.toContain("[redacted]");
+    }
+    for (const item of mutatedItems) {
+      const text = byId(item.id).result?.text ?? "";
+      expect(text, `${item.id} leaked needle (trace=${tracePath})`).not.toContain(item.needle);
+      expect(
+        text.includes("[redacted]") || text.includes(SECRET_CUT_MARKER),
+        `${item.id} missing mask marker: ${text} (trace=${tracePath})`,
+      ).toBe(true);
+      const endText = ends.get(item.id)?.result?.text;
+      if (endText !== undefined) {
+        expect(endText, `${item.id} tool_end leaked needle (trace=${tracePath})`).not.toContain(item.needle);
+        expect(
+          endText.includes("[redacted]") || endText.includes(SECRET_CUT_MARKER),
+          `${item.id} tool_end missing mask marker: ${endText} (trace=${tracePath})`,
+        ).toBe(true);
+      }
+    }
+  }, TIMEOUT * 2);
+});
+
 // fx ask on a terminal that stops reading for a while, such as a stopped tmux
 // or a slow terminal, on a TTY whose writes do not wait (`O_NONBLOCK`, as a
 // program that shares the terminal can leave it). fx ask keeps what the

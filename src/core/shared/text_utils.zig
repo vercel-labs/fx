@@ -4608,11 +4608,17 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
     if (!startsToken(text, start)) return null;
     for (inline_key_shapes[range.start..][0..range.len]) |shape| {
         if (start + shape.prefix.len < text.len and std.mem.startsWith(u8, text[start..], shape.prefix)) {
-            if (tokenEnd(text, start, shape)) |end| return throughAssignment(text, .{ .prefix_end = start, .value_len = end - start, .kind = "token" });
+            if (tokenEnd(text, start, shape)) |end| return if (std.mem.eql(u8, shape.prefix, "sk-") and isOpenSshSkKeyType(text[start + 3 .. end], text[end..])) null else throughAssignment(text, .{ .prefix_end = start, .value_len = end - start, .kind = "token" });
         }
     }
     if (is_github) if (matchesGithubToken(text, start)) |span| return throughAssignment(text, span);
     return null;
+}
+
+/// Exact OpenSSH `sk-*@openssh.com` key-type names that meet the 16-byte `sk-` floor.
+noinline fn isOpenSshSkKeyType(mid: []const u8, rest: []const u8) bool {
+    if (rest.len < 12 or !std.mem.startsWith(u8, rest, "@openssh.com") or (rest.len != 12 and isTokenChar(rest[12]))) return false;
+    return std.mem.eql(u8, mid, "ssh-ed25519-cert-v01") or std.mem.eql(u8, mid, "ecdsa-sha2-nistp256") or std.mem.eql(u8, mid, "ecdsa-sha2-nistp256-cert-v01");
 }
 
 /// `token`, run on to the end of a sensitive assignment's value when the
@@ -10836,4 +10842,242 @@ test "writeJsonCompact matches std.json.Stringify.value across string and value 
     );
     defer parsed.deinit();
     try expectSame(alloc, parsed.value);
+}
+
+test "narrow_mask: OpenSSH sk literals stay visible while mutations mask" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const exact_literals = [_]struct { literal: []const u8, prefix: []const u8 }{
+        .{ .literal = "sk-ssh-ed25519-cert-v01@openssh.com", .prefix = "sk-ssh-ed25519-cert-v01" },
+        .{ .literal = "sk-ecdsa-sha2-nistp256@openssh.com", .prefix = "sk-ecdsa-sha2-nistp256" },
+        .{ .literal = "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com", .prefix = "sk-ecdsa-sha2-nistp256-cert-v01" },
+    };
+    const allowed_all = [_][]const u8{
+        "sk-ssh-ed25519-cert-v01@openssh.com",
+        "sk-ecdsa-sha2-nistp256@openssh.com",
+        "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com",
+        "sk-ssh-ed25519@openssh.com",
+    };
+
+    for (allowed_all) |lit| {
+        const contexts = [_][]const u8{
+            lit,
+            try arena.print("{{\"alg\":\"{s}\"}}", .{lit}),
+            try arena.print("'{s}'", .{lit}),
+            try arena.print("key {s} ok", .{lit}),
+            try arena.print("({s})", .{lit}),
+            try arena.print("a,{s},b", .{lit}),
+        };
+        for (contexts) |sample| {
+            try std.testing.expectEqualStrings(sample, try maskSecrets(arena, sample));
+            try std.testing.expectEqualStrings(sample, try maskSecretsCutShort(arena, sample));
+        }
+    }
+
+    for (exact_literals) |entry| {
+        const masked_both = [_][]const u8{
+            try arena.print("{s}.extra", .{entry.literal}),
+            try arena.print("{s}-extra", .{entry.literal}),
+            try arena.print("{s}_extra", .{entry.literal}),
+            try arena.print("{s}...", .{entry.literal}),
+            try arena.print("Bearer {s}", .{entry.literal}),
+            try arena.print("{s}@example.com", .{entry.prefix}),
+        };
+        for (masked_both) |sample| {
+            const plain = try maskSecrets(arena, sample);
+            try std.testing.expect(std.mem.find(u8, plain, "[redacted]") != null);
+            try std.testing.expect(std.mem.find(u8, plain, entry.prefix) == null);
+
+            const cut_short = try maskSecretsCutShort(arena, sample);
+            try std.testing.expect(std.mem.find(u8, cut_short, "[redacted]") != null);
+            try std.testing.expect(std.mem.find(u8, cut_short, entry.prefix) == null);
+        }
+
+        // UTF-8 ellipsis is a display cut marker rather than an ASCII token byte.
+        const ellipsis = try arena.print("{s}\u{2026}", .{entry.literal});
+        const cut_ellipsis = try maskSecretsCutShort(arena, ellipsis);
+        try std.testing.expect(std.mem.find(u8, cut_ellipsis, "[redacted]") != null);
+        try std.testing.expect(std.mem.find(u8, cut_ellipsis, entry.prefix) == null);
+    }
+
+    const wrong_case = [_][]const u8{
+        "sk-SSH-ed25519-cert-v01@openssh.com",
+        "sk-ECDSA-sha2-nistp256@openssh.com",
+        "sk-ECDSA-sha2-nistp256-cert-v01@openssh.com",
+    };
+    for (wrong_case) |sample| {
+        const plain = try maskSecrets(arena, sample);
+        try std.testing.expect(std.mem.startsWith(u8, plain, "[redacted]@openssh.com"));
+        const cut_short = try maskSecretsCutShort(arena, sample);
+        try std.testing.expect(std.mem.startsWith(u8, cut_short, "[redacted]@openssh.com"));
+    }
+
+    const synth_keys = [_][]const u8{
+        "sk-proj-" ++ "SyntheticKey1234567890",
+        "sk-" ++ "abcdefghijklmnopqrstuvwxyz123456",
+    };
+    for (synth_keys) |sample| {
+        try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, sample));
+        try std.testing.expectEqualStrings("[redacted]", try maskSecretsCutShort(arena, sample));
+    }
+}
+
+test "narrow_mask: seeded fuzz masks mutated OpenSSH sk prefixes" {
+    var arena_state: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    var prng: std.Random.DefaultPrng = .init(0x6a09e667);
+    const rand = prng.random();
+
+    const exact_literals = [_]struct { literal: []const u8, prefix: []const u8 }{
+        .{ .literal = "sk-ssh-ed25519-cert-v01@openssh.com", .prefix = "sk-ssh-ed25519-cert-v01" },
+        .{ .literal = "sk-ecdsa-sha2-nistp256@openssh.com", .prefix = "sk-ecdsa-sha2-nistp256" },
+        .{ .literal = "sk-ecdsa-sha2-nistp256-cert-v01@openssh.com", .prefix = "sk-ecdsa-sha2-nistp256-cert-v01" },
+    };
+    const undotted_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_";
+    const token_chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789-_.";
+    const safe_bounds = [_][]const u8{ "", " ", ",", "(", ")", "\"", "'", "\n", ":", "[", "]", "{", "}", ";", "\t" };
+    const wrong_suffixes = [_][]const u8{
+        "",
+        "@example.com",
+        "@OPENSSH.COM",
+        "@openssh.org",
+        "@openssh.co",
+        "@openssh.com.extra",
+        "@sub.openssh.com",
+        ":tail",
+        "/tail",
+        "=tail",
+    };
+
+    const expectMasked = struct {
+        fn check(iter: usize, label: []const u8, sample: []const u8, needle: []const u8, out: []const u8) !void {
+            if (std.mem.find(u8, out, "[redacted]") == null or std.mem.find(u8, out, needle) != null) {
+                std.debug.print("narrow_mask fuzz iter={d} {s}: sample={s} out={s}\n", .{ iter, label, sample, out });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }.check;
+
+    // Explicit cut-short check with trailing UTF-8 ellipsis.
+    {
+        const arena = arena_state.allocator();
+        const sample = "sk-ssh-ed25519-cert-v01@openssh.com\u{2026}";
+        const out = try maskSecretsCutShort(arena, sample);
+        try expectMasked(0, "ellipsis-explicit", sample, "sk-ssh-ed25519-cert-v01", out);
+        _ = arena_state.reset(.retain_capacity);
+    }
+
+    var buf: [128]u8 = undefined;
+    for (0..2000) |iter| {
+        const arena = arena_state.allocator();
+        defer _ = arena_state.reset(.retain_capacity);
+
+        const entry = exact_literals[rand.uintLessThan(usize, exact_literals.len)];
+
+        // Exact literal at safe boundaries remains visible in both maskers.
+        const left = safe_bounds[rand.uintLessThan(usize, safe_bounds.len)];
+        const right = safe_bounds[rand.uintLessThan(usize, safe_bounds.len)];
+        const exact_sample = try std.mem.print(&buf, "{s}{s}{s}", .{ left, entry.literal, right });
+        try std.testing.expectEqualStrings(exact_sample, try maskSecrets(arena, exact_sample));
+        try std.testing.expectEqualStrings(exact_sample, try maskSecretsCutShort(arena, exact_sample));
+
+        const kind = rand.uintLessThan(u8, 9);
+        switch (kind) {
+            0 => {
+                // Single-byte flip after "sk-".
+                @memcpy(buf[0..entry.literal.len], entry.literal);
+                const pos = rand.intRangeLessThan(usize, 3, entry.literal.len);
+                const orig = buf[pos];
+                var repl = orig;
+                while (repl == orig) {
+                    repl = if (pos < entry.prefix.len)
+                        undotted_chars[rand.uintLessThan(usize, undotted_chars.len)]
+                    else
+                        rand.intRangeLessThan(u8, 0x21, 0x7f);
+                }
+                buf[pos] = repl;
+                const sample = buf[0..entry.literal.len];
+                const needle = buf[0..entry.prefix.len];
+                try expectMasked(iter, "flip-plain", sample, needle, try maskSecrets(arena, sample));
+                try expectMasked(iter, "flip-cut", sample, needle, try maskSecretsCutShort(arena, sample));
+            },
+            1 => {
+                // Truncation to >= 16 bytes (strictly shorter than full literal).
+                const cut_len = rand.intRangeLessThan(usize, 16, entry.literal.len);
+                const sample = entry.literal[0..cut_len];
+                const needle = entry.literal[0..@min(cut_len, entry.prefix.len)];
+                try expectMasked(iter, "trunc-plain", sample, needle, try maskSecrets(arena, sample));
+                try expectMasked(iter, "trunc-cut", sample, needle, try maskSecretsCutShort(arena, sample));
+            },
+            2 => {
+                // Case flip of one or more ASCII letters after "sk-".
+                @memcpy(buf[0..entry.literal.len], entry.literal);
+                var flipped = false;
+                while (!flipped) {
+                    for (3..entry.literal.len) |idx| {
+                        if (std.ascii.isAlphabetic(buf[idx]) and rand.boolean()) {
+                            buf[idx] = if (std.ascii.isLower(buf[idx])) std.ascii.toUpper(buf[idx]) else std.ascii.toLower(buf[idx]);
+                            flipped = true;
+                        }
+                    }
+                }
+                const sample = buf[0..entry.literal.len];
+                const needle = buf[0..entry.prefix.len];
+                try expectMasked(iter, "case-plain", sample, needle, try maskSecrets(arena, sample));
+                try expectMasked(iter, "case-cut", sample, needle, try maskSecretsCutShort(arena, sample));
+            },
+            3 => {
+                // Wrong suffix after exact prefix.
+                const suffix = wrong_suffixes[rand.uintLessThan(usize, wrong_suffixes.len)];
+                const sample = try std.mem.print(&buf, "{s}{s}", .{ entry.prefix, suffix });
+                try expectMasked(iter, "suffix-plain", sample, entry.prefix, try maskSecrets(arena, sample));
+                try expectMasked(iter, "suffix-cut", sample, entry.prefix, try maskSecretsCutShort(arena, sample));
+            },
+            4 => {
+                // Appended isTokenChar bytes after full literal.
+                @memcpy(buf[0..entry.literal.len], entry.literal);
+                const extra_len = rand.intRangeAtMost(usize, 1, 5);
+                for (0..extra_len) |j| {
+                    buf[entry.literal.len + j] = token_chars[rand.uintLessThan(usize, token_chars.len)];
+                }
+                const sample = buf[0 .. entry.literal.len + extra_len];
+                try expectMasked(iter, "append-plain", sample, entry.prefix, try maskSecrets(arena, sample));
+                try expectMasked(iter, "append-cut", sample, entry.prefix, try maskSecretsCutShort(arena, sample));
+            },
+            5 => {
+                // Trailing ASCII ellipsis on full or truncated literal.
+                const full = rand.boolean();
+                const base = if (full) entry.literal else entry.literal[0..rand.intRangeAtMost(usize, 4, entry.prefix.len)];
+                const needle = if (full) entry.prefix else base;
+                const sample = try std.mem.print(&buf, "{s}...", .{base});
+                if (full or base.len >= 16) {
+                    try expectMasked(iter, "dots-plain", sample, needle, try maskSecrets(arena, sample));
+                }
+                try expectMasked(iter, "dots-cut", sample, needle, try maskSecretsCutShort(arena, sample));
+            },
+            6 => {
+                // Trailing UTF-8 ellipsis on full or truncated literal (masked by maskSecretsCutShort).
+                const full = rand.boolean();
+                const base = if (full) entry.literal else entry.literal[0..rand.intRangeAtMost(usize, 4, entry.prefix.len)];
+                const needle = if (full) entry.prefix else base;
+                const sample = try std.mem.print(&buf, "{s}\u{2026}", .{base});
+                try expectMasked(iter, "ellip-cut", sample, needle, try maskSecretsCutShort(arena, sample));
+            },
+            7 => {
+                // Bearer prefix.
+                const sample = try std.mem.print(&buf, "Bearer {s}", .{entry.literal});
+                try expectMasked(iter, "bearer-plain", sample, entry.prefix, try maskSecrets(arena, sample));
+                try expectMasked(iter, "bearer-cut", sample, entry.prefix, try maskSecretsCutShort(arena, sample));
+            },
+            else => {
+                // API_KEY= assignment prefix.
+                const sample = try std.mem.print(&buf, "API_KEY={s}", .{entry.literal});
+                try expectMasked(iter, "assign-plain", sample, entry.prefix, try maskSecrets(arena, sample));
+                try expectMasked(iter, "assign-cut", sample, entry.prefix, try maskSecretsCutShort(arena, sample));
+            },
+        }
+    }
 }
