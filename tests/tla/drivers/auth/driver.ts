@@ -380,6 +380,7 @@ async function runSubscriptionCaseIn(root: string, c: SubscriptionCase, helpers:
     FX_AUTO_UPGRADE: "0",
     FX_E2E_DISABLE_DOTENV: "1",
     FX_TEST_SKIP_ONBOARDING: "1",
+    FX_TEST_RECOVERY_RETRY_BUDGET_MS: "100",
     NO_COLOR: "1",
     AI_GATEWAY_API_KEY: "fake-auth-driver-key",
     ...fakes.env,

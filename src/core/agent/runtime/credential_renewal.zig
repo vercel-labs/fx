@@ -9,7 +9,10 @@ const debug_trace = @import("../../shared/debug_trace.zig");
 const io_mod = @import("../../shared/io.zig");
 const secret = @import("../../auth/secret.zig");
 const credentials = @import("../../auth/credentials.zig");
+const auth_runtime = @import("../../auth/auth_runtime.zig");
 const runtime_deps = @import("deps.zig");
+
+pub const refresh_retry_cause = auth_runtime.refresh_retry_cause;
 
 const Allocator = std.mem.Allocator;
 const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
@@ -40,6 +43,8 @@ pub const Renewal = struct {
     /// account is active, or an older fx changed the shared fx login and fx
     /// could not check the account; null otherwise.
     sign_in_detail: ?[]const u8 = null,
+    /// Whether renewal failed due to a temporary outage and may be retried.
+    temporary_failure: bool = false,
 
     /// The forced credential when there is one, else the stored one.
     pub fn newest(self: Renewal) ?RefreshedGatewayCredential {
@@ -77,7 +82,7 @@ pub fn loadBeforeRequest(
     refusal.* = .none;
     var detail: ?[]const u8 = null;
     var saw_error = false;
-    const loaded = try loadCheckingSignIn(deps, alloc, sign_in, mode, null, trace_ctx, &detail, refusal, &saw_error);
+    const loaded = try loadCheckingSignIn(deps, alloc, sign_in, mode, null, trace_ctx, &detail, refusal, &saw_error, null);
     old_fx_login_changed.* = detail != null and detail.?.ptr == credentials.older_fx_changed_login_message.ptr;
     if (sign_in.source) |source| {
         const outcome: []const u8 = switch (refusal.*) {
@@ -137,7 +142,7 @@ pub fn load(
     trace_ctx: TraceContext,
 ) Allocator.Error!?RefreshedGatewayCredential {
     var unused: ?[]const u8 = null;
-    return loadCheckingSignIn(deps, alloc, sign_in, mode, rejected_token, trace_ctx, &unused, null, null);
+    return loadCheckingSignIn(deps, alloc, sign_in, mode, rejected_token, trace_ctx, &unused, null, null, null);
 }
 
 noinline fn loadCheckingSignIn(
@@ -150,9 +155,11 @@ noinline fn loadCheckingSignIn(
     sign_in_detail: *?[]const u8,
     refusal: ?*PreflightRefusal,
     saw_error: ?*bool,
+    temporary_failure: ?*bool,
 ) Allocator.Error!?RefreshedGatewayCredential {
     if (refusal) |out| out.* = .none;
     if (saw_error) |out| out.* = false;
+    if (temporary_failure) |out| out.* = false;
     const source = sign_in.source orelse return null;
     if (!credentials.sourceRenewsAfterRejection(source)) return null;
     const refresh = deps.refresh_gateway_credential orelse return null;
@@ -163,8 +170,8 @@ noinline fn loadCheckingSignIn(
             sign_in_detail.* = credentials.no_active_google_account_message;
         }
         if (err == error.OldFxLoginChanged) sign_in_detail.* = credentials.older_fx_changed_login_message;
-        if (refusal) |out| switch (err) {
-            error.GoogleNoActiveAccount => out.* = .google_no_active_account,
+        const refused: PreflightRefusal = switch (err) {
+            error.GoogleNoActiveAccount => .google_no_active_account,
             error.CredentialRefreshUnavailable,
             error.CredentialRefreshRejected,
             error.GoogleSessionDamaged,
@@ -175,15 +182,16 @@ noinline fn loadCheckingSignIn(
             error.ExpiredToken,
             error.InvalidClient,
             error.NoRefreshToken,
-            => out.* = .credential_unavailable,
+            => .credential_unavailable,
             error.CredentialAuthorityChanged,
             error.ChatGptAccountChanged,
             error.GrokAccountChanged,
             error.GoogleAccountChanged,
             error.SessionChanged,
-            => out.* = .authority_changed,
-            else => {},
+            => .authority_changed,
+            else => .none,
         };
+        if (refusal) |out| out.* = refused;
         if (err == error.Cancelled) {
             debug_trace.eventf(
                 "gateway",
@@ -195,6 +203,7 @@ noinline fn loadCheckingSignIn(
             return null;
         }
         if (saw_error) |out| out.* = true;
+        if (temporary_failure) |out| out.* = refused == .none and err != error.OAuthTransportUnavailable and auth_runtime.classifyCredentialFailure(source, err).retryable();
         debug_trace.eventf(
             "gateway",
             "credential_refresh_failed",
@@ -223,14 +232,15 @@ pub fn renewRejected(
     trace_ctx: TraceContext,
 ) Allocator.Error!Renewal {
     var sign_in_detail: ?[]const u8 = null;
-    const stored = (try loadCheckingSignIn(deps, alloc, sign_in, .reload, null, trace_ctx, &sign_in_detail, null, null)) orelse {
+    var temporary_failure = false;
+    const stored = (try loadCheckingSignIn(deps, alloc, sign_in, .reload, null, trace_ctx, &sign_in_detail, null, null, &temporary_failure)) orelse {
         debug_trace.eventf("gateway", "credential_renewal_skipped", trace_ctx, "reason=no_usable_stored_credential", .{});
-        return .{ .sign_in_detail = sign_in_detail };
+        return .{ .sign_in_detail = sign_in_detail, .temporary_failure = temporary_failure };
     };
     errdefer free(alloc, stored);
     if (!std.mem.eql(u8, stored.token, rejected)) return .{ .stored = stored, .resend = true };
-    const forced = (try loadCheckingSignIn(deps, alloc, sign_in, .force, rejected, trace_ctx, &sign_in_detail, null, null)) orelse
-        return .{ .stored = stored, .sign_in_detail = sign_in_detail };
+    const forced = (try loadCheckingSignIn(deps, alloc, sign_in, .force, rejected, trace_ctx, &sign_in_detail, null, null, &temporary_failure)) orelse
+        return .{ .stored = stored, .sign_in_detail = sign_in_detail, .temporary_failure = temporary_failure };
     return .{ .stored = stored, .forced = forced, .resend = true };
 }
 
@@ -258,10 +268,12 @@ test "a refresh that finds no Google account active tells the person so, and one
     const no_active = try renewRejected(&deps, std.testing.allocator, sign_in, "ya29.rejected", .{});
     try std.testing.expectEqualStrings(credentials.no_active_google_account_message, no_active.sign_in_detail.?);
     try std.testing.expect(!no_active.resend);
+    try std.testing.expect(!no_active.temporary_failure);
 
     deps.refresh_gateway_credential = Refresh.signIn;
     const sign_in_again = try renewRejected(&deps, std.testing.allocator, sign_in, "ya29.rejected", .{});
     try std.testing.expectEqualStrings(credentials.google_sign_in_required_message, sign_in_again.sign_in_detail.?);
+    try std.testing.expect(!sign_in_again.temporary_failure);
 }
 
 test "a cancelled sign-in refresh traces credential_refresh_cancelled, not credential_refresh_failed" {
@@ -339,5 +351,10 @@ test "loadBeforeRequest classifies preflight refusal outcomes and emits auth.pre
         if (c.r != .none) try t.expect(std.mem.find(u8, bytes[cur..], "outcome=error_ignored") == null);
         try t.expect(std.mem.find(u8, bytes[cur..], c.o) != null and ref == c.r);
         cur = bytes.len;
+    }
+    for (cases) |c| {
+        if (c.r == .none) continue;
+        st.err = c.e;
+        try t.expect(!(try renewRejected(&deps, t.allocator, .{ .source = .chatgpt_subscription }, "tok", .{})).temporary_failure);
     }
 }
