@@ -137,6 +137,26 @@ function fixedChecks(provider: "codex" | "grok"): Check[] {
       expect: { ...holdsAll, NoRefreshReuse: "VIOLATED" },
       why: "unchanged by the fix: after a refused cross-account refresh the user must sign in again",
     });
+    for (const [label, extra] of [
+      ["expiring", { ...fixed, requests: oneEngine, expiring: true }],
+      ["rejecting", { ...fixed, requests: oneEngine, rejecting: true }],
+      ["stale-host", { ...fixed, requests: oneEngine, expiring: true, rejecting: true, staleHost: true }],
+      ["lock-expiring", { ...base, provider, requests: twoEngines, expiring: true, recheck: true, lock: true }],
+      ["lock-rejecting", { ...base, provider, requests: twoEngines, rejecting: true, recheck: true, lock: true }],
+    ] as const) {
+      checks.push({
+        pr: "fixed", name: `grok-fixed-verify-fail-${label}`,
+        setup: { ...extra, verifyFail: true },
+        expect: holdsAll,
+        why: "preserving the rotated refresh token on transient userinfo failure prevents refresh-token reuse without using the unverified access token",
+      });
+    }
+    checks.push({
+      pr: "fixed", name: "grok-fixed-planted-drop-rotated-rt",
+      setup: { ...fixed, requests: oneEngine, expiring: true, verifyFail: true, dropRotatedRt: true },
+      expect: { ...holdsAll, NoRefreshReuse: "VIOLATED" },
+      why: "planted bug: dropping the rotated refresh token on transient userinfo failure lets the next request redeem the spent token",
+    });
   }
   return checks;
 }

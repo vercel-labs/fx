@@ -385,7 +385,7 @@ for (const s1Fails of [false, true]) {
 }
 {
   const mem = createCredentialMemory();
-  const spec = makeSpec(async () => cred(1, { accessToken: "at-same", refreshToken: "rt-2" }));
+  const spec = makeSpec(async () => cred(1, { accessToken: "at-same", refreshToken: "rt-1" }));
   const auth = createSubscriptionAuthorizer([spec], {
     now: () => 0,
     credentials: () => cred(1, { expiring: true, accessToken: "at-same", refreshToken: "rt-1" }),
@@ -393,6 +393,23 @@ for (const s1Fails of [false, true]) {
   });
   await auth.fetch(spec, endpoint, async () => new Response("ok"), endpoint);
   assert.equal(mem.descendants.size, 0, "self-edge is not inserted into descendants");
+}
+{
+  const mem = createCredentialMemory();
+  let refreshes = 0;
+  const spec = makeSpec(async () => {
+    refreshes += 1;
+    return cred(1, { accessToken: "at-same", refreshToken: "rt-2" });
+  });
+  const auth = createSubscriptionAuthorizer([spec], {
+    now: () => 0,
+    credentials: () => cred(1, { expiring: true, accessToken: "at-same", refreshToken: "rt-1" }),
+    memory: mem,
+  });
+  await auth.fetch(spec, endpoint, async () => new Response("ok"), endpoint);
+  assert.equal(mem.descendants.size, 1, "same accessToken with rotated refreshToken is remembered");
+  await auth.fetch(spec, endpoint, async () => new Response("ok"), endpoint);
+  assert.equal(refreshes, 1, "subsequent call follows same-accessToken rotated edge without looping");
 }
 
 // 8. refreshLock fast path records current -> latest when supplied is stale, and LRU eviction stays bounded.
@@ -449,7 +466,8 @@ for (const s1Fails of [false, true]) {
     await auth.fetch(spec, endpoint, async () => new Response("ok"), endpoint);
   }
   assert.equal(mem.descendants.size, 256, "descendants stays bounded at 256 entries");
-  assert.equal(mem.descendants.has("codex\u0000at-1"), false, "oldest entry evicted");
+  assert.equal(mem.descendants.has("codex\u0000at-1\u0000rt-1"), false, "oldest entry evicted");
+  assert.equal(mem.descendants.has("codex\u0000at-270\u0000rt-270"), true, "newest entry retained");
   currentId = 270;
   const res = await auth.fetch(spec, endpoint, async (_u, init) => new Response(new Headers(init.headers).get("authorization")), endpoint);
   assert.equal(await res.text(), "Bearer at-1270", "newest entry resolves without re-refreshing");
