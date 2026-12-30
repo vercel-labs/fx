@@ -432,15 +432,43 @@ function afterCutoff(cut) {
   return { ...cut, cutoffs: same ? cut.cutoffs + 1 : 1, cutStep: cut.step };
 }
 
+const cursorRule = /^[1-9]\d*$/;
+// Newest-first checkpoint scan (`tests/tla/sdk/CheckpointFence.tla`); returns
+// the newest alive candidate as slots are stepped strictly downward.
+function checkpointFinder() {
+  const list = [];
+  return (slot, entry, item) => {
+    if (entry?.k === "checkpoint") {
+      const through = entry.through == null ? 0 : Number(entry.through);
+      const aNum = entry.a == null ? 0 : Number(entry.a);
+      if (entry.a === undefined || ((entry.a === null || (typeof entry.a === "string" && cursorRule.test(entry.a))) && aNum < slot && through >= 0 && aNum >= through)) {
+        list.push({ item, a: entry.a, aNum, through, bound: entry.a === undefined ? through : aNum, ok: false, dead: false });
+      }
+    } else if (chainedKind(entry?.k)) for (const c of list) if (!c.ok && (entry.a ?? null) === c.a && slot > c.aNum) c.dead = true;
+    for (let i = list.length - 1; i >= 0; i -= 1) {
+      const c = list[i];
+      if (c.dead || c.ok || (c.a !== undefined && !(slot <= c.aNum + 1))) continue;
+      c.ok = true;
+      for (let j = 0; j < i; j += 1) if (!list[j].ok && list[j].a !== undefined && list[j].aNum < c.bound) list[j].dead = true;
+    }
+    return list.find((c) => !c.dead) ?? null;
+  };
+}
+function latestCheckpoint(entries, floor = 0) {
+  const step = checkpointFinder();
+  for (let i = entries.length - 1; i >= 0; i -= 1) step(Number(entries[i].cursor), entries[i].entry, entries[i]);
+  const found = step(floor);
+  return floor === 0 && !found?.ok ? null : found;
+}
+
 /**
  * Folds a session's log into what a worker acts on. `entries` are
  * `{ cursor, entry }` in log order from the latest checkpoint's `through`;
  * cursors are increasing integer strings. `now` and `alive(lease)` decide
  * whether a lease stands; `alive` returns true, false, or null for unknown.
  */
-export function foldSessionLog(entries, { now = 0, alive = () => null } = {}) {
-  let checkpoint = null;
-  for (const item of entries) if (item.entry?.k === "checkpoint") checkpoint = item;
+export function foldSessionLog(entries, { now = 0, alive = () => null, upTo = null } = {}) {
+  const checkpoint = latestCheckpoint(entries)?.item ?? null;
   const base = checkpoint?.entry ?? null;
   let head = base ? base.through ?? null : null;
   let lease = base?.lease ?? null;
@@ -515,6 +543,7 @@ export function foldSessionLog(entries, { now = 0, alive = () => null } = {}) {
   }
   for (const { cursor, entry } of entries) {
     const position = Number(cursor);
+    if (upTo !== null && position > upTo) break;
     if (position > maxCursor) maxCursor = position;
     switch (entry?.k) {
       case "input":
@@ -729,12 +758,13 @@ export function foldSessionLog(entries, { now = 0, alive = () => null } = {}) {
  * every id the session took (`tests/tla/sdk/IdRetention.tla`), the turn a
  * yield left open, and the lease. Pure.
  */
-export function checkpointEntry(state, { through, data, lease }) {
+export function checkpointEntry(state, { through, a, data, lease }) {
   // In log order, so a fold from here orders turns as one from the start.
   const kept = [...state.unconsumed, ...state.held].filter((input) => input.cursor <= Number(through)).sort((a, b) => a.cursor - b.cursor);
   const { older, olderSteers } = state.olderIds();
   return {
     k: "checkpoint",
+    ...(a === undefined ? {} : { a }),
     through,
     data,
     pending: kept,
@@ -850,15 +880,7 @@ function createMemoryBackend({ maxDurationMs, reserveMs } = {}) {
       const session = sessionFor(id);
       return {
         async read() {
-          let from = 0;
-          for (let index = session.entries.length - 1; index >= 0; index -= 1) {
-            const entry = session.entries[index].entry;
-            if (entry.k === "checkpoint") {
-              from = entry.through === null ? 0 : Number(entry.through);
-              break;
-            }
-          }
-          return session.entries.slice(from);
+          return session.entries.slice(latestCheckpoint(session.entries)?.through ?? 0);
         },
         async readSince(cursor) {
           return session.entries.slice(Number(cursor));
@@ -987,9 +1009,9 @@ function ulid(now = Date.now()) {
 function chainedKind(k) {
   return k === "lease" || k === "release" || k === "record";
 }
-// Terminal entries carry `a` to fence against `head` without advancing it;
-// legacy entries omitting `a` remain accepted when reading.
-const fencedEntry = (entry) => chainedKind(entry.k) || (entry.a !== undefined && (entry.k === "failed" || entry.k === "ended" || entry.k === "stopped"));
+// Terminal entries and checkpoints carry `a` to fence against `head` without
+// advancing it; legacy entries omitting `a` remain accepted when reading.
+const fencedEntry = (entry) => chainedKind(entry.k) || (entry.a !== undefined && (entry.k === "failed" || entry.k === "ended" || entry.k === "stopped" || entry.k === "checkpoint"));
 
 // A run's in-band count right after its creation, as `@workflow/world`
 // defines it (`IN_BAND_SEQ_AT_RUN_CREATION`): `run_created` counts as the
@@ -1055,14 +1077,9 @@ const listedDownTo = (read, floor) => read.lowest === floor || (read.through !==
  */
 export function extendLogView(view, newer) {
   const combined = [...view.entries, ...newer];
-  let through = view.through;
-  for (let index = combined.length - 1; index >= 0; index -= 1) {
-    const entry = combined[index].entry;
-    if (entry?.k === "checkpoint") {
-      through = entry.through === null || entry.through === undefined ? 0 : Number(entry.through);
-      break;
-    }
-  }
+  const found = latestCheckpoint(combined, view.through + 1);
+  if (found && !found.ok) return null;
+  const through = found ? found.through : view.through;
   if (through < view.through) return null;
   const entries = combined.filter((item) => Number(item.cursor) > through);
   let head = null;
@@ -1452,6 +1469,7 @@ function createWorldBackend(world, durability) {
       // Events newest first, down to and excluding slot `stopBelow`.
       const newestFirst = async (stopBelow, stopAtCheckpoint) => {
         const events = [];
+        const step = stopAtCheckpoint ? checkpointFinder() : null;
         let through = null;
         let snapshot;
         // The newest chained entry read: the chain's head, unless the read
@@ -1495,13 +1513,12 @@ function createWorldBackend(world, durability) {
             // the last of them the chain's head.
             if (through !== null && slot <= through) return done(through === 0 ? "null" : String(through));
             const entry = logEntryOf(event);
+            const found = step?.(slot, entry);
+            if (found?.ok) through = found.through;
             if (!entry) continue;
             created.add(runId);
             if (newestChained === undefined && chainedKind(entry.k)) newestChained = String(slot);
             events.push({ cursor: String(slot), entry });
-            if (stopAtCheckpoint && through === null && entry.k === "checkpoint") {
-              through = entry.through === null || entry.through === undefined ? 0 : Number(entry.through);
-            }
           }
           if (!page.hasMore) return done(stopBelow > 0 ? undefined : through ? String(through) : "null");
           cursor = page.cursor;
@@ -2405,11 +2422,23 @@ class SessionWorker {
         },
       },
       saveCheckpoint: async ({ through, data }) => {
-        await log.append(checkpointEntry(this.fold(await log.read()), {
-          through,
-          data: toBase64(data),
-          lease: { holder: this.holder, epoch: lease.epoch, expiresAt: leaseExpiresAt, pid: lease.pid, host: lease.host, ...(lease.delivery ? { delivery: lease.delivery } : {}) },
-        }));
+        const throughNum = Number(through);
+        const stopped = () => released || failed || this.stopping;
+        const saved = chain.then(async () => {
+          if (stopped() || head === null || typeof through !== "string" || !cursorRule.test(through) || !Number.isSafeInteger(throughNum) || throughNum > Number(head)) return;
+          const current = await log.read();
+          const base = latestCheckpoint(current);
+          if (stopped() || (base && throughNum < base.through) || this.fold(current).head !== head) return;
+          const at = foldSessionLog(current, { now: Date.now(), alive: (l) => this.backend.alive(l), upTo: throughNum });
+          try {
+            await log.append(checkpointEntry(at, { through, a: head, data: toBase64(data), lease: { holder: lease.holder, epoch: lease.epoch, expiresAt: leaseExpiresAt, pid: lease.pid, host: lease.host, ...(lease.delivery ? { delivery: lease.delivery } : {}) } }));
+          } catch (error) {
+            if (isFenced(error)) failed = error;
+            throw error;
+          }
+        });
+        chain = saved.catch(() => {});
+        return saved;
       },
     };
     // The turn running now, which a deadline or a lost lease cancels.
@@ -2724,6 +2753,7 @@ class SessionWorker {
       // once, here or in another process, instead of waiting for the
       // shutdown. The engine stores nothing more; the agent waits for it on
       // close.
+      await harness.settled().catch(() => {});
       await release();
       agent.track(harness.close().catch(() => {}));
       harness = null;
