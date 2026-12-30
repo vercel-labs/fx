@@ -1625,7 +1625,7 @@ test "seeded fuzz web_fetch compressed and unsupported non-success responses" {
         try std.testing.expectEqualStrings(non_success_status_suggestion, err_obj.get("suggestion").?.string);
         const msg = err_obj.get("message").?.string;
         var code_buf: [16]u8 = undefined;
-        const code_str = std.fmt.bufPrint(&code_buf, "{d}", .{code}) catch unreachable;
+        const code_str = std.mem.print(&code_buf, "{d}", .{code}) catch unreachable;
         try std.testing.expect(std.mem.find(u8, msg, code_str) != null);
         if (valid_compress or std.mem.eql(u8, enc, "identity")) {
             try std.testing.expect(details.get("body_preview") != null);
