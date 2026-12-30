@@ -716,10 +716,13 @@ pub fn prepareReadCredential(
     return prepareResolvedCredential(alloc, provider, io_mod.milliTimestamp(), resolution);
 }
 
-fn prepareResolvedCredential(
+/// `prepareCredential` for `resolution`. A null `now_ms` takes the credential
+/// as saved, expired or not, as the input loop does: the worker that sends it
+/// renews it before its first request.
+pub fn prepareResolvedCredential(
     alloc: Allocator,
     provider: model_provider.ProviderId,
-    now_ms: i64,
+    now_ms: ?i64,
     resolution: *credentials.Resolution,
 ) CredentialPreparationError!?credentials.Credential {
     var credential = resolution.credential orelse {
@@ -741,7 +744,7 @@ fn prepareResolvedCredential(
 
     const blocked = (credential.token.len == 0 and !(provider == .configured and credential.source == .configured)) or
         !model_provider.authorizesCredential(provider, credential.source) or
-        credential.needsRefreshAt(now_ms) or
+        (if (now_ms) |now| credential.needsRefreshAt(now) else false) or
         (credential.source == .fx_login and
             (credential.gatewayTeam() == null or
                 !types.validGatewayTeam(credential.gatewayTeam().?))) or
@@ -753,7 +756,7 @@ fn prepareResolvedCredential(
         credential.deinit(alloc);
         return null;
     }
-    if (credentials.sourceRefreshable(credential.source)) {
+    if (now_ms != null and credentials.sourceRefreshable(credential.source)) {
         noteRequestPathCredentialVerified(credential.source);
     }
     return credential;
@@ -771,6 +774,27 @@ pub fn requestedSource(
     }
     if (provider != .gateway) return provider_catalog.find(provider).login_source;
     return if (model_provider.authorizesCredential(provider, preferred)) preferred else null;
+}
+
+test "a sign-in taken as saved counts when expired, and leaves its renewal to the request" {
+    const alloc = std.testing.allocator;
+    for ([_]?i64{ null, 100 }) |now_ms| {
+        invalidateRequestPathCredentialVerification(.google_subscription);
+        var resolution: credentials.Resolution = .{ .credential = .{
+            .token = try alloc.dupe(u8, "expired-token"),
+            .source = .google_subscription,
+            .account_id = try alloc.dupe(u8, "sub-1"),
+            .refresh_after_ms = 50,
+        } };
+        var taken = try prepareResolvedCredential(alloc, .google, now_ms, &resolution);
+        defer if (taken) |*credential| credential.deinit(alloc);
+        try std.testing.expectEqual(now_ms == null, taken != null);
+        // The request path would skip the renewal of one it counts as verified.
+        try std.testing.expect(!requestPathCredentialVerifiedRecently(.google_subscription));
+    }
+    // Every other rule still holds: this one names no account.
+    var nameless: credentials.Resolution = .{ .credential = .{ .token = try alloc.dupe(u8, "token"), .source = .chatgpt_subscription } };
+    try std.testing.expect(try prepareResolvedCredential(alloc, .codex, null, &nameless) == null);
 }
 
 test "requested credential source follows provider authority" {

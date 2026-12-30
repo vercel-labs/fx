@@ -112,8 +112,10 @@ pub const ChildAgent = struct {
     /// Whether this agent holds its own session, opened on its first run in
     /// this process and kept until main's session ends.
     session_attached: bool = false,
-    /// Whether fx looked for monitors saved with this restored subagent.
-    monitors_looked: bool = false,
+    /// When fx next looks for monitors saved with this restored subagent.
+    monitors_look_at_ms: i64 = 0,
+    /// The provider its last own turn was admitted for, also when that failed.
+    asked_provider: @import("../config/model_provider.zig").ProviderId = .gateway,
     /// Last reply in a lazily restored child's saved history. Live turns use
     /// the agent's history; this cache avoids reading disk on every redraw.
     saved_reply_at_ms: i64 = 0,
@@ -1793,6 +1795,7 @@ pub fn Runtime(comptime App: type) type {
             const host = hostOf(app, child) orelse return error.SubagentHostUnavailable;
             var admitted = try host.admitUserTurn(app.alloc, child.id, app_permission_runtime.Runtime(App).livePermissionSnapshot(app, &child.agent).mode);
             defer admitted.deinit(app.alloc);
+            child.asked_provider = admitted.admission.provider;
             var run = try app_agent_runtime.Runtime(App).prepareOwnTurnRun(app, child.id, host.authorityResolver(), admitted.instructions, admitted.admission);
             errdefer run.deinit(app.alloc);
             // A user turn the last run opened and never saw end ends now.
@@ -5203,7 +5206,7 @@ pub fn Runtime(comptime App: type) type {
                     .output = post.text,
                     .dropped = post.dropped,
                     .end = post.end,
-                    .idle = post.idle and !(if (findChild(app, post.child_id)) |child| watches(app, &child.agent) else false),
+                    .idle = post.idle and (!monitor.supported or !(if (findChild(app, post.child_id)) |child| watches(app, &child.agent) else false)),
                 }, limit),
                 .message => subagent_reports.messageText(app.alloc, sender, post.child_id, post.text, limit, post.started_by, post.typed_lines) catch |err| {
                     target.worker.releaseAgentMessage();
@@ -5943,7 +5946,7 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.eventf("host", "child_turn_saved", .{}, "agent={s} work_id={s}", .{ run.child_id, saved_work orelse "none" });
             if (saved_work == null and run.turn_work_id.len > 0) {
                 const host = hostOf(app, hostedOf(app, agent) orelse return) orelse return;
-                if (answersMonitors(finished.turn, watches(app, agent))) |by| host.noteTurnAnswers(run.child_id, by);
+                if (comptime monitor.supported) if (answersMonitors(finished.turn, watches(app, agent))) |by| host.noteTurnAnswers(run.child_id, by);
                 const reply = switch (finished.turn) {
                     .assistant => |value| value.assistant,
                     .interrupted => |value| value.assistant orelse "",

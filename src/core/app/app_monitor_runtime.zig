@@ -9,6 +9,7 @@ const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
+const auth_runtime = @import("../auth/auth_runtime.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const command_contract = @import("../execution/command_contract.zig");
 const command_environment = @import("../execution/command_environment.zig");
@@ -384,7 +385,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// A subagent's own part of a pass, before its monitors are looked at.
-        fn tickSubagent(app: *App, child: anytype) void {
+        fn tickSubagent(app: *App, child: anytype, now_ms: i64) void {
             if (child.agent.monitors.stop_asked.load(.acquire)) {
                 // A start already on its way lands before the stopped turn ends.
                 const ending = child.agent.worker.turnEndsByExplicitCancel(child.agent.worker.activeTurnId());
@@ -392,12 +393,18 @@ pub fn Runtime(comptime App: type) type {
                 stopEvery(app, &child.agent) catch |err| return debug_trace.logf("monitor", "event=stop_every_failed err={t}", .{err});
             }
             // Its parent's session opened again: its monitors start with its parent's.
-            if (child.session_attached or child.monitors_looked or scrollbackHandoffPending(app)) return;
-            child.monitors_looked = true;
+            if (child.session_attached or now_ms < child.monitors_look_at_ms or scrollbackHandoffPending(app)) return;
+            const told = child.monitors_look_at_ms > 0;
+            child.monitors_look_at_ms = std.math.maxInt(i64);
             // A record fx never approved starts nothing, and opening it says so.
             if (!saved.hasRecord(app.alloc, io_mod.homeDir() orelse return, child.id)) return;
-            Agents.visit(app, child, child, Agents.openRestored) catch |err|
+            Agents.visit(app, child, child, Agents.openRestored) catch |err| {
                 debug_trace.logf("monitor", "event=subagent_restore_failed err={t}", .{err});
+                // Tried again, so a sign-in brings them back. Its instance's screen says why, once.
+                child.monitors_look_at_ms = now_ms + 30_000;
+                const why = if (err == error.ProviderFailed) (auth_runtime.StatusSnapshot{ .required_source = auth_runtime.requestedSource(child.asked_provider, null) }).missingHelp(.interactive) else saved.defaultPauseReason(.uncertain);
+                if (!told) writeNotice(app, child.agent.root_instance orelse &app.main_agent, .{ .topic = "monitor", .tone = .warning, .body = why orelse return }, "restore_notice_failed");
+            };
         }
 
         /// Saves records when monitors changed, and posts restart notes and
@@ -411,7 +418,7 @@ pub fn Runtime(comptime App: type) type {
             var running = app.main_agent.monitors.totalCount();
             if (comptime @hasField(App, "child_agents")) {
                 for (app.child_agents.items) |child| {
-                    if (child.agent.role == .subagent) tickSubagent(app, child);
+                    if (child.agent.role == .subagent) tickSubagent(app, child, now_ms);
                     // Without a run nothing says what a subagent may start again.
                     if (child.agent.role == .instance or child.agent.child_run != null) tickInstance(app, &child.agent, now_ms);
                     running += child.agent.monitors.totalCount();

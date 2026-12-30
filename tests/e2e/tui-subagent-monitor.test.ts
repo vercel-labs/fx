@@ -4,7 +4,7 @@
 // The second part is what only a subagent has: a parent that hears of it,
 // stops it, closes it, and limits it.
 import { expect, test } from "bun:test";
-import { existsSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { runFx } from "../evals/eval-helpers";
 import { showSubagent, userMessages } from "./monitor-seat";
@@ -12,7 +12,7 @@ import { SeededRng } from "./net-sandbox/prng";
 import { pidWrittenTo, processAlive } from "./process-alive";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { Profile, type Shell } from "./shell-sessions";
-import { fakeGatewayFinalText, fakeGatewayToolCall, tmuxAvailable } from "./tmux-helpers";
+import { fakeGatewayFinalText, fakeGatewayToolCall, fakeResponsesTitleDefault, TITLE_GENERATION_MARKER, tmuxAvailable } from "./tmux-helpers";
 
 if (process.env.FX_MONITOR_OWN_ONLY !== "1") {
   process.env.FX_MONITOR_SEAT = "subagent";
@@ -360,6 +360,211 @@ tree("past 256 monitors in one fx a start says so and runs nothing, and one that
   expect(run.trace("event=start kind=reminder")).toHaveLength(257);
   await shell.quit();
 }, { ms: 180_000 });
+
+function signInTest(name: string, agents: string[], body: (tree: CodexTree) => Promise<void>, env?: Record<string, string>) {
+  test.skipIf(!tmuxAvailable())(name, async () => {
+    const tree = new CodexTree("codex-monitor", agents, env);
+    try {
+      await body(tree);
+    } finally {
+      await tree.close();
+    }
+  }, TIMEOUT);
+}
+
+/// Subagents on a Codex sign-in whose main, opened again, is on the gateway:
+/// only their own turns need that sign-in. Its server answers a renewal after
+/// `slow` ms, with `refuse` as the HTTP status when set.
+class CodexTree {
+  readonly profile: Profile;
+  readonly base: string;
+  slow = 0;
+  refuse = 0;
+  /// Each renewal's refresh token, and each subagent request's access token, in order.
+  readonly renewals: string[] = [];
+  readonly sent: string[] = [];
+  readonly order: string[] = [];
+  private readonly server: ReturnType<typeof Bun.serve>;
+
+  constructor(label: string, readonly agents: string[], readonly env: Record<string, string> = {}) {
+    this.profile = new Profile(label);
+    this.profile.settings({ experimental: { monitor: true }, tool_placement: { monitor: "always" } });
+    this.server = Bun.serve({ hostname: "127.0.0.1", port: 0, idleTimeout: 60, fetch: (request) => this.answer(request) });
+    this.base = `http://127.0.0.1:${this.server.port}`;
+    this.signIn("token_0", 3_600_000);
+  }
+
+  static jwt(name: string) {
+    const part = (value: object) => Buffer.from(JSON.stringify(value)).toString("base64url");
+    return `${part({ alg: "none" })}.${part({ "https://api.openai.com/auth": { chatgpt_account_id: "acct_1" } })}.${name}`;
+  }
+
+  get loginPath() { return join(this.profile.home, ".fx", "chatgpt-auth.json"); }
+  login() { return JSON.parse(readFileSync(this.loginPath, "utf8")) as { access_token: string; refresh_token: string }; }
+  /// Saves a sign-in whose access token ends in `name` and expires in `ms`.
+  signIn(name: string, ms: number) {
+    writeFileSync(this.loginPath, JSON.stringify({ version: 1, access_token: CodexTree.jwt(name), refresh_token: `${name}_refresh`, expires_at_ms: Date.now() + ms, account_id: "acct_1" }) + "\n", { mode: 0o600 });
+  }
+
+  private async answer(request: Request): Promise<Response> {
+    const path = new URL(request.url).pathname;
+    if (path === "/models") return Response.json({ models: [{ slug: "gpt-5.4-mini", visibility: "list", supported_in_api: true, supported_reasoning_levels: [{ effort: "low" }], additional_speed_tiers: [], input_modalities: ["text"], context_window: 128000 }] });
+    const body = await request.text();
+    if (path === "/token") {
+      this.renewals.push(new URLSearchParams(body).get("refresh_token") ?? JSON.parse(body.startsWith("{") ? body : "{}").refresh_token);
+      this.order.push("renewal");
+      const refuse = this.refuse;
+      await Bun.sleep(this.slow);
+      if (refuse) return new Response("no", { status: refuse });
+      const name = `renewed_${this.renewals.length}`;
+      return Response.json({ access_token: CodexTree.jwt(name), refresh_token: `${name}_refresh`, expires_in: 3600 });
+    }
+    if (body.includes(TITLE_GENERATION_MARKER)) return fakeResponsesTitleDefault();
+    const done = { type: "response.completed", response: { status: "completed", usage: { input_tokens: 4, output_tokens: 2 } } };
+    const send = (...events: object[]) => new Response([...events, done].map((event) => `data: ${JSON.stringify(event)}\n\n`).join(""), { headers: { "content-type": "text/event-stream" } });
+    const say = (delta: string) => send({ type: "response.output_text.delta", delta });
+    const call = (id: string, name: string, args: object) => send(
+      { type: "response.output_item.added", output_index: 0, item: { type: "function_call", call_id: id, name } },
+      { type: "response.function_call_arguments.done", output_index: 0, arguments: JSON.stringify(args) });
+    if (body.includes("GO_MAIN")) {
+      const next = this.agents.find((agent) => !body.includes(`ask_${agent}`));
+      return next ? call(`ask_${next}`, "subagent", { request: { action: "message", agent: next, message: `TASK_${next}`, report: "never" } }) : say("MAIN_ASKED");
+    }
+    this.sent.push(request.headers.get("authorization")!.split(".").at(-1)!);
+    this.order.push("request");
+    if (this.sent.at(-1) === "expired") return new Response("{}", { status: 401 });
+    return body.includes("mon_1") ? say("SUBAGENT_SAID") : call("mon_1", "monitor", { action: "start", every: "1h", command: "cat state 2>/dev/null || echo first", label: "state" });
+  }
+
+  launch(session?: string, env: Record<string, string> = {}): Promise<Shell> {
+    return this.profile.launch({ args: session ? ["-r", session] : [], env: {
+      FX_DISABLE_KEYCHAIN: "1", FX_TRACE_SCOPES: "wiring,monitor,host,auth", FX_TEST_OPENAI_CODEX_RESPONSES_URL: `${this.base}/responses`, FX_TEST_OPENAI_CODEX_MODELS_URL: `${this.base}/models`, FX_TEST_CHATGPT_TOKEN_URL: `${this.base}/token`,
+      ...(session ? { FX_PROVIDER: "gateway" } : { FX_PROVIDER: "codex", FX_MODEL: "gpt-5.4-mini" }), ...this.env, ...env,
+    } });
+  }
+
+  /// Every subagent starts its monitor, then fx quits; the result is main's session.
+  async startAndQuit(): Promise<string> {
+    const shell = await this.launch();
+    await shell.session.sendText("GO_MAIN");
+    await shell.session.waitForText("MAIN_ASKED", 40_000);
+    const folder = join(this.profile.home, ".fx", "monitors");
+    await until(() => existsSync(folder) && readdirSync(folder).filter((name) => name.endsWith(".approvals.json")).length === this.agents.length, "each monitor's record");
+    await until(() => this.sent.length === 2 * this.agents.length, "each subagent's reply");
+    await Bun.sleep(500);
+    const session = shell.current()!;
+    await shell.quit();
+    this.order.length = this.sent.length = this.renewals.length = 0;
+    return session;
+  }
+
+  trace(what: string): string[] {
+    return readFileSync(this.profile.wiring, "utf8").split("\n").filter((line) => line.includes(what));
+  }
+
+  async close() {
+    this.server.stop(true);
+    await this.profile.close(false);
+  }
+}
+
+/// Types for `ms`, one letter at a time, and gives the longest wait until a letter shows.
+async function longestKey(shell: Shell, ms: number): Promise<number> {
+  const end = Date.now() + ms;
+  let typed = "";
+  let longest = 0;
+  while (Date.now() < end) {
+    typed += "abcdefghij"[typed.length % 10];
+    const at = Date.now();
+    await shell.session.sendLiteral(typed.at(-1)!);
+    await shell.session.waitForPane((pane) => pane.split("\n").some((line) => line.startsWith("┃") && line.includes(typed.slice(-20))), 60_000);
+    longest = Math.max(longest, Date.now() - at);
+    await Bun.sleep(40);
+  }
+  await shell.session.sendKeys("C-u");
+  return longest;
+}
+
+for (const agents of [["watcher"], ["watcher", "second"]]) {
+  signInTest(`--resume never waits for the sign-in server of ${agents.length} subagent${agents.length > 1 ? "s" : ""} with monitors`, agents, async (tree) => {
+    const session = await tree.startAndQuit();
+    tree.signIn("expired", -60_000);
+    tree.slow = 6_000;
+    // Off, a wait on the input loop is a wait, as a person has it, and not a test's panic.
+    const shell = await tree.launch(session, { FX_TEST_INPUT_LOOP_NETWORK_GUARD: "0" });
+    expect(await longestKey(shell, 8_000)).toBeLessThan(1_000);
+    expect(tree.trace("event=restored ")).toHaveLength(agents.length);
+    expect(tree.renewals).toEqual([]);
+    await shell.quit();
+  });
+}
+
+signInTest("typing on a subagent's screen never waits for its sign-in server, and its turn renews the sign-in", ["watcher"], async (tree) => {
+  const session = await tree.startAndQuit();
+  const shell = await tree.launch(session, { FX_TEST_INPUT_LOOP_NETWORK_GUARD: "0" });
+  await showSubagent(shell.session);
+  tree.signIn("expired", -60_000);
+  tree.slow = 4_000;
+  await shell.session.sendText("TYPED");
+  expect(await longestKey(shell, 3_000)).toBeLessThan(1_000);
+  await until(() => tree.sent.length === 1, "the turn's request");
+  expect([tree.order, tree.sent]).toEqual([["renewal", "request"], ["renewed_1"]]);
+  await shell.quit();
+});
+
+signInTest("an expired sign-in is renewed once before a restored monitor's first request, and stays saved", ["watcher"], async (tree) => {
+  const session = await tree.startAndQuit();
+  tree.signIn("expired", -60_000);
+  let shell = await tree.launch(session);
+  await until(() => tree.trace("event=restored ").length === 1, "the restored monitor");
+  expect(tree.order).toEqual([]);
+  writeFileSync(join(tree.profile.workspace, "state"), "second");
+  await until(() => tree.sent.length === 1, "the event's request");
+  expect([tree.order, tree.renewals, tree.sent]).toEqual([["renewal", "request"], ["expired_refresh"], ["renewed_1"]]);
+  expect(tree.login()).toMatchObject({ access_token: CodexTree.jwt("renewed_1"), refresh_token: "renewed_1_refresh" });
+  await Bun.sleep(500);
+  await shell.quit();
+  // The next fx sends the renewed one and asks for no other.
+  shell = await tree.launch(session);
+  await until(() => tree.trace("event=restored ").length === 2, "the monitor of the next fx");
+  writeFileSync(join(tree.profile.workspace, "state"), "third");
+  await until(() => tree.sent.length === 2, "the next event's request");
+  expect([tree.renewals.length, tree.sent[1]]).toEqual([1, "renewed_1"]);
+  await shell.quit();
+}, { FX_TEST_MONITOR_EVERY_MS: "1000", FX_TEST_MONITOR_GAP_MS: "100" });
+
+signInTest("a sign-in the server does not renew is kept, main's screen asks, and Retry renews it", ["watcher"], async (tree) => {
+  const session = await tree.startAndQuit();
+  tree.signIn("expired", -60_000);
+  tree.refuse = 500;
+  const shell = await tree.launch(session);
+  await until(() => tree.trace("event=restored ").length === 1, "the restored monitor");
+  writeFileSync(join(tree.profile.workspace, "state"), "second");
+  // Main's screen asks, as for its own turn. No answer of the server costs the saved sign-in.
+  await shell.session.waitForText("Sign-in expired. What should fx do?", 30_000);
+  expect(tree.login()).toMatchObject({ access_token: CodexTree.jwt("expired"), refresh_token: "expired_refresh" });
+  tree.refuse = 0;
+  await shell.session.sendLiteral("1");
+  await until(() => tree.sent.at(-1)?.startsWith("renewed") ?? false, "a request with the renewed sign-in");
+  expect(tree.login().refresh_token).toMatch(/^renewed_\d+_refresh$/);
+  await shell.quit();
+}, { FX_TEST_MONITOR_EVERY_MS: "1000", FX_TEST_MONITOR_GAP_MS: "100" });
+
+signInTest("without its sign-in a subagent's monitors are paused in sight, and start again once it is back", ["watcher"], async (tree) => {
+  const session = await tree.startAndQuit();
+  const saved = readFileSync(tree.loginPath);
+  rmSync(tree.loginPath);
+  const shell = await tree.launch(session);
+  await shell.session.waitForPane((pane) => pane.replace(/\s+/g, " ").includes("monitor: Codex needs a subscription login. Run /login, open Connections, then choose Codex subscription."), 20_000);
+  expect(tree.trace("event=restored ")).toHaveLength(0);
+  writeFileSync(tree.loginPath, saved, { mode: 0o600 });
+  await until(() => tree.trace("event=restored ").length === 1, "the monitor to start again", 45_000);
+  // It says so once, however often fx tries.
+  expect((await shell.session.capturePane()).split("needs a subscription login").length - 1).toBe(1);
+  await showSubagent(shell.session);
+  await shell.session.waitForText("restored 1 saved monitor", 10_000);
+  await shell.quit();
+});
 
 test("a subagent of fx ask has no monitors, as fx ask has none", async () => {
   const run = new Tree("ask-tree", { main: { TREE_MAIN: [ask("watcher", "WATCH_TASK"), says("MAIN_ASKED")] }, subagents: WATCHING.subagents });
