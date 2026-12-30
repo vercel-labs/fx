@@ -129,7 +129,7 @@ test "a browser catalog answer that quotes a secret goes back wiped, a refusal t
         QuotingHost.status = status;
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var result = try fetchWith(QuotingHost.call, scan.allocator(), .{
-            .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null),
+            .access = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", null, null),
             .endpoint = builtin_gateway.models_path,
         });
         switch (result) {

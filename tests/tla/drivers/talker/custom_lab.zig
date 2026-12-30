@@ -53,8 +53,6 @@ const max_requests = 8;
 const key = "local-key";
 const team = "team-a";
 
-const LabError = error{ LabFailed, OutOfMemory };
-
 /// One Talker request the server read, with the input its message names.
 const Request = struct {
     input: u64,

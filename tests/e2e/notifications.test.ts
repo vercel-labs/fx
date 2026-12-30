@@ -807,10 +807,10 @@ test.skipIf(!tmuxAvailable())(
       // Only the person can answer the approval now.
       const announced = await waitForTraceText(trace, (value) => traceLines(value, "sound play kind=attention_required").length >= 1);
       expect(traceLines(announced, "sound play kind=attention_required")).toHaveLength(1);
-      expect(await session.capturePane()).toContain("Waiting on 1 subagent");
+      expect(await session.capturePane()).toContain("Subagent worker needs permission");
     }, {
       permissionMode: "auto",
-      gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
+      settings: { permission: { bash: { "curl *": "ask" } } },
     });
   },
   TIMEOUT * 4,
@@ -843,7 +843,7 @@ test.skipIf(!tmuxAvailable())(
       expect(attention(final)).toBe(2);
     }, {
       permissionMode: "auto",
-      gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
+      settings: { permission: { bash: { "curl *": "ask" } } },
     });
   },
   TIMEOUT * 4,
@@ -887,7 +887,7 @@ test.skipIf(!tmuxAvailable())(
       expect(traceLines(final, "sound play kind=attention_required")).toEqual([]);
     }, {
       permissionMode: "auto",
-      gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
+      settings: { permission: { bash: { "curl *": "ask" } } },
     });
   },
   TIMEOUT * 4,

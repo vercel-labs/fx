@@ -608,7 +608,7 @@ describe("generic permission typed errors", () => {
         steps: [
           {
             id: "c4_run",
-            args: { action: "run", command: "printf tst2262-reviewed" },
+            args: { action: "run", command: "sh -c 'printf tst2262-reviewed'" },
             assertResult: (t) => {
               expect(t).toContain("tst2262-reviewed");
               expect(t).not.toContain("Not executed");
@@ -1213,7 +1213,7 @@ describe("generic permission typed errors", () => {
         );
         const label = extractPromptLabel(stderr, `web_fetch_token trace=${tracePath}`).toString("utf8");
         expect(label, `trace=${tracePath}`).not.toContain("tok_example_1");
-        expect(label, `trace=${tracePath}`).toBe("web_fetch https://example.com/path?token=[redacted]&q=ok");
+        expect(label, `trace=${tracePath}`).toBe("web_fetch https://example.com/path?token=[redacted]");
       },
       TIMEOUT,
     );

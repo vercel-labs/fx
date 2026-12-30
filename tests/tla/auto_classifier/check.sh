@@ -16,7 +16,7 @@ CDPATH='' cd -- "$(dirname -- "$0")/."
 tlc_verdicts "$@" <<'VERDICTS'
 ReviewWait review-wait-v4 -
 ReviewWait review-wait-v4-mutant-prompts-unavail V4NeverAsksOnAutoReview
-ReviewWait review-wait-v4-mutant-prompts-control V4ControlFileAlwaysHeld
+ReviewWait review-wait-v4-mutant-prompts-control V4ControlFileNeverAsks
 ReviewWait review-wait-v4-mutant-runs-timeout V4RunsOnlyApproved
 ReviewWait review-wait-v4-mutant-retry-permanent V4NoRetryAfterPermanent
 AutoReviewV4Trust auto-review-v4-trust -

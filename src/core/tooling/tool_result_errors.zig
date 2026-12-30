@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_reader = @import("../shared/url_reader.zig");
@@ -36,10 +37,8 @@ const ExecutionFailure = struct {
 pub const TerminalActionFieldConflict = [2][]const u8;
 
 pub const TerminalActionFieldCorrection = struct {
-    action: []const u8,
     invalid_fields: []const []const u8,
     missing_fields: []const []const u8,
-    allowed_fields: []const []const u8,
     conflicts: []const TerminalActionFieldConflict,
 };
 
@@ -48,23 +47,6 @@ const TerminalActionFieldCorrectionView = struct {
 };
 
 const terminal_action_field_error_code = "invalid_action_fields";
-
-pub fn terminalActionFieldCorrectionJson(
-    alloc: Allocator,
-    correction: TerminalActionFieldCorrection,
-) Allocator.Error![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    std.json.Stringify.value(.{ .@"error" = .{
-        .code = terminal_action_field_error_code,
-        .action = correction.action,
-        .invalid_fields = correction.invalid_fields,
-        .missing_fields = correction.missing_fields,
-        .allowed_fields = correction.allowed_fields,
-        .conflicts = correction.conflicts,
-    } }, .{}, &out.writer) catch return error.OutOfMemory;
-    return try out.toOwnedSlice();
-}
 
 /// Code of the shell failure for a terminal that ended with the fx process
 /// that started it. Such terminals are never reattached.
@@ -173,7 +155,7 @@ const adapter_semantic_failure_prefixes = [_][]const u8{
 pub fn toolPermissionDeniedJson(alloc: Allocator, tool_name: []const u8, reason: types.ToolPermissionDenialReason) Allocator.Error![]u8 {
     switch (reason) {
         .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => {},
-        .review_caution, .review_evidence_incomplete, .review_unavailable, .control_file => unreachable,
+        .review_caution, .review_evidence_incomplete, .review_unavailable => unreachable,
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -197,7 +179,7 @@ pub fn toolReviewHeldJson(
     review_cause: ?auto_classifier.InvalidReason,
 ) Allocator.Error![]u8 {
     switch (reason) {
-        .review_caution, .review_evidence_incomplete, .review_unavailable, .control_file => {},
+        .review_caution, .review_evidence_incomplete, .review_unavailable => {},
         .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => unreachable,
     }
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -252,7 +234,7 @@ pub fn permissionDenialText(
     review_cause: ?auto_classifier.InvalidReason,
 ) Allocator.Error![]const u8 {
     const held = switch (reason) {
-        .review_caution, .review_evidence_incomplete, .review_unavailable, .control_file => true,
+        .review_caution, .review_evidence_incomplete, .review_unavailable => true,
         .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => false,
     };
     const message = if (held) heldMessage(tool_name, reason, review_cause) else permissionDeniedMessage(tool_name, reason);
@@ -317,12 +299,10 @@ fn heldSuggestion(
         .transport_call_failed,
         .reviewer_unconfigured,
         .transport_unconfigured,
-        .routing_restricted,
         .invalid_context,
         .construction_failed,
         .provider_context_missing,
         .provider_failed,
-        .override_context_missing,
         .override_failed,
         => "The action did not run because safety review was unavailable for a reason waiting will not fix. Do not retry unchanged; explain the blocker or continue with a different safe action.",
     };
@@ -337,7 +317,6 @@ fn permissionDeniedMessage(tool_name: []const u8, reason: types.ToolPermissionDe
         .review_caution => "Action held after safety review",
         .review_evidence_incomplete => "Safety review evidence incomplete; action held",
         .review_unavailable => "Safety reviewer unavailable; action held",
-        .control_file => "only you can change this file",
         .policy_denied => if (is_network_tool(tool_name))
             "Network or browser access was denied by configured policy"
         else
@@ -364,7 +343,6 @@ fn permissionDeniedSuggestion(
         .review_caution => "The action did not run. Use the review advice to choose a materially different safe action, or explain why no safe path remains.",
         .review_evidence_incomplete => "The action did not run because safety review could not inspect the complete exact action. Do not retry unchanged; reduce the action or supporting evidence to fit the review limits, or choose a materially different fully inspectable action.",
         .review_unavailable => "The action did not run because safety review was unavailable. Wait, then try the same action again.",
-        .control_file => "The action did not run because only you can change this file.",
         .policy_denied => "The tool did not run. Do not retry unchanged; explain the configured policy blocker or use an allowed alternative.",
         .permission_required => "The tool did not run. Noninteractive mode cannot show an approval prompt. Rerun interactively to approve, or configure a narrow permission rule before retrying.",
     };
@@ -409,7 +387,7 @@ pub fn toolPermissionDenialReason(output: []const u8) ?types.ToolPermissionDenia
         reason_value,
     ) orelse return null;
     const review_reason = switch (reason) {
-        .review_caution, .review_evidence_incomplete, .review_unavailable, .control_file => true,
+        .review_caution, .review_evidence_incomplete, .review_unavailable => true,
         .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => false,
     };
     if (review_held != review_reason) return null;
@@ -417,8 +395,8 @@ pub fn toolPermissionDenialReason(output: []const u8) ?types.ToolPermissionDenia
 }
 
 pub fn toolReviewHeldField(alloc: Allocator, output: []const u8, comptime field: []const u8) ?[]u8 {
-    var p = std.json.parseFromSlice(struct { @"error": ?struct { type: []const u8 = "", advice: []const u8 = "", target: []const u8 = "" } = null }, alloc, output, .{ .ignore_unknown_fields = true }) catch return null;
-    defer p.deinit();
+    const p = std.json.parseFromSlice(struct { @"error": ?struct { type: []const u8 = "", advice: []const u8 = "", target: []const u8 = "" } = null }, alloc, output, .{ .ignore_unknown_fields = true }) catch return null;
+    defer mem_utils.deinitParsed(p);
     return if (p.value.@"error") |e| (if (std.mem.eql(u8, e.type, "tool_review_held") and @field(e, field).len > 0) alloc.dupe(u8, @field(e, field)) catch null else null) else null;
 }
 pub fn toolExecutionFailureJson(alloc: Allocator, failure: ExecutionFailure) Allocator.Error![]u8 {
@@ -771,12 +749,10 @@ test "non-retryable unavailable review causes do not advise waiting and retrying
         .transport_call_failed,
         .reviewer_unconfigured,
         .transport_unconfigured,
-        .routing_restricted,
         .invalid_context,
         .construction_failed,
         .provider_context_missing,
         .provider_failed,
-        .override_context_missing,
         .override_failed,
     };
     for (non_retryable) |cause| {
@@ -1227,20 +1203,19 @@ test "auto_review tool_result_errors suggestion table" {
         .{ .reason = .review_unavailable, .cause = .completion_text },
         .{ .reason = .review_unavailable, .cause = .arguments_json },
         .{ .reason = .review_evidence_incomplete },
-        .{ .reason = .control_file, .advice = "only you can change this file" },
     };
     for (cases) |c| {
         const text = try permissionDenialText(alloc, "shell", c.reason, c.advice, c.cause);
         defer alloc.free(text);
         try std.testing.expect(std.mem.find(u8, text, needle) != null);
     }
-    const j = try toolReviewHeldJsonWithTarget(alloc, "write_file", .control_file, "only you can change this file", "~/.fx/settings.json", null);
+    const j = try toolReviewHeldJsonWithTarget(alloc, "write_file", .review_caution, "not requested", "~/.fx/settings.json", null);
     defer alloc.free(j);
     const tgt = toolReviewHeldField(alloc, j, "target") orelse return error.TestExpectedEqual;
     defer alloc.free(tgt);
     const adv = toolReviewHeldField(alloc, j, "advice") orelse return error.TestExpectedEqual;
     defer alloc.free(adv);
     try std.testing.expectEqualStrings("~/.fx/settings.json", tgt);
-    try std.testing.expectEqualStrings("only you can change this file", adv);
+    try std.testing.expectEqualStrings("not requested", adv);
     try std.testing.expect(isToolReviewHeldOutput(j));
 }

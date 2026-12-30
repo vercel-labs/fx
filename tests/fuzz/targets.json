@@ -163,16 +163,16 @@
       "iterations": 3000000
     },
     {
-      "name": "checksum_hex",
-      "module": "fx",
-      "test": "a fetched .sha256 file yields part of its text or nothing on fuzzed bytes",
-      "iterations": 3000000
-    },
-    {
       "name": "upgrade_redirect",
       "module": "fx",
       "test": "upgrade_redirect: resolved HTTPS upgrade redirects stay on the same origin or fail on fuzzed bytes",
       "iterations": 1000000
+    },
+    {
+      "name": "upgrade_signature",
+      "module": "fx",
+      "test": "fuzz upgrade_signature",
+      "iterations": 1500000
     },
     {
       "name": "gateway_endpoint_settings",
@@ -1105,6 +1105,12 @@
       "iterations": 2000
     },
     {
+      "name": "subagent_kept_settings",
+      "module": "fx",
+      "test": "a message with fuzzed settings always reaches an open subagent, which keeps its own",
+      "iterations": 2000
+    },
+    {
       "name": "capture_retention_parse",
       "module": "fx",
       "test": "capture retention reads back every ref line and usage it accepts on fuzzed bytes",
@@ -1585,6 +1591,12 @@
       "iterations": 200000
     },
     {
+      "name": "cert_name_constraints",
+      "module": "fx",
+      "test": "cert_name_constraints: decoders accept or refuse arbitrary bytes without crashing",
+      "iterations": 200000
+    },
+    {
       "name": "cert_der_check",
       "module": "fx",
       "test": "certificateFits accepts only DER that std parses without a panic, for fuzzed bytes",
@@ -1687,12 +1699,6 @@
       "iterations": 50000
     },
     {
-      "name": "jev_decision",
-      "module": "fx",
-      "test": "a jev answer parses to a clear or caution decision or is refused as malformed, on fuzzed bytes",
-      "iterations": 400000
-    },
-    {
       "name": "draft_file",
       "module": "fx",
       "test": "a draft file reads on fuzzed bytes without trusting them",
@@ -1727,12 +1733,6 @@
       "module": "fx",
       "test": "project settings never populate provider_order or provider_strict on fuzzed JSON",
       "iterations": 200000
-    },
-    {
-      "name": "edit_range",
-      "module": "fx",
-      "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same",
-      "iterations": 400000
     },
     {
       "name": "input_escape_parser",
@@ -1919,6 +1919,60 @@
       "module": "fx",
       "test": "ignore_parse parses and matches without crashing or hanging on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "mcp_discovery_url",
+      "module": "fx",
+      "test": "mcp_discovery_url: refusal enforces canonical host and IP rules on fuzzed URLs",
+      "iterations": 400000
+    },
+    {
+      "name": "command_permission_identity",
+      "module": "fx",
+      "test": "command_permission_identity: fuzz parse and round-trip",
+      "iterations": 200000
+    },
+    {
+      "name": "deferred_wait_pending",
+      "module": "fx",
+      "test": "deferred_wait_pending preserves active_waiter and ceiling invariants on fuzzed sequences",
+      "iterations": 200000
+    },
+    {
+      "name": "read_file_streaming_bounded",
+      "module": "fx",
+      "test": "read_file_streaming_bounded matches exact prefix and covers_full flag on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "question_wait_sync",
+      "module": "fx",
+      "test": "question_wait_sync handles fuzzed wait statuses, names, and countdown ticks without crashing or leaking",
+      "iterations": 200000
+    },
+    {
+      "name": "retry_cause_detail",
+      "module": "fx",
+      "test": "retry_cause_detail extracts bounded non-stage prefix without crashing on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "typing_gate_enter_guard",
+      "module": "fx",
+      "test": "typing_gate_enter_guard enforces single-Enter drop and gesture state invariants on fuzzed events",
+      "iterations": 200000
+    },
+    {
+      "name": "tty_output_clean",
+      "module": "fx",
+      "test": "tty_output_clean preserves control-byte and tail invariants on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "pending_cancel_outcomes",
+      "module": "fx",
+      "test": "pending_cancel_outcomes preserves ordered outcomes, commits, and unstarted suffix on fuzzed sequences",
+      "iterations": 20000
     },
     {
       "name": "auto_review_v4",

@@ -15,7 +15,6 @@ import {
   functionCallReply,
   isPermissionReviewRequest,
   pendingCallSteps,
-  SKIP_THOUGHT_STEP,
   textReply,
   unsignedFunctionCallError,
   unsignedFunctionCallResponse,
@@ -1580,7 +1579,7 @@ test("a Google plan without gemini-helium gets an error that names a model it ha
   expect(result.stderr).toContain("The model gemini-helium is not available on this Google account (HTTP 404). Use gemini-4-hydrogen instead: type /model gemini-4-hydrogen,");
 }, TIMEOUT);
 
-test("auto-mode safety review on the Google plan route asks gemini-4-hydrogen with the skip thought step", async () => {
+test("auto-mode safety review on the Google plan route asks gemini-4-hydrogen without a synthetic pending function call", async () => {
   const home = createIsolatedTestHome("fx-google-plan-review-");
   cleanups.push(() => cleanupIsolatedTestHome(home));
   const google = startFakeGoogleOAuth({ email: "review@example.com", sub: "sub-review-1" });
@@ -1662,8 +1661,9 @@ test("auto-mode safety review on the Google plan route asks gemini-4-hydrogen wi
   expect(review.authorization?.startsWith("Bearer ")).toBe(true);
   expect(review.body.model).toBe("gemini-4-hydrogen");
   const { before, call } = pendingCallSteps(review.body);
-  expect(before).toEqual(SKIP_THOUGHT_STEP);
-  expect(call?.name).toBe("shell");
+  expect(before).toBeUndefined();
+  expect(call).toBeUndefined();
+  expect(JSON.stringify(review.body)).not.toContain("skip_thought_signature_validator");
 }, TIMEOUT);
 
 test("after the safety review hits the plan's monthly allowance, fx sends Google no request of its own", async () => {
@@ -2240,6 +2240,8 @@ for (const { close, draft, image: withImage } of [
       await session.sendLiteralText(draft);
       await session.waitForPane((value) => composerRow(value).includes(draft) && (!withImage || value.includes("[Image 1]")), TIMEOUT);
       releaseChild();
+      await session.waitForPane((value) => value.includes("payer asks"), TIMEOUT);
+      await session.sendKeys("C-x");
 
       const card = await session.waitForPane((value) => value.includes("Use a Gemini API key"), TIMEOUT);
       // The option's description wraps, so join its rows before reading it.
@@ -2300,7 +2302,7 @@ function agentListRows(paneEscapes: string): Array<{ name: string; selected: boo
 
 // Shows main again through the agent list: Ctrl+X opens it, each Up shows
 // the row above, and Enter keeps main, whose row comes first.
-async function showMainFromAgentList(session: TmuxSession) {
+async function showMainFromAgentList(session: TmuxSession, cardOpen = false) {
   await session.sendKeys("C-x");
   await session.waitForPane((value) => value.includes("enter switch"), TIMEOUT);
   const deadline = Date.now() + TIMEOUT;
@@ -2315,7 +2317,18 @@ async function showMainFromAgentList(session: TmuxSession) {
     while (JSON.stringify(agentListRows(await session.capturePaneEscapes())) === before && Date.now() < deadline) await Bun.sleep(25);
   }
   await session.sendKeys("Enter");
-  await session.waitForPane((value) => !value.includes("enter switch") && /main · ctrl\+x\s*$/m.test(value), TIMEOUT);
+  await session.waitForPane(
+    (value) =>
+      !value.includes("enter switch") &&
+      (cardOpen
+        ? // The card's hint row replaces the status row, so the agent label
+          // is hidden while the card waits on main.
+          value.includes("What should fx do?") &&
+          value.includes("Open reviewer's screen") &&
+          /reviewer asks\s*$/m.test(value)
+        : /main · ctrl\+x\s*$/m.test(value)),
+    TIMEOUT,
+  );
 }
 
 // A second subagent's card covers a subagent's Gemini key field that still
@@ -2415,6 +2428,8 @@ for (const choice of ["Open reviewer's screen", "Change model"] as const) {
       await session.waitForPane((value) => composerRow(value) === `┃ ${draft}`, TIMEOUT);
 
       releasePayer();
+      await session.waitForPane((value) => value.includes("payer asks"), TIMEOUT);
+      await session.sendKeys("C-x");
       const payerCard = await session.waitForPane((value) => value.includes("Use a Gemini API key"), TIMEOUT);
       await session.sendKeys(payerCard.match(/(\d)\) Use a Gemini API key/)?.[1] ?? "1");
       await session.waitForPane((value) => /^┃ \/provider google api-key\s*$/m.test(value) && value.includes("enter save"), TIMEOUT);
@@ -2422,11 +2437,13 @@ for (const choice of ["Open reviewer's screen", "Change model"] as const) {
       await session.waitForPane((value) => value.includes("•".repeat(key.length)), TIMEOUT);
 
       releaseReviewer();
+      await session.waitForPane((value) => value.includes("reviewer asks"), TIMEOUT);
+      await session.sendKeys("C-x");
       const reviewerCard = await session.waitForPane(
         (value) => value.includes("Open reviewer's screen") && value.includes("Change model"),
         TIMEOUT,
       );
-      const digit = reviewerCard.match(choice === "Change model" ? /(\d) Change model/ : /(\d) Open reviewer's screen/)?.[1];
+      const digit = reviewerCard.match(choice === "Change model" ? /(\d)\) Change model/ : /(\d)\) Open reviewer's screen/)?.[1];
       expect(digit).toBeDefined();
       await session.sendKeys(digit!);
 
@@ -2443,14 +2460,16 @@ for (const choice of ["Open reviewer's screen", "Change model"] as const) {
         expect(reviewerPane).not.toContain("enter save");
         await session.sendKeys("BSpace");
         await session.waitForPane((value) => composerRow(value) === "┃", TIMEOUT);
-        await showMainFromAgentList(session);
+        await showMainFromAgentList(session, false);
       } else {
         await session.waitForPane((value) => /^┃ \/model\s*$/m.test(value), TIMEOUT);
         expect(traceText()).toContain("auth picker closed reason=card_model_picker stage=api_key");
         await session.sendKeys("Escape");
       }
-      // Main's turn still waits on reviewer, so its card comes back over the
-      // draft; Esc on it ends the turn and shows the draft.
+      // Main's turn still waits on reviewer, held behind the restored draft
+      // until Ctrl+X pulls it up; Esc ends the turn and keeps the draft.
+      await session.waitForPane((value) => value.includes("reviewer asks") || value.includes("Open reviewer's screen"), TIMEOUT);
+      if (!(await session.capturePane()).includes("Open reviewer's screen")) await session.sendKeys("C-x");
       await session.waitForPane((value) => value.includes("Open reviewer's screen"), TIMEOUT);
       await session.sendKeys("Escape");
       const after = await session.waitForPane(

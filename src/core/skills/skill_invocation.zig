@@ -1252,16 +1252,10 @@ pub fn freeExecuteResult(alloc: Allocator, result: ExecuteResult) void {
 }
 
 fn loadVisibleSkillsForContext(alloc: Allocator, workspace_root: []const u8, skills_dir: []const u8) !skill_runtime.SkillDiscovery {
-    if (io_mod.homeDir() orelse homeFromSkillsDir(skills_dir)) |home| {
+    if (io_mod.homeDir() orelse skill_runtime.homeFromSkillsDir(skills_dir)) |home| {
         return skill_runtime.loadVisibleSkills(alloc, workspace_root, home, skills_dir, test_root_policy);
     }
     return skill_runtime.loadVisibleSkills(alloc, workspace_root, null, skills_dir, test_root_policy);
-}
-
-fn homeFromSkillsDir(skills_dir: []const u8) ?[]const u8 {
-    const suffix = "/.fx/skills";
-    if (!std.mem.endsWith(u8, skills_dir, suffix)) return null;
-    return skills_dir[0 .. skills_dir.len - suffix.len];
 }
 
 const SkillResourceRead = struct {
@@ -1596,7 +1590,6 @@ fn createSkillSymlinkOrSkip(
     link_path: []const u8,
     is_directory: bool,
 ) !void {
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     dir.symLink(std.testing.io, target_path, link_path, .{ .is_directory = is_directory }) catch |err| {
         if (err == error.AccessDenied or std.mem.eql(u8, @errorName(err), "Permission" ++ "Denied")) {
             return error.SkipZigTest;

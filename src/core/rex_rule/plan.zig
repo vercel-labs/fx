@@ -48,7 +48,7 @@ pub const Skip = enum {
     user_removed,
 };
 
-pub const Step = union(enum) { skip: Skip, add, remove };
+const Step = union(enum) { skip: Skip, add, remove };
 
 const fx_rule_key = "resume.trust.fx";
 const fx_path_rule_key = "resume.trust.fx_path";

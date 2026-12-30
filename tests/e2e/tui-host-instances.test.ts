@@ -1796,7 +1796,9 @@ describe.skipIf(!tmuxAvailable())("TUI host instances", () => {
           await session.sendText("OWED_MAIN start alpha");
           await session.waitForText("OWED_MAIN_DONE", 30_000);
           const card = await session.waitForPane(
-            (pane) => pane.includes("alpha: The provider rejected this request") && pane.includes("Stop alpha"),
+            (pane) =>
+              pane.includes("The provider rejected this request. What should fx do?") &&
+              pane.includes("Stop alpha"),
             30_000,
           );
           if (stopped) {
@@ -2849,7 +2851,16 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         // names its call.
         const fresh = classifierRequests.slice(reviewed);
         expect(fresh).toHaveLength(1);
-        expect(fresh[0]!.body).toMatch(/target_tool_call_id: [\\"]+then_1/);
+        const prompt = (JSON.parse(fresh[0]!.body) as {
+          prompt?: Array<{ role?: string; content?: string | Array<{ type?: string; text?: string }> }>;
+        }).prompt ?? [];
+        const user = prompt.find((m) => m.role === "user");
+        const raw = typeof user?.content === "string"
+          ? user.content
+          : (user?.content ?? []).filter((p) => p.type === "text").map((p) => p.text ?? "").join("");
+        const payload = JSON.parse(raw) as { action: { tool: string; cmd: string } };
+        expect(payload.action.tool).toBe("shell");
+        expect(payload.action.cmd).toBe(other);
       });
     },
     TIMEOUT,
@@ -3003,7 +3014,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       const finished = new Set<string>();
       const gates = { child: held(), childTask: "2" };
-      await withHost(sameTurn(grantRuns(finished, true), { ...gates, typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      // Keep alpha's incidental GRANT_READY_1 report (queued while BEFORE runs) from yielding call_1 mid-setup under the 1 s mail-yield grace.
+      await withHost(sameTurn(grantRuns(finished, true), { ...gates, typed: true }), { env: { FX_PERMISSION_MODE: "ask", FX_TEST_STEER_YIELD_GRACE_MS: "600000" } }, async ({ home, workspace, session }) => {
         useMcpFixture(home);
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 BEFORE[alpha] MCPCALL[]");
@@ -3039,7 +3051,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const finished = new Set<string>();
       const gates = { later: held() };
       const child = held();
-      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      // Keep alpha's incidental GRANT_READY_1 report (queued while main waits on gates.later) from yielding call_1 mid-reset under the 1 s mail-yield grace.
+      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask", FX_TEST_STEER_YIELD_GRACE_MS: "600000" } }, async ({ home, workspace, session }) => {
         useMcpFixture(home);
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 LATER[alpha] MCPCALL[]");
@@ -3068,6 +3081,118 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 1 });
         expect(readFileSync(join(workspace, "mcp-exit-2.txt"), "utf8").trim()).toBe("exit=0");
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/permissions reset while main's command runs still asks for its later fx mcp call after a subagent report yields it, and main's next command's call asks too",
+    async () => {
+      const finished = new Set<string>();
+      const child = held();
+      const reportGate = held();
+      let holdReached = false;
+      const base = grantRuns(finished, true);
+      const trace = join(tmpdir(), `fx-yield-reset-${process.pid}-${Date.now()}.log`);
+      const traceCount = (needle: string) => (existsSync(trace) ? readFileSync(trace, "utf8").split(needle).length - 1 : 0);
+      const respond = async (body: string): Promise<Response> => {
+        const texts = userTexts(body);
+        const joined = texts.join("\n");
+        const latest = texts.at(-1) ?? "";
+        if (!joined.includes("GRANT_1 ") && latest.includes("HOLD_REPORT")) {
+          holdReached = true;
+          await reportGate.promise;
+          return text("hold_done", "HOLD_REPORT_DONE");
+        }
+        if (joined.includes("GRANT_TASK_1 ") && resultsSince(body, /GRANT_TASK_1 /) === 0) await child.promise;
+        const turn = typedTurn(body);
+        if (turn?.text.startsWith("GRANT_2 ")) {
+          if (turn.results === 0) return call("hold_1", "subagent", { request: { action: "message", agent: "alpha", message: "HOLD_REPORT" } });
+          if (turn.results === 1) return shellRun("call_1", mcpCallCommand(1, true));
+          if (turn.results === 2) return shellRun("then_1", mcpCallCommand(2, false));
+          return text("done_1", "GRANT_DONE_1");
+        }
+        if (reportTurn(body)) return text("ready_ack", "READY_REPORT_ACK");
+        return base(body);
+      };
+      try {
+        await withHost(
+          respond,
+          { env: { FX_PERMISSION_MODE: "ask", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "worker,shell,mcp-call,permission,managed-execution,workspace" } },
+          async ({ home, workspace, session }) => {
+            useMcpFixture(home);
+            const completedExits = () => [1, 2].filter((n) => exitOf(workspace, n) !== "").length;
+            await session.waitForComposer(15_000);
+            // Drain alpha's GRANT_READY_1 report before the test turn so no mail
+            // is queued while /permissions reset runs, even on a slow runner.
+            await session.sendText("GRANT_1 SUB[alpha] MCP[]");
+            await session.waitForReplyAndTurnEnd("READY_REPORT_ACK", 30_000);
+            await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", "GRANT_TASK_1 MCP[]");
+            await showNamedAgent(session, "main");
+            child.release();
+            await session.waitForText("Subagent alpha needs permission", 45_000);
+            await session.sendKeys("2");
+            await waitUntil("the subagent's two calls", () => finished.has("1"), 45_000, session);
+            await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));
+            // Start a second turn that parks alpha on HOLD_REPORT and runs call_1
+            // with the default 1 s mail-yield grace.
+            await session.waitForComposer(15_000);
+            await session.sendText("GRANT_2 run");
+            await allowOnce(session, await waitShows(session, "main's first command prompt", (pane) => pane.includes(COMMAND_APPROVAL_PROMPT) && !pane.includes("Subagent"), 45_000));
+            await waitUntil("alpha's held report request", () => holdReached, 30_000, session);
+            expect(traceCount("mail=report")).toBe(1);
+            const grants = await resetSessionGrants(session);
+            expect(grants.before).toMatch(/Session grants +1$/);
+            expect(grants.after).toMatch(/Session grants +none$/);
+            expect(traceCount("mail=report")).toBe(1);
+            expect(traceHas(trace, "yielded for steering")).toBe(false);
+            // Release alpha's report now that the reset is finished; call_1 yields
+            // after the default grace and command 2's prompt opens first.
+            reportGate.release();
+            const cmd2Pane = await waitShows(
+              session,
+              "the yielded command and main's second command prompt",
+              (pane) =>
+                pane.includes("Still running sleep, fx mcp call, echo") &&
+                pane.includes(COMMAND_APPROVAL_PROMPT) &&
+                pane.includes("mcp-out-2.txt") &&
+                !pane.includes("Subagent"),
+              45_000,
+            );
+            expect(traceCount("mail=report")).toBe(2);
+            expect(completedExits()).toBe(0);
+            // Let yielded call_1's fx mcp call hit the bridge while command 2's
+            // prompt is open: neither call may run without an approval.
+            writeFileSync(join(workspace, "go"), "");
+            await waitUntil("the yielded command's call reaching the bridge", () => traceCount("workspace.mcp_clone") >= 1, 30_000, session);
+            expect(completedExits()).toBe(0);
+            expect(approvalOpen(await session.capturePane())).toBe(true);
+            await allowOnce(session, cmd2Pane);
+            // Back-to-back MCP prompts render identically on screen, so advance
+            // past each one by waiting for its exit file rather than prompt text.
+            let mcpAsked = 0;
+            for (const expectedAfter of [1, 2]) {
+              await waitShows(
+                session,
+                `MCP prompt ${expectedAfter}`,
+                (pane) => pane.includes(MCP_PROMPT) && !pane.includes("Subagent") && traceCount("workspace.mcp_clone") >= expectedAfter,
+                45_000,
+              );
+              expect(completedExits()).toBe(expectedAfter - 1);
+              await session.sendKeys("1");
+              mcpAsked += 1;
+              await waitUntil(`MCP call ${expectedAfter} finished`, () => completedExits() >= expectedAfter, 30_000, session);
+              expect(completedExits()).toBe(expectedAfter);
+            }
+            expect(mcpAsked).toBe(2);
+            await waitShows(session, "main's turn done", (pane) => pane.includes("GRANT_DONE_1") && !approvalOpen(pane), 45_000);
+            expect(exitOf(workspace, 1)).toBe("exit=0");
+            expect(exitOf(workspace, 2)).toBe("exit=0");
+          },
+        );
+      } finally {
+        rmSync(trace, { force: true });
+      }
     },
     TIMEOUT,
   );
@@ -6667,4 +6792,441 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     TIMEOUT,
   );
 
+  const workspaceTraceTail = (trace: string) =>
+    existsSync(trace) ? readFileSync(trace, "utf8").slice(-4000) : "<missing>";
+
+  function assertWorkspaceTrace(
+    trace: string,
+    start: number,
+    forbid: readonly string[],
+    min: { swaps: number; frees: number; snapshots: number; mcpPresent: number },
+  ) {
+    const tail = () => workspaceTraceTail(trace);
+    expect(existsSync(trace), tail()).toBe(true);
+    const seen = new Set<string>();
+    const counts = { swaps: 0, frees: 0, snapshots: 0, mcpPresent: 0 };
+    const prefix = "[workspace] event=workspace.";
+    for (const line of readFileSync(trace, "utf8").slice(start).split("\n")) {
+      const idx = line.indexOf(prefix);
+      if (idx < 0) continue;
+      for (const secret of forbid) {
+        expect(line, `path leak\n${tail()}`).not.toContain(secret);
+      }
+      const body = line.slice(idx + prefix.length);
+      const swapMatch = /^swap v=1 gen=(\d+) synced=true changed=(?:true|false)$/.exec(body);
+      const freeMatch = /^free v=1 gen=(\d+) after_swap=true$/.exec(body);
+      if (swapMatch) {
+        expect(seen.has(swapMatch[1]!), `dup swap\n${tail()}`).toBe(false);
+        seen.add(swapMatch[1]!);
+        counts.swaps += 1;
+      } else if (freeMatch) {
+        expect(seen.delete(freeMatch[1]!), `bad free\n${tail()}`).toBe(true);
+        counts.frees += 1;
+      } else if (/^snapshot v=1 locked=true owned=true$/.test(body)) {
+        counts.snapshots += 1;
+      } else if (/^mcp_clone v=1 owned=true present=(?:true|false)$/.test(body)) {
+        if (body.endsWith("present=true")) counts.mcpPresent += 1;
+      } else {
+        expect(false, `unexpected trace: ${body}\n${tail()}`).toBe(true);
+      }
+    }
+    expect(counts.swaps, tail()).toBeGreaterThanOrEqual(min.swaps);
+    expect(counts.frees, tail()).toBeGreaterThanOrEqual(min.frees);
+    expect(counts.snapshots, tail()).toBeGreaterThanOrEqual(min.snapshots);
+    expect(counts.mcpPresent, tail()).toBeGreaterThanOrEqual(min.mcpPresent);
+  }
+
+  test(
+    "workspace access sync: idle instance workspace commands beside active tool and MCP call",
+    async () => {
+      const home = createIsolatedTestHome();
+      const rawScratch = mkdtempSync(join("/tmp", "fx-ws-sync-"));
+      const scratch = realpathSync(rawScratch);
+      const workspace = join(scratch, "ws");
+      const extra = join(scratch, "extra");
+      const trace = join(home, "trace.log");
+      for (const dir of [workspace, extra, join(home, ".fx")]) {
+        mkdirSync(dir, { recursive: true });
+      }
+      useMcpCallFixture(home);
+      const tail = () => workspaceTraceTail(trace);
+      const cmd =
+        `: > started; ${mcpCallStep(1, "go")}; ` +
+        "i=0; while [ ! -f release ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done";
+      const respond = (body: string) => {
+        const prompt = (JSON.parse(body) as { prompt?: Array<{ role?: string }> }).prompt;
+        if (letterOf(body) === "B" && prompt?.at(-1)?.role !== "tool") {
+          return shellRun("ws_hold", cmd);
+        }
+        return answerByLetter(body);
+      };
+      try {
+        await withHost(
+          respond,
+          {
+            args: "--instances 2",
+            remainOnExit: true,
+            reuse: { home, workspace },
+            env: {
+              FX_PERMISSION_MODE: "full-access",
+              FX_TEST_STEER_YIELD_GRACE_MS: "600000",
+              FX_TRACE_LOG: trace,
+              FX_TRACE_SCOPES: "workspace",
+            },
+          },
+          async ({ session }) => {
+            try {
+              const send = async (text: string, ready: (pane: string) => boolean) => {
+                await session.sendText(text);
+                await session.waitForPane(ready, 15_000);
+              };
+              await session.waitForPane((p) => p.includes("fx 1/2"), 15_000);
+              const traceStart = existsSync(trace) ? readFileSync(trace, "utf8").length : 0;
+              await session.sendText("HOST_B hold");
+              await waitForPath(join(workspace, "started"), 30_000);
+              await switchAgent(session, 2);
+              await session.waitForPane((p) => p.includes("fx 2/2") && hasEmptyComposer(p), 15_000);
+              await send(`/workspace add ${extra}`, (p) => p.replace(/\s+/g, "").includes(`${extra}saved=true`));
+              writeFileSync(join(workspace, "go"), "");
+              await waitUntil("mcp call finished", () => exitOf(workspace, 1) !== "", 30_000, session);
+              expect(exitOf(workspace, 1), `err=${errOf(workspace, 1)}\n${tail()}`).toBe("exit=0");
+              await send("/workspace list", (p) => p.replace(/\s+/g, "").split(`${extra}saved=true`).length > 2);
+              await send(`/workspace remove ${extra}`, (p) => p.includes("additional directories: (none)"));
+              writeFileSync(join(workspace, "release"), "");
+              await switchAgent(session, 1);
+              await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
+              await session.sendText("/quit");
+              await waitForCondition(() => session.paneStatus().dead, 15_000);
+              expect(session.paneStatus(), tail()).toMatchObject({ dead: true, status: 0 });
+              assertWorkspaceTrace(trace, traceStart, [rawScratch, scratch, home], {
+                swaps: 2,
+                frees: 1,
+                snapshots: 1,
+                mcpPresent: 1,
+              });
+            } finally {
+              try {
+                writeFileSync(join(workspace, "go"), "");
+                writeFileSync(join(workspace, "release"), "");
+              } catch {}
+            }
+          },
+        );
+      } finally {
+        cleanupIsolatedTestHome(home);
+        rmSync(rawScratch, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "workspace access sync: seeded random workspace commands beside active tool",
+    async () => {
+      const seeds = [
+        0x57530004, 0x57530019, 0x5753002e, 0x57530043, 0x57530058,
+        0x5753006d, 0x57530082, 0x57530097, 0x575300ac, 0x575300c1,
+        0x575300d6, 0x575300eb, 0x57530100, 0x57530115, 0x5753012a,
+        0x5753013f, 0x57530154, 0x57530169, 0x5753017e, 0x57530193,
+      ] as const;
+      const rejectMarker = "Workspace update rejected: directory is not configured as an additional workspace";
+      const countOf = (text: string, needle: string) => text.split(needle).length - 1;
+      const runSeed = async (initialSeed: number) => {
+        const hex = initialSeed.toString(16).padStart(8, "0");
+        const home = createIsolatedTestHome();
+        const rawScratch = mkdtempSync(join("/tmp", "fx-ws-fuzz-"));
+        const scratch = realpathSync(rawScratch);
+        const workspace = join(scratch, "ws");
+        const d1 = join(scratch, "d1");
+        const d2 = join(scratch, "d2");
+        const trace = join(home, "trace.log");
+        for (const dir of [workspace, d1, d2, join(home, ".fx")]) {
+          mkdirSync(dir, { recursive: true });
+        }
+        const tail = () => workspaceTraceTail(trace);
+        const cmd = ": > started; i=0; while [ ! -f release ] && [ $i -lt 600 ]; do sleep 0.05; i=$((i+1)); done";
+        const respond = (body: string) => {
+          const prompt = (JSON.parse(body) as { prompt?: Array<{ role?: string }> }).prompt;
+          if (letterOf(body) === "B" && prompt?.at(-1)?.role !== "tool") {
+            return shellRun("ws_fuzz_hold", cmd);
+          }
+          return answerByLetter(body);
+        };
+        const snapMarker = `primary=${workspace}`;
+        let state = initialSeed >>> 0;
+        const next = () => {
+          state ^= state << 13;
+          state ^= state >>> 17;
+          state ^= state << 5;
+          return state >>> 0;
+        };
+        const steps: string[] = [];
+        try {
+          await withHost(
+            respond,
+            {
+              args: "--instances 2",
+              remainOnExit: true,
+              reuse: { home, workspace },
+              env: {
+                FX_PERMISSION_MODE: "full-access",
+                FX_TEST_STEER_YIELD_GRACE_MS: "600000",
+                FX_TRACE_LOG: trace,
+                FX_TRACE_SCOPES: "workspace",
+              },
+            },
+            async ({ session }) => {
+              try {
+                await session.waitForPane((p) => p.includes("fx 1/2"), 15_000);
+                const traceStart = existsSync(trace) ? readFileSync(trace, "utf8").length : 0;
+                await session.sendText("HOST_B hold");
+                await waitForPath(join(workspace, "started"), 30_000);
+                await switchAgent(session, 2);
+                await session.waitForPane((p) => p.includes("fx 2/2") && hasEmptyComposer(p), 15_000);
+
+                const active = new Set<string>();
+                let expectedSnaps = 0;
+                let expectedRejects = 0;
+                let didFree = false;
+                const runCmd = async (input: string, expectsReject = false) => {
+                  steps.push(input);
+                  if (expectsReject) expectedRejects += 1;
+                  else expectedSnaps += 1;
+                  await session.sendText(input);
+                  return await session.waitForStableScrollback(
+                    (sb) =>
+                      countOf(sb, snapMarker) >= expectedSnaps &&
+                      countOf(sb, rejectMarker) >= expectedRejects,
+                    15_000,
+                  );
+                };
+
+                const table: Array<() => Promise<unknown>> = [
+                  async () => {
+                    if (active.size > 0) didFree = true;
+                    active.add(d1);
+                    await runCmd(`/workspace add ${d1}`);
+                  },
+                  async () => {
+                    if (active.size > 0) didFree = true;
+                    active.add(d2);
+                    await runCmd(`/workspace add ${d2}`);
+                  },
+                  async () => {
+                    const present = active.delete(d1);
+                    if (present) didFree = true;
+                    await runCmd(`/workspace remove ${d1}`, !present);
+                  },
+                  async () => {
+                    const present = active.delete(d2);
+                    if (present) didFree = true;
+                    await runCmd(`/workspace remove ${d2}`, !present);
+                  },
+                  async () => {
+                    await runCmd("/workspace list");
+                  },
+                  async () => {
+                    if (active.size > 0) didFree = true;
+                    active.clear();
+                    await runCmd("/workspace clear");
+                  },
+                ];
+
+                for (let step = 0; step < 6; step += 1) {
+                  await table[step === 0 ? 0 : next() % table.length]!();
+                }
+                if (!didFree) {
+                  active.delete(d1);
+                  await runCmd(`/workspace remove ${d1}`);
+                }
+
+                const finalScrollback = await runCmd("/workspace list");
+                const lastBlock = finalScrollback.slice(finalScrollback.lastIndexOf(snapMarker));
+                const compact = lastBlock.replace(/\s+/g, "");
+                if (active.size === 0) {
+                  expect(lastBlock, `seed=0x${hex}\n${lastBlock}`).toContain("additional directories: (none)");
+                } else {
+                  expect(lastBlock, `seed=0x${hex}\n${lastBlock}`).not.toContain("additional directories: (none)");
+                }
+                for (const dir of [d1, d2]) {
+                  expect(compact.includes(`${dir}saved=true`), `seed=0x${hex} ${dir}\n${lastBlock}`).toBe(active.has(dir));
+                }
+
+                writeFileSync(join(workspace, "release"), "");
+                await switchAgent(session, 1);
+                await session.waitForReplyAndTurnEnd("HOST_ANSWER_B", 30_000);
+                await session.sendText("/quit");
+                await waitForCondition(() => session.paneStatus().dead, 15_000);
+                expect(session.paneStatus(), `seed=0x${hex}\n${tail()}`).toMatchObject({ dead: true, status: 0 });
+                assertWorkspaceTrace(trace, traceStart, [rawScratch, scratch, home], {
+                  swaps: 2,
+                  frees: 1,
+                  snapshots: 1,
+                  mcpPresent: 0,
+                });
+              } finally {
+                try {
+                  writeFileSync(join(workspace, "release"), "");
+                } catch {}
+              }
+            },
+          );
+        } catch (err) {
+          throw new Error(
+            `seed=0x${hex} steps=${JSON.stringify(steps)}\n${err instanceof Error ? err.message : String(err)}`,
+            { cause: err },
+          );
+        } finally {
+          cleanupIsolatedTestHome(home);
+          rmSync(rawScratch, { recursive: true, force: true });
+        }
+      };
+      for (let i = 0; i < seeds.length; i += 4) {
+        await Promise.all(seeds.slice(i, i + 4).map(runSeed));
+      }
+    },
+    300_000,
+  );
+
+  async function runAuthorityTrace(
+    run: (session: TmuxSession, waitReady: (ok: (pane: string) => boolean) => Promise<string>) => Promise<void>,
+    extraRequired: string[],
+  ) {
+    const home = createIsolatedTestHome();
+    const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-authority-")));
+    const tracePath = join(home, "authority.trace.log");
+    const crashPath = join(home, ".fx", "diagnostics", "last-crash.jsonl");
+    let failed = false;
+    try {
+      const opts = {
+        instances: 2,
+        env: { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "authority" },
+        remainOnExit: true,
+        reuse: { home, workspace },
+      };
+      await withHost(echoMarker, opts, async ({ session }) => {
+        const waitReady = (ok: (pane: string) => boolean) =>
+          session.waitForPane((pane) => ok(pane) && hasEmptyComposer(pane), 15_000);
+        await waitReady((p) => p.includes("fx 1/2"));
+        await run(session, waitReady);
+        await quitWith(session, "/quit");
+        expect(session.paneStatus()).toEqual({ dead: true, status: 0 });
+      });
+      expect(existsSync(crashPath)).toBe(false);
+      const steps = readFileSync(tracePath, "utf8")
+        .split("\n")
+        .filter((line) => line.includes("contract=authority_visibility"))
+        .map((line) => / step=(\S+)/.exec(line)?.[1] ?? "");
+      expect(steps.every(Boolean)).toBe(true);
+      const prevOf: Record<string, string[]> = {
+        instance_publish: ["instance_init_persistence"],
+        host_publish: ["host_configured"],
+        host_close_begin: ["host_unpublish"],
+        session_close_begin: ["session_unpublish"],
+        agent_free_begin: ["child_unpublish", "first_instance_unpublish"],
+        child_id_free: ["child_id_swap"],
+      };
+      for (let i = 0; i < steps.length; i += 1) {
+        const prev = i > 0 ? steps[i - 1] : "";
+        if (steps[i] === "instance_init_persistence" && prev === "instance_publish") {
+          expect(steps[i + 1] ?? "", `orphan init at ${i}`).toBe("instance_publish");
+        }
+        if (Object.hasOwn(prevOf, steps[i])) {
+          expect(prevOf[steps[i]], `${steps[i]}@${i} after ${prev}`).toContain(prev);
+        }
+      }
+      const inits = steps.filter((s) => s === "instance_init_persistence").length;
+      const pubs = steps.filter((s) => s === "instance_publish").length;
+      expect(inits).toBeGreaterThanOrEqual(pubs);
+      expect(inits).toBeLessThanOrEqual(pubs + 1);
+      for (const req of [...Object.keys(prevOf), ...extraRequired]) expect(steps).toContain(req);
+    } catch (err) {
+      failed = true;
+      throw new Error(`${err instanceof Error ? err.message : String(err)}\ntrace: ${tracePath}`, { cause: err });
+    } finally {
+      if (!failed) cleanupIsolatedTestHome(home);
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  }
+
+  test("instance lifecycle emits ordered authority traces across launch reset and close", async () => {
+    await runAuthorityTrace(async (session, waitReady) => {
+      await promptMarker(session, "AUTH_ONE");
+      await session.sendText("/new");
+      await waitReady((p) => p.includes("fx 1/2") && !p.includes("DONE_AUTH_ONE"));
+      await session.sendText("/launch");
+      await waitReady((p) => p.includes("fx 3/3"));
+      await switchAgent(session, 2);
+      await waitReady((p) => p.includes("fx 2/3"));
+      await session.sendText("/close");
+      await waitReady((p) => p.includes("/2"));
+      await switchAgent(session, 1);
+      await waitReady((p) => p.includes("fx 1/2"));
+      await session.sendText("/close");
+      await waitReady((p) => !/fx \d+\/\d+/.test(p));
+    }, ["session_publish", "child_unpublish", "first_instance_unpublish"]);
+  }, TIMEOUT);
+
+  const isNightly = process.env.GITHUB_EVENT_NAME === "schedule" || process.env.GITHUB_WORKFLOW === "Nightly";
+
+  test("instance lifecycle fuzz emits ordered authority traces for fixed-seed commands", async () => {
+    // 20 PR / 30 nightly seeds x 12 steps.
+    const allSeeds = [
+      0x4a7c2e12, 0xf163aa1e, 0x50d6101e, 0x8c4f7829, 0x03279c5d, 0xde9b60de, 0xb88fd57a, 0xf538b83e, 0xf3c036b2, 0xdc301c79,
+      0xa372ae6e, 0x0b4f9ed2, 0xe24bcf6a, 0x5ef722f9, 0x9ca0b16d, 0xc7b10fc2, 0xe5f3cbb1, 0xbf71a705, 0xbfcf2fe9, 0x80919065,
+      0x3fb1fc61, 0x8a9d2d11, 0x3c4c1651, 0x24f28142, 0x2f60dac2, 0x8c7d0a59, 0x04b5cf62, 0xf433f689, 0x96114b16, 0x479ab3d6,
+    ] as const;
+    const selected = isNightly ? allSeeds : allSeeds.slice(0, 20);
+    const runSeed = async (initialSeed: number) => {
+      const hex = initialSeed.toString(16).padStart(8, "0");
+      const steps: string[] = [];
+      try {
+        await runAuthorityTrace(async (session, waitReady) => {
+          let seed = initialSeed >>> 0;
+          const next = (n: number) => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % n);
+          let count = 2;
+          let active = 1;
+          const hasHeader = (p: string) => (count === 1 ? !/fx \d+\/\d+/.test(p) : p.includes(`fx ${active}/${count}`));
+          const waitHeader = () => waitReady(hasHeader);
+          for (let i = 0; i < 12; i += 1) {
+            const op = next(4);
+            if (op === 0 && count < 4) {
+              steps.push("launch");
+              count += 1;
+              active = count;
+              await session.sendText("/launch");
+              await waitHeader();
+            } else if (op === 1 && count > 1) {
+              const target = ((active - 1 + 1 + next(count - 1)) % count) + 1;
+              steps.push(`switch:${target}`);
+              active = target;
+              await switchAgent(session, target);
+              await waitHeader();
+            } else if (op === 2 && count > 1) {
+              steps.push("close");
+              count -= 1;
+              await session.sendText("/close");
+              const pane = await waitReady((p) => (count === 1 ? !/fx \d+\/\d+/.test(p) : p.includes(`/${count}`)));
+              active = count === 1 ? 1 : Number(new RegExp(`fx (\\d+)/${count}`).exec(pane)?.[1] ?? "1");
+            } else {
+              const tag = `FZ_${i}`;
+              steps.push(`new:${tag}`);
+              await promptMarker(session, tag);
+              await session.sendText("/new");
+              await waitReady((p) => !p.includes(`DONE_${tag}`));
+              await waitHeader();
+            }
+          }
+        }, ["session_publish", "child_unpublish"]);
+      } catch (err) {
+        throw new Error(
+          `seed=0x${hex} steps=${JSON.stringify(steps)}\n${err instanceof Error ? err.message : String(err)}`,
+          { cause: err },
+        );
+      }
+    };
+    for (let i = 0; i < selected.length; i += 4) {
+      await Promise.all(selected.slice(i, i + 4).map(runSeed));
+    }
+  }, isNightly ? 480_000 : 180_000);
 });

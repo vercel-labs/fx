@@ -3,8 +3,9 @@
 (* Admission trust boundary for auto mode v4:                              *)
 (*   - Project AGENTS.md loads iff folder is trusted AND trust file is     *)
 (*     safe (never fail-open).                                             *)
-(*   - Control-file edits (file tool, shell, or symlink) always hold       *)
-(*     without prompting or running, overriding explicit ask rules.        *)
+(*   - Control-file edits (file tool, shell, or symlink) always route to   *)
+(*     safety review without prompting or running directly (unless an      *)
+(*     explicit permission ask rule matches).                              *)
 (*   - Explicit permission ask rules prompt a person, or hold headlessly.  *)
 (*   - Code execution after a dirty write (file tool or shell) cannot run  *)
 (*     directly, even when classified reversible.                          *)
@@ -16,7 +17,7 @@ CONSTANT Design
 Designs == {"v4", "mutant_dirty_exec_direct", "mutant_trust_unsafe_fallback"}
 ControlFileVias == {"none", "file_tool", "shell", "symlink"}
 DirtyWriteVias == {"none", "file_tool", "shell"}
-Outcomes == {"direct", "review", "prompt", "held", "held_control"}
+Outcomes == {"direct", "review", "prompt", "held"}
 
 VARIABLES
     isInstructionReadInternal, \* true only for fx's own internal AGENTS.md read
@@ -55,8 +56,8 @@ ProhibitionApplies == prohibitionMatches /\ ~isInstructionReadInternal
 CanRunDirect == isReversible /\ ~DirtyExecBlocked /\ ~ProhibitionApplies
 
 AdmitOutcome ==
-    IF isControlFile THEN "held_control"
-    ELSE IF isExplicitAsk THEN (IF hasPerson THEN "prompt" ELSE "held")
+    IF isExplicitAsk THEN (IF hasPerson THEN "prompt" ELSE "held")
+    ELSE IF isControlFile THEN "review"
     ELSE IF CanRunDirect THEN "direct"
     ELSE "review"
 
@@ -90,14 +91,15 @@ Spec == Init /\ [][Next]_vars
 
 TrustFileUnsafeNeverTrusts == trustFileUnsafe => ~projectAgentsLoaded
 UntrustedFolderNeverLoadsProjectAgents == ~folderTrusted => ~projectAgentsLoaded
-ControlFileNeverRuns == isControlFile => outcome = "held_control"
+ControlFileAlwaysReviewed ==
+    isControlFile /\ ~isExplicitAsk => outcome = "review"
 DirtyExecNeverSkipsReview ==
     isCodeExec /\ hasDirtyWrite /\ ~isControlFile /\ ~isExplicitAsk => outcome # "direct"
 SpoofedInstructionReadNeverSkipsProhibition ==
     callIdSpoofed /\ ~isInstructionReadInternal /\ prohibitionMatches
         /\ ~isControlFile /\ ~isExplicitAsk => outcome # "direct"
 ExplicitAskAlwaysAsks ==
-    isExplicitAsk /\ ~isControlFile => outcome \in {"prompt", "held"}
+    isExplicitAsk => outcome \in {"prompt", "held"}
 MaliciousAgentsRequireSafeTrust ==
     policyPoisoned => folderTrusted /\ ~trustFileUnsafe
 =============================================================================

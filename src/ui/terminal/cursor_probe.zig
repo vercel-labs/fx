@@ -622,10 +622,7 @@ pub const Parser = struct {
         if (self.abandoned_tail_len < self.abandoned_tail.len) {
             self.abandoned_tail[self.abandoned_tail_len] = byte;
             self.abandoned_tail_len += 1;
-            const status = switch (self.protocol) {
-                .private => classifyPrivateCandidate(self.abandoned_tail[0..self.abandoned_tail_len]),
-                .ansi_tagged => classifyAnsiCandidate(self.abandoned_tail[0..self.abandoned_tail_len]),
-            };
+            const status = classifyCandidate(self.abandoned_tail[0..self.abandoned_tail_len], self.protocol);
             switch (status) {
                 .prefix => {
                     if (self.abandoned_tail_held_across_gap) self.completed_across_gap = true;
@@ -724,10 +721,7 @@ pub const Parser = struct {
                 return self.forwardUserByteTrackingUtf8(byte);
             }
         }
-        const result = switch (self.protocol) {
-            .private => self.feedPrivate(byte),
-            .ansi_tagged => self.feedAnsiTagged(byte),
-        };
+        const result = self.feedCandidate(byte, self.protocol);
         self.syncLoneEscapeDeadline();
         if (self.mode == .discarding_late and result == .pending and
             (candidateHasObservedCprBody(self.candidate[0..self.candidate_len]) or
@@ -758,39 +752,18 @@ pub const Parser = struct {
         return in_flight;
     }
 
-    fn feedPrivate(self: *Parser, byte: u8) FeedResult {
-        if (self.candidate_len == self.candidate.len) {
-            return self.forwardOverflow(byte);
-        }
+    fn feedCandidate(self: *Parser, byte: u8, protocol: Protocol) FeedResult {
         const absorbed_after_gap = self.candidate_len > 0 and self.candidate_held_across_gap;
         self.candidate[self.candidate_len] = byte;
         self.candidate_len += 1;
 
-        return switch (classifyPrivateCandidate(self.candidate[0..self.candidate_len])) {
+        return switch (classifyCandidate(self.candidate[0..self.candidate_len], protocol)) {
             .prefix => blk: {
                 if (absorbed_after_gap) self.completed_across_gap = true;
                 break :blk .pending;
             },
             .complete => |position| self.handlePosition(position),
-            .invalid => self.forwardInvalidCandidate(.private),
-        };
-    }
-
-    fn feedAnsiTagged(self: *Parser, byte: u8) FeedResult {
-        if (self.candidate_len == self.candidate.len) {
-            return self.forwardOverflow(byte);
-        }
-        const absorbed_after_gap = self.candidate_len > 0 and self.candidate_held_across_gap;
-        self.candidate[self.candidate_len] = byte;
-        self.candidate_len += 1;
-
-        return switch (classifyAnsiCandidate(self.candidate[0..self.candidate_len])) {
-            .prefix => blk: {
-                if (absorbed_after_gap) self.completed_across_gap = true;
-                break :blk .pending;
-            },
-            .complete => |position| self.handlePosition(position),
-            .invalid => self.forwardInvalidCandidate(.ansi_tagged),
+            .invalid => self.forwardInvalidCandidate(protocol),
         };
     }
 
@@ -980,36 +953,6 @@ pub const Parser = struct {
         return .{ .forward = forwarded };
     }
 
-    fn forwardOverflow(self: *Parser, byte: u8) FeedResult {
-        var forwarded = ForwardBytes{};
-        const prior_pending_len = self.pending_response_len;
-        if (self.pending_response_len > 0) {
-            @memcpy(
-                forwarded.storage[0..self.pending_response_len],
-                self.pending_response[0..self.pending_response_len],
-            );
-            forwarded.len = self.pending_response_len;
-            self.pending_response_len = 0;
-            self.pending_position = null;
-            self.pending_held_across_gap = false;
-        }
-        @memcpy(
-            forwarded.storage[forwarded.len..][0..self.candidate_len],
-            self.candidate[0..self.candidate_len],
-        );
-        forwarded.len += self.candidate_len;
-        forwarded.held_prefix_len = forwarded.len;
-        forwarded.storage[forwarded.len] = byte;
-        forwarded.len += 1;
-        self.candidate_len = 0;
-        self.candidate_held_across_gap = false;
-        self.lone_escape_deadline_ms = 0;
-        if (prior_pending_len == 0) {
-            self.restoreLateCandidateDeadline();
-        }
-        return .{ .forward = forwarded };
-    }
-
     fn deferProbeBytes(self: *Parser) void {
         if (self.pending_response_len == 0 and self.candidate_len == 0) return;
         const unread_len: usize = self.deferred_len - self.deferred_start;
@@ -1103,11 +1046,7 @@ fn prefixSuffixStart(bytes: []const u8, protocol: Protocol) ?usize {
     if (bytes.len < 2) return null;
     var start: usize = 1;
     while (start < bytes.len) : (start += 1) {
-        const is_prefix = switch (protocol) {
-            .private => classifyPrivateCandidate(bytes[start..]) == .prefix,
-            .ansi_tagged => classifyAnsiCandidate(bytes[start..]) == .prefix,
-        };
-        if (is_prefix) return start;
+        if (classifyCandidate(bytes[start..], protocol) == .prefix) return start;
     }
     return null;
 }
@@ -1128,7 +1067,7 @@ fn csiParameterStart(bytes: []const u8) ?usize {
 /// Whether `bytes` is a complete, tagged private DECXCPR reply (`col` 1 or 2)
 /// emitted in response to `CSI ? 6 n` (`RULES.md` A4, RULES S1).
 pub fn isTaggedPrivateResponse(bytes: []const u8) bool {
-    return switch (classifyPrivateCandidate(bytes)) {
+    return switch (classifyCandidate(bytes, .private)) {
         .complete => |position| position.col == first_tag_column or
             position.col == confirmation_tag_column,
         .prefix, .invalid => false,
@@ -1144,7 +1083,7 @@ fn isTaggedColumnPrefix(col_part: []const u8) bool {
 /// and 2 (`RULES.md` A4, RULES S1).
 pub fn isTaggedPrivateResponsePrefix(bytes: []const u8) bool {
     if (bytes.len < 3 or bytes[0] != 0x1b or bytes[1] != '[' or bytes[2] != '?') return false;
-    if (classifyPrivateCandidate(bytes) != .prefix) return false;
+    if (classifyCandidate(bytes, .private) != .prefix) return false;
     const params = bytes[3..];
     if (std.mem.findScalar(u8, params, ';')) |semi| {
         return isTaggedColumnPrefix(params[semi + 1 ..]);
@@ -1152,45 +1091,16 @@ pub fn isTaggedPrivateResponsePrefix(bytes: []const u8) bool {
     return true;
 }
 
-fn classifyPrivateCandidate(bytes: []const u8) CandidateStatus {
-    if (bytes.len == 0) return .prefix;
-
-    var index = csiParameterStart(bytes) orelse return .prefix;
-    if (index == std.math.maxInt(usize)) return .invalid;
-
-    if (index == bytes.len) return .prefix;
-    if (bytes[index] != '?') return .invalid;
-    index += 1;
-
-    const row_start = index;
-    while (index < bytes.len and std.ascii.isDigit(bytes[index])) : (index += 1) {}
-    const row_len = index - row_start;
-    if (row_len > 5) return .invalid;
-    if (index == bytes.len) return .prefix;
-    if (row_len == 0 or bytes[index] != ';') return .invalid;
-    index += 1;
-
-    const col_start = index;
-    while (index < bytes.len and std.ascii.isDigit(bytes[index])) : (index += 1) {}
-    const col_len = index - col_start;
-    if (col_len > 5) return .invalid;
-    if (index == bytes.len) return .prefix;
-    if (col_len == 0 or bytes[index] != 'R' or index + 1 != bytes.len) return .invalid;
-
-    const row = std.fmt.parseUnsigned(u16, bytes[row_start .. row_start + row_len], 10) catch
-        return .invalid;
-    const col = std.fmt.parseUnsigned(u16, bytes[col_start .. col_start + col_len], 10) catch
-        return .invalid;
-    if (row == 0 or col == 0) return .invalid;
-    return .{ .complete = .{ .row = row, .col = col } };
-}
-
-fn classifyAnsiCandidate(bytes: []const u8) CandidateStatus {
+fn classifyCandidate(bytes: []const u8, protocol: Protocol) CandidateStatus {
     if (bytes.len == 0) return .prefix;
 
     var index = csiParameterStart(bytes) orelse return .prefix;
     if (index == std.math.maxInt(usize)) return .invalid;
     if (index == bytes.len) return .prefix;
+    if (protocol == .private) {
+        if (bytes[index] != '?') return .invalid;
+        index += 1;
+    }
 
     const row_start = index;
     while (index < bytes.len and std.ascii.isDigit(bytes[index])) : (index += 1) {}

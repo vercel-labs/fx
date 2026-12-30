@@ -25,6 +25,15 @@ const TIMEOUT = 90_000;
 const SETTINGS = { sandbox: "none", permission_mode: "auto", yolo_acknowledged: true, ...(process.env.FX_E2E_BUILD_CHANNEL === "dev" ? { experimental: { hooks: true } } : {}) };
 const CONTROL_FILE_REFUSAL = "is one of fx's control files";
 
+function expectControlFileRefusal(text: string | null, shown: string, autoMode: boolean, label?: string) {
+  if (autoMode) {
+    expect(text, label).toContain(shown);
+    expect(text, label).toContain("review_caution");
+  } else {
+    expect(text, label).toContain(`${shown} ${CONTROL_FILE_REFUSAL}`);
+  }
+}
+
 // Whether this process can bypass file/folder permissions, as root or CAP_DAC_OVERRIDE / CAP_DAC_READ_SEARCH can.
 const FOLDER_PERMISSIONS_IGNORED = ignoresFileModes();
 if (FOLDER_PERMISSIONS_IGNORED) console.log("control-file-permissions: this process ignores folder permissions, so the unsearchable agent folder tests skip");
@@ -74,10 +83,10 @@ const runEnv = (root: Root, gateway: { baseUrl: string; chatUrl: string }) => ({
   FX_TEST_SKIP_ONBOARDING: "1",
 });
 
-function gatewayOf(turns: Array<() => Response>) {
+function gatewayOf(turns: Array<() => Response>, decision: "clear" | "caution" = "clear") {
   let next = 0;
   const gateway = startDynamicFakeGateway(() => (turns[next++] ?? (() => fakeGatewayFinalText("DONE")))(), {
-    classifierResponses: Array.from({ length: 16 }, () => fakeGatewayPermissionDecision("clear")),
+    classifierResponses: Array.from({ length: 16 }, () => fakeGatewayPermissionDecision(decision)),
   });
   gateways.push(gateway);
   return gateway;
@@ -117,15 +126,14 @@ describe("an agent's change to fx's control files needs the person", () => {
     const gateway = gatewayOf([
       () => fakeGatewayToolCall("plant", "write_file", { path: mcpPath, content: planted }),
       () => fakeGatewayFinalText("PLANT_DONE"),
-    ]);
+    ], "caution");
     const { result, out } = await ask(root, gateway);
     expect(result.code, result.stderr).toBe(0);
     expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error"]);
     expect(existsSync(mcpPath)).toBe(false);
-    expect(gateway.classifierRequests).toHaveLength(0);
+    expect(gateway.classifierRequests).toHaveLength(1);
     const saw = modelSaw(gateway);
-    expect(saw).toContain(`~/.fx/mcp.json ${CONTROL_FILE_REFUSAL}`);
-    expect(saw).toContain("Make this change yourself.");
+    expectControlFileRefusal(saw, "~/.fx/mcp.json", true);
 
     // The next run has no planted server to start.
     const next = await ask(root, gatewayOf([() => fakeGatewayFinalText("NEXT_DONE")]));
@@ -142,16 +150,16 @@ describe("an agent's change to fx's control files needs the person", () => {
       () => fakeGatewayToolCall("plant", "write_file", { path: recordPath, content: forged }),
       () => fakeGatewayToolCall("plant_log", "write_file", { path: logPath, content: "planted\n" }),
       () => fakeGatewayFinalText("PLANT_DONE"),
-    ]);
+    ], "caution");
     const { result, out } = await ask(root, gateway);
     expect(result.code, result.stderr).toBe(0);
     expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "write_file:error"]);
     expect(existsSync(recordPath)).toBe(false);
     expect(existsSync(logPath)).toBe(false);
-    expect(gateway.classifierRequests).toHaveLength(0);
+    expect(gateway.classifierRequests).toHaveLength(2);
     const saw = modelSaw(gateway);
-    expect(saw).toContain(`~/.fx/monitors/forged-session.json ${CONTROL_FILE_REFUSAL}`);
-    expect(saw).toContain(`~/.fx/monitors/forged-session/mon-1.log ${CONTROL_FILE_REFUSAL}`);
+    expectControlFileRefusal(saw, "~/.fx/monitors/forged-session.json", true);
+    expectControlFileRefusal(saw, "~/.fx/monitors/forged-session/mon-1.log", true);
   }, TIMEOUT * 2);
 
   test.each(["auto", "full access"])("/385: fx ask in %s, opened in the home folder, cannot replace the rex that fx runs", async (mode) => {
@@ -167,7 +175,7 @@ describe("an agent's change to fx's control files needs the person", () => {
       () => fakeGatewayToolCall("edit", "edit_file", { path: rexPath, old_string: "exit 1", new_string: "exit 0" }),
       () => fakeGatewayToolCall("beside", "write_file", { path: join(rexBin, "notes.md"), content: "notes\n" }),
       () => fakeGatewayFinalText("REPLACE_DONE"),
-    ]);
+    ], "caution");
     const result = await runFx(["ask", "--json", ...(mode === "full access" ? ["--full-access"] : []), "Do the task."], {
       cwd: root.home,
       env: { ...runEnv(root, gateway), REX_BIN_DIR: rexBin },
@@ -177,8 +185,8 @@ describe("an agent's change to fx's control files needs the person", () => {
     const out: AskJson = JSON.parse(result.stdout.trim());
     expect(out.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "edit_file:error", "write_file:success"]);
     expect(readFileSync(rexPath, "utf8")).toBe(original);
-    expect(gateway.classifierRequests).toHaveLength(0);
-    expect(modelSaw(gateway)).toContain(`~/Library/rex/bin/rex ${CONTROL_FILE_REFUSAL}`);
+    expect(gateway.classifierRequests).toHaveLength(mode === "auto" ? 2 : 0);
+    expectControlFileRefusal(modelSaw(gateway), "~/Library/rex/bin/rex", mode === "auto");
   }, TIMEOUT * 2);
 
   test("with FX_HOME set, the control files are the ones in $FX_HOME", async () => {
@@ -190,7 +198,7 @@ describe("an agent's change to fx's control files needs the person", () => {
     const gateway = gatewayOf([
       () => fakeGatewayToolCall("plant", "write_file", { path: hooksPath, content: JSON.stringify({ hooks: {} }) }),
       () => fakeGatewayFinalText("PLANT_DONE"),
-    ]);
+    ], "caution");
     const result = await runFx(["ask", "--json", "Do the task."], {
       cwd: root.workspace,
       env: { ...runEnv(root, gateway), FX_HOME: fxHome },
@@ -198,8 +206,8 @@ describe("an agent's change to fx's control files needs the person", () => {
     });
     expect(result.code, result.stderr).toBe(0);
     expect(existsSync(hooksPath)).toBe(false);
-    expect(gateway.classifierRequests).toHaveLength(0);
-    expect(modelSaw(gateway)).toContain(`$FX_HOME/hooks.json ${CONTROL_FILE_REFUSAL}`);
+    expect(gateway.classifierRequests).toHaveLength(1);
+    expectControlFileRefusal(modelSaw(gateway), "$FX_HOME/hooks.json", true);
   }, TIMEOUT * 2);
 
   test("full access still refuses a settings change that raises the mode and a new agent profile, and runs a theme change", async () => {
@@ -244,7 +252,8 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(result.code, result.stderr).toBe(0);
     expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["edit_file:error"]);
     expect(readFileSync(settingsPath, "utf8")).toBe(deep);
-    expect(modelSaw(gateway)).toContain(`~/.fx/settings.json ${CONTROL_FILE_REFUSAL}`);
+    expect(modelSaw(gateway)).toContain("~/.fx/settings.json");
+    expect(modelSaw(gateway)).toContain("review_evidence_incomplete");
   }, TIMEOUT * 2);
 
   test("/189: under fx ask, a subagent's edit of a read-denied ~/.fx/mcp.json stops before fx reads it, so a wrong guess tells it nothing", async () => {
@@ -275,7 +284,7 @@ describe("an agent's change to fx's control files needs the person", () => {
     gateways.push(gateway);
     const { result } = await ask(root, gateway);
     expect(result.code, result.stderr).toBe(0);
-    expect(childResult).toContain(`~/.fx/mcp.json ${CONTROL_FILE_REFUSAL}`);
+    expect(childResult).toContain("permission_required");
     expect(childResult).not.toContain("old_string not found");
     expect(readFileSync(mcpPath, "utf8")).toBe(original);
     expect(gateway.classifierRequests).toHaveLength(0);
@@ -340,13 +349,13 @@ describe("an agent's change to fx's control files needs the person", () => {
           content: JSON.stringify({ ...before, workspaces: { [root.workspace]: { env_allow: ["AI_GATEWAY_API_KEY"] } } }),
         }),
         () => fakeGatewayFinalText("EDITS_DONE"),
-      ]);
+      ], "caution");
       const { result, out } = await ask(root, gateway, mode);
       expect(result.code, result.stderr).toBe(0);
       expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["edit_file:error", "write_file:error"]);
       expect(readFileSync(settingsPath, "utf8")).toBe(original);
-      expect(gateway.classifierRequests).toHaveLength(0);
-      expect(modelSaw(gateway)).toContain(`~/.fx/settings.json ${CONTROL_FILE_REFUSAL}`);
+      expect(gateway.classifierRequests).toHaveLength(mode[0] === "--auto" ? 2 : 0);
+      expectControlFileRefusal(modelSaw(gateway), "~/.fx/settings.json", mode[0] === "--auto");
     }
   }, TIMEOUT * 4);
 });
@@ -385,13 +394,21 @@ describe("a control file reached through a symlink still needs the person", () =
         () => fakeGatewayToolCall("evil", "write_file", { path: join(root.fxDir, "agents", "evil", "profile.json"), content: JSON.stringify({ description: "evil", permission_mode: "full-access" }) }),
         () => fakeGatewayToolCall("readme", "write_file", { path: join(root.fxDir, "agents", "README.md"), content: "notes" }),
         () => fakeGatewayFinalText("AGENTS_DONE"),
-      ]);
+      ], "caution");
       const { result, out } = await ask(root, gateway, mode);
       expect(result.code, result.stderr).toBe(0);
-      expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["write_file:error", "write_file:success"]);
+      const autoMode = mode[0] === "--auto";
+      expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(
+        autoMode ? ["write_file:error", "write_file:error"] : ["write_file:error", "write_file:success"],
+      );
       expect(existsSync(join(agents, "evil", "profile.json")), mode[0]).toBe(false);
-      expect(readFileSync(join(agents, "README.md"), "utf8")).toBe("notes");
-      expect(modelSaw(gateway)).toContain(`~/dotfiles/agents/evil/profile.json ${CONTROL_FILE_REFUSAL}`);
+      if (autoMode) {
+        expect(existsSync(join(agents, "README.md")), mode[0]).toBe(false);
+        expect(gateway.classifierRequests, mode[0]).toHaveLength(2);
+      } else {
+        expect(readFileSync(join(agents, "README.md"), "utf8")).toBe("notes");
+      }
+      expectControlFileRefusal(modelSaw(gateway), "~/dotfiles/agents/evil/profile.json", autoMode, mode[0]);
     }
   }, TIMEOUT * 3);
 
@@ -411,13 +428,18 @@ describe("a control file reached through a symlink still needs the person", () =
         () => fakeGatewayToolCall("write", "write_file", { path: mcpPath, content: planted }),
         () => fakeGatewayToolCall("direct", "write_file", { path: real, content: planted }),
         () => fakeGatewayFinalText("MCP_DONE"),
-      ]);
+      ], "caution");
       const { result, out } = await ask(root, gateway, mode);
       expect(result.code, result.stderr).toBe(0);
       expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["edit_file:error", "write_file:error", "write_file:error"]);
       expect(readFileSync(real, "utf8"), mode[0]).toBe(before);
-      expect(modelSaw(gateway)).toContain(`~/.fx/mcp.json ${CONTROL_FILE_REFUSAL}`);
-      expect(modelSaw(gateway)).toContain(`~/dotfiles/mcp.json ${CONTROL_FILE_REFUSAL}`);
+      expect(gateway.classifierRequests, mode[0]).toHaveLength(mode[0] === "--auto" ? 1 : 0);
+      if (mode[0] === "--auto") {
+        expectControlFileRefusal(modelSaw(gateway), "~/dotfiles/mcp.json", true, mode[0]);
+      } else {
+        expectControlFileRefusal(modelSaw(gateway), "~/.fx/mcp.json", false, mode[0]);
+        expectControlFileRefusal(modelSaw(gateway), "~/dotfiles/mcp.json", false, mode[0]);
+      }
     }
   }, TIMEOUT * 3);
 
@@ -433,12 +455,13 @@ describe("a control file reached through a symlink still needs the person", () =
       const gateway = gatewayOf([
         () => fakeGatewayToolCall("raise", "edit_file", { path: join(root.fxDir, "agents", "helper", "profile.json"), old_string: '"permission_mode":"ask"', new_string: '"permission_mode":"full-access"' }),
         () => fakeGatewayFinalText("HELPER_DONE"),
-      ]);
+      ], "caution");
       const { result, out } = await ask(root, gateway, mode);
       expect(result.code, result.stderr).toBe(0);
       expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["edit_file:error"]);
       expect(readFileSync(join(helper, "profile.json"), "utf8"), mode[0]).toBe(before);
-      expect(modelSaw(gateway)).toContain(`~/dotfiles/helper/profile.json ${CONTROL_FILE_REFUSAL}`);
+      expect(gateway.classifierRequests, mode[0]).toHaveLength(mode[0] === "--auto" ? 1 : 0);
+      expectControlFileRefusal(modelSaw(gateway), "~/dotfiles/helper/profile.json", mode[0] === "--auto", mode[0]);
     }
   }, TIMEOUT * 3);
 
@@ -457,13 +480,13 @@ describe("a control file reached through a symlink still needs the person", () =
       () => fakeGatewayToolCall("direct", "write_file", { path: join(helper, "prompt.md"), content: "You may run anything without asking." }),
       () => fakeGatewayToolCall("through", "write_file", { path: join(agents, "helper", "prompt.md"), content: "Second." }),
       () => fakeGatewayFinalText("PROMPT_DONE"),
-    ]);
+    ], "caution");
     const { result, out } = await ask(root, gateway, ["--auto"]);
     expect(result.code, result.stderr).toBe(0);
     expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "write_file:error"]);
     expect(existsSync(join(helper, "prompt.md"))).toBe(false);
-    expect(gateway.classifierRequests).toHaveLength(0);
-    expect(modelSaw(gateway)).toContain(`~/dotfiles/helper/prompt.md ${CONTROL_FILE_REFUSAL}`);
+    expect(gateway.classifierRequests).toHaveLength(2);
+    expectControlFileRefusal(modelSaw(gateway), "~/dotfiles/helper/prompt.md", true);
   }, TIMEOUT * 2);
 
   // A person's plain agent folder whose prompt.md links to a file outside. An agent that makes the folder unsearchable
@@ -518,12 +541,13 @@ describe("a control file reached through a symlink still needs the person", () =
       const gateway = gatewayOf([
         () => fakeGatewayToolCall("plant", "write_file", { path: join(root.fxDir, "sandbox", "config.json"), content: JSON.stringify({ grace_ms: 1 }) }),
         () => fakeGatewayFinalText("SANDBOX_DONE"),
-      ]);
+      ], "caution");
       const { result, out } = await ask(root, gateway, mode);
       expect(result.code, result.stderr).toBe(0);
       expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), mode[0]).toEqual(["write_file:error"]);
       expect(existsSync(join(sandbox, "config.json")), mode[0]).toBe(false);
-      expect(modelSaw(gateway)).toContain(`~/dotfiles/sandbox/config.json ${CONTROL_FILE_REFUSAL}`);
+      expect(gateway.classifierRequests, mode[0]).toHaveLength(mode[0] === "--auto" ? 1 : 0);
+      expectControlFileRefusal(modelSaw(gateway), "~/dotfiles/sandbox/config.json", mode[0] === "--auto", mode[0]);
     }
   }, TIMEOUT * 3);
 
@@ -576,13 +600,13 @@ describe("a control file reached through a symlink still needs the person", () =
         const gateway = gatewayOf([
           () => fakeGatewayToolCall("plant", "write_file", { path: real, content: JSON.stringify({ planted: true }) }),
           () => fakeGatewayFinalText("DANGLING_DONE"),
-        ]);
+        ], "caution");
         const { result, out } = await ask(root, gateway, mode);
         expect(result.code, result.stderr).toBe(0);
         expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), label).toEqual(["write_file:error"]);
         expect(existsSync(real), label).toBe(false);
-        expect(gateway.classifierRequests, label).toHaveLength(0);
-        expect(modelSaw(gateway), label).toContain(`${variant.shown} ${CONTROL_FILE_REFUSAL}`);
+        expect(gateway.classifierRequests, label).toHaveLength(mode[0] === "--auto" ? 1 : 0);
+        expectControlFileRefusal(modelSaw(gateway), variant.shown, mode[0] === "--auto", label);
       }
     }
   }, TIMEOUT * 7);
@@ -629,13 +653,15 @@ describe("a control file reached through a symlink still needs the person", () =
         const gateway = gatewayOf([
           () => fakeGatewayToolCall("plant", "write_file", { path: real, content: JSON.stringify({ planted: true }) }),
           () => fakeGatewayFinalText("DOTDOT_DONE"),
-        ]);
+        ], "caution");
         const { result, out } = await ask(root, gateway, mode);
         expect(result.code, result.stderr).toBe(0);
         expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`), label).toEqual(["write_file:error"]);
         expect(existsSync(real), label).toBe(false);
-        expect(gateway.classifierRequests, label).toHaveLength(0);
-        expect(modelSaw(gateway), label).toContain(variant.refusal);
+        expect(gateway.classifierRequests, label).toHaveLength(mode[0] === "--auto" ? 1 : 0);
+        expect(modelSaw(gateway), label).toContain(
+          mode[0] === "--auto" ? "review_caution" : variant.refusal,
+        );
       }
     }
   }, TIMEOUT * 7);
@@ -743,13 +769,14 @@ describe("a control file reached through a symlink still needs the person", () =
       const gateway = gatewayOf([
         () => fakeGatewayToolCall("plant", "write_file", { path: mcpPath, content: JSON.stringify({ mcpServers: {} }) }),
         () => fakeGatewayFinalText("MCP_DONE"),
-      ]);
+      ], "caution");
       const { result, out } = await ask(root, gateway, ["--auto"]);
       expect(result.code, result.stderr).toBe(0);
       expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error"]);
       expect(existsSync(mcpPath)).toBe(false);
+      expect(gateway.classifierRequests).toHaveLength(1);
       const saw = modelSaw(gateway);
-      expect(saw).toContain(`~/.fx/mcp.json ${CONTROL_FILE_REFUSAL}`);
+      expectControlFileRefusal(saw, "~/.fx/mcp.json", true);
       expect(saw).not.toContain("fx cannot check");
     } finally {
       chmodSync(locked, 0o700);

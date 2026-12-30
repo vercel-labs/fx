@@ -438,7 +438,6 @@ const Harness = struct {
             .session = &self.session,
             .session_allocator = self.alloc,
             .managed_executions = &self.runtime,
-            .context_registry = .{ .default_provider = builtin_context.provider },
             .lifecycle_scope = .{ .kind = .interactive, .workspace_root = self.ws },
             .output_chunk_ctx = undefined,
             .on_output_chunk = discardChunk,
@@ -550,7 +549,7 @@ fn firstTerminalIdx(events: []const types.ToolLifecycleEvent, id: []const u8) ?u
 
 test "shell description includes parallel sentence and fits 1024-byte cap" {
     const process_spec = builtin_tools.shellSpecFor(.{ .process_only = true });
-    try std.testing.expectEqualStrings(builtin_tools.shell.description, (builtin_tools.lookup("shell") orelse return error.TestUnexpectedResult).description);
+    try std.testing.expectEqualStrings(builtin_tools.shell.description, (builtin_tools.registry.lookup("shell") orelse return error.TestUnexpectedResult).description);
     try std.testing.expectEqual(@as(usize, 85), (" " ++ expected_shell_parallel_sentence).len);
     for ([_][]const u8{
         builtin_tools.shell.description,
@@ -642,13 +641,13 @@ test "steer with 3, 17, and 20 shell runs caps at 16, yields all, and sets markS
         try std.testing.expectEqual(n, countNeedle(trace, "run yielded for steering"));
         if (n > 16) try std.testing.expect(hasGraceMsZero(trace));
         try h.obs.expectResultOrder(ids);
-        const detached = try h.runtime.takeSteeringDetached(alloc, 1);
+        const detached = try h.runtime.takeDetached(alloc, 1, false);
         defer {
             for (detached) |id| alloc.free(id);
             alloc.free(detached);
         }
         try std.testing.expectEqual(n, detached.len);
-        const again = try h.runtime.takeSteeringDetached(alloc, 1);
+        const again = try h.runtime.takeDetached(alloc, 1, false);
         defer alloc.free(again);
         try std.testing.expectEqual(@as(usize, 0), again.len);
     }
@@ -849,13 +848,22 @@ test "Esc during mid-loop cancels pending shell without placeholders or cancelle
     try std.testing.expect(!isEntryRunning(&h.runtime, "shell-1"));
     try std.testing.expect(!isEntryRunning(&h.runtime, "shell-2"));
     try std.testing.expect(h.hooks.history_turns.items[0] == .interrupted);
+    const interrupted = h.hooks.history_turns.items[0].interrupted;
     try std.testing.expect(ctx.kept_edit and !ctx.leaked_s0);
-    var saw_s0 = false;
-    for (h.hooks.history_turns.items[0].interrupted.cancelled_pending_calls) |pc| {
-        if (std.mem.eql(u8, pc.id, "shell_0")) saw_s0 = true;
+    for (interrupted.cancelled_pending_calls) |pc| {
+        try std.testing.expect(!std.mem.eql(u8, pc.id, "shell_0"));
     }
-    try std.testing.expect(saw_s0);
-    for (h.hooks.history_turns.items[0].interrupted.execution.tool_steps) |step| {
+    try std.testing.expect(interrupted.tool_call != null);
+    try std.testing.expectEqualStrings("shell_2", interrupted.tool_call.?.id);
+    try std.testing.expectEqual(@as(usize, 1), interrupted.execution.tool_steps.len);
+    const step_results = interrupted.execution.tool_steps[0].tool_results;
+    try std.testing.expectEqual(@as(usize, 2), step_results.len);
+    try std.testing.expectEqualStrings("shell_0", step_results[0].tool_call_id);
+    try std.testing.expectEqual(types.PersistedToolStatus.failure, step_results[0].status);
+    try std.testing.expectEqualStrings(session_runtime.aborted_tool_output, step_results[0].output);
+    try std.testing.expectEqualStrings("edit_1", step_results[1].tool_call_id);
+    try std.testing.expectEqual(types.PersistedToolStatus.success, step_results[1].status);
+    for (interrupted.execution.tool_steps) |step| {
         for (step.tool_results) |r| try std.testing.expect(std.mem.trim(u8, r.output, " \t\r\n").len > 0);
     }
     try std.testing.expect(std.mem.find(u8, trace, "cancel") != null);
@@ -1345,7 +1353,7 @@ test "shell steer_yield_immediate skips grace window and logs grace_ms=0" {
     try std.testing.expectEqualStrings("running", parseJsonString(a, res.body, "state") orelse "");
     try std.testing.expect(std.mem.find(u8, res.body, "steering_notice") != null);
     const sid = parseJsonString(a, res.body, "session_id") orelse return error.TestUnexpectedResult;
-    const detached = try runtime.takeSteeringDetached(alloc, 88);
+    const detached = try runtime.takeDetached(alloc, 88, false);
     defer {
         for (detached) |id| alloc.free(id);
         alloc.free(detached);
@@ -1362,4 +1370,295 @@ test "shell steer_yield_immediate skips grace window and logs grace_ms=0" {
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "run yielded for steering") != null and hasGraceMsZero(trace));
     try std.testing.expect(std.mem.find(u8, trace, "grace_ms=1000") == null);
+}
+
+test "deferred shell interact overlaps sibling run, keeps same-session order, and handles stop and missing-file hint" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    // Subcase A: interact on gated background shell + missing read_file + sibling run releasing gate.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        var g1 = try FifoGate.create(alloc, h.ws, "ig1");
+        defer g1.deinit(alloc);
+        const start_calls = [_]ToolCall{
+            toolCall("s0", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'; printf RELEASED", .{g1.path_z}), h.ws, 0, 10_000)),
+        };
+        const step_calls = [_]ToolCall{
+            toolCall("int1", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":30000}"),
+            toolCall("read1", "read_file", "{\"path\":\"not-created-yet.txt\"}"),
+            toolCall("rel1", "shell", try shellRunArgs(h.arena(), try h.arena().print("printf 'go\\n' > '{s}'", .{g1.path_z}), h.ws, 5_000, 10_000)),
+        };
+        var gw = FakeGateway.init(alloc, &.{ .{ .tool_calls = &start_calls }, .{ .tool_calls = &step_calls }, .{ .content = "done" } });
+        defer gw.deinit();
+        const t0 = io_mod.awakeMilliTimestamp();
+        const trace = try h.run(&.{}, .auto, "tool,managed-execution", null, &gw);
+        const elapsed = io_mod.awakeMilliTimestamp() - t0;
+        defer alloc.free(trace);
+        try std.testing.expect(elapsed < 3_000);
+        const res = h.hooks.history_turns.items[0].assistant.execution.tool_steps[1].tool_results;
+        try std.testing.expectEqual(@as(usize, 3), res.len);
+        if (std.mem.find(u8, res[0].output, "RELEASED") == null) return error.TestMissingReleased;
+        if (std.mem.find(u8, res[1].output, "not-created-yet") == null and std.mem.find(u8, res[1].output, "Path not found") == null and std.mem.find(u8, res[1].output, "not found") == null) return error.TestMissingReadFailure;
+        try h.obs.expectResultOrder(&.{ "s0", "int1", "read1", "rel1" });
+    }
+    // Subcase B: two same-session interacts drain in order without ExecutionBusy.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        const start_calls = [_]ToolCall{
+            toolCall("s0", "shell", try shellRunArgs(h.arena(), "sleep 0.1; printf TWO_DONE", h.ws, 0, 10_000)),
+        };
+        const step_calls = [_]ToolCall{
+            toolCall("int_a", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":30000}"),
+            toolCall("int_b", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":30000}"),
+        };
+        var gw = FakeGateway.init(alloc, &.{ .{ .tool_calls = &start_calls }, .{ .tool_calls = &step_calls }, .{ .content = "done" } });
+        defer gw.deinit();
+        const trace = try h.run(&.{}, .auto, "tool,managed-execution", null, &gw);
+        defer alloc.free(trace);
+        try std.testing.expectEqual(@as(usize, 0), countNeedle(trace, "ExecutionBusy"));
+        const res = h.hooks.history_turns.items[0].assistant.execution.tool_steps[1].tool_results;
+        try std.testing.expect(std.mem.find(u8, res[0].output, "TWO_DONE") != null or std.mem.find(u8, h.results()[0].output, "TWO_DONE") != null);
+        try h.obs.expectResultOrder(&.{ "s0", "int_a", "int_b" });
+    }
+    // Subcase C: same-step stop cancels deferred interact without deleting entry before stop returns stopped.
+    {
+        var h: Harness = undefined;
+        try h.init(alloc, null);
+        defer h.deinit();
+        var g2 = try FifoGate.create(alloc, h.ws, "ig2");
+        defer g2.deinit(alloc);
+        const start_calls = [_]ToolCall{
+            toolCall("s0", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'", .{g2.path_z}), h.ws, 0, 10_000)),
+        };
+        const step_calls = [_]ToolCall{
+            toolCall("int1", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":30000}"),
+            toolCall("stop1", "shell", "{\"action\":\"stop\",\"session_id\":\"shell-1\",\"force\":true}"),
+        };
+        var gw = FakeGateway.init(alloc, &.{ .{ .tool_calls = &start_calls }, .{ .tool_calls = &step_calls }, .{ .content = "done" } });
+        defer gw.deinit();
+        const t0 = io_mod.awakeMilliTimestamp();
+        const trace = try h.run(&.{}, .auto, "tool,managed-execution", null, &gw);
+        const elapsed = io_mod.awakeMilliTimestamp() - t0;
+        defer alloc.free(trace);
+        if (elapsed >= 3_000) return error.TestSubCSlow;
+        const res = h.hooks.history_turns.items[0].assistant.execution.tool_steps[1].tool_results;
+        if (std.mem.find(u8, res[1].output, "ExecutionNotFound") != null) return error.TestSubCNotFound;
+        if (isEntryRunning(&h.runtime, "shell-1")) return error.TestSubCRunning;
+        try h.obs.expectResultOrder(&.{ "s0", "int1", "stop1" });
+    }
+}
+
+test "Esc with buffered finished middle shell keeps ordered outcomes, commits result, and avoids duplicate prose" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    const ChainCommit = struct {
+        tracker: *CommitTracker,
+        inner: @FieldType(ToolExecutionResult, "result_commit"),
+        fn commit(raw: *anyopaque, _: u64) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.tracker.commits.fetchAdd(1, .seq_cst);
+            if (self.inner) |t| try t.commit();
+        }
+        fn cancel(raw: *anyopaque, _: u64) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            _ = self.tracker.cancels.fetchAdd(1, .seq_cst);
+            if (self.inner) |t| t.cancel();
+        }
+    };
+    const Ctx = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        arena: Allocator,
+        tracker: CommitTracker = .{},
+        wrapped_commit: bool = false,
+        fn after(raw: ?*anyopaque, req: ToolExecutionRequest, res: *ToolExecutionResult) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const aw = req.await_call orelse return;
+            if (aw.action != .poll or res.pending_call != null or !std.mem.eql(u8, req.call.id, "call_b")) return;
+            if (res.result_commit) |inner| {
+                const node = try self.arena.create(ChainCommit);
+                node.* = .{ .tracker = &self.tracker, .inner = inner };
+                res.result_commit = .{ .context = node, .identity = inner.identity, .commit_fn = ChainCommit.commit, .cancel_fn = ChainCommit.cancel };
+                self.wrapped_commit = true;
+            }
+        }
+        fn onLife(raw: ?*anyopaque, ev: types.ToolLifecycleEvent) void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (ev == .terminal and std.mem.eql(u8, ev.terminal.id.call_id, "call_b")) {
+                self.cancel_flag.store(true, .seq_cst);
+            }
+        }
+    };
+    var h: Harness = undefined;
+    try h.init(alloc, null);
+    defer h.deinit();
+    var ga = try FifoGate.create(alloc, h.ws, "ga");
+    defer ga.deinit(alloc);
+    var gc = try FifoGate.create(alloc, h.ws, "gc");
+    defer gc.deinit(alloc);
+    var ctx = Ctx{ .cancel_flag = &h.fixture.cancel_flag, .arena = h.arena() };
+    h.cb_ctx = &ctx;
+    h.on_after = Ctx.after;
+    h.on_life = Ctx.onLife;
+    const calls = [_]ToolCall{
+        toolCall("call_a", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'", .{ga.path_z}), h.ws, 10_000, 15_000)),
+        toolCall("call_b", "shell", try shellRunArgs(h.arena(), "printf DONE_B", h.ws, 10_000, 15_000)),
+        toolCall("call_c", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'", .{gc.path_z}), h.ws, 10_000, 15_000)),
+    };
+    var gw = FakeGateway.init(alloc, &.{.{ .content = "Running tools.", .tool_calls = &calls }});
+    defer gw.deinit();
+    const trace = try h.run(&.{}, .yolo, "tool,managed-execution", null, &gw);
+    defer alloc.free(trace);
+    try std.testing.expect(!isEntryRunning(&h.runtime, "shell-1"));
+    try std.testing.expect(!isEntryRunning(&h.runtime, "shell-2"));
+    try std.testing.expect(!isEntryRunning(&h.runtime, "shell-3"));
+    try std.testing.expect(ctx.wrapped_commit);
+    try std.testing.expectEqual(@as(usize, 1), ctx.tracker.commits.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 0), ctx.tracker.cancels.load(.seq_cst));
+    try std.testing.expect(h.hooks.history_turns.items[0] == .interrupted);
+    const interrupted = h.hooks.history_turns.items[0].interrupted;
+    try std.testing.expect(interrupted.tool_call == null);
+    try std.testing.expectEqual(@as(usize, 0), interrupted.cancelled_pending_calls.len);
+    try std.testing.expect(interrupted.assistant == null);
+    try std.testing.expectEqual(@as(usize, 1), interrupted.execution.tool_steps.len);
+    const step = interrupted.execution.tool_steps[0];
+    try std.testing.expectEqualStrings("Running tools.", step.assistant.?);
+    try std.testing.expectEqual(@as(usize, 3), step.tool_results.len);
+    try std.testing.expectEqualStrings("call_a", step.tool_results[0].tool_call_id);
+    try std.testing.expectEqual(types.PersistedToolStatus.failure, step.tool_results[0].status);
+    try std.testing.expectEqualStrings(session_runtime.aborted_tool_output, step.tool_results[0].output);
+    try std.testing.expectEqualStrings("call_b", step.tool_results[1].tool_call_id);
+    try std.testing.expectEqual(types.PersistedToolStatus.success, step.tool_results[1].status);
+    try std.testing.expect(std.mem.find(u8, step.tool_results[1].output, "DONE_B") != null);
+    try std.testing.expectEqualStrings("call_c", step.tool_results[2].tool_call_id);
+    try std.testing.expectEqual(types.PersistedToolStatus.failure, step.tool_results[2].status);
+    try std.testing.expectEqualStrings(session_runtime.aborted_tool_output, step.tool_results[2].output);
+    try h.obs.expectResultOrder(&.{"call_b"});
+}
+
+test "Esc at serial cancel site polls exited-unpolled sibling and keeps trailing unstarted call pending" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    const Ctx = struct {
+        cancel_flag: *std.atomic.Value(bool),
+        runtime: *managed_execution.Runtime,
+        done_b: []const u8,
+        polled_b: usize = 0,
+        fn before(raw: ?*anyopaque, req: ToolExecutionRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (req.await_call) |aw| {
+                if (aw.action == .poll and std.mem.eql(u8, req.call.id, "call_b")) self.polled_b += 1;
+                return;
+            }
+            if (!std.mem.eql(u8, req.call.id, "call_d")) return;
+            try std.testing.expect(waitForFile(self.done_b, 5_000));
+            const dl = io_mod.awakeMilliTimestamp() + 5_000;
+            while (io_mod.awakeMilliTimestamp() < dl and isEntryRunning(self.runtime, "shell-2")) {
+                std.Thread.yield() catch std.atomic.spinLoopHint();
+            }
+            try std.testing.expect(!isEntryRunning(self.runtime, "shell-2"));
+            self.cancel_flag.store(true, .seq_cst);
+            return error.Cancelled;
+        }
+    };
+    var h: Harness = undefined;
+    try h.init(alloc, null);
+    defer h.deinit();
+    try writeTmpFile(h.tmp.?.dir, "e.txt", "OLD\n");
+    var ga = try FifoGate.create(alloc, h.ws, "ga");
+    defer ga.deinit(alloc);
+    var gc = try FifoGate.create(alloc, h.ws, "gc");
+    defer gc.deinit(alloc);
+    const done_b = try std.Io.Dir.path.join(h.arena(), &.{ h.ws, "done_b" });
+    var ctx = Ctx{ .cancel_flag = &h.fixture.cancel_flag, .runtime = &h.runtime, .done_b = done_b };
+    h.cb_ctx = &ctx;
+    h.on_before = Ctx.before;
+    const calls = [_]ToolCall{
+        toolCall("call_a", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'", .{ga.path_z}), h.ws, 10_000, 15_000)),
+        toolCall("call_b", "shell", try shellRunArgs(h.arena(), try h.arena().print("printf DONE_B; : > '{s}'", .{done_b}), h.ws, 10_000, 15_000)),
+        toolCall("call_c", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'", .{gc.path_z}), h.ws, 10_000, 15_000)),
+        toolCall("call_d", "edit_file", "{\"path\":\"e.txt\",\"old_string\":\"OLD\",\"new_string\":\"NEW\"}"),
+        toolCall("call_e", "read_file", "{\"path\":\"e.txt\"}"),
+    };
+    var gw = FakeGateway.init(alloc, &.{.{ .content = "Running tools.", .tool_calls = &calls }});
+    defer gw.deinit();
+    const trace = try h.run(&.{}, .yolo, "tool,managed-execution", null, &gw);
+    defer alloc.free(trace);
+    try std.testing.expectEqual(@as(usize, 1), ctx.polled_b);
+    try std.testing.expect(!isEntryRunning(&h.runtime, "shell-1"));
+    try std.testing.expect(!isEntryRunning(&h.runtime, "shell-2"));
+    try std.testing.expect(!isEntryRunning(&h.runtime, "shell-3"));
+    const interrupted = h.hooks.history_turns.items[0].interrupted;
+    try std.testing.expect(interrupted.assistant == null);
+    try std.testing.expectEqualStrings("call_d", interrupted.tool_call.?.id);
+    try std.testing.expectEqual(@as(usize, 1), interrupted.cancelled_pending_calls.len);
+    try std.testing.expectEqualStrings("call_e", interrupted.cancelled_pending_calls[0].id);
+    try std.testing.expectEqual(@as(usize, 1), interrupted.execution.tool_steps.len);
+    const res = interrupted.execution.tool_steps[0].tool_results;
+    try std.testing.expectEqual(@as(usize, 3), res.len);
+    try std.testing.expectEqualStrings("call_a", res[0].tool_call_id);
+    try std.testing.expectEqualStrings(session_runtime.aborted_tool_output, res[0].output);
+    try std.testing.expectEqual(types.PersistedToolStatus.failure, res[0].status);
+    try std.testing.expectEqualStrings("call_b", res[1].tool_call_id);
+    try std.testing.expectEqual(types.PersistedToolStatus.success, res[1].status);
+    try std.testing.expect(std.mem.find(u8, res[1].output, "DONE_B") != null);
+    try std.testing.expectEqualStrings("call_c", res[2].tool_call_id);
+    try std.testing.expectEqualStrings(session_runtime.aborted_tool_output, res[2].output);
+    try std.testing.expectEqual(types.PersistedToolStatus.failure, res[2].status);
+}
+
+test "same-step stop conflict on already-finished buffered shell preserves its finished result" {
+    if (comptime builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    const Ctx = struct {
+        g0: *FifoGate,
+        runtime: *managed_execution.Runtime,
+        done1: []const u8,
+        done2: []const u8,
+        waited: bool = false,
+        fn before(raw: ?*anyopaque, req: ToolExecutionRequest) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (req.await_call) |aw| {
+                if (!self.waited and aw.action == .poll and std.mem.eql(u8, req.call.id, "s1")) {
+                    self.waited = true;
+                    try std.testing.expect(waitForFile(self.done1, 5_000));
+                    try std.testing.expect(waitForFile(self.done2, 5_000));
+                    const dl = io_mod.awakeMilliTimestamp() + 5_000;
+                    while (io_mod.awakeMilliTimestamp() < dl and (isEntryRunning(self.runtime, "shell-2") or isEntryRunning(self.runtime, "shell-3"))) {
+                        std.Thread.yield() catch std.atomic.spinLoopHint();
+                    }
+                    try std.testing.expect(!isEntryRunning(self.runtime, "shell-2") and !isEntryRunning(self.runtime, "shell-3"));
+                }
+                return;
+            }
+            if (std.mem.eql(u8, req.call.id, "stop1")) self.g0.release();
+        }
+    };
+    var h: Harness = undefined;
+    try h.init(alloc, null);
+    defer h.deinit();
+    var g0 = try FifoGate.create(alloc, h.ws, "g0");
+    defer g0.deinit(alloc);
+    const done1 = try std.Io.Dir.path.join(h.arena(), &.{ h.ws, "done1" });
+    const done2 = try std.Io.Dir.path.join(h.arena(), &.{ h.ws, "done2" });
+    var ctx = Ctx{ .g0 = &g0, .runtime = &h.runtime, .done1 = done1, .done2 = done2 };
+    h.cb_ctx = &ctx;
+    h.on_before = Ctx.before;
+    const calls = [_]ToolCall{
+        toolCall("s0", "shell", try shellRunArgs(h.arena(), try h.arena().print("read _ < '{s}'; printf DONE_1", .{g0.path_z}), h.ws, 10_000, 15_000)),
+        toolCall("s1", "shell", try shellRunArgs(h.arena(), try h.arena().print("printf DONE_2; : > '{s}'", .{done1}), h.ws, 10_000, 15_000)),
+        toolCall("s2", "shell", try shellRunArgs(h.arena(), try h.arena().print("printf DONE_3; : > '{s}'", .{done2}), h.ws, 10_000, 15_000)),
+        toolCall("int2", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-3\",\"yield_time_ms\":0}"),
+        toolCall("stop1", "shell", "{\"action\":\"stop\",\"session_id\":\"shell-2\",\"force\":true}"),
+    };
+    const trace = try h.run(&calls, .yolo, "tool,managed-execution", null, null);
+    defer alloc.free(trace);
+    const res = h.results();
+    try std.testing.expectEqualStrings("s1", res[1].tool_call_id);
+    try std.testing.expectEqual(types.PersistedToolStatus.success, res[1].status);
+    try std.testing.expect(std.mem.find(u8, res[1].output, "DONE_2") != null);
+    try std.testing.expect(std.mem.find(u8, res[1].output, "command cancelled") == null);
 }

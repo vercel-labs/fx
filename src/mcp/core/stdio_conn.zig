@@ -100,7 +100,7 @@ pub const Transition = struct {
     state: Projection,
 };
 
-pub const max_effects = 2;
+const max_effects = 2;
 
 pub const Output = struct {
     effect_buffer: [max_effects]Effect = undefined,
@@ -421,8 +421,6 @@ const World = struct {
         world.timers[index] = world.timers[world.timer_count];
     }
 };
-
-const Check = enum { pass, fail };
 
 /// Applies one event to the core and the world, checking every invariant.
 /// Environment-only moves (a line, a crash, death after SIGKILL) change the

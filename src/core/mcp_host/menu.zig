@@ -15,7 +15,7 @@ const runtime = @import("runtime.zig");
 const status_words = @import("status_words.zig");
 const menu_selection = @import("menu_selection.zig");
 
-pub const Selection = menu_selection.Selection;
+const Selection = menu_selection.Selection;
 pub const Item = menu_selection.Item;
 
 pub const Screen = enum { list, server, confirm };
@@ -43,7 +43,7 @@ pub const Choice = enum {
     }
 
     /// Remove, approve, and reject ask first; login and logout are quick to undo.
-    pub fn asks(c: Choice) bool {
+    fn asks(c: Choice) bool {
         return switch (c) {
             .remove, .approve, .reject => true,
             .login, .logout => false,
@@ -172,7 +172,7 @@ fn toolFilter(tools: []const Tool, filter: []const u8) fuzzy_match.Filter(ToolMa
 }
 
 /// How many tools `filter` keeps.
-pub fn toolCount(tools: Tools, filter: []const u8) usize {
+fn toolCount(tools: Tools, filter: []const u8) usize {
     const all = switch (tools) {
         .ready => |t| t,
         else => return 0,
@@ -207,11 +207,11 @@ pub const Layout = struct {
 
     /// The line the item at place `at` among the choices, then the tools,
     /// is on.
-    pub fn line(l: Layout, at: usize) usize {
+    fn line(l: Layout, at: usize) usize {
         return if (at < l.choices) l.lead + at else l.lead + l.choices + l.gap + l.waiting + (at - l.choices);
     }
 
-    pub fn counts(l: Layout) menu_selection.Counts {
+    fn counts(l: Layout) menu_selection.Counts {
         return .{ .choices = l.choices, .tools = l.tools, .filtering = l.filtering };
     }
 
@@ -222,14 +222,8 @@ pub const Layout = struct {
     }
 
     /// Where `s` is among the choices, then the tools.
-    pub fn position(l: Layout, s: Selection) usize {
+    fn position(l: Layout, s: Selection) usize {
         return menu_selection.position(menu_selection.fit(s, l.counts()), l.counts());
-    }
-
-    /// Content lines shown; when everything doesn't fit, a row goes to the
-    /// count of what's below.
-    pub fn shown(l: Layout) usize {
-        return l.shownIn(l.window);
     }
 
     /// Content lines a screen `window` lines tall shows. One that scrolls
@@ -303,6 +297,7 @@ pub const State = struct {
     /// view in these lines, as the panel draws them.
     window: usize = server_window,
     confirm: ?Choice = null,
+    confirm_fingerprint: u64 = 0,
     /// On a question asked on its row: "no" is chosen instead of "yes".
     answer_no: bool = false,
     /// The list's filter, kept while a server's screen filters its tools.
@@ -348,6 +343,7 @@ pub const Run = struct {
     choice: Choice,
     server: []const u8,
     source: @FieldType(runtime.Status, "source"),
+    expected: u64 = 0,
 };
 
 pub const Effect = union(enum) {
@@ -444,6 +440,7 @@ pub fn settle(s: *State, view: View) Effect {
     if (view.open == null) {
         s.screen = .list;
         s.confirm = null;
+        s.confirm_fingerprint = 0;
         s.selection = .{};
         s.top = 0;
         return .back;
@@ -497,6 +494,7 @@ pub fn press(s: *State, view: View, key: Key) Effect {
                     if (!chosen.asks()) return .{ .run = .{ .choice = chosen, .server = r.status.name, .source = r.status.source } };
                     s.screen = .confirm;
                     s.confirm = chosen;
+                    s.confirm_fingerprint = if (chosen == .approve) r.status.fingerprint else 0;
                     s.answer_no = false;
                     return .none;
                 },
@@ -525,20 +523,24 @@ pub fn press(s: *State, view: View, key: Key) Effect {
                 .enter => if (c.asksOnRow() and s.answer_no) {
                     s.screen = .server;
                     s.confirm = null;
+                    s.confirm_fingerprint = 0;
                     s.answer_no = false;
                 } else {
+                    const expected = s.confirm_fingerprint;
                     // A removed server has no screen to come back to.
                     s.screen = if (c == .remove) .list else .server;
                     s.confirm = null;
+                    s.confirm_fingerprint = 0;
                     if (c == .remove) {
                         s.selection = .{};
                         s.top = 0;
                     }
-                    return .{ .run = .{ .choice = c, .server = r.status.name, .source = r.status.source } };
+                    return .{ .run = .{ .choice = c, .server = r.status.name, .source = r.status.source, .expected = expected } };
                 },
                 .escape => {
                     s.screen = .server;
                     s.confirm = null;
+                    s.confirm_fingerprint = 0;
                     s.answer_no = false;
                 },
                 .up, .down => {},
@@ -606,7 +608,7 @@ pub const Seen = struct {
         }
     }
 
-    pub fn contains(seen: *const Seen, name: []const u8) bool {
+    fn contains(seen: *const Seen, name: []const u8) bool {
         if (seen.overflowed) return true;
         const h = nameHash(name);
         for (seen.hashes[0..seen.len]) |x| if (x == h) return true;
@@ -1129,12 +1131,12 @@ test "the selection moves on from the choices through the tools, and the screen 
     try testing.expectEqual(@as(usize, 10), layout.position(s.selection));
     // The selected tool is in view, above the count of what's below.
     const at = layout.line(layout.position(s.selection));
-    try testing.expect(at >= s.top and at < s.top + layout.shown());
+    try testing.expect(at >= s.top and at < s.top + layout.shownIn(layout.window));
     // Enter on a tool does nothing.
     try testing.expectEqual(Effect.none, press(&s, view, .enter));
     for (0..40) |_| _ = press(&s, view, .down);
     try testing.expectEqual(@as(usize, 31), layout.position(s.selection));
-    try testing.expectEqual(layout.lines() - layout.shown(), s.top);
+    try testing.expectEqual(layout.lines() - layout.shownIn(layout.window), s.top);
     for (0..40) |_| _ = press(&s, view, .up);
     try testing.expectEqual(@as(usize, 0), s.top);
 }
@@ -1186,7 +1188,7 @@ test "on a short panel, Up onto the first choice keeps it in view" {
         _ = press(&s, view, .down);
         _ = press(&s, view, .up);
         try testing.expectEqual(@as(usize, 0), l.position(s.selection));
-        try testing.expect(l.lead >= s.top and l.lead < s.top + l.shown());
+        try testing.expect(l.lead >= s.top and l.lead < s.top + l.shownIn(l.window));
     }
     // Where the first choice fits below the facts, the facts show too.
     const tall = serverLayout(r, .{ .ready = &tools }, "", 6);
@@ -1292,4 +1294,20 @@ test "a server that goes away takes its screen back to the list" {
     s = .{ .active = true, .screen = .server, .selection = .{ .index = 3 } };
     _ = settle(&s, .{ .rows = &.{}, .open = r, .layout = serverLayout(r, .loading, "", 9) });
     try testing.expectEqual(Selection{}, s.selection);
+}
+
+test "confirm_fingerprint freezes approval fingerprint across row changes" {
+    var r1 = testRow("docs", .waiting_for_approval, .{ .source = .workspace });
+    r1.status.fingerprint = 0x11;
+    var s: State = .{ .active = true, .screen = .server };
+    _ = press(&s, .{ .rows = &.{}, .open = r1, .layout = serverLayout(r1, .needs_approval, "", 9) }, .enter);
+    try testing.expectEqual(@as(u64, 0x11), s.confirm_fingerprint);
+    var r2 = testRow("docs", .waiting_for_approval, .{ .source = .workspace });
+    r2.status.fingerprint = 0x22;
+    const eff = press(&s, .{ .rows = &.{}, .open = r2, .layout = serverLayout(r2, .needs_approval, "", 9) }, .enter);
+    try testing.expectEqual(@as(u64, 0x11), eff.run.expected);
+    try testing.expectEqual(@as(u64, 0), s.confirm_fingerprint);
+    _ = press(&s, .{ .rows = &.{}, .open = r1, .layout = serverLayout(r1, .needs_approval, "", 9) }, .enter);
+    _ = press(&s, .{ .rows = &.{}, .open = r1, .layout = serverLayout(r1, .needs_approval, "", 9) }, .escape);
+    try testing.expectEqual(@as(u64, 0), s.confirm_fingerprint);
 }

@@ -187,7 +187,7 @@ const PathStat = struct {
 };
 
 /// Stats `path` itself: a symlink in the last part is not followed. Null when the stat fails.
-fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
+pub fn statNoFollow(a: std.mem.Allocator, path: []const u8) !?PathStat {
     const path_z = try a.dupeSentinel(u8, path, 0);
     if (comptime builtin.target.os.tag == .linux) {
         const linux = std.os.linux;

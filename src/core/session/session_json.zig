@@ -1,10 +1,7 @@
 const std = @import("std");
-const text_utils = @import("../shared/text_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
-const debug_trace = @import("../shared/debug_trace.zig");
 const image_data = @import("../images/image_data.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
-const tool_result_errors = @import("../tooling/tool_result_errors.zig");
 const types = @import("../shared/types.zig");
 const session = @import("session.zig");
 const session_codec = @import("session_codec.zig");
@@ -37,196 +34,8 @@ const TestStoredSession = struct {
     }
 };
 
-/// Renders one session record as JSON; caller owns the returned slice and frees with allocator.free.
-const SessionTokenUsage = struct {
-    input: u64 = 0,
-    output: u64 = 0,
-    web_search_requests: u64 = 0,
-};
-
-pub noinline fn renderSessionJson(
-    alloc: Allocator,
-    active_id: []const u8,
-    created_at_ms: i64,
-    updated_at_ms: i64,
-    language: session.ConversationLanguage,
-    workspace_root: []const u8,
-    history: []const session.HistoryTurn,
-    token_usage: SessionTokenUsage,
-) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-
-    try out.writer.writeAll("{\"schema_version\":1,\"id\":");
-    try text_utils.writeJsonCompact(active_id, &out.writer);
-    try out.writer.print(",\"created_at_ms\":{d},\"updated_at_ms\":{d}", .{ created_at_ms, updated_at_ms });
-    try out.writer.writeAll(",\"workspace_root\":");
-    try text_utils.writeJsonCompact(workspace_root, &out.writer);
-    try out.writer.writeAll(",\"conversation_language\":");
-    try text_utils.writeJsonCompact(language.view(), &out.writer);
-    if (token_usage.input > 0 or token_usage.output > 0) {
-        try out.writer.print(",\"total_input_tokens\":{d},\"total_output_tokens\":{d}", .{ token_usage.input, token_usage.output });
-    }
-    if (token_usage.web_search_requests > 0) {
-        try out.writer.print(",\"total_web_search_requests\":{d}", .{token_usage.web_search_requests});
-    }
-    try out.writer.print(",\"history_len\":{d},\"history\":[", .{history.len});
-
-    for (history, 0..) |turn, i| {
-        if (i > 0) try out.writer.writeByte(',');
-        try writeHistoryTurnJson(&out.writer, turn);
-    }
-
-    try out.writer.writeAll("]}");
-    return try out.toOwnedSlice();
-}
-
-fn writeHistoryTurnJson(writer: *std.Io.Writer, turn: session.HistoryTurn) !void {
-    switch (turn) {
-        .compacted_summary => |entry| {
-            try writer.writeAll("{\"kind\":\"compacted_summary\",\"summary\":");
-            try text_utils.writeJsonCompact(entry.summary, writer);
-            try writer.print(",\"removed_turn_count\":{d},\"compaction_count\":{d}", .{ entry.removed_turn_count, entry.compaction_count });
-            try writer.writeByte('}');
-        },
-        .assistant => |entry| {
-            try writer.writeAll("{\"kind\":\"assistant\",\"user\":");
-            try writeUserTurnJson(writer, entry.user);
-            try writer.writeAll(",\"assistant\":");
-            try text_utils.writeJsonCompact(entry.assistant, writer);
-            if (!entry.execution.isEmpty()) {
-                try writer.writeAll(",\"execution\":");
-                try writeExecutionMemoryJson(writer, entry.execution);
-            }
-            try writer.writeByte('}');
-        },
-        .interrupted => |entry| {
-            try writer.writeAll("{\"kind\":\"interrupted\",\"user\":");
-            try writeUserTurnJson(writer, entry.user);
-            try writer.writeAll(",\"assistant\":");
-            if (entry.assistant) |assistant| {
-                try text_utils.writeJsonCompact(assistant, writer);
-            } else {
-                try writer.writeAll("null");
-            }
-            try writer.writeAll(",\"tool_call\":");
-            if (entry.tool_call) |tool_call| {
-                try writeToolCallJson(writer, tool_call);
-            } else {
-                try writer.writeAll("null");
-            }
-            try writer.writeAll(",\"completed_tool_names\":");
-            try writeStringArrayJson(writer, entry.completed_tool_names);
-            try writer.writeAll(",\"terminal_reason\":");
-            try text_utils.writeJsonCompact(@tagName(entry.terminal_reason), writer);
-            if (entry.cancellation_origin == .compaction) {
-                try writer.writeAll(",\"cancellation_origin\":\"compaction\"");
-            }
-            if (!entry.execution.isEmpty()) {
-                try writer.writeAll(",\"execution\":");
-                try writeExecutionMemoryJson(writer, entry.execution);
-            }
-            try writer.writeByte('}');
-        },
-    }
-}
-
-fn writeToolCallJson(writer: *std.Io.Writer, tool_call: session.ToolCall) !void {
-    try writer.writeAll("{\"id\":");
-    try text_utils.writeJsonCompact(tool_call.id, writer);
-    try writer.writeAll(",\"name\":");
-    try text_utils.writeJsonCompact(tool_call.name, writer);
-    try writer.writeAll(",\"arguments_json\":");
-    try text_utils.writeJsonCompact(tool_call.arguments_json, writer);
-    try writer.writeAll(",\"provider_result\":");
-    if (tool_call.provider_result) |provider_result| {
-        try text_utils.writeJsonCompact(provider_result, writer);
-    } else {
-        try writer.writeAll("null");
-    }
-    try writer.writeByte('}');
-}
-
 pub fn writeExecutionMemoryJson(writer: *std.Io.Writer, execution: session.ExecutionMemory) !void {
     try session_codec.writeExecutionMemoryJson(writer, execution, .presentation);
-}
-
-fn writeUserTurnJson(writer: *std.Io.Writer, user: session.UserTurn) !void {
-    try writer.writeAll("{\"text\":");
-    try text_utils.writeJsonCompact(user.text, writer);
-    try writer.writeAll(",\"images\":[");
-    for (user.images, 0..) |image, i| {
-        if (i > 0) try writer.writeByte(',');
-        try writer.writeAll("{\"path\":");
-        try text_utils.writeJsonCompact(image.path, writer);
-        try writer.writeAll(",\"media_type\":");
-        try text_utils.writeJsonCompact(image.media_type, writer);
-        try writer.writeAll(",\"snapshot_path\":");
-        try writeImageSnapshotLocatorJson(writer, image.snapshot_path);
-        try writer.writeAll(",\"snapshot_sha256\":");
-        try text_utils.writeJsonCompact(image.snapshot_sha256, writer);
-        if (image.source_ref) |source_ref| {
-            if (!image_data.validSourceRef(source_ref)) return error.InvalidSessionFormat;
-            try writer.writeAll(",\"source_ref\":");
-            try text_utils.writeJsonCompact(source_ref, writer);
-        }
-        try writer.writeByte('}');
-    }
-    try writer.writeAll("]}");
-}
-
-fn writeImageSnapshotLocatorJson(writer: *std.Io.Writer, value: ?[]const u8) !void {
-    const path = value orelse {
-        try writer.writeAll("null");
-        return;
-    };
-    var locator_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    const locator = try session.projectSnapshotLocator(&locator_buffer, path);
-    try text_utils.writeJsonCompact(locator, writer);
-}
-
-test "ordinary session JSON presentation omits per-turn work provenance" {
-    const alloc = std.testing.allocator;
-    const history = [_]session.HistoryTurn{.{ .assistant = .{
-        .user = .{
-            .text = @constCast("canonical prompt"),
-            .work_id = @constCast("work-private"),
-        },
-        .assistant = @constCast("canonical reply"),
-    } }};
-    const json = try renderSessionJson(
-        alloc,
-        "presentation",
-        1,
-        2,
-        session.ConversationLanguage.literal("en"),
-        "/tmp/workspace",
-        &history,
-        .{},
-    );
-    defer alloc.free(json);
-    try std.testing.expect(std.mem.find(u8, json, "work-private") == null);
-    try std.testing.expect(std.mem.find(u8, json, "work_id") == null);
-    try std.testing.expect(std.mem.find(u8, json, "canonical prompt") != null);
-}
-
-fn writeStringArrayJson(writer: *std.Io.Writer, items: anytype) !void {
-    try writer.writeByte('[');
-    for (items, 0..) |item, i| {
-        if (i > 0) try writer.writeByte(',');
-        try text_utils.writeJsonCompact(item, writer);
-    }
-    try writer.writeByte(']');
-}
-
-/// Parses a session summary; caller owns returned fields and frees with SessionSummary.deinit.
-fn parseSessionSummary(comptime SessionSummary: type, alloc: Allocator, json_text: []const u8) !SessionSummary {
-    var source = std.Io.Reader.fixed(json_text);
-    return parseLegacySummaryStreaming(SessionSummary, alloc, &source) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.UnsupportedSessionSchema => return error.UnsupportedSessionSchema,
-        else => return error.InvalidSessionFormat,
-    };
 }
 
 pub fn parseLegacySummaryStreaming(
@@ -249,7 +58,7 @@ fn parseLegacySummaryStreamingImpl(
 ) !LegacySummary {
     var reader = std.json.Reader.init(alloc, source);
     defer reader.deinit();
-    try expectToken(try reader.next(), .object_begin);
+    try session_codec.expectToken(try reader.next(), .object_begin);
 
     var schema_version: ?i64 = null;
     var id: ?[]u8 = null;
@@ -264,7 +73,7 @@ fn parseLegacySummaryStreamingImpl(
 
     while (true) {
         const token = try reader.nextAllocMax(alloc, .alloc_if_needed, 64);
-        defer freeToken(alloc, token);
+        defer session_codec.freeToken(alloc, token);
         if (token == .object_end) break;
         const key = switch (token) {
             .string => |value| value,
@@ -300,10 +109,10 @@ fn parseLegacySummaryStreamingImpl(
         }
         if (std.mem.eql(u8, key, "schema_version")) {
             if (schema_version != null) return error.InvalidSessionFormat;
-            schema_version = try readI64Token(&reader, alloc);
+            schema_version = try session_codec.readI64(&reader, alloc);
         } else if (std.mem.eql(u8, key, "id")) {
             if (id != null) return error.InvalidSessionFormat;
-            id = try readStringOwned(&reader, alloc, 255);
+            id = try session_codec.readStringOwned(&reader, alloc, 255);
         } else if (std.mem.eql(u8, key, "workspace_root")) {
             if (workspace_root_seen) return error.InvalidSessionFormat;
             workspace_root_seen = true;
@@ -314,13 +123,13 @@ fn parseLegacySummaryStreamingImpl(
             );
         } else if (std.mem.eql(u8, key, "created_at_ms")) {
             if (created_at_ms != null) return error.InvalidSessionFormat;
-            created_at_ms = try readI64Token(&reader, alloc);
+            created_at_ms = try session_codec.readI64(&reader, alloc);
         } else if (std.mem.eql(u8, key, "updated_at_ms")) {
             if (updated_at_ms != null) return error.InvalidSessionFormat;
-            updated_at_ms = try readI64Token(&reader, alloc);
+            updated_at_ms = try session_codec.readI64(&reader, alloc);
         } else if (std.mem.eql(u8, key, "conversation_language")) {
             if (conversation_language != null) return error.InvalidSessionFormat;
-            const raw = try readStringOwned(
+            const raw = try session_codec.readStringOwned(
                 &reader,
                 alloc,
                 session.ConversationLanguage.max_len,
@@ -329,7 +138,7 @@ fn parseLegacySummaryStreamingImpl(
             conversation_language = try parseConversationLanguage(raw);
         } else if (std.mem.eql(u8, key, "history_len")) {
             if (history_len != null) return error.InvalidSessionFormat;
-            const value = try readU64Token(&reader, alloc);
+            const value = try session_codec.readU64(&reader, alloc);
             if (value > std.math.maxInt(usize)) return error.InvalidSessionFormat;
             history_len = @intCast(value);
         } else {
@@ -346,7 +155,7 @@ fn parseLegacySummaryStreamingImpl(
         history_len,
     )) return error.InvalidSessionFormat;
     try requireLegacySchema(schema_version.?);
-    try expectToken(try reader.next(), .end_of_document);
+    try session_codec.expectToken(try reader.next(), .end_of_document);
     var result: LegacySummary = .{
         .id = id.?,
         .workspace_root = workspace_root,
@@ -361,27 +170,32 @@ fn parseLegacySummaryStreamingImpl(
     return result;
 }
 
-/// Parses a full stored session; caller owns returned fields and frees with StoredSession.deinit.
-pub noinline fn parseStoredSession(comptime StoredSession: type, alloc: Allocator, json_text: []const u8) !StoredSession {
-    return parseLegacyExact(StoredSession, alloc, json_text);
+inline fn failLegacySession(comptime LegacySession: type, err: anytype) @TypeOf(err)!LegacySession {
+    return @errorCast(failLegacySessionDynamic(LegacySession, err));
 }
 
+noinline fn failLegacySessionDynamic(comptime LegacySession: type, err: anyerror) anyerror!LegacySession {
+    return err;
+}
+
+/// Parses a full stored session; caller owns returned fields and frees with LegacySession.deinit.
 pub fn parseLegacyExact(
     comptime LegacySession: type,
     alloc: Allocator,
     json_text: []const u8,
 ) !LegacySession {
+    @branchHint(.cold);
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidSessionFormat,
+        error.OutOfMemory => return failLegacySession(LegacySession, error.OutOfMemory),
+        else => return failLegacySession(LegacySession, error.InvalidSessionFormat),
     };
     defer parsed.deinit();
 
     const root = try requireObject(parsed.value);
     try requireSchemaVersion(root);
 
-    const history_value = root.get("history") orelse return error.InvalidSessionFormat;
-    if (history_value != .array) return error.InvalidSessionFormat;
+    const history_value = root.get("history") orelse return failLegacySession(LegacySession, error.InvalidSessionFormat);
+    if (history_value != .array) return failLegacySession(LegacySession, error.InvalidSessionFormat);
 
     const history: []session.HistoryTurn = if (history_value.array.items.len > 0)
         try alloc.alloc(session.HistoryTurn, history_value.array.items.len)
@@ -399,7 +213,7 @@ pub fn parseLegacyExact(
         parsed_count += 1;
     }
 
-    if (try requireUsize(root, "history_len") != history.len) return error.InvalidSessionFormat;
+    if (try requireUsize(root, "history_len") != history.len) return failLegacySession(LegacySession, error.InvalidSessionFormat);
     const id = try alloc.dupe(u8, try requireString(root, "id"));
     errdefer mem_utils.free(alloc, id);
     const workspace_root = try optionalStringDup(alloc, root.get("workspace_root"));
@@ -432,42 +246,12 @@ pub fn parseLegacyExact(
     };
 }
 
-pub fn parseLegacySchemaVersion(
-    alloc: Allocator,
-    json_text: []const u8,
-) !LegacySchemaVersion {
-    var parsed = std.json.parseFromSlice(
-        std.json.Value,
-        alloc,
-        json_text,
-        .{},
-    ) catch return error.InvalidSessionFormat;
-    defer parsed.deinit();
-    const root = try requireObject(parsed.value);
-    return legacySchemaVersion(try requireI64(root, "schema_version"));
+inline fn failHistoryTurn(err: anytype) @TypeOf(err)!session.HistoryTurn {
+    return @errorCast(failHistoryTurnDynamic(err));
 }
 
-fn formatLegacyBackgroundAssistant(
-    alloc: Allocator,
-    assistant: ?[]const u8,
-    log_path: []const u8,
-    url: ?[]const u8,
-) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    if (assistant) |text| {
-        if (text.len != 0) {
-            try out.writer.writeAll(text);
-            if (!std.mem.endsWith(u8, text, "\n")) try out.writer.writeByte('\n');
-        }
-    }
-    try out.writer.writeAll(
-        "[Historical command record: fx no longer owns or controls this process",
-    );
-    if (log_path.len != 0) try out.writer.print("; former log={s}", .{log_path});
-    if (url) |value| try out.writer.print("; recorded url={s}", .{value});
-    try out.writer.writeByte(']');
-    return out.toOwnedSlice();
+noinline fn failHistoryTurnDynamic(err: anyerror) anyerror!session.HistoryTurn {
+    return err;
 }
 
 fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.HistoryTurn {
@@ -475,20 +259,12 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
     const kind = try requireString(object, "kind");
 
     if (std.mem.eql(u8, kind, "compacted_summary")) {
-        const root_user_messages: [][]u8 = if (object.get("root_user_messages")) |messages_value| blk: {
-            if (messages_value != .array) return error.InvalidSessionFormat;
-            const messages = try alloc.alloc([]u8, messages_value.array.items.len);
-            errdefer mem_utils.free(alloc, messages);
-            var copied: usize = 0;
-            errdefer for (messages[0..copied]) |message| mem_utils.free(alloc, message);
-            for (messages_value.array.items, 0..) |item, index| {
-                if (item != .string) return error.InvalidSessionFormat;
-                messages[index] = try alloc.dupe(u8, item.string);
-                copied += 1;
+        if (object.get("root_user_messages")) |messages_value| {
+            if (messages_value != .array) return failHistoryTurn(error.InvalidSessionFormat);
+            for (messages_value.array.items) |item| {
+                if (item != .string) return failHistoryTurn(error.InvalidSessionFormat);
             }
-            break :blk messages;
-        } else &.{};
-        errdefer session.freeCompletedToolNames(alloc, root_user_messages);
+        }
         const permission_feedback = try parseOptionalStringArray(
             alloc,
             object.get("permission_feedback"),
@@ -497,24 +273,22 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
         const removed_turn_count = try requireUsize(object, "removed_turn_count");
         const summary = try alloc.dupe(u8, try requireString(object, "summary"));
         errdefer mem_utils.free(alloc, summary);
+        const compaction_count = try requireUsize(object, "compaction_count");
+        if (object.get("root_user_messages_complete") != null) {
+            _ = try requireBool(object, "root_user_messages_complete");
+        }
+        if (object.get("permission_feedback_complete") != null) {
+            _ = try requireBool(object, "permission_feedback_complete");
+        }
         return .{ .compacted_summary = .{
             .summary = summary,
             .removed_turn_count = removed_turn_count,
-            .compaction_count = try requireUsize(object, "compaction_count"),
-            .root_user_messages = root_user_messages,
-            .root_user_messages_complete = if (object.get("root_user_messages_complete") != null)
-                try requireBool(object, "root_user_messages_complete")
-            else
-                object.get("root_user_messages") != null or removed_turn_count == 0,
+            .compaction_count = compaction_count,
             .permission_feedback = permission_feedback,
-            .permission_feedback_complete = if (object.get("permission_feedback_complete") != null)
-                try requireBool(object, "permission_feedback_complete")
-            else
-                removed_turn_count == 0,
         } };
     }
     if (std.mem.eql(u8, kind, "assistant")) {
-        const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat);
+        const user = try parseUserTurn(alloc, object.get("user") orelse return failHistoryTurn(error.InvalidSessionFormat));
         errdefer session.freeUserTurn(alloc, user);
         const assistant = try alloc.dupe(u8, try requireString(object, "assistant"));
         errdefer mem_utils.free(alloc, assistant);
@@ -527,7 +301,7 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
         } };
     }
     if (std.mem.eql(u8, kind, "background_command")) {
-        const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat);
+        const user = try parseUserTurn(alloc, object.get("user") orelse return failHistoryTurn(error.InvalidSessionFormat));
         errdefer session.freeUserTurn(alloc, user);
         const legacy_assistant = try optionalStringDup(alloc, object.get("assistant"));
         defer if (legacy_assistant) |text| alloc.free(text);
@@ -541,7 +315,7 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
         _ = try parseOptionalBackgroundRecordId(
             object.get("background_record_id"),
         );
-        const assistant = try formatLegacyBackgroundAssistant(
+        const assistant = try session_codec.formatLegacyBackgroundAssistant(
             alloc,
             legacy_assistant,
             log_path,
@@ -554,7 +328,7 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
         } };
     }
     if (std.mem.eql(u8, kind, "interrupted")) {
-        const user = try parseUserTurn(alloc, object.get("user") orelse return error.InvalidSessionFormat);
+        const user = try parseUserTurn(alloc, object.get("user") orelse return failHistoryTurn(error.InvalidSessionFormat));
         errdefer session.freeUserTurn(alloc, user);
         const assistant = try optionalStringDup(alloc, object.get("assistant"));
         errdefer if (assistant) |text| mem_utils.free(alloc, text);
@@ -564,9 +338,9 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
         errdefer session.freeCompletedToolNames(alloc, completed_tool_names);
         const terminal_reason = try parseLegacyInterruptedTerminalReason(object.get("terminal_reason"));
         const cancellation_origin: types.CancellationOrigin = if (object.get("cancellation_origin")) |origin| blk: {
-            if (origin != .string) return error.InvalidSessionFormat;
+            if (origin != .string) return failHistoryTurn(error.InvalidSessionFormat);
             break :blk std.meta.stringToEnum(types.CancellationOrigin, origin.string) orelse
-                return error.InvalidSessionFormat;
+                return failHistoryTurn(error.InvalidSessionFormat);
         } else .turn;
         const execution = try parseOptionalExecutionMemory(alloc, object.get("execution"));
         return .{ .interrupted = .{
@@ -580,7 +354,7 @@ fn parseLegacyHistoryTurn(alloc: Allocator, value: std.json.Value) !session.Hist
         } };
     }
 
-    return error.InvalidSessionFormat;
+    return failHistoryTurn(error.InvalidSessionFormat);
 }
 
 fn parseLegacyInterruptedTerminalReason(
@@ -772,29 +546,49 @@ fn parseToolCallArray(alloc: Allocator, maybe_value: ?std.json.Value) ![]session
     return calls;
 }
 
+fn parseOptionalArray(
+    comptime T: type,
+    alloc: Allocator,
+    maybe_value: ?std.json.Value,
+    ctx: anytype,
+    comptime parse_item: anytype,
+    comptime free_item: fn (Allocator, T) void,
+) ![]T {
+    const value = maybe_value orelse return &.{};
+    if (value != .array) return error.InvalidSessionFormat;
+    if (value.array.items.len == 0) return &.{};
+
+    const items = try alloc.alloc(T, value.array.items.len);
+    errdefer mem_utils.free(alloc, items);
+
+    var parsed_count: usize = 0;
+    errdefer {
+        for (items[0..parsed_count]) |item| free_item(alloc, item);
+    }
+
+    for (value.array.items, 0..) |item, i| {
+        items[i] = if (@TypeOf(ctx) == void)
+            try parse_item(alloc, item)
+        else
+            try parse_item(alloc, item, ctx);
+        parsed_count += 1;
+    }
+    return items;
+}
+
 fn parsePersistedToolResultArray(
     alloc: Allocator,
     maybe_value: ?std.json.Value,
     schema_version: i64,
 ) ![]session.PersistedToolResult {
-    const value = maybe_value orelse return &.{};
-    if (value != .array) return error.InvalidSessionFormat;
-    if (value.array.items.len == 0) return &.{};
-
-    const results = try alloc.alloc(session.PersistedToolResult, value.array.items.len);
-    errdefer mem_utils.free(alloc, results);
-
-    var parsed_count: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < parsed_count) : (i += 1) freeParsedPersistedToolResult(alloc, results[i]);
-    }
-
-    for (value.array.items, 0..) |item, i| {
-        results[i] = try parsePersistedToolResult(alloc, item, schema_version);
-        parsed_count += 1;
-    }
-    return results;
+    return parseOptionalArray(
+        session.PersistedToolResult,
+        alloc,
+        maybe_value,
+        schema_version,
+        parsePersistedToolResult,
+        freeParsedPersistedToolResult,
+    );
 }
 
 fn parsePersistedToolResult(
@@ -965,24 +759,7 @@ fn parseCommittedFilePresentationLineKind(
 }
 
 fn parseFileEvidenceSlice(alloc: Allocator, maybe_value: ?std.json.Value) ![]session.FileEvidence {
-    const value = maybe_value orelse return &.{};
-    if (value != .array) return error.InvalidSessionFormat;
-    if (value.array.items.len == 0) return &.{};
-
-    const files = try alloc.alloc(session.FileEvidence, value.array.items.len);
-    errdefer mem_utils.free(alloc, files);
-
-    var parsed_count: usize = 0;
-    errdefer {
-        var i: usize = 0;
-        while (i < parsed_count) : (i += 1) freeParsedFileEvidence(alloc, files[i]);
-    }
-
-    for (value.array.items, 0..) |item, i| {
-        files[i] = try parseFileEvidence(alloc, item);
-        parsed_count += 1;
-    }
-    return files;
+    return parseOptionalArray(session.FileEvidence, alloc, maybe_value, {}, parseFileEvidence, freeParsedFileEvidence);
 }
 
 fn parseFileEvidence(alloc: Allocator, value: std.json.Value) !session.FileEvidence {
@@ -1062,17 +839,6 @@ fn parseUserTurn(alloc: Allocator, value: std.json.Value) !session.UserTurn {
 
 fn parseConversationLanguage(raw: []const u8) !session.ConversationLanguage {
     return session.ConversationLanguage.fromSlice(raw) catch error.InvalidSessionFormat;
-}
-
-/// Parses only the workspace_root field; caller owns a returned string and frees with allocator.free.
-fn parseWorkspaceRoot(alloc: Allocator, json_text: []const u8) !?[]u8 {
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, json_text, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return error.InvalidSessionFormat,
-    };
-    defer parsed.deinit();
-    const root = try requireObject(parsed.value);
-    return try optionalStringDup(alloc, root.get("workspace_root"));
 }
 
 fn validateImagesArray(alloc: Allocator, maybe_value: ?std.json.Value) ![]session.ImageAttachment {
@@ -1175,22 +941,6 @@ fn summaryComplete(
         updated_at_ms != null and conversation_language != null and history_len != null;
 }
 
-fn readStringOwned(
-    reader: *std.json.Reader,
-    alloc: Allocator,
-    max_len: usize,
-) ![]u8 {
-    const token = try reader.nextAllocMax(alloc, .alloc_always, max_len);
-    return switch (token) {
-        .allocated_string => |value| value,
-        .string => |value| try alloc.dupe(u8, value),
-        else => {
-            freeToken(alloc, token);
-            return error.InvalidSessionFormat;
-        },
-    };
-}
-
 fn readOptionalStringOwned(
     reader: *std.json.Reader,
     alloc: Allocator,
@@ -1202,44 +952,10 @@ fn readOptionalStringOwned(
         .allocated_string => |value| value,
         .string => |value| try alloc.dupe(u8, value),
         else => {
-            freeToken(alloc, token);
+            session_codec.freeToken(alloc, token);
             return error.InvalidSessionFormat;
         },
     };
-}
-
-fn readI64Token(reader: *std.json.Reader, alloc: Allocator) !i64 {
-    const token = try reader.nextAllocMax(alloc, .alloc_if_needed, 32);
-    defer freeToken(alloc, token);
-    const raw = switch (token) {
-        .number => |value| value,
-        .allocated_number => |value| value,
-        else => return error.InvalidSessionFormat,
-    };
-    return std.fmt.parseInt(i64, raw, 10) catch error.InvalidSessionFormat;
-}
-
-fn readU64Token(reader: *std.json.Reader, alloc: Allocator) !u64 {
-    const token = try reader.nextAllocMax(alloc, .alloc_if_needed, 32);
-    defer freeToken(alloc, token);
-    const raw = switch (token) {
-        .number => |value| value,
-        .allocated_number => |value| value,
-        else => return error.InvalidSessionFormat,
-    };
-    return std.fmt.parseUnsigned(u64, raw, 10) catch error.InvalidSessionFormat;
-}
-
-fn expectToken(actual: std.json.Token, comptime expected: std.meta.Tag(std.json.Token)) !void {
-    if (std.meta.activeTag(actual) != expected) return error.InvalidSessionFormat;
-}
-
-fn freeToken(alloc: Allocator, token: std.json.Token) void {
-    switch (token) {
-        .allocated_number => |value| alloc.free(value),
-        .allocated_string => |value| alloc.free(value),
-        else => {},
-    }
 }
 
 fn parseOptionalBackgroundRecordId(
@@ -1327,39 +1043,26 @@ test "validateImagesArray frees path when media_type allocation fails" {
     try std.testing.expectError(error.OutOfMemory, validateImagesArray(failing.allocator(), parsed.value.object.get("images")));
 }
 
-test "parseSessionSummary rejects integer above i64 range" {
+test "parseLegacySummaryStreaming rejects integer above i64 range" {
     const session_store = @import("session_store.zig");
     const alloc = std.testing.allocator;
     const json_text =
         "{\"schema_version\":1,\"id\":\"overflow\",\"created_at_ms\":9223372036854775808,\"updated_at_ms\":1," ++
         "\"workspace_root\":\"/tmp/workspace\",\"conversation_language\":\"en\",\"history_len\":0,\"history\":[]}";
+    var source = std.Io.Reader.fixed(json_text);
 
-    try std.testing.expectError(error.InvalidSessionFormat, parseSessionSummary(session_store.SessionSummary, alloc, json_text));
+    try std.testing.expectError(error.InvalidSessionFormat, parseLegacySummaryStreaming(session_store.SessionSummary, alloc, &source));
 }
 
-test "parseSessionSummary rejects integer below i64 range" {
+test "parseLegacySummaryStreaming rejects integer below i64 range" {
     const session_store = @import("session_store.zig");
     const alloc = std.testing.allocator;
     const json_text =
         "{\"schema_version\":1,\"id\":\"underflow\",\"created_at_ms\":1,\"updated_at_ms\":-9223372036854775809," ++
         "\"workspace_root\":\"/tmp/workspace\",\"conversation_language\":\"en\",\"history_len\":0,\"history\":[]}";
+    var source = std.Io.Reader.fixed(json_text);
 
-    try std.testing.expectError(error.InvalidSessionFormat, parseSessionSummary(session_store.SessionSummary, alloc, json_text));
-}
-
-test "parseWorkspaceRoot probes workspace without requiring supported schema" {
-    const alloc = std.testing.allocator;
-    const workspace = try parseWorkspaceRoot(alloc, "{\"schema_version\":99,\"workspace_root\":\"/tmp/workspace\"}") orelse return error.TestExpectedEqual;
-    defer alloc.free(workspace);
-
-    try std.testing.expectEqualStrings("/tmp/workspace", workspace);
-    try std.testing.expect(try parseWorkspaceRoot(alloc, "{\"schema_version\":99}") == null);
-    try std.testing.expect(try parseWorkspaceRoot(alloc, "{\"schema_version\":99,\"workspace_root\":null}") == null);
-}
-
-test "parseWorkspaceRoot rejects non-object and non-string workspace root" {
-    try std.testing.expectError(error.InvalidSessionFormat, parseWorkspaceRoot(std.testing.allocator, "[]"));
-    try std.testing.expectError(error.InvalidSessionFormat, parseWorkspaceRoot(std.testing.allocator, "{\"workspace_root\":123}"));
+    try std.testing.expectError(error.InvalidSessionFormat, parseLegacySummaryStreaming(session_store.SessionSummary, alloc, &source));
 }
 
 test "legacy session migration keeps missing compacted authority incomplete" {
@@ -1373,25 +1076,40 @@ test "legacy session migration keeps missing compacted authority incomplete" {
     defer parsed.deinit();
     const migrated = try parseLegacyHistoryTurn(alloc, parsed.value);
     defer session.freeHistoryTurn(alloc, migrated);
-    try std.testing.expect(!migrated.compacted_summary.root_user_messages_complete);
-    try std.testing.expect(!migrated.compacted_summary.permission_feedback_complete);
+    try std.testing.expectEqualStrings("legacy", migrated.compacted_summary.summary);
+    try std.testing.expectEqual(@as(usize, 2), migrated.compacted_summary.removed_turn_count);
+    try std.testing.expectEqual(@as(usize, 1), migrated.compacted_summary.compaction_count);
+    try std.testing.expectEqual(@as(usize, 0), migrated.compacted_summary.permission_feedback.len);
 
-    const history = [_]session.HistoryTurn{migrated};
-    const json = try renderSessionJson(
-        alloc,
-        "legacy-incomplete",
-        1,
-        2,
-        session.ConversationLanguage.literal("und-Latn"),
-        "/tmp/workspace",
-        &history,
-        .{},
-    );
-    defer alloc.free(json);
-    var reloaded = try parseStoredSession(TestStoredSession, alloc, json);
+    const json =
+        "{\"schema_version\":1,\"id\":\"legacy-incomplete\",\"created_at_ms\":1,\"updated_at_ms\":2," ++
+        "\"workspace_root\":\"/tmp/workspace\",\"conversation_language\":\"und-Latn\",\"history_len\":1,\"history\":[" ++
+        "{\"kind\":\"compacted_summary\",\"summary\":\"legacy\",\"removed_turn_count\":2,\"compaction_count\":1}]}";
+    var reloaded = try parseLegacyExact(TestStoredSession, alloc, json);
     defer reloaded.deinit(alloc);
-    try std.testing.expect(!reloaded.history[0].compacted_summary.root_user_messages_complete);
-    try std.testing.expect(!reloaded.history[0].compacted_summary.permission_feedback_complete);
+    try std.testing.expectEqualStrings("legacy", reloaded.history[0].compacted_summary.summary);
+    try std.testing.expectEqual(@as(usize, 0), reloaded.history[0].compacted_summary.permission_feedback.len);
+}
+
+fn encodeLegacyExecutionTurnForTest(
+    alloc: Allocator,
+    id: []const u8,
+    user_text: []const u8,
+    assistant_text: []const u8,
+    execution: session.ExecutionMemory,
+) ![]u8 {
+    if (comptime !@import("builtin").is_test) @compileError("encodeLegacyExecutionTurnForTest is test-only");
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.print(
+        "{{\"schema_version\":1,\"id\":\"{s}\",\"created_at_ms\":1,\"updated_at_ms\":2," ++
+            "\"workspace_root\":\"/tmp/workspace\",\"conversation_language\":\"en\",\"history_len\":1,\"history\":[" ++
+            "{{\"kind\":\"assistant\",\"user\":{{\"text\":\"{s}\",\"images\":[]}},\"assistant\":\"{s}\",\"execution\":",
+        .{ id, user_text, assistant_text },
+    );
+    try writeExecutionMemoryJson(&out.writer, execution);
+    try out.writer.writeAll("}]}");
+    return try out.toOwnedSlice();
 }
 
 test "session JSON round-trips assistant execution memory" {
@@ -1434,13 +1152,13 @@ test "session JSON round-trips assistant execution memory" {
         .model_view_covers_full_file = true,
         .stale = false,
     }};
-    const history = [_]session.HistoryTurn{.{ .assistant = .{
-        .user = .{ .text = @constCast("what is main") },
-        .assistant = @constCast("main wires the app"),
-        .execution = .{ .tool_steps = steps[0..], .files = files[0..], .steering = steering[0..] },
-    } }};
-
-    const json = try renderSessionJson(alloc, "exec-json", 1, 2, session.ConversationLanguage.literal("en"), "/tmp/workspace", &history, .{});
+    const json = try encodeLegacyExecutionTurnForTest(
+        alloc,
+        "exec-json",
+        "what is main",
+        "main wires the app",
+        .{ .tool_steps = steps[0..], .files = files[0..], .steering = steering[0..] },
+    );
     defer alloc.free(json);
     try std.testing.expect(std.mem.find(u8, json, "\"execution\"") != null);
     try std.testing.expect(std.mem.find(u8, json, "\"tool_steps\"") != null);
@@ -1451,7 +1169,7 @@ test "session JSON round-trips assistant execution memory" {
     try std.testing.expect(std.mem.find(u8, json, "\"assistant_prefix\":\"partial assistant\"") != null);
     try std.testing.expect(std.mem.find(u8, json, "\"after_tool_step_count\":1") != null);
 
-    var loaded = try parseStoredSession(TestStoredSession, alloc, json);
+    var loaded = try parseLegacyExact(TestStoredSession, alloc, json);
     defer loaded.deinit(alloc);
     const execution = loaded.history[0].assistant.execution;
     try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
@@ -1506,7 +1224,7 @@ const legacy_execution_memory_fixture =
     "\"steering\":[\"legacy steer\"]}}]}";
 
 fn checkLegacyExecutionMemoryAllocationFailures(alloc: Allocator) !void {
-    var loaded = try parseStoredSession(
+    var loaded = try parseLegacyExact(
         TestStoredSession,
         alloc,
         legacy_execution_memory_fixture,
@@ -1544,7 +1262,7 @@ test "legacy execution memory frees parsed tool steps when files are malformed" 
 
     try std.testing.expectError(
         error.InvalidSessionFormat,
-        parseStoredSession(TestStoredSession, std.testing.allocator, json),
+        parseLegacyExact(TestStoredSession, std.testing.allocator, json),
     );
 }
 
@@ -1585,27 +1303,18 @@ test "session JSON persists malformed argument recovery as a safe failed pair" {
         .tool_calls = calls[0..],
         .tool_results = results[0..],
     }};
-    const history = [_]session.HistoryTurn{.{ .assistant = .{
-        .user = .{ .text = @constCast("inspect it") },
-        .assistant = @constCast("Recovered."),
-        .execution = .{ .tool_steps = steps[0..] },
-    } }};
-
-    const json = try renderSessionJson(
+    const json = try encodeLegacyExecutionTurnForTest(
         alloc,
         "malformed-recovery",
-        1,
-        2,
-        session.ConversationLanguage.literal("en"),
-        "/tmp/workspace",
-        &history,
-        .{},
+        "inspect it",
+        "Recovered.",
+        .{ .tool_steps = steps[0..] },
     );
     defer alloc.free(json);
     try std.testing.expect(std.mem.find(u8, json, "\"arguments_json\":\"{}\"") != null);
     try std.testing.expect(std.mem.find(u8, json, "malformed_json") == null);
 
-    var loaded = try parseStoredSession(TestStoredSession, alloc, json);
+    var loaded = try parseLegacyExact(TestStoredSession, alloc, json);
     defer loaded.deinit(alloc);
     const execution = loaded.history[0].assistant.execution;
     try std.testing.expectEqual(@as(usize, 1), execution.tool_steps.len);
@@ -1676,19 +1385,11 @@ test "legacy cancellation provenance reads old sessions and roundtrips optional 
                 .{origin_field},
             );
             defer alloc.free(json);
-            var loaded = try parseStoredSession(TestStoredSession, alloc, json);
+            var loaded = try parseLegacyExact(TestStoredSession, alloc, json);
             defer loaded.deinit(alloc);
             try std.testing.expectEqual(expected, loaded.history[0].interrupted.cancellation_origin);
             try std.testing.expectEqual(types.InterruptedTerminalReason.cancelled, loaded.history[0].interrupted.terminal_reason);
-            // This in-memory writer reports injected allocation failure as WriteFailed.
-            const encoded = renderSessionJson(alloc, loaded.id, loaded.created_at_ms, loaded.updated_at_ms, loaded.conversation_language, loaded.workspace_root.?, loaded.history, .{}) catch |err|
-                return if (err == error.WriteFailed) error.OutOfMemory else err;
-            defer alloc.free(encoded);
-            try std.testing.expectEqual(expected == .compaction, std.mem.find(u8, encoded, "\"cancellation_origin\"") != null);
-            var reloaded = try parseStoredSession(TestStoredSession, alloc, encoded);
-            defer reloaded.deinit(alloc);
-            try std.testing.expectEqual(expected, reloaded.history[0].interrupted.cancellation_origin);
-            try std.testing.expectEqualStrings("partial", reloaded.history[0].interrupted.assistant.?);
+            try std.testing.expectEqualStrings("partial", loaded.history[0].interrupted.assistant.?);
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Case.run, .{ "", types.CancellationOrigin.turn });
@@ -1718,7 +1419,7 @@ test "old assistant session JSON without execution parses as empty memory" {
         "{\"kind\":\"assistant\",\"user\":{\"text\":\"hello\",\"images\":[]},\"assistant\":\"world\"}" ++
         "]}";
 
-    var loaded = try parseStoredSession(TestStoredSession, alloc, json);
+    var loaded = try parseLegacyExact(TestStoredSession, alloc, json);
     defer loaded.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), loaded.history.len);
     try std.testing.expectEqual(@as(usize, 0), loaded.history[0].assistant.execution.tool_steps.len);
@@ -1726,7 +1427,9 @@ test "old assistant session JSON without execution parses as empty memory" {
 }
 
 test "legacy session JSON repairs duplicate-key tool arguments before projection" {
+    const debug_trace = @import("../shared/debug_trace.zig");
     const io_mod = @import("../shared/io.zig");
+    const tool_result_errors = @import("../tooling/tool_result_errors.zig");
     const alloc = std.testing.allocator;
 
     var tmp = std.testing.tmpDir(.{});
@@ -1750,7 +1453,7 @@ test "legacy session JSON repairs duplicate-key tool arguments before projection
         "\"output\":\"stale success\",\"output_handle\":null,\"preview\":null,\"output_bytes\":13,\"stored_output_bytes\":13," ++
         "\"truncated\":false,\"provider_native\":false,\"created_at_ms\":1}]}],\"files\":[]}}]}";
 
-    var loaded = try parseStoredSession(TestStoredSession, alloc, json);
+    var loaded = try parseLegacyExact(TestStoredSession, alloc, json);
     defer loaded.deinit(alloc);
     const step = loaded.history[0].assistant.execution.tool_steps[0];
     try std.testing.expectEqualStrings("{}", step.tool_calls[0].arguments_json);
@@ -1758,18 +1461,10 @@ test "legacy session JSON repairs duplicate-key tool arguments before projection
     try std.testing.expectEqual(session.PersistedToolStatus.failure, step.tool_results[0].status);
     try std.testing.expect(tool_result_errors.isToolExecutionFailedOutput(step.tool_results[0].output));
 
-    const rendered = try renderSessionJson(
-        alloc,
-        loaded.id,
-        loaded.created_at_ms,
-        loaded.updated_at_ms,
-        loaded.conversation_language,
-        loaded.workspace_root.?,
-        loaded.history,
-        .{},
-    );
-    defer alloc.free(rendered);
-    try std.testing.expect(std.mem.find(u8, rendered, "\"depth\":1") == null);
+    var rendered: std.Io.Writer.Allocating = .init(alloc);
+    defer rendered.deinit();
+    try writeExecutionMemoryJson(&rendered.writer, loaded.history[0].assistant.execution);
+    try std.testing.expect(std.mem.find(u8, rendered.written(), "\"depth\":1") == null);
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -1802,7 +1497,7 @@ test "legacy interrupted session sanitizes duplicate-key tool arguments" {
         "\"tool_call\":{\"id\":\"call_bad\",\"name\":\"glob_files\",\"arguments_json\":\"{\\\"depth\\\":1,\\\"depth\\\":2}\",\"provider_result\":null}," ++
         "\"completed_tool_names\":[]}]}";
 
-    var loaded = try parseStoredSession(TestStoredSession, std.testing.allocator, json);
+    var loaded = try parseLegacyExact(TestStoredSession, std.testing.allocator, json);
     defer loaded.deinit(std.testing.allocator);
     const call = loaded.history[0].interrupted.tool_call.?;
     try std.testing.expectEqualStrings("{}", call.arguments_json);
@@ -1846,7 +1541,7 @@ test "legacy session JSON rejects ambiguous malformed tool result pairings" {
         defer std.testing.allocator.free(json);
         try std.testing.expectError(
             error.InvalidSessionFormat,
-            parseStoredSession(TestStoredSession, std.testing.allocator, json),
+            parseLegacyExact(TestStoredSession, std.testing.allocator, json),
         );
     }
 }
@@ -1887,7 +1582,7 @@ fn checkLegacyToolArgumentRepairAllocationFailures(alloc: Allocator) !void {
         "\"output\":\"stale\",\"output_handle\":null,\"preview\":null,\"output_bytes\":5,\"stored_output_bytes\":5," ++
         "\"truncated\":false,\"provider_native\":false,\"created_at_ms\":1}]}],\"files\":[]}}]}";
 
-    var loaded = try parseStoredSession(TestStoredSession, alloc, json);
+    var loaded = try parseLegacyExact(TestStoredSession, alloc, json);
     defer loaded.deinit(alloc);
     const step = loaded.history[0].assistant.execution.tool_steps[0];
     try std.testing.expectEqualStrings("{}", step.tool_calls[0].arguments_json);
@@ -1927,21 +1622,21 @@ test "session JSON round-trips large result handle metadata and accepts old inli
         .status = .success,
         .model_view_covers_full_file = false,
     }};
-    const history = [_]session.HistoryTurn{.{ .assistant = .{
-        .user = .{ .text = @constCast("read large file") },
-        .assistant = @constCast("captured"),
-        .execution = .{
+    const json = try encodeLegacyExecutionTurnForTest(
+        alloc,
+        "large-json",
+        "read large file",
+        "captured",
+        .{
             .tool_steps = steps[0..],
             .files = files[0..],
         },
-    } }};
-
-    const json = try renderSessionJson(alloc, "large-json", 1, 2, session.ConversationLanguage.literal("en"), "/tmp/workspace", &history, .{});
+    );
     defer alloc.free(json);
     try std.testing.expect(std.mem.find(u8, json, "\"output_handle\"") != null);
     try std.testing.expect(std.mem.find(u8, json, "\"preview\"") != null);
 
-    var loaded = try parseStoredSession(TestStoredSession, alloc, json);
+    var loaded = try parseLegacyExact(TestStoredSession, alloc, json);
     defer loaded.deinit(alloc);
     const result = loaded.history[0].assistant.execution.tool_steps[0].tool_results[0];
     try std.testing.expect(result.truncated);
@@ -1958,7 +1653,7 @@ test "session JSON round-trips large result handle metadata and accepts old inli
         "{\"tool_call_id\":\"c\",\"tool_name\":\"read_file\",\"status\":\"success\",\"output\":\"inline\",\"output_bytes\":6,\"stored_output_bytes\":6,\"truncated\":false,\"provider_native\":false,\"created_at_ms\":1}" ++
         "]}],\"files\":[]}}" ++
         "]}";
-    var old_loaded = try parseStoredSession(TestStoredSession, alloc, old_json);
+    var old_loaded = try parseLegacyExact(TestStoredSession, alloc, old_json);
     defer old_loaded.deinit(alloc);
     const old_result = old_loaded.history[0].assistant.execution.tool_steps[0].tool_results[0];
     try std.testing.expect(old_result.output_handle == null);
@@ -1968,15 +1663,14 @@ test "session JSON round-trips large result handle metadata and accepts old inli
 test "interactive session round trips total web search requests and loads absent value as zero" {
     const alloc = std.testing.allocator;
 
-    const json = try renderSessionJson(alloc, "search-usage", 1, 2, session.ConversationLanguage.literal("en"), "/tmp/workspace", &.{}, .{
-        .web_search_requests = 7,
-    });
-    defer alloc.free(json);
-    var loaded = try parseStoredSession(TestStoredSession, alloc, json);
+    const json =
+        "{\"schema_version\":1,\"id\":\"search-usage\",\"created_at_ms\":1,\"updated_at_ms\":2," ++
+        "\"workspace_root\":\"/tmp/workspace\",\"conversation_language\":\"en\",\"total_web_search_requests\":7,\"history_len\":0,\"history\":[]}";
+    var loaded = try parseLegacyExact(TestStoredSession, alloc, json);
     defer loaded.deinit(alloc);
     try std.testing.expectEqual(@as(u64, 7), loaded.total_web_search_requests);
 
-    var old_loaded = try parseStoredSession(
+    var old_loaded = try parseLegacyExact(
         TestStoredSession,
         alloc,
         "{\"schema_version\":1,\"id\":\"old\",\"created_at_ms\":1,\"updated_at_ms\":2,\"workspace_root\":\"/tmp/workspace\",\"conversation_language\":\"en\",\"history_len\":0,\"history\":[]}",
@@ -1988,24 +1682,9 @@ test "interactive session round trips total web search requests and loads absent
 test "legacy summary streaming stops before writer-produced history payload" {
     const session_store = @import("session_store.zig");
     const alloc = std.testing.allocator;
-    const large_text = try alloc.alloc(u8, 128 * 1024);
-    defer alloc.free(large_text);
-    @memset(large_text, 'h');
-    const history = [_]session.HistoryTurn{.{ .assistant = .{
-        .user = .{ .text = @constCast("prompt") },
-        .assistant = large_text,
-    } }};
-    const json = try renderSessionJson(
-        alloc,
-        "stream-summary",
-        10,
-        20,
-        session.ConversationLanguage.literal("en"),
-        "/tmp/workspace",
-        &history,
-        .{},
-    );
-    defer alloc.free(json);
+    const json =
+        "{\"schema_version\":1,\"id\":\"stream-summary\",\"created_at_ms\":10,\"updated_at_ms\":20," ++
+        "\"workspace_root\":\"/tmp/workspace\",\"conversation_language\":\"en\",\"history_len\":1,\"history\":[";
     const history_start = std.mem.find(u8, json, "\"history\":[") orelse
         return error.TestExpectedEqual;
 
@@ -2043,18 +1722,12 @@ test "legacy summary streaming structurally skips externally reordered history" 
 
 test "session JSON image source refs round trip and reject malformed metadata" {
     const alloc = std.testing.allocator;
-    var images = [_]types.ImageAttachment{.{
-        .id = 1,
-        .path = @constCast("inline://image-1"),
-        .media_type = @constCast("image/png"),
-        .source_ref = @constCast("host:original"),
-    }};
-    const history = [_]types.HistoryTurn{.{ .assistant = .{
-        .user = .{ .text = @constCast("inspect"), .images = &images },
-        .assistant = @constCast("reply"),
-    } }};
-    const bytes = try renderSessionJson(alloc, "refs", 1, 2, .literal("en"), "/workspace", &history, .{});
-    defer alloc.free(bytes);
+    const bytes =
+        "{\"schema_version\":1,\"id\":\"refs\",\"created_at_ms\":1,\"updated_at_ms\":2," ++
+        "\"workspace_root\":\"/workspace\",\"conversation_language\":\"en\",\"history_len\":1,\"history\":[" ++
+        "{\"kind\":\"assistant\",\"user\":{\"text\":\"inspect\",\"images\":[" ++
+        "{\"path\":\"inline://image-1\",\"media_type\":\"image/png\",\"snapshot_path\":null,\"snapshot_sha256\":null,\"source_ref\":\"host:original\"}" ++
+        "]},\"assistant\":\"reply\"}]}";
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, struct {
         fn check(a: Allocator, encoded: []const u8) !void {
             var loaded = try parseLegacyExact(TestStoredSession, a, encoded);
@@ -2171,16 +1844,6 @@ test "legacy session json tool call without provenance stays untrusted as user a
     var bad_parsed = try std.json.parseFromSlice(std.json.Value, alloc, "{\"id\":\"q1\",\"name\":\"read_file\",\"arguments_json\":\"{}\",\"provider_result\":null,\"provenance\":\"bogus\"}", .{});
     defer bad_parsed.deinit();
     try std.testing.expectError(error.InvalidSessionFormat, parseToolCall(alloc, bad_parsed.value));
-}
-
-test "parseWorkspaceRoot returns OutOfMemory instead of InvalidSessionFormat on parse OOM" {
-    var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
-    try std.testing.expectError(
-        error.OutOfMemory,
-        parseWorkspaceRoot(failing.allocator(), "{\"workspace_root\":\"/tmp/w\"}"),
-    );
-    try std.testing.expect(failing.has_induced_failure);
-    try std.testing.expectError(error.InvalidSessionFormat, parseWorkspaceRoot(std.testing.allocator, "{bad"));
 }
 
 test {

@@ -2,7 +2,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const observation = @import("../agent/runtime/observation.zig");
 const auto_classifier_context = @import("auto_classifier_context.zig");
-const auto_review = @import("auto_review.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const diff_mod = @import("../output/diff.zig");
@@ -50,7 +49,6 @@ pub const HostDisposition = enum {
 
 pub const InvalidReason = enum {
     reviewer_unconfigured,
-    override_context_missing,
     override_failed,
     transport_unconfigured,
     invalid_context,
@@ -73,11 +71,6 @@ pub const InvalidReason = enum {
     /// The review cleared an action, but its reviewer did not read the whole
     /// of the user's stored answers to an earlier question (`StoredReads`).
     stored_answers_unread,
-    /// `provider_strict` keeps AI Gateway requests with the listed providers,
-    /// and the review's request cannot carry the list
-    /// (`GatewayRouting.restricts`), so it is not sent. Only the
-    /// `typesafeai/jev` review on AI Gateway's evaluation endpoint gives it.
-    routing_restricted,
 
     pub fn is_malformed_completion(self: InvalidReason) bool {
         return switch (self) {
@@ -182,7 +175,7 @@ fn planAnswerDelivery(
     return .stored_read_required;
 }
 
-const PriorToolResultEntry = struct {
+pub const PriorToolResultEntry = struct {
     tool_call_id: []const u8,
     tool_name: []const u8,
     content: []const u8,
@@ -193,6 +186,26 @@ const PriorToolResultEntry = struct {
     user_answer: bool = false,
     /// Uncut sanitized JSON of an inline answer batch when it differs from `content`.
     user_answer_text: ?[]const u8 = null,
+    /// Set for a question's answers that exceed the reviewer's inline budget or
+    /// were resumed behind a preview (`StoredReads`).
+    stored_answers: ?StoredAnswers = null,
+};
+
+/// A question's answers that the reviewer reads through `read_prior_result`:
+/// the real handle (or call ID when unsaved), the short handle (`answers-N`),
+/// exact byte length, and optional in-memory text for live or `--no-save` turns.
+const StoredAnswers = struct {
+    handle: []const u8,
+    read_handle: []const u8,
+    bytes: usize,
+    inline_text: ?[]const u8 = null,
+};
+
+/// Reads the whole stored text of a tool result by its handle. The caller
+/// owns the text.
+pub const StoredResults = struct {
+    context: *anyopaque,
+    read_fn: *const fn (*anyopaque, std.mem.Allocator, []const u8) anyerror![]u8,
 };
 
 fn formatVerbatimAnsweredItem(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
@@ -215,6 +228,7 @@ fn renderedAnswerListsBytes(arena: std.mem.Allocator, answered: []const types.Qu
 const PriorToolResults = struct {
     entries: []const PriorToolResultEntry = &.{},
     older_entries_omitted: bool = false,
+    older_user_answers_omitted: bool = false,
 };
 
 /// Returns completed tool results before the assistant group containing the
@@ -247,6 +261,7 @@ pub fn selectPriorToolResults(
     var raw_selected: std.ArrayList(RawSelection) = .empty;
     defer raw_selected.deinit(arena);
     var older_entries_omitted = false;
+    var older_user_answers_omitted = false;
     var index = boundary;
     while (index > 0) {
         index -= 1;
@@ -259,7 +274,8 @@ pub fn selectPriorToolResults(
         const tool_call_id = message.tool_call_id orelse continue;
         if (raw_selected.items.len == max_prior_tool_result_entries) {
             older_entries_omitted = true;
-            break;
+            if (message.user_answer or message.user_answer_source != null) older_user_answers_omitted = true;
+            continue;
         }
         try raw_selected.append(arena, .{
             .message = message,
@@ -297,19 +313,51 @@ pub fn selectPriorToolResults(
                                 entry.user_answer_text = answer_json;
                                 remaining_inline_answers -|= @max(answer_json.len, rendered_bytes);
                             },
-                            .stored_read_required => {},
+                            .stored_read_required => {
+                                const handle = if (message.tool_result_memory) |memory|
+                                    memory.output_handle orelse item.tool_call_id
+                                else
+                                    item.tool_call_id;
+                                entry.stored_answers = .{
+                                    .handle = handle,
+                                    .read_handle = "",
+                                    .bytes = answer_json.len,
+                                    .inline_text = answer_json,
+                                };
+                            },
                         }
                     }
                 },
-                .stored => {},
+                .stored => |stored| {
+                    entry.stored_answers = .{
+                        .handle = stored.handle,
+                        .read_handle = "",
+                        .bytes = stored.bytes,
+                        .inline_text = null,
+                    };
+                },
             }
         }
         try selected.append(arena, entry);
     }
+    try numberStoredAnswers(arena, selected.items);
     return .{
         .entries = try selected.toOwnedSlice(arena),
         .older_entries_omitted = older_entries_omitted,
+        .older_user_answers_omitted = older_user_answers_omitted,
     };
+}
+
+/// Gives each stored list the short handle its reviewer reads it by: `answers-N`,
+/// where N counts the review's stored lists from 1 in prior-result order.
+fn numberStoredAnswers(arena: std.mem.Allocator, entries: []PriorToolResultEntry) std.mem.Allocator.Error!void {
+    var place: usize = 0;
+    for (entries) |*entry| {
+        if (entry.stored_answers) |*stored| {
+            place += 1;
+            stored.read_handle = try arena.print("answers-{d}", .{place});
+        }
+    }
 }
 
 pub const ReviewOrigin = enum {
@@ -400,6 +448,7 @@ pub const ReviewTurnContext = struct {
     workspace_root: []const u8 = "",
     global_agents_md: ?[]const u8 = null,
     project_agents_md: ?[]const u8 = null,
+    agents_md_incomplete: bool = false,
     person_can_answer: bool = false,
     prefetch_capture: ?*PrefetchCapture = null,
     prefetched_review: ?*const PrefetchedReview = null,
@@ -413,8 +462,12 @@ pub const ReviewRequest = struct {
     /// When set, each send this review makes is added here in order, so
     /// `/trace` can show every try.
     attempt_log: ?*AttemptLog = null,
+    /// Reads stored answers for `read_prior_result`. Null when the session
+    /// has no result store; a clear after stored answers then holds.
+    stored_results: ?StoredResults = null,
     review_payload: ?[]const u8 = null,
     dirty_write: bool = false,
+    ctrl_target: ?[]const u8 = null,
 };
 
 /// Where a review that waits to try again shows it, such as the TUI's
@@ -445,7 +498,7 @@ pub const AttemptLog = struct {
     /// Two minutes of tries can send more than this, so the last slot always
     /// holds the newest send, and `omitted` counts the sends it replaced.
     pub const capacity: usize = 16;
-    pub const Result = enum { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
+    const Result = enum { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
     pub const Attempt = struct {
         result: AttemptLog.Result,
         elapsed_ms: u32,
@@ -458,8 +511,6 @@ pub const AttemptLog = struct {
         gateway_reason: review_retry.GatewayReason = .{},
         /// Mirrors `TransportFailure.authentication_rejected`.
         authentication_rejected: bool = false,
-        /// Numeric token counts from the completion, when present (zero prompt/tool text).
-        usage: types.Usage = .{},
     };
 
     items: [capacity]Attempt = undefined,
@@ -511,7 +562,7 @@ pub const SendReport = struct {
     /// reviewer's answer when the send completed, and empty otherwise;
     /// `failure` says what failed when it did not. With no attempt log and
     /// recording off, this returns before it reads the clock or allocates.
-    pub fn finish(self: SendReport, attempt: usize, result: AttemptLog.Result, started_ms: i64, answer: []const u8, failure: ?TransportFailure, usage: types.Usage) void {
+    pub fn finish(self: SendReport, attempt: usize, result: AttemptLog.Result, started_ms: i64, answer: []const u8, failure: ?TransportFailure) void {
         const recording = review_record.enabled();
         if (self.log == null and !recording) return;
         const elapsed_ms = elapsedSince(started_ms);
@@ -523,7 +574,6 @@ pub const SendReport = struct {
             .http_status = if (failure) |value| value.http_status else 0,
             .gateway_reason = if (failure) |value| value.gateway_reason else .{},
             .authentication_rejected = if (failure) |value| value.authentication_rejected else false,
-            .usage = usage,
         });
         if (!recording) return;
         review_record.append(.{
@@ -748,8 +798,6 @@ pub const Provider = struct {
 
 pub const Reviewer = struct {
     transport: ?Transport = null,
-    override_context: ?*anyopaque = null,
-    override_fn: ?OverrideFn = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     timeout_ms: u32 = default_timeout_ms,
     model: []const u8 = "",
@@ -758,14 +806,6 @@ pub const Reviewer = struct {
     require_caution_proof: bool = true,
 
     pub const default_timeout_ms: u32 = 30_000;
-
-    pub fn disabled() Reviewer {
-        return .{};
-    }
-
-    pub fn withOverride(context: *anyopaque, override_fn: OverrideFn) Reviewer {
-        return .{ .override_context = context, .override_fn = override_fn };
-    }
 
     fn withTransport(
         transport: Transport,
@@ -799,22 +839,12 @@ pub const Reviewer = struct {
         alloc: std.mem.Allocator,
         request: ReviewRequest,
     ) !ParseOutcome {
-        if (self.override_fn) |override_fn| {
-            return override_fn(
-                self.override_context orelse return .{ .invalid = .override_context_missing },
-                alloc,
-                request,
-            ) catch |err| switch (err) {
-                error.OutOfMemory, error.Cancelled => return err,
-                else => return .{ .invalid = .override_failed },
-            };
-        }
         const transport = self.transport orelse return .{ .invalid = .transport_unconfigured };
         var fallback_cancel = std.atomic.Value(bool).init(false);
         const cancel_flag = self.cancel_flag orelse &fallback_cancel;
         const deadline = reviewAttemptDeadline(review_retry.attemptTimeoutMs(0, null, self.timeout_ms));
         checkBudget(deadline, cancel_flag) catch |err| return constructionFailure(err);
-        return auto_review.review(&self, alloc, transport, cancel_flag, deadline, request);
+        return @import("auto_review.zig").review(&self, alloc, transport, cancel_flag, deadline, request);
     }
 
     pub fn nextAttemptTimeoutMs(self: Reviewer, retries: *const Retries, transport_retries: usize) u32 {
@@ -859,6 +889,7 @@ pub const Classifier = struct {
     }
 
     pub fn enabled(self: Classifier) bool {
+        if (comptime @import("build_options").libfx) return false;
         return self.override_fn != null or self.provider != null;
     }
 
@@ -871,10 +902,11 @@ pub const Classifier = struct {
         // rather than depend on the optimizer to drop it (libfx has no reviewer).
         if (builtin.is_test) {
             if (self.override_fn) |review_fn| {
-                return Reviewer.withOverride(
-                    self.override_ctx orelse return .{ .invalid = .override_context_missing },
-                    review_fn,
-                ).review(alloc, request) catch |err| switch (err) {
+                return review_fn(
+                    self.override_ctx.?,
+                    alloc,
+                    request,
+                ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Cancelled => return error.Cancelled,
                     else => return .{ .invalid = .override_failed },

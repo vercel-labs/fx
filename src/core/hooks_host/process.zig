@@ -133,7 +133,7 @@ fn runWithClock(
             stopGroup(pid, request.argv[0], "no task to write its input");
             process_group.release(slot);
             _ = reap(io, &child, &tasks);
-            debug_trace.logf("hooks", "could not start a task to write hook input err={s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "could not start a task to write hook input err={t}", .{err});
             return .{ .spawn_failed = try alloc.dupe(u8, "fx could not start a task to write the hook's input") };
         }
     };
@@ -259,17 +259,6 @@ pub fn argvBytes(argv: []const []const u8) usize {
     return total;
 }
 
-/// Closes the pipes a child still holds, for a child that never reaches the readers. Each field is set
-/// to null, so the reap that follows does not close it again.
-fn closeChildPipes(io: std.Io, child: *std.process.Child) void {
-    if (child.stdin) |file| file.close(io);
-    child.stdin = null;
-    if (child.stdout) |file| file.close(io);
-    child.stdout = null;
-    if (child.stderr) |file| file.close(io);
-    child.stderr = null;
-}
-
 /// One non-blocking look at whether the hook has exited.
 const Poll = union(enum) {
     running,
@@ -371,7 +360,7 @@ fn finishPolled(
 fn reap(io: std.Io, child: *std.process.Child, tasks: *std.Io.Group) ?std.process.Child.Term {
     const protection = io.swapCancelProtection(.blocked);
     const term = child.wait(io) catch |err| blk: {
-        debug_trace.logf("hooks", "could not wait for hook process err={s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "could not wait for hook process err={t}", .{err});
         break :blk null;
     };
     _ = io.swapCancelProtection(protection);

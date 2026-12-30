@@ -4,7 +4,6 @@ const observation = @import("observation.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const io_mod = @import("../../shared/io.zig");
-const diff = @import("../../output/diff.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const result_store = @import("../../session/result_store.zig");
@@ -29,7 +28,6 @@ const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 
 pub const StepBatchState = struct {
     observer: ?*observation.Observer = null,
-    step_error_count: usize = 0,
     step_total_count: usize = 0,
     /// Whether a write or edit in this step succeeded and changed a file.
     step_changed_files: bool = false,
@@ -106,7 +104,6 @@ pub fn appendToolResultContent(
     accounting: ToolResultAccounting,
 ) !void {
     if (accounting.increment_total) batch.step_total_count += 1;
-    if (accounting.increment_error) batch.step_error_count += 1;
     var content = model_output;
     var result_memory = memory;
     var hook_replaced = false;
@@ -241,7 +238,7 @@ pub fn prepareParallelResult(
     // exits, while history keeps `prepared.memory` on the turn arena. Transfer
     // attempt-owned slices into `arena` before that batch arena is freed.
     prepared.memory = try types.dupeToolResultMemory(arena, prepared.memory);
-    try runtime_execution_memory.retainToolImages(arena, config, max_tool_result_bytes, call, &prepared);
+    try runtime_execution_memory.retainToolImages(arena, config, call, &prepared);
     return prepared;
 }
 
@@ -275,7 +272,7 @@ pub fn isLiveAuthorityNotExecuted(execution: *const ToolExecutionResult) bool {
 pub noinline fn recordToolActivity(hooks: *const AgentRuntimeDeps, call: ToolCall, phase: runtime_deps.ToolActivityPhase, step_ctx: TraceContext) void {
     const recorder = hooks.tool_activity_recorder orelse return;
     recorder.record(call.id, call.name, phase) catch |err| {
-        debug_trace.eventf("subagent", "tool_activity_projection_lag", step_ctx, "call_id={s} tool_name={s} phase={s} outcome={s}", .{ call.id, call.name, @tagName(phase), @errorName(err) });
+        debug_trace.eventf("subagent", "tool_activity_projection_lag", step_ctx, "call_id={s} tool_name={s} phase={s} outcome={t}", .{ call.id, call.name, @tagName(phase), err });
     };
 }
 
@@ -465,28 +462,21 @@ pub fn processCommittedFileResult(
     const committed_contract_degraded =
         execution.status != .success or
         !execution.tool_result_memory_prepared or
-        execution.tool_result_memory == null or
-        execution.diff_entry != null or
-        execution.finish_turn;
+        execution.tool_result_memory == null;
     if (committed_contract_degraded) {
         debug_trace.eventf(
             "tool",
             "committed_result_contract_degraded",
             step_ctx,
-            "call_id={s} name={s} status={s} memory={s} diff={s} finish_turn={s}",
+            "call_id={s} name={s} status={s} memory={s}",
             .{
                 tool_call.id,
                 tool_call.name,
                 @tagName(execution.status),
                 if (execution.tool_result_memory_prepared and
                     execution.tool_result_memory != null) "true" else "false",
-                if (execution.diff_entry != null) "true" else "false",
-                if (execution.finish_turn) "true" else "false",
             },
         );
-        if (execution.diff_entry) |payload| {
-            diff.freeDiffEntryPayload(std.heap.c_allocator, payload);
-        }
     }
 
     var prepared_memory = result_memory;
@@ -497,8 +487,8 @@ pub fn processCommittedFileResult(
     ) catch |err| blk: {
         debug_trace.logf(
             "session",
-            "committed file resume presentation unavailable call_id={s} err={s}",
-            .{ tool_call.id, @errorName(err) },
+            "committed file resume presentation unavailable call_id={s} err={t}",
+            .{ tool_call.id, err },
         );
         break :blk null;
     };
@@ -578,8 +568,8 @@ pub fn processCommittedFileResult(
             "tool",
             "committed_status_publication_failed",
             step_ctx,
-            "call_id={s} name={s} err={s}",
-            .{ tool_call.id, tool_call.name, @errorName(err) },
+            "call_id={s} name={s} err={t}",
+            .{ tool_call.id, tool_call.name, err },
         );
     };
     if (execution.deferred_tool_completion) |deferred_completion| {
@@ -613,8 +603,8 @@ pub fn processCommittedFileResult(
                 "tool",
                 "committed_reporting_warning_failed",
                 step_ctx,
-                "call_id={s} name={s} err={s}",
-                .{ tool_call.id, tool_call.name, @errorName(err) },
+                "call_id={s} name={s} err={t}",
+                .{ tool_call.id, tool_call.name, err },
             );
         };
     }
@@ -950,7 +940,6 @@ test "prepareParallelResult copies tool images once and keeps store scratch off 
         .{
             .system_prompt = "",
             .gateway_retry_count = 0,
-            .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
             .recovery_retry_budget_ms = null,
@@ -976,7 +965,6 @@ test "prepareParallelResult copies tool images once and keeps store scratch off 
         .{
             .system_prompt = "",
             .gateway_retry_count = 0,
-            .gateway_chat_url = "",
             .agent_step_limit = 1,
             .cancel_flag = &cancel,
             .recovery_retry_budget_ms = null,

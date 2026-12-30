@@ -15,10 +15,9 @@ pub const FooterRows = struct {
     bottom_divider: u16,
     hint: u16,
     total_rows: u16,
-    composer_top_chrome_rows: u16 = 0,
 };
 
-pub const Input = struct {
+const Input = struct {
     footer_top_for_extra: u16,
     terminal_rows: u16,
     activity_offset: u16,
@@ -95,7 +94,6 @@ pub fn resolve(input: Input) FooterRows {
             .bottom_divider = bottom_divider,
             .hint = hint,
             .total_rows = hint - outer_top + 1,
-            .composer_top_chrome_rows = 1,
         };
     }
     const input_base = top_divider + composer_top_chrome_rows + input.input_extra;
@@ -114,7 +112,6 @@ pub fn resolve(input: Input) FooterRows {
         .bottom_divider = bottom_divider,
         .hint = hint,
         .total_rows = hint - outer_top + 1,
-        .composer_top_chrome_rows = composer_top_chrome_rows,
     };
 }
 
@@ -147,7 +144,6 @@ fn resolveAllocated(input: Input, requested_rows: u16) FooterRows {
         .bottom_divider = bottom_divider,
         .hint = bottom,
         .total_rows = allocated_rows,
-        .composer_top_chrome_rows = 1,
     };
 }
 
@@ -223,7 +219,6 @@ test "footer rows collapse visible tint top chrome" {
     try std.testing.expectEqual(@as(u16, 21), rows.bottom_divider);
     try std.testing.expectEqual(@as(u16, 22), rows.hint);
     try std.testing.expectEqual(@as(u16, 3), rows.total_rows);
-    try std.testing.expectEqual(@as(u16, 0), rows.composer_top_chrome_rows);
 }
 
 test "footer rows keep tint multiline and picker offsets coherent" {

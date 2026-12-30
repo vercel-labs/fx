@@ -22,12 +22,12 @@ const api_key_lock_name = "api-key.lock";
 const LoadError = host.SecretStoreLoadError;
 const StoreError = host.SecretStoreWriteError;
 
-pub const Backend = enum {
+const Backend = enum {
     macos_keychain,
     profile_file,
 };
 
-pub fn selectBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) Backend {
+fn selectBackend(os_tag: std.Target.Os.Tag, disable_switch: ?[]const u8) Backend {
     return if (keychain.mayUseKeychainFor(os_tag, disable_switch)) .macos_keychain else .profile_file;
 }
 
@@ -57,7 +57,7 @@ fn load(alloc: Allocator) LoadError!?[]u8 {
     if (activeBackend() == .macos_keychain) {
         if (comptime builtin.target.os.tag == .macos) return loadFromKeychain(alloc);
     }
-    return loadFromProfile(alloc);
+    return loadProfileSecret(alloc, "stored_key", loadFromDir);
 }
 
 fn store(alloc: Allocator, value: []const u8) StoreError!void {
@@ -119,8 +119,12 @@ fn presenceInDir(fx_dir: std.Io.Dir) host.SecretStorePresence {
 
 /// Where the profile file store keeps the key, as fx names it.
 fn keyPlace(buffer: []u8) []const u8 {
-    const home = io_mod.homeDir() orelse return profile_paths.api_key_file_name;
-    return store_file.placeOf(buffer, home, &.{profile_paths.api_key_file_name});
+    return keyPlaceFor(buffer, profile_paths.api_key_file_name);
+}
+
+fn keyPlaceFor(buffer: []u8, file_name: []const u8) []const u8 {
+    const home = io_mod.homeDir() orelse return file_name;
+    return store_file.placeOf(buffer, home, &.{file_name});
 }
 
 fn loadCallback(_: ?*anyopaque, alloc: Allocator) LoadError!?[]u8 {
@@ -147,13 +151,17 @@ fn loadFromKeychain(alloc: Allocator) LoadError!?[]u8 {
     };
 }
 
-fn loadFromProfile(alloc: Allocator) LoadError!?[]u8 {
+pub fn loadProfileSecret(
+    alloc: Allocator,
+    comptime trace_scope: []const u8,
+    comptime load_from_dir: fn (Allocator, *std.Io.Dir) LoadError!?[]u8,
+) LoadError!?[]u8 {
     const home = io_mod.homeDir() orelse {
-        debug_trace.logf("stored_key", "load failed step=home err=HomeNotSet", .{});
+        debug_trace.logf(trace_scope, "load failed step=home err=HomeNotSet", .{});
         return error.StoredKeyUnreadable;
     };
     var home_dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), profile_paths.rootParent(home), .{ .iterate = true }) catch |err| {
-        debug_trace.logf("stored_key", "load failed step=open_home err={t}", .{err});
+        debug_trace.logf(trace_scope, "load failed step=open_home err={t}", .{err});
         return error.StoredKeyUnreadable;
     };
     defer home_dir.close(io_mod.getIo());
@@ -164,13 +172,13 @@ fn loadFromProfile(alloc: Allocator) LoadError!?[]u8 {
     }) catch |err| switch (err) {
         error.FileNotFound => return null,
         else => {
-            debug_trace.logf("stored_key", "load failed step=open_profile err={t}", .{err});
+            debug_trace.logf(trace_scope, "load failed step=open_profile err={t}", .{err});
             return error.StoredKeyUnreadable;
         },
     };
     defer fx_dir.close(io_mod.getIo());
 
-    return loadFromDir(alloc, &fx_dir);
+    return load_from_dir(alloc, &fx_dir);
 }
 
 fn loadFromDir(alloc: Allocator, fx_dir: *std.Io.Dir) LoadError!?[]u8 {
@@ -219,22 +227,37 @@ fn storeInProfile(alloc: Allocator, value: []const u8) StoreError!void {
 }
 
 fn storeInDir(alloc: Allocator, fx_dir: *io_mod.VerifiedDir, value: []const u8) StoreError!void {
+    return storeSecretInDir(alloc, fx_dir, profile_paths.api_key_file_name, api_key_lock_name, "stored_key", value);
+}
+
+pub fn storeSecretInDir(
+    alloc: Allocator,
+    fx_dir: *io_mod.VerifiedDir,
+    file_name: []const u8,
+    lock_name: []const u8,
+    comptime trace_scope: []const u8,
+    value: []const u8,
+) StoreError!void {
     var place_buffer: [std.Io.Dir.max_path_bytes]u8 = undefined;
-    var held = store_file.lock(fx_dir, profile_paths.api_key_file_name, keyPlace(&place_buffer), .secret, api_key_lock_name, store_file.lock_wait_ms) catch |err| return writeFailed("lock", err);
+    var held = store_file.lock(fx_dir, file_name, keyPlaceFor(&place_buffer, file_name), .secret, lock_name, store_file.lock_wait_ms) catch |err| return writeFailedFor(trace_scope, "lock", err);
     defer held.release();
     held.save(alloc, value) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
-        else => return writeFailed("replace", err),
+        else => return writeFailedFor(trace_scope, "replace", err),
     };
 }
 
 fn writeFailed(step: []const u8, err: anyerror) StoreError {
-    debug_trace.logf("stored_key", "store failed step={s} err={s}", .{ step, @errorName(err) });
+    return writeFailedFor("stored_key", step, err);
+}
+
+fn writeFailedFor(comptime trace_scope: []const u8, step: []const u8, err: anyerror) StoreError {
+    debug_trace.logf(trace_scope, "store failed step={s} err={t}", .{ step, err });
     return error.StoredKeyWriteFailed;
 }
 
 fn writeUnsupported(step: []const u8, err: anyerror) StoreError {
-    debug_trace.logf("stored_key", "store refused step={s} err={s}", .{ step, @errorName(err) });
+    debug_trace.logf("stored_key", "store refused step={s} err={t}", .{ step, err });
     return error.StoredKeyUnsupportedForKeychain;
 }
 
