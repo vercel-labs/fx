@@ -1981,6 +1981,12 @@
       "iterations": 200000
     },
     {
+      "name": "tty_observe_drain",
+      "module": "fx",
+      "test": "tty_observe_drain drains remaining pages on terminal transition without chasing live output",
+      "iterations": 200000
+    },
+    {
       "name": "pending_cancel_outcomes",
       "module": "fx",
       "test": "pending_cancel_outcomes preserves ordered outcomes, commits, and unstarted suffix on fuzzed sequences",
