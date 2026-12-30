@@ -1238,6 +1238,29 @@ test "legacy durable tool call without provenance opens and stays untrusted as u
     }
 }
 
+test "legacy saved tool calls with removed for_edit and edit_range open and replay" {
+    const alloc = std.testing.allocator;
+    const legacy =
+        "{\"kind\":\"assistant\",\"user\":{\"text\":\"old\",\"images\":[]},\"assistant\":\"done\"," ++
+        "\"execution\":{\"schema_version\":1,\"tool_steps\":[{\"assistant\":null," ++
+        "\"tool_calls\":[" ++
+        "{\"id\":\"r1\",\"name\":\"read_file\",\"arguments_json\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"start_line\\\":1,\\\"line_count\\\":1,\\\"for_edit\\\":true}\",\"provider_result\":null}," ++
+        "{\"id\":\"e1\",\"name\":\"edit_file\",\"arguments_json\":\"{\\\"path\\\":\\\"a.txt\\\",\\\"old_string\\\":\\\"a\\\",\\\"edit_range\\\":\\\"v1:1:1:00\\\",\\\"new_string\\\":\\\"b\\\"}\",\"provider_result\":null}" ++
+        "],\"tool_results\":[" ++
+        "{\"tool_call_id\":\"r1\",\"tool_name\":\"read_file\",\"status\":\"success\",\"output\":\"<path>a.txt</path>\\n<content>\\n1\\ta\\n</content>\\n<edit_range>v1:1:1:00</edit_range>\",\"output_handle\":null,\"preview\":null,\"output_bytes\":78,\"stored_output_bytes\":78,\"truncated\":false,\"provider_native\":false,\"created_at_ms\":1}," ++
+        "{\"tool_call_id\":\"e1\",\"tool_name\":\"edit_file\",\"status\":\"success\",\"output\":\"Edited a.txt\",\"output_handle\":null,\"preview\":null,\"output_bytes\":12,\"stored_output_bytes\":12,\"truncated\":false,\"provider_native\":false,\"created_at_ms\":2}" ++
+        "]}],\"files\":[]}}";
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, legacy, .{});
+    defer parsed.deinit();
+    const turn = try parseHistoryTurn(alloc, parsed.value);
+    defer session.freeHistoryTurn(alloc, turn);
+    var messages: std.ArrayList(types.ChatMessage) = .empty;
+    defer messages.deinit(alloc);
+    try session.appendExecutionMemoryChatMessages(alloc, &messages, turn.assistant.execution);
+    try std.testing.expectEqual(@as(usize, 2), turn.assistant.execution.tool_steps[0].tool_calls.len);
+    try std.testing.expect(messages.items.len >= 3);
+}
+
 test "durable tool call rejects invalid provenance values without leaking" {
     const alloc = std.testing.allocator;
     const bad_values = [_][]const u8{ "null", "true", "false", "0", "\"\"", "\"unknown\"", "\"FX_LOCAL\"", "[102,120]", "{}" };
