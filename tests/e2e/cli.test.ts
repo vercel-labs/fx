@@ -21403,6 +21403,53 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
   }, 60_000);
 });
 
+describe("fx status --json UTF-8", () => {
+  test.skipIf(process.platform === "win32")(
+    "status --json escapes invalid UTF-8 env bytes as \\ufffd across fixed-seed inputs",
+    () => {
+      const home = createIsolatedTestHome("status-invalid-utf8");
+      const traceLog = join(home, "trace.log");
+      try {
+        const script = [
+          "import json, os, random, subprocess, sys",
+          "fx, home, trace_log = sys.argv[1], sys.argv[2], sys.argv[3]",
+          "base = {'PATH': os.environ.get('PATH', ''), 'HOME': home, 'FX_SOUND': '0', 'FX_TRACE_LOG': trace_log}",
+          "fixed = [b'a/b\\xff', b'\\xfe\\xff', b'\\x80\\xbf', b'\\xc0\\xaf', b'\\xe0\\x80\\xaf', b'\\xed\\xa0\\x80', b'\\xf4\\x90\\x80\\x80', b'caf\\xc3\\xa9\\xff', b'q\"s\\\\\\nbad\\xc3']",
+          "rng = random.Random(0x74610022)",
+          "for _ in range(25):",
+          "    fixed.append(bytes(rng.randint(1, 255) for _ in range(rng.randint(1, 20))))",
+          "for idx, raw_model in enumerate(fixed):",
+          "    env = dict(base)",
+          "    env[b'FX_MODEL'] = raw_model",
+          "    p = subprocess.run([fx, 'status', '--json'], env=env, capture_output=True)",
+          "    assert p.returncode == 0, f'case {idx} rc={p.returncode} err={p.stderr!r}'",
+          "    text = p.stdout.decode('utf-8')",
+          "    obj = json.loads(text)",
+          "    assert obj['kind'] == 'status' and obj['model_origin'] == 'FX_MODEL'",
+          "    if raw_model == b'a/b\\xff':",
+          "        assert br'\"model\":\"a/b\\ufffd\"' in p.stdout, p.stdout[:120]",
+          "        assert obj['model'] == 'a/b\\ufffd'",
+          "env_home = dict(base)",
+          "env_home[b'FX_HOME'] = os.fsencode(home) + b'/bad\\xfe'",
+          "p2 = subprocess.run([fx, 'status', '--json'], env=env_home, capture_output=True)",
+          "assert p2.returncode == 0, p2.stderr",
+          "obj2 = json.loads(p2.stdout.decode('utf-8'))",
+          "assert obj2['fx_home'].endswith('bad\\ufffd')",
+          "print('OK')",
+        ].join("\n");
+        const run = spawnSync("python3", ["-c", script, FX_BIN, home, traceLog], {
+          encoding: "utf8",
+          timeout: 30_000,
+        });
+        expect(run.status, `trace=${traceLog}\nstderr=${run.stderr}`).toBe(0);
+        expect(run.stdout.trim(), `trace=${traceLog}`).toBe("OK");
+      } finally {
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    45_000,
+  );
+
 describe("fx config nesting depth limit", () => {
   test("rejects settings and project config nested past 64 levels without crashing, while allowing 64 and startup", async () => {
     const home = createIsolatedTestHome("config-depth");
