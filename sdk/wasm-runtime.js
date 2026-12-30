@@ -502,7 +502,6 @@ function createRuntime(options) {
 
   function clearSteering() {
     steering.length = 0;
-    steeringIds.clear();
     steeringBytes = 0;
     steeringHandoff = false;
     if (yieldRequested && options.traceWasi) console.error("fx host cleared a yield request as a prompt opened");
@@ -1079,9 +1078,10 @@ function createRuntime(options) {
     discardAttachments() { inboundAttachments.clear(); },
     wake() { stdin.wake(); },
     closeStdin() { closeSteering(); stdin.close(); },
-    openSteering() {
+    openSteering(keep) {
       if (aborted || stdin.closed || exitCode !== null) return;
       clearSteering();
+      if (!keep) steeringIds.clear();
       steeringOpen = true;
     },
     steer: queueSteering,
@@ -1116,7 +1116,10 @@ function createRuntime(options) {
     get exitCode() { return exitCode; },
     get error() { return outputError; },
     setLineHandler(handler) {
-      coreOutput = new CoreOutput(handler);
+      coreOutput = new CoreOutput((value, size) => {
+        value?.result?.openInputIds?.forEach?.((id) => steeringIds.add(id));
+        return handler(value, size);
+      });
       options.stdout = (chunk) => coreOutput.write(chunk);
     },
     finishOutput() { coreOutput?.finish(); },
