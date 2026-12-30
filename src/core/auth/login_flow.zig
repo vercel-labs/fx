@@ -2535,6 +2535,12 @@ fn logoutLocallyImpl(alloc: Allocator, forget_token_pass: bool) LogoutError!Loca
         pending_revocation.forget(alloc, .fx_login, session.?.refresh_token);
         kept = null;
     }
+    if (!delete_result.session_deleted and !delete_result.local_cleanup_failed) {
+        if (session) |*gone| {
+            gone.deinit(alloc);
+            session = null;
+        }
+    }
     return .{
         .result = .{
             .session_deleted = delete_result.session_deleted,
