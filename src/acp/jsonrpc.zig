@@ -47,6 +47,12 @@ pub const Writer = struct {
         return .{ .stdout = std.Io.File.stdout() };
     }
 
+    pub fn clearReaderOrdered(self: *Writer) void {
+        if (comptime !host_target.is_wasm) if (self.reader_ordered) |flag| {
+            flag.* = false;
+        };
+    }
+
     pub fn initCallback(context: ?*anyopaque, write_fn: WriteFn) Writer {
         return .{
             .stdout = std.Io.File.stdout(),

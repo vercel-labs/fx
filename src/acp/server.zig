@@ -2122,9 +2122,7 @@ fn serve(
         if (catalog_update.waitForInputOrLoad(&state, &reader)) continue;
         const line_result = reader.readLine(alloc) catch break;
         if (line_result == null) break;
-        if (comptime !host_target.is_wasm) {
-            if (state.writer.reader_ordered) |flag| flag.* = false;
-        }
+        state.writer.clearReaderOrdered();
         const line = switch (line_result.?) {
             .overflow => {
                 // A frame over the limit is a request fx does not take.
