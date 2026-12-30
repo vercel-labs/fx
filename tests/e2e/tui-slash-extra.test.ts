@@ -2,10 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -14,6 +16,7 @@ import { join } from "node:path";
 import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
+  FX_BIN,
   HAS_API_KEY,
   makeSkillFixtureRoot,
   REPO_ROOT,
@@ -31,8 +34,10 @@ import {
   hasEmptyComposer,
   heldFakeGatewayFinalText,
   isComposerLine,
+  shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
+  startUpgradeServer,
   TITLE_GENERATION_MARKER,
   nonRepeatingText,
   TmuxSession,
@@ -612,6 +617,42 @@ describe.skipIf(!tmuxAvailable())("tui: status notes", () => {
       }
     },
     LONG_TIMEOUT,
+  );
+
+  test(
+    "/trace shows its result in the status line while an update waits, and the update notice returns after it goes",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-trace-update-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(home); mkdirSync(workspace);
+      const installedFx = join(root, "fx");
+      copyFileSync(FX_BIN, installedFx); chmodSync(installedFx, 0o755);
+      const gateway = startFakeGateway([fakeGatewayFinalText("Local title")]);
+      const release = startUpgradeServer(root, join(root, "upgrade-argv.log"));
+      try {
+        session = await TmuxSession.create({
+          cmd: shellQuote(installedFx), cwd: workspace, width: 200, height: 24,
+          env: {
+            HOME: home, AI_GATEWAY_API_KEY: "fake-tui-trace-update-key", VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "1", FX_TEST_UPGRADE_BASE_URL: release.baseUrl, FX_TEST_UPGRADE_IDLE_QUIET_MS: "3600000",
+            FX_SOUND: "0", NO_COLOR: "1", TMPDIR: root,
+          },
+        });
+        await session.waitForComposer(TIMEOUT);
+        await session.waitForText("Update ready: ctrl+g to reload", LONG_TIMEOUT);
+        await session.sendText("/trace");
+        await session.waitForPane((pane) => traceEndNoticeCount(statusLine(pane)) > 0, 15_000);
+        await session.waitForPane((pane) => traceEndNoticeCount(statusLine(pane)) === 0 && statusLine(pane).includes("Update ready: ctrl+g to reload"), 15_000);
+      } finally {
+        release.stop(); gateway.stop();
+        if (session) await session.kill();
+        session = null;
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    LONG_TIMEOUT * 2,
   );
 
   test(

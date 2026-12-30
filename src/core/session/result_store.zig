@@ -346,13 +346,6 @@ const diff_content_handle_bytes = diff_content_handle_prefix.len +
     diff_content_digest_hex_bytes + 1 + diff_content_digest_hex_bytes +
     diff_content_handle_suffix.len;
 
-fn isLowerHex(bytes: []const u8) bool {
-    for (bytes) |byte| {
-        if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return false;
-    }
-    return true;
-}
-
 fn isDiffContentHandle(handle: []const u8) bool {
     if (handle.len != diff_content_handle_bytes or
         !std.mem.startsWith(u8, handle, diff_content_handle_prefix) or
@@ -365,8 +358,8 @@ fn isDiffContentHandle(handle: []const u8) bool {
     const content_start = call_end + 1;
     const content_end = content_start + diff_content_digest_hex_bytes;
     return handle[call_end] == '-' and
-        isLowerHex(handle[call_start..call_end]) and
-        isLowerHex(handle[content_start..content_end]);
+        artifact_digest.isLowerHex(handle[call_start..call_end]) and
+        artifact_digest.isLowerHex(handle[content_start..content_end]);
 }
 
 fn diffContentHandleMatchesCall(
@@ -454,13 +447,12 @@ fn storeLargeResultAtHandleManaged(
         std.debug.assert(std.mem.eql(u8, artifact_digest.blobHash(handle).?, &hash));
         return;
     }
-    var entry = try capability.atomicReplace(
+    try capability.atomicReplace(
         alloc,
         .tool_results,
         handle,
         text,
     );
-    entry.deinit(alloc);
 }
 
 const preview_prefix_head = "<tool_result_preview handle=\"";
@@ -561,10 +553,6 @@ fn rangeWrapperBytes(handle_len: usize, start_1based: usize, end_byte: usize, to
         range_prefix_tail.len + range_footer.len;
 }
 
-pub fn readByRange(alloc: Allocator, result_dir: []const u8, handle: []const u8, start_byte: usize, byte_count: usize) ![]u8 {
-    return readByRangeWithCap(alloc, result_dir, handle, start_byte, byte_count, read_max_bytes);
-}
-
 pub fn readByRangeWithCap(
     alloc: Allocator,
     result_dir: []const u8,
@@ -588,16 +576,6 @@ pub fn readByRangeWithCap(
         byte_count,
         max_response_bytes,
     );
-}
-
-pub fn readByRangeManaged(
-    alloc: Allocator,
-    capability: *session_child_store.SessionChildCapability,
-    handle: []const u8,
-    start_byte: usize,
-    byte_count: usize,
-) ![]u8 {
-    return readByRangeManagedWithCap(alloc, capability, handle, start_byte, byte_count, read_max_bytes);
 }
 
 pub fn readByRangeManagedWithCap(
@@ -653,7 +631,7 @@ pub fn readWholeManaged(
     return text;
 }
 
-/// `readWholeManaged` for a legacy tool-result folder, as `readByRange` opens one.
+/// `readWholeManaged` for a legacy tool-result folder, as `readByRangeWithCap` opens one.
 pub fn readWhole(alloc: Allocator, result_dir: []const u8, handle: []const u8) ![]u8 {
     var capability = try session_child_store.SessionChildCapability.initLegacyRoute(
         alloc,
@@ -685,10 +663,6 @@ pub fn readForReplayManaged(
     return text;
 }
 
-fn searchByQuery(alloc: Allocator, result_dir: []const u8, handle: []const u8, query: []const u8) ![]u8 {
-    return searchByQueryWithCap(alloc, result_dir, handle, query, read_max_bytes);
-}
-
 pub fn searchByQueryWithCap(
     alloc: Allocator,
     result_dir: []const u8,
@@ -704,15 +678,6 @@ pub fn searchByQueryWithCap(
     );
     defer capability.deinit();
     return searchByQueryManagedWithCap(alloc, &capability, handle, query, max_response_bytes);
-}
-
-fn searchByQueryManaged(
-    alloc: Allocator,
-    capability: *session_child_store.SessionChildCapability,
-    handle: []const u8,
-    query: []const u8,
-) ![]u8 {
-    return searchByQueryManagedWithCap(alloc, capability, handle, query, read_max_bytes);
 }
 
 pub fn searchByQueryManagedWithCap(
@@ -832,23 +797,6 @@ pub fn openReaderManaged(
     return .{ .source = .{ .file = file }, .size = size };
 }
 
-/// Removes a stored result. A v2 session's blob stays with the session,
-/// which a fork or recover may share (D44).
-pub fn deleteManaged(
-    capability: *session_child_store.SessionChildCapability,
-    handle: []const u8,
-) !void {
-    try validateHandle(handle);
-    if (capability.holdsBlobs()) {
-        @import("../shared/debug_trace.zig").logf("session", "event=sessions_v2_result_kept handle_bytes={d} reason=blob", .{handle.len});
-        return;
-    }
-    capability.delete(.tool_results, handle) catch |err| switch (err) {
-        error.FileNotFound => return error.ResultHandleNotFound,
-        else => return err,
-    };
-}
-
 pub fn previewText(alloc: Allocator, text: []const u8, max_bytes: usize) ![]u8 {
     return try alloc.dupe(u8, text_utils.utf8PrefixByBytes(text, max_bytes));
 }
@@ -921,7 +869,7 @@ fn isRecordHandle(handle: []const u8) bool {
         std.mem.endsWith(u8, handle, ".txt");
 }
 
-pub fn handleMatchesContentDigest(
+fn handleMatchesContentDigest(
     handle: []const u8,
     digest: [32]u8,
 ) bool {
@@ -991,8 +939,7 @@ fn writeCompactorFile(context: *anyopaque, alloc: Allocator, name: []const u8, c
         session_child_store.SessionChildCapability.validateManagedName(name) catch |err| return compactorStoreError("write", name, err);
         return capability.putRecord(name, content) catch |err| compactorStoreError("write", name, err);
     }
-    var entry = capability.atomicReplace(alloc, .tool_results, name, content) catch |err| return compactorStoreError("write", name, err);
-    entry.deinit(alloc);
+    capability.atomicReplace(alloc, .tool_results, name, content) catch |err| return compactorStoreError("write", name, err);
 }
 
 fn listCompactorFiles(context: *anyopaque, arena: Allocator) compactor.Store.Error![]const []const u8 {
@@ -1120,10 +1067,10 @@ test "a v2 session stores results and images as blobs named by their hash (D44)"
     try std.testing.expectEqualStrings(handle, again);
     try std.testing.expectEqual(@as(usize, 1), memory.count());
 
-    const page = try readByRangeManaged(alloc, &capability, handle, 2, 4);
+    const page = try readByRangeManagedWithCap(alloc, &capability, handle, 2, 4, read_max_bytes);
     defer alloc.free(page);
     try std.testing.expect(std.mem.find(u8, page, "start_byte=\"2\" end_byte=\"5\"") != null);
-    const query = try searchByQueryManaged(alloc, &capability, handle, "xxx");
+    const query = try searchByQueryManagedWithCap(alloc, &capability, handle, "xxx", read_max_bytes);
     defer alloc.free(query);
     try std.testing.expect(std.mem.find(u8, query, "2|xxx") != null);
     const replay = try readForReplayManaged(alloc, &capability, handle, bytes.len);
@@ -1141,16 +1088,13 @@ test "a v2 session stores results and images as blobs named by their hash (D44)"
     // replay's handle is not a result, so the caller asks that store.
     const foreign = try std.mem.concat(alloc, u8, &.{ "fx-command-replay-", artifact_digest.blobHash(handle).?, ".bin" });
     defer alloc.free(foreign);
-    try std.testing.expectError(error.ResultHandleNotFound, readByRangeManaged(alloc, &capability, foreign, 1, 4));
-    try std.testing.expectError(error.ResultHandleNotFound, searchByQueryManaged(alloc, &capability, foreign, "xxx"));
+    try std.testing.expectError(error.ResultHandleNotFound, readByRangeManagedWithCap(alloc, &capability, foreign, 1, 4, read_max_bytes));
+    try std.testing.expectError(error.ResultHandleNotFound, searchByQueryManagedWithCap(alloc, &capability, foreign, "xxx", read_max_bytes));
 
-    // A blob stays with the session; an unknown hash is not found.
-    try deleteManaged(&capability, handle);
-    const kept = try readByRangeManaged(alloc, &capability, handle, 1, 1);
-    alloc.free(kept);
+    // An unknown hash is not found.
     const missing = try blobHandle(alloc, "never stored");
     defer alloc.free(missing);
-    try std.testing.expectError(error.ResultHandleNotFound, readByRangeManaged(alloc, &capability, missing, 1, 1));
+    try std.testing.expectError(error.ResultHandleNotFound, readByRangeManagedWithCap(alloc, &capability, missing, 1, 1, read_max_bytes));
 
     // Image packs are blobs too, and their handle still routes as an image.
     const png = [_]u8{ 0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n', 0, 0, 0, 13, 'I', 'H', 'D', 'R', 0, 0, 0, 1, 0, 0, 0, 1, 8, 6, 0, 0, 0 };
@@ -1169,7 +1113,7 @@ test "a v2 session stores results and images as blobs named by their hash (D44)"
     // A read-only copy reads, but cannot store.
     var read_only = try capability.cloneReadOnly(alloc);
     defer read_only.deinit();
-    const through_copy = try readByRangeManaged(alloc, &read_only, handle, 1, 3);
+    const through_copy = try readByRangeManagedWithCap(alloc, &read_only, handle, 1, 3, read_max_bytes);
     alloc.free(through_copy);
     try std.testing.expectError(error.SessionChildReadOnly, storeLargeResultManaged(alloc, &read_only, "call/4", "x", "new body"));
 }
@@ -1224,7 +1168,7 @@ test "a v2 session's compactor records are blobs, replaced and listed by name (D
     try std.testing.expectError(error.StoreFailed, store.write(alloc, "../escape.txt", "no"));
 
     // read_tool_result opens a record by its ID through the ordinary reader.
-    const page = try readByRangeManaged(alloc, &capability, "compacted-T1.txt", 1, 64);
+    const page = try readByRangeManagedWithCap(alloc, &capability, "compacted-T1.txt", 1, 64, read_max_bytes);
     defer alloc.free(page);
     try std.testing.expect(std.mem.find(u8, page, "replaced") != null);
 
@@ -1256,12 +1200,13 @@ test "saved preparation externalizes small results" {
     defer if (prepared.memory.preview) |preview| alloc.free(@constCast(preview));
 
     const handle = prepared.memory.output_handle orelse return error.TestExpectedResultHandle;
-    const stored = try readByRange(
+    const stored = try readByRangeWithCap(
         alloc,
         dir,
         handle,
         0,
         16,
+        read_max_bytes,
     );
     defer alloc.free(stored);
     try std.testing.expect(std.mem.find(u8, stored, "total_bytes=\"4\"") != null);
@@ -1373,7 +1318,7 @@ fn expectLargeResultPreparationLeavesNoOrphan(route: PrepareRoute) !void {
                 alloc.free(@constCast(preview));
             };
             if (prepared.memory.output_handle) |handle| {
-                try deleteManaged(&capability, handle);
+                try capability.delete(.tool_results, handle);
             }
             reached_success = true;
             break;
@@ -1420,7 +1365,7 @@ fn expectExistingLargeResultSurvivesPreparationFailure(
         bytes[0..],
     );
     defer base.free(seeded_handle);
-    defer deleteManaged(&capability, seeded_handle) catch {};
+    defer capability.delete(.tool_results, seeded_handle) catch {};
 
     var reached_success = false;
     var fail_index: usize = 0;
@@ -1461,12 +1406,13 @@ fn expectExistingLargeResultSurvivesPreparationFailure(
             reached_success = true;
             break;
         } else |_| {
-            const stored = try readByRangeManaged(
+            const stored = try readByRangeManagedWithCap(
                 base,
                 &capability,
                 seeded_handle,
                 1,
                 bytes.len,
+                read_max_bytes,
             );
             defer base.free(stored);
             try std.testing.expect(std.mem.find(u8, stored, bytes[0..64]) != null);
@@ -1492,11 +1438,11 @@ test "stored result reads support ranges and literal queries" {
 
     const handle = try storeLargeResult(alloc, dir, "call", "grep_files", "alpha\nneedle one\nbeta\nneedle two\n");
     defer alloc.free(handle);
-    const ranged = try readByRange(alloc, dir, handle, 1, 5);
+    const ranged = try readByRangeWithCap(alloc, dir, handle, 1, 5, read_max_bytes);
     defer alloc.free(ranged);
     try std.testing.expect(std.mem.find(u8, ranged, "alpha") != null);
 
-    const queried = try searchByQuery(alloc, dir, handle, "needle");
+    const queried = try searchByQueryWithCap(alloc, dir, handle, "needle", read_max_bytes);
     defer alloc.free(queried);
     try std.testing.expect(std.mem.find(u8, queried, "needle one") != null);
     try std.testing.expect(std.mem.find(u8, queried, "needle two") != null);
@@ -1589,12 +1535,12 @@ test "range reads snap to utf8 rune boundaries" {
     const handle = try storeLargeResult(alloc, dir, "call", "grep_files", "ab\xc3\xa9\xc3\xa9cd");
     defer alloc.free(handle);
 
-    const tail = try readByRange(alloc, dir, handle, 4, 3);
+    const tail = try readByRangeWithCap(alloc, dir, handle, 4, 3, read_max_bytes);
     defer alloc.free(tail);
     try std.testing.expect(std.mem.find(u8, tail, "start_byte=\"5\" end_byte=\"6\"") != null);
     try std.testing.expect(std.mem.find(u8, tail, "\n\xc3\xa9\n") != null);
 
-    const head = try readByRange(alloc, dir, handle, 1, 3);
+    const head = try readByRangeWithCap(alloc, dir, handle, 1, 3, read_max_bytes);
     defer alloc.free(head);
     try std.testing.expect(std.mem.find(u8, head, "start_byte=\"1\" end_byte=\"2\"") != null);
     try std.testing.expect(std.mem.find(u8, head, "\nab\n") != null);
@@ -1628,7 +1574,7 @@ test "managed result reader reaches head middle and tail through bounded pages" 
         content.items,
     );
     defer alloc.free(handle);
-    defer deleteManaged(&capability, handle) catch {};
+    defer capability.delete(.tool_results, handle) catch {};
 
     var reader = try openReaderManaged(alloc, &capability, handle);
     defer reader.deinit();
@@ -1678,11 +1624,12 @@ test "managed replay reads a complete result whose close tag is beyond the range
     );
     defer alloc.free(handle);
 
-    const ranged = try readByRangeManaged(
+    const ranged = try readByRangeManagedWithCap(
         alloc,
         &capability,
         handle,
         1,
+        read_max_bytes,
         read_max_bytes,
     );
     defer alloc.free(ranged);
@@ -1745,12 +1692,13 @@ test "managed result create read stat delete remains contained after route swap"
     defer alloc.free(handle);
     const stat = try statManaged(&capability, handle);
     try std.testing.expectEqual(@as(u64, 13), stat.size);
-    const ranged = try readByRangeManaged(
+    const ranged = try readByRangeManagedWithCap(
         alloc,
         &capability,
         handle,
         1,
         5,
+        read_max_bytes,
     );
     defer alloc.free(ranged);
     try std.testing.expect(std.mem.find(u8, ranged, "alpha") != null);
@@ -1764,10 +1712,10 @@ test "managed result create read stat delete remains contained after route swap"
         tmp.dir.statFile(io_mod.getIo(), outside_path, .{}),
     );
 
-    try deleteManaged(&capability, handle);
+    try capability.delete(.tool_results, handle);
     try std.testing.expectError(
         error.ResultHandleNotFound,
-        readByRangeManaged(alloc, &capability, handle, 1, 5),
+        readByRangeManagedWithCap(alloc, &capability, handle, 1, 5, read_max_bytes),
     );
 }
 
@@ -1802,7 +1750,7 @@ test "managed result read only absence does not create route" {
 
     try std.testing.expectError(
         error.ResultHandleNotFound,
-        readByRangeManaged(alloc, &capability, "missing.txt", 1, 5),
+        readByRangeManagedWithCap(alloc, &capability, "missing.txt", 1, 5, read_max_bytes),
     );
     try std.testing.expectError(
         error.FileNotFound,
@@ -1885,8 +1833,7 @@ test "stored tool images round trip and reject changed artifacts" {
     try std.testing.expectEqual(@as(usize, 1), loaded.len);
     try std.testing.expectEqualStrings(png, loaded[0].data);
     try std.testing.expectEqualStrings("image/png", loaded[0].mime_type);
-    var entry = try capability.atomicReplace(alloc, .tool_results, handle, "[]");
-    entry.deinit(alloc);
+    try capability.atomicReplace(alloc, .tool_results, handle, "[]");
     try std.testing.expectError(error.ImageArtifactChanged, loadToolImages(alloc, &capability, handle));
     try std.testing.expectError(error.InvalidHandle, loadToolImages(alloc, &capability, "image-result-../../elsewhere"));
 }
@@ -1987,7 +1934,7 @@ test "a result over the inline cap shows head and tail with handle and no 64 KiB
         try std.testing.expect(std.mem.find(u8, prepared.model_output, "TAIL_OVER") != null);
         try std.testing.expect(std.mem.find(u8, prepared.model_output, "omitted ") != null);
         try std.testing.expect(std.mem.find(u8, prepared.model_output, prepared.memory.output_handle.?) != null);
-        const stored_mid = try readByRange(alloc, dir, prepared.memory.output_handle.?, c.size / 2 + 1, 10);
+        const stored_mid = try readByRangeWithCap(alloc, dir, prepared.memory.output_handle.?, c.size / 2 + 1, 10, read_max_bytes);
         defer alloc.free(stored_mid);
         try std.testing.expect(std.mem.find(u8, stored_mid, "MID_NEEDLE") != null);
     }
@@ -2035,7 +1982,7 @@ test "stored result query discloses match-count and byte-limit caps" {
         const handle = try storeLargeResult(alloc, dir, "call-50", "grep_files", buf.written());
         defer alloc.free(handle);
 
-        const queried = try searchByQuery(alloc, dir, handle, "hit-");
+        const queried = try searchByQueryWithCap(alloc, dir, handle, "hit-", read_max_bytes);
         defer alloc.free(queried);
         try std.testing.expect(std.mem.find(u8, queried, "1|hit-1\n") != null);
         try std.testing.expect(std.mem.find(u8, queried, "50|hit-50\n") != null);
@@ -2050,7 +1997,7 @@ test "stored result query discloses match-count and byte-limit caps" {
         const handle = try storeLargeResult(alloc, dir, "call-51", "grep_files", buf.written());
         defer alloc.free(handle);
 
-        const queried = try searchByQuery(alloc, dir, handle, "hit-");
+        const queried = try searchByQueryWithCap(alloc, dir, handle, "hit-", read_max_bytes);
         defer alloc.free(queried);
         try std.testing.expect(std.mem.find(u8, queried, "50|hit-50\n") != null);
         try std.testing.expect(std.mem.find(u8, queried, "51|hit-51\n") == null);
@@ -2068,7 +2015,7 @@ test "stored result query discloses match-count and byte-limit caps" {
         const handle = try storeLargeResult(alloc, dir, "call-wide", "grep_files", buf.written());
         defer alloc.free(handle);
 
-        const queried = try searchByQuery(alloc, dir, handle, "wide-");
+        const queried = try searchByQueryWithCap(alloc, dir, handle, "wide-", read_max_bytes);
         defer alloc.free(queried);
         try std.testing.expect(std.unicode.utf8ValidateSlice(queried));
         try std.testing.expect(queried.len <= read_max_bytes);
@@ -2111,7 +2058,7 @@ test "stored result query discloses match-count and byte-limit caps" {
             const handle = try storeLargeResult(alloc, dir, "call-single-wide", "grep_files", line_buf.written());
             defer alloc.free(handle);
 
-            const queried = try searchByQuery(alloc, dir, handle, "needle-");
+            const queried = try searchByQueryWithCap(alloc, dir, handle, "needle-", read_max_bytes);
             defer alloc.free(queried);
             try std.testing.expect(std.unicode.utf8ValidateSlice(queried));
             try std.testing.expect(queried.len <= read_max_bytes);
@@ -2142,7 +2089,7 @@ test "stored result query discloses match-count and byte-limit caps" {
         @memset(huge_query, 'q');
         const huge_handle = try storeLargeResult(alloc, dir, "call-huge-query", "grep_files", huge_query);
         defer alloc.free(huge_handle);
-        const zero_room = try searchByQuery(alloc, dir, huge_handle, huge_query);
+        const zero_room = try searchByQueryWithCap(alloc, dir, huge_handle, huge_query, read_max_bytes);
         defer alloc.free(zero_room);
         try std.testing.expect(zero_room.len <= read_max_bytes);
         try std.testing.expect(std.mem.find(u8, zero_room, "(no matches)") == null);
@@ -2179,13 +2126,13 @@ test "readByRangeManaged returns empty valid UTF-8 range inside a multibyte code
         .{ .start = 3, .count = 2, .expected = expected_empty_mid },
     };
     for (cases) |c| {
-        const page = try readByRangeManaged(alloc, &capability, handle, c.start, c.count);
+        const page = try readByRangeManagedWithCap(alloc, &capability, handle, c.start, c.count, read_max_bytes);
         defer alloc.free(page);
         try std.testing.expect(std.unicode.utf8ValidateSlice(page));
         try std.testing.expectEqualStrings(c.expected, page);
     }
 
-    const next_page = try readByRangeManaged(alloc, &capability, handle, 6, 1);
+    const next_page = try readByRangeManagedWithCap(alloc, &capability, handle, 6, 1, read_max_bytes);
     defer alloc.free(next_page);
     const expected_next = try fmt_rt.allocPrint(
         alloc,
@@ -2197,7 +2144,7 @@ test "readByRangeManaged returns empty valid UTF-8 range inside a multibyte code
 
     const cont_handle = try storeLargeResultManaged(alloc, &capability, "call/cont", "read_file", "\x80\x80\x80");
     defer alloc.free(cont_handle);
-    const cont_page = try readByRangeManaged(alloc, &capability, cont_handle, 1, 1);
+    const cont_page = try readByRangeManagedWithCap(alloc, &capability, cont_handle, 1, 1, read_max_bytes);
     defer alloc.free(cont_page);
     try std.testing.expect(std.unicode.utf8ValidateSlice(cont_page));
     const expected_cont = try fmt_rt.allocPrint(
@@ -2222,7 +2169,7 @@ test "w11 result_store range read clamps payload to fit wrapper within read_max_
     const handle = try storeLargeResultManaged(alloc, &capability, "call-wrap", "read_file", body);
     defer alloc.free(handle);
 
-    const page = try readByRangeManaged(alloc, &capability, handle, 1, read_max_bytes);
+    const page = try readByRangeManagedWithCap(alloc, &capability, handle, 1, read_max_bytes, read_max_bytes);
     defer alloc.free(page);
     try std.testing.expect(page.len <= read_max_bytes);
     try std.testing.expect(page.len > read_max_bytes - 512);
@@ -2248,7 +2195,7 @@ test "w11 result_store query caps single long line around match and bounds huge 
     const handle = try storeLargeResultManaged(alloc, &capability, "call-long", "read_file", line);
     defer alloc.free(handle);
 
-    const queried = try searchByQueryManaged(alloc, &capability, handle, needle);
+    const queried = try searchByQueryManagedWithCap(alloc, &capability, handle, needle, read_max_bytes);
     defer alloc.free(queried);
     try std.testing.expect(std.unicode.utf8ValidateSlice(queried));
     try std.testing.expect(queried.len <= 2500);
@@ -2262,7 +2209,7 @@ test "w11 result_store query caps single long line around match and bounds huge 
     @memset(huge_query, 'z');
     const huge_handle = try storeLargeResultManaged(alloc, &capability, "call-huge-q", "read_file", huge_query);
     defer alloc.free(huge_handle);
-    const huge_out = try searchByQueryManaged(alloc, &capability, huge_handle, huge_query);
+    const huge_out = try searchByQueryManagedWithCap(alloc, &capability, huge_handle, huge_query, read_max_bytes);
     defer alloc.free(huge_out);
     try std.testing.expect(huge_out.len <= read_max_bytes);
     try std.testing.expect(std.unicode.utf8ValidateSlice(huge_out));

@@ -6,7 +6,6 @@ const core_types = @import("../core/shared/types.zig");
 const io_mod = @import("../core/shared/io.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 
-const Allocator = std.mem.Allocator;
 const writeJsonStr = jsonrpc.writeJsonStr;
 
 pub const MessageIdBuffer = [32]u8;
@@ -18,7 +17,7 @@ pub fn generateMessageId(storage: *MessageIdBuffer) []const u8 {
     return storage;
 }
 
-pub const protocol_version: u32 = 1;
+const protocol_version: u32 = 1;
 
 /// Returns the borrowed value at `_meta.fx.<key>` on an ACP params object.
 /// fx reads and writes its protocol extensions under that one namespace.
@@ -72,7 +71,7 @@ pub const StopReason = enum {
     /// next model request with the turn kept open for a later resume.
     yielded,
 
-    pub fn jsonString(self: StopReason) []const u8 {
+    fn jsonString(self: StopReason) []const u8 {
         return switch (self) {
             .end_turn => "end_turn",
             .max_output_tokens => "max_output_tokens",
@@ -109,11 +108,8 @@ pub const PromptProtocol = enum {
 pub const ToolCallKind = enum {
     read,
     edit,
-    delete,
-    move,
     search,
     execute,
-    think,
     fetch,
     other,
 
@@ -121,11 +117,8 @@ pub const ToolCallKind = enum {
         return switch (self) {
             .read => "read",
             .edit => "edit",
-            .delete => "delete",
-            .move => "move",
             .search => "search",
             .execute => "execute",
-            .think => "think",
             .fetch => "fetch",
             .other => "other",
         };
@@ -138,7 +131,7 @@ pub const ToolCallStatus = enum {
     completed,
     failed,
 
-    pub fn jsonString(self: ToolCallStatus) []const u8 {
+    fn jsonString(self: ToolCallStatus) []const u8 {
         return switch (self) {
             .pending => "pending",
             .in_progress => "in_progress",
@@ -372,10 +365,6 @@ const AgentCapabilities = struct {
     steering: bool = false,
     /// Accepts a client system prompt on `session/new` in append mode.
     system_prompt: bool = false,
-    /// Serves `type: "acp"` MCP servers over this connection.
-    mcp_over_acp: bool = false,
-    /// Speaks MCP's HTTP+SSE transport (2024-11-05), which fx's MCP engine doesn't.
-    mcp_sse: bool = true,
     /// Sends a load's history in pages when the client asks
     /// (`src/acp/history_pages.zig`).
     history_pages: bool = false,
@@ -403,11 +392,8 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
     try w.writeAll(",\"agentCapabilities\":{");
     try w.writeAll("\"loadSession\":true,");
     try w.print("\"promptCapabilities\":{{\"image\":{s},\"audio\":false,\"embeddedContext\":true}},", .{if (capabilities.image_prompts) "true" else "false"});
-    try w.print("\"mcpCapabilities\":{{\"http\":{s},\"sse\":{s},\"acp\":{s}}},", .{
-        mcp_servers,
-        if (capabilities.mcp_servers and capabilities.mcp_sse) "true" else "false",
-        if (capabilities.mcp_over_acp) "true" else "false",
-    });
+    // fx takes only what ACP v1 defines and fx's MCP engine speaks: stdio and HTTP.
+    try w.print("\"mcpCapabilities\":{{\"http\":{s},\"sse\":false,\"acp\":false}},", .{mcp_servers});
     try w.writeAll("\"sessionCapabilities\":{\"list\":{},\"resume\":{},\"close\":{}");
     if (capabilities.system_prompt) try w.writeAll(",\"systemPrompt\":{}");
     try w.writeByte('}');
@@ -435,12 +421,6 @@ pub fn writeInitializeResponse(w: *std.Io.Writer, capabilities: AgentCapabilitie
         try w.writeAll("[]");
     }
     try w.writeByte('}');
-}
-
-pub fn writePromptResponse(w: *std.Io.Writer, reason: StopReason, protocol: PromptProtocol) !void {
-    try w.writeAll("{\"stopReason\":");
-    try writeJsonStr(protocol.stopReasonString(reason), w);
-    try w.writeAll("}");
 }
 
 /// How a steering `session/prompt` fared in the turn that received it.
@@ -633,11 +613,11 @@ test "writeToolCall produces valid json" {
     );
 }
 
-test "writePromptResponse produces valid json" {
+test "writePromptResponseWithUsage produces valid json without usage on ACP" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writePromptResponse(&out.writer, .end_turn, .acp);
+    try writePromptResponseWithUsage(&out.writer, .end_turn, .{}, .acp);
     try std.testing.expectEqualStrings("{\"stopReason\":\"end_turn\"}", out.writer.buffered());
 }
 
@@ -659,7 +639,7 @@ test "prompt responses send ACP stop reasons and keep libfx's names" {
             const expected = if (protocol == .acp) case.acp else case.libfx;
 
             out.clearRetainingCapacity();
-            try writePromptResponse(&out.writer, case.reason, protocol);
+            try writePromptResponseWithUsage(&out.writer, case.reason, .{}, protocol);
             const plain = try std.json.parseFromSlice(std.json.Value, alloc, out.written(), .{});
             defer plain.deinit();
             try std.testing.expectEqualStrings(expected, plain.value.object.get("stopReason").?.string);
@@ -833,7 +813,7 @@ test "writeInitializeResponse contains required fields" {
     const alloc = std.testing.allocator;
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
-    try writeInitializeResponse(&out.writer, .{ .image_prompts = true, .steering = true, .system_prompt = true, .mcp_over_acp = true });
+    try writeInitializeResponse(&out.writer, .{ .image_prompts = true, .steering = true, .system_prompt = true });
     var parsed = try std.json.parseFromSlice(std.json.Value, alloc, out.writer.buffered(), .{});
     defer parsed.deinit();
 
@@ -851,8 +831,8 @@ test "writeInitializeResponse contains required fields" {
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"resume\":{}") != null);
     try std.testing.expect(std.mem.find(u8, out.writer.buffered(), "\"close\":{}") != null);
     try std.testing.expect(mcp_capabilities.get("http").?.bool);
-    try std.testing.expect(mcp_capabilities.get("sse").?.bool);
-    try std.testing.expect(mcp_capabilities.get("acp").?.bool);
+    try std.testing.expect(!mcp_capabilities.get("sse").?.bool);
+    try std.testing.expect(!mcp_capabilities.get("acp").?.bool);
     const session_capabilities = agent_capabilities.get("sessionCapabilities").?.object;
     try std.testing.expectEqual(@as(usize, 0), session_capabilities.get("systemPrompt").?.object.count());
     const fx_meta = agent_capabilities.get("_meta").?.object.get("fx").?.object;

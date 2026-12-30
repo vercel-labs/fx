@@ -67,7 +67,7 @@ pub const Credit = struct {
 
     /// The day the credit resets, in UTC, or null when `resets_at` does not
     /// start with a `YYYY-MM-DD` date.
-    pub fn resetDay(self: Credit) ?ResetDay {
+    fn resetDay(self: Credit) ?ResetDay {
         const raw = self.resets_at orelse return null;
         if (raw.len < 10) return null;
         for (raw[0..10], 0..) |byte, index| {

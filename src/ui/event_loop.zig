@@ -1,7 +1,6 @@
 const std = @import("std");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const input_loop_guard = @import("../core/shared/input_loop_guard.zig");
-const io_mod = @import("../core/shared/io.zig");
 const loop_trace = @import("../core/shared/loop_trace.zig");
 const record_tape = @import("../core/workspace/record_tape.zig");
 const shell_runtime = @import("shell_runtime.zig");
@@ -54,8 +53,8 @@ const input_read_buffer_bytes = 4096;
 fn attemptFinalFrameCommit(callbacks: EventLoopCallbacks, reason: []const u8) void {
     callbacks.commit_frame(callbacks.ctx) catch |err| debug_trace.logf(
         "event_loop",
-        "final_frame_commit_failed reason={s} err={s}",
-        .{ reason, @errorName(err) },
+        "final_frame_commit_failed reason={s} err={t}",
+        .{ reason, err },
     );
 }
 
@@ -754,32 +753,18 @@ fn exitOnEnterEventLoopTestByte(ctx: *anyopaque, byte: u8) !void {
 /// A test's own trace file for the `input` scope. `read` stops the trace
 /// and returns what it wrote, owned by the caller.
 const ExitBurstTraceLog = struct {
-    tmp: std.testing.TmpDir,
-    path: []u8,
+    file: debug_trace.TestTraceFile,
 
     fn start(alloc: std.mem.Allocator) !ExitBurstTraceLog {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-        defer alloc.free(root);
-        const path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
-        errdefer alloc.free(path);
-        debug_trace.resetForTest();
-        try debug_trace.configureForTestWithScopes(alloc, path, "input");
-        return .{ .tmp = tmp, .path = path };
+        return .{ .file = try debug_trace.TestTraceFile.start(alloc, "trace.log", "input") };
     }
 
     fn read(self: *const ExitBurstTraceLog, alloc: std.mem.Allocator) ![]u8 {
-        debug_trace.shutdown();
-        var file = try std.Io.Dir.openFileAbsolute(std.testing.io, self.path, .{});
-        defer file.close(std.testing.io);
-        return io_mod.readFileToEnd(alloc, &file, 4096);
+        return self.file.finish(alloc, 4096);
     }
 
     fn deinit(self: *ExitBurstTraceLog, alloc: std.mem.Allocator) void {
-        debug_trace.resetForTest();
-        alloc.free(self.path);
-        self.tmp.cleanup();
+        self.file.deinit(alloc);
     }
 };
 

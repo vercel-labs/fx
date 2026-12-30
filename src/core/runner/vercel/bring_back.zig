@@ -61,7 +61,7 @@ const max_files_per_run: usize = sandbox.max_back_files;
 /// The most bytes one run writes (V9).
 const max_bytes_per_run: u64 = sandbox.max_back_bytes;
 /// A file over this size is never brought back (V9, the script's size test).
-pub const max_file_bytes: u64 = sandbox.max_back_file_bytes;
+const max_file_bytes: u64 = sandbox.max_back_file_bytes;
 /// The tar reader's name buffers. A longer name is refused by the reader.
 const tar_name_bytes: usize = 4096;
 const io_buffer_bytes: usize = 64 * 1024;
@@ -96,7 +96,7 @@ var script_mutex: std.Io.Mutex = .init;
 var script_buf: [8192]u8 = undefined;
 var script_len: usize = 0;
 
-pub fn script() []const u8 {
+fn script() []const u8 {
     if (script_state.load(.acquire) == 2) return script_buf[0..script_len];
     return initScriptOnce();
 }
@@ -159,7 +159,7 @@ pub const Report = struct {
     pending: []const []const u8,
 };
 
-pub const Result = union(enum) {
+const Result = union(enum) {
     done: Report,
     /// The bring-back did not finish. The detail is terminal-safe text for the note.
     failed: []const u8,
@@ -694,7 +694,7 @@ fn isGitName(part: []const u8) bool {
 }
 
 /// One note line from the script's stderr (V9). The text parts point into the line.
-pub const Note = union(enum) {
+const Note = union(enum) {
     root: []const u8,
     missing: []const u8,
     covered: []const u8,
@@ -989,7 +989,6 @@ const Apply = struct {
     seen: std.array_hash_map.String(void) = .empty,
     max_files: usize,
     max_bytes: u64,
-    manifest_writes: usize = 0,
     written_files: usize = 0,
     written_bytes: u64 = 0,
 
@@ -1034,7 +1033,7 @@ const Apply = struct {
         const temp_name = try self.tempName();
         const mode: std.posix.mode_t = if (file.mode & 0o111 != 0) 0o755 else 0o644;
         var renamed = false;
-        defer if (!renamed) parent.deleteFile(io, temp_name) catch |err| debug_trace.logf("remote run", "event=temp_cleanup_failed reason={s}", .{@errorName(err)});
+        defer if (!renamed) parent.deleteFile(io, temp_name) catch |err| debug_trace.logf("remote run", "event=temp_cleanup_failed reason={t}", .{err});
         try writeTemp(parent, temp_name, mode, file, iterator);
 
         const new_sha = try hashNamed(parent, temp_name);
@@ -1164,7 +1163,6 @@ const Apply = struct {
     /// Writes the manifest once, from the records this bring-back applied (V9), then removes the
     /// journal they were in. If the write fails, the journal stays for the next run's fold.
     fn finish(self: *Apply) !void {
-        self.manifest_writes += 1;
         const ctx = self.ctx orelse return;
         try sandbox.commitManifest(ctx, self.manifest);
         journal.remove(ctx.state_dir) catch return error.JournalNotRemoved;
@@ -1646,7 +1644,7 @@ test "the write rules write, keep, drop and refuse each file (V9)" {
     try testing.expectEqual(@as(usize, 0), overflow.items.len);
 }
 
-test "fifty files written by one bring-back rewrite the manifest once, at its end (V9)" {
+test "fifty files written by one bring-back are all applied (V9)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -1668,9 +1666,7 @@ test "fifty files written by one bring-back rewrite the manifest once, at its en
     try applyArchive(&input, &apply);
 
     try testing.expectEqual(@as(usize, 50), counts.written);
-    try testing.expectEqual(@as(usize, 0), apply.manifest_writes);
     try apply.finish();
-    try testing.expectEqual(@as(usize, 1), apply.manifest_writes);
 }
 
 test "a file written but never journaled counts as changed on this machine when the Mac copy then differs (N9)" {

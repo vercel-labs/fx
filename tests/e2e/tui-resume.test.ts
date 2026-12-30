@@ -3,6 +3,8 @@ import { processAlive } from "./process-alive";
 import { parseToolResultJson, stripCarriedContextNotes } from "./tool-result-json";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
+import { gzipSync } from "node:zlib";
 import {
   chmodSync,
   closeSync,
@@ -48,6 +50,7 @@ import {
   lastComposerLine,
   paneExitMatches,
   shellQuote,
+  signUpgradeManifest,
   startDynamicFakeGateway,
   startFakeGateway,
   startUpgradeServer,
@@ -5002,6 +5005,10 @@ test.skipIf(!tmuxAvailable())(
             },
           },
         },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      // Emit write_file in the next step so Ctrl-O can open while the deferred shell runs.
+      fakeGatewaySse([
         {
           type: "tool-call",
           toolCallId: "ctrl-o-handoff-write",
@@ -5045,8 +5052,8 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendText("Run the prepared command and then write the file.");
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      // Pressing `1` submits immediately; write_file runs in the next step so Ctrl-O can open first.
       await active.sendKeys("1");
-      await active.sendKeys("Enter");
       await active.waitForText("Running", TIMEOUT);
       await active.sendKeys("C-o");
       await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
@@ -5430,6 +5437,10 @@ test.skipIf(!tmuxAvailable())(
             },
           },
         },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      // Emit write_file in the next step so Ctrl-O can open while the deferred shell runs.
+      fakeGatewaySse([
         {
           type: "tool-call",
           toolCallId: "ctrl-o-pressure-write",
@@ -5499,8 +5510,8 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendText("Run the prepared streaming command and file review.");
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      // Pressing `1` submits immediately; write_file runs in the next step so Ctrl-O can open first.
       await active.sendKeys("1");
-      await active.sendKeys("Enter");
       await active.waitForPane(
         (pane) =>
           pane.includes("Running printf, sleep, printf") &&
@@ -5654,7 +5665,7 @@ test.skipIf(!tmuxAvailable())(
       expect(finalPane).not.toContain("Apply this change?");
       expect(finalPane).not.toContain(questionAnswerInstruction);
       expect(finalPane).not.toContain(questionCancelInstruction);
-      expect(gateway.requests).toHaveLength(5);
+      expect(gateway.requests).toHaveLength(6);
 
       await active.sendLiteralText(composerProbe);
       await active.waitForText(composerProbe, TIMEOUT);
@@ -7855,6 +7866,8 @@ test.skipIf(!tmuxAvailable())(
     const counterAskedModel = new Promise<void>((resolve) => { counterAsked = resolve; });
     let releaseCounter = () => {};
     const counterReleased = new Promise<void>((resolve) => { releaseCounter = resolve; });
+    let releaseMain = () => {};
+    const mainReleased = new Promise<void>((resolve) => { releaseMain = resolve; });
     const gateway = startDynamicFakeGateway(async (body) => {
       // The subagent's own request carries its task but not main's call.
       if (body.includes("COUNTER_TASK") && !body.includes('"main_counter"')) {
@@ -7866,6 +7879,7 @@ test.skipIf(!tmuxAvailable())(
       if (!body.includes('"main_counter"')) {
         return fakeGatewayToolCall("main_counter", "subagent", { request: { action: "message", agent: "counter", message: "COUNTER_TASK" } });
       }
+      await mainReleased;
       return fakeGatewayFinalText("MAIN_COUNTER_STARTED");
     });
     const release = startUpgradeServer(root, argvLogPath);
@@ -7887,9 +7901,8 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Main's turn ends while its subagent still works.
+      // Main's turn stays active while its subagent works so the footer hosts the count.
       await active.sendText("UPGRADE_MAIN start counter");
-      await active.waitForPane((pane) => pane.includes("MAIN_COUNTER_STARTED") && turnSettled(pane), TIMEOUT);
       await counterAskedModel;
       const wide = await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
       expect(footerRow(wide)).toContain("gpt-5");
@@ -7910,12 +7923,14 @@ test.skipIf(!tmuxAvailable())(
       await active.resizeWindow(140, 32);
       await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
 
-      // When the subagent is done, the notice shows alone.
+      // When the subagent and main are done, the notice shows alone.
       releaseCounter();
-      await active.waitForPane((pane) => pane.includes("MAIN_SAW_COUNTER") && footerRow(pane).endsWith(noticeOnly), TIMEOUT);
+      releaseMain();
+      await active.waitForPane((pane) => (pane.includes("MAIN_SAW_COUNTER") || pane.includes("MAIN_COUNTER_STARTED")) && footerRow(pane).endsWith(noticeOnly) && turnSettled(pane), TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } finally {
       releaseCounter();
+      releaseMain();
       if (active) await active.kill();
       release.stop();
       gateway.stop();
@@ -8260,6 +8275,342 @@ test("update runs the manual upgrade", async () => {
     rmSync(root, { recursive: true, force: true });
   }
 }, UPGRADE_TIMEOUT);
+
+describe("signed updates", () => {
+  const SIG_ERR = "update signature could not be verified; nothing was installed";
+  const FETCH_ERR = "failed to fetch checksum from CDN";
+  const DL_ERR = "failed to download release archive";
+  const REV = "abcdef0123456789abcdef0123456789abcdef01";
+  const PLAT = `${process.platform === "darwin" ? "macos" : "linux"}-${process.arch === "arm64" ? "aarch64" : "x86_64"}`;
+  const OTHER_PLAT = PLAT === "linux-x86_64" ? "linux-aarch64" : "linux-x86_64";
+  const evOf = (p: string) => existsSync(p) ? [...readFileSync(p, "utf8").matchAll(/schema=upgrade\.verify\.v1 event=(\S+) detail=(\S+)/g)].map((m) => `${m[1]}:${m[2]}`) : [];
+  const resetBin = (bin: string) => { copyFileSync(FX_BIN, bin); chmodSync(bin, 0o755); return readFileSync(bin); };
+  const mkBox = (tag: string) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-signed-${tag}-`))), home = join(root, "home"), bin = join(root, "fx");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    return { root, home, bin, before: resetBin(bin) };
+  };
+  const runUp = (bin: string, home: string, baseUrl: string, trace: string, ch: "stable" | "dev", json = true) =>
+    runFx(json ? ["upgrade", "--channel", ch, "--json"] : ["upgrade", "--channel", ch], {
+      bin, env: { HOME: home, FX_TEST_UPGRADE_BASE_URL: baseUrl, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "upgrade" }, timeoutMs: UPGRADE_TIMEOUT,
+    });
+  const send200 = (s: Socket, b: Buffer | string) => {
+    const d = Buffer.isBuffer(b) ? b : Buffer.from(b);
+    s.end(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\nContent-Length: ${d.length}\r\nConnection: close\r\n\r\n`), d]));
+  };
+  const withRaw = async (onReq: (p: string, s: Socket) => void, fn: (url: string, reqs: string[]) => Promise<void>) => {
+    const reqs: string[] = [], socks = new Set<Socket>();
+    const srv = createNetServer((s) => {
+      socks.add(s); s.on("close", () => socks.delete(s));
+      let buf = "", done = false;
+      s.on("data", (c) => {
+        buf += c.toString("latin1");
+        if (done || !buf.includes("\r\n\r\n")) return;
+        done = true; const p = buf.split(" ")[1] ?? "/"; reqs.push(p); onReq(p, s);
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    try { await fn(`http://127.0.0.1:${(srv.address() as AddressInfo).port}`, reqs); }
+    finally { for (const s of socks) s.destroy(); await new Promise<void>((r) => srv.close(() => r())); }
+  };
+
+  test("verifies signature before downloading for stable and dev", async () => {
+    const { root, home, bin } = mkBox("ok");
+    const rel = startUpgradeServer(root, join(root, "argv.log"), { revision: REV });
+    try {
+      for (const ch of ["stable", "dev"] as const) {
+        resetBin(bin); rel.requests.length = 0;
+        const trace = join(root, `${ch}.trace`), ref = ch === "stable" ? "v9.9.9" : `dev/${REV}`;
+        const res = await runUp(bin, home, rel.baseUrl, trace, ch);
+        expect(res.code, `${ch} out=${res.stdout} trace=${trace}`).toBe(0);
+        expect(evOf(trace), `${ch} reqs=${rel.requests.join(",")} trace=${trace}`).toEqual([
+          `upgrade.sig.start:${ch}`, "upgrade.sig.ok:slot0", "upgrade.download.start:archive",
+          "upgrade.checksum.ok:sha256", "upgrade.extract.start:tar", "upgrade.install.start:replace", "upgrade.install.ok:replace",
+        ]);
+        expect(rel.requests.filter((r) => r.endsWith(".sha256"))).toEqual([]);
+        expect(rel.requests.slice(1)).toEqual([`/${ref}/SHA256SUMS`, `/${ref}/SHA256SUMS.sig`, `/${ref}/fx-${PLAT}.tar.gz`]);
+        expect(readFileSync(bin, "utf8")).toContain("# fake fx release");
+      }
+    } finally { rel.stop(); rmSync(root, { recursive: true, force: true }); }
+  }, UPGRADE_TIMEOUT * 2);
+
+  test("rejects unsigned, forged, downgraded, swapped, mismatched, and network-broken updates", async () => {
+    const { root, home, bin, before } = mkBox("neg");
+    const good = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {});
+    const flip = Buffer.from(good.sig); flip[63] ^= 1;
+    const sm = (m: { sums: Buffer | string; sig: Buffer | string }) => (p: string) =>
+      p.endsWith("/SHA256SUMS") ? new Response(m.sums) : p.endsWith("/SHA256SUMS.sig") ? new Response(m.sig) : null;
+    const st = (sfx: string, status: number, body: BodyInit = "", headers?: HeadersInit) => (p: string) =>
+      p.endsWith(sfx) ? new Response(body, { status, headers }) : null;
+    const sA = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, { [PLAT]: "a".repeat(64) });
+    const sB = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, { [PLAT]: "b".repeat(64) });
+    const cases: Array<[string, "stable" | "dev", (p: string) => Response | null, string[], string, number]> = [
+      ["unsigned-dev", "dev", st(".sig", 404), ["upgrade.sig.fail:missing_sig"], SIG_ERR, 0],
+      ["missing-manifest", "stable", st("/SHA256SUMS", 404), ["upgrade.sig.fail:missing_manifest"], SIG_ERR, 0],
+      ["410-sig", "stable", st(".sig", 410), ["upgrade.sig.fail:missing_sig"], SIG_ERR, 0],
+      ["gzip-404-sig", "stable", st(".sig", 404, gzipSync("nope"), { "content-encoding": "gzip" }), ["upgrade.sig.fail:missing_sig"], SIG_ERR, 0],
+      ["wrong-key", "stable", sm(signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {}, 4)), ["upgrade.sig.fail:bad_sig"], SIG_ERR, 0],
+      ["dev-key-on-stable", "stable", sm(signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {}, 2)), ["upgrade.sig.fail:bad_sig"], SIG_ERR, 0],
+      ["stable-key-on-dev", "dev", sm(signUpgradeManifest("dev", `dev/${REV}`, "9.9.9", 10_000_000, {}, 1)), ["upgrade.sig.fail:bad_sig"], SIG_ERR, 0],
+      ["flipped-bit", "stable", sm({ sums: good.sums, sig: flip }), ["upgrade.sig.fail:bad_sig"], SIG_ERR, 0],
+      ["sig-63", "stable", sm({ sums: good.sums, sig: good.sig.subarray(0, 63) }), ["upgrade.sig.fail:bad_len"], SIG_ERR, 0],
+      ["sig-65", "stable", sm({ sums: good.sums, sig: Buffer.concat([good.sig, Buffer.alloc(1)]) }), ["upgrade.sig.fail:oversize"], SIG_ERR, 0],
+      ["corrupt-hdr-bad-sig", "stable", sm({ sums: "# bad\n", sig: Buffer.alloc(64) }), ["upgrade.sig.fail:bad_sig"], SIG_ERR, 0],
+      ["lying-dev-build", "dev", (p) => p === "/dev.json" ? Response.json({ version: "9.9.9", commit: REV, build: 10_000_006 }) : sm(signUpgradeManifest("dev", `dev/${REV}`, "9.9.9", 50, {}))(p), ["upgrade.sig.fail:bad_header"], SIG_ERR, 0],
+      ["replay-old-stable", "stable", sm(signUpgradeManifest("stable", "v1.0.0", "1.0.0", 0, {})), ["upgrade.sig.fail:bad_header"], SIG_ERR, 0],
+      ["server-swap", "stable", sm({ sums: sA.sums, sig: sB.sig }), ["upgrade.sig.fail:bad_sig"], SIG_ERR, 0],
+      ["wrong-platform", "stable", sm(signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, { [OTHER_PLAT]: "a".repeat(64) })), ["upgrade.sig.ok:slot0", "upgrade.download.start:archive", "upgrade.checksum.fail:mismatch"], "downloaded archive failed integrity check", 1],
+      ["net-503", "stable", st("/SHA256SUMS", 503), ["upgrade.verify.net_err:manifest"], FETCH_ERR, 0],
+      ["net-429", "stable", st(".sig", 429), ["upgrade.verify.net_err:sig"], FETCH_ERR, 0],
+    ];
+    let hook: (p: string) => Response | null = () => null;
+    const rel = startUpgradeServer(root, join(root, "argv.log"), { revision: REV, override: (_, p) => hook(p) });
+    const checkFail = (name: string, res: Awaited<ReturnType<typeof runUp>>, trace: string, reqs: string[], wantEv: string[], wantErr: string, wantTar: number, noSigFail: boolean) => {
+      const ev = evOf(trace), ctx = `${name} code=${res.code} out=${res.stdout} ev=${ev.join(",")} trace=${trace}`;
+      expect(res.code, ctx).toBe(1);
+      expect(JSON.parse(res.stdout), ctx).toEqual({ kind: "upgrade", error: wantErr });
+      for (const w of wantEv) expect(ev, ctx).toContain(w);
+      if (noSigFail) expect(ev.some((e) => e.startsWith("upgrade.sig.fail:") || e === "upgrade.install.start:replace"), ctx).toBe(false);
+      expect(reqs.filter((r) => r.endsWith(".tar.gz")).length, ctx).toBe(wantTar);
+      expect(reqs.filter((r) => r.endsWith(".sha256")), ctx).toEqual([]);
+      expect(readFileSync(bin).equals(before), ctx).toBe(true);
+    };
+    try {
+      for (const [name, ch, fn, wantEv, wantErr, wantTar] of cases) {
+        hook = fn; rel.requests.length = 0; const trace = join(root, `${name}.trace`);
+        checkFail(name, await runUp(bin, home, rel.baseUrl, trace, ch), trace, rel.requests, wantEv, wantErr, wantTar, name.startsWith("net-"));
+      }
+      hook = st(".sig", 404);
+      const txt = await runUp(bin, home, rel.baseUrl, join(root, "txt.trace"), "stable", false);
+      expect(txt.code).toBe(1); expect(txt.stdout).toContain(`error: ${SIG_ERR}`);
+      for (const [name, wantEv, wantErr, wantTar] of [
+        ["cut-sig", ["upgrade.verify.net_err:sig"], FETCH_ERR, 0],
+        ["cut-tar", ["upgrade.download.start:archive", "upgrade.download.fail:transfer"], DL_ERR, 1],
+        ["huge-tar", ["upgrade.download.start:archive", "upgrade.download.fail:too_large"], DL_ERR, 1],
+      ] as const) {
+        await withRaw((p, s) => {
+          if (p === "/latest.txt") return send200(s, "v9.9.9\n");
+          if (p === "/v9.9.9/SHA256SUMS") return send200(s, good.sums);
+          if (p === "/v9.9.9/SHA256SUMS.sig") return name === "cut-sig" ? void s.end("HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n0123456789") : send200(s, good.sig);
+          if (name === "cut-tar") return void s.end("HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nabcd");
+          s.write("HTTP/1.1 200 OK\r\nContent-Length: 70000000\r\nConnection: close\r\n\r\n"); setTimeout(() => s.destroy(), 2000).unref();
+        }, async (url, reqs) => {
+          const trace = join(root, `${name}.trace`);
+          checkFail(name, await runUp(bin, home, url, trace, "stable"), trace, reqs, [...wantEv], wantErr, wantTar, true);
+        });
+      }
+    } finally { rel.stop(); rmSync(root, { recursive: true, force: true }); }
+  }, UPGRADE_TIMEOUT * 3);
+
+  test.skipIf(!tmuxAvailable())("TUI auto-upgrade distinguishes 503 vs bad signature and keeps ready on build 0 or tamper", async () => {
+    const { root, home, bin } = mkBox("tui"), ws = join(root, "ws"); mkdirSync(ws);
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ update_channel: "dev" }));
+    const [r1, r2, r3] = ["1", "2", "3"].map((c) => c.repeat(40));
+    let mode: "503" | "bad" | "ok" = "503", active: TmuxSession | null = null;
+    const gw = startFakeGateway([]), rel = startUpgradeServer(root, join(root, "argv.log"), {
+      revision: r1, build: 10_000_001,
+      override: (_, p) => mode === "503" && p.endsWith("/SHA256SUMS") ? new Response("", { status: 503 }) : mode === "bad" && p.endsWith(".sig") ? new Response(Buffer.alloc(64)) : null,
+    });
+    try {
+      active = await TmuxSession.create({
+        cmd: shellQuote(bin), cwd: ws, stderrPath: join(root, "stderr.log"), width: 110, height: 32,
+        env: { ...manualUpgradeEnv(home, gw, rel), FX_TEST_UPGRADE_CHECK_INTERVAL_MS: "200" },
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.waitForText("Update failed", UPGRADE_TIMEOUT);
+      expect(await active.capturePane()).not.toContain("Update signature check failed");
+      mode = "bad"; await active.waitForText("Update signature check failed", UPGRADE_TIMEOUT);
+      mode = "ok"; await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      expect(readFileSync(bin, "utf8")).toContain(`# fake fx release ${r1}`);
+      rel.setRevision(r2, 0); const c0 = rel.devChecks() + 2;
+      await waitForCondition(() => rel.devChecks() >= c0, "dev build 0 poll", UPGRADE_TIMEOUT);
+      expect(rel.requests).not.toContain(`/dev/${r2}/SHA256SUMS`);
+      mode = "bad"; rel.setRevision(r3, 10_000_005);
+      await waitForCondition(() => rel.requests.includes(`/dev/${r3}/SHA256SUMS.sig`), "tampered poll", UPGRADE_TIMEOUT);
+      const c1 = rel.devChecks() + 2;
+      await waitForCondition(() => rel.devChecks() >= c1, "post-tamper poll", UPGRADE_TIMEOUT);
+      expect(readFileSync(bin, "utf8")).toContain(`# fake fx release ${r1}`);
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
+    } finally { if (active) await active.kill(); gw.stop(); rel.stop(); rmSync(root, { recursive: true, force: true }); }
+  }, UPGRADE_TIMEOUT * 3);
+
+  const mkMulberry = (seed: number) => {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+  };
+
+  test("fixed-seed outside fuzz: mutated manifests and signatures never install or download", async () => {
+    const { root, home, bin } = mkBox("fuzz"), good = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {});
+    const statuses = [200, 403, 404, 410, 429, 500, 503] as const;
+    let hook: (p: string) => Response | null = () => null;
+    const u32 = mkMulberry(20261228);
+    const rel = startUpgradeServer(root, join(root, "argv.log"), { override: (_, p) => hook(p) });
+    try {
+      const okTrace = join(root, "ok.trace");
+      expect((await runUp(bin, home, rel.baseUrl, okTrace, "stable")).code).toBe(0);
+      expect(evOf(okTrace)).toContain("upgrade.sig.ok:slot0");
+      const before = resetBin(bin);
+      for (let i = 0; i < 20; i++) {
+        const onSig = (u32() & 1) === 1, status = statuses[u32() % statuses.length], kind = u32() % 4;
+        const mut = Buffer.from(onSig ? good.sig : good.sums);
+        let body: Buffer = mut;
+        if (kind === 0) mut[u32() % mut.length] ^= 1 + (u32() % 255);
+        else if (kind === 1) body = mut.subarray(0, u32() % mut.length);
+        else if (kind === 2) body = Buffer.concat([mut, Buffer.from([u32() & 0xff])]);
+        else body = Buffer.from("garbage\n");
+        hook = (p) => p === "/v9.9.9/SHA256SUMS" ? new Response(onSig ? good.sums : body, { status: onSig ? 200 : status })
+          : p === "/v9.9.9/SHA256SUMS.sig" ? new Response(onSig ? body : good.sig, { status: onSig ? status : 200 }) : null;
+        rel.requests.length = 0; const trace = join(root, `f${i}.trace`);
+        const res = await runUp(bin, home, rel.baseUrl, trace, "stable"), ev = evOf(trace);
+        const ctx = `i=${i} onSig=${onSig} status=${status} kind=${kind} out=${res.stdout} ev=${ev.join(",")} trace=${trace}`;
+        expect(res.code, ctx).toBe(1); expect(res.signal, ctx).toBeNull();
+        expect(typeof JSON.parse(res.stdout).error, ctx).toBe("string");
+        expect(readFileSync(bin).equals(before), ctx).toBe(true);
+        expect(rel.requests.filter((r) => r.endsWith(".tar.gz")), ctx).toEqual([]);
+        expect(ev.some((e) => e === "upgrade.download.start:archive" || e.startsWith("upgrade.sig.ok:")), ctx).toBe(false);
+        if (status === 403 || status === 429 || status === 500 || status === 503) expect(ev.some((e) => e.startsWith("upgrade.sig.fail:")), ctx).toBe(false);
+      }
+    } finally { rel.stop(); rmSync(root, { recursive: true, force: true }); }
+  }, UPGRADE_TIMEOUT * 3);
+
+  const mkPaddedArchive = (root: string, tag: string) => {
+    const dir = join(root, `pad-${tag}`), tarPath = join(root, `pad-${tag}.tar`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "fx"), "#!/bin/sh\n# fake fx release padded\nprintf 'PADDED_OK\\n'\n");
+    chmodSync(join(dir, "fx"), 0o755);
+    execFileSync("tar", ["-cf", tarPath, "-C", dir, "fx"]);
+    const base = gzipSync(readFileSync(tarPath), { level: 9 });
+    expect(base[0]).toBe(0x1f);
+    expect(base[1]).toBe(0x8b);
+    expect(base[3]).toBe(0);
+    return {
+      baseLen: base.length,
+      atSize: (targetLen: number, padSeed: number): Buffer => {
+        const xlen = targetLen - base.length - 2;
+        if (xlen < 4 || xlen > 0xffff) throw new Error(`targetLen ${targetLen} out of FEXTRA range`);
+        const pad = mkMulberry(padSeed >>> 0);
+        const hdr = Buffer.from(base.subarray(0, 10));
+        hdr[3] = 0x04;
+        const extra = Buffer.alloc(2 + xlen);
+        extra.writeUInt16LE(xlen, 0);
+        extra[2] = 0x46;
+        extra[3] = 0x58;
+        extra.writeUInt16LE(xlen - 4, 4);
+        for (let i = 6; i < extra.length; i++) extra[i] = pad() & 0xff;
+        const out = Buffer.concat([hdr, extra, base.subarray(10)]);
+        expect(out.length).toBe(targetLen);
+        return out;
+      },
+    };
+  };
+  const serveArchive = (m: { sums: Buffer; sig: Buffer }, body: Buffer) => (p: string) =>
+    p === "/v9.9.9/SHA256SUMS" ? new Response(m.sums)
+      : p === "/v9.9.9/SHA256SUMS.sig" ? new Response(m.sig)
+      : p === `/v9.9.9/fx-${PLAT}.tar.gz` ? new Response(body)
+      : null;
+
+  test("verifies multi-chunk archives past 16 KiB and rejects flipped bytes across boundaries", async () => {
+    const { root, home, bin } = mkBox("chunk16");
+    let before = Buffer.alloc(0);
+    const nextU32 = mkMulberry(0x7c4e2a91);
+    const { baseLen, atSize } = mkPaddedArchive(root, "det");
+    let hook: (p: string) => Response | null = () => null;
+    const rel = startUpgradeServer(root, join(root, "argv.log"), { override: (_, p) => hook(p) });
+    try {
+      for (const size of [20_480, 40_960] as const) {
+        const archive = atSize(size, nextU32());
+        const manifest = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {
+          [PLAT]: createHash("sha256").update(archive).digest("hex"),
+        });
+        hook = serveArchive(manifest, archive);
+        const trace = join(root, `ok-${size}.trace`);
+        const res = await runUp(bin, home, rel.baseUrl, trace, "stable");
+        const ev = evOf(trace), ctx = `ok size=${size} baseLen=${baseLen} code=${res.code} out=${res.stdout} ev=${ev.join(",")} trace=${trace}`;
+        expect(res.code, ctx).toBe(0);
+        expect(ev, ctx).toContain("upgrade.checksum.ok:sha256");
+        expect(ev, ctx).toContain("upgrade.install.ok:replace");
+        expect(execFileSync(bin, [], { encoding: "utf8", env: { PATH: "/usr/bin:/bin", FX_SOUND: "0" } }), ctx).toContain("PADDED_OK");
+        before = resetBin(bin);
+      }
+
+      const valid40 = atSize(40_960, nextU32());
+      const manifest40 = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {
+        [PLAT]: createHash("sha256").update(valid40).digest("hex"),
+      });
+      for (const off of [0, 16_383, 16_384, 40_959] as const) {
+        const tampered = Buffer.from(valid40);
+        tampered[off] ^= 0x01;
+        hook = serveArchive(manifest40, tampered);
+        const trace = join(root, `flip-${off}.trace`);
+        const res = await runUp(bin, home, rel.baseUrl, trace, "stable");
+        const ev = evOf(trace), ctx = `flip off=${off} baseLen=${baseLen} code=${res.code} out=${res.stdout} ev=${ev.join(",")} trace=${trace}`;
+        expect(res.code, ctx).toBe(1);
+        expect(JSON.parse(res.stdout), ctx).toEqual({ kind: "upgrade", error: "downloaded archive failed integrity check" });
+        expect(ev, ctx).toContain("upgrade.checksum.fail:mismatch");
+        expect(ev, ctx).not.toContain("upgrade.extract.start:tar");
+        expect(ev, ctx).not.toContain("upgrade.install.start:replace");
+        expect(readFileSync(bin).equals(before), ctx).toBe(true);
+      }
+    } finally { rel.stop(); rmSync(root, { recursive: true, force: true }); }
+  }, UPGRADE_TIMEOUT * 2);
+
+  test("fixed-seed outside fuzz: archives around 16 KiB and 32 KiB accept exact match and reject tamper or truncation", async () => {
+    const { root, home, bin } = mkBox("fuzz16");
+    let before = Buffer.alloc(0);
+    const seed = 0x7c4e2a91 >>> 0;
+    const nextU32 = mkMulberry(seed);
+    const { baseLen, atSize } = mkPaddedArchive(root, "fuzz");
+    const edges = [16_383, 16_384, 16_385, 32_767, 32_768, 32_769] as const;
+    const centers = [16_384, 32_768] as const;
+    let hook: (p: string) => Response | null = () => null;
+    const rel = startUpgradeServer(root, join(root, "argv.log"), { override: (_, p) => hook(p) });
+    try {
+      for (let i = 0; i < 12; i++) {
+        const size = i < edges.length ? edges[i] : centers[nextU32() & 1] + (nextU32() % 1025) - 512;
+        const mode = i === 0 || i === 3 ? 0 : i === 1 ? 2 : i === 2 ? 1 : nextU32() % 3;
+        const archive = atSize(size, nextU32());
+        const manifest = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {
+          [PLAT]: createHash("sha256").update(archive).digest("hex"),
+        });
+        let body = archive;
+        let flipOff = -1;
+        let bit = -1;
+        if (mode === 1) {
+          body = Buffer.from(archive);
+          const pickHigh = size > 16_384 && (i === 2 || (nextU32() & 3) !== 0);
+          flipOff = pickHigh ? 16_384 + (nextU32() % (size - 16_384)) : nextU32() % size;
+          bit = nextU32() & 7;
+          body[flipOff] ^= 1 << bit;
+        } else if (mode === 2) {
+          body = archive.subarray(0, size - 1);
+        }
+        hook = serveArchive(manifest, body);
+        const trace = join(root, `fz-${i}.trace`);
+        const res = await runUp(bin, home, rel.baseUrl, trace, "stable");
+        const ev = evOf(trace), ctx = `seed=0x${seed.toString(16)} i=${i} size=${size} baseLen=${baseLen} mode=${mode} flipOff=${flipOff} bit=${bit} code=${res.code} out=${res.stdout} ev=${ev.join(",")} trace=${trace}`;
+        expect(res.signal, ctx).toBeNull();
+        if (mode === 0) {
+          expect(res.code, ctx).toBe(0);
+          expect(ev, ctx).toContain("upgrade.checksum.ok:sha256");
+          expect(execFileSync(bin, [], { encoding: "utf8", env: { PATH: "/usr/bin:/bin", FX_SOUND: "0" } }), ctx).toContain("PADDED_OK");
+          before = resetBin(bin);
+        } else {
+          expect(res.code, ctx).toBe(1);
+          expect(JSON.parse(res.stdout), ctx).toEqual({ kind: "upgrade", error: "downloaded archive failed integrity check" });
+          expect(ev, ctx).toContain("upgrade.checksum.fail:mismatch");
+          expect(ev, ctx).not.toContain("upgrade.extract.start:tar");
+          expect(ev, ctx).not.toContain("upgrade.install.start:replace");
+          expect(readFileSync(bin).equals(before), ctx).toBe(true);
+        }
+      }
+    } finally { rel.stop(); rmSync(root, { recursive: true, force: true }); }
+  }, UPGRADE_TIMEOUT * 3);
+});
 
 test.skipIf(!tmuxAvailable())(
   "a newer dev release replaces the update that waits for ctrl+g",
@@ -9047,7 +9398,7 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendHexBytes(["07"]);
       await active.waitForText(
-        "fx restarts for the update when the turn pauses; Ctrl+G cancels",
+        "fx restarts for the update when the turn pauses; ctrl+g cancels",
         TIMEOUT,
       );
       await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
@@ -9060,7 +9411,7 @@ test.skipIf(!tmuxAvailable())(
       expect(relaunched()).toBe(false);
 
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart cancelled; Ctrl+G restarts for the update later", TIMEOUT);
+      await active.waitForText("restart cancelled; ctrl+g restarts for the update later", TIMEOUT);
       await secondAsked.fired;
       expect(gateway.requests.length).toBe(2);
       expect(relaunched()).toBe(false);
@@ -9184,7 +9535,7 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendHexBytes(["07"]);
       await active.waitForText(
-        "fx restarts for the update when the turn pauses; Ctrl+G cancels",
+        "fx restarts for the update when the turn pauses; ctrl+g cancels",
         TIMEOUT,
       );
       await active.sendLiteralText("HOLD");
@@ -9193,7 +9544,7 @@ test.skipIf(!tmuxAvailable())(
 
       await waitForCondition(() => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("event=turn_held_for_restart"), "the turn held for the restart");
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart cancelled; Ctrl+G restarts for the update later", TIMEOUT);
+      await active.waitForText("restart cancelled; ctrl+g restarts for the update later", TIMEOUT);
       await secondAsked.fired;
 
       await active.sendKeys("BSpace BSpace BSpace BSpace");
@@ -10394,7 +10745,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendHexBytes(["07"]);
       // This turn's provider cannot stop between steps, so the restart waits for the subagent's turn to end.
       await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
-      await active.waitForText("fx restarts for the update when the turn pauses; Ctrl+G cancels", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses; ctrl+g cancels", TIMEOUT);
       expect(relaunched()).toBe(false);
 
       // The subagent's turn ends with its second answer. Then fx restarts on
@@ -10418,7 +10769,7 @@ test.skipIf(!tmuxAvailable())(
       expect(tapesShowed([tapeBefore, tapeAfter], ["solo was cancelled", "What can fx do differently?"], frames)).toEqual([]);
       // The tapes hold the restart's wait in the first process and main's
       // report in the second.
-      expect(tapesShowed([tapeBefore], ["fx restarts for the update when the turn pauses; Ctrl+G cancels"], join(frames, "before"))).toEqual(["fx restarts for the update when the turn pauses; Ctrl+G cancels"]);
+      expect(tapesShowed([tapeBefore], ["fx restarts for the update when the turn pauses; ctrl+g cancels"], join(frames, "before"))).toEqual(["fx restarts for the update when the turn pauses; ctrl+g cancels"]);
       expect(tapesShowed([tapeAfter], ["MAIN_SAW_REPORT"], join(frames, "after"))).toEqual(["MAIN_SAW_REPORT"]);
       // Program status: while the restart waits, the root record and solo's
       // own record say working; the first process clears the subagent
@@ -10554,7 +10905,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendHexBytes(["07"]);
       // The subagent has one request left, so the restart waits for that request to answer.
       await active.waitForText("fx restarts for the update when the turn pauses", TIMEOUT);
-      await active.waitForText("fx restarts for the update when the turn pauses; Ctrl+G cancels", TIMEOUT);
+      await active.waitForText("fx restarts for the update when the turn pauses; ctrl+g cancels", TIMEOUT);
       expect(relaunched()).toBe(false);
 
       // Its answer ends the subagent turn; then fx restarts on its own, and main
@@ -10767,7 +11118,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendKeys("Enter");
       await active.waitForPane((pane) => pane.includes("fx 1/2") && !pane.includes(LIST_HINT), TIMEOUT);
       await active.sendHexBytes(["07"]);
-      const pressed = await active.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
+      const pressed = await active.waitForText("fx restarts for the update when idle; ctrl+g cancels", TIMEOUT);
       expect(pressed).not.toContain("unavailable");
       expect(relaunched()).toBe(false);
 
@@ -10908,7 +11259,7 @@ test.skipIf(!tmuxAvailable())(
       await show("Down");
       await active.waitForText("SOLO_USER_TURN hold this turn", TIMEOUT);
       await active.sendHexBytes(["07"]);
-      const pressed = await active.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
+      const pressed = await active.waitForText("fx restarts for the update when idle; ctrl+g cancels", TIMEOUT);
       expect(pressed).not.toContain("fx restarts for the update when the turn pauses");
       expect(relaunched()).toBe(false);
 
@@ -11695,7 +12046,7 @@ test.skipIf(!tmuxAvailable())(
         UPGRADE_TIMEOUT,
       );
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart cancelled; Ctrl+G restarts for the update later", TIMEOUT);
+      await active.waitForText("restart cancelled; ctrl+g restarts for the update later", TIMEOUT);
       await active.waitForText("MAIN_SAW_REPORT", UPGRADE_TIMEOUT);
 
       const solo = gateway.requests.map((request) => request.body).filter(isSoloSubagentRequest);
@@ -12157,7 +12508,7 @@ test.skipIf(!tmuxAvailable())(
 
       // A second Ctrl+G cancels the restart, and both turns go on.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart cancelled; Ctrl+G restarts for the update later", TIMEOUT);
+      await active.waitForText("restart cancelled; ctrl+g restarts for the update later", TIMEOUT);
       await Promise.all([mainRefused.fired, soloRefused.fired]);
       for (const [body, code, sentence] of [
         [mainAfterRefusal, "child_restarting", "fx asked its agents to stop for an upgrade restart, so the message was not sent. Send it again later."],
@@ -12280,7 +12631,7 @@ test.skipIf(!tmuxAvailable())(
 
       // A second Ctrl+G cancels the restart; the notice never said fx restarts.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart cancelled; Ctrl+G restarts for the update later", TIMEOUT);
+      await active.waitForText("restart cancelled; ctrl+g restarts for the update later", TIMEOUT);
       const scrollback = await active.captureFullScrollback();
       expect(scrollback).toContain("a message from solo came while fx waits to restart and was not delivered");
       expect(scrollback).not.toContain("restarts without");
@@ -13267,7 +13618,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G never refuses: the image in instance 1 holds the restart until idle.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
+      await active.waitForText("fx restarts for the update when idle; ctrl+g cancels", TIMEOUT);
       expect(relaunched()).toBe(false);
 
       // Switch back to instance 1 and remove the attached image, then the restart proceeds.
@@ -13348,7 +13699,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G on instance 2 waits for idle instead of dropping instance 1's draft.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
+      await active.waitForText("fx restarts for the update when idle; ctrl+g cancels", TIMEOUT);
       expect(relaunched()).toBe(false);
 
       // Switch back to instance 1 and confirm the draft text is intact.
@@ -13438,7 +13789,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G never refuses: the browsed-away draft holds the restart until idle.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
+      await active.waitForText("fx restarts for the update when idle; ctrl+g cancels", TIMEOUT);
       expect(relaunched()).toBe(false);
 
       // Down brings the draft back, and it still holds the restart.

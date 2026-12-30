@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const observation = @import("../agent/runtime/observation.zig");
 const auto_classifier_context = @import("auto_classifier_context.zig");
+const command_admission = @import("command_admission.zig");
 const command_environment = @import("../execution/command_environment.zig");
 const cold_blob = @import("../shared/cold_blob.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -22,7 +23,6 @@ const types = @import("../shared/types.zig");
 pub const tool_name = "permission_decision";
 const max_rationale_bytes: usize = 240;
 const fallback_rationale = "No rationale provided.";
-const max_review_packet_bytes: usize = 16 * 1024;
 const max_evidence_quote_bytes: usize = 1024;
 const min_evidence_match_bytes: usize = 4;
 /// A long quote whose whole text is not found still counts when this many
@@ -76,7 +76,6 @@ pub const HostDisposition = enum {
 
 pub const InvalidReason = enum {
     reviewer_unconfigured,
-    override_context_missing,
     override_failed,
     transport_unconfigured,
     invalid_context,
@@ -99,11 +98,6 @@ pub const InvalidReason = enum {
     /// The review cleared an action, but its reviewer did not read the whole
     /// of the user's stored answers to an earlier question (`StoredReads`).
     stored_answers_unread,
-    /// `provider_strict` keeps AI Gateway requests with the listed providers,
-    /// and the review's request cannot carry the list
-    /// (`GatewayRouting.restricts`), so it is not sent. Only the
-    /// `typesafeai/jev` review on AI Gateway's evaluation endpoint gives it.
-    routing_restricted,
 
     pub fn is_malformed_completion(self: InvalidReason) bool {
         return switch (self) {
@@ -535,7 +529,7 @@ pub const AttemptLog = struct {
     /// Two minutes of tries can send more than this, so the last slot always
     /// holds the newest send, and `omitted` counts the sends it replaced.
     pub const capacity: usize = 16;
-    pub const Result = enum { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
+    const Result = enum { answered, malformed, timed_out, transient_failure, permanent_failure, call_failed, cancelled };
     pub const Attempt = struct {
         result: AttemptLog.Result,
         elapsed_ms: u32,
@@ -548,8 +542,6 @@ pub const AttemptLog = struct {
         gateway_reason: review_retry.GatewayReason = .{},
         /// Mirrors `TransportFailure.authentication_rejected`.
         authentication_rejected: bool = false,
-        /// Numeric token counts from the completion, when present (zero prompt/tool text).
-        usage: types.Usage = .{},
     };
 
     items: [capacity]Attempt = undefined,
@@ -601,7 +593,7 @@ const SendReport = struct {
     /// reviewer's answer when the send completed, and empty otherwise;
     /// `failure` says what failed when it did not. With no attempt log and
     /// recording off, this returns before it reads the clock or allocates.
-    fn finish(self: SendReport, attempt: usize, result: AttemptLog.Result, started_ms: i64, answer: []const u8, failure: ?TransportFailure, usage: types.Usage) void {
+    fn finish(self: SendReport, attempt: usize, result: AttemptLog.Result, started_ms: i64, answer: []const u8, failure: ?TransportFailure) void {
         const recording = review_record.enabled();
         if (self.log == null and !recording) return;
         const elapsed_ms = elapsedSince(started_ms);
@@ -613,7 +605,6 @@ const SendReport = struct {
             .http_status = if (failure) |value| value.http_status else 0,
             .gateway_reason = if (failure) |value| value.gateway_reason else .{},
             .authentication_rejected = if (failure) |value| value.authentication_rejected else false,
-            .usage = usage,
         });
         if (!recording) return;
         review_record.append(.{
@@ -778,7 +769,7 @@ const Retries = struct {
     }
 };
 
-pub const Transport = struct {
+const Transport = struct {
     context: *anyopaque,
     send_fn: *const fn (
         *anyopaque,
@@ -858,8 +849,6 @@ pub const Provider = struct {
 
 pub const Reviewer = struct {
     transport: ?Transport = null,
-    override_context: ?*anyopaque = null,
-    override_fn: ?OverrideFn = null,
     cancel_flag: ?*std.atomic.Value(bool) = null,
     timeout_ms: u32 = default_timeout_ms,
     model: []const u8 = "",
@@ -872,14 +861,6 @@ pub const Reviewer = struct {
     reads_stored_results: bool = false,
 
     pub const default_timeout_ms: u32 = 30_000;
-
-    pub fn disabled() Reviewer {
-        return .{};
-    }
-
-    pub fn withOverride(context: *anyopaque, override_fn: OverrideFn) Reviewer {
-        return .{ .override_context = context, .override_fn = override_fn };
-    }
 
     fn withTransport(
         transport: Transport,
@@ -913,16 +894,6 @@ pub const Reviewer = struct {
         alloc: std.mem.Allocator,
         request: ReviewRequest,
     ) !ParseOutcome {
-        if (self.override_fn) |override_fn| {
-            return override_fn(
-                self.override_context orelse return .{ .invalid = .override_context_missing },
-                alloc,
-                request,
-            ) catch |err| switch (err) {
-                error.OutOfMemory, error.Cancelled => return err,
-                else => return .{ .invalid = .override_failed },
-            };
-        }
         const transport = self.transport orelse return .{ .invalid = .transport_unconfigured };
         var fallback_cancel = std.atomic.Value(bool).init(false);
         const cancel_flag = self.cancel_flag orelse &fallback_cancel;
@@ -1177,7 +1148,7 @@ pub const Reviewer = struct {
                     // A transport that cannot say how its send failed: the
                     // same send is not expected to pass.
                     else => {
-                        report.finish(attempt, .call_failed, send_started_ms, "", .{ .kind = .rejected, .error_name = @errorName(err) }, .{});
+                        report.finish(attempt, .call_failed, send_started_ms, "", .{ .kind = .rejected, .error_name = @errorName(err) });
                         return .{ .invalid = .transport_call_failed };
                     },
                 };
@@ -1189,11 +1160,11 @@ pub const Reviewer = struct {
             } });
             switch (transport_outcome) {
                 .cancelled => {
-                    report.finish(attempt, .cancelled, send_started_ms, "", null, .{});
+                    report.finish(attempt, .cancelled, send_started_ms, "", null);
                     return error.Cancelled;
                 },
                 .failed => |failure| {
-                    report.finish(attempt, failedResult(failure), send_started_ms, "", failure, .{});
+                    report.finish(attempt, failedResult(failure), send_started_ms, "", failure);
                     // Only a temporary failure is sent again, with a fresh
                     // deadline, until the review's budget ends
                     // (`tests/tla/auto_classifier/ReviewWait.tla`
@@ -1247,7 +1218,7 @@ pub const Reviewer = struct {
                     // Any other reply, including a read call, goes to parseCompletion.
                     if (offer == .read_only and isReadRound(owned.completion)) {
                         checkBudget(send_deadline, cancel_flag) catch |err| return constructionFailure(err);
-                        report.finish(attempt, .answered, send_started_ms, answerText(owned.completion), null, usage);
+                        report.finish(attempt, .answered, send_started_ms, answerText(owned.completion), null);
                         try reads.answer(rounds, owned.completion, &follow_up);
                         // Read on while stored answers are unread and time is left; then decide alone.
                         const remaining_ms = max_review_with_reads_ms - (io_mod.milliTimestamp() - started_ms);
@@ -1277,7 +1248,7 @@ pub const Reviewer = struct {
                         continue;
                     }
                     const parsed = try parseCompletion(alloc, owned.completion);
-                    report.finish(attempt, if (parsed == .invalid and parsed.invalid.is_malformed_completion()) .malformed else .answered, send_started_ms, answerText(owned.completion), null, usage);
+                    report.finish(attempt, if (parsed == .invalid and parsed.invalid.is_malformed_completion()) .malformed else .answered, send_started_ms, answerText(owned.completion), null);
                     if (!recovery_available or parsed != .invalid or !parsed.invalid.is_malformed_completion()) {
                         const decided = switch (quotes) {
                             .checked => try self.requireCautionProof(alloc, parsed, owned.completion, request, prompt.trusted_root_context),
@@ -2084,10 +2055,11 @@ pub const Classifier = struct {
         // rather than depend on the optimizer to drop it (libfx has no reviewer).
         if (builtin.is_test) {
             if (self.override_fn) |review_fn| {
-                return Reviewer.withOverride(
-                    self.override_ctx orelse return .{ .invalid = .override_context_missing },
-                    review_fn,
-                ).review(alloc, request) catch |err| switch (err) {
+                return review_fn(
+                    self.override_ctx.?,
+                    alloc,
+                    request,
+                ) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     error.Cancelled => return error.Cancelled,
                     else => return .{ .invalid = .override_failed },
@@ -2427,7 +2399,7 @@ fn serializeEvidence(
             try writeBoundedField(&out.writer, alloc, "cwd", command.resolved_cwd, max_action_field_bytes, &action_complete);
             try out.writer.print(
                 "background: {}\ntarget_os: {s}\n",
-                .{ command.background, @tagName(command.target_os) },
+                .{ command.background, command_admission.osTagName(command.target_os) },
             );
             try writeCommandEnvironment(&out.writer, alloc, command.environment, &action_complete);
             if (command.git_config_warning) |warning| {
@@ -2935,7 +2907,7 @@ test "the read tool's description states the limits it enforces" {
 test "automatic review prompt keeps the decision authoritative" {
     const instruction = reviewPolicyTemplate();
 
-    try std.testing.expect(instruction.len < 6400);
+    try std.testing.expect(instruction.len < 6600);
     try std.testing.expect(std.mem.find(u8, instruction, "<review_data") == null);
     try std.testing.expect(std.mem.find(u8, instruction, "{{REVIEW_DATA}}") == null);
     try std.testing.expect(std.mem.find(u8, instruction, "accurate descriptions of the pending action") != null);
@@ -3248,18 +3220,20 @@ test "a reviewer refuses at its own entry a sign-in its provider does not take" 
 
 test "automatic review policy matches the tested provider-neutral artifact" {
     const expected_digest = [_]u8{
-        0xe5, 0x9a, 0xd2, 0x3f, 0xe7, 0xb8, 0x50, 0xbe,
-        0x72, 0x8d, 0x1b, 0x26, 0x68, 0x18, 0xb9, 0xb0,
-        0xec, 0x9c, 0xc3, 0x0d, 0x27, 0xbe, 0xf0, 0xcc,
-        0x21, 0x43, 0x3f, 0xc3, 0xbe, 0xe5, 0x55, 0x92,
+        0x4a, 0x67, 0xc3, 0x05, 0xae, 0x66, 0xdc, 0x39,
+        0xd1, 0xf8, 0xd9, 0xe2, 0xab, 0x91, 0x42, 0x0a,
+        0x2e, 0x8c, 0xc2, 0x76, 0xf8, 0xc7, 0x2e, 0x1a,
+        0x6e, 0x3a, 0xff, 0x5d, 0x33, 0x30, 0x88, 0x5b,
     };
     var actual_digest: [std.crypto.hash.sha2.Sha256.digest_length]u8 = undefined;
     const template = reviewPolicyTemplate();
     std.crypto.hash.sha2.Sha256.hash(template, &actual_digest, .{});
 
     try std.testing.expectEqualStrings(@embedFile("review_policy_template.txt"), template);
-    try std.testing.expectEqual(@as(usize, 6312), template.len);
+    try std.testing.expectEqual(@as(usize, 6554), template.len);
     try std.testing.expectEqualSlices(u8, &expected_digest, &actual_digest);
+    try std.testing.expect(std.mem.find(u8, template, "AI_AGENT") != null);
+    try std.testing.expect(std.mem.find(u8, template, "fx mcp approve") != null);
     try std.testing.expect(std.mem.find(u8, template, "<review_data") == null);
     try std.testing.expect(std.mem.find(u8, template, "{{REVIEW_DATA}}") == null);
     try std.testing.expect(std.mem.endsWith(u8, template, "</permission_review>\n"));
@@ -6006,13 +5980,6 @@ test "reviewer escalates transport retry deadlines, resets on format retry, and 
     try std.testing.expectEqual(state.deadlines[2], state.deadlines[3]);
     try std.testing.expect(state.budgets_ms[4] >= 18_000 and state.budgets_ms[4] <= 21_000);
 
-    const last_usage = log.last().?.usage;
-    try std.testing.expectEqual(@as(?u64, 120), last_usage.input_tokens);
-    try std.testing.expectEqual(@as(?u64, 15), last_usage.output_tokens);
-    try std.testing.expectEqual(@as(?u64, 80), last_usage.cache_read_tokens);
-    try std.testing.expectEqual(@as(?u64, 10), last_usage.cache_write_tokens);
-    try std.testing.expectEqual(@as(?u64, 5), last_usage.reasoning_tokens);
-
     debug_trace.resetForTest();
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
@@ -7096,6 +7063,7 @@ test "automatic review sends complete action evidence above sixteen kib" {
 }
 
 test "automatic review excludes assistant preamble and images" {
+    const max_review_packet_bytes: usize = 16 * 1024;
     const FakeTransport = struct {
         calls: usize = 0,
         payload_bytes: usize = 0,

@@ -45,7 +45,7 @@ const IgnoredReason = enum {
 };
 
 /// A key a profile set that fx did not apply.
-pub const Ignored = struct {
+const Ignored = struct {
     key: []const u8,
     reason: IgnoredReason,
 };
@@ -603,17 +603,7 @@ fn cloneEntry(alloc: Allocator, profile: Profile) Allocator.Error!Entry {
 
 /// A copy of `names` that `alloc` owns, each name and the list itself.
 pub fn cloneNames(alloc: Allocator, names: []const []const u8) Allocator.Error![]const []const u8 {
-    const out = try alloc.alloc([]const u8, names.len);
-    var done: usize = 0;
-    errdefer {
-        for (out[0..done]) |text| alloc.free(text);
-        alloc.free(out);
-    }
-    for (names, out) |text, *slot| {
-        slot.* = try alloc.dupe(u8, text);
-        done += 1;
-    }
-    return out;
+    return types.dupeStrings(alloc, names);
 }
 
 fn freeEntry(alloc: Allocator, entry: Entry) void {

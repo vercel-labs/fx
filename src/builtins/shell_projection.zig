@@ -13,7 +13,7 @@ const tool_dispatch = @import("../core/tooling/tool_dispatch.zig");
 const tool_projection = @import("../core/tooling/tool_projection.zig");
 const tool_set_contract = @import("../core/tooling/tool_set.zig");
 
-pub const ShellVariant = builtin_tools.ShellVariant;
+const ShellVariant = builtin_tools.ShellVariant;
 
 /// Builds through `registry`, the mode-aware path that `fx ask` and ACP use.
 /// The default variant is the plain build.
@@ -98,7 +98,11 @@ fn functionNamed(projection: tool_projection.EffectiveToolProjection, name: []co
 }
 
 fn hasProperty(function: model_tool_schema.FunctionSchema, name: []const u8) bool {
-    return function.input_schema.hasProperty(name);
+    const schema = function.input_schema;
+    for (0..schema.propertyCount()) |i| {
+        if (std.mem.eql(u8, schema.propertyName(i), name)) return true;
+    }
+    return false;
 }
 
 test "the default variant is the plain projection, and each runner variant adds only its shell schema" {

@@ -126,7 +126,7 @@ pub const Executor = struct {
     }
 };
 
-pub const Permission = enum {
+const Permission = enum {
     allow_sandboxed,
     prompt,
 };
@@ -141,8 +141,6 @@ pub const Info = struct {
     root_span: PathSpan,
     cwd_span: PathSpan,
     home_span: PathSpan,
-    git_available: bool,
-    ephemeral: bool,
     permission: Permission,
     instruction_files: bool,
 
@@ -233,8 +231,6 @@ pub fn Adapter(comptime Host: type) type {
                 .root_span = undefined,
                 .cwd_span = undefined,
                 .home_span = undefined,
-                .git_available = false,
-                .ephemeral = true,
                 .permission = permission,
                 .instruction_files = value.instruction_files,
             };
@@ -503,8 +499,6 @@ test "workspace info accepts the bounded v1 browser contract" {
     try std.testing.expectEqualStrings("/workspace", info.root());
     try std.testing.expectEqualStrings("/workspace", info.cwd());
     try std.testing.expectEqualStrings("/home/visitor", info.home());
-    try std.testing.expect(!info.git_available);
-    try std.testing.expect(info.ephemeral);
     try std.testing.expectEqual(Permission.allow_sandboxed, info.permission);
 }
 

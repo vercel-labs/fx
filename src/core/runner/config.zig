@@ -48,7 +48,6 @@ const Remote = struct {
     project_id: []const u8,
     project_name: []const u8,
     user_id: []const u8,
-    confirmed_at: []const u8,
 };
 
 const FolderPaths = struct {
@@ -513,14 +512,15 @@ fn parseRemote(arena: std.mem.Allocator, diagnostic: *Diagnostic, value: std.jso
     }
     const backend = try requiredString(arena, diagnostic, fields, "remote", "backend");
     if (!std.mem.eql(u8, backend, "vercel")) return fail(diagnostic, "remote.backend: must be \"vercel\"");
-    return .{
+    const remote: Remote = .{
         .team_id = try requiredString(arena, diagnostic, fields, "remote", "team_id"),
         .team_slug = try requiredString(arena, diagnostic, fields, "remote", "team_slug"),
         .project_id = try requiredString(arena, diagnostic, fields, "remote", "project_id"),
         .project_name = try requiredString(arena, diagnostic, fields, "remote", "project_name"),
         .user_id = try requiredString(arena, diagnostic, fields, "remote", "user_id"),
-        .confirmed_at = try requiredString(arena, diagnostic, fields, "remote", "confirmed_at"),
     };
+    _ = try requiredString(arena, diagnostic, fields, "remote", "confirmed_at");
+    return remote;
 }
 
 /// `include` or `bring_back`: an object whose keys are folders, as in
@@ -929,7 +929,6 @@ test "remote holds the six strings that setup writes for the vercel backend" {
     try std.testing.expectEqualStrings("prj_1", remote.project_id);
     try std.testing.expectEqualStrings("repo", remote.project_name);
     try std.testing.expectEqualStrings("usr_1", remote.user_id);
-    try std.testing.expectEqualStrings("2026-11-21T10:00:00Z", remote.confirmed_at);
 }
 
 test "include and bring_back normalize folder keys and keep their paths in order" {
@@ -1049,7 +1048,7 @@ fn fuzzRemoteSection(_: void, smith: *std.testing.Smith) !void {
     try std.testing.expectEqualStrings(fields.get("project_id").?.string, remote.project_id);
     try std.testing.expectEqualStrings(fields.get("project_name").?.string, remote.project_name);
     try std.testing.expectEqualStrings(fields.get("user_id").?.string, remote.user_id);
-    try std.testing.expectEqualStrings(fields.get("confirmed_at").?.string, remote.confirmed_at);
+    try std.testing.expect(fields.get("confirmed_at").? == .string);
 }
 
 test "a remote section parses or is refused on fuzzed bytes, and a parsed remote keeps the strings its JSON gave" {

@@ -30,7 +30,7 @@ const max_config_files: usize = 64;
 /// cheap too. Real configs are a few KiB.
 const max_config_total_bytes: usize = max_config_file_bytes;
 
-pub const Entry = struct {
+const Entry = struct {
     /// Lowercase.
     section: []const u8,
     /// Exact for `[section "sub"]`; lowercase for legacy `[section.sub]`.
@@ -41,7 +41,7 @@ pub const Entry = struct {
     value: ?[]const u8,
 };
 
-pub const ParseError = error{ OutOfMemory, InvalidConfig, NullByte };
+const ParseError = error{ OutOfMemory, InvalidConfig, NullByte };
 pub const null_byte_reason = "null_byte";
 
 const Reader = struct {
@@ -75,7 +75,7 @@ fn isKeyChar(c: u8) bool {
 
 /// Parses config `text`. Memory belongs to `arena`. Malformed input is
 /// `error.InvalidConfig`, as git refuses the whole file.
-pub fn parse(arena: Allocator, text: []const u8) ParseError![]Entry {
+fn parse(arena: Allocator, text: []const u8) ParseError![]Entry {
     if (std.mem.findScalar(u8, text, 0) != null) return error.NullByte;
     var reader: Reader = .{ .text = text };
     if (std.mem.startsWith(u8, text, "\xef\xbb\xbf")) reader.pos = 3;
@@ -241,7 +241,7 @@ pub const Scope = enum { system, global, local, worktree };
 
 pub const Mode = enum { values, every_include };
 
-pub const LoadedEntry = struct {
+const LoadedEntry = struct {
     entry: Entry,
     scope: Scope,
 };
@@ -274,7 +274,7 @@ pub const Loaded = struct {
     }
 
     /// Like `last`, with the scope the entry came from.
-    pub fn lastLoaded(self: Loaded, section: []const u8, subsection: ?[]const u8, name: []const u8) ?*const LoadedEntry {
+    fn lastLoaded(self: Loaded, section: []const u8, subsection: ?[]const u8, name: []const u8) ?*const LoadedEntry {
         var i = self.entries.len;
         while (i > 0) {
             i -= 1;
@@ -546,7 +546,7 @@ pub fn filterDriverNames(arena: Allocator, loaded: Loaded) Allocator.Error![]con
     return names.toOwnedSlice(arena);
 }
 
-pub const ObjectFormat = enum { sha1, sha256 };
+const ObjectFormat = enum { sha1, sha256 };
 
 pub const IgnoreSettings = struct {
     /// Absolute path of the excludes file to read, or null for none.

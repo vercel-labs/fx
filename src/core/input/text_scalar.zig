@@ -7,7 +7,7 @@ pub const Owner = enum {
     approval_amendment,
 };
 
-pub const Scalar = struct {
+const Scalar = struct {
     owner: Owner,
     bytes: [4]u8,
     len: usize,
@@ -22,13 +22,13 @@ pub const DropReason = enum {
     owner_changed,
 };
 
-pub const Drop = struct {
+const Drop = struct {
     reason: DropReason,
     owner: Owner,
     bytes: usize,
 };
 
-pub const Step = struct {
+const Step = struct {
     scalar: ?Scalar = null,
     dropped: ?Drop = null,
 };
@@ -40,17 +40,17 @@ pub const State = struct {
     expected_len: usize = 0,
 };
 
-pub const Transition = struct {
+const Transition = struct {
     next: State,
     step: Step,
 };
 
-pub const Pending = struct {
+const Pending = struct {
     owner: Owner,
     bytes: usize,
 };
 
-pub const ResetTransition = struct {
+const ResetTransition = struct {
     next: State = .{},
     dropped: ?Pending = null,
 };

@@ -39,7 +39,6 @@ fn buildShellSpec() tool_dispatch.Tool {
     spec.validate = null;
     spec.call = browser_shell.call;
     spec.reads_only_fn = browser_shell.readsOnly;
-    spec.irreversible_fn = browser_shell.isIrreversible;
     spec.executor_kind = .run_command;
     spec.captured_command_action = null;
     spec.captured_command_fn = null;
@@ -58,8 +57,7 @@ const advertisement_set = tool_set.ToolSet{
     .read_only_tool_names = &.{},
 };
 
-pub fn selectToolSet(comptime native_tools: bool, workspace_available: bool) tool_set.ToolSet {
-    if (comptime native_tools) return builtin_tools.advertisement_set;
+pub fn selectToolSet(workspace_available: bool) tool_set.ToolSet {
     return if (workspace_available) advertisement_set else tool_set.empty;
 }
 
@@ -74,7 +72,10 @@ test "browser workspace projects exactly one completion-only shell" {
     try std.testing.expectEqual(@as(usize, 2), schema.input_schema.propertyCount());
     try std.testing.expectEqualStrings("action", schema.input_schema.propertyName(0));
     try std.testing.expectEqualStrings("command", schema.input_schema.propertyName(1));
-    try std.testing.expectEqual(@as(?u32, 64 * 1024), schema.input_schema.propertyBounds(1).?.max_length);
+    const pool = schema.input_schema.pool.?;
+    const command_bounds_index = pool.properties[pool.objects[schema.input_schema.object_index].props_start + 1].bounds_index;
+    try std.testing.expect(command_bounds_index != std.math.maxInt(u16));
+    try std.testing.expectEqual(@as(u32, 64 * 1024), pool.bounds[command_bounds_index].max_length);
     try std.testing.expectEqual(false, schema.input_schema.additionalProperties().?);
     try std.testing.expect(std.mem.find(u8, schema.description, "shell is the workspace interface") != null);
     try std.testing.expect(std.mem.find(u8, schema.description, "clean root-fixed") != null);
@@ -131,16 +132,12 @@ test "browser workspace supplies its private timeout without widening public inp
     }
 }
 
-test "tool set selection preserves native and gates the browser projection" {
-    const native = selectToolSet(true, false);
-    try std.testing.expectEqual(builtin_tools.registry.tools.len, native.registry.tools.len);
-    try std.testing.expect(native.registry.lookup("shell") == builtin_tools.registry.lookup("shell"));
-
-    const absent = selectToolSet(false, false);
+test "tool set selection gates the browser projection" {
+    const absent = selectToolSet(false);
     try std.testing.expectEqual(@as(usize, 0), absent.registry.tools.len);
     try std.testing.expectEqual(@as(usize, 0), absent.order.len);
 
-    const present = selectToolSet(false, true);
+    const present = selectToolSet(true);
     try std.testing.expectEqual(@as(usize, 1), present.registry.tools.len);
     try std.testing.expectEqualStrings("shell", present.registry.tools[0].name);
 }

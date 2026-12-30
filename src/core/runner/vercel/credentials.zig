@@ -48,7 +48,7 @@ pub const Token = struct {
 
 /// `token` is usable. `missing` is E5 (no login). `expired` is E6 (the saved
 /// login is too close to its end to use).
-pub const AuthResult = union(enum) {
+const AuthResult = union(enum) {
     token: Token,
     missing,
     expired,

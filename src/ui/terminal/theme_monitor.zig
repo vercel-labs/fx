@@ -10,7 +10,7 @@ const theme_protocol = @import("theme_protocol.zig");
 
 // OSC 11 shares Escape's prefix: allow fragmented replies without imposing
 // the cursor probe's full 100 ms delay on a standalone Escape key.
-pub const response_idle_timeout_ms: i64 = 75;
+const response_idle_timeout_ms: i64 = 75;
 /// How long a read waits for the terminal's answers to its fence and to its
 /// background query. Every terminal answers the fence (DA1), and a read
 /// ends at its answers, so this bounds a terminal that answers nothing, or
@@ -271,7 +271,7 @@ pub const Monitor = struct {
     /// opened after user typing when launch DA1 was suppressed (`RULES.md` S1).
     saw_composer_input: bool = false,
     /// Wall-clock expiry timestamp recorded by `recordDa1SentWithProbeSnapshot`
-    /// (for callers like `beginDecisionFence()` that do not take an injected
+    /// (for callers like `beginDecisionFenceWithProbes` that do not take an injected
     /// `now_ms`) so `hasOutstandingDa1` stays accurate without polluting
     /// injected-clock `expected_da1_deadline_ms` (`RULES.md` A4, RULES D9).
     da1_wall_deadline_ms: i64 = 0,
@@ -812,10 +812,6 @@ pub const Monitor = struct {
     /// Records the exact monotonic ledger position so earlier unconsumed DA1
     /// queries (including timed-out theme queries, startup DA1, or prior
     /// decision surfaces) cannot prematurely clear this fence (RULES A4, RULES S1).
-    pub fn beginDecisionFence(self: *Monitor) void {
-        self.beginDecisionFenceWithProbes(0);
-    }
-
     pub fn beginDecisionFenceWithProbes(self: *Monitor, probes_started: u64) void {
         self.composer_cpr_drain_target = null;
         self.recordDa1SentWithProbeSnapshot(probes_started);
@@ -2110,7 +2106,6 @@ pub const Monitor = struct {
 
 const dark_response = "\x1b[?997;1n";
 const light_response = "\x1b[?997;2n";
-const response_fence = "\x1b[?1;2c";
 const osc11_confirmed_prefix = "\x1b]11;";
 const osc11_prefix = "\x1b]11;rgb:";
 
@@ -2275,7 +2270,7 @@ const MacosAppearanceWatcher = if (builtin.target.os.tag == .macos and !builtin.
             return;
         }
         var lib = std.DynLib.open(cf_path) catch |err| {
-            debug_trace.logf("theme", "theme_appearance_watcher_unavailable step=open err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "theme_appearance_watcher_unavailable step=open err={t}", .{err});
             self.state = .disabled;
             return;
         };
@@ -2366,6 +2361,8 @@ fn forwardBufferedByte(byte: u8, started_ms: i64) FeedResult {
     forwarded.buffered_started_ms = started_ms;
     return .{ .forward = forwarded };
 }
+
+const response_fence = "\x1b[?1;2c";
 
 fn beginBackgroundSampleForTest(monitor: *Monitor, now_ms: i64) !void {
     try std.testing.expectEqual(QueryRequest.response_fence, monitor.takeQueryRequest(now_ms).?);
@@ -3812,7 +3809,7 @@ test "decision fence retains ownership of incomplete CSI reply prefixes across s
         for (2..da1.len) |da1_split| {
             var monitor = Monitor{};
             monitor.start();
-            monitor.beginDecisionFence();
+            monitor.beginDecisionFenceWithProbes(0);
 
             var now_ms: i64 = 1_000;
             for (decrpm[0..decrpm_split]) |byte| {
@@ -3852,7 +3849,7 @@ test "decision fence retains ownership of incomplete CSI reply prefixes across s
     // arrow keys, Shift+Tab, Kitty CSI-u, plain keys, and bare Esc (75 ms).
     var monitor = Monitor{};
     monitor.start();
-    monitor.beginDecisionFence();
+    monitor.beginDecisionFenceWithProbes(0);
     for ([_][]const u8{ "\x1b[A", "\x1b[B", "\x1b[Z", "\x1b[13u" }) |seq| {
         var out: [16]u8 = undefined;
         var out_len: usize = 0;
@@ -3892,7 +3889,7 @@ test "decision fence CSI candidate drops cleanly with debug_trace on Escape, Ctr
     {
         var monitor = Monitor{};
         monitor.start();
-        monitor.beginDecisionFence();
+        monitor.beginDecisionFenceWithProbes(0);
         for ("\x1b[?62;") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
         try std.testing.expectEqual(FeedResult.pending, monitor.feed(0x1b, 400));
         try std.testing.expectEqual(FeedResult.pending, monitor.feed('[', 400));
@@ -3905,7 +3902,7 @@ test "decision fence CSI candidate drops cleanly with debug_trace on Escape, Ctr
     {
         var monitor = Monitor{};
         monitor.start();
-        monitor.beginDecisionFence();
+        monitor.beginDecisionFenceWithProbes(0);
         for ("\x1b[?5522;") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
         const res = monitor.feed(0x03, 400);
         try std.testing.expect(res == .forward);
@@ -3916,7 +3913,7 @@ test "decision fence CSI candidate drops cleanly with debug_trace on Escape, Ctr
     {
         var monitor = Monitor{};
         monitor.start();
-        monitor.beginDecisionFence();
+        monitor.beginDecisionFenceWithProbes(0);
         for ("\x1b[?") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
         monitor.clearDecisionFence();
         try std.testing.expect(!monitor.hasPendingInput());
@@ -3953,7 +3950,7 @@ test "clearDecisionFence preserves bare CSI introducer for paste handoff while d
     {
         var monitor = Monitor{};
         monitor.start();
-        monitor.beginDecisionFence();
+        monitor.beginDecisionFenceWithProbes(0);
         for ("\x1b[") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
         try std.testing.expect(!monitor.due(500));
         monitor.clearDecisionFence();
@@ -3969,7 +3966,7 @@ test "clearDecisionFence preserves bare CSI introducer for paste handoff while d
     {
         var monitor = Monitor{};
         monitor.start();
-        monitor.beginDecisionFence();
+        monitor.beginDecisionFenceWithProbes(0);
         for ("\x1b[") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
         monitor.clearDecisionFence();
         try std.testing.expect(monitor.due(100 + response_idle_timeout_ms));
@@ -3986,7 +3983,7 @@ test "clearDecisionFence preserves bare CSI introducer for paste handoff while d
     {
         var monitor = Monitor{};
         monitor.start();
-        monitor.beginDecisionFence();
+        monitor.beginDecisionFenceWithProbes(0);
         for ("\x1b[?") |byte| try std.testing.expectEqual(FeedResult.pending, monitor.feed(byte, 100));
         monitor.clearDecisionFence();
         try std.testing.expect(!monitor.hasPendingInput());

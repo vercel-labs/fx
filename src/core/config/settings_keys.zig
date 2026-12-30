@@ -13,7 +13,7 @@ const Allocator = std.mem.Allocator;
 pub const sandbox_team_key = "sandbox_team";
 pub const sandbox_project_key = "sandbox_project";
 
-pub const Where = enum {
+const Where = enum {
     /// Profile `settings.json` and its workspace overrides. A project
     /// `.fx.json` that sets it is ignored with a warning.
     profile,
@@ -27,7 +27,7 @@ pub const Where = enum {
 };
 
 /// What a string key's text must look like, beyond its kind.
-pub const Text = enum {
+const Text = enum {
     /// Any text.
     any,
     /// A Vercel team slug or project name: 1 to `max_resource_name_bytes`
@@ -134,7 +134,7 @@ pub const Key = struct {
         return if (self.extra) |e| e.fields else &.{};
     }
 
-    pub fn fieldNames(self: Key) []const []const u8 {
+    fn fieldNames(self: Key) []const []const u8 {
         return if (self.extra) |e| e.field_names else &.{};
     }
 
@@ -365,8 +365,6 @@ fn namesFor(comptime include_experiments: bool) [nameCount(include_experiments)]
     }
     return list;
 }
-
-const names = namesFor(experiment_build.included);
 
 pub fn find(name: []const u8) ?Key {
     return findIn(&keys, name);
@@ -835,7 +833,7 @@ fn liveKeyCount() usize {
 }
 
 test "a retired key is never a did-you-mean suggestion" {
-    for (names) |name| {
+    for (comptime namesFor(experiment_build.included)) |name| {
         try std.testing.expect(find(name).?.where != .retired);
     }
     const typo = unknownPart("sandbax").?;

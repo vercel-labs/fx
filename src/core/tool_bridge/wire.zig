@@ -197,10 +197,6 @@ pub const Request = struct {
 pub const RequestError = error{ MalformedRequest, OutOfMemory };
 
 /// Parses one request line. The result borrows from `arena`.
-pub fn parseRequest(arena: Allocator, line: []const u8) RequestError!Request {
-    return parseRequestForBuild(arena, line, true);
-}
-
 pub fn parseRequestForBuild(arena: Allocator, line: []const u8, comptime session_commands: bool) RequestError!Request {
     if (json_depth.exceedsDepth(line, max_request_depth)) return error.MalformedRequest;
     const value = std.json.parseFromSliceLeaky(std.json.Value, arena, line, .{}) catch |err| switch (err) {
@@ -412,13 +408,13 @@ test "a request line round-trips, and a bad token parses as no token" {
     try writeRequest(&out.writer, token, .{ .call = .{ .tool = "mcp_linear_list_issues", .arguments_json = "{\"team\":\"ENG\"}" } });
     const line = out.written();
     try std.testing.expect(std.mem.endsWith(u8, line, "}\n"));
-    const parsed = try parseRequest(arena, line[0 .. line.len - 1]);
+    const parsed = try parseRequestForBuild(arena, line[0 .. line.len - 1], true);
     try std.testing.expectEqual(@as(u32, 1), parsed.version);
     try std.testing.expectEqualSlices(u8, &token, &parsed.token.?);
     try std.testing.expectEqualStrings("mcp_linear_list_issues", parsed.operation.call.tool);
     try std.testing.expectEqualStrings("{\"team\":\"ENG\"}", parsed.operation.call.arguments_json);
 
-    const forged = try parseRequest(arena, "{\"v\":1,\"token\":\"nothex\",\"op\":\"call\",\"tool\":\"t\",\"arguments\":{}}");
+    const forged = try parseRequestForBuild(arena, "{\"v\":1,\"token\":\"nothex\",\"op\":\"call\",\"tool\":\"t\",\"arguments\":{}}", true);
     try std.testing.expect(forged.token == null);
 }
 
@@ -450,7 +446,7 @@ test "hello and info round-trip with no fields, and are context requests, not lo
         try writeRequest(&out.writer, token, operation);
         const line = out.written();
         try std.testing.expectEqualStrings(try std.mem.concat(arena, u8, &.{ "{\"v\":1,\"token\":\"", &tokenHex(token), "\",\"op\":\"", @tagName(op), "\"}\n" }), line);
-        const parsed = try parseRequest(arena, line[0 .. line.len - 1]);
+        const parsed = try parseRequestForBuild(arena, line[0 .. line.len - 1], true);
         try std.testing.expectEqual(op, parsed.operation.context().?);
         try std.testing.expect(parsed.operation.lookup() == null);
     }
@@ -459,7 +455,7 @@ test "hello and info round-trip with no fields, and are context requests, not lo
         try std.testing.expect(operation.context() == null);
     }
     // A field a context request does not take is not read.
-    const extra = try parseRequest(arena, "{\"v\":1,\"token\":\"nothex\",\"op\":\"info\",\"tool\":\"x\"}");
+    const extra = try parseRequestForBuild(arena, "{\"v\":1,\"token\":\"nothex\",\"op\":\"info\",\"tool\":\"x\"}", true);
     try std.testing.expectEqual(mcp_call.ContextOp.info, extra.operation.context().?);
 }
 
@@ -476,7 +472,7 @@ test "each lookup round-trips with its text, quotes included" {
         var out: std.Io.Writer.Allocating = .init(arena);
         try writeRequest(&out.writer, token, operation);
         const line = out.written();
-        const parsed = try parseRequest(arena, line[0 .. line.len - 1]);
+        const parsed = try parseRequestForBuild(arena, line[0 .. line.len - 1], true);
         try std.testing.expectEqual(std.meta.activeTag(operation), std.meta.activeTag(parsed.operation));
         try std.testing.expectEqualStrings(operation.subject(), parsed.operation.subject());
         try std.testing.expect(parsed.operation.lookup() != null);
@@ -501,7 +497,7 @@ test "garbage request lines are malformed" {
         "{\"v\":1,\"token\":\"\",\"op\":\"list\"}",
         "{\"v\":1,\"token\":\"\",\"op\":\"search\",\"query\":\"\"}",
         "{\"v\":1,\"token\":\"\",\"op\":\"help\",\"tool\":7}",
-    }) |line| try std.testing.expectError(error.MalformedRequest, parseRequest(arena, line));
+    }) |line| try std.testing.expectError(error.MalformedRequest, parseRequestForBuild(arena, line, true));
 }
 
 test "a reply header round-trips and rejects another version" {
@@ -539,20 +535,20 @@ test "a request whose arguments nest 128 levels parses and keeps its arguments t
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const arguments = comptime nestedArguments(128);
-    const parsed = try parseRequest(arena, comptime callLine(arguments));
+    const parsed = try parseRequestForBuild(arena, comptime callLine(arguments), true);
     try std.testing.expectEqualStrings(arguments, parsed.operation.call.arguments_json);
 }
 
 test "a request whose arguments nest 129 levels is malformed" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    try std.testing.expectError(error.MalformedRequest, parseRequest(arena_state.allocator(), comptime callLine(nestedArguments(129))));
+    try std.testing.expectError(error.MalformedRequest, parseRequestForBuild(arena_state.allocator(), comptime callLine(nestedArguments(129)), true));
 }
 
 test "a request whose arguments nest 300 levels is refused before the parse" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
-    try std.testing.expectError(error.MalformedRequest, parseRequest(arena_state.allocator(), comptime callLine(nestedArguments(300))));
+    try std.testing.expectError(error.MalformedRequest, parseRequestForBuild(arena_state.allocator(), comptime callLine(nestedArguments(300)), true));
 }
 
 test "a reply header nested 65 levels is malformed" {
@@ -570,15 +566,15 @@ test "status carries its text, an empty one too, and is a context request; a sta
         var out: std.Io.Writer.Allocating = .init(arena);
         try writeRequest(&out.writer, token, .{ .status = text });
         const line = out.written();
-        const parsed = try parseRequest(arena, line[0 .. line.len - 1]);
+        const parsed = try parseRequestForBuild(arena, line[0 .. line.len - 1], true);
         try std.testing.expectEqualStrings(text, parsed.operation.status);
         try std.testing.expectEqual(mcp_call.ContextOp.status, parsed.operation.context().?);
         try std.testing.expect(parsed.operation.lookup() == null);
     }
     const prefix = "{\"v\":1,\"token\":\"" ++ text_utils.repeat("03", 32) ++ "\",\"op\":\"status\"";
-    try std.testing.expectError(error.MalformedRequest, parseRequest(arena, prefix ++ "}"));
-    try std.testing.expectError(error.MalformedRequest, parseRequest(arena, prefix ++ ",\"text\":7}"));
-    try std.testing.expectError(error.MalformedRequest, parseRequest(arena, prefix ++ ",\"text\":null}"));
+    try std.testing.expectError(error.MalformedRequest, parseRequestForBuild(arena, prefix ++ "}", true));
+    try std.testing.expectError(error.MalformedRequest, parseRequestForBuild(arena, prefix ++ ",\"text\":7}", true));
+    try std.testing.expectError(error.MalformedRequest, parseRequestForBuild(arena, prefix ++ ",\"text\":null}", true));
 }
 
 test "a reply header nested 64 levels still parses" {
@@ -616,7 +612,7 @@ test "every saved input of the mcp_call_wire_lines fuzz target starts with the l
 /// The most bytes of a line the `mcp_call_wire_lines` fuzz target reads.
 const fuzz_wire_line_bytes = 4096;
 
-/// Whatever the bytes, `parseRequest` and `parseHeader` each return a value or refuse, and never panic.
+/// Whatever the bytes, `parseRequestForBuild` and `parseHeader` each return a value or refuse, and never panic.
 /// A call that parses keeps arguments that are a JSON object within the limit. A status that parses
 /// writes back to the same text. A header that parses writes back to the same status, reason, byte
 /// count, and too-large mark.
@@ -628,7 +624,7 @@ fn fuzzWireLines(_: void, smith: *std.testing.Smith) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    if (parseRequest(arena, line)) |request| {
+    if (parseRequestForBuild(arena, line, true)) |request| {
         switch (request.operation) {
             .call => |call| {
                 const arguments = try std.json.parseFromSliceLeaky(std.json.Value, arena, call.arguments_json, .{});
@@ -638,7 +634,7 @@ fn fuzzWireLines(_: void, smith: *std.testing.Smith) !void {
             .status => |text| {
                 var out: std.Io.Writer.Allocating = .init(arena);
                 try writeRequest(&out.writer, request.token orelse @splat(0), .{ .status = text });
-                const again = try parseRequest(arena, out.written()[0 .. out.written().len - 1]);
+                const again = try parseRequestForBuild(arena, out.written()[0 .. out.written().len - 1], true);
                 try std.testing.expectEqualStrings(text, again.operation.status);
             },
             else => {},
