@@ -420,6 +420,8 @@ pub const ToolStepOrder = struct {
     ordinal: u32,
 };
 
+pub const SubagentActionKind = enum { message, wait, other };
+
 pub const ToolLifecycleEvent = union(enum) {
     provisional: struct {
         id: ToolLifecycleId,
@@ -447,6 +449,8 @@ pub const ToolLifecycleEvent = union(enum) {
         /// its target is whole and the catalog can tell; null for any other
         /// call.
         toolbox_entry: ?ToolboxEntryKind = null,
+        /// The `action` a streaming `subagent` call names once whole; null for other calls.
+        subagent_action: ?SubagentActionKind = null,
         /// True when the provider runs this call itself as it streams (e.g.
         /// provider web search), never when fx executes the tool locally.
         /// Only the transcript's compact rows read it.

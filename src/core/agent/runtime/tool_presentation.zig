@@ -117,6 +117,7 @@ pub const ProvisionalToolStatuses = struct {
         shown: bool = true,
         /// Whether whole redacted arguments have already been published on the provisional detail.
         arguments_sent: bool = false,
+        subagent_action_sent: bool = false,
         /// Preserved fail-closed steering flag so argument-progress updates do not drop or weaken it.
         blocks_steering: bool = true,
 
@@ -390,7 +391,11 @@ pub const ProvisionalToolStatuses = struct {
             try execution_memory.redactToolArgumentsJson(scratch.allocator(), shown_tool_name, whole)
         else
             null;
-        if (!recorded and provisional_arguments == null) {
+        const fact_subagent_action: ?types.SubagentActionKind = if (is_subagent) blk: {
+            const raw = tooling_presentation.subagentStreamedAction(arguments_json orelse "") orelse break :blk null;
+            break :blk if (std.mem.eql(u8, raw, "message")) .message else if (std.mem.eql(u8, raw, "wait")) .wait else .other;
+        } else null;
+        if (!recorded and provisional_arguments == null and (fact_subagent_action == null or self.tracked.items[index].subagent_action_sent)) {
             if (self.tracked.items[index].last_progress_label) |previous| {
                 if (std.mem.eql(u8, previous, label)) return;
             }
@@ -399,6 +404,7 @@ pub const ProvisionalToolStatuses = struct {
         errdefer alloc.free(owned_progress_label);
         self.tracked.items[index].shown = true;
         if (provisional_arguments != null) self.tracked.items[index].arguments_sent = true;
+        if (fact_subagent_action != null) self.tracked.items[index].subagent_action_sent = true;
         const tracked = self.tracked.items[index];
         const provider_executed = !is_toolbox and streamStartMayHaveExecutedAtProvider(hooks.tool_registry, shown_tool_name);
         const lifecycle_id: types.ToolLifecycleId = .{
@@ -419,6 +425,7 @@ pub const ProvisionalToolStatuses = struct {
                 .cancelled_summary = try trackedCancelledSummary(scratch.allocator(), hooks.tool_registry, tracked),
                 .target = fact_target,
                 .toolbox_entry = fact_entry,
+                .subagent_action = fact_subagent_action,
             },
         }) catch |err| {
             if (recorded) self.forget(alloc, tool_id);
@@ -464,10 +471,10 @@ pub const ProvisionalToolStatuses = struct {
         const index = self.findTracked(tool_id) orelse return;
         const status = self.tracked.items[index];
         const is_shell = std.mem.eql(u8, status.tool_name, "shell") or std.mem.eql(u8, status.tool_name, "run_command");
-        if (status.label_value != null) return;
         if (std.mem.eql(u8, status.tool_name, "subagent")) {
-            if (tooling_presentation.subagentStreamedAgent(arguments) == null) return;
-        } else if (toolbox.isCall(status.tool_name)) {
+            if ((status.label_value != null or tooling_presentation.subagentStreamedAgent(arguments) == null) and
+                (status.subagent_action_sent or tooling_presentation.subagentStreamedAction(arguments) == null)) return;
+        } else if (status.label_value != null) return else if (toolbox.isCall(status.tool_name)) {
             if (status.arguments_sent or !try toolboxArgumentsNameAction(alloc, arguments)) return;
         } else if (is_shell) {
             if (status.arguments_sent or !try argumentsObjectComplete(alloc, arguments)) return;
@@ -3625,25 +3632,27 @@ test "a streaming subagent call's row names its subagent once the name arrives, 
     try statuses.publishWithOrder(&hooks, alloc, 7, "sub_1", "subagent", kind, action, null, null, null, true);
     try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
     try std.testing.expectEqualStrings("● Preparing a subagent request\x1b[0m", capture.events.items[1].progress.text);
-    // Part of the name is not yet a name.
+    // Part of the name is not yet a name, though a complete action publishes `.subagent_action`.
     try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"revi");
-    try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
-    try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\"");
     try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
-    try std.testing.expectEqualStrings("sub_1", capture.events.items[2].provisional.id.call_id);
-    try std.testing.expectEqualStrings(named, capture.events.items[3].progress.text);
+    try std.testing.expectEqual(@as(?types.SubagentActionKind, .message), capture.events.items[2].provisional.subagent_action);
+    try std.testing.expect(capture.events.items[2].provisional.target == null);
+    try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\"");
+    try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
+    try std.testing.expectEqualStrings("sub_1", capture.events.items[4].provisional.id.call_id);
+    try std.testing.expectEqualStrings(named, capture.events.items[5].progress.text);
     // The rest of the call streams in without another publication.
     try statuses.observeArguments(&hooks, alloc, 7, "sub_1", "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Review");
-    try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
+    try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
     // The stream's final start keeps the name.
     try statuses.publishWithOrder(&hooks, alloc, 7, "sub_1", "subagent", kind, action, null, "{\"request\":{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Review it\"}}", null, true);
-    try std.testing.expectEqualStrings(named, capture.events.items[5].progress.text);
+    try std.testing.expectEqualStrings(named, capture.events.items[7].progress.text);
 
     // A call without `request` starts with its action, which the stream's
     // hint would name; the row names its subagent instead.
     try statuses.publishWithOrder(&hooks, alloc, 7, "sub_2", "subagent", kind, action, "message", "{\"action\":\"message\",\"agent\":\"tester\",\"message\":\"Run it\"}", null, true);
     var tester_buf: [512]u8 = undefined;
-    try std.testing.expectEqualStrings(try formatProvisionalProgressLabel(&tester_buf, "Preparing a request for", "tester"), capture.events.items[7].progress.text);
+    try std.testing.expectEqualStrings(try formatProvisionalProgressLabel(&tester_buf, "Preparing a request for", "tester"), capture.events.items[9].progress.text);
 
     // Other tools and unknown calls are left alone.
     try statuses.publishWithOrder(&hooks, alloc, 7, "read_1", "read_file", ProvisionalToolStatuses.preflight(hooks.tool_registry, "read_file", true).?.activity_kind, eligibleActionLabel("read_file"), null, null, null, true);
@@ -5942,5 +5951,77 @@ test "provisional streaming transitions bare to named preparing labels for edit,
         try std.testing.expectEqualStrings(case.id, capture.events.items[2].provisional.id.call_id);
         try std.testing.expect(std.mem.find(u8, capture.events.items[1].progress.text, "Pending") == null);
         try std.testing.expect(std.mem.find(u8, capture.events.items[3].progress.text, "Pending") == null);
+    }
+}
+
+test "pr1 subagent provisional emits action and agent in either order" {
+    const alloc = std.testing.allocator;
+    const tools = [_]tool_dispatch.Tool{test_builtin_tools.subagent};
+    const registry: tool_dispatch.Registry = .{ .tools = &tools };
+    const meta = ProvisionalToolStatuses.preflight(registry, "subagent", true) orelse return error.TestExpectedEqual;
+
+    // action before agent
+    {
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses = ProvisionalToolStatuses{};
+        defer statuses.deinit(alloc);
+        try statuses.publishWithOrder(&hooks, alloc, 1, "s1", "subagent", meta.activity_kind, meta.action_label, null, null, null, true);
+        try std.testing.expectEqual(@as(usize, 2), capture.events.items.len);
+        try std.testing.expectEqual(@as(?types.SubagentActionKind, null), capture.events.items[0].provisional.subagent_action);
+        try statuses.observeArguments(&hooks, alloc, 1, "s1", "{\"action\":\"message\"");
+        try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
+        try std.testing.expectEqual(@as(?types.SubagentActionKind, .message), capture.events.items[2].provisional.subagent_action);
+        try std.testing.expect(capture.events.items[2].provisional.target == null);
+        try statuses.observeArguments(&hooks, alloc, 1, "s1", "{\"action\":\"message\",\"x\":\"1\"");
+        try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
+        try statuses.observeArguments(&hooks, alloc, 1, "s1", "{\"action\":\"message\",\"x\":\"1\",\"agent\":\"scout\"");
+        try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
+        try std.testing.expectEqual(@as(?types.SubagentActionKind, .message), capture.events.items[4].provisional.subagent_action);
+        try std.testing.expectEqualStrings("scout", capture.events.items[4].provisional.target.?);
+        try statuses.observeArguments(&hooks, alloc, 1, "s1", "{\"action\":\"message\",\"x\":\"1\",\"agent\":\"scout\",\"message\":\"hi\"");
+        try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
+    }
+
+    // agent before action
+    {
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses = ProvisionalToolStatuses{};
+        defer statuses.deinit(alloc);
+        try statuses.publishWithOrder(&hooks, alloc, 1, "s2", "subagent", meta.activity_kind, meta.action_label, null, null, null, true);
+        try statuses.observeArguments(&hooks, alloc, 1, "s2", "{\"agent\":\"scribe\"");
+        try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
+        try std.testing.expectEqual(@as(?types.SubagentActionKind, null), capture.events.items[2].provisional.subagent_action);
+        try std.testing.expectEqualStrings("scribe", capture.events.items[2].provisional.target.?);
+        try statuses.observeArguments(&hooks, alloc, 1, "s2", "{\"agent\":\"scribe\",\"message\":\"hi\"");
+        try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
+        try statuses.observeArguments(&hooks, alloc, 1, "s2", "{\"agent\":\"scribe\",\"message\":\"hi\",\"action\":\"message\"");
+        try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
+        try std.testing.expectEqual(@as(?types.SubagentActionKind, .message), capture.events.items[4].provisional.subagent_action);
+        try std.testing.expectEqualStrings("scribe", capture.events.items[4].provisional.target.?);
+        try statuses.observeArguments(&hooks, alloc, 1, "s2", "{\"agent\":\"scribe\",\"message\":\"hi\",\"action\":\"message\"}");
+        try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
+    }
+
+    // wait and other
+    {
+        var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+        defer capture.deinit();
+        const hooks = capture.hooks();
+        var statuses = ProvisionalToolStatuses{};
+        defer statuses.deinit(alloc);
+        try statuses.publishWithOrder(&hooks, alloc, 1, "s3", "subagent", meta.activity_kind, meta.action_label, null, null, null, true);
+        try statuses.observeArguments(&hooks, alloc, 1, "s3", "{\"action\":\"wait\"");
+        try std.testing.expectEqual(@as(?types.SubagentActionKind, .wait), capture.events.items[2].provisional.subagent_action);
+        try statuses.observeArguments(&hooks, alloc, 1, "s3", "{\"action\":\"wait\",\"agent\":\"scout\"");
+        try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
+        try std.testing.expectEqualStrings("scout", capture.events.items[4].provisional.target.?);
+
+        try statuses.publishWithOrder(&hooks, alloc, 1, "s4", "subagent", meta.activity_kind, meta.action_label, null, null, null, true);
+        try statuses.observeArguments(&hooks, alloc, 1, "s4", "{\"action\":\"close\"");
+        try std.testing.expectEqual(@as(?types.SubagentActionKind, .other), capture.events.items[8].provisional.subagent_action);
     }
 }

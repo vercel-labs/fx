@@ -6869,6 +6869,7 @@ const PendingToolDetailStart = struct {
     step_order: ?types.ToolStepOrder = null,
     command_placement: ?types.CommandPlacement = null,
     toolbox_entry: ?types.ToolboxEntryKind = null,
+    subagent_action: ?types.SubagentActionKind = null,
     live_target: ?[]u8 = null,
 
     /// Takes what core says the call's arguments name, so the record gets it
@@ -8353,6 +8354,7 @@ pub const TranscriptRuntime = struct {
                 provisional.step_order,
                 provisional.target,
                 provisional.toolbox_entry,
+                provisional.subagent_action,
             ),
             .authoritative_started => |started| self.applyAuthoritativeLifecycle(
                 alloc,
@@ -8835,6 +8837,7 @@ pub const TranscriptRuntime = struct {
         step_order: ?types.ToolStepOrder,
         target: ?[]const u8,
         toolbox_entry: ?types.ToolboxEntryKind,
+        subagent_action: ?types.SubagentActionKind,
     ) !?types.ToolActivityKind {
         if (!admitLifecycleStart(&self.notebook.lifecycle_state, id)) return null;
         if (self.notebook.lifecycle_state.recordPtr(id)) |record| {
@@ -8856,6 +8859,7 @@ pub const TranscriptRuntime = struct {
             detail_start.provider_executed = provider_executed;
             detail_start.step_order = step_order;
             try detail_start.takeFacts(alloc, target, toolbox_entry);
+            detail_start.subagent_action = subagent_action;
             const owned_name = try alloc.dupe(u8, name);
             errdefer alloc.free(owned_name);
             const line = try self.nextLifecycleStartLine(alloc, record.*, name, mcp_tool);
@@ -8891,6 +8895,7 @@ pub const TranscriptRuntime = struct {
         detail_start.provider_executed = provider_executed;
         detail_start.step_order = step_order;
         try detail_start.takeFacts(alloc, target, toolbox_entry);
+        detail_start.subagent_action = subagent_action;
         const entry_id = try self.createToolActivity(
             alloc,
             id,
@@ -10198,6 +10203,7 @@ pub const TranscriptRuntime = struct {
             // What core said a call names only grows: a later start that
             // names nothing keeps it.
             if (pending.toolbox_entry) |entry| detail.toolbox_entry = entry;
+            if (detail.subagent_action == null) detail.subagent_action = pending.subagent_action;
             if (pending.live_target) |target| {
                 if (detail.live_target) |old| alloc.free(old);
                 detail.live_target = target;
@@ -10229,6 +10235,7 @@ pub const TranscriptRuntime = struct {
             .step_order = pending.step_order,
             .command_placement = pending.command_placement,
             .toolbox_entry = pending.toolbox_entry,
+            .subagent_action = pending.subagent_action,
             .live_target = pending.live_target,
         };
         derived.noteEntryId(&self.notebook, entry_id);
