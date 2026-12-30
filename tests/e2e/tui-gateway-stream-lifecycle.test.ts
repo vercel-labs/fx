@@ -15511,6 +15511,8 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
       /** fx's pane stays after fx ends, so a test can end it and open the
        * session again in the same profile (`end`, `reopen`). */
       relaunchable?: boolean;
+      /** Extra environment variables merged into the launched fx process. */
+      env?: Record<string, string>;
     },
   ) {
     const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-model-recovery-${name}-`)));
@@ -15587,6 +15589,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
           FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
           FX_OAUTH_CLIENT_ID: "test-client",
           FX_NO_OPEN_BROWSER: "1",
+          ...options.env,
         },
       });
       if (restores) await launched.waitForPane((pane) => pane.split("\n").some(isComposerLine), TIMEOUT);
@@ -16163,6 +16166,167 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
       }
     },
     TIMEOUT * 4,
+  );
+
+  function countCancelledLines(text: string): number {
+    return text.split("\n").filter((line) => line.trim().startsWith("▪ Cancelled")).length;
+  }
+
+  async function waitForCancelledScrollback(run: RecoveryRun, expectedCancels: number, timeoutMs: number): Promise<string> {
+    const pattern = new RegExp(Array.from({ length: expectedCancels }, () => "^\\s*▪ Cancelled").join("[\\s\\S]*?"), "m");
+    return run.tmuxSession.waitForScrollbackText(pattern, timeoutMs).catch(() => run.tmuxSession.captureFullScrollback());
+  }
+
+  test.skipIf(!tmuxAvailable())(
+    "Esc on a 404 settles Cancelling to Cancelled when the cancel marker runs after give-back",
+    async () => {
+      const cancelTimeoutMs = 15_000;
+      const run = await launchModelRecoveryTui("esc-deferred-give-back", {
+        denyAlpha: () => true,
+        catalogHasAlpha: () => true,
+        env: { FX_TEST_CANCEL_MARK_DEFERRED: "1" },
+      });
+      const expectSettled = async (tail: string, expectedCancels: number) => {
+        const callsBeforeEsc = run.sent.length;
+        await run.tmuxSession.sendKeys("Escape");
+        const pane = await run.tmuxSession.waitForPane(
+          (p) => !p.includes(WAITING_STATUS) && !p.includes("Cancelling") && p.includes("Cancelled"),
+          cancelTimeoutMs,
+        );
+        expect(pane).not.toContain("Cancelling");
+        expect(pane).toContain("Cancelled");
+        const restored = await run.tmuxSession
+          .waitForPane((p) => !p.includes("Cancelling") && (lastComposerLine(p)?.includes(tail) ?? false), cancelTimeoutMs)
+          .catch(() => pane);
+        expect(lastComposerLine(restored) ?? "").toContain(tail);
+        expect(restored).not.toContain("Cancelling");
+        const scrollback = await waitForCancelledScrollback(run, expectedCancels, cancelTimeoutMs);
+        expect(scrollback).not.toContain("Cancelling");
+        expect(countCancelledLines(scrollback)).toBe(expectedCancels);
+        expect(run.sent).toHaveLength(callsBeforeEsc);
+      };
+      try {
+        const multiline = "MREC_DEF_ML_FIRST\n  MREC_DEF_ML_INDENTED\n\nMREC_DEF_ML_LAST";
+        await run.tmuxSession.pasteText(multiline);
+        await run.tmuxSession.sendKeys("Enter");
+        await waitForModelRejection(run, ALPHA);
+        await expectSettled("MREC_DEF_ML_LAST", 1);
+
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForPane(() => run.sent.length === 2, TIMEOUT);
+        await waitForModelRejection(run, ALPHA);
+        expect(run.sent[1]!.body).toContain(JSON.stringify(multiline).slice(1, -1));
+        expect(userCopies(run.sent[1]!.body, "MREC_DEF_ML_LAST")).toBe(1);
+        expect(interruptionNotes(run.sent[1]!.body)).toBe(0);
+        await expectSettled("MREC_DEF_ML_LAST", 2);
+        await clearComposer(run);
+
+        const large = Array.from({ length: 400 }, (_, i) => `MREC_DEF_PASTE_${String(i).padStart(4, "0")} ${"x".repeat(60)}`).join("\n");
+        await run.tmuxSession.pasteText(large);
+        await run.tmuxSession.sendKeys("Enter");
+        await waitForModelRejection(run, ALPHA);
+        await expectSettled("MREC_DEF_PASTE_0399", 3);
+
+        await run.tmuxSession.sendKeys("Enter");
+        await run.tmuxSession.waitForPane(() => run.sent.length === 4, TIMEOUT);
+        expect(run.sent[3]!.body).toContain(JSON.stringify(large).slice(1, -1));
+        expect(userCopies(run.sent[3]!.body, "MREC_DEF_PASTE_0399")).toBe(1);
+        expect(userCopies(run.sent[3]!.body, "MREC_DEF_ML_LAST")).toBe(0);
+        expect(interruptionNotes(run.sent[3]!.body)).toBe(0);
+        expect(readFileSync(run.stderrPath, "utf8")).not.toContain("panic");
+      } finally {
+        await run.cleanup();
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test.skipIf(!tmuxAvailable())(
+    "20 fixed seeds settle Cancelling after Esc on a 404 across prompt shapes and marker timing",
+    async () => {
+      const cancelTimeoutMs = 15_000;
+      const shapes = ["single", "multiline", "paste400"] as const;
+      const cases = Array.from({ length: 20 }, (_, i) => {
+        const seed = (0x5a17_d101 + i * 97) >>> 0;
+        let state = seed;
+        const nextRand = () => {
+          state = (state + 0x6d2b_79f5) >>> 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+        };
+        const deferred = i === 0 ? true : i === 1 ? false : nextRand() < 0.6;
+        const count = 1 + Math.floor(nextRand() * 3);
+        const steps = Array.from({ length: count }, () => ({
+          shape: shapes[Math.floor(nextRand() * shapes.length)]!,
+          escDelayMs: Math.floor(nextRand() * 31),
+        }));
+        return { i, seed, deferred, steps };
+      });
+      expect(cases.some((c) => c.deferred)).toBe(true);
+      expect(cases.some((c) => !c.deferred)).toBe(true);
+
+      const runOne = async (c: (typeof cases)[number]) => {
+        const run = await launchModelRecoveryTui(`esc-fuzz-${c.i}`, {
+          denyAlpha: () => true,
+          catalogHasAlpha: () => true,
+          ...(c.deferred ? { env: { FX_TEST_CANCEL_MARK_DEFERRED: "1" } } : {}),
+        });
+        try {
+          for (let stepIdx = 0; stepIdx < c.steps.length; stepIdx += 1) {
+            const step = c.steps[stepIdx]!;
+            const tag = `MREC_FUZZ_${c.i}_${stepIdx}`;
+            const tail = `${tag}_TAIL`;
+            if (step.shape === "single") {
+              await run.tmuxSession.sendText(tail);
+            } else if (step.shape === "multiline") {
+              await run.tmuxSession.pasteText(`${tag}_HEAD\n  ${tag}_INDENT\n\n${tail}`);
+              await run.tmuxSession.sendKeys("Enter");
+            } else {
+              const large = Array.from({ length: 400 }, (_, line) =>
+                line === 399 ? tail : `${tag}_L${String(line).padStart(4, "0")} ${"x".repeat(60)}`,
+              ).join("\n");
+              await run.tmuxSession.pasteText(large);
+              await run.tmuxSession.sendKeys("Enter");
+            }
+            await run.tmuxSession.waitForPane(() => run.sent.length === stepIdx + 1, TIMEOUT);
+            await waitForModelRejection(run, ALPHA);
+            if (step.escDelayMs > 0) await Bun.sleep(step.escDelayMs);
+            await run.tmuxSession.sendKeys("Escape");
+            const pane = await run.tmuxSession
+              .waitForPane(
+                (p) => !p.includes(WAITING_STATUS) && !p.includes("Cancelling") && p.includes("Cancelled"),
+                cancelTimeoutMs,
+              )
+              .catch(async (err) => {
+                const captured = await run.tmuxSession.capturePane();
+                throw new Error(
+                  `seed=0x${c.seed.toString(16)} deferred=${c.deferred} step=${stepIdx} shape=${step.shape} escDelayMs=${step.escDelayMs}: ${err}\n${captured}`,
+                );
+              });
+            const restored = await run.tmuxSession
+              .waitForPane((p) => !p.includes("Cancelling") && (lastComposerLine(p)?.includes(tail) ?? false), cancelTimeoutMs)
+              .catch(() => pane);
+            expect(lastComposerLine(restored) ?? "").toContain(tail);
+            expect(restored).not.toContain("Cancelling");
+            const expectedCancels = stepIdx + 1;
+            const scrollback = await waitForCancelledScrollback(run, expectedCancels, cancelTimeoutMs);
+            expect(scrollback).not.toContain("Cancelling");
+            expect(countCancelledLines(scrollback)).toBe(expectedCancels);
+            expect(run.sent).toHaveLength(expectedCancels);
+            await clearComposer(run);
+          }
+          expect(readFileSync(run.stderrPath, "utf8")).not.toContain("panic");
+        } finally {
+          await run.cleanup();
+        }
+      };
+
+      for (let i = 0; i < cases.length; i += 4) {
+        await Promise.all(cases.slice(i, i + 4).map(runOne));
+      }
+    },
+    TIMEOUT * 6,
   );
 
   /** The effort and speed one outgoing request asked for. */
