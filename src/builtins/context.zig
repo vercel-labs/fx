@@ -3,6 +3,7 @@ const build_options = @import("build_options");
 const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const debug_trace = @import("../core/shared/debug_trace.zig");
 const host = @import("../core/hosts/host.zig");
+const host_target = @import("../core/hosts/target.zig");
 const io_mod = @import("../core/shared/io.zig");
 const testing_fifo = @import("../core/shared/testing_fifo.zig");
 const model_context_encoding = @import("../core/shared/model_context_encoding.zig");
@@ -123,6 +124,7 @@ pub const provider = context_contract.Provider{
     .append_static_fn = appendStatic,
     .append_transient_fn = appendTransient,
     .select_rule_updates_fn = selectRuleUpdates,
+    .load_review_instructions_fn = loadReviewInstructions,
 };
 
 /// In the session-start instructions whenever fx can read instruction files,
@@ -1164,6 +1166,35 @@ fn selectRuleUpdatesWithHome(
 fn readPolicyAllows(read_policy: ?context_contract.InstructionReadPolicy, path: []const u8) bool {
     const policy = read_policy orelse return false;
     return policy.allows(policy.context, path);
+}
+
+/// Loads global and trusted project `AGENTS.md` for auto-mode review using the shared
+/// read-policy, instruction-filter, and filesystem-rule loader. Slices live in `arena`.
+fn loadReviewInstructions(arena: Allocator, workspace_root: []const u8, project_trusted: bool, max_bytes: usize, read_policy: ?context_contract.InstructionReadPolicy, instruction_filter: ?context_contract.InstructionFilter) context_contract.ProviderError!context_contract.ReviewInstructions {
+    if (comptime host_target.is_wasm or build_options.libfx) return .{};
+    const options: SelectionOptions = .{ .workspace_root = workspace_root, .targets = &.{}, .home = io_mod.homeDir(), .initial = false, .instruction_filter = instruction_filter, .outside_read_policy = read_policy };
+    var scratch: SelectionScratch = .{ .arena = arena };
+    const limit: context_limits.Resolved = .{ .value = .{ .bytes = max_bytes }, .source = .compiled_default };
+    var st: struct { out: [2]?[]const u8 = .{ null, null }, incomplete: bool = false, gcanon: ?[]const u8 = null } = .{};
+    for ([2]?[]const u8{ try profile_paths.activeRoot(arena, try canonicalHome(arena, &scratch, options, .filesystem)), if (project_trusted and workspace_root.len > 0) workspace_root else null }, 0..) |maybe_root, i| if (maybe_root) |root| {
+        const p = try std.Io.Dir.path.join(arena, &.{ root, "AGENTS.md" });
+        if (!std.Io.Dir.path.isAbsolute(p) or !rulePathAllowed(read_policy, .filesystem, false, p)) continue;
+        const root_real = io_mod.realpathAlloc(arena, root) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else continue;
+        const pc = try std.Io.Dir.path.join(arena, &.{ root_real, "AGENTS.md" });
+        if (!std.mem.eql(u8, pc, p) and !rulePathAllowed(read_policy, .filesystem, false, pc)) continue;
+        const meta = std.Io.Dir.cwd().statFile(io_mod.getIo(), p, .{ .follow_symlinks = false }) catch continue;
+        if (meta.kind != .file) continue;
+        const rp = io_mod.realpathAlloc(arena, p) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else continue;
+        if ((!std.mem.eql(u8, rp, p) and !std.mem.eql(u8, rp, pc) and !rulePathAllowed(read_policy, .filesystem, false, rp)) or (i == 1 and st.gcanon != null and std.mem.eql(u8, st.gcanon.?, rp))) continue;
+        if (i == 0) st.gcanon = rp;
+        try scratch.stampBeforeRead(options, p);
+        if (!try mayLoadInstruction(arena, &scratch, options, p, .session_start)) continue;
+        if (meta.size > max_bytes) st.incomplete = true else {
+            const loaded = try loadFilesystemRuleWithPolicy(arena, p, limit, null, read_policy, null);
+            if (loaded == .body and loaded.body.observed_bytes <= max_bytes) st.out[i] = loaded.body.text else st.incomplete = st.incomplete or (loaded == .body and loaded.body.observed_bytes > max_bytes) or (loaded == .omitted and loaded.omitted == .oversized);
+        }
+    };
+    return .{ .global = st.out[0], .project = st.out[1], .incomplete = st.incomplete };
 }
 
 fn rulePathAllowed(read_policy: ?context_contract.InstructionReadPolicy, files: RuleFiles, outside: bool, path: []const u8) bool {
@@ -8048,4 +8079,178 @@ test "scoped selection skip invariants hold on seeded random layouts" {
         std.debug.print("seed=0x{x} steps={d} reason=missing_skip_trace\n", .{ seed, step });
         return error.TestExpectedEqual;
     }
+}
+
+test "loadReviewInstructions respects read_file rules, trust, symlinks, and oversized files" {
+    const permissions = @import("../core/permissions/permissions.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    for ([_][]const u8{ "home/.fx", "real-ws", "sym-ws", "dangle-ws" }) |d| try tmp.dir.createDirPath(io, d);
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const fx_home = try std.Io.Dir.path.join(arena, &.{ root, "home", ".fx" });
+    const real_ws = try std.Io.Dir.path.join(arena, &.{ root, "real-ws" });
+    const link_ws = try std.Io.Dir.path.join(arena, &.{ root, "link-ws" });
+    const sym_ws = try std.Io.Dir.path.join(arena, &.{ root, "sym-ws" });
+    const dangle_ws = try std.Io.Dir.path.join(arena, &.{ root, "dangle-ws" });
+    const global_agents = try std.Io.Dir.path.join(arena, &.{ fx_home, "AGENTS.md" });
+    const global_glob = try std.Io.Dir.path.join(arena, &.{ fx_home, "**" });
+    const real_agents = try std.Io.Dir.path.join(arena, &.{ real_ws, "AGENTS.md" });
+    const link_agents = try std.Io.Dir.path.join(arena, &.{ link_ws, "AGENTS.md" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = "global body" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "real-ws/AGENTS.md", .data = "project body" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sym-ws/target.md", .data = "target body" });
+    try tmp.dir.symLink(io, real_ws, "link-ws", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "target.md", "sym-ws/AGENTS.md", .{ .is_directory = false });
+    try tmp.dir.symLink(io, "missing.md", "dangle-ws/AGENTS.md", .{ .is_directory = false });
+    try profile_paths.useFxHome(fx_home, null);
+    defer profile_paths.resetFxHomeForTest();
+
+    // Untrusted workspace omits project AGENTS.md while keeping global.
+    const untrusted = try provider.load_review_instructions_fn(arena, real_ws, false, 32 * 1024, null, null);
+    try std.testing.expectEqualStrings("global body", untrusted.global.?);
+    try std.testing.expect(untrusted.project == null and !untrusted.incomplete);
+
+    // Same canonical path for global and project loads once into global.
+    const dedup = try provider.load_review_instructions_fn(arena, fx_home, true, 32 * 1024, null, null);
+    try std.testing.expectEqualStrings("global body", dedup.global.?);
+    try std.testing.expect(dedup.project == null and !dedup.incomplete);
+
+    const mk = struct {
+        fn rule(perm: []const u8, pat: []const u8, act: types.PermissionAction) types.PermissionRule {
+            return .{ .permission = @constCast(perm), .pattern = @constCast(pat), .action = act };
+        }
+    }.rule;
+
+    const Case = struct { ws: []const u8, ws_canon: []const u8, rules: []const types.PermissionRule, want_global: ?[]const u8, want_project: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .ws = real_ws, .ws_canon = real_ws, .rules = &.{}, .want_global = "global body", .want_project = "project body" },
+        .{ .ws = real_ws, .ws_canon = real_ws, .rules = &.{ mk("read", global_agents, .allow), mk("read", "AGENTS.md", .allow) }, .want_global = "global body", .want_project = "project body" },
+        .{ .ws = real_ws, .ws_canon = real_ws, .rules = &.{mk("read", global_agents, .deny)}, .want_global = null, .want_project = "project body" },
+        .{ .ws = real_ws, .ws_canon = real_ws, .rules = &.{mk("read", global_agents, .ask)}, .want_global = null, .want_project = "project body" },
+        .{ .ws = real_ws, .ws_canon = real_ws, .rules = &.{mk("read", global_glob, .deny)}, .want_global = null, .want_project = "project body" },
+        .{ .ws = real_ws, .ws_canon = real_ws, .rules = &.{mk("read", "AGENTS.md", .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = real_ws, .ws_canon = real_ws, .rules = &.{mk("read", "AGENTS.md", .ask)}, .want_global = "global body", .want_project = null },
+        .{ .ws = real_ws, .ws_canon = real_ws, .rules = &.{mk("read", real_agents, .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = real_ws, .ws_canon = real_ws, .rules = &.{mk("read", real_agents, .ask)}, .want_global = "global body", .want_project = null },
+        .{ .ws = real_ws, .ws_canon = real_ws, .rules = &.{mk("read", "**/AGENTS.md", .deny)}, .want_global = null, .want_project = null },
+        .{ .ws = real_ws, .ws_canon = real_ws, .rules = &.{mk("read_file", "*", .deny)}, .want_global = null, .want_project = null },
+        .{ .ws = real_ws, .ws_canon = real_ws, .rules = &.{ mk("read", "*", .deny), mk("read", "AGENTS.md", .allow) }, .want_global = null, .want_project = "project body" },
+        .{ .ws = link_ws, .ws_canon = real_ws, .rules = &.{}, .want_global = "global body", .want_project = "project body" },
+        .{ .ws = link_ws, .ws_canon = real_ws, .rules = &.{mk("read", real_agents, .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = link_ws, .ws_canon = real_ws, .rules = &.{mk("read", real_agents, .ask)}, .want_global = "global body", .want_project = null },
+        .{ .ws = link_ws, .ws_canon = real_ws, .rules = &.{mk("read", link_agents, .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = link_ws, .ws_canon = real_ws, .rules = &.{mk("read", "AGENTS.md", .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = sym_ws, .ws_canon = sym_ws, .rules = &.{mk("read", "target.md", .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = sym_ws, .ws_canon = sym_ws, .rules = &.{}, .want_global = "global body", .want_project = null },
+        .{ .ws = dangle_ws, .ws_canon = dangle_ws, .rules = &.{mk("read", "missing.md", .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = dangle_ws, .ws_canon = dangle_ws, .rules = &.{}, .want_global = "global body", .want_project = null },
+    };
+    for (cases) |c| {
+        const rr: permissions.InstructionReadRules = .{ .mode = .auto, .rules = .{ .rules = @constCast(c.rules) }, .workspace_root = c.ws, .canonical_workspace_root = c.ws_canon };
+        const got = try loadReviewInstructions(arena, c.ws, true, 32 * 1024, rr.policy(), null);
+        try std.testing.expect(!got.incomplete);
+        if (c.want_global) |w| try std.testing.expectEqualStrings(w, got.global.?) else try std.testing.expect(got.global == null);
+        if (c.want_project) |w| try std.testing.expectEqualStrings(w, got.project.?) else try std.testing.expect(got.project == null);
+    }
+
+    // Denied oversized file is skipped before reading; allowed oversized file marks incomplete.
+    const big = try alloc.alloc(u8, 32 * 1024 + 1);
+    defer alloc.free(big);
+    @memset(big, 'b');
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = big });
+    const deny_rr: permissions.InstructionReadRules = .{ .mode = .auto, .rules = .{ .rules = @constCast(&[_]types.PermissionRule{mk("read", global_agents, .deny)}) }, .workspace_root = real_ws, .canonical_workspace_root = real_ws };
+    const denied_big = try loadReviewInstructions(arena, real_ws, true, 32 * 1024, deny_rr.policy(), null);
+    try std.testing.expect(denied_big.global == null and !denied_big.incomplete);
+    try std.testing.expectEqualStrings("project body", denied_big.project.?);
+    const allowed_big = try loadReviewInstructions(arena, real_ws, true, 32 * 1024, null, null);
+    try std.testing.expect(allowed_big.global == null and allowed_big.incomplete);
+}
+
+test "loadReviewInstructions runs instruction filter before reading and skips filter on read-rule deny" {
+    const permissions = @import("../core/permissions/permissions.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    for ([_][]const u8{ "home/.fx", "real-ws" }) |d| try tmp.dir.createDirPath(io, d);
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const fx_home = try std.Io.Dir.path.join(arena, &.{ root, "home", ".fx" });
+    const real_ws = try std.Io.Dir.path.join(arena, &.{ root, "real-ws" });
+    const link_ws = try std.Io.Dir.path.join(arena, &.{ root, "link-ws" });
+    const global_agents = try std.Io.Dir.path.join(arena, &.{ fx_home, "AGENTS.md" });
+    const real_agents = try std.Io.Dir.path.join(arena, &.{ real_ws, "AGENTS.md" });
+    const link_agents = try std.Io.Dir.path.join(arena, &.{ link_ws, "AGENTS.md" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = "global body" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "real-ws/AGENTS.md", .data = "project body" });
+    try tmp.dir.symLink(io, real_ws, "link-ws", .{ .is_directory = true });
+    try profile_paths.useFxHome(fx_home, null);
+    defer profile_paths.resetFxHomeForTest();
+
+    const ProbeFilter = struct {
+        deny_path: ?[]const u8 = null,
+        calls: usize = 0,
+        saw_link_project: bool = false,
+        fn allow(raw: *anyopaque, path: []const u8, reason: context_contract.InstructionLoadReason, stamp: u64) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.calls += 1;
+            if (reason != .session_start or stamp == 0) return false;
+            if (std.mem.endsWith(u8, path, "link-ws/AGENTS.md")) self.saw_link_project = true;
+            if (self.deny_path) |d| return !std.mem.eql(u8, path, d);
+            return true;
+        }
+        fn filter(self: *@This()) context_contract.InstructionFilter {
+            return .{ .context = self, .allow = allow };
+        }
+    };
+
+    const big = try alloc.alloc(u8, 32 * 1024 + 1);
+    defer alloc.free(big);
+    @memset(big, 'z');
+
+    // Hook denies normal project AGENTS.md.
+    var pf: ProbeFilter = .{ .deny_path = real_agents };
+    const r1 = try loadReviewInstructions(arena, real_ws, true, 32 * 1024, null, pf.filter());
+    try std.testing.expectEqualStrings("global body", r1.global.?);
+    try std.testing.expect(r1.project == null and !r1.incomplete and pf.calls == 2);
+
+    // Hook denies oversized project AGENTS.md -> project null, incomplete stays false.
+    try tmp.dir.writeFile(io, .{ .sub_path = "real-ws/AGENTS.md", .data = big });
+    pf = .{ .deny_path = real_agents };
+    const r2 = try loadReviewInstructions(arena, real_ws, true, 32 * 1024, null, pf.filter());
+    try std.testing.expectEqualStrings("global body", r2.global.?);
+    try std.testing.expect(r2.project == null and !r2.incomplete);
+
+    // Hook allows oversized project AGENTS.md -> project null, incomplete becomes true.
+    pf = .{};
+    const r3 = try loadReviewInstructions(arena, real_ws, true, 32 * 1024, null, pf.filter());
+    try std.testing.expectEqualStrings("global body", r3.global.?);
+    try std.testing.expect(r3.project == null and r3.incomplete);
+
+    // Hook denies normal and oversized global AGENTS.md -> global null, incomplete stays false.
+    try tmp.dir.writeFile(io, .{ .sub_path = "real-ws/AGENTS.md", .data = "project body" });
+    pf = .{ .deny_path = global_agents };
+    const r4 = try loadReviewInstructions(arena, real_ws, true, 32 * 1024, null, pf.filter());
+    try std.testing.expect(r4.global == null and !r4.incomplete);
+    try std.testing.expectEqualStrings("project body", r4.project.?);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = big });
+    pf = .{ .deny_path = global_agents };
+    const r5 = try loadReviewInstructions(arena, real_ws, true, 32 * 1024, null, pf.filter());
+    try std.testing.expect(r5.global == null and !r5.incomplete);
+    try std.testing.expectEqualStrings("project body", r5.project.?);
+
+    // Read-rule deny on canonical workspace path skips the hook completely.
+    var deny_rules = [_]types.PermissionRule{.{ .permission = @constCast("read"), .pattern = @constCast(real_agents), .action = .deny }};
+    const rr: permissions.InstructionReadRules = .{ .mode = .auto, .rules = .{ .rules = &deny_rules }, .workspace_root = link_ws, .canonical_workspace_root = real_ws };
+    pf = .{ .deny_path = link_agents };
+    const r6 = try loadReviewInstructions(arena, link_ws, true, 32 * 1024, rr.policy(), pf.filter());
+    try std.testing.expect(r6.project == null and !pf.saw_link_project);
 }

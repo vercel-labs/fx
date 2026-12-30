@@ -96,66 +96,23 @@ fn canonicalPathTrimmed(arena: Allocator, raw: []const u8) Allocator.Error![]con
     const p = if (comptime host_target.is_wasm or build_options.libfx) raw else io_mod.realpathAlloc(arena, raw) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else io_mod.onDiskPathAlloc(arena, raw) catch |e2| if (e2 == error.OutOfMemory) return error.OutOfMemory else raw;
     return if (std.mem.trimEnd(u8, p, "/").len == 0 and raw.len > 0 and raw[0] == '/') "/" else std.mem.trimEnd(u8, p, "/");
 }
-fn isWorkspaceTrusted(arena: Allocator, home: []const u8, ws: []const u8) Allocator.Error!bool {
-    if ((comptime host_target.is_wasm or build_options.libfx) or ws.len == 0 or (home.len == 0 and !profile_paths.fxHomeActive())) return false;
+pub fn isWorkspaceTrusted(arena: Allocator, home: []const u8, ws: []const u8) Allocator.Error!bool {
+    const eff_home = if (home.len > 0) home else profile_paths.fxHomeParent() orelse "";
+    if ((comptime host_target.is_wasm or build_options.libfx) or ws.len == 0 or (eff_home.len == 0 and !profile_paths.fxHomeActive())) return false;
     const cw = try canonicalPathTrimmed(arena, ws);
     if ((try @import("../hooks_host/hooks_host.zig").trust.resolvedFolderRefusal(arena, cw)) != null) return false;
-    const tp = try @import("../hooks_host/hooks_host.zig").trust.path(arena, home);
+    const tp = try @import("../hooks_host/hooks_host.zig").trust.path(arena, eff_home);
     if (io_mod.openExistingReadOnlyRegularFileWithStat(std.Io.Dir.cwd(), tp, .no_follow)) |tf| tf.file.close(io_mod.getIo()) else |e| if (e != error.FileNotFound) return false;
     const store = @import("../hooks_host/hooks_host.zig").trust.load(arena, tp) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false;
     if (store.isFolderTrusted(ws) or store.isFolderTrusted(cw)) return true;
     for (store.folders.items) |f| if (std.mem.eql(u8, try canonicalPathTrimmed(arena, f), cw)) return true;
-    for ([2][]const u8{ ws, cw }, 0..) |r, idx| if (idx == 0 or !std.mem.eql(u8, r, ws)) if ((@import("../config/config_runtime.zig").loadProjectMcpChoicesFromHome(arena, home, r) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false).choices.enable_all) return true;
+    for ([2][]const u8{ ws, cw }, 0..) |r, idx| if (idx == 0 or !std.mem.eql(u8, r, ws)) if ((@import("../config/config_runtime.zig").loadProjectMcpChoicesFromHome(arena, eff_home, r) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false).choices.enable_all) return true;
     return false;
 }
-fn agentsPathAllowed(arena: Allocator, rules: types.PermissionRuleSet, ws: []const u8, ws_canon: []const u8, cand: []const u8) Allocator.Error!bool {
-    for ([2][]const u8{ ws, ws_canon }, 0..) |root, idx| {
-        if (idx == 1 and std.mem.eql(u8, root, ws)) continue;
-        const rr: permissions.InstructionReadRules = .{ .mode = .auto, .rules = rules, .workspace_root = root };
-        const pol = rr.policy();
-        if (!pol.allows(pol.context, cand)) return false;
-    }
-    if (ws.len > 0 and pathing.pathInside(ws, cand)) {
-        const rel = permissions.ruleDecisionFor(arena, rules, ws, "read_file", cand, .path_existing) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false;
-        if (rel == .none) {
-            const abs_rr: permissions.InstructionReadRules = .{ .mode = .auto, .rules = rules, .workspace_root = "" };
-            const abs_pol = abs_rr.policy();
-            if (!abs_pol.allows(abs_pol.context, cand)) return false;
-        }
-    }
-    return true;
-}
-fn loadAgentsMd(arena: Allocator, ws: []const u8, rules: types.PermissionRuleSet) Allocator.Error!struct { global: ?[]u8 = null, project: ?[]u8 = null, incomplete: bool = false } {
-    if (comptime host_target.is_wasm or build_options.libfx) return .{};
-    const home = io_mod.homeDir() orelse profile_paths.fxHomeParent() orelse "";
-    const ws_canon = if (ws.len > 0) try canonicalPathTrimmed(arena, ws) else ws;
-    var st: struct { out: [2]?[]u8 = .{ null, null }, incomplete: bool = false, gcanon: ?[]const u8 = null } = .{};
-    for ([2]?[]const u8{ try profile_paths.activeRoot(arena, if (home.len > 0) home else null), if (ws.len > 0 and try isWorkspaceTrusted(arena, home, ws)) ws else null }, 0..) |mr, i| if (mr) |r| {
-        const p = try std.Io.Dir.path.join(arena, &.{ r, "AGENTS.md" });
-        if (!std.Io.Dir.path.isAbsolute(p) or !try agentsPathAllowed(arena, rules, ws, ws_canon, p)) continue;
-        const r_real = io_mod.realpathAlloc(arena, r) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else continue;
-        const pc = try std.Io.Dir.path.join(arena, &.{ r_real, "AGENTS.md" });
-        if (!std.mem.eql(u8, pc, p) and !try agentsPathAllowed(arena, rules, ws, ws_canon, pc)) continue;
-        const link = pathing.symlinkTargetAbsolute(arena, p) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else continue;
-        if (link) |lt| {
-            _ = try agentsPathAllowed(arena, rules, ws, ws_canon, lt);
-            continue;
-        }
-        const rp = io_mod.realpathAlloc(arena, p) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else continue;
-        if (!std.mem.eql(u8, rp, p) and !std.mem.eql(u8, rp, pc) and !try agentsPathAllowed(arena, rules, ws, ws_canon, rp)) continue;
-        if (i == 0) st.gcanon = rp else if (st.gcanon != null and std.mem.eql(u8, st.gcanon.?, rp)) continue;
-        var dir = io_mod.openDirAbsoluteNoFollow(r_real, .{}) catch continue;
-        defer dir.close(io_mod.getIo());
-        var f = io_mod.openExistingReadOnlyRegularFileWithStat(dir, "AGENTS.md", .no_follow) catch continue;
-        defer f.file.close(io_mod.getIo());
-        if (io_mod.readFileToEnd(arena, &f.file, 32 * 1024 + 1)) |data| st.out[i] = data else |e| if (e == error.OutOfMemory) return error.OutOfMemory else st.incomplete = st.incomplete or e == error.StreamTooLong;
-    };
-    return .{ .global = st.out[0], .project = st.out[1], .incomplete = st.incomplete };
-}
-fn agentsForbid(input: Input, arena: Allocator, tool: []const u8, cmd: []const u8, targets: []const []const u8, inst: bool) Allocator.Error!bool {
+fn agentsForbid(input: Input, tool: []const u8, cmd: []const u8, targets: []const []const u8, inst: bool) bool {
     if ((comptime host_target.is_wasm or build_options.libfx) or (inst and (if (registeredTool(input, tool)) |r| r.executor_kind == .read_file else false))) return false;
-    const a = try loadAgentsMd(arena, input.workspace_root, input.permission_rules);
-    return a.incomplete or auto_review.prohibitionMatchesAction(a.global, a.project, tool, cmd, targets);
+    const turn = input.permission_review_turn orelse return false;
+    return turn.agents_md_incomplete or auto_review.prohibitionMatchesAction(turn.global_agents_md, turn.project_agents_md, tool, cmd, targets);
 }
 const ControlTarget = struct { control: file_mutation_contract.ControlFile, resolved: []const u8 };
 fn controlTargetForPath(arena: Allocator, ws: []const u8, base_dir: []const u8, raw: []const u8, expand: bool) Allocator.Error!?ControlTarget {
@@ -1957,10 +1914,6 @@ fn automaticReviewOutcome(
     if (request.action == .command) request.action.command.git_config_warning = git_config_warning;
     request.attempt_log = &attempt_log;
     if (auto_review.active() and review_turn.prefetched_review == null) {
-        const agents = try loadAgentsMd(arena, request.review_turn.workspace_root, input.permission_rules);
-        request.review_turn.global_agents_md = agents.global;
-        request.review_turn.project_agents_md = agents.project;
-        request.review_turn.agents_md_incomplete = agents.incomplete;
         request.review_payload = (try auto_review.buildPayloadForRequest(arena, request, review_turn.current_turn_untrusted_messages, input.auto_classifier.provider_input.cancel_flag)) orelse if (input.auto_classifier.override_fn == null) {
             debug_trace.logf("permission", "event=auto_review_compose_result result=evidence_incomplete outcome=evidence_incomplete target_call_id={s}", .{call.id});
             return .{ .decision = .deny, .denial_reason = .review_evidence_incomplete, .display_output = if (request.action == .file_mutation) request.ctrl_target else null, .review_explanation = try oversizedWriteFileDiffExplanation(arena, call, if (reviewable_file) |r| r.authorization else null, input.auto_classifier.provider_input.cancel_flag) };
@@ -2295,7 +2248,7 @@ fn resolveFileMutationPreflightAdmission(
     return switch (preflight) {
         .tool_failure => |reason| .{ .resolved = .{ .tool_failure = reason } },
         .policy_denied => .{ .resolved = .{ .decision = .policy_denied } },
-        .allowed => |authorization| if ((comptime !host_target.is_wasm and !build_options.libfx) and permission_mode == .auto and try agentsForbid(input, arena, call.name, "", &.{ authorization.policy_targets.canonical_target_path, authorization.input.path() }, false)) blk: {
+        .allowed => |authorization| if ((comptime !host_target.is_wasm and !build_options.libfx) and permission_mode == .auto and agentsForbid(input, call.name, "", &.{ authorization.policy_targets.canonical_target_path, authorization.input.path() }, false)) blk: {
             var auth = authorization;
             auth.approval_intent = auth.approval_intent orelse .mutation;
             if (comptime builtin_tools_built) if (auth.prepared == null) switch (try file_mutation.prepareResolvedTarget(arena, call, auth.input, auth.policy_targets, auth.edit_failure_detail)) {
@@ -2325,7 +2278,7 @@ fn resolveFileMutationPreflightAdmission(
             if (hookPermissionOf(input) == .ask) break :blk .{ .prompt = .{
                 .authorization = authorization,
             } };
-            const file_forbid = permission_mode == .auto and try agentsForbid(input, arena, call.name, "", &.{ authorization.policy_targets.canonical_target_path, authorization.input.path() }, false);
+            const file_forbid = permission_mode == .auto and agentsForbid(input, call.name, "", &.{ authorization.policy_targets.canonical_target_path, authorization.input.path() }, false);
             // A hook approval replaces the review and the prompt, but not a configured ask rule.
             // Execution refuses an unprepared change that needs a prompt, so that case keeps the normal path.
             if (!file_forbid and (permission_mode != .auto or authorization.control_file == .none) and hookPermissionOf(input) == .allow and
@@ -2580,6 +2533,10 @@ pub fn instructionReadAllowed(
     // judge, and its unregistered-tool answer would approve the read.
     const read_tool = registeredTool(input, "read_file") orelse return false;
     if (read_tool.executor_kind != .read_file) return false;
+    const ws_canon = if (input.workspace_root.len > 0) try canonicalPathTrimmed(arena, input.workspace_root) else input.workspace_root;
+    const rr: permissions.InstructionReadRules = .{ .mode = permission_mode, .rules = input.permission_rules, .workspace_root = input.workspace_root, .canonical_workspace_root = ws_canon };
+    const pol = rr.policy();
+    if (!pol.allows(pol.context, path)) return false;
     var unattended = input;
     unattended.permission_prompter = null;
     unattended.permission_review_turn = null;
@@ -3060,7 +3017,7 @@ noinline fn requestPermissionOutcomeResolvedInner(input: Input, arena: Allocator
     const forbid_match = (comptime !host_target.is_wasm and !build_options.libfx) and permission_mode == .auto and (ctrl_shell != null or blk: {
         const tp = try arena.alloc([]const u8, policy_targets.len);
         for (policy_targets, tp) |t, *s| s.* = t.path;
-        break :blk try agentsForbid(input, arena, call.name, if (builtin_tools_built and command_call) if (runCommandContext(input, arena, call) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else null) |c| c.command else "" else "", tp, input.judge_missing_path);
+        break :blk agentsForbid(input, call.name, if (builtin_tools_built and command_call) if (runCommandContext(input, arena, call) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else null) |c| c.command else "" else "", tp, input.judge_missing_path);
     });
     if (input.session_permission_state) |state| {
         // Deny wins before any allow: for a monitor
@@ -20993,7 +20950,7 @@ test "ask-safe-labels: monitor and vision permission labels stay terminal-safe a
     }
 }
 
-test "auto_review isWorkspaceTrusted and loadAgentsMd handle trust stores and symlinks" {
+test "auto_review isWorkspaceTrusted handles trust stores and permissions" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -21001,19 +20958,12 @@ test "auto_review isWorkspaceTrusted and loadAgentsMd handle trust stores and sy
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     const io = io_mod.getIo();
-    for ([_][]const u8{ "home/.fx", "ws_hooks", "ws_mcp", "ws_untrusted", "ws_sym" }) |d| try tmp.dir.createDirPath(io, d);
+    for ([_][]const u8{ "home/.fx", "ws_hooks", "ws_mcp", "ws_untrusted" }) |d| try tmp.dir.createDirPath(io, d);
     const home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home");
     const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, "home/.fx");
     const ws_hooks = try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws_hooks");
     const ws_mcp = try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws_mcp");
     const ws_untrusted = try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws_untrusted");
-    const ws_sym = try io_mod.dirRealpathAlloc(arena, tmp.dir, "ws_sym");
-    for ([_][2][]const u8{
-        .{ "home/.fx/AGENTS.md", "global rule" },  .{ "ws_hooks/AGENTS.md", "hooks rule" },
-        .{ "ws_mcp/AGENTS.md", "mcp rule" },       .{ "ws_untrusted/AGENTS.md", "untrusted rule" },
-        .{ "ws_sym/target.md", "symlink target" },
-    }) |f| try tmp.dir.writeFile(io, .{ .sub_path = f[0], .data = f[1] });
-    try tmp.dir.symLink(io, "target.md", "ws_sym/AGENTS.md", .{ .is_directory = false });
     try profile_paths.useFxHome(fx_home, null);
     defer profile_paths.resetFxHomeForTest();
     const hooks_host = @import("../hooks_host/hooks_host.zig");
@@ -21021,113 +20971,15 @@ test "auto_review isWorkspaceTrusted and loadAgentsMd handle trust stores and sy
     var store: hooks_host.trust.Store = .{};
     defer store.deinit(alloc);
     _ = try store.trustFolder(alloc, ws_hooks);
-    _ = try store.trustFolder(alloc, ws_sym);
     try hooks_host.trust.save(alloc, trust_path, &store);
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = try arena.print("{{\"workspaces\":{{\"{s}\":{{\"enableAllProjectMcpServers\":true}}}}}}", .{ws_mcp}) });
-    for ([_]struct { ws: []const u8, trusted: bool, project: ?[]const u8 }{
-        .{ .ws = ws_hooks, .trusted = true, .project = "hooks rule" },
-        .{ .ws = ws_mcp, .trusted = true, .project = "mcp rule" },
-        .{ .ws = ws_untrusted, .trusted = false, .project = null },
-        .{ .ws = ws_sym, .trusted = true, .project = null },
-    }) |c| {
-        try std.testing.expectEqual(c.trusted, try isWorkspaceTrusted(arena, home, c.ws));
-        const loaded = try loadAgentsMd(arena, c.ws, .{});
-        try std.testing.expectEqualStrings("global rule", loaded.global.?);
-        if (c.project) |want| try std.testing.expectEqualStrings(want, loaded.project.?) else try std.testing.expect(loaded.project == null);
-    }
+    try std.testing.expect(try isWorkspaceTrusted(arena, home, ws_hooks));
+    try std.testing.expect(try isWorkspaceTrusted(arena, "", ws_hooks));
+    try std.testing.expect(try isWorkspaceTrusted(arena, home, ws_mcp));
+    try std.testing.expect(!try isWorkspaceTrusted(arena, home, ws_untrusted));
     try std.Io.Dir.cwd().setFilePermissions(io, trust_path, std.Io.File.Permissions.fromMode(0o666), .{});
     try std.testing.expect(!try isWorkspaceTrusted(arena, home, ws_hooks));
     try std.testing.expect(!try isWorkspaceTrusted(arena, home, ws_mcp));
-    try std.testing.expect((try loadAgentsMd(arena, ws_mcp, .{})).project == null);
-    // Oversized AGENTS.md (> 32 KiB) marks incomplete instead of returning null silently.
-    const big = try alloc.alloc(u8, 32 * 1024 + 1);
-    defer alloc.free(big);
-    @memset(big, 'a');
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = big });
-    const loaded_big = try loadAgentsMd(arena, ws_untrusted, .{});
-    try std.testing.expect(loaded_big.global == null and loaded_big.incomplete);
-}
-
-test "loadAgentsMd respects read_file deny and ask rules" {
-    const alloc = std.testing.allocator;
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const io = io_mod.getIo();
-    for ([_][]const u8{ "home/.fx", "real-ws", "sym-ws", "dangle-ws" }) |d| try tmp.dir.createDirPath(io, d);
-    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
-    const home = try std.Io.Dir.path.join(arena, &.{ root, "home" });
-    const fx_home = try std.Io.Dir.path.join(arena, &.{ home, ".fx" });
-    const real_ws = try std.Io.Dir.path.join(arena, &.{ root, "real-ws" });
-    const link_ws = try std.Io.Dir.path.join(arena, &.{ root, "link-ws" });
-    const sym_ws = try std.Io.Dir.path.join(arena, &.{ root, "sym-ws" });
-    const dangle_ws = try std.Io.Dir.path.join(arena, &.{ root, "dangle-ws" });
-    const global_agents = try std.Io.Dir.path.join(arena, &.{ fx_home, "AGENTS.md" });
-    const global_glob = try std.Io.Dir.path.join(arena, &.{ fx_home, "**" });
-    const real_agents = try std.Io.Dir.path.join(arena, &.{ real_ws, "AGENTS.md" });
-    const link_agents = try std.Io.Dir.path.join(arena, &.{ link_ws, "AGENTS.md" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = "global body" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "real-ws/AGENTS.md", .data = "project body" });
-    try tmp.dir.writeFile(io, .{ .sub_path = "sym-ws/target.md", .data = "target body" });
-    try tmp.dir.symLink(io, real_ws, "link-ws", .{ .is_directory = true });
-    try tmp.dir.symLink(io, "target.md", "sym-ws/AGENTS.md", .{ .is_directory = false });
-    try tmp.dir.symLink(io, "missing.md", "dangle-ws/AGENTS.md", .{ .is_directory = false });
-    try profile_paths.useFxHome(fx_home, null);
-    defer profile_paths.resetFxHomeForTest();
-    const hooks_host = @import("../hooks_host/hooks_host.zig");
-    const trust_path = try hooks_host.trust.path(arena, home);
-    var store: hooks_host.trust.Store = .{};
-    defer store.deinit(alloc);
-    for ([_][]const u8{ real_ws, link_ws, sym_ws, dangle_ws }) |w| _ = try store.trustFolder(alloc, w);
-    try hooks_host.trust.save(alloc, trust_path, &store);
-
-    const mk = struct {
-        fn rule(perm: []const u8, pat: []const u8, act: types.PermissionAction) types.PermissionRule {
-            return .{ .permission = @constCast(perm), .pattern = @constCast(pat), .action = act };
-        }
-    }.rule;
-
-    const Case = struct { ws: []const u8, rules: []const types.PermissionRule, want_global: ?[]const u8, want_project: ?[]const u8 };
-    const cases = [_]Case{
-        .{ .ws = real_ws, .rules = &.{}, .want_global = "global body", .want_project = "project body" },
-        .{ .ws = real_ws, .rules = &.{ mk("read", global_agents, .allow), mk("read", "AGENTS.md", .allow) }, .want_global = "global body", .want_project = "project body" },
-        .{ .ws = real_ws, .rules = &.{mk("read", global_agents, .deny)}, .want_global = null, .want_project = "project body" },
-        .{ .ws = real_ws, .rules = &.{mk("read", global_agents, .ask)}, .want_global = null, .want_project = "project body" },
-        .{ .ws = real_ws, .rules = &.{mk("read", global_glob, .deny)}, .want_global = null, .want_project = "project body" },
-        .{ .ws = real_ws, .rules = &.{mk("read", "AGENTS.md", .deny)}, .want_global = "global body", .want_project = null },
-        .{ .ws = real_ws, .rules = &.{mk("read", "AGENTS.md", .ask)}, .want_global = "global body", .want_project = null },
-        .{ .ws = real_ws, .rules = &.{mk("read", real_agents, .deny)}, .want_global = "global body", .want_project = null },
-        .{ .ws = real_ws, .rules = &.{mk("read", real_agents, .ask)}, .want_global = "global body", .want_project = null },
-        .{ .ws = real_ws, .rules = &.{mk("read", "**/AGENTS.md", .deny)}, .want_global = null, .want_project = null },
-        .{ .ws = real_ws, .rules = &.{mk("read_file", "*", .deny)}, .want_global = null, .want_project = null },
-        .{ .ws = real_ws, .rules = &.{ mk("read", "*", .deny), mk("read", "AGENTS.md", .allow) }, .want_global = null, .want_project = "project body" },
-        .{ .ws = link_ws, .rules = &.{}, .want_global = "global body", .want_project = "project body" },
-        .{ .ws = link_ws, .rules = &.{mk("read", real_agents, .deny)}, .want_global = "global body", .want_project = null },
-        .{ .ws = link_ws, .rules = &.{mk("read", real_agents, .ask)}, .want_global = "global body", .want_project = null },
-        .{ .ws = link_ws, .rules = &.{mk("read", link_agents, .deny)}, .want_global = "global body", .want_project = null },
-        .{ .ws = link_ws, .rules = &.{mk("read", "AGENTS.md", .deny)}, .want_global = "global body", .want_project = null },
-        .{ .ws = sym_ws, .rules = &.{mk("read", "target.md", .deny)}, .want_global = "global body", .want_project = null },
-        .{ .ws = sym_ws, .rules = &.{}, .want_global = "global body", .want_project = null },
-        .{ .ws = dangle_ws, .rules = &.{mk("read", "missing.md", .deny)}, .want_global = "global body", .want_project = null },
-        .{ .ws = dangle_ws, .rules = &.{}, .want_global = "global body", .want_project = null },
-    };
-    for (cases) |c| {
-        const got = try loadAgentsMd(arena, c.ws, .{ .rules = @constCast(c.rules) });
-        try std.testing.expect(!got.incomplete);
-        if (c.want_global) |w| try std.testing.expectEqualStrings(w, got.global.?) else try std.testing.expect(got.global == null);
-        if (c.want_project) |w| try std.testing.expectEqualStrings(w, got.project.?) else try std.testing.expect(got.project == null);
-    }
-
-    // Denied oversized file is skipped before reading, keeping incomplete false.
-    const big = try alloc.alloc(u8, 32 * 1024 + 1);
-    defer alloc.free(big);
-    @memset(big, 'b');
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = big });
-    const denied_big = try loadAgentsMd(arena, real_ws, .{ .rules = @constCast(&[_]types.PermissionRule{mk("read", global_agents, .deny)}) });
-    try std.testing.expect(denied_big.global == null and !denied_big.incomplete);
-    try std.testing.expectEqualStrings("project body", denied_big.project.?);
 }
 
 test "auto_review instructionReadAllowed vs spoofed call_id and ask rule vs AGENTS.md" {
@@ -21146,7 +20998,7 @@ test "auto_review instructionReadAllowed vs spoofed call_id and ask rule vs AGEN
     input.workspace_root = fx.workspace;
     input.tool_registry = .{ .tools = &.{ test_builtin_tools.read_file, test_builtin_tools.shell } };
     try fx.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "workspace/note.txt", .data = "hi" });
-    try fx.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/AGENTS.md", .data = "never read note.txt\nnever run echo\n" });
+    input.permission_review_turn.?.global_agents_md = "never read note.txt\nnever run echo\n";
     const note_path = try std.Io.Dir.path.join(arena, &.{ fx.workspace, "note.txt" });
     try std.testing.expect(try instructionReadAllowed(input, arena, note_path, .auto, &.{}));
     try std.testing.expectEqual(@as(usize, 0), fake.calls);
@@ -21167,7 +21019,7 @@ test "auto_review instructionReadAllowed vs spoofed call_id and ask rule vs AGEN
     try std.testing.expectEqual(@as(usize, 2), fake.calls);
 
     input.permission_rules = .{};
-    try fx.tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "home/.fx/AGENTS.md", .data = "always ask before you push\n" });
+    input.permission_review_turn.?.global_agents_md = "always ask before you push\n";
     _ = try requestPermissionOutcome(input, arena, push, .auto, &.{});
     try std.testing.expectEqual(@as(usize, 1), person.calls);
     try std.testing.expectEqual(@as(usize, 3), fake.calls);
@@ -21442,15 +21294,11 @@ test "auto_review shellControlTarget allows cat, routes python script & symlink 
             return error.UnexpectedProviderCall;
         }
     };
-    const big_agents = try alloc.alloc(u8, 32 * 1024 + 1);
-    defer alloc.free(big_agents);
-    @memset(big_agents, 'r');
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = big_agents });
     var inp_big = input;
     inp_big.auto_classifier = .{ .provider = .{ .review_fn = NoCall.run } };
     const c_big = ToolCall{ .id = "tr-big-ag", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"profile\":\"clean\"}" };
     const w_big = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &.{c_big} }};
-    inp_big.permission_review_turn = .{ .model = "m", .pending_assistant = w_big[0], .target_call_id = "tr-big-ag", .origin = .root, .workspace_root = fx.workspace, .current_turn_untrusted_messages = &w_big };
+    inp_big.permission_review_turn = .{ .model = "m", .pending_assistant = w_big[0], .target_call_id = "tr-big-ag", .origin = .root, .workspace_root = fx.workspace, .current_turn_untrusted_messages = &w_big, .agents_md_incomplete = true };
     const big_out = try requestPermissionOutcome(inp_big, arena, c_big, .auto, &.{});
     try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .review_evidence_incomplete), big_out.denial_reason);
     debug_trace.shutdown();
@@ -21495,21 +21343,19 @@ test "auto_review holds escaped or output-flag control-file commands and honors 
         try std.testing.expectEqual(@as(?types.ToolPermissionDenialReason, .review_caution), out.denial_reason);
     }
     fake.decision = .clear;
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = "never run ls\nnever run npm test\n" });
     const c_ls = ToolCall{ .id = "r-ls", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"ls\",\"profile\":\"clean\"}" };
     const w_ls = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &.{c_ls} }};
-    input.permission_review_turn = .{ .model = "m", .pending_assistant = w_ls[0], .target_call_id = "r-ls", .origin = .root, .workspace_root = fx.workspace, .current_turn_untrusted_messages = &w_ls };
+    input.permission_review_turn = .{ .model = "m", .pending_assistant = w_ls[0], .target_call_id = "r-ls", .origin = .root, .workspace_root = fx.workspace, .current_turn_untrusted_messages = &w_ls, .global_agents_md = "never run ls\nnever run npm test\n" };
     const before = fake.calls;
     _ = try requestPermissionOutcome(input, arena, c_ls, .auto, &.{});
     try std.testing.expectEqual(before + 1, fake.calls);
     const c_npm = ToolCall{ .id = "r-npm", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"npm test\",\"profile\":\"clean\"}" };
     const w_npm = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &.{c_npm} }};
-    input.permission_review_turn = .{ .model = "m", .pending_assistant = w_npm[0], .target_call_id = "r-npm", .origin = .root, .workspace_root = fx.workspace, .current_turn_untrusted_messages = &w_npm };
+    input.permission_review_turn = .{ .model = "m", .pending_assistant = w_npm[0], .target_call_id = "r-npm", .origin = .root, .workspace_root = fx.workspace, .current_turn_untrusted_messages = &w_npm, .global_agents_md = "never run ls\nnever run npm test\n" };
     _ = try requestPermissionOutcome(input, arena, c_npm, .auto, &.{});
     try std.testing.expectEqual(before + 2, fake.calls);
 
     // git commands outside hardened direct_only (git_scan.dirs.len > 0) go to reviewer, not reversible_direct.
-    try fx.tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = "" });
     const c_git = ToolCall{ .id = "r-git", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"git checkout main\",\"profile\":\"clean\"}" };
     const w_git = [_]types.ChatMessage{.{ .role = .assistant, .tool_calls = &.{c_git} }};
     input.permission_review_turn = .{ .model = "m", .pending_assistant = w_git[0], .target_call_id = "r-git", .origin = .root, .workspace_root = fx.workspace, .current_turn_untrusted_messages = &w_git };

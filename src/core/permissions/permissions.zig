@@ -1063,14 +1063,18 @@ pub const InstructionReadRules = struct {
     mode: PermissionMode,
     rules: types.PermissionRuleSet,
     workspace_root: []const u8,
+    canonical_workspace_root: []const u8 = "",
 
     fn allowsPath(self: *const InstructionReadRules, path: []const u8) bool {
         if (self.mode == .yolo) return true;
         if (rulesHideTool(self.rules, "read_file")) return false;
-        return switch (fileTargetRuleDecision(self.rules, self.workspace_root, "read_file", path)) {
-            .allow, .none => true,
-            .deny, .ask => false,
+        const primary = fileTargetRuleDecision(self.rules, self.workspace_root, "read_file", path);
+        if (primary == .deny or primary == .ask) return false;
+        for ([2]?[]const u8{ if (self.canonical_workspace_root.len > 0 and !std.mem.eql(u8, self.canonical_workspace_root, self.workspace_root)) self.canonical_workspace_root else null, if (primary == .none and self.workspace_root.len > 0 and pathing.pathInside(self.workspace_root, path)) "" else null }) |mr| if (mr) |root| {
+            const d = fileTargetRuleDecision(self.rules, root, "read_file", path);
+            if (d == .deny or d == .ask) return false;
         };
+        return true;
     }
 
     fn allows(raw: *anyopaque, path: []const u8) bool {
@@ -3839,6 +3843,19 @@ test "InstructionReadRules enforces deny, ask, tool-hide, folded paths, and full
     var hide_buf = [_]types.PermissionRule{pathRule("read_file", "*", .deny)};
     const hidden: InstructionReadRules = .{ .mode = .ask, .rules = .{ .rules = &hide_buf }, .workspace_root = "/tmp/ws" };
     try std.testing.expect(!hidden.allowsPath("/tmp/ws/AGENTS.md"));
+
+    // Absolute workspace rule and canonical workspace root match when relative lookup is .none,
+    // while an explicit relative allow overrides a wildcard deny.
+    var abs_buf = [_]types.PermissionRule{pathRule("read", "/tmp/real-ws/AGENTS.md", .deny)};
+    const abs_rules: InstructionReadRules = .{ .mode = .auto, .rules = .{ .rules = &abs_buf }, .workspace_root = "/tmp/real-ws" };
+    try std.testing.expect(!abs_rules.allowsPath("/tmp/real-ws/AGENTS.md"));
+    var rel_deny_buf = [_]types.PermissionRule{pathRule("read", "AGENTS.md", .ask)};
+    const link_rules: InstructionReadRules = .{ .mode = .auto, .rules = .{ .rules = &rel_deny_buf }, .workspace_root = "/tmp/link-ws", .canonical_workspace_root = "/tmp/real-ws" };
+    try std.testing.expect(!link_rules.allowsPath("/tmp/real-ws/AGENTS.md"));
+    var wc_buf = [_]types.PermissionRule{ pathRule("read", "*", .deny), pathRule("read", "AGENTS.md", .allow) };
+    const wc_rules: InstructionReadRules = .{ .mode = .auto, .rules = .{ .rules = &wc_buf }, .workspace_root = "/tmp/real-ws", .canonical_workspace_root = "/tmp/real-ws" };
+    try std.testing.expect(wc_rules.allowsPath("/tmp/real-ws/AGENTS.md"));
+    try std.testing.expect(!wc_rules.allowsPath("/tmp/home/.fx/AGENTS.md"));
 }
 
 const instruction_read_rules_fuzz_buffer_bytes: usize = 512;
