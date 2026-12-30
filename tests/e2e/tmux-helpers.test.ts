@@ -66,6 +66,7 @@ import {
   shellWord,
   tmuxStatus,
   turnSettled,
+  unreapedDeadPaneServerPid,
   answeredToolRun,
   processRuns,
   processRunsBy,
@@ -155,6 +156,181 @@ test("a pane's status reads tmux's answer, and a tmux error that is not a gone s
   expect(() => paneStatusFromTmux(target, { error: "directory /tmp/fx/tmux-1000 has unsafe permissions" }, recorded))
     .toThrow(`tmux could not report pane ${target}: directory /tmp/fx/tmux-1000 has unsafe permissions`);
   expect(() => paneStatusFromTmux(target, { error: "spawnSync tmux ENOENT" }, recorded)).toThrow("spawnSync tmux ENOENT");
+  // The extended 6-field format stays compatible with 3-field replies.
+  expect(paneStatusFromTmux(target, { output: "%3:1:0:::4242\n" }, recorded)).toEqual({ dead: true, status: 0 });
+  expect(paneStatusFromTmux(target, { output: "%3:1::2:1798596095:4242\n" }, () => null)).toEqual({ dead: true, status: null });
+});
+
+test("unreapedDeadPaneServerPid returns only the matching Linux isolated server PID for an unreaped dead pane", () => {
+  const selfPid = 9001;
+  const serverPid = 4242;
+  // Legacy 3-field replies and non-6-field shapes never trigger a nudge.
+  expect(unreapedDeadPaneServerPid({ output: "%3:1:\n" }, serverPid, selfPid, "linux")).toBeNull();
+  expect(unreapedDeadPaneServerPid({ output: "%3:1:0\n" }, serverPid, selfPid, "linux")).toBeNull();
+  expect(unreapedDeadPaneServerPid({ output: "%3:0:\n" }, serverPid, selfPid, "linux")).toBeNull();
+  expect(unreapedDeadPaneServerPid({ output: "%3:1:::4242\n" }, serverPid, selfPid, "linux")).toBeNull();
+  expect(unreapedDeadPaneServerPid({ output: "%3:1::::4242:extra\n" }, serverPid, selfPid, "linux")).toBeNull();
+
+  // Exact match on Linux returns serverPid; other platforms return null.
+  expect(unreapedDeadPaneServerPid({ output: "%3:1::::4242\n" }, serverPid, selfPid, "linux")).toBe(serverPid);
+  expect(unreapedDeadPaneServerPid({ output: "%3:1::::4242\n" }, serverPid, selfPid, "darwin")).toBeNull();
+  expect(unreapedDeadPaneServerPid({ output: "%3:1::::4242\n" }, serverPid, selfPid, "win32")).toBeNull();
+
+  // Live panes, reaped panes, empty pane IDs, and errors return null.
+  expect(unreapedDeadPaneServerPid({ output: "%3:0::::4242\n" }, serverPid, selfPid, "linux")).toBeNull();
+  expect(unreapedDeadPaneServerPid({ output: "%3:1:0:::4242\n" }, serverPid, selfPid, "linux")).toBeNull();
+  expect(unreapedDeadPaneServerPid({ output: "%3:1::2::4242\n" }, serverPid, selfPid, "linux")).toBeNull();
+  expect(unreapedDeadPaneServerPid({ output: "%3:1::int::4242\n" }, serverPid, selfPid, "linux")).toBeNull();
+  expect(unreapedDeadPaneServerPid({ output: "%3:1:::1798596095:4242\n" }, serverPid, selfPid, "linux")).toBeNull();
+  for (const badPaneId of ["", "3", "%"]) {
+    expect(unreapedDeadPaneServerPid({ output: `${badPaneId}:1::::4242\n` }, serverPid, selfPid, "linux")).toBeNull();
+  }
+  expect(unreapedDeadPaneServerPid({ error: "no server running on /tmp/tmux-1000/fx" }, serverPid, selfPid, "linux")).toBeNull();
+
+  // Invalid or mismatched expected/reported PIDs never return a PID.
+  for (const badExpected of [null, 0, -1, 1, selfPid, Number.NaN, 4242.5, Number.POSITIVE_INFINITY]) {
+    const raw = badExpected === null ? "4242" : String(badExpected);
+    expect(unreapedDeadPaneServerPid({ output: `%3:1::::${raw}\n` }, badExpected, selfPid, "linux")).toBeNull();
+  }
+  for (const badReported of ["0", "-1", "1", String(selfPid), "", "abc", "4242abc", "004242", "9999", "9007199254740993"]) {
+    expect(unreapedDeadPaneServerPid({ output: `%3:1::::${badReported}\n` }, serverPid, selfPid, "linux")).toBeNull();
+  }
+});
+
+test("unreapedDeadPaneServerPid fuzz matches all six invariants", () => {
+  let state = 0x243f6a88 >>> 0;
+  const next = (): number => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return (t ^ (t >>> 14)) >>> 0;
+  };
+  const pick = <T,>(items: readonly T[]): T => items[next() % items.length]!;
+  const selfPid = 5555;
+  const platforms = ["linux", "linux", "linux", "linux", "darwin", "win32"] as const;
+  const paneIds = ["%0", "%3", "%42", "%9", ""] as const;
+  const deads = ["1", "1", "1", "1", "0", ""] as const;
+  const statuses = ["", "", "", "", "0", "1"] as const;
+  const signals = ["", "", "", "", "2", "int"] as const;
+  const deadTimes = ["", "", "", "", "1798596095"] as const;
+  const expectedPids = [4242, 4242, 4242, 4242, 4242, null, 0, -1, 1, selfPid, Number.NaN] as const;
+
+  let hits = 0;
+  let misses = 0;
+  for (let i = 0; i < 300; i += 1) {
+    const platform = pick(platforms);
+    const paneId = pick(paneIds);
+    const dead = pick(deads);
+    const status = pick(statuses);
+    const signal = pick(signals);
+    const deadTime = pick(deadTimes);
+    const expectedServerPid = pick(expectedPids);
+    const rawPid = pick([
+      expectedServerPid === null ? "4242" : String(expectedServerPid),
+      "4242",
+      "4242",
+      "0",
+      "-1",
+      "1",
+      String(selfPid),
+      "",
+      "abc",
+      "7777",
+    ]);
+    const reply = { output: `${paneId}:${dead}:${status}:${signal}:${deadTime}:${rawPid}\n` };
+    const got = unreapedDeadPaneServerPid(reply, expectedServerPid, selfPid, platform);
+    const want =
+      platform === "linux" &&
+      /^%\d+$/.test(paneId) &&
+      dead === "1" &&
+      status === "" &&
+      signal === "" &&
+      deadTime === "" &&
+      expectedServerPid !== null &&
+      Number.isSafeInteger(expectedServerPid) &&
+      expectedServerPid > 1 &&
+      expectedServerPid !== selfPid &&
+      rawPid === String(expectedServerPid)
+        ? expectedServerPid
+        : null;
+    expect(got).toBe(want);
+    if (got !== null) hits += 1;
+    else misses += 1;
+  }
+  expect(hits).toBeGreaterThan(0);
+  expect(misses).toBeGreaterThan(0);
+});
+
+tmuxTest("waitForPane polling paneStatus still fails when the pane process ignores SIGINT", async () => {
+  let session: TmuxSession | undefined;
+  try {
+    session = await TmuxSession.create({
+      cmd: "/bin/sh -c \"trap '' INT; printf 'IGNORING_INT\\n'; exec sleep 30\"",
+      isolated: true,
+      remainOnExit: true,
+      startupWaitMs: 0,
+    });
+    await session.waitForText("IGNORING_INT", 5_000);
+    await session.sendKeys("C-c");
+    const active = session;
+    let error: unknown;
+    try {
+      await active.waitForPane((pane) => {
+        active.paneStatus();
+        return pane.includes("Pane is dead");
+      }, 600);
+    } catch (err) {
+      error = err;
+    }
+    expect(error).toBeInstanceOf(Error);
+    const message = (error as Error).message;
+    expect(message).toContain("Timed out waiting for pane predicate");
+    expect(message).toContain("IGNORING_INT");
+    expect(active.paneStatus().dead).toBe(false);
+  } finally {
+    await session?.kill();
+  }
+});
+
+tmuxTest("waitForPane preserves the last captured pane after kill", async () => {
+  let session: TmuxSession | undefined;
+  let killPromise: Promise<void> | undefined;
+  try {
+    session = await TmuxSession.create({
+      cmd: "/bin/sh -c \"printf 'KEEP_LAST_PANE\\n'; exec sleep 30\"",
+      isolated: true,
+      startupWaitMs: 0,
+    });
+    await session.waitForText("KEEP_LAST_PANE", 5_000);
+    const active = session;
+    let triggered = false;
+    let killed = false;
+    let postKillEmptyPolls = 0;
+    let error: unknown;
+    try {
+      await active.waitForPane((pane) => {
+        if (!triggered && pane.includes("KEEP_LAST_PANE")) {
+          triggered = true;
+          killPromise = active.kill().finally(() => {
+            killed = true;
+          });
+        } else if (killed && pane === "") {
+          postKillEmptyPolls += 1;
+        }
+        return false;
+      }, 1_000);
+    } catch (err) {
+      error = err;
+    }
+    await killPromise;
+    expect(triggered).toBe(true);
+    expect(postKillEmptyPolls).toBeGreaterThan(0);
+    expect(error).toBeInstanceOf(Error);
+    expect((error as Error).message).toContain("KEEP_LAST_PANE");
+  } finally {
+    await killPromise;
+    await session?.kill();
+  }
 });
 
 tmuxTest("a session that ended while its server still runs reads as dead with its exit status", async () => {
