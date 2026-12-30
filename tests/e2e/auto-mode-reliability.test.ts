@@ -5384,3 +5384,298 @@ describe("auto mode shell admission", () => {
     TIMEOUT * 4,
   );
 });
+
+describe("auto mode unavailable monitor", () => {
+  const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
+  const MONITOR_UNAVAILABLE =
+    "monitor is not available here: only terminal UI instances run monitors.";
+  let cachedDevBuild: boolean | null = null;
+
+  async function isDevBuild(root: IsolatedRoot): Promise<boolean> {
+    if (cachedDevBuild === null) {
+      const version = await runFx(["--version"], {
+        bin: BIN,
+        cwd: root.workspace,
+        env: {
+          HOME: root.home,
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+        },
+        timeoutMs: TIMEOUT,
+      });
+      expect(version.code, version.stderr).toBe(0);
+      cachedDevBuild = version.stdout.includes("(dev)");
+    }
+    return cachedDevBuild;
+  }
+
+  type MonitorSpec = {
+    id: string;
+    viaToolbox: boolean;
+    args: Record<string, unknown>;
+  };
+
+  function toToolCallEvent(spec: MonitorSpec) {
+    return spec.viaToolbox
+      ? {
+          type: "tool-call",
+          toolCallId: spec.id,
+          toolName: "toolbox",
+          input: { run: "monitor", arguments: spec.args },
+        }
+      : {
+          type: "tool-call",
+          toolCallId: spec.id,
+          toolName: "monitor",
+          input: spec.args,
+        };
+  }
+
+  function allToolResults(body: string): Map<string, { type: unknown; text: string }> {
+    const request = JSON.parse(body) as {
+      prompt?: Array<{ content?: Array<Record<string, unknown>> }>;
+    };
+    const found = new Map<string, { type: unknown; text: string }>();
+    for (const message of request.prompt ?? []) {
+      for (const part of message.content ?? []) {
+        if (part.type !== "tool-result" || typeof part.toolCallId !== "string") continue;
+        const output = (part.output ?? {}) as Record<string, unknown>;
+        const raw = output.type === "execution-denied" ? output.reason : output.value;
+        found.set(part.toolCallId, {
+          type: output.type,
+          text: typeof raw === "string" ? raw : JSON.stringify(output),
+        });
+      }
+    }
+    return found;
+  }
+
+  async function runMonitorBatch(label: string, specs: readonly MonitorSpec[]) {
+    const root = createIsolatedRoot();
+    const dev = await isDevBuild(root);
+    const tracePath = join(root.root, `${label}.trace.log`);
+    let turn = 0;
+    const gateway = startDynamicFakeGateway(
+      () => {
+        turn += 1;
+        if (turn === 1) {
+          return fakeGatewaySse([
+            ...specs.map(toToolCallEvent),
+            {
+              type: "finish",
+              finishReason: { unified: "tool-calls", raw: "tool-calls" },
+            },
+          ]);
+        }
+        return fakeGatewayFinalText("done");
+      },
+      {
+        classifierResponses: specs.map((_, i) =>
+          fakeGatewayPermissionDecision("clear", `mon_rev_${i}`, "test clear"),
+        ),
+        classifierDecision: "clear",
+      },
+    );
+    gateways.push(gateway);
+
+    const result = await runFx(
+      ["ask", "--auto", "--quiet", "--json", "--no-save", `Run ${label}`],
+      {
+        bin: BIN,
+        cwd: root.workspace,
+        env: {
+          ...gatewayEnv(root, gateway),
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "permission,tool,toolbox",
+          FX_SOUND: "0",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TEST_GATEWAY_CREDITS_URL: `${gateway.baseUrl}/coding-agent/v1/credits`,
+        },
+        timeoutMs: TIMEOUT,
+      },
+    );
+
+    const traceTail = existsSync(tracePath)
+      ? readFileSync(tracePath, "utf8").split("\n").slice(-20).join("\n")
+      : "<missing>";
+    const ctx = `${label} dev=${dev} classifierCount=${gateway.classifierRequests.length} trace=${tracePath}\nstderr=${result.stderr}\ntraceTail:\n${traceTail}`;
+    return { root, dev, gateway, result, ctx };
+  }
+
+  test(
+    "fx ask --auto rejects unavailable monitor calls before auto review",
+    async () => {
+      const marker = "monitor-should-not-run";
+      const cases: Array<{ label: string; spec: MonitorSpec }> = [
+        {
+          label: "toolbox-start",
+          spec: {
+            id: "mon_tb_start",
+            viaToolbox: true,
+            args: { action: "start", command: `echo hi > ${marker}` },
+          },
+        },
+        {
+          label: "direct-start",
+          spec: {
+            id: "mon_dir_start",
+            viaToolbox: false,
+            args: { action: "start", command: `echo hi > ${marker}` },
+          },
+        },
+        {
+          label: "direct-stop",
+          spec: {
+            id: "mon_dir_stop",
+            viaToolbox: false,
+            args: { action: "stop", id: "mon-1" },
+          },
+        },
+        {
+          label: "direct-list",
+          spec: {
+            id: "mon_dir_list",
+            viaToolbox: false,
+            args: { action: "list" },
+          },
+        },
+        {
+          label: "direct-scheduled",
+          spec: {
+            id: "mon_dir_sched",
+            viaToolbox: false,
+            args: { action: "start", command: `echo hi > ${marker}`, every: "5m" },
+          },
+        },
+        {
+          label: "toolbox-scheduled",
+          spec: {
+            id: "mon_tb_sched",
+            viaToolbox: true,
+            args: { action: "start", command: `echo hi > ${marker}`, every: "5m" },
+          },
+        },
+        {
+          label: "direct-reminder",
+          spec: {
+            id: "mon_dir_rem",
+            viaToolbox: false,
+            args: { action: "start", prompt: "check build", every: "5m" },
+          },
+        },
+        {
+          label: "toolbox-reminder",
+          spec: {
+            id: "mon_tb_rem",
+            viaToolbox: true,
+            args: { action: "start", prompt: "check build", every: "5m" },
+          },
+        },
+      ];
+
+      await Promise.all(
+        cases.map(async ({ label, spec }) => {
+          const { root, dev, gateway, result, ctx } = await runMonitorBatch(label, [spec]);
+          expect(result.code, ctx).toBe(0);
+          expect(gateway.classifierRequests.length, ctx).toBe(0);
+          expect(gateway.requests.length, ctx).toBeGreaterThanOrEqual(2);
+          const results = allToolResults(gateway.requests.at(-1)!.body as string);
+          const entry = results.get(spec.id);
+          expect(entry, `${ctx}\nmissing tool-result ${spec.id}`).toBeDefined();
+          if (dev) {
+            expect(entry!.type, ctx).toBe("error-text");
+            expect(entry!.text, ctx).toContain(MONITOR_UNAVAILABLE);
+          } else {
+            expect(entry!.text.toLowerCase(), ctx).toMatch(/unsupported|not available|no tool|monitor/);
+          }
+          expect(existsSync(join(root.workspace, marker)), ctx).toBe(false);
+        }),
+      );
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "fixed-seed fuzz of unavailable monitor calls in fx ask --auto triggers zero auto reviews",
+    async () => {
+      const SEED = 0x1f3a5c79 >>> 0;
+      let state = SEED;
+      const next = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+
+      const intervals = ["30s", "2m", "1h", "1d"] as const;
+      const commands = [
+        "echo tick",
+        "printf 'ready\\n'",
+        "sleep 1 && echo done",
+        "curl -s https://example.com",
+      ] as const;
+      const prompts = ["check queue", "review status", "verify output"] as const;
+      const kinds = ["stream", "scheduled", "reminder", "list", "stop"] as const;
+
+      const specs: MonitorSpec[] = Array.from({ length: 24 }, (_, index) => {
+        const kind = pick(kinds);
+        const viaToolbox = next() < 0.5;
+        let args: Record<string, unknown>;
+        if (kind === "stream") {
+          args = {
+            action: "start",
+            command: pick(commands),
+            ...(next() < 0.5 ? { until: "ready|done" } : {}),
+            ...(next() < 0.5 ? { label: `watch-${index}` } : {}),
+          };
+        } else if (kind === "scheduled") {
+          args = {
+            action: "start",
+            command: pick(commands),
+            every: pick(intervals),
+            ...(next() < 0.5 ? { label: `sched-${index}` } : {}),
+          };
+        } else if (kind === "reminder") {
+          args = {
+            action: "start",
+            prompt: pick(prompts),
+            every: pick(intervals),
+          };
+        } else if (kind === "list") {
+          args = { action: "list" };
+        } else {
+          args = { action: "stop", id: `mon-${index + 1}` };
+        }
+        return { id: `mf_${index}_${kind}`, viaToolbox, args };
+      });
+
+      // Run in two batches so every call settles cleanly without hitting long-turn limits.
+      const batches = [specs.slice(0, 12), specs.slice(12)];
+      await Promise.all(
+        batches.map(async (batch, batchIndex) => {
+          const label = `monitor-fuzz-b${batchIndex}-s${SEED.toString(16)}`;
+          const { dev, gateway, result, ctx } = await runMonitorBatch(label, batch);
+          expect(result.code, ctx).toBe(0);
+          expect(gateway.classifierRequests.length, ctx).toBe(0);
+          expect(gateway.requests.length, ctx).toBeGreaterThanOrEqual(2);
+          const results = allToolResults(gateway.requests.at(-1)!.body as string);
+          for (const spec of batch) {
+            const entry = results.get(spec.id);
+            expect(entry, `${ctx}\nmissing tool-result ${spec.id}`).toBeDefined();
+            if (dev) {
+              expect(entry!.type, `${ctx}\ncall=${spec.id}`).toBe("error-text");
+              expect(entry!.text, `${ctx}\ncall=${spec.id}`).toContain(MONITOR_UNAVAILABLE);
+            } else {
+              expect(entry!.text.toLowerCase(), `${ctx}\ncall=${spec.id}`).toMatch(
+                /unsupported|not available|no tool|monitor/,
+              );
+            }
+          }
+        }),
+      );
+    },
+    TIMEOUT * 2,
+  );
+});

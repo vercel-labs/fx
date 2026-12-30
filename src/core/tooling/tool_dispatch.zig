@@ -71,6 +71,7 @@ pub const default_max_read_file_lines: usize = 1000;
 const default_max_read_file_line_len: usize = 2000;
 
 pub const web_search_unavailable_message = "web_search is unavailable: no local runtime with a configured Gateway transport policy is installed";
+pub const monitor_unavailable_message = "monitor is not available here: only terminal UI instances run monitors.";
 const terminal_unavailable_message =
     "{\"error\":{\"tool\":\"shell\",\"code\":\"unsupported_host\",\"retryable\":false}}";
 const terminal_saved_session_required_message =
@@ -1212,7 +1213,9 @@ fn localToolAvailabilityFailure(
             null
         else
             try ctx.allocator.dupe(u8, web_search_unavailable_message),
-        .terminal => if (tool.captured_command_fn != null and tool.captured_command_fn.?(input))
+        .terminal => if (std.mem.eql(u8, tool.name, "monitor") and ctx.monitors == null)
+            try ctx.allocator.dupe(u8, monitor_unavailable_message)
+        else if (tool.captured_command_fn != null and tool.captured_command_fn.?(input))
             null
         else if (tool.process_local_fn != null and
             tool.process_local_fn.?(input) and
@@ -1548,6 +1551,192 @@ test "localToolAvailabilityFailureForCall rejects unavailable web_search" {
     defer std.testing.allocator.free(reason);
 
     try std.testing.expectEqualStrings(web_search_unavailable_message, reason);
+}
+
+test "localToolAvailabilityFailureForCall rejects unavailable monitor before terminal fast paths" {
+    const alloc = std.testing.allocator;
+    const Hooks = struct {
+        fn always(_: ToolInput) bool {
+            return true;
+        }
+        fn never(_: ToolInput) bool {
+            return false;
+        }
+    };
+
+    var monitor_captured = mock_tool;
+    monitor_captured.name = "monitor";
+    monitor_captured.executor_kind = .terminal;
+    monitor_captured.captured_command_fn = Hooks.always;
+    monitor_captured.process_local_fn = Hooks.always;
+
+    var monitor_local = monitor_captured;
+    monitor_local.captured_command_fn = Hooks.never;
+
+    var shell_tool = monitor_captured;
+    shell_tool.name = "shell";
+
+    var managed = managed_execution.Runtime.init(alloc);
+    defer managed.deinit();
+    var monitors: monitor.Registry = .{ .alloc = alloc };
+    defer monitors.deinit();
+
+    const no_monitors_ctx: DispatchContext = .{
+        .allocator = alloc,
+        .managed_executions = &managed,
+        .tool_capabilities = .{ .terminal = .supported },
+    };
+    for ([_]Tool{ monitor_captured, monitor_local }) |tool| {
+        const registry = Registry{ .tools = &.{tool} };
+        const reason = (try localToolAvailabilityFailureForCall(no_monitors_ctx, registry, .{
+            .id = "c1",
+            .name = "monitor",
+            .arguments_json = "{}",
+        })) orelse return error.TestUnexpectedResult;
+        defer alloc.free(reason);
+        try std.testing.expectEqualStrings(monitor_unavailable_message, reason);
+    }
+
+    const shell_registry = Registry{ .tools = &.{shell_tool} };
+    try std.testing.expectEqual(@as(?[]u8, null), try localToolAvailabilityFailureForCall(no_monitors_ctx, shell_registry, .{
+        .id = "c2",
+        .name = "shell",
+        .arguments_json = "{}",
+    }));
+
+    var with_monitors_ctx = no_monitors_ctx;
+    with_monitors_ctx.monitors = &monitors;
+    for ([_]Tool{ monitor_captured, monitor_local }) |tool| {
+        const registry = Registry{ .tools = &.{tool} };
+        try std.testing.expectEqual(@as(?[]u8, null), try localToolAvailabilityFailureForCall(with_monitors_ctx, registry, .{
+            .id = "c3",
+            .name = "monitor",
+            .arguments_json = "{}",
+        }));
+    }
+
+    const no_terminal_ctx: DispatchContext = .{
+        .allocator = alloc,
+        .monitors = &monitors,
+        .tool_capabilities = .{ .terminal = .unsupported },
+    };
+    try std.testing.expectEqual(@as(?[]u8, null), try localToolAvailabilityFailureForCall(no_terminal_ctx, Registry{ .tools = &.{monitor_captured} }, .{
+        .id = "c4",
+        .name = "monitor",
+        .arguments_json = "{}",
+    }));
+    const terminal_reason = (try localToolAvailabilityFailureForCall(no_terminal_ctx, Registry{ .tools = &.{monitor_local} }, .{
+        .id = "c5",
+        .name = "monitor",
+        .arguments_json = "{}",
+    })) orelse return error.TestUnexpectedResult;
+    defer alloc.free(terminal_reason);
+    try std.testing.expectEqualStrings(terminal_unavailable_message, terminal_reason);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var invalid_ctx = no_monitors_ctx;
+    invalid_ctx.allocator = arena_state.allocator();
+    try std.testing.expectEqual(@as(?[]u8, null), try localToolAvailabilityFailureForCall(invalid_ctx, Registry{ .tools = &.{monitor_captured} }, .{
+        .id = "c6",
+        .name = "monitor",
+        .arguments_json = "decode_error",
+    }));
+    try std.testing.expectEqual(@as(?[]u8, null), try localToolAvailabilityFailureForCall(no_monitors_ctx, Registry{ .tools = &.{monitor_captured} }, .{
+        .id = "c7",
+        .name = "unknown",
+        .arguments_json = "{}",
+    }));
+}
+
+test "localToolAvailabilityFailureForCall fuzzes monitor and shell availability" {
+    const alloc = std.testing.allocator;
+    const Hooks = struct {
+        fn always(_: ToolInput) bool {
+            return true;
+        }
+        fn never(_: ToolInput) bool {
+            return false;
+        }
+    };
+
+    var managed = managed_execution.Runtime.init(alloc);
+    defer managed.deinit();
+    var monitors: monitor.Registry = .{ .alloc = alloc };
+    defer monitors.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+
+    var prng: std.Random.DefaultPrng = .init(0x3c5a_7e91);
+    const rng = prng.random();
+    const args_pool = [_][]const u8{ "{}", "deny", "decode_error", "invalid_args_error" };
+
+    for (0..500) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const is_monitor = rng.boolean();
+        const is_unknown = rng.uintLessThan(u8, 6) == 0;
+        const reject_validate = rng.uintLessThan(u8, 5) == 0;
+        const captured_mode = rng.uintLessThan(u8, 3);
+        const local_mode = rng.uintLessThan(u8, 3);
+        const has_monitors = rng.boolean();
+        const has_managed = rng.boolean();
+        const terminal_supported = rng.boolean();
+        const args_json = args_pool[rng.uintLessThan(usize, args_pool.len)];
+
+        var tool = mock_tool;
+        tool.name = if (is_monitor) "monitor" else "shell";
+        tool.executor_kind = .terminal;
+        tool.validate = if (reject_validate) rejectMock else validateMock;
+        tool.captured_command_fn = switch (captured_mode) {
+            0 => null,
+            1 => Hooks.always,
+            2 => Hooks.never,
+            else => unreachable,
+        };
+        tool.process_local_fn = switch (local_mode) {
+            0 => null,
+            1 => Hooks.always,
+            2 => Hooks.never,
+            else => unreachable,
+        };
+
+        const registry = Registry{ .tools = &.{tool} };
+        const ctx: DispatchContext = .{
+            .allocator = arena_state.allocator(),
+            .managed_executions = if (has_managed) &managed else null,
+            .monitors = if (has_monitors) &monitors else null,
+            .tool_capabilities = .{
+                .terminal = if (terminal_supported) .supported else .unsupported,
+            },
+        };
+        const call: message.ToolCall = .{
+            .id = "fuzz",
+            .name = if (is_unknown) "unknown" else tool.name,
+            .arguments_json = args_json,
+        };
+
+        if (!is_unknown and std.mem.eql(u8, args_json, "invalid_args_error")) {
+            try std.testing.expectError(
+                error.InvalidToolArguments,
+                localToolAvailabilityFailureForCall(ctx, registry, call),
+            );
+            continue;
+        }
+
+        const actual = try localToolAvailabilityFailureForCall(ctx, registry, call);
+        if (is_unknown or std.mem.eql(u8, args_json, "decode_error") or reject_validate) {
+            try std.testing.expectEqual(@as(?[]u8, null), actual);
+        } else if (is_monitor and !has_monitors) {
+            try std.testing.expectEqualStrings(monitor_unavailable_message, actual orelse return error.TestUnexpectedResult);
+        } else if (captured_mode == 1 or (local_mode == 1 and has_managed)) {
+            try std.testing.expectEqual(@as(?[]u8, null), actual);
+        } else if (!terminal_supported) {
+            try std.testing.expectEqualStrings(terminal_unavailable_message, actual orelse return error.TestUnexpectedResult);
+        } else {
+            const body = actual orelse return error.TestUnexpectedResult;
+            try std.testing.expect(std.mem.find(u8, body, terminal_saved_session_required_message) != null);
+        }
+    }
 }
 
 test "traceDeniedWebSearch traces denied web_search query without secrets" {
