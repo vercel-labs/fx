@@ -2307,7 +2307,9 @@ fn parsePermissionDecision(root: std.json.Value) ?types.ToolPermissionDecision {
 fn outboundRefusedLocked(state: *const ServerState) bool {
     if (state.outbound_closed) return true;
     const session = if (state.active_session) |*active| active else return false;
-    return session.cancel_flag.load(.seq_cst);
+    // A steering interrupt sets only `cancel_flag`; only a real turn cancel
+    // stops outbound requests such as journal barrier flushes.
+    return session.turn_cancel.load(.seq_cst);
 }
 
 fn closeOutboundOnEof(state: *ServerState) void {
@@ -4106,6 +4108,18 @@ fn promptWorkerMain(active: *ActivePrompt) void {
                     debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={t}", .{ ids.len, err });
                 };
             }
+        }
+        if (session.sink.keeps(.input_placement)) {
+            if (outcome == .stop_reason and outcome.stop_reason == .yielded) {
+                var items: [libfx_steering.max_messages]journal_events.PendingInput = undefined;
+                var count: usize = 0;
+                while (session.steering.takeUnplacedInput()) |pair| : (count += 1) items[count] = .{ .id = pair[0], .text = pair[1] };
+                session.sink.keepYieldedInputs(items[0..count]) catch |err| debug_trace.logf("session", "event=yielded_inputs_drop_failed surface=acp err={t}", .{err});
+                for (items[0..count]) |item| {
+                    active.state.alloc.free(item.id);
+                    active.state.alloc.free(item.text);
+                }
+            } else prompt_handler.handBackUnplacedSteersLocked(active.alloc, active.state.alloc, session) catch |err| debug_trace.logf("session", "event=input_withdrawn_failed surface=acp err={t}", .{err});
         }
         break :blk session.steering.finishTurn(active.state.alloc, active.alloc, "turn_finished") catch |err| {
             debug_trace.logf("acp", "failed to collect steering prompts at turn end err={t}", .{err});
@@ -10069,6 +10083,7 @@ test "ACP session cancel_flag blocks new outbound requests until a new prompt cl
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, awaitPermissionDecision(&state, before_cancel));
 
     state.active_session.?.cancel_flag.store(false, .seq_cst);
+    state.active_session.?.turn_cancel.store(false, .seq_cst);
     try std.testing.expect(!outboundClosedOrCancelled(&state));
     const after_reset = (try beginOutboundRequest(&state, .permission)).?;
     handleClientResponse(&state, alloc, &.{
@@ -10077,6 +10092,47 @@ test "ACP session cancel_flag blocks new outbound requests until a new prompt cl
     });
     try std.testing.expectEqual(types.ToolPermissionDecision.once, awaitPermissionDecision(&state, after_reset));
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
+test "ACP steering-only interrupt does not block outbound journal requests" {
+    const alloc = std.testing.allocator;
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.init(),
+    };
+    state.cfg.minimal_kernel = true;
+    defer state.pending_outbound.deinit(alloc);
+    state.active_session = .{
+        .session_id = @constCast("session"),
+        .model = @constCast("model"),
+        .mode = "ask",
+        .workspace_root = "/tmp/workspace",
+        .api_key = "",
+        .agent_step_limit = 0,
+        .turn_settings = .{ .max_tool_result_bytes = 0 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = .{ .max_history_turns = 0 },
+        .cancel_flag = std.atomic.Value(bool).init(false),
+    };
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    defer session.steering.deinit(alloc);
+    _ = session.steering.noteToolsPhaseEnded(1, &session.cancel_flag);
+    try session.steering.enqueueInput(alloc, "keep going", "steer-1");
+    try std.testing.expect(session.steering.claimInterrupt(&session.cancel_flag));
+    try std.testing.expect(session.cancel_flag.load(.seq_cst));
+    try std.testing.expect(!session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(!outboundClosedOrCancelled(&state));
+
+    const journal_id = (try beginOutboundRequest(&state, .journal)).?;
+    handleCancel(&state, false);
+    try std.testing.expect(outboundClosedOrCancelled(&state));
+    try std.testing.expect((try beginOutboundRequest(&state, .journal)) == null);
+    var response = awaitOutboundResponse(&state, journal_id, .journal).?;
+    defer response.deinit(alloc);
+    try std.testing.expect(response.cancelled);
 }
 
 test "ACP legacy URL publication owns partial allocations" {

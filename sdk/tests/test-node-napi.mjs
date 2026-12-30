@@ -42,6 +42,7 @@ const scripts = [
   "test-native-core-resume-sourceref.mjs",
   "test-native-core-yield-crash-count.mjs",
   "test-native-core-fold-yield.mjs",
+  "test-native-core-steer-barrier-withdraw.mjs",
   "test-native-core-session-replace.mjs",
   "test-native-core-replay-depth.mjs",
   "test-native-host-tool-late-settle.mjs",

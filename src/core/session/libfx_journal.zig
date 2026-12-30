@@ -206,6 +206,15 @@ pub const Journal = struct {
         return inputs;
     }
 
+    /// Keeps copies of `inputs` in `alloc` on the pending resume so an
+    /// in-process resume places them and a cancel withdraws them.
+    pub fn keepPendingInputs(self: *Journal, alloc: Allocator, inputs: []const journal.PendingInput) Allocator.Error!void {
+        if (self.pending_resume == null or inputs.len == 0) return;
+        const owned = try dupePendingInputs(alloc, inputs);
+        self.dropPendingInputs(alloc);
+        self.pending_inputs = owned;
+    }
+
     fn dropPendingInputs(self: *Journal, alloc: Allocator) void {
         journal.freePendingInputs(alloc, self.pending_inputs);
         self.pending_inputs = &.{};
@@ -1900,4 +1909,28 @@ test "an open needs only the named images its window keeps, and every image of t
     try keepNeededImages(alloc, &resolver, history[0..2], .{ .text = @constCast("now"), .images = images[2..4] }, null, &.{}, .{ .max_images = 1 });
     try std.testing.expectEqual(@as(usize, 3), resolver.missing.count());
     try std.testing.expect(!resolver.missing.contains(names[0]));
+}
+
+test "keepPendingInputs retains steers on a yielded resume and ignores empty or non-pending state" {
+    const alloc = std.testing.allocator;
+    var capture: TestCapture = .{};
+    defer capture.frames.deinit(alloc);
+    var session: Journal = .{ .wire = capture.wire() };
+    defer session.deinit(alloc);
+    const sample = [_]journal.PendingInput{.{ .id = @constCast("steer-1"), .text = @constCast("carry me") }};
+    try session.keepPendingInputs(alloc, &sample);
+    try std.testing.expectEqual(@as(usize, 0), session.pending_inputs.len);
+
+    var progress = try testProgress(alloc);
+    defer progress.deinit(alloc);
+    try session.keepYielded(alloc, progress);
+    session.progress_open = true;
+    try session.keepPendingInputs(alloc, &sample);
+    try std.testing.expect(!session.yieldedQuiet());
+    const taken = session.takePendingInputs();
+    defer journal.freePendingInputs(alloc, taken);
+    try std.testing.expectEqual(@as(usize, 1), taken.len);
+    try std.testing.expectEqualStrings("steer-1", taken[0].id);
+    try std.testing.expectEqualStrings("carry me", taken[0].text);
+    try std.testing.expect(session.yieldedQuiet());
 }
