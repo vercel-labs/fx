@@ -2426,6 +2426,7 @@ async function withCompactionTransitionHarness(opts: {
     models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 24_000, max_tokens: 2_048 }],
   });
 
+  const tracePath = join(root, "trace.log");
   const baseEnv: Record<string, string> = {
     PATH: process.env.PATH ?? "/usr/bin:/bin",
     TERM: "xterm-256color",
@@ -2483,7 +2484,7 @@ async function withCompactionTransitionHarness(opts: {
     // PTY (no tmux CLI fork/exec RTT, so <= 200 ms checks are exact).
     proc = bunSpawnFx(["--resume", sessionId], {
       cwd: workspace,
-      env: baseEnv,
+      env: { ...baseEnv, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input,session,worker,interrupt,context_compaction" },
       terminal: pty.terminal,
     });
     const child = proc;
@@ -2496,10 +2497,17 @@ async function withCompactionTransitionHarness(opts: {
     pty.write("\x15");
     await waitForPredicate(() => pty.output().length > clearOff || !isAlive(), 1_000, 1);
 
-    async function quitCleanly() {
+    async function quitCleanly(label = "quitCleanly") {
+      const quitOff = pty.output().length;
       pty.write("\x15/quit\r");
       const exited = await waitForPredicate(() => child.exitCode !== null, TRANSITION_QUIT_TIMEOUT_MS, 5);
-      expect(exited, `fx did not exit on /quit; exitCode=${child.exitCode}`).toBe(true);
+      if (!exited) {
+        const traceTail = existsSync(tracePath) ? readFileSync(tracePath, "utf8").slice(-1600) : "";
+        expect(
+          exited,
+          `${label}: fx did not exit on /quit; exitCode=${child.exitCode} summaries=${summaries} cancelled=${summary2.isCancelled()} checkpoints=${checkpoints(readFileSync(eventsPath))} reqs=${gateway.requests.length} quitTail=${JSON.stringify(pty.plain(quitOff).slice(-240))} plainTail=${JSON.stringify(pty.plain().slice(-320))} traceTail=${JSON.stringify(traceTail)}`,
+        ).toBe(true);
+      }
       expect(child.exitCode).toBe(0);
       expect(pty.plain()).not.toMatch(/panic:|Segmentation fault/);
       expect(existsSync(crashReportPath(home))).toBe(false);
@@ -2876,11 +2884,12 @@ describe.skipIf(typeof Bun.Terminal !== "function")("tui: session transition sta
         if (performance.now() - escStart < 45) {
           await waitForPredicate(() => performance.now() - escStart >= 45 || !h.isAlive(), 100, 1);
         }
-        // If /resume was cancelled back to the picker, Esc once more closes the picker to the composer.
-        if (kind === "resume" && h.pty.plain(escOff).includes("Session change cancelled")) {
-          const closeStart = performance.now();
-          h.pty.write("\x1b");
-          await waitForPredicate(() => performance.now() - closeStart >= 45 || !h.isAlive(), 100, 1);
+        // If /resume was cancelled back to the picker (either while deferred or
+        // while still opening, which prints no "Session change cancelled"
+        // notice), Esc once more closes the picker to the composer. Ctrl+U
+        // flushes any pending bare Esc so back-to-back Esc cannot coalesce.
+        if (kind === "resume" && !settledRe.test(h.pty.plain(cmdOff))) {
+          h.pty.write("\x15\x1b\x15");
         }
         const probeOff = h.pty.output().length;
         const probeStart = performance.now();
@@ -3000,10 +3009,12 @@ describe.skipIf(typeof Bun.Terminal !== "function")("tui: session transition sta
           expect(await waitForPredicate(() => savedSessionIds(h.home).length >= 2, TRANSITION_POST_SAVE_TIMEOUT_MS, 5), `fuzz comp round=${round} /fork: dropped by mid-wait arrows/typing`).toBe(true);
         }
         if (h.isAlive()) {
-          h.pty.write("\x1b");
-          const t0 = performance.now();
-          await waitForPredicate(() => performance.now() - t0 >= 40 || !h.isAlive(), 80, 1);
-          await h.quitCleanly();
+          // Separate each Esc with Ctrl+U (replayed after bare Esc) so a stalled
+          // read cannot coalesce \x1b\x1b\x15 after action=1. /resume needs two
+          // Escs because the first drops an in-flight or deferred open while
+          // keeping the session picker open, and the second closes the picker.
+          h.pty.write(kind === "resume" ? "\x15\x1b\x15\x1b" : "\x15\x1b");
+          await h.quitCleanly(`fuzz comp round=${round} /${kind} action=${action} beforePrompt=${beforePrompt} upCount=${upCount} resizeFirst=${resizeFirst}`);
         } else {
           expect(h.proc.exitCode).toBe(0);
         }
