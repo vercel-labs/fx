@@ -6,8 +6,9 @@
 // from the recorded tape through fx's own virtual terminal (vt_emulator),
 // then checks it against what fx was told and did.
 import { expect, test } from "bun:test";
-import { existsSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { userInfo } from "node:os";
+import { basename, join } from "node:path";
 import {
   closedAsBefore,
   closePanel,
@@ -21,6 +22,8 @@ import {
   waitForPanel,
   type PanelReport,
 } from "./info-panel";
+import { SeededRng } from "./net-sandbox/prng";
+import { parseCompleteJsonlLines, sessionDir } from "./saved-sessions";
 import { Profile, type Shell } from "./shell-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, tmuxAvailable } from "./tmux-helpers";
 import { assertSingleFooter } from "./tui-render-assertions";
@@ -370,3 +373,174 @@ scenario("a short terminal keeps the transcript in view and ↓ scrolls the pane
   expect(infoPanel(report!.closed, "Permissions")).toBeNull();
   expect(closedAsBefore(report!)).toBe(true);
 });
+
+type DurableBytes = string | { encoding: "base64"; data: string };
+type SavedPermRule = { id: number; kind: string; canonical: DurableBytes; decision: string };
+type PermLogLine = { seq: number; kind: string; key?: string; value?: { rules?: SavedPermRule[] } };
+type IdentityRule = { decision: "allow" | "deny"; command: string; extra?: Record<string, unknown> };
+type IdentityCall = { id: string; command: string; denied: boolean; profile?: string; marker?: string };
+
+const shellRun = (command: string, extra?: Record<string, unknown>) => ({ action: "run", command, ...extra });
+const envPrefix = (prof: string, sh: string) => `@fx-terminal-env:${prof}:${sh.length}:${sh}::`;
+
+function resolveLoginShell(): string {
+  const login = userInfo().shell ?? "";
+  if (login.startsWith("/") && ["bash", "zsh"].includes(basename(login))) return login;
+  return existsSync("/bin/zsh") ? "/bin/zsh" : "/bin/bash";
+}
+
+function decodeCommandKeyV2(raw: DurableBytes): string[] {
+  const buf = typeof raw === "string" ? Buffer.from(raw, "utf8") : Buffer.from(raw.data, "base64");
+  const fields: string[] = [];
+  for (let off = 0; off < buf.length; ) {
+    const len = Number(buf.readBigUInt64BE(off));
+    off += 8;
+    fields.push(buf.subarray(off, off + len).toString("utf8"));
+    off += len;
+  }
+  return fields;
+}
+
+function readSavedPermEntry(home: string, id: string): { seq: number; rules: SavedPermRule[] } {
+  const file = join(sessionDir(home, id), "log.jsonl");
+  if (!existsSync(file)) return { seq: 0, rules: [] };
+  const last = parseCompleteJsonlLines<PermLogLine>(readFileSync(file, "utf8"))
+    .filter((l) => l.kind === "set" && l.key === "permissions")
+    .at(-1);
+  return { seq: last?.seq ?? 0, rules: last?.value?.rules ?? [] };
+}
+
+async function rememberShellRule(shell: Shell, profile: Profile, id: string, rule: IdentityRule): Promise<void> {
+  const prevSeq = readSavedPermEntry(profile.home, id).seq;
+  const prompt = `Remember ${rule.decision} for this saved session`;
+  const args = JSON.stringify(shellRun(rule.command, rule.extra));
+  await shell.session.sendText(`/permissions remember ${rule.decision} shell ${args}`);
+  const seen = await shell.session.waitForPane(
+    (p) =>
+      p.includes("fx did not save this allow") ||
+      (p.includes(prompt) && (p.includes("Confirm this exact") || p.includes("Confirm replacement"))),
+    STEP,
+  );
+  expect(seen, `trace=${profile.wiring}`).toContain(prompt);
+  expect(seen, `trace=${profile.wiring}`).not.toContain("Confirm replacement");
+  await shell.session.sendKeys("1");
+  await shell.session.waitForPane(
+    (p) => !p.includes(prompt) && readSavedPermEntry(profile.home, id).seq > prevSeq,
+    STEP,
+  );
+  await shell.session.waitForStableComposer(STEP);
+}
+
+async function expectPermIdentityRun(
+  profile: Profile,
+  label: string,
+  bashRules: Record<string, "allow">,
+  remember: IdentityRule[],
+  calls: IdentityCall[],
+): Promise<void> {
+  profile.settings({ permission: { bash: bashRules } });
+  const callArgs = (c: IdentityCall) => shellRun(c.command, c.profile ? { profile: c.profile } : undefined);
+  profile.script("Run identity checks.", [
+    ...calls.map((c) => () => fakeGatewayToolCall(c.id, "shell", callArgs(c))),
+    () => fakeGatewayFinalText("PERM_ID_DONE"),
+  ]);
+  const shell = await profile.launch({
+    width: 240,
+    env: { FX_PERMISSION_MODE: "ask", FX_TRACE_SCOPES: "wiring,permission,tool" },
+  });
+  const id = shell.current()!;
+  await shell.prompt("Save session.", "SAVED");
+  for (const r of remember) await rememberShellRule(shell, profile, id, r);
+  await shell.session.sendText("Run identity checks.");
+  await shell.session.waitForReplyAndTurnEnd("PERM_ID_DONE", STEP);
+  expect(await shell.quit()).toBe(id);
+  expect(shell.stderrText()).toBe("");
+
+  const trace = existsSync(profile.wiring)
+    ? readFileSync(profile.wiring, "utf8")
+        .split("\n")
+        .filter((l) => l.includes("perm_identity.") || l.includes("event=execution_result"))
+    : [];
+  const ctx = `${label} trace=${profile.wiring}\n${trace.slice(0, 16).join("\n")}`;
+  const { rules } = readSavedPermEntry(profile.home, id);
+  expect(rules, ctx).toHaveLength(remember.length);
+  for (const [i, spec] of remember.entries()) {
+    const fields = decodeCommandKeyV2(rules[i]!.canonical);
+    const isDeny = spec.decision === "deny";
+    expect(fields[3], ctx).toBe(isDeny ? "any-env:foreground" : "foreground");
+    if (isDeny) expect(fields[1], ctx).toBe(`@fx-any-env:${spec.command}`);
+    else expect(fields[1]?.endsWith(`::${spec.command}`), ctx).toBe(true);
+  }
+  const hasDenyKey = (kind: string) =>
+    trace.some((l) => l.includes("event=perm_identity.deny_key v=1") && l.includes(`kind=${kind}`));
+  expect(hasDenyKey("any_env"), ctx).toBe(true);
+  expect(hasDenyKey("legacy"), ctx).toBe(false);
+  for (const c of calls) {
+    expect(toolResult(profile, c.id).includes("policy_denied"), `${c.id} ${ctx}`).toBe(c.denied);
+    expect(
+      trace.some((l) => l.includes(`call_id=${c.id}`) && l.includes("result_kind=permission_denied")),
+      `${c.id} ${ctx}`,
+    ).toBe(c.denied);
+    if (c.marker) expect(existsSync(join(profile.workspace, c.marker)), `${c.marker} ${ctx}`).toBe(!c.denied);
+  }
+}
+
+scenario("permission identity: remembered deny on reserved prefix preserves inner command", async (profile) => {
+  const sh = resolveLoginShell();
+  const spoofUser = `${envPrefix("user", sh)}touch victim-user.txt`;
+  const spoofClean = `${envPrefix("clean", sh)}touch victim-clean.txt`;
+  const revLit = "@fx-any-env:touch rev-victim.txt";
+  await expectPermIdentityRun(
+    profile,
+    "deterministic",
+    { "touch victim-user.txt": "allow", "touch victim-clean.txt": "allow" },
+    [
+      { decision: "deny", command: spoofUser, extra: { profile: "user" } },
+      { decision: "deny", command: spoofClean, extra: { profile: "clean" } },
+      { decision: "deny", command: "touch rev-victim.txt" },
+      { decision: "allow", command: revLit },
+    ],
+    [
+      { id: "vu", command: "touch victim-user.txt", profile: "user", denied: false, marker: "victim-user.txt" },
+      { id: "vc", command: "touch victim-clean.txt", profile: "clean", denied: false, marker: "victim-clean.txt" },
+      { id: "su", command: spoofUser, profile: "user", denied: true },
+      { id: "sc", command: spoofClean, profile: "clean", denied: true },
+      { id: "rev_allow", command: revLit, denied: false },
+      { id: "rev_deny", command: "touch rev-victim.txt", denied: true, marker: "rev-victim.txt" },
+    ],
+  );
+});
+
+scenario(
+  "permission identity: seeded fuzz of remembered reserved-prefix denies preserves inner runs",
+  async (profile) => {
+    const rng = new SeededRng(0x7a314c11);
+    const sh = resolveLoginShell();
+    const wrappers = [
+      envPrefix("user", sh),
+      envPrefix("clean", sh),
+      "@fx-shell-mode:tty:",
+      "@fx-placement:remote:prj_1:",
+      "@fx-workspace-clean:",
+      "@fx-any-env:",
+    ] as const;
+    const pick = () => wrappers[rng.int(0, wrappers.length - 1)]!;
+    const cases = Array.from({ length: 8 }, (_, i) => {
+      const prof = rng.chance(0.5) ? "user" : "clean";
+      const marker = `fz-${i}-${rng.int(100, 999)}.txt`;
+      const victim = `touch ${marker}`;
+      const pfx = i % 2 === 0 ? envPrefix(prof, sh) : `${pick()}${rng.chance(0.5) ? pick() : ""}`;
+      return { i, prof, tty: rng.chance(0.5), marker, victim, spoof: `${pfx}${victim}` };
+    });
+    await expectPermIdentityRun(
+      profile,
+      "seed=0x7a314c11",
+      { "touch fz-*.txt": "allow" },
+      cases.map((c) => ({ decision: "deny", command: c.spoof, extra: c.tty ? { tty: true } : { profile: c.prof } })),
+      [
+        ...cases.map((c) => ({ id: `fv${c.i}`, command: c.victim, profile: c.prof, denied: false, marker: c.marker })),
+        ...cases.map((c) => ({ id: `fs${c.i}`, command: c.spoof, profile: c.prof, denied: true })),
+      ],
+    );
+  },
+);

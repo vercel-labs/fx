@@ -173,7 +173,6 @@ exact:ui.transcript.tool_group_projection.buildProjection
 !ui.transcript.store.commitAuthoritativeRecordedMutationStateKeepingSource
 !ui.transcript.store.cloneMutationStateCompacting
 !ui.transcript.runtime.TranscriptRuntime.freezeAssistantTail
-!ui.transcript.runtime.TranscriptRuntime.dropPendingEntries
 ui.terminal.
 !ui.terminal.theme_monitor.
 !ui.terminal.clipboard_protocol.

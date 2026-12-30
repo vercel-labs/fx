@@ -19,12 +19,11 @@ from scripts.zig_imports import display
 KIB = 1024
 MIB = 1_048_576
 CEILINGS_FILE = "scripts/binary-size-ceilings.json"
-GROWTH_LABEL = "ci:size-growth"
 WARN_GROWTH_BYTES = 16 * KIB
 FAIL_GROWTH_BYTES = 32 * KIB
 NEAR_CEILING_HEADROOM_BYTES = 64 * KIB
-# Warn-only for the first week; flip to True in a one-line PR to fail CI.
-ENFORCE_BUDGET = False
+# Fail CI by default on budget breaches; pass --no-enforce for warn-only runs.
+ENFORCE_BUDGET = True
 CHANGED_FILES_SHOWN = 5
 
 SHA_PATTERN = re.compile(r"[0-9a-f]{40}")
@@ -32,6 +31,34 @@ TARGET_PATTERN = re.compile(r"[A-Za-z0-9_.-]+")
 SEGMENT_PATTERN = re.compile(r"^Segment\s+(\S+):\s+(\d+)")
 SECTION_PATTERN = re.compile(r"^Section\s+(\S+):\s+(\d+)")
 ELF_SECTION_PATTERN = re.compile(r"^(\S+)\s+(\d+)\s+(?:0x)?[0-9A-Fa-f]+$")
+ELF_HEADER_PATTERN = re.compile(r"^section\s+size\s+addr$", re.IGNORECASE)
+ELF_TOTAL_PATTERN = re.compile(r"^Total\s+\d+$")
+# ELF sections excluded from real file-backed section growth:
+# - `.relro_padding`: linker page-fill padding
+# - `.bss`/`.tbss`/`.sbss`: NOBITS zero-fill (0 bytes in file)
+# - `.comment`, `.shstrtab`, `.strtab`, `.symtab`, `.debug_*`, etc.: non-loaded metadata
+EXCLUDED_ELF_SECTIONS = frozenset({
+    ".relro_padding",
+    ".bss",
+    ".tbss",
+    ".sbss",
+    ".comment",
+    ".shstrtab",
+    ".strtab",
+    ".symtab",
+    ".gnu.build.attributes",
+})
+EXCLUDED_ELF_PREFIXES = (
+    ".bss.",
+    ".tbss.",
+    ".sbss.",
+    ".comment.",
+    ".debug_",
+    ".zdebug_",
+    ".gnu.build.attributes.",
+)
+# Mach-O zero-fill sections (NOBITS equivalent, 0 bytes in file).
+EXCLUDED_MACHO_SECTION_SUFFIXES = (".__bss", ".__common", ".__thread_bss")
 GIT_PATH_ESCAPES = {
     "a": 0x07, "b": 0x08, "f": 0x0C, "n": 0x0A,
     "r": 0x0D, "t": 0x09, "v": 0x0B, "\\": 0x5C, '"': 0x22,
@@ -202,6 +229,10 @@ def parse_macho_sections(path: pathlib.Path) -> tuple[dict[str, int], dict[str, 
         raise BinarySizeError(f"section report contains no Mach-O segments: {path}")
     if "__TEXT" not in segments:
         raise BinarySizeError(f"section report is missing __TEXT segment: {path}")
+    if not sections:
+        raise BinarySizeError(f"section report contains no Mach-O sections: {path}")
+    if "__TEXT.__text" not in sections:
+        raise BinarySizeError(f"section report is missing __TEXT.__text section: {path}")
     return segments, sections
 
 
@@ -210,20 +241,55 @@ def parse_elf_sections(path: pathlib.Path) -> tuple[dict[str, int], dict[str, in
         raise BinarySizeError(f"section report does not exist: {path}")
     sections: dict[str, int] = {}
     for raw_line in path.read_text(encoding="utf-8").splitlines():
-        section_match = ELF_SECTION_PATTERN.match(raw_line.strip())
-        if not section_match:
+        line = raw_line.strip()
+        if not line:
             continue
-        name = section_match.group(1)
-        if name in sections:
-            raise BinarySizeError(
-                f"section report contains duplicate section {name}: {path}"
-            )
-        sections[name] = int(section_match.group(2))
+        section_match = ELF_SECTION_PATTERN.match(line)
+        if section_match:
+            name = section_match.group(1)
+            if name in sections:
+                raise BinarySizeError(
+                    f"section report contains duplicate section {name}: {path}"
+                )
+            sections[name] = int(section_match.group(2))
+            continue
+        if line.endswith(":") or ELF_HEADER_PATTERN.match(line) or ELF_TOTAL_PATTERN.match(line):
+            continue
+        raise BinarySizeError(f"malformed ELF section line in {path}: {display(line)!r}")
     if not sections:
         raise BinarySizeError(f"section report contains no ELF sections: {path}")
     if ".text" not in sections:
         raise BinarySizeError(f"section report is missing .text section: {path}")
     return {}, sections
+
+
+def _is_excluded_section(name: str, target: str) -> bool:
+    if target.endswith("-linux"):
+        return name in EXCLUDED_ELF_SECTIONS or name.startswith(EXCLUDED_ELF_PREFIXES)
+    if target.endswith("-macos"):
+        return name.endswith(EXCLUDED_MACHO_SECTION_SUFFIXES)
+    raise BinarySizeError(f"unsupported target: {target}")
+
+
+def real_section_sum(sections: dict[str, int] | None, target: str) -> int:
+    """Sum loaded file-backed section sizes, excluding padding, NOBITS/zero-fill,
+    and non-loaded metadata sections. Fails closed on missing or malformed input."""
+    if not isinstance(sections, dict) or not sections:
+        raise BinarySizeError(f"missing or empty section list for {target}")
+    required = ".text" if target.endswith("-linux") else "__TEXT.__text" if target.endswith("-macos") else None
+    if required is None:
+        raise BinarySizeError(f"unsupported target: {target}")
+    if required not in sections:
+        raise BinarySizeError(f"section list for {target} is missing {required}")
+    total = 0
+    for name, size in sections.items():
+        if not isinstance(name, str) or not name or type(size) is not int or size < 0:
+            raise BinarySizeError(f"malformed section entry for {target}: {name!r}={size!r}")
+        if not _is_excluded_section(name, target):
+            total += size
+    if total <= 0:
+        raise BinarySizeError(f"file-backed section sum must be positive for {target}")
+    return total
 
 
 def parse_sections(
@@ -283,28 +349,26 @@ def _ceiling_change_failure(
 def _growth_findings(
     *,
     target: str,
-    delta_bytes: int,
+    section_delta_bytes: int,
+    file_delta_bytes: int,
     event: str,
-    growth_label: bool,
     warn_growth_bytes: int,
     fail_growth_bytes: int,
 ) -> tuple[list[str], list[str]]:
-    """The warnings and failures for growth over the base commit."""
-    grew = f"{target} ReleaseSafe grew by {_growth_detail(delta_bytes)}"
+    """The warnings and failures for real section growth over the base commit."""
+    grew = (
+        f"{target} ReleaseSafe real sections grew by {_growth_detail(section_delta_bytes)} "
+        f"(file delta {_growth_detail(file_delta_bytes)})"
+    )
     fail_limit = format_kib(fail_growth_bytes, signed=True)
-    if delta_bytes < warn_growth_bytes:
+    if section_delta_bytes < warn_growth_bytes:
         return [], []
-    if delta_bytes < fail_growth_bytes:
+    if section_delta_bytes < fail_growth_bytes:
         warn_limit = format_kib(warn_growth_bytes, signed=True)
         return [f"{grew}, at or above the {warn_limit} warning threshold."], []
-    if event != "pull_request":
+    if event not in ("pull_request", "merge_group"):
         return [f"{grew} (threshold {fail_limit}; warn-only on {event})."], []
-    if growth_label:
-        return [f"{grew}, allowed by the {GROWTH_LABEL} label."], []
-    return [], [
-        f"{grew}, over the {fail_limit} limit. If this growth is intended, "
-        f"add the {GROWTH_LABEL} label and re-run."
-    ]
+    return [], [f"{grew}, over the {fail_limit} limit."]
 
 
 def _ceiling_findings(
@@ -337,8 +401,9 @@ def judge_budget(
     head_bytes: int,
     base_bytes: int | None,
     ceiling_bytes: int | None,
+    head_sections: dict[str, int] | None = None,
+    base_sections: dict[str, int] | None = None,
     event: str = "pull_request",
-    growth_label: bool = False,
     changed_files: Sequence[tuple[str, str]] | None = None,
     warn_growth_bytes: int = WARN_GROWTH_BYTES,
     fail_growth_bytes: int = FAIL_GROWTH_BYTES,
@@ -356,19 +421,26 @@ def judge_budget(
     warnings: list[str] = []
     failures: list[str] = []
     needs_attribution = False
+    section_delta_bytes: int | None = None
+    file_delta_bytes: int | None = None
     if base_bytes is not None:
-        delta_bytes = head_bytes - base_bytes
+        if base_sections is None or head_sections is None:
+            raise BinarySizeError("base_sections and head_sections are required to judge growth")
+        base_section_bytes = real_section_sum(base_sections, target)
+        head_section_bytes = real_section_sum(head_sections, target)
+        section_delta_bytes = head_section_bytes - base_section_bytes
+        file_delta_bytes = head_bytes - base_bytes
         growth_warnings, growth_failures = _growth_findings(
             target=target,
-            delta_bytes=delta_bytes,
+            section_delta_bytes=section_delta_bytes,
+            file_delta_bytes=file_delta_bytes,
             event=event,
-            growth_label=growth_label,
             warn_growth_bytes=warn_growth_bytes,
             fail_growth_bytes=fail_growth_bytes,
         )
         warnings += growth_warnings
         failures += growth_failures
-        needs_attribution = delta_bytes >= warn_growth_bytes
+        needs_attribution = section_delta_bytes >= warn_growth_bytes
 
     headroom_bytes: int | None = None
     if ceiling_bytes is not None:
@@ -393,10 +465,11 @@ def judge_budget(
         "ceiling_mib": ceiling_bytes / MIB if ceiling_bytes is not None else None,
         "headroom_bytes": headroom_bytes,
         "headroom_mib": headroom_bytes / MIB if headroom_bytes is not None else None,
+        "section_delta_bytes": section_delta_bytes,
+        "file_delta_bytes": file_delta_bytes,
         "warn_growth_bytes": warn_growth_bytes,
         "fail_growth_bytes": fail_growth_bytes,
         "event": event,
-        "growth_label": growth_label,
         "warnings": warnings,
         "failures": failures,
         "needs_attribution": needs_attribution,
@@ -416,7 +489,6 @@ def build_report(
     fail_bytes: int | None = None,
     ceiling_bytes: int | None = None,
     event: str = "pull_request",
-    growth_label: bool = False,
     changed_files: Sequence[tuple[str, str]] | None = None,
     enforce: bool = ENFORCE_BUDGET,
 ) -> dict[str, object]:
@@ -434,21 +506,33 @@ def build_report(
     head = _artifact_evidence(head_binary, head_sha)
     base_segments, base_section_values = parse_sections(base_sections, target)
     head_segments, head_section_values = parse_sections(head_sections, target)
+    base_section_bytes = real_section_sum(base_section_values, target)
+    head_section_bytes = real_section_sum(head_section_values, target)
+    base["section_bytes"] = base_section_bytes
+    head["section_bytes"] = head_section_bytes
     delta_bytes = int(head["size_bytes"]) - int(base["size_bytes"])
+    section_delta_bytes = head_section_bytes - base_section_bytes
     if delta_bytes > 0:
         direction = "increase"
     elif delta_bytes < 0:
         direction = "decrease"
     else:
         direction = "unchanged"
+    if section_delta_bytes > 0:
+        section_direction = "increase"
+    elif section_delta_bytes < 0:
+        section_direction = "decrease"
+    else:
+        section_direction = "unchanged"
 
     budget = judge_budget(
         target=target,
         head_bytes=int(head["size_bytes"]),
         base_bytes=int(base["size_bytes"]),
+        head_sections=head_section_values,
+        base_sections=base_section_values,
         ceiling_bytes=ceiling_bytes,
         event=event,
-        growth_label=growth_label,
         changed_files=changed_files,
         warn_growth_bytes=warning_bytes,
         fail_growth_bytes=resolved_fail_bytes,
@@ -479,6 +563,10 @@ def build_report(
             "size_kib": delta_bytes / KIB,
             "size_mib": delta_bytes / MIB,
             "percent": (delta_bytes / int(base["size_bytes"])) * 100,
+            "section_direction": section_direction,
+            "section_bytes": section_delta_bytes,
+            "section_kib": section_delta_bytes / KIB,
+            "section_mib": section_delta_bytes / MIB,
         },
         "budget": budget,
         "segment_deltas_bytes": _deltas(base_segments, head_segments),
@@ -511,7 +599,7 @@ def _signal_line(report: dict[str, object]) -> str:
     assert isinstance(delta, dict)
     status = str(report["status"])
     direction = str(delta["direction"])
-    delta_bytes = int(delta["size_bytes"])
+    section_delta_bytes = int(delta.get("section_bytes", delta["size_bytes"]))
     warning_bytes = int(report["warning_threshold_bytes"])
     fail_bytes = int(report.get("fail_threshold_bytes", FAIL_GROWTH_BYTES))
     budget_failures = budget.get("failures", []) if isinstance(budget, dict) else []
@@ -521,7 +609,7 @@ def _signal_line(report: dict[str, object]) -> str:
             f"(warn {format_kib(warning_bytes, signed=True)}, "
             f"limit {format_kib(fail_bytes, signed=True)})."
         )
-    if status == "warning" and delta_bytes >= warning_bytes:
+    if status == "warning" and section_delta_bytes >= warning_bytes:
         return (
             "Review recommended: the increase meets the warning threshold of "
             f"{warning_bytes:,} bytes ({format_mib(warning_bytes)}, {format_kib(warning_bytes)})."
@@ -599,10 +687,15 @@ def markdown_report(report: dict[str, object]) -> str:
         ),
         "",
         (
-            f"Change: **{int(delta['size_bytes']):+,} bytes** "
+            f"File change: **{int(delta['size_bytes']):+,} bytes** "
             f"({format_kib(int(delta['size_bytes']), signed=True)}, "
             f"{float(delta['size_mib']):+.6f} MiB, "
             f"{float(delta['percent']):+.3f}%)."
+        ),
+        (
+            f"Section change (budget basis): **{int(delta.get('section_bytes', delta['size_bytes'])):+,} bytes** "
+            f"({format_kib(int(delta.get('section_bytes', delta['size_bytes'])), signed=True)}, "
+            f"{format_mib(int(delta.get('section_bytes', delta['size_bytes'])), signed=True)})."
         ),
         "",
         _signal_line(report),
@@ -640,7 +733,6 @@ def _parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--fail-bytes", type=int, default=None)
     parser.add_argument("--ceilings", type=pathlib.Path, default=None)
     parser.add_argument("--event", default="pull_request")
-    parser.add_argument("--growth-label", action="store_true")
     parser.add_argument("--changed-files", type=pathlib.Path, default=None)
     enforce_group = parser.add_mutually_exclusive_group()
     enforce_group.add_argument("--enforce", dest="enforce", action="store_true", default=ENFORCE_BUDGET)
@@ -683,7 +775,7 @@ def _write_outputs(args: argparse.Namespace, report: dict[str, object]) -> None:
             f"warning={warning}\n"
             f"needs_attribution={str(bool(budget['needs_attribution'])).lower()}\n"
             f"would_fail={str(bool(budget['failures'])).lower()}\n"
-            f"delta_bytes={int(delta['size_bytes'])}\n"
+            f"delta_bytes={int(delta['section_bytes'])}\n"
             f"status={report['status']}\n",
             encoding="utf-8",
         )
@@ -718,7 +810,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             fail_bytes=args.fail_bytes,
             ceiling_bytes=_ceiling_for(args),
             event=args.event,
-            growth_label=args.growth_label,
             changed_files=_changed_files(args),
             enforce=args.enforce,
         )

@@ -19,6 +19,7 @@ const oauth_session = @import("oauth_session.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
+const session_presence = @import("session_presence.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
@@ -2512,6 +2513,7 @@ fn logoutLocallyImpl(alloc: Allocator, forget_token_pass: bool) LogoutError!Loca
         }
         break :blk deleted;
     };
+    if (delete_result.session_deleted) session_presence.bumpAuthStamp(true);
     // The Token Pass answer is saved under the login's account and its
     // gateway team, the team id or else the slug.
     if (forget_token_pass and delete_result.session_deleted) if (session) |gone| if (io_mod.homeDir()) |home| {
