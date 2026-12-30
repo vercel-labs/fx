@@ -837,5 +837,97 @@ class MacosCoverageSelfCheckTests(unittest.TestCase):
             self.assertIn(path, own)
 
 
+class SdkCoverageSelfCheckTests(unittest.TestCase):
+    def test_sdk_covers_wasm_term_main_and_every_extern_fx_file_with_populated_map(self) -> None:
+        groups = select_checks.read_groups_dir(select_checks.REPO_ROOT / select_checks.GROUPS)
+        coverage = {f"group:{group.name}": set() for group in groups if group.measure is not None}
+        expected_paths = (
+            "src/wasm_term_main.zig",
+            "src/core/config/js_host_config_store.zig",
+            "src/core/session/js_host_prompt_history.zig",
+            "src/core/session/js_host_session_store.zig",
+            "src/gateway/js_host_model_catalog.zig",
+            "src/gateway/js_host_stream_provider.zig",
+        )
+        for path in expected_paths:
+            with self.subTest(path=path):
+                chosen = select_checks.select_groups([path], groups, own_files={}, coverage=coverage)
+                self.assertIn("sdk", chosen)
+                self.assertEqual(chosen["sdk"], [f"it covers {path}"])
+        sdk_covers = next(group.covers for group in groups if group.name == "sdk")
+        extern_fx_files = sorted(
+            path.relative_to(select_checks.REPO_ROOT).as_posix()
+            for path in (select_checks.REPO_ROOT / "src").rglob("*.zig")
+            if re.search(r'^\s*(?:pub\s+)?extern\s+"fx"\s+', zig_text.read(path), re.M)
+        )
+        uncovered = [path for path in extern_fx_files if not select_checks.starts_with(path, sdk_covers)]
+        self.assertEqual(uncovered, [], f'extern "fx" files missing from sdk.covers: {uncovered}')
+
+
+# Registered fuzz targets in tests/fuzz/targets.json kept out of
+# scripts/ci_checks/platform.json until their pre-existing harness failures are
+# fixed. They remain in tests/fuzz/targets.json so nightly still runs them.
+# Keep this map exact so newly registered targets cannot be omitted silently
+# and fixed targets must be removed once wired.
+EXCLUDED_FUZZ_TARGETS: dict[str, str] = {
+    "identical_failure_escalation_observe": (
+        "Pre-existing fuzz-harness throughput issue: a single 200000-iteration "
+        "round exceeds the 600 s timeout on hosted Linux runners (calibration, not a hang)."
+    ),
+    "session_codec_execution_schema_versions": (
+        "Pre-existing fuzz-harness overflow: `1 + plan.nextU16()` overflows u16 on 0xffff "
+        "(harness-only)."
+    ),
+}
+
+
+def fuzz_target_coverage_problems(
+    registered: set[str],
+    wired: set[str],
+    excluded: dict[str, str],
+) -> list[str]:
+    """Return any mismatch between registered fuzz targets, wired `fuzz:<name>`
+    CI groups, and `excluded` (target -> non-empty written reason)."""
+    problems: list[str] = []
+    empty_reasons = sorted(name for name, reason in excluded.items() if not isinstance(reason, str) or not reason.strip())
+    if empty_reasons:
+        problems.append(f"EXCLUDED_FUZZ_TARGETS entries missing a written reason: {empty_reasons}")
+    both = sorted(wired & set(excluded))
+    if both:
+        problems.append(f"fuzz targets are both wired in scripts/ci_checks/ and listed in EXCLUDED_FUZZ_TARGETS: {both}")
+    stale = sorted(set(excluded) - registered)
+    if stale:
+        problems.append(f"EXCLUDED_FUZZ_TARGETS entries no longer exist in tests/fuzz/targets.json: {stale}")
+    missing = sorted(registered - wired - set(excluded))
+    if missing:
+        problems.append(
+            f"tests/fuzz/targets.json entries missing a fuzz:<name> CI group or EXCLUDED_FUZZ_TARGETS entry: {missing}"
+        )
+    return problems
+
+
+class FuzzCoverageSelfCheckTests(unittest.TestCase):
+    def test_every_registered_fuzz_target_is_wired_or_explicitly_excluded(self) -> None:
+        registry = json.loads((select_checks.REPO_ROOT / "tests" / "fuzz" / "targets.json").read_text(encoding="utf-8"))
+        registered = {entry["name"] for entry in registry["targets"]}
+        groups = select_checks.read_groups_dir(select_checks.REPO_ROOT / select_checks.GROUPS)
+        wired = {group.name.removeprefix("fuzz:") for group in groups if group.name.startswith("fuzz:")}
+        self.assertEqual(fuzz_target_coverage_problems(registered, wired, EXCLUDED_FUZZ_TARGETS), [])
+
+    def test_fuzz_target_coverage_problems_catches_every_mismatch(self) -> None:
+        self.assertEqual(fuzz_target_coverage_problems({"a", "b"}, {"a"}, {"b": "reason"}), [])
+        cases = (
+            ({"a", "b"}, {"a"}, {}, "missing a fuzz:<name> CI group"),
+            ({"a"}, {"a"}, {"a": "reason"}, "both wired"),
+            ({"a"}, set(), {"a": ""}, "missing a written reason"),
+            ({"a"}, set(), {"a": "   "}, "missing a written reason"),
+            ({"a"}, {"a"}, {"gone": "reason"}, "no longer exist"),
+        )
+        for registered, wired, excluded, needle in cases:
+            with self.subTest(needle=needle, excluded=excluded):
+                problems = fuzz_target_coverage_problems(registered, wired, excluded)
+                self.assertTrue(any(needle in problem for problem in problems), problems)
+
+
 if __name__ == "__main__":
     unittest.main()

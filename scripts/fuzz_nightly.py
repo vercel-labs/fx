@@ -93,6 +93,24 @@ COVERAGE_LINE = re.compile(r"^Coverage:\s+(?:\d+/\d+\s+->\s+)?(?P<covered>\d+)/(
 # header, then one entry for each fuzz test it heard from.
 REPORT_HEADER = "======= FUZZING REPORT ======="
 REPORT_ENTRY = 'Fuzz test: "'
+# Zig 0.17.1 `fuzzWorkerRun` (`lib/compiler/Maker/Fuzz.zig`) returns void, so
+# `zig build fuzz --fuzz=N` still exits 0 after `Maker.printErrorMessages` or
+# `std.log.err`. When `saveCrash` (`lib/compiler/Maker/Step/Run.zig`) cannot
+# copy the crashing input, it prints `error: test process unexpectedly ...` or
+# `error: failed to open/read/create/write file '...'` instead of
+# `error: test '...'`.
+ZERO_EXIT_FAILURE_PREFIXES = (
+    "error: test process ",
+    "error: failed to open file '",
+    "error: failed to read file '",
+    "error: failed to create file '",
+    "error: failed to write file '",
+)
+# `Maker/Fuzz.zig` logs `error: step <name>: failed to ...` via `std.log.err`
+# when a worker cannot rebuild or rerun a step in fuzz mode.
+ZERO_EXIT_BUILD_ERROR_PREFIXES = (
+    "error: step ",
+)
 
 
 class FuzzNightlyError(Exception):
@@ -217,8 +235,10 @@ def run_process(command: Sequence[str], cwd: pathlib.Path, timeout: float) -> Ou
 
 
 def classify(outcome: Outcome, test: str, *, ran: bool) -> str:
-    """How one `zig build fuzz` run of `test` ended. A run that exits 0 found
-    no failure. It is a clean run only when the test ran, which `ran` says
+    """How one `zig build fuzz` run of `test` ended. Zig 0.17's fuzz worker can
+    exit 0 after printing a crash or worker error, so known `error:` prefixes
+    are rejected even on exit 0. Otherwise it is a clean run only when the test
+    ran, which `ran` says
     (`fuzz_run` reads it from the coverage files' run counts), and its report
     names the test or has no entry at all; else it is missing-test.
 
@@ -234,6 +254,10 @@ def classify(outcome: Outcome, test: str, *, ran: bool) -> str:
     if any(line.startswith("error: test '") for line in lines):
         return STATUS_FAILURE
     if outcome.returncode != 0:
+        return STATUS_BUILD_ERROR
+    if any(line.startswith(ZERO_EXIT_FAILURE_PREFIXES) for line in lines):
+        return STATUS_FAILURE
+    if any(line.startswith(ZERO_EXIT_BUILD_ERROR_PREFIXES) for line in lines):
         return STATUS_BUILD_ERROR
     if not ran:
         return STATUS_MISSING_TEST

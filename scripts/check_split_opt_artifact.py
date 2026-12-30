@@ -14,6 +14,7 @@ import argparse
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 import dataclasses
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -281,7 +282,22 @@ def _is_int(value: object) -> bool:
 
 
 def _is_number(value: object) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    return isinstance(value, float) and math.isfinite(value)
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"non-standard JSON constant {token!r}")
+
+
+def _parse_finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise ValueError(f"non-finite JSON float {token!r}")
+    return value
 
 
 def _require_file(path: Path, label: str) -> Path:
@@ -1762,7 +1778,11 @@ def _resolve_unstripped_binary(
 
 def read_baseline(path: Path) -> dict[str, dict[str, Any]]:
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(
+            path.read_text(encoding="utf-8"),
+            parse_constant=_reject_json_constant,
+            parse_float=_parse_finite_float,
+        )
     except (OSError, ValueError, RecursionError) as error:
         raise ArtifactError(f"cannot read baseline {path}: {error}") from None
     if not isinstance(raw, dict):
@@ -1944,7 +1964,10 @@ def _extract_summary_fields(summary: Mapping[str, Any]) -> tuple[
     if isinstance(ann, Mapping):
         raw_pct = ann.get("hot_pct")
         if _is_number(raw_pct):
-            hot_pct = float(raw_pct)
+            try:
+                hot_pct = float(raw_pct)
+            except OverflowError:
+                raise ArtifactError("summary annotation.hot_pct overflows float") from None
         hits = ann.get("hot_prefix_hits")
         if isinstance(hits, Mapping):
             zero_hot = tuple(sorted(str(r) for r, c in hits.items() if c == 0))
@@ -2054,7 +2077,11 @@ def measure(
     if summary_path is not None:
         sum_file = _require_file(summary_path, "summary")
         try:
-            summary_obj = json.loads(sum_file.read_text(encoding="utf-8"))
+            summary_obj = json.loads(
+                sum_file.read_text(encoding="utf-8"),
+                parse_constant=_reject_json_constant,
+                parse_float=_parse_finite_float,
+            )
         except (OSError, ValueError, RecursionError) as error:
             raise ArtifactError(f"cannot read summary {sum_file}: {error}") from None
         if not isinstance(summary_obj, Mapping):
