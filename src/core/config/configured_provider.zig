@@ -2,6 +2,7 @@ const std = @import("std");
 const token_file = @import("../gateway_endpoint/gateway_endpoint.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const json_depth = @import("../shared/json_depth.zig");
+const packed_words = @import("../shared/packed_words.zig");
 const request_fragment = @import("request_fragment.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -567,8 +568,22 @@ fn command_arg(owned: Allocator, value: std.json.Value, is_program: bool) ParseE
     return owned.dupe(u8, arg);
 }
 
+/// Environment variable names reserved for fx's own built-in auth.
+/// Other `FX_*` names (such as `FX_TEST_*` fixtures) remain allowed.
+const denied_env_names = packed_words.pack(.{
+    "AI_GATEWAY_API_KEY",
+    "VERCEL_OIDC_TOKEN",
+    "VERCEL_TOKEN",
+    "VERCEL_AUTH_TOKEN",
+    "TYPESAFE_API_KEY",
+    "GEMINI_API_KEY",
+    "FX_AI_GATEWAY_API_KEY",
+    "FX_GEMINI_API_KEY",
+    "FX_API_KEY",
+});
+
 /// The name of an environment variable, borrowed from `value`.
-fn environment_name(value: std.json.Value) ParseError![]const u8 {
+noinline fn environment_name(value: std.json.Value) ParseError![]const u8 {
     if (value != .string) return error.InvalidEnvironmentName;
     const env = value.string;
     if (env.len > max_env_bytes) return error.LimitExceeded;
@@ -576,6 +591,7 @@ fn environment_name(value: std.json.Value) ParseError![]const u8 {
     for (env) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '_') return error.InvalidEnvironmentName;
     }
+    if (packed_words.containsIgnoreCase(&denied_env_names, env)) return error.InvalidEnvironmentName;
     return env;
 }
 
@@ -784,7 +800,7 @@ fn required(value: std.json.Value, name: []const u8) ParseError!std.json.Value {
 
 /// Built-in provider names added after custom connections shipped; skipped
 /// with a non-fatal warning in saved `providers` so existing files stay usable.
-const late_reserved_ids = [_][]const u8{"google"};
+const late_reserved_ids = [_][]const u8{ "google", "vercel", "ai-gateway" };
 
 fn late_reserved_name(id: []const u8) ?[]const u8 {
     for (late_reserved_ids) |reserved| {
@@ -1066,6 +1082,185 @@ test "late reserved provider name is skipped with warning while sibling connecti
         "providers.google: google is now fx's own provider; rename this connection to keep using it",
         registry.warnings[0],
     );
+}
+
+test "configured provider rejects reserved built-in provider names while accepting local-proxy" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "gateway", "Gateway", "codex", "CODEX", "grok", "Grok" }) |id| {
+        const json = try alloc.print("{{\"{s}\":{{{s}}}}}", .{ id, test_required_fields });
+        defer alloc.free(json);
+        try std.testing.expectError(error.ReservedProviderId, Registry.parse_json(alloc, json));
+        try std.testing.expectError(error.ReservedProviderId, validate_id(id));
+    }
+
+    const late_cases = [_]struct { key: []const u8, canonical: []const u8 }{
+        .{ .key = "google", .canonical = "google" },
+        .{ .key = "Google", .canonical = "google" },
+        .{ .key = "vercel", .canonical = "vercel" },
+        .{ .key = "Vercel", .canonical = "vercel" },
+        .{ .key = "ai-gateway", .canonical = "ai-gateway" },
+        .{ .key = "AI-Gateway", .canonical = "ai-gateway" },
+    };
+    const json =
+        \\{"google":{
+    ++ test_required_fields ++
+        \\},"Google":{
+    ++ test_required_fields ++
+        \\},"vercel":{
+    ++ test_required_fields ++
+        \\},"Vercel":{
+    ++ test_required_fields ++
+        \\},"ai-gateway":{
+    ++ test_required_fields ++
+        \\},"AI-Gateway":{
+    ++ test_required_fields ++
+        \\},"local-proxy":{
+    ++ test_required_fields ++
+        \\}}
+    ;
+    var registry = try Registry.parse_json(alloc, json);
+    defer registry.deinit(alloc);
+
+    try std.testing.expectEqual(@as(usize, 1), registry.definitions.len);
+    try std.testing.expect(registry.get("local-proxy") != null);
+    try std.testing.expectEqual(late_cases.len, registry.warnings.len);
+    for (late_cases) |case| {
+        try std.testing.expect(registry.get(case.key) == null);
+        try std.testing.expect(is_late_reserved_id(case.key));
+        const expected_warning = try alloc.print(
+            "providers.{s}: {s} is now fx's own provider; rename this connection to keep using it",
+            .{ case.key, case.canonical },
+        );
+        defer alloc.free(expected_warning);
+        var saw = false;
+        for (registry.warnings) |warning| {
+            if (std.mem.eql(u8, warning, expected_warning)) saw = true;
+        }
+        try std.testing.expect(saw);
+    }
+    try validate_id("local-proxy");
+    try std.testing.expect(!is_late_reserved_id("local-proxy"));
+    try std.testing.expect(!is_late_reserved_id("vercel-custom"));
+}
+
+test "configured provider rejects reserved built-in environment names in auth and headers" {
+    const alloc = std.testing.allocator;
+    const reserved = [_][]const u8{
+        "AI_GATEWAY_API_KEY",
+        "VERCEL_OIDC_TOKEN",
+        "VERCEL_TOKEN",
+        "VERCEL_AUTH_TOKEN",
+        "TYPESAFE_API_KEY",
+        "GEMINI_API_KEY",
+        "FX_AI_GATEWAY_API_KEY",
+        "FX_GEMINI_API_KEY",
+        "FX_API_KEY",
+    };
+    var buf: [64]u8 = undefined;
+    for (reserved) |name| {
+        for ([_]u8{ 0, 1, 2 }) |mode| {
+            for (name, 0..) |byte, i| {
+                buf[i] = switch (mode) {
+                    0 => byte,
+                    1 => std.ascii.toLower(byte),
+                    else => if (i % 2 == 0) std.ascii.toUpper(byte) else std.ascii.toLower(byte),
+                };
+            }
+            const candidate = buf[0..name.len];
+            const bearer_json = try alloc.print(
+                "{{\"custom\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"bearer\",\"env\":\"{s}\"}}}}}}",
+                .{candidate},
+            );
+            defer alloc.free(bearer_json);
+            try std.testing.expectError(error.InvalidEnvironmentName, Registry.parse_json(alloc, bearer_json));
+
+            const header_json = try alloc.print(
+                "{{\"custom\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"none\"}},\"headers\":{{\"X-Key\":{{\"env\":\"{s}\"}}}}}}}}",
+                .{candidate},
+            );
+            defer alloc.free(header_json);
+            try std.testing.expectError(error.InvalidEnvironmentName, Registry.parse_json(alloc, header_json));
+        }
+    }
+
+    for ([_][]const u8{ "MY_CUSTOM_API_KEY", "FX_TEST_PROVIDER_KEY", "AI_GATEWAY_API_KEY_EXTRA" }) |ok_name| {
+        const bearer_json = try alloc.print(
+            "{{\"custom\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"bearer\",\"env\":\"{s}\"}}}}}}",
+            .{ok_name},
+        );
+        defer alloc.free(bearer_json);
+        var bearer_reg = try Registry.parse_json(alloc, bearer_json);
+        defer bearer_reg.deinit(alloc);
+        try std.testing.expectEqualStrings(ok_name, bearer_reg.get("custom").?.auth.bearer);
+
+        const header_json = try alloc.print(
+            "{{\"custom\":{{\"protocol\":\"openai-chat-completions\",\"base_url\":\"https://example.com/v1\",\"auth\":{{\"type\":\"none\"}},\"headers\":{{\"X-Key\":{{\"env\":\"{s}\"}}}}}}}}",
+            .{ok_name},
+        );
+        defer alloc.free(header_json);
+        var header_reg = try Registry.parse_json(alloc, header_json);
+        defer header_reg.deinit(alloc);
+        try std.testing.expectEqualStrings(ok_name, header_reg.get("custom").?.headers[0].env);
+    }
+}
+
+test "configured provider environment name validation matches syntax and reserved list" {
+    const reserved = [_][]const u8{
+        "AI_GATEWAY_API_KEY",
+        "VERCEL_OIDC_TOKEN",
+        "VERCEL_TOKEN",
+        "VERCEL_AUTH_TOKEN",
+        "TYPESAFE_API_KEY",
+        "GEMINI_API_KEY",
+        "FX_AI_GATEWAY_API_KEY",
+        "FX_GEMINI_API_KEY",
+        "FX_API_KEY",
+    };
+    var prng: std.Random.DefaultPrng = .init(0x2026_1230);
+    const rng = prng.random();
+    var buf: [max_env_bytes + 4]u8 = undefined;
+    for (0..2000) |iter| {
+        const candidate: []const u8 = if (iter % 10 == 0) blk: {
+            const base = reserved[rng.uintLessThan(usize, reserved.len)];
+            for (base, 0..) |byte, i| {
+                buf[i] = if (rng.boolean()) std.ascii.toUpper(byte) else std.ascii.toLower(byte);
+            }
+            break :blk buf[0..base.len];
+        } else blk: {
+            const len = if (iter % 50 == 1) max_env_bytes + 1 else rng.uintAtMost(usize, 28);
+            for (buf[0..len]) |*byte| {
+                byte.* = rng.intRangeAtMost(u8, 0x20, 0x7e);
+            }
+            break :blk buf[0..len];
+        };
+
+        const result = environment_name(.{ .string = candidate });
+        if (candidate.len > max_env_bytes) {
+            try std.testing.expectError(error.LimitExceeded, result);
+            continue;
+        }
+        var valid_syntax = candidate.len > 0 and (std.ascii.isAlphabetic(candidate[0]) or candidate[0] == '_');
+        if (valid_syntax) {
+            for (candidate) |byte| {
+                if (!std.ascii.isAlphanumeric(byte) and byte != '_') {
+                    valid_syntax = false;
+                    break;
+                }
+            }
+        }
+        var is_reserved = false;
+        for (reserved) |name| {
+            if (std.ascii.eqlIgnoreCase(candidate, name)) {
+                is_reserved = true;
+                break;
+            }
+        }
+        if (valid_syntax and !is_reserved) {
+            try std.testing.expectEqualStrings(candidate, try result);
+        } else {
+            try std.testing.expectError(error.InvalidEnvironmentName, result);
+        }
+    }
 }
 
 test "configured provider auth admits only explicit none, a portable environment variable, or a bounded command" {
