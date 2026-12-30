@@ -5126,9 +5126,8 @@ const BearerFileTestEnv = struct {
         const actual = authorizationHeader(head);
         if (expected) |want| {
             try std.testing.expectEqualStrings(want, actual orelse return error.TestExpectedEqual);
-        } else if (actual) |got| {
-            std.debug.print("expected no authorization header, found {s}\n", .{got});
-            return error.TestExpectedEqual;
+        } else {
+            try std.testing.expectEqual(@as(?[]const u8, null), actual);
         }
     }
 };
