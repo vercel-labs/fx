@@ -2904,7 +2904,7 @@ test "random event sequences preserve yielded across non-advancing events" {
                     break :blk .turn_yielded;
                 },
                 2 => blk: {
-                    const id = std.fmt.bufPrint(&id_buf[next_input], "in-{d}", .{next_input}) catch unreachable;
+                    const id = std.mem.print(&id_buf[next_input], "in-{d}", .{next_input}) catch unreachable;
                     next_input += 1;
                     active_inputs[active_len] = id;
                     active_len += 1;
