@@ -81,7 +81,7 @@ RESUME_FULL_TRANSCRIPT_KEEP_PREFIXES: tuple[str, ...] = (
 
 _HASH_MISMATCH_RE = re.compile(r"hash mismatch\)\s+(.+?)(?:\s+Hash\s*=|$)")
 _RETURN_PATH_RE = re.compile(
-    r"Profile in (\S+) partially ignored, possibly due to the lack of a return path\."
+    r"Profile in (.+?) partially ignored, possibly due to the lack of a return path\."
 )
 
 
@@ -159,7 +159,7 @@ def rename_profile_text(proftext: str, drop_functions: Iterable[str]) -> tuple[s
             and idx + 1 < total
             and lines[idx + 1].startswith("# Func Hash:")
         ):
-            fn_name = stripped.split(";", 1)[-1] if ";" in stripped else stripped
+            fn_name = _profile_record_function_name(stripped)
             end = idx + 1
             while end < total and lines[end].strip() != "":
                 end += 1

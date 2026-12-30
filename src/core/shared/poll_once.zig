@@ -4,7 +4,7 @@
 //! each signal, so a stream of signals, such as SIGWINCH from terminal
 //! resizes, can hold a wait far past the deadline its loop worked out. A loop
 //! that waits against a deadline calls `pollOnce` instead and, on
-//! `.interrupted`, works out the time left from its deadline again (R2.3).
+//! `.interrupted`, works out the time left from its deadline again (RULES D10).
 
 const std = @import("std");
 const builtin = @import("builtin");

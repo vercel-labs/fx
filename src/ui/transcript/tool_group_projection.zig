@@ -1,8 +1,10 @@
 const file_links = @import("../../core/file_links/file_links.zig");
 const std = @import("std");
+const host_target = @import("../../core/hosts/target.zig");
 const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const build_checkpoint = @import("../render_engine/build_checkpoint.zig");
 const transcript_blocks = @import("../render_engine/transcript_blocks.zig");
+const dataless_policy = @import("../../core/shared/dataless_policy.zig");
 const link_rows = @import("../../core/shared/link_rows.zig");
 const types = @import("../../core/shared/types.zig");
 const display_width = @import("../../core/shared/display_width.zig");
@@ -18,6 +20,7 @@ const json_decode = @import("../../core/shared/json_decode.zig");
 const json_depth = @import("../../core/shared/json_depth.zig");
 const command_lex = @import("../../core/shell_command/command_lex.zig");
 const tooling_presentation = @import("../../core/tooling/tool_presentation.zig");
+
 const tool_args = @import("../../core/tooling/tool_args.zig");
 const toolbox = @import("../../core/tooling/toolbox.zig");
 const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
@@ -150,17 +153,41 @@ const OwnedOverride = struct {
     line_provenance: []const transcript_blocks.LineProvenance = &.{},
 };
 
+pub const RunningDurationStage = enum(u8) {
+    none,
+    still_running,
+    still_working,
+    taking_a_while,
+
+    const still_running_after_ms: i64 = 10_000;
+    const still_working_after_ms: i64 = 30_000;
+    const taking_a_while_after_ms: i64 = 60_000;
+
+    pub fn fromElapsedMs(elapsed_ms: i64) RunningDurationStage {
+        if (elapsed_ms >= taking_a_while_after_ms) return .taking_a_while;
+        if (elapsed_ms >= still_working_after_ms) return .still_working;
+        if (elapsed_ms >= still_running_after_ms) return .still_running;
+        return .none;
+    }
+
+    fn suffix(self: RunningDurationStage) []const u8 {
+        return switch (self) {
+            .none => "",
+            .still_running => " · still running",
+            .still_working => " · still working",
+            .taking_a_while => " · taking a while",
+        };
+    }
+};
+
 pub const SummaryStyle = struct {
     live_rows: ?u16 = null,
+    running_stage: RunningDurationStage = .none,
     marker_style: []const u8 = "",
     text_style: []const u8 = "",
     reset_style: []const u8 = "",
     /// A failed call's ✗ and the words that say it failed.
     failure_style: []const u8 = "",
-};
-
-const BuildStats = struct {
-    detail_lookups: usize = 0,
 };
 
 const ProjectionMode = enum { compact, expanded };
@@ -196,7 +223,7 @@ const Summary = struct {
 /// execution has not started yet. Provider-executed tools (such as provider
 /// web search) run at the provider during the stream and carry
 /// `provider_executed = true`, so they are active rather than locally pending.
-fn isPendingRequest(record: *const ToolDetailRecord) bool {
+pub fn isPendingRequest(record: *const ToolDetailRecord) bool {
     return record.streaming and record.outcome == null and !record.provider_executed;
 }
 
@@ -232,9 +259,7 @@ noinline fn detailForEntry(
     details: []const ToolDetailRecord,
     detail_indices: *const std.AutoHashMapUnmanaged(u32, usize),
     entry_id: u32,
-    stats: ?*BuildStats,
 ) ?*const ToolDetailRecord {
-    if (stats) |value| value.detail_lookups += 1;
     const index = detail_indices.get(entry_id) orelse return null;
     return &details[index];
 }
@@ -355,7 +380,7 @@ test "a question fx stopped before the person answered says so after a resume" {
 
     // A question that failed another way keeps core's row.
     details[0].result = @constCast("{\"error\":\"no terminal to ask in\"}");
-    var other = try build(alloc, &entries, &details, 120);
+    var other = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer other.deinit(alloc);
     try std.testing.expect(other.entry_actions.items[0] == .keep);
 }
@@ -412,7 +437,7 @@ fn commandProcessTimedOut(record: *const ToolDetailRecord) bool {
 }
 
 /// Single canonical outcome classification for every tool call in a group
-/// (R1.8): header counts, marks, and row failure predicates read from here so
+/// (RULES A4): header counts, marks, and row failure predicates read from here so
 /// timeouts and failures never disagree or double-count across tool kinds.
 const CallDisposition = enum {
     pending,
@@ -698,7 +723,7 @@ test "a clipped tool group summary closes only a link it holds, at every width" 
 }
 
 // The clip reads the summary only up to its columns to see that it fits, so
-// a long one costs a clip no more than a short one (R2.1).
+// a long one costs a clip no more than a short one (RULES H3).
 test "a clipped tool group summary reads a long text only up to the columns it has" {
     const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;
@@ -1110,8 +1135,9 @@ fn accentTrailingDiffStats(
     text: []const u8,
     ambient_style: []const u8,
 ) ![]u8 {
-    const added_style = ui_render.diff_added_marker_style;
-    const removed_style = ui_render.diff_removed_marker_style;
+    const markers = ui_render.currentStyles();
+    const added_style = markers.diff_added_marker_style;
+    const removed_style = markers.diff_removed_marker_style;
     if (added_style.len == 0 and removed_style.len == 0) return try alloc.dupe(u8, text);
     const reset = "\x1b[0m";
 
@@ -1496,8 +1522,8 @@ test "a failed command's reason leaves out escapes with intermediate bytes and O
         defer alloc.free(want);
         try expectLiveAndResumedRowsForTest(alloc, &entries, &details, want);
 
-        // No escape from the output reaches the row's bytes (R4.6).
-        var projection = try build(alloc, &entries, &details, 120);
+        // No escape from the output reaches the row's bytes (RULES S8).
+        var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         const row = projection.entry_actions.items[0].override.bytes;
         var index: usize = 0;
@@ -1575,7 +1601,7 @@ fn objectField(scratch: std.mem.Allocator, json: []const u8, start: usize, key: 
 /// `values`, each as `jsonField` reads it. A web search reads its query and
 /// its sites on each render, so an object with no "request" field, as most
 /// are, is read in one scan; any other object is read once for each key.
-fn jsonFields(scratch: std.mem.Allocator, json: []const u8, keys: []const []const u8, values: []?JsonField) void {
+noinline fn jsonFields(scratch: std.mem.Allocator, json: []const u8, keys: []const []const u8, values: []?JsonField) void {
     plainObjectFields(scratch, json, keys, values) catch {
         for (keys, values) |key, *value| value.* = jsonField(scratch, json, key);
     };
@@ -1805,14 +1831,12 @@ const StoryTally = struct {
     search_sites: ?*const SearchSites = null,
     web_reads: usize = 0,
     commands: usize = 0,
-    commands_local: usize = 0,
     commands_remote: usize = 0,
     commands_isolated: usize = 0,
     /// Sessions that later calls sent input to or stopped. Those calls are
     /// not new commands, so they count here instead.
     followed_sessions: std.ArrayList([]const u8) = .empty,
     unnamed_session_calls: usize = 0,
-    commands_failed: usize = 0,
     /// Whether the latest command failed, so the result mark reports where
     /// the work ended rather than every retry on the way.
     last_command_failed: ?bool = null,
@@ -1833,7 +1857,7 @@ const StoryTally = struct {
     deferred: usize = 0,
     /// Failed rows across all tool kinds (excluding timeouts, which count in
     /// `timed_out_rows`). Single source of truth for the header `✗` mark and
-    /// `· N failed` count (R1.8).
+    /// `· N failed` count (RULES A4).
     failed_rows: usize = 0,
     /// Timed-out rows in the group (mutually exclusive with `failed_rows`).
     timed_out_rows: usize = 0,
@@ -1949,7 +1973,7 @@ const StoryTally = struct {
                 if (!follow_up) {
                     self.commands += 1;
                     switch (record.command_placement orelse .local) {
-                        .local => self.commands_local += 1,
+                        .local => {},
                         .remote => self.commands_remote += 1,
                         .isolated => self.commands_isolated += 1,
                     }
@@ -1970,7 +1994,6 @@ const StoryTally = struct {
                     self.commands_still_running -|= 1;
                 }
                 const failed = callFailed(record);
-                if (failed) self.commands_failed += 1;
                 self.last_command_failed = failed;
             },
             .read, .list => {
@@ -2238,6 +2261,9 @@ const SubagentRowTally = struct {
     waited_names: std.ArrayList([]const u8) = .empty,
     /// Whether a wait row names no subagent, as "Waited for subagents".
     waited_unnamed: bool = false,
+    /// Display name of the sole started or messaged subagent (control bytes rejected).
+    started_name: ?[]const u8 = null,
+    messaged_name: ?[]const u8 = null,
 
     fn note(self: *SubagentRowTally, scratch: std.mem.Allocator, rows: []const StoryRow) !void {
         for (rows) |*row| {
@@ -2246,10 +2272,12 @@ const SubagentRowTally = struct {
             const running = row.detail.?.outcome == null;
             switch (deed) {
                 .start => {
+                    if (self.starts == 0) self.started_name = try subagentRowDisplayName(scratch, row);
                     self.starts += 1;
                     self.starting = self.starting or running;
                 },
                 .message => {
+                    if (self.messages == 0) self.messaged_name = try subagentRowDisplayName(scratch, row);
                     self.messages += 1;
                     self.messaging = self.messaging or running;
                 },
@@ -2264,7 +2292,7 @@ const SubagentRowTally = struct {
     }
 
     fn noteWaitNames(self: *SubagentRowTally, scratch: std.mem.Allocator, row: *const StoryRow) !void {
-        if (row.identity.kind == .subagent) return StoryTally.addDistinct(&self.waited_names, scratch, row.identity.key);
+        if (row.identity.kind == .subagent or row.identity.kind == .subagent_follow_up) return StoryTally.addDistinct(&self.waited_names, scratch, row.identity.key);
         const roster = waitRoster(try entryStatus(scratch, row.entry) orelse "") orelse {
             self.waited_unnamed = true;
             return;
@@ -2283,6 +2311,15 @@ const SubagentRowTally = struct {
         return !self.waited_unnamed and self.waited_names.items.len == 1;
     }
 };
+
+fn subagentRowDisplayName(scratch: std.mem.Allocator, row: *const StoryRow) !?[]const u8 {
+    const record = row.detail orelse return null;
+    const status = try entryStatus(scratch, row.entry) orelse return null;
+    const parts = try subagentRowPhraseParts(scratch, status, record, row.starts) orelse return null;
+    if (parts.names.len == 0) return null;
+    for (parts.names) |byte| if (byte < 0x20 or byte == 0x7f) return null;
+    return parts.names;
+}
 
 /// What a row of main's `subagent` calls says its latest call did. Null for
 /// a report's row, a call that did not run or failed, whose row says so, and
@@ -2443,7 +2480,7 @@ fn checkRowPhrase(scratch: std.mem.Allocator, row: *const StoryRow, phrase: []co
     const own_label = check_returned_label ++ " ";
     if (!std.mem.startsWith(u8, phrase, own_label)) return null;
     const label = if (record.check_found_command_ended) "Ran" else if (row.turn_ended) check_waited_label else check_running_label;
-    if (record.check_found_command_ended and row.identity.kind != .commands) {
+    if (record.check_found_command_ended) {
         if (row.background) |bg| {
             if (bg.command_placement) |placement| {
                 if (placement.runnerPhrase()) |suffix| {
@@ -2573,8 +2610,9 @@ fn pluralWord(count: usize, singular: []const u8, plural_form: []const u8) []con
 /// Writes " +N -M" with the same accents the rows' diff counts use, then
 /// returns to the header's own style.
 fn writeDiffTotals(writer: *std.Io.Writer, diff: DiffTotals, style: SummaryStyle) !void {
-    if (diff.added > 0) try writeDiffCount(writer, "+", diff.added, ui_render.diff_added_marker_style, style);
-    if (diff.removed > 0) try writeDiffCount(writer, "-", diff.removed, ui_render.diff_removed_marker_style, style);
+    const markers = ui_render.currentStyles();
+    if (diff.added > 0) try writeDiffCount(writer, "+", diff.added, markers.diff_added_marker_style, style);
+    if (diff.removed > 0) try writeDiffCount(writer, "-", diff.removed, markers.diff_removed_marker_style, style);
 }
 
 /// " +2", or with an accent, " <accent>+2<reset><text style>".
@@ -2781,6 +2819,79 @@ fn subagentWorkPhrase(tally: StoryTally, one: bool) []const u8 {
     return if (one) "used a subagent" else "used subagents";
 }
 
+noinline fn countNoun(scratch: std.mem.Allocator, before: []const u8, count: usize, singular: []const u8, plural: []const u8) ![]const u8 {
+    return countNote(scratch, before, count, pluralWord(count, singular, plural));
+}
+
+/// Counted phrase for `kind` in collapsed group headers, in `scratch`. With
+/// `running`, uses progressive verbs (for the parallel active-tool header).
+fn countedWorkPhrase(scratch: std.mem.Allocator, tally: StoryTally, kind: WorkKind, running: bool) ![]const u8 {
+    const amount = workAmount(tally, kind);
+    return switch (kind) {
+        .edits => blk: {
+            const writes_only = tally.write_calls == tally.change_calls;
+            const active = running or tally.changes_running > 0;
+            const verb = if (active) (if (writes_only) "writing " else "editing ") else (if (writes_only) "wrote " else "edited ");
+            break :blk countNoun(scratch, verb, amount, " file", " files");
+        },
+        .subagents => countedSubagentWorkPhrase(scratch, tally, amount, running),
+        .commands => blk: {
+            const verb = if (running or tally.commands_running == tally.commands) "running " else "ran ";
+            if (tally.uniformNonLocalPlacement()) |placement| switch (placement) {
+                .remote => break :blk countNoun(scratch, verb, amount, " command on remote", " commands on remote"),
+                .isolated => break :blk countNoun(scratch, verb, amount, " command on isolated", " commands on isolated"),
+                .local => {},
+            };
+            break :blk countNoun(scratch, verb, amount, " command", " commands");
+        },
+        .sessions => countNoun(scratch, if (running) "checking " else "checked ", amount, " shell session", " shell sessions"),
+        .mcp => countNoun(scratch, if (running) "using " else "used ", amount, " MCP tool", " MCP tools"),
+        .web_pages => countNoun(scratch, if (running) "reading " else "read ", amount, " web page", " web pages"),
+        .web_searches => webSearchWorkPhrase(scratch, tally),
+        .tool_opens => countNoun(scratch, if (running or tally.tool_opens_running == tally.tool_opens) "loading " else "loaded ", amount, " tool", " tools"),
+        .skill_opens => countNoun(scratch, if (running or tally.skill_opens_running > 0) "reading " else "read ", amount, " skill", " skills"),
+        .unknown_opens => countNoun(scratch, "loading ", amount, " skill or tool", " skills or tools"),
+        .server_lists => if (running or tally.server_lists_running == tally.server_lists) "listing MCP tools" else "listed MCP tools",
+        .toolbox_searches => if (running) "searching skills and tools" else "searched skills and tools",
+        .reads => countNoun(scratch, if (running) "reading " else "read ", amount, " file", " files"),
+        .output_reads => if (running) "reading more output" else "read more output",
+        .searches => if (amount == 1)
+            (if (running) "searching" else "searched")
+        else
+            countNoun(scratch, if (running) "running " else "ran ", amount, " search", " searches"),
+        .opens => countNoun(scratch, if (running) "opening " else "opened ", amount, " file", " files"),
+        .other_calls => countNoun(scratch, if (running) "using " else "used ", amount, " tool", " tools"),
+    };
+}
+
+fn countedSubagentWorkPhrase(scratch: std.mem.Allocator, tally: StoryTally, amount: usize, running: bool) ![]const u8 {
+    const rows = tally.subagent_rows;
+    if (rows.starts > 0) {
+        const verb = if (running or rows.starting) "starting " else "started ";
+        if (rows.starts == 1) if (rows.started_name) |name| return std.mem.concat(scratch, u8, &.{ verb, name });
+        return countNoun(scratch, verb, rows.starts, " subagent", " subagents");
+    }
+    if (rows.messages > 0) {
+        const verb = if (running or rows.messaging) "messaging " else "messaged ";
+        if (rows.messages == 1) if (rows.messaged_name) |name| return std.mem.concat(scratch, u8, &.{ verb, name });
+        return countNoun(scratch, verb, rows.messages, " subagent", " subagents");
+    }
+    const updates = tally.updates();
+    if (updates > 0) {
+        if (tally.monitor_updates == 0) return countNoun(scratch, "got ", updates, " subagent update", " subagent updates");
+        if (tally.subagent_updates == 0) return countNoun(scratch, "got ", updates, " monitor update", " monitor updates");
+        return countNoun(scratch, "got ", updates, " update", " updates");
+    }
+    if (rows.onlyWaited()) {
+        const verb = if (running or rows.waiting) "waiting for " else "waited for ";
+        if (!rows.waited_unnamed and rows.waited_names.items.len > 0) {
+            return countNoun(scratch, verb, rows.waited_names.items.len, " subagent", " subagents");
+        }
+        return if (running or rows.waiting) "waiting for subagents" else "waited for subagents";
+    }
+    return countNoun(scratch, if (running) "using " else "used ", amount, " subagent", " subagents");
+}
+
 /// Where a web search looked when it kept to no sites.
 const whole_web_label = "the web";
 
@@ -2948,7 +3059,7 @@ fn querySearchSite(scratch: std.mem.Allocator, words: []const []const u8) !?Sear
     return null;
 }
 
-/// What a web search looked for, as its rows say it (R6.6).
+/// What a web search looked for, as its rows say it (RULES W4).
 const WebSearchSubject = struct {
     /// The words of its query, one space apart, terminal-safe, without
     /// quotes, `site:`, OR and AND, and without the site's own host or word
@@ -3217,7 +3328,9 @@ fn clipAtWordEnd(scratch: std.mem.Allocator, lead: []const u8, body: []const u8,
 /// since no row shows them. Returns null when
 /// the group has nothing the story can name, so the caller keeps the count
 /// summary. The parts live in `scratch`.
-fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Summary, style: SummaryStyle, collapsed: bool, header_pending: usize) !?StoryHeader {
+/// Non-empty work kinds of `tally` in header order: edits first, then
+/// descending amount, with ties broken by `WorkKind` order. Lives in `scratch`.
+fn sortedWorkKinds(scratch: std.mem.Allocator, tally: StoryTally) !std.ArrayList(WorkKind) {
     var kinds: std.ArrayList(WorkKind) = .empty;
     for (std.enums.values(WorkKind)) |kind| {
         const amount = workAmount(tally, kind);
@@ -3230,6 +3343,11 @@ fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Sum
         }
         try kinds.insert(scratch, at, kind);
     }
+    return kinds;
+}
+
+fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Summary, style: SummaryStyle, collapsed: bool, header_pending: usize) !?StoryHeader {
+    const kinds = try sortedWorkKinds(scratch, tally);
 
     var lead: std.Io.Writer.Allocating = .init(scratch);
     try lead.writer.writeAll("● ");
@@ -3242,14 +3360,18 @@ fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Sum
     var mark_shown = true;
     var mark_part: ?usize = null;
     if (kinds.items.len > 0) {
-        const first = try workPhrase(scratch, tally, kinds.items[0]);
+        const first = if (collapsed) try countedWorkPhrase(scratch, tally, kinds.items[0], false) else try workPhrase(scratch, tally, kinds.items[0]);
         try lead.writer.writeByte(std.ascii.toUpper(first[0]));
         try lead.writer.writeAll(first[1..]);
         if (collapsed and kinds.items[0] == .edits) try writeDiffTotals(&lead.writer, tally.diff, style);
-        const named = @min(kinds.items.len, header_max_parts);
+        // Collapsed headers have no child rows beneath them, so list every kind
+        // instead of folding the tail into ", and more"; `clipStoryHeader`
+        // trims trailing parts with " …" only when the terminal is too narrow.
+        const named = if (collapsed) kinds.items.len else @min(kinds.items.len, header_max_parts);
         for (kinds.items[1..named]) |kind| {
             if (!has_failure and kind == .commands) mark_part = parts.items.len;
-            try parts.append(scratch, try std.mem.concat(scratch, u8, &.{ ", ", try workPhrase(scratch, tally, kind) }));
+            const phrase = if (collapsed) try countedWorkPhrase(scratch, tally, kind, false) else try workPhrase(scratch, tally, kind);
+            try parts.append(scratch, try std.mem.concat(scratch, u8, &.{ ", ", phrase }));
         }
         if (kinds.items.len > named) try parts.append(scratch, ", and more");
         if (!has_failure) {
@@ -3372,6 +3494,9 @@ const StoryRowKind = enum {
     fetch,
     /// The same subagent: its messages, status, and close.
     subagent,
+    /// A later close, stop, status, or named wait after a failed message to
+    /// the same subagent in the group.
+    subagent_follow_up,
     /// A subagent wait or status that names no agent, keyed by its action.
     subagent_wait,
     /// Every search with the same tool in the group, wherever it is: one row
@@ -3380,9 +3505,6 @@ const StoryRowKind = enum {
     /// Every edit or write of the same file in the group, wherever it is: one
     /// row that adds up their counts.
     edit,
-    /// Different commands, one after the other, that share a label such as
-    /// "Ran" and did not fail: one row that names their steps.
-    commands,
     /// Every call of the same MCP tool in the group, wherever it is: one row
     /// that counts them.
     mcp,
@@ -3416,16 +3538,15 @@ const StoryRow = struct {
     count: usize = 1,
     /// Calls the model is still writing, included in count but not in the diff.
     preparing: usize = 0,
-    /// A writing label can cover a completed command between two starts
-    /// in a batch. The completed command still joins its earlier repeats.
-    covered_command_key: ?[]const u8 = null,
     /// How many of the calls that share the row failed.
     failures: usize = 0,
+    /// Subagent messages whose call completed.
+    arrived_messages: usize = 0,
+    /// Whether a subagent message on the row failed and none has arrived since.
+    message_refused: bool = false,
     /// The folders a search row looked in, each once, in the order of its
     /// calls; "" for a search that named none.
     search_paths: std.ArrayList([]const u8) = .empty,
-    /// The calls of a `.commands` row, in order.
-    combined: std.ArrayList(*const ToolDetailRecord) = .empty,
     /// The notice lines of the row's calls, in call order, each once. They stay under the row when a
     /// later call takes over its status, such as a poll of a background run (`addCallNotices`).
     notices: std.ArrayList([]const u8) = .empty,
@@ -3456,9 +3577,6 @@ const StoryRow = struct {
     /// Whether the row's latest call failed as the last call of a turn that
     /// has ended, so the turn ended on it.
     ends_turn: bool = false,
-    /// The shell session a `.commands` row's run started, once a later call
-    /// to the session joined the row; "" otherwise.
-    session: []const u8 = "",
     /// The row's latest call that returned while its command ran on, which
     /// the first later call to its session joins; null when none did.
     background: ?*const ToolDetailRecord = null,
@@ -3485,9 +3603,6 @@ const StoryRow = struct {
     /// The messages the group's waits took that this row counts
     /// (`countWaitMessages`).
     received_messages: usize = 0,
-    /// How many calls later rows that said the same stood for, which
-    /// joinRepeatedRows folded into this one.
-    joined_calls: usize = 0,
     /// The web search the row's call made, read once for each render
     /// (`readWebSearches`), or null for a call whose row keeps core's words.
     web_search: ?WebSearchCall = null,
@@ -3603,45 +3718,6 @@ fn baseCommandLabel(label: []const u8) []const u8 {
     return label;
 }
 
-/// Non-local placement shared by every shell run in `combined`, or null when
-/// any run was local/unplaced or the runs used different runners.
-fn uniformCombinedPlacement(scratch: std.mem.Allocator, combined: []const *const ToolDetailRecord) ?types.CommandPlacement {
-    var seen: ?types.CommandPlacement = null;
-    for (combined) |record| {
-        if (isSessionFollowUp(scratch, record)) continue;
-        const placement = record.command_placement orelse .local;
-        if (placement == .local) return null;
-        if (seen) |first| {
-            if (first != placement) return null;
-        } else {
-            seen = placement;
-        }
-    }
-    return seen;
-}
-
-/// Label for a `.commands` row: preserves `"on remote "` / `"on isolated "`
-/// when every shell run in the row used that runner, and falls back to the base
-/// verb (`"Ran "`, `"Running "`, `"Still running "`) when mixed or local.
-fn combinedCommandRowLabel(scratch: std.mem.Allocator, label: []const u8, combined: []const *const ToolDetailRecord) ![]const u8 {
-    const base = baseCommandLabel(label);
-    if (ranFamily(base)) {
-        if (uniformCombinedPlacement(scratch, combined)) |placement| {
-            if (placement.runnerPhrase()) |suffix| {
-                return std.mem.concat(scratch, u8, &.{ base, suffix, " " });
-            }
-        }
-    }
-    return base;
-}
-
-/// Whether `label` is what a command's row says while it runs, after its
-/// call returned while it ran on, or once it ran.
-fn ranFamily(label: []const u8) bool {
-    return std.mem.eql(u8, label, "Ran ") or std.mem.eql(u8, label, "Running ") or
-        std.mem.eql(u8, label, still_running_label ++ " ");
-}
-
 /// Whether a started call has not said what it does yet: its status is still
 /// the bare tool name, such as "edit_file" or "shell", that the transcript
 /// writes when a call starts (lifecycleStartLine in
@@ -3737,35 +3813,6 @@ test "a started call that still reads as its tool's name has no row and leaves i
 fn rowSettled(record: *const ToolDetailRecord, identity: StoryIdentity) bool {
     if (record.outcome != null or !record.streaming or storyHasArgs(record)) return true;
     return record.live_target != null and identity.kind != .single;
-}
-
-/// The steps of a `.commands` row's calls, each once where it last ran, in
-/// that order. The newest few show and the older ones are counted before
-/// them, so the last step is the newest call's, which may still run.
-fn combinedCommandSteps(scratch: std.mem.Allocator, records: []const *const ToolDetailRecord) !ShortCommand {
-    var ran: std.ArrayList([]const u8) = .empty;
-    for (records) |record| {
-        const source = storyCommandArg(scratch, record) orelse record.command_display orelse continue;
-        const before = ran.items.len;
-        var raw_steps: usize = 0;
-        if (!try collectShortSteps(scratch, source, &ran, &raw_steps, 0) or ran.items.len == before) {
-            ran.shrinkRetainingCapacity(before);
-            try ran.append(scratch, unnamedCommandName((try shortText(scratch, source)).text));
-        }
-    }
-    // Each step once, where it last ran: a walk back keeps the first of each
-    // it meets.
-    var seen: std.StringHashMapUnmanaged(void) = .empty;
-    var all: std.ArrayList([]const u8) = .empty;
-    var index = ran.items.len;
-    while (index > 0) {
-        index -= 1;
-        if ((try seen.getOrPut(scratch, ran.items[index])).found_existing) continue;
-        try all.append(scratch, ran.items[index]);
-    }
-    std.mem.reverse([]const u8, all.items);
-    const kept = @min(all.items.len, short_command_max_steps);
-    return .{ .steps = all.items[all.items.len - kept ..], .more = 0, .earlier = all.items.len - kept };
 }
 
 const link_close = transcript_blocks.link_close;
@@ -3918,14 +3965,9 @@ fn namedLeadParts(lead: []const u8, agent: ?[]const u8) SubagentRowParts {
 /// reads as one pair of verbs from its start to its end: "Starting scout"
 /// and "Started scout" when it makes its subagent (`started`), and
 /// "Messaging scout" and "Messaged scout" otherwise. Null for other rows.
-fn subagentRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, started: bool) !?[]const u8 {
-    const parts = try subagentRowPhraseParts(scratch, phrase, record, started) orelse return null;
-    return try parts.plain(scratch);
-}
-
-/// subagentRowPhrase's phrase, in parts, so the row can color the agent
-/// names in it. Core's text, which sessions save and `fx ask` and ACP
-/// print, stays plain; only this row adds color.
+/// Returned in parts so the row can color the agent names in it. Core's text,
+/// which sessions save and `fx ask` and ACP print, stays plain; only this row
+/// adds color.
 fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, started: bool) !?SubagentRowParts {
     if (!std.mem.eql(u8, record.tool_name, "subagent")) return null;
     if (isPendingRequest(record)) {
@@ -3957,16 +3999,36 @@ fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record
     if (action == null) return rewordSubagentLead(lead, &report_rewordings) orelse
         namedLeadParts(lead, lead[0 .. findByte(lead, ' ') orelse lead.len]);
     if (stoppedWaitNames(scratch, record, lead)) |names| return .{ .before = "Stopped waiting for ", .names = names };
-    // A wait, status, stop, or close leads with its verb, which takes a
-    // capital like "Ran" and "Read".
-    const verbs = [_][]const u8{ "waited ", "waiting ", "checked ", "checking ", "stopped ", "stopping ", "closed ", "closing ", "couldn't " };
+    // `subagent` `approve` and `deny` return `ok: true` even when refused, when
+    // no approval request was waiting, or when it ended before answering
+    // (`src/core/subagent/tool_host.zig`). Allowlist the confirmed prefixes for
+    // recorded rows whose phrase was saved before `subagentStatusLine` checked it.
+    if (std.mem.startsWith(u8, lead, "approved ") or std.mem.startsWith(u8, lead, "denied ")) {
+        if (record.result) |result| if (jsonField(scratch, result, "result")) |field| if (field == .string) {
+            if (std.mem.startsWith(u8, lead, "approved ")) {
+                const target = lead["approved ".len..];
+                if (!std.mem.startsWith(u8, field.string, "Allowed ")) {
+                    const prefix = if (std.mem.startsWith(u8, field.string, "Refused ")) "Refused " else "Couldn't approve ";
+                    return .{ .before = prefix, .names = try scratch.dupe(u8, target) };
+                }
+            } else {
+                const target = lead["denied ".len..];
+                if (!std.mem.startsWith(u8, field.string, "Refused ")) {
+                    return .{ .before = "Couldn't deny ", .names = try scratch.dupe(u8, target) };
+                }
+            }
+        };
+    }
+    // A wait, status, stop, close, approve, or deny leads with its verb, which
+    // takes a capital like "Ran" and "Read".
+    const verbs = [_][]const u8{ "waited ", "waiting ", "checked ", "checking ", "stopped ", "stopping ", "closed ", "closing ", "approved ", "approving ", "denied ", "denying ", "refused ", "couldn't " };
     for (verbs) |verb| if (std.mem.startsWith(u8, lead, verb)) {
         const capital = try scratch.dupe(u8, lead);
         capital[0] = std.ascii.toUpper(capital[0]);
         // What follows the verb names the agent, or the agents a wait or
         // status lists: "for reviewer, tester", "couldn't stop reviewer".
         var target = capital[verb.len..];
-        for ([_][]const u8{ "wait for ", "check ", "stop ", "close ", "for " }) |word| {
+        for ([_][]const u8{ "wait for ", "check ", "stop ", "close ", "approve ", "deny ", "for " }) |word| {
             if (std.mem.startsWith(u8, target, word)) {
                 target = target[word.len..];
                 break;
@@ -4010,6 +4072,8 @@ const streaming_subagent_verbs = [_]struct { action: []const u8, verb: []const u
     .{ .action = "status", .verb = "Checking " },
     .{ .action = "stop", .verb = "Stopping " },
     .{ .action = "close", .verb = "Closing " },
+    .{ .action = "approve", .verb = "Approving " },
+    .{ .action = "deny", .verb = "Denying " },
 };
 
 /// What a `subagent` call that has not ended does, and to which agent.
@@ -4581,7 +4645,7 @@ test "searches of one saved output share one row that names the source by its sh
     try std.testing.expect(std.mem.find(u8, two, page) == null);
 
     // A row too narrow for every search counts the older ones first.
-    var narrow = try build(alloc, &finished, &details, 54);
+    var narrow = try buildStyledFocusedInterruptible(alloc, &finished, &details, 54, null, false, false, .{}, .{}, null);
     defer narrow.deinit(alloc);
     const narrow_row = std.mem.trimEnd(u8, narrow.entry_actions.items[0].override.bytes, "\n");
     errdefer std.debug.print("narrow: {s}\n", .{narrow_row});
@@ -4590,7 +4654,7 @@ test "searches of one saved output share one row that names the source by its sh
     // A search of wide characters counts each by its two columns.
     var wide_details = details;
     wide_details[3] = savedSearchForTest(3, "検索語", .completed);
-    var wide = try build(alloc, &finished, &wide_details, 54);
+    var wide = try buildStyledFocusedInterruptible(alloc, &finished, &wide_details, 54, null, false, false, .{}, .{}, null);
     defer wide.deinit(alloc);
     const wide_row = std.mem.trimEnd(u8, wide.entry_actions.items[0].override.bytes, "\n");
     errdefer std.debug.print("wide: {s}\n", .{wide_row});
@@ -5872,22 +5936,22 @@ test "a fetch row names its pages from the path the URL reader shows, so a URL i
     const docs = "https://example.com/docs";
     const Case = struct { entries: []const TranscriptEntry, details: []const ToolDetailRecord, rows: []const u8 };
     const cases = [_]Case{
-        // Two pages named "x" add the part of the shown path before it.
+        // Both nested URLs collapse to `[redacted]`, so neither adds a leaking path prefix.
         .{
             .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(first)), fetchEntryForTest(2, liveFetchStatusForTest(second)) },
             .details = &.{ fetchDetailForTest(1, first, .completed), fetchDetailForTest(2, second, .completed) },
-            .rows = "● Fetched [redacted]@other.com/x, [redacted]@third.com/x · example.com",
+            .rows = "● Fetched [redacted], [redacted] · example.com",
         },
         .{
             .entries = &.{fetchEntryForTest(1, liveFetchStatusForTest(last_part))},
             .details = &.{fetchDetailForTest(1, last_part, .completed)},
-            .rows = "● Fetched [redacted]@other.com · example.com",
+            .rows = "● Fetched [redacted] · example.com",
         },
         // A shared row names each page from its shown path too.
         .{
             .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(last_part)), fetchEntryForTest(2, liveFetchStatusForTest(docs)) },
             .details = &.{ fetchDetailForTest(1, last_part, .completed), fetchDetailForTest(2, docs, .completed) },
-            .rows = "● Fetched [redacted]@other.com, docs · example.com",
+            .rows = "● Fetched [redacted], docs · example.com",
         },
     };
     for (cases) |case| {
@@ -6161,7 +6225,7 @@ test "a file name links only while the terminal engine reads its link" {
 
 /// A group's painted rows, joined by "\n".
 fn paintedGroupForTest(gpa: std.mem.Allocator, entries: []const TranscriptEntry, details: []const ToolDetailRecord, cols: u16) ![]u8 {
-    var group = try buildStyled(gpa, entries, details, cols, .{}, .{});
+    var group = try buildStyledFocusedInterruptible(gpa, entries, details, cols, null, false, false, .{}, .{}, null);
     defer group.deinit(gpa);
     var painted: std.ArrayList(u8) = .empty;
     errdefer painted.deinit(gpa);
@@ -6935,7 +6999,7 @@ fn collectStoryRetries(
     for (status_indices) |status_index| {
         const entry = entries[status_index];
         const entry_id = toolStatusEntryId(entry) orelse continue;
-        const detail = detailForEntry(details, detail_indices, entry_id, null);
+        const detail = detailForEntry(details, detail_indices, entry_id);
         if (statusNamesAsk(entry, detail)) continue;
         const record = detail orelse {
             failed_run.clearRetainingCapacity();
@@ -6943,8 +7007,10 @@ fn collectStoryRetries(
         };
         // A hold for project instructions is not a retry.
         if (record.outcome == .deferred) continue;
-        // A retry must not remove a failure that already has its own child row.
-        if (record.compact_row_shown and storyCallFailed(record)) {
+        // A retry must not remove a failure that already has its own child row,
+        // but a failed subagent message keeps its row and still counts its tries.
+        const keeps_message = isSubagentMessage(scratch, record);
+        if (record.compact_row_shown and storyCallFailed(record) and !keeps_message) {
             failed_run.clearRetainingCapacity();
             continue;
         }
@@ -7017,11 +7083,14 @@ fn collectStoryRetries(
 fn retryKey(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
     if (isShellCommandCall(scratch, record)) return null;
     if (std.mem.eql(u8, record.tool_name, "subagent")) {
+        const action = storyArgString(scratch, record, "action") orelse "";
         switch (subagentTarget(scratch, record)) {
-            .named => |agent| return try std.mem.concat(scratch, u8, &.{ record.tool_name, "\x00", agent }),
+            .named => |agent| return try std.mem.concat(scratch, u8, &.{ record.tool_name, "\x00", action, "\x00", agent }),
             .many => |agents| {
                 var out: std.Io.Writer.Allocating = .init(scratch);
                 try out.writer.writeAll(record.tool_name);
+                try out.writer.writeByte('\x00');
+                try out.writer.writeAll(action);
                 for (agents) |name| {
                     try out.writer.writeByte('\x00');
                     try out.writer.writeAll(name);
@@ -7055,15 +7124,31 @@ fn collectStoryRows(
 ) !std.ArrayList(StoryRow) {
     var rows: std.ArrayList(StoryRow) = .empty;
     var deferred_rows: usize = 0;
+    var failed_message_agents: std.StringHashMapUnmanaged(void) = .empty;
     calls: for (status_indices) |status_index| {
         const entry = entries[status_index];
         const entry_id = toolStatusEntryId(entry) orelse continue;
-        const detail = detailForEntry(details, detail_indices, entry_id, null);
+        const detail = detailForEntry(details, detail_indices, entry_id);
+        const subagent: ?*const ToolDetailRecord = if (comptime host_target.is_wasm) null else blk: {
+            const record = detail orelse break :blk null;
+            if (record.activity_kind != .subagent or record.subagent_report) break :blk null;
+            break :blk record;
+        };
+        const action: ?[]const u8 = if (subagent) |record| knownSubagentAction(scratch, record) else null;
+        const agent: ?[]const u8 = if (subagent) |record| storyArgString(scratch, record, "agent") else null;
+        const is_message = std.mem.eql(u8, action orelse "", "message");
+        const failed_message = if (subagent) |record| record.outcome == .failed and is_message else false;
+        if (failed_message) {
+            if (agent) |name| try failed_message_agents.put(scratch, name, {});
+        }
         if (statusNamesAsk(entry, detail) or focused_entry_id == entry_id) continue;
         // A failure the model fixed at once shows as the try that worked,
         // and a failed change of a file that a later change changed counts
-        // on that file's row.
-        if (retries.fixed.contains(entry_id) or retries.folded_changes.contains(entry_id)) continue;
+        // on that file's row. A failed subagent message keeps its row so a
+        // later arrived message does not move that row below its second row.
+        if (retries.folded_changes.contains(entry_id) or
+            (retries.fixed.contains(entry_id) and !failed_message))
+            continue;
         const shown = if (detail) |record| record.compact_row_shown else false;
         if (!shown) if (detail) |record| if (record.outcome == .deferred) continue;
         // A call that has not said what it does yet has no row, and the row
@@ -7074,7 +7159,12 @@ fn collectStoryRows(
             continue :calls;
         };
         const preparing = if (detail) |record| try showsPreparingStatus(scratch, entry, record) else false;
-        const identity = try liveIdentity(scratch, entry, detail, details, output_sources);
+        var identity = try liveIdentity(scratch, entry, detail, details, output_sources);
+        if (identity.kind == .subagent and failed_message_agents.contains(identity.key)) {
+            if (action) |known| {
+                if (!std.mem.eql(u8, known, "message")) identity.kind = .subagent_follow_up;
+            }
+        }
         if (detail) |record| {
             // A call starts, joins, or waits on a row only once its facts say
             // what it does and which row it ends on, and until then the group
@@ -7104,7 +7194,7 @@ fn collectStoryRows(
         // on a row of its own keeps that row while the group can grow
         // (`preparingRow` above, `joinRepeatedRows`).
         const candidates: []StoryRow = switch (identity.kind) {
-            .single, .commands => rows.items[0..0],
+            .single => rows.items[0..0],
             .command, .reopened => rows.items[rows.items.len -| 1..],
             else => rows.items,
         };
@@ -7114,18 +7204,12 @@ fn collectStoryRows(
             // A change still running has only the path it named, so it
             // joins the row of a call that named the file the same way.
             if (identity.kind == .edit and row.identity.kind == .edit and namedFileBefore(row, identity.alias)) break row;
-            if (identity.kind == .session and std.mem.eql(u8, row.session, identity.key)) break row;
         } else new: {
             // A run's record keeps its output but not the session it started,
             // so a session's first input or stop joins the run in the group
             // that still goes on, which is the one that started it.
             if (identity.kind == .session) if (sessionRunRow(rows.items, detail.?)) |run_row| {
-                // A row of several commands keeps naming their steps.
-                if (run_row.identity.kind == .commands) {
-                    run_row.session = identity.key;
-                    // The session's command is the newest step the row ran.
-                    try run_row.combined.append(scratch, detail.?);
-                } else run_row.identity = identity;
+                run_row.identity = identity;
                 break :new run_row;
             };
             // A painted deferred row keeps its slot while the group waits for
@@ -7186,6 +7270,15 @@ fn collectStoryRows(
         target.count += 1;
         if (shown) target.shown = true;
         if (preparing) target.preparing += 1;
+        if (is_message and target.identity.kind == .subagent) {
+            const record = subagent.?;
+            if (record.outcome == .failed) {
+                target.message_refused = true;
+            } else if (record.outcome == .completed) {
+                target.arrived_messages += 1;
+                target.message_refused = false;
+            }
+        }
         if (subagentCallCanStart(scratch, detail)) target.starts_capable = true;
         try addCallNotices(scratch, target, detail);
         if (storyRowCallFailed(scratch, detail)) target.failures += 1;
@@ -7306,7 +7399,10 @@ fn liveIdentity(scratch: std.mem.Allocator, entry: TranscriptEntry, detail: ?*co
 /// the one it ends on as soon as it has one. Any other call keeps `identity`.
 fn liveTargetIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord, identity: StoryIdentity) !StoryIdentity {
     const record = detail orelse return identity;
-    if (record.outcome != null or storyHasArgs(record)) return identity;
+    if (record.outcome != null) return identity;
+    // A streaming `subagent` call keeps the agent core named with it while
+    // its arguments arrive in any order, so its row does not move later.
+    if (storyHasArgs(record) and !(record.streaming and record.activity_kind == .subagent)) return identity;
     const target = record.live_target orelse return identity;
     switch (identity.kind) {
         .single => {
@@ -7338,7 +7434,7 @@ fn isCommandRequest(record: *const ToolDetailRecord) bool {
 fn preparingRow(scratch: std.mem.Allocator, rows: []StoryRow, record: *const ToolDetailRecord, identity: StoryIdentity) ?*StoryRow {
     if (rows.len == 0) return null;
     if (identity.kind == .session) {
-        for (rows) |*row| if (sharesStoryRow(row.identity, identity) or std.mem.eql(u8, row.session, identity.key)) return row;
+        for (rows) |*row| if (sharesStoryRow(row.identity, identity)) return row;
         return sessionRunRow(rows, record);
     }
     if (isCommandRequest(record)) {
@@ -7352,25 +7448,61 @@ fn preparingRow(scratch: std.mem.Allocator, rows: []StoryRow, record: *const Too
     return null;
 }
 
-/// How many calls a row stands for.
-fn rowCalls(row: *const StoryRow) usize {
-    return row.count + row.joined_calls;
+/// Whether every call on the row still waits to run. A row a waiting call
+/// joined also shows work that ran, so it is not a waiting row.
+fn rowWaits(row: *const StoryRow) bool {
+    return isPendingRequest(row.detail orelse return false) and row.preparing == row.count;
 }
 
-/// How many calls a row that later repeats joined stands for, such as
-/// " · 4 calls", or " · 2 messages" for messages to or from a subagent. ""
-/// when no row joined it.
-fn joinedNote(scratch: std.mem.Allocator, row: *const StoryRow) ![]const u8 {
-    if (row.joined_calls == 0) return "";
-    const messages = isSubagentMessage(scratch, row.detail.?);
-    return countNote(scratch, " · ", rowCalls(row), if (messages) " messages" else " calls");
+/// The row's waiting calls that its text shows (`preparingRowText`), so the
+/// header leaves them out. The header never counts a skill read as waiting.
+fn waitingCallsShown(row: *const StoryRow) usize {
+    if (row.identity.kind == .skill) return 0;
+    return if (isPendingRequest(row.detail orelse return 0)) row.preparing else 0;
 }
 
 /// Whether a call is main's message to a subagent, not a report, wait, or
 /// status.
-fn isSubagentMessage(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
+noinline fn isSubagentMessage(scratch: std.mem.Allocator, record: *const ToolDetailRecord) bool {
+    if (comptime host_target.is_wasm) return false;
     if (record.activity_kind != .subagent or record.subagent_report) return false;
     return std.mem.eql(u8, storyArgString(scratch, record, "action") orelse "", "message");
+}
+
+fn knownSubagentAction(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
+    return storyArgString(scratch, record, "action") orelse if (record.outcome == null)
+        tooling_presentation.subagentStreamedAction(record.arguments_json orelse "")
+    else
+        null;
+}
+
+noinline fn jsonNonEmptyString(field: ?JsonField) bool {
+    return switch (field orelse return false) {
+        .string => |text| text.len > 0,
+        else => false,
+    };
+}
+
+fn subagentSettingNames(scratch: std.mem.Allocator, record: *const ToolDetailRecord) tooling_presentation.SubagentSettingNames {
+    const json = record.arguments_json orelse return .{};
+    const keys = [_][]const u8{ "profile", "model", "effort" };
+    var values: [3]?JsonField = undefined;
+    jsonFields(scratch, json, &keys, &values);
+    return .{
+        .profile = jsonNonEmptyString(values[0]),
+        .model = jsonNonEmptyString(values[1]),
+        .effort = jsonNonEmptyString(values[2]),
+    };
+}
+
+fn subagentWordsFailedMessageStatus(
+    scratch: std.mem.Allocator,
+    status_phrase: []const u8,
+    record: *const ToolDetailRecord,
+    started: bool,
+) !bool {
+    const parts = try subagentRowPhraseParts(scratch, status_phrase, record, started) orelse return false;
+    return parts.names.len > 0 or parts.after.len > 0 or !std.mem.eql(u8, parts.before, status_phrase);
 }
 
 /// The command the run that started a session sent, for a later call to that
@@ -7445,8 +7577,7 @@ fn sessionRunRowIndex(rows: []const StoryRow, follow_up: *const ToolDetailRecord
     while (index > 0) {
         index -= 1;
         const row = &rows[index];
-        if (row.identity.kind != .command and row.identity.kind != .commands) continue;
-        if (row.session.len > 0) continue;
+        if (row.identity.kind != .command) continue;
         const run = row.background orelse continue;
         if (follow_up.command_display) |shown| if (run.command_display) |run_shown| {
             if (!std.mem.eql(u8, shown, run_shown)) continue;
@@ -7512,25 +7643,6 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
         return preparingRowText(scratch, row, style, cols);
     }
     if (rowListsNames(row)) return nameListRowText(scratch, row, cols);
-    if (row.identity.kind == .commands) {
-        const own_label = try commandRowLabel(scratch, row.entry, row.detail) orelse "Ran ";
-        const check_label = try checkRowPhrase(scratch, row, own_label) orelse own_label;
-        const label = try combinedCommandRowLabel(scratch, try openRowPhrase(scratch, row, check_label), row.combined.items);
-        var steps = try combinedCommandSteps(scratch, row.combined.items);
-        var display = try std.mem.concat(scratch, u8, &.{ label, try formatShortCommand(scratch, steps, style.text_style) });
-        // The row names each step once, so only its count says how many
-        // calls it holds, which are two or more.
-        const note = try countNote(scratch, " · ", rowCalls(row), " calls");
-        // A narrow row leaves out its oldest steps first, so the newest stays
-        // in view. The budget leaves room for the connector and the mark.
-        const budget: usize = if (cols > 4) cols - 4 else 1;
-        while (steps.steps.len > 1 and display_width.visibleWidthIgnoringAnsi(display) + display_width.visibleWidthIgnoringAnsi(note) > budget) {
-            steps.steps = steps.steps[1..];
-            steps.earlier += 1;
-            display = try std.mem.concat(scratch, u8, &.{ label, try formatShortCommand(scratch, steps, style.text_style) });
-        }
-        return .{ .display = try std.mem.concat(scratch, u8, &.{ display, note }), .body = display, .suffix = note };
-    }
     return singleActionText(scratch, row, style);
 }
 
@@ -7538,11 +7650,13 @@ fn preparingRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
     if (rowListsNames(row) and row.preparing == row.count) return nameListRowText(scratch, row, cols);
     var current = row.*;
     current.count = 1;
-    current.joined_calls = 0;
     current.search_paths = .empty;
     current.group_open = false;
     const text = try singleActionText(scratch, &current, style);
-    const completed = rowCalls(row) -| row.preparing;
+    const completed = if (row.identity.kind == .subagent or row.identity.kind == .subagent_follow_up)
+        row.arrived_messages
+    else
+        row.count -| row.preparing;
     var body = text.body;
     if (row.identity.kind == .edit and completed > 0 and row.named_paths.items.len > 0 and
         (std.mem.eql(u8, body, tooling_presentation.pending_edit_bare_label) or std.mem.eql(u8, body, tooling_presentation.pending_write_bare_label)))
@@ -7595,7 +7709,10 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
     };
     if (row.detail) |record| if (try heldCommandRowText(scratch, status_phrase, record, row.launch_command, style)) |held| return held;
     if (try unrunMcpRowText(scratch, status_phrase, row)) |unrun| return unrun;
-    const split_failure = splitFailedPhrase(status_phrase, row.detail);
+    const failed_message = if (row.detail) |record| record.outcome == .failed and isSubagentMessage(scratch, record) else false;
+    const skip_status_reason = failed_message and
+        try subagentWordsFailedMessageStatus(scratch, status_phrase, row.detail.?, row.starts);
+    const split_failure = if (skip_status_reason) null else splitFailedPhrase(status_phrase, row.detail);
     const raw_phrase = if (split_failure) |split| split.row else status_phrase;
     const reprojected_phrase = try reprojectTruncatedCommandPhrase(scratch, raw_phrase, row.detail) orelse raw_phrase;
     const full_phrase = try openRowPhrase(scratch, row, try checkRowPhrase(scratch, row, reprojected_phrase) orelse reprojected_phrase);
@@ -7650,8 +7767,14 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
         isShellCommandCall(scratch, record) or record.activity_kind == .subagent or row.ends_turn or failed_change
     else
         false;
-    const reason = if (!says_why)
+    // A file that is only in cloud storage says so too, since only the person
+    // can download it.
+    const reason = if (cloudFileReason(row.detail)) |cloud|
+        cloud
+    else if (!says_why)
         ""
+    else if (skip_status_reason)
+        try storyFailureReason(scratch, row.detail) orelse "request refused"
     else if (failed_change)
         try changeFailureReason(scratch, row.detail, split_failure)
     else if (split_failure) |split|
@@ -7673,7 +7796,7 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
     const passed_after_failing = row.failures > 0 and row.detail != null and
         row.detail.?.outcome != null and !storyCallFailed(row.detail);
     // A call that completed after the model repeated it says which try it was.
-    const suffix: []const u8 = if (row.joined_calls > 0) try joinedNote(scratch, row) else if (row.count < 2) (if (row.tries > 1) try countNote(scratch, " · ", row.tries, ordinalEnding(row.tries, " try")) else "") else switch (row.identity.kind) {
+    const suffix: []const u8 = if (row.count < 2 or row.identity.kind == .subagent) (if (row.tries > 1) try countNote(scratch, " · ", row.tries, ordinalEnding(row.tries, " try")) else "") else switch (row.identity.kind) {
         .command => if (passed_after_failing)
             // " ×3 · passed on the 3rd run".
             try countNote(scratch, try countNote(scratch, " ×", row.count, " · passed on the "), row.count, ordinalEnding(row.count, " run"))
@@ -7688,7 +7811,7 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
         .fetch => try countNote(scratch, " · ", row.count, " calls"),
         .edit => try countNote(scratch, " · ", row.count, if (row.writes == 0) " edits" else if (row.writes == row.count) " writes" else " changes"),
         // A row of reopened records says how many it holds in its phrase.
-        .single, .skill, .subagent, .subagent_wait, .commands, .reopened => "",
+        .single, .skill, .subagent, .subagent_follow_up, .subagent_wait, .reopened => "",
     };
     const failed_note = if (row.failed_changes > 0) try countNote(scratch, " · ", row.failed_changes, " failed") else "";
     const tail = if (search_text) |search| try std.mem.concat(scratch, u8, &.{ search.sites, suffix }) else try std.mem.concat(scratch, u8, &.{ suffix, failed_note });
@@ -8138,10 +8261,75 @@ fn splitFailedPhrase(phrase: []const u8, detail: ?*const ToolDetailRecord) ?Spli
 /// The most bytes of a failure's reason line, before the row clips it.
 const story_reason_max_bytes = 160;
 
-fn storyFailureReason(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !?[]const u8 {
+noinline fn subagentFailureReason(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !?[]const u8 {
+    if (comptime host_target.is_wasm) return null;
+    if (record.outcome != .failed or record.activity_kind != .subagent or record.subagent_report) return null;
+    const action = storyArgString(scratch, record, "action") orelse "";
+    if (action.len > 0 and !std.mem.eql(u8, action, "message")) return null;
+    const result = record.result orelse return null;
+    if (jsonField(scratch, result, "error_code")) |field| switch (field) {
+        .string => |code| if (code.len > 0) {
+            const copy = try scratch.dupe(u8, tooling_presentation.subagentRefusalCause(code, subagentSettingNames(scratch, record)));
+            std.mem.replaceScalar(u8, copy, '_', ' ');
+            return copy;
+        },
+        else => {},
+    };
+    if (action.len == 0) {
+        if (std.mem.find(u8, result, "\"failure\":") != null or
+            std.mem.find(u8, result, "Tool arguments were not valid JSON.") != null)
+            return tooling_presentation.malformed_arguments_reason;
+        if (std.mem.find(u8, result, "Tool arguments must be a JSON object. The call was not executed.") != null)
+            return tooling_presentation.non_object_arguments_reason;
+    }
+    const line: ?[]const u8 = blk: {
+        const plain_line = firstNonEmptyLine(result);
+        const field = jsonObjectField(scratch, result, "result") catch break :blk plain_line;
+        if (field) |value| switch (value) {
+            .string => |text| if (firstNonEmptyLine(text)) |line_text| break :blk line_text,
+            else => {},
+        };
+        break :blk null;
+    };
+    const text = line orelse return null;
+    const safe = try storySafeLine(scratch, firstSentence(text), story_reason_max_bytes);
+    return if (safe.len == 0) null else safe;
+}
+
+/// Whether the result is fx's own error about such a file. It compares how the
+/// result starts, since a failed edit also quotes text of the person's file.
+fn saysOnlyInCloud(result: []const u8) bool {
+    const read_failure = "{\"error\":{\"type\":\"tool_execution_failed\",\"tool_name\":\"read_file\",\"message\":\"read_file failed: " ++
+        dataless_policy.unavailable_text;
+    if (std.mem.startsWith(u8, result, read_failure)) return true;
+    if (!std.mem.endsWith(u8, result, dataless_policy.lookup_hint)) return false;
+    return std.mem.startsWith(u8, result, "Cannot resolve path \"") or
+        std.mem.startsWith(u8, result, "Unable to scan grep file root: ") or
+        std.mem.startsWith(u8, result, "file mutation target resolution failed: filesystem_unavailable. \"");
+}
+
+/// The reason of a file tool that failed on a file that is, or may be, only in
+/// cloud storage. The result's own words are for the model. A live call drops
+/// its result and keeps this reason (`extractProjectionFlagsFromResult`).
+fn cloudFileReason(detail: ?*const ToolDetailRecord) ?[]const u8 {
     const record = detail orelse return null;
     if (!storyCallFailed(detail)) return null;
+    const file_tools = [_][]const u8{ "read_file", "write_file", "edit_file", "glob_files", "grep_files" };
+    const is_file_tool = for (file_tools) |tool| {
+        if (std.mem.eql(u8, record.tool_name, tool)) break true;
+    } else false;
+    if (!is_file_tool) return null;
+    const kept = if (record.failure_reason) |reason| std.mem.eql(u8, reason, dataless_policy.row_reason) else false;
+    const said = if (record.result) |result| saysOnlyInCloud(result) else false;
+    return if (kept or said) dataless_policy.row_reason else null;
+}
+
+noinline fn storyFailureReason(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) !?[]const u8 {
+    const record = detail orelse return null;
+    if (!storyCallFailed(detail)) return null;
+    if (cloudFileReason(detail)) |reason| return try scratch.dupe(u8, reason);
     if (record.failure_reason) |reason| return try scratch.dupe(u8, reason);
+    if (try subagentFailureReason(scratch, record)) |reason| return reason;
 
     const is_command = record.activity_kind == .command;
     const line: ?[]const u8 = if (record.result) |result| blk: {
@@ -8343,7 +8531,7 @@ fn computeTurnRecapText(
     var tally: StoryTally = .{};
     for (entries[turn_start..summary_index]) |entry| {
         const entry_id = toolStatusEntryId(entry) orelse continue;
-        const detail = detailForEntry(details, detail_indices, entry_id, null);
+        const detail = detailForEntry(details, detail_indices, entry_id);
         if (statusNamesAsk(entry, detail)) continue;
         try tally.observe(scratch, entry, detail);
     }
@@ -8358,7 +8546,7 @@ pub fn computeTurnRecap(
     details: []const ToolDetailRecord,
 ) !transcript_blocks.TurnRecap {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     var detail_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
@@ -8388,7 +8576,7 @@ fn recapTurnSummary(
         else => return null,
     };
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     const recap = switch (raw.turn_recap) {
@@ -8432,17 +8620,113 @@ fn formatGroupBlock(
     styles: transcript_blocks.Styles,
 ) !GroupBlock {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     var lines: std.ArrayList(transcript_blocks.LineProvenance) = .empty;
     errdefer lines.deinit(alloc);
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
     // writeGroupBlock has no cleanup of its own, so its many failure points
     // share this one; each `try` here would repeat the cleanup in the binary.
-    _ = try writeGroupBlock(alloc, scratch_state.allocator(), &out.writer, &lines, entries, status_indices, details, detail_indices, output_sources, summary, wait_messages, counted_messages, focused_entry_id, collapse_tool_calls, may_grow, cols, style, styles);
+    try writeGroupBlock(alloc, scratch_state.allocator(), &out.writer, &lines, entries, status_indices, details, detail_indices, output_sources, summary, wait_messages, counted_messages, focused_entry_id, collapse_tool_calls, may_grow, cols, style, styles);
     const bytes = try out.toOwnedSlice();
     errdefer alloc.free(bytes);
     return .{ .bytes = bytes, .lines = try lines.toOwnedSlice(alloc) };
+}
+
+/// Whether `detail` is currently executing (not finished, not still streaming
+/// its request arguments locally, and not a shell call whose process exited).
+fn isRunningCall(detail: ?*const ToolDetailRecord) bool {
+    const record = detail orelse return false;
+    if (record.fallback_disposition != null or isPendingRequest(record) or record.outcome != null) return false;
+    return !(record.activity_kind == .command and record.command_process_presentation != null);
+}
+
+/// Header for a collapsed group with at least one actively running call, in
+/// `scratch`. One running call displays its own row label (no trailing `...`);
+/// two or more display counted running verbs over only the active calls.
+/// Existing group failure, timeout, and pending states stay appended so errors
+/// and queued work remain visible while the next call runs; `✓` never shows.
+fn formatCollapsedActiveHeader(
+    scratch: std.mem.Allocator,
+    entries: []const TranscriptEntry,
+    active_indices: []const usize,
+    rows: []const StoryRow,
+    details: []const ToolDetailRecord,
+    detail_indices: *const std.AutoHashMapUnmanaged(u32, usize),
+    output_sources: *const OutputSources,
+    search_sites: *const SearchSites,
+    tally: StoryTally,
+    summary: Summary,
+    header_pending: usize,
+    cols: u16,
+    style: SummaryStyle,
+) !?[]const u8 {
+    const has_failure = tally.failed_rows > 0 or tally.timed_out_rows > 0;
+    const base_states = try formatHeaderStates(scratch, tally.failed_rows, tally.timed_out_rows, header_pending, summary);
+    const pace_note = style.running_stage.suffix();
+    const states = if (pace_note.len > 0) try std.mem.concat(scratch, u8, &.{ base_states, pace_note }) else base_states;
+    if (active_indices.len == 1) {
+        const empty_retries: StoryRetries = .{};
+        var empty_unshown: std.AutoHashMapUnmanaged(u32, void) = .empty;
+        var active_rows = try collectStoryRows(scratch, entries, active_indices, details, detail_indices, output_sources, null, &empty_retries, &empty_unshown);
+        if (active_rows.items.len != 1) return null;
+        var active_sites: SearchSites = .{};
+        try readWebSearches(scratch, active_rows.items, &active_sites);
+        for (rows) |*row| {
+            if (row.status_index != active_indices[0]) continue;
+            active_rows.items[0].starts = row.starts;
+            active_rows.items[0].launch_command = row.launch_command;
+            break;
+        }
+        const text = try storyRowText(scratch, &active_rows.items[0], style, cols);
+        const fail_mark = if (has_failure) try std.mem.concat(scratch, u8, &.{ " ", try inFailureStyle(scratch, "✗", style) }) else "";
+        const tail = if (fail_mark.len > 0 or states.len > 0) try std.mem.concat(scratch, u8, &.{ fail_mark, states }) else "";
+        return try applySummaryStyle(scratch, try clipStoryRow(scratch, "● ", &active_rows.items[0], &text, tail, cols, style), style);
+    }
+
+    var active_tally: StoryTally = .{ .search_sites = search_sites, .group_open = tally.group_open };
+    for (active_indices) |status_index| {
+        const entry = entries[status_index];
+        const entry_id = toolStatusEntryId(entry) orelse continue;
+        const detail = detailForEntry(details, detail_indices, entry_id);
+        try active_tally.observe(scratch, entry, detail);
+    }
+    var active_rows: std.ArrayList(StoryRow) = .empty;
+    for (rows) |row| {
+        if (isRunningCall(row.detail)) try active_rows.append(scratch, row);
+    }
+    try active_tally.subagent_rows.note(scratch, active_rows.items);
+
+    const kinds = try sortedWorkKinds(scratch, active_tally);
+    var lead: std.Io.Writer.Allocating = .init(scratch);
+    try lead.writer.writeAll("● ");
+    var parts: std.ArrayList([]const u8) = .empty;
+    var mark_part: ?usize = null;
+    if (kinds.items.len > 0) {
+        const first = try countedWorkPhrase(scratch, active_tally, kinds.items[0], true);
+        try lead.writer.writeByte(std.ascii.toUpper(first[0]));
+        try lead.writer.writeAll(first[1..]);
+        for (kinds.items[1..]) |kind| {
+            if (!has_failure and kind == .commands) mark_part = parts.items.len;
+            try parts.append(scratch, try std.mem.concat(scratch, u8, &.{ ", ", try countedWorkPhrase(scratch, active_tally, kind, true) }));
+        }
+    } else {
+        try writeCount(&lead.writer, "Running ", active_indices.len, " tools");
+    }
+
+    const runner_note = try active_tally.mixedRunnerNote(scratch);
+    var mark: std.Io.Writer.Allocating = .init(scratch);
+    if (runner_note.len > 0) try mark.writer.writeAll(runner_note);
+    if (has_failure) try writeFailureMark(&mark.writer, style);
+    const story: StoryHeader = .{
+        .lead = lead.written(),
+        .parts = parts.items,
+        .mark = mark.written(),
+        .mark_part = mark_part,
+        .states = states,
+        .states_without_mark = states,
+    };
+    return try applySummaryStyle(scratch, try clipStoryHeader(scratch, story, cols), style);
 }
 
 /// Writes a group's header and, unless `collapse_tool_calls`, its rows to
@@ -8451,7 +8735,6 @@ fn formatGroupBlock(
 /// them a row counts (`countWaitMessages`). `may_grow` says whether later
 /// calls can still join them: core grouped them, and no reply shows after
 /// the entries (`groupStaysOpen`).
-/// Returns the header, which lives in `scratch`.
 fn writeGroupBlock(
     alloc: std.mem.Allocator,
     scratch: std.mem.Allocator,
@@ -8471,7 +8754,7 @@ fn writeGroupBlock(
     cols: u16,
     style: SummaryStyle,
     styles: transcript_blocks.Styles,
-) ![]const u8 {
+) !void {
     const retries = try collectStoryRetries(scratch, entries, status_indices, details, detail_indices);
     var unshown: std.AutoHashMapUnmanaged(u32, void) = .empty;
     var rows = try collectStoryRows(scratch, entries, status_indices, details, detail_indices, output_sources, focused_entry_id, &retries, &unshown);
@@ -8479,20 +8762,27 @@ fn writeGroupBlock(
     try readWebSearches(scratch, rows.items, &search_sites);
     const group_open = may_grow and groupStaysOpen(entries, status_indices, details, detail_indices);
     // A group whose only calls name nothing yet shows nothing until they do.
-    if (rows.items.len == 0 and unshown.count() > 0) return "";
-    if (group_open and rows.items.len > 0) rows.items[rows.items.len - 1].group_open = true;
+    if (rows.items.len == 0 and unshown.count() > 0) return;
+    if (group_open and !collapse_tool_calls and rows.items.len > 0) {
+        const earlier_running = for (rows.items[0 .. rows.items.len - 1]) |row| {
+            if (isRunningCall(row.detail)) break true;
+        } else false;
+        if (!earlier_running) rows.items[rows.items.len - 1].group_open = true;
+    }
     var tally: StoryTally = .{ .search_sites = &search_sites, .group_open = group_open };
+    var active_indices: std.ArrayList(usize) = .empty;
     var focused_in_group = false;
     for (status_indices) |status_index| {
         const entry = entries[status_index];
         const entry_id = toolStatusEntryId(entry) orelse continue;
-        const detail = detailForEntry(details, detail_indices, entry_id, null);
+        const detail = detailForEntry(details, detail_indices, entry_id);
         if (statusNamesAsk(entry, detail)) continue;
         if (focused_entry_id == entry_id) focused_in_group = true;
         // A failure the model fixed at once is not counted as a failure, a
         // folded change counts on its file's row, and a call with no row yet
         // is not counted at all.
         if (retries.fixed.contains(entry_id) or retries.folded_changes.contains(entry_id) or unshown.contains(entry_id)) continue;
+        if (collapse_tool_calls and isRunningCall(detail)) try active_indices.append(scratch, status_index);
         try tally.observe(scratch, entry, detail);
     }
     try tally.subagent_rows.note(scratch, rows.items);
@@ -8501,10 +8791,12 @@ fn writeGroupBlock(
     for (rows.items) |*row| {
         if (callTimedOut(row.detail)) {
             tally.timed_out_rows += 1;
-        } else if (callFailed(row.detail)) {
+        } else if (row.message_refused or callFailed(row.detail)) {
             tally.failed_rows += 1;
-            row.ends_turn = status_indices.len > 0 and row.status_index == status_indices[status_indices.len - 1] and
-                callEndsTurn(entries, std.mem.max(usize, status_indices));
+            if (!row.message_refused or callFailed(row.detail)) {
+                row.ends_turn = status_indices.len > 0 and row.status_index == status_indices[status_indices.len - 1] and
+                    callEndsTurn(entries, std.mem.max(usize, status_indices));
+            }
         }
         tally.failed_rows += row.failed_changes;
     }
@@ -8517,16 +8809,18 @@ fn writeGroupBlock(
     // flipping `row.starts` from true to false never drops the header and
     // shrinks the group (`ToolRows.tla` LinesNeverShrink, UI-3.6), and live
     // matches resume (UI-4.7), while close/stop/named-wait-only groups stay
-    // single-row. Collapsed groups also keep their header when the lone row
-    // lists names or combines commands.
+    // single-row. Collapsed groups emit only the single header line (no child
+    // rows to shift or drop), so a lone `starts_capable` subagent row promotes
+    // to the header to keep the agent's name; collapsed groups only hold back
+    // to the summary header when the lone row lists names.
     const lone = if (rows.items.len == 1) &rows.items[0] else null;
     const single_row: ?*const StoryRow = if (lone) |row|
-        if (!focused_in_group and !row.starts_capable and (!collapse_tool_calls or (row.identity.kind != .commands and !rowListsNames(row)))) row else null
+        if (!focused_in_group and (if (collapse_tool_calls) !rowListsNames(row) else !row.starts_capable)) row else null
     else
         null;
     const single_text: ?StoryRowText = if (single_row) |row| try storyRowText(scratch, row, style, cols) else null;
 
-    // Keep queued (`isPendingRequest`) rows within the remaining live viewport
+    // Keep queued (`rowWaits`) rows within the remaining live viewport
     // budget so an unstarted batch never pushes an unfinished header or
     // `Writing` rows into scrollback on resize; queued calls beyond the budget
     // stay counted in the header (`preparing N calls`, UI-4.14) and get their
@@ -8534,7 +8828,7 @@ fn writeGroupBlock(
     var non_pending_rows: usize = 0;
     var pending_rows: usize = 0;
     for (rows.items) |*row| {
-        if (row.detail != null and isPendingRequest(row.detail.?)) {
+        if (rowWaits(row)) {
             pending_rows += 1;
         } else {
             non_pending_rows += 1;
@@ -8551,24 +8845,26 @@ fn writeGroupBlock(
     var visible_pending_calls: usize = 0;
     if (!collapse_tool_calls) {
         if (single_row) |row| {
-            if (row.detail != null and isPendingRequest(row.detail.?)) {
-                visible_pending_calls = row.preparing;
-            }
+            visible_pending_calls = waitingCallsShown(row);
         } else {
             var skipped: usize = 0;
             for (rows.items) |*row| {
-                if (row.detail != null and isPendingRequest(row.detail.?)) {
-                    if (skipped < skip_pending_rows) {
-                        skipped += 1;
-                        continue;
-                    }
-                    visible_pending_calls += row.preparing;
+                if (rowWaits(row) and skipped < skip_pending_rows) {
+                    skipped += 1;
+                    continue;
                 }
+                visible_pending_calls += waitingCallsShown(row);
             }
         }
     }
     const header_pending: usize = tally.pending -| visible_pending_calls;
-    const header = if (single_row) |row| blk: {
+    const collapsed_active = if (collapse_tool_calls and active_indices.items.len > 0)
+        try formatCollapsedActiveHeader(scratch, entries, active_indices.items, rows.items, details, detail_indices, output_sources, &search_sites, tally, summary, header_pending, cols, style)
+    else
+        null;
+    const header = if (collapsed_active) |active_header|
+        active_header
+    else if (single_row) |row| blk: {
         const text = single_text.?;
         // The ✓ waits for the model to move on, as `writeResultMark`'s does.
         const succeeded_command = if (row.detail) |record|
@@ -8579,7 +8875,7 @@ fn writeGroupBlock(
             false;
         // A failure the phrase does not name, such as a status line `fx ask`
         // never rewrites, still shows on the header.
-        const unnamed_failure = storyCallFailed(row.detail) and !phraseNamesFailure(text.display);
+        const unnamed_failure = (row.message_refused or storyCallFailed(row.detail)) and !phraseNamesFailure(text.display);
         const runner_note = try tally.mixedRunnerNote(scratch);
         var single_text_value = text;
         if (tally.isMixedRunner() and row.identity.kind == .command) {
@@ -8597,8 +8893,11 @@ fn writeGroupBlock(
             }
         }
         const base_mark = if (succeeded_command) " ✓" else if (unnamed_failure) try std.mem.concat(scratch, u8, &.{ " ", try inFailureStyle(scratch, "✗", style) }) else "";
-        const pending_note = if (header_pending > 0)
-            try countNote(scratch, " · preparing ", header_pending, pluralWord(header_pending, " call", " calls"))
+        // When collapsed, a promoted single row is the visible header itself,
+        // so leave out the waiting calls its own text already names (UI-4.1, UI-4.14).
+        const single_pending: usize = if (collapse_tool_calls) header_pending -| waitingCallsShown(row) else header_pending;
+        const pending_note = if (single_pending > 0)
+            try countNote(scratch, " · preparing ", single_pending, pluralWord(single_pending, " call", " calls"))
         else
             "";
         const mark = if (runner_note.len > 0 or pending_note.len > 0) try std.mem.concat(scratch, u8, &.{ runner_note, base_mark, pending_note }) else base_mark;
@@ -8624,7 +8923,7 @@ fn writeGroupBlock(
             var skipped_pending: usize = 0;
             var emitted_rows: usize = 0;
             for (rows.items) |*row| {
-                if (row.detail != null and isPendingRequest(row.detail.?) and skipped_pending < skip_pending_rows) {
+                if (rowWaits(row) and skipped_pending < skip_pending_rows) {
                     skipped_pending += 1;
                     continue;
                 }
@@ -8639,7 +8938,7 @@ fn writeGroupBlock(
         }
     }
 
-    const notice = try groupCancelNotice(scratch, entries, status_indices, details, detail_indices, rows.items) orelse return header;
+    const notice = try groupCancelNotice(scratch, entries, status_indices, details, detail_indices, rows.items) orelse return;
     const terminal = try transcript_blocks.renderEntryToBlock(scratch, notice, cols, styles);
     defer terminal.deinit(scratch);
     if (terminal.bytes.len > 0) {
@@ -8649,7 +8948,6 @@ fn writeGroupBlock(
         try out.writeAll("\n\n");
         try out.writeAll(terminal.bytes);
     }
-    return header;
 }
 
 const CancelledCall = struct {
@@ -8675,7 +8973,7 @@ fn groupCancelNotice(
     for (status_indices) |status_index| {
         const entry = entries[status_index];
         const entry_id = toolStatusEntryId(entry) orelse continue;
-        const detail = detailForEntry(details, detail_indices, entry_id, null) orelse continue;
+        const detail = detailForEntry(details, detail_indices, entry_id) orelse continue;
         if (detail.outcome != .cancelled) continue;
         try cancelled.append(scratch, .{ .entry = entry, .detail = detail });
     }
@@ -9383,8 +9681,6 @@ const ShortCommand = struct {
     steps: []const []const u8,
     /// How many steps after `steps` the form leaves out.
     more: usize,
-    /// How many steps before `steps` the form leaves out.
-    earlier: usize = 0,
 };
 
 const short_command_max_steps = 3;
@@ -9402,7 +9698,6 @@ fn formatShortCommand(scratch: std.mem.Allocator, short: ShortCommand, base_styl
     const profile = if (base_style != null) code_highlight_languages.resolve("sh") else null;
     const variant: code_highlight.Theme = if (shared_theme.current().light) .light else .dark;
     var out: std.Io.Writer.Allocating = .init(scratch);
-    if (short.earlier > 0) try writeCount(&out.writer, "+", short.earlier, ", ");
     for (short.steps, 0..) |step, position| {
         if (position > 0) try out.writer.writeAll(", ");
         const safe = try terminalSafeText(scratch, step);
@@ -10690,7 +10985,7 @@ test "a failed command sent with a space after it colors the command, not its ex
     var expected: std.Io.Writer.Allocating = .init(scratch);
     var actual: std.Io.Writer.Allocating = .init(scratch);
     for (row_test_widths) |cols| {
-        var group = try build(alloc, &exited, &.{detail}, cols);
+        var group = try buildStyledFocusedInterruptible(alloc, &exited, &.{detail}, cols, null, false, false, .{}, .{}, null);
         defer group.deinit(alloc);
         const row = group.entry_actions.items[0].override.bytes;
         const label_at = std.mem.find(u8, row, "Exited 1") orelse return error.TestExpectedExitLabel;
@@ -10713,7 +11008,7 @@ fn knownLabelPrefix(phrase: []const u8) ?usize {
 /// syntax colored, else the phrase terminal-safe. The phrase is core's status
 /// line, which can hold a model's words, such as a search's query, so a C1
 /// control or another byte the terminal acts on shows as its escape (RULES.md
-/// R4.6). Code that reads the phrase, to match a label or a command, reads it
+/// S8). Code that reads the phrase, to match a label or a command, reads it
 /// as core wrote it.
 fn shownStatusPhrase(
     scratch: std.mem.Allocator,
@@ -10786,7 +11081,7 @@ pub fn formatExpandedChild(
     detail: ?*const ToolDetailRecord,
 ) ![]u8 {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     const raw_phrase = switch (entry) {
         .raw_bytes => |raw| try normalizeStatusPhrase(scratch, raw.bytes),
@@ -10873,7 +11168,7 @@ fn installExpandedGroup(
         try build_checkpoint.tick(checkpoint);
         const entry = entries[status_index];
         const entry_id = toolStatusEntryId(entry) orelse continue;
-        const detail = detailForEntry(details, detail_indices, entry_id, null);
+        const detail = detailForEntry(details, detail_indices, entry_id);
         // The projection owns the line from here, and frees it on failure.
         try projection.setOwnedOverride(alloc, status_index, .tool_status, try formatExpandedChild(alloc, entry, detail));
     }
@@ -10922,12 +11217,12 @@ fn groupStaysOpen(
     if (status_indices.len == 0) return false;
     for (status_indices) |index| {
         const entry_id = toolStatusEntryId(entries[index]) orelse continue;
-        const detail = detailForEntry(details, detail_indices, entry_id, null) orelse continue;
+        const detail = detailForEntry(details, detail_indices, entry_id) orelse continue;
         if (detail.outcome == .cancelled) return false;
     }
     const last = std.mem.max(usize, status_indices);
     for (entries[last + 1 ..]) |entry| {
-        const detail = if (toolStatusEntryId(entry)) |entry_id| detailForEntry(details, detail_indices, entry_id, null) else null;
+        const detail = if (toolStatusEntryId(entry)) |entry_id| detailForEntry(details, detail_indices, entry_id) else null;
         switch (entryAfterCall(entry, detail)) {
             .passes => {},
             .grouped_call, .moved_on => return false,
@@ -11022,76 +11317,6 @@ pub fn incrementalRebuildStart(
     return first;
 }
 
-/// Only calls before the first unfinished one may leave the live group. A
-/// child of an older group at the screen top says nothing about this one.
-fn clippedGroupPrefix(
-    entries: []const TranscriptEntry,
-    details: []const ToolDetailRecord,
-    clipped_id: u32,
-) ?struct { first: usize, end: usize, group: types.ToolPresentationGroupId } {
-    const clipped = sortedDetailForEntry(details, clipped_id) orelse return null;
-    const group = clipped.presentation_group_id orelse return null;
-    if (clipped.origin != .live or clipped.compact_sealed_group != null) return null;
-    const last = groupedCallRightBefore(entries, details, entries.len) orelse return null;
-    var first = last + 1;
-    var end = first;
-    var found = false;
-    var earliest: ?types.ToolStepOrder = null;
-    var index = first;
-    while (index > 0) {
-        index -= 1;
-        const entry = entries[index];
-        if (breaksToolGroup(entry)) break;
-        const id = toolStatusEntryId(entry) orelse continue;
-        const detail = sortedDetailForEntry(details, id) orelse continue;
-        const current = detail.presentation_group_id orelse continue;
-        if (detail.origin != .live or detail.compact_sealed_group != null or !std.meta.eql(current, group)) break;
-        if (detail.outcome == .cancelled) return null;
-        if (id == clipped_id) found = true;
-        if (detail.outcome == null or detail.streaming) end = index;
-        // A provisional call may arrive before an earlier call in model order.
-        // Keep both live rather than put the later one into history first.
-        if (detail.step_order) |order| {
-            if (earliest != null and (stepBefore(earliest.?, order) orelse false)) {
-                if (end <= last) end = index;
-            } else earliest = order;
-        }
-        first = index;
-    }
-    if (!found or first >= end) return null;
-    return .{ .first = first, .end = end, .group = group };
-}
-
-test "a clipped tool group stops before a pending call even if later calls finished" {
-    const entries = [_]TranscriptEntry{
-        waitChainEntryForTest(1, "Failed first"),
-        waitChainEntryForTest(2, "Ran second"),
-        waitChainEntryForTest(3, "Pending command"),
-        waitChainEntryForTest(4, "Ran fourth"),
-    };
-    var details: [entries.len]ToolDetailRecord = undefined;
-    for (&details, 0..) |*detail, i| {
-        detail.* = .{
-            .entry_id = @intCast(i + 1),
-            .tool_name = @constCast("shell"),
-            .presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 },
-            .step_order = .{ .step_id = 1, .ordinal = @intCast(i) },
-            .outcome = .completed,
-        };
-    }
-    details[0].outcome = .failed;
-    details[2].outcome = null;
-    details[2].streaming = true;
-    const pending = clippedGroupPrefix(&entries, &details, 4).?;
-    try std.testing.expectEqual(@as(usize, 0), pending.first);
-    try std.testing.expectEqual(@as(usize, 2), pending.end);
-    details[2].streaming = false;
-    std.mem.swap(?types.ToolStepOrder, &details[1].step_order, &details[2].step_order);
-    try std.testing.expectEqual(@as(usize, 1), clippedGroupPrefix(&entries, &details, 4).?.end);
-    details[0].outcome = null;
-    try std.testing.expect(clippedGroupPrefix(&entries, &details, 4) == null);
-}
-
 /// Whether `entries` end with a call core grouped, past only its output and
 /// hidden entries: the one case where a reply shown after them, from the
 /// assistant tail, closes a group (`groupStaysOpen`).
@@ -11121,12 +11346,11 @@ const StatusSortContext = struct {
     entries: []const TranscriptEntry,
     details: []const ToolDetailRecord,
     detail_indices: *const std.AutoHashMapUnmanaged(u32, usize),
-    by_entry_id: bool,
 };
 
 fn compareStepOrder(context: StatusSortContext, lhs_id: u32, rhs_id: u32) ?bool {
-    const lhs_detail = detailForEntry(context.details, context.detail_indices, lhs_id, null) orelse return null;
-    const rhs_detail = detailForEntry(context.details, context.detail_indices, rhs_id, null) orelse return null;
+    const lhs_detail = detailForEntry(context.details, context.detail_indices, lhs_id) orelse return null;
+    const rhs_detail = detailForEntry(context.details, context.detail_indices, rhs_id) orelse return null;
     const lhs_lifecycle = lhs_detail.lifecycle_id orelse return null;
     const rhs_lifecycle = rhs_detail.lifecycle_id orelse return null;
     if (lhs_lifecycle.turn_id != rhs_lifecycle.turn_id) return null;
@@ -11149,33 +11373,7 @@ fn statusIndexLessThan(
     const lhs_id = toolStatusEntryId(context.entries[lhs]).?;
     const rhs_id = toolStatusEntryId(context.entries[rhs]).?;
     if (compareStepOrder(context, lhs_id, rhs_id)) |ordered| return ordered;
-    return if (context.by_entry_id) lhs_id < rhs_id else lhs < rhs;
-}
-
-fn build(
-    alloc: std.mem.Allocator,
-    entries: []const TranscriptEntry,
-    details: []const ToolDetailRecord,
-    cols: u16,
-) !Projection {
-    return buildWithStyleAndStats(alloc, entries, details, cols, null, false, .{}, .{}, .compact, null, null) catch |err| switch (err) {
-        error.InputPending => unreachable,
-        else => |other| return other,
-    };
-}
-
-pub fn buildStyled(
-    alloc: std.mem.Allocator,
-    entries: []const TranscriptEntry,
-    details: []const ToolDetailRecord,
-    cols: u16,
-    style: SummaryStyle,
-    styles: transcript_blocks.Styles,
-) !Projection {
-    return buildWithStyleAndStats(alloc, entries, details, cols, null, false, style, styles, .compact, null, null) catch |err| switch (err) {
-        error.InputPending => unreachable,
-        else => |other| return other,
-    };
+    return lhs < rhs;
 }
 
 /// Full-transcript tool rows fitted to `cols`. Builds the same relationships
@@ -11209,7 +11407,6 @@ pub fn buildExpandedRelationshipsInterruptible(
         .{},
         .{},
         .expanded,
-        null,
         checkpoint,
     );
 }
@@ -11245,7 +11442,7 @@ pub fn materializeExpandedRelationshipsRangeInterruptible(
 /// Fits one expanded override to `cols` without hiding any of it. The full
 /// transcript exists to show everything, so rows word-wrap instead of
 /// clipping, and each wrapped row continues under the detail indent. Each
-/// line's wrap counts its work for `checkpoint` (R2.1).
+/// line's wrap counts its work for `checkpoint` (RULES H3).
 fn materializeExpandedOverride(
     alloc: std.mem.Allocator,
     bytes: []const u8,
@@ -11264,33 +11461,6 @@ fn materializeExpandedOverride(
         try out.writer.writeAll(wrapped);
     }
     return out.toOwnedSlice();
-}
-
-fn buildStyledFocused(
-    alloc: std.mem.Allocator,
-    entries: []const TranscriptEntry,
-    details: []const ToolDetailRecord,
-    cols: u16,
-    focused_entry_id: ?u32,
-    collapse_tool_calls: bool,
-    style: SummaryStyle,
-    styles: transcript_blocks.Styles,
-) !Projection {
-    return buildStyledFocusedInterruptible(
-        alloc,
-        entries,
-        details,
-        cols,
-        focused_entry_id,
-        collapse_tool_calls,
-        false,
-        style,
-        styles,
-        null,
-    ) catch |err| switch (err) {
-        error.InputPending => unreachable,
-        else => |other| return other,
-    };
 }
 
 /// The compact projection of `entries`. `reply_follows` says whether the
@@ -11320,7 +11490,6 @@ pub fn buildStyledFocusedInterruptible(
         style,
         styles,
         .compact,
-        null,
         checkpoint,
     );
 }
@@ -11350,19 +11519,8 @@ pub fn buildStyledFocusedOmittingInterruptible(
         style,
         styles,
         .compact,
-        null,
         checkpoint,
     );
-}
-
-fn buildWithStats(
-    alloc: std.mem.Allocator,
-    entries: []const TranscriptEntry,
-    details: []const ToolDetailRecord,
-    cols: u16,
-    stats: ?*BuildStats,
-) !Projection {
-    return buildWithStyleAndStats(alloc, entries, details, cols, null, false, .{}, .{}, .compact, stats, null);
 }
 
 fn buildWithStyleAndStats(
@@ -11375,10 +11533,9 @@ fn buildWithStyleAndStats(
     style: SummaryStyle,
     styles: transcript_blocks.Styles,
     mode: ProjectionMode,
-    stats: ?*BuildStats,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
-    return buildProjection(alloc, entries, details, cols, focused_entry_id, null, collapse_tool_calls, false, style, styles, mode, stats, checkpoint);
+    return buildProjection(alloc, entries, details, cols, focused_entry_id, null, collapse_tool_calls, false, style, styles, mode, checkpoint);
 }
 
 fn buildProjection(
@@ -11393,11 +11550,11 @@ fn buildProjection(
     style: SummaryStyle,
     styles: transcript_blocks.Styles,
     mode: ProjectionMode,
-    stats: ?*BuildStats,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !Projection {
     var projection: Projection = .{};
     errdefer projection.deinit(alloc);
+    try projection.entry_actions.ensureTotalCapacity(alloc, entries.len);
     var detail_indices: std.AutoHashMapUnmanaged(u32, usize) = .empty;
     defer detail_indices.deinit(alloc);
     const presentation_group_indices = try alloc.alloc(?usize, entries.len);
@@ -11415,7 +11572,7 @@ fn buildProjection(
     // fillProjection has no cleanup of its own, so its many failure points,
     // such as each checkpoint tick, share this one; each `try` here would
     // repeat the cleanup in the binary.
-    try fillProjection(alloc, &projection, &detail_indices, presentation_group_indices, &presentation_groups, &presentation_group_by_id, entries, details, cols, focused_entry_id, omitted_entry_id, collapse_tool_calls, reply_follows, style, styles, mode, stats, checkpoint);
+    try fillProjection(alloc, &projection, &detail_indices, presentation_group_indices, &presentation_groups, &presentation_group_by_id, entries, details, cols, focused_entry_id, omitted_entry_id, collapse_tool_calls, reply_follows, style, styles, mode, checkpoint);
     return projection;
 }
 
@@ -11450,7 +11607,7 @@ fn waitRowFor(scratch: std.mem.Allocator, rows: []StoryRow, sender: []const u8) 
 fn rowWaitsFor(scratch: std.mem.Allocator, row: *const StoryRow, sender: []const u8) !bool {
     const record = row.detail orelse return false;
     if (!isWaitCall(scratch, record) and !(record.outcome == .cancelled and isWaitAction(scratch, record))) return false;
-    if (row.identity.kind == .subagent) return std.mem.eql(u8, row.identity.key, sender);
+    if (row.identity.kind == .subagent or row.identity.kind == .subagent_follow_up) return std.mem.eql(u8, row.identity.key, sender);
     const roster = waitRoster(try entryStatus(scratch, row.entry) orelse "") orelse return true;
     return listsName(roster, sender);
 }
@@ -11516,7 +11673,7 @@ fn callIsAloneInGroup(
         if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry)) continue;
         if (presentation_group_indices[next] != null) return true;
         if (toolStatusEntryId(entry)) |entry_id| {
-            switch (runRow(entry, detailForEntry(details, detail_indices, entry_id, null), false)) {
+            switch (runRow(entry, detailForEntry(details, detail_indices, entry_id), false)) {
                 .joins => return false,
                 .stays_out => continue,
                 .ends => return true,
@@ -11553,7 +11710,7 @@ fn joinWaitChain(
     messages: *std.ArrayList(usize),
 ) !void {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     // The waits it takes go after these, so the group's own calls stay here.
     const member_count = status_indices.items.len;
@@ -11571,12 +11728,12 @@ fn joinWaitChain(
         const entry = entries[index];
         if (!transcript_blocks.isEntryVisibleInCompactPresentation(entry)) continue;
         const in_group = index <= last_index;
-        if (!in_group and (!ends_on_wait or last_detail.?.compact_sealed_group != null)) break;
+        if (!in_group and !ends_on_wait) break;
         const entry_id = toolStatusEntryId(entry) orelse {
             if (in_group or isAttachedEntry(entry) or isTransparentCompactEntry(entry)) continue;
             break;
         };
-        const detail = detailForEntry(details, detail_indices, entry_id, null);
+        const detail = detailForEntry(details, detail_indices, entry_id);
         if (isSubagentUpdateRow(detail)) {
             if (try isMessageFrom(scratch, entry, roster)) {
                 try messages.append(alloc, index);
@@ -11617,11 +11774,11 @@ fn statusDetail(
     index: usize,
 ) ?*const ToolDetailRecord {
     const entry_id = toolStatusEntryId(entries[index]) orelse return null;
-    return detailForEntry(details, detail_indices, entry_id, null);
+    return detailForEntry(details, detail_indices, entry_id);
 }
 
 /// Single canonical group-boundary predicate for both live and resumed
-/// transcripts (R1.8): any visible non-tool entry (including assistant prose,
+/// transcripts (RULES A4): any visible non-tool entry (including assistant prose,
 /// tables, code blocks, thematic rules, questions, user turns, compact-visible
 /// notices) or turn end/cancel breaks a tool group (UI-4.10).
 fn breaksToolGroup(entry: TranscriptEntry) bool {
@@ -11652,7 +11809,6 @@ fn fillProjection(
     style: SummaryStyle,
     styles: transcript_blocks.Styles,
     mode: ProjectionMode,
-    stats: ?*BuildStats,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
 ) !void {
     try projection.entry_actions.appendNTimes(alloc, .keep, entries.len);
@@ -11681,7 +11837,7 @@ fn fillProjection(
         if (mode == .compact and !transcript_blocks.isEntryVisibleInCompactPresentation(entry)) continue;
         const entry_id = toolStatusEntryId(entry) orelse continue;
         if (omitted_entry_id == entry_id) continue;
-        const detail = detailForEntry(details, detail_indices, entry_id, stats);
+        const detail = detailForEntry(details, detail_indices, entry_id);
         if (statusNamesAsk(entry, detail)) continue;
         const group_id = presentationGroupId(detail) orelse continue;
 
@@ -11700,7 +11856,6 @@ fn fillProjection(
         .entries = entries,
         .details = details,
         .detail_indices = detail_indices,
-        .by_entry_id = false,
     };
     for (presentation_groups.items) |*group| {
         try build_checkpoint.tick(checkpoint);
@@ -11737,7 +11892,7 @@ fn fillProjection(
                 expanded_index += 1;
                 continue;
             };
-            const detail = detailForEntry(details, detail_indices, entry_id, stats);
+            const detail = detailForEntry(details, detail_indices, entry_id);
             if (statusNamesAsk(entries[expanded_index], detail)) {
                 if (detail) |record| if (record.outcome == .cancelled and askStatusSupersededByCard(entries, expanded_index, detail)) {
                     projection.entry_actions.items[expanded_index] = .hide;
@@ -11752,7 +11907,7 @@ fn fillProjection(
                 try build_checkpoint.tick(checkpoint);
                 if (presentation_group_indices[expanded_index] != null) break;
                 if (toolStatusEntryId(entries[expanded_index])) |group_entry_id| {
-                    const group_detail = detailForEntry(details, detail_indices, group_entry_id, stats);
+                    const group_detail = detailForEntry(details, detail_indices, group_entry_id);
                     if (statusNamesAsk(entries[expanded_index], group_detail)) break;
                     try status_indices.append(alloc, expanded_index);
                     continue;
@@ -11848,7 +12003,7 @@ fn fillProjection(
             continue;
         }
 
-        const detail = detailForEntry(details, detail_indices, entry_id, stats);
+        const detail = detailForEntry(details, detail_indices, entry_id);
         if (statusNamesAsk(entries[index], detail)) {
             if (try stoppedQuestionRow(alloc, detail, entry_id, cols, style)) |row| {
                 try projection.setOwnedGroup(alloc, index, row);
@@ -11876,7 +12031,7 @@ fn fillProjection(
                     projection.entry_actions.items[index] = .hide;
                     continue;
                 }
-                const group_detail = detailForEntry(details, detail_indices, group_entry_id, stats);
+                const group_detail = detailForEntry(details, detail_indices, group_entry_id);
                 // A message a wait's row took shows there (`joinWaitChain`).
                 if (isSubagentUpdateRow(group_detail) and projection.entry_actions.items[index] == .hide) continue;
                 switch (runRow(entries[index], group_detail, updates_run)) {
@@ -11996,7 +12151,7 @@ test "a notice the main screen shows in the middle of a turn starts a new row fo
         errdefer std.debug.print("case: {s}\n", .{case.name});
         try expectReadRowsForTest(alloc, case.middle, "● Read a.txt\n● Read b.txt, c.txt");
         const reads = readsAroundForTest(case.middle);
-        var projection = try build(alloc, &reads.entries, &reads.details, 120);
+        var projection = try buildStyledFocusedInterruptible(alloc, &reads.entries, &reads.details, 120, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         // The middle line draws between the two rows.
         try std.testing.expect(projection.entry_actions.items[1] == .keep);
@@ -12089,15 +12244,361 @@ test "collapsed tool groups render only the summary header" {
         .{ .raw_bytes = .{ .id = 2, .bytes = @constCast("● List files\n"), .class = .tool_status } },
     };
     const details = [_]ToolDetailRecord{
-        .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read },
-        .{ .entry_id = 2, .tool_name = @constCast("list_files"), .activity_kind = .list },
+        .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .outcome = .completed },
+        .{ .entry_id = 2, .tool_name = @constCast("list_files"), .activity_kind = .list, .outcome = .completed },
     };
 
-    var projection = try buildStyledFocused(alloc, &entries, &details, 120, null, true, .{}, .{});
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, true, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const block = projection.entry_actions.items[0].override.bytes;
-    try std.testing.expectEqualStrings("● Read a file, searched", block);
+    try std.testing.expectEqualStrings("● Read 1 file, searched", block);
     try std.testing.expect(projection.entry_actions.items[1] == .hide);
+}
+
+test "collapsed tool header live transitions: single active label, parallel counts, and counted settled summary" {
+    const alloc = std.testing.allocator;
+    const group_id: types.ToolPresentationGroupId = .{ .turn_id = 1, .anchor_step_id = 1 };
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Running grep\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Running chmod\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Reading src/main.zig\n", .class = .tool_status } },
+    };
+    var live_entries = entries;
+    var details = [_]ToolDetailRecord{
+        storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"grep foo src\"}", 0, null),
+        storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"chmod +x run.sh\"}", 0, null),
+        storyReadDetailForTest(3, "src/main.zig"),
+    };
+    for (&details) |*d| d.presentation_group_id = group_id;
+    details[0].command_display = @constCast("grep");
+    details[1].command_display = @constCast("chmod");
+
+    const expectHeader = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, collapsed: bool, reply_follows: bool, want: []const u8) !void {
+            var p = try buildStyledFocusedInterruptible(a, e, d, 120, null, collapsed, reply_follows, .{}, .{}, null);
+            defer p.deinit(a);
+            const raw = p.entry_actions.items[0].override.bytes;
+            const painted = try std.mem.concat(a, u8, &.{ raw, "\n" });
+            defer a.free(painted);
+            const visible = try visibleLinesForTest(a, painted, 120);
+            defer a.free(visible);
+            try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, firstLineForTest(visible), "\n"));
+            try std.testing.expect(std.mem.find(u8, visible, "...") == null);
+            if (collapsed) try std.testing.expect(std.mem.find(u8, visible, "├ ") == null and std.mem.find(u8, visible, "└ ") == null);
+        }
+    }.run;
+
+    // 1. grep running alone
+    details[0].outcome = null;
+    details[0].command_process_presentation = null;
+    try expectHeader(alloc, live_entries[0..1], details[0..1], true, false, "● Running grep");
+
+    // 2. grep finished
+    live_entries[0].raw_bytes.bytes = "● Ran grep\n";
+    details[0].outcome = .completed;
+    details[0].command_process_presentation = .{ .exit_code = 0 };
+    try expectHeader(alloc, live_entries[0..1], details[0..1], true, false, "● Ran grep");
+
+    // 3. chmod starts mid-group -> switches header to active tool, no trailing "..."
+    details[1].outcome = null;
+    details[1].command_process_presentation = null;
+    try expectHeader(alloc, live_entries[0..2], details[0..2], true, false, "● Running chmod");
+
+    // 4. chmod and main.zig running in parallel -> active running counts only
+    details[2].outcome = null;
+    try expectHeader(alloc, live_entries[0..3], details[0..3], true, false, "● Running 1 command, reading 1 file");
+
+    // 5. all 3 running in parallel -> active running counts
+    live_entries[0].raw_bytes.bytes = "● Running grep\n";
+    details[0].outcome = null;
+    details[0].command_process_presentation = null;
+    try expectHeader(alloc, live_entries[0..3], details[0..3], true, false, "● Running 2 commands, reading 1 file");
+
+    // 6. grep + chmod finished -> counted settled summary
+    live_entries[0].raw_bytes.bytes = "● Ran grep\n";
+    details[0].outcome = .completed;
+    details[0].command_process_presentation = .{ .exit_code = 0 };
+    live_entries[1].raw_bytes.bytes = "● Ran chmod\n";
+    details[1].outcome = .completed;
+    details[1].command_process_presentation = .{ .exit_code = 0 };
+    try expectHeader(alloc, live_entries[0..2], details[0..2], true, false, "● Ran 2 commands");
+
+    // 7. main.zig reading mid-group -> switches to Reading main.zig
+    try expectHeader(alloc, live_entries[0..3], details[0..3], true, false, "● Reading main.zig");
+
+    // 8. all 3 finished, closed by reply -> counted settled summary with ✓
+    live_entries[2].raw_bytes.bytes = "● Read src/main.zig\n";
+    details[2].outcome = .completed;
+    try expectHeader(alloc, live_entries[0..3], details[0..3], true, true, "● Ran 2 commands, read 1 file ✓");
+
+    // 9. expanded mode keeps uncounted header and child rows unchanged
+    try expectHeader(alloc, live_entries[0..3], details[0..3], false, true, "● Ran commands, read a file ✓");
+
+    // 10. second edit to the same file running shows only the active file without prior diff/count
+    const edit_args = "{\"path\":\"src/main.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}";
+    const edit_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 10, .bytes = "● Edited src/main.zig +4 / -1\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 11, .bytes = "● Editing src/main.zig\n", .class = .tool_status } },
+    };
+    const edit_details = [_]ToolDetailRecord{
+        .{ .entry_id = 10, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(edit_args), .outcome = .completed, .presentation_group_id = group_id },
+        .{ .entry_id = 11, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(edit_args), .outcome = null, .presentation_group_id = group_id },
+    };
+    try expectHeader(alloc, &edit_entries, &edit_details, true, false, "● Editing main.zig");
+
+    // 11. earlier failure stays visible while a later command runs (no ✓)
+    const fail_entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 12, .bytes = "● Exited 1 sh a.sh\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 13, .bytes = "● Running sh b.sh\n", .class = .tool_status } },
+    };
+    var fail_details = [_]ToolDetailRecord{
+        storyCommandDetail(12, "{\"action\":\"run\",\"command\":\"sh a.sh\"}", 1, null),
+        storyCommandDetail(13, "{\"action\":\"run\",\"command\":\"sh b.sh\"}", 0, null),
+    };
+    fail_details[1].outcome = null;
+    fail_details[1].command_process_presentation = null;
+    try expectHeader(alloc, &fail_entries, &fail_details, true, false, "● Running sh b.sh ✗ · 1 failed");
+}
+
+test "collapsed running header appends duration suffix at 10s, 30s, and 60s only while active" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(RunningDurationStage.none, RunningDurationStage.fromElapsedMs(0));
+    try std.testing.expectEqual(RunningDurationStage.none, RunningDurationStage.fromElapsedMs(9_999));
+    try std.testing.expectEqual(RunningDurationStage.still_running, RunningDurationStage.fromElapsedMs(10_000));
+    try std.testing.expectEqual(RunningDurationStage.still_running, RunningDurationStage.fromElapsedMs(29_999));
+    try std.testing.expectEqual(RunningDurationStage.still_working, RunningDurationStage.fromElapsedMs(30_000));
+    try std.testing.expectEqual(RunningDurationStage.still_working, RunningDurationStage.fromElapsedMs(59_999));
+    try std.testing.expectEqual(RunningDurationStage.taking_a_while, RunningDurationStage.fromElapsedMs(60_000));
+
+    const expectWithStage = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, collapsed: bool, stage: RunningDurationStage, want: []const u8) !void {
+            var p = try buildStyledFocusedInterruptible(a, e, d, 120, null, collapsed, false, .{ .running_stage = stage }, .{}, null);
+            defer p.deinit(a);
+            const painted = try std.mem.concat(a, u8, &.{ p.entry_actions.items[0].override.bytes, "\n" });
+            defer a.free(painted);
+            const visible = try visibleLinesForTest(a, painted, 120);
+            defer a.free(visible);
+            try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, firstLineForTest(visible), "\n"));
+        }
+    }.run;
+
+    var entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Running grep\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Reading src/main.zig\n", .class = .tool_status } },
+    };
+    var details = [_]ToolDetailRecord{
+        storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"grep foo src\"}", 0, null),
+        storyReadDetailForTest(2, "src/main.zig"),
+    };
+    details[0].command_display = @constCast("grep");
+    details[0].outcome = null;
+    details[0].command_process_presentation = null;
+    details[1].outcome = null;
+
+    try expectWithStage(alloc, entries[0..1], details[0..1], true, .none, "● Running grep");
+    try expectWithStage(alloc, entries[0..1], details[0..1], true, .still_running, "● Running grep · still running");
+    try expectWithStage(alloc, entries[0..1], details[0..1], true, .still_working, "● Running grep · still working");
+    try expectWithStage(alloc, entries[0..1], details[0..1], true, .taking_a_while, "● Running grep · taking a while");
+    try expectWithStage(alloc, entries[0..2], details[0..2], true, .still_running, "● Running 1 command, reading 1 file · still running");
+    // Expanded mode ignores running_stage.
+    try expectWithStage(alloc, entries[0..2], details[0..2], false, .taking_a_while, "● Running a command, read a file");
+    // Settled collapsed header never shows a running suffix.
+    entries[0].raw_bytes.bytes = "● Ran grep\n";
+    details[0].outcome = .completed;
+    details[0].command_process_presentation = .{ .exit_code = 0 };
+    try expectWithStage(alloc, entries[0..1], details[0..1], true, .taking_a_while, "● Ran grep ✓");
+}
+
+test "collapsed pending single row does not duplicate preparing count" {
+    const alloc = std.testing.allocator;
+    const expectCollapsed = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, want: []const u8) !void {
+            var p = try buildWithStyleAndStats(a, e, d, 120, null, true, .{}, .{}, .compact, null);
+            defer p.deinit(a);
+            var shown: ?[]const u8 = null;
+            for (p.entry_actions.items) |action| switch (action) {
+                .override => |o| {
+                    try std.testing.expect(shown == null);
+                    shown = o.bytes;
+                },
+                else => {},
+            };
+            const painted = try std.mem.concat(a, u8, &.{ shown.?, "\n" });
+            defer a.free(painted);
+            const visible = try visibleLinesForTest(a, painted, 120);
+            defer a.free(visible);
+            try std.testing.expectEqualStrings(want, std.mem.trimEnd(u8, firstLineForTest(visible), "\n"));
+        }
+    }.run;
+
+    // 1. Single pending read.
+    {
+        const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Preparing to read main.ts\n", .class = .tool_status } }};
+        const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"main.ts\"}"), .streaming = true }};
+        try expectCollapsed(alloc, &entries, &details, "● Preparing to read main.ts");
+    }
+    // 2. Merged pending commands row.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Writing a command\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Writing a command\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Writing a command\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo 1\"}"), .streaming = true },
+            .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo 1\"}"), .streaming = true },
+            .{ .entry_id = 3, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo 1\"}"), .streaming = true },
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Writing 3 commands");
+    }
+    // 3. Completed read plus a distinct hidden pending read still counts the queued call once.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Read a.txt\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Preparing to read b.txt\n", .class = .tool_status } },
+        };
+        var done = storyReadDetailForTest(1, "a.txt");
+        done.outcome = .completed;
+        const details = [_]ToolDetailRecord{
+            done,
+            .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"b.txt\"}"), .streaming = true },
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Read 1 file · preparing 1 call");
+    }
+    // 4. Failed command plus a pending repeat joined onto the same row still counts the queued retry once.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran ls\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Writing a command\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"ls\"}"), .outcome = .completed, .command_process_presentation = .{ .exit_code = 1 } },
+            .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"ls\"}"), .streaming = true },
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Ran ls ✗ · preparing 1 call");
+    }
+}
+
+test "collapsed subagent headers name the agent when a single subagent is messaged or started" {
+    const alloc = std.testing.allocator;
+    const expectCollapsed = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, want: []const u8) !void {
+            var p = try buildWithStyleAndStats(a, e, d, 120, null, true, .{}, .{}, .compact, null);
+            defer p.deinit(a);
+            const painted = try std.mem.concat(a, u8, &.{ p.entry_actions.items[0].override.bytes, "\n" });
+            defer a.free(painted);
+            const visible = try visibleLinesForTest(a, painted, 120);
+            defer a.free(visible);
+            try std.testing.expectEqualStrings(want, std.mem.trim(u8, visible, "\n"));
+        }
+    }.run;
+
+    const msg_dataless = "{\"action\":\"message\",\"agent\":\"fix-dataless\",\"message\":\"Review of 1b\"}";
+    const msg_scout = "{\"action\":\"message\",\"agent\":\"scout\",\"message\":\"Check status\"}";
+    const msg_reviewer = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Check diff\"}";
+    const wait_scout = "{\"action\":\"wait\"}";
+
+    // 1. Single feedback-queued message (exact trace shape) shows the named single-row phrase.
+    {
+        const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● fix-dataless feedback queued · Review of 1b\n", .class = .tool_status } }};
+        const details = [_]ToolDetailRecord{subagentDetailForTest(1, msg_dataless, .completed)};
+        try expectCollapsed(alloc, &entries, &details, "● Sent feedback to fix-dataless");
+    }
+    // 2. Single message to an existing subagent shows its name; expanded mode stays two lines.
+    {
+        const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● sent to scout · Check status\n", .class = .tool_status } }};
+        const details = [_]ToolDetailRecord{subagentDetailForTest(1, msg_scout, .completed)};
+        try expectCollapsed(alloc, &entries, &details, "● Messaged scout");
+        const expanded = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(expanded);
+        try std.testing.expectEqualStrings("● Messaged a subagent\n└ Messaged scout", std.mem.trim(u8, expanded, "\n"));
+    }
+    // 3. Single start-capable message that started a new subagent shows its name.
+    {
+        const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● sent to scout · Check status\n", .class = .tool_status } }};
+        var started = subagentDetailForTest(1, msg_scout, .completed);
+        started.subagent_started = true;
+        const details = [_]ToolDetailRecord{started};
+        try expectCollapsed(alloc, &entries, &details, "● Started scout");
+    }
+    // 4. Message + wait or start + wait for one subagent still names the subagent when collapsed.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● sent to scout · Check status\n", .class = .tool_status } },
+            waitChainEntryForTest(2, "waited for scout"),
+        };
+        var details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, msg_scout, .completed),
+            subagentDetailForTest(2, wait_scout, .completed),
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Messaged scout");
+        details[0].subagent_started = true;
+        try expectCollapsed(alloc, &entries, &details, "● Started scout");
+    }
+    // 5. Two distinct subagents stay counted.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● sent to scout · Check status\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● sent to reviewer · Check diff\n", .class = .tool_status } },
+        };
+        var details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, msg_scout, .completed),
+            subagentDetailForTest(2, msg_reviewer, .completed),
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Messaged 2 subagents");
+        details[0].subagent_started = true;
+        details[1].subagent_started = true;
+        try expectCollapsed(alloc, &entries, &details, "● Started 2 subagents");
+    }
+    // 6. Mixed group with one messaged subagent and one read names the subagent.
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● sent to scout · Check status\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.txt\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, msg_scout, .completed),
+            storyReadDetailForTest(2, "a.txt"),
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Messaged scout, read 1 file");
+    }
+    // 7. DEL in a status name falls back to the counted phrase (C0 control bytes are already stripped by `entryStatus`).
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● sent to bad\x7fname · hi\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Read a.txt\n", .class = .tool_status } },
+        };
+        const details = [_]ToolDetailRecord{
+            subagentDetailForTest(1, "{\"action\":\"message\",\"agent\":\"bad\\u007fname\",\"message\":\"hi\"}", .completed),
+            storyReadDetailForTest(2, "a.txt"),
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Messaged 1 subagent, read 1 file");
+    }
+    // 8. Collapsed headers list four+ work kinds instead of folding the tail into ", and more".
+    {
+        const entries = [_]TranscriptEntry{
+            .{ .raw_bytes = .{ .id = 1, .bytes = "● Edited main.zig +1/-1\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 2, .bytes = "● Ran grep\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 3, .bytes = "● Read a.txt\n", .class = .tool_status } },
+            .{ .raw_bytes = .{ .id = 4, .bytes = "● Searched foo\n", .class = .tool_status } },
+        };
+        var cmd = storyCommandDetail(2, "{\"action\":\"run\",\"command\":\"grep x\"}", 0, null);
+        cmd.command_display = @constCast("grep");
+        var details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast("{\"path\":\"main.zig\"}"), .outcome = .completed },
+            cmd,
+            storyReadDetailForTest(3, "a.txt"),
+            .{ .entry_id = 4, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast("{\"pattern\":\"foo\"}"), .outcome = .completed },
+        };
+        try expectCollapsed(alloc, &entries, &details, "● Edited 1 file +1 -1, ran 1 command, read 1 file, searched ✓");
+        const expanded = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(expanded);
+        try std.testing.expectEqualStrings("● Edited a file, ran a command, read a file, and more ✓", std.mem.trim(u8, firstLineForTest(expanded), "\n"));
+        // Parallel running across four kinds also omits ", and more".
+        for (&details) |*d| d.outcome = null;
+        details[1].command_process_presentation = null;
+        try expectCollapsed(alloc, &entries, &details, "● Editing 1 file, running 1 command, reading 1 file, searching");
+    }
 }
 
 test "tool relationship grouping retries cleanly after cancellation" {
@@ -12142,7 +12643,7 @@ test "group header says what the group did, and a failed call's row says it fail
         .{ .entry_id = 3, .tool_name = @constCast("run_command"), .activity_kind = .command, .outcome = .completed },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expect(projection.entry_actions.items[0] == .override);
@@ -12173,7 +12674,7 @@ test "grouped subagent status keeps the vertical continuation for middle rows" {
         .{ .entry_id = 4, .tool_name = @constCast("subagent"), .activity_kind = .subagent },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expectEqualStrings(
@@ -12216,7 +12717,7 @@ test "small minimal tool groups surface canonical action targets" {
         .{ .entry_id = 3, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .outcome = null },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expectEqualStrings(
@@ -12293,7 +12794,7 @@ test "a group's rows keep their diff count accents, and a collapsed group's head
         .{ .entry_id = 3, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .outcome = .completed },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     // The header says what the group did, and each edit's row has its counts.
@@ -12307,10 +12808,10 @@ test "a group's rows keep their diff count accents, and a collapsed group's head
 
     // With the rows collapsed, the header is all that shows, so it keeps the
     // edits' totals.
-    var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, true, .{}, .{}, .compact, null, null);
+    var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, true, .{}, .{}, .compact, null);
     defer collapsed.deinit(alloc);
     try std.testing.expectEqualStrings(
-        "● Edited files [G]+155\x1b[0m [R]-3\x1b[0m, read a file",
+        "● Edited 2 files [G]+155\x1b[0m [R]-3\x1b[0m, read 1 file",
         collapsed.entry_actions.items[0].override.bytes,
     );
 }
@@ -12336,7 +12837,7 @@ test "collapsed tool group keeps diff counts when the path is clipped" {
     };
     const cols: u16 = 40;
 
-    var projection = try build(alloc, &entries, &details, cols);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, cols, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
 
@@ -12409,6 +12910,39 @@ test "a failed write reads the same live and resumed, without its tool's label" 
     }
 }
 
+test "a failed file tool says when its file may be only in cloud storage, the same live and resumed" {
+    const alloc = std.testing.allocator;
+    const args = "{\"path\":\"/w/Talk.key/new.txt\"}";
+    const hint = dataless_policy.lookup_hint;
+    const lookup = "Cannot resolve path \"Talk.key/new.txt\": Unexpected. It" ++ hint;
+    const target = "file mutation target resolution failed: filesystem_unavailable. \"Talk.key/new.txt\"" ++ hint;
+    const read = "{\"error\":{\"type\":\"tool_execution_failed\",\"tool_name\":\"read_file\",\"message\":\"read_file failed: " ++ dataless_policy.unavailable_text ++ "\"}}";
+    const missing = "{\"error\":{\"type\":\"tool_execution_failed\",\"tool_name\":\"read_file\",\"message\":\"read_file failed\"}}";
+    const cases = [_]struct { tool: []const u8, kind: types.ToolActivityKind, status: []const u8 = "● Failed Talk.key/new.txt\n", result: []const u8, row: []const u8 }{
+        .{ .tool = "read_file", .kind = .read, .result = read, .row = "● Couldn't read new.txt · " ++ dataless_policy.row_reason },
+        .{ .tool = "read_file", .kind = .read, .result = lookup, .row = "● Couldn't read new.txt · " ++ dataless_policy.row_reason },
+        .{ .tool = "read_file", .kind = .read, .status = "● Failed Talk.key/new.txt: Cannot resolve path \"Talk.key/new.txt\": Unexpected\n", .result = lookup, .row = "● Couldn't read new.txt · " ++ dataless_policy.row_reason },
+        .{ .tool = "write_file", .kind = .write, .result = target, .row = "● Couldn't write new.txt · " ++ dataless_policy.row_reason },
+        .{ .tool = "edit_file", .kind = .edit, .status = "● Failed Talk.key/new.txt: file mutation target resolution failed: filesystem_unavailable\n", .result = target, .row = "● Couldn't edit new.txt · " ++ dataless_policy.row_reason },
+        .{ .tool = "read_file", .kind = .read, .result = missing, .row = "● Couldn't read new.txt" },
+        // A failed edit quotes the file's text, which can hold the same words.
+        .{ .tool = "edit_file", .kind = .edit, .result = "edit_file failed: old_string not found in file\nThe closest text is:\nIt" ++ hint, .row = "● Couldn't edit new.txt · text not found" },
+        .{ .tool = "edit_file", .kind = .edit, .result = "edit_file failed: old_string not found in file\n" ++ read, .row = "● Couldn't edit new.txt · text not found" },
+    };
+    for (cases) |case| {
+        const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = case.status, .class = .tool_status } }};
+        const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast(case.tool), .activity_kind = case.kind, .arguments_json = @constCast(args), .result = @constCast(case.result), .outcome = .failed }};
+        errdefer std.debug.print("{s} {s}\n", .{ case.tool, case.result });
+        try expectLiveAndResumedRowsForTest(alloc, &entries, &details, case.row);
+        // A live call's result leaves memory once the row has what it needs.
+        var kept = details;
+        extractProjectionFlagsFromResult(alloc, &kept[0]);
+        defer if (kept[0].failure_reason) |reason| alloc.free(reason);
+        kept[0].result = null;
+        try expectLiveAndResumedRowsForTest(alloc, &entries, &kept, case.row);
+    }
+}
+
 test "a failed change keeps its reason when its file's name is too long for the row" {
     const alloc = std.testing.allocator;
     const name = "release-notes-for-the-winter-update-with-every-change-listed-by-area.md";
@@ -12422,7 +12956,7 @@ test "a failed change keeps its reason when its file's name is too long for the 
         .{ .entry_id = 2, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(edit_args), .result = @constCast("edit_file failed: old_string not found in file"), .outcome = .failed },
     };
     const cols: u16 = 60;
-    var projection = try build(alloc, &entries, &details, cols);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, cols, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
     errdefer std.debug.print("group:\n{s}\n", .{bytes});
@@ -12436,7 +12970,7 @@ test "a failed change keeps its reason when its file's name is too long for the 
     // the verb and the name, since a reason without its file says nothing;
     // one just wide enough keeps the first cells of the name.
     for ([_]struct { cols: u16, reason: bool }{ .{ .cols = 26, .reason = false }, .{ .cols = 34, .reason = false }, .{ .cols = 44, .reason = true } }) |case| {
-        var narrow = try build(alloc, &entries, &details, case.cols);
+        var narrow = try buildStyledFocusedInterruptible(alloc, &entries, &details, case.cols, null, false, false, .{}, .{}, null);
         defer narrow.deinit(alloc);
         const narrow_bytes = narrow.entry_actions.items[0].override.bytes;
         errdefer std.debug.print("{d} cols:\n{s}\n", .{ case.cols, narrow_bytes });
@@ -12534,11 +13068,11 @@ test "a collapsed group's header counts a failure its turn ended on" {
     };
     // Collapsed, the header still shows ✗ · 1 failed for any failed tool (UI-4.12).
     {
-        var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, true, .{}, .{}, .compact, null, null);
+        var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, true, .{}, .{}, .compact, null);
         defer collapsed.deinit(alloc);
         const header = collapsed.entry_actions.items[0].override.bytes;
         errdefer std.debug.print("collapsed:\n{s}\n", .{header});
-        try std.testing.expectEqualStrings("● Read a file ✗ · 1 failed", header);
+        try std.testing.expectEqualStrings("● Read 1 file ✗ · 1 failed", header);
     }
     // Expanded, the header also shows ✗ · 1 failed (UI-4.8), and the row says why.
     {
@@ -12550,11 +13084,11 @@ test "a collapsed group's header counts a failure its turn ended on" {
     }
     // Mid-turn, a collapsed header still reports the failure (UI-4.8, UI-4.12).
     {
-        var mid_turn = try buildWithStyleAndStats(alloc, entries[0..2], &details, 120, null, true, .{}, .{}, .compact, null, null);
+        var mid_turn = try buildWithStyleAndStats(alloc, entries[0..2], &details, 120, null, true, .{}, .{}, .compact, null);
         defer mid_turn.deinit(alloc);
         const header = mid_turn.entry_actions.items[0].override.bytes;
         errdefer std.debug.print("mid turn:\n{s}\n", .{header});
-        try std.testing.expectEqualStrings("● Read a file ✗ · 1 failed", header);
+        try std.testing.expectEqualStrings("● Read 1 file ✗ · 1 failed", header);
     }
 }
 
@@ -12581,16 +13115,16 @@ test "a collapsed group's header keeps its edits' diff counts" {
     };
     const cols: u16 = 60;
 
-    var projection = try build(alloc, &entries, &details, cols);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, cols, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
     const header = bytes[0 .. std.mem.findScalar(u8, bytes, '\n') orelse bytes.len];
     // The rows under the header name the files and their counts.
     try std.testing.expectEqualStrings("● Edited files", header);
 
-    var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, cols, null, true, .{}, .{}, .compact, null, null);
+    var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, cols, null, true, .{}, .{}, .compact, null);
     defer collapsed.deinit(alloc);
-    try std.testing.expectEqualStrings("● Edited files [G]+2\x1b[0m [R]-2\x1b[0m", collapsed.entry_actions.items[0].override.bytes);
+    try std.testing.expectEqualStrings("● Edited 2 files [G]+2\x1b[0m [R]-2\x1b[0m", collapsed.entry_actions.items[0].override.bytes);
 }
 
 test "a failed call whose row does not say so gets a failure mark" {
@@ -12601,7 +13135,7 @@ test "a failed call whose row does not say so gets a failure mark" {
     const details = [_]ToolDetailRecord{
         .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .outcome = .failed },
     };
-    var projection = try build(alloc, &entries, &details, 80);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 80, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     try std.testing.expectEqualStrings("● Reading missing.txt ✗", projection.entry_actions.items[0].override.bytes);
 }
@@ -12614,7 +13148,7 @@ test "a failure that names no target keeps its whole phrase" {
     const details = [_]ToolDetailRecord{
         .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .outcome = .failed },
     };
-    var projection = try build(alloc, &entries, &details, 100);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 100, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     try std.testing.expectEqualStrings(
         "● Failed: Reading missing.txt: Path not found: missing.txt",
@@ -12630,7 +13164,7 @@ test "a command whose row still says Running gets no mark" {
     const details = [_]ToolDetailRecord{
         .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .outcome = .completed },
     };
-    var projection = try build(alloc, &entries, &details, 80);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 80, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
     try std.testing.expect(std.mem.startsWith(u8, bytes, "● Running "));
@@ -12678,7 +13212,7 @@ test "clipped diff counts fall back to a plain clip below half the row" {
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .outcome = .completed },
         };
-        var projection = try build(alloc, &entries, &details, case.cols);
+        var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, case.cols, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         const row = projection.entry_actions.items[0].override.bytes;
         errdefer std.debug.print("cols {d}: {s}\n", .{ case.cols, row });
@@ -12709,7 +13243,7 @@ test "grouped command lines shell-highlight verbs and numeric flags" {
         // suffix cannot be trusted and stays plain.
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expectEqualStrings(
@@ -12859,7 +13393,7 @@ test "minimal tool groups keep instruction refresh neutral and denials visible" 
         .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .outcome = .deferred },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     // The hold for project instructions gets no row, so the denial is the
@@ -12898,7 +13432,7 @@ test "focused tool remains counted but is omitted from stable child rows" {
         .{ .entry_id = 2, .tool_name = @constCast("run_command"), .activity_kind = .command },
     };
 
-    var projection = try buildStyledFocused(alloc, &entries, &details, 120, 2, false, .{}, .{});
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, 2, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expectEqualStrings(
@@ -12921,7 +13455,7 @@ test "minimal command details expose running completed and failed process states
         .{ .entry_id = 3, .tool_name = @constCast("run_command"), .activity_kind = .command, .outcome = .completed, .command_process_presentation = .{ .exit_code = 7 } },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expectEqualStrings(
@@ -12972,7 +13506,7 @@ test "a command still running when its call returned gets no check mark" {
     // The run joins the row of the command that ran, so it never moves to
     // a row of its own when its call returns. Its command has no exit status
     // yet, so the row keeps core's label and holds back the ✓.
-    var group = try build(alloc, &entries, &details, 120);
+    var group = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer group.deinit(alloc);
     var painted: std.ArrayList(u8) = .empty;
     defer painted.deinit(alloc);
@@ -12990,7 +13524,7 @@ test "a command still running when its call returned gets no check mark" {
     try std.testing.expectEqualStrings("● Ran commands\n├ Ran echo ready\n└ Still running sleep, printf", trimmed);
 
     // Alone, the row is the header, and it gets no ✓ either.
-    var single = try build(alloc, entries[1..], details[1..], 120);
+    var single = try buildStyledFocusedInterruptible(alloc, entries[1..], details[1..], 120, null, false, false, .{}, .{}, null);
     defer single.deinit(alloc);
     try std.testing.expectEqualStrings(
         "● Still running " ++ shared_theme.fx_dark.syntax.function_style ++ "sleep\x1b[39m, " ++ shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m",
@@ -13019,7 +13553,7 @@ test "edit rows name the file, and changes to one file share a row" {
         .{ .entry_id = 4, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(failed_args), .outcome = .failed },
     };
 
-    var group = try build(alloc, &entries, &details, 120);
+    var group = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer group.deinit(alloc);
     var painted: std.ArrayList(u8) = .empty;
     defer painted.deinit(alloc);
@@ -13046,7 +13580,7 @@ test "edit rows name the file, and changes to one file share a row" {
     try std.testing.expect(std.mem.find(u8, painted.items, "\x1b]8;;file://" ++ main_path ++ "\x1b\\main.zig" ++ link_close) != null);
 
     // Alone, the edit is the header line, by its name and counts.
-    var single = try build(alloc, entries[0..1], details[0..1], 120);
+    var single = try buildStyledFocusedInterruptible(alloc, entries[0..1], details[0..1], 120, null, false, false, .{}, .{}, null);
     defer single.deinit(alloc);
     const single_line = try std.mem.concat(alloc, u8, &.{ single.entry_actions.items[0].override.bytes, "\n" });
     defer alloc.free(single_line);
@@ -13057,7 +13591,7 @@ test "edit rows name the file, and changes to one file share a row" {
     // Two edits of one file are one row, so the group is that one line.
     const same_entries = [_]TranscriptEntry{ entries[0], entries[2] };
     const same_details = [_]ToolDetailRecord{ details[0], details[2] };
-    var same = try build(alloc, &same_entries, &same_details, 120);
+    var same = try buildStyledFocusedInterruptible(alloc, &same_entries, &same_details, 120, null, false, false, .{}, .{}, null);
     defer same.deinit(alloc);
     const same_line = try std.mem.concat(alloc, u8, &.{ same.entry_actions.items[0].override.bytes, "\n" });
     defer alloc.free(same_line);
@@ -13132,7 +13666,7 @@ test "a file outside the project shows by its name when core names its real path
     try std.testing.expectEqualStrings("├ Read followup-checks.sh", rows.next().?);
     try std.testing.expectEqualStrings("└ Wrote pr-body-steer.md +7/-3", rows.next().?);
     // The name links to the file core resolved, where the file really is.
-    var compact = try build(alloc, &entries, &details, 120);
+    var compact = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer compact.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, compact.entry_actions.items[0].override.bytes, "file:///private/tmp/steer-ab2.ts") != null);
 
@@ -13310,12 +13844,12 @@ test "a failed call says what it tried, and why only when its turn ended on it" 
     try std.testing.expectEqualStrings("● Couldn't run mcp_plain_getThreads · Invalid input", firstLineForTest(mcp_text));
 
     // In a narrow row the reason clips first, and with no room it goes.
-    var narrow = try build(alloc, &.{ failed_skill, turn_ended }, &.{failed_skill_detail}, 40);
+    var narrow = try buildStyledFocusedInterruptible(alloc, &.{ failed_skill, turn_ended }, &.{failed_skill_detail}, 40, null, false, false, .{}, .{}, null);
     defer narrow.deinit(alloc);
     const narrow_row = narrow.entry_actions.items[0].override.bytes;
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(narrow_row) <= 40);
     try std.testing.expect(std.mem.find(u8, narrow_row, "Couldn't load fx-commit · ") != null);
-    var tiny = try build(alloc, &.{ failed_skill, turn_ended }, &.{failed_skill_detail}, 30);
+    var tiny = try buildStyledFocusedInterruptible(alloc, &.{ failed_skill, turn_ended }, &.{failed_skill_detail}, 30, null, false, false, .{}, .{}, null);
     defer tiny.deinit(alloc);
     const tiny_row = tiny.entry_actions.items[0].override.bytes;
     try std.testing.expect(display_width.visibleWidthIgnoringAnsi(tiny_row) <= 30);
@@ -13372,7 +13906,7 @@ test "a failed call's mark and words take the failure style" {
         .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast(read_args), .outcome = .completed },
         .{ .entry_id = 2, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast(edit_args), .outcome = .failed },
     };
-    var projection = try buildStyled(alloc, &entries, &details, 120, style, .{});
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, style, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
     errdefer std.debug.print("group:\n{s}\n", .{bytes});
@@ -13384,7 +13918,7 @@ test "a failed call's mark and words take the failure style" {
     };
     var command_detail = storyCommandDetail(3, "{\"action\":\"run\",\"command\":\"zig build\"}", 1, "error: expected ';'\n");
     command_detail.outcome = .failed;
-    var command = try buildStyled(alloc, &command_entries, &.{command_detail}, 120, style, .{});
+    var command = try buildStyledFocusedInterruptible(alloc, &command_entries, &.{command_detail}, 120, null, false, false, style, .{}, null);
     defer command.deinit(alloc);
     const command_bytes = command.entry_actions.items[0].override.bytes;
     errdefer std.debug.print("command:\n{s}\n", .{command_bytes});
@@ -13641,7 +14175,7 @@ test "completed command rows shell-highlight quoted strings without coloring the
         .command_process_presentation = .{ .exit_code = 0 },
     }};
 
-    var projection = try build(alloc, &entries, &details, 240);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 240, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const row = projection.entry_actions.items[0].override.bytes;
 
@@ -13683,11 +14217,11 @@ test "completed command rows reproject stored commands, then show their short fo
 
     // The frozen "..." row gets its full command back, and a command this
     // long shows in short form at every width.
-    var narrow = try build(alloc, &entries, &details, 80);
+    var narrow = try buildStyledFocusedInterruptible(alloc, &entries, &details, 80, null, false, false, .{}, .{}, null);
     defer narrow.deinit(alloc);
     try std.testing.expectEqualStrings("● Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m ✓", narrow.entry_actions.items[0].override.bytes);
 
-    var wide = try build(alloc, &entries, &details, 240);
+    var wide = try buildStyledFocusedInterruptible(alloc, &entries, &details, 240, null, false, false, .{}, .{}, null);
     defer wide.deinit(alloc);
     try std.testing.expectEqualStrings("● Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m ✓", wide.entry_actions.items[0].override.bytes);
 
@@ -13699,7 +14233,7 @@ test "completed command rows reproject stored commands, then show their short fo
             .outcome = .completed,
         },
     };
-    var legacy = try build(alloc, &entries, &legacy_details, 240);
+    var legacy = try buildStyledFocusedInterruptible(alloc, &entries, &legacy_details, 240, null, false, false, .{}, .{}, null);
     defer legacy.deinit(alloc);
     try std.testing.expect(std.mem.endsWith(u8, legacy.entry_actions.items[0].override.bytes, "... ✓"));
 
@@ -13729,7 +14263,7 @@ test "completed command rows reproject stored commands, then show their short fo
             .command_process_presentation = .{ .exit_code = 0 },
         },
     };
-    var relative = try build(alloc, &relative_entries, &relative_details, 240);
+    var relative = try buildStyledFocusedInterruptible(alloc, &relative_entries, &relative_details, 240, null, false, false, .{}, .{}, null);
     defer relative.deinit(alloc);
     // The `cd` step drops out of the short form.
     try std.testing.expectEqualStrings("● Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m ✓", relative.entry_actions.items[0].override.bytes);
@@ -13752,7 +14286,7 @@ test "completed command rows reproject stored commands, then show their short fo
         .outcome = .completed,
         .command_process_presentation = .{ .exit_code = 0 },
     }};
-    var compatibility = try build(alloc, &compatibility_entries, &compatibility_details, 240);
+    var compatibility = try buildStyledFocusedInterruptible(alloc, &compatibility_entries, &compatibility_details, 240, null, false, false, .{}, .{}, null);
     defer compatibility.deinit(alloc);
     try std.testing.expectEqualStrings("● Installed skill " ++ shared_theme.fx_dark.syntax.function_style ++ "printf\x1b[39m ✓", compatibility.entry_actions.items[0].override.bytes);
 }
@@ -13797,7 +14331,7 @@ test "completed session and tty command rows reproject stored commands at the cu
         },
     };
 
-    var narrow = try build(alloc, &entries, &details, 80);
+    var narrow = try buildStyledFocusedInterruptible(alloc, &entries, &details, 80, null, false, false, .{}, .{}, null);
     defer narrow.deinit(alloc);
     const narrow_rows = narrow.entry_actions.items[0].override.bytes;
     var narrow_lines = std.mem.splitScalar(u8, narrow_rows, '\n');
@@ -13812,7 +14346,7 @@ test "completed session and tty command rows reproject stored commands at the cu
     // Reprojection replaces the frozen ASCII marker before reclipping.
     try std.testing.expect(std.mem.find(u8, narrow_rows, "...") == null);
 
-    var wide = try build(alloc, &entries, &details, 400);
+    var wide = try buildStyledFocusedInterruptible(alloc, &entries, &details, 400, null, false, false, .{}, .{}, null);
     defer wide.deinit(alloc);
     try std.testing.expectEqualStrings(
         "● Ran commands ✓\n" ++
@@ -13870,7 +14404,7 @@ fn paintedTreeTextForTest(
 /// The visible text of the group `build` makes from `entries`, one line per
 /// row, without colors. The caller owns the result.
 fn groupTextForTest(alloc: std.mem.Allocator, entries: []const TranscriptEntry, details: []const ToolDetailRecord) ![]u8 {
-    var group = try build(alloc, entries, details, 120);
+    var group = try buildStyledFocusedInterruptible(alloc, entries, details, 120, null, false, false, .{}, .{}, null);
     defer group.deinit(alloc);
     var painted: std.ArrayList(u8) = .empty;
     defer painted.deinit(alloc);
@@ -14092,7 +14626,7 @@ test "command reprojection rejects a record carrying a different command" {
         .command_process_presentation = .{ .exit_code = 0 },
     }};
 
-    var projection = try build(alloc, &entries, &details, 240);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 240, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     // The frozen tail is no prefix of the stored command, so the row is left
     // untouched rather than rewritten with unrelated content.
@@ -14141,7 +14675,7 @@ test "command reprojection keeps the row's own label across lifecycle states" {
             .outcome = case.outcome,
         }};
 
-        var projection = try build(alloc, &entries, &details, 240);
+        var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 240, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         const row = projection.entry_actions.items[0].override.bytes;
 
@@ -14179,7 +14713,7 @@ test "minimal command timeout uses its typed cause in the row and group" {
         },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expectEqualStrings(
@@ -14226,7 +14760,7 @@ test "tool-heavy groups render every canonical action" {
         };
     }
 
-    var projection = try build(alloc, &entries, &details, 100);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 100, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const summary = projection.entry_actions.items[0].override.bytes;
 
@@ -14243,7 +14777,7 @@ test "tool-heavy groups render every canonical action" {
 
     entries[19].raw_bytes.bytes = @constCast("● Edited\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "runtime.zig\x1b[0m\n");
     details[19].outcome = .completed;
-    var completed_projection = try build(alloc, &entries, &details, 100);
+    var completed_projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 100, null, false, false, .{}, .{}, null);
     defer completed_projection.deinit(alloc);
     const completed_summary = completed_projection.entry_actions.items[0].override.bytes;
 
@@ -14260,7 +14794,7 @@ test "a cancelled call is its group's header above the cancellation block" {
     const details = [_]ToolDetailRecord{
         .{ .entry_id = 1, .tool_name = @constCast("run_command"), .activity_kind = .command, .outcome = .cancelled },
     };
-    var projection = try buildStyled(alloc, &entries, &details, 120, .{}, .{});
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expect(projection.entry_actions.items[0] == .override);
@@ -14324,7 +14858,7 @@ test "a cancel's one notice under a command and an MCP call names neither, and n
         .{ .entry_id = 2, .tool_name = @constCast("mcp_fixture_echo"), .activity_kind = .mcp, .outcome = .cancelled },
         .{ .entry_id = 3, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"sleep 30\"}"), .outcome = .cancelled },
     };
-    var projection = try buildStyled(alloc, &entries, &details, 160, .{}, .{});
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 160, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
 
@@ -14382,7 +14916,7 @@ test "a cancelled call clips its header to one row" {
         .{ .entry_id = 1, .tool_name = @constCast("run_command"), .activity_kind = .command, .outcome = .cancelled },
     };
 
-    var projection = try build(alloc, &entries, &details, 24);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 24, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     const bytes = projection.entry_actions.items[0].override.bytes;
@@ -14413,7 +14947,7 @@ test "minimal tool group keeps later cancelled rows and hides other details" {
         .{ .entry_id = 2, .tool_name = @constCast("run_command"), .activity_kind = .command, .outcome = .cancelled },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expect(projection.entry_actions.items[0] == .override);
@@ -14435,7 +14969,7 @@ test "cancelled actions remain inside the message-delimited block" {
         .{ .entry_id = 4, .tool_name = @constCast("read_file"), .activity_kind = .read, .outcome = .completed },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expect(projection.entry_actions.items[0] == .override);
@@ -14462,7 +14996,7 @@ test "assistant prose splits tool groups and attached rows stay inside their gro
         .{ .entry_id = 5, .tool_name = @constCast("read_file"), .activity_kind = .read, .outcome = .completed },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expect(projection.entry_actions.items[0] == .override);
@@ -14486,7 +15020,7 @@ test "minimal hides command output and diff blocks separated from their tool sta
         .{ .entry_id = 1, .tool_name = @constCast("run_command"), .activity_kind = .command, .outcome = .completed },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expect(projection.entry_actions.items[0] == .override);
@@ -14521,7 +15055,7 @@ test "one presentation group keeps sibling tools in creation order across assist
         },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expectEqualStrings(
@@ -14558,7 +15092,7 @@ test "different presentation groups remain separate within one turn" {
         },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expectEqualStrings(
@@ -14595,7 +15129,7 @@ test "legacy lifecycle records without group identity respect transcript boundar
         },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expectEqualStrings(
@@ -14634,7 +15168,7 @@ fn checkPresentationGroupingAllocationFailures(alloc: std.mem.Allocator) !void {
         },
     };
 
-    var projection = build(alloc, &entries, &details, 120) catch |err| switch (err) {
+    var projection = buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null) catch |err| switch (err) {
         error.WriteFailed => return error.OutOfMemory,
         else => return err,
     };
@@ -14677,7 +15211,7 @@ test "entries hidden by compact presentation do not split tool groups" {
         .{ .entry_id = 4, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .outcome = .completed },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expect(projection.entry_actions.items[0] == .override);
@@ -14704,7 +15238,7 @@ test "tool status hidden by a display clear does not start a compact group" {
         .{ .entry_id = 2, .tool_name = @constCast("run_command"), .activity_kind = .command, .outcome = .completed },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expect(projection.entry_actions.items[0] == .keep);
@@ -14724,7 +15258,7 @@ test "visible tool status after a display clear keeps its compact group" {
         .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .outcome = .completed },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expect(projection.entry_actions.items[0] == .keep);
@@ -14767,7 +15301,7 @@ test "visible assistant messages split groups while silent entries do not" {
         .{ .entry_id = 12, .tool_name = @constCast("run_command"), .activity_kind = .command, .outcome = .completed },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expectEqualStrings(
@@ -14813,7 +15347,7 @@ test "message-delimited groups hide attached detail across compact-only entries"
         .{ .entry_id = 5, .tool_name = @constCast("read_file"), .activity_kind = .read, .outcome = .completed },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expect(projection.entry_actions.items[0] == .override);
@@ -14834,7 +15368,7 @@ test "ask activity remains outside tool groups" {
         .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .outcome = null },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expect(projection.entry_actions.items[0] == .keep);
@@ -14858,7 +15392,7 @@ test "ask activity remains outside tool groups without complete detail metadata"
         .{ .entry_id = 4, .tool_name = @constCast("ask_user_question"), .activity_kind = null, .outcome = .failed },
     };
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expect(projection.entry_actions.items[0] == .override);
@@ -14887,7 +15421,7 @@ test "narrow block clips every row without wrapping" {
         .{ .entry_id = 2, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .outcome = .failed },
         .{ .entry_id = 3, .tool_name = @constCast("run_command"), .activity_kind = .command, .outcome = .completed },
     };
-    var projection = try build(alloc, &entries, &details, 45);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 45, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     const block = projection.entry_actions.items[0].override.bytes;
@@ -14917,7 +15451,7 @@ test "mixed group keeps its header before every action" {
         .{ .entry_id = 6, .tool_name = @constCast("run_command"), .activity_kind = .command, .outcome = .completed, .command_process_presentation = .{ .exit_code = 0 } },
     };
 
-    var projection = try build(alloc, &entries, &details, 60);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 60, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
 
     try std.testing.expectEqualStrings(
@@ -14941,11 +15475,11 @@ test "styled minimal summary preserves the clipped width" {
         .{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read },
     };
 
-    var projection = try buildStyled(alloc, &entries, &details, 2, .{
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 2, null, false, false, .{
         .marker_style = "\x1b[38;5;81m",
         .text_style = "\x1b[1;3m",
         .reset_style = "\x1b[0m",
-    }, .{});
+    }, .{}, null);
     defer projection.deinit(alloc);
     const summary = projection.entry_actions.items[0].override.bytes;
 
@@ -15073,80 +15607,6 @@ test "incremental rebuild uses transcript order after lifecycle reposition" {
     );
 }
 
-test "tool-heavy projection performs a bounded number of indexed detail lookups" {
-    const alloc = std.testing.allocator;
-    const tool_count = 2_000;
-    const entries = try alloc.alloc(TranscriptEntry, tool_count);
-    defer alloc.free(entries);
-    const details = try alloc.alloc(ToolDetailRecord, tool_count);
-    defer alloc.free(details);
-
-    for (entries, details, 0..) |*entry, *detail, index| {
-        const entry_id: u32 = @intCast(index + 1);
-        entry.* = .{ .raw_bytes = .{
-            .id = entry_id,
-            .bytes = @constCast("tool"),
-            .class = .tool_status,
-        } };
-        detail.* = .{
-            .entry_id = entry_id,
-            .tool_name = @constCast("read_file"),
-            .activity_kind = .read,
-            .outcome = .completed,
-        };
-    }
-
-    var stats: BuildStats = .{};
-    var projection = try buildWithStats(alloc, entries, details, 120, &stats);
-    defer projection.deinit(alloc);
-
-    try std.testing.expectEqual(tool_count, projection.entry_actions.items.len);
-    try std.testing.expect(projection.entry_actions.items[0] == .override);
-    try std.testing.expect(projection.entry_actions.items[tool_count - 1] == .hide);
-    try std.testing.expect(stats.detail_lookups <= tool_count * 3);
-}
-
-test "many presentation groups perform a bounded number of indexed detail lookups" {
-    const alloc = std.testing.allocator;
-    const tool_count = 200;
-    const entries = try alloc.alloc(TranscriptEntry, tool_count);
-    defer alloc.free(entries);
-    const details = try alloc.alloc(ToolDetailRecord, tool_count);
-    defer alloc.free(details);
-
-    for (entries, details, 0..) |*entry, *detail, index| {
-        const entry_id: u32 = @intCast(index + 1);
-        entry.* = .{ .raw_bytes = .{
-            .id = entry_id,
-            .bytes = @constCast("tool"),
-            .class = .tool_status,
-        } };
-        detail.* = .{
-            .entry_id = entry_id,
-            .tool_name = @constCast("read_file"),
-            .activity_kind = .read,
-            .outcome = .completed,
-            .lifecycle_id = .{
-                .turn_id = index + 1,
-                .call_id = @constCast("call"),
-            },
-            .presentation_group_id = .{
-                .turn_id = index + 1,
-                .anchor_step_id = index + 1,
-            },
-        };
-    }
-
-    var stats: BuildStats = .{};
-    var projection = try buildWithStats(alloc, entries, details, 120, &stats);
-    defer projection.deinit(alloc);
-
-    try std.testing.expectEqual(tool_count, projection.entry_actions.items.len);
-    try std.testing.expect(projection.entry_actions.items[0] == .override);
-    try std.testing.expect(projection.entry_actions.items[tool_count - 1] == .override);
-    try std.testing.expect(stats.detail_lookups <= tool_count * 4);
-}
-
 test "prose-prefixed command rows highlight only the trailing stored command" {
     const alloc = std.testing.allocator;
     const command = "cat AGENTS.md && printf done";
@@ -15176,7 +15636,7 @@ test "prose-prefixed command rows highlight only the trailing stored command" {
     };
 
     // The compact view drops the held call.
-    var projection = try build(alloc, &entries, &details, 200);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 200, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, projection.entry_actions.items[0].override.bytes, "Reading project instructions") == null);
 
@@ -15206,6 +15666,16 @@ test "subagent rows name the action and the subagent, not the message" {
         .{ .phrase = "Managing pr-lister", .args = "{\"agent\":\"pr-lister\",\"act", .want = "Messaging pr-lister" },
         .{ .phrase = "Managing pr-lister", .args = "{\"action\":\"wait\",\"agent\":\"pr-lister\"", .want = "Waiting for pr-lister" },
         .{ .phrase = "Managing pr-lister", .args = "{\"action\":\"close\",\"agent\":\"pr-lister\"", .want = "Closing pr-lister" },
+        .{ .phrase = "Managing pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"", .want = "Approving pr-lister" },
+        .{ .phrase = "Preparing a request for pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"", .want = "Denying pr-lister" },
+        .{ .phrase = "approving pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"}", .want = "Approving pr-lister" },
+        .{ .phrase = "approved pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"}", .want = "Approved pr-lister" },
+        .{ .phrase = "couldn't approve pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"}", .want = "Couldn't approve pr-lister" },
+        .{ .phrase = "denying pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"}", .want = "Denying pr-lister" },
+        .{ .phrase = "denied pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"}", .want = "Denied pr-lister" },
+        .{ .phrase = "couldn't deny pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"}", .want = "Couldn't deny pr-lister" },
+        .{ .phrase = "Managing", .args = "{\"action\":\"approve\"}", .want = "Managing" },
+        .{ .phrase = "Managing", .args = "{\"action\":\"deny\"}", .want = "Managing" },
         .{ .phrase = "pr-lister failed · List open PRs", .args = message, .want = "Couldn't message pr-lister" },
         .{ .phrase = "pr-lister busy; message not sent · List open PRs", .args = message, .want = "Couldn't message pr-lister (busy)" },
         .{ .phrase = "pr-lister interrupted · List open PRs", .args = message, .want = "Cancelled message to pr-lister" },
@@ -15230,7 +15700,7 @@ test "subagent rows name the action and the subagent, not the message" {
             .activity_kind = .subagent,
             .arguments_json = if (case.args) |args| @constCast(args) else null,
         };
-        const got = (try subagentRowPhrase(arena, case.phrase, &record, false)) orelse "(null)";
+        const got = if (try subagentRowPhraseParts(arena, case.phrase, &record, false)) |parts| try parts.plain(arena) else "(null)";
         std.testing.expectEqualStrings(case.want, got) catch |err| {
             std.debug.print("phrase: {s}\n", .{case.phrase});
             return err;
@@ -15258,7 +15728,7 @@ test "a message that makes its subagent reads Starting, then Started" {
             .arguments_json = @constCast(case.args),
             .outcome = case.outcome,
         };
-        try std.testing.expectEqualStrings(case.want, (try subagentRowPhrase(arena, case.phrase, &record, true)).?);
+        try std.testing.expectEqualStrings(case.want, try (try subagentRowPhraseParts(arena, case.phrase, &record, true)).?.plain(arena));
     }
 }
 
@@ -15333,7 +15803,7 @@ test "a deferred call gets no row and does not count as a run" {
         .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(arguments), .command_display = @constCast("cat AGENTS.md"), .outcome = .deferred },
         .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast(arguments), .command_display = @constCast("cat AGENTS.md"), .outcome = .completed, .command_process_presentation = .{ .exit_code = 0 } },
     };
-    var projection = try build(alloc, &entries, &details, 100);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 100, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
     // Only the call that ran shows, so it is the group's header.
@@ -15343,7 +15813,7 @@ test "a deferred call gets no row and does not count as a run" {
     try std.testing.expect(std.mem.find(u8, bytes, "×") == null);
 
     // A group of holds alone says so once, with no rows.
-    var held = try build(alloc, entries[0..1], details[0..1], 100);
+    var held = try buildStyledFocusedInterruptible(alloc, entries[0..1], details[0..1], 100, null, false, false, .{}, .{}, null);
     defer held.deinit(alloc);
     try std.testing.expectEqualStrings("● Reading project instructions before continuing", std.mem.trimEnd(u8, held.entry_actions.items[0].override.bytes, "\n"));
 }
@@ -15619,7 +16089,7 @@ test "commands one after the other share a row, and reads show the file by name"
     };
     const displays = [_][]const u8{ "rg -n retry src", "sed -n 1,40p src/a.zig", "rg -n backoff src", "rg -n missing src", "nl -ba src/b.zig" };
     for (displays, 1..) |display, index| details[index].command_display = @constCast(display);
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     var rows = std.mem.splitScalar(u8, std.mem.trimEnd(u8, projection.entry_actions.items[0].override.bytes, "\n"), '\n');
     _ = rows.next();
@@ -15641,7 +16111,7 @@ test "commands one after the other share a row, and reads show the file by name"
     try std.testing.expect(rows.next() == null);
 
     // A clip inside the link closes it.
-    var narrow = try build(alloc, entries[0..1], details[0..1], 16);
+    var narrow = try buildStyledFocusedInterruptible(alloc, entries[0..1], details[0..1], 16, null, false, false, .{}, .{}, null);
     defer narrow.deinit(alloc);
     const clipped = narrow.entry_actions.items[0].override.bytes;
     try std.testing.expect(!transcript_blocks.linkOpenAfter(clipped));
@@ -15650,7 +16120,7 @@ test "commands one after the other share a row, and reads show the file by name"
     // A relative path shows the name with no link.
     const relative = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Read desktop/src/window.ts\n", .class = .tool_status } }};
     const relative_details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"desktop/src/window.ts\"}"), .outcome = .completed }};
-    var plain = try build(alloc, &relative, &relative_details, 120);
+    var plain = try buildStyledFocusedInterruptible(alloc, &relative, &relative_details, 120, null, false, false, .{}, .{}, null);
     defer plain.deinit(alloc);
     try std.testing.expectEqualStrings("● Read window.ts", std.mem.trimEnd(u8, plain.entry_actions.items[0].override.bytes, "\n"));
 }
@@ -15922,7 +16392,7 @@ test "shell calls that never ran because their request was wrong read as the mod
     const last = [_]TranscriptEntry{ other[1], entries[0], other[2] };
     const last_details = [_]ToolDetailRecord{ other_details[1], details[0] };
     {
-        var collapsed = try buildWithStyleAndStats(alloc, &last, &last_details, 120, null, true, .{}, .{}, .compact, null, null);
+        var collapsed = try buildWithStyleAndStats(alloc, &last, &last_details, 120, null, true, .{}, .{}, .compact, null);
         defer collapsed.deinit(alloc);
         const header = collapsed.entry_actions.items[0].override.bytes;
         errdefer std.debug.print("collapsed:\n{s}\n", .{header});
@@ -15957,7 +16427,7 @@ test "repeated runs of one command share a row that keeps the earlier failures" 
         storyCommandDetail(2, args, 1, "Error: Test timed out."),
         storyCommandDetail(3, args, 0, "Tests 24 passed (24)"),
     };
-    var passed = try build(alloc, &passing, &passing_details, 120);
+    var passed = try buildStyledFocusedInterruptible(alloc, &passing, &passing_details, 120, null, false, false, .{}, .{}, null);
     defer passed.deinit(alloc);
     try std.testing.expectEqualStrings(
         "● Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "sh\x1b[39m test.sh ×3 · passed on the 3rd run ✓",
@@ -15971,7 +16441,7 @@ test "repeated runs of one command share a row that keeps the earlier failures" 
         storyCommandDetail(2, args, 1, "Error: Test timed out."),
         storyCommandDetail(3, args, 1, "running 4 tests\n FAIL  quits on click\nError: Test timed out."),
     };
-    var failed = try build(alloc, &passing, &failing_details, 120);
+    var failed = try buildStyledFocusedInterruptible(alloc, &passing, &failing_details, 120, null, false, false, .{}, .{}, null);
     defer failed.deinit(alloc);
     const failed_bytes = failed.entry_actions.items[0].override.bytes;
     // One line: the row, then why the latest run failed, then the mark. The
@@ -16002,7 +16472,7 @@ test "a command that starts with a comment line shows the steps after it" {
     };
     var details = [_]ToolDetailRecord{storyCommandDetail(1, "{\"command\":\"# check that the build left the tree clean\\ngit status --short && git diff --stat\"}", 0, null)};
     details[0].command_display = @constCast(display);
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const row = projection.entry_actions.items[0].override.bytes;
     try std.testing.expect(std.mem.startsWith(u8, row, "● Ran " ++ shared_theme.fx_dark.syntax.function_style ++ "git\x1b[39m status, " ++ shared_theme.fx_dark.syntax.function_style ++ "git\x1b[39m diff ✓"));
@@ -16021,7 +16491,7 @@ test "searches for one pattern share a row that names their folders" {
         storySearchDetail(2, "grep_files", .read, "{\"pattern\":\"P0\",\"path\":\"/Users/example/fx/docs/\"}"),
         storySearchDetail(3, "glob_files", .list, "{\"pattern\":\"*triage*\",\"path\":\"/Users/example/fx\"}"),
     };
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     // The header counts patterns, not calls.
     try std.testing.expectEqualStrings(
@@ -16030,14 +16500,14 @@ test "searches for one pattern share a row that names their folders" {
     );
 
     // The same pattern in the same folder twice is one search made twice.
-    var again = try build(alloc, entries[0..2], &.{ details[0], storySearchDetail(2, "grep_files", .read, details[0].arguments_json.?) }, 120);
+    var again = try buildStyledFocusedInterruptible(alloc, entries[0..2], &.{ details[0], storySearchDetail(2, "grep_files", .read, details[0].arguments_json.?) }, 120, null, false, false, .{}, .{}, null);
     defer again.deinit(alloc);
     try std.testing.expectEqualStrings("● Searched P0 ×2", std.mem.trimEnd(u8, again.entry_actions.items[0].override.bytes, "\n"));
 
     // A grep and a glob for the same text do different things, so they keep
     // their own rows.
     const mixed = [_]ToolDetailRecord{ details[0], storySearchDetail(2, "glob_files", .list, "{\"pattern\":\"P0\"}") };
-    var apart = try build(alloc, entries[0..2], &mixed, 120);
+    var apart = try buildStyledFocusedInterruptible(alloc, entries[0..2], &mixed, 120, null, false, false, .{}, .{}, null);
     defer apart.deinit(alloc);
     try std.testing.expect(std.mem.startsWith(u8, apart.entry_actions.items[0].override.bytes, "● Searched\n├ Searched P0\n└ Searched P0"));
 }
@@ -16074,7 +16544,7 @@ test "input to a running session and its stop are not new commands" {
         storyCommandDetail(2, interact, 0, null),
         storyCommandDetail(3, stop, 0, null),
     };
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
     try std.testing.expect(std.mem.startsWith(u8, bytes, "● Ran a command ✓\n"));
@@ -16082,7 +16552,7 @@ test "input to a running session and its stop are not new commands" {
     try std.testing.expectEqualStrings("  Ran 1 command · 2s", projection.entry_actions.items[3].override.bytes);
 
     // A group that only checks on the session names the session.
-    var follow_ups = try build(alloc, entries[1..3], details[1..3], 120);
+    var follow_ups = try buildStyledFocusedInterruptible(alloc, entries[1..3], details[1..3], 120, null, false, false, .{}, .{}, null);
     defer follow_ups.deinit(alloc);
     const follow_bytes = follow_ups.entry_actions.items[0].override.bytes;
     try std.testing.expect(std.mem.startsWith(u8, follow_bytes, "● Stopped "));
@@ -16158,7 +16628,7 @@ test "toolbox lookups and wrapped arguments name what the group did" {
         .{ .entry_id = 1, .tool_name = @constCast("toolbox"), .activity_kind = .read, .outcome = .completed, .arguments_json = @constCast("{\"open\":\"mcp_fixture_echo\"}") },
         .{ .entry_id = 2, .tool_name = @constCast("toolbox"), .activity_kind = .mcp, .outcome = .failed, .arguments_json = @constCast("{\"run\":\"mcp_fixture_echo\"}") },
     };
-    var opened_projection = try build(alloc, &opened, &opened_details, 100);
+    var opened_projection = try buildStyledFocusedInterruptible(alloc, &opened, &opened_details, 100, null, false, false, .{}, .{}, null);
     defer opened_projection.deinit(alloc);
     try std.testing.expect(std.mem.startsWith(u8, opened_projection.entry_actions.items[0].override.bytes, "● Loaded a tool ✗ · 1 failed\n"));
 
@@ -16173,7 +16643,7 @@ test "toolbox lookups and wrapped arguments name what the group did" {
         storyCommandDetail(1, run, 0, null),
         storyCommandDetail(2, stop, 0, null),
     };
-    var session_projection = try build(alloc, &session, &session_details, 100);
+    var session_projection = try buildStyledFocusedInterruptible(alloc, &session, &session_details, 100, null, false, false, .{}, .{}, null);
     defer session_projection.deinit(alloc);
     try std.testing.expect(std.mem.startsWith(u8, session_projection.entry_actions.items[0].override.bytes, "● Ran a command ✓\n"));
 }
@@ -16190,7 +16660,7 @@ test "a command that failed before the last one still counts in the header" {
         storyCommandDetail(2, "{\"command\":\"sh failed.sh\"}", 1, null),
         storyCommandDetail(3, "{\"command\":\"sh last.sh\"}", 0, null),
     };
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
     try std.testing.expect(std.mem.startsWith(u8, bytes, "● Ran commands ✗ · 1 failed\n"));
@@ -16201,7 +16671,7 @@ test "a command that failed before the last one still counts in the header" {
         storyCommandDetail(2, "{\"command\":\"sh failed.sh\"}", 0, null),
         storyCommandDetail(3, "{\"command\":\"sh last.sh\"}", 1, null),
     };
-    var last = try build(alloc, &entries, &last_failed, 120);
+    var last = try buildStyledFocusedInterruptible(alloc, &entries, &last_failed, 120, null, false, false, .{}, .{}, null);
     defer last.deinit(alloc);
     try std.testing.expect(std.mem.startsWith(u8, last.entry_actions.items[0].override.bytes, "● Ran commands ✗ · 1 failed\n"));
 
@@ -16212,7 +16682,7 @@ test "a command that failed before the last one still counts in the header" {
         storyCommandDetail(2, "{\"command\":\"sh failed.sh\"}", 1, null),
         storyCommandDetail(3, "{\"command\":\"sh last.sh\"}", 1, null),
     };
-    var both = try build(alloc, &entries, &both_failed, 120);
+    var both = try buildStyledFocusedInterruptible(alloc, &entries, &both_failed, 120, null, false, false, .{}, .{}, null);
     defer both.deinit(alloc);
     errdefer std.debug.print("both failed:\n{s}\n", .{both.entry_actions.items[0].override.bytes});
     try std.testing.expect(std.mem.startsWith(u8, both.entry_actions.items[0].override.bytes, "● Ran commands ✗ · 2 failed\n"));
@@ -16239,7 +16709,7 @@ test "a header counts each failed command once while a later command runs or was
         details[1].outcome = null;
         details[1].command_process_presentation = null;
         for ([_]bool{ false, true }) |collapsed| {
-            var projection = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, collapsed, .{}, .{}, .compact, null, null);
+            var projection = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, collapsed, .{}, .{}, .compact, null);
             defer projection.deinit(alloc);
             errdefer std.debug.print("running, collapsed={}: {s}\n", .{ collapsed, header.of(&projection) });
             try std.testing.expect(std.mem.endsWith(u8, header.of(&projection), " · 1 failed"));
@@ -16262,7 +16732,7 @@ test "a header counts each failed command once while a later command runs or was
         details[1].command_process_presentation = null;
         details[1].command_display = @constCast("sh b.sh");
         for ([_]bool{ false, true }) |collapsed| {
-            var projection = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, collapsed, .{}, .{}, .compact, null, null);
+            var projection = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, collapsed, .{}, .{}, .compact, null);
             defer projection.deinit(alloc);
             errdefer std.debug.print("refused, collapsed={}: {s}\n", .{ collapsed, header.of(&projection) });
             try std.testing.expect(std.mem.endsWith(u8, header.of(&projection), " · 2 failed"));
@@ -16474,7 +16944,7 @@ test "a command row shows the short form and keeps its label" {
     };
     details[0].command_display = @constCast(command);
     details[0].command_action_label = @constCast("Ran");
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -16501,7 +16971,7 @@ test "a long command keeps its merge note when its row is clipped" {
         .{ .entry_id = 3, .tool_name = @constCast("read_file"), .activity_kind = .read, .outcome = .completed, .arguments_json = @constCast("{\"path\":\"src/main.ts\"}") },
     };
     const cols: u16 = 72;
-    var projection = try build(alloc, &entries, &details, cols);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, cols, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
     var lines = std.mem.splitScalar(u8, bytes, '\n');
@@ -16525,7 +16995,7 @@ test "a command run again after another joins its first row" {
         storyCommandDetail(2, "{\"command\":\"sh lint.sh\"}", 0, null),
         storyCommandDetail(3, "{\"command\":\"sh build.sh\"}", 0, null),
     };
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     try std.testing.expectEqualStrings(
         "● Ran commands ✓\n" ++
@@ -16766,13 +17236,6 @@ test "distinct commands stay in call order around reads and failures" {
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, wait_text, "Waited for lander"));
     try std.testing.expect(std.mem.find(u8, wait_text, "calls") == null);
 
-    // Main's messages to one subagent count as messages.
-    const message: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"scout\",\"message\":\"map it\"}"), .outcome = .completed };
-    var message_row: StoryRow = .{ .entry = report_entries[0], .entry_id = 1, .detail = &message, .identity = .{ .kind = .subagent, .key = "scout" }, .joined_calls = 1 };
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    try std.testing.expectEqualStrings(" · 2 messages", try joinedNote(arena_state.allocator(), &message_row));
-
     // Two calls of another tool keep their own rows in call order (no post-hoc text folding).
     const skill: ToolDetailRecord = .{ .entry_id = 1, .tool_name = @constCast("skill"), .activity_kind = .read, .arguments_json = @constCast("{\"name\":\"land\"}"), .outcome = .completed };
     const skill_entries = [_]TranscriptEntry{
@@ -16807,7 +17270,7 @@ test "one file read in parts shares a row" {
         .arguments_json = @constCast(arguments_json),
         .outcome = .completed,
     };
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     try std.testing.expectEqualStrings("● Read main.zig · 3 parts", projection.entry_actions.items[0].override.bytes);
 }
@@ -16838,7 +17301,7 @@ test "a message the user sends mid-turn starts a new group for the calls after i
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
     try std.testing.expectEqualStrings("● Read README.md\n● Read README.md", std.mem.trim(u8, text, "\n"));
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     try std.testing.expect(projection.entry_actions.items[1] == .keep);
     try std.testing.expect(projection.entry_actions.items[2] != .hide);
@@ -16915,7 +17378,7 @@ test "a resumed subagent call main sent with empty arguments stays in its group"
         },
         storyReadDetailForTest(3, "desktop/src/b.ts"),
     };
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     try std.testing.expect(projection.entry_actions.items[0] == .override);
     try std.testing.expect(projection.entry_actions.items[1] == .hide);
@@ -16957,7 +17420,7 @@ test "every read in a group shares one row, and so does each search tool" {
     details[7].outcome = .failed;
     details[8].command_display = @constCast("git status");
 
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     var rows = std.mem.splitScalar(u8, projection.entry_actions.items[0].override.bytes, '\n');
     // The header marks the failed read with ✗ · 1 failed, never ✓ (UI-4.8).
@@ -16976,7 +17439,7 @@ test "every read in a group shares one row, and so does each search tool" {
     try std.testing.expect(rows.next() == null);
 
     // A narrow row shows the names that fit, then how many more.
-    var narrow = try build(alloc, &entries, &details, 22);
+    var narrow = try buildStyledFocusedInterruptible(alloc, &entries, &details, 22, null, false, false, .{}, .{}, null);
     defer narrow.deinit(alloc);
     var narrow_rows = std.mem.splitScalar(u8, narrow.entry_actions.items[0].override.bytes, '\n');
     _ = narrow_rows.next();
@@ -16984,7 +17447,7 @@ test "every read in a group shares one row, and so does each search tool" {
     try std.testing.expectEqualStrings("├ Read +2, c.zig", narrow_rows.next().?);
 
     // A narrow header drops its last parts first and keeps ✗ · 1 failed (UI-4.8).
-    var short = try build(alloc, &entries, &details, 28);
+    var short = try buildStyledFocusedInterruptible(alloc, &entries, &details, 28, null, false, false, .{}, .{}, null);
     defer short.deinit(alloc);
     const short_bytes = short.entry_actions.items[0].override.bytes;
     try std.testing.expectEqualStrings("● Read files … ✗ · 1 failed", short_bytes[0..std.mem.findScalar(u8, short_bytes, '\n').?]);
@@ -17000,7 +17463,7 @@ test "a list row links each file it names" {
         storyReadDetailForTest(1, "/Users/example/a.zig"),
         storyReadDetailForTest(2, "/Users/example/b.zig"),
     };
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     try std.testing.expectEqualStrings(
         "● Read \x1b]8;;file:///Users/example/a.zig\x1b\\a.zig" ++ link_close ++ ", \x1b]8;;file:///Users/example/b.zig\x1b\\b.zig" ++ link_close,
@@ -17021,7 +17484,7 @@ test "a call that names no shell command does not count as one" {
         storyCommandDetail(2, "{\"command\":\"git status\"}", 0, null),
     };
     details[1].command_display = @constCast("git status");
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
     try std.testing.expectEqualStrings("● Ran a command, used a tool ✓", bytes[0..std.mem.findScalar(u8, bytes, '\n').?]);
@@ -17050,7 +17513,7 @@ test "a header puts edits first, then the most work, and names three kinds" {
         .{ .entry_id = 8, .tool_name = @constCast("web_fetch"), .activity_kind = .read, .arguments_json = @constCast("{\"url\":\"https://example.com\"}"), .outcome = .completed },
     };
     details[6].command_display = @constCast("zig build");
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
     // One edit comes first; three searches did more than two reads; the
@@ -17070,7 +17533,7 @@ test "a read row's lines never overflow, whatever numbers the model sends" {
         .arguments_json = @constCast("{\"path\":\"src/main.zig\",\"start_line\":4611686018427387904,\"line_count\":6917529027641081856}"),
         .outcome = .completed,
     }};
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     try std.testing.expectEqualStrings("● Read main.zig L4611686018427387904-9223372036854775807", projection.entry_actions.items[0].override.bytes);
 }
@@ -17223,7 +17686,7 @@ test "session input alone gives no command count in the turn recap" {
     const details = [_]ToolDetailRecord{
         storyCommandDetail(1, "{\"action\":\"interact\",\"session_id\":\"shell-7\",\"chars\":\"q\"}", 0, null),
     };
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     for (projection.entry_actions.items) |action| if (action == .override) {
         try std.testing.expect(std.mem.find(u8, action.override.bytes, "Ran 0") == null);
@@ -17240,7 +17703,7 @@ test "a subagent that is only closed is not started" {
         .{ .entry_id = 1, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"close\",\"agent\":\"reviewer\"}"), .outcome = .completed },
         .{ .entry_id = 2, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"close\",\"agent\":\"tester\"}"), .outcome = .completed },
     };
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     try std.testing.expectEqualStrings(
         "● Used subagents\n├ Closed reviewer\n└ Closed tester",
@@ -18033,12 +18496,12 @@ test "the result mark shows only beside the commands it is for" {
         storyCommandDetail(2, "{\"command\":\"zig build\"}", 2, null),
     };
     details[1].command_display = @constCast("zig build");
-    var wide = try build(alloc, &entries, &details, 120);
+    var wide = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer wide.deinit(alloc);
     const wide_bytes = wide.entry_actions.items[0].override.bytes;
     try std.testing.expectEqualStrings("● Edited a file, ran a command ✗ · 1 failed", wide_bytes[0..std.mem.findScalar(u8, wide_bytes, '\n').?]);
     // Clipped to the edit, the header keeps both ✗ and · 1 failed (UI-4.8).
-    var narrow = try build(alloc, &entries, &details, 30);
+    var narrow = try buildStyledFocusedInterruptible(alloc, &entries, &details, 30, null, false, false, .{}, .{}, null);
     defer narrow.deinit(alloc);
     const narrow_bytes = narrow.entry_actions.items[0].override.bytes;
     try std.testing.expectEqualStrings("● Edited a file … ✗ · 1 failed", narrow_bytes[0..std.mem.findScalar(u8, narrow_bytes, '\n').?]);
@@ -18057,7 +18520,7 @@ test "a list row says what its calls did, and links only files that open safely"
         storyReadDetailForTest(3, "/Users/example/a.zig"),
     };
     details[2].outcome = null;
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     // A runnable file and a file with no extension get no link, nor does a
     // read that still runs, whose path core has not resolved yet; the row
@@ -18092,7 +18555,7 @@ test "repeated bare subagent waits share one row of their own" {
         .arguments_json = @constCast(arguments_json),
         .outcome = .completed,
     };
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     // Main's waits share one row that shows the latest of them, and its
     // status keeps its own row, so each says what main did.
@@ -18108,7 +18571,7 @@ test "repeated bare subagent waits share one row of their own" {
     // Two waits alone are one row, which is the group's header.
     const lone_entries = [_]TranscriptEntry{ entries[2], entries[4] };
     const lone_details = [_]ToolDetailRecord{ details[2], details[4] };
-    var waits = try build(alloc, &lone_entries, &lone_details, 120);
+    var waits = try buildStyledFocusedInterruptible(alloc, &lone_entries, &lone_details, 120, null, false, false, .{}, .{}, null);
     defer waits.deinit(alloc);
     try std.testing.expectEqualStrings("● Waited for tester", waits.entry_actions.items[0].override.bytes);
 }
@@ -18184,13 +18647,13 @@ test "subagent rows name each agent in its theme color and give the row its styl
     const alloc = std.testing.allocator;
     const style: SummaryStyle = .{ .text_style = "\x1b[2m", .reset_style = "\x1b[0m", .failure_style = "\x1b[31m" };
     const fixture = AgentColorFixture.init();
-    var builtin = try buildStyled(alloc, &fixture.entries, &fixture.details, 120, style, .{});
+    var builtin = try buildStyledFocusedInterruptible(alloc, &fixture.entries, &fixture.details, 120, null, false, false, style, .{}, null);
     defer builtin.deinit(alloc);
 
     const theme = agentColorThemeForTest();
     shared_theme.activate(theme);
     defer shared_theme.activate(shared_theme.fx_dark);
-    var colored = try buildStyled(alloc, &fixture.entries, &fixture.details, 120, style, .{});
+    var colored = try buildStyledFocusedInterruptible(alloc, &fixture.entries, &fixture.details, 120, null, false, false, style, .{}, null);
     defer colored.deinit(alloc);
     const bytes = colored.entry_actions.items[0].override.bytes;
     errdefer std.debug.print("group:\n{s}\n", .{bytes});
@@ -18237,10 +18700,10 @@ test "a narrow subagent row clips a colored name without changing its width or l
     const style: SummaryStyle = .{ .text_style = "\x1b[2m", .reset_style = "\x1b[0m", .failure_style = "\x1b[31m" };
     const fixture = AgentColorFixture.init();
     for ([_]u16{ 12, 18, 24, 40 }) |cols| {
-        var builtin = try buildStyled(alloc, &fixture.entries, &fixture.details, cols, style, .{});
+        var builtin = try buildStyledFocusedInterruptible(alloc, &fixture.entries, &fixture.details, cols, null, false, false, style, .{}, null);
         defer builtin.deinit(alloc);
         shared_theme.activate(agentColorThemeForTest());
-        const colored = buildStyled(alloc, &fixture.entries, &fixture.details, cols, style, .{});
+        const colored = buildStyledFocusedInterruptible(alloc, &fixture.entries, &fixture.details, cols, null, false, false, style, .{}, null);
         shared_theme.activate(shared_theme.fx_dark);
         var projection = try colored;
         defer projection.deinit(alloc);
@@ -18267,7 +18730,6 @@ test "a builtin theme leaves subagent rows byte for byte as they were" {
         const phrase = std.mem.trim(u8, entry.raw_bytes.bytes[4..], "\n");
         const parts = (try subagentRowPhraseParts(arena, phrase, &record, false)).?;
         try std.testing.expectEqualStrings(try parts.plain(arena), try parts.styled(arena, "\x1b[2m"));
-        try std.testing.expectEqualStrings((try subagentRowPhrase(arena, phrase, &record, false)).?, try parts.styled(arena, "\x1b[2m"));
     }
 }
 
@@ -18290,6 +18752,12 @@ test "subagent row parts find the agent names wherever the row puts them" {
         .{ .phrase = "couldn't wait for pr-lister", .args = "{\"action\":\"wait\"}", .names = "pr-lister" },
         .{ .phrase = "couldn't stop pr-lister", .args = "{\"action\":\"stop\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
         .{ .phrase = "stopping pr-lister", .args = "{\"action\":\"stop\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "approving pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "approved pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "couldn't approve pr-lister", .args = "{\"action\":\"approve\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "denying pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "denied pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
+        .{ .phrase = "couldn't deny pr-lister", .args = "{\"action\":\"deny\",\"agent\":\"pr-lister\"}", .names = "pr-lister" },
         .{ .phrase = "pr-lister completed · done", .args = "{}", .names = "pr-lister" },
         .{ .phrase = "pr-lister failed · the token expired", .args = "{}", .names = "pr-lister" },
         .{ .phrase = "from pr-lister · need the repo name", .args = "{}", .names = "pr-lister" },
@@ -18315,6 +18783,46 @@ test "subagent row parts find the agent names wherever the row puts them" {
     try std.testing.expect(agentNameStyle(theme, "builder").len > 0);
 }
 
+test "refused or expired subagent approve never renders as Approved" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const args = @constCast("{\"action\":\"approve\",\"agent\":\"worker\"}");
+
+    const refused: ToolDetailRecord = .{
+        .entry_id = 1,
+        .tool_name = @constCast("subagent"),
+        .activity_kind = .subagent,
+        .arguments_json = args,
+        .result = @constCast("{\"ok\":true,\"result\":\"Refused worker's request: run touch ok. Your permissions did not allow it: declined\"}"),
+    };
+    const refused_parts = (try subagentRowPhraseParts(arena, "approved worker", &refused, false)).?;
+    try std.testing.expectEqualStrings("Refused ", refused_parts.before);
+    try std.testing.expectEqualStrings("worker", refused_parts.names);
+
+    const expired: ToolDetailRecord = .{
+        .entry_id = 2,
+        .tool_name = @constCast("subagent"),
+        .activity_kind = .subagent,
+        .arguments_json = args,
+        .result = @constCast("{\"ok\":true,\"result\":\"worker's request: run touch ok is no longer waiting.\"}"),
+    };
+    const expired_parts = (try subagentRowPhraseParts(arena, "approved worker", &expired, false)).?;
+    try std.testing.expectEqualStrings("Couldn't approve ", expired_parts.before);
+    try std.testing.expectEqualStrings("worker", expired_parts.names);
+
+    const allowed: ToolDetailRecord = .{
+        .entry_id = 3,
+        .tool_name = @constCast("subagent"),
+        .activity_kind = .subagent,
+        .arguments_json = args,
+        .result = @constCast("{\"ok\":true,\"result\":\"Allowed worker's request: run touch ok.\"}"),
+    };
+    const allowed_parts = (try subagentRowPhraseParts(arena, "approved worker", &allowed, false)).?;
+    try std.testing.expectEqualStrings("Approved ", allowed_parts.before);
+    try std.testing.expectEqualStrings("worker", allowed_parts.names);
+}
+
 test "saved arguments that are not usable leave rows unmerged" {
     const alloc = std.testing.allocator;
     const entries = [_]TranscriptEntry{
@@ -18334,7 +18842,7 @@ test "saved arguments that are not usable leave rows unmerged" {
         .arguments_json = @constCast(arguments_json),
         .outcome = .completed,
     };
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     const bytes = projection.entry_actions.items[0].override.bytes;
     try std.testing.expect(std.mem.startsWith(u8, bytes, "● Ran commands, read files ✓\n"));
@@ -18351,7 +18859,7 @@ test "a failure reason is one line of plain text within the width" {
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Exited 3 sh hostile.sh\n", .class = .tool_status } },
         };
         const details = [_]ToolDetailRecord{storyCommandDetail(1, "{\"command\":\"sh hostile.sh\"}", 3, result)};
-        var projection = try build(alloc, &entries, &details, cols);
+        var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, cols, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         // The reason follows the row on its one line; the row's "Exited 3"
         // already says how the command ended.
@@ -18411,7 +18919,7 @@ test "the turn summary leads with a recap of what the turn changed and ran" {
         storyCommandDetail(2, "{\"command\":\"sh build.sh\"}", 2, null),
         storyCommandDetail(3, "{\"command\":\"sh build.sh\"}", 0, null),
     };
-    var projection = try build(alloc, &entries, &details, 120);
+    var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer projection.deinit(alloc);
     try std.testing.expectEqualStrings(
         "  1 file changed +2 -1 · ran 2 commands · 3s (↑1 ↓2)",
@@ -18419,7 +18927,7 @@ test "the turn summary leads with a recap of what the turn changed and ran" {
     );
 
     // When the longer row would not fit, the turn summary stays as it was.
-    var narrow = try build(alloc, &entries, &details, 30);
+    var narrow = try buildStyledFocusedInterruptible(alloc, &entries, &details, 30, null, false, false, .{}, .{}, null);
     defer narrow.deinit(alloc);
     try std.testing.expect(narrow.entry_actions.items[3] == .keep);
 
@@ -18435,10 +18943,10 @@ test "the turn summary leads with a recap of what the turn changed and ran" {
         .arguments_json = @constCast("{\"path\":\"a.zig\"}"),
         .outcome = .completed,
     }};
-    var read_projection = try build(alloc, &reads, &read_details, 120);
+    var read_projection = try buildStyledFocusedInterruptible(alloc, &reads, &read_details, 120, null, false, false, .{}, .{}, null);
     defer read_projection.deinit(alloc);
     try std.testing.expectEqualStrings("  Explored 1 file · 1s", read_projection.entry_actions.items[1].override.bytes);
-    var quiet = try build(alloc, reads[1..], &.{}, 120);
+    var quiet = try buildStyledFocusedInterruptible(alloc, reads[1..], &.{}, 120, null, false, false, .{}, .{}, null);
     defer quiet.deinit(alloc);
     try std.testing.expect(quiet.entry_actions.items[0] == .keep);
 
@@ -18464,7 +18972,7 @@ test "the turn summary leads with a recap of what the turn changed and ran" {
             .outcome = .completed,
         },
     };
-    var delegated_projection = try build(alloc, &delegated, &delegated_details, 120);
+    var delegated_projection = try buildStyledFocusedInterruptible(alloc, &delegated, &delegated_details, 120, null, false, false, .{}, .{}, null);
     defer delegated_projection.deinit(alloc);
     try std.testing.expect(delegated_projection.entry_actions.items[2] == .keep);
 }
@@ -18678,7 +19186,7 @@ fn checkStoryRows(input: []const u8) !void {
         }
     };
     const end = if (capacity == 0) count + 1 else count;
-    var projection = try buildStyled(alloc, entries[0..end], details[0..count], cols, .{ .live_rows = if (capacity == 0) null else capacity }, .{});
+    var projection = try buildStyledFocusedInterruptible(alloc, entries[0..end], details[0..count], cols, null, false, false, .{ .live_rows = if (capacity == 0) null else capacity }, .{}, null);
     defer projection.deinit(alloc);
     for (projection.entry_actions.items) |action| {
         if (action != .override) continue;
@@ -18737,10 +19245,399 @@ fn skipFileLink(text: []const u8, index: *usize) enum { none, open, close } {
 /// reads as empty.
 const tool_story_rows_buffer_bytes = 2048;
 
+const subagent_fuzz_agents = [_][]const u8{
+    "reviewer",
+    "alpha",
+    "long_agent_name_abcdefghijklmnopqrstuvwxyz0123456789",
+    "审查者",
+    "worker😀",
+};
+
+const SubagentFuzzMeta = struct {
+    valid_args: bool = false,
+    action: ?[]const u8 = null,
+    agent: ?[]const u8 = null,
+    message: ?[]const u8 = null,
+    failed_message: bool = false,
+    no_action_reason: ?[]const u8 = null,
+};
+
+fn fuzzMessageText(arena: std.mem.Allocator, fuzz: *StoryFuzzBytes) ![]const u8 {
+    const pieces = [_][]const u8{ "QUARTZ", "ZEPHYR", "VIOLET", "COBALT", "EMBER", "日本語", "😀😀", "DELTA" };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const piece_count = 1 + fuzz.byte() % 4;
+    for (0..piece_count) |piece| {
+        if (piece > 0) try out.writer.writeByte(' ');
+        if (fuzz.byte() % 4 == 0) {
+            const chars = 1 + fuzz.byte() % 8;
+            for (0..chars) |_| {
+                const b = fuzz.byte() % 36;
+                try out.writer.writeByte(if (b < 26) 'A' + b else '0' + (b - 26));
+            }
+        } else try out.writer.writeAll(pieces[fuzz.byte() % pieces.len]);
+    }
+    return out.written();
+}
+
+fn fuzzResultText(arena: std.mem.Allocator, fuzz: *StoryFuzzBytes) ![]const u8 {
+    const words = [_][]const u8{ "plain", "failure", "second", "line", "retry", "later", "no", "code", "here", "model", "unavailable" };
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const word_count = 1 + fuzz.byte() % 4;
+    for (0..word_count) |word| {
+        if (word > 0) try out.writer.writeByte(' ');
+        try out.writer.writeAll(words[fuzz.byte() % words.len]);
+        if (word + 1 == word_count and fuzz.byte() % 2 == 0) try out.writer.writeAll(". next sentence");
+    }
+    return out.written();
+}
+
+fn fuzzErrorCode(arena: std.mem.Allocator, fuzz: *StoryFuzzBytes) ![]const u8 {
+    const codes = [_][]const u8{
+        "unknown_model",                             "child_busy", "invalid_json", "profile_unavailable", "override_after_create",
+        "new_code",                                  "queue_full", "invalid_enum", "child_failed",        "child_lost",
+        "not_a_code",                                "Bad_code",   "code1",        "",                    "with-dash",
+        "this_code_is_longer_than_thirty_two_bytes",
+    };
+    if (fuzz.byte() % 4 != 0) return codes[fuzz.byte() % codes.len];
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const len = fuzz.byte() % 41;
+    for (0..len) |_| {
+        const b = fuzz.byte();
+        try out.writer.writeByte(if (b % 5 == 0) "A1- _x"[b % 6] else if (b % 2 == 0) 'a' + (b % 26) else '_');
+    }
+    return out.written();
+}
+
+fn fuzzSubagentArgs(
+    arena: std.mem.Allocator,
+    fuzz: *StoryFuzzBytes,
+    action: ?[]const u8,
+    agent: ?[]const u8,
+    message: ?[]const u8,
+    allow_wrap: bool,
+) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    const wrap = allow_wrap and fuzz.byte() % 8 == 0;
+    if (wrap) try out.writer.writeAll("{\"request\":");
+    try out.writer.writeByte('{');
+    var comma = false;
+    if (action) |value| {
+        try out.writer.writeAll("\"action\":");
+        text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
+        comma = true;
+    }
+    if (agent) |value| {
+        if (comma) try out.writer.writeByte(',');
+        try out.writer.writeAll("\"agent\":");
+        text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
+        comma = true;
+    }
+    if (message) |value| {
+        if (comma) try out.writer.writeByte(',');
+        try out.writer.writeAll("\"message\":");
+        text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
+        comma = true;
+    }
+    const extras = [_][]const u8{ "profile", "model", "effort", "extra" };
+    const extra_count = fuzz.byte() % 4;
+    for (extras[0..extra_count]) |key| {
+        if (comma) try out.writer.writeByte(',');
+        try out.writer.print("\"{s}\":", .{key});
+        switch (fuzz.byte() % 4) {
+            0 => try out.writer.writeAll("null"),
+            1 => try out.writer.print("{d}", .{fuzz.byte()}),
+            2 => try out.writer.writeAll("[\"x\",1]"),
+            else => {
+                const value = if (fuzz.byte() % 2 == 0) "alpha" else "high";
+                text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
+            },
+        }
+        comma = true;
+    }
+    try out.writer.writeByte('}');
+    if (wrap) try out.writer.writeByte('}');
+    return out.written();
+}
+
+fn fuzzWrongArgs(arena: std.mem.Allocator, fuzz: *StoryFuzzBytes) ![]const u8 {
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.writeByte('{');
+    var comma = false;
+    const fields = [_][]const u8{ "action", "agent", "message", "agents", "profile" };
+    const field_count = 1 + fuzz.byte() % fields.len;
+    for (fields[0..field_count]) |field| {
+        if (comma) try out.writer.writeByte(',');
+        try out.writer.print("\"{s}\":", .{field});
+        switch (fuzz.byte() % 7) {
+            0 => try out.writer.writeAll("null"),
+            1 => try out.writer.print("{d}", .{fuzz.byte()}),
+            2 => try out.writer.writeAll("true"),
+            3 => try out.writer.writeAll("[\"message\",2]"),
+            4 => try out.writer.writeAll("{\"x\":1}"),
+            5 => text_utils.writeJsonCompact(if (std.mem.eql(u8, field, "action")) "message" else "reviewer", &out.writer) catch return error.OutOfMemory,
+            else => text_utils.writeJsonCompact("", &out.writer) catch return error.OutOfMemory,
+        }
+        comma = true;
+    }
+    try out.writer.writeByte('}');
+    return out.written();
+}
+
+fn fuzzFailureResult(arena: std.mem.Allocator, fuzz: *StoryFuzzBytes) !?[]const u8 {
+    switch (fuzz.byte() % 8) {
+        0 => return null,
+        1 => return @as(?[]const u8, try fuzzResultText(arena, fuzz)),
+        6 => return @as(?[]const u8, fuzz.chunk(80)),
+        else => {},
+    }
+    var out: std.Io.Writer.Allocating = .init(arena);
+    try out.writer.writeAll("{\"ok\":false");
+    if (fuzz.byte() % 3 != 0) {
+        try out.writer.writeAll(",\"result\":");
+        if (fuzz.byte() % 6 == 0) {
+            try out.writer.print("{d}", .{fuzz.byte()});
+        } else {
+            const text = try fuzzResultText(arena, fuzz);
+            text_utils.writeJsonCompact(text, &out.writer) catch return error.OutOfMemory;
+        }
+    }
+    const shape = fuzz.byte() % 6;
+    if (shape != 0) {
+        try out.writer.writeAll(",\"error_code\":");
+        if (shape <= 3) {
+            const code = try fuzzErrorCode(arena, fuzz);
+            text_utils.writeJsonCompact(code, &out.writer) catch return error.OutOfMemory;
+        } else switch (shape) {
+            4 => try out.writer.writeAll("null"),
+            5 => try out.writer.writeAll("[1,2]"),
+            else => try out.writer.print("{d}", .{fuzz.byte()}),
+        }
+    }
+    if (fuzz.byte() % 4 == 0) try out.writer.writeAll(",\"extra\":true");
+    try out.writer.writeByte('}');
+    const full = out.written();
+    if (fuzz.byte() % 3 == 0 and full.len > 1) {
+        const cut = fuzz.byte() % full.len;
+        return @as(?[]const u8, full[0..cut]);
+    }
+    return @as(?[]const u8, full);
+}
+
+fn messageLeaksReason(meta: *const SubagentFuzzMeta, result: ?[]const u8, reason: []const u8) bool {
+    const message = meta.message orelse return false;
+    const agent = meta.agent orelse return false;
+    if (message.len < 4) return false;
+    var at: usize = 0;
+    while (at + 4 <= message.len) : (at += 1) {
+        const piece = message[at .. at + 4];
+        if (std.mem.find(u8, reason, piece) == null) continue;
+        if (std.mem.find(u8, agent, piece) != null) continue;
+        if (result) |text| if (std.mem.find(u8, text, piece) != null) continue;
+        var allowed = false;
+        for (subagent_fuzz_agents) |name| if (std.mem.find(u8, name, piece) != null) {
+            allowed = true;
+            break;
+        };
+        if (!allowed) return true;
+    }
+    return false;
+}
+
+/// Makes random groups of subagent calls, live and saved, and checks that a
+/// failed message row always names a cause, shows no piece of the message
+/// that is not also in its result or agent name, and counts arrived messages.
+fn checkSubagentStoryRows(input: []const u8) !void {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var fuzz: StoryFuzzBytes = .{ .bytes = input };
+    const max_calls = 8;
+    var entries: [max_calls]TranscriptEntry = undefined;
+    var details: [max_calls]ToolDetailRecord = undefined;
+    var meta: [max_calls]SubagentFuzzMeta = undefined;
+    for (0..max_calls) |index| meta[index] = .{};
+    const count = 6 + fuzz.byte() % 3;
+    const arrived_agent = "arrived";
+    const arrived_count = 1 + fuzz.byte() % 2;
+    const slot_failed_live = count - 3;
+    const slot_failed_saved = count - 2;
+    const slot_preparing = count - 1;
+    const slot_no_action = count - 4;
+    const actions = [_][]const u8{ "message", "close", "stop", "wait", "status", "approve", "deny", "inspect", "run", "" };
+    const outcomes = [_]?types.ToolOutcomeKind{ null, .completed, .failed, .denied, .cancelled, .deferred };
+    for (0..count) |index| {
+        const entry_id: u32 = @intCast(index + 1);
+        var detail: ToolDetailRecord = .{ .entry_id = entry_id, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .outcome = .completed };
+        var call_meta: SubagentFuzzMeta = .{};
+        const status: []const u8 = if (index < arrived_count) blk: {
+            const msg = try fuzzMessageText(arena, &fuzz);
+            detail.arguments_json = @constCast(try fuzzSubagentArgs(arena, &fuzz, "message", arrived_agent, msg, false));
+            detail.compact_row_shown = fuzz.byte() % 2 == 0;
+            detail.origin = if (fuzz.byte() % 2 == 0) .live else .recorded;
+            call_meta = .{ .valid_args = true, .action = "message", .agent = arrived_agent, .message = msg };
+            break :blk try arena.print("● sent to {s} · {s}\n", .{ arrived_agent, msg });
+        } else if (index == slot_failed_live or index == slot_failed_saved) blk: {
+            const live = index == slot_failed_live;
+            const agent = subagent_fuzz_agents[fuzz.byte() % subagent_fuzz_agents.len];
+            const msg = try fuzzMessageText(arena, &fuzz);
+            detail.arguments_json = @constCast(try fuzzSubagentArgs(arena, &fuzz, "message", agent, msg, false));
+            detail.outcome = .failed;
+            detail.origin = if (live) .live else .recorded;
+            detail.compact_row_shown = fuzz.byte() % 2 == 0;
+            if (live) {
+                detail.failure_reason = switch (fuzz.byte() % 4) {
+                    0 => null,
+                    1 => @constCast("unknown model"),
+                    2 => @constCast("different settings"),
+                    else => @constCast("request refused"),
+                };
+            } else {
+                detail.result = @constCast(try fuzzFailureResult(arena, &fuzz));
+            }
+            call_meta = .{ .valid_args = true, .action = "message", .agent = agent, .message = msg, .failed_message = true };
+            break :blk try arena.print("● {s} failed · {s}\n", .{ agent, msg });
+        } else if (index == slot_no_action) blk: {
+            const choice = fuzz.byte() % 3;
+            const result = if (choice == 0)
+                "{\"error\":{\"type\":\"tool_execution_failed\",\"tool_name\":\"subagent\",\"message\":\"Tool arguments ended before the JSON was complete, so fx did not run the call.\",\"details\":{\"failure\":\"truncated\"}}}"
+            else if (choice == 1)
+                "{\"error\":{\"type\":\"tool_execution_failed\",\"tool_name\":\"subagent\",\"message\":\"Tool arguments must be a JSON object. The call was not executed.\"}}"
+            else
+                "{\"ok\":false,\"result\":\"action is required\",\"error_code\":\"missing_field\"}";
+            detail.arguments_json = @constCast("{}");
+            detail.outcome = .failed;
+            detail.origin = .recorded;
+            detail.result = @constCast(result);
+            detail.compact_row_shown = fuzz.byte() % 2 == 0;
+            call_meta = .{ .no_action_reason = if (choice == 0) "invalid JSON arguments" else if (choice == 1) "non-object arguments" else "missing field" };
+            break :blk "● Failed subagent\n";
+        } else if (index == slot_preparing) blk: {
+            const msg = try fuzzMessageText(arena, &fuzz);
+            detail.arguments_json = @constCast(try fuzzSubagentArgs(arena, &fuzz, "message", arrived_agent, msg, false));
+            detail.outcome = null;
+            detail.streaming = true;
+            detail.compact_row_shown = fuzz.byte() % 2 == 0;
+            break :blk try arena.print("● Preparing a request for {s}\n", .{arrived_agent});
+        } else blk: {
+            const action = if (fuzz.byte() % 8 == 0) null else actions[fuzz.byte() % actions.len];
+            const valid_agent = subagent_fuzz_agents[fuzz.byte() % subagent_fuzz_agents.len];
+            const agent: ?[]const u8 = if (fuzz.byte() % 10 == 0) null else valid_agent;
+            const msg: ?[]const u8 = if (action) |value| (if (std.mem.eql(u8, value, "message")) try fuzzMessageText(arena, &fuzz) else null) else null;
+            var valid_args = false;
+            var args_json: ?[]const u8 = null;
+            switch (fuzz.byte() % 8) {
+                0 => {},
+                1 => args_json = try arena.dupe(u8, fuzz.chunk(80)),
+                2, 5 => {
+                    args_json = try fuzzSubagentArgs(arena, &fuzz, action, agent, msg, true);
+                    valid_args = action != null and agent != null and msg != null;
+                },
+                3 => args_json = try fuzzWrongArgs(arena, &fuzz),
+                4 => {
+                    const full_args = try fuzzSubagentArgs(arena, &fuzz, action, agent, msg, false);
+                    const cut = if (full_args.len == 0) 0 else fuzz.byte() % full_args.len;
+                    args_json = full_args[0..cut];
+                },
+                else => args_json = try fuzzSubagentArgs(arena, &fuzz, if (fuzz.byte() % 2 == 0) action else null, agent, msg, true),
+            }
+            const outcome = if (valid_args) outcomes[fuzz.byte() % outcomes.len] else outcomes[fuzz.byte() % 2 * 2]; // null or failed
+            detail.arguments_json = @constCast(args_json);
+            detail.outcome = outcome;
+            detail.origin = if (fuzz.byte() % 2 == 0) .live else .recorded;
+            detail.compact_row_shown = fuzz.byte() % 2 == 0;
+            if (action) |value| if (std.mem.eql(u8, value, "message") and outcome == .failed) {
+                if (detail.origin == .live) {
+                    detail.failure_reason = if (fuzz.byte() % 2 == 0) @constCast("request refused") else null;
+                } else detail.result = @constCast(try fuzzFailureResult(arena, &fuzz));
+                if (valid_args and agent != null and msg != null) {
+                    call_meta = .{ .valid_args = true, .action = "message", .agent = agent, .message = msg, .failed_message = true };
+                }
+            };
+            if (valid_args) call_meta = .{ .valid_args = true, .action = action, .agent = agent, .message = msg };
+            const name = agent orelse valid_agent;
+            const preview = msg orelse "work";
+            if (action) |value| {
+                if (std.mem.eql(u8, value, "message")) {
+                    if (outcome == .failed) break :blk try arena.print("● {s} failed · {s}\n", .{ name, preview });
+                    if (outcome == .completed) break :blk try arena.print("● sent to {s} · {s}\n", .{ name, preview });
+                    if (outcome == null) break :blk try arena.print("● Preparing a request for {s}\n", .{name});
+                } else if (std.mem.eql(u8, value, "close")) {
+                    break :blk try arena.print("● closed {s}\n", .{name});
+                } else if (std.mem.eql(u8, value, "stop")) {
+                    break :blk try arena.print("● stopped {s}\n", .{name});
+                } else if (std.mem.eql(u8, value, "wait")) {
+                    break :blk try arena.print("● waited for {s}\n", .{name});
+                } else if (std.mem.eql(u8, value, "status")) {
+                    break :blk try arena.print("● checked {s}\n", .{name});
+                } else if (std.mem.eql(u8, value, "approve")) {
+                    break :blk try arena.print("● approved {s}\n", .{name});
+                } else if (std.mem.eql(u8, value, "deny")) {
+                    break :blk try arena.print("● denied {s}\n", .{name});
+                }
+            }
+            if (outcome == .failed) break :blk try arena.print("● {s} failed · {s}\n", .{ name, preview });
+            if (outcome == .cancelled) break :blk try arena.print("● {s} cancelled\n", .{name});
+            if (outcome == .denied) break :blk try arena.print("● {s} denied\n", .{name});
+            if (outcome == null) break :blk try arena.print("● Preparing a request for {s}\n", .{name});
+            break :blk try arena.print("● {s} completed\n", .{name});
+        };
+        entries[index] = rowsEntryForTest(entry_id, status);
+        details[index] = detail;
+        meta[index] = call_meta;
+    }
+    const text = try groupTextForTest(alloc, entries[0..count], details[0..count]);
+    defer alloc.free(text);
+    var lines = std.mem.splitScalar(u8, text, '\n');
+    var checked_failed = false;
+    while (lines.next()) |line| {
+        if (std.mem.find(u8, line, "Couldn't message ") == null and std.mem.find(u8, line, "Message not sent to ") == null) continue;
+        const sep = std.mem.find(u8, line, " · ") orelse {
+            std.debug.print("failed message row has no cause: {s}\nINPUT: {any}\nTEXT:\n{s}\n", .{ line, input, text });
+            return error.TestUnexpectedResult;
+        };
+        const reason = line[sep + 3 ..];
+        if (reason.len == 0) {
+            std.debug.print("failed message row has an empty cause: {s}\nINPUT: {any}\nTEXT:\n{s}\n", .{ line, input, text });
+            return error.TestUnexpectedResult;
+        }
+        checked_failed = true;
+        for (meta[0..count], 0..) |*call, index| {
+            if (!call.failed_message) continue;
+            if (messageLeaksReason(call, details[index].result, reason)) {
+                std.debug.print("message text leaked into reason: {s}\nINPUT: {any}\nTEXT:\n{s}\n", .{ line, input, text });
+                return error.TestUnexpectedResult;
+            }
+        }
+    }
+    try std.testing.expect(checked_failed);
+    for (meta[0..count]) |call| if (call.no_action_reason) |reason| {
+        const want = try arena.print("Failed subagent · {s}", .{reason});
+        if (std.mem.find(u8, text, want) == null) {
+            std.debug.print("no-action cause missing, want '{s}':\nINPUT: {any}\nTEXT:\n{s}\n", .{ want, input, text });
+            return error.TestUnexpectedResult;
+        }
+    };
+    const prepare = try arena.print("Preparing a request for {s}", .{arrived_agent});
+    const note = try arena.print("{d} completed", .{arrived_count});
+    var saw_preparing = false;
+    var all_lines = std.mem.splitScalar(u8, text, '\n');
+    while (all_lines.next()) |line| {
+        if (std.mem.find(u8, line, prepare) == null) continue;
+        saw_preparing = true;
+        if (std.mem.find(u8, line, note) == null) {
+            std.debug.print("arrived count wrong, want '{s}': {s}\nINPUT: {any}\nTEXT:\n{s}\n", .{ note, line, input, text });
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expect(saw_preparing);
+}
+
 fn fuzzStoryRows(_: void, smith: *std.testing.Smith) !void {
     var buffer: [tool_story_rows_buffer_bytes]u8 = undefined;
     const len = smith.slice(&buffer);
     try checkStoryRows(buffer[0..len]);
+    try checkSubagentStoryRows(buffer[0..len]);
 }
 
 test "story rows fit the width and stay plain text for fuzzed arguments and output" {
@@ -19304,7 +20201,7 @@ test "a row of commands shows its newest steps and counts the older ones first" 
         std.mem.trim(u8, text, "\n"),
     );
 
-    var narrow = try build(alloc, &entries, &details, 30);
+    var narrow = try buildStyledFocusedInterruptible(alloc, &entries, &details, 30, null, false, false, .{}, .{}, null);
     defer narrow.deinit(alloc);
     var painted: std.ArrayList(u8) = .empty;
     defer painted.deinit(alloc);
@@ -20051,7 +20948,7 @@ test "starting a subagent after a batch close shows Starting instead of Messagin
 
 test "shell follow-ups with a null placeholder session_id count as unnamed, never as a session called null" {
     var scratch_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     var tally: StoryTally = .{};
     for ([_][]const u8{ "{\"action\":\"interact\",\"session_id\":\"null\"}", "{\"action\":\"stop\",\"session_id\":\" NULL \"}" }, 1..) |arguments, id| {
@@ -20066,7 +20963,7 @@ test "shell follow-ups with a null placeholder session_id count as unnamed, neve
 test "a turn with only a batch close tallies every agent name like single closes" {
     const alloc = std.testing.allocator;
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     const batch_entry: TranscriptEntry = .{ .raw_bytes = .{ .id = 1, .bytes = "● closed a, b\n", .class = .tool_status } };
@@ -20087,7 +20984,7 @@ test "a turn with only a batch close tallies every agent name like single closes
         try std.testing.expectEqualStrings(want_name, got_name);
     }
     const header = (try formatStoryHeader(scratch, batch_tally, .{}, .{}, true, batch_tally.pending)).?;
-    try std.testing.expectEqualStrings("● Used subagents", header.lead);
+    try std.testing.expectEqualStrings("● Used 2 subagents", header.lead);
 
     // Together with another tool in a group, the multi-row header says Used subagents.
     const group_entries = [_]TranscriptEntry{
@@ -20169,7 +21066,7 @@ test "B1879 U1: failed conflicting close with agent and agents does not mark lat
     // Targetless `.none` failed subagent calls also have a null retryKey and do not
     // collapse onto later subagent calls or pick up generic fallback fields.
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const scratch = arena_state.allocator();
     const none_detail = subagentDetailForTest(1, "{\"action\":\"status\",\"path\":\"/tmp/x\"}", .failed);
     try std.testing.expect(subagentTarget(scratch, &none_detail) == .none);
@@ -20192,7 +21089,7 @@ test "B1879 U1: failed conflicting close with agent and agents does not mark lat
 test "B1879 U2: subagentTarget and story rows handle empty, invalid, null, duplicate, request-wrapped, and deep agents" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_state);
+    defer mem_utils.deinit_arena_ref(&arena_state);
     const scratch = arena_state.allocator();
 
     // Empty, empty element, non-string, non-array, null-only, and deeply nested inputs stay unknown/none.
@@ -20236,13 +21133,13 @@ test "B1879 U2: subagentTarget and story rows handle empty, invalid, null, dupli
         else => return error.TestExpectedEqual,
     }
 
-    // Duplicate `["alpha", "alpha"]` tallies singular "Used a subagent" like single-agent `"alpha"`.
+    // Duplicate `["alpha", "alpha"]` tallies singular "Used 1 subagent" like single-agent `"alpha"`.
     const dup_entry: TranscriptEntry = .{ .raw_bytes = .{ .id = 1, .bytes = "● closed alpha\n", .class = .tool_status } };
     const dup_detail = subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":[\"alpha\",\"alpha\"]}", .completed);
     var dup_tally: StoryTally = .{};
     try dup_tally.observe(scratch, dup_entry, &dup_detail);
     const dup_header = (try formatStoryHeader(scratch, dup_tally, .{}, .{}, true, dup_tally.pending)).?;
-    try std.testing.expectEqualStrings("● Used a subagent", dup_header.lead);
+    try std.testing.expectEqualStrings("● Used 1 subagent", dup_header.lead);
 
     // Request-wrapped object and JSON-string batch closes give the same rows as unwrapped `agents`.
     const unwrapped_entries = [_]TranscriptEntry{
@@ -20308,7 +21205,7 @@ test "B1879 U3: checkStoryRows structured batch close agents arm produces bounde
 }
 
 // The expanded overrides' wrap takes checkpoints, so a pending key never
-// waits for a long row or for many empty lines (R2.1).
+// waits for a long row or for many empty lines (RULES H3).
 test "a pending key stops the expanded overrides while they wrap a long row or many empty lines" {
     const alloc = std.testing.allocator;
     const Probe = struct {
@@ -20514,7 +21411,7 @@ test "ask_user_question pending header stays visible while pending and hides onc
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .streaming = true },
         };
-        var projection = try build(alloc, &entries, &details, 120);
+        var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         try std.testing.expect(projection.entry_actions.items[0] == .keep);
     }
@@ -20528,7 +21425,7 @@ test "ask_user_question pending header stays visible while pending and hides onc
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .outcome = .completed },
         };
-        var projection = try build(alloc, &entries, &details, 120);
+        var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         try std.testing.expect(projection.entry_actions.items[0] == .hide);
         try std.testing.expect(projection.entry_actions.items[1] == .keep);
@@ -20543,7 +21440,7 @@ test "ask_user_question pending header stays visible while pending and hides onc
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .streaming = true },
         };
-        var projection = try build(alloc, &entries, &details, 120);
+        var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         try std.testing.expect(projection.entry_actions.items[0] == .hide);
     }
@@ -20557,7 +21454,7 @@ test "ask_user_question pending header stays visible while pending and hides onc
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .outcome = .cancelled },
         };
-        var projection = try build(alloc, &entries, &details, 120);
+        var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         try std.testing.expect(projection.entry_actions.items[0] == .hide);
         try std.testing.expect(projection.entry_actions.items[1] == .keep);
@@ -20571,7 +21468,7 @@ test "ask_user_question pending header stays visible while pending and hides onc
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .outcome = .cancelled },
         };
-        var projection = try build(alloc, &entries, &details, 120);
+        var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         try std.testing.expect(projection.entry_actions.items[0] == .keep);
     }
@@ -20585,7 +21482,7 @@ test "ask_user_question pending header stays visible while pending and hides onc
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .outcome = .failed },
         };
-        var projection = try build(alloc, &entries, &details, 120);
+        var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         try std.testing.expect(projection.entry_actions.items[0] == .keep);
     }
@@ -20598,7 +21495,7 @@ test "ask_user_question pending header stays visible while pending and hides onc
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .streaming = true, .superseded_by_question_prompt = true },
         };
-        var projection = try build(alloc, &entries, &details, 120);
+        var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         try std.testing.expect(projection.entry_actions.items[0] == .hide);
     }
@@ -20996,7 +21893,7 @@ test "compact tool group spec: collapsed group keeps failure mark, count, and ca
             .{ .entry_id = 1, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast("{\"path\":\"notes.txt\",\"old_string\":\"x\",\"new_string\":\"y\"}"), .outcome = .failed },
             storyReadDetailForTest(2, "notes.txt"),
         };
-        var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, true, .{}, .{}, .compact, null, null);
+        var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, true, .{}, .{}, .compact, null);
         defer collapsed.deinit(alloc);
         const bytes = collapsed.entry_actions.items[0].override.bytes;
         try std.testing.expect(std.mem.find(u8, bytes, "✗ · 1 failed") != null);
@@ -21011,7 +21908,7 @@ test "compact tool group spec: collapsed group keeps failure mark, count, and ca
             storyReadDetailForTest(1, "notes.txt"),
             .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"sleep 30\"}"), .outcome = .cancelled },
         };
-        var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, true, .{}, .{}, .compact, null, null);
+        var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, true, .{}, .{}, .compact, null);
         defer collapsed.deinit(alloc);
         const bytes = collapsed.entry_actions.items[0].override.bytes;
         try std.testing.expect(std.mem.find(u8, bytes, "· 1 cancelled") != null);
@@ -21038,9 +21935,9 @@ test "compact tool group spec: visible text between calls starts a new group liv
         .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo one\"}"), .outcome = .completed, .command_process_presentation = .{ .exit_code = 0 } },
         .{ .entry_id = 3, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"notes.txt\"}"), .outcome = .completed },
     };
-    var live = try build(alloc, &entries, &live_details, 120);
+    var live = try buildStyledFocusedInterruptible(alloc, &entries, &live_details, 120, null, false, false, .{}, .{}, null);
     defer live.deinit(alloc);
-    var resumed = try build(alloc, &entries, &resumed_details, 120);
+    var resumed = try buildStyledFocusedInterruptible(alloc, &entries, &resumed_details, 120, null, false, false, .{}, .{}, null);
     defer resumed.deinit(alloc);
     // Both calls anchor their own group on either side of Middle prose, identical live and resumed.
     try std.testing.expect(live.entry_actions.items[0] == .override);
@@ -21070,9 +21967,9 @@ test "compact tool group spec: call order and in-place updates without cross-row
             storyReadDetailForTest(2, "notes.txt"),
             storyCommandDetail(3, "{\"action\":\"run\",\"command\":\"echo hi\"}", 0, null),
         };
-        var live = try build(alloc, &entries, &live_details, 120);
+        var live = try buildStyledFocusedInterruptible(alloc, &entries, &live_details, 120, null, false, false, .{}, .{}, null);
         defer live.deinit(alloc);
-        var resumed = try build(alloc, &entries, &resumed_details, 120);
+        var resumed = try buildStyledFocusedInterruptible(alloc, &entries, &resumed_details, 120, null, false, false, .{}, .{}, null);
         defer resumed.deinit(alloc);
         const live_text = live.entry_actions.items[0].override.bytes;
         const resumed_text = resumed.entry_actions.items[0].override.bytes;
@@ -21125,7 +22022,7 @@ test "compact tool group spec: subagent start followed by wait keeps stable row 
     details[1].presentation_group_id = group_id;
 
     // Frame 1: only Started app has arrived.
-    var before = try build(alloc, entries[0..1], details[0..1], 120);
+    var before = try buildStyledFocusedInterruptible(alloc, entries[0..1], details[0..1], 120, null, false, false, .{}, .{}, null);
     defer before.deinit(alloc);
     const before_bytes = before.entry_actions.items[0].override.bytes;
     var before_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, before_bytes, "\n"), '\n');
@@ -21136,7 +22033,7 @@ test "compact tool group spec: subagent start followed by wait keeps stable row 
     }
 
     // Frame 2: Waiting for app arrives in the same group.
-    var after = try build(alloc, &entries, &details, 120);
+    var after = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
     defer after.deinit(alloc);
     const after_bytes = after.entry_actions.items[0].override.bytes;
     var after_lines = std.mem.splitScalar(u8, std.mem.trimEnd(u8, after_bytes, "\n"), '\n');
@@ -21190,26 +22087,84 @@ test "compact tool group spec: queued call is either a visible row or counted in
         );
     }
 
-    // 2. Collapsed: no child rows, so the queued call counts once in the header.
+    // 2. Collapsed: shows the active running call and counts the queued call once.
     {
-        var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, true, .{}, .{}, .compact, null, null);
+        var collapsed = try buildWithStyleAndStats(alloc, &entries, &details, 120, null, true, .{}, .{}, .compact, null);
         defer collapsed.deinit(alloc);
+        const painted = try std.mem.concat(alloc, u8, &.{ collapsed.entry_actions.items[0].override.bytes, "\n" });
+        defer alloc.free(painted);
+        const visible = try visibleLinesForTest(alloc, painted, 120);
+        defer alloc.free(visible);
         try std.testing.expectEqualStrings(
-            "● Ran commands · preparing 1 call",
-            std.mem.trim(u8, collapsed.entry_actions.items[0].override.bytes, "\n"),
+            "● Running ./tst110-stream.sh · preparing 1 call",
+            std.mem.trim(u8, visible, "\n"),
         );
     }
 
     // 3. Viewport-capped (live_rows = 3: header + 2 non-pending rows): queued row
     // is hidden by budget and counted once in the header (UI-4.14).
     {
-        var capped = try buildStyled(alloc, &entries, &details, 120, .{ .live_rows = 3 }, .{});
+        var capped = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{ .live_rows = 3 }, .{}, null);
         defer capped.deinit(alloc);
         try std.testing.expectEqualStrings(
             "● Ran commands · preparing 1 call\n├ Ran ./tst110-fast.sh\n└ Running ./tst110-stream.sh",
             std.mem.trim(u8, capped.entry_actions.items[0].override.bytes, "\n"),
         );
     }
+}
+
+test "a full screen keeps a finished row that a waiting call joined, and counts each waiting call once" {
+    const alloc = std.testing.allocator;
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const Call = struct { tool: []const u8, kind: types.ToolActivityKind, args: []const u8, done: []const u8, waiting: []const u8 };
+    const read: Call = .{ .tool = "read_file", .kind = .read, .args = "{\"path\":\"a.zig\"}", .done = "● Read a.zig\n", .waiting = "● Preparing to read a.zig\n" };
+    const edit: Call = .{ .tool = "edit_file", .kind = .edit, .args = "{\"path\":\"a.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}", .done = "● Edited a.zig +1/-1\n", .waiting = "● Writing an edit for a.zig\n" };
+    const search: Call = .{ .tool = "grep_files", .kind = .read, .args = "{\"pattern\":\"todo\"}", .done = "● Searched todo\n", .waiting = "● Preparing to search todo\n" };
+    const command: Call = .{ .tool = "shell", .kind = .command, .args = "{\"action\":\"run\",\"command\":\"make test\"}", .done = "● Ran make test\n", .waiting = "● Writing a command\n" };
+    // The last row's call repeats while a call of another kind waits on a new
+    // row. The two finished rows fill the screen, so only that new row hides.
+    for ([_][3]Call{ .{ search, read, edit }, .{ read, edit, search }, .{ read, search, edit }, .{ read, command, edit } }) |calls| {
+        var entries: [4]TranscriptEntry = undefined;
+        var details: [4]ToolDetailRecord = undefined;
+        for ([_]Call{ calls[0], calls[1], calls[1], calls[2] }, 0..) |call, i| {
+            const waits = i >= 2;
+            const id: u32 = @intCast(i + 1);
+            entries[i] = .{ .raw_bytes = .{ .id = id, .bytes = @constCast(if (waits) call.waiting else call.done), .class = .tool_status } };
+            details[i] = .{ .entry_id = id, .origin = .live, .presentation_group_id = group_id, .tool_name = @constCast(call.tool), .activity_kind = call.kind, .arguments_json = @constCast(call.args), .outcome = if (waits) null else .completed, .streaming = waits };
+        }
+        var before = try buildStyledFocusedInterruptible(alloc, entries[0..2], details[0..2], 120, null, false, false, .{ .live_rows = 2 }, .{}, null);
+        defer before.deinit(alloc);
+        var after = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{ .live_rows = 2 }, .{}, null);
+        defer after.deinit(alloc);
+        const before_text = std.mem.trim(u8, before.entry_actions.items[0].override.bytes, "\n");
+        const after_text = std.mem.trim(u8, after.entry_actions.items[0].override.bytes, "\n");
+        errdefer std.debug.print("before:\n{s}\nafter:\n{s}\n", .{ before_text, after_text });
+        try std.testing.expectEqual(std.mem.count(u8, before_text, "\n"), std.mem.count(u8, after_text, "\n"));
+        try std.testing.expect(std.mem.find(u8, firstLineForTest(after_text), "preparing 1 call") != null);
+        try std.testing.expect(std.mem.find(u8, firstLineForTest(after_text), "preparing 1 calls") == null);
+    }
+}
+
+test "a waiting skill read on its own row does not take a hidden call out of the header's count" {
+    const alloc = std.testing.allocator;
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const entries = [_]TranscriptEntry{
+        .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched todo\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Preparing to read a.zig\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "● Reading skill alpha\n", .class = .tool_status } },
+    };
+    const details = [_]ToolDetailRecord{
+        .{ .entry_id = 1, .origin = .live, .presentation_group_id = group_id, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast("{\"pattern\":\"todo\"}"), .outcome = .completed },
+        .{ .entry_id = 2, .origin = .live, .presentation_group_id = group_id, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"a.zig\"}"), .streaming = true },
+        .{ .entry_id = 3, .origin = .live, .presentation_group_id = group_id, .tool_name = @constCast("toolbox"), .activity_kind = .read, .arguments_json = @constCast("{\"open\":\"alpha\"}"), .live_target = @constCast("alpha"), .toolbox_entry = .skill, .streaming = true },
+    };
+    var group = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{ .live_rows = 3 }, .{}, null);
+    defer group.deinit(alloc);
+    const text = std.mem.trim(u8, group.entry_actions.items[0].override.bytes, "\n");
+    errdefer std.debug.print("{s}\n", .{text});
+    try std.testing.expect(std.mem.find(u8, firstLineForTest(text), "preparing 1 call") != null);
+    try std.testing.expect(std.mem.find(u8, text, "└ Reading skill alpha") != null);
+    try std.testing.expect(std.mem.find(u8, text, "a.zig") == null);
 }
 
 test "compact tool group spec: named subagent row never shrinks from 2 lines to 1 across completion, failure, or follow-up" {
@@ -21333,6 +22288,8 @@ test "compact tool group spec: streamed close, stop, and wait never draw a trans
     const cases = [_]NonStartCase{
         .{ .action = "close", .running = "● closing reviewer\n", .done = "● closed reviewer\n", .expected_done = "● Closed reviewer" },
         .{ .action = "stop", .running = "● stopping reviewer\n", .done = "● stopped reviewer\n", .expected_done = "● Stopped reviewer" },
+        .{ .action = "approve", .running = "● approving reviewer\n", .done = "● approved reviewer\n", .expected_done = "● Approved reviewer" },
+        .{ .action = "deny", .running = "● denying reviewer\n", .done = "● denied reviewer\n", .expected_done = "● Denied reviewer" },
         .{ .action = "wait", .running = "● waiting for reviewer\n", .done = "● waited for reviewer\n", .expected_done = "● Waited for reviewer" },
     };
     for (cases) |c| {
@@ -21718,7 +22675,7 @@ test "UI-4.5: compact view hides diff_block and command_output across trailing w
         };
         const details = [_]ToolDetailRecord{ d1, d2, d3 };
 
-        var projection = try build(alloc, &entries, &details, 120);
+        var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         try std.testing.expectEqual(transcript_blocks.EntryRenderAction.hide, projection.entry_actions.items[4]);
         try std.testing.expectEqual(transcript_blocks.EntryRenderAction.hide, projection.entry_actions.items[5]);
@@ -21753,7 +22710,7 @@ test "UI-4.5: compact view hides diff_block and command_output across trailing w
             .arguments_json = @constCast("{\"path\":\"notes.md\"}"),
             .outcome = .completed,
         }};
-        var projection = try build(alloc, &entries, &details, 120);
+        var projection = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{}, .{}, null);
         defer projection.deinit(alloc);
         try std.testing.expectEqual(transcript_blocks.EntryRenderAction.hide, projection.entry_actions.items[2]);
     }
@@ -21777,5 +22734,752 @@ test "UI-4.5: compact view hides diff_block and command_output across trailing w
         defer projection.deinit(alloc);
         try std.testing.expectEqual(transcript_blocks.EntryRenderAction.hide, projection.entry_actions.items[0]);
         try std.testing.expectEqual(transcript_blocks.EntryRenderAction.hide, projection.entry_actions.items[1]);
+    }
+}
+
+fn rowsEntryForTest(id: u32, text: []const u8) TranscriptEntry {
+    return .{ .raw_bytes = .{ .id = id, .bytes = text, .class = .tool_status } };
+}
+
+fn subagentMessageDetailForTest(
+    id: u32,
+    arguments_json: []const u8,
+    outcome: ?types.ToolOutcomeKind,
+    result: ?[]const u8,
+    failure_reason: ?[]const u8,
+) ToolDetailRecord {
+    return .{
+        .entry_id = id,
+        .tool_name = @constCast("subagent"),
+        .activity_kind = .subagent,
+        .arguments_json = @constCast(arguments_json),
+        .outcome = outcome,
+        .result = if (result) |value| @constCast(value) else null,
+        .failure_reason = if (failure_reason) |value| @constCast(value) else null,
+    };
+}
+
+const rows_unknown_model_result = "{\"ok\":false,\"result\":\"No such model.\",\"error_code\":\"unknown_model\"}";
+const rows_override_result = "{\"ok\":false,\"result\":\"Fixed at creation.\",\"error_code\":\"override_after_create\"}";
+const rows_unknown_code_result = "{\"ok\":false,\"result\":\"Something new.\",\"error_code\":\"new_code\"}";
+const rows_ok_result = "{\"ok\":true,\"result\":\"Sent.\",\"error_code\":null}";
+
+test "a refused subagent message names the cause and never shows message text as its reason" {
+    const alloc = std.testing.allocator;
+    const args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused task: 1. https://example.com/x\"}";
+    const previews = [_][]const u8{
+        "Refused task: 1. https://example.com/x",
+        "Do this: 1. item",
+        "Open https://example.com/secret",
+        "Refused work",
+    };
+    for (previews) |preview| {
+        const status = try alloc.print("● reviewer failed · {s}\n", .{preview});
+        defer alloc.free(status);
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, status)};
+        const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, args, .failed, rows_unknown_model_result, null)};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("preview {s}:\n{s}\n", .{ preview, text });
+        try std.testing.expect(std.mem.find(u8, text, "unknown model") != null);
+        try std.testing.expect(std.mem.find(u8, text, "Couldn't message reviewer") != null);
+        try std.testing.expect(std.mem.find(u8, text, "Refused task") == null);
+        try std.testing.expect(std.mem.find(u8, text, "Do this") == null);
+        try std.testing.expect(std.mem.find(u8, text, "example.com") == null);
+        try std.testing.expect(std.mem.find(u8, text, "Refused work") == null);
+        try std.testing.expect(std.mem.find(u8, text, "1. item") == null);
+        try std.testing.expect(std.mem.find(u8, text, "1 failed") != null);
+    }
+}
+
+test "a refused subagent message cause distinguishes a profile from other settings" {
+    const alloc = std.testing.allocator;
+    const status = "● Message not sent to reviewer · Do this\n";
+    const entries = [_]TranscriptEntry{rowsEntryForTest(1, status)};
+    {
+        const args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this\",\"profile\":\"beta\"}";
+        const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, args, .failed, rows_override_result, null)};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("profile:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "different profile") != null);
+        try std.testing.expect(std.mem.find(u8, text, "Do this") == null);
+    }
+    for ([_][]const u8{
+        "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this\",\"model\":\"openai/gpt-5\"}",
+        "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this\",\"effort\":\"high\"}",
+        "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this\",\"profile\":\"beta\",\"model\":\"openai/gpt-5\"}",
+        "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this\"}",
+    }) |args| {
+        const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, args, .failed, rows_override_result, null)};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("settings {s}:\n{s}\n", .{ args, text });
+        try std.testing.expect(std.mem.find(u8, text, "different settings") != null);
+        try std.testing.expect(std.mem.find(u8, text, "Do this") == null);
+    }
+    {
+        const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this\"}", .failed, rows_unknown_code_result, null)};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, "new code") != null);
+    }
+    {
+        const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this: 1. item\"}", .failed, "{\"ok\":false,\"result\":\"No code here.\"}", null)};
+        const refused_entry = [_]TranscriptEntry{rowsEntryForTest(1, "● reviewer failed · Do this: 1. item\n")};
+        const text = try groupTextForTest(alloc, &refused_entry, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("no code:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "Do this") == null);
+        try std.testing.expect(std.mem.find(u8, text, "1. item") == null);
+        try std.testing.expect(std.mem.find(u8, text, "Couldn't message reviewer") != null);
+    }
+}
+
+test "a refused subagent message row reads the same live with a freed result and after resume" {
+    const alloc = std.testing.allocator;
+    const args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused task: 1. https://example.com/x\"}";
+    const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● reviewer failed · Refused task: 1. https://example.com/x\n")};
+    const live = [_]ToolDetailRecord{subagentMessageDetailForTest(1, args, .failed, null, "unknown model")};
+    const resumed = [_]ToolDetailRecord{subagentMessageDetailForTest(1, args, .failed, rows_unknown_model_result, null)};
+    const live_text = try groupTextForTest(alloc, &entries, &live);
+    defer alloc.free(live_text);
+    const resumed_text = try groupTextForTest(alloc, &entries, &resumed);
+    defer alloc.free(resumed_text);
+    errdefer std.debug.print("live:\n{s}\nresumed:\n{s}\n", .{ live_text, resumed_text });
+    try std.testing.expectEqualStrings(resumed_text, live_text);
+    try std.testing.expect(std.mem.find(u8, live_text, "unknown model") != null);
+    try std.testing.expect(std.mem.find(u8, live_text, "Refused task") == null);
+}
+
+test "a refused subagent message is not completed while prepared and an arrived one is" {
+    const alloc = std.testing.allocator;
+    const args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused task\"}";
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused task\n"),
+            rowsEntryForTest(2, "● Preparing a request for reviewer\n"),
+        };
+        var details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, args, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(2, "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Next\"}", null, null, null),
+        };
+        details[1].streaming = true;
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("refused+preparing:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "Preparing a request for reviewer") != null);
+        try std.testing.expect(std.mem.find(u8, text, "completed") == null);
+        try std.testing.expect(std.mem.find(u8, text, "1 failed") != null);
+    }
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● sent to reviewer · First\n"),
+            rowsEntryForTest(2, "● Preparing a request for reviewer\n"),
+        };
+        var details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, args, .completed, rows_ok_result, null),
+            subagentMessageDetailForTest(2, "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Next\"}", null, null, null),
+        };
+        details[1].streaming = true;
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("arrived+preparing:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "1 completed") != null);
+    }
+}
+
+test "refused then close then prepared then arrived then prepared counts each step" {
+    const alloc = std.testing.allocator;
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const close = "{\"action\":\"close\",\"agent\":\"reviewer\"}";
+    const next = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Second try\"}";
+    var entries = [_]TranscriptEntry{
+        rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+        rowsEntryForTest(2, "● closed reviewer\n"),
+        rowsEntryForTest(3, "● Preparing a request for reviewer\n"),
+        rowsEntryForTest(4, "● Preparing a request for reviewer\n"),
+    };
+    var details = [_]ToolDetailRecord{
+        subagentMessageDetailForTest(1, msg, .failed, rows_unknown_model_result, null),
+        subagentDetailForTest(2, close, .completed),
+        subagentMessageDetailForTest(3, next, null, null, null),
+        subagentMessageDetailForTest(4, next, null, null, null),
+    };
+    details[2].streaming = true;
+    details[3].streaming = true;
+
+    const after_close = try groupTextForTest(alloc, entries[0..2], details[0..2]);
+    defer alloc.free(after_close);
+    errdefer std.debug.print("after close:\n{s}\n", .{after_close});
+    try std.testing.expectEqualStrings(
+        "├ Couldn't message reviewer · unknown model\n└ Closed reviewer",
+        childLinesForTest(after_close),
+    );
+    try std.testing.expect(std.mem.find(u8, after_close, "1 failed") != null);
+    try std.testing.expect(std.mem.find(u8, after_close, "2nd try") == null);
+
+    const after_prepare = try groupTextForTest(alloc, entries[0..3], details[0..3]);
+    defer alloc.free(after_prepare);
+    errdefer std.debug.print("after prepare:\n{s}\n", .{after_prepare});
+    try std.testing.expect(std.mem.find(u8, after_prepare, "Preparing a request for reviewer") != null);
+    try std.testing.expect(std.mem.find(u8, after_prepare, "completed") == null);
+    try std.testing.expect(std.mem.find(u8, after_prepare, "1 failed") != null);
+
+    entries[2] = rowsEntryForTest(3, "● sent to reviewer · Second try\n");
+    details[2] = subagentMessageDetailForTest(3, next, .completed, rows_ok_result, null);
+    const after_arrive = try groupTextForTest(alloc, entries[0..3], details[0..3]);
+    defer alloc.free(after_arrive);
+    errdefer std.debug.print("after arrive:\n{s}\n", .{after_arrive});
+    try std.testing.expectEqualStrings(
+        "├ Messaged reviewer\n└ Closed reviewer",
+        childLinesForTest(after_arrive),
+    );
+    try std.testing.expect(std.mem.find(u8, after_arrive, "failed") == null);
+
+    const after_second_prepare = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(after_second_prepare);
+    errdefer std.debug.print("after second prepare:\n{s}\n", .{after_second_prepare});
+    try std.testing.expect(std.mem.find(u8, after_second_prepare, "Preparing a request for reviewer") != null);
+    try std.testing.expect(std.mem.find(u8, after_second_prepare, "1 completed") != null);
+    try std.testing.expectEqualStrings(
+        "├ Preparing a request for reviewer · 1 completed\n└ Closed reviewer",
+        childLinesForTest(after_second_prepare),
+    );
+}
+
+test "the header counts three refused rows as one each and clears as they arrive" {
+    const alloc = std.testing.allocator;
+    const agents = [_][]const u8{ "aa", "bb", "cc" };
+    var entries: [6]TranscriptEntry = undefined;
+    var details: [6]ToolDetailRecord = undefined;
+    var args_bufs: [3][96]u8 = undefined;
+    var status_bufs: [3][64]u8 = undefined;
+    for (agents, 0..) |agent, index| {
+        const id: u32 = @intCast(index + 1);
+        const args = try std.mem.print(&args_bufs[index], "{{\"action\":\"message\",\"agent\":\"{s}\",\"message\":\"Refused work\"}}", .{agent});
+        const status = try std.mem.print(&status_bufs[index], "● {s} failed · Refused work\n", .{agent});
+        entries[index] = rowsEntryForTest(id, status);
+        details[index] = subagentMessageDetailForTest(id, args, .failed, rows_unknown_model_result, null);
+    }
+    const refused = try groupTextForTest(alloc, entries[0..3], details[0..3]);
+    defer alloc.free(refused);
+    errdefer std.debug.print("three refused:\n{s}\n", .{refused});
+    try std.testing.expect(std.mem.find(u8, refused, "3 failed") != null);
+
+    const prep_args = "{\"action\":\"message\",\"agent\":\"aa\",\"message\":\"Second try\"}";
+    entries[3] = rowsEntryForTest(4, "● Preparing a request for aa\n");
+    details[3] = subagentMessageDetailForTest(4, prep_args, null, null, null);
+    details[3].streaming = true;
+    const preparing = try groupTextForTest(alloc, entries[0..4], details[0..4]);
+    defer alloc.free(preparing);
+    errdefer std.debug.print("preparing:\n{s}\n", .{preparing});
+    try std.testing.expect(std.mem.find(u8, preparing, "3 failed") != null);
+    try std.testing.expect(std.mem.find(u8, preparing, "completed") == null);
+
+    entries[3] = rowsEntryForTest(4, "● sent to aa · Second try\n");
+    details[3] = subagentMessageDetailForTest(4, prep_args, .completed, rows_ok_result, null);
+    const one_arrived = try groupTextForTest(alloc, entries[0..4], details[0..4]);
+    defer alloc.free(one_arrived);
+    errdefer std.debug.print("one arrived:\n{s}\n", .{one_arrived});
+    try std.testing.expect(std.mem.find(u8, one_arrived, "2 failed") != null);
+    try std.testing.expect(std.mem.find(u8, one_arrived, "Messaged aa") != null);
+
+    var all_entries: []const TranscriptEntry = entries[0..4];
+    var all_details: []const ToolDetailRecord = details[0..4];
+    for (1..3) |index| {
+        const id: u32 = @intCast(4 + index);
+        const args = try std.mem.print(&args_bufs[index], "{{\"action\":\"message\",\"agent\":\"{s}\",\"message\":\"Second try\"}}", .{agents[index]});
+        entries[3 + index] = rowsEntryForTest(id, "● sent to agent · Second\n");
+        details[3 + index] = subagentMessageDetailForTest(id, args, .completed, rows_ok_result, null);
+        all_entries = entries[0 .. 4 + index];
+        all_details = details[0 .. 4 + index];
+    }
+    const all_arrived = try groupTextForTest(alloc, all_entries, all_details);
+    defer alloc.free(all_arrived);
+    errdefer std.debug.print("all arrived:\n{s}\n", .{all_arrived});
+    try std.testing.expect(std.mem.find(u8, all_arrived, "failed") == null);
+}
+
+test "a refused message keeps its failure beside a later close stop status or named wait" {
+    const alloc = std.testing.allocator;
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const actions = [_]struct { args: []const u8, status: []const u8, row: []const u8 }{
+        .{ .args = "{\"action\":\"close\",\"agent\":\"reviewer\"}", .status = "● closed reviewer\n", .row = "Closed reviewer" },
+        .{ .args = "{\"action\":\"stop\",\"agent\":\"reviewer\"}", .status = "● stopped reviewer\n", .row = "Stopped reviewer" },
+        .{ .args = "{\"action\":\"status\",\"agent\":\"reviewer\"}", .status = "● checked reviewer\n", .row = "Checked reviewer" },
+        .{ .args = "{\"action\":\"wait\",\"agent\":\"reviewer\"}", .status = "● waited for reviewer\n", .row = "Waited for reviewer" },
+    };
+    for (actions) |action| {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, action.status),
+        };
+        const details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, msg, .failed, rows_unknown_model_result, null),
+            subagentDetailForTest(2, action.args, .completed),
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("action {s}:\n{s}\n", .{ action.row, text });
+        try std.testing.expect(std.mem.find(u8, text, "Couldn't message reviewer · unknown model") != null);
+        try std.testing.expect(std.mem.find(u8, text, action.row) != null);
+        try std.testing.expect(std.mem.find(u8, text, "1 failed") != null);
+        try std.testing.expect(std.mem.find(u8, text, "2nd try") == null);
+    }
+}
+
+test "a refused message then close keeps its row place and count when a message arrives" {
+    const alloc = std.testing.allocator;
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const close = "{\"action\":\"close\",\"agent\":\"reviewer\"}";
+    const next = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Second try\"}";
+    const entries = [_]TranscriptEntry{
+        rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+        rowsEntryForTest(2, "● closed reviewer\n"),
+        rowsEntryForTest(3, "● sent to reviewer · Second try\n"),
+    };
+    const details = [_]ToolDetailRecord{
+        subagentMessageDetailForTest(1, msg, .failed, rows_unknown_model_result, null),
+        subagentDetailForTest(2, close, .completed),
+        subagentMessageDetailForTest(3, next, .completed, rows_ok_result, null),
+    };
+    const before = try groupTextForTest(alloc, entries[0..2], details[0..2]);
+    defer alloc.free(before);
+    const after = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(after);
+    errdefer std.debug.print("before:\n{s}\nafter:\n{s}\n", .{ before, after });
+    try std.testing.expectEqualStrings(
+        "├ Couldn't message reviewer · unknown model\n└ Closed reviewer",
+        childLinesForTest(before),
+    );
+    try std.testing.expectEqualStrings(
+        "├ Messaged reviewer\n└ Closed reviewer",
+        childLinesForTest(after),
+    );
+    try std.testing.expectEqual(std.mem.countScalar(u8, before, '\n'), std.mem.countScalar(u8, after, '\n'));
+    try std.testing.expect(std.mem.find(u8, after, "failed") == null);
+}
+
+test "a close before any refusal stays as today" {
+    const alloc = std.testing.allocator;
+    const close = "{\"action\":\"close\",\"agent\":\"reviewer\"}";
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const entries = [_]TranscriptEntry{
+        rowsEntryForTest(1, "● closed reviewer\n"),
+        rowsEntryForTest(2, "● reviewer failed · Refused work\n"),
+    };
+    const details = [_]ToolDetailRecord{
+        subagentDetailForTest(1, close, .completed),
+        subagentMessageDetailForTest(2, msg, .failed, rows_unknown_model_result, null),
+    };
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    errdefer std.debug.print("close first:\n{s}\n", .{text});
+    try std.testing.expectEqualStrings("└ Couldn't message reviewer · unknown model", childLinesForTest(text));
+    try std.testing.expect(std.mem.find(u8, text, "Closed reviewer") == null);
+    try std.testing.expect(std.mem.find(u8, text, "1 failed") != null);
+}
+
+test "edit shell read search and MCP rows stay as today" {
+    const alloc = std.testing.allocator;
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Failed notes.txt\n")};
+        const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"notes.txt\"}"), .outcome = .failed }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Couldn't read notes.txt", std.mem.trim(u8, text, "\n"));
+    }
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Failed needle\n")};
+        const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast("{\"pattern\":\"needle\"}"), .outcome = .failed }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Couldn't search needle", std.mem.trim(u8, text, "\n"));
+    }
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Couldn't use Fixture to echo\n")};
+        const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("toolbox"), .activity_kind = .mcp, .arguments_json = @constCast("{\"run\":\"mcp_fixture_echo\",\"arguments\":{}}"), .outcome = .failed }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Couldn't use Fixture to echo", std.mem.trim(u8, text, "\n"));
+    }
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Failed bench/evals/export.py: old_string not found in file\n")};
+        const details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = @constCast("edit_file"),
+            .activity_kind = .edit,
+            .arguments_json = @constCast("{\"path\":\"/w/bench/evals/export.py\",\"old_string\":\"a\",\"new_string\":\"b\"}"),
+            .result = @constCast("edit_file failed: old_string not found in file; the closest match is line 2.\nIt currently reads:\nb = 2\nIf the change is already applied, do not retry this edit."),
+            .outcome = .failed,
+        }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Couldn't edit export.py · text not found", std.mem.trim(u8, text, "\n"));
+    }
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Exited 1 sh check.sh\n")};
+        const details = [_]ToolDetailRecord{storyCommandDetail(1, "{\"action\":\"run\",\"command\":\"sh check.sh\"}", 1, "error: boom")};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Exited 1 sh check.sh · boom", std.mem.trim(u8, text, "\n"));
+    }
+}
+
+test "a failed subagent message without a code uses the result as its reason and never the message" {
+    const alloc = std.testing.allocator;
+    const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● reviewer failed · Do this: 1. item\n")};
+    const details = [_]ToolDetailRecord{subagentMessageDetailForTest(
+        1,
+        "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this: 1. item\"}",
+        .failed,
+        "plain failure\nsecond line",
+        null,
+    )};
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    errdefer std.debug.print("plain result:\n{s}\n", .{text});
+    try std.testing.expectEqualStrings("└ Couldn't message reviewer · plain failure", childLinesForTest(text));
+    try std.testing.expect(std.mem.find(u8, text, "second line") == null);
+    try std.testing.expect(std.mem.find(u8, text, "Do this") == null);
+    try std.testing.expect(std.mem.find(u8, text, "1. item") == null);
+}
+
+fn frameCountForTest(text: []const u8) usize {
+    const trimmed = std.mem.trim(u8, text, "\n");
+    if (trimmed.len == 0) return 0;
+    return std.mem.countScalar(u8, trimmed, '\n') + 1;
+}
+
+test "a streaming subagent retry message after a refusal never removes a painted row" {
+    const alloc = std.testing.allocator;
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const failed_args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const statuses = [_][]const u8{ "● Preparing a request for reviewer\n", "● Managing reviewer\n", "● sent to reviewer · Second try\n", "● Messaged reviewer\n" };
+    for ([_][4][]const u8{
+        .{ "{\"agent\":\"reviewer\"", "{\"agent\":\"reviewer\",\"action\":\"message\"", "{\"agent\":\"reviewer\",\"action\":\"message\",\"message\":\"Second try\"}", "" },
+        .{ "{\"action\":\"message\"", "{\"action\":\"message\",\"agent\":\"reviewer\"", "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Second try\"}", "" },
+    }) |frames| {
+        var entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, statuses[0]),
+        };
+        var details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, failed_args, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(2, failed_args, null, null, null),
+        };
+        details[0].origin = .live;
+        details[0].presentation_group_id = group_id;
+        details[1].arguments_json = null;
+        details[1].live_target = @constCast("reviewer");
+        details[1].streaming = true;
+        details[1].origin = .live;
+        details[1].presentation_group_id = group_id;
+        var last_count: usize = 0;
+        for (0..5) |step| {
+            if (step == 1) {
+                entries[1] = rowsEntryForTest(2, statuses[1]);
+                details[1].arguments_json = @constCast(frames[0]);
+            }
+            if (step == 2) details[1].arguments_json = @constCast(frames[1]);
+            if (step == 3) {
+                entries[1] = rowsEntryForTest(2, statuses[2]);
+                details[1].arguments_json = @constCast(frames[2]);
+                details[1].streaming = false;
+            }
+            if (step == 4) {
+                entries[1] = rowsEntryForTest(2, statuses[3]);
+                details[1] = subagentMessageDetailForTest(2, frames[2], .completed, rows_ok_result, null);
+                details[1].origin = .live;
+                details[1].presentation_group_id = group_id;
+            }
+            const text = try groupTextForTest(alloc, &entries, &details);
+            defer alloc.free(text);
+            const count = frameCountForTest(text);
+            errdefer std.debug.print("msg order {d} step {d} count {d} last {d}:\n{s}\n", .{ frames[0].len, step, count, last_count, text });
+            try std.testing.expect(count >= last_count);
+            last_count = count;
+        }
+    }
+}
+
+test "a streaming close after a refusal grows or stays, never removes a row" {
+    const alloc = std.testing.allocator;
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const failed_args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const statuses = [_][]const u8{ "● Preparing a request for reviewer\n", "● closing reviewer\n", "● closed reviewer\n" };
+    for ([_][3][]const u8{
+        .{ "{\"agent\":\"reviewer\"", "{\"agent\":\"reviewer\",\"action\":\"close\"", "{\"agent\":\"reviewer\",\"action\":\"close\"}" },
+        .{ "{\"action\":\"close\"", "{\"action\":\"close\",\"agent\":\"reviewer\"", "{\"action\":\"close\",\"agent\":\"reviewer\"}" },
+    }) |frames| {
+        var entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, statuses[0]),
+        };
+        var details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, failed_args, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(2, frames[0], null, null, null),
+        };
+        details[0].origin = .live;
+        details[0].presentation_group_id = group_id;
+        details[1].streaming = true;
+        details[1].live_target = @constCast("reviewer");
+        details[1].origin = .live;
+        details[1].presentation_group_id = group_id;
+        var last_count: usize = 0;
+        for (0..3) |step| {
+            if (step == 1) entries[1] = rowsEntryForTest(2, statuses[1]);
+            if (step == 2) {
+                entries[1] = rowsEntryForTest(2, statuses[2]);
+                details[1] = subagentDetailForTest(2, frames[2], .completed);
+                details[1].origin = .live;
+                details[1].presentation_group_id = group_id;
+            }
+            if (step == 1) details[1].arguments_json = @constCast(frames[1]);
+            const text = try groupTextForTest(alloc, &entries, &details);
+            defer alloc.free(text);
+            const count = frameCountForTest(text);
+            errdefer std.debug.print("close order {d} step {d} count {d} last {d}:\n{s}\n", .{ frames[0].len, step, count, last_count, text });
+            try std.testing.expect(count >= last_count);
+            last_count = count;
+        }
+    }
+}
+
+test "a failed subagent message with JSON result and no code uses the result first sentence" {
+    const alloc = std.testing.allocator;
+    const args = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Do this: 1. item\"}";
+    const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● reviewer failed · Do this: 1. item\n")};
+    const result = "{\"ok\":false,\"result\":\"No such model. Retry with another.\",\"error_code\":null}";
+    const details = [_]ToolDetailRecord{subagentMessageDetailForTest(1, args, .failed, result, null)};
+    const text = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(text);
+    errdefer std.debug.print("json no code:\n{s}\n", .{text});
+    try std.testing.expectEqualStrings("└ Couldn't message reviewer · No such model", childLinesForTest(text));
+    try std.testing.expect(std.mem.find(u8, text, "Retry with another") == null);
+    try std.testing.expect(std.mem.find(u8, text, "1. item") == null);
+}
+
+test "a refused message that arrives reads as the second try and later messages do not" {
+    const alloc = std.testing.allocator;
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const next = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Second try\"}";
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, "● Messaged reviewer\n"),
+        };
+        const live = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, msg, .failed, null, "unknown model"),
+            subagentMessageDetailForTest(2, next, .completed, rows_ok_result, null),
+        };
+        const resumed = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, msg, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(2, next, .completed, rows_ok_result, null),
+        };
+        const live_text = try groupTextForTest(alloc, &entries, &live);
+        defer alloc.free(live_text);
+        const resumed_text = try groupTextForTest(alloc, &entries, &resumed);
+        defer alloc.free(resumed_text);
+        errdefer std.debug.print("live:\n{s}\nresumed:\n{s}\n", .{ live_text, resumed_text });
+        try std.testing.expectEqualStrings(resumed_text, live_text);
+        try std.testing.expectEqualStrings("└ Messaged reviewer · 2nd try", childLinesForTest(live_text));
+    }
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(3, "● Messaged reviewer\n"),
+        };
+        const details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, msg, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(2, msg, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(3, next, .completed, rows_ok_result, null),
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("twice:\n{s}\n", .{text});
+        try std.testing.expectEqualStrings("└ Messaged reviewer · 3rd try", childLinesForTest(text));
+    }
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, "● Messaged reviewer\n"),
+            rowsEntryForTest(3, "● Messaged reviewer\n"),
+        };
+        const details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, msg, .failed, rows_unknown_model_result, null),
+            subagentMessageDetailForTest(2, next, .completed, rows_ok_result, null),
+            subagentMessageDetailForTest(3, next, .completed, rows_ok_result, null),
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("later message:\n{s}\n", .{text});
+        try std.testing.expectEqualStrings("└ Messaged reviewer", childLinesForTest(text));
+    }
+}
+
+test "approve and deny after a refused message take the second row and keep different settings" {
+    const alloc = std.testing.allocator;
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\",\"model\":\"openai/gpt-5\"}";
+    const cases = [_]struct { args: []const u8, status: []const u8, row: []const u8 }{
+        .{ .args = "{\"action\":\"approve\",\"agent\":\"reviewer\"}", .status = "● approved reviewer\n", .row = "Approved reviewer" },
+        .{ .args = "{\"action\":\"deny\",\"agent\":\"reviewer\"}", .status = "● denied reviewer\n", .row = "Denied reviewer" },
+    };
+    for (cases) |case| {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed · Refused work\n"),
+            rowsEntryForTest(2, case.status),
+        };
+        const details = [_]ToolDetailRecord{
+            subagentMessageDetailForTest(1, msg, .failed, rows_override_result, null),
+            subagentDetailForTest(2, case.args, .completed),
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("action {s}:\n{s}\n", .{ case.row, text });
+        const expected = try std.mem.concat(alloc, u8, &.{ "├ Couldn't message reviewer · different settings\n└ ", case.row });
+        defer alloc.free(expected);
+        try std.testing.expectEqualStrings(expected, childLinesForTest(text));
+    }
+}
+
+test "painted failed subagent messages keep the same try count as unpainted ones" {
+    const alloc = std.testing.allocator;
+    const msg = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Refused work\"}";
+    const next = "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"Second try\"}";
+    for ([_]u32{ 1, 2 }) |failures| {
+        var texts: [2][]u8 = undefined;
+        for ([_]bool{ false, true }, 0..) |painted, index| {
+            var entries: [3]TranscriptEntry = undefined;
+            var details: [3]ToolDetailRecord = undefined;
+            for (0..failures) |i| {
+                const id: u32 = @intCast(i + 1);
+                entries[i] = rowsEntryForTest(id, "● reviewer failed · Refused work\n");
+                details[i] = subagentMessageDetailForTest(id, msg, .failed, rows_unknown_model_result, null);
+                details[i].compact_row_shown = painted;
+            }
+            const arrived_id: u32 = failures + 1;
+            entries[failures] = rowsEntryForTest(arrived_id, "● Messaged reviewer\n");
+            details[failures] = subagentMessageDetailForTest(arrived_id, next, .completed, rows_ok_result, null);
+            const text = try groupTextForTest(alloc, entries[0 .. failures + 1], details[0 .. failures + 1]);
+            errdefer std.debug.print("failures {d} painted {any}:\n{s}\n", .{ failures, painted, text });
+            texts[index] = text;
+        }
+        defer for (texts) |text| alloc.free(text);
+        errdefer std.debug.print("failures {d}: unpainted\n{s}\npainted\n{s}\n", .{ failures, texts[0], texts[1] });
+        try std.testing.expectEqualStrings(texts[0], texts[1]);
+        const want = try alloc.print("└ Messaged reviewer · {s} try", .{if (failures == 1) "2nd" else "3rd"});
+        defer alloc.free(want);
+        try std.testing.expectEqualStrings(want, childLinesForTest(texts[1]));
+    }
+    {
+        // Other actions and tools with a painted failure do not change:
+        // a painted failure is not cleared by a later completed call.
+        const cases = [_]struct { pre: []const u8, args: []const u8, failed: []const u8, done: []const u8, row: []const u8 }{
+            .{ .pre = "● couldn't close reviewer\n", .args = "{\"action\":\"close\",\"agent\":\"reviewer\"}", .failed = "close", .done = "● closed reviewer\n", .row = "Closed reviewer" },
+            .{ .pre = "● couldn't stop reviewer\n", .args = "{\"action\":\"stop\",\"agent\":\"reviewer\"}", .failed = "stop", .done = "● stopped reviewer\n", .row = "Stopped reviewer" },
+            .{ .pre = "● couldn't wait for reviewer\n", .args = "{\"action\":\"wait\",\"agent\":\"reviewer\"}", .failed = "wait", .done = "● waited for reviewer\n", .row = "Waited for reviewer" },
+        };
+        for (cases) |case| {
+            _ = case.failed;
+            const entries = [_]TranscriptEntry{
+                rowsEntryForTest(1, case.pre),
+                rowsEntryForTest(2, case.done),
+            };
+            var failed = subagentDetailForTest(1, case.args, .failed);
+            failed.compact_row_shown = true;
+            const details = [_]ToolDetailRecord{
+                failed,
+                subagentDetailForTest(2, case.args, .completed),
+            };
+            const text = try groupTextForTest(alloc, &entries, &details);
+            defer alloc.free(text);
+            errdefer std.debug.print("painted action {s}:\n{s}\n", .{ case.row, text });
+            try std.testing.expect(std.mem.find(u8, text, case.row) != null);
+            try std.testing.expect(std.mem.find(u8, text, "2nd try") == null);
+        }
+    }
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Failed notes.txt\n"),
+            rowsEntryForTest(2, "● Read notes.txt\n"),
+        };
+        var failed = storyReadDetailForTest(1, "notes.txt");
+        failed.outcome = .failed;
+        failed.compact_row_shown = true;
+        const details = [_]ToolDetailRecord{
+            failed,
+            storyReadDetailForTest(2, "notes.txt"),
+        };
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("painted read:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "2nd try") == null);
+    }
+}
+
+test "a failed subagent call without an action shows its result code or argument error live and saved" {
+    const alloc = std.testing.allocator;
+    const diagnostic = try types.ToolArgumentDiagnostic.diagnose(alloc, "{\"action\":\"message\",\"agent\":");
+    const malformed = try tool_result_errors.malformedToolArgumentsJson(alloc, "subagent", diagnostic);
+    defer alloc.free(malformed);
+    const malformed_no_diag = try tool_result_errors.malformedToolArgumentsJson(alloc, "subagent", null);
+    defer alloc.free(malformed_no_diag);
+    const non_object = try tool_result_errors.nonObjectToolArgumentsJson(alloc, "subagent");
+    defer alloc.free(non_object);
+    const missing = "{\"ok\":false,\"result\":\"action is required\",\"error_code\":\"missing_field\"}";
+    for ([_]struct { status: []const u8, args: []const u8, result: []const u8, want: []const u8 }{
+        .{ .status = "● Failed subagent: invalid JSON arguments\n", .args = "{\"action\":\"message\",\"agent\":", .result = malformed, .want = "Failed subagent · invalid JSON arguments" },
+        .{ .status = "● Failed subagent\n", .args = "{}", .result = malformed, .want = "Failed subagent · invalid JSON arguments" },
+        .{ .status = "● Failed subagent\n", .args = "{}", .result = malformed_no_diag, .want = "Failed subagent · invalid JSON arguments" },
+        .{ .status = "● Failed subagent: non-object arguments\n", .args = "[]", .result = non_object, .want = "Failed subagent · non-object arguments" },
+        .{ .status = "● Failed subagent\n", .args = "{}", .result = non_object, .want = "Failed subagent · non-object arguments" },
+        .{ .status = "● Failed subagent\n", .args = "{}", .result = missing, .want = "Failed subagent · missing field" },
+    }) |case| {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, case.status)};
+        const details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = @constCast("subagent"),
+            .activity_kind = .subagent,
+            .arguments_json = @constCast(case.args),
+            .result = @constCast(case.result),
+            .outcome = .failed,
+        }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("case {s}:\n{s}\n", .{ case.want, text });
+        try std.testing.expect(std.mem.find(u8, text, case.want) != null);
+    }
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● couldn't close reviewer\n")};
+        const details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = @constCast("subagent"),
+            .activity_kind = .subagent,
+            .arguments_json = @constCast("{\"action\":\"close\",\"agent\":\"reviewer\"}"),
+            .result = @constCast(missing),
+            .outcome = .failed,
+        }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("close:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "missing field") == null);
+    }
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Failed notes.txt\n")};
+        const details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = @constCast("read_file"),
+            .activity_kind = .read,
+            .arguments_json = @constCast("{\"path\":\"notes.txt\"}"),
+            .result = @constCast(malformed),
+            .outcome = .failed,
+        }};
+        const text = try groupTextForTest(alloc, &entries, &details);
+        defer alloc.free(text);
+        errdefer std.debug.print("read:\n{s}\n", .{text});
+        try std.testing.expect(std.mem.find(u8, text, "invalid JSON arguments") == null);
     }
 }

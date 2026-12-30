@@ -12,13 +12,21 @@ import {
   unsignedFunctionCallResponse,
 } from "./gemini-review-fake";
 import { TmuxSession, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { paddedPng, solidPng } from "./fixtures/image-encoding";
 import { makePrivateCa } from "./fixtures/private-ca";
 import { waitForNewTraceReport } from "./trace-report";
 
 const TIMEOUT = 30_000;
 const MODEL = "gemini-4-hydrogen";
 /** The model fx picks on the Google route when none is saved or named. */
-const DEFAULT_MODEL = "gemini-4-hydrogen";
+const DEFAULT_MODEL = "gemini-helium";
+const HELIUM_LIST = {
+  models: ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-helium", "gemini-4-carbon", "gemini-4-neon"].map((id) => ({
+    name: `models/${id}`, supportedGenerationMethods: ["generateContent"], thinking: true,
+  })),
+};
+/** Google's answer for a model an account cannot use. */
+const MODEL_NOT_FOUND = { error: { code: "model_not_found", message: "The specified model was not found." } };
 const TITLE_MODEL = "gemini-3.5-flash-lite";
 const TEST_API_KEY = "AIza-fake-gemini-key-for-e2e-tests";
 
@@ -340,7 +348,7 @@ describe("Google provider (Gemini API key)", () => {
   });
 
   test("Google diagnostics confirm a key with a live list", async () => {
-    const f = createGeminiFixture(() => textTurnResponse("unexpected"));
+    const f = createGeminiFixture(() => textTurnResponse("unexpected"), { modelList: HELIUM_LIST });
     const result = await runFx(["doctor", "auth"], { cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, timeoutMs: TIMEOUT });
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("Google accepted the credential");
@@ -388,7 +396,7 @@ describe("Google provider (Gemini API key)", () => {
     );
     expect(models.code).toBe(0);
     // Google lists Hydrogen first; fx shows Neon, Carbon, Hydrogen, then the rest in Google's order.
-    expect(JSON.parse(models.stdout).ids).toEqual(["gemini-4-hydrogen", "gemini-4-neon", "gemini-4-carbon", "gemini-3.8-flash"]);
+    expect(JSON.parse(models.stdout).ids).toEqual(["gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.8-flash"]);
 
     const ask = await runFx(
       ["ask", "--provider", "google", "--model", "gemini-3.8-flash", "--no-save", "Say hello"],
@@ -477,6 +485,714 @@ describe("Google provider (Gemini API key)", () => {
     expect(user.content[0].text.endsWith("whats this ?")).toBe(true);
     expect(user.content).toContainEqual({ type: "image", mime_type: "image/png", data: png.toString("base64") });
   }, TIMEOUT);
+
+  describe("images from a tool", () => {
+    const LOGO = readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png"));
+    const GIF = Buffer.from("R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7", "base64");
+    const imagePart = (bytes: Buffer) => ({ type: "image", mime_type: "image/png", data: bytes.toString("base64") });
+    const reads = (...paths: string[]) => sseResponse([
+      ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_reads", status: "in_progress", object: "interaction", model: MODEL } }],
+      ["step.start", { event_type: "step.start", index: 0, step: { type: "thought", signature: "sig-reads" } }],
+      ["step.stop", { event_type: "step.stop", index: 0 }],
+      ...paths.flatMap((path, at): SseEvent[] => [
+        ["step.start", { event_type: "step.start", index: at + 1, step: { type: "function_call", id: `read_${at}`, name: "read_file", arguments: { path } } }],
+        ["step.stop", { event_type: "step.stop", index: at + 1 }],
+      ]),
+      ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_reads", status: "requires_action", usage: { total_input_tokens: 20, total_output_tokens: 5 } } }],
+      ["done", "[DONE]"],
+    ]);
+    const pick = <T,>(values: readonly T[], random: (below: number) => number): T => values[random(values.length)]!;
+    const results = (request: RecordedRequest | undefined) => request!.body.input.filter((step: any) => step.type === "function_result");
+    const ask = (f: ReturnType<typeof createGeminiFixture>, args: string[]) =>
+      runFx(["ask", "--provider", "google", "--model", MODEL, "--permission-mode", "full-access", ...args], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+
+    test("reach the model in the next step, and again after a resume", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0 ? reads("one.png", "two.png") : textTurnResponse(`SEEN_${index}`));
+      const other = Buffer.concat([LOGO, Buffer.from([0])]);
+      writeFileSync(join(f.workspace, "one.png"), LOGO);
+      writeFileSync(join(f.workspace, "two.png"), other);
+      const first = await ask(f, ["--json", "What is in the images?"]);
+      if (first.code !== 0) throw new Error(first.stdout + first.stderr);
+      const live = results(f.requests[1]);
+      expect(live.map((step: any) => step.call_id)).toEqual(["read_0", "read_1"]);
+      expect(live.map((step: any) => step.result.slice(1))).toEqual([[imagePart(LOGO)], [imagePart(other)]]);
+      for (const step of live) expect(step.result[0]).toEqual({ type: "text", text: expect.stringContaining("image attached (image/png") });
+
+      const resumed = await ask(f, ["--json", "--resume", JSON.parse(first.stdout).session_id, "And the colors?"]);
+      if (resumed.code !== 0) throw new Error(resumed.stdout + resumed.stderr);
+      const again = results(f.requests[2]);
+      expect(again.map((step: any) => step.result.slice(1))).toEqual(live.map((step: any) => step.result.slice(1)));
+      for (const step of again) expect(step.result[0].text).toContain("image attached (image/png");
+    }, TIMEOUT);
+
+    test("of a type Google does not take in a tool result stay out, and the note says so", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0 ? reads("anim.gif") : textTurnResponse("GIF_NOTED"));
+      writeFileSync(join(f.workspace, "anim.gif"), GIF);
+      const result = await ask(f, ["--no-save", "What is in the GIF?"]);
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(f.requests[1]!.rawBody).not.toContain('"type":"image"');
+      expect(results(f.requests[1])[0].result.content).toStartWith(
+        "[Image not sent: this provider takes no image/gif from a tool.",
+      );
+    }, TIMEOUT);
+
+    test("get the limits of attached images: 21 wide and 101 small ones all reach the model", async () => {
+      for (const { count, base } of [{ count: 21, base: solidPng(3420, 2224) }, { count: 101, base: solidPng(64, 64) }]) {
+        const names = Array.from({ length: count }, (_, index) => `image-${index}.png`);
+        const f = createGeminiFixture((_request, index) => index === 0 ? reads(...names) : textTurnResponse("ALL_SEEN"));
+        names.forEach((name, index) => writeFileSync(join(f.workspace, name), paddedPng(base, index + 1)));
+        const result = await ask(f, ["--no-save", "Count the images."]);
+        if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+        const sent = results(f.requests.at(-1)).map((step: any) => step.result.slice?.(1) ?? []);
+        expect(sent).toEqual(names.map((name) => [imagePart(readFileSync(join(f.workspace, name)))]));
+        expect(f.requests.at(-1)!.rawBody).not.toContain("not sent");
+      }
+    }, TIMEOUT * 2);
+
+    test("that Google refuses leave the next try, and the turn goes on", async () => {
+      const f = createGeminiFixture((request, index) => {
+        if (index === 0) return reads("one.png");
+        if (request.rawBody.includes('"type":"image"')) {
+          return Response.json({ error: { code: "invalid_request", message: "Unable to process input image." } }, { status: 400 });
+        }
+        return textTurnResponse("WENT_ON");
+      });
+      writeFileSync(join(f.workspace, "one.png"), LOGO);
+      const result = await ask(f, ["--no-save", "What is in the image?"]);
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("WENT_ON");
+      expect(f.requests.map((request) => request.rawBody.includes('"type":"image"'))).toEqual([false, true, false]);
+      expect(results(f.requests[2])[0].result.content).toContain("[1 image from this result not sent: the provider refused a request that carried it.]");
+    }, TIMEOUT);
+
+    test("keep a request under Google's 20 MB, oldest images first", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0 ? reads("0.png", "1.png", "2.png", "3.png", "4.png", "5.png") : textTurnResponse("FITS"));
+      // A PNG may carry any ancillary chunk, so 3.6 MB of one makes a valid small picture large.
+      const big = (fill: number) => {
+        const body = Buffer.concat([Buffer.from("teSt"), Buffer.alloc(3_600_000, fill)]);
+        const length = Buffer.alloc(4);
+        length.writeUInt32BE(body.length - 4);
+        const crc = Buffer.alloc(4);
+        crc.writeUInt32BE(Bun.hash.crc32(body));
+        return Buffer.concat([LOGO.subarray(0, 33), length, body, crc, LOGO.subarray(33)]);
+      };
+      for (let at = 0; at < 6; at += 1) writeFileSync(join(f.workspace, `${at}.png`), big(65 + at));
+      const result = await ask(f, ["--no-save", "Compare the images."]);
+      if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+      expect(f.requests).toHaveLength(2);
+      expect(Buffer.byteLength(f.requests[1]!.rawBody)).toBeLessThan(20_000_000);
+      const sent = results(f.requests[1]).map((step: any) => Array.isArray(step.result));
+      expect(sent.at(-1)).toBe(true);
+      expect(sent[0]).toBe(false);
+      expect(sent).toEqual([...sent].sort());
+      expect(results(f.requests[1])[0].result.content).toContain("size limit");
+    }, TIMEOUT);
+
+    test("of random files never crash fx, and only whole images of a type Google takes are sent", async () => {
+      const seed = 7501;
+      const one = async (run: number) => {
+        // mulberry32, so a failing run repeats from its number.
+        let state = seed + run * 7919;
+        const random = (below: number) => {
+          state = (state + 0x6d2b79f5) | 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) % below;
+        };
+        const files = Array.from({ length: 1 + random(4) }, (_, at) => {
+          const kind = random(4);
+          const base = kind === 1 ? GIF : LOGO;
+          // Bytes after the image's end make each file its own.
+          const whole = Buffer.concat([base, Buffer.from([run, at, random(256)])]);
+          if (kind === 2) return { name: `cut-${at}.png`, bytes: whole.subarray(0, random(base.length)), whole: false };
+          if (kind === 3) return { name: `noise-${at}.png`, bytes: Buffer.from(Array.from({ length: random(4000) }, () => random(256))), whole: false };
+          return { name: `image-${at}.${pick(["png", "gif", "jpg", "txt"], random)}`, bytes: whole, whole: kind === 0 };
+        });
+        const refuse = random(4) === 0;
+        const f = createGeminiFixture((request, index) => {
+          if (index === 0) return reads(...files.map((file) => file.name));
+          if (refuse && request.rawBody.includes('"type":"image"')) return Response.json({ error: { code: "invalid_request", message: "Unable to process input image." } }, { status: 400 });
+          return textTurnResponse("LOOKED");
+        });
+        for (const file of files) writeFileSync(join(f.workspace, file.name), file.bytes);
+        const result = await ask(f, ["What is in the files?"]);
+        const steps = results(f.requests[1]);
+        const parts = steps.map((step: any) => Array.isArray(step.result) ? step.result.filter((part: any) => part.type === "image") : []);
+        return {
+          number: run,
+          code: result.code,
+          answered: result.stdout.includes("LOOKED"),
+          crashed: /panic|Segmentation/.test(result.stdout + result.stderr),
+          leaked: (result.stdout + result.stderr).includes(TEST_API_KEY),
+          order: steps.map((step: any) => step.call_id),
+          types: parts.flat().every((part: any) => ["image/png", "image/jpeg", "image/webp"].includes(part.mime_type)),
+          // A whole PNG arrives byte for byte, whatever its name says.
+          sent: files.map((file, at) => !file.whole || parts[at]?.length === 1 && parts[at][0].data === file.bytes.toString("base64")),
+          // After a refusal that names an image, no later request has one.
+          last: !refuse || !f.requests.at(-1)!.rawBody.includes('"type":"image"'),
+          expected: files.map((_, at) => `read_${at}`),
+        };
+      };
+      for (let run = 0; run < 60; run += 3) {
+        for (const { expected, ...outcome } of await Promise.all([one(run), one(run + 1), one(run + 2)])) {
+          expect(outcome).toEqual({
+            number: outcome.number, code: 0, answered: true, crashed: false, leaked: false, order: expected, types: true, sent: expected.map(() => true), last: true,
+          });
+        }
+      }
+    }, TIMEOUT * 2);
+
+    test.skipIf(!tmuxAvailable())("reach a subagent's model too", async () => {
+      const child: RecordedRequest[] = [];
+      let main = 0;
+      const f = createGeminiFixture((request) => {
+        if (request.rawBody.includes("You are the subagent") && request.rawBody.includes("viewer")) {
+          child.push(request);
+          return child.length === 1 ? reads("one.png") : textTurnResponse("CHILD_SAW_IT");
+        }
+        main += 1;
+        if (main > 1) return textTurnResponse(`MAIN_${main}`);
+        return functionCallReply({
+          model: MODEL, id: "int_spawn", callId: "call_viewer", name: "subagent", signature: "sig-spawn",
+          args: { request: { action: "message", agent: "viewer", message: "Look at one.png" } },
+        });
+      });
+      writeFileSync(join(f.workspace, "one.png"), LOGO);
+      const session = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN), cwd: f.workspace, width: 120, height: 40,
+        env: { ...f.env, FX_PROVIDER: "google", FX_MODEL: MODEL, FX_PERMISSION_MODE: "full-access" },
+      });
+      try {
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("Ask a subagent about one.png.");
+        await session.waitForText("MAIN_3", TIMEOUT);
+        expect(results(child[1])[0].result.at(-1)).toEqual(imagePart(LOGO));
+      } finally {
+        await session.kill();
+      }
+    }, TIMEOUT);
+  });
+
+  describe("a model that is not made for chat", () => {
+    const IMAGE_MODEL = "gemini-3.1-flash-image";
+    const onlyImage = (bytes: number, text?: string) => sseResponse([
+      ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_image", status: "in_progress", object: "interaction", model: IMAGE_MODEL } }],
+      ["step.start", { event_type: "step.start", index: 0, step: { type: "model_output" } }],
+      ["step.delta", { event_type: "step.delta", index: 0, delta: { type: "image", mime_type: "image/png", data: Buffer.alloc(bytes, 7).toString("base64") } }],
+      ...(text ? [["step.delta", { event_type: "step.delta", index: 0, delta: { type: "text", text } }] as SseEvent] : []),
+      ["step.stop", { event_type: "step.stop", index: 0 }],
+      ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_image", status: "completed", usage: { total_input_tokens: 12, total_output_tokens: 1290 } } }],
+      ["done", "[DONE]"],
+    ]);
+    const ask = (f: ReturnType<typeof createGeminiFixture>) =>
+      runFx(["ask", "--json", "--provider", "google", "--model", IMAGE_MODEL, "--no-save", "Draw a cat"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+
+    test("and answers with only an image ends the turn on a clear error after one request", async () => {
+      // A real image is larger than any text event; 3 MB is a common size.
+      for (const bytes of [64, 3_000_000]) {
+        const f = createGeminiFixture(() => onlyImage(bytes));
+        const result = await ask(f);
+        expect(f.requests).toHaveLength(1);
+        expect(result.code).toBe(1);
+        const shown = result.stdout + result.stderr;
+        expect(shown).toContain(`${IMAGE_MODEL} answered with only an image or other media, which fx cannot show. Choose a chat model.`);
+        expect(shown).not.toContain("Done.");
+        expect(JSON.parse(result.stdout).usage).toMatchObject({ input_tokens: 12, output_tokens: 1290 });
+      }
+    }, TIMEOUT);
+
+    test("and answers with only an image leaves no part of the image in the saved chat or the next request", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0 ? onlyImage(3_000_000) : textTurnResponse("NEXT_OK"));
+      const opts = { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT };
+      const drawn = await runFx(["ask", "--json", "--provider", "google", "--model", IMAGE_MODEL, "Draw a cat"], opts);
+      const session = JSON.parse(drawn.stdout).session_id;
+      const next = await runFx(["ask", "--provider", "google", "--model", MODEL, "--resume", session, "And now?"], opts);
+      expect(next.stdout).toContain("NEXT_OK");
+      // The image is one repeated byte, so any piece of it holds this text.
+      const piece = Buffer.alloc(24, 7).toString("base64");
+      expect(f.requests[1]!.rawBody).not.toContain(piece);
+      const saved = collectFilesRecursively(f.fxHome);
+      expect(saved.length).toBeGreaterThan(1);
+      for (const path of saved) expect(readFileSync(path, "latin1")).not.toContain(piece);
+    }, TIMEOUT);
+
+    test("in a random, cut, or split answer never crashes fx, never passes for a good answer, and leaves no part of an image", async () => {
+      const seed = 7504;
+      const one = async (run: number) => {
+        // mulberry32, so a failing run repeats from its number.
+        let state = seed + run * 7919;
+        const random = (below: number) => {
+          state = (state + 0x6d2b79f5) | 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) % below;
+        };
+        const data = Buffer.alloc(24 + random(60_000), 7).toString("base64");
+        const parts = Array.from({ length: 1 + random(4) }, () => (["image", "audio", "video", "text", "something_new"] as const)[random(5)]!);
+        const inStart = random(3) === 0;
+        const part = (type: string) => type === "text" ? { type, text: "SOME_TEXT" } : { type, mime_type: `${type}/x`, data };
+        const whole = Buffer.from(formatSse([
+          ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_random", status: "in_progress", object: "interaction", model: IMAGE_MODEL } }],
+          ["step.start", { event_type: "step.start", index: 0, step: { type: "model_output", ...(inStart ? { content: parts.map(part) } : {}) } }],
+          ...(inStart ? [] : parts.map((type): SseEvent => ["step.delta", { event_type: "step.delta", index: 0, delta: part(type) }])),
+          ["step.stop", { event_type: "step.stop", index: 0 }],
+          ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_random", status: "completed", usage: { total_input_tokens: 12, total_output_tokens: 90 } } }],
+          ["done", "[DONE]"],
+        ]));
+        const cut = random(4) === 0;
+        const media = parts.some((type) => ["image", "audio", "video"].includes(type));
+        const text = parts.includes("text");
+        const f = createGeminiFixture((_request, index) => {
+          if (index > 0) return textTurnResponse("NEXT_OK");
+          const bytes = cut ? whole.subarray(0, random(whole.length)) : whole;
+          return new Response(new ReadableStream({
+            start(controller) {
+              for (let at = 0; at < bytes.length;) {
+                const size = [1, 7, 64, 5000][random(4)]!;
+                controller.enqueue(bytes.subarray(at, at + size));
+                at += size;
+              }
+              controller.close();
+            },
+          }), { headers: { "content-type": "text/event-stream" } });
+        });
+        const result = await runFx(["ask", "--provider", "google", "--model", IMAGE_MODEL, "Draw a cat"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+        const shown = result.stdout + result.stderr;
+        const piece = Buffer.alloc(24, 7).toString("base64");
+        const saved = collectFilesRecursively(f.fxHome).map((path) => readFileSync(path, "latin1")).join("");
+        return {
+          run,
+          ended: result.code === 0 || result.code === 1,
+          crashed: /panic|Segmentation/.test(shown),
+          leaked: (shown + saved).includes(TEST_API_KEY),
+          image: (shown + saved + f.requests.slice(1).map((request) => request.rawBody).join("")).includes(piece),
+          // An answer cut by the network is sent again, so only a whole one is judged.
+          right: cut || (text ? result.code === 0 && shown.includes("SOME_TEXT")
+            : !media || result.code === 1 && f.requests.length === 1 && shown.includes("answered with only an image or other media")),
+        };
+      };
+      for (let run = 0; run < 90; run += 3) {
+        for (const { run: number, ...outcome } of await Promise.all([one(run), one(run + 1), one(run + 2)])) {
+          expect({ number, ...outcome }).toEqual({ number, ended: true, crashed: false, leaked: false, image: false, right: true });
+        }
+      }
+    }, TIMEOUT * 2);
+
+    test("keeps the text of an answer that also has an image", async () => {
+      const f = createGeminiFixture(() => onlyImage(64, "Here is a cat."));
+      const result = await ask(f);
+      expect(result.code).toBe(0);
+      expect(JSON.parse(result.stdout).final_output).toBe("Here is a cat.");
+    }, TIMEOUT);
+
+    test("and is refused by Google gives a clear error after one request", async () => {
+      for (const message of ["Function calling is not enabled for this model.", "Request contains an invalid argument."]) {
+        const f = createGeminiFixture(() => Response.json({ error: { code: "invalid_request", message } }, { status: 400 }));
+        const result = await ask(f);
+        expect(f.requests).toHaveLength(1);
+        expect(result.code).toBe(1);
+        expect(JSON.parse(result.stdout).output).toBe(`HTTP 400: ${IMAGE_MODEL} is not made for chat. Choose a chat model.\n`);
+      }
+    }, TIMEOUT);
+  });
+
+  test("a chat model's refusal shows Google's own sentence, without the key", async () => {
+    for (const message of ["Invalid value for thinking_level: high", "Request blocked due to safety violations (harmful content)."]) {
+      const f = createGeminiFixture(() => Response.json({ error: { code: "invalid_request", message: `${message} key=${TEST_API_KEY}` } }, { status: 400 }));
+      const result = await runFx(["ask", "--provider", "google", "--model", MODEL, "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+      expect(result.code).toBe(1);
+      expect(f.requests).toHaveLength(1);
+      expect(result.stderr).toContain(`HTTP 400: Google says: ${message}`);
+      expect(result.stderr).not.toContain("Gemini request failed");
+      expect(result.stderr).not.toContain(TEST_API_KEY);
+    }
+  }, TIMEOUT);
+
+  test("a chat model's refusal without a reason shows no raw answer", async () => {
+    for (const body of ["", "<html>Bad Request</html>", '{"error":{"code":"invalid_request"}}']) {
+      const f = createGeminiFixture(() => new Response(body, { status: 400 }));
+      const result = await runFx(["ask", "--provider", "google", "--model", MODEL, "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+      expect(result.code).toBe(1);
+      expect(result.stderr.trim()).toBe("fx ask: HTTP 400: Gemini request failed (HTTP 400).");
+    }
+  }, TIMEOUT);
+
+  test("sends 21 oversized and 101 small attached images directly to Gemini without the 20-image cliff or 100-image cap", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("ALL_SEEN"));
+    const wideBase = solidPng(3420, 2224);
+    const widePaths = Array.from({ length: 21 }, (_, index) => {
+      const path = join(f.workspace, `wide-${index + 1}.png`);
+      writeFileSync(path, paddedPng(wideBase, index + 1));
+      return path;
+    });
+    const tinyBase = solidPng(64, 64);
+    const tinyPaths = Array.from({ length: 101 }, (_, index) => {
+      const path = join(f.workspace, `tiny-${index + 1}.png`);
+      writeFileSync(path, paddedPng(tinyBase, index + 1));
+      return path;
+    });
+
+    const imageCount = (body: { input: Array<{ content?: unknown }> }) =>
+      body.input
+        .flatMap((entry) => (Array.isArray(entry.content) ? entry.content : []) as Array<{ type?: string }>)
+        .filter((part) => part.type === "image").length;
+
+    const wide = await runFx(
+      ["ask", "--provider", "google", "--model", "gemini-4-neon", "--no-save", ...widePaths.flatMap((p) => ["--image", p]), "Count these wide images."],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+    expect(wide.code, wide.stdout + wide.stderr).toBe(0);
+    const tiny = await runFx(
+      ["ask", "--provider", "google", "--model", "gemini-4-neon", "--no-save", ...tinyPaths.flatMap((p) => ["--image", p]), "Count these small images."],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+    expect(tiny.code, tiny.stdout + tiny.stderr).toBe(0);
+    expect(f.requests).toHaveLength(2);
+    expect({
+      wide: imageCount(f.requests[0]!.body),
+      wideCliffNotice: /(?:2000|3000) per side/.test(f.requests[0]!.rawBody),
+      tiny: imageCount(f.requests[1]!.body),
+      tinyNotSent: f.requests[1]!.rawBody.includes("not sent"),
+    }).toEqual({
+      wide: 21,
+      wideCliffNotice: false,
+      tiny: 101,
+      tinyNotSent: false,
+    });
+  }, TIMEOUT * 2);
+
+  test("with no model named, asks gemini-helium at the named effort with the attached image", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("A small logo."), { modelList: HELIUM_LIST });
+    const image = join(f.workspace, "logo.png");
+    const png = readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png"));
+    writeFileSync(image, png);
+
+    const result = await runFx(
+      ["ask", "--provider", "google", "--effort", "minimal", "--no-save", "--image", image, "whats this ?"],
+      { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+    );
+
+    if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+    expect(result.stdout).toContain("A small logo.");
+    expect(result.stderr).toBe("");
+    expect(f.requests).toHaveLength(1);
+    const body = f.requests[0]!.body;
+    expect(body.model).toBe("gemini-helium");
+    expect(body.generation_config.thinking_level).toBe("minimal");
+    expect(body.input.at(-1).content).toContainEqual({ type: "image", mime_type: "image/png", data: png.toString("base64") });
+  }, TIMEOUT);
+
+  test("gemini-helium takes each of its five thinking levels, and none on auto", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("LEVEL_OK"), { modelList: HELIUM_LIST });
+    const levels = ["minimal", "low", "medium", "high", "xhigh"];
+    for (const level of [...levels, "auto"]) {
+      const result = await runFx(
+        ["ask", "--provider", "google", "--model", "gemini-helium", "--effort", level, "--no-save", "hello"],
+        { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+      );
+      if (result.code !== 0) throw new Error(`${level}: ${result.stdout}${result.stderr}`);
+    }
+    expect(f.requests.map((request) => request.body.model)).toEqual(Array(6).fill("gemini-helium"));
+    expect(f.requests.map((request) => request.body.generation_config?.thinking_level)).toEqual([...levels, undefined]);
+  }, TIMEOUT * 2);
+
+  test("lists Helium first on the Google route, then Neon, Carbon, Hydrogen, with or without a live list", async () => {
+    const env = { FX_PROVIDER: "google" };
+    const live = createGeminiFixture(() => textTurnResponse("unused"), { modelList: HELIUM_LIST });
+    const listed = await runFx(["models", "--json"], { cwd: live.workspace, env: { ...live.env, ...env }, timeoutMs: TIMEOUT });
+    expect(JSON.parse(listed.stdout).ids).toEqual([
+      "gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.8-flash",
+    ]);
+
+    const down = createGeminiFixture(() => textTurnResponse("unused"), { modelListStatus: 500 });
+    const fallback = await runFx(["models", "--json"], { cwd: down.workspace, env: { ...down.env, ...env }, timeoutMs: TIMEOUT });
+    expect(JSON.parse(fallback.stdout).ids).toEqual([
+      "gemini-helium", "gemini-4-neon", "gemini-4-carbon", "gemini-4-hydrogen", "gemini-3.5-flash-lite",
+    ]);
+  }, TIMEOUT);
+
+  test("a saved gemini-4-hydrogen stays the model of new chats", async () => {
+    const f = createGeminiFixture(() => textTurnResponse("SAVED_OK"), { modelList: HELIUM_LIST });
+    writeFileSync(join(f.fxHome, "settings.json"), JSON.stringify({ provider: "google", models: { google: "gemini-4-hydrogen" } }));
+    const result = await runFx(["ask", "--effort", "xhigh", "--no-save", "hello"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+    if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+    expect(f.requests).toHaveLength(1);
+    expect(f.requests[0]!.body.model).toBe("gemini-4-hydrogen");
+    expect(f.requests[0]!.body.generation_config.thinking_level).toBe("xhigh");
+  }, TIMEOUT);
+
+  test("an account without gemini-helium gets an error that names a model it has and how to switch, and fx picks no other model", async () => {
+    // FAKE_MODEL_LIST names no Helium.
+    const f = createGeminiFixture((request) =>
+      request.body.model === "gemini-helium" ? Response.json(MODEL_NOT_FOUND, { status: 404 }) : textTurnResponse("HYDROGEN_OK"));
+    const opts = { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT };
+    const refused = await runFx(["ask", "--provider", "google", "--no-save", "hello"], opts);
+    expect(refused.code).toBe(1);
+    expect(refused.stderr).toContain(
+      "The model gemini-helium is not available on this Google account (HTTP 404). Use gemini-4-hydrogen instead: type /model gemini-4-hydrogen, or start fx with --model gemini-4-hydrogen.",
+    );
+    expect(f.requests.map((request) => request.body.model)).toEqual(["gemini-helium"]);
+
+    const named = await runFx(["ask", "--provider", "google", "--model", "gemini-4-hydrogen", "--no-save", "hello"], opts);
+    expect(named.code).toBe(0);
+    expect(named.stdout).toContain("HYDROGEN_OK");
+
+    // An account whose list has no Hydrogen reads of a model it does have.
+    const carbon = createGeminiFixture(() => Response.json(MODEL_NOT_FOUND, { status: 404 }), {
+      modelList: { models: [{ name: "models/gemini-4-carbon", supportedGenerationMethods: ["generateContent"], thinking: true }] },
+    });
+    const other = await runFx(["ask", "--provider", "google", "--no-save", "hello"], { cwd: carbon.workspace, env: carbon.env, timeoutMs: TIMEOUT });
+    expect(other.stderr).toContain("Use gemini-4-carbon instead: type /model gemini-4-carbon,");
+
+    // One that lists only a model fx does not know still reads how to find it.
+    const unknown = createGeminiFixture(() => Response.json(MODEL_NOT_FOUND, { status: 404 }), {
+      modelList: { models: [{ name: "models/gemini-9-test", supportedGenerationMethods: ["generateContent"] }] },
+    });
+    const look = await runFx(["ask", "--provider", "google", "--no-save", "hello"], { cwd: unknown.workspace, env: unknown.env, timeoutMs: TIMEOUT });
+    expect(look.stderr).toContain("Type /model to pick a model this account has, or run fx models to see them.");
+  }, TIMEOUT);
+
+  test("an account without gemini-helium reads the same advice when the message names an effort or holds an image", async () => {
+    const image = join(import.meta.dir, "fixtures/placeholder-logo.png");
+    for (const args of [["--effort", "minimal"], ["--image", image], ["--effort", "xhigh", "--image", image]]) {
+      const f = createGeminiFixture(() => Response.json(MODEL_NOT_FOUND, { status: 404 }));
+      const result = await runFx(["ask", "--provider", "google", "--no-save", ...args, "hello"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+      expect(result.code).toBe(1);
+      expect(result.stderr).toContain("Use gemini-4-hydrogen instead: type /model gemini-4-hydrogen,");
+      // fx sends an image only to a model the account's list has.
+      if (args.includes("--image")) {
+        expect(result.stderr).toContain("This account's model list does not have gemini-helium.");
+        expect(f.requests).toHaveLength(0);
+      } else {
+        expect(f.requests.map((request) => request.body.model)).toEqual(["gemini-helium"]);
+      }
+    }
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("TUI an account without gemini-helium goes on with the same message once the person switches", async () => {
+    const f = createGeminiFixture((request) =>
+      request.body.model === "gemini-helium" ? Response.json(MODEL_NOT_FOUND, { status: 404 }) : textTurnResponse("HYDROGEN_WENT_ON"));
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN), cwd: f.workspace, env: { ...f.env, FX_PROVIDER: "google" }, width: 120, height: 40,
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("ONLY_ONCE please.");
+      await session.waitForPane((pane) => pane.replace(/\s+/g, " ").includes("type /model gemini-4-hydrogen"), TIMEOUT);
+      await session.sendText("/model gemini-4-hydrogen");
+      // /model asks for the effort before it switches.
+      await session.waitForPane((pane) => /^ +default$/m.test(pane), TIMEOUT);
+      await session.sendKeys("Enter");
+      await session.waitForReplyAndTurnEnd("HYDROGEN_WENT_ON", TIMEOUT);
+      expect(f.requests.map((request) => request.body.model)).toEqual(["gemini-helium", "gemini-4-hydrogen"]);
+      expect(f.requests[1]!.rawBody.split("ONLY_ONCE")).toHaveLength(2);
+    } finally {
+      await session.kill();
+    }
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())("TUI with no saved model runs gemini-helium at the level /effort picks", async () => {
+    const f = createGeminiFixture((_request, index) => textTurnResponse(`HELIUM_TUI_${index + 1}`), { modelList: HELIUM_LIST });
+    const session = await TmuxSession.create({
+      cmd: shellQuote(FX_BIN),
+      cwd: f.workspace,
+      env: { ...f.env, FX_PROVIDER: "google" },
+      width: 120,
+      height: 40,
+    });
+    try {
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("First turn.");
+      await session.waitForReplyAndTurnEnd("HELIUM_TUI_1", TIMEOUT);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("/effort minimal");
+      await session.waitForPane((pane) => /effort (set to )?minimal/i.test(pane.replace("/effort minimal", "")), TIMEOUT);
+      await session.sendText("Second turn.");
+      await session.waitForReplyAndTurnEnd("HELIUM_TUI_2", TIMEOUT);
+      expect(f.requests.map((request) => request.body.model)).toEqual(["gemini-helium", "gemini-helium"]);
+      expect(f.requests.map((request) => request.body.generation_config?.thinking_level)).toEqual([undefined, "minimal"]);
+      await session.sendText("/quit");
+      expect(await session.waitForSessionEnd()).toBe(true);
+    } finally {
+      await session.kill();
+    }
+  }, TIMEOUT);
+  describe("a refused request with a new image", () => {
+    const refused = (code: string, message: string, status = 400) => () => Response.json({ error: { code, message } }, { status });
+    const streamed = (event: Record<string, unknown>) => () => sseResponse([
+      ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_refused", status: "in_progress", object: "interaction", model: MODEL } }],
+      [String(event.event_type), event],
+    ]);
+    const BLOCKED = "Request blocked due to safety violations (harmful content). Please modify your input and retry.";
+    const NAMED = "The provider refused a request with 1 new image, so fx sent it again without the image.";
+    const UNCLEAR = "The request failed, so fx tried again without the new image.";
+    const cases: { name: string; refuse: () => Response; always?: boolean; sent: boolean[]; notice?: string }[] = [
+      { name: "names the image", refuse: refused("invalid_request", "Image input modality is not enabled for this model."), sent: [true, false], notice: NAMED },
+      { name: "names the image's type", refuse: refused("invalid_request", "Unsupported MIME type: image/png"), sent: [true, false], notice: NAMED },
+      { name: "names no cause", refuse: refused("invalid_request", "Request contains an invalid argument."), sent: [true, false], notice: UNCLEAR },
+      { name: "names no cause each time", refuse: refused("invalid_request", "Request contains an invalid argument."), always: true, sent: [true, false], notice: UNCLEAR },
+      { name: "has no JSON", refuse: () => new Response("bad request", { status: 400 }), sent: [true, false], notice: UNCLEAR },
+      { name: "names the thinking level", refuse: refused("invalid_request", "Invalid value for thinking_level: high"), sent: [true] },
+      { name: "names an unknown parameter", refuse: refused("parameter_unknown", "Unknown parameter: generation_config.mystery"), sent: [true] },
+      { name: "names a missing model", refuse: refused("model_not_found", "The specified model was not found.", 404), sent: [true] },
+      { name: "is a safety block", refuse: refused("safety", BLOCKED), sent: [true] },
+      { name: "is a safety block of image output", refuse: refused("image_safety", "Safety violations blocked image generation."), sent: [true] },
+      { name: "blocks the input", refuse: refused("prohibited_content", "Input blocked: prohibited content in the image."), sent: [true] },
+      { name: "is a safety block in the stream", refuse: streamed({ event_type: "error", error: { code: "safety", message: BLOCKED } }), sent: [true] },
+      {
+        name: "is a safety block in a failed interaction",
+        refuse: streamed({ event_type: "interaction.completed", interaction: { id: "int_refused", status: "failed", errors: [{ code: "image_other", message: BLOCKED }] } }),
+        sent: [true],
+      },
+    ];
+    for (const { name, refuse, always, sent, notice } of cases) {
+      test(`that ${name} ${sent.length > 1 ? "goes again once without the image" : "keeps the image and is not resent for it"}`, async () => {
+        const f = createGeminiFixture((_request, index) => (index === 0 || always ? refuse() : textTurnResponse("RESENT_OK")));
+        const image = join(f.workspace, "logo.png");
+        writeFileSync(image, readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png")));
+        const result = await runFx(
+          ["ask", "--provider", "google", "--model", MODEL, "--no-save", "--image", image, "whats this ?"],
+          { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+        );
+        expect(f.requests.map((request) => request.rawBody.includes('"type":"image"'))).toEqual(sent);
+        for (const text of [NAMED, UNCLEAR]) {
+          if (text === notice) expect(result.stderr).toContain(text);
+          else expect(result.stderr).not.toContain(text);
+        }
+        expect(result.code).toBe(sent.length > 1 && !always ? 0 : 1);
+        if (result.code === 0) expect(result.stdout).toContain("RESENT_OK");
+        const resent = f.requests[1]?.rawBody ?? "";
+        if (notice === NAMED) expect(resent).toContain("[Image #1 not sent: the provider refused a request that carried it.]");
+        if (notice === UNCLEAR) {
+          expect(resent).toContain("[Image #1 not sent: a request with it failed, so fx sent this one without it.]");
+          expect(resent).not.toContain("refused");
+        }
+      }, TIMEOUT);
+    }
+
+    for (const { how, refuse } of [
+      { how: "as HTTP 400", refuse: refused("invalid_request", "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576).") },
+      { how: "in the stream", refuse: streamed({ event_type: "error", error: { code: "invalid_request", message: "The input token count (1200000) exceeds the maximum number of tokens allowed (1048576)." } }) },
+    ]) {
+      test(`because the chat is too long, ${how}, makes the chat shorter and keeps the image`, async () => {
+        let last = false;
+        let refusals = 0;
+        const f = createGeminiFixture((request) => {
+          if (!last && request.body.input.at(-1).type === "user_input") {
+            const turn = f.requests.length;
+            return functionCallReply({ model: MODEL, id: `int_read_${turn}`, callId: `read_${turn}`, name: "read_file", signature: `sig-${turn}`, args: { path: "big.txt" } });
+          }
+          if (!last) return textTurnResponse("Read.");
+          if (!request.rawBody.includes('"type":"image"')) return textTurnResponse("Earlier turns, in short.");
+          refusals += 1;
+          return refusals === 1 ? refuse() : textTurnResponse("SHORT_OK");
+        });
+        writeFileSync(join(f.workspace, "big.txt"), "A line of an early file.\n".repeat(2000));
+        const opts = { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT };
+        const base = ["ask", "--provider", "google", "--model", MODEL, "--json"];
+        const first = await runFx([...base, "Turn 1"], opts);
+        const session = JSON.parse(first.stdout).session_id;
+        for (let turn = 2; turn <= 4; turn += 1) await runFx([...base, "--resume", session, `Turn ${turn}`], opts);
+        last = true;
+        const before = f.requests.length;
+        const image = join(import.meta.dir, "fixtures/placeholder-logo.png");
+        const result = await runFx([...base, "--resume", session, "--image", image, "LAST_QUESTION"], opts);
+        if (result.code !== 0) throw new Error(result.stdout + result.stderr);
+        expect(JSON.parse(result.stdout).final_output).toBe("SHORT_OK");
+        const turns = f.requests.slice(before).filter((request) => request.rawBody.includes('"type":"image"'));
+        expect(turns).toHaveLength(2);
+        expect(turns[1]!.rawBody.length).toBeLessThan(turns[0]!.rawBody.length);
+        expect(turns[0]!.rawBody).not.toContain("Earlier turns, in short.");
+        expect(turns[1]!.rawBody).toContain("Earlier turns, in short.");
+        expect(turns[1]!.rawBody).toContain("LAST_QUESTION");
+        for (const text of [NAMED, UNCLEAR]) expect(result.stderr).not.toContain(text);
+        expect(turns[1]!.rawBody).not.toContain("not sent");
+      }, TIMEOUT * 2);
+    }
+
+    test("in a random, cut, or split reply never crashes fx, leaks the key, or blames an image Google did not name", async () => {
+      const seed = 7496;
+      const image = join(import.meta.dir, "fixtures/placeholder-logo.png");
+      const messages = [
+        "Image input modality is not enabled for this model.", "Request contains an invalid argument.", "Invalid value for thinking_level: high",
+        "Input blocked: jailbreak.", "Das ging schief: \u4e16\u754c \u{1f680} \u0000\u001b[31m", "",
+      ];
+      const codes = ["invalid_request", "safety", "image_safety", "parameter_unknown", "something_new", 400, null];
+      const one = async (run: number) => {
+        // mulberry32, so a failing run repeats from its number.
+        let state = seed + run * 7919;
+        const random = (below: number) => {
+          state = (state + 0x6d2b79f5) | 0;
+          let t = Math.imul(state ^ (state >>> 15), 1 | state);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) % below;
+        };
+        const pick = <T,>(values: readonly T[]): T => values[random(values.length)]!;
+        let named = false;
+        const f = createGeminiFixture(() => {
+          const message = pick(messages);
+          named ||= message.startsWith("Image input");
+          const error = { code: pick(codes), message: `${message} ${TEST_API_KEY}` };
+          const http = random(2) === 0;
+          let bytes = Buffer.from(http ? JSON.stringify({ error }) : formatSse([
+            ["interaction.created", { event_type: "interaction.created", interaction: { id: "int_random", status: "in_progress", object: "interaction", model: MODEL } }],
+            ...(random(2) ? [["error", { event_type: "error", error }] as SseEvent] : []),
+            ["step.start", { event_type: "step.start", index: 0, step: { type: pick(["model_output", "thought", "something_new"]) } }],
+            ["step.delta", { event_type: "step.delta", index: 0, delta: { type: pick(["text", "something_new"]), text: "\u4e16\u754c \u{1f680}" } }],
+            ["interaction.completed", { event_type: "interaction.completed", interaction: { id: "int_random", status: pick(["completed", "failed", "something_new"]), errors: [error] } }],
+          ]));
+          if (random(2)) bytes = bytes.subarray(0, random(bytes.length + 1));
+          if (random(4) === 0) bytes[random(Math.max(1, bytes.length))] = random(256);
+          const sizes = [1, 2, 3, 7, 64, 1024];
+          const body = new ReadableStream({
+            start(controller) {
+              for (let at = 0; at < bytes.length;) {
+                const size = pick(sizes);
+                controller.enqueue(bytes.subarray(at, at + size));
+                at += size;
+              }
+              controller.close();
+            },
+          });
+          return new Response(body, { status: http ? pick([400, 404, 409, 413, 422]) : 200, headers: { "content-type": http ? "application/json" : "text/event-stream" } });
+        });
+        const result = await runFx(["ask", "--provider", "google", "--model", MODEL, "--image", image, "whats this ?"], { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT });
+        const shown = result.stdout + result.stderr;
+        const saved = collectFilesRecursively(f.fxHome).map((path) => readFileSync(path, "latin1")).join("");
+        return {
+          run,
+          ended: result.code === 0 || result.code === 1,
+          crashed: /panic|Segmentation/.test(shown),
+          leaked: (shown + saved).includes(TEST_API_KEY),
+          blamed: !named && shown.includes(NAMED),
+          tooMany: f.requests.length > 4,
+        };
+      };
+      const good = { ended: true, crashed: false, leaked: false, blamed: false, tooMany: false };
+      for (let run = 0; run < 90; run += 3) {
+        for (const { run: number, ...outcome } of await Promise.all([one(run), one(run + 1), one(run + 2)])) {
+          expect({ number, ...outcome }).toEqual({ number, ...good });
+        }
+      }
+    }, TIMEOUT * 2);
+
+    test("that Google calls too large goes again with fewer images", async () => {
+      const f = createGeminiFixture((_request, index) => index === 0
+        ? refused("invalid_request", "Request payload size exceeds the limit: 20971520 bytes.")()
+        : textTurnResponse("SMALLER_OK"));
+      const image = join(f.workspace, "logo.png");
+      writeFileSync(image, readFileSync(join(import.meta.dir, "fixtures/placeholder-logo.png")));
+      const result = await runFx(
+        ["ask", "--provider", "google", "--model", MODEL, "--no-save", "--image", image, "whats this ?"],
+        { cwd: f.workspace, env: f.env, timeoutMs: TIMEOUT },
+      );
+      expect(result.code).toBe(0);
+      expect(result.stdout).toContain("SMALLER_OK");
+      expect(f.requests.map((request) => request.rawBody.includes('"type":"image"'))).toEqual([true, false]);
+      expect(result.stderr).not.toContain("refused");
+    }, TIMEOUT);
+  });
 
   test("counts thought tokens in the output, so a cut reply whose tool call never arrived gets the tool-call note", async () => {
     // Google sends a function call only once it is whole, so a reply cut while

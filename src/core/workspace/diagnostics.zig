@@ -5,6 +5,7 @@
 //! make the user-initiated trace report useful without requiring tracing.
 
 const builtin = @import("builtin");
+const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
 const network_metrics = @import("network_metrics.zig");
 const tool_call_metrics = @import("tool_call_metrics.zig");
@@ -19,6 +20,7 @@ const inflight_metrics = @import("inflight_metrics.zig");
 const sign_in_trace = @import("../auth/sign_in_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const os_errors = @import("../shared/os_errors.zig");
+const net_steps = @import("../net_steps/net_steps.zig");
 
 /// `/trace` in-memory summary rings. libfx core artifacts (`fx-core.wasm` and
 /// `libfx.node`, where `build_options.libfx_kernel` is true) never expose
@@ -27,12 +29,12 @@ const os_errors = @import("../shared/os_errors.zig");
 const diagnostics_compiled_in = debug_trace.local_diagnostics_enabled;
 
 pub const NetworkCall = network_metrics.NetworkCall;
-pub const NetworkCallKind = network_metrics.NetworkCallKind;
+pub const NetworkCallDelivery = network_metrics.Delivery;
 pub const NetworkLifetimeStats = network_metrics.LifetimeStats;
 pub const NetworkTurnRollup = network_metrics.TurnRollup;
 pub const network_turn_rollup_capacity = network_metrics.turn_rollup_capacity;
 pub const ToolCallMetric = tool_call_metrics.ToolCallMetric;
-pub const ToolCallRecord = tool_call_metrics.ToolCallRecord;
+const ToolCallRecord = tool_call_metrics.ToolCallRecord;
 pub const ToolCallOutcome = tool_call_metrics.ToolCallOutcome;
 pub const ToolCallLifetimeStats = tool_call_metrics.LifetimeStats;
 pub const network_ring_capacity = network_metrics.ring_capacity;
@@ -44,7 +46,6 @@ pub const failed_tool_call_capacity = tool_call_metrics.failure_ring_capacity;
 /// Whether a tool's calls keep no arguments or result in the trace.
 pub const omitsToolPayloads = tool_call_metrics.omitsPayloads;
 pub const RenderEvent = render_metrics.Event;
-pub const RenderEventKind = render_metrics.Kind;
 pub const render_ring_capacity = render_metrics.ring_capacity;
 pub const SubagentTurn = subagent_turn_metrics.Turn;
 const SubagentTurnStart = subagent_turn_metrics.Start;
@@ -67,11 +68,9 @@ pub const auto_review_recent_capacity = auto_review_metrics.recent_capacity;
 pub const auto_review_held_capacity = auto_review_metrics.held_capacity;
 pub const OutputLimitStop = output_limit_metrics.Stop;
 const OutputLimitRecord = output_limit_metrics.Record;
-pub const OutputLimitAction = output_limit_metrics.Action;
 pub const output_limit_stop_capacity = output_limit_metrics.ring_capacity;
 pub const KeyStop = stop_key_metrics.Stop;
 pub const StopKeyPress = stop_key_metrics.Press;
-pub const KeyStopped = stop_key_metrics.Stopped;
 pub const key_stop_capacity = stop_key_metrics.ring_capacity;
 pub const InFlightCall = inflight_metrics.Call;
 pub const InFlightTicket = inflight_metrics.Ticket;
@@ -154,9 +153,18 @@ pub fn compactionFailureCount() u64 {
     return compactor.traceFailureCount();
 }
 
+const max_render_detail_bytes = @typeInfo(@FieldType(render_metrics.Event, "detail_buf")).array.len;
+
+noinline fn recordRenderRaw(kind: render_metrics.Kind, detail: []const u8) void {
+    render_metrics.record(kind, "{s}", .{detail});
+}
+
 pub fn recordRenderEvent(kind: render_metrics.Kind, comptime fmt: []const u8, args: anytype) void {
     if (!diagnostics_compiled_in) return;
-    render_metrics.record(kind, fmt, args);
+    var buf: [max_render_detail_bytes + 1]u8 = undefined;
+    var writer: std.Io.Writer = .fixed(&buf);
+    writer.print(fmt, args) catch {};
+    recordRenderRaw(kind, writer.buffered());
 }
 
 pub fn snapshotRenderEvents(out: []RenderEvent) usize {
@@ -212,6 +220,21 @@ pub fn osErrorCount() u64 {
     return os_errors.count(io_mod.getIo());
 }
 
+pub const NetStep = net_steps.Step;
+pub const net_step_capacity = net_steps.capacity;
+/// False where no step is ever kept, such as the wasm builds.
+pub const net_steps_kept = net_steps.supported;
+
+/// Copies the kept connection open steps, oldest first.
+pub fn snapshotNetSteps(out: []NetStep) usize {
+    return net_steps.snapshot(io_mod.getIo(), out);
+}
+
+/// Connection open steps begun this session, including any no longer kept.
+pub fn netStepCount() u64 {
+    return net_steps.count(io_mod.getIo());
+}
+
 pub fn snapshotNetworkTurnRollups(out: []NetworkTurnRollup) usize {
     if (!diagnostics_compiled_in) return 0;
     return network_metrics.snapshotTurnRollups(out);
@@ -240,11 +263,6 @@ pub fn snapshotHeldAutoReviews(out: []AutoReview) usize {
 pub fn autoReviewCounts() AutoReviewCounts {
     if (!diagnostics_compiled_in) return .{};
     return auto_review_metrics.totals();
-}
-
-pub fn recordToolCall(call: ToolCallMetric) void {
-    if (!diagnostics_compiled_in) return;
-    tool_call_metrics.record(call);
 }
 
 /// Records a model-catalog load, capability lookup, or image gate outcome so
@@ -417,22 +435,20 @@ pub fn chatCompactionFailureCount(chat: u64) ?u64 {
     return compactor.traceChatFailureCount(chat);
 }
 
-pub fn resetSession() void {
-    if (!diagnostics_compiled_in) return;
-    network_metrics.reset();
-    tool_call_metrics.reset();
-    subagent_turn_metrics.reset();
-    render_metrics.reset();
-    compactor.resetTrace();
-    model_catalog_metrics.reset();
-    sign_in_trace.reset();
-    auto_review_metrics.reset();
-    os_errors.reset(io_mod.getIo());
-    output_limit_metrics.reset();
-    stop_key_metrics.reset();
-    inflight_metrics.reset();
-}
-
 pub fn resetForTest() void {
-    resetSession();
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
+    if (!diagnostics_compiled_in) return;
+    network_metrics.resetForTest();
+    tool_call_metrics.resetForTest();
+    subagent_turn_metrics.resetForTest();
+    render_metrics.resetForTest();
+    compactor.resetTraceForTest();
+    model_catalog_metrics.resetForTest();
+    sign_in_trace.resetForTest();
+    auto_review_metrics.resetForTest();
+    os_errors.reset(io_mod.getIo());
+    net_steps.resetForTest(io_mod.getIo());
+    output_limit_metrics.resetForTest();
+    stop_key_metrics.resetForTest();
+    inflight_metrics.resetForTest();
 }

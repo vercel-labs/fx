@@ -16,12 +16,14 @@ const Op = struct {
     now: i64 = 0,
     limit: u64 = 0,
     ceiling: u64 = 0,
+    active: bool = false,
 };
 
 const Result = struct {
     running: bool,
     waiting: bool,
     armed: bool,
+    deferred: bool = false,
     quiet_ms: u64,
     end: ?[]const u8 = null,
     crossed: ?bool = null,
@@ -36,6 +38,7 @@ const Lab = struct {
     last_output_ms: i64 = 0,
     running: bool = true,
     steer_due: bool = false,
+    deferred: bool = false,
     wait: ?quiet_notice.Wait = null,
 };
 
@@ -49,6 +52,7 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
     } else if (is(op.op, "output")) {
         if (!lab.running) result.@"error" = "output after exit";
         lab.last_output_ms = op.now;
+        lab.deferred = false;
     } else if (is(op.op, "finish")) {
         lab.running = false;
     } else if (is(op.op, "begin")) {
@@ -88,10 +92,23 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         if (end) |reason| {
             lab.wait = null;
             lab.steer_due = false;
+            const times = quiet_notice.timesFor(lab.running, op.now, lab.started_ms, lab.last_output_ms, lab.limit_ms);
+            const notice = if (times) |value| value.notice else false;
+            var resolved = false;
+            if (!notice) {
+                lab.deferred = false;
+            } else if (crossed or lab.deferred) {
+                if (op.active) {
+                    lab.deferred = true;
+                } else {
+                    lab.deferred = false;
+                    resolved = true;
+                }
+            }
             result.end = reason;
-            result.crossed = crossed;
+            result.crossed = resolved;
             result.ended_armed = armed;
-            result.times = quiet_notice.timesFor(lab.running, op.now, lab.started_ms, lab.last_output_ms, lab.limit_ms);
+            result.times = times;
         }
     } else {
         result.@"error" = "unknown op";
@@ -123,6 +140,7 @@ pub fn main(init: std.process.Init) !void {
         run(&lab, op, &result);
         result.running = lab.running;
         result.waiting = lab.wait != null;
+        result.deferred = lab.deferred;
         if (lab.wait) |wait| result.armed = wait.armed;
         result.quiet_ms = quiet_notice.quietMs(op.now, lab.last_output_ms);
         try std.json.Stringify.value(result, .{}, out);

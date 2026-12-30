@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import pathlib
+import shutil
 import stat
 import subprocess
 import sys
@@ -445,6 +446,193 @@ class WiringTests(unittest.TestCase):
         self.assertIn("--exclude-file", runner)
         self.assertIn("generation: std.atomic.Value(u64)", runner)
         self.assertNotIn("--skip-unnamed", runner)
+
+
+class FatalSignalReportingTests(unittest.TestCase):
+    def test_fatal_signals_print_running_test_name_and_index(self) -> None:
+        if sys.platform == "win32":
+            self.skipTest("POSIX fatal signal handler test")
+        zig = shutil.which("zig")
+        if zig is None:
+            self.skipTest("zig not in PATH")
+
+        probe_src = textwrap.dedent(
+            """\
+            const builtin = @import("builtin");
+            const std = @import("std");
+
+            test "passing test before crash" {}
+
+            test "intentional segfault prints this name" {
+                const p: *volatile u8 = @ptrFromInt(0x10);
+                p.* = 1;
+            }
+
+            test "intentional abort prints this name" {
+                std.process.abort();
+            }
+
+            test "intentional sigbus prints this name" {
+                if (comptime builtin.target.os.tag == .linux) {
+                    _ = std.os.linux.tkill(std.os.linux.gettid(), std.posix.SIG.BUS);
+                } else {
+                    _ = std.c.raise(std.posix.SIG.BUS);
+                }
+            }
+
+            test "intentional sigill prints this name" {
+                if (comptime builtin.target.os.tag == .linux) {
+                    _ = std.os.linux.tkill(std.os.linux.gettid(), std.posix.SIG.ILL);
+                } else {
+                    _ = std.c.raise(std.posix.SIG.ILL);
+                }
+            }
+
+            test "forked child fault does not emit runner fatal line" {
+                if (comptime builtin.target.os.tag == .linux) {
+                    const pid_rc = std.os.linux.fork();
+                    try std.testing.expect(std.os.linux.errno(pid_rc) == .SUCCESS);
+                    const pid: i32 = @intCast(pid_rc);
+                    if (pid == 0) {
+                        const p: *volatile u8 = @ptrFromInt(0x10);
+                        p.* = 1;
+                        std.os.linux.exit(0);
+                    }
+                    var status: i32 = 0;
+                    _ = std.os.linux.waitpid(pid, &status, 0);
+                    try std.testing.expect((status & 0x7f) != 0 and (status & 0x7f) != 0x7f);
+                } else if (comptime builtin.target.os.tag == .macos) {
+                    const pid = std.c.fork();
+                    try std.testing.expect(pid >= 0);
+                    if (pid == 0) {
+                        const p: *volatile u8 = @ptrFromInt(0x10);
+                        p.* = 1;
+                        std.c._exit(0);
+                    }
+                    var status: c_int = 0;
+                    _ = std.c.waitpid(pid, &status, 0);
+                    try std.testing.expect((status & 0x7f) != 0 and (status & 0x7f) != 0x7f);
+                }
+            }
+
+            test "two threads crash at once without splitting fatal line" {
+                const Barrier = struct {
+                    ready: std.atomic.Value(u32) = .init(0),
+                    fn crash(b: *@This()) void {
+                        _ = b.ready.fetchAdd(1, .acq_rel);
+                        while (b.ready.load(.acquire) < 2) std.atomic.spinLoopHint();
+                        const p: *volatile u8 = @ptrFromInt(0x10);
+                        p.* = 1;
+                    }
+                };
+                var barrier: Barrier = .{};
+                const t = try std.Thread.spawn(.{}, Barrier.crash, .{&barrier});
+                defer t.join();
+                Barrier.crash(&barrier);
+            }
+
+            test "utf8 truncation __UTF8_LONG__" {
+                const p: *volatile u8 = @ptrFromInt(0x10);
+                p.* = 1;
+            }
+            """
+        ).replace("__UTF8_LONG__", "é" * 550)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            src = root / "crash_probe.zig"
+            bin_path = root / "crash-probe"
+            src.write_text(probe_src, encoding="utf-8")
+            build = subprocess.run(
+                [
+                    zig,
+                    "test",
+                    "--test-runner",
+                    str(CI_RUNNER_ZIG),
+                    "-OReleaseSafe",
+                    "--test-no-exec",
+                    f"-femit-bin={bin_path}",
+                    str(src),
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(build.returncode, 0, build.stderr)
+
+            env = ci_unit_bundle.clean_tmux_env()
+
+            # 1. Unfiltered run passes test 1, then segfaults on test 2/8:
+            #    must name test [2/8] and terminate by signal.
+            segv = subprocess.run([str(bin_path)], env=env, capture_output=True, text=True, check=False)
+            self.assertLess(segv.returncode, 0, segv.stderr)
+            self.assertIn(
+                "ci_test_runner: fatal signal SIGSEGV (11) during test [2/8]: crash_probe.test.intentional segfault prints this name",
+                segv.stderr,
+            )
+            self.assertEqual(segv.stderr.count("ci_test_runner: fatal signal "), 1, segv.stderr)
+
+            # 2. Filtered SIGABRT, SIGBUS, and SIGILL cases: each prints [1/1] and dies by signal.
+            for filt, sig_name in (
+                ("intentional abort prints this name", "SIGABRT"),
+                ("intentional sigbus prints this name", "SIGBUS"),
+                ("intentional sigill prints this name", "SIGILL"),
+            ):
+                res = subprocess.run(
+                    [str(bin_path), f"--test-filter={filt}"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertLess(res.returncode, 0, res.stderr)
+                self.assertIn(f"ci_test_runner: fatal signal {sig_name} (", res.stderr)
+                self.assertIn(f"during test [1/1]: crash_probe.test.{filt}", res.stderr)
+                self.assertEqual(res.stderr.count("ci_test_runner: fatal signal "), 1, res.stderr)
+
+            # 3. Forked child fault (as in pgso_inflate): parent passes and
+            #    no spurious `ci_test_runner: fatal signal` line is emitted.
+            forked = subprocess.run(
+                [str(bin_path), "--test-filter=forked child fault"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(forked.returncode, 0, forked.stderr)
+            self.assertNotIn("ci_test_runner: fatal signal ", forked.stderr)
+
+            # 4. Concurrent two-thread crash: single intact fatal line in 30/30 runs.
+            expected_line = (
+                "ci_test_runner: fatal signal SIGSEGV (11) during test [1/1]: "
+                "crash_probe.test.two threads crash at once without splitting fatal line"
+            )
+            for run_idx in range(30):
+                both = subprocess.run(
+                    [str(bin_path), "--test-filter=two threads crash at once"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertLess(both.returncode, 0, f"run {run_idx}: {both.stderr}")
+                lines = both.stderr.splitlines()
+                self.assertIn(expected_line, lines, f"run {run_idx} split line:\n{both.stderr}")
+                self.assertEqual(both.stderr.count("ci_test_runner: fatal signal "), 1, both.stderr)
+
+            # 5. Long multi-byte UTF-8 test name truncates cleanly on a codepoint boundary.
+            utf8_res = subprocess.run(
+                [str(bin_path), "--test-filter=utf8 truncation"],
+                env=env,
+                capture_output=True,
+                check=False,
+            )
+            self.assertLess(utf8_res.returncode, 0)
+            decoded = utf8_res.stderr.decode("utf-8")
+            fatal_lines = [l for l in decoded.splitlines() if l.startswith("ci_test_runner: fatal signal ")]
+            self.assertEqual(len(fatal_lines), 1, decoded)
+            self.assertTrue(fatal_lines[0].endswith("é"), fatal_lines[0])
 
 
 if __name__ == "__main__":

@@ -123,7 +123,7 @@ pub const Context = struct {
     manifest_reset: bool = false,
     /// The pending records a reset cleared without a bring-back (V4, N28).
     pending_cleared: usize = 0,
-    /// The last refusal. `Error.Refused` leaves it here for `ensure` and `runCommand`.
+    /// The last refusal. `Error.Refused` leaves it here for `settle`.
     failure: Failure = .{ .step = "", .status = 0, .detail = "" },
     /// Tests only: the generation a new marker gets, in place of a random one.
     generation_override: ?[]const u8 = null,
@@ -151,19 +151,6 @@ pub const Output = struct {
     exit_code: i64,
     stdout: []const u8,
 };
-
-/// Brings the sandbox to a usable session (V3), records its size (V3), and reports
-/// whether the manifest kept its generation (V4). A missing `sandbox.json` creates the
-/// sandbox; an unreadable or malformed one is rebuilt through create or resume.
-pub fn ensure(ctx: *Context) Outcome(Session) {
-    return settle(Session, ctx, establish(ctx));
-}
-
-/// Runs one command as the session step `kind`. The plan in `attempt.zig` decides whether a 404 or
-/// 410 recovers the session and runs the command again.
-fn runCommand(ctx: *Context, session: *Session, command: Command, kind: attempt.Step) Outcome(Output) {
-    return settle(Output, ctx, runCommandInner(ctx, session, command, kind));
-}
 
 pub fn settle(comptime T: type, ctx: *Context, result: Error!T) Outcome(T) {
     const value = result catch |err| return .{ .failed = switch (err) {
@@ -356,7 +343,7 @@ pub fn cannotOpen(alloc: Allocator, response: transport.Response) bool {
     return reply.parseWiped(bool, alloc, response.body, namesCannotOpen) catch false;
 }
 
-/// The 400 body is not masked, so it is parsed on the wiped scratch arena (R4.8).
+/// The 400 body is not masked, so it is parsed on the wiped scratch arena (RULES S3).
 fn namesCannotOpen(scratch: Allocator, bytes: []const u8) reply.ParseError!bool {
     const object = try reply.objectOf(try reply.parseRoot(scratch, bytes));
     const error_object = try reply.objectOf(object.get("error") orelse return false);
@@ -443,7 +430,7 @@ fn patchWithRecovery(ctx: *Context, session: *Session, wanted: u32) Error!Answer
 }
 
 /// The detail of a session that ended before the start request. The sandbox refusal and the exec
-/// refusal both print it, so it is defined once (R1.8).
+/// refusal both print it, so it is defined once (RULES A4).
 pub const session_ended_detail = "the session ended before the command started; run it again";
 /// The detail of a call that Vercel refused for its login (V13). The N11 line does not print it.
 pub const login_rejected_detail = "the login was rejected";
@@ -482,8 +469,8 @@ fn extendOnce(ctx: *Context, session: *Session) (stream.StreamError || Error)!u1
 
 /// The path of one call on a session: `/v2/sandboxes/sessions/{session}/{rest}?{query}teamId={team}`.
 /// `rest` is fixed text or built by `commandIdPath`, and `query` is empty or ends in `&`. Every
-/// session call builds its path here, so the shape is written once (R1.8).
-pub fn sessionPath(alloc: Allocator, team_id: []const u8, session_id: []const u8, rest: []const u8, query: []const u8) api.PathError![]u8 {
+/// session call builds its path here, so the shape is written once (RULES A4).
+fn sessionPath(alloc: Allocator, team_id: []const u8, session_id: []const u8, rest: []const u8, query: []const u8) api.PathError![]u8 {
     const session = try api.pathSegment(alloc, session_id);
     defer alloc.free(session);
     const team = try api.escapeComponent(alloc, team_id);
@@ -726,7 +713,7 @@ fn answerOf(ctx: *Context, step: []const u8, response: transport.Response) Error
 }
 
 pub fn refuseStatus(ctx: *Context, step: []const u8, response: transport.Response) Error {
-    // An answer can quote the token the request sent, so the token is masked before any of its text reaches the failure (R4.8).
+    // An answer can quote the token the request sent, so the token is masked before any of its text reaches the failure (RULES S3).
     const masked = try chat_completions_protocol.redact_error_detail(ctx.alloc, response.body, &.{transport.bearerToken(ctx.base, ctx.token)});
     const message = try errorMessage(ctx.alloc, masked);
     const names_vcpus = response.status == 400 and
@@ -1743,7 +1730,7 @@ test "a missing sandbox.json creates the sandbox, sets up its first use, and kee
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    const session = try expectOk(Session, ensure(&ctx));
+    const session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("sess_1", session.state.session_id);
     try std.testing.expectEqual(@as(i64, 2_701_000), session.state.expires_at_ms);
     try std.testing.expectEqual(Generation.kept, session.generation);
@@ -1778,7 +1765,7 @@ test "a 409 on create gives one resume GET, and a marker that is missing is writ
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    const session = try expectOk(Session, ensure(&ctx));
+    const session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("sess_2", session.state.session_id);
     try std.testing.expectEqual(Generation.reset, session.generation);
     server.close();
@@ -1817,8 +1804,8 @@ fn sessionGoneRecovers(status_line: []const u8) !void {
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    var session = try expectOk(Session, ensure(&ctx));
-    const output = try expectOk(Output, runCommand(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user));
+    var session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
+    const output = try expectOk(Output, settle(Output, &ctx, runCommandInner(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user)));
     try std.testing.expectEqualStrings("ok\n", output.stdout);
     try std.testing.expectEqualStrings("sess_2", session.state.session_id);
     try std.testing.expectEqual(Generation.kept, session.generation);
@@ -1857,7 +1844,7 @@ fn sizePatchRejected(status_line: []const u8, status: u16) !void {
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.vcpus = 8;
 
-    const failure = try expectFailed(Session, ensure(&ctx));
+    const failure = try expectFailed(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqual(status, failure.status);
 }
 
@@ -1918,8 +1905,8 @@ test "a record whose expiry has passed resumes before the first session call, th
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    var session = try expectOk(Session, ensure(&ctx));
-    _ = try expectOk(Output, runCommand(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user));
+    var session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
+    _ = try expectOk(Output, settle(Output, &ctx, runCommandInner(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user)));
     try std.testing.expectEqualStrings("sess_2", session.state.session_id);
     server.close();
     try std.testing.expectEqual(@as(usize, 3), server.servedCount());
@@ -1951,8 +1938,8 @@ test "a session call that answers 410 after the run's recovery is spent marks th
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.used.recovered = true;
 
-    var session = try expectOk(Session, ensure(&ctx));
-    const failure = try expectFailed(Output, runCommand(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user));
+    var session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
+    const failure = try expectFailed(Output, settle(Output, &ctx, runCommandInner(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user)));
     try std.testing.expectEqual(@as(u16, 410), failure.status);
     server.close();
     const marked = (try loadState(&ctx)) orelse return error.TestUnexpectedResult;
@@ -2019,8 +2006,8 @@ test "a resume that answers 404 creates the sandbox once, sets up its first use,
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    var session = try expectOk(Session, ensure(&ctx));
-    _ = try expectOk(Output, runCommand(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user));
+    var session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
+    _ = try expectOk(Output, settle(Output, &ctx, runCommandInner(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user)));
     try std.testing.expectEqualStrings("sess_1", session.state.session_id);
     server.close();
     try std.testing.expectEqual(@as(usize, 8), server.servedCount());
@@ -2050,7 +2037,7 @@ test "a create that answers 409, a resume that answers 404, and a second create 
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    const failure = try expectFailed(Session, ensure(&ctx));
+    const failure = try expectFailed(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("create", failure.step);
     try std.testing.expectEqual(@as(u16, 409), failure.status);
     server.close();
@@ -2082,7 +2069,7 @@ test "a create that answers 400 for a taken name resumes that sandbox, with no f
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.name = taken_name;
 
-    const session = try expectOk(Session, ensure(&ctx));
+    const session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("sess_2", session.state.session_id);
     try std.testing.expectEqual(Generation.kept, session.generation);
     server.close();
@@ -2115,7 +2102,7 @@ test "a create that answers 400 for a taken name, and a resume that answers 404,
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.name = taken_name;
 
-    const failure = try expectFailed(Session, ensure(&ctx));
+    const failure = try expectFailed(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqual(@as(u16, 400), failure.status);
     try std.testing.expectEqualStrings("create", failure.step);
     try std.testing.expectEqualStrings(
@@ -2155,7 +2142,7 @@ test "an exec command that answers 404 resumes once and runs once more, and a se
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     var session: Session = .{ .state = existingState(arena), .generation = .kept, .size_note = .none };
 
-    const failure = try expectFailed(Output, runCommand(&ctx, &session, .{ .step = "exec", .command = "true", .args = &.{} }, .exec));
+    const failure = try expectFailed(Output, settle(Output, &ctx, runCommandInner(&ctx, &session, .{ .step = "exec", .command = "true", .args = &.{} }, .exec)));
     try std.testing.expectEqualStrings("sess_2", session.state.session_id);
     try std.testing.expectEqualStrings("exec", failure.step);
     try std.testing.expectEqual(@as(u16, 410), failure.status);
@@ -2187,7 +2174,7 @@ test "a create that names vcpus in a 400 is refused with that detail, and nothin
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.vcpus = 3;
 
-    const failure = try expectFailed(Session, ensure(&ctx));
+    const failure = try expectFailed(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("create", failure.step);
     try std.testing.expectEqual(@as(u16, 400), failure.status);
     try std.testing.expect(std.mem.startsWith(u8, failure.detail, "vcpus: "));
@@ -2195,7 +2182,7 @@ test "a create that names vcpus in a 400 is refused with that detail, and nothin
     try std.testing.expect((try readVerified(arena, &state_dir, state_file, max_state_bytes)) == null);
 }
 
-test "a refusal that quotes the sent token keeps it out of the failure detail (R4.8)" {
+test "a refusal that quotes the sent token keeps it out of the failure detail (RULES S3)" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -2242,7 +2229,7 @@ test "a create answer without a session is refused, and nothing is written (V3)"
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    const failure = try expectFailed(Session, ensure(&ctx));
+    const failure = try expectFailed(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("create", failure.step);
     try std.testing.expectEqualStrings("the answer has no session", failure.detail);
     try std.testing.expect((try readVerified(arena, &state_dir, state_file, max_state_bytes)) == null);
@@ -2274,7 +2261,7 @@ test "a malformed sandbox.json is rebuilt through create, and the rebuilt file i
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-    const session = try expectOk(Session, ensure(&ctx));
+    const session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqualStrings("sess_1", session.state.session_id);
     const rebuilt = (try readVerified(arena, &state_dir, state_file, max_state_bytes)).?;
     try std.testing.expectEqualStrings("sess_1", (try parseState(arena, rebuilt)).session_id);
@@ -2304,7 +2291,7 @@ test "a create answer whose session id is . or .. is refused by its field, with 
         var capture: credentials.CaptureTrace = .{};
         var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-        const failure = try expectFailed(Session, ensure(&ctx));
+        const failure = try expectFailed(Session, settle(Session, &ctx, establish(&ctx)));
         try std.testing.expectEqualStrings("create", failure.step);
         try std.testing.expectEqualStrings("create: the answer is malformed: session.id is . or ..", failure.detail);
         server.close();
@@ -2342,7 +2329,7 @@ test "a sandbox.json whose session id is . or .. is rebuilt through create, and 
         var capture: credentials.CaptureTrace = .{};
         var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
-        const session = try expectOk(Session, ensure(&ctx));
+        const session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
         try std.testing.expectEqualStrings("sess_1", session.state.session_id);
         server.close();
         try std.testing.expect(std.mem.find(u8, server.head(0), "POST /v3/sandboxes?teamId=team_fake") != null);
@@ -2413,7 +2400,7 @@ test "a size that differs is patched with memory 2048 MiB per vCPU, and the note
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.vcpus = 8;
 
-    const session = try expectOk(Session, ensure(&ctx));
+    const session = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     try std.testing.expectEqual(@as(?u32, 8), session.state.vcpus_requested);
     switch (session.size_note) {
         .applies_next_session => |size| {
@@ -2450,7 +2437,7 @@ test "a size already requested is not sent again (V3)" {
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.vcpus = 8;
 
-    _ = try expectOk(Session, ensure(&ctx));
+    _ = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     server.close();
     try std.testing.expectEqual(@as(usize, 0), server.servedCount());
 }
@@ -2478,7 +2465,7 @@ test "a failed size PATCH is not sent again in this process, and its note names 
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
     ctx.vcpus = 8;
 
-    const first = try expectOk(Session, ensure(&ctx));
+    const first = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     switch (first.size_note) {
         .failed => |rejected| {
             try std.testing.expectEqual(@as(u32, 8), rejected.wanted);
@@ -2486,64 +2473,10 @@ test "a failed size PATCH is not sent again in this process, and its note names 
         },
         else => return error.UnexpectedSizeNote,
     }
-    _ = try expectOk(Session, ensure(&ctx));
+    _ = try expectOk(Session, settle(Session, &ctx, establish(&ctx)));
     server.close();
     try std.testing.expectEqual(@as(usize, 1), server.servedCount());
 }
-
-/// Counts the bytes requested from `child`, and the most held at once, so a test can bound the
-/// memory a parse holds (V5).
-const CountingAllocator = struct {
-    child: Allocator,
-    held: usize = 0,
-    peak: usize = 0,
-
-    const vtable: Allocator.VTable = .{ .alloc = alloc, .resize = resize, .remap = remap, .free = free };
-
-    fn allocator(self: *CountingAllocator) Allocator {
-        return .{ .ptr = self, .vtable = &vtable };
-    }
-
-    fn grew(self: *CountingAllocator, bytes: usize) void {
-        self.held += bytes;
-        if (self.held > self.peak) self.peak = self.held;
-    }
-
-    fn resized(self: *CountingAllocator, old_len: usize, new_len: usize) void {
-        if (new_len >= old_len) {
-            self.grew(new_len - old_len);
-        } else {
-            self.held -= old_len - new_len;
-        }
-    }
-
-    fn alloc(ptr: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
-        const memory = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
-        self.grew(len);
-        return memory;
-    }
-
-    fn resize(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
-        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
-        self.resized(memory.len, new_len);
-        return true;
-    }
-
-    fn remap(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
-        const moved = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
-        self.resized(memory.len, new_len);
-        return moved;
-    }
-
-    fn free(ptr: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
-        const self: *CountingAllocator = @ptrCast(@alignCast(ptr));
-        self.child.rawFree(memory, alignment, ret_addr);
-        self.held -= memory.len;
-    }
-};
 
 test "a sync record at the file and byte limits is written, read back, and bounded in memory (V5)" {
     var build_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -2567,7 +2500,7 @@ test "a sync record at the file and byte limits is written, read back, and bound
     const bytes = try encodeManifest(build, &manifest);
     try std.testing.expect(bytes.len <= max_manifest_bytes);
 
-    var counting: CountingAllocator = .{ .child = std.heap.page_allocator };
+    var counting: stream.CountingAllocator = .{ .inner = std.heap.page_allocator };
     var read_state = std.heap.ArenaAllocator.init(counting.allocator());
     defer read_state.deinit();
     const parsed = try parseManifest(read_state.allocator(), bytes);
@@ -2597,7 +2530,7 @@ test "a sync record near the byte limit, with long paths, parses within the 256 
     const bytes = try encodeManifest(build, &manifest);
     try std.testing.expect(bytes.len <= max_manifest_bytes);
 
-    var counting: CountingAllocator = .{ .child = std.heap.page_allocator };
+    var counting: stream.CountingAllocator = .{ .inner = std.heap.page_allocator };
     var read_state = std.heap.ArenaAllocator.init(counting.allocator());
     defer read_state.deinit();
     const parsed = try parseManifest(read_state.allocator(), bytes);
@@ -3001,7 +2934,7 @@ test "a marker that differs clears the manifest and pending, and writes a fresh 
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir);
 
     var session: Session = .{ .state = existingState(arena), .generation = .kept, .size_note = .none };
-    _ = try expectOk(Output, runCommand(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user));
+    _ = try expectOk(Output, settle(Output, &ctx, runCommandInner(&ctx, &session, .{ .step = "probe", .command = "true", .args = &.{} }, .user)));
     try std.testing.expectEqual(Generation.reset, session.generation);
     server.close();
     const manifest = (try readVerified(arena, &state_dir, manifest_file, max_manifest_bytes)).?;
@@ -3063,7 +2996,7 @@ test "a user name must be plain text, and an empty or odd one is refused (V4)" {
     try std.testing.expect(!validUser("x;rm"));
 }
 
-// --- Wiped reply parses (R4.8) ------------------------------------------------
+// --- Wiped reply parses (RULES S3) ------------------------------------------------
 // The token below is JSON-escaped, so the reply's bytes never hold it: only the parse that
 // decodes it does. These pin that the parse is wiped, in ReleaseFast, where a free does not
 // overwrite a block.
@@ -3073,7 +3006,7 @@ const quoted_escaped = "invalid token " ++ escaped_token;
 /// Quoted plain, so the reply's own bytes hold the token: these pin that each body and line buffer is freed wiped.
 const quoted_plain = "invalid token " ++ transport.test_token;
 
-test "create and resume answers that quote the token leave no decoded copy in the arena (V3, R4.8)" {
+test "create and resume answers that quote the token leave no decoded copy in the arena (V3, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3105,7 +3038,7 @@ test "create and resume answers that quote the token leave no decoded copy in th
     try scan.expectWiped();
 }
 
-test "create, resume and size answers that quote the token plain leave no copy in the arena (V3, R4.8)" {
+test "create, resume and size answers that quote the token plain leave no copy in the arena (V3, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3140,7 +3073,7 @@ test "create, resume and size answers that quote the token plain leave no copy i
     try scan.expectWiped();
 }
 
-test "a delete answer or refusal that quotes the token plain leaves no copy in the arena (I1, R4.8)" {
+test "a delete answer or refusal that quotes the token plain leaves no copy in the arena (I1, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3169,7 +3102,7 @@ test "a delete answer or refusal that quotes the token plain leaves no copy in t
     try scan.expectWiped();
 }
 
-test "a setup command's lines that quote the token leave no decoded copy in the arena (V4, R4.8)" {
+test "a setup command's lines that quote the token leave no decoded copy in the arena (V4, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3198,7 +3131,7 @@ test "a setup command's lines that quote the token leave no decoded copy in the 
     try scan.expectWiped();
 }
 
-test "a setup command's lines that quote the token plain leave no copy of the line in the arena (V4, R4.8)" {
+test "a setup command's lines that quote the token plain leave no copy of the line in the arena (V4, RULES S3)" {
     // Safe build modes overwrite every block `free` gives back, so the wipe of the line buffer
     // shows only in ReleaseFast and ReleaseSmall builds.
     const testing_allocator = @import("../../shared/testing_allocator.zig");
@@ -3228,7 +3161,7 @@ test "a setup command's lines that quote the token plain leave no copy of the li
     try scan.expectWiped();
 }
 
-test "a 400 push answer that quotes the token leaves no decoded copy in the arena (V5, R4.8)" {
+test "a 400 push answer that quotes the token leaves no decoded copy in the arena (V5, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
     var arena_state = std.heap.ArenaAllocator.init(scan.allocator());
@@ -3241,7 +3174,7 @@ test "a 400 push answer that quotes the token leaves no decoded copy in the aren
     try scan.expectWiped();
 }
 
-test "a refusal whose message quotes the token leaves no decoded copy in the arena, and its detail is masked (N1, R4.8)" {
+test "a refusal whose message quotes the token leaves no decoded copy in the arena, and its detail is masked (N1, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -3264,7 +3197,7 @@ test "a refusal whose message quotes the token leaves no decoded copy in the are
     try scan.expectWiped();
 }
 
-test "a setup command line with an unknown stream, or stderr data, that quotes the token leaves no copy in the arena (V4, R4.8)" {
+test "a setup command line with an unknown stream, or stderr data, that quotes the token leaves no copy in the arena (V4, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     inline for (.{ transport.test_token, escaped_token }) |token| {
         var scan: testing_allocator.ReleaseScan = .{ .needle = transport.test_token };
@@ -3285,7 +3218,7 @@ test "a setup command line with an unknown stream, or stderr data, that quotes t
     }
 }
 
-test "a sandbox answer refused for a later session field leaves no copy of the session id in the arena, and names that field (V3, R4.8)" {
+test "a sandbox answer refused for a later session field leaves no copy of the session id in the arena, and names that field (V3, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     const Case = struct { tail: []const u8, field: []const u8, reason: reply.Problem.Reason };
     const cases = [_]Case{
@@ -3313,7 +3246,7 @@ test "a sandbox answer refused for a later session field leaves no copy of the s
     }
 }
 
-test "every field a sandbox answer, a command line or a refusal gives stays readable after its parse is wiped (R4.8)" {
+test "every field a sandbox answer, a command line or a refusal gives stays readable after its parse is wiped (RULES S3)" {
     // Each value is JSON-escaped, so the parse decodes it into its own memory: a result that
     // still pointed there would read as wiped bytes.
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);

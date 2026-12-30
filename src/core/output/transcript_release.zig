@@ -50,22 +50,7 @@ pub const State = struct {
     }
 
     /// Returns the earliest byte that is not final, or null when the entire
-    /// prepared flow may enter native terminal history.
-    pub fn finality_floor(
-        self: State,
-        candidates: Candidates,
-        finalized_tool_turn_watermark: u64,
-        replaceable_start: ?usize,
-    ) ?usize {
-        return self.finality_floor_at_or_after(
-            candidates,
-            finalized_tool_turn_watermark,
-            replaceable_start,
-            0,
-        );
-    }
-
-    /// Like `finality_floor`, ignoring non-tail floors strictly before
+    /// prepared flow may enter native terminal history, ignoring non-tail floors strictly before
     /// `min_non_tail_byte` that native terminal history has already crossed;
     /// `tail_start` always applies because provisional tail rows never enter
     /// native history.
@@ -119,7 +104,7 @@ test "transcript release chooses the earliest mutable boundary" {
 
     try std.testing.expectEqual(
         @as(?usize, 16),
-        (State{}).finality_floor(candidates, 4, 40),
+        (State{}).finality_floor_at_or_after(candidates, 4, 40, 0),
     );
 }
 
@@ -134,15 +119,16 @@ test "transcript release ignores final producers and preserves append-only outpu
 
     try std.testing.expectEqual(
         @as(?usize, null),
-        (State{ .assistant_tail_writable = false }).finality_floor(
+        (State{ .assistant_tail_writable = false }).finality_floor_at_or_after(
             candidates,
             4,
             null,
+            0,
         ),
     );
     try std.testing.expectEqual(
         @as(?usize, null),
-        (State{ .policy = .append_only }).finality_floor(candidates, 0, 3),
+        (State{ .policy = .append_only }).finality_floor_at_or_after(candidates, 0, 3, 0),
     );
 }
 
@@ -150,7 +136,7 @@ test "append-only output still holds a provisional tail" {
     const candidates = Candidates{ .tail_start = 20 };
     try std.testing.expectEqual(
         @as(?usize, 20),
-        (State{ .policy = .append_only }).finality_floor(candidates, 0, null),
+        (State{ .policy = .append_only }).finality_floor_at_or_after(candidates, 0, null, 0),
     );
 }
 
@@ -158,9 +144,9 @@ test "transcript release holds a provisional tail even when the assistant tail i
     const candidates = Candidates{ .tail_start = 20 };
     try std.testing.expectEqual(
         @as(?usize, 20),
-        (State{ .assistant_tail_writable = false }).finality_floor(candidates, 0, null),
+        (State{ .assistant_tail_writable = false }).finality_floor_at_or_after(candidates, 0, null, 0),
     );
-    try std.testing.expectEqual(@as(?usize, null), (State{}).finality_floor(.{}, 0, null));
+    try std.testing.expectEqual(@as(?usize, null), (State{}).finality_floor_at_or_after(.{}, 0, null, 0));
 }
 
 test "finality_floor_at_or_after skips breached non-tail floors while preserving tail_start" {

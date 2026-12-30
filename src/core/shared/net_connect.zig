@@ -17,7 +17,8 @@
 //! blocking socket, as std's own connect does.
 //!
 //! A connect that fails with `error.Unexpected` notes its errno in
-//! `os_errors.zig` for `/trace`.
+//! `os_errors.zig` for `/trace`, and each connect is kept as a timed step in
+//! `net_steps.zig`.
 //!
 //! Keep the Termux DNS adapter when retiring the TCP workaround once
 //! Zig's `posixConnect` no longer calls connect(2) after EINTR
@@ -27,6 +28,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const os_errors = @import("os_errors.zig");
+const net_steps = @import("../net_steps/net_steps.zig");
 const poll_once = @import("poll_once.zig");
 const termux = @import("termux.zig");
 
@@ -38,6 +40,9 @@ const supported = switch (builtin.target.os.tag) {
     .macos, .linux => true,
     else => false,
 };
+
+const lookup_eai_supported = builtin.link_libc and (builtin.target.os.tag == .macos or
+    (builtin.target.os.tag == .linux and builtin.target.isGnuLibC()));
 
 /// How long one poll(2) waits before the connect, or `net_proxy`'s wait for
 /// a CONNECT reply, checks for cancelation.
@@ -56,14 +61,114 @@ pub fn wrap(inner: std.Io) std.Io {
     } else {
         wrapped_vtable = inner.vtable.*;
         wrapped_vtable.netConnectIp = netConnectIp;
-        if (termux.supported) wrapped_vtable.netLookup = netLookup;
+        if (comptime termux.supported or lookup_eai_supported) wrapped_vtable.netLookup = netLookup;
         wrapped_inner = inner.vtable;
     }
     return .{ .userdata = inner.userdata, .vtable = &wrapped_vtable };
 }
 
 fn netLookup(userdata: ?*anyopaque, host: net.HostName, queue: *std.Io.Queue(net.HostName.LookupResult), options: net.HostName.LookupOptions) net.HostName.LookupError!void {
-    return termux.lookup(.{ .userdata = userdata, .vtable = wrapped_inner.? }, host, queue, options);
+    const inner = wrapped_inner.?;
+    const io: std.Io = .{ .userdata = userdata, .vtable = inner };
+    if (comptime termux.supported) {
+        if (termux.active()) return termux.lookup(io, host, queue, options);
+    }
+    if (comptime lookup_eai_supported) {
+        if (!std.options.networking) return inner.netLookup(userdata, host, queue, options);
+        return lookupWithEai(io, host, queue, options);
+    }
+    return inner.netLookup(userdata, host, queue, options);
+}
+
+fn lookupWithEai(
+    io: std.Io,
+    host: net.HostName,
+    queue: *std.Io.Queue(net.HostName.LookupResult),
+    options: net.HostName.LookupOptions,
+) net.HostName.LookupError!void {
+    defer queue.close(io);
+    const name = host.bytes;
+    if (name.len > net.HostName.max_len) return error.UnknownHostName;
+
+    var name_buffer: [net.HostName.max_len:0]u8 = undefined;
+    @memcpy(name_buffer[0..name.len], name);
+    name_buffer[name.len] = 0;
+    const name_c = name_buffer[0..name.len :0];
+
+    var port_buffer: [8]u8 = undefined;
+    const port_c = std.mem.printSentinel(&port_buffer, "{d}", .{options.port}, 0) catch unreachable;
+
+    const family: i32 = if (options.family) |f| switch (f) {
+        .ip4 => posix.AF.INET,
+        .ip6 => posix.AF.INET6,
+    } else posix.AF.UNSPEC;
+
+    const hints: posix.addrinfo = .{
+        .flags = .{ .CANONNAME = options.canonical_name_buffer != null, .NUMERICSERV = true },
+        .family = family,
+        .socktype = posix.SOCK.STREAM,
+        .protocol = posix.IPPROTO.TCP,
+        .canonname = null,
+        .addr = null,
+        .addrlen = 0,
+        .next = null,
+    };
+    var res: ?*posix.addrinfo = null;
+    try io.checkCancel();
+    while (true) {
+        res = null;
+        const rc = posix.system.getaddrinfo(name_c.ptr, port_c.ptr, &hints, &res);
+        if (@backingInt(rc) == 0) break;
+        switch (rc) {
+            .SYSTEM => {
+                const err = posix.errno(-1);
+                if (err == .INTR) {
+                    try io.checkCancel();
+                    continue;
+                }
+                os_errors.noteDns(io, host.bytes, @intCast(@backingInt(rc)));
+                os_errors.note(io, .lookup, @intCast(@backingInt(err)));
+                return posix.unexpectedErrno(err);
+            },
+            else => |e| {
+                os_errors.noteDns(io, host.bytes, @intCast(@backingInt(e)));
+                return switch (e) {
+                    .ADDRFAMILY, .FAMILY => error.AddressFamilyUnsupported,
+                    .AGAIN, .FAIL => error.NameServerFailure,
+                    .MEMORY => error.SystemResources,
+                    .NODATA, .NONAME => error.UnknownHostName,
+                    else => error.Unexpected,
+                };
+            },
+        }
+    }
+    defer if (res) |some| posix.system.freeaddrinfo(some);
+
+    var it = res;
+    var canon_name: ?[*:0]const u8 = null;
+    while (it) |info| : (it = info.next) {
+        const addr = info.addr orelse continue;
+        const posix_addr: *const Threaded.PosixAddress = @alignCast(@fieldParentPtr("any", addr));
+        queue.putOne(io, .{ .address = Threaded.addressFromPosix(posix_addr) }) catch |err| switch (err) {
+            error.Closed => return,
+            error.Canceled => return error.Canceled,
+        };
+        if (info.canonname) |n| {
+            if (canon_name == null) canon_name = n;
+        }
+    }
+    if (canon_name) |n| {
+        if (options.canonical_name_buffer) |buf| {
+            const slice = std.mem.sliceTo(n, 0);
+            if (slice.len <= buf.len) {
+                @memcpy(buf[0..slice.len], slice);
+                queue.putOne(io, .{ .canonical_name = .{ .bytes = buf[0..slice.len] } }) catch |err| switch (err) {
+                    error.Closed => return,
+                    error.Canceled => return error.Canceled,
+                };
+            }
+        }
+    }
 }
 
 /// Whether `tunnelHost` connects reach `takeTunnel`. False where `wrap`
@@ -159,10 +264,14 @@ fn netConnectIp(
     // std doesn't implement connect timeouts yet; those stay with std.
     if (options.timeout != .none or !std.options.networking) return inner.netConnectIp(userdata, address, options);
     unexpected_errno = 0;
-    return connect(io, address, options) catch |err| {
+    const step = net_steps.beginConnect(io, address);
+    const socket = connect(io, address, options) catch |err| {
         if (err == error.Unexpected) os_errors.note(io, .connect, unexpected_errno);
+        net_steps.finish(io, step, err);
         return err;
     };
+    net_steps.finish(io, step, null);
+    return socket;
 }
 
 /// The errno behind the newest `error.Unexpected` this thread's connect

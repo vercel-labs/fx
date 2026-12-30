@@ -475,6 +475,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_STEP_WAIT_BUDGET_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_SUBAGENT_CLOSE_HELD": {
       "job": "test",
       "stability": "internal"
@@ -520,30 +524,6 @@
       "stability": "internal"
     },
     "FX_TEST_SUBAGENT_START_WAIT_MS": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_TERMINAL_BACKEND_CLEANUP_DELAY_MS": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_TERMINAL_COMMAND_BOUNDARY_DELAY_MS": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_TERMINAL_FAIL_CANCELLATION_OPEN": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_TERMINAL_FAIL_SIGNAL_STAGE": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_TERMINAL_WRITE_BARRIER_PATH": {
-      "job": "test",
-      "stability": "internal"
-    },
-    "FX_TEST_TERMINAL_WRITE_DELAY_MS": {
       "job": "test",
       "stability": "internal"
     },
@@ -684,8 +664,6 @@
     "TERM_PROGRAM_VERSION",
     "TMPDIR",
     "TMUX",
-    "TYPESAFE_API_KEY",
-    "TYPESAFE_BASE_URL",
     "USER",
     "USERPROFILE",
     "VERCEL_TOKEN",

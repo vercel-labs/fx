@@ -271,7 +271,7 @@ pub const WorkerSignIn = struct {
 /// Decides a credential a worker refreshed for its own request. It must be
 /// the request's own source, which names its provider, and its own account
 /// when the request named one, so no worker sends another provider's or
-/// account's credential (R4.8).
+/// account's credential (RULES S3).
 ///
 /// When the app's selection is on the same provider, the credential must
 /// keep that selection's whole authority (source, account, and team), so a

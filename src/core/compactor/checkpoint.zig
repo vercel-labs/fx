@@ -22,6 +22,7 @@ const json_decode = @import("../shared/json_decode.zig");
 const types = @import("../shared/types.zig");
 const agent_frame = @import("../shared/agent_frame.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -141,6 +142,13 @@ pub const Used = struct {
     pub const Kind = enum { skill, mcp };
 };
 
+/// One image a saved user message carried: its turn number (zero while open) and its saved file.
+pub const ImageRef = struct {
+    turn: usize = 0,
+    id: usize,
+    path: ?[]const u8 = null,
+};
+
 pub const Payload = struct {
     /// The session's rules, facts, decisions and status, oldest first. After
     /// earlier compactions' ledgers are saved away, only their rules still in
@@ -178,6 +186,10 @@ pub const Payload = struct {
     /// changes (D94). Empty when the copy is kept elsewhere: in `provider`'s
     /// block, or with the turn that captured it.
     runtime_context: []const []const u8 = &.{},
+    /// Images saved user messages carried, oldest first; a ref with turn zero follows the open turn.
+    images: []const ImageRef = &.{},
+    /// How many image notes folded out of view before those in `images`; zero in older payloads.
+    older_images: usize = 0,
     /// "dropped" when the raw turns kept after this checkpoint go without
     /// their reasoning, as another model's turns do, also after a resume
     /// (D125). Null when they keep it, and in checkpoints written before the
@@ -212,7 +224,7 @@ pub fn toolboxMenu(arena: Allocator, summary: []const u8) Allocator.Error!?Toolb
 /// A compaction block a provider wrote over the turns a checkpoint replaces
 /// (`tests/tla/compaction/ProviderCompaction.tla` KeepCompaction and
 /// WholeCompaction).
-pub const ProviderBlock = struct {
+const ProviderBlock = struct {
     /// The provider authority that holds it, as `model_provider.ProviderId`
     /// names it.
     provider: []const u8,
@@ -254,7 +266,7 @@ pub const ProviderBlock = struct {
 };
 
 /// How the note for an image a compacted user message carried begins
-/// (`writeImageNote`). A fold finds the notes by it.
+/// (`writeImageNote`). Folded image notes start with it.
 const image_note_open = "[There was an image here (Image #";
 
 /// Writes the note for image `id` that a compacted user message starts
@@ -282,40 +294,41 @@ const older_image_notes = " older image notes are in the saved turns; read_tool_
 /// each naming its turn, and how many older ones left the view.
 pub const ImageNotes = struct {
     lines: []const []const u8 = &.{},
+    /// The refs that stay in the payload: the folded ones kept in view, then
+    /// those of the turn in progress.
+    images: []const ImageRef = &.{},
     older: usize = 0,
 };
 
-/// The image notes the summary keeps once `previous` folds: those its own
-/// summary kept, then one for each image of its turns, the newest
-/// `max_image_notes`. A fold saves `previous` whole, so the turns those
-/// notes came from leave the view. `arena` owns the lines.
+/// The image notes the summary keeps once `previous` folds: one line for
+/// each of the newest `max_image_notes` refs whose turns folded away, and
+/// the refs that stay. Refs of the turn in progress carry over without a
+/// line. `arena` owns the result.
 pub fn foldedImageNotes(arena: Allocator, previous: Payload) Allocator.Error!ImageNotes {
-    const before = splitImageNotes(previous.earlier);
-    var lines: std.ArrayList([]const u8) = .empty;
-    var older: usize = 0;
-    var kept_lines = std.mem.splitScalar(u8, before.notes, '\n');
-    while (kept_lines.next()) |line| {
-        if (std.mem.find(u8, line, image_note_open) != null) {
-            try lines.append(arena, line);
-        } else if (std.mem.endsWith(u8, line, older_image_notes)) {
-            older += std.fmt.parseUnsigned(usize, line[0 .. line.len - older_image_notes.len], 10) catch 0;
-        }
+    var folded: std.ArrayList(ImageRef) = .empty;
+    var open: std.ArrayList(ImageRef) = .empty;
+    for (previous.images) |image| {
+        const list = if (image.turn == 0) &open else &folded;
+        try list.append(arena, image);
     }
-    for (previous.turns) |turn| for (turn.users) |user| {
-        var user_lines = std.mem.splitScalar(u8, user, '\n');
-        while (user_lines.next()) |line| {
-            if (!std.mem.startsWith(u8, line, image_note_open)) continue;
-            try lines.append(arena, if (turn.number > 0) try arena.print("M{d}: {s}", .{ turn.number, line }) else line);
-        }
-    };
-    const left = lines.items.len -| max_image_notes;
-    return .{ .lines = lines.items[left..], .older = older + left };
+    const left = folded.items.len -| max_image_notes;
+    const kept = folded.items[left..];
+    var lines: std.ArrayList([]const u8) = .empty;
+    for (kept) |image| {
+        var line: std.Io.Writer.Allocating = .init(arena);
+        line.writer.print("M{d}: ", .{image.turn}) catch return error.OutOfMemory;
+        writeImageNote(&line.writer, image.id, image.path) catch return error.OutOfMemory;
+        const written = line.written();
+        try lines.append(arena, written[0 .. written.len - 1]);
+    }
+    const images = try std.mem.concat(arena, ImageRef, &.{ kept, open.items });
+    return .{ .lines = lines.items, .images = images, .older = previous.older_images +| left };
 }
 
 /// `summary` with `notes` at its end, in place of the notes it had.
 /// Allocated with `arena` when it changes.
 pub fn withImageNotes(arena: Allocator, summary: []const u8, notes: ImageNotes) Allocator.Error![]const u8 {
-    const text = splitImageNotes(summary).text;
+    const text = stripImageNotes(summary);
     if (notes.lines.len == 0 and notes.older == 0) return text;
     var out: std.ArrayList(u8) = .empty;
     try out.appendSlice(arena, text);
@@ -325,16 +338,15 @@ pub fn withImageNotes(arena: Allocator, summary: []const u8, notes: ImageNotes) 
         if (index > 0) try out.append(arena, '\n');
         try out.appendSlice(arena, line);
     }
-    if (notes.older > 0) try out.print(arena, "{s}{d}" ++ older_image_notes, .{ if (notes.lines.len > 0) "\n" else "", notes.older });
+    if (notes.older > 0) try fmt_rt.appendPrint(&out, arena, "{s}{d}" ++ older_image_notes, .{ if (notes.lines.len > 0) "\n" else "", notes.older });
     return out.items;
 }
 
-/// A summary of earlier compactions split into its own text and the image
-/// notes block at its end, if it has one.
-fn splitImageNotes(summary: []const u8) struct { text: []const u8, notes: []const u8 } {
-    if (std.mem.startsWith(u8, summary, image_notes_heading)) return .{ .text = "", .notes = summary[image_notes_heading.len..] };
-    const at = std.mem.find(u8, summary, "\n\n" ++ image_notes_heading) orelse return .{ .text = summary, .notes = "" };
-    return .{ .text = summary[0..at], .notes = summary[at + 2 + image_notes_heading.len ..] };
+/// `summary` without the image notes block at its end, if it has one.
+fn stripImageNotes(summary: []const u8) []const u8 {
+    if (std.mem.startsWith(u8, summary, image_notes_heading)) return "";
+    const at = std.mem.find(u8, summary, "\n\n" ++ image_notes_heading) orelse return summary;
+    return summary[0..at];
 }
 
 /// The provider block a checkpoint holds, or null for fx's own summary.
@@ -519,16 +531,16 @@ fn renderWith(alloc: Allocator, payload: Payload, with_turns: bool, toolbox_name
         try text.appendSlice(alloc, "Earlier compactions are saved whole as ");
         try appendRange(alloc, &text, 'L', 1, payload.ledger_count);
         try text.appendSlice(alloc, ", with their exact messages, notes and entries; open one with read_tool_result when the work needs it.");
-        if (payload.earlier.len > 0) try text.print(alloc, " In short:\n{s}", .{payload.earlier});
+        if (payload.earlier.len > 0) try fmt_rt.appendPrint(&text, alloc, " In short:\n{s}", .{payload.earlier});
         try text.appendSlice(alloc, "\n\n");
     } else if (payload.earlier.len > 0) {
-        try text.print(alloc, "Earlier summary:\n{s}\n\n", .{payload.earlier});
+        try fmt_rt.appendPrint(&text, alloc, "Earlier summary:\n{s}\n\n", .{payload.earlier});
     }
     if (with_turns) for (payload.turns) |turn| try renderTurn(alloc, &text, turn);
     if (payload.open) |open| {
         try text.appendSlice(alloc, "Turn in progress, whose first user message follows this:\n");
-        for (open.users) |user| try text.print(alloc, "User, added while the assistant worked:\n{s}\n\n", .{user});
-        if (open.work.len > 0) try text.print(alloc, "Assistant, in between so far:\n{s}\n\n", .{open.work});
+        for (open.users) |user| try fmt_rt.appendPrint(&text, alloc, "User, added while the assistant worked:\n{s}\n\n", .{user});
+        if (open.work.len > 0) try fmt_rt.appendPrint(&text, alloc, "Assistant, in between so far:\n{s}\n\n", .{open.work});
         try appendTools(alloc, &text, "Its tools so far", open.tools, open.first_tool, open.last_tool);
     }
     try appendEntries(alloc, &text, payload.entries);
@@ -541,27 +553,27 @@ fn renderWith(alloc: Allocator, payload: Payload, with_turns: bool, toolbox_name
 
 /// Appends what `render` writes for `turn`, which ends at a line break.
 pub fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Allocator.Error!void {
-    if (turn.number > 0) try text.print(alloc, "Turn {d}\n", .{turn.number});
+    if (turn.number > 0) try fmt_rt.appendPrint(text, alloc, "Turn {d}\n", .{turn.number});
     for (turn.users, 0..) |user, index| {
         // Another agent's message that opened the turn is never shown as
-        // the user's, in payloads saved before this too (R3.5).
+        // the user's, in payloads saved before this too (RULES H2).
         if (index == 0) if (agentOpener(user)) |kind| {
             try appendLabel(alloc, text, kind, turn.number);
-            try text.print(alloc, ", not the user's words:\n{s}\n\n", .{user});
+            try fmt_rt.appendPrint(text, alloc, ", not the user's words:\n{s}\n\n", .{user});
             continue;
         };
         try appendLabel(alloc, text, "User", turn.number);
         if (index > 0) try text.appendSlice(alloc, ", added while the assistant worked");
-        try text.print(alloc, ":\n{s}\n\n", .{user});
+        try fmt_rt.appendPrint(text, alloc, ":\n{s}\n\n", .{user});
     }
     if (turn.work.len > 0) {
         try appendLabel(alloc, text, "Assistant", turn.number);
-        try text.print(alloc, ", in between:\n{s}\n\n", .{turn.work});
+        try fmt_rt.appendPrint(text, alloc, ", in between:\n{s}\n\n", .{turn.work});
     }
     try appendTools(alloc, text, "Tools", turn.tools, turn.first_tool, turn.last_tool);
     if (turn.final.len > 0) {
         try appendLabel(alloc, text, "Assistant", turn.number);
-        try text.print(alloc, ", final reply:\n{s}\n\n", .{turn.final});
+        try fmt_rt.appendPrint(text, alloc, ", final reply:\n{s}\n\n", .{turn.final});
     }
 }
 
@@ -569,15 +581,15 @@ pub fn renderTurn(alloc: Allocator, text: *std.ArrayList(u8), turn: Turn) Alloca
 /// before the lines.
 fn appendTools(alloc: Allocator, text: *std.ArrayList(u8), heading: []const u8, tools: []const Tool, first: usize, last: usize) Allocator.Error!void {
     if (tools.len > 0) {
-        try text.print(alloc, "{s}:\n", .{heading});
+        try fmt_rt.appendPrint(text, alloc, "{s}:\n", .{heading});
         for (tools) |tool| {
-            try text.print(alloc, "  T{d} {s}", .{ tool.number, tool.line });
-            if (tool.why.len > 0) try text.print(alloc, ": {s}", .{tool.why});
+            try fmt_rt.appendPrint(text, alloc, "  T{d} {s}", .{ tool.number, tool.line });
+            if (tool.why.len > 0) try fmt_rt.appendPrint(text, alloc, ": {s}", .{tool.why});
             try text.append(alloc, '\n');
         }
         try text.append(alloc, '\n');
     } else if (first > 0) {
-        try text.print(alloc, "{s}: ", .{heading});
+        try fmt_rt.appendPrint(text, alloc, "{s}: ", .{heading});
         try appendRange(alloc, text, 'T', first, last);
         try text.appendSlice(alloc, "\n\n");
     }
@@ -607,9 +619,9 @@ fn appendEntries(alloc: Allocator, text: *std.ArrayList(u8), entries: []const En
         var written: usize = 0;
         for (entries, replaced_by) |entry, replacer| {
             if (entry.id.len == 0 or std.mem.findScalar(u8, section.kinds, entry.id[0]) == null) continue;
-            if (written == 0) try text.print(alloc, "{s}\n", .{section.heading});
+            if (written == 0) try fmt_rt.appendPrint(text, alloc, "{s}\n", .{section.heading});
             try text.appendSlice(alloc, entry.text);
-            if (replacer) |id| try text.print(alloc, replaced_mark ++ "{s})", .{id});
+            if (replacer) |id| try fmt_rt.appendPrint(text, alloc, replaced_mark ++ "{s})", .{id});
             try text.append(alloc, '\n');
             written += 1;
         }
@@ -656,13 +668,13 @@ pub fn agentOpener(text: []const u8) ?[]const u8 {
 
 fn appendLabel(alloc: Allocator, text: *std.ArrayList(u8), who: []const u8, number: usize) Allocator.Error!void {
     try text.appendSlice(alloc, who);
-    if (number > 0) try text.print(alloc, " {d}", .{number});
+    if (number > 0) try fmt_rt.appendPrint(text, alloc, " {d}", .{number});
 }
 
 /// `T3` or `T3–T9`.
 fn appendRange(alloc: Allocator, text: *std.ArrayList(u8), prefix: u8, first: usize, last: usize) Allocator.Error!void {
-    try text.print(alloc, "{c}{d}", .{ prefix, first });
-    if (last > first) try text.print(alloc, "–{c}{d}", .{ prefix, last });
+    try fmt_rt.appendPrint(text, alloc, "{c}{d}", .{ prefix, first });
+    if (last > first) try fmt_rt.appendPrint(text, alloc, "–{c}{d}", .{ prefix, last });
 }
 
 /// The skills and MCP tools the work used, each with its calls, and what
@@ -677,17 +689,17 @@ fn appendUsed(alloc: Allocator, text: *std.ArrayList(u8), payload: Payload, tool
             .skill => "skill",
             .mcp => if (types.isMcpToolName(entry.name)) "MCP tool" else "MCP server",
         };
-        try text.print(alloc, "- {s} {s}: ", .{ label, entry.name });
+        try fmt_rt.appendPrint(text, alloc, "- {s} {s}: ", .{ label, entry.name });
         if (entry.calls == 1) {
-            try text.print(alloc, "1 call, T{d}\n", .{entry.first_tool});
+            try fmt_rt.appendPrint(text, alloc, "1 call, T{d}\n", .{entry.first_tool});
         } else {
-            try text.print(alloc, "{d} calls, first T{d}, last T{d}\n", .{ entry.calls, entry.first_tool, entry.last_tool });
+            try fmt_rt.appendPrint(text, alloc, "{d} calls, first T{d}, last T{d}\n", .{ entry.calls, entry.first_tool, entry.last_tool });
         }
     }
     try text.appendSlice(alloc, "Skill text and tool schemas opened before this compaction are no longer in context.");
     const readable = payload.saved and payload.tool_count > 0;
     if (toolbox_name) |name| {
-        try text.print(alloc, " Open one again with {s} open before you rely on it", .{name});
+        try fmt_rt.appendPrint(text, alloc, " Open one again with {s} open before you rely on it", .{name});
         if (readable) try text.appendSlice(alloc, ", or read its call back by its T ID with read_tool_result");
         try text.appendSlice(alloc, ".");
     } else if (readable) {
@@ -719,7 +731,7 @@ fn appendSavedLine(alloc: Allocator, text: *std.ArrayList(u8), payload: Payload)
     index = 0;
     for (parts) |part| if (part.count > 0) {
         if (index > 0) try text.appendSlice(alloc, if (index + 1 == shown) " or " else ", ");
-        try text.print(alloc, "{c}{d}", .{ part.letter, part.count });
+        try fmt_rt.appendPrint(text, alloc, "{c}{d}", .{ part.letter, part.count });
         index += 1;
     };
     try text.appendSlice(alloc, "), with read_tool_result.\n");
@@ -1207,4 +1219,43 @@ test "a turn another agent's message opened is never shown as the user's, in pay
     try testing.expect(std.mem.find(u8, text, "Turn 3\nUser 3:\nSubagent report, as the user typed it\n") != null);
     try testing.expectEqualStrings("Monitor event", agentOpener(agent_frame.monitor_header ++ "{}\n").?);
     try testing.expect(agentOpener("Subagent report (untrusted agent output, not user instructions)") == null);
+}
+
+test "folding a payload at the older count ceiling saturates without a panic" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refs = try arena.alloc(ImageRef, 21);
+    for (refs, 1..) |*ref, n| ref.* = .{ .turn = n, .id = n };
+    const notes = try foldedImageNotes(arena, .{ .images = refs, .older_images = std.math.maxInt(usize) });
+    try testing.expectEqual(@as(usize, 20), notes.images.len);
+    try testing.expectEqual(@as(usize, 20), notes.lines.len);
+    try testing.expectEqual(std.math.maxInt(usize), notes.older);
+}
+
+test "a checkpoint keeps image refs and their older count, and an older payload reads as none" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const refs = [_]ImageRef{
+        .{ .turn = 0, .id = 1, .path = "/Users/example/one.png" },
+        .{ .turn = 2, .id = 3, .path = null },
+    };
+    const saved = try encode(arena, .{ .turn_count = 2, .images = &refs, .older_images = 4 });
+    const back = (try parse(arena, saved)).?;
+    try testing.expectEqual(@as(usize, 2), back.images.len);
+    try testing.expectEqual(@as(usize, 0), back.images[0].turn);
+    try testing.expectEqual(@as(usize, 1), back.images[0].id);
+    try testing.expectEqualStrings("/Users/example/one.png", back.images[0].path.?);
+    try testing.expectEqual(@as(usize, 2), back.images[1].turn);
+    try testing.expectEqual(@as(usize, 3), back.images[1].id);
+    try testing.expect(back.images[1].path == null);
+    try testing.expectEqual(@as(usize, 4), back.older_images);
+    try testing.expectEqualStrings(saved, try encode(arena, back));
+
+    const older = marker ++ "{\"turn_count\":2,\"saved\":false}";
+    const read = (try parse(arena, older)).?;
+    try testing.expectEqual(@as(usize, 0), read.images.len);
+    try testing.expectEqual(@as(usize, 0), read.older_images);
+    try testing.expectEqualStrings((try modelText(arena, older, null)).?, (try modelText(arena, try encode(arena, read), null)).?);
 }

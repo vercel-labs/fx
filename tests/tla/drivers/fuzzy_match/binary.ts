@@ -24,12 +24,12 @@ export const MODEL_QUERIES = [
 // (`skillSourceShortLabel`, src/core/skills/skill_runtime.zig:1158). Six,
 // because the skills menu shows six rows at most.
 export const SKILLS = [
-  { root: ".fx", label: "global .fx", dir: "fx-commit", name: "fx-commit", description: "Land work with a signed commit" },
-  { root: ".fx", label: "global .fx", dir: "zig-best-practices", name: "zig-best-practices", description: "Write robust Zig code" },
-  { root: ".fx", label: "global .fx", dir: "zqdir", name: "deploy-check", description: "Check a deploy before release" },
-  { root: ".agents", label: "global .agents", dir: "workflow-helper", name: "workflow-helper", description: "Simplify workflows" },
-  { root: ".agents", label: "global .agents", dir: "create-issue", name: "create-issue", description: "Open a ticket in the tracker" },
-  { root: ".agents", label: "global .agents", dir: "release-notes", name: "release-notes", description: "Draft the changelog" },
+  { root: ".fx", label: "Global .fx", dir: "fx-commit", name: "fx-commit", description: "Land work with a signed commit" },
+  { root: ".fx", label: "Global .fx", dir: "zig-best-practices", name: "zig-best-practices", description: "Write robust Zig code" },
+  { root: ".fx", label: "Global .fx", dir: "zqdir", name: "deploy-check", description: "Check a deploy before release" },
+  { root: ".agents", label: "Global .agents", dir: "workflow-helper", name: "workflow-helper", description: "Simplify workflows" },
+  { root: ".agents", label: "Global .agents", dir: "create-issue", name: "create-issue", description: "Open a ticket in the tracker" },
+  { root: ".agents", label: "Global .agents", dir: "release-notes", name: "release-notes", description: "Draft the changelog" },
 ];
 export const SKILL_QUERIES = [
   "fx", "fx commit", "fxcommit", "commit", "zbp", "workflow", "ticket", "agents", "zqdir", "rn",

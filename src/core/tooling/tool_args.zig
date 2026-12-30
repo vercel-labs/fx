@@ -163,12 +163,6 @@ pub fn optionalBoolArg(args: std.json.ObjectMap, key: []const u8) ?bool {
     return value.bool;
 }
 
-fn optionalIntArg(args: std.json.ObjectMap, key: []const u8) ?i64 {
-    const value = args.get(key) orelse return null;
-    if (value != .integer) return null;
-    return value.integer;
-}
-
 /// Reads a built-in tool's JSON arguments. The first problem becomes the
 /// failure text the model receives, such as `read_file requires string field
 /// "path"`, and the read returns error.InvalidArguments; `takeFailure` hands
@@ -487,10 +481,6 @@ test "optional typed args return payloads only for matching tags" {
     try std.testing.expectEqual(true, optionalBoolArg(args, "enabled").?);
     try std.testing.expect(optionalBoolArg(args, "missing") == null);
     try std.testing.expect(optionalBoolArg(args, "name") == null);
-
-    try std.testing.expectEqual(@as(i64, 3), optionalIntArg(args, "count").?);
-    try std.testing.expect(optionalIntArg(args, "missing") == null);
-    try std.testing.expect(optionalIntArg(args, "other") == null);
 }
 
 test "null placeholder reads treat textual nulls as absent" {

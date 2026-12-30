@@ -218,13 +218,20 @@ class AddonInspectionTests(unittest.TestCase):
 
     def test_a_candidate_like_the_control_has_no_problems(self) -> None:
         self.assertEqual([], addon.candidate_problems(described(), described(frame_records=3800)))
+        # ICF, merging, and outlining can legitimately lower the count below the
+        # control while staying at or above the package-size floor.
+        self.assertEqual([], addon.candidate_problems(described(), described(frame_records=2500)))
+        self.assertEqual([], addon.candidate_problems(described(), described(frame_records=addon.MIN_FRAME_RECORDS)))
 
     def test_each_difference_the_host_can_see_is_a_problem(self) -> None:
         for change in (
             {"exports": ["napi_register_module_v1", "__llvm_profile_runtime"]},
             {"profile_sections": ["__llvm_prf_cnts"]},
             {"unwind_sections": [".eh_frame"]},
-            {"frame_records": 3599},
+            {"frame_records": addon.MIN_FRAME_RECORDS - 1},
+            {"frame_records": 0},
+            {"frame_records": -1},
+            {"frame_records": True},
         ):
             with self.subTest(change=change):
                 self.assertEqual(1, len(addon.candidate_problems(described(), described(**change))))
@@ -285,7 +292,22 @@ class TrainingTests(unittest.TestCase):
     def test_a_training_profile_folder_that_cannot_be_listed_is_named(self) -> None:
         # A folder that cannot be listed is named, not skipped: Path.glob would
         # say the scenario wrote no profile, and rglob would leave it out.
-        from scripts.pgso.tests.test_unreadable_paths import mode_holds, unlistable_folder
+        def unlistable_folder(folder: pathlib.Path) -> contextlib.AbstractContextManager:
+            real_scandir = os.scandir
+
+            def fake(path=".", *args, **kwargs):
+                if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == folder:
+                    raise PermissionError(13, "Permission denied", os.fspath(path))
+                return real_scandir(path, *args, **kwargs)
+
+            return mock.patch.object(os, "scandir", fake)
+
+        def mode_holds(attempt) -> bool:
+            try:
+                attempt()
+            except PermissionError:
+                return True
+            return False
 
         with tempfile.TemporaryDirectory(prefix="fx-pgso-addon-train-") as temporary:
             root = pathlib.Path(temporary).resolve()
@@ -338,7 +360,7 @@ class TrainingTests(unittest.TestCase):
         self.assertFalse([flag for flag in addon.USE_FLAGS if "outliner" in flag])
 
     def test_the_size_passes_are_ones_ir_size_has(self) -> None:
-        source = (addon.REPO_ROOT / "scripts" / "pgso" / "ir_size.py").read_text(encoding="utf-8")
+        source = (addon.REPO_ROOT / "scripts" / "split_opt" / "ir_size.py").read_text(encoding="utf-8")
         for step in addon.SIZE_PASSES:
             self.assertIn(f'"{step}"', source)
 
@@ -695,6 +717,40 @@ class RepositoryCopyTests(unittest.TestCase):
             self.assertEqual(b"X", (copy / "zig-out/linkdir/x.js").read_bytes())
             self.assertEqual(b"TRACKED", (copy / "zig-out/tracked.txt").read_bytes())
 
+    def test_the_snapshot_is_removed_when_it_contains_read_only_directories(self) -> None:
+        outside_ro = self.root / "outside-ro"
+        outside_ro.mkdir()
+        (outside_ro / "keep.txt").write_bytes(b"KEEP")
+        outside_ro.chmod(0o500)
+        self.addCleanup(lambda: outside_ro.chmod(0o700) if outside_ro.exists() else None)
+        os.symlink(outside_ro, self.repo / "zig-out" / "ro-link")
+        with self.snapshot() as copy:
+            locked = copy / "locked"
+            nested = locked / "nested"
+            nested.mkdir(parents=True)
+            (nested / "secret.txt").write_bytes(b"data")
+            (nested / "secret.txt").chmod(0o400)
+            nested.chmod(0o000)
+            locked.chmod(0o500)
+        self.assertEqual([], list(self.temp.iterdir()))
+        # Symlink target outside the snapshot must never be chmodded or deleted.
+        self.assertEqual(0o500, stat.S_IMODE(outside_ro.stat().st_mode))
+        outside_ro.chmod(0o700)
+        self.assertEqual(b"KEEP", (outside_ro / "keep.txt").read_bytes())
+
+    def test_the_snapshot_removal_handler_chmods_and_retries_on_permission_error(self) -> None:
+        # Exercise the rmtree error callback directly even when the upfront walk is bypassed.
+        folder = self.temp / "direct-retry"
+        locked = folder / "locked"
+        locked.mkdir(parents=True)
+        victim = locked / "file"
+        victim.write_bytes(b"x")
+        locked.chmod(0o500)
+        self.addCleanup(lambda: (locked.exists() and locked.chmod(0o700), folder.exists() and shutil.rmtree(folder)))
+        with mock.patch.object(repository_copy_module, "_restore_owner_access"):
+            repository_copy_module._remove_snapshot(folder)
+        self.assertFalse(folder.exists())
+
     def test_the_snapshot_is_removed_when_its_run_fails(self) -> None:
         with self.assertRaises(RuntimeError):
             with self.snapshot():
@@ -901,7 +957,7 @@ class AddonRunTests(unittest.TestCase):
 
     def assert_error_on_stderr(self, stdout: str, stderr: str, text: str) -> None:
         """The run's error, which names `text`, is a diagnostic, so it is on
-        stderr and not on stdout (RULES.md R5.2)."""
+        stderr and not on stdout (RULES.md H2)."""
         self.assertIn("[pgso] error: ", stderr, stdout + stderr)
         self.assertIn(text, stderr)
         self.assertNotIn("[pgso] error: ", stdout)

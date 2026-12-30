@@ -118,19 +118,19 @@ pub const State = struct {
         self.* = .{};
     }
 
-    pub fn clearRows(self: *State, alloc: Allocator) void {
+    fn clearRows(self: *State, alloc: Allocator) void {
         for (self.rows) |row| row.deinit(alloc);
         if (self.rows.len > 0) alloc.free(self.rows);
         self.rows = &.{};
     }
 
-    pub fn clearOpenId(self: *State, alloc: Allocator) void {
+    fn clearOpenId(self: *State, alloc: Allocator) void {
         if (self.open_id) |id| alloc.free(id);
         self.open_id = null;
         self.open_status = null;
     }
 
-    pub fn clearFeedback(self: *State, alloc: Allocator) void {
+    fn clearFeedback(self: *State, alloc: Allocator) void {
         if (self.feedback) |msg| alloc.free(msg);
         self.feedback = null;
         self.feedback_is_error = false;
@@ -292,7 +292,7 @@ fn primaryWarning(row: Row) ?RowWarning {
 }
 
 /// Compact human duration (clamping negative clock jumps to `0s`).
-pub fn formatDuration(buf: []u8, ms: i64) []const u8 {
+fn formatDuration(buf: []u8, ms: i64) []const u8 {
     const clamped: u64 = if (ms <= 0) 0 else @intCast(@divTrunc(ms, std.time.ms_per_s));
     if (clamped < 60) {
         return std.mem.print(buf, "{d}s", .{clamped}) catch "0s";

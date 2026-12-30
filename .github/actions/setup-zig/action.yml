@@ -38,7 +38,7 @@ runs:
       shell: bash
       env:
         PREFIX: zig-v1-${{ runner.os }}-${{ runner.arch }}-${{ inputs.version }}-${{ inputs.cache-key }}-
-        BUILD_HASH: ${{ hashFiles('build.zig', 'build.zig.zon') }}
+        BUILD_HASH: ${{ hashFiles('build.zig', 'build.zig.zon', 'build_std_tls.zig', 'src/core/shared/cert_chain_check.zig') }}
       run: |
         for dir in "$ZIG_GLOBAL_CACHE_DIR" "$ZIG_LOCAL_CACHE_DIR"; do
           if [ "$dir" != "$GITHUB_WORKSPACE/.zig-cache" ]; then

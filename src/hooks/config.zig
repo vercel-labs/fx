@@ -11,7 +11,7 @@ const limits = @import("limits.zig");
 pub const Layer = enum { profile, workspace, project };
 
 /// The profile key that once made fx read hooks from Claude Code settings files. fx reads hooks only from its own
-/// files now (`RULES.md` R4.10), so a file that still sets it is told why its Claude Code hooks stopped.
+/// files now (`RULES.md` H5), so a file that still sets it is told why its Claude Code hooks stopped.
 const removed_claude_settings_key = "claude_settings";
 const removed_claude_settings_message = "fx no longer reads Claude Code settings files, so this key does nothing; move their hooks into an fx hook file such as ~/.fx/hooks.json";
 

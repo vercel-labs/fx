@@ -1,4 +1,5 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const cold_blob = @import("../shared/cold_blob.zig");
 const collections = @import("../shared/collections.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -19,8 +20,8 @@ pub const ResolveError = error{
     UnsupportedShell,
 };
 
-pub const Profile = command_environment.Profile;
-pub const Environment = command_environment.Environment;
+const Profile = command_environment.Profile;
+const Environment = command_environment.Environment;
 
 pub const ShellKind = enum { bash, zsh };
 
@@ -33,7 +34,7 @@ pub fn shellKind(path: []const u8) ?ShellKind {
 
 /// Candidates for the shell that runs when the login shell is neither Bash nor
 /// Zsh, in the order fx tries them. Only fixed system paths belong here: the
-/// login shell's directory and `PATH` are never searched (`RULES.md` R4.4).
+/// login shell's directory and `PATH` are never searched (`RULES.md` S2).
 /// The last entry covers NixOS hosts without `/bin/bash`.
 const bash_fallbacks = [_][]const u8{
     "/bin/bash",
@@ -45,6 +46,56 @@ const zsh_fallbacks = [_][]const u8{
     "/usr/bin/zsh",
     "/run/current-system/sw/bin/zsh",
 };
+
+const etc_shells_path = "/etc/shells";
+const max_etc_shells_bytes: usize = 64 * 1024;
+
+fn isFixedSystemShell(path: []const u8) bool {
+    for (bash_fallbacks) |candidate| if (std.mem.eql(u8, candidate, path)) return true;
+    for (zsh_fallbacks) |candidate| if (std.mem.eql(u8, candidate, path)) return true;
+    return false;
+}
+
+/// Reports whether `candidate` appears as a non-comment, absolute `bash` or `zsh`
+/// entry in `/etc/shells`-formatted `contents`.
+fn shellsFileContains(contents: []const u8, candidate: []const u8) bool {
+    if (candidate.len == 0 or std.mem.findScalar(u8, candidate, 0) != null) return false;
+    if (!std.Io.Dir.path.isAbsolute(candidate) or shellKind(candidate) == null) return false;
+    if (std.mem.find(u8, candidate, "//") != null or
+        std.mem.find(u8, candidate, "/./") != null or
+        std.mem.find(u8, candidate, "/../") != null) return false;
+    var lines = std.mem.splitScalar(u8, contents, '\n');
+    while (lines.next()) |raw_line| {
+        const entry = std.mem.trim(u8, raw_line, " \t\r");
+        if (entry.len == 0 or entry[0] == '#') continue;
+        if (std.mem.eql(u8, entry, candidate)) return true;
+    }
+    return false;
+}
+
+/// Reports whether `path` names a known system `bash` or `zsh` shell: one of
+/// the fixed system paths, the account's configured login shell from the user
+/// database (`getpwuid_r`), or an exact entry in `/etc/shells`. Fails closed on
+/// platforms without `/etc/shells` and on any non-OOM I/O error.
+pub fn isKnownSystemShell(alloc: Allocator, path: []const u8) Allocator.Error!bool {
+    if (comptime !build_options.builtin_tools or builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return false;
+    if (isFixedSystemShell(path)) return true;
+    if (path.len == 0 or std.mem.findScalar(u8, path, 0) != null) return false;
+    if (!std.Io.Dir.path.isAbsolute(path) or shellKind(path) == null) return false;
+    var login_buf: [4096]u8 = undefined;
+    if (configuredLoginShellInto(&login_buf)) |login| {
+        if (std.mem.eql(u8, login, path)) return true;
+    }
+    // Follow symlinks on `/etc/shells` itself (e.g. NixOS links it into the store)
+    // while still requiring a regular file.
+    var file = io_mod.openExistingReadOnlyRegularFile(std.Io.Dir.cwd(), etc_shells_path, .follow) catch return false;
+    defer file.close(io_mod.getIo());
+    const contents = io_mod.readFileToEnd(alloc, &file, max_etc_shells_bytes) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    };
+    defer alloc.free(contents);
+    return shellsFileContains(contents, path);
+}
 
 fn fallbackCandidates() []const []const u8 {
     return if (builtin.target.os.tag == .macos) &zsh_fallbacks else &bash_fallbacks;
@@ -73,11 +124,6 @@ fn isExecutableRegularFile(path: []const u8) bool {
     if (stat.kind != .file) return false;
     std.Io.Dir.accessAbsolute(io, path, .{ .execute = true }) catch return false;
     return true;
-}
-
-/// The fallback shell on this host.
-fn fallbackLoginShell() []const u8 {
-    return fallbackLoginShellFrom(fallbackCandidates(), isExecutableRegularFile);
 }
 
 fn supportedLoginShell(configured_login_shell: ?[]const u8) ResolveError![]const u8 {
@@ -443,19 +489,6 @@ pub fn snapshotCaptureScript(
     return std.mem.replaceOwned(u8, alloc, template, "@NONCE@", nonce);
 }
 
-fn formatInvocationCommand(
-    alloc: Allocator,
-    invocation: *const Invocation,
-) Allocator.Error![]u8 {
-    var output: std.ArrayList(u8) = .empty;
-    errdefer output.deinit(alloc);
-    for (invocation.argv(), 0..) |word, index| {
-        if (index != 0) try output.append(alloc, ' ');
-        try appendShellWord(&output, alloc, word);
-    }
-    return output.toOwnedSlice(alloc);
-}
-
 fn removeInteractiveFlag(invocation: *Invocation) void {
     std.debug.assert(invocation.len > 0);
     std.debug.assert(std.mem.eql(u8, invocation.values[invocation.len - 1], "-i"));
@@ -467,14 +500,14 @@ fn removeInteractiveFlag(invocation: *Invocation) void {
 pub const system_root_default_path = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin";
 pub const system_user_default_path = "/usr/local/bin:/usr/bin:/bin:/usr/local/games:/usr/games";
 /// Cap restored `PATH` below Linux's 128 KiB `MAX_ARG_STRLEN` on 4 KiB pages
-/// so merging cannot push `execve` past `E2BIG` (R3.7).
+/// so merging cannot push `execve` past `E2BIG` (RULES D8).
 const max_restored_path_bytes: usize = 64 * 1024;
 /// Cap the combined formatted restore snippet so two branches plus single-quote
-/// expansion stay below `MAX_ARG_STRLEN` and `LauncherConfig` limits (R3.7).
+/// expansion stay below `MAX_ARG_STRLEN` and `LauncherConfig` limits (RULES D8).
 const max_path_restore_snippet_bytes: usize = 32 * 1024;
 /// Cap combined `prelude + command` bytes for a single `-c` argument, leaving
 /// 1 KiB headroom below Linux's 128 KiB `MAX_ARG_STRLEN` for the captured zsh
-/// prelude and trailing NUL (R3.7).
+/// prelude and trailing NUL (RULES D8).
 pub const max_path_restore_arg_bytes: usize = 128 * 1024 - 1024;
 
 const user_excluded_paths = [_][]const u8{
@@ -657,29 +690,6 @@ fn pathListContains(list: []const u8, needle: []const u8) bool {
         if (std.mem.eql(u8, entry, needle)) return true;
     }
     return false;
-}
-
-fn buildBootstrap(
-    alloc: Allocator,
-    kind: ShellKind,
-    executable: []const u8,
-    control_path: []const u8,
-    nonce: []const u8,
-    command_path: ?[]const u8,
-    identity: child_env.Identity,
-    variables: []const contracts.EnvironmentVariable,
-) Allocator.Error![]u8 {
-    return buildBootstrapWithPathRestore(
-        alloc,
-        kind,
-        executable,
-        control_path,
-        nonce,
-        command_path,
-        identity,
-        variables,
-        null,
-    );
 }
 
 pub fn buildBootstrapWithPathRestore(
@@ -1068,8 +1078,9 @@ test "resolver rejects missing relative and unsupported shells" {
 }
 
 test "login shell resolution falls back without accepting explicit unsupported shells" {
+    const expected = fallbackLoginShellFrom(fallbackCandidates(), isExecutableRegularFile);
     const fallback = try resolve("/opt/homebrew/bin/fish", .user_login);
-    try std.testing.expectEqualStrings(fallbackLoginShell(), fallback.path);
+    try std.testing.expectEqualStrings(expected, fallback.path);
     if (builtin.target.os.tag == .macos) {
         try std.testing.expectEqualSlices(
             []const u8,
@@ -1079,7 +1090,7 @@ test "login shell resolution falls back without accepting explicit unsupported s
     } else {
         try std.testing.expectEqualSlices(
             []const u8,
-            &.{ fallbackLoginShell(), "--login", "-i" },
+            &.{ expected, "--login", "-i" },
             fallback.argv(),
         );
     }
@@ -1130,18 +1141,6 @@ test "captured profiles use exact non-PTY argv" {
     for (&expected_zsh_user, zsh_user.argv()) |expected, actual| {
         try std.testing.expectEqualStrings(expected, actual);
     }
-}
-
-test "captured invocation provider projection shell-quotes every argv word" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const invocation = try capturedInvocation(arena, .{ .clean = "/bin/zsh" }, "printf '%s' ok");
-    const command = try formatInvocationCommand(arena, &invocation);
-    try std.testing.expectEqualStrings(
-        "'/bin/zsh' '-f' '-c' '(( ${+functions[builtin]} )) && \\unfunction builtin; \\builtin unsetopt equals nomatch; printf '\"'\"'%s'\"'\"' ok'",
-        command,
-    );
 }
 
 test "snapshot script turns off zsh equals and nomatch after the replay" {
@@ -1205,7 +1204,7 @@ test "unsupported login shell profiles fall back for captured and persistent exe
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const fallback = fallbackLoginShell();
+    const fallback = fallbackLoginShellFrom(fallbackCandidates(), isExecutableRegularFile);
     const user_environment = try environment(arena, "/opt/homebrew/bin/fish", .user);
     const clean_environment = try environment(arena, "/opt/homebrew/bin/fish", .clean);
     try std.testing.expect(user_environment.eql(.{ .user = fallback }));
@@ -1229,7 +1228,7 @@ test "unsupported login shell profiles fall back for captured and persistent exe
 test "while child_cooperation is off, a terminal's shell unsets the chat, agent, outer chat, and fx path, and leaves a person's own FX_SOCKET and FX_TOKEN" {
     experiments.forceForTest(.child_cooperation, false);
     defer experiments.forceForTest(.child_cooperation, true);
-    const bootstrap = try buildBootstrap(
+    const bootstrap = try buildBootstrapWithPathRestore(
         std.testing.allocator,
         .bash,
         "/tmp/fx",
@@ -1238,6 +1237,7 @@ test "while child_cooperation is off, a terminal's shell unsets the chat, agent,
         null,
         .{ .session_id = "chat-1", .agent = "reviewer", .parent_session_id = "outer-chat", .executable = "/opt/fx/bin/fx" },
         &.{},
+        null,
     );
     defer std.testing.allocator.free(bootstrap);
     try std.testing.expectEqualStrings(
@@ -1248,7 +1248,7 @@ test "while child_cooperation is off, a terminal's shell unsets the chat, agent,
 }
 
 test "bootstrap quotes private paths and separates command completion" {
-    const commandless = try buildBootstrap(
+    const commandless = try buildBootstrapWithPathRestore(
         std.testing.allocator,
         .zsh,
         "/tmp/fx'bin",
@@ -1257,6 +1257,7 @@ test "bootstrap quotes private paths and separates command completion" {
         null,
         .{},
         &.{},
+        null,
     );
     defer std.testing.allocator.free(commandless);
     try std.testing.expectEqualStrings(
@@ -1265,7 +1266,7 @@ test "bootstrap quotes private paths and separates command completion" {
         commandless,
     );
 
-    const empty_session = try buildBootstrap(
+    const empty_session = try buildBootstrapWithPathRestore(
         std.testing.allocator,
         .bash,
         "/tmp/fx",
@@ -1274,6 +1275,7 @@ test "bootstrap quotes private paths and separates command completion" {
         null,
         .{ .session_id = "" },
         &.{},
+        null,
     );
     defer std.testing.allocator.free(empty_session);
     try std.testing.expectEqualStrings(
@@ -1282,7 +1284,7 @@ test "bootstrap quotes private paths and separates command completion" {
         empty_session,
     );
 
-    const with_session = try buildBootstrap(
+    const with_session = try buildBootstrapWithPathRestore(
         std.testing.allocator,
         .zsh,
         "/tmp/fx",
@@ -1291,6 +1293,7 @@ test "bootstrap quotes private paths and separates command completion" {
         null,
         .{ .session_id = "chat'1", .agent = "reviewer/helper", .parent_session_id = "outer'chat", .executable = "/opt/fx'bin" },
         &.{},
+        null,
     );
     defer std.testing.allocator.free(with_session);
     try std.testing.expectEqualStrings(
@@ -1300,7 +1303,7 @@ test "bootstrap quotes private paths and separates command completion" {
         with_session,
     );
 
-    const command = try buildBootstrap(
+    const command = try buildBootstrapWithPathRestore(
         std.testing.allocator,
         .zsh,
         "/tmp/fx",
@@ -1309,6 +1312,7 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/command",
         .{},
         &.{},
+        null,
     );
     defer std.testing.allocator.free(command);
     try std.testing.expect(
@@ -1321,7 +1325,7 @@ test "bootstrap quotes private paths and separates command completion" {
         std.mem.find(u8, command, "exit \"$fx_terminal_status\"") != null,
     );
 
-    const bash_command = try buildBootstrap(
+    const bash_command = try buildBootstrapWithPathRestore(
         std.testing.allocator,
         .bash,
         "/tmp/fx",
@@ -1330,6 +1334,7 @@ test "bootstrap quotes private paths and separates command completion" {
         "/tmp/command",
         .{},
         &.{},
+        null,
     );
     defer std.testing.allocator.free(bash_command);
     try std.testing.expect(
@@ -1349,7 +1354,7 @@ test "bootstrap quotes private paths and separates command completion" {
 }
 
 test "bootstrap exports the start's own variables, quoted, after the agent's, so a command in the terminal can reach the fx mcp call bridge" {
-    const bootstrap = try buildBootstrap(
+    const bootstrap = try buildBootstrapWithPathRestore(
         std.testing.allocator,
         .bash,
         "/tmp/fx",
@@ -1361,6 +1366,7 @@ test "bootstrap exports the start's own variables, quoted, after the agent's, so
             .{ .name = "FX_MCP_CALL_SOCKET", .value = "/tmp/fx-mcp call'1/sock" },
             .{ .name = "FX_MCP_CALL_TOKEN", .value = "00ff" },
         },
+        null,
     );
     defer std.testing.allocator.free(bootstrap);
     try std.testing.expectEqualStrings(
@@ -1372,7 +1378,7 @@ test "bootstrap exports the start's own variables, quoted, after the agent's, so
 }
 
 fn checkBootstrapAllocationFailures(alloc: Allocator) !void {
-    const bootstrap = try buildBootstrap(
+    const bootstrap = try buildBootstrapWithPathRestore(
         alloc,
         .zsh,
         "/tmp/fx",
@@ -1381,6 +1387,7 @@ fn checkBootstrapAllocationFailures(alloc: Allocator) !void {
         "/tmp/command",
         .{ .session_id = "child-session-1" },
         &.{.{ .name = "FX_MCP_CALL_TOKEN", .value = "00ff" }},
+        null,
     );
     defer alloc.free(bootstrap);
     const source = try buildSourceCommand(alloc, "/tmp/bootstrap");
@@ -1651,4 +1658,78 @@ fn checkFormatPathResetOom(alloc: Allocator) !void {
 
 test "formatPathResetRestore handles allocation failures cleanly" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, checkFormatPathResetOom, .{});
+}
+
+test "shellsFileContains parses comments, whitespace, and exact bash or zsh paths" {
+    const sample =
+        "# comment\n" ++
+        "   # indented comment\n" ++
+        "\n" ++
+        "/bin/sh\n" ++
+        "/bin/bash\r\n" ++
+        "  /opt/homebrew/bin/bash  \n" ++
+        "\t/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-zsh-5.9/bin/zsh\t\r\n" ++
+        "# /tmp/commented/bash\n" ++
+        "/usr/bin/fish\n" ++
+        "/bin/../tmp/bash\n" ++
+        "/bin//bash\n" ++
+        "/tmp/trailing/bash # comment\n";
+    try std.testing.expect(shellsFileContains(sample, "/bin/bash"));
+    try std.testing.expect(shellsFileContains(sample, "/opt/homebrew/bin/bash"));
+    try std.testing.expect(shellsFileContains(sample, "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-zsh-5.9/bin/zsh"));
+    try std.testing.expect(!shellsFileContains(sample, "/bin/sh"));
+    try std.testing.expect(!shellsFileContains(sample, "/usr/bin/fish"));
+    try std.testing.expect(!shellsFileContains(sample, "/tmp/commented/bash"));
+    try std.testing.expect(!shellsFileContains(sample, "/bin/../tmp/bash"));
+    try std.testing.expect(!shellsFileContains(sample, "/bin//bash"));
+    try std.testing.expect(!shellsFileContains(sample, "/tmp/trailing/bash"));
+    try std.testing.expect(!shellsFileContains(sample, "bash"));
+    try std.testing.expect(!shellsFileContains(sample, "/bin/bash\x00"));
+    try std.testing.expect(!shellsFileContains(sample, ""));
+    try std.testing.expect(!shellsFileContains("", "/bin/bash"));
+}
+
+test "resolve keeps accepting Homebrew and Nix bash and zsh executables" {
+    const brew = try resolve(null, .{ .executable = .{ .path = "/opt/homebrew/bin/bash", .clean_start = true } });
+    try std.testing.expectEqualStrings("/opt/homebrew/bin/bash", brew.path);
+    const nix = try resolve(null, .{ .executable = .{ .path = "/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-zsh-5.9/bin/zsh", .clean_start = false } });
+    try std.testing.expectEqualStrings("/nix/store/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-zsh-5.9/bin/zsh", nix.path);
+}
+
+const shells_file_contains_fuzz_buffer_bytes: usize = 1024;
+
+fn driveShellsFileContainsFuzz(input: []const u8) !void {
+    const split = std.mem.findScalar(u8, input, 0) orelse input.len / 2;
+    const candidate = input[0..split];
+    const contents = if (split < input.len) input[split + 1 ..] else "";
+    if (shellsFileContains(contents, candidate)) {
+        try std.testing.expect(std.Io.Dir.path.isAbsolute(candidate));
+        try std.testing.expect(shellKind(candidate) != null);
+        try std.testing.expect(std.mem.findScalar(u8, candidate, 0) == null);
+        try std.testing.expect(std.mem.find(u8, candidate, "//") == null);
+        try std.testing.expect(std.mem.find(u8, candidate, "/./") == null);
+        try std.testing.expect(std.mem.find(u8, candidate, "/../") == null);
+    }
+}
+
+fn fuzzShellsFileContains(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [shells_file_contains_fuzz_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    try driveShellsFileContainsFuzz(buffer[0..len]);
+}
+
+test "shells_file_contains: shellsFileContains parses fuzzed entries safely" {
+    try std.testing.fuzz({}, fuzzShellsFileContains, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "/bin/bash\x00/bin/bash\n",
+            "/opt/homebrew/bin/zsh\x00# c\n  /opt/homebrew/bin/zsh \r\n",
+            "/bin/../tmp/bash\x00/bin/../tmp/bash\n",
+            "/tmp/x/bash\x00/bin/bash\n/bin/zsh\n",
+        }) ++ @import("fuzz_corpus").shells_file_contains.*),
+    });
+}
+
+test "shells_file_contains: every saved input starts with its length" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").shells_file_contains, shells_file_contains_fuzz_buffer_bytes);
 }

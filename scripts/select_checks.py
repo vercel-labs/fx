@@ -9,7 +9,9 @@ the coverage map, the source files each check ran. A pull request then runs:
    or run (EVERYTHING: build.zig, the workflow files, the CI scripts);
 2. a check whose own files it changes: the check's file and every file that
    file imports, followed through the imports;
-3. for a changed Zig file under src/, every check whose map entry holds it; a
+3. for a changed Zig file under src/, every check whose map entry holds it,
+   and every static Zig source audit (`ZIG_SOURCE_AUDITS`, checks that scan
+   `src/**/*.zig` from disk so runtime coverage is empty or incomplete); a
    file the map does not hold yet, such as a new one, runs every check whose
    map holds a file that imports it, followed back through the imports, and
    every check when none does; a check the map does not hold yet runs for
@@ -94,6 +96,7 @@ EVERYTHING = (
     "build.zig",
     "build.zig.zon",
     "build_cold_blobs.zig",
+    "build_std_tls.zig",
     "build_test_env.zig",
     ".github/workflows/",
     ".github/actions/",
@@ -117,6 +120,12 @@ GUIDE_NAMES = ("AGENTS.md", "LAWS.md", "README.md")
 ALWAYS_GUIDE_NAMES = ("AGENTS.md", "LAWS.md")
 # Under these, a changed file no check owns could still change a check.
 GUARDED = ("src/", "tests/")
+# E2E checks that statically scan all src/**/*.zig from disk, so runtime
+# coverage in coverage-map.json is empty or misses unexecuted Zig files.
+ZIG_SOURCE_AUDITS = (
+    "e2e:tmux-helpers.test.ts",
+    "e2e:tui-direct-write-audit.test.ts",
+)
 
 TS_SOURCE_SUFFIXES = (".ts", ".mts", ".tsx", ".js", ".mjs", ".cjs", ".jsx")
 TS_IMPORT = re.compile(r"""(?:^|[\s;])(?:import|export)\b[^'"]*?\bfrom\s*['"](\.{1,2}/[^'"]+)['"]|\bimport\s*\(\s*['"](\.{1,2}/[^'"]+)['"]\s*\)|^\s*import\s+['"](\.{1,2}/[^'"]+)['"]""", re.M)
@@ -178,7 +187,9 @@ def select(
                 selection.all = True
                 continue
             for check in own_files:
-                if check not in coverage:
+                if check in ZIG_SOURCE_AUDITS:
+                    selection.add(check, f"it statically audits Zig source files, and {path} changed")
+                elif check not in coverage:
                     selection.add(check, f"the coverage map does not know it yet, and {path} changed")
             if path in ran_by:
                 for check in ran_by[path]:

@@ -53,7 +53,6 @@ const max_combining_pool_bytes: usize = 4 * 1024 * 1024;
 
 const FeedMode = enum {
     native_live,
-    tmux_live,
     journal_replay,
 };
 
@@ -2306,7 +2305,6 @@ pub const Grid = struct {
                 cells[output_index] = .{
                     .kind = kind,
                     .text = text,
-                    .style = renderStyle(cell.style),
                 };
                 output_index += 1;
             }
@@ -2317,22 +2315,6 @@ pub const Grid = struct {
             .cursor = .{
                 .row = self.cursor_row - 1,
                 .column = self.cursor_col - 1,
-                .visible = self.cursor_visible,
-                .shape = self.cursor_shape,
-                .blinking = self.cursor_blinking,
-            },
-            .modes = .{
-                .alternate_screen = self.saved_normal_screen != null,
-                .origin = self.origin_mode,
-                .autowrap = self.autowrap,
-                .insert = self.insert_mode,
-                .bracketed_paste = self.bracketed_paste,
-                .mouse_tracking = self.mouse_modes != 0,
-                .focus_tracking = self.focus_tracking,
-                .application_cursor_keys = self.application_cursor_keys,
-                .application_keypad = self.application_keypad,
-                .keyboard_protocol = self.keyboard_protocol,
-                .synchronized_updates = self.sync_active,
             },
             .cells = cells,
             .text_storage = text_storage,
@@ -2345,7 +2327,7 @@ pub const Grid = struct {
     /// the oldest one that holds this state. An fx from before revision four
     /// cannot restore a revision four checkpoint, and without an exact raw
     /// journal it loses the screen, so only a checkpoint taken inside an
-    /// escape with intermediate bytes uses it (R3.5).
+    /// escape with intermediate bytes uses it (RULES H2).
     pub fn checkpointRevision(self: Grid) u16 {
         if (self.state == .escape_intermediate) return checkpoint_escape_intermediate_revision;
         return checkpoint_last_column_revision;
@@ -2800,11 +2782,6 @@ pub const Grid = struct {
         return copy;
     }
 
-    /// Whether `row` of `a` and `b`, grids of one size, holds the same cells.
-    pub fn rowsMatch(a: Grid, b: Grid, row: u16) bool {
-        return rowsMatchAt(a, row, b, row);
-    }
-
     /// Whether row `a_row` of `a` and row `b_row` of `b`, grids as wide,
     /// hold the same cells. A row outside its grid matches nothing.
     pub fn rowsMatchAt(a: Grid, a_row: u16, b: Grid, b_row: u16) bool {
@@ -2816,25 +2793,6 @@ pub const Grid = struct {
             if (!cellsEqual(a, a.cells[a_base + col], b, b.cells[b_base + col])) return false;
         }
         return true;
-    }
-
-    /// Emits the ANSI diff between equal-sized grids. Wide-glyph continuation
-    /// cells affect change detection but are not emitted independently.
-    pub fn diffTo(prev: Grid, next: Grid, out: *std.Io.Writer) !void {
-        return diffBand(prev, next, 1, next.rows, out);
-    }
-
-    /// Diffs only the inclusive row band, preserving terminal content outside it.
-    /// Empty bands emit nothing; callers that require a final cursor position
-    /// must emit their own CUP sequence.
-    pub fn diffBand(
-        prev: Grid,
-        next: Grid,
-        top_row: u16,
-        bottom_row: u16,
-        out: *std.Io.Writer,
-    ) !void {
-        return diffBandHoldingStyle(prev, next, top_row, bottom_row, prev.current_style, out);
     }
 
     /// `diffBand` for a terminal that holds `held_style`, where `prev` may not
@@ -3543,7 +3501,7 @@ fn decodePool(
     try pool.ensureTotalCapacity(alloc, count);
     var total: usize = 0;
     for (0..count) |_| {
-        const value = try decoder.ownedBytes(alloc, max_string_bytes);
+        const value = try decoder.ownedBytes(alloc, contracts.max_cell_text_bytes);
         errdefer if (value.len > 0) alloc.free(value);
         if (value.len == 0 or value.len > maximum_bytes -| total) {
             return error.InvalidEngineCheckpoint;
@@ -3649,7 +3607,7 @@ fn validateHyperlinkPool(pool: []const HyperlinkResource, maximum_bytes: usize) 
 fn validatePool(pool: []const []u8, maximum_bytes: usize) !void {
     var total: usize = 0;
     for (pool) |value| {
-        if (value.len == 0 or value.len > max_string_bytes or
+        if (value.len == 0 or value.len > contracts.max_cell_text_bytes or
             value.len > maximum_bytes -| total)
         {
             return error.InvalidEngineCheckpoint;
@@ -3784,31 +3742,6 @@ fn isBlankCell(cell: Cell) bool {
     return cell.width == 1 and
         cell.codepoint == ' ' and
         cell.combining_suffix_id == 0;
-}
-
-fn renderStyle(style: Style) contracts.CellStyle {
-    return .{
-        .foreground = renderColor(style.fg),
-        .background = renderColor(style.bg),
-        .bold = style.flags.bold,
-        .faint = style.flags.dim,
-        .italic = style.flags.italic,
-        .underline = style.flags.underline,
-        .inverse = style.flags.reverse,
-        .strikethrough = style.flags.strike,
-    };
-}
-
-fn renderColor(color: Color) contracts.CellColor {
-    return switch (color) {
-        .default => .default,
-        .indexed => |index| .{ .indexed = index },
-        .rgb => |rgb| .{ .rgb = .{
-            .red = rgb.r,
-            .green = rgb.g,
-            .blue = rgb.b,
-        } },
-    };
 }
 
 fn physicalRowIndex(origin: u16, logical_row: u16, rows: u16) usize {
@@ -4037,7 +3970,7 @@ const RawStyleSequence = struct {
 /// where the terminal ends it, at its BEL or ST, past an ESC that no `\`
 /// follows (`display_width.ansiSequenceEnd`). One that the terminal reads as
 /// no link, with no second `;`, is no hyperlink here either, so it passes as
-/// any other sequence does (`link_rows.linkAddress`, R1.8). Once an OSC 8
+/// any other sequence does (`link_rows.linkAddress`, RULES A4). Once an OSC 8
 /// runs to the end of `bytes` with no BEL or ST, `osc_unended` is set: every
 /// later one runs to the end too, so it is not read again.
 fn rawStyleSequence(bytes: []const u8, start: usize, osc_unended: *bool) ?RawStyleSequence {
@@ -4988,7 +4921,7 @@ test "diff re-anchors the cursor after a glyph with a variation selector" {
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffTo(previous, target, &diff.writer);
+    try Grid.diffBandHoldingStyle(previous, target, 1, target.rows, previous.current_style, &diff.writer);
     // Both of its cells are cleared first, so a narrow drawing leaves no stale
     // second cell, then the cursor is re-anchored after it.
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[2X\u{26A1}\u{FE0E}\x1b[5G") != null);
@@ -5003,7 +4936,7 @@ test "diff re-anchors the cursor after a glyph with a variation selector" {
     try plain.feed("a \u{26A1} b");
     var plain_diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer plain_diff.deinit();
-    try Grid.diffTo(plain_prev, plain, &plain_diff.writer);
+    try Grid.diffBandHoldingStyle(plain_prev, plain, 1, plain.rows, plain_prev.current_style, &plain_diff.writer);
     try testing.expect(std.mem.find(u8, plain_diff.written(), "G") == null);
 }
 
@@ -5019,7 +4952,7 @@ test "diff compares logical rows across different physical origins" {
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffTo(previous, target, &diff.writer);
+    try Grid.diffBandHoldingStyle(previous, target, 1, target.rows, previous.current_style, &diff.writer);
     try previous.feed(diff.written());
 
     try testing.expect(gridsEqual(previous, target));
@@ -5350,7 +5283,7 @@ test "OSC 8 link identity survives row diffs and checkpoints" {
 
     var writer: std.Io.Writer.Allocating = .init(alloc);
     defer writer.deinit();
-    try Grid.diffTo(previous, restored, &writer.writer);
+    try Grid.diffBandHoldingStyle(previous, restored, 1, restored.rows, previous.current_style, &writer.writer);
     try testing.expectEqual(@as(usize, 2), std.mem.count(u8, writer.written(), first));
     try testing.expectEqual(@as(usize, 1), std.mem.count(u8, writer.written(), second));
     try testing.expectEqual(@as(usize, 0), std.mem.count(u8, writer.written(), "\x1b]8;;https://example.com"));
@@ -5597,7 +5530,7 @@ fn assertDiffRoundTrip(
     var diff_buf: std.ArrayList(u8) = .empty;
     defer diff_buf.deinit(testing.allocator);
     var writer = std.Io.Writer.Allocating.fromArrayList(testing.allocator, &diff_buf);
-    try Grid.diffTo(prev, next, &writer.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, next.rows, prev.current_style, &writer.writer);
     diff_buf = writer.toArrayList();
 
     try prev.feed(diff_buf.items);
@@ -5650,7 +5583,7 @@ test "Unicode display diff anchors vertical dividers at their grid columns" {
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffTo(prev, next, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, next.rows, prev.current_style, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[10G│") != null);
 }
 
@@ -5665,7 +5598,7 @@ test "diffBand emits combining suffix changes" {
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(prev, next, 1, 1, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 1, prev.current_style, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\u{0301}") != null);
 
     try prev.feed(diff.written());
@@ -5685,7 +5618,7 @@ test "diffBand clears shifted wide-cell overlap before repaint" {
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(prev, next, 1, 1, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 1, prev.current_style, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;3H\x1b[3X") != null);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[K") != null);
     try prev.feed(diff.written());
@@ -5703,7 +5636,7 @@ test "diffBand clears shifted wide-cell overlap before repaint" {
     try flag_next.feed("\x1b[1;3H🇺🇸B ");
     var flag_diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer flag_diff.deinit();
-    try Grid.diffBand(flag, flag_next, 1, 1, &flag_diff.writer);
+    try Grid.diffBandHoldingStyle(flag, flag_next, 1, 1, flag.current_style, &flag_diff.writer);
     try testing.expect(std.mem.startsWith(u8, flag_diff.written(), "\x1b[1;1H\x1b[K"));
     try testing.expect(std.mem.find(u8, flag_diff.written(), "🇺🇸B") != null);
     try testing.expect(std.mem.find(u8, flag_diff.written(), "X") == null);
@@ -5717,7 +5650,7 @@ test "diffBand clears shifted wide-cell overlap before repaint" {
 
     var ascii_diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer ascii_diff.deinit();
-    try Grid.diffBand(ascii, ascii_next, 1, 1, &ascii_diff.writer);
+    try Grid.diffBandHoldingStyle(ascii, ascii_next, 1, 1, ascii.current_style, &ascii_diff.writer);
     try testing.expect(std.mem.find(u8, ascii_diff.written(), "\x1b[4X") == null);
 
     var stationary = try Grid.init(testing.allocator, 8, 1);
@@ -5729,7 +5662,7 @@ test "diffBand clears shifted wide-cell overlap before repaint" {
 
     var stationary_diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer stationary_diff.deinit();
-    try Grid.diffBand(stationary, stationary_next, 1, 1, &stationary_diff.writer);
+    try Grid.diffBandHoldingStyle(stationary, stationary_next, 1, 1, stationary.current_style, &stationary_diff.writer);
     try testing.expect(std.mem.find(u8, stationary_diff.written(), "X") == null);
 }
 
@@ -5745,7 +5678,7 @@ test "diffBand temporarily enables autowrap for a suffixed wide cell at the marg
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(prev, next, 1, 2, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 2, prev.current_style, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[?7h👩‍💻\x1b[?7l") != null);
 
     var non_margin_prev = try Grid.init(testing.allocator, 6, 1);
@@ -5758,7 +5691,7 @@ test "diffBand temporarily enables autowrap for a suffixed wide cell at the marg
 
     var non_margin_diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer non_margin_diff.deinit();
-    try Grid.diffBand(non_margin_prev, non_margin, 1, 1, &non_margin_diff.writer);
+    try Grid.diffBandHoldingStyle(non_margin_prev, non_margin, 1, 1, non_margin_prev.current_style, &non_margin_diff.writer);
     try testing.expect(std.mem.find(u8, non_margin_diff.written(), "\x1b[?7h") == null);
     try testing.expect(std.mem.find(u8, non_margin_diff.written(), "👩‍💻") != null);
 }
@@ -5773,7 +5706,7 @@ test "diffTo emits \\x1b[0m at end when last style was non-default" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
     var writer = std.Io.Writer.Allocating.fromArrayList(testing.allocator, &buf);
-    try Grid.diffTo(prev, next, &writer.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, next.rows, prev.current_style, &writer.writer);
     buf = writer.toArrayList();
     try testing.expect(std.mem.find(u8, buf.items, "\x1b[0m") != null);
 }
@@ -5789,7 +5722,7 @@ test "diffBand keeps adjacent regional indicators in their own cells" {
     defer screen.deinit();
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(screen, prev, 1, 1, &diff.writer);
+    try Grid.diffBandHoldingStyle(screen, prev, 1, 1, screen.current_style, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[4G🇸") != null);
 
     try screen.feed(diff.written());
@@ -5807,7 +5740,7 @@ test "OSC 8 hyperlink round-trips through diffBand" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
     var writer = std.Io.Writer.Allocating.fromArrayList(testing.allocator, &buf);
-    try Grid.diffBand(prev, next, 1, 1, &writer.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 1, prev.current_style, &writer.writer);
     buf = writer.toArrayList();
 
     try testing.expect(std.mem.find(u8, buf.items, "\x1b]8;;https://x.com/vercel_dev\x1b\\") != null);
@@ -5824,7 +5757,7 @@ test "diffBand reopens an OSC 8 hyperlink for each emitted row" {
     var buf: std.ArrayList(u8) = .empty;
     defer buf.deinit(testing.allocator);
     var writer = std.Io.Writer.Allocating.fromArrayList(testing.allocator, &buf);
-    try Grid.diffBand(prev, next, 1, 2, &writer.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 2, prev.current_style, &writer.writer);
     buf = writer.toArrayList();
 
     const marker = "\x1b]8;;https://example.com\x1b\\";
@@ -5850,7 +5783,7 @@ test "diffBand clears active presentation before plain repaint cells" {
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(previous, target, 1, 1, &diff.writer);
+    try Grid.diffBandHoldingStyle(previous, target, 1, 1, previous.current_style, &diff.writer);
     try previous.feed(diff.written());
 
     const cell = previous.cellAt(1, 1).?;
@@ -6083,12 +6016,6 @@ test "fragmented native queries emit one ordered reply and observational modes e
     try testing.expectEqualStrings("\x1b[3;7R", second.replies.items[0].bytes);
     try testing.expectEqualStrings("\x1b[8;24;80t", second.replies.items[1].bytes);
 
-    var tmux = try Grid.init(testing.allocator, 80, 24);
-    defer tmux.deinit();
-    var tmux_result = try tmux.feedMode("\x1b[6n\x1b[18t", .tmux_live);
-    defer tmux_result.deinit(testing.allocator);
-    try testing.expectEqual(@as(usize, 0), tmux_result.replies.items.len);
-
     var replay = try Grid.init(testing.allocator, 80, 24);
     defer replay.deinit();
     var replay_result = try replay.feedMode("\x1b[6n\x1b[18t", .journal_replay);
@@ -6104,11 +6031,8 @@ test "render snapshot is immutable row-major styled state" {
     defer snapshot.deinit(testing.allocator);
     try snapshot.view().validate();
     try testing.expectEqual(contracts.CellKind.single, snapshot.cells[0].kind);
-    try testing.expect(snapshot.cells[0].style.bold);
     try testing.expectEqual(contracts.CellKind.wide, snapshot.cells[1].kind);
     try testing.expectEqual(contracts.CellKind.continuation, snapshot.cells[2].kind);
-    try testing.expect(!snapshot.cursor.visible);
-    try testing.expectEqual(contracts.CursorShape.bar, snapshot.cursor.shape);
     try grid.feed("Z");
     try testing.expectEqualStrings("A", snapshot.cells[0].text);
 }
@@ -6735,7 +6659,7 @@ fn fuzzScreensEqual(a: Grid, b: Grid) bool {
 fn expectFuzzRepaint(screen: *Grid, to: Grid) !void {
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffTo(screen.*, to, &diff.writer);
+    try Grid.diffBandHoldingStyle(screen.*, to, 1, to.rows, screen.current_style, &diff.writer);
     try screen.feed(diff.written());
     try testing.expect(fuzzScreensEqual(screen.*, to));
 }
@@ -6827,6 +6751,288 @@ test "bounded deterministic corrupt checkpoint fuzz" {
     }
 }
 
+fn fillTestCombiningSuffix(buf: []u8) void {
+    var i: usize = 0;
+    while (i < buf.len) : (i += 2) {
+        if (i + 1 < buf.len) {
+            buf[i] = 0xcc;
+            buf[i + 1] = 0x81;
+        } else {
+            buf[i] = ' ';
+        }
+    }
+}
+
+/// Encodes a `Grid` checkpoint directly through `encodeGridState` without
+/// running `validateCheckpointState`, so tests can exercise oversized entries
+/// and older schema revisions. Caller owns the returned slice.
+fn encodeRawTestCheckpoint(alloc: Allocator, grid: Grid, revision: u16) ![]u8 {
+    var encoder = CheckpointEncoder.init(alloc);
+    errdefer encoder.deinit();
+    try encoder.bytes(checkpoint_magic);
+    try encoder.int(u16, revision);
+    try encodeGridState(&encoder, grid);
+    const full = try encoder.finish();
+    if (revision >= checkpoint_last_column_revision) return full;
+    defer alloc.free(full);
+    try testing.expectEqual(@as(u8, 0), full[full.len - 1]);
+    var body: std.ArrayList(u8) = .empty;
+    errdefer body.deinit(alloc);
+    if (revision == checkpoint_legacy_revision and grid.hyperlink_pool.items.len == 1) {
+        const uri = grid.hyperlink_pool.items[0].uri;
+        const uri_start = std.mem.find(u8, full, uri) orelse return error.MissingTestUri;
+        const uri_end = uri_start + uri.len;
+        try testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0 }, full[uri_end .. uri_end + 4]);
+        try body.appendSlice(alloc, full[0..uri_end]);
+        try body.appendSlice(alloc, full[uri_end + 4 .. full.len - 1]);
+    } else {
+        try testing.expect(revision != checkpoint_legacy_revision or grid.hyperlink_pool.items.len == 0);
+        try body.appendSlice(alloc, full[0 .. full.len - 1]);
+    }
+    return body.toOwnedSlice(alloc);
+}
+
+fn buildCheckpointWithSuffixLengths(
+    alloc: Allocator,
+    revision: u16,
+    codepoint: u21,
+    lengths: []const usize,
+    referenced_id: u32,
+    hyperlink_uri: ?[]const u8,
+    pending_utf8: []const u8,
+    pending_utf8_expected: u8,
+) ![]u8 {
+    var grid = try Grid.init(alloc, 4, 2);
+    defer grid.deinit();
+    const width: u8 = if (codepoint > 0xffff) 2 else 1;
+    var link_id: u32 = 0;
+    if (hyperlink_uri) |uri| {
+        const resource = try HyperlinkResource.init(alloc, uri, "");
+        errdefer resource.deinit(alloc);
+        try grid.hyperlink_pool.append(alloc, resource);
+        grid.hyperlink_pool_bytes += uri.len;
+        link_id = 1;
+    }
+    for (lengths) |len| {
+        const entry = try alloc.alloc(u8, len);
+        errdefer alloc.free(entry);
+        fillTestCombiningSuffix(entry);
+        try grid.combining_suffix_pool.append(alloc, entry);
+        grid.combining_pool_bytes += len;
+    }
+    grid.cells[0] = .{
+        .codepoint = codepoint,
+        .width = width,
+        .combining_suffix_id = referenced_id,
+        .style = .{ .hyperlink_id = link_id },
+    };
+    if (width == 2) {
+        grid.cells[1] = .{ .codepoint = 0, .width = 0, .style = .{ .hyperlink_id = link_id } };
+    }
+    grid.last_printable_idx = 0;
+    @memcpy(grid.utf8_buffer[0..pending_utf8.len], pending_utf8);
+    grid.utf8_len = @intCast(pending_utf8.len);
+    grid.utf8_expected = pending_utf8_expected;
+    return encodeRawTestCheckpoint(alloc, grid, revision);
+}
+
+test "checkpoint rejects combining suffix pool entries above max_cell_text_bytes" {
+    const alloc = testing.allocator;
+    const oversized = [_]usize{ contracts.max_cell_text_bytes + 1, 200, max_string_bytes };
+    const revisions = [_]u16{ 1, 2, 3, 4 };
+    for (revisions) |rev| {
+        for (oversized) |len| {
+            // Referenced entry on a 4-byte codepoint and unreferenced second entry
+            // after a valid first entry (verifies no leaks on partial pool decode).
+            const ref_payload = try buildCheckpointWithSuffixLengths(alloc, rev, 0x1f600, &.{len}, 1, null, "", 0);
+            defer alloc.free(ref_payload);
+            try testing.expectError(error.InvalidEngineCheckpoint, Grid.restoreCheckpoint(alloc, ref_payload));
+
+            const unref_payload = try buildCheckpointWithSuffixLengths(alloc, rev, 'a', &.{ 2, len }, 0, null, "", 0);
+            defer alloc.free(unref_payload);
+            try testing.expectError(error.InvalidEngineCheckpoint, Grid.restoreCheckpoint(alloc, unref_payload));
+        }
+    }
+    // Saving a grid whose in-memory pool holds an oversized entry is also refused.
+    var dirty = try Grid.init(alloc, 4, 2);
+    defer dirty.deinit();
+    {
+        const bad = try alloc.alloc(u8, contracts.max_cell_text_bytes + 1);
+        errdefer alloc.free(bad);
+        fillTestCombiningSuffix(bad);
+        try dirty.combining_suffix_pool.append(alloc, bad);
+        dirty.combining_pool_bytes += bad.len;
+    }
+    try testing.expectError(error.InvalidEngineCheckpoint, dirty.checkpointPayload(alloc));
+}
+
+test "checkpoint accepts combining suffix pool entries up to max_cell_text_bytes and preserves long hyperlinks" {
+    const alloc = testing.allocator;
+    const long_uri = "https://example.com/" ++ text_utils.repeat("u", 1024);
+    const tail = text_utils.repeat("\xcc\x81", 8);
+    const revisions = [_]u16{ 1, 2, 3, 4 };
+    for (revisions) |rev| {
+        for ([_]usize{ 1, contracts.max_cell_text_bytes }) |len| {
+            const cp: u21 = if (len == contracts.max_cell_text_bytes) 0x1f600 else 'a';
+            const payload = try buildCheckpointWithSuffixLengths(alloc, rev, cp, &.{len}, 1, long_uri, "", 0);
+            defer alloc.free(payload);
+            var restored = try Grid.restoreCheckpoint(alloc, payload);
+            defer restored.deinit();
+            try testing.expectEqual(len, restored.combiningSuffix(restored.cells[0].combining_suffix_id).?.len);
+            try testing.expectEqualStrings(long_uri, restored.hyperlinkUrl(restored.cells[0].style.hyperlink_id).?);
+
+            if (len == contracts.max_cell_text_bytes) {
+                // Exercises the full 4 + 64 + 16 byte buffer in joinLastPrintable.
+                try testing.expectError(error.CombiningPoolCapacityExceeded, restored.feed(tail));
+                var dropping = try Grid.restoreCheckpoint(alloc, payload);
+                defer dropping.deinit();
+                dropping.over_limit = .drop;
+                try dropping.feed(tail);
+            }
+        }
+    }
+}
+
+test "normal writing never stores a combining suffix above max_cell_text_bytes" {
+    const alloc = testing.allocator;
+    const exact_marks = "a" ++ text_utils.repeat("\u{0301}", contracts.max_cell_text_bytes / 2);
+    const over_marks = "\u{1f600}" ++ text_utils.repeat("\u{0301}", 40);
+    inline for ([_]@FieldType(Grid, "over_limit"){ .fail, .drop }) |policy| {
+        for ([_][]const u8{ exact_marks, over_marks }) |input| {
+            var grid = try Grid.init(alloc, 4, 2);
+            defer grid.deinit();
+            grid.over_limit = policy;
+            if (policy == .fail and input.len == over_marks.len) {
+                try testing.expectError(error.CombiningPoolCapacityExceeded, grid.feed(input));
+            } else {
+                try grid.feed(input);
+            }
+            for (grid.combining_suffix_pool.items) |entry| {
+                try testing.expect(entry.len > 0 and entry.len <= contracts.max_cell_text_bytes);
+            }
+            const saved = try grid.checkpointPayload(alloc);
+            defer alloc.free(saved);
+            var restored = try Grid.restoreCheckpoint(alloc, saved);
+            defer restored.deinit();
+            if (input.len == exact_marks.len) {
+                try testing.expectEqual(contracts.max_cell_text_bytes, restored.combiningSuffix(restored.cells[0].combining_suffix_id).?.len);
+            }
+        }
+    }
+}
+
+test "bounded deterministic corrupt checkpoint fuzz exercises combining suffix pools and replay" {
+    const alloc = testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x54435031);
+    const random = prng.random();
+    const lengths = [_]usize{ 0, 1, 2, 32, 63, 64, 65, 66, 82, 200, 4096 };
+    for (0..512) |_| {
+        const rev: u16 = random.intRangeAtMost(u16, checkpoint_legacy_revision, checkpoint_schema_revision);
+        const count = random.intRangeAtMost(usize, 0, 3);
+        var chosen: [3]usize = undefined;
+        var has_zero = false;
+        var has_over = false;
+        for (0..count) |i| {
+            const len = lengths[random.uintLessThan(usize, lengths.len)];
+            chosen[i] = len;
+            if (len == 0) has_zero = true;
+            if (len > contracts.max_cell_text_bytes) has_over = true;
+        }
+        const ref_id: u32 = if (count == 0 or random.boolean()) 0 else random.intRangeAtMost(u32, 1, @intCast(count));
+        const cp: u21 = if (random.boolean()) 'a' else 0x1f600;
+        const split = random.boolean();
+        const raw = try buildCheckpointWithSuffixLengths(
+            alloc,
+            rev,
+            cp,
+            chosen[0..count],
+            ref_id,
+            null,
+            if (split) "\xcc" else "",
+            if (split) 2 else 0,
+        );
+        defer alloc.free(raw);
+        if (has_zero or has_over) {
+            try testing.expectError(error.InvalidEngineCheckpoint, Grid.restoreCheckpoint(alloc, raw));
+        } else {
+            var clean = try Grid.restoreCheckpoint(alloc, raw);
+            defer clean.deinit();
+            for (clean.combining_suffix_pool.items) |entry| {
+                try testing.expect(entry.len > 0 and entry.len <= contracts.max_cell_text_bytes);
+            }
+            var tail_buf: [24]u8 = undefined;
+            const tail_len = random.intRangeAtMost(usize, 1, tail_buf.len);
+            random.bytes(tail_buf[0..tail_len]);
+            var res = clean.feedMode(tail_buf[0..tail_len], .journal_replay) catch |err| switch (err) {
+                error.OutOfMemory => return err,
+                else => continue,
+            };
+            res.deinit(alloc);
+        }
+
+        const candidate = try alloc.dupe(u8, raw);
+        defer alloc.free(candidate);
+        const flips = random.intRangeAtMost(usize, 1, 4);
+        for (0..flips) |_| {
+            candidate[random.uintLessThan(usize, candidate.len)] ^= random.int(u8) | 1;
+        }
+        var mutated = Grid.restoreCheckpoint(alloc, candidate) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        defer mutated.deinit();
+        for (mutated.combining_suffix_pool.items) |entry| {
+            try testing.expect(entry.len > 0 and entry.len <= contracts.max_cell_text_bytes);
+        }
+        var tail_buf: [24]u8 = undefined;
+        const tail_len = random.intRangeAtMost(usize, 1, tail_buf.len);
+        random.bytes(tail_buf[0..tail_len]);
+        var res = mutated.feedMode(tail_buf[0..tail_len], .journal_replay) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => continue,
+        };
+        res.deinit(alloc);
+    }
+}
+
+const terminal_checkpoint_restore_buffer_bytes: usize = 8192;
+
+fn fuzzTerminalCheckpointRestore(_: void, smith: *std.testing.Smith) !void {
+    var buf: [terminal_checkpoint_restore_buffer_bytes]u8 = undefined;
+    const raw = buf[0..smith.slice(&buf)];
+    if (raw.len == 0) return;
+    const split: usize = @min(raw.len, @as(usize, raw[0]));
+    const payload = raw[1 .. raw.len - @min(split, raw.len - 1)];
+    const tail = raw[1 + payload.len ..];
+    var restored = Grid.restoreCheckpoint(testing.allocator, payload) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    defer restored.deinit();
+    for (restored.combining_suffix_pool.items) |entry| {
+        try testing.expect(entry.len > 0 and entry.len <= contracts.max_cell_text_bytes);
+    }
+    var res = restored.feedMode(if (tail.len == 0) "\xcc\x81" else tail, .journal_replay) catch |err| switch (err) {
+        error.OutOfMemory => return err,
+        else => return,
+    };
+    res.deinit(testing.allocator);
+}
+
+test "terminal checkpoint restore and replay stay bounded on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzTerminalCheckpointRestore, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00FXTE\x03\x00",
+            "\x02FXTE\x04\x00\xcc\x81",
+        }) ++ @import("fuzz_corpus").terminal_checkpoint_restore.*),
+    });
+}
+
+test "every saved input of the terminal_checkpoint_restore fuzz target starts with the length of the bytes it holds" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").terminal_checkpoint_restore, terminal_checkpoint_restore_buffer_bytes);
+}
+
 test "OSC 11 sets the background the grid records, OSC 111 clears it, and RIS keeps it" {
     var grid = try Grid.init(testing.allocator, 10, 2);
     defer grid.deinit();
@@ -6873,9 +7079,9 @@ test "rowsMatch is false for a row outside either grid, row 0 included" {
     defer a.deinit();
     var b = try Grid.init(std.testing.allocator, 4, 2);
     defer b.deinit();
-    try std.testing.expect(Grid.rowsMatch(a, b, 1));
-    try std.testing.expect(!Grid.rowsMatch(a, b, 0));
-    try std.testing.expect(!Grid.rowsMatch(a, b, 3));
+    try std.testing.expect(Grid.rowsMatchAt(a, 1, b, 1));
+    try std.testing.expect(!Grid.rowsMatchAt(a, 0, b, 0));
+    try std.testing.expect(!Grid.rowsMatchAt(a, 3, b, 3));
 }
 
 test "diffBand positions cursor accurately after decomposed kana combining marks" {
@@ -6892,7 +7098,7 @@ test "diffBand positions cursor accurately after decomposed kana combining marks
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(prev, next, 1, 1, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 1, prev.current_style, &diff.writer);
     // Must resume at column 7 right after く\u{3099}, never drifted to column 13.
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;7H") != null);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[1;13H") == null);
@@ -6913,7 +7119,7 @@ test "diffBand erases trailing default-blank cells with EL instead of literal sp
 
     var diff: std.Io.Writer.Allocating = .init(testing.allocator);
     defer diff.deinit();
-    try Grid.diffBand(prev, next, 1, 2, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 2, prev.current_style, &diff.writer);
 
     // Row 1 writes "short" then ESC[K (no run of 10+ trailing literal spaces).
     try testing.expect(std.mem.find(u8, diff.written(), "short\x1b[K") != null);
@@ -6962,7 +7168,7 @@ test "long reply burst: diffBand and writeRowRelative guard single-width combini
 
     var diff: std.Io.Writer.Allocating = .init(alloc);
     defer diff.deinit();
-    try Grid.diffBand(prev, next, 1, 1, &diff.writer);
+    try Grid.diffBandHoldingStyle(prev, next, 1, 1, prev.current_style, &diff.writer);
     try testing.expect(std.mem.find(u8, diff.written(), "\x1b[?7ha\u{0308}\x1b[?7l") != null);
 
     try prev.feed(diff.written());

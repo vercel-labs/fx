@@ -7,6 +7,8 @@ const managed_execution = @import("../execution/managed_execution.zig");
 
 const Allocator = std.mem.Allocator;
 
+pub const PartialWrite = client.PartialWrite;
+
 pub const Context = struct {
     alloc: Allocator,
     lifecycle_allocator: Allocator,
@@ -16,7 +18,10 @@ pub const Context = struct {
     /// cancelled and ends `.cancelled`, as `cancel_flag` would end it. Only
     /// read-only waits pass it: cancelling one leaves the session running.
     yield_flag: ?*const std.atomic.Value(bool) = null,
+    mail_yield_since_ms: ?*const managed_execution.AtomicI64 = null,
     yield_grace_ms: i64 = 0,
+    yielded: ?*bool = null,
+    partial_write: if (@hasField(PartialWrite, "total")) ?*PartialWrite else void = if (@hasField(PartialWrite, "total")) null else {},
 };
 
 pub fn execute(
@@ -44,11 +49,14 @@ pub fn execute(
         } });
     };
     var cancellation_sent = false;
-    const started_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
     while (true) {
         if (ctx.runtime.takeCompletionFor(correlation_id)) |completion_value| {
             var completion = completion_value;
             defer completion.deinit();
+            if (comptime @hasField(PartialWrite, "total")) {
+                if (ctx.partial_write) |out| out.* = completion.partial_write;
+            }
             if (completion.response) |*response| {
                 return contracts.OwnedResult.init(ctx.alloc, response.value.view()) catch |err| {
                     endUndeliveredStart(ctx.runtime, request, response.value.view());
@@ -64,8 +72,8 @@ pub fn execute(
                     .disconnected => .session_lost,
                     .response => .invalid_request,
                 },
-                completion.kind == .disconnected and
-                    disconnectedActionIsRetryable(request.action()),
+                ((comptime @hasField(PartialWrite, "total")) and completion.partial_write.total > 0) or
+                    (completion.kind == .disconnected and disconnectedActionIsRetryable(request.action())),
             );
         }
         if (!cancellation_sent) {
@@ -76,14 +84,10 @@ pub fn execute(
                 }
             }
         }
-        if (!cancellation_sent and managed_execution.steerYieldDue(
-            ctx.yield_flag,
-            started_ms,
-            io_mod.milliTimestamp(),
-            ctx.yield_grace_ms,
-        )) {
+        if (!cancellation_sent and managed_execution.steerYieldDue(ctx.yield_flag, ctx.mail_yield_since_ms, started_ms, io_mod.awakeMilliTimestamp(), ctx.yield_grace_ms)) {
             _ = ctx.runtime.cancel(correlation_id);
             cancellation_sent = true;
+            if (ctx.yielded) |out| out.* = true;
         }
         io_mod.sleep(2 * std.time.ns_per_ms);
     }

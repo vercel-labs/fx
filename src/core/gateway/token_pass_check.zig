@@ -30,6 +30,10 @@ const Allocator = std.mem.Allocator;
 /// How long after a check starts a new session or its first prompt waits
 /// for an answer fx has not saved before.
 pub const first_prompt_wait_ms: i64 = 2_000;
+/// Maximum sleep slice inside `Check.awaitAnswer` when `cancel` is provided,
+/// so callers that set the flag without calling `wakeWaiter` (such as an
+/// async `SIGINT` handler or ACP's `input_watch`) still return promptly.
+const cancel_poll_ms: i64 = 25;
 
 const Identity = [token_pass.identity_len]u8;
 
@@ -160,7 +164,7 @@ pub const Check = struct {
             return;
         }
         _ = self.lookup.start(provider, input, null, 0) catch |err| {
-            debug_trace.logf("token_pass", "check start failed err={s}", .{@errorName(err)});
+            debug_trace.logf("token_pass", "check start failed err={t}", .{err});
             return;
         };
         self.started_ms = io_mod.awakeMilliTimestamp();
@@ -222,7 +226,8 @@ pub const Check = struct {
                         cancelled = true;
                         break;
                     };
-                    self.awaitFinishUnlocked(seen, taken.wait_ms) catch |err| switch (err) {
+                    const step_ms = if (cancel != null) @min(taken.wait_ms, cancel_poll_ms) else taken.wait_ms;
+                    self.awaitFinishUnlocked(seen, step_ms) catch |err| switch (err) {
                         error.Canceled => {
                             debug_trace.logf("token_pass", "check wait stopped reason=cancelled", .{});
                             cancelled = true;
@@ -384,13 +389,13 @@ pub fn forgetSignedOut(
     const named = name(alloc, source, api_key, account, team) orelse return;
     const id = named.saved_as orelse return;
     token_pass_memory.forget(alloc, home, &id) catch |err| {
-        debug_trace.logf("token_pass", "saved answer not forgotten err={s}", .{@errorName(err)});
+        debug_trace.logf("token_pass", "saved answer not forgotten err={t}", .{err});
     };
 }
 
 fn saveAnswer(alloc: Allocator, home: []const u8, id: []const u8, answer: token_pass.Answer) void {
     token_pass_memory.save(alloc, home, id, answer) catch |err| {
-        debug_trace.logf("token_pass", "saved answer not written err={s}", .{@errorName(err)});
+        debug_trace.logf("token_pass", "saved answer not written err={t}", .{err});
     };
 }
 
@@ -400,7 +405,7 @@ pub fn answerLabel(answer: ?token_pass.Answer) []const u8 {
 
 /// Owned `std.Io` background worker for TUI Token Pass file operations (saves
 /// and sign-out forgets) so the input/render thread never waits on
-/// `token-pass.lock` (R2.1, R3.9) and every write/forget runs in one strict
+/// `token-pass.lock` (RULES H3, RULES D7) and every write/forget runs in one strict
 /// order.
 const BackgroundSaver = struct {
     const OpKind = union(enum) {
@@ -464,14 +469,14 @@ const BackgroundSaver = struct {
                     .save => |s| {
                         token_pass_memory.saveCancellable(alloc, item.home, &item.id, s.answer, &self.cancel) catch |err| {
                             if (err != error.Cancelled) {
-                                debug_trace.logf("token_pass", "saved answer not written err={s}", .{@errorName(err)});
+                                debug_trace.logf("token_pass", "saved answer not written err={t}", .{err});
                             }
                         };
                     },
                     .forget => {
                         token_pass_memory.forgetCancellable(alloc, item.home, &item.id, &self.cancel) catch |err| {
                             if (err != error.Cancelled) {
-                                debug_trace.logf("token_pass", "saved answer not forgotten err={s}", .{@errorName(err)});
+                                debug_trace.logf("token_pass", "saved answer not forgotten err={t}", .{err});
                             }
                         };
                     },
@@ -520,7 +525,7 @@ const BackgroundSaver = struct {
     fn ensureWorker(self: *BackgroundSaver) ?*Worker {
         if (self.worker) |existing| return existing;
         const created = std.heap.c_allocator.create(Worker) catch |err| {
-            debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
+            debug_trace.logf("token_pass", "saved answer not queued err={t}", .{err});
             return null;
         };
         created.* = .{};
@@ -531,7 +536,7 @@ const BackgroundSaver = struct {
 
     fn startWorker(worker: *Worker) bool {
         worker.group.concurrent(io_mod.getIo(), Worker.run, .{worker}) catch |err| {
-            debug_trace.logf("token_pass", "saved answer worker start failed err={s}", .{@errorName(err)});
+            debug_trace.logf("token_pass", "saved answer worker start failed err={t}", .{err});
             worker.mutex.lockUncancelable(io_mod.getIo());
             worker.running = false;
             worker.idle.set(io_mod.getIo());
@@ -591,7 +596,7 @@ const BackgroundSaver = struct {
             }
             if (!merged) {
                 const owned_home = alloc.dupe(u8, home) catch |err| {
-                    debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
+                    debug_trace.logf("token_pass", "saved answer not queued err={t}", .{err});
                     return false;
                 };
                 worker.queue.append(alloc, .{
@@ -600,7 +605,7 @@ const BackgroundSaver = struct {
                     .kind = .{ .save = .{ .answer = answer, .log_check_answered = log_check_answered } },
                 }) catch |err| {
                     alloc.free(owned_home);
-                    debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
+                    debug_trace.logf("token_pass", "saved answer not queued err={t}", .{err});
                     return false;
                 };
             }
@@ -624,7 +629,7 @@ const BackgroundSaver = struct {
         }
         if (comptime builtin.single_threaded) {
             token_pass_memory.forget(std.heap.c_allocator, home, &id) catch |err| {
-                debug_trace.logf("token_pass", "saved answer not forgotten err={s}", .{@errorName(err)});
+                debug_trace.logf("token_pass", "saved answer not forgotten err={t}", .{err});
             };
             return;
         }
@@ -658,7 +663,7 @@ const BackgroundSaver = struct {
             worker.queue.items.len = write_idx;
             if (!has_forget) {
                 const owned_home = alloc.dupe(u8, home) catch |err| {
-                    debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
+                    debug_trace.logf("token_pass", "saved answer not queued err={t}", .{err});
                     return;
                 };
                 worker.queue.append(alloc, .{
@@ -667,7 +672,7 @@ const BackgroundSaver = struct {
                     .kind = .forget,
                 }) catch |err| {
                     alloc.free(owned_home);
-                    debug_trace.logf("token_pass", "saved answer not queued err={s}", .{@errorName(err)});
+                    debug_trace.logf("token_pass", "saved answer not queued err={t}", .{err});
                     return;
                 };
             }
@@ -776,7 +781,7 @@ const BackgroundSaver = struct {
         }
     }
 
-    /// Closes the queue, awaits any in-flight work, and frees the worker (R3.9).
+    /// Closes the queue, awaits any in-flight work, and frees the worker (RULES D7).
     fn deinit(self: *BackgroundSaver) void {
         self.closed = true;
         if (self.worker) |worker| {
@@ -1376,4 +1381,51 @@ test "token pass check: enqueue after close is refused and traced without starti
     try std.testing.expect(std.mem.find(u8, trace, "saved answer not queued reason=closed op=save") != null);
     try std.testing.expect(std.mem.find(u8, trace, "saved answer not queued reason=closed op=forget") != null);
     try std.testing.expect(std.mem.find(u8, trace, &team) != null);
+}
+
+test "token pass check: awaitAnswer stops promptly when cancel flag is set without wakeWaiter" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Hold = struct {
+        entered: std.Io.Event = .unset,
+        release: std.Io.Event = .unset,
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: gateway_provider.CreditsLookupInput) output_contracts.CreditsSnapshot {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            const io = io_mod.getIo();
+            self.entered.set(io);
+            self.release.waitTimeout(io, .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } }) catch {};
+            return .{ .no_token_pass = true };
+        }
+    };
+
+    var hold: Hold = .{};
+    var cancel = std.atomic.Value(bool).init(false);
+    var check: Check = .{
+        .named = name(alloc, .ai_gateway_api_key, "vck_example_cancel_wait", null, null).?,
+        .home = null,
+        .use = .read_only,
+    };
+    defer {
+        hold.release.set(io_mod.getIo());
+        check.finish(alloc, "test_done");
+    }
+    check.begin(alloc, .{ .context = &hold, .fetch_fn = Hold.fetch }, .{
+        .credential = "vck_example_cancel_wait",
+        .credential_source = .ai_gateway_api_key,
+        .tenant = null,
+    });
+    const Trigger = struct {
+        fn run(h: *Hold, flag: *std.atomic.Value(bool)) void {
+            h.entered.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } }) catch {};
+            flag.store(true, .seq_cst);
+        }
+    };
+    const thread = try std.Thread.spawn(.{}, Trigger.run, .{ &hold, &cancel });
+    defer thread.join();
+
+    const started_ms = io_mod.awakeMilliTimestamp();
+    check.awaitAnswer(alloc, &cancel);
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
+    try std.testing.expect(elapsed_ms < 500);
 }

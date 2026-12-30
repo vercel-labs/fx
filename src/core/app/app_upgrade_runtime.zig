@@ -38,15 +38,15 @@ const Deps = struct {
 /// A turn stops at its next step and goes on after the restart, unless it
 /// cannot stop there, such as a turn on a provider other than the gateway,
 /// which runs to its end (`orchestrator.zig` `canStopForRestart`).
-const restart_waits_notice = "fx restarts for the update when the turn pauses; Ctrl+G cancels";
-const restart_cancelled_notice = "restart cancelled; Ctrl+G restarts for the update later";
+const restart_waits_notice = "fx restarts for the update when the turn pauses; ctrl+g cancels";
+const restart_cancelled_notice = "restart cancelled; ctrl+g restarts for the update later";
 const restart_releasing_notice = "fx is restarting for the update now";
 /// What a prompt sent in the moment after the held turns were let go for an
 /// update's restart gets: they stopped for the relaunch, which comes once the
 /// composer is empty (`finishWaitingRestart`).
 const restart_held_submit_notice = "fx restarts for the update once the prompt is empty; clear it, or send it after the restart";
 /// What Ctrl+G says when stopping now would lose or cut off work.
-const restart_when_idle_notice = "fx restarts for the update when idle; Ctrl+G cancels";
+const restart_when_idle_notice = "fx restarts for the update when idle; ctrl+g cancels";
 
 /// Quiet time after the last key press before an idle automatic update restart
 /// starts (`collectUpgradeFacts`).
@@ -237,7 +237,7 @@ pub fn Runtime(comptime App: type) type {
                 if (app.terminal_input_runtime.hasPendingTerminalInput()) return true;
             }
             const state = app.terminal.peekInput() catch |err| {
-                debug_trace.logf("upgrade", "event=restart_input_poll_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("upgrade", "event=restart_input_poll_failed err={t}", .{err});
                 return false;
             };
             // A hung-up terminal waits too: the input loop then sees the
@@ -347,15 +347,15 @@ pub fn Runtime(comptime App: type) type {
             const agent = agents.screenAgentOf(app);
             app.prepareResumeHandoffForUpgrade(agent) catch |err| {
                 app.upgrader.cancelRestart();
-                debug_trace.logf("upgrade", "event=restart_cancelled reason=handoff_unavailable err={s}", .{@errorName(err)});
+                debug_trace.logf("upgrade", "event=restart_cancelled reason=handoff_unavailable err={t}", .{err});
                 const notice = app.alloc.print(
-                    "restart for the update cancelled because this conversation is not safely resumable: {s}; press Ctrl+G to try again",
+                    "restart for the update cancelled because this conversation is not safely resumable: {s}; press ctrl+g to try again",
                     .{@errorName(err)},
                 ) catch return false;
                 defer app.alloc.free(notice);
                 // The notice only explains the cancel; the restart is already off.
                 writeUpgradeNotice(app, .@"error", notice) catch |notice_err| {
-                    debug_trace.logf("upgrade", "event=notice_unavailable err={s}", .{@errorName(notice_err)});
+                    debug_trace.logf("upgrade", "event=notice_unavailable err={t}", .{notice_err});
                 };
                 return false;
             };
@@ -636,9 +636,6 @@ pub fn Runtime(comptime App: type) type {
             {
                 if (app.auth.apiKeyEntryActive()) return "update is unavailable during API key entry";
             }
-            if (comptime @hasField(App, "subagents")) {
-                if (app.subagents.isViewActive()) return "close the subagent view before updating";
-            }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agent.session_persistence.session_picker.active) return "close the session picker before updating";
             }
@@ -769,7 +766,7 @@ pub fn Runtime(comptime App: type) type {
         ) bool {
             if (!isIdleForAutoRestart(app, agent, now_ms, quiet_ms)) return false;
             const outcome = applyReadyUpgradeWithDeps(app, agent, deps) catch |err| {
-                debug_trace.logf("upgrade", "event=idle_auto_restart_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("upgrade", "event=idle_auto_restart_failed err={t}", .{err});
                 var msg_buf: [192]u8 = undefined;
                 const msg = std.mem.print(
                     &msg_buf,
@@ -808,7 +805,6 @@ fn currentExecutablePathDefault(
 
 const TestUpgrader = struct {
     state: auto_upgrade.State = .idle,
-    stop_count: usize = 0,
     render_dirty: bool = false,
     restart: auto_upgrade.RestartWait = .none,
     held_prompt_noted: bool = false,
@@ -820,10 +816,6 @@ const TestUpgrader = struct {
 
     fn getState(self: *TestUpgrader) auto_upgrade.State {
         return self.state;
-    }
-
-    fn stop(self: *TestUpgrader) void {
-        self.stop_count += 1;
     }
 
     fn cancelRestart(self: *TestUpgrader) void {
@@ -848,7 +840,6 @@ const TestWorker = struct {
     queued_count: usize = 0,
     /// Whether the queue holds only prompts the session keeps whole.
     queue_survives_restart: bool = true,
-    shutdown_count: usize = 0,
 
     pub fn queuedPromptCount(self: *const TestWorker) usize {
         return self.queued_count;
@@ -856,10 +847,6 @@ const TestWorker = struct {
 
     pub fn queuedWorkSurvivesRestart(self: *const TestWorker) bool {
         return self.queue_survives_restart;
-    }
-
-    fn requestShutdown(self: *TestWorker) void {
-        self.shutdown_count += 1;
     }
 };
 
@@ -933,14 +920,6 @@ const TestAuth = struct {
 
     pub fn pickerView(self: *const TestAuth) struct { active: bool = false } {
         return .{ .active = self.picker_active };
-    }
-};
-
-const TestSubagents = struct {
-    view_active: bool = false,
-
-    pub fn isViewActive(self: *const TestSubagents) bool {
-        return self.view_active;
     }
 };
 
@@ -1029,7 +1008,6 @@ const TestApp = struct {
         }
     } = .{},
     auth: TestAuth = .{},
-    subagents: TestSubagents = .{},
     terminal: TestTerminal = .{},
     terminal_client: TestTerminalClient = .{},
     shell: TestShell = .{},
@@ -1931,7 +1909,7 @@ test "app_upgrade_runtime says when the waiting restart comes and how to cancel 
     const outcome = try Runtime(TestApp).applyReadyUpgradeWithDeps(&app, (&app).agent(), deps_state.deps());
     try std.testing.expectEqual(ApplyOutcome.waiting, outcome);
     try std.testing.expectEqualStrings(
-        "fx restarts for the update when the turn pauses; Ctrl+G cancels",
+        "fx restarts for the update when the turn pauses; ctrl+g cancels",
         app.notices.items,
     );
 }
@@ -2204,19 +2182,6 @@ test "app_upgrade_runtime auto-restart holds during API key entry" {
     try expectAutoRestartHeldUntilCleared(&app, struct {
         fn clear(target: *TestApp) void {
             target.auth.api_key_entry = false;
-        }
-    }.clear);
-}
-
-test "app_upgrade_runtime auto-restart holds while subagent view is open" {
-    var app = TestApp{ .alloc = std.testing.allocator };
-    defer app.deinit();
-    app.upgrader.state = .ready;
-    app.subagents.view_active = true;
-
-    try expectAutoRestartHeldUntilCleared(&app, struct {
-        fn clear(target: *TestApp) void {
-            target.subagents.view_active = false;
         }
     }.clear);
 }

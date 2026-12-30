@@ -66,10 +66,12 @@ function functionCall(name: string, args: unknown, callId: string, outputIndex: 
   };
 }
 
-function reasoning(text: string, outputIndex: number): Output {
+function reasoning(text: string, outputIndex: number, encrypted: string | null = "encrypted-local"): Output {
   const id = "rs-local";
   const part = { type: "summary_text", text };
-  const item = { id, type: "reasoning", summary: [part], encrypted_content: "encrypted-local" };
+  const item: Item = encrypted === null
+    ? { id, type: "reasoning", summary: [part] }
+    : { id, type: "reasoning", summary: [part], encrypted_content: encrypted };
   const at = { item_id: id, output_index: outputIndex, summary_index: 0 };
   return {
     item,
@@ -79,6 +81,25 @@ function reasoning(text: string, outputIndex: number): Output {
       { type: "response.reasoning_summary_text.delta", ...at, delta: text },
       { type: "response.reasoning_summary_text.done", ...at, text },
       { type: "response.reasoning_summary_part.done", ...at, part },
+      { type: "response.output_item.done", output_index: outputIndex, item },
+    ],
+  };
+}
+
+// Not backed by a capture: follows DeepSeek's and OpenResponses' plaintext
+// `reasoning_text` item shape (no `encrypted_content`).
+function reasoningText(text: string, outputIndex: number, id: string): Output {
+  const part = { type: "reasoning_text", text };
+  const item: Item = { id, type: "reasoning", status: "completed", summary: [], content: [part] };
+  const at = { item_id: id, output_index: outputIndex, content_index: 0 };
+  return {
+    item,
+    events: [
+      { type: "response.output_item.added", output_index: outputIndex, item: { id, type: "reasoning", status: "in_progress", summary: [], content: [] } },
+      { type: "response.content_part.added", ...at, part: { type: "reasoning_text", text: "" } },
+      { type: "response.reasoning_text.delta", ...at, delta: text },
+      { type: "response.reasoning_text.done", ...at, text },
+      { type: "response.content_part.done", ...at, part },
       { type: "response.output_item.done", output_index: outputIndex, item },
     ],
   };
@@ -94,8 +115,20 @@ export function toolCompletion(model: string, name: string, args: unknown, callI
 
 // Not backed by a capture: the recorded server's models do not reason. The
 // reasoning item and its summary events follow the public API reference.
-export function reasoningCompletion(model: string, reasoningText: string, text: string) {
-  return stream(model, [reasoning(reasoningText, 0), message(text, 1)]);
+export function reasoningCompletion(model: string, reasoningTextValue: string, text: string) {
+  return stream(model, [reasoning(reasoningTextValue, 0), message(text, 1)]);
+}
+
+export function summaryOnlyReasoningCompletion(model: string, summaryText: string, text: string) {
+  return stream(model, [reasoning(summaryText, 0, null), message(text, 1)]);
+}
+
+export function reasoningTextToolCompletion(model: string, thought: string, name: string, args: unknown, callId = "call-local", reasoningId = "rs-1") {
+  return stream(model, [reasoningText(thought, 0, reasoningId), functionCall(name, args, callId, 1)]);
+}
+
+export function reasoningTextCompletion(model: string, thought: string, text: string, reasoningId = "rs-2") {
+  return stream(model, [reasoningText(thought, 0, reasoningId), message(text, 1)]);
 }
 
 // Not backed by a capture: no reply was recorded with the limit reached. The
