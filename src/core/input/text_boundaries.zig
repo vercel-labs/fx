@@ -5,7 +5,7 @@ const unicode_classes = @import("../shared/unicode_classes.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 /// How many characters tests have stepped over, so a test can pin how much
-/// work a scan does without reading a clock (`RULES.md` R7.3).
+/// work a scan does without reading a clock (`RULES.md` V6).
 threadlocal var test_character_steps: usize = 0;
 
 pub fn characterStepsForTest() usize {
@@ -461,8 +461,8 @@ test "the character scan starts at a standalone character" {
 
 test "the character scan starts at the character before the cursor in runs that do not join" {
     const runs = [_][]const u8{
-        "か\u{3099}\u{3099}\u{3099}\u{3099}",
-        "가\u{1161}\u{1161}\u{1161}\u{1161}",
+        "か\u{309b}\u{309b}\u{309b}\u{309b}",
+        "가\u{3131}\u{3131}\u{3131}\u{3131}",
         "🇺🇸🇺🇸🇺🇸🇺🇸",
         "日\u{200d}日\u{200d}日\u{200d}日",
     };
@@ -471,6 +471,24 @@ test "the character scan starts at the character before the cursor in runs that 
         try std.testing.expect(previous > 0);
         try std.testing.expectEqual(previous, characterScanStart(run, run.len));
     }
+    // Combining kana voicing marks and Hangul Jamo V/T join their base into
+    // one character, matching their zero display width.
+    for ([_][]const u8{
+        "か\u{3099}",
+        "は\u{309a}",
+        "\u{1100}\u{1161}",
+        "\u{1100}\u{1161}\u{11a8}",
+        "\u{1100}\u{d7b0}\u{d7cb}",
+        "\u{a960}\u{d7b0}\u{d7cb}",
+        "\u{ac00}\u{d7cb}",
+        "か\u{3099}\u{3099}",
+    }) |joined| {
+        try std.testing.expectEqual(@as(usize, 0), previousCharacterStart(joined, joined.len));
+        try std.testing.expectEqual(joined.len, nextCharacterEnd(joined, 0));
+    }
+    // Standalone skin-tone modifier after ASCII is its own 2-cell character.
+    try std.testing.expectEqual(@as(usize, 1), nextCharacterEnd("a\u{1f3fb}", 0));
+    try std.testing.expectEqual(@as(usize, 1), previousCharacterStart("a\u{1f3fb}", "a\u{1f3fb}".len));
 }
 
 test "a character scan from the nearest whole character finds what a scan from the text start finds" {
@@ -512,7 +530,8 @@ test "a character scan from the nearest whole character agrees with a full scan 
         "ア",
         "\u{3099}",
         "ᄀ",
-        "\u{1161}",
+        "\u{1161}",  "\u{d7b0}",  "\u{d7cb}", "\u{0600}", "\u{06dd}",
+        "\u{180e}",  "\u{05b0}",  "\u{0e31}",
         "か",
         "가",
         "\u{309a}",

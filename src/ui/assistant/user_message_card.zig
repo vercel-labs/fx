@@ -80,10 +80,6 @@ var active_styles: CardStyles = .init(
     dark_fill_fallback,
 );
 
-pub fn setStyle(light: bool, terminal_bg: ?Rgb) void {
-    applyTheme(shared_theme.builtin(light), terminal_bg, true);
-}
-
 pub fn applyTheme(theme: shared_theme.Theme, terminal_bg: ?Rgb, truecolor: bool) void {
     var fill_buf: [fill_style_capacity]u8 = undefined;
     var styles: CardStyles = .init(
@@ -339,32 +335,6 @@ fn hardCutEnd(text: []const u8, prefix_len: usize) usize {
     return end;
 }
 
-pub fn buildUserPromptCard(
-    alloc: std.mem.Allocator,
-    text: []const u8,
-    images: []const types.ImageAttachment,
-    cols: u16,
-) ![]u8 {
-    return buildUserPromptCardWithSkillTokens(alloc, text, images, cols, &.{});
-}
-
-pub fn buildUserPromptCardWithSkillTokens(
-    alloc: std.mem.Allocator,
-    text: []const u8,
-    images: []const types.ImageAttachment,
-    cols: u16,
-    skill_tokens: []const visual_layout.SkillTokenSpan,
-) ![]u8 {
-    return buildUserPromptCardWithSkillTokensAndLinks(
-        alloc,
-        text,
-        images,
-        cols,
-        skill_tokens,
-        false,
-    );
-}
-
 pub fn buildUserPromptCardWithSkillTokensForTerminalPresentation(
     alloc: std.mem.Allocator,
     text: []const u8,
@@ -399,7 +369,6 @@ pub fn buildUserPromptCardWithSkillTokensForTerminalPresentationInterruptible(
         images,
         cols,
         skill_tokens,
-        true,
         checkpoint,
         null,
     );
@@ -422,33 +391,9 @@ pub fn buildUserPromptCardTailForTerminalPresentationInterruptible(
         images,
         cols,
         skill_tokens,
-        true,
         checkpoint,
         max_rows,
     );
-}
-
-fn buildUserPromptCardWithSkillTokensAndLinks(
-    alloc: std.mem.Allocator,
-    text: []const u8,
-    images: []const types.ImageAttachment,
-    cols: u16,
-    skill_tokens: []const visual_layout.SkillTokenSpan,
-    linked_images: bool,
-) ![]u8 {
-    return buildUserPromptCardWithSkillTokensAndLinksInterruptible(
-        alloc,
-        text,
-        images,
-        cols,
-        skill_tokens,
-        linked_images,
-        null,
-        null,
-    ) catch |err| switch (err) {
-        error.InputPending => unreachable,
-        else => |other| return other,
-    };
 }
 
 fn buildUserPromptCardWithSkillTokensAndLinksInterruptible(
@@ -457,7 +402,6 @@ fn buildUserPromptCardWithSkillTokensAndLinksInterruptible(
     images: []const types.ImageAttachment,
     cols: u16,
     skill_tokens: []const visual_layout.SkillTokenSpan,
-    linked_images: bool,
     checkpoint: ?*build_checkpoint.BuildCheckpoint,
     max_rows: ?usize,
 ) ![]u8 {
@@ -493,22 +437,13 @@ fn buildUserPromptCardWithSkillTokensAndLinksInterruptible(
     var expanded_buf: std.Io.Writer.Allocating = .init(alloc);
     defer expanded_buf.deinit();
     if (images.len > 0) {
-        _ = if (linked_images)
-            try image_attachments.expandPlaceholdersWithLinkedBadges(
-                alloc,
-                &expanded_buf.writer,
-                token_text,
-                images,
-                null,
-            )
-        else
-            try image_attachments.expandPlaceholdersWithBadges(
-                alloc,
-                &expanded_buf.writer,
-                token_text,
-                images,
-                null,
-            );
+        try image_attachments.expandPlaceholdersWithLinkedBadges(
+            alloc,
+            &expanded_buf.writer,
+            token_text,
+            images,
+            null,
+        );
     } else {
         try expanded_buf.writer.writeAll(token_text);
     }
@@ -843,8 +778,6 @@ fn collectLogicalLinesWithFirstPrefix(
     }
 }
 
-// From #5639's deep review (FXC-4027): a line that starts with a combining
-// mark before a break drew the mark alone on a blank first row.
 test "a card line that starts with a zero-width character before a break draws no blank row" {
     const alloc = std.testing.allocator;
     defer resetCardStyles();
@@ -858,7 +791,7 @@ test "a card line that starts with a zero-width character before a break draws n
         // The text has 2 columns: at 4 columns, or at 5 with the fill.
         if (filled) useFill(false, dark_terminal, false) else resetCardStyles();
         const cols: u16 = if (filled) 5 else 4;
-        const card = try buildUserPromptCard(alloc, case.text, &.{}, cols);
+        const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, case.text, &.{}, cols, &.{});
         defer alloc.free(card);
         const shown = try cardRowsText(alloc, card, cols, 8);
         defer alloc.free(shown);
@@ -870,7 +803,7 @@ test "a card line that starts with a zero-width character before a break draws n
     // does.
     resetCardStyles();
     for ([_][]const u8{ "ab\n\u{301}\ncd", "ab\n\u{301}   \ncd", "ab\n\u{301} \u{302}   \ncd" }) |text| {
-        const card = try buildUserPromptCard(alloc, text, &.{}, 4);
+        const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, 4, &.{});
         defer alloc.free(card);
         errdefer std.debug.print("text {f}: {f}\n", .{ std.zig.fmtString(text), std.zig.fmtString(card) });
         try std.testing.expectEqual(@as(usize, 3), countRows(card));
@@ -878,10 +811,9 @@ test "a card line that starts with a zero-width character before a break draws n
 }
 
 test "a card row takes its link back only when its first cell is in it, at every width" {
-    // From #5305's deep review (FXC-3693): a row after a wrap opened the
-    // link again before its text whatever that text's first cell was in,
-    // so a zero-width character before a close or another link held the
-    // link with no cell in it. A card's links come from its image badges.
+    // A row after a wrap opens the link again only when its text's first
+    // cell is in it, so a zero-width character before a close or another
+    // link never holds the link with no cell in it. A card's links come from its image badges.
     const alloc = std.testing.allocator;
     for (link_rows.test_texts ++ link_rows.test_cut_mark_texts) |case| {
         const text = case.text;
@@ -965,10 +897,10 @@ fn countRows(card: []const u8) usize {
 
 test "current presentation removes the card background and accents only the rail" {
     const alloc = std.testing.allocator;
-    defer setStyle(false, null);
+    defer applyTheme(shared_theme.builtin(false), null, true);
 
-    setStyle(false, null);
-    const card = try buildUserPromptCard(alloc, "hello", &.{}, 80);
+    applyTheme(shared_theme.builtin(false), null, true);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, 80, &.{});
     defer alloc.free(card);
 
     try std.testing.expect(std.mem.startsWith(u8, card, shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello"));
@@ -979,10 +911,10 @@ test "current presentation removes the card background and accents only the rail
 
 test "current presentation uses a connected rail on every prompt row" {
     const alloc = std.testing.allocator;
-    defer setStyle(false, null);
+    defer applyTheme(shared_theme.builtin(false), null, true);
 
-    setStyle(false, null);
-    const card = try buildUserPromptCard(alloc, "line one\nline two", &.{}, 80);
+    applyTheme(shared_theme.builtin(false), null, true);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "line one\nline two", &.{}, 80, &.{});
     defer alloc.free(card);
 
     try std.testing.expectEqualStrings(
@@ -995,31 +927,31 @@ test "current presentation uses a connected rail on every prompt row" {
 
 test "current presentation uses a theme-aware prompt rail" {
     const alloc = std.testing.allocator;
-    defer setStyle(false, null);
+    defer applyTheme(shared_theme.builtin(false), null, true);
 
-    setStyle(false, null);
-    const dark_card = try buildUserPromptCard(alloc, "hello", &.{}, 80);
+    applyTheme(shared_theme.builtin(false), null, true);
+    const dark_card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, 80, &.{});
     defer alloc.free(dark_card);
     try std.testing.expect(std.mem.startsWith(u8, dark_card, shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello"));
 
-    setStyle(true, null);
-    const light_card = try buildUserPromptCard(alloc, "hello", &.{}, 80);
+    applyTheme(shared_theme.builtin(true), null, true);
+    const light_card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, 80, &.{});
     defer alloc.free(light_card);
     try std.testing.expect(std.mem.startsWith(u8, light_card, shared_theme.fx_light.user_card_marker_style ++ "┃\x1b[0m \x1b[1mhello"));
 }
 
 test "current presentation restores bold prompt text after skill tokens" {
     const alloc = std.testing.allocator;
-    defer setStyle(false, null);
+    defer applyTheme(shared_theme.builtin(false), null, true);
 
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const tokens = [_]visual_layout.SkillTokenSpan{.{
         .raw_start = 4,
         .raw_end = 11,
         .name = "review",
         .path = "/tmp/review",
     }};
-    const card = try buildUserPromptCardWithSkillTokens(
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(
         alloc,
         "use $review now",
         &.{},
@@ -1034,8 +966,8 @@ test "current presentation restores bold prompt text after skill tokens" {
 
 test "a prompt's control bytes show as escapes and never reach the terminal" {
     const alloc = std.testing.allocator;
-    defer setStyle(false, null);
-    setStyle(false, null);
+    defer applyTheme(shared_theme.builtin(false), null, true);
+    applyTheme(shared_theme.builtin(false), null, true);
     const tokens = [_]visual_layout.SkillTokenSpan{.{
         .raw_start = 16,
         .raw_end = 23,
@@ -1068,10 +1000,10 @@ test "a prompt with nothing to escape draws as it did" {
 }
 
 test "buildUserPromptCard row content width hugs message" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
 
-    const card = try buildUserPromptCard(alloc, "hello", &.{}, 80);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, 80, &.{});
     defer alloc.free(card);
 
     var it = std.mem.splitScalar(u8, card, '\n');
@@ -1082,30 +1014,30 @@ test "buildUserPromptCard row content width hugs message" {
 }
 
 test "buildUserPromptCard handles degenerate cols" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
 
-    const card = try buildUserPromptCard(alloc, "anything", &.{}, 1);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "anything", &.{}, 1, &.{});
     defer alloc.free(card);
 
     try std.testing.expectEqual(@as(usize, 0), card.len);
 }
 
 test "buildUserPromptCard handles empty input" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
 
-    const card = try buildUserPromptCard(alloc, "", &.{}, 80);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "", &.{}, 80, &.{});
     defer alloc.free(card);
 
     try std.testing.expectEqual(@as(usize, 0), card.len);
 }
 
 test "buildUserPromptCard preserves multi-line text via \\n" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
 
-    const card = try buildUserPromptCard(alloc, "line one\nline two", &.{}, 80);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "line one\nline two", &.{}, 80, &.{});
     defer alloc.free(card);
 
     try assertRowStructure(card);
@@ -1116,7 +1048,7 @@ test "buildUserPromptCard preserves multi-line text via \\n" {
 }
 
 test "buildUserPromptCardWithSkillTokens colors selected skills without dollar prefix" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
     const tokens = [_]visual_layout.SkillTokenSpan{.{
         .raw_start = 4,
@@ -1124,7 +1056,7 @@ test "buildUserPromptCardWithSkillTokens colors selected skills without dollar p
         .name = "review",
         .path = "/tmp/review",
     }};
-    const card = try buildUserPromptCardWithSkillTokens(alloc, "use $review now", &.{}, 80, &tokens);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "use $review now", &.{}, 80, &tokens);
     defer alloc.free(card);
 
     try std.testing.expect(std.mem.find(u8, card, currentStyles().accent) != null);
@@ -1133,7 +1065,7 @@ test "buildUserPromptCardWithSkillTokens colors selected skills without dollar p
 }
 
 test "buildUserPromptCardWithSkillTokens hides an ambiguous source" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
     const tokens = [_]visual_layout.SkillTokenSpan{.{
         .raw_start = 4,
@@ -1142,7 +1074,7 @@ test "buildUserPromptCardWithSkillTokens hides an ambiguous source" {
         .path = "/tmp/review",
         .display_source = .workspace_agents,
     }};
-    const card = try buildUserPromptCardWithSkillTokens(alloc, "use $review now", &.{}, 80, &tokens);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "use $review now", &.{}, 80, &tokens);
     defer alloc.free(card);
 
     try std.testing.expect(std.mem.find(u8, card, "review") != null);
@@ -1151,7 +1083,7 @@ test "buildUserPromptCardWithSkillTokens hides an ambiguous source" {
 }
 
 test "buildUserPromptCardWithSkillTokens only strips selected duplicate skill spans" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
     const text = "raw $review then $review";
     const tokens = [_]visual_layout.SkillTokenSpan{.{
@@ -1160,7 +1092,7 @@ test "buildUserPromptCardWithSkillTokens only strips selected duplicate skill sp
         .name = "review",
         .path = "/tmp/review",
     }};
-    const card = try buildUserPromptCardWithSkillTokens(alloc, text, &.{}, 80, &tokens);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, 80, &tokens);
     defer alloc.free(card);
 
     try std.testing.expect(std.mem.find(u8, card, "$review then ") != null);
@@ -1169,11 +1101,11 @@ test "buildUserPromptCardWithSkillTokens only strips selected duplicate skill sp
 }
 
 test "buildUserPromptCard wraps on word boundary" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
 
     const cols: u16 = 20;
-    const card = try buildUserPromptCard(alloc, "the quick brown fox jumps over the lazy dog", &.{}, cols);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "the quick brown fox jumps over the lazy dog", &.{}, cols, &.{});
     defer alloc.free(card);
 
     try assertRowStructure(card);
@@ -1185,10 +1117,10 @@ test "buildUserPromptCard wraps on word boundary" {
 }
 
 test "buildUserPromptCard cuts within wide-char grapheme by display width" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
 
-    const card = try buildUserPromptCard(alloc, "a😀b", &.{}, 5);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "a😀b", &.{}, 5, &.{});
     defer alloc.free(card);
 
     try assertRowStructure(card);
@@ -1201,17 +1133,17 @@ test "buildUserPromptCard cuts within wide-char grapheme by display width" {
 }
 
 test "buildUserPromptCard terminates when a wide glyph exceeds window" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
 
-    const card = try buildUserPromptCard(alloc, "😀", &.{}, 3);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "😀", &.{}, 3, &.{});
     defer alloc.free(card);
 
     try std.testing.expect(card.len > 0);
 }
 
 test "buildUserPromptCard handles image-only input" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
 
     const image = types.ImageAttachment{
@@ -1221,17 +1153,15 @@ test "buildUserPromptCard handles image-only input" {
     };
     const images = [_]types.ImageAttachment{image};
 
-    const card = try buildUserPromptCard(alloc, "[Image #1]", &images, 80);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "[Image #1]", &images, 80, &.{});
     defer alloc.free(card);
 
     try assertRowStructure(card);
     try std.testing.expect(std.mem.find(u8, card, "[Image 1]") != null);
-    try std.testing.expect(std.mem.find(u8, card, "file://") == null);
-    try std.testing.expect(std.mem.find(u8, card, "/tmp/x.png") == null);
 }
 
 test "buildUserPromptCard handles image + text inline" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
 
     const image = types.ImageAttachment{
@@ -1241,7 +1171,7 @@ test "buildUserPromptCard handles image + text inline" {
     };
     const images = [_]types.ImageAttachment{image};
 
-    const card = try buildUserPromptCard(alloc, "before [Image #1] after", &images, 80);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "before [Image #1] after", &images, 80, &.{});
     defer alloc.free(card);
 
     try assertRowStructure(card);
@@ -1252,7 +1182,7 @@ test "buildUserPromptCard handles image + text inline" {
 }
 
 test "buildUserPromptCard wraps when badge + text overflows" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
 
     const image = types.ImageAttachment{
@@ -1263,7 +1193,7 @@ test "buildUserPromptCard wraps when badge + text overflows" {
     const images = [_]types.ImageAttachment{image};
 
     const cols: u16 = 20;
-    const card = try buildUserPromptCard(alloc, "[Image #1] the quick brown fox", &images, cols);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "[Image #1] the quick brown fox", &images, cols, &.{});
     defer alloc.free(card);
 
     try assertRowStructure(card);
@@ -1276,10 +1206,10 @@ test "buildUserPromptCard wraps when badge + text overflows" {
 }
 
 test "a badge's link that crosses rows in a filled line with a tab opens again from its own bytes" {
-    // From #4732's ship gate (FXC-3440): the link a row carried to the next
-    // was a slice of the row's text, which in a filled line with a tab is the
-    // tab expansion's buffer. The next row's expansion wrote over it, so the
-    // card drew stale memory where the link should open again.
+    // The link a row carries to the next is not a slice of the row's text,
+    // which in a filled line with a tab is the tab expansion's buffer. The
+    // next row's expansion writes over that buffer, so the card would draw
+    // stale memory where the link should open again.
     const alloc = std.testing.allocator;
     useFill(false, dark_terminal, true);
     defer resetCardStyles();
@@ -1315,7 +1245,7 @@ test "a badge's link that crosses rows in a filled line with a tab opens again f
 }
 
 test "terminal image badges balance hyperlinks across narrow card rows" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
     const images = [_]types.ImageAttachment{.{
         .id = 1,
@@ -1363,7 +1293,7 @@ test "terminal image badges balance hyperlinks across narrow card rows" {
 }
 
 test "buildUserPromptCard renders multiple inline placeholders" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
 
     const images = [_]types.ImageAttachment{
@@ -1372,7 +1302,7 @@ test "buildUserPromptCard renders multiple inline placeholders" {
         .{ .id = 3, .path = @constCast("/tmp/c.png"), .media_type = @constCast("image/png") },
     };
 
-    const card = try buildUserPromptCard(alloc, "[Image #1] [Image #2] [Image #3]", &images, 80);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "[Image #1] [Image #2] [Image #3]", &images, 80, &.{});
     defer alloc.free(card);
 
     try assertRowStructure(card);
@@ -1382,7 +1312,7 @@ test "buildUserPromptCard renders multiple inline placeholders" {
 }
 
 test "buildUserPromptCard labels each turn's image with its own id" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
 
     const first_images = [_]types.ImageAttachment{
@@ -1392,9 +1322,9 @@ test "buildUserPromptCard labels each turn's image with its own id" {
         .{ .id = 2, .path = @constCast("/tmp/two.png"), .media_type = @constCast("image/png") },
     };
 
-    const first = try buildUserPromptCard(alloc, "[Image #1] first turn", &first_images, 80);
+    const first = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "[Image #1] first turn", &first_images, 80, &.{});
     defer alloc.free(first);
-    const second = try buildUserPromptCard(alloc, "[Image #2] second turn", &second_images, 80);
+    const second = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "[Image #2] second turn", &second_images, 80, &.{});
     defer alloc.free(second);
 
     try assertRowStructure(first);
@@ -1405,7 +1335,7 @@ test "buildUserPromptCard labels each turn's image with its own id" {
 }
 
 test "buildUserPromptCard handles leading newline with image" {
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
     const alloc = std.testing.allocator;
 
     const image = types.ImageAttachment{
@@ -1415,7 +1345,7 @@ test "buildUserPromptCard handles leading newline with image" {
     };
     const images = [_]types.ImageAttachment{image};
 
-    const card = try buildUserPromptCard(alloc, "\n[Image #1] after", &images, 80);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "\n[Image #1] after", &images, 80, &.{});
     defer alloc.free(card);
 
     try assertRowStructure(card);
@@ -1481,7 +1411,7 @@ fn useFill(light: bool, terminal_bg: ?Rgb, truecolor: bool) void {
 
 fn resetCardStyles() void {
     setFillEnabled(false);
-    setStyle(false, null);
+    applyTheme(shared_theme.builtin(false), null, true);
 }
 
 test "the message background starts off and a card draws its rail only" {
@@ -1504,7 +1434,7 @@ test "with the message background on, the fill starts in the column after the ra
     useFill(false, dark_terminal, false);
 
     const cols: u16 = 20;
-    const card = try buildUserPromptCard(alloc, "hello", &.{}, cols);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, cols, &.{});
     defer alloc.free(card);
     try std.testing.expectEqualStrings(shared_theme.fx_dark.user_card_marker_style ++ "┃\x1b[0m\x1b[48;5;236m \x1b[1mhello\x1b[12X\x1b[0m\n", card);
     var grid = try gridWithCard(alloc, card, cols, 2);
@@ -1519,13 +1449,13 @@ test "turning the message background on and off changes the next card at once" {
     defer resetCardStyles();
     applyTheme(shared_theme.fx_dark, dark_terminal, false);
 
-    const off = try buildUserPromptCard(alloc, "hello", &.{}, 20);
+    const off = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, 20, &.{});
     defer alloc.free(off);
     setFillEnabled(true);
-    const on = try buildUserPromptCard(alloc, "hello", &.{}, 20);
+    const on = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, 20, &.{});
     defer alloc.free(on);
     setFillEnabled(false);
-    const off_again = try buildUserPromptCard(alloc, "hello", &.{}, 20);
+    const off_again = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, 20, &.{});
     defer alloc.free(off_again);
 
     try std.testing.expect(std.mem.find(u8, off, "\x1b[48;") == null);
@@ -1597,7 +1527,7 @@ test "user card fill uses the light gray under a light theme" {
     defer resetCardStyles();
     useFill(true, null, true);
 
-    const card = try buildUserPromptCard(alloc, "hello", &.{}, 16);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, 16, &.{});
     defer alloc.free(card);
     var grid = try gridWithCard(alloc, card, 16, 2);
     defer grid.deinit();
@@ -1623,7 +1553,7 @@ test "user card fill tints the terminal background in truecolor" {
     };
     for (cases) |case| {
         useFill(case.light, case.bg, case.truecolor);
-        const card = try buildUserPromptCard(alloc, "hello", &.{}, 16);
+        const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, 16, &.{});
         defer alloc.free(card);
         var grid = try gridWithCard(alloc, card, 16, 2);
         defer grid.deinit();
@@ -1639,7 +1569,7 @@ test "the fill ends one column before the screen's edge, and the text wraps insi
     useFill(false, dark_terminal, false);
 
     const cols: u16 = 12;
-    const card = try buildUserPromptCard(alloc, "abcdefghij", &.{}, cols);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "abcdefghij", &.{}, cols, &.{});
     defer alloc.free(card);
     // Nine characters fill the fill's width; the tenth wraps, so no row
     // reaches the screen's last column and no row needs an erase there.
@@ -1709,10 +1639,10 @@ test "the fill keeps one column at each side at every width, and draws every cha
     for ([_]u16{ 3, 4, 12, 23, 40, 80, 200 }) |cols| {
         errdefer std.debug.print("cols={d}\n", .{cols});
         useFill(false, dark_terminal, false);
-        const filled = try buildUserPromptCard(alloc, text, &.{}, cols);
+        const filled = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, cols, &.{});
         defer alloc.free(filled);
         setFillEnabled(false);
-        const plain = try buildUserPromptCard(alloc, text, &.{}, cols);
+        const plain = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, cols, &.{});
         defer alloc.free(plain);
         setFillEnabled(true);
 
@@ -1735,7 +1665,7 @@ test "the fill keeps one column at each side at every width, and draws every cha
 
         // Wide characters, where the text has room for two columns.
         if (cols >= 5) {
-            const wide = try buildUserPromptCard(alloc, wide_text, &.{}, cols);
+            const wide = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, wide_text, &.{}, cols, &.{});
             defer alloc.free(wide);
             const wide_rows: u16 = @intCast(countRows(wide));
             var wide_grid = try gridWithCard(alloc, wide, cols, wide_rows + 1);
@@ -1760,9 +1690,9 @@ test "a wrapped prompt row never ends in the spaces of its wrap point" {
 }
 
 test "a row cut inside a word leaves the sequences before the cut to the next row" {
-    // From #4663's deep review: a hard wrap kept the sequences right before
-    // the character that does not fit, so a skill token's color ended the row
-    // above its name, and a badge's link opened and closed with no text.
+    // A hard wrap leaves the sequences right before the character that does
+    // not fit to the next row, so a skill token's color never ends the row
+    // above its name, and a badge's link never opens and closes with no text.
     const accent = "\x1b[38;5;252m";
     try std.testing.expectEqual(WrapCut{ .keep_bytes = 4, .skip_bytes = 4 }, wrapCut("aaaa" ++ accent ++ "skill", 4));
     const opener = osc8_prefix ++ "file:///tmp/x.png" ++ osc8_terminator;
@@ -1771,8 +1701,7 @@ test "a row cut inside a word leaves the sequences before the cut to the next ro
     // opens no link only to close it.
     const linked = opener ++ "abcd" ++ osc8_close;
     try std.testing.expectEqual(WrapCut{ .keep_bytes = linked.len, .skip_bytes = linked.len }, wrapCut(linked ++ accent ++ "efgh", 4));
-    // From #5491's deep review (FXC-3834): so does a close that ends in BEL
-    // or has parameters, which the cut left to the next row.
+    // So does a close that ends in BEL or has parameters.
     inline for (.{ "\x1b]8;;\x07", "\x1b]8;id=k1;" ++ osc8_terminator }) |close| {
         const closed = opener ++ "abcd" ++ close;
         try std.testing.expectEqual(WrapCut{ .keep_bytes = closed.len, .skip_bytes = closed.len }, wrapCut(closed ++ accent ++ "efgh", 4));
@@ -1788,7 +1717,7 @@ test "a row cut inside a word leaves the sequences before the cut to the next ro
 }
 
 test "a skill token at a cut inside a word keeps its color on the row with its name" {
-    // From #4732's review: the drawn cells show the color, with the fill off
+    // The drawn cells show the color, with the fill off
     // and on.
     const alloc = std.testing.allocator;
     defer resetCardStyles();
@@ -1802,10 +1731,10 @@ test "a skill token at a cut inside a word keeps its color on the row with its n
         defer alloc.free(text);
         const tokens = [_]visual_layout.SkillTokenSpan{.{ .raw_start = window, .raw_end = window + "$review".len, .name = "review", .path = "/tmp/review" }};
         // The same card on a wide screen shows how the token draws.
-        const wide = try buildUserPromptCardWithSkillTokens(alloc, text, &.{}, 60, &tokens);
+        const wide = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, 60, &tokens);
         defer alloc.free(wide);
         const want = (try tokenCellForTest(alloc, wide, 60, 'r')).?;
-        const card = try buildUserPromptCardWithSkillTokens(alloc, text, &.{}, cols, &tokens);
+        const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, cols, &tokens);
         defer alloc.free(card);
         const got = (try tokenCellForTest(alloc, card, cols, 'r')).?;
         try std.testing.expect(got.style.fg.eql(want.style.fg));
@@ -1824,7 +1753,7 @@ test "a skill token at a cut inside a word keeps its color on the row with its n
 }
 
 test "an image badge at a cut inside a word opens its link on the row with its text" {
-    // From #4732's review: the badge's link opener goes to the next row with
+    // The badge's link opener goes to the next row with
     // the badge, so the row the cut ends opens no link with no text.
     const alloc = std.testing.allocator;
     defer resetCardStyles();
@@ -1882,9 +1811,6 @@ fn linkCountsForTest(row: []const u8) LinkCounts {
     return counts;
 }
 
-// From #5970's review (FXC-4269): the rows counted openers as the `ESC ]8;;`
-// sequences less the closes that end in `ESC \`, so an opener with
-// parameters did not count, and a close that ends in BEL counted as one.
 test "a card row's links count as the terminal reads them" {
     try std.testing.expectEqual(LinkCounts{ .openers = 1, .closes = 1 }, linkCountsForTest("\x1b]8;id=1;file:///x.png\x1b\\ab\x1b]8;;\x07"));
     try std.testing.expectEqual(LinkCounts{}, linkCountsForTest("\x1b]8;file:///x.png\x1b\\ab"));
@@ -1906,8 +1832,8 @@ fn tokenCellForTest(alloc: std.mem.Allocator, card: []const u8, cols: u16, first
 }
 
 test "a skill token or a badge after an indent wider than the row keeps its color and link" {
-    // From #4732's review: the indent's skip took the token's color and the
-    // badge's link opener with it, so the next row drew them plain.
+    // The indent's skip leaves the token's color and the badge's link opener
+    // to the next row, so that row never draws them plain.
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     const image = types.ImageAttachment{ .id = 1, .path = @constCast("/tmp/x.png"), .media_type = @constCast("image/png") };
@@ -1940,16 +1866,16 @@ test "a skill token or a badge after an indent wider than the row keeps its colo
 }
 
 test "a skill token's character past the fill keeps the token's color with the guessed fill" {
-    // From #4732's review: the split at the fill's end took the token's
-    // color before the switch to the terminal's colors, which then reset it.
+    // The split at the fill's end keeps the token's color after the switch
+    // to the terminal's colors, which would reset it.
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     useFill(false, null, false);
     const tokens = [_]visual_layout.SkillTokenSpan{.{ .raw_start = 1, .raw_end = "a$\u{6f22}".len, .name = "\u{6f22}", .path = "/tmp/skill" }};
-    const wide = try buildUserPromptCardWithSkillTokens(alloc, "a$\u{6f22}", &.{}, 40, &tokens);
+    const wide = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "a$\u{6f22}", &.{}, 40, &tokens);
     defer alloc.free(wide);
     const want = (try tokenCellForTest(alloc, wide, 40, 0x6f22)).?;
-    const narrow = try buildUserPromptCardWithSkillTokens(alloc, "a$\u{6f22}", &.{}, 4, &tokens);
+    const narrow = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "a$\u{6f22}", &.{}, 4, &tokens);
     defer alloc.free(narrow);
     const got = (try tokenCellForTest(alloc, narrow, 4, 0x6f22)).?;
     try std.testing.expect(!want.style.fg.eql(.default));
@@ -1957,10 +1883,10 @@ test "a skill token's character past the fill keeps the token's color with the g
 }
 
 test "a wide character past the fill right after a skill token takes the terminal's colors, and the token's own keeps its color" {
-    // From #4793's review: the reset and the fill that end a token moved past
-    // the switch to the terminal's colors with the sequences for the next
-    // character, so the fill came back on a wide character past the fill,
-    // into the last column, and with a guessed fill its text color too.
+    // The reset and the fill that end a token stay before the switch to the
+    // terminal's colors, so the fill never comes back on a wide character
+    // past the fill, into the last column, or with a guessed fill on its text
+    // color.
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     const Token = visual_layout.SkillTokenSpan;
@@ -1990,11 +1916,11 @@ test "a wide character past the fill right after a skill token takes the termina
     for (cases) |case| for (modes) |mode| {
         errdefer std.debug.print("{s}, light {}, terminal {any}, truecolor {}\n", .{ case.text, mode.light, mode.terminal, mode.truecolor });
         useFill(mode.light, mode.terminal, mode.truecolor);
-        const wide_card = try buildUserPromptCardWithSkillTokens(alloc, case.text, &.{}, 40, case.tokens);
+        const wide_card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, case.text, &.{}, 40, case.tokens);
         defer alloc.free(wide_card);
         const accent = (try tokenCellForTest(alloc, wide_card, 40, case.first)).?.style.fg;
         try std.testing.expect(!accent.eql(.default));
-        const card = try buildUserPromptCardWithSkillTokens(alloc, case.text, &.{}, cols, case.tokens);
+        const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, case.text, &.{}, cols, case.tokens);
         defer alloc.free(card);
         var grid = try gridWithCard(alloc, card, cols, 12);
         defer grid.deinit();
@@ -2018,8 +1944,7 @@ test "a wide character past the fill right after a skill token takes the termina
 }
 
 test "a skill token's wide character forced onto its own row leaves no blank row after it" {
-    // From #4732's review: the token's reset after the character drew a rail
-    // row of its own.
+    // The token's reset after the character draws no rail row of its own.
     const alloc = std.testing.allocator;
     defer resetCardStyles();
     const Case = struct { text: []const u8, cols: u16, rows: usize };
@@ -2031,7 +1956,7 @@ test "a skill token's wide character forced onto its own row leaves no blank row
         if (filled) useFill(false, dark_terminal, false) else resetCardStyles();
         const start = std.mem.findScalar(u8, case.text, '$').?;
         const tokens = [_]visual_layout.SkillTokenSpan{.{ .raw_start = start, .raw_end = case.text.len, .name = "\u{6f22}", .path = "/tmp/skill" }};
-        const card = try buildUserPromptCardWithSkillTokens(alloc, case.text, &.{}, case.cols, &tokens);
+        const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, case.text, &.{}, case.cols, &tokens);
         defer alloc.free(card);
         var rows = std.mem.splitScalar(u8, std.mem.trimEnd(u8, card, "\n"), '\n');
         var count: usize = 0;
@@ -2078,7 +2003,7 @@ test "a space at the wrap point never makes a row of its own, with the fill on a
             const cols: u16 = if (filled) 13 else 12;
             applyTheme(shared_theme.fx_dark, dark_terminal, false);
             setFillEnabled(filled);
-            const card = try buildUserPromptCard(alloc, case.text, &.{}, cols);
+            const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, case.text, &.{}, cols, &.{});
             defer alloc.free(card);
             const shown = try cardRowsText(alloc, card, cols, @intCast(countRows(card) + 1));
             defer alloc.free(shown);
@@ -2106,7 +2031,7 @@ test "a tab at the wrap point of a filled message's indentation makes no row of 
     };
     for (cases) |case| {
         errdefer std.debug.print("cols={d} text=\"{s}\"\n", .{ case.cols, case.text });
-        const card = try buildUserPromptCard(alloc, case.text, &.{}, case.cols);
+        const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, case.text, &.{}, case.cols, &.{});
         defer alloc.free(card);
         const shown = try cardRowsText(alloc, card, case.cols, @intCast(countRows(card) + 1));
         defer alloc.free(shown);
@@ -2121,7 +2046,7 @@ test "a tab in a filled message fills every cell it skips, and a full row's tab 
     const cols: u16 = 20;
 
     // 'a' is in column 3 and the tab goes to the tab stop at column 9.
-    const short = try buildUserPromptCard(alloc, "a\tb", &.{}, cols);
+    const short = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "a\tb", &.{}, cols, &.{});
     defer alloc.free(short);
     var short_grid = try gridWithCard(alloc, short, cols, 2);
     defer short_grid.deinit();
@@ -2132,7 +2057,7 @@ test "a tab in a filled message fills every cell it skips, and a full row's tab 
     // The tab's spaces and the digits after it overflow the fill's width, so
     // the row breaks inside them and no character is drawn in the last
     // column.
-    const full = try buildUserPromptCard(alloc, "a\t123456789012", &.{}, cols);
+    const full = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "a\t123456789012", &.{}, cols, &.{});
     defer alloc.free(full);
     const rows: u16 = @intCast(countRows(full));
     try std.testing.expectEqual(@as(u16, 2), rows);
@@ -2148,7 +2073,7 @@ test "a tab in a filled message fills every cell it skips, and a full row's tab 
 
     // A row breaks at a tab, and a tab on the next row goes to that row's
     // tab stop, as on a terminal.
-    const wrapped = try buildUserPromptCard(alloc, "aaaaaaaaaaaaaaaa\tbb\tc", &.{}, cols);
+    const wrapped = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "aaaaaaaaaaaaaaaa\tbb\tc", &.{}, cols, &.{});
     defer alloc.free(wrapped);
     const wrapped_rows: u16 = @intCast(countRows(wrapped));
     try std.testing.expectEqual(@as(u16, 2), wrapped_rows);
@@ -2215,7 +2140,7 @@ test "every character of a filled message stays on the fill, in word-wrapped row
     const text = "abcdefghi klmnopqrstuv";
     const expected = "┃ abcdefghi\n┃ klmnopqrstuv";
 
-    const card = try buildUserPromptCard(alloc, text, &.{}, cols);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, cols, &.{});
     defer alloc.free(card);
     const rows: u16 = @intCast(countRows(card));
     try std.testing.expectEqual(@as(u16, 2), rows);
@@ -2237,7 +2162,7 @@ test "a long unbreakable token in a filled message wraps inside the fill" {
     const text = "abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJ";
     const expected = "┃ abcdefghijklmnopqrstu\n┃ vwxyz0123456789ABCDEF\n┃ GHIJ";
 
-    const card = try buildUserPromptCard(alloc, text, &.{}, cols);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, cols, &.{});
     defer alloc.free(card);
     const rows: u16 = @intCast(countRows(card));
     const shown = try cardRowsText(alloc, card, cols, rows + 1);
@@ -2255,7 +2180,7 @@ test "a filled line that exactly fills the fill takes one row, and one more char
     useFill(false, dark_terminal, false);
     const cols: u16 = 24;
     // The rail, its space, 21 characters, and the gap fill the screen.
-    const exact = try buildUserPromptCard(alloc, "abcdefghijklmnopqrstu", &.{}, cols);
+    const exact = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "abcdefghijklmnopqrstu", &.{}, cols, &.{});
     defer alloc.free(exact);
     try std.testing.expectEqual(@as(usize, 1), countRows(exact));
     var exact_grid = try gridWithCard(alloc, exact, cols, 2);
@@ -2263,7 +2188,7 @@ test "a filled line that exactly fills the fill takes one row, and one more char
     try expectFillEndsWithTheText(&exact_grid, 1, .{ .indexed = 255 }, dark_fill_256);
 
     // One character more, and the last one moves to the next row.
-    const over = try buildUserPromptCard(alloc, "abcdefghijklmnopqrstuv", &.{}, cols);
+    const over = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "abcdefghijklmnopqrstuv", &.{}, cols, &.{});
     defer alloc.free(over);
     try std.testing.expectEqual(@as(usize, 2), countRows(over));
     const shown = try cardRowsText(alloc, over, cols, 3);
@@ -2283,7 +2208,7 @@ test "a wide character at the fill's edge wraps whole and stays on the fill" {
     const text = "你好世界你好世界你好世界";
     const expected = "┃ 你好世界你好世界你好\n┃ 世界";
 
-    const card = try buildUserPromptCard(alloc, text, &.{}, cols);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, cols, &.{});
     defer alloc.free(card);
     const rows: u16 = @intCast(countRows(card));
     const shown = try cardRowsText(alloc, card, cols, rows + 1);
@@ -2360,7 +2285,7 @@ test "with the message background off the text wraps as it did before the fill" 
     const cols: u16 = 24;
     // The same 22 characters the fill wraps: without it they use the last
     // column, as they always did.
-    const card = try buildUserPromptCard(alloc, "abcdefghijklmnopqrstuv", &.{}, cols);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "abcdefghijklmnopqrstuv", &.{}, cols, &.{});
     defer alloc.free(card);
     try std.testing.expectEqual(@as(usize, 1), countRows(card));
     const shown = try cardRowsText(alloc, card, cols, 2);
@@ -2375,13 +2300,13 @@ test "a filled message on a very narrow screen keeps the fill's promise or drops
         errdefer std.debug.print("cols={d}\n", .{cols});
         useFill(false, dark_terminal, false);
         const text = "ab cd";
-        const card = try buildUserPromptCard(alloc, text, &.{}, cols);
+        const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, cols, &.{});
         defer alloc.free(card);
         if (cols <= 3) {
             // No column is left between the rail and the gap, so the card
             // draws without the fill, exactly as it does with the setting off.
             setFillEnabled(false);
-            const plain = try buildUserPromptCard(alloc, text, &.{}, cols);
+            const plain = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, cols, &.{});
             defer alloc.free(plain);
             try std.testing.expectEqualStrings(plain, card);
             setFillEnabled(true);
@@ -2397,7 +2322,7 @@ test "a filled message on a very narrow screen keeps the fill's promise or drops
     // cannot be on the fill at all. It is drawn from the text's column and
     // takes the terminal's own colors rather than being dropped or hidden.
     useFill(false, dark_terminal, false);
-    const narrow = try buildUserPromptCard(alloc, "\u{4f60}", &.{}, 4);
+    const narrow = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "\u{4f60}", &.{}, 4, &.{});
     defer alloc.free(narrow);
     var narrow_grid = try gridWithCard(alloc, narrow, 4, 2);
     defer narrow_grid.deinit();
@@ -2423,7 +2348,7 @@ test "a glyph too wide for the fill's text area takes the terminal's own colors"
     const cols: u16 = 4;
     for (cases) |case| {
         useFill(case.light, null, false);
-        const card = try buildUserPromptCard(alloc, "ab\u{4f60}", &.{}, cols);
+        const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "ab\u{4f60}", &.{}, cols, &.{});
         defer alloc.free(card);
         var grid = try gridWithCard(alloc, card, cols, 4);
         defer grid.deinit();
@@ -2462,13 +2387,13 @@ test "a tab at the last column of a filled row keeps its line break" {
     const expected = "┃ 123456789012345678901\n┃ bar";
 
     useFill(false, dark_terminal, false);
-    const filled = try buildUserPromptCard(alloc, text, &.{}, cols);
+    const filled = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, cols, &.{});
     defer alloc.free(filled);
     const filled_rows = try cardRowsText(alloc, filled, cols, 3);
     defer alloc.free(filled_rows);
 
     setFillEnabled(false);
-    const plain = try buildUserPromptCard(alloc, text, &.{}, cols);
+    const plain = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, text, &.{}, cols, &.{});
     defer alloc.free(plain);
     const plain_rows = try cardRowsText(alloc, plain, cols, 3);
     defer alloc.free(plain_rows);
@@ -2511,7 +2436,7 @@ test "a theme change never tears the fill of a card built on another thread" {
     };
     var torn: usize = 0;
     for (0..20_000) |_| {
-        const card = try buildUserPromptCard(alloc, "hello", &.{}, 40);
+        const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, 40, &.{});
         defer alloc.free(card);
         if (!std.mem.eql(u8, card, rows[0]) and !std.mem.eql(u8, card, rows[1])) torn += 1;
     }
@@ -2533,7 +2458,7 @@ test "user card fill continues after a skill name" {
         .path = "/tmp/review",
     }};
     const cols: u16 = 30;
-    const card = try buildUserPromptCardWithSkillTokens(alloc, "use $review now", &.{}, cols, &tokens);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "use $review now", &.{}, cols, &tokens);
     defer alloc.free(card);
     try std.testing.expect(std.mem.find(u8, card, shared_theme.fx_dark.user_card_accent_style ++ "review\x1b[0m\x1b[48;5;236m\x1b[1m now") != null);
     var grid = try gridWithCard(alloc, card, cols, 2);
@@ -2575,7 +2500,7 @@ test "user card fill stops at the end of the message" {
     useFill(false, dark_terminal, false);
 
     const cols: u16 = 20;
-    const card = try buildUserPromptCard(alloc, "hello", &.{}, cols);
+    const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello", &.{}, cols, &.{});
     defer alloc.free(card);
     var grid = try gridWithCard(alloc, card, cols, 3);
     defer grid.deinit();
@@ -2690,7 +2615,7 @@ test "sent messages stay readable and keep the rail clear under every theme and 
                 applyTheme(case.theme, if (case.answered) case.terminal.bg else null, truecolor);
                 setFillEnabled(true);
 
-                const card = try buildUserPromptCard(alloc, "hello world", &.{}, cols);
+                const card = try buildUserPromptCardWithSkillTokensForTerminalPresentation(alloc, "hello world", &.{}, cols, &.{});
                 defer alloc.free(card);
                 // A terminal with colors shows what reaches it.
                 vt_emulator.colors_enabled = true;
@@ -2743,9 +2668,9 @@ test "pending terminal card keeps only the visible tail rows" {
 }
 
 test "a card row breaks only at a space outside a sequence, and keeps the sequence whole" {
-    // From #4741's review: the break search and the trim before it read raw
-    // bytes, so a space in an OSC 8 URL was taken as a break, and the trim
-    // took the tab off `ESC` and a tab: either row ended inside a sequence.
+    // The break search and the trim before it skip sequences, so a space in
+    // an OSC 8 URL is no break, and the trim never takes the tab off `ESC`
+    // and a tab: neither row ends inside a sequence.
     const linked = "aaaa \x1b]8;;file:///x y\x1b\\bbbb\x1b]8;;\x1b\\";
     const link_cut = wrapCut(linked, 6);
     try std.testing.expectEqualStrings("aaaa", linked[0..link_cut.keep_bytes]);

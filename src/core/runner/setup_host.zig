@@ -48,7 +48,7 @@ pub const e8_text = "fx did not run this command: the person declined copying th
 const e9_prefix = "fx did not run this command: remote setup failed: ";
 pub const e10_text = "fx did not run this command: this repository is not set up for remote commands. Set it up from the main conversation first.";
 const e14_text = "fx did not run this command: ~/.fx/sandbox/config.json changed since fx started. Restart fx to use it.";
-pub const e15_text = "fx did not run this command: the remote copy question was not answered in 15 minutes. Do not retry in this turn.";
+const e15_text = "fx did not run this command: the remote copy question was not answered in 15 minutes. Do not retry in this turn.";
 
 pub const SetupIntent = setup.Intent;
 
@@ -61,7 +61,7 @@ pub const Clock = struct {
         return self.awake_ms(self.context);
     }
 
-    pub fn unixS(self: Clock) i64 {
+    fn unixS(self: Clock) i64 {
         return self.unix_s(self.context);
     }
 };
@@ -83,26 +83,6 @@ fn debugLine(context: ?*anyopaque, text: []const u8) void {
     debug_trace.logf("remote setup", "{s}", .{text});
 }
 
-pub const UserCheck = struct {
-    slot: *remote_slot.Slot,
-
-    pub fn store(self: *UserCheck, alloc: std.mem.Allocator, hash: TokenHash, user_id: []const u8) std.mem.Allocator.Error!void {
-        _ = alloc;
-        return self.slot.storeChecked(hash, user_id);
-    }
-
-    pub fn storeWithTeam(
-        self: *UserCheck,
-        alloc: std.mem.Allocator,
-        hash: TokenHash,
-        user_id: []const u8,
-        default_team_id: ?[]const u8,
-    ) std.mem.Allocator.Error!void {
-        _ = alloc;
-        return self.slot.storeCheckedUser(hash, user_id, default_team_id);
-    }
-};
-
 pub const Host = struct {
     alloc: std.mem.Allocator,
     slot: *remote_slot.Slot,
@@ -111,13 +91,12 @@ pub const Host = struct {
     loaded: config.Fingerprint,
     base: vercel.BaseUrl,
     /// A test sets `env.vercel_token` to give a fixed token. Null reads
-    /// VERCEL_TOKEN at each check (`loginEnv`), so the host holds no copy (R4.8).
+    /// VERCEL_TOKEN at each check (`loginEnv`), so the host holds no copy (RULES S3).
     env: vercel.Env,
     os: std.Target.Os.Tag,
     files: vercel.Files,
     trace: vercel.Trace,
     clock: Clock = .{},
-    user_check: UserCheck,
     /// Optional running binary path override for tests; null resolves `runningBinaryPath`.
     fx_bin: ?[]const u8 = null,
 };
@@ -223,7 +202,7 @@ pub fn ensureReady(host: *Host, call: Call) std.mem.Allocator.Error!Result {
     while (true) {
         var login = try localLogin(host, call);
         // The token is a copy on the call's arena, which gives its blocks back
-        // unwiped, and no result holds it (R4.8).
+        // unwiped, and no result holds it (RULES S3).
         defer login.token.wipe(call.arena);
         const first = switch (try arriveResolved(host, call, &login)) {
             .transition => |found| found,
@@ -337,7 +316,7 @@ const EffectiveDestination = struct {
     project_name: []const u8,
 };
 
-/// Resolves the effective destination inputs in one place (R1.8) with no REST calls:
+/// Resolves the effective destination inputs in one place (RULES A4) with no REST calls:
 /// team = `sandbox_team`, else Vercel CLI `currentTeam`, else cached `defaultTeamId`;
 /// project = `sandbox_project`, else `fx-sandbox`.
 fn effectiveDestination(
@@ -756,7 +735,7 @@ fn refusalText(arena: std.mem.Allocator, fx_bin: []const u8, refusal: setup.Refu
         .no_team => |missing| noTeamText(arena, fx_bin, missing),
         .project_not_found => |missing| model_context_encoding.formatModelAndDisplay(
             arena,
-            "fx did not run this command: Vercel project `{f}` (from `{s}`) was not found on team `{f}`. Ask the person for a project name and run `{f} config set {s} <name>`.",
+            "fx did not run this command: Vercel project `{f}` (from `{s}`) was not found on team `{f}`. Ask the person to run `{f} config set {s} <name>` with their chosen project name.",
             .{
                 try outsideValue(arena, missing.name),
                 project_setting_key,
@@ -806,26 +785,26 @@ fn noTeamText(arena: std.mem.Allocator, fx_bin: []const u8, missing: setup.TeamM
         if (limit > 0) {
             return model_context_encoding.formatModelAndDisplay(
                 arena,
-                "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found. Available teams: {f}. Ask the person which one to use and run `{f} config set {s} <slug>`.",
+                "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found. Available teams: {f}. Ask the person to run `{f} config set {s} <slug>` with the team they choose.",
                 .{ try outsideValue(arena, slug), team_setting_key, listed, model_context_encoding.scalar(bin), team_setting_key },
             );
         }
         return model_context_encoding.formatModelAndDisplay(
             arena,
-            "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found, and no teams were listed for this login. Ask the person which team slug to use and run `{f} config set {s} <slug>`.",
+            "fx did not run this command: Vercel team `{f}` (from `{s}`) was not found, and no teams were listed for this login. Ask the person to run `{f} config set {s} <slug>` with their chosen team slug.",
             .{ try outsideValue(arena, slug), team_setting_key, model_context_encoding.scalar(bin), team_setting_key },
         );
     }
     if (limit > 0) {
         return model_context_encoding.formatModelAndDisplay(
             arena,
-            "fx did not run this command: no Vercel team is selected. Available teams: {f}. Ask the person which one to use and run `{f} config set {s} <slug>`.",
+            "fx did not run this command: no Vercel team is selected. Available teams: {f}. Ask the person to run `{f} config set {s} <slug>` with the team they choose.",
             .{ listed, model_context_encoding.scalar(bin), team_setting_key },
         );
     }
     return model_context_encoding.formatModelAndDisplay(
         arena,
-        "fx did not run this command: no Vercel team was found for this login. Ask the person which team slug to use and run `{f} config set {s} <slug>`.",
+        "fx did not run this command: no Vercel team was found for this login. Ask the person to run `{f} config set {s} <slug>` with their chosen team slug.",
         .{ model_context_encoding.scalar(bin), team_setting_key },
     );
 }
@@ -839,7 +818,7 @@ fn projectCreateFailedText(arena: std.mem.Allocator, fx_bin: []const u8, failure
     };
     return model_context_encoding.formatModelAndDisplay(
         arena,
-        "fx did not run this command: could not create project `{s}` ({f}). Ask the person for a project name and run `{f} config set {s} <name>`.",
+        "fx did not run this command: could not create project `{s}` ({f}). Ask the person to run `{f} config set {s} <name>` with their chosen project name.",
         .{
             vercel.sandbox_project_name,
             model_context_encoding.scalar(detail),
@@ -1093,7 +1072,6 @@ const TestEnv = struct {
             .files = vercel.disk,
             .trace = self.capture.trace(),
             .clock = fake_clock,
-            .user_check = .{ .slot = self.slot },
         };
         return self;
     }
@@ -1428,6 +1406,10 @@ test "concurrent calls in the same repo ask once" {
 
     var first: Runner = .{ .host = &env.host, .call = env.call(arena_a.allocator(), env.repo_a, .{}, "session-a", 5, true, true) };
     const thread_a = try std.Thread.spawn(.{}, Runner.run, .{&first});
+    errdefer {
+        gate.set(io_mod.getIo());
+        thread_a.join();
+    }
     try asked.waitTimeout(io_mod.getIo(), .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } });
 
     var second: Runner = .{ .host = &env.host, .call = env.call(arena_b.allocator(), env.repo_a, .{}, "session-b", 5, true, true) };
@@ -1599,7 +1581,7 @@ fn refusedWith(result: Result, text: []const u8) bool {
 }
 
 // These run in ReleaseFast too, where a free does not overwrite a block, so a copy of the
-// token that the call's arena gives back unwiped stays in the scanned block (R4.8).
+// token that the call's arena gives back unwiped stays in the scanned block (RULES S3).
 test "a login read from auth.json leaves no copy of its token in the call's freed arena, plain or escaped" {
     inline for (.{ wipe_probe, wipe_probe_escaped }) |written| {
         const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};
@@ -1745,7 +1727,7 @@ test "the fx command word quotes a path a shell would split, and keeps a plain p
     try testing.expect(std.mem.find(u8, proj_msg, "`'/Users/example/My Tools/fx' config set " ++ project_setting_key ++ " <name>`") != null);
 }
 
-test "FXC-2596: config_invalid refusal encodes the diagnostic for the model and escapes control bytes for display" {
+test "config_invalid refusal encodes the diagnostic for the model and escapes control bytes for display" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1761,7 +1743,7 @@ test "FXC-2596: config_invalid refusal encodes the diagnostic for the model and 
     );
 }
 
-test "FXC-2596: project_not_found refusal encodes the project and team for the model and escapes them for display" {
+test "project_not_found refusal encodes the project and team for the model and escapes them for display" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1778,7 +1760,7 @@ test "FXC-2596: project_not_found refusal encodes the project and team for the m
     try testing.expect(std.mem.findScalar(u8, display, 0x1b) == null);
 }
 
-test "FXC-2596: no-team refusal encodes the setting and listed slugs for the model and escapes them for display" {
+test "no-team refusal encodes the setting and listed slugs for the model and escapes them for display" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1792,7 +1774,7 @@ test "FXC-2596: no-team refusal encodes the setting and listed slugs for the mod
     try testing.expect(std.mem.find(u8, display, "Available teams: a\\x07\".") != null);
 }
 
-test "FXC-2596: workspace and settings refusals encode the outside values for the model and escape them for display" {
+test "workspace and settings refusals encode the outside values for the model and escape them for display" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1818,7 +1800,7 @@ test "FXC-2596: workspace and settings refusals encode the outside values for th
     );
 }
 
-test "FXC-2596: a refusal whose outside values are plain has no display text" {
+test "a refusal whose outside values are plain has no display text" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1827,7 +1809,7 @@ test "FXC-2596: a refusal whose outside values are plain has no display text" {
     try testing.expect(texts.display == null);
 }
 
-test "FXC-2596: refusal model texts keep invalid UTF-8 and C1 controls as visible escapes, as main wrote them" {
+test "refusal model texts keep invalid UTF-8 and C1 controls as visible escapes, as main wrote them" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();

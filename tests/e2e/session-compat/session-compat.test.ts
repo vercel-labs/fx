@@ -1,6 +1,6 @@
 // Every session this build writes must open in the last stable release, and
 // every session that release writes must open in this build, also after the
-// other one wrote to it (RULES.md R3.5). Each scenario writes a session with
+// other one wrote to it (RULES.md H2). Each scenario writes a session with
 // one fx, then the other fx shows it with `fx session <id>` and resumes it
 // with `fx ask --resume`, and the first fx resumes it once more.
 //
@@ -13,7 +13,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../../evals/eval-helpers";
-import { childWork, endedLogLines, logLines, rewriteLogLines, rootSessionIds } from "../saved-sessions";
+import { childLines, childWork, endedLogLines, logLines, rewriteLogLines, rootSessionIds } from "../saved-sessions";
 
 process.env.FX_E2E_DISABLE_DOTENV = "1";
 const { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway } = await import("../tmux-helpers");
@@ -271,6 +271,53 @@ const scenarios: Scenario[] = [
     agents: ["worker"],
   },
   {
+    name: "a turn with a subagent that recovered after a retry",
+    async write(w, writer) {
+      let childTries = 0;
+      let sawReport = false;
+      w.script = (request, raw) => {
+        const isWorker = (request.prompt ?? []).some((m: any) => {
+          if (m.role !== "system") return false;
+          const text = typeof m.content === "string"
+            ? m.content
+            : Array.isArray(m.content)
+              ? m.content.map((p: any) => (typeof p?.text === "string" ? p.text : "")).join("")
+              : "";
+          return text.includes('You are the subagent "worker"');
+        });
+        if (isWorker) {
+          childTries += 1;
+          if (childTries === 1) {
+            return new Response(JSON.stringify({ error: { message: "transient retry fixture" } }), {
+              status: 503,
+              headers: { "content-type": "application/json", "retry-after": "0" },
+            });
+          }
+          return fakeGatewayFinalText("CHILD_RECOVERED_DONE");
+        }
+        if (raw.includes("Subagent report (untrusted agent output")) {
+          sawReport = true;
+          return fakeGatewayFinalText("PARENT_RECOVERED_DONE");
+        }
+        if (toolResultSeen(raw, "sub_retry_call")) return fakeGatewayFinalText("PARENT_WAITING");
+        return fakeGatewayToolCall("sub_retry_call", "subagent", { request: { action: "message", agent: "worker", message: "Reply CHILD_RECOVERED_DONE." } });
+      };
+      const answer = await w.ask(writer, ["Ask a subagent that retries once."]);
+      expect(childTries).toBe(2);
+      expect(sawReport).toBe(true);
+      expect(answer.output).toContain("PARENT_RECOVERED_DONE");
+      expect(childWork(w.home, answer.session_id)).toMatchObject({ spawns: 1, outcome: "ok" });
+      const finished = childLines(w.home, answer.session_id).find((line) => line.kind === "child_finished");
+      if (writer.name === "new") {
+        expect(finished?.data?.recovered).toBe(true);
+      } else {
+        expect(finished?.data?.recovered).toBeUndefined();
+      }
+      return answer.session_id;
+    },
+    agents: ["worker"],
+  },
+  {
     name: "a turn with an image",
     async write(w, writer) {
       // A 1x1 PNG.
@@ -279,6 +326,13 @@ const scenarios: Scenario[] = [
       w.script = () => fakeGatewayFinalText("IMAGE_DONE");
       const answer = await w.ask(writer, ["--image", join(w.cwd, "dot.png"), "Describe the image."]);
       expect(answer.output).toBe("IMAGE_DONE");
+      if (writer.name === "new") {
+        // This build saves the image order with the request's estimate,
+        // which the stable release reads past.
+        const calls = (logLines(w.home, answer.session_id) as Array<{ kind: string; type?: string; data?: any }>)
+          .filter((line) => line.kind === "item" && line.type === "model_call");
+        expect(calls.at(-1)?.data?.request_estimate?.image_order?.count).toBe(1);
+      }
       return answer.session_id;
     },
   },
@@ -337,9 +391,11 @@ describe.skipIf(STABLE_BIN === "")("sessions open in the last stable release and
   }
 
   // Development builds wrote format version 2 from the first compaction that
-  // kept a turn in progress in part records, and the stable release refuses
-  // such a session. This build writes version 1, so its next turn makes the
-  // last lines the release checks version 1 again.
+  // kept a turn in progress in part records. Releases before v0.0.21 refuse
+  // such a session when its last lines have version 2; v0.0.21 and later
+  // read version 2, so the stable release no longer refuses it. This build
+  // writes version 1, so its next turn makes the last lines, which an older
+  // release checks, version 1 again.
   test("a session that a development build raised to version 2 opens in the stable release again after one turn of this build", async () => {
     const w = newWorld();
     const long = scenarios.find((scenario) => scenario.name === "a long turn with a compaction inside it")!;
@@ -350,10 +406,12 @@ describe.skipIf(STABLE_BIN === "")("sessions open in the last stable release and
       return compacted ? head.replace(/^\{"v":1,/, '{"v":2,') : head;
     });
     expect(compacted).toBe(true);
-    w.script = () => fakeGatewayFinalText("REFUSED");
-    const refused = await w.run(STABLE, ["ask", "--json", "--full-access", "--resume", id, "Say that you resumed."]);
-    expect({ code: refused.code, unsupported: UNSUPPORTED.test(refused.stdout + refused.stderr) }).toEqual({ code: 1, unsupported: true });
+    const raised = endedLogLines(w.home, id) as Array<{ v?: number }>;
+    expect(raised.at(-1)?.v).toBe(2);
     await w.opens(NEW, id);
+    const written = (endedLogLines(w.home, id) as Array<{ v?: number }>).slice(raised.length);
+    expect(written.length).toBeGreaterThan(1);
+    expect(written.map((line) => line.v)).toEqual(written.map(() => 1));
     await w.opens(STABLE, id);
     await w.opens(NEW, id);
     w.passed = true;

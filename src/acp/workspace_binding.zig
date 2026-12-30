@@ -9,6 +9,7 @@
 //! directory's settings (`session_pair.zig`).
 
 const std = @import("std");
+const experiment_build = @import("../core/config/experiment_build.zig");
 const server = @import("server.zig");
 const host_target = @import("../core/hosts/target.zig");
 const config_runtime = @import("../core/config/config_runtime.zig");
@@ -18,7 +19,7 @@ const workspace_access = @import("../core/workspace/workspace_access.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const PrepareError = Allocator.Error || error{
+const PrepareError = Allocator.Error || error{
     InvalidParams,
     InvalidCwd,
     CwdNotAbsolute,
@@ -126,7 +127,7 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
     var detailed = config_runtime.loadMergedSettingsDetailedFor(alloc, state.cfg.home_override orelse io_mod.homeDir(), root, .chosen_by_caller) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("acp", "session workspace settings unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("acp", "session workspace settings unavailable err={t}", .{err});
             return error.WorkspaceSettingsUnavailable;
         },
     };
@@ -141,7 +142,7 @@ fn loadAccess(state: *const server.ServerState, alloc: Allocator, root: []const 
     ) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("acp", "session workspace access unavailable err={s}", .{@errorName(err)});
+            debug_trace.logf("acp", "session workspace access unavailable err={t}", .{err});
             return error.CwdUnavailable;
         },
     };
@@ -159,9 +160,9 @@ pub fn commit(state: *server.ServerState, binding: *Binding) !void {
     if (state.workspace_root.len > 0) state.alloc.free(state.workspace_root);
     state.workspace_root = binding.root;
     binding.root = &.{};
-    if (comptime !host_target.is_wasm) {
+    if (comptime experiment_build.included and !host_target.is_wasm) {
         if (state.user_hooks) |*rt| rt.setWorkspace(state.workspace_root) catch |err| {
-            debug_trace.logf("hooks", "could not move hooks to the new workspace: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "could not move hooks to the new workspace: {t}", .{err});
         };
     }
     state.workspace_access.deinit(state.alloc);

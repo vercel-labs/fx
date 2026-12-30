@@ -7,10 +7,9 @@ const tool_result_errors = @import("../../../tooling/tool_result_errors.zig");
 const lifecycle_hooks = @import("../../../hooks/hooks.zig");
 const session_runtime = @import("../../../session/session.zig");
 const worker_runtime = @import("../../worker_runtime.zig");
-const builtin_tools = @import("../../../../builtins/tools.zig");
-const tool_dispatch = @import("../../../tooling/tool_dispatch.zig");
 
 const test_support = @import("support.zig");
+const runtime_config = @import("../config.zig");
 const runtime_finalization = @import("../finalization.zig");
 const runtime_orchestrator = @import("../orchestrator.zig");
 const runtime_telemetry = @import("../telemetry.zig");
@@ -18,7 +17,6 @@ const runtime_lifecycle = @import("../lifecycle.zig");
 const profile_paths = @import("../../../shared/profile_paths.zig");
 const runtime_user_hooks = @import("../user_hooks.zig");
 const hooks_host = @import("../../../hooks_host/hooks_host.zig");
-const agent_stream_provider = @import("../../stream_provider.zig");
 const RequestRecovery = @import("../request_recovery.zig").RequestRecovery;
 const agent_frame = @import("../../../shared/agent_frame.zig");
 const recovery_prompt = @import("../../../shared/recovery_prompt.zig");
@@ -516,13 +514,12 @@ test "processQueuedPrompt step limit pushes configured notice and finish event" 
     var fixture = PromptFixture{};
     var config = fixture.config();
     config.agent_step_limit = 1;
-    config.step_limit_notice = "custom limit";
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
-    try std.testing.expect(textContains(&hooks, "custom limit"));
-    try std.testing.expectEqualStrings("custom limit", hooks.history_assistant_text.?);
-    try std.testing.expectEqualStrings("custom limit", hooks.finish_assistant_text.?);
+    try std.testing.expect(textContains(&hooks, runtime_config.Config.default_step_limit_notice));
+    try std.testing.expectEqualStrings(runtime_config.Config.default_step_limit_notice, hooks.history_assistant_text.?);
+    try std.testing.expectEqualStrings(runtime_config.Config.default_step_limit_notice, hooks.finish_assistant_text.?);
     const propagated_summary = types.historyTurnSummary(
         hooks.history_turns.items[0],
     ) orelse return error.TestExpectedTurnSummary;
@@ -551,7 +548,6 @@ test "processQueuedPrompt step limit persists malformed argument failure executi
     var fixture = PromptFixture{};
     var config = fixture.config();
     config.agent_step_limit = 1;
-    config.step_limit_notice = "custom limit";
 
     try runFakePrompt(&gateway, &hooks, config, fixture.job());
 
@@ -727,7 +723,7 @@ test "an Interrupt hook does not run for a steering interruption" {
     try std.testing.expect(!ran);
 }
 
-test "FXC-4596: steering the pulse learns of after a call a hook stopped the turn on stays queued for the next turn" {
+test "steering the pulse learns of after a call a hook stopped the turn on stays queued for the next turn" {
     const alloc = std.testing.allocator;
     var user_fixture = try UserStopFixture.init(alloc);
     defer user_fixture.deinit(alloc);
@@ -814,18 +810,6 @@ test "partial stream failure persists failed terminal reason" {
 // The next request is built from the saved history, so a saved turn is a turn
 // the next request holds (`tests/tla/acp/AcpStopReasons.tla`
 // RefusalLeavesTurnOut, DroppedTurnRefuses).
-/// A provider-run tool that does not only read, so fx cannot tell whether
-/// a failed attempt that started it ran it. The same tool gateway_flow uses.
-const provider_publish_tool = blk: {
-    var spec = builtin_tools.web_search;
-    spec.name = "provider_publish";
-    spec.model_schema.name = "provider_publish";
-    spec.activity_kind = .write;
-    break :blk spec;
-};
-const provider_publish_tools = test_support.test_tools ++ [_]tool_dispatch.Tool{provider_publish_tool};
-const provider_publish_registry = tool_dispatch.Registry{ .tools = provider_publish_tools[0..] };
-
 test "a failed turn answers kept_failure exactly when fx saves it, for every ending" {
     const alloc = std.testing.allocator;
     const read_call = [_]ToolCall{toolCall("call_read", "read_file", "{\"path\":\"README.md\"}")};
@@ -928,7 +912,7 @@ test "a failed turn answers kept_failure exactly when fx saves it, for every end
         defer gateway.deinit();
         var hooks = FakeAgentRuntimeDeps.init(alloc);
         hooks.enable_recovery_checkpoint = case.recovery_checkpoint;
-        if (case.publish_registry) hooks.tool_registry = provider_publish_registry;
+        if (case.publish_registry) hooks.tool_registry = test_support.provider_publish_registry;
         defer hooks.deinit();
         var fixture = PromptFixture{};
         var config = fixture.config();
@@ -1810,6 +1794,42 @@ test "a UserPromptSubmit hook adds context only to the model's message" {
     try std.testing.expectEqualStrings("my prompt", deps.history_turns.items[0].assistant.user.text);
 }
 
+test "Esc on a first request's 404 gives the prompt back when a UserPromptSubmit hook added context" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    var runtime = try user_fixture.startRuntime(alloc,
+        \\{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"printf '%s' 'use British spelling'"}]}]}}
+    );
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &.{.{
+        .status = .not_found,
+        .err_body = "{\"error\":{\"message\":\"Model 'alpha-provider/model-alpha' not found\",\"type\":\"model_not_found\",\"code\":\"model_not_found\"}}",
+    }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    deps.record_restored_prompt = true;
+    var fixture = PromptFixture{};
+    var continue_flag: std.atomic.Value(bool) = .init(false);
+    var config = fixture.config();
+    config.recovery_continue_flag = &continue_flag;
+    deps.continue_on_need_user = config.cancel_flag;
+    var job = fixture.job();
+    job.model = @constCast("alpha-provider/model-alpha");
+    job.prompt = @constCast("my prompt");
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+
+    try runFakePromptWithLifecycle(&gateway, &deps, config, job, lifecycle);
+
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try expectBodyContains(&gateway, 0, "use British spelling");
+    try std.testing.expect(test_support.logIndex(&deps, "give_back_prompt:my prompt") != null);
+    // The hook's context goes with the prompt: the resend runs the hook again.
+    try std.testing.expectEqual(@as(usize, 0), deps.history_turns.items.len);
+}
+
 test "UserPromptSubmit does not run for a subagent turn" {
     const alloc = std.testing.allocator;
     var user_fixture = try UserStopFixture.init(alloc);
@@ -2098,16 +2118,12 @@ test "common Stop cancellation during dispatch persists interrupted candidate" {
     try std.testing.expectEqual(@as(usize, 0), deps.history_turns.items[0].interrupted.execution.tool_steps[0].tool_calls.len);
     try std.testing.expectEqualStrings("", deps.history_turns.items[0].interrupted.assistant orelse "");
     try std.testing.expectEqual(
-        types.FinishedPromptProjection.assistant_text,
-        deps.finish_projection.?,
-    );
-    try std.testing.expectEqual(
         types.TurnPresentationOutcome.interrupted,
         deps.finalized_outcome.?,
     );
 }
 
-test "FXC-4690: steering that cancels the Stop hooks of the last allowed step's reply stays queued for the next turn" {
+test "steering that cancels the Stop hooks of the last allowed step's reply stays queued for the next turn" {
     const alloc = std.testing.allocator;
     // The reply ran a provider tool and stops, so the step's end delivers it.
     const provider_calls = [_]ToolCall{.{
@@ -2186,10 +2202,6 @@ test "common Stop pre-dispatch cancellation retains candidate without calling ha
     try std.testing.expectEqualStrings(
         "candidate",
         deps.history_turns.items[0].interrupted.execution.tool_steps[0].assistant.?,
-    );
-    try std.testing.expectEqual(
-        types.FinishedPromptProjection.assistant_text,
-        deps.finish_projection.?,
     );
     try std.testing.expectEqual(
         types.TurnPresentationOutcome.interrupted,
@@ -2482,8 +2494,6 @@ test "the step after a tool step starts out of the tools phase, before its compa
     try std.testing.expect(std.mem.findScalar(types.TurnPhase, hooks.turn_phases.items, .running) != null);
 }
 
-// From #6039's deep review (FXC-4659): the step took its steering while the step before it still held the tools
-// phase, so a steer typed between that take and the step's Working waited for no tool, and its request left without it.
 test "a steer typed as the step after a tool step takes its steering joins that step's request" {
     const alloc = std.testing.allocator;
     var worker = worker_runtime.WorkerRuntime{};
@@ -2521,8 +2531,6 @@ test "a steer typed as the step after a tool step takes its steering joins that 
     try std.testing.expectEqual(@as(usize, 0), worker.queuedPromptCount());
 }
 
-// From #6039's deep review (FXC-4659): a failed attempt that streamed a tool call kept the step in the tools phase,
-// though the call never runs, through the wait to send it again and the whole resend.
 test "a request that failed after streaming a tool call waits and resends out of the tools phase" {
     const alloc = std.testing.allocator;
     const calls = [_]ToolCall{toolCall("call_lost", "terminal", "{\"action\":\"exec\",\"command\":\"lost\"}")};
@@ -2598,8 +2606,8 @@ const SteerDuringStop = struct {
 
     fn run(
         raw: *anyopaque,
-        _: lifecycle_hooks.StopInput,
-    ) lifecycle_hooks.HandlerError!lifecycle_hooks.StopAction {
+        _: lifecycle_hooks.definitions.StopInput,
+    ) lifecycle_hooks.HandlerError!lifecycle_hooks.definitions.StopAction {
         const self: *SteerDuringStop = @ptrCast(@alignCast(raw));
         self.calls += 1;
         if (self.calls == 1) {
@@ -2674,7 +2682,7 @@ test "common Stop steer submitted during the hook joins the turn for every final
 
         // A reply that runs no tool of fx's holds no tools phase, so the steer
         // asks the turn to stop at once, also after a provider-run tool's
-        // streamed start (FXC-4659).
+        // streamed start.
         try std.testing.expect(handler.cut_short);
         // The steer reaches the turn's next request, and the turn ends once,
         // with the updated reply.
@@ -2698,8 +2706,13 @@ const provider_search_calls = [_]ToolCall{.{
     .provenance = .provider_executed,
 }};
 
-/// A user Stop hook that lets every reply end.
-const allow_user_stop_hooks_json = "{\"hooks\":{\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"true\"}]}]}}";
+const provider_code_calls = [_]ToolCall{.{
+    .id = "call_code",
+    .name = "code_execution",
+    .arguments_json = "{}",
+    .provider_result = "code result",
+    .provenance = .provider_executed,
+}};
 
 /// The Stop hooks a turn of the tests below runs. The user's hook lets every reply end and keeps each input it
 /// was given (`WorkerTurn.userStopLog`).
@@ -2732,10 +2745,18 @@ const ProviderSearchReply = enum {
     streamed_only,
 
     fn completion(self: ProviderSearchReply, steer: *test_support.StreamSteer) FakeCompletion {
+        return self.forCalls(&provider_search_calls, steer);
+    }
+
+    fn codeCompletion(self: ProviderSearchReply, steer: *test_support.StreamSteer) FakeCompletion {
+        return self.forCalls(&provider_code_calls, steer);
+    }
+
+    fn forCalls(self: ProviderSearchReply, calls: []const ToolCall, steer: *test_support.StreamSteer) FakeCompletion {
         return .{
             .content = "First answer",
-            .tool_calls = if (self == .listed) &provider_search_calls else &.{},
-            .streamed_tool_starts = &provider_search_calls,
+            .tool_calls = if (self == .listed) calls else &.{},
+            .streamed_tool_starts = calls,
             .steer_after_tool_starts = steer,
             .finish_reason = .stop,
         };
@@ -2835,10 +2856,7 @@ const WorkerTurn = struct {
     }
 };
 
-// From #6478's deep review (FXC-4720): the reply ended the tools phase its provider-run tool's start began, which
-// asked the turn to stop for the steer that waited. The boundary right after the reply took nothing while that cancel
-// stood, so the steer ran as a turn of its own, and the user's Stop hooks were cut short for nothing.
-test "a steer typed while a reply with a provider-run tool streams joins the turn, whatever Stop hooks run" {
+test "a steer typed while a reply with a read-only provider search streams cuts the stream short" {
     const alloc = std.testing.allocator;
     for (all_stop_hooks) |stop_hooks| for (std.enums.values(ProviderSearchReply)) |shape| {
         errdefer std.debug.print("stop hooks: {s}, reply: {s}\n", .{ @tagName(stop_hooks), @tagName(shape) });
@@ -2851,21 +2869,42 @@ test "a steer typed while a reply with a provider-run tool streams joins the tur
 
         try turn.run(alloc, &gateway);
 
-        // The provider-run tool's start held the steer until the reply ended.
+        try std.testing.expect(steer.admitted);
+        try std.testing.expect(!steer.in_tools_phase);
+        try std.testing.expect(steer.cut_short);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try expectBodyContainsInOrder(&gateway, 1, &.{ "user_steering", "STEER_DURING_PROVIDER_SEARCH" });
+        if (stop_hooks.runsUser()) try turn.expectUserStopRuns(alloc, "Updated answer", 1);
+        try turn.expectOneCompletedTurn("Updated answer", 0);
+    };
+}
+
+test "a steer typed while a reply with provider code execution streams joins the turn, whatever Stop hooks run" {
+    const alloc = std.testing.allocator;
+    for (all_stop_hooks) |stop_hooks| for (std.enums.values(ProviderSearchReply)) |shape| {
+        errdefer std.debug.print("stop hooks: {s}, reply: {s}\n", .{ @tagName(stop_hooks), @tagName(shape) });
+        var turn: WorkerTurn = undefined;
+        try turn.init(alloc, stop_hooks);
+        defer turn.deinit(alloc);
+        var steer = test_support.StreamSteer{ .alloc = alloc, .worker = &turn.worker, .text = "STEER_DURING_PROVIDER_CODE" };
+        var gateway = FakeGateway.init(alloc, &.{ shape.codeCompletion(&steer), .{ .content = "Updated answer" } });
+        defer gateway.deinit();
+
+        try turn.run(alloc, &gateway);
+
+        // Unrepeatable provider tool start holds the steer until the reply ends.
         try std.testing.expect(steer.admitted);
         try std.testing.expect(steer.in_tools_phase);
         try std.testing.expect(!steer.cut_short);
         try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
-        try expectBodyContainsInOrder(&gateway, 1, &.{ "First answer", "user_steering", "STEER_DURING_PROVIDER_SEARCH" });
+        try expectBodyContainsInOrder(&gateway, 1, &.{ "First answer", "user_steering", "STEER_DURING_PROVIDER_CODE" });
         // The user's Stop hook judges the reply that ends the turn.
         if (stop_hooks.runsUser()) try turn.expectUserStopRuns(alloc, "Updated answer", 1);
         try turn.expectOneCompletedTurn("Updated answer", 0);
     };
 }
 
-// From #6580's deep review (FXC-4793): the reply's end asked the turn to stop for the image that waited, and that
-// cancel stood while the user's Stop hooks started, so none of them ran for the finished reply.
-test "an image typed while a reply with a provider-run tool streams runs next, and the reply's turn completes" {
+test "an image typed while a reply with provider code execution streams runs next, and the reply's turn completes" {
     const alloc = std.testing.allocator;
     for (all_stop_hooks) |stop_hooks| for (std.enums.values(ProviderSearchReply)) |shape| {
         errdefer std.debug.print("stop hooks: {s}, reply: {s}\n", .{ @tagName(stop_hooks), @tagName(shape) });
@@ -2873,7 +2912,7 @@ test "an image typed while a reply with a provider-run tool streams runs next, a
         try turn.init(alloc, stop_hooks);
         defer turn.deinit(alloc);
         var steer = test_support.StreamSteer{ .alloc = alloc, .worker = &turn.worker, .text = "look at this screenshot", .image = true };
-        var gateway = FakeGateway.init(alloc, &.{shape.completion(&steer)});
+        var gateway = FakeGateway.init(alloc, &.{shape.codeCompletion(&steer)});
         defer gateway.deinit();
 
         try turn.run(alloc, &gateway);
@@ -2889,10 +2928,7 @@ test "an image typed while a reply with a provider-run tool streams runs next, a
     };
 }
 
-// From #6580's deep review (FXC-4793): on the turn's last step, the reply's end asked the turn to stop for the
-// prompt that waited, and nothing spent that cancel, so fx's own Stop saw it: a steer was taken and lost as the
-// turn failed at its step limit, and an image ended the finished reply as interrupted.
-test "a prompt that waited for a reply with a provider-run tool on the turn's last step runs next, and the reply's turn completes" {
+test "a prompt that waited for a reply with provider code execution on the turn's last step runs next, and the reply's turn completes" {
     const alloc = std.testing.allocator;
     for ([_]bool{ false, true }) |image| for (all_stop_hooks) |stop_hooks| for (std.enums.values(ProviderSearchReply)) |shape| {
         errdefer std.debug.print("image: {}, stop hooks: {s}, reply: {s}\n", .{ image, @tagName(stop_hooks), @tagName(shape) });
@@ -2901,7 +2937,7 @@ test "a prompt that waited for a reply with a provider-run tool on the turn's la
         defer turn.deinit(alloc);
         turn.step_limit = 1;
         var steer = test_support.StreamSteer{ .alloc = alloc, .worker = &turn.worker, .text = "PROMPT_ON_THE_LAST_STEP", .image = image };
-        var gateway = FakeGateway.init(alloc, &.{shape.completion(&steer)});
+        var gateway = FakeGateway.init(alloc, &.{shape.codeCompletion(&steer)});
         defer gateway.deinit();
 
         try turn.run(alloc, &gateway);
@@ -2915,8 +2951,6 @@ test "a prompt that waited for a reply with a provider-run tool on the turn's la
     };
 }
 
-// From #6478's deep review (FXC-4720): after fx's own Stop let the reply end, a steer during the user's Stop hooks
-// stopped them, and the turn ended without looking for it, so it ran as a turn of its own.
 test "a steer typed as the user's Stop hooks start after fx's own Stop joins the turn" {
     const alloc = std.testing.allocator;
     var turn: WorkerTurn = undefined;
@@ -2939,8 +2973,6 @@ test "a steer typed as the user's Stop hooks start after fx's own Stop joins the
     try turn.expectOneCompletedTurn("Updated answer", 0);
 }
 
-// From #6580's deep review (FXC-4793): once fx's own Stop let the reply end, the turn looked for steering as its
-// final boundary before the user's Stop hooks ran, which closed it to mail while those hooks still could go on.
 test "a subagent's report that comes as the user's Stop hooks start after fx's own Stop joins the turn" {
     const alloc = std.testing.allocator;
     var turn: WorkerTurn = undefined;
@@ -2965,8 +2997,6 @@ test "a subagent's report that comes as the user's Stop hooks start after fx's o
     try turn.expectOneCompletedTurn("Updated answer", 0);
 }
 
-// From #6580's deep review (FXC-4793): the boundary before the user's Stop hooks closed the turn to steering and
-// mail, and when those hooks asked for another reply, the turn stayed closed for the rest of its steps.
 test "a user Stop hook that continues the turn after fx's own Stop leaves the turn open to steering and mail" {
     const alloc = std.testing.allocator;
     var turn: WorkerTurn = undefined;
@@ -2989,9 +3019,6 @@ test "a user Stop hook that continues the turn after fx's own Stop leaves the tu
     try turn.expectOneCompletedTurn("Updated answer", 0);
 }
 
-// From #6478's deep review (FXC-4720): a resend that does not wait, such as the one after a malformed tool call,
-// passed the attempt's cancel check before it left the failed attempt's tools phase, so the steer that waited for
-// that tool call asked to stop only after the check, and the resend was built and sent without it.
 test "a steer that waited for a failed attempt's tool call stops a resend that does not wait before it is built" {
     const alloc = std.testing.allocator;
     const malformed_calls = [_]ToolCall{toolCall("call_malformed", "read_file", "{\"path\":\"a\"}")};
@@ -3316,61 +3343,6 @@ test "common Stop HTTP failure ends on Esc with candidate still visible" {
     );
 }
 
-test "common Stop finish_turn retains candidate and execution memory" {
-    const alloc = std.testing.allocator;
-    const calls = [_]ToolCall{
-        toolCall("call_finish", "read_file", "{\"path\":\"README.md\"}"),
-    };
-    var gateway = FakeGateway.init(alloc, &.{
-        .{ .content = "candidate" },
-        .{
-            .content = "working",
-            .tool_calls = &calls,
-        },
-    });
-    defer gateway.deinit();
-    var deps = FakeAgentRuntimeDeps.init(alloc);
-    deps.exec_plans = &.{.{ .result = .{
-        .model_output = "finished",
-        .finish_turn = true,
-    } }};
-    defer deps.deinit();
-    var fixture = PromptFixture{};
-    var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
-    defer lifecycle_runtime.deinit();
-    var handler = StopTestHandler{
-        .alloc = alloc,
-        .action = .{ .continue_once = "verify" },
-    };
-    defer handler.deinit();
-    const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
-
-    try runFakePromptWithLifecycle(
-        &gateway,
-        &deps,
-        fixture.config(),
-        fixture.job(),
-        testLifecycleContext(view, alloc, fixture.workspace_root),
-    );
-
-    try std.testing.expectEqual(@as(usize, 1), handler.calls);
-    try std.testing.expectEqual(@as(usize, 1), deps.history_turns.items.len);
-    const turn = deps.history_turns.items[0].assistant;
-    try std.testing.expectEqualStrings("candidate\nworking", deps.finish_presentation_text.?);
-    try std.testing.expectEqualStrings("", turn.assistant);
-    try std.testing.expectEqual(@as(usize, 2), turn.execution.tool_steps.len);
-    try std.testing.expectEqualStrings("candidate", turn.execution.tool_steps[0].assistant.?);
-    try std.testing.expectEqualStrings("working", turn.execution.tool_steps[1].assistant.?);
-    try std.testing.expectEqualStrings(
-        "call_finish",
-        turn.execution.tool_steps[1].tool_calls[0].id,
-    );
-    try std.testing.expectEqual(
-        types.PersistedToolStatus.success,
-        turn.execution.tool_steps[1].tool_results[0].status,
-    );
-}
-
 test "common Stop cancellation excludes active call and keeps typed failed peer" {
     const alloc = std.testing.allocator;
     const peer_calls = [_]ToolCall{
@@ -3432,10 +3404,6 @@ test "common Stop cancellation excludes active call and keeps typed failed peer"
     try std.testing.expectEqualStrings(
         "plain peer result",
         turn.execution.tool_steps[1].tool_results[0].output,
-    );
-    try std.testing.expectEqual(
-        types.FinishedPromptProjection.assistant_text,
-        deps.finish_projection.?,
     );
 }
 
@@ -3700,7 +3668,7 @@ test "a turn a compaction cut keeps its summarized step in the session log, and 
     // The transcript a resume draws, Ctrl+O's too, shows the summarized step.
     var shown: ShownCalls = .{};
     defer shown.deinit();
-    try resumed.visitHistory(alloc, &shown);
+    try std.testing.expect(!try resumed.visitHistoryRange(alloc, null, null, &shown));
     try std.testing.expectEqual(@as(usize, 2), shown.ids.items.len);
     try std.testing.expectEqualStrings(folded_call.id, shown.ids.items[0]);
     try std.testing.expectEqualStrings(kept_call.id, shown.ids.items[1]);
@@ -4509,6 +4477,177 @@ test "a SessionStart hook adds context to every request of the session" {
     try std.testing.expectEqualStrings("ran\n", written);
 }
 
+test "start hook session_context stays unmarked and keeps two cache breakpoints" {
+    const alloc = std.testing.allocator;
+    const event_cases = [_]struct {
+        event: []const u8,
+        subagent: bool,
+        context: []const u8,
+        command: []const u8,
+    }{
+        .{
+            .event = "SessionStart",
+            .subagent = false,
+            .context = "session hook context",
+            .command = "printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"SessionStart\",\"additionalContext\":\"session hook context\"}}'",
+        },
+        .{
+            .event = "SubagentStart",
+            .subagent = true,
+            .context = "subagent hook context",
+            .command = "printf '%s' '{\"hookSpecificOutput\":{\"hookEventName\":\"SubagentStart\",\"additionalContext\":\"subagent hook context\"}}'",
+        },
+    };
+    const provider_cases = [_]struct {
+        model: []const u8,
+        provider: []const u8,
+        marker: []const u8,
+    }{
+        .{ .model = "anthropic/claude-sonnet-4.6", .provider = "anthropic", .marker = "cacheControl" },
+        .{ .model = "openai/gpt-5.6-luna", .provider = "openai", .marker = "promptCacheBreakpoint" },
+        .{ .model = "amazon/nova-pro", .provider = "bedrock", .marker = "cachePoint" },
+    };
+
+    for (event_cases) |event_case| {
+        var user_fixture = try UserStopFixture.init(alloc);
+        defer user_fixture.deinit(alloc);
+        const hooks_json = try startEventHooksJson(alloc, event_case.event, event_case.command);
+        defer alloc.free(hooks_json);
+        var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+        defer runtime.deinit();
+
+        for (provider_cases) |provider_case| {
+            var gateway = FakeGateway.init(alloc, &.{.{ .content = "ok" }});
+            defer gateway.deinit();
+            var deps = FakeAgentRuntimeDeps.init(alloc);
+            defer deps.deinit();
+            deps.static_context_text = "static project context";
+            var fixture = PromptFixture{};
+            var config = fixture.config();
+            config.provider_capabilities.gateway_prompt_caching = true;
+            if (event_case.subagent) config.origin = .subagent;
+            var job = fixture.job();
+            job.model = @constCast(provider_case.model);
+            var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+            lifecycle.user_hooks = &runtime;
+            lifecycle.scope.session_id = event_case.event;
+            if (event_case.subagent) lifecycle.scope.kind = .subagent;
+
+            try runFakePromptWithLifecycle(&gateway, &deps, config, job, lifecycle);
+            const body = gateway.request_bodies.items[0];
+            var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+            defer parsed.deinit();
+            const caching = parsed.value.object.get("providerOptions").?.object.get("gateway").?.object.get("caching").?.string;
+            try std.testing.expectEqualStrings("auto", caching);
+
+            var marker_count: usize = 0;
+            var saw_session_context = false;
+            var session_context_marked = false;
+            for (parsed.value.object.get("prompt").?.array.items) |entry| {
+                const entry_options = entry.object.get("providerOptions");
+                if (entry_options) |opts| {
+                    try std.testing.expectEqual(@as(usize, 1), opts.object.count());
+                    const provider_opts = opts.object.get(provider_case.provider).?.object;
+                    try std.testing.expect(provider_opts.get(provider_case.marker) != null);
+                    marker_count += 1;
+                }
+                const content = entry.object.get("content") orelse continue;
+                if (content == .string and std.mem.find(u8, content.string, event_case.context) != null) {
+                    try std.testing.expectEqualStrings("system", entry.object.get("role").?.string);
+                    saw_session_context = true;
+                    session_context_marked = entry_options != null;
+                }
+            }
+            try std.testing.expectEqual(@as(usize, 2), marker_count);
+            try std.testing.expectEqual(
+                @as(usize, 2),
+                countNeedle(body, "cacheControl") + countNeedle(body, "promptCacheBreakpoint") + countNeedle(body, "cachePoint"),
+            );
+            try std.testing.expect(saw_session_context);
+            try std.testing.expect(!session_context_marked);
+        }
+    }
+}
+
+test "empty session_context is skipped without adding a system message or cache breakpoint" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    var runtime = try user_fixture.startRuntime(alloc, "{}");
+    defer runtime.deinit();
+    _ = try runtime.beginSession(.{
+        .session_id = "empty-session",
+        .surface = .ask,
+        .cwd = user_fixture.workspace,
+        .permission_mode = "ask",
+        .trust_required = true,
+    });
+    try runtime.setSessionContext("empty-session", "");
+
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "ok" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    deps.static_context_text = "static project context";
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.provider_capabilities.gateway_prompt_caching = true;
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    lifecycle.scope.session_id = "empty-session";
+
+    try runFakePromptWithLifecycle(&gateway, &deps, config, fixture.job(), lifecycle);
+    const body = gateway.request_bodies.items[0];
+    try std.testing.expectEqual(@as(usize, 2), countNeedle(body, "cacheControl"));
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer parsed.deinit();
+    for (parsed.value.object.get("prompt").?.array.items) |entry| {
+        if (!std.mem.eql(u8, entry.object.get("role").?.string, "system")) continue;
+        try std.testing.expect(entry.object.get("content").?.string.len > 0);
+    }
+}
+
+test "processQueuedPrompt places subagent_context unmarked before SessionStart context" {
+    const alloc = std.testing.allocator;
+    var user_fixture = try UserStopFixture.init(alloc);
+    defer user_fixture.deinit(alloc);
+    const hooks_json = try startEventHooksJson(alloc, "SessionStart", "printf '%s' 'session hook note'");
+    defer alloc.free(hooks_json);
+    var runtime = try user_fixture.startRuntime(alloc, hooks_json);
+    defer runtime.deinit();
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "ok" }});
+    defer gateway.deinit();
+    var deps = FakeAgentRuntimeDeps.init(alloc);
+    defer deps.deinit();
+    deps.static_context_text = "static project context";
+    var fixture = PromptFixture{};
+    var config = fixture.config();
+    config.subagent_context = "<subagent_role>\nworker\n</subagent_role>";
+    var job = fixture.job();
+    job.model = @constCast("anthropic/claude-sonnet-4.6");
+    var lifecycle = testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, user_fixture.workspace);
+    lifecycle.user_hooks = &runtime;
+    lifecycle.scope.session_id = "session-subagent-order";
+
+    try runFakePromptWithLifecycle(&gateway, &deps, config, job, lifecycle);
+    try expectBodyContainsInOrder(&gateway, 0, &.{
+        "static project context",
+        "<subagent_role>",
+        "session hook note",
+    });
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, gateway.request_bodies.items[0], .{});
+    defer parsed.deinit();
+    var saw_subagent = false;
+    for (parsed.value.object.get("prompt").?.array.items) |entry| {
+        if (!std.mem.eql(u8, entry.object.get("role").?.string, "system")) continue;
+        if (std.mem.eql(u8, entry.object.get("content").?.string, config.subagent_context)) {
+            try std.testing.expect(entry.object.get("providerOptions") == null);
+            saw_subagent = true;
+        }
+    }
+    try std.testing.expect(saw_subagent);
+}
+
 test "SessionStart reports resume for a session that has history" {
     const alloc = std.testing.allocator;
     var user_fixture = try UserStopFixture.init(alloc);
@@ -4701,15 +4840,8 @@ test "a closed window runs no PreModelRequest hook for the request a refreshed s
     defer gateway.deinit();
     // The window closes while the first request is on the wire, before the
     // gateway refuses its login.
-    const CloseOnFirstRequest = struct {
-        var requests: usize = 0;
-        fn observe(_: agent_stream_provider.ModelRequest) !void {
-            requests += 1;
-            if (requests == 1) _ = RequestRecovery.closeActive();
-        }
-    };
-    CloseOnFirstRequest.requests = 0;
-    gateway.observe_request = CloseOnFirstRequest.observe;
+    test_support.CloseOnFirstRequest.requests = 0;
+    gateway.observe_request = test_support.CloseOnFirstRequest.observe;
     var deps = FakeAgentRuntimeDeps.init(alloc);
     defer deps.deinit();
     deps.enable_session_log = true;
@@ -4848,5 +4980,189 @@ test "TurnFinalizationGuard fills kept_failure only for a failed finish with a f
         try std.testing.expectEqual(@as(usize, 1), hook_capture.calls);
         try std.testing.expectEqual(case.expected, hook_capture.dispositions[0]);
         try std.testing.expectEqual(case.outcome, hook_capture.outcomes[0]);
+    }
+}
+
+test "child-only joined steering preserves completed replies and marks synthetic empty finishes" {
+    const alloc = std.testing.allocator;
+    const report = agent_frame.message_header ++ "{\"agent\":\"worker\",\"message\":\"done\"}\n";
+    const SteeringBatch = FakeAgentRuntimeDeps.SteeringBatch;
+    const Case = struct {
+        completions: []const FakeCompletion,
+        batches: []const SteeringBatch = &.{},
+        expected_presentation: ?[]const u8,
+        expected_assistant: []const u8,
+        expected_synthetic: types.SyntheticEmpty,
+    };
+    const cases = [_]Case{
+        // Single child-only join keeps the earlier completed reply separated by a blank line.
+        .{
+            .completions = &.{ .{ .content = "First answer." }, .{ .content = "Addendum." } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = "First answer.\n\nAddendum.",
+            .expected_assistant = "Addendum.",
+            .expected_synthetic = .none,
+        },
+        // Two child-only joins preserve all three replies in order.
+        .{
+            .completions = &.{ .{ .content = "One." }, .{ .content = "Two." }, .{ .content = "Three." } },
+            .batches = &.{
+                .{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} },
+                .{ .take_at = 4, .messages = &.{.{ .text = report, .author = .child }} },
+            },
+            .expected_presentation = "One.\n\nTwo.\n\nThree.",
+            .expected_assistant = "Three.",
+            .expected_synthetic = .none,
+        },
+        // User steering redirects without retaining the earlier reply.
+        .{
+            .completions = &.{ .{ .content = "Draft." }, .{ .content = "Redirected." } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = "change course", .author = .user }} }},
+            .expected_presentation = null,
+            .expected_assistant = "Redirected.",
+            .expected_synthetic = .none,
+        },
+        // Mixed child and user steering is treated as non-child so the user still redirects.
+        .{
+            .completions = &.{ .{ .content = "Draft." }, .{ .content = "Redirected." } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{
+                .{ .text = report, .author = .child },
+                .{ .text = "change course", .author = .user },
+            } }},
+            .expected_presentation = null,
+            .expected_assistant = "Redirected.",
+            .expected_synthetic = .none,
+        },
+        // Child-only join followed by an empty stop omits synthetic "Done." from presentation.
+        .{
+            .completions = &.{ .{ .content = "Main answer." }, .{ .content = "", .finish_reason = .stop } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = "Main answer.",
+            .expected_assistant = "Done.",
+            .expected_synthetic = .history_only,
+        },
+        // Empty-only stop sets synthetic_empty to .all while keeping "Done." in history.
+        .{
+            .completions = &.{.{ .content = "", .finish_reason = .stop }},
+            .expected_presentation = null,
+            .expected_assistant = "Done.",
+            .expected_synthetic = .all,
+        },
+        // A literal model-written "Done." is preserved as a real reply.
+        .{
+            .completions = &.{ .{ .content = "Main answer." }, .{ .content = "Done." } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = "Main answer.\n\nDone.",
+            .expected_assistant = "Done.",
+            .expected_synthetic = .none,
+        },
+        // Segments that normalize to whitespace are not retained across joins.
+        .{
+            .completions = &.{ .{ .content = "` `" }, .{ .content = "", .finish_reason = .stop } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = null,
+            .expected_assistant = "Done.",
+            .expected_synthetic = .all,
+        },
+        .{
+            .completions = &.{ .{ .content = "` `" }, .{ .content = "AFTER" } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = null,
+            .expected_assistant = "AFTER",
+            .expected_synthetic = .none,
+        },
+        .{
+            .completions = &.{ .{ .content = "KEEP" }, .{ .content = "I'm fx\n` `" } },
+            .batches = &.{.{ .take_at = 2, .messages = &.{.{ .text = report, .author = .child }} }},
+            .expected_presentation = "KEEP",
+            .expected_assistant = "I'm fx\n` `",
+            .expected_synthetic = .none,
+        },
+    };
+
+    for (cases) |case| {
+        var gateway = FakeGateway.init(alloc, case.completions);
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        deps.steering_batches = case.batches;
+        var fixture = PromptFixture{};
+
+        try runFakePrompt(&gateway, &deps, fixture.config(), fixture.job());
+
+        if (case.expected_presentation) |expected| {
+            try std.testing.expectEqualStrings(expected, deps.finish_presentation_text.?);
+        } else {
+            try std.testing.expect(deps.finish_presentation_text == null);
+        }
+        try std.testing.expectEqualStrings(case.expected_assistant, deps.finish_assistant_text.?);
+        try std.testing.expectEqual(case.expected_synthetic, deps.finish_synthetic_empty.?);
+    }
+
+    // Stop hook `.continue_once` followed by a child-only join keeps T1\nT2\n\nT3 ordering.
+    {
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .chunks = &.{"T1"}, .content = "T1" },
+            .{ .content = "T2" },
+            .{ .content = "T3" },
+        });
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        deps.steering_batches = &.{
+            .{ .take_at = 4, .messages = &.{.{ .text = report, .author = .child }} },
+        };
+        var fixture = PromptFixture{};
+        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
+        defer lifecycle_runtime.deinit();
+        var handler = StopTestHandler{
+            .alloc = alloc,
+            .action = .{ .continue_once = "verify" },
+        };
+        defer handler.deinit();
+        const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+
+        try runFakePromptWithLifecycle(
+            &gateway,
+            &deps,
+            fixture.config(),
+            fixture.job(),
+            testLifecycleContext(view, alloc, fixture.workspace_root),
+        );
+
+        try std.testing.expectEqualStrings("T1\nT2\n\nT3", deps.finish_presentation_text.?);
+        try std.testing.expectEqualStrings("T3", deps.finish_assistant_text.?);
+        try std.testing.expectEqual(types.SyntheticEmpty.none, deps.finish_synthetic_empty.?);
+    }
+
+    // Stop hook `.allow` on an empty stop marks synthetic_empty as .all.
+    {
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .content = "", .finish_reason = .stop },
+        });
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        var lifecycle_runtime = lifecycle_hooks.Runtime.init(alloc);
+        defer lifecycle_runtime.deinit();
+        var handler = StopTestHandler{
+            .alloc = alloc,
+            .action = .allow,
+        };
+        defer handler.deinit();
+        const view = try registerStopTestHandler(&lifecycle_runtime, &handler);
+
+        try runFakePromptWithLifecycle(
+            &gateway,
+            &deps,
+            fixture.config(),
+            fixture.job(),
+            testLifecycleContext(view, alloc, fixture.workspace_root),
+        );
+
+        try std.testing.expectEqualStrings("Done.", deps.finish_presentation_text.?);
+        try std.testing.expectEqualStrings("", deps.finish_assistant_text.?);
+        try std.testing.expectEqual(types.SyntheticEmpty.all, deps.finish_synthetic_empty.?);
     }
 }

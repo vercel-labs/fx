@@ -1,5 +1,5 @@
 //! The one list of the menus that hold the composer, and the one order of
-//! every surface the footer draws in its menu block (R1.8).
+//! every surface the footer draws in its menu block (RULES A4).
 //!
 //! While a menu here is open, the composer is its search box: typing filters
 //! it, the draft waits aside, and its close gives the draft back. Which menu
@@ -15,9 +15,12 @@
 //! block, and `Surface` puts all of them in one order. The footer draws the
 //! first open one (`src/ui/footer/surface_frame.zig`), and the keys go to
 //! that same one (`Menus(App).top`), so what the screen shows is what the
-//! keys act on.
+//! keys act on. Ctrl+C and Ctrl+D switch over `Surface` for the one on top
+//! (`ctrlCSurface` and `ctrlDSurface` in `app_input_runtime.zig`), so each
+//! surface says whether they may reach a running turn behind it.
 
 const std = @import("std");
+const monitor = @import("../monitor/monitor.zig");
 const agents = @import("../agents/agents.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 
@@ -208,7 +211,7 @@ pub fn Menus(comptime App: type) type {
                     app.mcp.hostMenuActive()
                 else
                     false,
-                .monitors => if (comptime @hasField(App, "monitor_menu"))
+                .monitors => if (comptime monitor.supported and @hasField(App, "monitor_menu"))
                     app.monitor_menu.active
                 else
                     false,

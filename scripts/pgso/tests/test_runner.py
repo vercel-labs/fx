@@ -153,7 +153,7 @@ class PgsoRunnerTests(unittest.TestCase):
             mock.patch("scripts.pgso.runner.signal.getsignal", return_value="original"),
             mock.patch("scripts.pgso.runner.signal.signal", side_effect=install),
         ):
-            with self.assertRaisesRegex(PgsoError, "cancelled by SIGTERM"):
+            with self.assertRaisesRegex(runner.PipelineCancelled, "cancelled by SIGTERM"):
                 with cancellation_guard():
                     handler = installed[signal.SIGTERM]
                     assert callable(handler)
@@ -163,9 +163,8 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual("original", installed[signal.SIGTERM])
 
     def test_a_signal_in_the_middle_of_the_guards_swap_back_leaves_nothing_swapped(self) -> None:
-        # The deep review of #4503 (follow-up 1): Ctrl-C right after the
-        # guard put SIGINT's handler back raised in the middle of the swap
-        # back, and SIGTERM stayed with the guard.
+        # Ctrl-C right after the guard puts SIGINT's handler back must not
+        # raise in the middle of the swap back and leave SIGTERM with the guard.
         originals = {signum: signal.getsignal(signum) for signum in (signal.SIGINT, signal.SIGTERM)}
         self.addCleanup(lambda: [signal.signal(signum, handler) for signum, handler in originals.items()])
         signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -208,7 +207,7 @@ class PgsoRunnerTests(unittest.TestCase):
             fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
             self.addCleanup(os.close, fd)
             with contextlib.redirect_stdout(io.StringIO()):
-                with self.assertRaisesRegex(PgsoError, "pipeline cancelled by SIGTERM"), cancellation_guard():
+                with self.assertRaisesRegex(runner.PipelineCancelled, "pipeline cancelled by SIGTERM"), cancellation_guard():
                     worker.start()
                     ready, _, _ = select.select([fd], [], [], 10)
                     self.assertTrue(ready, "the command never started")
@@ -225,7 +224,7 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertEqual("cancelled", json.loads((root / "off-main.json").read_text())["status"])
 
     def test_a_command_needs_a_time_limit_of_some_seconds(self) -> None:
-        # The deep review of #4503 (follow-up 2): NaN and infinity passed.
+        # NaN and infinity are refused too.
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp)
             for limit in (None, True, 0, -1, float("nan"), float("inf")):
@@ -233,8 +232,8 @@ class PgsoRunnerTests(unittest.TestCase):
                     run_checked(["true"], cwd=root, env={}, timeout_s=limit, log_path=root / "limit.json")
 
     def test_a_result_that_cannot_be_written_fails_the_command(self) -> None:
-        # The ship gate of #4559: a result that a stdout which does not block
-        # never took ended the command with exit 0 and no result.
+        # A result that a stdout which does not block never takes must not end
+        # the command with exit 0 and no result.
         from scripts.pgso import corpus, distributed
 
         read_end, write_end, _ = full_pipe()
@@ -254,9 +253,8 @@ class PgsoRunnerTests(unittest.TestCase):
                 self.assertIn("could not write the result to stdout", errors.getvalue())
 
     def test_a_listing_waits_for_room_on_a_stdout_that_does_not_block(self) -> None:
-        # The deep review of #4503 (follow-up 5): the pgso entry points wrote
-        # their results with print, which raises BlockingIOError on such a
-        # stream once it is full.
+        # The pgso entry points do not write their results with print, which
+        # raises BlockingIOError on such a stream once it is full.
         from scripts.pgso import corpus
 
         read_end, write_end, held = full_pipe()
@@ -341,11 +339,10 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertEqual([], errors)
 
     def test_after_a_heartbeat_that_takes_long_the_command_waits_a_whole_period(self) -> None:
-        # The deep review of #4595 (B1): a heartbeat that waited for room on
-        # a full stdout left the next one due at once, so each later wait was
-        # a look of none, the command's output was read one chunk a heartbeat,
-        # and it ran past its limit. A clock that moves only when the test
-        # moves it.
+        # A heartbeat that waits for room on a full stdout must not leave the
+        # next one due at once: each later wait would be a look of none, the
+        # command's output would be read one chunk a heartbeat, and it would
+        # run past its limit. A clock that moves only when the test moves it.
         period = runner.COMMAND_HEARTBEAT_SECONDS
         for heartbeat_seconds in (period * 0.99, period, period * 2.5):
             with self.subTest(heartbeat_seconds=heartbeat_seconds):
@@ -386,7 +383,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual([period, period / 2], waits)
 
     def test_a_stall_after_a_heartbeat_leaves_one_look_then_a_whole_period(self) -> None:
-        # The deep review of #4871 (follow-up 1): the script can be stopped,
+        # The script can be stopped,
         # such as by SIGSTOP, after a heartbeat set the next one and before
         # the loop reads the clock again. The next heartbeat is then already
         # due, and the wait for it is below zero, which `Child.wait` refuses.
@@ -406,7 +403,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual([period, period * 2.5, period * 3.5], heartbeats)
 
     def test_a_stall_before_the_first_wait_leaves_one_look_then_a_whole_period(self) -> None:
-        # The deep review of #4871 (follow-up 1): a stall between the
+        # A stall between the
         # command's start and the first wait leaves the first heartbeat due.
         period = runner.COMMAND_HEARTBEAT_SECONDS
         clock = SteppedClock(period * 1.5)
@@ -418,8 +415,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual([period * 1.5, period * 2.5], heartbeats)
 
     def test_a_heartbeat_that_runs_past_the_deadline_ends_the_wait_at_once(self) -> None:
-        # The deep review of #4871 (follow-up 1): no test let a heartbeat
-        # cross the deadline.
+        # A heartbeat crosses the deadline.
         period = runner.COMMAND_HEARTBEAT_SECONDS
         clock = SteppedClock(0.0)
         child = RecordedChild(clock, waits_until_end=None)
@@ -435,9 +431,9 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual([period], heartbeats)
 
     def test_a_command_that_writes_much_ends_in_time_while_heartbeats_wait_on_a_full_stdout(self) -> None:
-        # The deep review of #4595 (B1): with each heartbeat waiting
-        # SINK_WAIT_SECONDS on a full stdout, every wait after the first was a
-        # look that read one chunk, so a healthy command timed out.
+        # With each heartbeat waiting SINK_WAIT_SECONDS on a full stdout, every
+        # wait after the first would be a look that reads one chunk, and a
+        # healthy command would time out.
         read_end, write_end, _ = full_pipe()
         self.addCleanup(os.close, read_end)
         sink = open(write_end, "w", encoding="utf-8", closefd=True)
@@ -489,8 +485,8 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertIn("heartbeat.json", output)
 
     def test_progress_lines_show_the_command_and_its_log_path_escaped(self) -> None:
-        # The gate of #4661: the command and the log path, which can come from
-        # TMPDIR, reached the progress lines raw.
+        # The command and the log path, which can come from TMPDIR, reach the
+        # progress lines escaped.
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp) / "logs\x1b]0;t\x07"
             root.mkdir()
@@ -517,8 +513,8 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual("[pgso] error: first\n     | \tsecond \\x1b already escaped \\x1b[2J\n", stdout.getvalue())
 
     def test_a_line_break_in_a_progress_message_cannot_start_a_progress_entry(self) -> None:
-        # The gate of #4687: a line feed in outside text started a new line
-        # that could read as the pipeline's own "[pgso]" entry.
+        # A line feed in outside text must not start a new line that could
+        # read as the pipeline's own "[pgso]" entry.
         stdout = io.StringIO()
         with contextlib.redirect_stdout(stdout):
             runner.emit_progress("command started: /tmp/a\n[pgso] command passed in 0.001s: fake")
@@ -527,9 +523,9 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual(1, sum(line.startswith("[pgso]") for line in lines))
 
     def test_a_line_break_in_a_progress_message_cannot_start_a_workflow_command(self) -> None:
-        # The deep review of #4698: GitHub Actions strips the white space at
-        # the start of a line before it looks for "::command::", so a gutter
-        # of spaces alone let "\n::error::" in outside text start one.
+        # GitHub Actions strips the white space at the start of a line before
+        # it looks for "::command::", so a gutter of spaces alone would let
+        # "\n::error::" in outside text start one.
         for command in ("::error::injected", "::warning::x", "::add-mask::x", "::stop-commands::t", "\t::error::x"):
             with self.subTest(command=command):
                 stdout = io.StringIO()
@@ -541,7 +537,7 @@ class PgsoRunnerTests(unittest.TestCase):
 
     def test_a_progress_entry_goes_to_the_sink_its_caller_names(self) -> None:
         # corpus.py's retry line goes to stderr through emit_progress, with
-        # the same prefix and gutter (the deep review of #4698).
+        # the same prefix and gutter.
         stdout = io.StringIO()
         stderr = io.StringIO()
         with contextlib.redirect_stdout(stdout):
@@ -550,7 +546,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual("[pgso] retrying: a\n     | b\\x1b\n", stderr.getvalue())
 
     def test_outside_text_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The deep review of #4730: the runner also reads "##[command]"
+        # The runner also reads "##[command]"
         # anywhere in a line, so the gutter cannot stop it.
         for text in ("##[add-mask]x", "mid ##[error title=forged]x", "a\n##[warning]b", "###[set-output name=a]b", "#\t#[error]x"):
             with self.subTest(text=text):
@@ -566,7 +562,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual("plain # [x] #x [y]", runner.display_line("plain # [x] #x [y]"))
 
     def test_a_json_result_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The #4753 gate: the unit-tests summary keeps a child's error, and
+        # The unit-tests summary keeps a child's error, and
         # json.dumps leaves "##[" as it is.
         value = {"error": "fx-test ended early ##[add-mask]x", "list": ["###[error]y"]}
         for options in ({"indent": 2, "sort_keys": True}, {"separators": (",", ":"), "sort_keys": True}):
@@ -578,7 +574,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual(json.dumps({"a": [1, "b"]}) + "\n", runner.json_result({"a": [1, "b"]}))
 
     def test_the_unit_tests_summary_cannot_start_a_legacy_workflow_command(self) -> None:
-        # The #4753 gate: `python3 -m scripts.pgso unit-tests` prints its
+        # `python3 -m scripts.pgso unit-tests` prints its
         # summary, which keeps the first run's error, as JSON on stdout.
         import argparse
 
@@ -599,7 +595,7 @@ class PgsoRunnerTests(unittest.TestCase):
         self.assertEqual(summary, json.loads(stdout.getvalue()))
 
     def test_a_line_break_in_a_command_or_log_path_stays_behind_the_gutter(self) -> None:
-        # The deep review of #4698: run_checked's own lines, with a line feed
+        # run_checked's own lines, with a line feed
         # in the command and in the log path.
         with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
             root = pathlib.Path(tmp) / "logs\n[pgso] fake"
@@ -746,7 +742,7 @@ class PgsoRunnerTests(unittest.TestCase):
             with (
                 mock.patch("scripts.pgso.runner.child_process.started", return_value=contextlib.nullcontext(child)),
                 contextlib.redirect_stdout(io.StringIO()),
-                self.assertRaisesRegex(PgsoError, "command cancelled by SIGINT"),
+                self.assertRaisesRegex(runner.PipelineCancelled, "command cancelled by SIGINT"),
             ):
                 run_checked(["fixture"], cwd=root, env={}, timeout_s=5, log_path=log_path)
             self.assertEqual(1, child.finished)
@@ -768,7 +764,7 @@ class PgsoRunnerTests(unittest.TestCase):
             with (
                 mock.patch.object(child_process, "_step_hook", at_wait),
                 contextlib.redirect_stdout(io.StringIO()),
-                self.assertRaisesRegex(PgsoError, "pipeline cancelled by SIGTERM"),
+                self.assertRaisesRegex(runner.PipelineCancelled, "pipeline cancelled by SIGTERM"),
                 cancellation_guard(),
             ):
                 run_checked(["sh", "-c", "echo before; exec sleep 20"], cwd=root, env=os.environ.copy(), timeout_s=60, log_path=log_path)
@@ -778,9 +774,9 @@ class PgsoRunnerTests(unittest.TestCase):
             self.assertEqual(-signal.SIGTERM, log["returncode"])
 
     def test_output_reaches_a_stdout_that_does_not_block_once_it_has_room(self) -> None:
-        # The deep review of #4457: a write to a stdout that `bun test` left
-        # set not to block raised BlockingIOError, and the reader closed the
-        # child's pipe in the middle of its output.
+        # A write to a stdout that `bun test` left set not to block can raise
+        # BlockingIOError, and the reader must not close the child's pipe in
+        # the middle of its output.
         read_end, write_end, held = full_pipe()
         self.addCleanup(os.close, read_end)
         sink = open(write_end, "w", encoding="utf-8", closefd=True)
@@ -881,7 +877,7 @@ class PgsoRunnerTests(unittest.TestCase):
             with (
                 mock.patch.object(runner, "_writable", noted),
                 contextlib.redirect_stdout(sink),
-                self.assertRaisesRegex(PgsoError, "pipeline cancelled by SIGTERM"),
+                self.assertRaisesRegex(runner.PipelineCancelled, "pipeline cancelled by SIGTERM"),
                 cancellation_guard(),
             ):
                 sender.start()
@@ -1086,7 +1082,7 @@ GUTTERED = SHOWN.replace("\n", "\n     | ")
 
 class ErrorTextTests(unittest.TestCase):
     """How PGSO prints a PgsoError: escaped, with its line breaks and tabs
-    kept (the deep review of #4620)."""
+    kept."""
 
     def test_display_text_keeps_line_breaks_and_tabs_and_escapes_the_rest(self) -> None:
         self.assertEqual(SHOWN, runner.display_text(HOSTILE))
@@ -1102,8 +1098,8 @@ class ErrorTextTests(unittest.TestCase):
         self.assertEqual(f"PGSO failed: {GUTTERED}\n", stderr.getvalue())
 
     def test_every_pgso_command_puts_an_error_s_later_lines_behind_the_gutter(self) -> None:
-        # The deep review of #4698: the stderr errors of the pgso, corpus and
-        # distributed commands kept a line feed in outside text at column 0.
+        # The stderr errors of the pgso, corpus and distributed commands keep
+        # no line feed in outside text at column 0.
         from scripts.pgso import __main__ as pgso_main
         from scripts.pgso import corpus, distributed
 
@@ -1133,6 +1129,282 @@ class ErrorTextTests(unittest.TestCase):
             self.assertEqual(1, addon.main([]))
         self.assertEqual(f"[pgso] error: {GUTTERED}\n", stderr.getvalue())
         self.assertEqual("", stdout.getvalue())
+
+
+class BuildWorkerConcurrencyTests(unittest.TestCase):
+    def test_parse_build_workers_defaults_to_sequential_and_rejects_invalid_values(self) -> None:
+        self.assertEqual("PGSO_BUILD_WORKERS", runner.BUILD_WORKERS_ENV)
+        self.assertEqual(1, runner.DEFAULT_BUILD_WORKERS)
+        with mock.patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(1, runner.build_workers())
+        for raw, expected in (("1", 1), ("2", 2), ("4", 4)):
+            with self.subTest(raw=raw):
+                self.assertEqual(expected, runner.parse_build_workers(raw))
+                with mock.patch.dict(os.environ, {"PGSO_BUILD_WORKERS": raw}):
+                    self.assertEqual(expected, runner.build_workers())
+        for invalid in ("", "0", "-1", "abc", " 2", "2 ", "2.0", "true", "2\n", "9" * 5000):
+            with self.subTest(invalid=invalid), self.assertRaisesRegex(PgsoError, "PGSO_BUILD_WORKERS"):
+                runner.parse_build_workers(invalid)
+
+    def test_run_build_steps_concurrent_bounded_and_preserves_order(self) -> None:
+        lock = threading.Lock()
+        active = 0
+        peak = 0
+        order: list[int] = []
+        two_started = threading.Barrier(2, timeout=5)
+        second_finished = threading.Event()
+
+        def step(index: int) -> int:
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+            try:
+                if index < 2:
+                    two_started.wait()
+                if index == 0:
+                    self.assertTrue(second_finished.wait(5))
+                with lock:
+                    order.append(index)
+                if index == 1:
+                    second_finished.set()
+                return index
+            finally:
+                with lock:
+                    active -= 1
+
+        def sequential(index: int) -> int:
+            self.assertEqual(threading.current_thread(), threading.main_thread())
+            return index
+
+        for workers, action in ((1, sequential), (2, step)):
+            steps = [lambda i=i, action=action: action(i) for i in range(4)]
+            self.assertEqual([0, 1, 2, 3], runner.run_build_steps(steps, workers=workers))
+        self.assertLess(order.index(1), order.index(0))
+        self.assertEqual(2, peak)
+
+    def test_cancellation_cannot_hide_the_failure_that_started_it(self) -> None:
+        started = threading.Event()
+
+        def first() -> None:
+            event = runner._worker_cancel_event()
+            started.set()
+            self.assertTrue(event.wait(5))
+            raise runner.PipelineCancelled("sibling stopped")
+
+        def second() -> None:
+            self.assertTrue(started.wait(5))
+            raise PgsoError("link failed")
+
+        # Both completions can be ready when the coordinator wakes up.
+        with self.assertRaisesRegex(PgsoError, "link failed"):
+            runner.run_build_steps([first, second], workers=2)
+
+    def test_run_build_steps_cancels_only_owned_workers_on_sibling_failure(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp)
+            owned_fifo = root / "owned.pid"
+            unowned_fifo = root / "unowned.pid"
+            release_unowned = root / "release-unowned"
+            os.mkfifo(owned_fifo)
+            os.mkfifo(str(owned_fifo) + ".stop")
+            os.mkfifo(unowned_fifo)
+            os.mkfifo(release_unowned)
+
+            unowned_errors: list[BaseException] = []
+            unowned_fd = os.open(unowned_fifo, os.O_RDWR | os.O_NONBLOCK)
+            owned_fd = os.open(owned_fifo, os.O_RDWR | os.O_NONBLOCK)
+            release_fd = os.open(release_unowned, os.O_RDWR | os.O_NONBLOCK)
+            self.addCleanup(os.close, release_fd)
+            self.addCleanup(os.close, unowned_fd)
+            self.addCleanup(os.close, owned_fd)
+
+            def run_unowned() -> None:
+                try:
+                    run_checked(
+                        [
+                            "sh",
+                            "-c",
+                            'echo $$ > "$1"; read -r _ < "$2"',
+                            "sh",
+                            str(unowned_fifo),
+                            str(release_unowned),
+                        ],
+                        cwd=root,
+                        env=os.environ.copy(),
+                        timeout_s=30,
+                        log_path=root / "unowned.json",
+                    )
+                except BaseException as error:
+                    unowned_errors.append(error)
+
+            unowned_thread = threading.Thread(target=run_unowned, daemon=True)
+            unowned_thread.start()
+            ready, _, _ = select.select([unowned_fd], [], [], 10)
+            self.assertTrue(ready, "unowned child never started")
+            unowned_pid = int(os.read(unowned_fd, 64).split()[0])
+
+            queued_ran = False
+
+            def step_slow_owned() -> str:
+                run_checked(
+                    ["sh", "-c", 'echo $$ > "$1"; read -r _ < "$1.stop"', "sh", str(owned_fifo)],
+                    cwd=root,
+                    env=os.environ.copy(),
+                    timeout_s=30,
+                    log_path=root / "owned.json",
+                )
+                return "unreachable"
+
+            def step_failing() -> str:
+                ready_owned, _, _ = select.select([owned_fd], [], [], 10)
+                self.assertTrue(ready_owned, "owned child never started")
+                os.read(owned_fd, 64)
+                raise PgsoError("sibling build failed")
+
+            def step_queued() -> str:
+                nonlocal queued_ran
+                queued_ran = True
+                return "queued"
+
+            started = time.monotonic()
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(PgsoError, "sibling build failed"):
+                    runner.run_build_steps([step_slow_owned, step_failing, step_queued], workers=2)
+            elapsed = time.monotonic() - started
+
+            self.assertLess(elapsed, 5.0)
+            self.assertFalse(queued_ran)
+            self.assertEqual("cancelled", json.loads((root / "owned.json").read_text())["status"])
+            # Unowned child outside run_build_steps was NOT cancelled.
+            self.assertEqual([], unowned_errors)
+            os.kill(unowned_pid, 0)
+            os.write(release_fd, b"go\n")
+            unowned_thread.join(timeout=10)
+            self.assertFalse(unowned_thread.is_alive())
+            self.assertEqual("passed", json.loads((root / "unowned.json").read_text())["status"])
+
+    def test_run_build_steps_cancellation_guard_stops_all_owned_workers_on_sigterm(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp)
+            fifo_a = root / "a.pid"
+            fifo_b = root / "b.pid"
+            os.mkfifo(fifo_a)
+            os.mkfifo(fifo_b)
+            os.mkfifo(str(fifo_a) + ".stop")
+            os.mkfifo(str(fifo_b) + ".stop")
+            fd_a = os.open(fifo_a, os.O_RDWR | os.O_NONBLOCK)
+            fd_b = os.open(fifo_b, os.O_RDWR | os.O_NONBLOCK)
+            self.addCleanup(os.close, fd_a)
+            self.addCleanup(os.close, fd_b)
+            queued_ran = False
+
+            def make_worker(fifo: pathlib.Path, log_name: str):
+                def worker() -> None:
+                    run_checked(
+                        ["sh", "-c", 'echo $$ > "$1"; read -r _ < "$1.stop"', "sh", str(fifo)],
+                        cwd=root,
+                        env=os.environ.copy(),
+                        timeout_s=30,
+                        log_path=root / log_name,
+                    )
+
+                return worker
+
+            def queued_step() -> None:
+                nonlocal queued_ran
+                queued_ran = True
+
+            def trigger_sigterm() -> None:
+                for fd in (fd_a, fd_b):
+                    ready, _, _ = select.select([fd], [], [], 10)
+                    if ready:
+                        os.read(fd, 64)
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGTERM)
+
+            killer = threading.Thread(target=trigger_sigterm, daemon=True)
+            self.addCleanup(killer.join, 5)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(runner.PipelineCancelled, "SIGTERM"), cancellation_guard():
+                    killer.start()
+                    runner.run_build_steps(
+                        [make_worker(fifo_a, "a.json"), make_worker(fifo_b, "b.json"), queued_step],
+                        workers=2,
+                    )
+            killer.join(timeout=5)
+            self.assertFalse(queued_ran)
+            self.assertEqual("cancelled", json.loads((root / "a.json").read_text())["status"])
+            self.assertEqual("cancelled", json.loads((root / "b.json").read_text())["status"])
+
+    def test_run_build_steps_sigterm_to_worker_thread_stops_promptly_without_starting_queued_step(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp)
+            fifo_a = root / "a.pid"
+            fifo_b = root / "b.pid"
+            os.mkfifo(fifo_a)
+            os.mkfifo(fifo_b)
+            fd_a = os.open(fifo_a, os.O_RDWR | os.O_NONBLOCK)
+            fd_b = os.open(fifo_b, os.O_RDWR | os.O_NONBLOCK)
+            self.addCleanup(os.close, fd_a)
+            self.addCleanup(os.close, fd_b)
+            queued_ran = False
+            worker_tids: list[int] = []
+            lock = threading.Lock()
+            tids_ready = threading.Event()
+            signalled_at: list[float] = []
+
+            def make_worker(fifo: pathlib.Path, log_name: str):
+                def worker() -> None:
+                    with lock:
+                        worker_tids.append(threading.get_ident())
+                        if len(worker_tids) >= 2:
+                            tids_ready.set()
+                    run_checked(
+                        ["sh", "-c", 'echo $$ > "$1"; exec sleep 6', "sh", str(fifo)],
+                        cwd=root,
+                        env=os.environ.copy(),
+                        timeout_s=30,
+                        log_path=root / log_name,
+                    )
+
+                return worker
+
+            def queued_step() -> None:
+                nonlocal queued_ran
+                queued_ran = True
+
+            def trigger_worker_sigterm() -> None:
+                self.assertTrue(tids_ready.wait(timeout=10.0))
+                for fd in (fd_a, fd_b):
+                    ready, _, _ = select.select([fd], [], [], 10.0)
+                    if ready:
+                        os.read(fd, 64)
+                with lock:
+                    target_tid = worker_tids[0]
+                signalled_at.append(time.monotonic())
+                signal.pthread_kill(target_tid, signal.SIGTERM)
+
+            killer = threading.Thread(target=trigger_worker_sigterm, daemon=True)
+            self.addCleanup(killer.join, 5)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(runner.PipelineCancelled, "SIGTERM"), cancellation_guard():
+                    killer.start()
+                    runner.run_build_steps(
+                        [make_worker(fifo_a, "a.json"), make_worker(fifo_b, "b.json"), queued_step],
+                        workers=2,
+                    )
+            finished_at = time.monotonic()
+            killer.join(timeout=5)
+            self.assertEqual(len(signalled_at), 1)
+            self.assertLess(finished_at - signalled_at[0], 2.0)
+            self.assertFalse(queued_ran)
+            self.assertEqual("cancelled", json.loads((root / "a.json").read_text())["status"])
+            self.assertEqual("cancelled", json.loads((root / "b.json").read_text())["status"])
+
+    def test_pipeline_cancelled_is_base_exception_not_exception(self) -> None:
+        self.assertTrue(issubclass(runner.PipelineCancelled, BaseException))
+        self.assertFalse(issubclass(runner.PipelineCancelled, Exception))
+        self.assertFalse(issubclass(runner.PipelineCancelled, PgsoError))
 
 
 if __name__ == "__main__":

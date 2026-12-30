@@ -103,7 +103,7 @@ class StaticTlsTests(unittest.TestCase):
         self.assertNotIn("\u202e", out)
 
     def test_fails_past_the_budget_and_passes_at_it(self) -> None:
-        # fx before FXC-4423: Zig's 256 KiB signal stack and 40 bytes more.
+        # An older fx: Zig's 256 KiB signal stack and 40 bytes more.
         code, _, err = self.run_main(elf((check_static_tls.PT_TLS, 262_184)))
         self.assertEqual(code, 1)
         self.assertIn("262184 bytes", err)

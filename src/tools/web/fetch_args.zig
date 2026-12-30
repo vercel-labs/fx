@@ -76,10 +76,6 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
 }
 
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 fn inputDeinit(ptr: *anyopaque, alloc: Allocator) void {
     const input: *Input = @ptrCast(@alignCast(ptr));
     input.deinit(alloc);
@@ -153,7 +149,7 @@ fn expectNamedFailure(args_json: []const u8, model_text: []const u8, display_tex
     } else try std.testing.expectEqual(@as(?[]u8, null), display);
 }
 
-test "FXC-4866: web_fetch names every field it does not take and a wrong url in one refusal" {
+test "web_fetch names every field it does not take and a wrong url in one refusal" {
     try expectNamedFailure(
         "{\"prompt\":\"extract\",\"format\":\"md\"}",
         "web_fetch fields \"prompt\", \"format\" are not allowed; field \"url\" is required",
@@ -177,7 +173,7 @@ test "FXC-4866: web_fetch names every field it does not take and a wrong url in 
     );
 }
 
-test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM" {
+test "decode returns OutOfMemory instead of invalid JSON on parse OOM" {
     const alloc = testing_allocator.no_resize;
     const FailOnce = struct {
         backing: Allocator,
@@ -232,7 +228,7 @@ test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM"
     }
 }
 
-test "FXC-2254: validate propagates OutOfMemory from url_policy.normalize" {
+test "validate propagates OutOfMemory from url_policy.normalize" {
     const alloc = testing_allocator.no_resize;
     const FailAt = struct {
         backing: Allocator,

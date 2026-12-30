@@ -174,7 +174,7 @@ pub fn monthStart(day: i64) i64 {
 }
 
 /// The first UTC day of the next calendar month.
-pub fn nextMonthStart(day: i64) i64 {
+fn nextMonthStart(day: i64) i64 {
     var d = monthStart(day) + 27;
     while (d <= last_formattable_day and monthDay(d).day != 1) d += 1;
     return d;

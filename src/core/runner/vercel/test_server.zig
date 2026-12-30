@@ -9,10 +9,10 @@ const io_mod = @import("../../shared/io.zig");
 const cond_wait = @import("../../shared/cond_wait.zig");
 
 pub const max_recorded: usize = 8;
-pub const max_head: usize = 2048;
-pub const max_body: usize = 1024;
+const max_head: usize = 2048;
+const max_body: usize = 1024;
 /// The most body bytes a kept request holds, for a test that reads what was sent.
-pub const max_kept_body: usize = 1024 * 1024;
+const max_kept_body: usize = 1024 * 1024;
 
 const socket_buffer_bytes: usize = 4096;
 const chunk_bytes: usize = 4096;
@@ -126,7 +126,7 @@ pub const Server = struct {
 
     /// Waits until `count` requests are counted. Each count wakes the waiter. When they are not
     /// all counted within `served_wait_seconds` of the call, the wait fails, so a broken run fails
-    /// its test instead of hanging it (R2.3).
+    /// its test instead of hanging it (RULES D10).
     pub fn waitServed(self: *Server, count: usize) !void {
         const zio = self.io();
         self.served_lock.lockUncancelable(zio);

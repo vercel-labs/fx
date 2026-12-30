@@ -2,6 +2,7 @@
 //! turn's data and hands back what the hooks answered.
 
 const std = @import("std");
+const experiment_build = @import("../../config/experiment_build.zig");
 const input_loop_guard = @import("../../shared/input_loop_guard.zig");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const hooks_engine = @import("../../../hooks/hooks.zig");
@@ -27,13 +28,14 @@ const context_contract = @import("../../workspace/context_contract.zig");
 const hooks_host = @import("../../hooks_host/hooks_host.zig");
 
 const AgentRuntimeDeps = deps_mod.AgentRuntimeDeps;
+const file_hooks_included = experiment_build.included and !host_target.is_wasm;
 
 /// How many PermissionDenied retries a turn can take from its hooks. The cap bounds
 /// how often a hook can make the model try a denied call again.
 const max_denied_retries: u8 = 3;
 
 /// What the user's PreCompact hooks decided about one compaction.
-pub const PreCompactApplied = struct {
+const PreCompactApplied = struct {
     /// Set when a hook blocked the compaction; the caller skips it and shows this notice.
     blocked_notice: ?[]const u8 = null,
     /// Set with `blocked_notice` when the hook that stopped it changed since it was trusted. That hook did
@@ -44,7 +46,7 @@ pub const PreCompactApplied = struct {
 };
 
 /// What the user's UserPromptSubmit hooks decided about one prompt.
-pub const PromptSubmitApplied = struct {
+const PromptSubmitApplied = struct {
     /// Set when a hook blocked or stopped the prompt. Its text is the notice the person sees.
     blocked_notice: ?[]const u8 = null,
     /// A hook's replacement prompt, which the model sees in place of the person's text.
@@ -54,7 +56,7 @@ pub const PromptSubmitApplied = struct {
 };
 
 /// What the post-tool hooks changed about one tool result.
-pub const PostToolApplied = struct {
+const PostToolApplied = struct {
     /// The output the model sees: the tool's own, or a hook's replacement.
     output: []const u8,
     replaced: bool = false,
@@ -108,7 +110,7 @@ pub const TurnHooks = struct {
 
     /// Whether any user hook can run in this turn.
     pub fn active(self: *const TurnHooks) bool {
-        if (comptime host_target.is_wasm) return false;
+        if (comptime !file_hooks_included) return false;
         return self.runtime != null;
     }
 
@@ -140,7 +142,7 @@ pub const TurnHooks = struct {
 
     /// Whether a hook listens for this event (cheap; no process starts).
     fn wants(self: *const TurnHooks, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
-        if (comptime host_target.is_wasm) return false;
+        if (comptime !file_hooks_included) return false;
         if (!self.active()) return false;
         const runtime = self.runtime.?;
         return runtime.wants(name, match_value, self.trust_required);
@@ -151,7 +153,7 @@ pub const TurnHooks = struct {
     /// It asks about the event a dispatch would run (`matchingEvent`), so it
     /// never skips a hook that the dispatch would run.
     fn wantsTool(self: *const TurnHooks, name: hooks_engine.EventName, tool: HookTool, mcp: ?types.McpPermission) bool {
-        if (comptime host_target.is_wasm) return false;
+        if (comptime !file_hooks_included) return false;
         if (!self.active()) return false;
         return self.runtime.?.wantsEvent(self.matchingEvent(name, tool.name, mcp, tool.also), self.trust_required);
     }
@@ -208,7 +210,7 @@ pub const TurnHooks = struct {
         updated_input_max_depth: usize,
         mcp: ?types.McpPermission,
     ) std.mem.Allocator.Error!?hooks_engine.Outcome {
-        if (comptime host_target.is_wasm) return null;
+        if (comptime !file_hooks_included) return null;
         if (!self.active()) return null;
         const runtime = self.runtime.?;
         var event = self.matchingEvent(name, match.name, mcp, match.also);
@@ -227,21 +229,21 @@ pub const TurnHooks = struct {
 
     /// Shows each notice of `outcome` as a system notice.
     fn applyNotices(self: *const TurnHooks, arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome) void {
-        if (comptime host_target.is_wasm) return;
+        if (comptime !file_hooks_included) return;
         for (outcome.notices) |notice| {
             const text = noticeText(arena, notice) catch |err| {
-                debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
                 continue;
             };
             self.deps.pushHookNotice(hookNoticeTone(notice.kind), text) catch |err| {
-                debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
             };
         }
     }
 
     /// The callback that asks the user's PermissionRequest hooks before a person is asked, or null when no hook can run.
     pub fn permissionRequestHook(self: *TurnHooks) ?permission_auto_classifier.PermissionRequestHook {
-        if (comptime host_target.is_wasm) return null;
+        if (comptime !file_hooks_included) return null;
         if (!self.active()) return null;
         return .{ .context = self, .checks_tool = checksTool, .run = runPermissionRequest };
     }
@@ -271,7 +273,7 @@ pub const TurnHooks = struct {
         };
         const fields = withPermissionName(&buffer, 4, mcp);
         const outcome = (self.dispatchWithInputDepth(arena, .permission_request, tool.match(), fields, json_depth.stringify_max_depth, mcp) catch |err| {
-            debug_trace.logf("hooks", "dropped PermissionRequest hooks: {s}; fx asks the person", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PermissionRequest hooks: {t}; fx asks the person", .{err});
             return null;
         }) orelse return null;
         // A cancel wins over every answer: fx never prompts and never allows after a cancel.
@@ -296,7 +298,7 @@ pub const TurnHooks = struct {
         permission: ?types.McpPermission,
         reason: []const u8,
     ) bool {
-        if (comptime host_target.is_wasm) return false;
+        if (comptime !file_hooks_included) return false;
         if (!self.active()) return false;
         // Checked before any hook starts, so a capped turn never runs the hooks again.
         if (self.denied_retries >= max_denied_retries) return false;
@@ -313,7 +315,7 @@ pub const TurnHooks = struct {
         };
         const fields = withPermissionName(&buffer, 4, mcp);
         const outcome = (self.dispatchWithInputDepth(arena, .permission_denied, tool.match(), fields, json_depth.stringify_max_depth, mcp) catch |err| {
-            debug_trace.logf("hooks", "dropped PermissionDenied hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PermissionDenied hooks: {t}", .{err});
             return false;
         }) orelse return false;
         if (!outcome.retry) return false;
@@ -331,7 +333,7 @@ pub const TurnHooks = struct {
         output: []const u8,
         succeeded: bool,
     ) PostToolApplied {
-        if (comptime host_target.is_wasm) return .{ .output = output };
+        if (comptime !file_hooks_included) return .{ .output = output };
         if (!self.active()) return .{ .output = output };
         const event_name: hooks_engine.EventName = if (succeeded) .post_tool_use else .post_tool_use_failure;
         const tool = hookToolOf(call);
@@ -366,16 +368,16 @@ pub const TurnHooks = struct {
         original: []const u8,
     ) PostToolApplied {
         const prepared = tool_result_limits.prepareModelOutputWithTruncation(arena, tool_name, updated, self.max_tool_result_bytes) catch |err| {
-            debug_trace.logf("hooks", "dropped a post-tool replacement for {s}: {s}; the tool's own output is kept", .{ tool_name, @errorName(err) });
+            debug_trace.logf("hooks", "dropped a post-tool replacement for {s}: {t}; the tool's own output is kept", .{ tool_name, err });
             return .{ .output = original };
         };
         if (prepared.truncated) {
             if (arena.print("Hook output for {f} was cut to {d} bytes, the tool result limit", .{ text_utils.terminalSafe(tool_name), self.max_tool_result_bytes })) |text| {
                 self.deps.pushHookNotice(.neutral, text) catch |err| {
-                    debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+                    debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
                 };
             } else |err| {
-                debug_trace.logf("hooks", "dropped the cut notice for {s}: {s}", .{ tool_name, @errorName(err) });
+                debug_trace.logf("hooks", "dropped the cut notice for {s}: {t}", .{ tool_name, err });
             }
         }
         return .{ .output = prepared.model_output, .replaced = true };
@@ -394,7 +396,7 @@ pub const TurnHooks = struct {
         const tool = hookToolOf(call);
         if (succeeded) {
             const response_value = toolResponseValue(arena, output) catch |err| {
-                debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
+                debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {t}; the tool's own output is kept", .{ call.name, err });
                 return null;
             };
             var buffer = [_]hooks_engine.Field{
@@ -405,7 +407,7 @@ pub const TurnHooks = struct {
                 undefined,
             };
             return self.dispatchWithInputDepth(arena, .post_tool_use, tool.match(), withPermissionName(&buffer, 4, mcp), json_depth.stringify_max_depth, mcp) catch |err| {
-                debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
+                debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {t}; the tool's own output is kept", .{ call.name, err });
                 return null;
             };
         }
@@ -418,7 +420,7 @@ pub const TurnHooks = struct {
             undefined,
         };
         return self.dispatchWithInputDepth(arena, .post_tool_use_failure, tool.match(), withPermissionName(&buffer, 5, mcp), json_depth.stringify_max_depth, mcp) catch |err| {
-            debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
+            debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {t}; the tool's own output is kept", .{ call.name, err });
             return null;
         };
     }
@@ -431,30 +433,30 @@ pub const TurnHooks = struct {
         batch: *runtime_tool_batch.StepBatchState,
         calls: []const types.ToolCall,
     ) void {
-        if (comptime host_target.is_wasm) return;
+        if (comptime !file_hooks_included) return;
         if (!self.active()) return;
         if (calls.len == 0) return;
         if (!self.wants(.post_tool_batch, null)) return;
 
         const tool_calls = toolCallsJson(arena, calls) catch |err| {
-            debug_trace.logf("hooks", "dropped PostToolBatch hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PostToolBatch hooks: {t}", .{err});
             return;
         };
         const fields = [_]hooks_engine.Field{
             .{ .key = "tool_calls", .value = .{ .json = tool_calls } },
         };
         const outcome = (self.dispatch(arena, .post_tool_batch, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PostToolBatch hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PostToolBatch hooks: {t}", .{err});
             return;
         }) orelse return;
 
         if (outcome.additional_context) |text| {
             const framed = frameContext(arena, "PostToolBatch", null, text) catch |err| {
-                debug_trace.logf("hooks", "dropped PostToolBatch context: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped PostToolBatch context: {t}", .{err});
                 return;
             };
             runtime_tool_batch.appendToolNotice(arena, batch, framed) catch |err| {
-                debug_trace.logf("hooks", "dropped PostToolBatch context: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped PostToolBatch context: {t}", .{err});
             };
         }
         if (outcome.stop_reason) |reason| {
@@ -469,7 +471,7 @@ pub const TurnHooks = struct {
     /// Runs the user's Stop hooks (SubagentStop in a subagent turn) on a finished reply.
     /// Returns the model message that makes the agent continue, or null to let the turn end.
     pub fn stop(self: *TurnHooks, arena: std.mem.Allocator, last_reply: []const u8, continuations: u8) ?[]const u8 {
-        if (comptime host_target.is_wasm) return null;
+        if (comptime !file_hooks_included) return null;
         if (!self.active()) return null;
         // Checked before any hook starts, so a capped turn never runs the hooks again.
         if (continuations >= self.stopCap()) return null;
@@ -481,12 +483,12 @@ pub const TurnHooks = struct {
             .{ .key = "last_assistant_message", .value = .{ .string = last_reply } },
         };
         const outcome = (self.dispatch(arena, event_name, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped Stop hooks: {s}; the turn ends", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped Stop hooks: {t}; the turn ends", .{err});
             return null;
         }) orelse return null;
         const reason = outcome.continue_reason orelse return null;
         return frameContext(arena, event_name.fileName(), null, reason) catch |err| {
-            debug_trace.logf("hooks", "dropped Stop continuation: {s}; the turn ends", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped Stop continuation: {t}; the turn ends", .{err});
             return null;
         };
     }
@@ -494,7 +496,7 @@ pub const TurnHooks = struct {
     /// Whether the user's Stop hooks still have to check this reply: they listen, the
     /// reply is not checked yet, and the cap has room. `stop` makes the same checks.
     pub fn stopPending(self: *const TurnHooks, continuations: u8, done: bool) bool {
-        if (comptime host_target.is_wasm) return false;
+        if (comptime !file_hooks_included) return false;
         if (!self.active() or done) return false;
         if (continuations >= self.stopCap()) return false;
         return self.wants(self.stopEvent(), null);
@@ -504,7 +506,7 @@ pub const TurnHooks = struct {
     /// session has a turn in this process, and keeps their context for the session. A turn with no session
     /// (`--no-save`) runs none of them, but still tells the person about hooks that wait for trust.
     pub fn sessionStart(self: *TurnHooks, arena: std.mem.Allocator, resumed: bool) void {
-        if (comptime host_target.is_wasm) return;
+        if (comptime !file_hooks_included) return;
         if (!self.active()) return;
         const session_id = self.session_id orelse {
             // The empty id is this turn's key for the trust notices (see `Runtime.heldNoticeDue`).
@@ -520,7 +522,7 @@ pub const TurnHooks = struct {
             .permission_mode = self.captured_mode.label(),
             .trust_required = self.trust_required,
         }) catch |err| {
-            debug_trace.logf("hooks", "dropped SessionStart hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped SessionStart hooks: {t}", .{err});
             return;
         };
         self.noticeHeldHooks(arena, session_id);
@@ -530,7 +532,7 @@ pub const TurnHooks = struct {
             // The subagent's number reaches a SubagentStart hook as the scope's `agent_id`, which
             // protocol.zig writes, so the event adds no field of its own.
             const outcome = self.dispatch(arena, .subagent_start, null, &.{}) catch |err| {
-                debug_trace.logf("hooks", "dropped SubagentStart hooks: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped SubagentStart hooks: {t}", .{err});
                 return;
             };
             self.keepStartContext(arena, session_id, "SubagentStart", outcome);
@@ -541,7 +543,7 @@ pub const TurnHooks = struct {
         const source: []const u8 = if (resumed) "resume" else "startup";
         const fields = [_]hooks_engine.Field{.{ .key = "source", .value = .{ .string = source } }};
         const outcome = self.dispatch(arena, .session_start, source, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped SessionStart hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped SessionStart hooks: {t}", .{err});
             return;
         };
         self.keepStartContext(arena, session_id, "SessionStart", outcome);
@@ -552,33 +554,33 @@ pub const TurnHooks = struct {
     /// A session is told again only when that changes. The interactive shell, fx ask, and an ACP session are told,
     /// each with the way to trust the folder there; a subagent's turns are not, since the person does not read them.
     fn noticeHeldHooks(self: *const TurnHooks, arena: std.mem.Allocator, session_id: []const u8) void {
-        if (comptime host_target.is_wasm) return;
+        if (comptime !file_hooks_included) return;
         if (!self.trust_required) return;
         const hint = trustHint(self.surface) orelse return;
         const runtime = self.runtime orelse return;
         const notices = heldNotices(arena, runtime.heldHooks(arena) catch |err| {
-            debug_trace.logf("hooks", "dropped the held-hooks notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped the held-hooks notice: {t}", .{err});
             return;
         }, hint, self.workspace_root) catch |err| {
-            debug_trace.logf("hooks", "dropped the held-hooks notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped the held-hooks notice: {t}", .{err});
             return;
         };
         if (!runtime.heldNoticeDue(session_id, notices.key())) return;
         if (notices.waiting) |text| self.deps.pushHookNotice(.neutral, text) catch |err| {
-            debug_trace.logf("hooks", "dropped the waiting-hooks notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped the waiting-hooks notice: {t}", .{err});
         };
         if (notices.changed) |text| self.deps.pushHookNotice(.warning, text) catch |err| {
-            debug_trace.logf("hooks", "dropped the changed-hooks notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped the changed-hooks notice: {t}", .{err});
         };
     }
 
     /// The session's start context, framed for the model, or null when no start hook added any.
     pub fn sessionContext(self: *TurnHooks, arena: std.mem.Allocator) ?[]const u8 {
-        if (comptime host_target.is_wasm) return null;
+        if (comptime !file_hooks_included) return null;
         if (!self.active()) return null;
         const session_id = self.session_id orelse return null;
         return self.runtime.?.sessionContext(arena, session_id) catch |err| {
-            debug_trace.logf("hooks", "dropped session context: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped session context: {t}", .{err});
             return null;
         };
     }
@@ -600,11 +602,11 @@ pub const TurnHooks = struct {
         const cut = hooks_engine.limits.cutChars(raw, room);
         if (cut.was_cut) debug_trace.logf("hooks", "{s} context cut to {d} characters to fit the session limit", .{ event, room });
         const framed = frameContext(arena, event, null, cut.text) catch |err| {
-            debug_trace.logf("hooks", "dropped {s} context: {s}", .{ event, @errorName(err) });
+            debug_trace.logf("hooks", "dropped {s} context: {t}", .{ event, err });
             return;
         };
         self.runtime.?.setSessionContext(session_id, framed) catch |err| {
-            debug_trace.logf("hooks", "dropped {s} context: {s}", .{ event, @errorName(err) });
+            debug_trace.logf("hooks", "dropped {s} context: {t}", .{ event, err });
         };
     }
 
@@ -627,7 +629,7 @@ pub const TurnHooks = struct {
     /// gives the notice the person sees; a rewrite gives the prompt the model sees instead;
     /// added context becomes the turn's fx message after the prompt (`turnStartContext`).
     pub fn userPromptSubmit(self: *TurnHooks, arena: std.mem.Allocator, prompt: []const u8) PromptSubmitApplied {
-        if (comptime host_target.is_wasm) return .{};
+        if (comptime !file_hooks_included) return .{};
         if (!self.active()) return .{};
         if (!self.wants(.user_prompt_submit, null)) return .{};
 
@@ -635,7 +637,7 @@ pub const TurnHooks = struct {
             .{ .key = "prompt", .value = .{ .string = prompt } },
         };
         const outcome = (self.dispatch(arena, .user_prompt_submit, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped UserPromptSubmit hooks: {s}; the prompt goes on unchanged", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped UserPromptSubmit hooks: {t}; the prompt goes on unchanged", .{err});
             return .{};
         }) orelse return .{};
 
@@ -647,7 +649,7 @@ pub const TurnHooks = struct {
         var applied: PromptSubmitApplied = .{ .prompt = outcome.updated_input };
         if (outcome.additional_context) |text| {
             applied.context = frameContext(arena, "UserPromptSubmit", null, text) catch |err| blk: {
-                debug_trace.logf("hooks", "dropped UserPromptSubmit context: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped UserPromptSubmit context: {t}", .{err});
                 break :blk null;
             };
         }
@@ -657,7 +659,7 @@ pub const TurnHooks = struct {
     /// Runs the user's PreCompact hooks before one compaction. A deny skips it. The hook's
     /// context is not framed: it goes to the summary model as instructions only.
     pub fn preCompact(self: *TurnHooks, arena: std.mem.Allocator, trigger: []const u8) PreCompactApplied {
-        if (comptime host_target.is_wasm) return .{};
+        if (comptime !file_hooks_included) return .{};
         if (!self.active()) return .{};
         if (!self.wants(.pre_compact, trigger)) return .{};
 
@@ -666,7 +668,7 @@ pub const TurnHooks = struct {
             .{ .key = "custom_instructions", .value = .null_value },
         };
         const outcome = (self.dispatch(arena, .pre_compact, trigger, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PreCompact hooks: {s}; the compaction goes on unchanged", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PreCompact hooks: {t}; the compaction goes on unchanged", .{err});
             return .{};
         }) orelse return .{};
 
@@ -676,7 +678,7 @@ pub const TurnHooks = struct {
 
     /// Runs the user's PostCompact hooks after a compaction committed. The event only observes.
     pub fn postCompact(self: *TurnHooks, arena: std.mem.Allocator, trigger: []const u8, removed_turns: usize, summary_bytes: usize) void {
-        if (comptime host_target.is_wasm) return;
+        if (comptime !file_hooks_included) return;
         if (!self.active()) return;
         if (!self.wants(.post_compact, trigger)) return;
 
@@ -686,7 +688,7 @@ pub const TurnHooks = struct {
             .{ .key = "summary_bytes", .value = tokenValue(@as(u64, summary_bytes)) },
         };
         _ = self.dispatch(arena, .post_compact, trigger, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PostCompact hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PostCompact hooks: {t}", .{err});
             return;
         };
     }
@@ -694,11 +696,11 @@ pub const TurnHooks = struct {
     /// The notes queued for this turn's session, each already framed, joined; or null. Taking them
     /// empties the queue, so each note reaches exactly one turn.
     pub fn takeSessionNotes(self: *TurnHooks, arena: std.mem.Allocator) ?[]const u8 {
-        if (comptime host_target.is_wasm) return null;
+        if (comptime !file_hooks_included) return null;
         if (!self.active()) return null;
         const session_id = self.session_id orelse return null;
         return self.runtime.?.takeSessionNotes(arena, session_id) catch |err| {
-            debug_trace.logf("hooks", "dropped queued session notes: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped queued session notes: {t}", .{err});
             return null;
         };
     }
@@ -706,12 +708,12 @@ pub const TurnHooks = struct {
     /// Runs the user's Interrupt hooks once after the user stopped the turn.
     /// The event cannot change the turn, so only the hooks' notices are used.
     pub fn interrupt(self: *TurnHooks, arena: std.mem.Allocator) void {
-        if (comptime host_target.is_wasm) return;
+        if (comptime !file_hooks_included) return;
         if (!self.active()) return;
         if (!self.wants(.interrupt, null)) return;
 
         _ = self.dispatch(arena, .interrupt, null, &.{}) catch |err| {
-            debug_trace.logf("hooks", "dropped Interrupt hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped Interrupt hooks: {t}", .{err});
             return;
         };
     }
@@ -719,14 +721,14 @@ pub const TurnHooks = struct {
     /// Runs the user's StopFailure hooks once when the turn ends on a failed model request.
     /// The event cannot change the turn, so only the hooks' notices are used; the answer is dropped.
     pub fn stopFailure(self: *TurnHooks, arena: std.mem.Allocator, status: u16, detail: []const u8) void {
-        if (comptime host_target.is_wasm) return;
+        if (comptime !file_hooks_included) return;
         if (!self.active()) return;
         if (!self.wants(.stop_failure, null)) return;
 
         // A provider's error can quote the key it refused, whole or cut short,
-        // and a hook is a program fx does not own (R4.8).
+        // and a hook is a program fx does not own (RULES S3).
         const masked_detail = text_utils.maskSecretsCutShort(arena, detail) catch |err| {
-            debug_trace.logf("hooks", "dropped StopFailure hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped StopFailure hooks: {t}", .{err});
             return;
         };
         const fields = [_]hooks_engine.Field{
@@ -734,14 +736,14 @@ pub const TurnHooks = struct {
             .{ .key = "status", .value = .{ .integer = status } },
         };
         _ = self.dispatch(arena, .stop_failure, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped StopFailure hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped StopFailure hooks: {t}", .{err});
             return;
         };
     }
 
     /// Runs the user's PreModelRequest hooks before one of the turn's model requests.
     pub fn preModelRequest(self: *TurnHooks, arena: std.mem.Allocator, model: []const u8, message_count: usize) void {
-        if (comptime host_target.is_wasm) return;
+        if (comptime !file_hooks_included) return;
         if (!self.active()) return;
         if (!self.wants(.pre_model_request, null)) return;
 
@@ -750,7 +752,7 @@ pub const TurnHooks = struct {
             .{ .key = "message_count", .value = .{ .integer = @intCast(message_count) } },
         };
         _ = self.dispatch(arena, .pre_model_request, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PreModelRequest hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PreModelRequest hooks: {t}", .{err});
             return;
         };
     }
@@ -765,7 +767,7 @@ pub const TurnHooks = struct {
         input_tokens: ?u64,
         output_tokens: ?u64,
     ) void {
-        if (comptime host_target.is_wasm) return;
+        if (comptime !file_hooks_included) return;
         if (!self.active()) return;
         if (!self.wants(.post_model_request, null)) return;
 
@@ -776,7 +778,7 @@ pub const TurnHooks = struct {
             .{ .key = "output_tokens", .value = tokenValue(output_tokens) },
         };
         _ = self.dispatch(arena, .post_model_request, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PostModelRequest hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PostModelRequest hooks: {t}", .{err});
             return;
         };
     }
@@ -802,7 +804,7 @@ pub const TurnHooks = struct {
         prepared: *runtime_lifecycle.PreparedToolCall,
         subject: *?types.ToolCall,
     ) std.mem.Allocator.Error!PreToolUseApplied {
-        if (comptime host_target.is_wasm) return .{};
+        if (comptime !file_hooks_included) return .{};
         if (!self.active()) return .{};
         if (prepared.* != .ready) return .{};
 
@@ -838,7 +840,7 @@ pub const TurnHooks = struct {
         if (outcome.decision == .deny) {
             const notice = try denyNoticeFor(arena, &outcome, name);
             self.deps.pushHookNotice(.warning, notice) catch |err| {
-                debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
             };
             prepared.* = try runtime_lifecycle.makePreparedBlocked(
                 arena,
@@ -856,7 +858,7 @@ pub const TurnHooks = struct {
                 const who = outcome.decided_by orelse "?";
                 const notice = try arena.print("Hook {f} returned updated input that is not a JSON object; fx ignores it", .{text_utils.terminalSafe(who)});
                 self.deps.pushHookNotice(.warning, notice) catch |err| {
-                    debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+                    debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
                 };
             }
         }
@@ -918,7 +920,7 @@ fn withPermissionName(buffer: []hooks_engine.Field, count: usize, mcp: ?types.Mc
 
 /// The warning a PreToolUse deny shows on screen: the hook, the tool it stopped, and its reason
 /// when it gave one. The model gets the bare reason separately, unescaped. The hook's id, its reason,
-/// and the tool's name are outside text, so they are escaped here, where the person's text is built (R4.6).
+/// and the tool's name are outside text, so they are escaped here, where the person's text is built (RULES S8).
 fn denyNoticeText(arena: std.mem.Allocator, hook_id: []const u8, tool: []const u8, reason: ?[]const u8) std.mem.Allocator.Error![]u8 {
     if (reason) |text| {
         if (text.len > 0) return arena.print("Hook {f} blocked {f}: {f}", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
@@ -933,12 +935,12 @@ fn compactionStopNotice(arena: std.mem.Allocator, outcome: *const hooks_engine.O
     const reason = outcome.reason orelse "no reason given";
     if (decidedByChangedHook(outcome)) {
         return arena.print("Compaction stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-            debug_trace.logf("hooks", "stopped compaction notice shortened: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "stopped compaction notice shortened: {t}", .{err});
             break :blk "Compaction stopped: a hook changed since you trusted this folder.";
         };
     }
     return arena.print("A hook blocked this compaction: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-        debug_trace.logf("hooks", "blocked compaction notice shortened: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "blocked compaction notice shortened: {t}", .{err});
         break :blk "A hook blocked this compaction.";
     };
 }
@@ -959,13 +961,13 @@ fn promptBlockNotice(arena: std.mem.Allocator, outcome: *const hooks_engine.Outc
     if (outcome.decision == .deny and decidedByChangedHook(outcome)) {
         const reason = outcome.reason orelse "no reason given";
         return arena.print("Prompt stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-            debug_trace.logf("hooks", "stopped prompt notice shortened: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "stopped prompt notice shortened: {t}", .{err});
             break :blk "Prompt stopped: a hook changed since you trusted this folder.";
         };
     }
     const reason = if (outcome.decision == .deny) outcome.reason orelse "no reason given" else outcome.stop_reason orelse "no reason given";
     return arena.print("A hook blocked this prompt: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-        debug_trace.logf("hooks", "blocked prompt notice shortened: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "blocked prompt notice shortened: {t}", .{err});
         break :blk "A hook blocked this prompt.";
     };
 }
@@ -984,12 +986,12 @@ fn changeRefusal(arena: std.mem.Allocator, kind: ChangeKind, outcome: *const hoo
     const reason = outcome.reason orelse "no reason given";
     if (decidedByChangedHook(outcome)) {
         return arena.print("{s}: {f}", .{ kind.stoppedLabel(), text_utils.terminalSafe(reason) }) catch |err| blk: {
-            debug_trace.logf("hooks", "stopped change notice shortened: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "stopped change notice shortened: {t}", .{err});
             break :blk kind.fallbackStopped();
         };
     }
     return arena.print("A hook refused {s}: {f}", .{ kind.subject(), text_utils.terminalSafe(reason) }) catch |err| blk: {
-        debug_trace.logf("hooks", "refusal notice shortened: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "refusal notice shortened: {t}", .{err});
         break :blk kind.fallbackRefusal();
     };
 }
@@ -1015,8 +1017,9 @@ fn denyNoticeFor(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome,
 }
 
 /// The notice a PreToolUse hook's stop shows the person: the reason the hook gave, escaped as the
-/// other hook notices are (R4.6). The model's copy of the reason is a tool result, built elsewhere.
+/// other hook notices are (RULES S8). The model's copy of the reason is a tool result, built elsewhere.
 pub fn stopNoticeText(arena: std.mem.Allocator, reason: []const u8) std.mem.Allocator.Error![]u8 {
+    if (comptime !file_hooks_included) return arena.dupe(u8, "");
     return arena.print("A hook ended the turn: {f}", .{text_utils.terminalSafe(reason)});
 }
 
@@ -1024,7 +1027,7 @@ pub fn stopNoticeText(arena: std.mem.Allocator, reason: []const u8) std.mem.Allo
 pub const PermissionHint = permission_auto_classifier.HookPermission;
 
 /// What PreToolUse changed beyond the call itself.
-pub const PreToolUseApplied = struct { permission: PermissionHint = .none, stop_reason: ?[]const u8 = null };
+const PreToolUseApplied = struct { permission: PermissionHint = .none, stop_reason: ?[]const u8 = null };
 
 /// Puts the hook's input on the call. A toolbox run's subject executes the input,
 /// while the outer call keeps its `run` and takes the input as its arguments.
@@ -1115,11 +1118,11 @@ fn appendPostToolNote(
     text: []const u8,
 ) void {
     const framed = frameContext(arena, event, tool, text) catch |err| {
-        debug_trace.logf("hooks", "dropped {s} context for {s}: {s}", .{ event, tool, @errorName(err) });
+        debug_trace.logf("hooks", "dropped {s} context for {s}: {t}", .{ event, tool, err });
         return;
     };
     runtime_tool_batch.appendToolNotice(arena, batch, framed) catch |err| {
-        debug_trace.logf("hooks", "dropped {s} context for {s}: {s}", .{ event, tool, @errorName(err) });
+        debug_trace.logf("hooks", "dropped {s} context for {s}: {t}", .{ event, tool, err });
     };
 }
 
@@ -1136,7 +1139,7 @@ fn toolResponseValue(arena: std.mem.Allocator, output: []const u8) std.mem.Alloc
 /// prompt, a question, or a route-recovery choice. The caller does not wait; the runtime's
 /// `deinit` waits for the run.
 pub fn notification(lifecycle: runtime_lifecycle.LifecycleContext, notification_type: []const u8, message: []const u8) void {
-    if (comptime host_target.is_wasm) return;
+    if (comptime !file_hooks_included) return;
     const runtime = lifecycle.user_hooks orelse return;
     // A background event can arrive with no turn, so pick up an edited hook file first.
     runtime.refresh();
@@ -1188,7 +1191,7 @@ pub const InstructionFilterState = struct {
     /// InstructionsLoaded hook for either reason, there is no filter, so the gather does no stat or hook work.
     /// The context gather runs before a turn's first refresh, so this refreshes the hook files first.
     pub fn filter(self: *InstructionFilterState) ?context_contract.InstructionFilter {
-        if (comptime host_target.is_wasm) return null;
+        if (comptime !file_hooks_included) return null;
         const lifecycle = self.lifecycle orelse return null;
         const runtime = lifecycle.user_hooks orelse return null;
         runtime.refresh();
@@ -1228,14 +1231,14 @@ fn allowInstruction(context: *anyopaque, path: []const u8, reason: context_contr
         .fields = &fields,
     };
     const outcome = (runtime.dispatch(arena, event, lifecycle.trust_required, null) catch |err| {
-        debug_trace.logf("hooks", "dropped InstructionsLoaded hooks for {s}: {s}; the file loads", .{ path, @errorName(err) });
+        debug_trace.logf("hooks", "dropped InstructionsLoaded hooks for {s}: {t}; the file loads", .{ path, err });
         return true;
     }) orelse return true;
     for (outcome.notices) |notice| debug_trace.logf("hooks", "InstructionsLoaded notice: kind={s} bytes={d}", .{ @tagName(notice.kind), notice.text.len });
     const allow = outcome.decision != .deny;
     if (session_id) |id| {
         runtime.rememberInstructionDecision(id, path, stamp, allow) catch |err| {
-            debug_trace.logf("hooks", "InstructionsLoaded decision not remembered for {s}: {s}", .{ path, @errorName(err) });
+            debug_trace.logf("hooks", "InstructionsLoaded decision not remembered for {s}: {t}", .{ path, err });
         };
     }
     return allow;
@@ -1253,7 +1256,7 @@ pub fn configChange(
     old_value: ?[]const u8,
     new_value: []const u8,
 ) ChangeDecision {
-    if (comptime host_target.is_wasm) return .{};
+    if (comptime !file_hooks_included) return .{};
     const runtime = lifecycle.user_hooks orelse return .{};
     // A setting can change with no turn, so pick up an edited hook file first.
     runtime.refresh();
@@ -1278,7 +1281,7 @@ pub fn configChange(
 /// change, and the returned refusal says why; a null refusal lets the change go ahead. The
 /// notices of the hooks that ran come back with it.
 pub fn preModelSwitch(lifecycle: runtime_lifecycle.LifecycleContext, arena: std.mem.Allocator, old_model: []const u8, new_model: []const u8) ChangeDecision {
-    if (comptime host_target.is_wasm) return .{};
+    if (comptime !file_hooks_included) return .{};
     const runtime = lifecycle.user_hooks orelse return .{};
     // A model can change with no turn, so pick up an edited hook file first.
     runtime.refresh();
@@ -1338,7 +1341,7 @@ const ChangeKind = enum {
     }
 };
 
-/// The one decision for a ConfigChange or PreModelSwitch event (R1.8). It runs the hooks that listen for `event`
+/// The one decision for a ConfigChange or PreModelSwitch event (RULES A4). It runs the hooks that listen for `event`
 /// with `cancel` (null when nothing can cancel it), and returns the refusal (null when no hook refused) and the
 /// notices. The synchronous callers and the HookGate thread both call it, so they decide alike. A dispatch error
 /// lets the change go ahead.
@@ -1353,7 +1356,7 @@ fn decideChange(
     if (kind == .observed) return observeEvent(runtime, arena, event, trust_required, cancel);
     const label = event.name.fileName();
     const outcome = (runtime.dispatch(arena, event, trust_required, cancel) catch |err| {
-        debug_trace.logf("hooks", "dropped {s} hooks: {s}; the change goes ahead", .{ label, @errorName(err) });
+        debug_trace.logf("hooks", "dropped {s} hooks: {t}; the change goes ahead", .{ label, err });
         return .{};
     }) orelse return .{};
     for (outcome.notices) |notice| debug_trace.logf("hooks", "{s} notice: kind={s} bytes={d}", .{ label, @tagName(notice.kind), notice.text.len });
@@ -1367,11 +1370,11 @@ fn decideChange(
 /// wait for its answer. It picks up an edited hook file first, as the synchronous paths do. False means no such hook
 /// runs: the change applies at once.
 fn wouldRunFor(lifecycle: runtime_lifecycle.LifecycleContext, name: hooks_engine.EventName, match_value: ?[]const u8) bool {
-    if (comptime host_target.is_wasm) return false;
+    if (comptime !file_hooks_included) return false;
     const runtime = lifecycle.user_hooks orelse return false;
     runtime.refresh();
     return runtime.hasTrustedMatch(name, match_value) catch |err| blk: {
-        debug_trace.logf("hooks", "could not check for a {s} hook: {s}; the change waits for its answer", .{ name.fileName(), @errorName(err) });
+        debug_trace.logf("hooks", "could not check for a {s} hook: {t}; the change waits for its answer", .{ name.fileName(), err });
         break :blk true;
     };
 }
@@ -1387,7 +1390,7 @@ pub fn beginConfigChange(
     old_value: []const u8,
     new_value: []const u8,
 ) !bool {
-    if (comptime host_target.is_wasm) return false;
+    if (comptime !file_hooks_included) return false;
     if (!wouldRunFor(lifecycle, .config_change, source)) return false;
     const runtime = lifecycle.user_hooks orelse return false;
     const fields = [_]hooks_engine.Field{
@@ -1441,11 +1444,11 @@ fn dupeOptional(arena: std.mem.Allocator, text: ?[]const u8) std.mem.Allocator.E
     return try arena.dupe(u8, value);
 }
 
-/// Runs one ConfigChange or PreModelSwitch decision on a thread, so the UI thread never waits for a hook (R2.1).
+/// Runs one ConfigChange or PreModelSwitch decision on a thread, so the UI thread never waits for a hook (RULES H3).
 /// The hook adapter owns it. `start` copies the event into the gate's own arena, so the caller may reuse its buffers.
-/// `requestCancel` sets the flag the hooks poll (R2.4). `take` returns the result once the task has finished, and
+/// `requestCancel` sets the flag the hooks poll (RULES D6). `take` returns the result once the task has finished, and
 /// never waits for it. A gate cancelled while its task still runs stays open until the task ends, and the next
-/// `take` frees it. `deinit` cancels and awaits a gate that is still open, for exit (R3.9).
+/// `take` frees it. `deinit` cancels and awaits a gate that is still open, for exit (RULES D7).
 pub const HookGate = struct {
     alloc: std.mem.Allocator,
     current: ?*Job = null,
@@ -1504,6 +1507,7 @@ pub const HookGate = struct {
     /// The finished gate's result, or null while its task still runs or no gate is open. It awaits the task only
     /// once the task has finished, so this never waits on a hook.
     pub fn take(self: *HookGate) ?Result {
+        if (comptime !file_hooks_included) return null;
         const job = self.current orelse return null;
         if (!job.done.load(.acquire)) return null;
         if (job.future) |*future| {
@@ -1533,6 +1537,7 @@ pub const HookGate = struct {
     /// does not wait. Returns false, and sets nothing, when no gate is open or its decision has already finished: the
     /// decision then keeps its meaning, and the key does what it does otherwise.
     pub fn requestCancel(self: *HookGate) bool {
+        if (comptime !file_hooks_included) return false;
         const job = self.current orelse return false;
         if (job.done.load(.acquire)) return false;
         job.cancel.store(true, .seq_cst);
@@ -1542,17 +1547,17 @@ pub const HookGate = struct {
     /// Whether Esc can still stop the open gate: it is open and its decision has not finished. It agrees with
     /// `requestCancel`, so a finished gate is not active work while it waits for `take`.
     pub fn cancelable(self: *const HookGate) bool {
+        if (comptime !file_hooks_included) return false;
         const job = self.current orelse return false;
         return !job.done.load(.acquire);
     }
 
-    /// Whether a gate is open: started, and not yet taken.
-    fn isOpen(self: *const HookGate) bool {
-        return self.current != null;
-    }
-
     /// Cancels and awaits an open gate, then frees it. The hooks stop within one poll, so exit does not wait on them.
     pub fn deinit(self: *HookGate) void {
+        if (comptime !file_hooks_included) {
+            self.current = null;
+            return;
+        }
         const job = self.current orelse return;
         job.cancel.store(true, .seq_cst);
         if (job.future) |*future| future.await(io_mod.getIo());
@@ -1566,7 +1571,7 @@ pub const HookGate = struct {
 /// queued for the session's next turn, because the event cannot change the turn it follows. Returns the notices of
 /// the hooks that ran. The UI path starts the same check on the hook gate instead (`beginPostModelSwitch`).
 pub fn postModelSwitch(lifecycle: runtime_lifecycle.LifecycleContext, arena: std.mem.Allocator, old_model: []const u8, new_model: []const u8) []const deps_mod.HookNotice {
-    if (comptime host_target.is_wasm) return &.{};
+    if (comptime !file_hooks_included) return &.{};
     const runtime = lifecycle.user_hooks orelse return &.{};
     // A model can change with no turn, so pick up an edited hook file first.
     runtime.refresh();
@@ -1591,14 +1596,14 @@ fn observeEvent(
 ) ChangeDecision {
     const label = event.name.fileName();
     const outcome = (runtime.dispatch(arena, event, trust_required, cancel) catch |err| {
-        debug_trace.logf("hooks", "dropped {s} hooks: {s}", .{ label, @errorName(err) });
+        debug_trace.logf("hooks", "dropped {s} hooks: {t}", .{ label, err });
         return .{};
     }) orelse return .{};
     for (outcome.notices) |notice| debug_trace.logf("hooks", "{s} notice: kind={s} bytes={d}", .{ label, @tagName(notice.kind), notice.text.len });
     const notices = decidedNotices(arena, outcome.notices);
     const text = outcome.additional_context orelse return .{ .notices = notices };
     const framed = frameContext(arena, label, null, text) catch |err| {
-        debug_trace.logf("hooks", "dropped {s} context: {s}", .{ label, @errorName(err) });
+        debug_trace.logf("hooks", "dropped {s} context: {t}", .{ label, err });
         return .{ .notices = notices };
     };
     return .{ .notices = notices, .context = framed };
@@ -1607,13 +1612,13 @@ fn observeEvent(
 /// Queues the framed context of an observe-only event for the session's next turn. A context with no session id, or
 /// one the runtime cannot keep, is traced. Its notices show either way.
 pub fn queueObservedContext(runtime: *runtime_lifecycle.UserHooksRuntime, session_id: ?[]const u8, framed: []const u8) void {
-    if (comptime host_target.is_wasm) return;
+    if (comptime !file_hooks_included) return;
     const id = session_id orelse {
         debug_trace.logf("hooks", "dropped PostModelSwitch context: the scope has no session id", .{});
         return;
     };
     runtime.queueSessionNote(id, framed) catch |err| {
-        debug_trace.logf("hooks", "dropped PostModelSwitch context: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "dropped PostModelSwitch context: {t}", .{err});
     };
 }
 
@@ -1621,7 +1626,7 @@ pub fn queueObservedContext(runtime: *runtime_lifecycle.UserHooksRuntime, sessio
 /// when none would: the caller applies the change now. The gate copies the event, so the caller's strings may go away
 /// once this returns. Errors when the gate cannot start.
 pub fn beginPreModelSwitch(gate: *HookGate, lifecycle: runtime_lifecycle.LifecycleContext, old_model: []const u8, new_model: []const u8) !bool {
-    if (comptime host_target.is_wasm) return false;
+    if (comptime !file_hooks_included) return false;
     if (!wouldRunFor(lifecycle, .pre_model_switch, null)) return false;
     const runtime = lifecycle.user_hooks orelse return false;
     const fields = modelSwitchFields(old_model, new_model);
@@ -1633,7 +1638,7 @@ pub fn beginPreModelSwitch(gate: *HookGate, lifecycle: runtime_lifecycle.Lifecyc
 /// for it. The check is observe-only: its notices and context come back with the result. Returns false when no hook
 /// would run. The gate copies the event, as `beginPreModelSwitch` describes.
 pub fn beginPostModelSwitch(gate: *HookGate, lifecycle: runtime_lifecycle.LifecycleContext, old_model: []const u8, new_model: []const u8) !bool {
-    if (comptime host_target.is_wasm) return false;
+    if (comptime !file_hooks_included) return false;
     if (!wouldRunFor(lifecycle, .post_model_switch, null)) return false;
     const runtime = lifecycle.user_hooks orelse return false;
     const fields = modelSwitchFields(old_model, new_model);
@@ -1644,6 +1649,7 @@ pub fn beginPostModelSwitch(gate: *HookGate, lifecycle: runtime_lifecycle.Lifecy
 /// The note the model reads when a PermissionDenied hook allowed one retry of
 /// `call`, which it names as the call's hooks name it (`hookToolOf`).
 pub fn deniedRetryNote(arena: std.mem.Allocator, call: types.ToolCall) ![]u8 {
+    if (comptime !file_hooks_included) return arena.dupe(u8, "");
     return frameContext(arena, "PermissionDenied", hookToolOf(call).name, "A user hook allows one retry of this denied call. Try it again only if a change makes it safe.");
 }
 
@@ -1705,20 +1711,20 @@ fn decidedNotices(arena: std.mem.Allocator, notices: []const hooks_engine.answer
     var out: std.ArrayList(deps_mod.HookNotice) = .empty;
     for (notices) |notice| {
         const text = noticeText(arena, notice) catch |err| {
-            debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
             continue;
         };
         out.append(arena, .{ .tone = hookNoticeTone(notice.kind), .text = text }) catch |err| {
-            debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
         };
     }
     return out.toOwnedSlice(arena) catch |err| {
-        debug_trace.logf("hooks", "dropped hook notices: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "dropped hook notices: {t}", .{err});
         return &.{};
     };
 }
 
-/// The text a person reads for a hook notice. Hook text is escaped here, where the notice is built (R4.6),
+/// The text a person reads for a hook notice. Hook text is escaped here, where the notice is built (RULES S8),
 /// so every consumer (the screen, `fx ask`, ACP) gets safe text and must not escape it again.
 /// Allocated with `arena`.
 fn noticeText(arena: std.mem.Allocator, notice: hooks_engine.answer.Notice) std.mem.Allocator.Error![]u8 {
@@ -1767,7 +1773,7 @@ const HeldNotices = struct {
     }
 };
 
-/// The notices for `held`, worded for `hint`. Paths are outside text, so they are escaped here (R4.6). Allocated with
+/// The notices for `held`, worded for `hint`. Paths are outside text, so they are escaped here (RULES S8). Allocated with
 /// `arena`.
 fn heldNotices(arena: std.mem.Allocator, held: hooks_host.Held, hint: TrustHint, folder: []const u8) std.mem.Allocator.Error!HeldNotices {
     var notices: HeldNotices = .{};
@@ -3410,7 +3416,7 @@ test "a StopFailure hook gets the provider's error with every key masked, and no
     );
 
     // The mask's own allocation fails: the hook gets nothing rather than the
-    // unmasked text, though later allocations would succeed (R4.8).
+    // unmasked text, though later allocations would succeed (RULES S3).
     try fixture.tmp.dir.deleteFile(io_mod.getIo(), "workspace/stop-failure.json");
     var one_shot = testing_allocator.OneShotFailure{ .child = arena, .fail_index = 0 };
     turn.stopFailure(one_shot.allocator(), 403, detail);
@@ -3547,7 +3553,7 @@ test "a Notification hook runs in the background with its type" {
         .trust_required = false,
     };
     notification(lifecycle, "permission_prompt", "fx needs your permission to continue");
-    // The run is in the background. deinit cancels a background run at exit (R2.5), so wait for it first.
+    // The run is in the background. deinit cancels a background run at exit (RULES P2), so wait for it first.
     runtime.waitDetached();
     runtime.deinit();
     runtime_live = false;
@@ -4063,7 +4069,7 @@ test "a PreModelSwitch hook refuses a model change" {
     try std.testing.expectEqualStrings("A hook refused the model change: pinned", notice);
 }
 
-/// Gate tests wait for a decision or a pid with a deadline, and never sleep (R7.3).
+/// Gate tests wait for a decision or a pid with a deadline, and never sleep (RULES V6).
 const gate_wait_ms = 5000;
 
 /// Waits for the gate's check to finish, then takes its decision. A gate that never finishes fails the test.
@@ -4279,14 +4285,14 @@ test "a second gate is refused while one is open, and the first one still finish
     const fields = [_]hooks_engine.Field{.{ .key = "source", .value = .{ .string = "settings" } }};
 
     try gate.start(&runtime, .setting, settingEvent(&fixture, "settings", &fields), false);
-    try std.testing.expect(gate.isOpen());
+    try std.testing.expect(gate.current != null);
     try std.testing.expectError(error.HookGateBusy, gate.start(&runtime, .model, settingEvent(&fixture, "settings", &fields), false));
 
     try std.testing.expect(gate.requestCancel());
     var result = try waitForGate(&gate);
     defer result.deinit();
     try std.testing.expectEqual(HookGate.Outcome.cancelled, result.outcome);
-    try std.testing.expect(!gate.isOpen());
+    try std.testing.expect(gate.current == null);
 }
 
 test "wouldRunFor is true only for an enabled, trusted hook that listens for the event" {
@@ -4340,7 +4346,7 @@ test "a PostModelSwitch hook's context is queued for the session's next turn onl
     try std.testing.expect(turn.takeSessionNotes(arena) == null);
 }
 
-test "FXC-2296: toolCallsJson allocation sweep returns OutOfMemory and never WriteFailed" {
+test "toolCallsJson allocation sweep returns OutOfMemory and never WriteFailed" {
     const calls = [_]types.ToolCall{
         .{ .id = "c1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" },
         .{ .id = "c2", .name = "edit_file", .arguments_json = "{not json" },
@@ -4359,7 +4365,7 @@ test "FXC-2296: toolCallsJson allocation sweep returns OutOfMemory and never Wri
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Sweep.run, .{&calls});
 }
 
-test "FXC-2296: toolResponseValue returns OutOfMemory on parse OOM and string fallback on invalid JSON" {
+test "toolResponseValue returns OutOfMemory on parse OOM and string fallback on invalid JSON" {
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     const result = toolResponseValue(failing.allocator(), "{\"ok\":true}");
     try std.testing.expectError(error.OutOfMemory, result);
@@ -4371,4 +4377,60 @@ test "FXC-2296: toolResponseValue returns OutOfMemory on parse OOM and string fa
         .string => |s| try std.testing.expectEqualStrings("plain text", s),
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "a turn reads hook and trust files with the caller's policy and a deny hook still denies" {
+    const probe = @import("../../shared/dataless_policy_probe.zig");
+    if (!probe.is_macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try writeHookFile(alloc, &fixture, deny_file);
+    const trust_path = try profile_paths.rootPath(alloc, fixture.home, &.{"hooks-trust.json"});
+    defer alloc.free(trust_path);
+    try io_mod.writeFileAtomic(alloc, trust_path, "{\"version\":1}\n");
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), trust_path, std.Io.File.Permissions.fromMode(0o600), .{});
+
+    const old = probe.threadPolicy();
+    defer _ = probe.setThreadPolicy(old);
+    _ = probe.setThreadPolicy(2);
+    const Watch = struct {
+        var hooks_seen = false;
+        var trust_seen = false;
+        var bad = false;
+        fn check(path: []const u8) std.Io.Dir.StatFileError!void {
+            if (std.mem.endsWith(u8, path, "/hooks.json")) {
+                hooks_seen = true;
+                if (probe.threadPolicy() != 2) bad = true;
+            }
+            if (std.mem.endsWith(u8, path, "/hooks-trust.json")) {
+                trust_seen = true;
+                if (probe.threadPolicy() != 2) bad = true;
+            }
+        }
+    };
+    io_mod.stat_check_for_test = &Watch.check;
+    defer io_mod.stat_check_for_test = null;
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps = testDeps();
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+    var call = readyCall();
+    var subject: ?types.ToolCall = null;
+    _ = try turn.preToolUse(arena, &call, &subject);
+    io_mod.stat_check_for_test = null;
+    try std.testing.expect(Watch.hooks_seen and Watch.trust_seen and !Watch.bad);
+    switch (call) {
+        .blocked => {},
+        else => return error.ExpectedBlocked,
+    }
+    try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
+    try std.testing.expect(std.mem.endsWith(u8, capture.hook_texts[0], "blocked shell: no rm"));
 }

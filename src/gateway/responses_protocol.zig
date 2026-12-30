@@ -3,6 +3,7 @@ const testing_allocator = @import("../core/shared/testing_allocator.zig");
 const stream_provider = @import("../core/agent/stream_provider.zig");
 const model_tool_schema = @import("../core/tooling/model_tool_schema.zig");
 const types = @import("../core/shared/types.zig");
+const error_codes = @import("error_codes.zig");
 const image_attachments = @import("../core/images/image_attachments.zig");
 const tool_call_ids = @import("tool_call_ids.zig");
 const json_depth = @import("../core/shared/json_depth.zig");
@@ -43,7 +44,7 @@ pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay
     return .{ .source = source.source, .parts_json = try out.toOwnedSlice() };
 }
 
-pub const ReplayLimits = struct {
+const ReplayLimits = struct {
     tool_calls: usize,
     tool_identity_bytes: usize,
     tool_arguments_bytes: usize,
@@ -614,19 +615,14 @@ fn writeInputImage(
     image: image_attachments.VerifiedSnapshot,
     budget: image_attachments.CaptureBudget,
 ) !void {
-    try budget.check();
-    try writer.writeAll("{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":\"data:");
-    try writer.writeAll(image.media_type);
-    try writer.writeAll(";base64,");
-    var offset: usize = 0;
-    while (offset < image.bytes.len) {
-        try budget.check();
-        const end = @min(offset + 3 * 1024, image.bytes.len);
-        try std.base64.Base64Encoder.init(std.base64.standard_alphabet_chars, '=').encodeWriter(writer, image.bytes[offset..end]);
-        offset = end;
-    }
-    try writer.writeAll("\"}");
-    try budget.check();
+    return image_attachments.writeVerifiedImageJsonWithBudget(
+        writer,
+        image,
+        budget,
+        "{\"type\":\"input_image\",\"detail\":\"auto\",\"image_url\":\"data:",
+        ";base64,",
+        "\"}",
+    );
 }
 
 fn writeComma(writer: *std.Io.Writer, first: *bool) !void {
@@ -890,8 +886,13 @@ pub const Reducer = struct {
     requested_model: []const u8 = "",
     /// The secrets the request sent, borrowed until deinit. The failure
     /// detail masks each before its cut, so a cut that splits one shows none
-    /// of its bytes (RULES.md R4.8).
+    /// of its bytes (RULES.md S3).
     secrets: []const []const u8 = &.{},
+    /// Keep completed reasoning items that carry plaintext `reasoning_text`
+    /// content without `encrypted_content`, as DeepSeek and OpenResponses
+    /// servers emit. Summary-only items stay omitted so stateless OpenAI
+    /// requests never echo back an unencrypted summary.
+    retain_reasoning_text: bool = false,
     provider_failure_detail: ?[]u8 = null,
     provider_failure_cause: ?types.ProviderFailureCause = null,
     /// An error event or a failed response said why the request failed.
@@ -1165,7 +1166,8 @@ pub const Reducer = struct {
         };
         const encrypted = fields.get("encrypted_content") orelse .null;
         if (encrypted != .null and encrypted != .string) return error.InvalidEvent;
-        const json = if (evidence == .completed and encrypted == .string)
+        const plaintext = self.retain_reasoning_text and encrypted == .null and try has_reasoning_text(fields);
+        const json = if (evidence == .completed and (encrypted == .string or plaintext))
             try std.json.Stringify.valueAlloc(alloc, std.json.Value{ .object = fields }, .{})
         else
             null;
@@ -1193,6 +1195,20 @@ pub const Reducer = struct {
             try self.reasoning_items.insert(alloc, low, .{ .output_index = output_index, .id_hash = id_hash, .json = json });
         }
         self.reasoning_bytes = total;
+    }
+
+    fn has_reasoning_text(fields: std.json.ObjectMap) error{InvalidEvent}!bool {
+        const content = fields.get("content") orelse return false;
+        if (content == .null) return false;
+        if (content != .array) return error.InvalidEvent;
+        for (content.array.items) |part| {
+            if (part != .object) continue;
+            const kind = stringField(part.object, "type") orelse continue;
+            if (!std.mem.eql(u8, kind, "reasoning_text")) continue;
+            const text = stringField(part.object, "text") orelse continue;
+            if (text.len > 0) return true;
+        }
+        return false;
     }
 
     fn reconcile_message(self: *Reducer, alloc: std.mem.Allocator, output_index: i64, id_hash: ?[TextDigest.digest_length]u8, phase: ?AssistantMessagePhase, limits: StreamLimits) !*MessageItem {
@@ -1223,10 +1239,12 @@ pub const Reducer = struct {
         return &self.message_items.items[low];
     }
 
-    /// The AI Gateway's SSE classifier differs on purpose: `client.zig` `ErrorEventClass`.
+    /// The AI Gateway's SSE classifier differs on purpose for an error with no
+    /// code: `client.zig` `ErrorEventClass` resends it, and this ends it.
     fn accept_failure(self: *Reducer, alloc: std.mem.Allocator, fields: std.json.ObjectMap) !void {
         self.failure_explained = true;
-        const code = stringField(fields, "code") orelse "provider_error";
+        const named_code = stringField(fields, "code");
+        const code = named_code orelse "provider_error";
         const message = stringField(fields, "message") orelse "Provider response failed";
         // Decoded text, which can quote the key, so each copy here is wiped.
         const masked_code = try chat_completions_protocol.maskedForCut(alloc, code, self.secrets);
@@ -1238,12 +1256,7 @@ pub const Reducer = struct {
         var cut_buf: [types.provider_failure_detail_max_bytes]u8 = undefined;
         defer std.crypto.secureZero(u8, &cut_buf);
         self.provider_failure_detail = try alloc.dupe(u8, text_utils.cutOutsideLinks(&cut_buf, text));
-        self.provider_failure_cause = if (std.mem.eql(u8, code, "server_error"))
-            null
-        else if (std.mem.eql(u8, code, "rate_limit_exceeded"))
-            .rate_limited
-        else
-            .non_retryable;
+        self.provider_failure_cause = failureCause(named_code);
     }
 
     fn accept_text(
@@ -1899,6 +1912,79 @@ test "Responses reasoning replay rejects conflicting final evidence and invalid 
     }
 }
 
+test "Responses reasoning replay keeps plaintext reasoning_text only when enabled" {
+    const plain = "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"step one\"}]}";
+    const plain_null_enc = "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"encrypted_content\":null,\"content\":[{\"type\":\"reasoning_text\",\"text\":\"step one\"}]}";
+    for ([_]bool{ false, true }) |retain| {
+        for ([_][]const u8{ plain, plain_null_enc }) |item| {
+            errdefer std.debug.print("failed case: retain={} item={s}\n", .{ retain, item });
+            var stream = ToolRecordTest.init(std.testing.allocator);
+            defer stream.deinit();
+            stream.reducer.retain_reasoning_text = retain;
+            // `output_item.added` only establishes identity, even if it carries content.
+            try stream.apply("{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"rs_1\",\"type\":\"reasoning\",\"content\":[{\"type\":\"reasoning_text\",\"text\":\"partial\"}]}}");
+            const done = try stream.alloc.print("{{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{s}}}", .{item});
+            defer stream.alloc.free(done);
+            const completed = try stream.alloc.print("{{\"type\":\"response.completed\",\"response\":{{\"status\":\"completed\",\"output\":[{s}]}}}}", .{item});
+            defer stream.alloc.free(completed);
+            try stream.apply(done);
+            try stream.apply(completed);
+            const completion = try stream.finish();
+            defer stream.freeCompletion(completion);
+            if (retain) {
+                const expected = try stream.alloc.print("[{s}]", .{item});
+                defer stream.alloc.free(expected);
+                try std.testing.expectEqualStrings(expected, completion.provider_state_json orelse "");
+            } else {
+                try std.testing.expectEqual(@as(?[]const u8, null), completion.provider_state_json);
+            }
+        }
+    }
+
+    // Empty content, summary-only, and non-reasoning_text parts stay omitted,
+    // and terminal completion can enrich an earlier empty `output_item.done`.
+    for ([_][]const u8{
+        "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[]}",
+        "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"brief\"}]}",
+        "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"content\":null}",
+        "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"content\":[]}",
+        "{\"id\":\"rs_1\",\"type\":\"reasoning\",\"content\":[{\"type\":\"reasoning_text\",\"text\":\"\"}]}",
+    }) |empty_item| {
+        errdefer std.debug.print("failed empty case: {s}\n", .{empty_item});
+        var omitted = ToolRecordTest.init(std.testing.allocator);
+        defer omitted.deinit();
+        omitted.reducer.retain_reasoning_text = true;
+        const done = try omitted.alloc.print("{{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{s}}}", .{empty_item});
+        defer omitted.alloc.free(done);
+        try omitted.apply(done);
+        try omitted.apply(ToolRecordTest.terminal);
+        const omitted_completion = try omitted.finish();
+        defer omitted.freeCompletion(omitted_completion);
+        try std.testing.expectEqual(@as(?[]const u8, null), omitted_completion.provider_state_json);
+
+        var enriched = ToolRecordTest.init(std.testing.allocator);
+        defer enriched.deinit();
+        enriched.reducer.retain_reasoning_text = true;
+        try enriched.apply(done);
+        try enriched.apply("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[" ++ plain ++ "]}}");
+        const enriched_completion = try enriched.finish();
+        defer enriched.freeCompletion(enriched_completion);
+        try std.testing.expectEqualStrings("[" ++ plain ++ "]", enriched_completion.provider_state_json orelse "");
+    }
+
+    // Conflicting plaintext reasoning fails, and non-array content is rejected.
+    var conflict = ToolRecordTest.init(std.testing.allocator);
+    defer conflict.deinit();
+    conflict.reducer.retain_reasoning_text = true;
+    try conflict.apply("{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":" ++ plain ++ "}");
+    try std.testing.expectError(error.ResponsesReasoningConflict, conflict.apply("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"id\":\"rs_1\",\"type\":\"reasoning\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\"other\"}]}]}}"));
+
+    var invalid = ToolRecordTest.init(std.testing.allocator);
+    defer invalid.deinit();
+    invalid.reducer.retain_reasoning_text = true;
+    try std.testing.expectError(error.InvalidEvent, invalid.apply("{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"output\":[{\"type\":\"reasoning\",\"content\":42}]}}"));
+}
+
 test "Responses reasoning replay counts unique bytes and phase at the exact bound" {
     const event = "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}}";
     const state = "[{\"type\":\"reasoning\",\"encrypted_content\":\"opaque\"}]";
@@ -2068,10 +2154,21 @@ test "Responses incomplete and cancelled endings without a reason are unexplaine
     try std.testing.expectEqual(@as(?types.ProviderFailureCause, null), completion.provider_failure_cause);
 }
 
+/// The cause of a failed response with `code`: null, which resends, for a
+/// failure on the provider's side; `rate_limited` for a rate limit; and
+/// `non_retryable` for any other code, an unknown one, or no code at all.
+fn failureCause(code: ?[]const u8) ?types.ProviderFailureCause {
+    const kind = error_codes.kindOf(code orelse return .non_retryable) orelse return .non_retryable;
+    if (kind == .rate_limited) return .rate_limited;
+    return if (kind.resendable()) null else .non_retryable;
+}
+
 test "Responses terminal failure classification is conservative and diagnostics are bounded" {
     const cases = .{
         .{ "server_error", false },
+        .{ "overloaded_error", false },
         .{ "rate_limit_exceeded", false },
+        .{ "rate_limit_error", false },
         .{ "invalid_prompt", true },
         .{ "unknown_code", true },
     };
@@ -2088,7 +2185,7 @@ test "Responses terminal failure classification is conservative and diagnostics 
         const completion = try stream.finish();
         defer stream.freeCompletion(completion);
         try std.testing.expectEqual(case[1], completion.provider_failure_cause == .non_retryable);
-        if (std.mem.eql(u8, case[0], "rate_limit_exceeded")) {
+        if (std.mem.startsWith(u8, case[0], "rate_limit")) {
             try std.testing.expectEqual(@as(?types.ProviderFailureCause, .rate_limited), completion.provider_failure_cause);
         }
         try std.testing.expect(completion.provider_failure_detail.?.len <= types.provider_failure_detail_max_bytes);
@@ -2864,9 +2961,6 @@ test "Responses tools serialize typed static and dynamic functions once" {
         fn readsOnly(_: @import("../core/tooling/tool_dispatch.zig").ToolInput) bool {
             return true;
         }
-        fn irreversible(_: @import("../core/tooling/tool_dispatch.zig").ToolInput) bool {
-            return false;
-        }
     };
     const registered = [_]Tool{.{
         .name = "read_file",
@@ -2882,7 +2976,6 @@ test "Responses tools serialize typed static and dynamic functions once" {
         .decode = Static.decode,
         .call = Static.call,
         .reads_only_fn = Static.readsOnly,
-        .irreversible_fn = Static.irreversible,
     }};
     var dynamic_schema = try std.json.parseFromSlice(
         std.json.Value,

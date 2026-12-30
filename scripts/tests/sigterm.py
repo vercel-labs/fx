@@ -4,8 +4,8 @@ A test run started with SIGTERM ignored, as `trap '' TERM` starts one, starts
 each child with it ignored. Neither a shell nor `scripts/child_process.py`
 undoes that: both keep a signal that was ignored at their start ignored. A
 child that a test stops with SIGTERM then runs on until the SIGKILL after
-`child_process.STOP_GRACE_SECONDS`, or for good where no SIGKILL comes
-(FXC-4211, FXC-4267). Each test that stops a child gives it the default
+`child_process.STOP_GRACE_SECONDS`, or for good where no SIGKILL comes.
+Each test that stops a child gives it the default
 action, which a run from a terminal has, so it holds however its run was
 started."""
 

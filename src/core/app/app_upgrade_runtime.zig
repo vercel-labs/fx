@@ -14,7 +14,7 @@ const core_input_runtime = @import("../input/runtime.zig");
 const ui_input_runtime = @import("../../ui/input/runtime.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 
-pub const ApplyOutcome = enum {
+const ApplyOutcome = enum {
     not_ready,
     unavailable,
     relaunch_requested,
@@ -29,7 +29,7 @@ const CurrentExecutablePathFn = *const fn (
     []u8,
 ) upgrade_helpers.ExecutablePathError![]const u8;
 
-pub const Deps = struct {
+const Deps = struct {
     ctx: ?*anyopaque = null,
     current_executable_path: CurrentExecutablePathFn = currentExecutablePathDefault,
 };
@@ -50,7 +50,7 @@ const restart_when_idle_notice = "fx restarts for the update when idle; Ctrl+G c
 
 /// Quiet time after the last key press before an idle automatic update restart
 /// starts (`collectUpgradeFacts`).
-pub const idle_restart_quiet_ms: i64 = 2000;
+const idle_restart_quiet_ms: i64 = 2000;
 const idle_quiet_env_name = "FX_TEST_UPGRADE_IDLE_QUIET_MS";
 
 fn idleRestartQuietMs() i64 {
@@ -169,6 +169,15 @@ pub fn Runtime(comptime App: type) type {
             requestFooterRender(app);
         }
 
+        /// True once the restart let the held turns go: fx exits for the
+        /// relaunch as soon as none runs, and a held turn returns only to go
+        /// on after it. A handoff that fails then cancels the restart
+        /// (`handOffForIdleRestart`).
+        pub fn restartReleasing(app: *const App) bool {
+            if (comptime !supportsYield(App)) return false;
+            return app.upgrader.restart == .releasing;
+        }
+
         /// A prompt sent while the restart waits goes out at once, so a
         /// pending restart never holds it: fx restarts at the next idle moment
         /// (`finishWaitingRestart`) with the relaunch and handoffs Ctrl+G
@@ -228,7 +237,7 @@ pub fn Runtime(comptime App: type) type {
                 if (app.terminal_input_runtime.hasPendingTerminalInput()) return true;
             }
             const state = app.terminal.peekInput() catch |err| {
-                debug_trace.logf("upgrade", "event=restart_input_poll_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("upgrade", "event=restart_input_poll_failed err={t}", .{err});
                 return false;
             };
             // A hung-up terminal waits too: the input loop then sees the
@@ -338,7 +347,7 @@ pub fn Runtime(comptime App: type) type {
             const agent = agents.screenAgentOf(app);
             app.prepareResumeHandoffForUpgrade(agent) catch |err| {
                 app.upgrader.cancelRestart();
-                debug_trace.logf("upgrade", "event=restart_cancelled reason=handoff_unavailable err={s}", .{@errorName(err)});
+                debug_trace.logf("upgrade", "event=restart_cancelled reason=handoff_unavailable err={t}", .{err});
                 const notice = app.alloc.print(
                     "restart for the update cancelled because this conversation is not safely resumable: {s}; press Ctrl+G to try again",
                     .{@errorName(err)},
@@ -346,7 +355,7 @@ pub fn Runtime(comptime App: type) type {
                 defer app.alloc.free(notice);
                 // The notice only explains the cancel; the restart is already off.
                 writeUpgradeNotice(app, .@"error", notice) catch |notice_err| {
-                    debug_trace.logf("upgrade", "event=notice_unavailable err={s}", .{@errorName(notice_err)});
+                    debug_trace.logf("upgrade", "event=notice_unavailable err={t}", .{notice_err});
                 };
                 return false;
             };
@@ -627,9 +636,6 @@ pub fn Runtime(comptime App: type) type {
             {
                 if (app.auth.apiKeyEntryActive()) return "update is unavailable during API key entry";
             }
-            if (comptime @hasField(App, "subagents")) {
-                if (app.subagents.isViewActive()) return "close the subagent view before updating";
-            }
             if (comptime agents.hasAgentField(App, "session_persistence")) {
                 if (agent.session_persistence.session_picker.active) return "close the session picker before updating";
             }
@@ -760,7 +766,7 @@ pub fn Runtime(comptime App: type) type {
         ) bool {
             if (!isIdleForAutoRestart(app, agent, now_ms, quiet_ms)) return false;
             const outcome = applyReadyUpgradeWithDeps(app, agent, deps) catch |err| {
-                debug_trace.logf("upgrade", "event=idle_auto_restart_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("upgrade", "event=idle_auto_restart_failed err={t}", .{err});
                 var msg_buf: [192]u8 = undefined;
                 const msg = std.mem.print(
                     &msg_buf,
@@ -799,7 +805,6 @@ fn currentExecutablePathDefault(
 
 const TestUpgrader = struct {
     state: auto_upgrade.State = .idle,
-    stop_count: usize = 0,
     render_dirty: bool = false,
     restart: auto_upgrade.RestartWait = .none,
     held_prompt_noted: bool = false,
@@ -811,10 +816,6 @@ const TestUpgrader = struct {
 
     fn getState(self: *TestUpgrader) auto_upgrade.State {
         return self.state;
-    }
-
-    fn stop(self: *TestUpgrader) void {
-        self.stop_count += 1;
     }
 
     fn cancelRestart(self: *TestUpgrader) void {
@@ -839,7 +840,6 @@ const TestWorker = struct {
     queued_count: usize = 0,
     /// Whether the queue holds only prompts the session keeps whole.
     queue_survives_restart: bool = true,
-    shutdown_count: usize = 0,
 
     pub fn queuedPromptCount(self: *const TestWorker) usize {
         return self.queued_count;
@@ -847,10 +847,6 @@ const TestWorker = struct {
 
     pub fn queuedWorkSurvivesRestart(self: *const TestWorker) bool {
         return self.queue_survives_restart;
-    }
-
-    fn requestShutdown(self: *TestWorker) void {
-        self.shutdown_count += 1;
     }
 };
 
@@ -924,14 +920,6 @@ const TestAuth = struct {
 
     pub fn pickerView(self: *const TestAuth) struct { active: bool = false } {
         return .{ .active = self.picker_active };
-    }
-};
-
-const TestSubagents = struct {
-    view_active: bool = false,
-
-    pub fn isViewActive(self: *const TestSubagents) bool {
-        return self.view_active;
     }
 };
 
@@ -1020,7 +1008,6 @@ const TestApp = struct {
         }
     } = .{},
     auth: TestAuth = .{},
-    subagents: TestSubagents = .{},
     terminal: TestTerminal = .{},
     terminal_client: TestTerminalClient = .{},
     shell: TestShell = .{},
@@ -2195,19 +2182,6 @@ test "app_upgrade_runtime auto-restart holds during API key entry" {
     try expectAutoRestartHeldUntilCleared(&app, struct {
         fn clear(target: *TestApp) void {
             target.auth.api_key_entry = false;
-        }
-    }.clear);
-}
-
-test "app_upgrade_runtime auto-restart holds while subagent view is open" {
-    var app = TestApp{ .alloc = std.testing.allocator };
-    defer app.deinit();
-    app.upgrader.state = .ready;
-    app.subagents.view_active = true;
-
-    try expectAutoRestartHeldUntilCleared(&app, struct {
-        fn clear(target: *TestApp) void {
-            target.subagents.view_active = false;
         }
     }.clear);
 }

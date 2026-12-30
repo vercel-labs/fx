@@ -71,7 +71,7 @@ pub const Effect = union(enum) {
     arm_expiry: struct { generation: Generation, after_ms: u32 },
 };
 
-pub const max_effects = 2;
+const max_effects = 2;
 
 /// What the last listing to end gave its waiters.
 pub const Answer = enum { none, list, last_good, failure };
@@ -122,7 +122,7 @@ pub const Output = struct {
     }
 };
 
-pub const StepError = error{
+const StepError = error{
     /// No server process is ready yet.
     NotReady,
     /// A new process while a listing runs: its page request must end first (the stdio connection ends it as lost).
@@ -241,7 +241,7 @@ pub const Catalog = struct {
         };
     }
 
-    pub fn projection(c: *const Catalog) Projection {
+    fn projection(c: *const Catalog) Projection {
         return .{
             .era = c.era,
             .process = c.process,

@@ -7,7 +7,7 @@ const std = @import("std");
 const testing_allocator = @import("testing_allocator.zig");
 
 pub const max_entries: usize = 8;
-pub const max_slug_bytes: usize = 64;
+const max_slug_bytes: usize = 64;
 
 /// What a list takes, in the words every refusal of one uses.
 const slugs_rule = std.fmt.comptimePrint("provider slugs (letters, digits, '-'), at most {d}, with no repeats", .{max_entries});
@@ -52,7 +52,7 @@ pub fn checkJson(value: std.json.Value) bool {
     return check(slugs[0..value.array.items.len]);
 }
 
-pub const Parsed = union(enum) {
+const Parsed = union(enum) {
     /// The text is blank, so it names no list.
     unset,
     /// Owned by the caller; free it with `free`.

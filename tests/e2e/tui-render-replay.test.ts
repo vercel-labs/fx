@@ -617,7 +617,7 @@ function assertNoFooterlessCapturedRepaintSplit(path: string, failures: string[]
   // The writes keep their shape: a write that holds only an end marker, and
   // the footer in the write after it. The clear is read over the joined
   // writes, so a clear that two writes split counts for the write that ends
-  // it (FXC-4009).
+  // it.
   const stdout = joinStdout(readTapeFrames(path));
   const frames = stdout.frames;
   for (let i = 1; i + 1 < frames.length; i++) {
@@ -634,7 +634,7 @@ function assertNoFooterlessCapturedRepaintSplit(path: string, failures: string[]
 function assertResizeResetFrames(path: string, failures: string[]): void {
   const frames = readTapeFrames(path);
   // Read over the joined writes, so a frame commit or a reset that two writes
-  // split still counts (FXC-4005, FXC-4009). A reset counts at the write that
+  // split still counts. A reset counts at the write that
   // ends it.
   const stdout = joinStdout(frames);
   const commitEnd = firstFrameCommitEnd(stdout);
@@ -674,7 +674,7 @@ function assertResizeResetFrames(path: string, failures: string[]): void {
 
 function assertNoPostFrameNestedSync(path: string, failures: string[]): void {
   // Read over the joined writes, so a marker that two writes split counts
-  // once (FXC-4005). The check starts with the write after the one that ends
+  // once. The check starts with the write after the one that ends
   // the first frame commit.
   const stdout = joinStdout(readTapeFrames(path));
   const commitEnd = firstFrameCommitEnd(stdout);
@@ -727,8 +727,8 @@ function expectCursorShownAfterSyncEnd(payload: string): void {
   });
 }
 
-// FXC-4005: these checks read the 2026 markers in each write on its own, so a
-// marker that the terminal took in two writes went unseen.
+// These checks read the 2026 markers over the joined writes, so a marker
+// that the terminal took in two writes is seen.
 describe("tui: render tape checks over the joined writes", () => {
   const COMMIT = "\x1b[?2026h\x1b[?25l";
   const END = "\x1b[?2026l";
@@ -750,16 +750,16 @@ describe("tui: render tape checks over the joined writes", () => {
       { kind: 1, payload: text.slice(at + 1) },
     ]);
 
-  // FXC-4165: an empty sequence starts at every offset, so the search never
-  // ended.
+  // An empty sequence starts at every offset, so the search would never
+  // end.
   test("sequenceOffsets refuses an empty sequence", () => {
     const joined = joinStdout(readTapeFrames(tapeOf([{ kind: 1, payload: "ab" }])));
     expect(() => sequenceOffsets(joined, "")).toThrow(RangeError);
     expect(sequenceOffsets(joined, "b")).toEqual([1]);
   });
 
-  // FXC-4135: tapeBytes named a terminal of no columns and no rows, which fx
-  // replay refuses.
+  // tapeBytes names a terminal with columns and rows, since fx replay refuses
+  // one of no columns and no rows.
   test("fx replay takes a tapeBytes tape and draws its writes", () => {
     const tapePath = tapeOf([{ kind: 1, payload: "replayed\r\n" }]);
     const replay = JSON.parse(execFxSync(["replay", tapePath, "--json"], { encoding: "utf8" }));
@@ -777,8 +777,8 @@ describe("tui: render tape checks over the joined writes", () => {
     }
   });
 
-  // FXC-4321: the check found each marker from the first byte, so the end and
-  // cursor show of a frame begun before the input matched before the paint.
+  // The end and cursor show of a frame begun before the input must not match
+  // before the paint.
   test("the composer cursor check skips the rest of a frame begun before the input", () => {
     const paint = `${COMMIT}w${END}\x1b[?25h`;
     for (const [before, after] of cutsOf(`${COMMIT}old${END}\x1b[?25h`)) {
@@ -787,8 +787,8 @@ describe("tui: render tape checks over the joined writes", () => {
     }
   });
 
-  // FXC-4352: the check found each marker after the one before it across all
-  // the writes after the input, so a later frame completed a broken paint.
+  // A later frame in the writes after the input must not complete a broken
+  // paint.
   test("the composer cursor check refuses a broken paint, alone, twice, or before a valid frame", () => {
     const BEGIN = "\x1b[?2026h";
     const HIDE = "\x1b[?25l";
@@ -861,8 +861,8 @@ describe("tui: render tape checks over the joined writes", () => {
     }
   });
 
-  // FXC-4009: the reset and the CSI 3 J were matched in each write on its
-  // own, so a write that cut one hid it.
+  // The reset and the CSI 3 J are matched over the joined writes, so a write
+  // that cuts one does not hide it.
   const FIRST_PAINT = { kind: 1, payload: `${COMMIT}a${END}` };
   const cutLabel = (writes: { payload: string }[]): number => writes[0]!.payload.length;
 
@@ -949,10 +949,10 @@ function underlinedOrLinkedRuns(stdout: string): { text: string; link: string | 
   return runs;
 }
 
-// rauchg's report: while a reply streamed on a full screen, fx drew the top
-// row with the style of the span open on the row being written at the
-// bottom, a heading's underline or a link with its address, and that row
-// then went into scrollback with it.
+// While a reply streams on a full screen, fx must not draw the top row with
+// the style of the span open on the row being written at the bottom, a
+// heading's underline or a link with its address, or that row goes into
+// scrollback with it.
 describe.skipIf(SKIP)("tui: streamed Markdown styles stay on their own rows", () => {
   const HEADINGS = [
     "What we learned from the experiment",

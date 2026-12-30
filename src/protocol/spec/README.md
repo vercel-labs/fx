@@ -44,3 +44,4 @@ To move the copy to a newer ACP commit:
 3. Replace the commit in this file, in `schemas.zig`, and in `THIRD_PARTY_NOTICES.md`.
 4. Run `zig build test`.
 5. Check each part of `sh-fx.md` that names an ACP type or proposal against the new files.
+6. From the repository root, run `python3 -m scripts.gen_acp_types`. It rewrites the message types in `src/protocol/acp/types.zig` and their samples from the new `schema.json`. Then run `zig build test` again.

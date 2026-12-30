@@ -35,7 +35,7 @@ pub const Stamp = union(enum) {
 const Watched = struct { path: []u8, stamp: Stamp };
 
 /// One problem fx found while loading. Owns its strings.
-pub const Problem = struct { path: []u8, where: []u8, message: []u8 };
+const Problem = struct { path: []u8, where: []u8, message: []u8 };
 
 /// One hook source: the hooks that one file gives one layer. The profile file can be two sources, its own hooks and
 /// the hooks it keeps for this workspace, so the person approves each one once. `path` is borrowed from the snapshot.
@@ -806,7 +806,7 @@ test "a profile file others can write is ignored" {
     try std.testing.expect(std.mem.find(u8, snapshot.problems[0].message, "other users can write this file") != null);
 }
 
-test "FXC-2664: a FIFO profile hook file is refused as not a regular file and no writer is waited for" {
+test "a FIFO profile hook file is refused as not a regular file and no writer is waited for" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);

@@ -8,7 +8,7 @@ import os
 import pathlib
 import subprocess
 
-# How long `ps` may take to print one state (RULES.md R2.3).
+# How long `ps` may take to print one state (RULES.md D10).
 PS_TIMEOUT_SECONDS = 10
 
 # The states of a process that has exited: a zombie, and a dead one that
@@ -46,7 +46,7 @@ def running(pid: int) -> bool:
     runs the tests, a stopped process can stay one until the test command
     ends. A zombie is stopped, and so is a dead one: /proc shows a zombie
     as "X" (or "x" on older kernels) while its reaper takes it, so a check
-    right after one that saw "Z" can see "X" (FXC-3651). A process whose
+    right after one that saw "Z" can see "X". A process whose
     state cannot be read, such as a pid that /proc hides or one that `ps`
     prints nothing for, is asked once more: only one that is gone by then,
     reaped since the first check, is stopped."""

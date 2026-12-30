@@ -2,13 +2,13 @@ const std = @import("std");
 
 const Allocator = std.mem.Allocator;
 
-pub const LoadError = error{
+const LoadError = error{
     ValueTooLarge,
     HostFailure,
     OutOfMemory,
 };
 
-pub const SaveError = error{HostFailure};
+const SaveError = error{HostFailure};
 
 const initial_capacity = 256;
 const max_value_bytes = 16 * 1024;

@@ -31,7 +31,6 @@ pub const Config = struct {
     prompt_policy: prompt_policy.Policy,
     ignored_list_entries: []const []const u8,
     max_list_entries: usize,
-    max_read_file_bytes: usize,
     max_read_file_lines: usize,
     max_read_file_line_len: usize,
     max_command_output_bytes: usize,
@@ -118,7 +117,7 @@ pub const Config = struct {
 };
 
 /// A host's door to abort its open model request (`Config.host_fetch_abort`).
-pub const HostFetchAbort = struct {
+const HostFetchAbort = struct {
     context: *anyopaque,
     abort_fn: *const fn (context: *anyopaque) void,
 
@@ -135,7 +134,7 @@ fn kernelSwitch(comptime value: bool) KernelSwitch {
     return if (builtin.is_test) value else {};
 }
 
-pub const RunFn = *const fn (?*anyopaque, Allocator, Config) anyerror!void;
+const RunFn = *const fn (?*anyopaque, Allocator, Config) anyerror!void;
 
 pub const Runner = struct {
     context: ?*anyopaque = null,

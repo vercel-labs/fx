@@ -3,7 +3,7 @@
 //
 // Each run is `fx login grok`, `fx login grok` then `fx ask`, or `fx ask` on a
 // saved login, on a fresh profile, against a local fake xAI issuer. The issuer
-// follows what the reporters of #461 describe, which cannot be checked here
+// follows the reported Team sign-in behavior, which cannot be checked here
 // without a Team account: a Team access token names the Team in its
 // principal_type and principal_id claims, /oauth2/userinfo answers 403 for a
 // Team token, and a refresh with no principal fields returns a token for the
@@ -392,8 +392,6 @@ function startIssuer(c: Case, helpers: any) {
       FX_TEST_GROK_USERINFO_URL: `${base}/oauth2/userinfo`,
       FX_TEST_GROK_REVOKE_URL: `${base}/oauth2/revoke`,
       FX_TEST_GROK_ORIGIN: base,
-      FX_TEST_GROK_VERSION_URL: `${base}/version`,
-      FX_TEST_GROK_CLIENT_VERSION: "1.0.6",
       FX_TEST_XAI_GROK_MODELS_URL: `${base}/v1/models`,
       FX_TEST_XAI_GROK_MODALITIES_URL: `${base}/v1/language-models`,
       FX_TEST_XAI_GROK_RESPONSES_URL: `${base}/v1/responses`,

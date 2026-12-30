@@ -14,6 +14,7 @@ import {
   unlinkSync,
   writeFileSync,
 } from "node:fs";
+import { createServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { homedir, tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { runTrace, type TraceReport, traceReportNames, waitForNewTraceReport } from "./trace-report";
@@ -37,6 +38,8 @@ import {
 } from "./tmux-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 import { waitForCondition } from "./fixtures/shared-helpers";
+import { makePrivateCa } from "./fixtures/private-ca";
+import { seededRandom } from "./shared-login-fakes";
 import { writtenBytesHolding } from "./tape-writes";
 
 const MODEL = "openai/gpt-5";
@@ -344,6 +347,7 @@ function startAuthFixtureOnce(
   const codeExchanges: Array<{ clientId: string | null; clientSecret: string | null; authorization: string | null }> = [];
   const refreshClientIds: Array<string | null> = [];
   let protectedToolCalls = 0;
+  let firstRefreshStartedAt = 0;
   let expectedChallenge = "";
   let expectedScope = "tools.read offline_access";
   let requestedScope: string | null = null;
@@ -417,7 +421,10 @@ function startAuthFixtureOnce(
 
   const server = Bun.serve({
     port: 0,
-    idleTimeout: 30,
+    // Keep stalled responses (such as `stallRefresh`) open until fx's own 30 s
+    // renewal deadline cancels them; `idleTimeout: 30` sweeps in 4 s ticks and
+    // closes quiet streams around 28 s. `stop()` calls `server.stop(true)`.
+    idleTimeout: 0,
     async fetch(request) {
       const url = new URL(request.url);
       const body = request.method === "GET" ? "" : await request.text();
@@ -543,6 +550,7 @@ function startAuthFixtureOnce(
         expect(form.get("resource")).toBe(new URL(resource).href);
         if (form.get("grant_type") === "refresh_token") {
           refreshes += 1;
+          if (refreshes === 1) firstRefreshStartedAt = Date.now();
           refreshClientIds.push(form.get("client_id"));
           if (refreshHold) {
             const hold = refreshHold;
@@ -720,6 +728,9 @@ function startAuthFixtureOnce(
     },
     get refreshes() {
       return refreshes;
+    },
+    get firstRefreshStartedAt() {
+      return firstRefreshStartedAt;
     },
     /** Refreshes with a retired refresh token, past its grace. */
     get replays() {
@@ -1127,12 +1138,12 @@ describe("MCP login", () => {
 
   // Without a display (Linux with no DISPLAY, an SSH session, or
   // FX_NO_OPEN_BROWSER) fx offers paste-back instead of opening a browser.
-  // These tests drive the fake browser, so they declare one everywhere.
+  // `DEFAULT_UNSET_ENV_KEYS` clears ambient SSH variables; these tests drive
+  // the fake browser, so they also declare a display and clear FX_NO_OPEN_BROWSER.
   const v2Env = (root: ReturnType<typeof createRoot>) => ({
     ...baseEnv(root),
     FX_DISABLE_KEYCHAIN: "1",
     DISPLAY: ":0",
-    SSH_CONNECTION: undefined,
     FX_NO_OPEN_BROWSER: undefined,
   });
   /** The first server's `status` and `login` in `fx mcp list --json`: `["idle", "saved"]` for one that holds a saved login. */
@@ -1467,9 +1478,8 @@ describe("MCP login", () => {
     expect(existsSync(keptSignOuts(root))).toBe(false);
   }, 60_000);
 
-  // Before, a logout of a server that was up removed the names of its tools, and fx wrote them back at once from the
-  // list the server still held, so the next launch named the signed-out account's tools (Vercel Security Review
-  // vercel-labs/fx/234).
+  // A logout of a server that is up removes the names of its tools, and fx must not write them back at once from the
+  // list the server still holds, or the next launch names the signed-out account's tools.
   test.skipIf(!tmuxAvailable())("a shell's /mcp logout of a server that is up removes the names of its tools, and they stay removed", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
@@ -1540,8 +1550,8 @@ describe("MCP login", () => {
     expect(second.code).toBe(0);
   }, 60_000);
 
-  // A terminal that hangs up ends the wait quietly with 129, as fx login does (FXC-2532).
-  test("FXC-2568: fx mcp login exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
+  // A terminal that hangs up ends the wait quietly with 129, as fx login does.
+  test("fx mcp login exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     // The fake browser follows the authorize URL unless told not to, and that approves the login at once. Skip it so the wait stays open.
@@ -1559,7 +1569,7 @@ describe("MCP login", () => {
     expect(await statusOf(root)).toEqual(["idle", null]);
   }, 30_000);
 
-  test("FXC-2568: fx mcp login waiting for a pasted address exits 129 when its terminal hangs up, with /dev/null on stdin", async () => {
+  test("fx mcp login waiting for a pasted address exits 129 when its terminal hangs up, with /dev/null on stdin", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth);
@@ -1576,7 +1586,7 @@ describe("MCP login", () => {
   }, 30_000);
 
   for (const stdin of ["devnull", "pipe"] as const) {
-    test(`FXC-2568: fx mcp login keeps waiting for a pasted address on a live terminal with ${stdin} on stdin`, async () => {
+    test(`fx mcp login keeps waiting for a pasted address on a live terminal with ${stdin} on stdin`, async () => {
       upstream = startModernMcpHttpFixture("json");
       auth = startAuthFixture(upstream.url);
       const root = createRoot(auth);
@@ -1594,7 +1604,7 @@ describe("MCP login", () => {
     }, 30_000);
   }
 
-  test("FXC-2595: fx mcp login waiting for a pasted address on a terminal stdin exits 129 when the terminal hangs up", async () => {
+  test("fx mcp login waiting for a pasted address on a terminal stdin exits 129 when the terminal hangs up", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
     const root = createRoot(auth);
@@ -1613,7 +1623,7 @@ describe("MCP login", () => {
 
   // `add` waits for the browser when it signs in, so a terminal that hangs up
   // there must end the add as quietly as `login` does, and keep the server.
-  test("FXC-2595: fx mcp add exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
+  test("fx mcp add exits 129 quietly when its terminal hangs up while it waits for the browser", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url, { registration: true });
     const root = createRoot(auth, false, "http", auth.url, false);
@@ -2356,9 +2366,9 @@ describe("MCP login", () => {
     expect(readFileSync(storePath, "utf8")).toBe(before);
   }, 120_000);
 
-  // From FXC-3348: a typed login links its sign-in address in the transcript, and
-  // an address past the terminal engine's 4096-byte limit failed the frame, so fx
-  // ended with "out of memory".
+  // A typed login links its sign-in address in the transcript, and an address
+  // past the terminal engine's 4096-byte limit must not fail the frame and end
+  // fx with "out of memory".
   test.skipIf(!tmuxAvailable())("a typed /mcp login with a sign-in address longer than the terminal engine reads keeps fx running through resizes and scrollback", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url, { authorizationEndpointPad: 5 * 1024 });
@@ -2376,9 +2386,8 @@ describe("MCP login", () => {
     await tui.waitForStableScrollback((scrollback) => scrollback.includes("Sign in to fixture in your browser."), 20_000);
     await tui.waitForComposer(10_000);
     expect(tui.isAlive()).toBe(true);
-    // From #4644's deep review: the first paint drew, but a resize and a
-    // scroll read the notice again in other grids, which still failed on
-    // its link. The notice now shows a link that long as text to copy.
+    // A resize and a scroll read the notice again in other grids, so the
+    // notice shows a link that long as text to copy.
     await tui.resizeWindow(90, 30);
     await tui.resizeWindow(140, 36);
     await tui.waitForComposer(10_000);
@@ -2934,28 +2943,24 @@ describe("MCP login", () => {
         profile.mcp.other = { type: "http", url: upstream.url, startup_timeout_ms: 5_000 };
         writeFileSync(profilePath, JSON.stringify(profile));
       }
-      let hold: { arrived: Promise<void>; release: () => void } | null = null;
-      try {
-        const report = await traceOfSignIn(root, async (session) => {
-          await session.waitForText("fixture needs login · /mcp", 15_000);
-          await session.sendText("/mcp remove fixture");
-          await session.waitForText("Removed fixture from ~/.fx/mcp.json.", 10_000);
-          await session.waitForComposer(10_000);
-          // A remove ends the record of a drop, so another fx writes it after the remove.
-          writeDropRecord(root);
-          hold = auth!.holdNextServerRequest('"jsonrpc"');
-          await session.sendText(`/mcp add --no-login fixture ${auth!.url}`);
-          await session.waitForText("Added fixture to ~/.fx/mcp.json.", 10_000);
-          // The server got its first request, and hasn't answered it.
-          await hold.arrived;
-          await session.waitForComposer(10_000);
-        });
-        expect(signInEvents(report).filter((event) => event.server === "fixture")[0]?.reason).toBe("no_login");
-        expect(problemOf(report)?.reason).toBe("refresh_refused");
-        expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
-      } finally {
-        (hold as { release: () => void } | null)?.release();
-      }
+      const report = await traceOfSignIn(root, async (session) => {
+        await session.waitForText("fixture needs login · /mcp", 15_000);
+        await session.sendText("/mcp remove fixture");
+        await session.waitForText("Removed fixture from ~/.fx/mcp.json.", 10_000);
+        await session.waitForComposer(10_000);
+        // A remove ends the record of a drop, so another fx writes it after the remove.
+        writeDropRecord(root);
+        const before = auth!.requests.length;
+        await session.sendText(`/mcp add --no-login fixture ${auth!.url}`);
+        await session.waitForText("Added fixture to ~/.fx/mcp.json.", 10_000);
+        await session.waitForText("fixture needs login · renewal refused · /mcp", 15_000);
+        await session.waitForComposer(10_000);
+        // The drop record marks the server as needing login, so prefetch does not ask it.
+        expect(auth!.requests.length).toBe(before);
+      });
+      expect(signInEvents(report).filter((event) => event.server === "fixture")[0]?.reason).toBe("no_login");
+      expect(problemOf(report)?.reason).toBe("refresh_refused");
+      expect(refusedRefreshEvents(report)).toEqual([{ server: "fixture", kind: "needs_login", reason: "refresh_refused" }]);
     }, 90_000);
   }
 
@@ -3014,7 +3019,7 @@ describe("MCP login", () => {
       await session.waitForText("fixture needs login · /mcp", 15_000);
       await session.sendText("/mcp login fixture");
       // The opener creates the log before it writes the URL in it, so wait for
-      // the whole line, not only for the file (FXC-4318).
+      // the whole line, not only for the file.
       expect(await waitForFileText(root.openLog, "\n", 20_000)).toBe(true);
       // The user denies it at the authorization server, which sends the browser back with an error.
       const approved = await fetch(readFileSync(root.openLog, "utf8").trim(), { redirect: "manual" });
@@ -3617,6 +3622,208 @@ describe("MCP login", () => {
     }
   }, 30_000);
 
+  type ProbeKind = "issuer" | "registration" | "token" | "restore";
+
+  async function withDiscoveryHostHarness(
+    fn: (h: {
+      port: number; origin: string;
+      probe: (url: string, kind: ProbeKind) => Promise<{ signal: string | null; trace: string }>;
+      assertRefused: (url: string, kind: ProbeKind, ctx: string) => Promise<void>;
+    }) => Promise<void>,
+  ) {
+    const sockets = new Set<Socket>();
+    let caDir = "";
+    let sink: ReturnType<typeof Bun.listen> | undefined;
+    let tls: ReturnType<typeof Bun.serve> | undefined;
+    let proxy: ReturnType<typeof createServer> | undefined;
+    try {
+      caDir = realpathSync(mkdtempSync(join("/tmp", "fx-mcp-ca-")));
+      const ca = makePrivateCa(caDir, "DNS:mcp.test");
+      let connections = 0;
+      sink = Bun.listen({
+        hostname: "127.0.0.1", port: 0,
+        socket: { open(s) { connections++; s.end(); }, data() {}, close() {} },
+      });
+      const prm = "/.well-known/oauth-protected-resource/mcp";
+      const asPath = "/.well-known/oauth-authorization-server";
+      let st = { issuer: "", token: "", reg: "", paths: [] as string[], regs: 0, authz: 0, unauthed: 0 };
+      const tlsSrv = Bun.serve({
+        hostname: "127.0.0.1", port: 0, tls: { cert: ca.cert, key: ca.key },
+        fetch(req) {
+          const p = new URL(req.url).pathname;
+          st.paths.push(p);
+          if (p === "/mcp") {
+            if (req.method === "POST" && !req.headers.get("authorization")) st.unauthed++;
+            const www = `Bearer resource_metadata="${origin}${prm}"`;
+            return new Response("", { status: 401, headers: { "www-authenticate": www } });
+          }
+          if (p === prm) return Response.json({ resource: serverUrl, authorization_servers: [st.issuer] });
+          if (p === asPath) {
+            return Response.json({
+              issuer: origin, authorization_endpoint: `${origin}/authorize`, token_endpoint: st.token,
+              registration_endpoint: st.reg, code_challenge_methods_supported: ["S256"],
+            });
+          }
+          if (p === "/register") {
+            st.regs++;
+            return Response.json({ error: "invalid_client_metadata" }, { status: 400 });
+          }
+          if (p === "/token") return Response.json({ error: "invalid_grant" }, { status: 400 });
+          if (p === "/authorize") {
+            st.authz++;
+            return new Response("ok");
+          }
+          return new Response("not found", { status: 404 });
+        },
+      });
+      tls = tlsSrv;
+      const serverHost = `mcp.test:${tlsSrv.port}`;
+      const origin = `https://${serverHost}`;
+      const serverUrl = `${origin}/mcp`;
+      const badConnects: string[] = [];
+      const proxySrv = createServer((sock) => {
+        sockets.add(sock);
+        sock.on("close", () => sockets.delete(sock)).on("error", () => {});
+        let buf = Buffer.alloc(0);
+        const onHead = (chunk: Buffer) => {
+          buf = Buffer.concat([buf, chunk]);
+          const end = buf.indexOf("\r\n\r\n");
+          if (end < 0) return;
+          sock.off("data", onHead);
+          const line = buf.subarray(0, end).toString("latin1").split("\r\n")[0] ?? "";
+          const target = line.split(" ")[1] ?? "";
+          if (!line.startsWith("CONNECT ") || target !== serverHost) {
+            badConnects.push(target || line);
+            return void sock.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+          }
+          const pending = end + 4 < buf.length ? [buf.subarray(end + 4)] : [];
+          const hold = (d: Buffer) => pending.push(d);
+          sock.on("data", hold);
+          const up = netConnect(tlsSrv.port, "127.0.0.1", () => {
+            sock.off("data", hold);
+            if (sock.destroyed) return void up.destroy();
+            sock.write("HTTP/1.1 200 Connection established\r\n\r\n");
+            pending.forEach((d) => up.write(d));
+            sock.pipe(up).pipe(sock);
+          });
+          up.on("error", () => sock.destroy());
+          sock.on("close", () => up.destroy());
+        };
+        sock.on("data", onHead);
+      });
+      proxy = proxySrv;
+      await new Promise<void>((r) => proxySrv.listen(0, "127.0.0.1", r));
+      const proxyUrl = `http://127.0.0.1:${(proxySrv.address() as AddressInfo).port}`;
+      const clearProxy = {
+        HTTP_PROXY: undefined, http_proxy: undefined, HTTPS_PROXY: proxyUrl, https_proxy: undefined,
+        ALL_PROXY: undefined, all_proxy: undefined, NO_PROXY: undefined, no_proxy: undefined,
+      };
+      const stub = { url: serverUrl, resource: serverUrl } as AuthFixture;
+      const probe = async (url: string, kind: ProbeKind) => {
+        connections = 0;
+        badConnects.length = 0;
+        st = {
+          issuer: kind === "issuer" ? url : origin, token: kind === "token" ? url : `${origin}/token`,
+          reg: kind === "registration" ? url : `${origin}/register`, paths: [], regs: 0, authz: 0, unauthed: 0,
+        };
+        const root = createRoot(stub, false, "http", serverUrl, false);
+        if (kind === "restore") seedV2Credential(root, stub, { expires_at_ms: 0, token_endpoint: url });
+        const env = {
+          ...baseEnv(root), ...clearProxy, FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1",
+          DISPLAY: undefined, FX_TRACE_SCOPES: "mcp,core,proxy", SSL_CERT_FILE: ca.caPath,
+        };
+        const args = kind === "restore"
+          ? ["mcp", "show", "fixture", "--json"]
+          : ["mcp", "login", "--no-browser", "fixture"];
+        const res = await runFx(args, { cwd: root.workspace, env, timeoutMs: 12_000, bin: FX_BIN });
+        const trace = existsSync(root.trace) ? readFileSync(root.trace, "utf8") : "";
+        return { ...res, openLog: root.openLog, tracePath: root.trace, trace };
+      };
+      const assertRefused = async (url: string, kind: ProbeKind, ctx: string) => {
+        const r = await probe(url, kind);
+        const msg = `${ctx} conns=${connections} connects=${JSON.stringify(badConnects)}\n` +
+          `tracePath=${r.tracePath}\nstderr=${JSON.stringify(r.stderr)}\n` +
+          `trace=${JSON.stringify(r.trace.slice(-400))}`;
+        expect(connections, msg).toBe(0);
+        expect(badConnects, msg).toEqual([]);
+        expect(r.signal, msg).toBeNull();
+        expect(existsSync(r.openLog), msg).toBe(false);
+        expect(st.authz, msg).toBe(0);
+        expect(st.regs, msg).toBe(0);
+        if (kind === "restore") {
+          expect(JSON.parse(r.stdout).status, msg).toBe("needs_login");
+          expect(st.unauthed, msg).toBeGreaterThan(0);
+          expect(r.trace, msg).not.toContain("MCP refresh lock taken");
+        } else {
+          expect(st.paths.includes(asPath), msg).toBe(kind !== "issuer");
+          expect(r.code, msg).toBe(1);
+          expect(r.stderr, msg).toContain("its sign-in server points at an internal address fx won't contact");
+          expect(r.trace, msg).toContain(
+            "event=mcp_sign_in_ended v=1 server=fixture kind=sign_in_failed reason=internal_endpoint",
+          );
+        }
+        const lines = r.trace.split("\n");
+        const suffix = `target=${serverHost}`;
+        const okTunnel = (l: string) => l.includes("event=tunnel result=ok status=200") && l.endsWith(suffix);
+        expect(lines.some(okTunnel), msg).toBe(true);
+        const badTunnel = (l: string) => l.includes("event=tunnel") && !l.endsWith(suffix);
+        expect(lines.filter(badTunnel), msg).toEqual([]);
+      };
+      await fn({ port: sink.port, origin, probe, assertRefused });
+    } finally {
+      sockets.forEach((s) => s.destroy());
+      proxy?.close();
+      tls?.stop(true);
+      sink?.stop(true);
+      if (caDir) rmSync(caDir, { recursive: true, force: true });
+    }
+  }
+
+  test("refuses non-canonical and non-public discovery hosts without connecting", async () => {
+    await withDiscoveryHostHarness(async (h) => {
+      const hosts = [
+        "%6cocalhost", "127.0.0.%31", "169.254.169.25%34", "metadata.google.interna%6c",
+        "localhost.", "127.0.0.1.", "127.1", "0", "0x7f000001", "0177.0.0.1", "192.0.2.1",
+        "x.internal", "x.local", "metadata.goog",
+        "[0:0:0:0:0:0:0:1]", "[64:ff9b::7f00:1]", "[::ffff:8.8.8.8]", "[2001:db8::1]",
+      ];
+      for (const host of hosts) await h.assertRefused(`https://${host}:${h.port}`, "issuer", `issuer ${host}`);
+      for (const kind of ["registration", "token", "restore"] as const) {
+        for (const host of ["%6cocalhost", "127.1", "localhost.", "[64:ff9b::7f00:1]"]) {
+          await h.assertRefused(`https://${host}:${h.port}/ep`, kind, `${kind} ${host}`);
+        }
+      }
+      const ctrl = await h.probe(`${h.origin}/token`, "restore");
+      expect(ctrl.signal).toBeNull();
+      expect(ctrl.trace).toContain("MCP refresh lock taken");
+    });
+  }, 120_000);
+
+  test("seeded randomized non-public discovery hosts are refused without connecting", async () => {
+    const seed = 0x2468ace2;
+    const rng = seededRandom(seed);
+    const pick = <T,>(xs: readonly T[]) => xs[Math.floor(rng() * xs.length)]!;
+    const pct = (s: string) => {
+      const i = Math.floor(rng() * s.length);
+      return `${s.slice(0, i)}%${s.charCodeAt(i).toString(16).padStart(2, "0")}${s.slice(i + 1)}`;
+    };
+    const flip = (s: string) => [...s].map((c) => (rng() < 0.5 ? c.toUpperCase() : c)).join("");
+    await withDiscoveryHostHarness(async (h) => {
+      for (let trial = 0; trial < 18; trial++) {
+        const host = pick([
+          () => pct(pick(["localhost", "127.0.0.1", "169.254.169.254", "metadata.google.internal"])),
+          () => pick(["127.1", "10.1", "0", "2130706433", "0x7f000001", "0177.0.0.1", "012.0.0.1"]),
+          () => `${flip(pick(["localhost", "127.0.0.1", "a.internal", "metadata"]))}${pick([".", ".."])}`,
+          () => flip(`h${trial}${pick([".local", ".localdomain", ".internal", ".localhost", ".home.arpa"])}`),
+          () => pick(["[0:0:0:0:0:0:0:1]", "[64:ff9b::7f00:1]", "[::ffff:8.8.8.8]", "[2001:db8::1]"]),
+        ])();
+        const kind = pick(["issuer", "registration", "token", "restore"] as const);
+        const url = `https://${host}:${h.port}${kind === "issuer" ? "" : "/ep"}`;
+        await h.assertRefused(url, kind, `seed=0x${seed.toString(16)} trial=${trial} kind=${kind} url=${url}`);
+      }
+    });
+  }, 120_000);
+
   test("fx mcp login says why the sign-in page refused, in its words", async () => {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
@@ -3922,7 +4129,7 @@ describe("MCP login", () => {
     await tui.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "MCP servers") === 1, 10_000);
     // Opening it shows the login as the next step.
     await tui.sendKeys("Enter");
-    await tui.waitForText("its tools show here once you log in.", 15_000);
+    await tui.waitForText("Its tools show here once you log in.", 15_000);
     await tui.waitForText("  Log in        /mcp login fixture", 5_000);
 
     // /trace reports the MCP servers, and the one that waits for a login.
@@ -3981,14 +4188,14 @@ describe("MCP login", () => {
     await tui.waitForText("Waiting for the browser. Didn't open? Open the sign-in page.", 10_000);
     const pane = await tui.capturePane();
     expect(pane).not.toContain("/authorize?");
-    expect(pane).not.toContain("its tools show here once you log in.");
+    expect(pane).not.toContain("Its tools show here once you log in.");
     expect(auth.tokenExchanges).toBe(0);
   }, 60_000);
 
-  // From #4653's deep review: an address the screen can't link draws in rows
-  // below the heading. With 30 combining marks on each of 68 letters, a piece
-  // that fits its row takes more than 4096 bytes, and before #4653 the row cut
-  // it at that many bytes behind "...", so the end of the address was gone.
+  // An address the screen can't link draws in rows below the heading. With 30
+  // combining marks on each of 68 letters, a piece that fits its row takes more
+  // than 4096 bytes, and the row must not cut it at that many bytes behind
+  // "...", which would lose the end of the address.
   test.skipIf(!tmuxAvailable())("while a sign-in waits, an address the screen can't link draws whole, however many bytes its marks take", async () => {
     const letters = 68;
     const marks = 30;
@@ -4500,11 +4707,11 @@ describe("MCP login", () => {
     expect(auth.tokenExchanges).toBe(1);
     await tui.waitForComposer(5_000);
     await tui.sendText("/mcp list");
-    await tui.waitForText(/fixture +~\/\.fx\/mcp\.json +http +(connecting|ready)/, 15_000);
-    await tui.sendText("/mcp show fixture");
-    const pane = await tui.waitForText(/status +ready/, 15_000);
+    const listPane = await tui.waitForText(/fixture +~\/\.fx\/mcp\.json +http +(connecting|ready)/, 15_000);
     // The shell took that login and never signed in itself.
-    expect(pane).toContain("Signed in to fixture.");
+    expect(listPane).toContain("Signed in to fixture.");
+    await tui.sendText("/mcp show fixture");
+    await tui.waitForText(/status +ready/, 15_000);
     expect(auth.tokenExchanges).toBe(1);
   }, 60_000);
 
@@ -4708,9 +4915,9 @@ describe("MCP login", () => {
     expect(screen).not.toContain("Log out");
   }, 90_000);
 
-  // From #5370's deep review: a sign-in in the shell saved its login, then gave the server fresh flags, which
-  // forgot the saved login's digest. Its first refresh then took its own saved login for another fx's, and a
-  // logout in another fx did not stop it from saving a refreshed login again.
+  // A sign-in in the shell saves its login, then gives the server fresh flags that keep the saved login's
+  // digest, so its first refresh never takes its own saved login for another fx's, and a logout in another fx
+  // stops it from saving a refreshed login again.
   async function shellSignedIn() {
     upstream = startModernMcpHttpFixture("json");
     auth = startAuthFixture(upstream.url);
@@ -4755,8 +4962,8 @@ describe("MCP login", () => {
     expect(readFileSync(storePath, "utf8")).not.toContain(ACCESS_REFRESHED);
   }, 90_000);
 
-  // From the security review of #5400: a second login whose save failed kept the first login's digest, so a
-  // logout took the saved first login for the one the shell held and revoked only the second.
+  // A second login whose save failed must not keep the first login's digest, or a logout takes the saved first
+  // login for the one the shell holds and revokes only the second.
   test.skipIf(!tmuxAvailable())("a logout after a second login whose save failed revokes both logins", async () => {
     upstream = startModernMcpHttpFixture("json");
     const options: { rotateAuthorizationToken?: boolean } = {};
@@ -4791,8 +4998,6 @@ describe("MCP login", () => {
     expect(revokedTokens(auth).sort()).toEqual([REFRESH_INITIAL, REFRESH_ROTATED].sort());
   }, 120_000);
 
-  // From the deep review of #5400: a second login whose save failed left no saved login as the shell's own, so
-  // after another fx logged out of the saved first login, the shell's refresh saved a login back.
   test.skipIf(!tmuxAvailable())("a second login whose save failed stays logged out after another fx logs out of the first", async () => {
     upstream = startModernMcpHttpFixture("json");
     const options: { rotateAuthorizationToken?: boolean } = {};
@@ -4833,9 +5038,9 @@ describe("MCP login", () => {
     expect(JSON.parse(readFileSync(storePath, "utf8")).servers).toEqual([]);
   }, 120_000);
 
-  // From the deep review of #5600: a second sign-in whose save also failed forgot the saved login the first
-  // replaced. After a logout in another fx, the shell saved a login back; with the first login still saved, the
-  // shell took it back in place of refreshing its own.
+  // A second sign-in whose save also fails keeps the saved login the first replaced. After a logout in another
+  // fx, the shell saves no login back; with the first login still saved, the shell refreshes its own and does
+  // not take that one back.
   async function twoFailedSignIns() {
     upstream = startModernMcpHttpFixture("json");
     const options: { rotateAuthorizationToken?: boolean } = {};
@@ -5665,7 +5870,7 @@ describe("MCP login", () => {
     symlinkSync(join(homedir(), "Library", "Keychains"), join(root.home, "Library", "Keychains"), "dir");
     const account = `${MCP_KEYCHAIN_ACCOUNT_PREFIX}${process.pid}-${randomUUID()}`;
     const env = {
-      ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0", SSH_CONNECTION: undefined,
+      ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0",
       FX_NO_OPEN_BROWSER: undefined, FX_TRACE_SCOPES: "mcp,keychain",
     };
     const call = (id: string, done: string) => [
@@ -5747,7 +5952,7 @@ describe("MCP login", () => {
     symlinkSync(join(homedir(), "Library", "Keychains"), join(root.home, "Library", "Keychains"), "dir");
     const account = `${MCP_KEYCHAIN_ACCOUNT_PREFIX}${process.pid}-${randomUUID()}`;
     const env = {
-      ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0", SSH_CONNECTION: undefined,
+      ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0",
       FX_NO_OPEN_BROWSER: undefined, FX_TRACE_SCOPES: "mcp,keychain",
     };
     let paused: number | null = null;
@@ -5789,7 +5994,7 @@ describe("MCP login", () => {
       symlinkSync(join(homedir(), "Library", "Keychains"), join(root.home, "Library", "Keychains"), "dir");
       const account = `${MCP_KEYCHAIN_ACCOUNT_PREFIX}${process.pid}-${randomUUID()}`;
       const env = {
-        ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0", SSH_CONNECTION: undefined,
+        ...baseEnv(root), USER: account, FX_DISABLE_KEYCHAIN: undefined, DISPLAY: ":0",
         FX_NO_OPEN_BROWSER: undefined, FX_TRACE_SCOPES: "mcp,keychain",
       };
       let paused: number | null = null;
@@ -6155,8 +6360,7 @@ describe("MCP login", () => {
     const refreshDeadline = Date.now() + 40_000;
     while (auth.refreshes === 0 && Date.now() < refreshDeadline) await Bun.sleep(25);
     expect(auth.refreshes).toBe(1);
-
-    const renewalStarted = Date.now();
+    expect(auth.firstRefreshStartedAt).toBeGreaterThan(0);
 
     await tui.sendInterruptEscapePair(10_000);
     await tui.waitForText(`Cancelled using ${TOOL_ROW}`, 10_000);
@@ -6171,8 +6375,8 @@ describe("MCP login", () => {
     // The retry waits for that renewal, which fx drops after its 30 s.
     await tui.sendText("Retry the protected MCP fixture.");
     await tui.waitForReplyAndTurnEnd("Retry ended.", 45_000);
-    const waited = Date.now() - renewalStarted;
-    expect(waited).toBeGreaterThan(28_000);
+    const waited = Date.now() - auth.firstRefreshStartedAt;
+    expect(waited).toBeGreaterThan(29_000);
     expect(waited).toBeLessThan(40_000);
     expect(auth.refreshes).toBe(1);
     expect(auth.refreshCancellations).toBe(1);
@@ -6206,7 +6410,7 @@ describe("MCP login", () => {
       rmSync(root.openLog, { force: true });
       const login = runFx(["mcp", "login", "fixture"], { cwd: root.workspace, env, timeoutMs: 20_000 });
       // A read can see the start of the URL before the opener wrote all of
-      // its line, so wait for the whole line (FXC-4344).
+      // its line, so wait for the whole line.
       expect(await waitForFileText(root.openLog, "\n", 10_000)).toBe(true);
       const authorization = await fetch(readFileSync(root.openLog, "utf8").trim(), { redirect: "manual" });
       const callback = authorization.headers.get("location");

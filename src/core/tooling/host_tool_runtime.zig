@@ -54,7 +54,7 @@ pub const Runtime = struct {
         const arena = try backing.create(std.heap.ArenaAllocator);
         errdefer backing.destroy(arena);
         arena.* = std.heap.ArenaAllocator.init(backing);
-        errdefer mem_utils.deinit_arena(arena.*);
+        errdefer mem_utils.deinit_arena_ref(arena);
         const alloc = arena.allocator();
 
         const tools = try alloc.alloc(tool_dispatch.Tool, tools_value.array.items.len);
@@ -146,7 +146,6 @@ pub const Runtime = struct {
                 .decode = decode,
                 .call = call,
                 .reads_only_fn = readsOnly,
-                .irreversible_fn = irreversible,
             };
         }
 
@@ -162,7 +161,7 @@ pub const Runtime = struct {
     pub fn deinit(self: *Runtime) void {
         if (self.arena) |arena| {
             const backing = self.backing.?;
-            mem_utils.deinit_arena(arena.*);
+            mem_utils.deinit_arena_ref(arena);
             backing.destroy(arena);
         }
         self.* = .{};
@@ -187,7 +186,6 @@ pub fn providerProjection(tool: tool_dispatch.Tool) tool_dispatch.Tool {
     projected.decode = decode;
     projected.call = call;
     projected.reads_only_fn = readsOnly;
-    projected.irreversible_fn = irreversible;
     return projected;
 }
 
@@ -248,10 +246,6 @@ fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return false;
 }
 
-fn irreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 fn writeTestProviderAdvertisement(
     _: Allocator,
     writer: *std.Io.Writer,
@@ -268,7 +262,6 @@ const test_provider_tool = tool_dispatch.Tool{
     .decode = decode,
     .call = call,
     .reads_only_fn = readsOnly,
-    .irreversible_fn = irreversible,
 };
 
 test "host tool runtime validates and preserves raw schemas" {
@@ -446,7 +439,7 @@ fn initRuntimeFromTools(alloc: Allocator, tools: std.json.Value) !void {
     runtime.deinit();
 }
 
-test "FXC-2206: a host tool's schema parse returns OutOfMemory at every allocation" {
+test "a host tool's schema parse returns OutOfMemory at every allocation" {
     const json =
         \\[{"name":"lookup","description":"find a row","inputSchema":{"type":"object","properties":{"id":{"type":"string"}}}}]
     ;

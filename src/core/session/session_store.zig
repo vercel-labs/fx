@@ -5,8 +5,10 @@ const config_runtime = @import("../config/config_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const image_attachments = @import("../images/image_attachments.zig");
 const io_mod = @import("../shared/io.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
+const types = @import("../shared/types.zig");
 const session = @import("session.zig");
 const session_codec = @import("session_codec.zig");
 const session_child_store = @import("session_child_store.zig");
@@ -33,14 +35,12 @@ const requireAuthorityFenceAbsent = authority_module.requireAuthorityFenceAbsent
 const DiscoveryMode = discovery.DiscoveryMode;
 const ReadOnlyCandidate = discovery.ReadOnlyCandidate;
 const classifyReadOnlyCandidate = discovery.classifyReadOnlyCandidate;
-const storageFormatForLegacy = discovery.storageFormatForLegacy;
 const summaryFromState = discovery.summaryFromState;
 const retired_latest_sessions_dir = "latest";
 const LegacyStoredSession = migration.LegacyStoredSession;
 const legacyToDurableState = migration.legacyToDurableState;
 const loadSchemaV3ReadOnly = migration.loadSchemaV3ReadOnly;
 const normalizeWorkspaceRoot = paths.normalizeWorkspaceRoot;
-const sessionJsonPath = paths.sessionJsonPath;
 pub const validateSessionId = paths.validateSessionId;
 pub const generateSessionId = paths.generateSessionId;
 
@@ -53,7 +53,7 @@ pub fn imageSnapshotTempDir(alloc: Allocator, temp_dir: *?[]u8) ![]u8 {
     return alloc.dupe(u8, temp_dir.*.?);
 }
 pub const ReadOnlyDetail = store_types.ReadOnlyDetail;
-pub const ResumeOptions = store_types.ResumeOptions;
+const ResumeOptions = store_types.ResumeOptions;
 pub const ResumeTarget = store_types.ResumeTarget;
 pub const SessionRecoveryResult = store_types.SessionRecoveryResult;
 pub const SessionForkResult = store_types.SessionForkResult;
@@ -148,10 +148,8 @@ pub const Store = struct {
     /// so they depend on `StoreContext` instead of the full facade.
     fn ctx(self: Store) StoreContext {
         return .{
-            .sessions_dir = self.sessions_dir,
             .home_dir = self.home_dir,
             .workspace_root = self.workspace_root,
-            .canonical_root = self.canonical_root,
         };
     }
 
@@ -242,7 +240,7 @@ pub const Store = struct {
     }
 
     /// Loads a session's full durable state read-only. Caller owns the state.
-    pub fn loadReadOnly(
+    fn loadReadOnly(
         self: Store,
         alloc: Allocator,
         session_id: []const u8,
@@ -265,6 +263,14 @@ pub const Store = struct {
         return self.canonical_root.loadListedLegacyChildIdentity(alloc, session_id);
     }
 
+    /// Reads the legacy child identity from an already-opened session dir.
+    pub fn loadListedLegacyChildIdentityInDir(
+        session_dir: *io_mod.VerifiedDir,
+        alloc: Allocator,
+    ) !bool {
+        return session_log.loadListedLegacyChildIdentityInDir(session_dir, alloc);
+    }
+
     /// Opens verified read-only storage restricted to subagent control files.
     /// The caller has already classified the session; no history is replayed.
     pub fn openListedSubagentControlReadOnly(
@@ -272,8 +278,18 @@ pub const Store = struct {
         alloc: Allocator,
         session_id: []const u8,
     ) !?session_child_store.SessionChildCapability {
-        var session_dir = try self.openSessionDir(session_id);
+        var session_dir = (try self.openReadOnlySessionDirWithStat(session_id)).dir;
         defer session_dir.close();
+        return self.openListedSubagentControlReadOnlyInDir(alloc, &session_dir, session_id);
+    }
+
+    /// `openListedSubagentControlReadOnly` reusing an already-opened session dir.
+    pub fn openListedSubagentControlReadOnlyInDir(
+        self: Store,
+        alloc: Allocator,
+        session_dir: *io_mod.VerifiedDir,
+        session_id: []const u8,
+    ) !?session_child_store.SessionChildCapability {
         const display = try paths.sessionDirPath(alloc, self.sessions_dir, session_id);
         defer alloc.free(display);
         return session_child_store.SessionChildCapability.initLegacySubagentControl(alloc, session_dir.dir, display);
@@ -288,7 +304,7 @@ pub const Store = struct {
         options: ResumeOptions,
     ) !ReadOnlyDetail {
         try validateSessionId(session_id);
-        var session_dir = try self.openSessionDir(session_id);
+        var session_dir = (try self.openReadOnlySessionDirWithStat(session_id)).dir;
         defer session_dir.close();
         if (try session_log.hasConversationMetadata(alloc, &session_dir)) {
             var root = self.canonical_root;
@@ -311,7 +327,6 @@ pub const Store = struct {
             return .{
                 .summary = try summaryFromState(alloc, state),
                 .state = state,
-                .storage_format = .conversation,
             };
         }
         const authority = try classifyAuthority(alloc, &session_dir, session_id);
@@ -337,7 +352,6 @@ pub const Store = struct {
                 return .{
                     .summary = try summaryFromState(alloc, state),
                     .state = state,
-                    .storage_format = .schema_v3,
                 };
             },
             .legacy => try self.loadLegacyReadOnlyDetail(
@@ -356,52 +370,56 @@ pub const Store = struct {
         };
     }
 
-    /// Listing's read of one session: a schema-v3 session whose projection is
-    /// stale, missing, or unreadable is summarized from its committed log. The
-    /// caller owns the candidate. No directory handle escapes this read.
-    pub fn readOnlyCandidate(
-        self: Store,
+    /// Listing's read of one session reusing an already-opened, verified
+    /// session dir: a schema-v3 session whose projection is stale, missing, or
+    /// unreadable is summarized from its committed log. Caller owns the candidate.
+    pub fn readOnlyCandidateInDir(
         alloc: Allocator,
+        dir: *io_mod.VerifiedDir,
         session_id: []const u8,
         cancelled: ?*const std.atomic.Value(bool),
     ) !ReadOnlyCandidate {
         if (cancelled) |stop| {
             if (stop.load(.acquire)) return error.Cancelled;
         }
-        var dir = try self.openSessionDir(session_id);
-        defer dir.close();
         const classified = if (cancelled) |stop|
-            discovery.classifyReadOnlyCandidateCancellable(alloc, &dir, session_id, stop)
+            discovery.classifyReadOnlyCandidateCancellable(alloc, dir, session_id, stop)
         else
-            classifyReadOnlyCandidate(alloc, &dir, session_id);
+            classifyReadOnlyCandidate(alloc, dir, session_id);
         var candidate = classified catch |err| switch (err) {
             // A missing or undecodable manifest; every other failure is
             // reported, not recovered.
-            error.SessionNotFound, error.InvalidSessionFormat => (try discovery.recoverSchemaV3Candidate(alloc, &dir, session_id, cancelled)) orelse return err,
+            error.SessionNotFound, error.InvalidSessionFormat => (try discovery.recoverSchemaV3Candidate(alloc, dir, session_id, cancelled)) orelse return err,
             else => return err,
         };
         errdefer candidate.deinit(alloc);
-        try discovery.summarizeStaleProjection(alloc, &dir, &candidate, cancelled);
+        try discovery.summarizeStaleProjection(alloc, dir, &candidate, cancelled);
         return candidate;
     }
 
     /// Summarizes a legacy session behind an interrupted upgrade fence from
-    /// its stable snapshot, for listing only. The caller owns the candidate.
-    pub fn readOnlyFencedLegacyCandidate(
-        self: Store,
+    /// its stable snapshot, reusing an already-opened session dir. Caller owns
+    /// the candidate.
+    pub fn readOnlyFencedLegacyCandidateInDir(
         alloc: Allocator,
+        dir: *io_mod.VerifiedDir,
         session_id: []const u8,
         cancelled: ?*const std.atomic.Value(bool),
     ) !ReadOnlyCandidate {
-        var dir = try self.openSessionDir(session_id);
-        defer dir.close();
-        return discovery.classifyFencedLegacyCandidate(alloc, &dir, session_id, cancelled);
+        return discovery.classifyFencedLegacyCandidate(alloc, dir, session_id, cancelled);
     }
 
-    fn openSessionDir(
+    pub const OpenedSessionDir = struct {
+        dir: io_mod.VerifiedDir,
+        stat: std.Io.File.Stat,
+    };
+
+    /// Opens a verified read-only directory handle for `session_id`, returning
+    /// its post-open stat alongside the handle. Caller owns `dir`.
+    pub fn openReadOnlySessionDirWithStat(
         self: Store,
         session_id: []const u8,
-    ) !io_mod.VerifiedDir {
+    ) !OpenedSessionDir {
         try validateSessionId(session_id);
         const sessions = self.canonical_root.sessions orelse
             return error.SessionNotFound;
@@ -416,7 +434,7 @@ pub const Store = struct {
         errdefer dir.close(io_mod.getIo());
         const stat = try dir.stat(io_mod.getIo());
         if (stat.kind != .directory) return error.SessionPathUnsafe;
-        return .{ .dir = dir };
+        return .{ .dir = .{ .dir = dir }, .stat = stat };
     }
 
     fn loadLegacyReadOnlyDetail(
@@ -459,7 +477,6 @@ pub const Store = struct {
         if (!std.mem.eql(u8, legacy.id, session_id)) return error.InvalidSessionFormat;
         try requireAuthorityFenceAbsent(alloc, session_dir, session_id);
 
-        const schema = try session_json.parseLegacySchemaVersion(alloc, bytes);
         var state = try legacyToDurableState(self.ctx(), alloc, &legacy);
         errdefer state.deinit(alloc);
         // The oldest format saved some images without an id; number them as
@@ -475,7 +492,6 @@ pub const Store = struct {
         return .{
             .summary = try summaryFromState(alloc, state),
             .state = state,
-            .storage_format = storageFormatForLegacy(schema),
         };
     }
 
@@ -498,16 +514,16 @@ pub const Store = struct {
         dir: *io_mod.VerifiedDir,
         session_id: []const u8,
     ) !Recoverable {
-        var metadata = session_log.readConversationMetadata(alloc, dir) catch |err| switch (err) {
-            error.InvalidSessionMetadata, error.InvalidSessionFormat => return error.SessionRecoveryBoundaryInvalid,
+        const metadata = session_log.readConversationMetadata(alloc, dir) catch |err| switch (err) {
+            error.InvalidSessionMetadata, error.InvalidSessionFormat => return failRecoverable(error.SessionRecoveryBoundaryInvalid),
             else => return err,
         };
-        defer if (metadata) |*current| current.deinit();
+        defer if (metadata) |current| mem_utils.deinitParsed(current);
         var current_boundary: ?session_log.ConversationRecoveryBoundary = null;
         var recovered = recovery_state: {
             if (metadata) |current| {
-                if (!std.mem.eql(u8, current.value.id, session_id)) return error.SessionRecoveryBoundaryInvalid;
-                if (current.value.subagent_child) return error.SessionNotFound;
+                if (!std.mem.eql(u8, current.value.id, session_id)) return failRecoverable(error.SessionRecoveryBoundaryInvalid);
+                if (current.value.subagent_child) return failRecoverable(error.SessionNotFound);
                 const recovery = session_log.classify_conversation_recovery(alloc, dir, session_id) catch |err| {
                     if (err == error.SessionRecoveryNotNeeded) {
                         var healthy = try self.loadReadOnly(alloc, session_id);
@@ -524,46 +540,46 @@ pub const Store = struct {
                 session_id,
             );
             if (authority != .schema_v3) {
-                return error.SessionRecoveryRequiresCurrentSchema;
+                return failRecoverable(error.SessionRecoveryRequiresCurrentSchema);
             }
             var manifest_file = openSessionFile(
                 dir,
                 "session.json",
                 .read_only,
-            ) catch return error.SessionRecoveryBoundaryInvalid;
+            ) catch return failRecoverable(error.SessionRecoveryBoundaryInvalid);
             defer manifest_file.close(io_mod.getIo());
             const manifest_stat = try manifest_file.stat(io_mod.getIo());
             if (manifest_stat.size > session_projection.manifest_max_bytes) {
-                return error.SessionRecoveryBoundaryInvalid;
+                return failRecoverable(error.SessionRecoveryBoundaryInvalid);
             }
             const manifest_bytes = readExactLegacyFile(
                 alloc,
                 &manifest_file,
                 manifest_stat.size,
             ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.SessionRecoveryBoundaryInvalid,
+                error.OutOfMemory => return failRecoverable(error.OutOfMemory),
+                else => return failRecoverable(error.SessionRecoveryBoundaryInvalid),
             };
             defer alloc.free(manifest_bytes);
             const manifest_schema = authority_module.manifestSchemaVersion(
                 alloc,
                 manifest_bytes,
             ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.SessionRecoveryBoundaryInvalid,
+                error.OutOfMemory => return failRecoverable(error.OutOfMemory),
+                else => return failRecoverable(error.SessionRecoveryBoundaryInvalid),
             };
             if (manifest_schema != 3) {
-                return error.SessionRecoveryUnsupportedSchema;
+                return failRecoverable(error.SessionRecoveryUnsupportedSchema);
             }
 
             var manifest = session_projection.decodeManifest(alloc, manifest_bytes) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.SessionRecoveryBoundaryInvalid,
+                error.OutOfMemory => return failRecoverable(error.OutOfMemory),
+                else => return failRecoverable(error.SessionRecoveryBoundaryInvalid),
             };
             defer manifest.deinit(alloc);
-            if (!std.mem.eql(u8, manifest.id, session_id)) return error.SessionRecoveryBoundaryInvalid;
+            if (!std.mem.eql(u8, manifest.id, session_id)) return failRecoverable(error.SessionRecoveryBoundaryInvalid);
             var events = openSessionFile(dir, "events.jsonl", .read_only) catch
-                return error.SessionRecoveryBoundaryInvalid;
+                return failRecoverable(error.SessionRecoveryBoundaryInvalid);
             defer events.close(io_mod.getIo());
             var imported = session_replay.replayCommittedPrefix(
                 alloc,
@@ -572,14 +588,14 @@ pub const Store = struct {
                 manifest.last_event_seq,
                 manifest.event_log_bytes,
             ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                error.UnsupportedSessionSchema => return error.SessionRecoveryUnsupportedSchema,
-                else => return error.SessionRecoveryBoundaryInvalid,
+                error.OutOfMemory => return failRecoverable(error.OutOfMemory),
+                error.UnsupportedSessionSchema => return failRecoverable(error.SessionRecoveryUnsupportedSchema),
+                else => return failRecoverable(error.SessionRecoveryBoundaryInvalid),
             };
             var imported_owned = true;
             defer if (imported_owned) imported.deinit(alloc);
             if (!session_projection.stateMatchesManifest(imported.state, manifest)) {
-                return error.SessionRecoveryBoundaryInvalid;
+                return failRecoverable(error.SessionRecoveryBoundaryInvalid);
             }
             const recovered_state = imported.takeState();
             imported_owned = false;
@@ -606,12 +622,20 @@ pub const Store = struct {
         );
         defer source_children.deinit();
         if (try subagent_child_state.capabilityHasManagedChildMarker(alloc, &source_children)) {
-            return error.SessionNotFound;
+            return failRecoverable(error.SessionNotFound);
         }
         const title = if (metadata) |current| if (current.value.title) |value| try alloc.dupe(u8, value) else null else null;
         return .{ .state = recovered, .boundary = current_boundary, .title = title };
     }
 };
+
+inline fn failRecoverable(err: anytype) @TypeOf(err)!Store.Recoverable {
+    return @errorCast(failRecoverableDynamic(err));
+}
+
+noinline fn failRecoverableDynamic(err: anyerror) anyerror!Store.Recoverable {
+    return err;
+}
 
 fn canonicalSnapshotLeaf(image: session.ImageAttachment, stored: []const u8) ![]const u8 {
     if (std.Io.Dir.path.isAbsolute(stored)) return error.InvalidSessionFormat;
@@ -684,9 +708,9 @@ test "session snapshot locators resolve through their owning store" {
     const alloc = std.testing.allocator;
     var history = try alloc.alloc(session.HistoryTurn, 1);
     errdefer alloc.free(history);
-    history[0] = try session.makeAssistantTurn(alloc, "images", "done");
+    history[0] = try session.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("images") }, .assistant = @constCast("done") } });
     defer session.freeHistoryTurnSlice(alloc, history);
-    history[0].assistant.user.images = try session.dupeImageAttachmentSlice(alloc, &.{
+    history[0].assistant.user.images = try types.dupeImageAttachmentSlice(alloc, &.{
         .{
             .id = 1,
             .path = @constCast("/tmp/source-a.png"),
@@ -730,9 +754,9 @@ test "session snapshot locators resolve through their owning store" {
 test "current session snapshot locators reject absolute paths" {
     const alloc = std.testing.allocator;
     var history = try alloc.alloc(session.HistoryTurn, 1);
-    history[0] = try session.makeAssistantTurn(alloc, "images", "done");
+    history[0] = try session.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("images") }, .assistant = @constCast("done") } });
     defer session.freeHistoryTurnSlice(alloc, history);
-    history[0].assistant.user.images = try session.dupeImageAttachmentSlice(alloc, &.{.{
+    history[0].assistant.user.images = try types.dupeImageAttachmentSlice(alloc, &.{.{
         .id = 1,
         .path = @constCast("/tmp/source.png"),
         .media_type = @constCast("image/png"),
@@ -771,9 +795,9 @@ test "session snapshot locator resolver rejects noncanonical tampering" {
 
     for (tampered) |locator| {
         var history = try alloc.alloc(session.HistoryTurn, 1);
-        history[0] = try session.makeAssistantTurn(alloc, "images", "done");
+        history[0] = try session.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("images") }, .assistant = @constCast("done") } });
         defer session.freeHistoryTurnSlice(alloc, history);
-        history[0].assistant.user.images = try session.dupeImageAttachmentSlice(alloc, &.{.{
+        history[0].assistant.user.images = try types.dupeImageAttachmentSlice(alloc, &.{.{
             .id = 1,
             .path = @constCast("/tmp/source.png"),
             .media_type = @constCast("image/png"),
@@ -896,9 +920,9 @@ test "session snapshot locator resolver rejects symlink leaves and directories" 
         const sessions_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, sessions_name);
         defer alloc.free(sessions_path);
         var history = try alloc.alloc(session.HistoryTurn, 1);
-        history[0] = try session.makeAssistantTurn(alloc, "images", "done");
+        history[0] = try session.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("images") }, .assistant = @constCast("done") } });
         defer session.freeHistoryTurnSlice(alloc, history);
-        history[0].assistant.user.images = try session.dupeImageAttachmentSlice(alloc, &.{.{
+        history[0].assistant.user.images = try types.dupeImageAttachmentSlice(alloc, &.{.{
             .id = 1,
             .path = @constCast("/tmp/source.png"),
             .media_type = @constCast("image/png"),
@@ -941,8 +965,8 @@ fn initWithHome(alloc: Allocator, home: []const u8, workspace_root: []const u8, 
             if (!ensure_layout) return err;
             debug_trace.logf(
                 "session",
-                "event=writable_layout_failed source_error={s} mapped_error=DurableLayoutFailed",
-                .{@errorName(err)},
+                "event=writable_layout_failed source_error={t} mapped_error=DurableLayoutFailed",
+                .{err},
             );
             return error.DurableLayoutFailed;
         },
@@ -1007,7 +1031,10 @@ fn writeRawFile(path: []const u8, text: []const u8) !void {
 
 fn writeSessionFixture(alloc: Allocator, store: Store, id: []const u8, text: []const u8) ![]u8 {
     try makeSessionDir(alloc, store, id);
-    const path = try sessionJsonPath(alloc, store.sessions_dir, id);
+    const session_dir = try paths.sessionDirPath(alloc, store.sessions_dir, id);
+    defer alloc.free(session_dir);
+    const path = try std.Io.Dir.path.join(alloc, &.{ session_dir, "session.json" });
+    errdefer alloc.free(path);
     try writeRawFile(path, text);
     return path;
 }
@@ -1019,30 +1046,17 @@ fn writeLegacyFixture(
     workspace_root: ?[]const u8,
     updated_at_ms: i64,
 ) !void {
-    const text = try session_json.renderSessionJson(
-        alloc,
-        id,
-        10,
-        updated_at_ms,
-        session.ConversationLanguage.literal("en"),
-        workspace_root orelse "",
-        &.{},
-        .{},
-    );
-    defer alloc.free(text);
-    if (workspace_root == null) {
-        const needle = ",\"workspace_root\":\"\"";
-        const start = std.mem.find(u8, text, needle) orelse return error.InvalidSessionFormat;
-        const without_root = try std.mem.concat(alloc, u8, &.{
-            text[0..start],
-            text[start + needle.len ..],
-        });
-        defer alloc.free(without_root);
-        const path = try writeSessionFixture(alloc, store, id, without_root);
-        alloc.free(path);
-        return;
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try out.writer.writeAll("{\"schema_version\":1,\"id\":");
+    try std.json.Stringify.value(id, .{}, &out.writer);
+    try out.writer.print(",\"created_at_ms\":10,\"updated_at_ms\":{d}", .{updated_at_ms});
+    if (workspace_root) |root| {
+        try out.writer.writeAll(",\"workspace_root\":");
+        try std.json.Stringify.value(root, .{}, &out.writer);
     }
-    const path = try writeSessionFixture(alloc, store, id, text);
+    try out.writer.writeAll(",\"conversation_language\":\"en\",\"history_len\":0,\"history\":[]}");
+    const path = try writeSessionFixture(alloc, store, id, out.written());
     alloc.free(path);
 }
 
@@ -1120,7 +1134,7 @@ test "exact legacy read does not create state" {
     );
 }
 
-test "FXC-2762: a FIFO remembered selection is refused at once, and the read never waits for a writer" {
+test "a FIFO remembered selection is refused at once, and the read never waits for a writer" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1139,7 +1153,7 @@ test "FXC-2762: a FIFO remembered selection is refused at once, and the read nev
     try std.testing.expectError(error.InvalidRememberedSession, opened);
 }
 
-test "FXC-2762: a regular remembered selection reads back through the regular-file helper" {
+test "a regular remembered selection reads back through the regular-file helper" {
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

@@ -20,7 +20,7 @@ pub const lock_wait_ms: u64 = 60 * 1000;
 
 /// A `.config.json.tmp.*` file this old, or older, is left by a write that did
 /// not finish. The next write deletes it (spec U9).
-pub const stale_temp_age_s: i64 = 60 * 60;
+const stale_temp_age_s: i64 = 60 * 60;
 
 const sandbox_name = "sandbox";
 const config_name = "config.json";
@@ -426,7 +426,8 @@ test "a new write sets remote when there was no config file" {
     try testing.expectEqualStrings("prj_1", remote.project_id);
     try testing.expectEqualStrings("repo", remote.project_name);
     try testing.expectEqualStrings("usr_1", remote.user_id);
-    try testing.expectEqualStrings("2027-01-15T08:00:00Z", remote.confirmed_at);
+    const root = try std.json.parseFromSliceLeaky(std.json.Value, arena, text, .{});
+    try testing.expectEqualStrings("2027-01-15T08:00:00Z", root.object.get("remote").?.object.get("confirmed_at").?.string);
 }
 
 test "a write keeps every other key with its value, in the file's order" {

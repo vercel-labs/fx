@@ -45,7 +45,7 @@ pub const Member = struct {
 /// the resumed session ran in, and the group's other sessions in their saved
 /// order. `others` is allocated by `chooseRestore`; its strings are borrowed
 /// from the records.
-pub const Restore = struct {
+const Restore = struct {
     group_id: []const u8,
     profile: ?[]const u8,
     others: []const Member,
@@ -119,7 +119,7 @@ fn movedOn(records: []const Record, pick: Record, id: []const u8) bool {
 
 /// Whether `id` is safe as a session or group id, and so as a file name:
 /// 1 to 128 ASCII letters, digits, `-`, or `_`.
-pub fn isValidId(id: []const u8) bool {
+fn isValidId(id: []const u8) bool {
     if (id.len == 0 or id.len > max_id_len) return false;
     for (id) |byte| {
         if (!std.ascii.isAlphanumeric(byte) and byte != '-' and byte != '_') return false;
@@ -135,7 +135,7 @@ const Wire = struct {
 };
 
 /// The record's file contents. The caller owns the bytes.
-pub fn encode(alloc: Allocator, record: Record) ![]u8 {
+fn encode(alloc: Allocator, record: Record) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     defer out.deinit();
     try std.json.Stringify.value(Wire{
@@ -153,7 +153,7 @@ pub fn encode(alloc: Allocator, record: Record) ![]u8 {
 /// and a profile list that doesn't match the sessions. `encode` writes each
 /// id and name as a JSON string, so one saved as an array of numbers is not
 /// fx's.
-pub fn decode(arena: Allocator, group_id: []const u8, bytes: []const u8) !Record {
+fn decode(arena: Allocator, group_id: []const u8, bytes: []const u8) !Record {
     if (!isValidId(group_id)) return error.InvalidHostRecord;
     const wire = json_decode.text_only.parseFromSliceLeaky(Wire, arena, bytes, .{ .ignore_unknown_fields = true }) catch
         return error.InvalidHostRecord;
@@ -209,11 +209,11 @@ pub fn loadAll(alloc: Allocator, dir_path: []const u8) !Loaded {
         if (entry.kind != .file or !std.mem.endsWith(u8, entry.name, ".json")) continue;
         const group_id = entry.name[0 .. entry.name.len - ".json".len];
         const bytes = dir.readFileAlloc(io, entry.name, arena, .limited(max_record_bytes)) catch |err| {
-            debug_trace.logf("host", "host_record_skipped file={s} err={s}", .{ entry.name, @errorName(err) });
+            debug_trace.logf("host", "host_record_skipped file={s} err={t}", .{ entry.name, err });
             continue;
         };
         const record = decode(arena, group_id, bytes) catch |err| {
-            debug_trace.logf("host", "host_record_skipped file={s} err={s}", .{ entry.name, @errorName(err) });
+            debug_trace.logf("host", "host_record_skipped file={s} err={t}", .{ entry.name, err });
             continue;
         };
         try records.append(arena, record);
@@ -239,7 +239,7 @@ pub fn write(alloc: Allocator, dir_path: []const u8, record: Record) !void {
 /// The groups of `records` past the newest `keep`, oldest last written
 /// first, leaving out `keep_group`, which the caller is about to use.
 /// Caller owns the slice; its strings are borrowed from `records`.
-pub fn staleGroups(alloc: Allocator, records: []const Record, keep: usize, keep_group: ?[]const u8) ![]const []const u8 {
+fn staleGroups(alloc: Allocator, records: []const Record, keep: usize, keep_group: ?[]const u8) ![]const []const u8 {
     const order = try alloc.alloc(usize, records.len);
     defer alloc.free(order);
     for (order, 0..) |*slot, index| slot.* = index;
@@ -273,7 +273,7 @@ pub fn pruneOldest(alloc: Allocator, dir_path: []const u8, records: []const Reco
     var removed: usize = 0;
     for (stale) |group| {
         remove(alloc, dir_path, group) catch |err| {
-            debug_trace.logf("host", "host_record_prune_failed group={s} err={s}", .{ group, @errorName(err) });
+            debug_trace.logf("host", "host_record_prune_failed group={s} err={t}", .{ group, err });
             continue;
         };
         removed += 1;

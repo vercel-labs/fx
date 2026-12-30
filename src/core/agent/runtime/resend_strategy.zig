@@ -52,11 +52,11 @@ pub fn select(delivery: Delivery, tool: ToolEvidence) Strategy {
 
 pub const regenerate_tool_prompt =
     "The previous response ended during an incomplete tool call. fx did not execute that call. Recreate it only if it is still needed.";
-pub const continue_after_confirmed_tool_prompt =
+const continue_after_confirmed_tool_prompt =
     "Continue from the confirmed tool result above without repeating the tool.";
-pub const repeat_read_only_tool_prompt =
+const repeat_read_only_tool_prompt =
     "The previous response ended while a search was running at the provider, and fx did not run any other call from it. Use a search result shown above, or search again if you still need one.";
-pub const reconcile_tool_prompt =
+const reconcile_tool_prompt =
     "Reconcile the available tool evidence above before continuing. Do not repeat the tool unless the evidence proves it is safe.";
 
 /// The user message the resent request ends with, if the strategy needs one.

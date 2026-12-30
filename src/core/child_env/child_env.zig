@@ -1,15 +1,17 @@
 //! The variables fx gives a program that its agent starts.
 //!
 //! This file owns every such name and the value each program gets
-//! (`RULES.md` R1.8). Each place that starts a program for the agent takes
+//! (`RULES.md` A4). Each place that starts a program for the agent takes
 //! the list from here: a command's environment map through `apply`, and an
 //! interactive terminal's shell, which a helper process starts, through the
-//! startup text that `shell_resolver.buildBootstrap` writes from `variables`.
+//! startup text that `shell_resolver.buildBootstrapWithPathRestore` writes from `variables`.
 //! Each one says through `Tell` whether the program learns where it runs.
 //!
-//! It also decides which of fx's variables a program loses when the
-//! `remove_env_secrets` experiment is on (`secretVerdict`, `removeSecrets`).
-//! The caller hands in the rule (`Secrets`).
+//! It also owns fx's built-in credential variable names and removes the stripped
+//! ones from a child's environment (`own_credential_names`, `removeOwnCredentials`,
+//! intentionally preserving `VERCEL_OIDC_TOKEN`), and decides which of fx's
+//! variables a program loses when the `remove_env_secrets` experiment is on
+//! (`secretVerdict`, `removeSecrets`). The caller hands in the rule (`Secrets`).
 //!
 //! Outside code imports only this file, and this file imports only `std`
 //! (`scripts/check-child-env-boundary.sh`).
@@ -92,7 +94,7 @@ pub const Tell = struct {
 /// inherited one, so an outer fx's value never passes through. With
 /// `keep_inherited`, fx has no value of its own and leaves the inherited
 /// one, whatever it is.
-pub const Variable = struct {
+const Variable = struct {
     name: []const u8,
     value: ?[]const u8,
     keep_inherited: bool = false,
@@ -103,12 +105,12 @@ pub const session_id_name = "FX_SESSION_ID";
 /// The variable that holds `Identity.agent`.
 pub const agent_name = "FX_AGENT";
 /// The variable that holds `Identity.parent_session_id`. fx never reads it.
-pub const parent_session_id_name = "FX_PARENT_SESSION_ID";
+const parent_session_id_name = "FX_PARENT_SESSION_ID";
 /// The variable that holds `Identity.executable`. fx never reads it.
-pub const executable_name = "FX_BIN";
+const executable_name = "FX_BIN";
 /// The two variables that hold a command's access to its chat through the
 /// bridge (`tool_bridge`): the socket's path and the command's own token.
-pub const BridgeNames = struct {
+const BridgeNames = struct {
     socket: []const u8,
     token: []const u8,
 };
@@ -134,6 +136,22 @@ pub const mcp_call_socket_name = "FX_MCP_CALL_SOCKET";
 /// The variable `fx mcp call` read the token from before `FX_TOKEN`.
 pub const mcp_call_token_name = "FX_MCP_CALL_TOKEN";
 
+/// The variable that holds the Vercel AI Gateway API key.
+pub const ai_gateway_api_key_name = "AI_GATEWAY_API_KEY";
+/// The variable that holds the Vercel OIDC token.
+pub const vercel_oidc_token_name = "VERCEL_OIDC_TOKEN";
+/// The variable that holds the Gemini API key.
+pub const gemini_api_key_name = "GEMINI_API_KEY";
+
+/// Built-in credential environment variables owned by fx that
+/// `removeOwnCredentials` strips from child environments. `VERCEL_OIDC_TOKEN`
+/// is intentionally preserved so workload-identity federation helpers continue
+/// to receive it.
+pub const own_credential_names = [_][]const u8{
+    ai_gateway_api_key_name,
+    gemini_api_key_name,
+};
+
 /// Every name of `bridge_names`, each socket before its token.
 pub const bridge_variable_names: [bridge_names.len * 2][]const u8 = names: {
     var names: [bridge_names.len * 2][]const u8 = undefined;
@@ -157,13 +175,13 @@ pub fn givenBridgeNames(tell: Tell) []const BridgeNames {
 /// through. While the experiment is off, fx owns only the older names, and
 /// removes `FX_SOCKET` and `FX_TOKEN` only when they hold an outer fx's
 /// access (`holdsAccess`).
-pub fn ownedBridgeNames(tell: Tell) []const []const u8 {
+fn ownedBridgeNames(tell: Tell) []const []const u8 {
     return bridge_variable_names[bridge_variable_names.len - 2 * givenBridgeNames(tell).len ..];
 }
 
 /// The variable that holds `Identity.terminal_light`, as "foreground;
 /// background" palette numbers, the form vim, bat, delta, and fx read.
-pub const colorfgbg_name = "COLORFGBG";
+const colorfgbg_name = "COLORFGBG";
 
 /// Every variable a program of fx's agent gets, in the order a shell sets them.
 /// The values borrow from `identity`.
@@ -267,6 +285,17 @@ pub fn removeBridgeNames(environment: *std.process.Environ.Map, tell: Tell) void
     }
 }
 
+/// Removes every variable in `own_credential_names` from `environment`
+/// (including empty values) without preserving order, and returns how many
+/// were removed. `VERCEL_OIDC_TOKEN` is intentionally preserved.
+pub fn removeOwnCredentials(environment: *std.process.Environ.Map) usize {
+    var removed: usize = 0;
+    for (own_credential_names) |name| {
+        if (environment.swapRemove(name)) removed += 1;
+    }
+    return removed;
+}
+
 /// The person's rule for secrets in a program's environment. Off, a program
 /// gets fx's environment as it is. Slices are borrowed.
 pub const Secrets = struct {
@@ -291,7 +320,7 @@ pub const Verdict = enum {
 };
 
 /// The words that mark a secret's name, found anywhere in it, in any ASCII case.
-pub const secret_name_words = [_][]const u8{ "KEY", "SECRET", "TOKEN", "PASSWORD" };
+const secret_name_words = [_][]const u8{ "KEY", "SECRET", "TOKEN", "PASSWORD" };
 
 /// git reads `GIT_CONFIG_KEY_<n>`, with `<n>` a number, beside
 /// `GIT_CONFIG_COUNT` and fails when one it counts is gone, so these names are
@@ -318,7 +347,7 @@ pub fn isSecretName(name: []const u8) bool {
 }
 
 /// The longest name `Secrets.keep` may hold.
-pub const max_kept_name_bytes = 128;
+const max_kept_name_bytes = 128;
 
 /// Whether `name` is a name `Secrets.keep` may hold: 1 to
 /// `max_kept_name_bytes` ASCII letters, digits, and `_`, not starting with a
@@ -342,33 +371,18 @@ fn isKeptByFx(name: []const u8) bool {
     return true;
 }
 
-/// How many variables `removeSecrets` removed and kept.
-pub const Removed = struct {
-    removed: usize = 0,
-    kept_by_fx: usize = 0,
-    kept_by_you: usize = 0,
-};
-
 /// Removes from `environment` each variable that `secrets` removes. The
 /// other variables stay in their order. With the rule off it touches nothing.
-pub fn removeSecrets(environment: *std.process.Environ.Map, secrets: Secrets) Removed {
-    var counts: Removed = .{};
-    if (!secrets.remove) return counts;
+pub fn removeSecrets(environment: *std.process.Environ.Map, secrets: Secrets) void {
+    if (!secrets.remove) return;
     var index = environment.count();
     while (index > 0) {
         index -= 1;
         const name = environment.keys()[index];
-        switch (secretVerdict(secrets, name)) {
-            .pass => {},
-            .kept_by_fx => counts.kept_by_fx += 1,
-            .kept_by_you => counts.kept_by_you += 1,
-            .removed => {
-                _ = environment.orderedRemove(name);
-                counts.removed += 1;
-            },
+        if (secretVerdict(secrets, name) == .removed) {
+            _ = environment.orderedRemove(name);
         }
     }
-    return counts;
 }
 
 /// An empty value names nothing.
@@ -757,11 +771,11 @@ test "removeSecrets removes only what the rule removes, keeps the rest in order,
     const names = [_][]const u8{ "PATH", "OPENAI_API_KEY", "GIT_CONFIG_KEY_0", "HOME", "NPM_TOKEN", "STRIPE_SECRET_KEY", "LANG" };
     for (names) |name| try environment.put(name, "value");
 
-    try std.testing.expectEqual(Removed{}, removeSecrets(&environment, .off));
+    removeSecrets(&environment, .off);
     try std.testing.expectEqual(names.len, environment.count());
 
     const secrets: Secrets = .{ .remove = true, .keep = &.{"STRIPE_SECRET_KEY"} };
-    try std.testing.expectEqual(Removed{ .removed = 2, .kept_by_fx = 1, .kept_by_you = 1 }, removeSecrets(&environment, secrets));
+    removeSecrets(&environment, secrets);
     const left = [_][]const u8{ "PATH", "GIT_CONFIG_KEY_0", "HOME", "STRIPE_SECRET_KEY", "LANG" };
     try std.testing.expectEqual(left.len, environment.count());
     for (left, environment.keys()) |want, got| try std.testing.expectEqualStrings(want, got);
@@ -773,10 +787,134 @@ test "removing secrets before apply leaves fx's own variables in place" {
     try environment.put("AI_GATEWAY_API_KEY", "vck_secret");
     try environment.put("PATH", "/usr/bin");
 
-    _ = removeSecrets(&environment, remove_for_test);
+    removeSecrets(&environment, remove_for_test);
     try apply(&environment, .{ .session_id = "chat-1" }, .{ .identity = true });
     try std.testing.expect(environment.get("AI_GATEWAY_API_KEY") == null);
     try std.testing.expectEqualStrings("chat-1", environment.get(session_id_name).?);
     try std.testing.expectEqualStrings("fx", environment.get("AI_AGENT").?);
     try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
+}
+
+const own_cred_near_misses = [_][]const u8{
+    "ai_gateway_api_key",      "Ai_Gateway_Api_Key",   "AI_GATEWAY_API_KEY_EXTRA", "MY_AI_GATEWAY_API_KEY",
+    "gemini_api_key",          "GEMINI_API_KEY_EXTRA", "MY_GEMINI_API_KEY",        "vercel_oidc_token",
+    "VERCEL_OIDC_TOKEN_EXTRA", "MY_VERCEL_OIDC_TOKEN",
+};
+
+fn isOwnCredentialName(name: []const u8) bool {
+    for (own_credential_names) |cred| if (std.mem.eql(u8, name, cred)) return true;
+    return false;
+}
+
+fn expectSameMap(want: *const std.process.Environ.Map, got: *const std.process.Environ.Map) !void {
+    try std.testing.expectEqual(want.count(), got.count());
+    var it = want.iterator();
+    while (it.next()) |e| try std.testing.expectEqualStrings(e.value_ptr.*, got.get(e.key_ptr.*).?);
+}
+
+fn putBoth(a: *std.process.Environ.Map, b: *std.process.Environ.Map, k: []const u8, v: []const u8) !void {
+    try a.put(k, v);
+    try b.put(k, v);
+}
+
+test "removeOwnCredentials strips exact built-in API keys and keeps VERCEL_OIDC_TOKEN" {
+    const want = [_][]const u8{ "AI_GATEWAY_API_KEY", "GEMINI_API_KEY" };
+    try std.testing.expectEqual(@as(usize, 2), own_credential_names.len);
+    for (own_credential_names, want) |g, w| try std.testing.expectEqualStrings(w, g);
+    const Map = std.process.Environ.Map;
+    for ([_][]const u8{ "", "AI_GATEWAY_API_KEY\x00", "AI_GATEWAY_API_KEY=", "=VAL" }) |bad| {
+        try std.testing.expect(!Map.validateKeyForPut(bad));
+    }
+    const rounds = [_][3][]const u8{
+        .{ "fxsentinel-gw-alpha01", "", "fxsentinel-oidc-beta2" },
+        .{ "", "fxsentinel-gem-gamma3", "" },
+    };
+    for (rounds) |vals| {
+        var env = Map.init(std.testing.allocator);
+        defer env.deinit();
+        var kept = Map.init(std.testing.allocator);
+        defer kept.deinit();
+        for (want, vals[0..2]) |k, v| try env.put(k, v);
+        try putBoth(&env, &kept, vercel_oidc_token_name, vals[2]);
+        for ([_]struct { []const u8, []const u8 }{
+            .{ "PATH", "/usr/bin:/bin" },
+            .{ "AWS_PROFILE", "dev" },
+            .{ "CHILD_ENV_TEST_KEEP", "keep-val" },
+            .{ "CHILD_ENV_TEST_EMPTY", "" },
+        }) |p| try putBoth(&env, &kept, p[0], p[1]);
+        for (own_cred_near_misses ++ bridge_variable_names) |name| try putBoth(&env, &kept, name, "kept");
+        try std.testing.expectEqual(@as(usize, 2), removeOwnCredentials(&env));
+        try std.testing.expectEqual(@as(usize, 0), removeOwnCredentials(&env));
+        for (own_credential_names) |name| try std.testing.expect(env.get(name) == null);
+        try std.testing.expectEqualStrings(vals[2], env.get(vercel_oidc_token_name).?);
+        try expectSameMap(&kept, &env);
+    }
+}
+
+test "removeOwnCredentials fuzz preserves non-target entries" {
+    const seed: u64 = 0x5eed_c0de_4f5e_6d7c;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    const alloc = std.testing.allocator;
+    const Map = std.process.Environ.Map;
+    const vals = [_][]const u8{ "", "plain", "a=b=c", "caf\xc3\xa9", "with\x00nul" };
+    for (0..512) |trial| {
+        errdefer std.debug.print("removeOwnCredentials fuzz seed=0x{x} trial={d}\n", .{ seed, trial });
+        var map = Map.init(alloc);
+        defer map.deinit();
+        var expected = Map.init(alloc);
+        defer expected.deinit();
+        var saw_own: [own_credential_names.len]bool = @splat(false);
+        for (own_credential_names, 0..) |name, idx| if (rng.boolean()) {
+            try map.put(name, vals[rng.uintLessThan(usize, vals.len)]);
+            saw_own[idx] = true;
+        };
+        for ([_][]const u8{vercel_oidc_token_name} ++ own_cred_near_misses ++ bridge_variable_names) |name| if (rng.boolean()) {
+            try putBoth(&map, &expected, name, vals[rng.uintLessThan(usize, vals.len)]);
+        };
+        // Single mutation of a built-in name: lowercase, digit suffix, prefix, or truncation.
+        const base = own_credential_names[rng.uintLessThan(usize, own_credential_names.len)];
+        var mbuf: [64]u8 = undefined;
+        @memcpy(mbuf[0..base.len], base);
+        const mkey: []const u8 = switch (rng.int(u2)) {
+            0 => blk: {
+                const pos = rng.uintLessThan(usize, base.len);
+                mbuf[pos] = if (std.ascii.isUpper(mbuf[pos])) std.ascii.toLower(mbuf[pos]) else 'x';
+                break :blk mbuf[0..base.len];
+            },
+            1 => blk: {
+                mbuf[base.len] = '0' + rng.uintLessThan(u8, 10);
+                break :blk mbuf[0 .. base.len + 1];
+            },
+            2 => blk: {
+                @memmove(mbuf[1 .. 1 + base.len], mbuf[0..base.len]);
+                mbuf[0] = 'X';
+                break :blk mbuf[0 .. base.len + 1];
+            },
+            3 => base[0 .. base.len - 1],
+        };
+        if (Map.validateKeyForPut(mkey) and !isOwnCredentialName(mkey)) {
+            try putBoth(&map, &expected, mkey, vals[rng.uintLessThan(usize, vals.len)]);
+        }
+        for (0..rng.uintLessThan(usize, 9)) |_| {
+            var kbuf: [24]u8 = undefined;
+            const key = kbuf[0..rng.uintLessThan(usize, kbuf.len + 1)];
+            rng.bytes(key);
+            if (!Map.validateKeyForPut(key)) continue;
+            const val = vals[rng.uintLessThan(usize, vals.len)];
+            if (isOwnCredentialName(key)) {
+                try map.put(key, val);
+                for (own_credential_names, 0..) |n, idx| if (std.mem.eql(u8, key, n)) {
+                    saw_own[idx] = true;
+                };
+            } else try putBoth(&map, &expected, key, val);
+        }
+        var want_removed: usize = 0;
+        for (saw_own) |present| want_removed += @intFromBool(present);
+        try std.testing.expectEqual(want_removed, removeOwnCredentials(&map));
+        for (own_credential_names) |name| try std.testing.expect(map.get(name) == null);
+        try expectSameMap(&expected, &map);
+        try std.testing.expectEqual(@as(usize, 0), removeOwnCredentials(&map));
+        try expectSameMap(&expected, &map);
+    }
 }

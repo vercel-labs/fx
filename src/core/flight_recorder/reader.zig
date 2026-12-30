@@ -8,7 +8,7 @@ const format = @import("format.zig");
 
 const hole_scan_step_bytes: usize = 8;
 
-pub const VersionStatus = enum { current, newer };
+const VersionStatus = enum { current, newer };
 
 pub const Frame = struct {
     offset: u64,
@@ -23,7 +23,7 @@ pub const Frame = struct {
     payload: []const u8,
 };
 
-pub const TornFrame = struct {
+const TornFrame = struct {
     offset: u64,
     reservation_index: u32,
     seq: u64,

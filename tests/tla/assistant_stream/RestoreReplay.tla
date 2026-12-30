@@ -1,7 +1,7 @@
 ---------------------------- MODULE RestoreReplay ----------------------------
 (***************************************************************************)
 (* The paced reply's restore after a live /theme, against the transcript's *)
-(* retint (FXC-3667): the pacer keeps every SGR since the last reset       *)
+(* retint: the pacer keeps every SGR since the last reset                  *)
 (* (RestoreLog), and after a flip it replays them, retinted by the         *)
 (* transcript's own rule (theme_retint.Retint).                            *)
 (*                                                                         *)
@@ -29,7 +29,7 @@
 (* inner one; each color's open, in the order the text set them; then the  *)
 (* closes of what those opens set and the style has not. A flip retints a  *)
 (* collapsed log as text too, so the restore and the tail's closes read    *)
-(* one rule (FXC-3798). A collapsed log keeps no open that a later one     *)
+(* one rule. A collapsed log keeps no open that a later one                *)
 (* overrode, so after a flip it can miss what that open's new style sets:  *)
 (* the collapse configs check one span, whose collapsed log is its whole   *)
 (* history, and tests in src/ui/assistant/pacer.zig pin the rest.          *)
@@ -39,7 +39,7 @@
 (* are the floor's first cells. Each slot's open sets any mix of a         *)
 (* foreground, a background, and bold, in each theme, so TLC checks every *)
 (* pair of themes. Colors are unique to a slot and a theme, so no two      *)
-(* slots share bytes (FXC-3677 is out of scope), and italic, which closes  *)
+(* slots share bytes, and italic, which closes                             *)
 (* as bold does, is left out.                                              *)
 (*                                                                         *)
 (* Variant:                                                                *)
@@ -55,18 +55,17 @@
 (*                        (theme_retint.rewriteOpens) under a restore that *)
 (*                        replays the new attributes                       *)
 (*   "attr_closingfor"    the retint takes closingFor as the close of an   *)
-(*                        attribute fx opens on its own, as #5311 did      *)
+(*                        attribute fx opens on its own                    *)
 (*   "reopen_pushes"      an open the same as the innermost pushes a span, *)
-(*                        and a full stack stops rewriting closes, as      *)
-(*                        #5311 did                                        *)
+(*                        and a full stack stops rewriting closes *)
 (*   "stale_gate"         a flip maps the tracked state color by color and *)
 (*                        drops a color the new open does not set, so the  *)
 (*                        gate can close while the log still draws a       *)
-(*                        style, as #5375 did                              *)
+(*                        style                                            *)
 (*   "collapsed_color_only"                                                *)
 (*                        a flip maps a collapsed log color by color and   *)
 (*                        keeps its old attributes, as SgrState.retint did *)
-(*                        before FXC-3798                                  *)
+(*                        in earlier fx                                    *)
 (***************************************************************************)
 EXTENDS Naturals, Sequences
 
@@ -243,7 +242,7 @@ Retint(text, from, to) == Rewrite(text, from, to, TRUE, <<>>, <<>>)
 \* The code also forgets the log at a line end with no style on
 \* (RestoreLog.noteLineEnd), where the retint's stack drops every span and
 \* the terminal has nothing to draw again, so a restore in a marker holds
-\* only its own line's SGRs, which the reply wrap reads back (FXC-4335).
+\* only its own line's SGRs, which the reply wrap reads back.
 \* Each reply here is one line, so the model has no line ends.
 
 Logged(lg, tok) ==

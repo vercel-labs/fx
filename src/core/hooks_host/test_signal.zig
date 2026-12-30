@@ -49,7 +49,7 @@ fn groupGoneWith(comptime Killer: type, group: std.posix.pid_t) bool {
     return false;
 }
 
-test "FXC-2431: a group that answers EPERM and then ProcessNotFound counts as gone" {
+test "a group that answers EPERM and then ProcessNotFound counts as gone" {
     ScriptedKill.reset(&.{
         .{ .failed = error.PermissionDenied },
         .{ .failed = error.PermissionDenied },
@@ -59,13 +59,13 @@ test "FXC-2431: a group that answers EPERM and then ProcessNotFound counts as go
     try std.testing.expectEqual(@as(usize, 3), ScriptedKill.calls);
 }
 
-test "FXC-2431: a group that still accepts signal 0 is not gone and is asked once" {
+test "a group that still accepts signal 0 is not gone and is asked once" {
     ScriptedKill.reset(&.{.alive});
     try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
     try std.testing.expectEqual(@as(usize, 1), ScriptedKill.calls);
 }
 
-test "FXC-2431: a group that keeps answering EPERM is not gone after the settle bound" {
+test "a group that keeps answering EPERM is not gone after the settle bound" {
     ScriptedKill.reset(&.{.{ .failed = error.PermissionDenied }});
     try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
     try std.testing.expectEqual(@as(usize, settle_max_polls), ScriptedKill.calls);
@@ -79,7 +79,7 @@ test "a group that names no one group is not gone and is never asked" {
     }
 }
 
-test "FXC-2431: an unexpected kill error is not gone and is not polled again" {
+test "an unexpected kill error is not gone and is not polled again" {
     ScriptedKill.reset(&.{.{ .failed = error.Unexpected }});
     try std.testing.expect(!groupGoneWith(ScriptedKill, 7));
     try std.testing.expectEqual(@as(usize, 1), ScriptedKill.calls);

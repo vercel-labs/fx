@@ -31,7 +31,7 @@ pub const max_records = 64;
 pub const max_file_bytes: usize = 64 * 1024;
 
 /// A key's digest in hex, as the file names it.
-pub const KeyHex = [64]u8;
+const KeyHex = [64]u8;
 
 pub const Error = error{ OutOfMemory, DroppedLoginsUnreadable };
 

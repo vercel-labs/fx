@@ -1,9 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { cleanupIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import {
+  existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync,
+  readlinkSync, realpathSync, rmSync, symlinkSync, writeFileSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
+import { cleanupIsolatedTestHome, makeSkillFixtureRoot, runFx } from "../evals/eval-helpers";
 import { contentText } from "./conditional-guidance-oracle";
+import { parseToolResultJson, stripCarriedContextNotes } from "./tool-result-json";
 import { fakeGatewayFinalText, fakeGatewaySse, fakeGatewayToolCall, startDynamicFakeGateway, startFakeGateway } from "./tmux-helpers";
 import { manyMcpServerName, startManyMcpHttpServers } from "./fixtures/mcp-many";
 
@@ -53,7 +57,7 @@ afterEach(() => {
 
 function createRoot(): Root {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
-  const root = realpathSync(mkdtempSync(join("/tmp", "fx-toolbox-")));
+  const root = makeSkillFixtureRoot("0-", "/tmp");
   cleanupRoots.push(root);
   const home = join(root, "home");
   const workspace = join(root, "workspace");
@@ -507,6 +511,787 @@ describe("toolbox", () => {
     expect(readFileSync(seenPath, "utf8")).toBe("git socket= token= end\n");
   }, 40_000);
 
+  function setupSkillSourceFixture(root: Root) {
+    const cwd = join(root.workspace, "sub");
+    const bin = join(root.root, "bin");
+    const gitLogPath = join(root.root, "git.log");
+    const skillsDir = join(root.home, ".fx", "skills");
+    const extPath = makeSkillFixtureRoot("1-", "/tmp");
+    cleanupRoots.push(extPath);
+    mkdirSync(cwd, { recursive: true });
+    mkdirSync(bin, { recursive: true });
+    writeFileSync(gitLogPath, "");
+
+    const plant = (dir: string, name: string, marker: string) => {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, "SKILL.md"), `---\nname: ${name}\ndescription: fixture ${marker}\n---\n\n${marker}\n`);
+    };
+
+    plant(join(cwd, "owner", "repo"), "my-skill", "FROM_OWNER_REPO");
+    plant(join(cwd, "https:", "example.com", "owner", "repo"), "ex-skill", "FROM_HTTPS_EXAMPLE");
+    plant(join(cwd, "evil-skills.sh", "owner", "repo"), "evil-sh-skill", "FROM_EVIL_SKILLS_SH");
+    plant(join(cwd, "foo", "skills.sh", "owner", "repo"), "foo-sh-skill", "FROM_FOO_SKILLS_SH");
+    plant(join(cwd, "httpfoo", "bar"), "httpfoo-skill", "FROM_HTTPFOO");
+    plant(join(cwd, "git@foo"), "git-foo-skill", "FROM_GIT_FOO");
+    plant(join(cwd, "git@a", "b:c"), "git-abc-skill", "FROM_GIT_ABC");
+    plant(join(cwd, "git@github.com:owner", "repo"), "git-ssh-skill", "FROM_GIT_SSH");
+    plant(join(cwd, "skills.sh", "a", "b"), "local-sh-skill", "FROM_LOCAL_SKILLS_SH");
+    plant(join(root.workspace, "sibling"), "sibling-skill", "FROM_SIBLING");
+    plant(extPath, "ext-skill", "FROM_EXT_TMP");
+    plant(join(root.home, "home-skill"), "home-skill", "FROM_HOME_SKILL");
+
+    for (const tool of ["git", "npx", "bunx"]) {
+      writeFileSync(
+        join(bin, tool),
+        tool === "git"
+          ? `#!/bin/sh\nprintf '%s\\n' "$*" >> '${gitLogPath}'\nexit 1\n`
+          : `#!/bin/sh\nprintf 'UNEXPECTED:%s %s\\n' '${tool}' "$*" >> '${gitLogPath}'\nexit 1\n`,
+        { mode: 0o755 },
+      );
+    }
+
+    const baseline = new Set(readdirSync(skillsDir).filter((name) => !name.startsWith(".")));
+    const snapshot = () => {
+      const added = readdirSync(skillsDir)
+        .filter((name) => !name.startsWith(".") && !baseline.has(name))
+        .sort()
+        .map((name) => {
+          const text = existsSync(join(skillsDir, name, "SKILL.md"))
+            ? readFileSync(join(skillsDir, name, "SKILL.md"), "utf8")
+            : "";
+          const match = text.match(/FROM_[A-Z_]+/);
+          return `${name}:${match ? match[0] : "?"}`;
+        });
+      const git = readFileSync(gitLogPath, "utf8").trim().split("\n").filter(Boolean);
+      return { added, git };
+    };
+    const reset = () => {
+      for (const name of readdirSync(skillsDir)) {
+        if (!name.startsWith(".") && !baseline.has(name)) {
+          rmSync(join(skillsDir, name), { recursive: true, force: true });
+        }
+      }
+      writeFileSync(gitLogPath, "");
+    };
+    return { cwd, bin, extPath, snapshot, reset };
+  }
+
+  test("install_skill resolves only explicit local paths and routes remote sources through git", async () => {
+    const root = createRoot();
+    const tracePath = join(root.root, "trace.log");
+    const fx = setupSkillSourceFixture(root);
+
+    type Case = {
+      source: string;
+      expectAdded?: string[];
+      expectGit?: string;
+      forbidGit?: string;
+      noGit?: boolean;
+    };
+    const extUrlPath = fx.extPath.startsWith("/private/tmp/") ? fx.extPath.slice("/private".length) : fx.extPath;
+    const cases: Case[] = [
+      { source: "owner/repo", expectGit: "https://github.com/owner/repo.git" },
+      { source: "https://example.com/owner/repo" },
+      { source: "https://skills.sh/owner/repo/my-skill" },
+      { source: "https://evil-skills.sh/owner/repo", forbidGit: "github.com/owner/repo" },
+      { source: "evil-skills.sh/owner/repo", forbidGit: "github.com/owner/repo" },
+      { source: "foo/skills.sh/owner/repo", forbidGit: "github.com/owner/repo" },
+      { source: "npx skills add owner/repo" },
+      { source: "httpfoo/bar", expectGit: "https://github.com/httpfoo/bar.git" },
+      { source: "git@github.com:owner/repo" },
+      { source: "git@foo", noGit: true },
+      { source: "git@foo\u0000:bar", noGit: true },
+      { source: "git@a/b:c", noGit: true },
+      { source: "https://skills.sh/git@host:a/b", noGit: true },
+      { source: "https://skills.sh/../sibling", noGit: true },
+      { source: `https://skills.sh/${extUrlPath}p`, noGit: true },
+      { source: "./missing", noGit: true },
+      { source: "./owner/repo", expectAdded: ["repo:FROM_OWNER_REPO"], noGit: true },
+      { source: "./skills.sh/a/b", expectAdded: ["b:FROM_LOCAL_SKILLS_SH"], noGit: true },
+      { source: join(fx.cwd, "owner", "repo"), expectAdded: ["repo:FROM_OWNER_REPO"], noGit: true },
+      { source: "~/home-skill", expectAdded: ["home-skill:FROM_HOME_SKILL"], noGit: true },
+    ];
+
+    const violations: string[] = [];
+    const record = (c: Case) => {
+      const { added, git } = fx.snapshot();
+      const gitJoined = git.join(" | ");
+      if (gitJoined.includes("UNEXPECTED:")) violations.push(`${c.source}: ran ${gitJoined}`);
+      if (c.expectAdded) {
+        if (JSON.stringify(added) !== JSON.stringify(c.expectAdded)) {
+          violations.push(`${c.source}: expected added=${JSON.stringify(c.expectAdded)}, got ${JSON.stringify(added)}`);
+        }
+      } else if (added.length > 0) {
+        violations.push(`${c.source}: copied locally ${JSON.stringify(added)}`);
+      }
+      if (c.expectGit && !gitJoined.includes(c.expectGit)) {
+        violations.push(`${c.source}: expected git containing ${c.expectGit}, got ${JSON.stringify(gitJoined)}`);
+      }
+      if (c.forbidGit && gitJoined.includes(c.forbidGit)) {
+        violations.push(`${c.source}: git matched forbidden ${c.forbidGit} in ${JSON.stringify(gitJoined)}`);
+      }
+      if (c.noGit && git.length > 0) {
+        violations.push(`${c.source}: unexpected git call ${JSON.stringify(gitJoined)}`);
+      }
+      fx.reset();
+    };
+
+    const steps: Array<() => Response> = cases.map((c, index) => () => {
+      if (index > 0) record(cases[index - 1]!);
+      return fakeGatewayToolCall(`install_src_${index}`, "toolbox", {
+        run: "install_skill",
+        arguments: { source: c.source },
+      });
+    });
+    steps.push(() => {
+      record(cases[cases.length - 1]!);
+      return fakeGatewayFinalText("SKILL_SOURCE_CASES_DONE");
+    });
+
+    const active = start(steps);
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run each skill install."], {
+      cwd: fx.cwd,
+      env: {
+        ...env(root, active),
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TRACE_LOG: tracePath,
+        FX_TEST_GATEWAY_MODELS_URL: `${active.baseUrl}/coding-agent/v1/models`,
+        PATH: `${fx.bin}:/usr/bin:/bin`,
+      },
+      timeoutMs: 60_000,
+    });
+
+    expect({ code: result.code, stderr: result.stderr, tracePath }).toMatchObject({ code: 0, tracePath });
+    expect(result.stdout).toContain("SKILL_SOURCE_CASES_DONE");
+    expect({ violations, tracePath }).toEqual({ violations: [], tracePath });
+  }, 90_000);
+
+  test("install_skill keeps remote and explicit local sources separate across deterministic generated inputs", async () => {
+    const root = createRoot();
+    const tracePath = join(root.root, "trace-fuzz.log");
+    const fx = setupSkillSourceFixture(root);
+
+    let state = 0x2468ace1 >>> 0;
+    const nextInt = (max: number) => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % max;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[nextInt(items.length)]!;
+
+    const cmdPrefixes = ["", "", "", "npx skills add "] as const;
+    const heads = [
+      "",
+      "./",
+      "../",
+      "~/",
+      "~",
+      "//",
+      "skills.sh",
+      "https://skills.sh",
+      "https://example.com",
+      "httpfoo",
+      "git@foo",
+      "git@a/b:c",
+      "owner",
+      "repo",
+    ] as const;
+    const remoteSegments = ["owner", "repo", "httpfoo", "bar", "git@foo", "git@a/b:c", "skills.sh", "sibling", "home-skill", "..", "."] as const;
+    const localSegments = ["owner", "repo", "httpfoo", "bar", "skills.sh", "sibling", "home-skill", "missing"] as const;
+    const joiners = ["/", "/", "//"] as const;
+
+    const generated: Array<{ source: string; explicitLocal: boolean }> = [];
+    const seen = new Set<string>();
+    while (generated.length < 30) {
+      const cmd = pick(cmdPrefixes);
+      const head = pick(heads);
+      const count = 1 + nextInt(2);
+      const isLocalHead = head === "./" || head === "../" || head === "~/" || head === "~" || head === "//";
+      const pool = isLocalHead ? localSegments : remoteSegments;
+      const parts: string[] = [];
+      for (let i = 0; i < count; i++) parts.push(pick(pool));
+      let body: string;
+      if (head === "") {
+        body = parts.join(pick(joiners));
+      } else if (head.endsWith("/")) {
+        body = head + parts.join("/");
+      } else if (head === "~") {
+        body = `~/${parts[0]!}`;
+      } else if (head === "git@foo" || head === "git@a/b:c") {
+        body = count === 1 ? head : `${head}/${parts[0]!}`;
+      } else {
+        body = head + pick(joiners) + parts.join(pick(joiners));
+      }
+      if (body === "." || body === ".." || body === "~" || body.startsWith("~/..")) continue;
+      const source = `${cmd}${body}`;
+      if (seen.has(source)) continue;
+      seen.add(source);
+      const explicitLocal = /^(?:\.\.?\/|~\/|\/)/.test(body);
+      generated.push({ source, explicitLocal });
+    }
+
+    const violations: string[] = [];
+    const record = (entry: { source: string; explicitLocal: boolean }) => {
+      const { added, git } = fx.snapshot();
+      const gitJoined = git.join(" | ");
+      if (gitJoined.includes("UNEXPECTED:")) violations.push(`${entry.source}: ran ${gitJoined}`);
+      if (entry.explicitLocal) {
+        if (git.length > 0) violations.push(`${entry.source}: explicit local invoked git (${gitJoined})`);
+      } else if (added.length > 0) {
+        violations.push(`${entry.source}: remote-shaped installed locally (${JSON.stringify(added)})`);
+      }
+      fx.reset();
+    };
+
+    const steps: Array<() => Response> = generated.map((entry, index) => () => {
+      if (index > 0) record(generated[index - 1]!);
+      return fakeGatewayToolCall(`fuzz_src_${index}`, "toolbox", {
+        run: "install_skill",
+        arguments: { source: entry.source },
+      });
+    });
+    steps.push(() => {
+      record(generated[generated.length - 1]!);
+      return fakeGatewayFinalText("SKILL_SOURCE_FUZZ_DONE");
+    });
+
+    const active = start(steps);
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run generated skill installs."], {
+      cwd: fx.cwd,
+      env: {
+        ...env(root, active),
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TRACE_LOG: tracePath,
+        FX_TEST_GATEWAY_MODELS_URL: `${active.baseUrl}/coding-agent/v1/models`,
+        PATH: `${fx.bin}:/usr/bin:/bin`,
+      },
+      timeoutMs: 60_000,
+    });
+
+    expect({ code: result.code, stderr: result.stderr, tracePath }).toMatchObject({ code: 0, tracePath });
+    expect(result.stdout).toContain("SKILL_SOURCE_FUZZ_DONE");
+    expect({ violations, tracePath }).toEqual({ violations: [], tracePath });
+  }, 90_000);
+
+  type CloneTraceStage = "entropy" | "resolve" | "open" | "create" | "cleanup";
+
+  type CloneTraceEvent =
+    | { kind: "ready"; owned: boolean; mode: "none" | "0700"; path: string }
+    | { kind: "removed"; owned: boolean; path: string }
+    | { kind: "failed"; stage: CloneTraceStage; err: string; path: string }
+    | { kind: "malformed"; raw: string };
+
+  type CloneGitCall = {
+    argc: number;
+    cmd: string;
+    isLink: boolean;
+    isDir: boolean;
+    isEmpty: boolean;
+    mode: string;
+    url: string;
+    dest: string;
+  };
+
+  const CLONE_TMP_KINDS = [
+    "custom", "nested", "space", "symlink", "chained-symlink",
+    "trailing-slash", "missing", "file", "relative", "unset",
+  ] as const;
+  type CloneTmpKind = (typeof CLONE_TMP_KINDS)[number];
+  type CloneStepSpec = { source: string; expectInvalid?: boolean; expectInstalledRepo?: string };
+
+  const CLONE_LEAF_RE = /^fx-skill-install-[0-9a-f]{32}$/;
+  const CLONE_INVALID_SOURCES = ["git@foo", "git@a/b:c", "git@host:", "git@:r"] as const;
+
+  function parseSkillsCloneTrace(text: string): { events: CloneTraceEvent[]; rawLines: string[] } {
+    const events: CloneTraceEvent[] = [];
+    const rawLines: string[] = [];
+    for (const line of text.split("\n")) {
+      const m = /^-?\d+ \[skills\] clone temp dir /.exec(line);
+      if (!m) continue;
+      rawLines.push(line);
+      const body = line.slice(m[0].length);
+      const pathIdx = body.indexOf(" path=");
+      if (pathIdx >= 0) {
+        const head = body.slice(0, pathIdx);
+        const path = body.slice(pathIdx + 6);
+        const ready = /^ready owned=(true|false) mode=(none|0700)$/.exec(head);
+        if (ready) {
+          events.push({ kind: "ready", owned: ready[1] === "true", mode: ready[2] as "none" | "0700", path });
+          continue;
+        }
+        const removed = /^removed owned=(true|false)$/.exec(head);
+        if (removed) {
+          events.push({ kind: "removed", owned: removed[1] === "true", path });
+          continue;
+        }
+        const failed = /^failed stage=(entropy|resolve|open|create|cleanup) err=(\S+)$/.exec(head);
+        if (failed) {
+          events.push({ kind: "failed", stage: failed[1] as CloneTraceStage, err: failed[2]!, path });
+          continue;
+        }
+      }
+      events.push({ kind: "malformed", raw: line });
+    }
+    return { events, rawLines };
+  }
+
+  const safeFs = <T,>(fn: () => T): T | null => {
+    try { return fn(); } catch { return null; }
+  };
+  const safeLstat = (target: string) => safeFs(() => lstatSync(target));
+  const readOpt = (target: string) => safeFs(() => readFileSync(target, "utf8"));
+  const readdirOpt = (target: string) => safeFs(() => readdirSync(target).sort());
+
+  function isPathAbsent(target: string): boolean {
+    try {
+      lstatSync(target);
+      return false;
+    } catch (err) {
+      return (err as NodeJS.ErrnoException).code === "ENOENT";
+    }
+  }
+
+  function isValidCloneMode(modeStr: string, parentDir: string | null): boolean {
+    if (!/^[0-7]{3,4}$/.test(modeStr)) return false;
+    const mode = Number.parseInt(modeStr, 8);
+    if (mode === 0o0700) return true;
+    const parentStat = parentDir ? safeLstat(parentDir) : null;
+    return mode === 0o2700 && parentStat !== null && (parentStat.mode & 0o2000) !== 0;
+  }
+
+  function writeFakeCloneGit(binDir: string, gitLogPath: string) {
+    mkdirSync(binDir, { recursive: true });
+    writeFileSync(gitLogPath, "");
+    const escapedLog = gitLogPath.replaceAll("'", "'\\''");
+    const mkNested = 'mkdir -p "$dest/.git/objects" && : > "$dest/.git/objects/pack"';
+    const script = [
+      "#!/bin/sh",
+      'cmd="$1 $2 $3"',
+      'url="$4"',
+      'dest="$5"',
+      'is_link=0; [ -L "$dest" ] && is_link=1',
+      'is_dir=0; [ -d "$dest" ] && is_dir=1',
+      'if [ "$is_dir" = "1" ] && out="$(ls -A "$dest" 2>/dev/null)" && [ -z "$out" ]; then',
+      "  is_empty=1",
+      "else",
+      "  is_empty=0",
+      "fi",
+      'if [ "$is_dir" = "1" ] || [ -e "$dest" ] || [ -L "$dest" ]; then',
+      "  if ! mode=\"$(stat -c '%a' \"$dest\" 2>/dev/null)\"; then",
+      "    mode=\"$(stat -f '%Lp' \"$dest\" 2>/dev/null)\" || mode=missing",
+      "  fi",
+      "else",
+      "  mode=missing",
+      "fi",
+      "printf '%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\t%s\\n' \\",
+      `  "$#" "$cmd" "$is_link" "$is_dir" "$is_empty" "$mode" "$url" "$dest" >> '${escapedLog}'`,
+      'case "$url" in',
+      `  *ok-repo*) ${mkNested}`,
+      "    printf -- '---\\nname: cloned-skill\\ndescription: fixture\\n---\\n\\nbody\\n' > \"$dest/SKILL.md\"",
+      "    exit 0 ;;",
+      '  *rm-fail-repo*) rm -rf "$dest"; exit 1 ;;',
+      `  *) ${mkNested}; printf 'scratch\\n' > "$dest/scratch"; exit 1 ;;`,
+      "esac",
+      "",
+    ].join("\n");
+    writeFileSync(join(binDir, "git"), script, { mode: 0o755 });
+  }
+
+  function readCloneGitCalls(gitLogPath: string): CloneGitCall[] {
+    const raw = readOpt(gitLogPath);
+    if (!raw) return [];
+    const lines = (raw.endsWith("\n") ? raw.slice(0, -1) : raw).split("\n").filter((line) => line.length > 0);
+    return lines.map((line) => {
+      const p = line.split("\t");
+      return {
+        argc: Number(p[0]),
+        cmd: p[1] ?? "",
+        isLink: p[2] === "1",
+        isDir: p[3] === "1",
+        isEmpty: p[4] === "1",
+        mode: p[5] ?? "",
+        url: p[6] ?? "",
+        dest: p.slice(7).join("\t"),
+      };
+    });
+  }
+
+  function setupCloneTmpVariant(root: Root, kind: CloneTmpKind, tag: string) {
+    const dirSub: Partial<Record<CloneTmpKind, string>> = {
+      custom: `tmp-${tag}`,
+      nested: join(`n-${tag}`, "deep"),
+      space: `clone tmp owned=true ${tag}`,
+      symlink: `real-${tag}`,
+      "chained-symlink": `creal-${tag}`,
+      "trailing-slash": `slash-${tag}`,
+    };
+    const [sibDir, sibFile, sibLink, sibDangling] = ["dir", "file", "link", "dangling"].map((k) => `sib-${k}-${tag}`);
+    const plantedNames = [sibDir!, sibFile!, sibLink!, sibDangling!].sort();
+    const extTarget = join(root.root, `ext-${tag}`);
+    const extFile = join(extTarget, "keep.txt");
+    const danglingTarget = join(root.root, `dangling-target-${tag}`);
+    const [dirBody, fileBody, extBody, relBody] = ["dir", "file", "ext", "rel"].map((k) => `${k}-${tag}\n`);
+
+    let tmpDirEnv: string | undefined;
+    let ownedDir: string | null = null;
+    let expectedBase: string | null = null;
+    let expectedFailStage: "resolve" | "open" | null = null;
+    let expectedFailPath: string | null = null;
+    let symlinkEnvPath: string | null = null;
+    let missingPath: string | null = null;
+    let filePath: string | null = null;
+    let relativeDir: string | null = null;
+
+    if (dirSub[kind]) {
+      ownedDir = join(root.root, dirSub[kind]!);
+      mkdirSync(ownedDir, { recursive: true });
+      expectedBase = realpathSync(ownedDir);
+      if (kind === "symlink" || kind === "chained-symlink") {
+        let target = ownedDir;
+        if (kind === "chained-symlink") {
+          target = join(root.root, `cmid-${tag}`);
+          symlinkSync(ownedDir, target);
+        }
+        symlinkEnvPath = join(root.root, `link-${tag}`);
+        symlinkSync(target, symlinkEnvPath);
+        tmpDirEnv = symlinkEnvPath;
+      } else {
+        tmpDirEnv = kind === "trailing-slash" ? `${ownedDir}/` : ownedDir;
+      }
+      mkdirSync(extTarget, { recursive: true });
+      writeFileSync(extFile, extBody!);
+      mkdirSync(join(ownedDir, sibDir!), { recursive: true });
+      writeFileSync(join(ownedDir, sibDir!, "keep.txt"), dirBody!);
+      writeFileSync(join(ownedDir, sibFile!), fileBody!);
+      symlinkSync(extTarget, join(ownedDir, sibLink!));
+      symlinkSync(danglingTarget, join(ownedDir, sibDangling!));
+    } else if (kind === "missing") {
+      missingPath = join(root.root, `missing-${tag}`);
+      tmpDirEnv = missingPath;
+      expectedFailStage = "resolve";
+      expectedFailPath = missingPath;
+    } else if (kind === "file") {
+      filePath = join(root.root, `file-${tag}`);
+      writeFileSync(filePath, fileBody!);
+      tmpDirEnv = filePath;
+      expectedFailStage = "open";
+      expectedFailPath = realpathSync(filePath);
+    } else if (kind === "relative") {
+      tmpDirEnv = "relative/tmp";
+      relativeDir = join(root.workspace, "relative", "tmp");
+      mkdirSync(relativeDir, { recursive: true });
+      writeFileSync(join(relativeDir, "keep.txt"), relBody!);
+      expectedBase = realpathSync("/tmp");
+    } else {
+      expectedBase = realpathSync("/tmp");
+    }
+
+    const checkState = (fail: (msg: string) => void) => {
+      const checkFile = (p: string, want: string, desc: string) => {
+        if (!safeLstat(p)?.isFile() || readOpt(p) !== want) fail(`${desc} altered`);
+      };
+      const checkLink = (p: string, want: string, desc: string) => {
+        if (!safeLstat(p)?.isSymbolicLink() || safeFs(() => readlinkSync(p)) !== want) fail(`${desc} altered`);
+      };
+      if (ownedDir) {
+        const entries = readdirOpt(ownedDir);
+        if (JSON.stringify(entries) !== JSON.stringify(plantedNames)) {
+          fail(`entries=${JSON.stringify(entries)} expected=${JSON.stringify(plantedNames)}`);
+        }
+        if (!safeLstat(join(ownedDir, sibDir!))?.isDirectory()) fail("sibling dir altered");
+        checkFile(join(ownedDir, sibDir!, "keep.txt"), dirBody!, "sibling dir sentinel");
+        checkFile(join(ownedDir, sibFile!), fileBody!, "sibling file sentinel");
+        checkLink(join(ownedDir, sibLink!), extTarget, "sibling symlink");
+        checkFile(extFile, extBody!, "sibling symlink target");
+        checkLink(join(ownedDir, sibDangling!), danglingTarget, "dangling sibling symlink");
+      }
+      if (symlinkEnvPath) {
+        const link = symlinkEnvPath;
+        if (!safeLstat(link)?.isSymbolicLink() || safeFs(() => realpathSync(link)) !== expectedBase) {
+          fail("TMPDIR symlink altered");
+        }
+      }
+      if (missingPath && !isPathAbsent(missingPath)) fail("missing TMPDIR was created");
+      if (filePath) checkFile(filePath, fileBody!, "file TMPDIR");
+      if (relativeDir) {
+        const relEntries = readdirOpt(relativeDir);
+        if (JSON.stringify(relEntries) !== JSON.stringify(["keep.txt"])) fail("relative TMPDIR entries altered");
+        checkFile(join(relativeDir, "keep.txt"), relBody!, "relative TMPDIR sentinel");
+      }
+    };
+
+    return { tmpDirEnv, expectedBase, expectedFailStage, expectedFailPath, checkState };
+  }
+
+  async function runCloneTempBatch(
+    kind: CloneTmpKind,
+    tag: string,
+    specs: readonly CloneStepSpec[],
+    seen: Set<string>,
+    gitSeen: Set<string>,
+  ) {
+    const root = createRoot();
+    const tracePath = join(root.root, `trace-${tag}.log`);
+    const binDir = join(root.root, "bin");
+    const gitLogPath = join(root.root, "git.log");
+    const skillsDir = join(root.home, ".fx", "skills");
+    writeFakeCloneGit(binDir, gitLogPath);
+    const variant = setupCloneTmpVariant(root, kind, tag);
+    const expectedSkills = new Set(readdirOpt(skillsDir) ?? []);
+    const isOk = (s: CloneStepSpec) =>
+      !s.expectInvalid && variant.expectedFailStage === null && Boolean(s.expectInstalledRepo);
+
+    const violations: string[] = [];
+    const live = new Set<string>();
+    let prevGitCount = 0;
+    let prevEventCount = 0;
+
+    const verifyStep = (index: number) => {
+      const spec = specs[index]!;
+      const label = `${kind}[${index}](${spec.source})`;
+      const fail = (msg: string) => violations.push(`${label}: ${msg}`);
+
+      const allGit = readCloneGitCalls(gitLogPath);
+      const stepGit = allGit.slice(prevGitCount);
+      prevGitCount = allGit.length;
+
+      const parsed = parseSkillsCloneTrace(readOpt(tracePath) ?? "");
+      const stepEvents = parsed.events.slice(prevEventCount);
+      prevEventCount = parsed.events.length;
+
+      const ready: Array<Extract<CloneTraceEvent, { kind: "ready" }>> = [];
+      const removed: Array<Extract<CloneTraceEvent, { kind: "removed" }>> = [];
+      const failedEvs: Array<Extract<CloneTraceEvent, { kind: "failed" }>> = [];
+
+      for (const ev of stepEvents) {
+        if (ev.kind === "malformed") {
+          fail(`malformed trace line ${ev.raw}`);
+        } else if (ev.kind === "ready") {
+          ready.push(ev);
+          if (!ev.owned) fail(`ready owned=false path=${ev.path}`);
+          if (ev.mode !== "0700") fail(`ready mode=${ev.mode} path=${ev.path}`);
+          if (live.has(ev.path)) fail(`ready while live path=${ev.path}`);
+          if (seen.has(ev.path)) fail(`duplicate ready path=${ev.path}`);
+          if (variant.expectedBase !== null && dirname(ev.path) !== variant.expectedBase) {
+            fail(`ready dirname=${dirname(ev.path)} expected=${variant.expectedBase}`);
+          }
+          if (!CLONE_LEAF_RE.test(basename(ev.path))) fail(`ready leaf=${basename(ev.path)} not random hex`);
+          live.add(ev.path);
+          seen.add(ev.path);
+        } else if (ev.kind === "removed") {
+          removed.push(ev);
+          if (!ev.owned) fail(`removed owned=false path=${ev.path}`);
+          if (!live.has(ev.path)) fail(`removed without live ready path=${ev.path}`);
+          live.delete(ev.path);
+        } else {
+          failedEvs.push(ev);
+          if (ev.stage === "cleanup") fail(`unexpected cleanup failure ${ev.err}`);
+        }
+      }
+
+      if (live.size > 0) {
+        fail(`unclosed live temp dirs ${JSON.stringify([...live])}`);
+        live.clear();
+      }
+
+      if (spec.expectInvalid) {
+        if (stepEvents.length !== 0) fail(`expected 0 trace events, got ${stepEvents.length}`);
+        if (stepGit.length !== 0) fail(`expected 0 git calls, got ${stepGit.length}`);
+      } else if (variant.expectedFailStage !== null) {
+        if (stepGit.length !== 0) fail(`expected 0 git calls on bad TMPDIR, got ${stepGit.length}`);
+        if (ready.length !== 0 || removed.length !== 0) fail("expected 0 ready/removed on bad TMPDIR");
+        if (failedEvs.length !== 1) {
+          const stages = failedEvs.map((ev) => `${ev.stage}:${ev.err}`);
+          fail(`expected 1 failed event, got ${JSON.stringify(stages)}`);
+        } else {
+          if (failedEvs[0]!.stage !== variant.expectedFailStage) {
+            fail(`expected stage=${variant.expectedFailStage}, got ${failedEvs[0]!.stage}`);
+          }
+          if (failedEvs[0]!.path !== variant.expectedFailPath) {
+            fail(`failed path=${failedEvs[0]!.path} expected=${variant.expectedFailPath}`);
+          }
+        }
+      } else {
+        if (failedEvs.length !== 0) fail(`expected 0 failed events, got ${failedEvs.length}`);
+        if (stepGit.length !== 1) {
+          fail(`expected 1 git call, got ${stepGit.length}`);
+        } else {
+          const call = stepGit[0]!;
+          if (gitSeen.has(call.dest)) fail(`duplicate git dest=${call.dest}`);
+          gitSeen.add(call.dest);
+          if (call.argc !== 5) fail(`git argc=${call.argc} expected=5`);
+          if (call.cmd !== "clone --depth 1") fail(`git cmd=${JSON.stringify(call.cmd)}`);
+          if (call.isLink) fail(`git dest is symlink path=${call.dest}`);
+          if (!call.isDir) fail(`git dest not pre-created dir path=${call.dest}`);
+          if (!call.isEmpty) fail(`git dest not empty path=${call.dest}`);
+          if (!isValidCloneMode(call.mode, variant.expectedBase)) fail(`git dest mode=${call.mode} expected=700`);
+          if (dirname(call.dest) !== variant.expectedBase) {
+            fail(`git dest dirname=${dirname(call.dest)} expected=${variant.expectedBase}`);
+          }
+          if (!CLONE_LEAF_RE.test(basename(call.dest))) fail(`git dest leaf=${basename(call.dest)} not random hex`);
+          if (!isPathAbsent(call.dest)) fail(`git dest still exists after return path=${call.dest}`);
+          if (ready.length !== 1 || removed.length !== 1) {
+            fail(`expected 1 ready + 1 removed, got ${ready.length}/${removed.length}`);
+          } else if (ready[0]!.path !== call.dest || removed[0]!.path !== call.dest) {
+            fail(`trace path mismatch git=${call.dest}`);
+          }
+        }
+      }
+
+      if (isOk(spec)) {
+        const repo = spec.expectInstalledRepo!;
+        expectedSkills.add(repo);
+        const installed = join(skillsDir, repo, "SKILL.md");
+        if (!safeLstat(installed)?.isFile() || !readOpt(installed)?.includes("cloned-skill")) {
+          fail(`missing installed skill at ${installed}`);
+        }
+      }
+      const curSkills = readdirOpt(skillsDir);
+      const wantSkills = [...expectedSkills].sort();
+      if (JSON.stringify(curSkills) !== JSON.stringify(wantSkills)) {
+        fail(`skills=${JSON.stringify(curSkills)} expected=${JSON.stringify(wantSkills)}`);
+      }
+
+      variant.checkState(fail);
+    };
+
+    const callIds = specs.map((_, i) => `clone_${tag}_${i}`);
+    const steps: Array<() => Response> = specs.map((spec, index) => () => {
+      if (index > 0) verifyStep(index - 1);
+      return fakeGatewayToolCall(callIds[index]!, "toolbox", {
+        run: "install_skill",
+        arguments: { source: spec.source },
+      });
+    });
+    steps.push(() => {
+      verifyStep(specs.length - 1);
+      return fakeGatewayFinalText(`CLONE_DONE_${tag}`);
+    });
+
+    const active = start(steps);
+    let result: Awaited<ReturnType<typeof runFx>>;
+    const prevUmask = process.umask(0o000);
+    try {
+      result = await runFx(["ask", "--json", "--full-access", "--no-save", "Install skills."], {
+        cwd: root.workspace,
+        env: {
+          ...env(root, active),
+          FX_PERMISSION_MODE: "full-access",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "skills",
+          FX_TEST_GATEWAY_MODELS_URL: `${active.baseUrl}/coding-agent/v1/models`,
+          PATH: `${binDir}:/usr/bin:/bin`,
+          TMPDIR: variant.tmpDirEnv,
+        },
+        timeoutMs: 60_000,
+      });
+    } finally {
+      process.umask(prevUmask);
+      active.stop();
+      gateway = null;
+    }
+
+    const raws = modelRequests(active);
+    for (let i = 0; i < specs.length; i++) {
+      const spec = specs[i]!;
+      if (isOk(spec)) continue;
+      const req = raws[i + 1];
+      const rawOut = req ? toolResultText(body(req), callIds[i]!) : "";
+      const out = rawOut ? (safeFs(() => JSON.parse(rawOut)) as { type?: unknown } | null) : null;
+      const text = req ? resultValue(body(req), callIds[i]!) : "";
+      if (out?.type !== "error-text") {
+        violations.push(`${kind}[${i}]: expected error-text result, got ${JSON.stringify(rawOut)}`);
+      }
+      if (spec.expectInvalid && !text.includes("InvalidSkillInstallSource")) {
+        violations.push(`${kind}[${i}]: expected InvalidSkillInstallSource, got ${JSON.stringify(text)}`);
+      }
+    }
+
+    const finalGit = readCloneGitCalls(gitLogPath).length;
+    if (finalGit !== prevGitCount) {
+      violations.push(`${kind}: extra shutdown git calls (${finalGit} vs ${prevGitCount})`);
+    }
+    const finalTrace = parseSkillsCloneTrace(readOpt(tracePath) ?? "");
+    if (finalTrace.events.length !== prevEventCount) {
+      violations.push(`${kind}: extra shutdown trace events (${finalTrace.events.length} vs ${prevEventCount})`);
+    }
+
+    const done = result.stdout.includes(`CLONE_DONE_${tag}`);
+    const failed = result.code !== 0 || !done || violations.length > 0;
+    const extra = failed ? { stderr: result.stderr, tracePath, traceLines: finalTrace.rawLines.slice(0, 24) } : {};
+    expect({ code: result.code, done, violations, ...extra }).toEqual({ code: 0, done: true, violations: [] });
+  }
+
+  test("install_skill clone temp dir uses private TMPDIR and preserves siblings", async () => {
+    const cases: ReadonlyArray<{ kind: CloneTmpKind; specs: readonly CloneStepSpec[] }> = [
+      {
+        kind: "custom",
+        specs: [
+          { source: "owner/ok-repo", expectInstalledRepo: "ok-repo" },
+          { source: "owner/fail-repo" },
+          { source: "owner/rm-fail-repo" },
+          ...CLONE_INVALID_SOURCES.map((source) => ({ source, expectInvalid: true })),
+        ],
+      },
+      { kind: "symlink", specs: [{ source: "owner/ok-repo", expectInstalledRepo: "ok-repo" }] },
+      { kind: "space", specs: [{ source: "owner/ok-repo", expectInstalledRepo: "ok-repo" }] },
+      { kind: "missing", specs: [{ source: "git@foo", expectInvalid: true }, { source: "owner/ok-repo" }] },
+      { kind: "file", specs: [{ source: "owner/ok-repo" }] },
+      { kind: "relative", specs: [{ source: "owner/fail-repo" }] },
+      { kind: "unset", specs: [{ source: "owner/fail-repo" }] },
+    ];
+    const seen = new Set<string>();
+    const gitSeen = new Set<string>();
+    for (let i = 0; i < cases.length; i++) {
+      await runCloneTempBatch(cases[i]!.kind, `b${i}`, cases[i]!.specs, seen, gitSeen);
+    }
+  }, 120_000);
+
+  test("install_skill clone temp dir seeded fuzz preserves siblings and trace order", async () => {
+    let state = 0x4b1d9c37 >>> 0;
+    const nextInt = (max: number) => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) % max;
+    };
+    const shuffle = <T,>(items: T[]) => {
+      for (let i = items.length - 1; i > 0; i--) {
+        const j = nextInt(i + 1);
+        [items[i], items[j]] = [items[j]!, items[i]!];
+      }
+      return items;
+    };
+
+    const shapes = shuffle([...CLONE_TMP_KINDS]);
+    let invalidIdx = 0;
+    const builders: Array<(id: string) => CloneStepSpec> = [
+      (id) => ({ source: `owner/ok-repo-${id}`, expectInstalledRepo: `ok-repo-${id}` }),
+      (id) => ({ source: `owner/fail-repo-${id}` }),
+      (id) => ({ source: `owner/rm-fail-repo-${id}` }),
+      (id) => ({ source: `https://example.com/o/ok-repo-${id}`, expectInstalledRepo: `ok-repo-${id}` }),
+      (id) => ({ source: `git@example.com:o/fail-repo-${id}` }),
+      () => ({ source: CLONE_INVALID_SOURCES[invalidIdx++ % CLONE_INVALID_SOURCES.length]!, expectInvalid: true }),
+    ];
+    let deck: number[] = [];
+    const nextChoice = () => {
+      if (deck.length === 0) deck = shuffle([0, 1, 2, 3, 4, 5]);
+      return deck.pop()!;
+    };
+
+    const seen = new Set<string>();
+    const gitSeen = new Set<string>();
+    for (let batch = 0; batch < shapes.length; batch++) {
+      const suffix = nextInt(0xffff).toString(16).padStart(4, "0");
+      const specs = Array.from({ length: 4 }, (_, step) => builders[nextChoice()]!(`${batch}-${step}`));
+      await runCloneTempBatch(shapes[batch]!, `f${batch}-${suffix}`, specs, seen, gitSeen);
+    }
+  }, 180_000);
+
   test("a deny rule on the real tool stops toolbox run before the tool runs", async () => {
     const root = createRoot();
     writeFileSync(
@@ -873,7 +1658,7 @@ describe("toolbox", () => {
     // A search finds the built-in tools behind toolbox too, and doesn't say
     // it found nothing.
     const wrapped = JSON.parse(toolResultText(body(raws[1]!), "find_glob")) as { value?: string };
-    const found = JSON.parse(wrapped.value ?? "{}") as { tools?: Array<{ name: string }>; counts?: { tools?: number }; state?: string };
+    const found = parseToolResultJson<{ tools?: Array<{ name: string }>; counts?: { tools?: number }; state?: string }>(wrapped.value ?? "{}");
     expect((found.tools ?? []).map((tool) => tool.name)).toContain("glob_files");
     expect(found.counts?.tools).toBe(found.tools?.length);
     expect(found.state).not.toBe("no_match");
@@ -904,7 +1689,7 @@ describe("toolbox", () => {
     const last = body(modelRequests(active).at(-1)!);
     type Found = { tools?: Array<{ name: string }>; counts?: { tools?: number }; state?: string };
     for (const [id, args] of searches) {
-      const found = JSON.parse(resultValue(last, id)) as Found;
+      const found = parseToolResultJson<Found>(resultValue(last, id));
       expect({ search: args.search, tools: found.tools, counts: found.counts?.tools, state: found.state }).toEqual({
         search: args.search,
         tools: undefined,
@@ -913,7 +1698,7 @@ describe("toolbox", () => {
       });
     }
     // A search that names what install_skill does still finds it.
-    const related = JSON.parse(resultValue(last, "related")) as Found;
+    const related = parseToolResultJson<Found>(resultValue(last, "related"));
     expect((related.tools ?? []).map((tool) => tool.name)).toEqual(["install_skill"]);
     expect(related.state).toBeUndefined();
   }, 40_000);
@@ -967,7 +1752,7 @@ describe("toolbox", () => {
     expect(menu).not.toContain("- monitor:");
     const last = body(raws.at(-1)!);
     expect(resultValue(last, "open_monitor")).not.toContain("Watch CI, PRs, logs, or deploys");
-    const found = JSON.parse(resultValue(last, "find_monitor") || "{}") as { tools?: Array<{ name: string }> };
+    const found = parseToolResultJson<{ tools?: Array<{ name: string }> }>(resultValue(last, "find_monitor") || "{}");
     expect((found.tools ?? []).map((tool) => tool.name)).not.toContain("monitor");
   }, 40_000);
 
@@ -1051,7 +1836,7 @@ describe("toolbox", () => {
     // Search, run, answer: no open in between.
     const raws = modelRequests(active);
     expect(raws.length).toBe(3);
-    const found = JSON.parse(resultValue(body(raws[1]!), "find_echo")) as { mcp_tools?: SearchRow[] };
+    const found = parseToolResultJson<{ mcp_tools?: SearchRow[] }>(resultValue(body(raws[1]!), "find_echo"));
     const echo = (found.mcp_tools ?? []).find((tool) => tool.name === MCP_TOOL);
     expect(echo?.arguments?.properties).toHaveProperty("text");
     expect(echo?.arguments?.required).toEqual(["text"]);
@@ -1082,7 +1867,7 @@ describe("toolbox", () => {
     expect(result.stdout).toContain("TOOLBOX_ONE_WORD_DONE");
     const last = body(modelRequests(active).at(-1)!);
     const found = (id: string) =>
-      JSON.parse(resultValue(last, id)) as { skills: Array<{ name: string }>; mcp_tools: Array<{ name: string }>; state?: string };
+      parseToolResultJson<{ skills: Array<{ name: string }>; mcp_tools: Array<{ name: string }>; state?: string }>(resultValue(last, id));
 
     // The skill named by the word comes first, then the one whose description holds it.
     expect(found("skill_word").skills.map((skill) => skill.name)).toEqual(["changelog", "demo-release"]);
@@ -1115,7 +1900,7 @@ describe("toolbox", () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("TOOLBOX_ANY_SCRIPT_DONE");
     const last = body(modelRequests(active).at(-1)!);
-    const skills = (id: string) => (JSON.parse(resultValue(last, id)) as { skills: Array<{ name: string; description: string }> }).skills;
+    const skills = (id: string) => parseToolResultJson<{ skills: Array<{ name: string; description: string }> }>(resultValue(last, id)).skills;
     for (const id of ["japanese_words", "japanese_one_word", "japanese_wide_space"]) {
       expect(skills(id).map((skill) => skill.name)).toEqual(["order-history"]);
     }
@@ -1139,7 +1924,7 @@ describe("toolbox", () => {
     expect(result.code).toBe(0);
     expect(result.stdout).toContain("TOOLBOX_SCOPED_NAME_DONE");
     const last = body(modelRequests(active).at(-1)!);
-    const found = (id: string) => JSON.parse(resultValue(last, id)) as { mcp_tools: Array<{ name: string }>; state?: string };
+    const found = (id: string) => parseToolResultJson<{ mcp_tools: Array<{ name: string }>; state?: string }>(resultValue(last, id));
     expect(found("name_and_nonsense").mcp_tools).toEqual([]);
     expect(found("name_and_nonsense").state).toBe("no_match");
     expect(found("name_and_word").mcp_tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
@@ -1155,7 +1940,7 @@ describe("toolbox", () => {
       config.mcp[big] = { type: "http", url: many.url(0) };
       writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
       const pageOf = (raw: string, id: string) =>
-        JSON.parse(resultValue(body(raw), id) || "{}") as { mcp_tools?: SearchRow[]; next_cursor?: string };
+        parseToolResultJson<{ mcp_tools?: SearchRow[]; next_cursor?: string }>(resultValue(body(raw), id) || "{}");
       gateway = startDynamicFakeGateway((raw) => {
         if (!raw.includes('"toolCallId":"open_small"')) return fakeGatewayToolCall("open_small", "toolbox", { open: "fixture" });
         if (!raw.includes('"toolCallId":"open_big"')) return fakeGatewayToolCall("open_big", "toolbox", { open: big });
@@ -1179,7 +1964,7 @@ describe("toolbox", () => {
       const last = raws.at(-1)!;
 
       // One tool: it opens whole, with its arguments, ready to run.
-      const small = resultValue(body(last), "open_small");
+      const small = stripCarriedContextNotes(resultValue(body(last), "open_small"));
       expect(small).toContain("Tools of MCP server fixture, each with its arguments");
       const smallPage = JSON.parse(small.slice(small.indexOf("{"), small.lastIndexOf("}") + 1)) as { tools: SearchRow[] };
       expect(smallPage.tools.map((tool) => tool.name)).toEqual([MCP_TOOL]);
@@ -1223,7 +2008,7 @@ describe("toolbox", () => {
       config.mcp[big] = { type: "http", url: many.url(0) };
       writeFileSync(join(root.home, ".fx", "mcp.json"), JSON.stringify(config));
       const pageOf = (raw: string, id: string) =>
-        JSON.parse(resultValue(body(raw), id) || "{}") as { mcp_tools?: SearchRow[]; next_cursor?: string; total_matches?: { mcp_tools?: number }; mcp_context_limit?: { omitted_count?: number } };
+        parseToolResultJson<{ mcp_tools?: SearchRow[]; next_cursor?: string; total_matches?: { mcp_tools?: number }; mcp_context_limit?: { omitted_count?: number } }>(resultValue(body(raw), id) || "{}");
 
       // A page too small for one row: none, and no cursor that would give it again.
       gateway = startFakeGateway([
@@ -1296,11 +2081,11 @@ describe("toolbox", () => {
           expect({ limit, id, error: JSON.parse(toolResultText(last, id)).type }).toEqual({ limit, id, error: "text" });
           expect({ limit, id, bytes: Buffer.byteLength(value) <= limit }).toEqual({ limit, id, bytes: true });
         }
-        const everyServer = JSON.parse(resultValue(last, "every_server")) as Page;
+        const everyServer = parseToolResultJson<Page>(resultValue(last, "every_server"));
         // Both built-in tools were found, and the rows that fit are counted.
         expect(everyServer.total_matches?.tools).toBe(2);
         expect(everyServer.counts?.tools).toBe(everyServer.tools?.length);
-        if (limit >= 1300) expect((JSON.parse(resultValue(last, "one_server")) as Page).mcp_tools?.length).toBeGreaterThan(0);
+        if (limit >= 1300) expect(parseToolResultJson<Page>(resultValue(last, "one_server")).mcp_tools?.length).toBeGreaterThan(0);
         gateway.stop();
         gateway = null;
       }
@@ -1481,7 +2266,7 @@ describe("MCP tool names", () => {
   // which the fixture's description holds. Each run gives its calls ids of
   // their own: fx renames an id a session already holds.
   function searchedNames(request: Body, callId: string): Record<string, string> {
-    const page = JSON.parse(resultValue(request, callId)) as { mcp_tools: Array<{ name: string; description: string }> };
+    const page = parseToolResultJson<{ mcp_tools: Array<{ name: string; description: string }> }>(resultValue(request, callId));
     return Object.fromEntries(page.mcp_tools.map((row) => [/^The (.+) tool of the listed-tools fixture$/.exec(row.description)![1]!, row.name]));
   }
 
@@ -1986,7 +2771,7 @@ describe("MCP tool names", () => {
   // An older fx cut a long name at 64 bytes and gave a clashing one `_2`. A deny or
   // ask written with such a name must still stop its tool after the hashed names came,
   // so an upgrade never makes a policy more permissive; such a name never allows.
-  test("a deny or ask written with an older fx's cut or numbered name still stops the tool beside mcp_*: allow, and never allows it (#106)", async () => {
+  test("a deny or ask written with an older fx's cut or numbered name still stops the tool beside mcp_*: allow, and never allows it", async () => {
     const long = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
     const cut = `mcp_${long}_send_message`.slice(0, 64);
     const cases = [
@@ -2010,7 +2795,7 @@ describe("MCP tool names", () => {
   // A hashed alias whose hex has no letter ends like `_` and a number, the
   // ending an older fx gave a tool whose name another tool had. It is still
   // fx's own name for one tool, so a deny of it must not stop a sibling.
-  test("a deny of a hashed alias whose hex is all digits stops only its tool, and a deny of mcp_ and digits stops none (#106)", async () => {
+  test("a deny of a hashed alias whose hex is all digits stops only its tool, and a deny of mcp_ and digits stops none", async () => {
     const long = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
     // Found by a search: the hex of tool_1054 on this server is all digits and starts with 1 to 9.
     const decimal = hashedAlias(long, "tool_1054");
@@ -2038,7 +2823,7 @@ describe("MCP tool names", () => {
   // alone; a 64-byte one could be any tool whose name starts with what it
   // kept. fx permissions says "each tool an older fx could have given that
   // name", true in both cases.
-  test("a deny of an older fx's _2 name holds only the tools an older fx could have given it, and fx permissions claims no more (#106)", async () => {
+  test("a deny of an older fx's _2 name holds only the tools an older fx could have given it, and fx permissions claims no more", async () => {
     const long = "a-server-name-long-enough-that-an-older-fx-cut-its-tool-names";
     const numbered64 = `${`mcp_${long}_send_message`.slice(0, 62)}_2`;
     const cases = [

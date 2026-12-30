@@ -1,0 +1,49 @@
+flowchart TB
+  %% After (design b, as built): facts place rows, and painted rows stay.
+
+  subgraph Core["core: ProvisionalToolStatuses.publishWithOrder"]
+    C1["stream start: tool name"]
+    C2["provisional: tool, kind, whole arguments,<br/>target, toolbox_entry"]
+    C3["progress: label words, for people only"]
+  end
+
+  subgraph Store["transcript: TranscriptRuntime"]
+    S1["ToolDetailRecord<br/>arguments, live_target, toolbox_entry"]
+    S2["status entry text"]
+  end
+
+  subgraph Projection["projection: collectStoryRows"]
+    P1["liveIdentity from facts<br/>liveSkillName, liveTargetIdentity, storyIdentity"]
+    P6{"queued command or session input<br/>not painted alone? (preparingRow)"}
+    P9["waits on its session's row<br/>or the command row before it"]
+    P2{"rowSettled?<br/>ended, started, whole arguments,<br/>or a target that names its row"}
+    P3["join the row of its key,<br/>or a new row at the end"]
+    P4["no row and no count in the header;<br/>a group with no row shows nothing"]
+    P5{"joinRepeatedRows:<br/>row painted and group open?"}
+    P7["row stays where it is"]
+    P8["fold into the first identical row"]
+  end
+
+  subgraph Frame["frame commit: commitCompactToolRow"]
+    F1["mark each painted row's first call shown"]
+  end
+
+  C1 --> S2
+  C2 --> S1
+  C3 --> S2
+  S1 --> P1
+  P1 --> P2
+  P2 -->|no| P4
+  P2 -->|yes| P6
+  P6 -->|yes| P9
+  P6 -->|no| P3
+  P3 --> P5
+  P5 -->|yes| P7
+  P5 -->|no| P8
+  P7 --> F1
+  P8 --> F1
+  F1 -.->|"shown calls never move or fold<br/>while the group can grow"| P5
+  F1 --> OK["rows only grow while the turn runs:<br/>LinesNeverShrink"]
+
+  classDef fix fill:#1f3b2c,stroke:#5bd18b,color:#ffffff
+  class C2,S1,P1,P2,P4,P5,P7,F1 fix

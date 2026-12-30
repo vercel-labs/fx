@@ -161,6 +161,27 @@
       "find": "HasImages(r) == r.user_images \\/ r.earlier_images \\/ r.tool_images",
       "replace": "HasImages(r) == r.user_images \\/ r.tool_images",
       "expect": "AskedBeforeUnknown"
+    },
+    {
+      "id": "S24",
+      "breaks": "A model picked during the turn keeps the refused model's support, so a vision model's image waits for the vision tool or goes inline to a model without vision.",
+      "find": "    /\\ support' = Derive(v)\n    /\\ resolved' = FALSE\n    /\\ pending' = <<>>",
+      "replace": "    /\\ support' = support\n    /\\ resolved' = FALSE\n    /\\ pending' = <<>>",
+      "expect": "VisionImpliesNative"
+    },
+    {
+      "id": "S25",
+      "breaks": "A model pick tells the user again that the catalog is down.",
+      "find": "    /\\ out' = <<>>\n    /\\ UNCHANGED notified",
+      "replace": "    /\\ out' = <<>>\n    /\\ notified' = FALSE",
+      "expect": "ModelChangeResets"
+    },
+    {
+      "id": "S26",
+      "breaks": "A model pick keeps the turn's spent capability request, so the picked model is judged unknown without the catalog being asked about it.",
+      "find": "    /\\ resolved' = FALSE\n    /\\ pending' = <<>>\n    /\\ out' = <<>>\n    /\\ UNCHANGED notified",
+      "replace": "    /\\ pending' = <<>>\n    /\\ out' = <<>>\n    /\\ UNCHANGED <<notified, resolved>>",
+      "expect": "ModelChangeResets"
     }
   ],
   "code": [
@@ -317,6 +338,27 @@
       "find": "return request.user_images or request.earlier_images or request.tool_images;",
       "replace": "return request.user_images or request.tool_images;",
       "expect": "AskedBeforeUnknown"
+    },
+    {
+      "id": "C23",
+      "breaks": "A model picked during the turn keeps the refused model's support.",
+      "find": ".model_changed => |support| .{ .state = .{ .support = support, .notified = state.notified } },",
+      "replace": ".model_changed => .{ .state = .{ .support = state.support, .notified = state.notified } },",
+      "expect": "VisionImpliesNative"
+    },
+    {
+      "id": "C24",
+      "breaks": "A model pick tells the user again that the catalog is down.",
+      "find": ".model_changed => |support| .{ .state = .{ .support = support, .notified = state.notified } },",
+      "replace": ".model_changed => |support| .{ .state = .{ .support = support } },",
+      "expect": "ModelChangeResets"
+    },
+    {
+      "id": "C25",
+      "breaks": "A model pick keeps the turn's spent capability request.",
+      "find": ".model_changed => |support| .{ .state = .{ .support = support, .notified = state.notified } },",
+      "replace": ".model_changed => |support| .{ .state = .{ .support = support, .resolved = state.resolved, .notified = state.notified } },",
+      "expect": "ModelChangeResets"
     }
   ]
 }

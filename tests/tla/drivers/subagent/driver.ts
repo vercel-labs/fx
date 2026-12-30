@@ -32,9 +32,9 @@
 // which fx before the fix refused; a second subagent filled to exactly 64
 // unread, one more refused, read, then one more accepted. Two more are fixed:
 // "rule-refusal", a message past the limit that asks for another report
-// rule, which fx before FXC-4561 still applied, and "rule-restart", a rule
-// changed while the subagent worked, then a restart, after which fx before
-// FXC-4564 had the old rule. The rest are seeded random walks. --self-check
+// rule, which earlier fx still applied, and "rule-restart", a rule
+// changed while the subagent worked, then a restart, after which earlier fx
+// had the old rule. The rest are seeded random walks. --self-check
 // also replays the lifetime walk through the model of fx before the fix (Bug
 // = "today"), and the rule walks through the models of fx before the report
 // rule fixes (Bug = "rule_first" and "rule_spawn_only"); each must reject
@@ -235,7 +235,7 @@ function fixedPlan(steps: (add: (op: Op, child: string, req?: Ask, times?: numbe
 }
 
 // A message past the limit asks for another rule and is refused, so the
-// work it would have joined ends under the rule it had (FXC-4561), for a
+// work it would have joined ends under the rule it had, for a
 // subagent that reports and one that does not.
 function ruleRefusalPlan(): Plan {
   return fixedPlan((add) => {
@@ -245,7 +245,7 @@ function ruleRefusalPlan(): Plan {
 }
 
 // A rule a message changes while the subagent works holds for that work's
-// end, and after a restart (FXC-4564).
+// end, and after a restart.
 function ruleRestartPlan(): Plan {
   return fixedPlan((add) => {
     add("start", "c1"); add("steer", "c1", "never"); add("read", "c1"); add("end", "c1");

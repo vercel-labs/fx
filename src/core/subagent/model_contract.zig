@@ -16,7 +16,7 @@ const Allocator = std.mem.Allocator;
 const max_error_code_bytes: usize = 64;
 
 /// Catalog candidates surfaced for ambiguous or unknown model overrides.
-pub const max_model_match_candidates: usize = 4;
+const max_model_match_candidates: usize = 4;
 
 /// Outcome of matching a requested model override against the cached catalog.
 /// Returned slices are allocated from the allocator passed to
@@ -117,7 +117,7 @@ pub const Action = enum { message, wait, status, stop, close, approve, deny };
 pub const parent_agent = "parent";
 pub const max_message_bytes = domain.max_message_bytes;
 
-pub const MessageInput = struct {
+const MessageInput = struct {
     agent: []const u8,
     instructions: ?[]const u8 = null,
     message: []const u8,
@@ -131,7 +131,7 @@ const CloseInput = struct {
     agents: ?[]const []const u8 = null,
 };
 
-pub const CloseRequest = union(enum) {
+const CloseRequest = union(enum) {
     one: []u8,
     many: [][]u8,
 };
@@ -409,8 +409,8 @@ fn validateText(
     }
 }
 
-pub const Kind = enum { one_off, persistent };
-pub const Phase = @import("child_state.zig").Phase;
+pub const Kind = enum { persistent };
+const Phase = @import("child_state.zig").Phase;
 pub const Snapshot = struct {
     kind: Kind,
     phase: Phase,
@@ -419,7 +419,6 @@ pub const Snapshot = struct {
 pub const RejectCode = enum {
     child_unavailable,
     child_busy,
-    child_not_persistent,
 };
 
 pub const Plan = union(enum) {
@@ -437,7 +436,6 @@ pub fn plan(request: Request, snapshot: ?Snapshot) Plan {
     std.debug.assert(request == .message);
     const child = snapshot orelse return .create_persistent;
     return switch (child.kind) {
-        .one_off => .{ .reject = .child_not_persistent },
         .persistent => switch (child.phase) {
             .idle, .interrupted => .continue_persistent,
             .running, .awaiting_approval => if (request.message.instructions != null)
@@ -507,7 +505,6 @@ pub fn requestFingerprint(request: Request) [32]u8 {
 
 pub const Result = struct {
     ok: bool,
-    pending: bool = false,
     result: ?[]const u8 = null,
     error_code: ?[]const u8 = null,
     delivery: ?types.SteeringDelivery = null,
@@ -519,7 +516,7 @@ pub const Result = struct {
 
 /// What an answer says of a subagent whose report rule is never: only a
 /// failure reports back (`reports.reportable`), so no answer promises a
-/// report on success (FXC-4563).
+/// report on success.
 pub const never_reports = "Its report rule is never, so only a failure reports back";
 
 /// A message's answer once the subagent's running turn has it, under the
@@ -558,7 +555,6 @@ fn encodeResultWriter(writer: *std.Io.Writer, result: Result) std.Io.Writer.Erro
         writer,
         if (result.error_code) |code| code[0..@min(code.len, max_error_code_bytes)] else null,
     );
-    if (result.pending) try writer.writeAll(",\"pending\":true");
     if (result.delivery) |delivery| try fmt_rt.print(writer, ",\"delivery\":\"{s}\"", .{@tagName(delivery)});
     if (result.subagents) |names| if (names.len > 0) {
         try writer.writeAll(",\"subagents\":[");
@@ -938,7 +934,7 @@ test "a subagent request's profile is checked and changes its fingerprint only w
     try std.testing.expect(!std.mem.eql(u8, &requestFingerprint(plain), &requestFingerprint(profiled)));
 }
 
-test "FXC-1882: encodeResultAlloc returns OutOfMemory instead of WriteFailed on writer OOM" {
+test "encodeResultAlloc returns OutOfMemory instead of WriteFailed on writer OOM" {
     const alloc = testing_allocator.no_resize;
     var saw_oom = false;
     var fail_index: usize = 0;
@@ -948,7 +944,6 @@ test "FXC-1882: encodeResultAlloc returns OutOfMemory instead of WriteFailed on 
             .ok = true,
             .result = "done",
             .error_code = "none",
-            .pending = true,
             .delivery = .queued,
             .subagents = &.{ "alpha", "beta" },
         })) |encoded| {

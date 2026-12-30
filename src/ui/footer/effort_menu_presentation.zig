@@ -50,7 +50,7 @@ pub fn menuRowCount(projection: Projection, row_budget: u16) u16 {
     return Layout.build(projection, row_budget).rowCount();
 }
 
-pub fn visibleItems(projection: Projection, row_budget: u16) u16 {
+fn visibleItems(projection: Projection, row_budget: u16) u16 {
     return Layout.build(projection, row_budget).visible_items;
 }
 

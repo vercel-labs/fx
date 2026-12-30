@@ -1,5 +1,5 @@
 // Walks the built fx and the real scan along
-// tests/tla/intercom/IntercomDiscovery.tla, Intercom discovery (FXC-4547),
+// tests/tla/intercom/IntercomDiscovery.tla, Intercom discovery,
 // spec to code: TLC dumps the state graph of a discovery-walk-*.cfg, and each
 // step the model allows is done for real, in one profile with Intercom on:
 //

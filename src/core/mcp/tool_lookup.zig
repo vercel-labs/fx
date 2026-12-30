@@ -24,9 +24,9 @@ const max_name_bytes = 256;
 /// The longest reason `list` or `search` gives for finding no tools.
 const max_problem_bytes = 1024;
 /// The longest description on a `list` or `search` line.
-pub const max_line_description_bytes = 160;
+const max_line_description_bytes = 160;
 /// The longest tool description `help` prints.
-pub const max_help_description_bytes = 2000;
+const max_help_description_bytes = 2000;
 /// The longest argument description `help` prints.
 const max_argument_description_bytes = 200;
 /// The most top-level arguments `help` lists, and the widest its name column gets.
@@ -121,7 +121,7 @@ fn pageProblemText(arena: Allocator, page: std.json.ObjectMap) Allocator.Error!?
     return null;
 }
 
-pub const HelpError = error{ InvalidToolSchema, OutOfMemory, WriteFailed };
+const HelpError = error{ InvalidToolSchema, OutOfMemory, WriteFailed };
 
 /// Writes what `help` prints for one tool's schema, `{"name", "description",
 /// "inputSchema"}`: its name and description, then each argument with its

@@ -14,6 +14,7 @@
 const std = @import("std");
 const cold_blob = @import("cold_blob.zig");
 const debug_trace = @import("debug_trace.zig");
+const io_mod = @import("io.zig");
 const text_utils = @import("text_utils.zig");
 
 pub const Rgb = struct { r: u8, g: u8, b: u8 };
@@ -588,7 +589,7 @@ fn lastColorValueStarts(escape: []const u8, starts: *[3]usize) ?usize {
     return color_values;
 }
 
-pub const agent_style_count = 6;
+const agent_style_count = 6;
 
 /// The color that tells the agent called `name` apart, or "" when the theme
 /// leaves agents uncolored. A name keeps its color across turns and
@@ -621,17 +622,89 @@ test "agentStyle keeps a name on one set color and leaves agents plain without a
     try std.testing.expectEqualStrings("", agentStyle(theme, ""));
 }
 
+/// Versioned semantic trace contract (`v=1`) for synchronized theme/style state.
+/// Acquires the bound leaf mutex (`lockUncancelable` / `defer unlock`), captures
+/// a generation token while held, and emits strictly after unlock.
+pub const SyncTrace = struct {
+    mutex: *const std.Io.Mutex,
+    gen: u32 = 1,
+    last_read: std.atomic.Value(u32) = .init(0),
+
+    pub const Token = struct { g: u32 };
+
+    const Guard = struct {
+        owner: ?*std.Io.Mutex,
+        zio: std.Io,
+
+        pub fn unlock(self: *Guard) void {
+            const m = self.owner orelse unreachable;
+            self.owner = null;
+            m.unlock(self.zio);
+        }
+    };
+
+    pub fn lock(self: *const SyncTrace, mutex: *std.Io.Mutex) Guard {
+        std.debug.assert(mutex == self.mutex);
+        const zio = io_mod.getIo();
+        mutex.lockUncancelable(zio);
+        return .{ .owner = mutex, .zio = zio };
+    }
+
+    pub fn nextWrite(self: *SyncTrace, guard: *const Guard) Token {
+        std.debug.assert(guard.owner == self.mutex);
+        self.gen +%= 1;
+        return .{ .g = self.gen };
+    }
+
+    pub fn readGen(self: *const SyncTrace, guard: *const Guard) Token {
+        std.debug.assert(guard.owner == self.mutex);
+        return .{ .g = self.gen };
+    }
+
+    pub fn emitWrite(_: *const SyncTrace, event: []const u8, tok: Token, light: bool) void {
+        if (debug_trace.isScopeEnabled("theme")) emit(event, tok.g, light);
+    }
+
+    pub fn emitRead(self: *SyncTrace, event: []const u8, tok: Token, light: bool) void {
+        if (!debug_trace.isScopeEnabled("theme")) return;
+        if (self.last_read.fetchMax(tok.g, .monotonic) >= tok.g) return;
+        emit(event, tok.g, light);
+    }
+
+    noinline fn emit(event: []const u8, g: u32, light: bool) void {
+        debug_trace.logf("theme", "event={s} v=1 gen={d} sync=mutex light={s}", .{
+            event,
+            g,
+            if (light) "true" else "false",
+        });
+    }
+};
+
 /// The theme currently applied to the process. Core producers that cannot
 /// import ui state read their colors through `current()`; `activate` is called
 /// by the ui layer whenever a theme is applied.
+var active_theme_mutex: std.Io.Mutex = .init;
 var active_theme: Theme = fx_dark;
+var theme_trace: SyncTrace = .{ .mutex = &active_theme_mutex };
 
-pub fn current() Theme {
-    return active_theme;
+pub noinline fn current() Theme {
+    const snap = blk: {
+        var guard = theme_trace.lock(&active_theme_mutex);
+        defer guard.unlock();
+        break :blk .{ .theme = active_theme, .tok = theme_trace.readGen(&guard) };
+    };
+    theme_trace.emitRead("theme.snapshot.read", snap.tok, snap.theme.light);
+    return snap.theme;
 }
 
-pub fn activate(theme: Theme) void {
-    active_theme = theme;
+pub noinline fn activate(theme: Theme) void {
+    const tok = blk: {
+        var guard = theme_trace.lock(&active_theme_mutex);
+        defer guard.unlock();
+        active_theme = theme;
+        break :blk theme_trace.nextWrite(&guard);
+    };
+    theme_trace.emitWrite("theme.activate", tok, theme.light);
 }
 
 /// The terminal's own light or dark mode, as the ui last detected it at
@@ -780,10 +853,10 @@ pub fn variantPinned() bool {
 
 // --- Hex colors and terminal capability resolution ---
 
-pub const HexColor = struct { rgb: Rgb, alpha: u8 };
+const HexColor = struct { rgb: Rgb, alpha: u8 };
 
 /// Parses `#rgb`, `#rrggbb`, and `#rrggbbaa` (the forms VS Code themes use).
-pub fn parseHexColor(bytes: []const u8) ?HexColor {
+fn parseHexColor(bytes: []const u8) ?HexColor {
     if (bytes.len < 2 or bytes[0] != '#') return null;
     const hex = bytes[1..];
     const n = std.fmt.charToDigit;
@@ -810,7 +883,7 @@ pub fn parseHexColor(bytes: []const u8) ?HexColor {
 
 /// Composites a possibly translucent color over a background, the same way an
 /// editor renders theme colors with an alpha channel.
-pub fn blendOver(fg: Rgb, alpha: u8, bg: Rgb) Rgb {
+fn blendOver(fg: Rgb, alpha: u8, bg: Rgb) Rgb {
     if (alpha == 0xff) return fg;
     const a: u32 = alpha;
     const inv: u32 = 0xff - a;
@@ -845,7 +918,7 @@ fn colorDistance(r1: u8, g1: u8, b1: u8, r2: u8, g2: u8, b2: u8) u32 {
 
 /// Maps an RGB color to the nearest xterm-256 palette index, choosing between
 /// the 6x6x6 color cube (16-231) and the grayscale ramp (232-255).
-pub fn rgbToAnsi256(r: u8, g: u8, b: u8) u8 {
+fn rgbToAnsi256(r: u8, g: u8, b: u8) u8 {
     const ri = cubeLevelIndex(r);
     const gi = cubeLevelIndex(g);
     const bi = cubeLevelIndex(b);
@@ -1127,7 +1200,7 @@ test "slot escapes join their parameters with single semicolons" {
 
 pub const max_theme_bytes: usize = 1024 * 1024;
 
-pub const ParseError = error{ InvalidTheme, OutOfMemory };
+const ParseError = error{ InvalidTheme, OutOfMemory };
 pub const ParseOptions = struct {
     truecolor: bool = true,
     /// Collects every problem of a theme in fx's own format, in place of
@@ -1260,7 +1333,7 @@ pub const Report = struct {
     /// that one load fills for a theme and its sibling says which is which.
     file: []const u8 = "",
 
-    pub const max_findings = 200;
+    const max_findings = 200;
 
     /// Every error found, kept or not.
     pub fn errorCount(self: *const Report) usize {
@@ -1850,7 +1923,7 @@ fn parseVsCode(alloc: std.mem.Allocator, root: std.json.ObjectMap, options: Pars
 /// theme file otherwise, and a file with the same name under ~/.fx/themes
 /// takes its place. WebAssembly hosts, which have no theme files, get these
 /// too.
-pub const NamedTheme = struct {
+const NamedTheme = struct {
     name: []const u8,
     description: []const u8,
     index: u8,
@@ -2481,9 +2554,8 @@ test "sgrHasParam parses the parameter list exactly" {
 }
 
 test "sgrHasParam reads parameters by value, as the terminal engine does" {
-    // From #4786's and #4810's reviews: parameters were compared as text, and
-    // the parameter after a 38, 48, or 58 was always taken as its mode.
-    // A leading zero names the same parameter, and an empty one is 0.
+    // Parameters compare by value, not as text, and the parameter after a
+    // 38, 48, or 58 is not always its mode. A leading zero names the same parameter, and an empty one is 0.
     try std.testing.expect(sgrHasParam("\x1b[01m", "1"));
     try std.testing.expect(sgrHasParam("\x1b[00m", "0"));
     try std.testing.expect(sgrHasParam("\x1b[m", "0"));
@@ -2503,9 +2575,8 @@ test "sgrHasParam reads parameters by value, as the terminal engine does" {
     try std.testing.expect(sgrHasParam("\x1b[38:5:1m", "38"));
     try std.testing.expect(sgrHasParam("\x1b[38:2::1:2:3;1m", "1"));
     try std.testing.expect(!sgrHasParam("\x1b[38:2::1:2:3m", "1"));
-    // From #6620's deep review (FXC-4832): a colon form was read by the
-    // value before its colon, so `0:1` was a reset and `1:0` bold. It is
-    // the parameter that does what it does, as tmux 3.6 reads it, and a
+    // A colon form is not read by the value before its colon, so `0:1` is
+    // no reset and `1:0` no bold. It is the parameter that does what it does, as tmux 3.6 reads it, and a
     // form that does nothing is none.
     try std.testing.expect(!sgrHasParam("\x1b[38;2;1;2;0:1m", "0"));
     try std.testing.expect(!sgrHasParam("\x1b[0:1m", "0"));
@@ -2522,9 +2593,8 @@ test "sgrHasParam reads parameters by value, as the terminal engine does" {
 }
 
 test "a colon parameter sets a color only with its mode and all its parts, as tmux reads it" {
-    // From #5444's deep review (FXC-3798, B2): the retint took any 38, 48,
-    // or 58 colon form for a color, while the pacer's SGR tracker read
-    // them as tmux 3.6 does. Both read this one rule now.
+    // The retint and the pacer's SGR tracker both read this one rule, as
+    // tmux 3.6 does.
     const Case = struct { parameter: []const u8, want: ColonParameter };
     for ([_]Case{
         .{ .parameter = "38:5:1", .want = .foreground },
@@ -2615,8 +2685,8 @@ fn withoutPadding(alloc: std.mem.Allocator, escape: []const u8) ![]u8 {
 }
 
 test "every builtin slot has bytes of its own, drawn as its unpadded form" {
-    // From FXC-3824: fx-dark drew hint, user_card_marker, and inline_code in
-    // one escape, so a flip from fx-dark gave all three hint's new color.
+    // If fx-dark drew hint, user_card_marker, and inline_code in one escape,
+    // a flip from fx-dark would give all three hint's new color.
     const vt_emulator = @import("../terminal/engine.zig");
     const alloc = std.testing.allocator;
     for ([_]Theme{ fx_dark, fx_light }) |theme| {
@@ -2645,8 +2715,8 @@ test "every builtin slot has bytes of its own, drawn as its unpadded form" {
 }
 
 test "a builtin draws its syntax slots in the shortest forms of the colors they share" {
-    // From FXC-3824: in slot order, fx-dark's keyword_style was the 11th slot
-    // in palette 252 and took 10 zeros, so a highlighted code block grew 11.6%.
+    // In slot order, fx-dark's keyword_style would be the 11th slot in
+    // palette 252 and take 10 zeros, which grows a highlighted code block 11.6%.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -2916,8 +2986,8 @@ test "a set slot that quantizes onto inherited slots takes the next form no slot
     defer arena.deinit();
     const alloc = arena.allocator();
     // #BCBCBC rounds to palette 250, which fx_dark gives three syntax slots
-    // and system_notice_text, in the first four forms. From FXC-3824: by a
-    // count of repeats, hint took the second form, which number holds.
+    // and system_notice_text, in the first four forms. By a count of
+    // repeats, hint would take the second form, which number holds.
     const theme = try parse(alloc, "{ \"name\": \"probe-256\", \"colors\": { \"hint\": \"#BCBCBC\", \"dim\": \"#BCBCBC\" } }", .{ .truecolor = false });
     try std.testing.expectEqualStrings("\x1b[38;5;0000250m", theme.hint_style);
     try std.testing.expectEqualStrings("\x1b[38;5;00000250m", theme.dim_style);
@@ -2959,10 +3029,10 @@ test "every shipped theme's slots fit the slot and restore byte limits in either
 }
 
 test "every slot a shipped theme sets has its own bytes in either color depth" {
-    // From FXC-3660: a palette color had three forms, and geist-light draws
-    // eleven set slots in palette 29 in 256 colors, so from the fourth on a
-    // slot kept another slot's bytes and a live switch gave it that slot's
-    // new color.
+    // The geist-light theme draws eleven set slots in palette 29 in 256
+    // colors. With only three forms of a palette color, from the fourth on a
+    // slot would keep another slot's bytes and a live switch would give it
+    // that slot's new color.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -2974,8 +3044,7 @@ test "every slot a shipped theme sets has its own bytes in either color depth" {
                     const slot = styleSlot(theme, index);
                     if (slot.len == 0) continue;
                     // Slots the file leaves to the builtin keep its bytes, so
-                    // they share them only as the builtin's own slots do
-                    // (FXC-3677).
+                    // they share them only as the builtin's own slots do.
                     const inherited = std.mem.eql(u8, slot, styleSlot(builtin(light), index));
                     for (0..style_slot_count) |other| {
                         if (other == index or !std.mem.eql(u8, styleSlot(theme, other), slot)) continue;
@@ -3204,4 +3273,185 @@ test "a VS Code theme with a type fx can't read reports it on its key" {
         try std.testing.expectEqualStrings("type", report.findings.items[0].path);
         try std.testing.expectEqual(Issue.bad_type, report.findings.items[0].issue);
     }
+}
+
+pub const TestSync = if (@import("builtin").is_test) struct {
+    const io = @import("io.zig");
+    pub const resetTrace = debug_trace.resetForTest;
+    const escapes = [8][]const u8{
+        "\x1b[31m",         "\x1b[1;32m",         "\x1b[3;1;33m",         "\x1b[4;34;1;7m",
+        "\x1b[7;35;1;3;4m", "\x1b[9;36;1;3;4;7m", "\x1b[38;5;200;1;3;4m", "\x1b[38;2;99;88;77;1;3;4;7m",
+    };
+    const Latch = struct {
+        ready: std.atomic.Value(bool) = .init(false),
+        stop: std.atomic.Value(bool) = .init(false),
+        count: std.atomic.Value(usize) = .init(0),
+    };
+
+    pub fn makeTheme(comptime T: type, v: usize, offset: usize) T {
+        return switch (@typeInfo(T)) {
+            .pointer => escapes[(v + offset) % escapes.len],
+            .bool => (v & 1) != 0,
+            .optional => .{ .r = @intCast(v * 20 + 1), .g = @intCast(v * 10 + 2), .b = @intCast(v + 3) },
+            .@"struct" => |info| blk: {
+                var out: T = undefined;
+                inline for (info.field_names, 0..) |name, fi| {
+                    @field(out, name) = makeTheme(@FieldType(T, name), v, offset + fi);
+                }
+                break :blk out;
+            },
+            else => @compileError(@typeName(T)),
+        };
+    }
+
+    pub fn runFlips(
+        pool: []const Theme,
+        apply: *const fn (Theme) void,
+        seed: ?u64,
+        ctx: anytype,
+        need_mask: u8,
+        comptime step: anytype,
+    ) !void {
+        const Writer = struct {
+            fn run(l: *Latch, f: *const fn (Theme) void, ts: []const Theme, s: ?u64) void {
+                var prng = if (s) |v| std.Random.DefaultPrng.init(v) else null;
+                f(ts[0]);
+                l.ready.store(true, .release);
+                var i: usize = 1;
+                while (!l.stop.load(.acquire)) : (i += 1) {
+                    f(ts[if (prng) |*p| p.random().uintLessThan(usize, ts.len) else i % ts.len]);
+                    _ = l.count.fetchAdd(1, .release);
+                }
+            }
+        };
+        var latch: Latch = .{};
+        var task = try std.testing.io.concurrent(Writer.run, .{ &latch, apply, pool, seed });
+        defer {
+            latch.stop.store(true, .release);
+            task.await(std.testing.io);
+        }
+        while (!latch.ready.load(.acquire)) std.atomic.spinLoopHint();
+        var seen: u8 = 0;
+        var iters: usize = 0;
+        while (iters < 2_000_000 and
+            (iters < 20_000 or (seen & need_mask) != need_mask or latch.count.load(.acquire) < 2)) : (iters += 1)
+        {
+            const bit = step(ctx);
+            if (bit == 0) return error.TornSnapshot;
+            seen |= bit;
+            if (iters % 4096 == 0) std.Thread.yield() catch {};
+        }
+        try std.testing.expect(latch.count.load(.acquire) >= 2 and (seen & need_mask) == need_mask);
+    }
+
+    pub fn verifyTrace(
+        pool: []const Theme,
+        apply: *const fn (Theme) void,
+        comptime read_fn: anytype,
+        writes: usize,
+        pub_event: []const u8,
+        read_event: []const u8,
+    ) !void {
+        const alloc = std.testing.allocator;
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        const root = try io.dirRealpathAlloc(alloc, tmp.dir, ".");
+        defer alloc.free(root);
+        const path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
+        defer alloc.free(path);
+        resetTrace();
+        defer resetTrace();
+        try debug_trace.configureForTestWithScopes(alloc, path, "theme");
+
+        const Reader = struct {
+            fn run(l: *Latch) void {
+                l.ready.store(true, .release);
+                while (!l.stop.load(.acquire)) {
+                    _ = read_fn();
+                    _ = l.count.fetchAdd(1, .release);
+                    std.Thread.yield() catch {};
+                }
+            }
+        };
+        var latch: Latch = .{};
+        var joined = false;
+        var task = try std.testing.io.concurrent(Reader.run, .{&latch});
+        defer if (!joined) {
+            latch.stop.store(true, .release);
+            task.await(std.testing.io);
+        };
+        while (!latch.ready.load(.acquire)) std.atomic.spinLoopHint();
+        for (0..writes) |i| {
+            apply(pool[i % pool.len]);
+            if (i % @max(1, writes / 4) == 0) {
+                const before = latch.count.load(.acquire);
+                while (latch.count.load(.acquire) == before) std.Thread.yield() catch {};
+            }
+        }
+        latch.stop.store(true, .release);
+        task.await(std.testing.io);
+        joined = true;
+        resetTrace();
+
+        const bytes = try std.Io.Dir.cwd().readFileAlloc(io.getIo(), path, alloc, .limited(64 * 1024));
+        defer alloc.free(bytes);
+        var pub_count: usize = 0;
+        var first_pub: u32 = 0;
+        var last_pub: u32 = 0;
+        var min_read: u32 = std.math.maxInt(u32);
+        var max_read: u32 = 0;
+        var seen: std.AutoHashMap(u32, void) = .init(alloc);
+        defer seen.deinit();
+        var lines = std.mem.splitScalar(u8, bytes, '\n');
+        while (lines.next()) |line| {
+            if (std.mem.find(u8, line, "sync=none") != null) return error.UnsyncedTrace;
+            const is_pub = std.mem.find(u8, line, pub_event) != null;
+            if (!is_pub and std.mem.find(u8, line, read_event) == null) continue;
+            try std.testing.expect(std.mem.find(u8, line, " v=1 ") != null);
+            try std.testing.expect(std.mem.find(u8, line, " sync=mutex ") != null);
+            const gen_pos = (std.mem.find(u8, line, " gen=") orelse return error.MissingGen) + 5;
+            const gen = try std.fmt.parseInt(u32, std.mem.sliceTo(line[gen_pos..], ' '), 10);
+            if (is_pub) {
+                try std.testing.expect(pub_count == 0 or gen == last_pub +% 1);
+                if (pub_count == 0) first_pub = gen;
+                last_pub = gen;
+                pub_count += 1;
+            } else {
+                try std.testing.expect(try seen.fetchPut(gen, {}) == null);
+                min_read = @min(min_read, gen);
+                max_read = @max(max_read, gen);
+            }
+        }
+        try std.testing.expectEqual(writes, pub_count);
+        try std.testing.expect(seen.count() >= 2 and first_pub > 0);
+        try std.testing.expect(min_read +| 1 >= first_pub and max_read <= last_pub);
+    }
+} else struct {};
+
+test "concurrent seeded theme pool stays coherent and traces sync" {
+    var applied: AppliedThemes = .{};
+    defer applied.deinit();
+    const saved = current();
+    defer activate(saved);
+    TestSync.resetTrace();
+    defer TestSync.resetTrace();
+
+    var pool: [8]Theme = undefined;
+    for (0..pool.len) |i| {
+        const base = TestSync.makeTheme(Theme, i, 0);
+        pool[i] = if (i < 4) base else try applied.keep(std.testing.allocator, base);
+    }
+    const step = struct {
+        fn run(ps: *const [8]Theme) u8 {
+            const snap = current();
+            for (ps, 0..) |candidate, idx| {
+                if (std.meta.eql(snap, candidate) and deepEql(Theme, snap, candidate)) {
+                    return if (idx < 4) 1 else 2;
+                }
+            }
+            return 0;
+        }
+    }.run;
+    try TestSync.runFlips(&pool, &activate, 0x5f3759df, &pool, 0b11, step);
+    try TestSync.verifyTrace(&pool, &activate, current, 24, "event=theme.activate ", "event=theme.snapshot.read ");
 }

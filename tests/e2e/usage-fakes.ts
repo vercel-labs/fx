@@ -1,7 +1,8 @@
 // Loopback fakes for /usage and `fx usage`. One handler answers every usage
 // read fx makes, so a single fake gateway serves chat, models, and usage:
-// AI Gateway's /v1/report, the Vercel usage-report budget, ChatGPT's Codex
-// usage, and the Grok CLI proxy. Every name and token here is synthetic.
+// AI Gateway's /v1/report and Token Pass credits, the Vercel usage-report
+// budget, ChatGPT's Codex usage, and the Grok CLI proxy. Every name and token
+// here is synthetic.
 
 import { generateKeyPairSync } from "crypto";
 import { chmodSync, mkdirSync, writeFileSync } from "fs";
@@ -39,6 +40,12 @@ export type UsageFakeOptions = {
   codex?: { usage?: Answer; profile?: Answer; breakdown?: Answer };
   grok?: { billing?: Answer; settings?: Answer };
   google?: { usage?: Answer | (() => Answer | Promise<Answer>) };
+  /**
+   * The `/coding-agent/v1/credits` answer, which carries the team's Token
+   * Pass. Unset, the route is not served, so the request gets the fake
+   * gateway's 404 and is not recorded.
+   */
+  tokenPass?: Answer | (() => Answer | Promise<Answer>);
 };
 
 export function usageFake(options: UsageFakeOptions = {}) {
@@ -70,6 +77,11 @@ export function usageFake(options: UsageFakeOptions = {}) {
         return reply(typeof answer === "function" ? await answer() : answer);
       },
     };
+    const tokenPass = options.tokenPass;
+    if (tokenPass !== undefined) {
+      routes["/coding-agent/v1/credits"] = async () =>
+        reply(typeof tokenPass === "function" ? await tokenPass() : tokenPass);
+    }
     const route = routes[url.pathname];
     if (!route) return null;
     requests.push({
@@ -96,6 +108,24 @@ export function usageFake(options: UsageFakeOptions = {}) {
         );
     },
   };
+}
+
+/**
+ * A credits reply with the team's Token Pass, as AI Gateway sends it: `pass`
+ * null is a team without one. The default is the $5 plan at 15:30 UTC on
+ * USAGE_NOW_MS's day: a quarter of the 5-hour window used, resetting at 17:40.
+ */
+export function tokenPassCreditsBody(pass: Record<string, unknown> | null = tokenPassBase()) {
+  return { balance: "0", total_used: "0", token_pass: pass };
+}
+
+export function tokenPassBase(window: Record<string, unknown> | null = {
+  limit: "1",
+  used: "0.25",
+  started_at: "2026-10-12T12:40:00.000Z",
+  resets_at: "2026-10-12T17:40:00.000Z",
+}) {
+  return { granted: "5", remaining: "3.75", resets_at: "2026-11-01T00:00:00.000Z", window };
 }
 
 /** Points every usage origin at `baseUrl` and pins `/usage`'s clock. */

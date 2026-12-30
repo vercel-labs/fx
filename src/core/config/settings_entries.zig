@@ -3,6 +3,7 @@
 
 const std = @import("std");
 const env_settings = @import("env_settings.zig");
+const experiment_build = @import("experiment_build.zig");
 const settings_keys = @import("settings_keys.zig");
 
 const Allocator = std.mem.Allocator;
@@ -57,6 +58,10 @@ pub const Entries = struct {
 /// retired keys are left out; `settings_keys.findUnknown` reports them.
 /// Caller deinits the result, whose values borrow from `files`.
 pub fn collect(alloc: Allocator, files: Files, scope: Scope) !Entries {
+    return collectFor(alloc, files, scope, experiment_build.included);
+}
+
+fn collectFor(alloc: Allocator, files: Files, scope: Scope, comptime include_experiments: bool) !Entries {
     var list: std.ArrayList(Entry) = .empty;
     errdefer {
         for (list.items) |entry| alloc.free(entry.key);
@@ -65,15 +70,15 @@ pub fn collect(alloc: Allocator, files: Files, scope: Scope) !Entries {
 
     if (scope == .all) {
         if (files.project) |project| {
-            if (project == .object) try appendSettings(alloc, &list, project.object, .project);
+            if (project == .object) try appendSettings(alloc, &list, project.object, .project, include_experiments);
         }
     }
     if (files.profile) |profile| {
         if (profile == .object) {
-            if (scope != .workspace) try appendSettings(alloc, &list, profile.object, .global);
+            if (scope != .workspace) try appendSettings(alloc, &list, profile.object, .global, include_experiments);
             if (scope != .global) {
                 if (workspaceOverride(profile.object, files.workspace_root)) |override| {
-                    try appendSettings(alloc, &list, override, .workspace);
+                    try appendSettings(alloc, &list, override, .workspace, include_experiments);
                 }
             }
         }
@@ -133,11 +138,12 @@ fn workspaceOverride(profile: std.json.ObjectMap, workspace_root: []const u8) ?s
     return override.object;
 }
 
-fn appendSettings(alloc: Allocator, list: *std.ArrayList(Entry), object: std.json.ObjectMap, origin: Origin) !void {
+fn appendSettings(alloc: Allocator, list: *std.ArrayList(Entry), object: std.json.ObjectMap, origin: Origin, comptime include_experiments: bool) !void {
+    const key_list = comptime settings_keys.keysFor(include_experiments);
     var iterator = object.iterator();
     while (iterator.next()) |entry| {
         const name = entry.key_ptr.*;
-        const key = settings_keys.find(name) orelse continue;
+        const key = settings_keys.findIn(&key_list, name) orelse continue;
         switch (key.where) {
             .retired, .editor => continue,
             .profile => if (origin == .project) continue,
@@ -148,7 +154,7 @@ fn appendSettings(alloc: Allocator, list: *std.ArrayList(Entry), object: std.jso
         // Workspace overrides are shown as their own origin.
         if (std.mem.eql(u8, name, "workspaces")) continue;
         if (key.renamedTo()) |current| {
-            try appendRenamed(alloc, list, entry.value_ptr.*, object.get(current), settings_keys.find(current).?, origin);
+            try appendRenamed(alloc, list, entry.value_ptr.*, object.get(current), settings_keys.findIn(&key_list, current).?, origin);
             continue;
         }
         try appendValue(alloc, list, name, entry.value_ptr.*, origin, key);
@@ -193,6 +199,7 @@ fn appendValue(
     if (value == .object and value.object.count() > 0) {
         var iterator = value.object.iterator();
         while (iterator.next()) |child| {
+            if (std.mem.eql(u8, key, "tool_placement") and @import("tool_placement.zig").disabled(child.key_ptr.*)) continue;
             if (setting) |known| {
                 if (known.children().len > 0 and !known.hasChild(child.key_ptr.*)) continue;
             }
@@ -372,4 +379,17 @@ test "collect frees its keys when it runs out of memory" {
         }.run,
         .{profile.value},
     );
+}
+
+test "stable collect omits experimental and experimental-only secondary settings" {
+    const alloc = std.testing.allocator;
+    var profile = try parseForTest(
+        \\{"fast_mode":true,"env_allow":["GH_TOKEN"],"sandbox_team":"acme","sandbox_project":"web",
+        \\ "experimental":{"hooks":true,"inline_tool_images":true,"sandbox_execution":true}}
+    );
+    defer profile.deinit();
+    var entries = try collectFor(alloc, .{ .profile = profile.value, .workspace_root = "/w" }, .all, false);
+    defer entries.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), entries.items.len);
+    try std.testing.expectEqualStrings("fast_mode", entries.items[0].key);
 }

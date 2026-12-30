@@ -22,6 +22,14 @@ REAL_TEAM_ID = "team_" + "AbCdEfGhIjKlMnOpQrStUvWx"
 ZERO_TEAM_ID = "team_" + "0" * 24
 # Allowed only inside the render fixture archive, so it is built at run time too.
 ARCHIVE_GUEST_PATH = "/Users/" + "guest/"
+# History notes the script rejects in the code folders, built at run time for the same reason.
+TICKET_ID = "FXC" + "-1234"
+REVIEW_NOTE = "From #" + "1234's deep" + " review"
+FINDING_ID = "vercel-labs/fx/" + "89"
+LOWER_TICKET_ID = "fx" + "c2158"
+BARE_TICKET_ID = "FX" + "C2245"
+PR_REF = "#" + "4922"
+SPACE = " "
 
 
 def utf8_locale() -> str:
@@ -139,6 +147,88 @@ class CheckPublicSurfaceTests(unittest.TestCase):
         code, output = self.check(LC_ALL=utf8_locale())
         self.assertEqual(1, code, output)
         self.assertIn("corpus/input:1:/Users/al", output)
+
+    def test_a_ticket_id_in_a_code_comment_fails(self) -> None:
+        self.write("src/a.zig", f"// Keeps the row ({TICKET_ID}).\n".encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(f"src/a.zig:1:// Keeps the row ({TICKET_ID}).", output)
+
+    def test_a_review_note_in_a_test_name_fails(self) -> None:
+        self.write("tests/e2e/a.test.ts", f'test("{REVIEW_NOTE}: a row stays", () => {{}});\n'.encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(f'tests/e2e/a.test.ts:1:test("{REVIEW_NOTE}', output)
+
+    def test_a_security_finding_id_in_a_script_comment_fails(self) -> None:
+        self.write("scripts/a.py", f"# The scan stays bounded ({FINDING_ID}).\n".encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(f"scripts/a.py:1:# The scan stays bounded ({FINDING_ID}).", output)
+
+    def test_a_ticket_id_in_any_case_and_without_its_dash_fails(self) -> None:
+        self.write("src/a.zig", f'const call = toolCall("{LOWER_TICKET_ID}-o1", "write_file", args);\n'.encode())
+        self.write("tests/e2e/a.test.ts", f'finalText("{BARE_TICKET_ID}_ACP_DONE");\n'.encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        self.assertIn(f"src/a.zig:1:const call = toolCall(\"{LOWER_TICKET_ID}-o1\"", output)
+        self.assertIn(f'tests/e2e/a.test.ts:1:finalText("{BARE_TICKET_ID}_ACP_DONE");', output)
+
+    def test_a_pull_request_number_in_a_comment_fails(self) -> None:
+        self.write("tests/tla/a.cfg", f"\\* Planted bug, fx in {PR_REF}: a stop latches the next turn.\n".encode())
+        self.write("tests/tla/A.tla", f"(*   counted   fx in {PR_REF}: a stop latches   *)\n".encode())
+        self.write("scripts/a.py", f"x = 1\n    # The gate of {PR_REF}: the triggers.\n".encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        for shown in ("tests/tla/a.cfg:1:", "tests/tla/A.tla:1:", "scripts/a.py:2:"):
+            self.assertIn(shown, output)
+
+    def test_upper_case_notes_and_every_comment_form_fail(self) -> None:
+        self.write("src/a.zig", f"// From the DEEP{SPACE}REVIEW and the SHIP{SPACE}GATE.\n".encode())
+        self.write("src/b.zig", f"const a = 1;// keeps it {PR_REF}\n".encode())
+        self.write("src/c.c", f"/* keeps it {PR_REF} */\n".encode())
+        self.write("tests/d.ts", f"/**\n * keeps it {PR_REF}\n */\n// see FX{PR_REF}\n".encode())
+        self.write("tests/e.html", f"<!-- keeps it {PR_REF} -->\n".encode())
+        self.write("tests/f/CONTEXT.md", f"The matcher from {PR_REF}.\n".encode())
+        code, output = self.check()
+        self.assertEqual(1, code, output)
+        for shown in ("src/a.zig:1:", "src/b.zig:1:", "src/c.c:1:", "tests/d.ts:2:", "tests/d.ts:4:", "tests/e.html:1:", "tests/f/CONTEXT.md:1:"):
+            self.assertIn(shown, output)
+
+    def test_colors_upstream_issues_written_ordinals_and_numbers_in_strings_pass(self) -> None:
+        self.write(
+            "src/a.zig",
+            b"// Flipping to light reads pair-light (#445566), not #DDEEFF.\n"
+            b"// See ziglang/zig#19876; the 100th event ends it.\n"
+            b"// A deep reviewer and a ship gated release are words, not stages.\n"
+            b'.{ .input = "Opened PR #536 end", .shown = "PR #536" },\n',
+        )
+        self.write("tests/f/NOTES.md", b"# Colors\n\nThe theme uses #445566 and https://example.com/#1234.\n")
+        code, output = self.check()
+        self.assertEqual(0, code, output)
+
+    def test_a_failed_scan_fails_the_check(self) -> None:
+        # A git that fails only the history scan, as a broken pattern or
+        # pathspec would; the check must not read that as no match.
+        bin_dir = self.root / "fake-bin"
+        bin_dir.mkdir()
+        real_git = subprocess.run(["sh", "-c", "command -v git"], capture_output=True, text=True, check=True).stdout.strip()
+        fake = bin_dir / "git"
+        fake.write_text(
+            "#!/bin/sh\n"
+            'case "$*" in *"[Ff][Xx][Cc]"*) echo "fatal: bad pattern" >&2; exit 128;; esac\n'
+            f'exec {shlex.quote(real_git)} "$@"\n'
+        )
+        fake.chmod(0o755)
+        code, output = self.check(PATH=f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+        self.assertEqual(2, code, output)
+        self.assertIn("The scan for ticket IDs and review notes failed (scan exit 128 and 1)", output)
+
+    def test_a_ticket_named_file_outside_the_code_folders_and_a_longer_word_pass(self) -> None:
+        self.write(f"ci/arch-v2/{TICKET_ID}.json", f'{{"ticket": "{TICKET_ID}"}}\n'.encode())
+        self.write("src/a.zig", f'const name = "X{TICKET_ID}";\n'.encode())
+        code, output = self.check()
+        self.assertEqual(0, code, output)
 
     def check_bytes(self) -> tuple[int, bytes]:
         subprocess.run(["git", "add", "-A"], cwd=self.root, env=self.env, check=True)

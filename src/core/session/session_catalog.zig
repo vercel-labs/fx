@@ -38,9 +38,7 @@ pub const ResumeFailure = enum {
 pub fn classifyResumeFailure(err: anyerror) ResumeFailure {
     return switch (err) {
         error.SessionBusy => .open_elsewhere,
-        error.SessionAuthorityBoundaryUnavailable,
-        error.SessionCommitBoundaryUnavailable,
-        => .being_updated,
+        error.SessionAuthorityBoundaryUnavailable => .being_updated,
         error.ConfiguredProviderChanged => .connection_changed,
         error.ConfiguredProviderRemoved => .connection_removed,
         error.CodexModelNotSelected => .codex_model_not_selected,
@@ -154,29 +152,31 @@ pub fn workspacePath(summary: session_store.SessionSummary) []const u8 {
 }
 
 pub fn relativeActivityAge(buf: []u8, updated_at_ms: i64, now_ms: i64) []const u8 {
-    const delta_ms: i64 = @max(0, now_ms -| updated_at_ms);
-    if (delta_ms < std.time.ms_per_min) return "just now";
-    if (delta_ms < std.time.ms_per_hour) {
-        return fmt_rt.bufPrint(buf, "{d}m ago", .{@divFloor(delta_ms, std.time.ms_per_min)}) catch "recently";
-    }
-    if (delta_ms < std.time.ms_per_day) {
-        return fmt_rt.bufPrint(buf, "{d}h ago", .{@divFloor(delta_ms, std.time.ms_per_hour)}) catch "recently";
-    }
-    return fmt_rt.bufPrint(buf, "{d}d ago", .{@divFloor(delta_ms, std.time.ms_per_day)}) catch "recently";
+    return formatRelativeActivityAge(buf, updated_at_ms, now_ms, "just now", " ago");
 }
 
 // Same buckets as relativeActivityAge without the " ago" suffix, for tight
 // single-line layouts: "now", "5m", "2h", "1d".
 pub fn relativeActivityAgeCompact(buf: []u8, updated_at_ms: i64, now_ms: i64) []const u8 {
+    return formatRelativeActivityAge(buf, updated_at_ms, now_ms, "now", "");
+}
+
+fn formatRelativeActivityAge(
+    buf: []u8,
+    updated_at_ms: i64,
+    now_ms: i64,
+    comptime now_label: []const u8,
+    comptime suffix: []const u8,
+) []const u8 {
     const delta_ms: i64 = @max(0, now_ms -| updated_at_ms);
-    if (delta_ms < std.time.ms_per_min) return "now";
+    if (delta_ms < std.time.ms_per_min) return now_label;
     if (delta_ms < std.time.ms_per_hour) {
-        return fmt_rt.bufPrint(buf, "{d}m", .{@divFloor(delta_ms, std.time.ms_per_min)}) catch "recently";
+        return fmt_rt.bufPrint(buf, "{d}m" ++ suffix, .{@divFloor(delta_ms, std.time.ms_per_min)}) catch "recently";
     }
     if (delta_ms < std.time.ms_per_day) {
-        return fmt_rt.bufPrint(buf, "{d}h", .{@divFloor(delta_ms, std.time.ms_per_hour)}) catch "recently";
+        return fmt_rt.bufPrint(buf, "{d}h" ++ suffix, .{@divFloor(delta_ms, std.time.ms_per_hour)}) catch "recently";
     }
-    return fmt_rt.bufPrint(buf, "{d}d", .{@divFloor(delta_ms, std.time.ms_per_day)}) catch "recently";
+    return fmt_rt.bufPrint(buf, "{d}d" ++ suffix, .{@divFloor(delta_ms, std.time.ms_per_day)}) catch "recently";
 }
 
 /// A session matches by its title, or by the words of its workspace path or

@@ -83,7 +83,7 @@ fn encodedDigest(handle: []const u8, suffix: []const u8) ?[]const u8 {
     return encoded;
 }
 
-fn isLowerHex(text: []const u8) bool {
+pub fn isLowerHex(text: []const u8) bool {
     for (text) |byte| {
         if (!std.ascii.isDigit(byte) and (byte < 'a' or byte > 'f')) return false;
     }

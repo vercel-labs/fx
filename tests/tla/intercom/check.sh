@@ -1,7 +1,7 @@
 #!/bin/sh
 # Model-check the Intercom models.
 #
-# IntercomSwitch.tla is experimental.intercom, the personal switch (FXC-4543).
+# IntercomSwitch.tla is experimental.intercom, the personal switch.
 # design-b (the code) and design-a must pass. current, fx before the switch,
 # must break SetSavesTheWord. design-a-starts must break
 # InvalidValueStillStarts: in design a, the rule of every other typed switch,
@@ -14,7 +14,7 @@
 # tests/tla/drivers/intercom/switch.ts walks the built fx along the walk-*
 # configs.
 #
-# IntercomDiscovery.tla is discovery before the first prompt (FXC-4547).
+# IntercomDiscovery.tla is discovery before the first prompt.
 # discovery-design-b (the code: a record per chat beside a lock its process
 # holds) must pass, alone, with a third process of each kind, with records a
 # scan cannot read, and with three ids. discovery-current, fx before it, must

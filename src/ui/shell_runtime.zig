@@ -1,5 +1,4 @@
 const std = @import("std");
-const activity_runtime = @import("../core/output/activity_runtime.zig");
 const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
 const image_protocol = @import("terminal/image_protocol.zig");
@@ -33,7 +32,7 @@ pub const ResizeHandler = if (builtin.target.os.tag == .wasi)
 else
     std.posix.Sigaction.handler_fn;
 pub const ResizeApprovalInterlock = resize_runtime.ResizeApprovalInterlock;
-pub const RedrawMode = resize_runtime.RedrawMode;
+const RedrawMode = resize_runtime.RedrawMode;
 
 var resize_wake_write_fd: if (supports_resize_signal) std.atomic.Value(std.posix.fd_t) else void =
     if (supports_resize_signal) .init(-1) else {};
@@ -64,15 +63,6 @@ pub fn notifyResizeWakePipe() void {
     }
 }
 
-fn closeWakePipe(pipe: *[2]std.posix.fd_t) void {
-    for (pipe) |*fd| {
-        if (fd.* >= 0) {
-            _ = std.c.close(fd.*);
-            fd.* = -1;
-        }
-    }
-}
-
 /// FIONREAD. Zig's `std.c.T` has no such member on macOS, so it is spelled
 /// out there and on the BSDs, as `test_pty.zig` spells out TIOCSWINSZ.
 const queued_bytes_request: c_int = switch (builtin.target.os.tag) {
@@ -91,7 +81,7 @@ pub fn queuedInputBytes(fd: std.posix.fd_t) error{QueueUnreadable}!usize {
 /// not read converts nothing, and a trace line says so.
 fn typeaheadFromQueue(found: cooked_typeahead.FoundMode, queued: error{QueueUnreadable}!usize) cooked_typeahead.Typeahead {
     const count = queued catch |err| {
-        debug_trace.logf("input", "event=typeahead_unconverted reason=queue_unreadable err={s}", .{@errorName(err)});
+        debug_trace.logf("input", "event=typeahead_unconverted reason=queue_unreadable err={t}", .{err});
         return .{};
     };
     if (count > 0) debug_trace.logf("input", "event=typeahead_paste bytes={d}", .{count});
@@ -149,8 +139,13 @@ pub const TerminalState = struct {
     original_termios: std.posix.termios = undefined,
     raw_enabled: bool = false,
     alternate_screen_owner: AlternateScreenOwner = .none,
+    /// Monotonic count of transitions into a non-`.none` alternate screen
+    /// (`app_lifecycle.setAlternateScreenOwner`), so a screen that opens and
+    /// closes between two snapshots is still detected.
+    alternate_screens_opened: u32 = 0,
     alternate_frame_layout: frame_layout.CommittedLayoutSnapshot = .{},
     alternate_mouse_tracking_active: bool = false,
+    alternate_kitty_keyboard_active: bool = false,
     signal_handler_installed: bool = false,
     old_winch_action: ?std.posix.Sigaction = null,
     test_write_sink: if (builtin.is_test) ?*std.Io.Writer else void = if (builtin.is_test) null else {},
@@ -176,7 +171,7 @@ pub const TerminalState = struct {
     joins_typeahead_tail: bool = false,
     /// fx ask's paste tracker, which must see every byte fx ask reads from
     /// its terminal, the probe's included: a paste's end marker that a probe
-    /// read unseen would leave the paste open (vercel-labs/fx/188).
+    /// read unseen would leave the paste open.
     paste_seen: ?*paste_marks.Tracker = null,
 
     const TtyWriter = struct {
@@ -233,8 +228,8 @@ pub const TerminalState = struct {
         raw.lflag.IEXTEN = false;
         raw.lflag.ISIG = false;
 
-        const vmin_idx = vminIndex();
-        const vtime_idx = vtimeIndex();
+        const vmin_idx = io_mod.vminIndex();
+        const vtime_idx = io_mod.vtimeIndex();
         if (vmin_idx < raw.cc.len and vtime_idx < raw.cc.len) {
             raw.cc[vmin_idx] = 1;
             raw.cc[vtime_idx] = 0;
@@ -266,7 +261,7 @@ pub const TerminalState = struct {
     fn holdTypeahead(self: *TerminalState) void {
         while (self.typeahead.holding()) {
             const n = self.readTty(self.typeahead.holdSpace()) catch |err| {
-                debug_trace.logf("input", "event=typeahead_dropped reason=read_failed err={s} bytes={d}", .{ @errorName(err), self.typeahead.left });
+                debug_trace.logf("input", "event=typeahead_dropped reason=read_failed err={t} bytes={d}", .{ err, self.typeahead.left });
                 self.typeahead = .{};
                 return;
             };
@@ -283,6 +278,8 @@ pub const TerminalState = struct {
     pub fn disableRawMode(self: *TerminalState) void {
         if (!self.raw_enabled) return;
         if (comptime builtin.target.os.tag != .wasi) {
+            // Best-effort restore on teardown; a tty that has hung up or been
+            // revoked leaves nothing to restore.
             io_mod.setTerminalMode(self.stdin_fd, self.original_termios) catch {};
         }
         self.raw_enabled = false;
@@ -291,14 +288,14 @@ pub const TerminalState = struct {
     /// `disableRawMode` without dropping unread input: fx ask's probe keeps
     /// what waits for its paste tracker and its prompts, since a paste's
     /// start marker that a drop deleted unseen would leave the paste's rest
-    /// unmarked (vercel-labs/fx#6281 review B2).
+    /// unmarked.
     pub fn disableRawModeKeepingInput(self: *TerminalState) void {
         if (!self.raw_enabled) return;
         if (comptime builtin.target.os.tag != .wasi) {
             // A terminal that takes no mode back has hung up or gone; the
             // close or the next read finds that.
             io_mod.tcsetattr(self.stdin_fd, .NOW, self.original_termios) catch |err| {
-                debug_trace.logf("terminal", "terminal mode not put back after the probe err={s}", .{@errorName(err)});
+                debug_trace.logf("terminal", "terminal mode not put back after the probe err={t}", .{err});
             };
         }
         self.raw_enabled = false;
@@ -309,7 +306,7 @@ pub const TerminalState = struct {
 
         if (self.resize_wake_pipe[0] < 0) {
             self.resize_wake_pipe = std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true }) catch |err| blk: {
-                debug_trace.logf("resize", "resize_wake_pipe_failed err={s} fallback=poll_timeout", .{@errorName(err)});
+                debug_trace.logf("resize", "resize_wake_pipe_failed err={t} fallback=poll_timeout", .{err});
                 break :blk .{ -1, -1 };
             };
         }
@@ -386,7 +383,7 @@ pub const TerminalState = struct {
     /// end the wait. When no byte waits, the bytes read so far end a
     /// delivery (`LaunchCursor.endDelivery`), as in the input loop. The
     /// answer ends the wait but no delivery, since a paste can hold bytes
-    /// that look like it (vercel-labs/fx/28): fx holds the bytes still ready
+    /// that look like it: fx holds the bytes still ready
     /// after it, and the delivery ends where none are
     /// (`readLaunchBytesWhileReady`).
     pub fn awaitLaunchCursorAnswer(self: *TerminalState, launch: *launch_cursor.LaunchCursor) void {
@@ -428,7 +425,7 @@ pub const TerminalState = struct {
     /// the terminal has ready, so the held delivery ends where the terminal
     /// had none (`LaunchCursor.endDelivery`). Bytes in the same write as a
     /// paste's end then stay that paste's suffix, also after bytes shaped
-    /// like a reply (vercel-labs/fx/28), and a key typed later is a delivery
+    /// like a reply, and a key typed later is a delivery
     /// of its own. It never waits. A hold that fills leaves the rest of the
     /// delivery in the terminal (`LaunchCursor.continuesInTerminal`).
     pub fn readLaunchBytesWhileReady(self: *TerminalState, launch: *launch_cursor.LaunchCursor) void {
@@ -449,7 +446,7 @@ pub const TerminalState = struct {
         // The answer starts at an escape, so only the bytes from the last
         // escape on can be part of it. Keys typed before the answer and
         // replies that came late ahead of it, however many, never cut it
-        // (vercel-labs/fx#5870 review F2). The probe reads one byte at a
+        // The probe reads one byte at a
         // time, so the bytes after the answer stay for their reader.
         var window: [cursor_probe_window_bytes]u8 = undefined;
         var len: usize = 0;
@@ -639,7 +636,7 @@ pub const TerminalState = struct {
     /// the tty now: they came while it was read, with no pause, and their
     /// text joins the paste (`Typeahead.join`). A key typed right after raw
     /// mode is then no suffix of the paste, which drops it, and a tail of a
-    /// paste that raw mode cut sends nothing (`RULES.md` R3.8). A tty whose
+    /// paste that raw mode cut sends nothing (`RULES.md` D9). A tty whose
     /// queue can't be read joins nothing.
     fn joinTypeahead(self: *TerminalState) void {
         const space = self.typeahead.joinSpace();
@@ -657,7 +654,7 @@ pub const TerminalState = struct {
     /// text (`Typeahead.takeEnd`). Its reader ends the delivery there only
     /// when nothing waits right after that read either, so a key typed later
     /// is a delivery of its own, never the paste's suffix, which would drop it
-    /// (`RULES.md` R3.8), and a byte that already waits stays the suffix.
+    /// (`RULES.md` D9), and a byte that already waits stays the suffix.
     pub fn takeTypeaheadEnd(self: *TerminalState) bool {
         return self.typeahead.takeEnd();
     }
@@ -785,49 +782,6 @@ pub fn detectHistoryResetUsesRis(_: Allocator) bool {
     );
 }
 
-pub fn applyToolLifecycle(
-    alloc: Allocator,
-    shell: anytype,
-    event: types.ToolLifecycleEvent,
-) !?types.ToolActivityKind {
-    return shell.applyToolLifecycle(alloc, event);
-}
-
-pub fn applyToolLifecyclePreservingNormalBufferAnchor(
-    alloc: Allocator,
-    shell: anytype,
-    event: types.ToolLifecycleEvent,
-) !?types.ToolActivityKind {
-    const Shell = @TypeOf(shell.*);
-    if (comptime @hasDecl(Shell, "applyToolLifecyclePreservingNormalBufferAnchor")) {
-        return shell.applyToolLifecyclePreservingNormalBufferAnchor(alloc, event);
-    }
-    return shell.applyToolLifecycle(alloc, event);
-}
-
-pub fn finishLifecycleBatch(
-    alloc: Allocator,
-    shell: anytype,
-) !void {
-    return shell.finishLifecycleBatch(alloc);
-}
-
-pub fn activityProjection(
-    shell: anytype,
-) activity_runtime.ActivityProjection {
-    return shell.activityProjection();
-}
-
-pub fn focusedToolEntryId(shell: anytype) ?u32 {
-    return shell.focusedToolEntryId();
-}
-
-pub fn focusedToolActivityKind(
-    shell: anytype,
-) ?types.ToolActivityKind {
-    return shell.focusedToolActivityKind();
-}
-
 pub fn activeToolActivityCount(shell: anytype) usize {
     return shell.activeToolActivityCount();
 }
@@ -856,16 +810,21 @@ pub fn writeTurnCancelling(alloc: Allocator, shell: anytype, metrics: *Metrics, 
     return shell.writeTurnCancelling(alloc, metrics, question);
 }
 
-pub fn writeTurnCancellation(
+pub fn writeTurnCancellationReturningEntryId(
     alloc: Allocator,
     shell: anytype,
     metrics: *Metrics,
     record: bool,
     question: CancelQuestion,
-) !void {
+) !u32 {
     const Shell = @TypeOf(shell.*);
-    if (comptime !@hasDecl(Shell, "writeTurnCancellation")) return;
-    try shell.writeTurnCancellation(alloc, metrics, record, question);
+    if (comptime @hasDecl(Shell, "writeTurnCancellationReturningEntryId")) {
+        return shell.writeTurnCancellationReturningEntryId(alloc, metrics, record, question);
+    }
+    if (comptime @hasDecl(Shell, "writeTurnCancellation")) {
+        try shell.writeTurnCancellation(alloc, metrics, record, question);
+    }
+    return 0;
 }
 
 pub fn requestRedraw(
@@ -947,15 +906,6 @@ pub fn resumeResizeCursorProbeAfterPaste(probe: *cursor_probe.Parser, now_ms: i6
     return resize_runtime.resumeResizeCursorProbeAfterPaste(probe, now_ms);
 }
 
-pub fn applyResizeWithLayout(
-    shell: *TranscriptRuntime,
-    metrics: *Metrics,
-    new_layout: Layout,
-    settled: bool,
-) !void {
-    return resize_runtime.applyResizeWithLayout(shell, metrics, new_layout, settled);
-}
-
 pub fn normalizeStartCursor(layout: Layout, position: CursorPosition) CursorPosition {
     if (layout.rows == 0) return .{ .row = 1, .col = 1 };
     var row = @min(@max(position.row, 1), layout.rows);
@@ -993,24 +943,6 @@ fn historyResetUsesRisForValues(term_program: ?[]const u8, tmux: ?[]const u8) bo
         std.mem.eql(u8, term_program.?, "Apple_Terminal");
 }
 
-fn vminIndex() usize {
-    return switch (builtin.target.os.tag) {
-        .linux => 6,
-        .macos, .ios, .tvos, .watchos, .visionos => 16,
-        .freebsd, .netbsd, .dragonfly, .openbsd => 16,
-        else => 16,
-    };
-}
-
-fn vtimeIndex() usize {
-    return switch (builtin.target.os.tag) {
-        .linux => 5,
-        .macos, .ios, .tvos, .watchos, .visionos => 17,
-        .freebsd, .netbsd, .dragonfly, .openbsd => 17,
-        else => 17,
-    };
-}
-
 test "sync updates override beats dumb term" {
     try std.testing.expect(syncUpdatesEnabledForValues("on", "dumb"));
     try std.testing.expect(!syncUpdatesEnabledForValues("off", "xterm-256color"));
@@ -1033,8 +965,8 @@ test "enableRawMode preserves already queued input" {
     original.lflag.ECHO = false;
     original.lflag.ICANON = false;
     original.lflag.ISIG = false;
-    const vmin_idx = vminIndex();
-    const vtime_idx = vtimeIndex();
+    const vmin_idx = io_mod.vminIndex();
+    const vtime_idx = io_mod.vtimeIndex();
     if (vmin_idx < original.cc.len and vtime_idx < original.cc.len) {
         original.cc[vmin_idx] = 1;
         original.cc[vtime_idx] = 0;
@@ -1147,7 +1079,7 @@ test "lines typed before raw mode read as one paste that sends nothing, and keys
     try std.testing.expect(terminal.original_termios.iflag.ICRNL);
 
     // Typed or pasted while fx starts: the cooked lines wait as
-    // "hello\n/new\n", where no line feed may become an Enter (vercel-labs/fx/153).
+    // "hello\n/new\n", where no line feed may become an Enter.
     try writeTestBytes(pty.master, "hello\r/new\r");
     try waitTestInput(pty.slave);
     try terminal.enableRawMode();
@@ -1234,7 +1166,7 @@ test "replies queued while fx was stopped hand on nothing when it resumes, so no
     // Job control stops fx: its terminal goes back to the cooked mode found.
     terminal.disableRawMode();
 
-    // vercel-labs/fx/168: a private CSI past the key decoder's 32-byte
+    // A private CSI past the key decoder's 32-byte
     // discard bound that ends in digits, an OSC 11 with no color, and the
     // Enter that a person typed.
     try writeTestBytes(pty.master, "\x1b[?1111111111111111111111111111111111111111n\x1b]11;1\x07\r");
@@ -1382,9 +1314,9 @@ test "the startup cursor query ends at its deadline when nothing waits" {
     defer closeTestPipe(stdin_pipe);
     var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
 
-    const started = io_mod.milliTimestamp();
+    const started = io_mod.awakeMilliTimestamp();
     if (terminal.readCursorPositionUntilDeadline(0)) |_| return error.TestUnexpectedResult else |_| {}
-    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 1_000);
 }
 
 fn testBytesLeft(fd: std.posix.fd_t) usize {
@@ -1415,7 +1347,7 @@ test "the startup cursor query finds its answer behind a late background reply a
     defer closeTestPipe(stdin_pipe);
     var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
     // 25 bytes and 39 bytes: together they filled the probe's old 64-byte
-    // buffer, so the answer behind them was cut (vercel-labs/fx#5870 review F2).
+    // buffer, so the answer behind them was cut.
     const background = "\x1b]11;rgb:0000/0000/0000\x1b\\";
     const attributes = "\x1b[?64;1;2;4;6;9;15;16;17;18;21;22;28;9c";
     comptime std.debug.assert(background.len + attributes.len == 64);
@@ -1493,7 +1425,7 @@ fn testDeliveryEnds(launch: *launch_cursor.LaunchCursor, out: []u8) []const u8 {
 
 test "a launch cursor wait that ends at the answer holds the bytes ready after it, and ends the delivery where the terminal has none" {
     if (comptime builtin.target.os.tag == .wasi) return error.SkipZigTest;
-    // vercel-labs/fx/28: "EVIL\r" stands for the Enter of a clipboard that holds a paste end and a forged answer.
+    // "EVIL\r" stands for the Enter of a clipboard that holds a paste end and a forged answer.
     for ([_][]const u8{ "", "EVIL\r" }) |after| {
         const stdin_pipe = try testNonblockingPipe();
         defer closeTestPipe(stdin_pipe);
@@ -1662,7 +1594,7 @@ test "a launch cursor wait whose terminal closes ends the last delivery" {
     var launch: launch_cursor.LaunchCursor = .{};
     launch.noteAsked(io_mod.milliTimestamp());
     // The theme probe handed on keys it read in one burst with its replies.
-    launch.feedBytes("ab");
+    for ("ab") |byte| launch.feed(byte);
     terminal.awaitLaunchCursorAnswer(&launch);
     try std.testing.expectEqual(launch_cursor.Miss.terminal_closed, launch.miss.?);
     var ends: [8]u8 = undefined;
@@ -1679,9 +1611,9 @@ test "the launch cursor wait ends at its deadline when no answer waits, and hold
 
     var launch: launch_cursor.LaunchCursor = .{};
     launch.noteAsked(io_mod.milliTimestamp() - 10 * launch_cursor.cursor_reply_deadline_ms);
-    const started = io_mod.milliTimestamp();
+    const started = io_mod.awakeMilliTimestamp();
     terminal.awaitLaunchCursorAnswer(&launch);
-    try std.testing.expect(io_mod.milliTimestamp() - started < 1_000);
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - started < 1_000);
     try std.testing.expect(launch.position == null);
     try std.testing.expectEqual(launch_cursor.Miss.no_answer, launch.miss.?);
     try std.testing.expectEqualStrings(bytes, launch.heldBytes());
@@ -1701,7 +1633,12 @@ test "the launch cursor wait keeps waiting across SIGWINCH until the answer arri
     terminal.installResizeSignal(test_winch.handler);
     defer {
         terminal.uninstallResizeSignal();
-        closeWakePipe(&terminal.resize_wake_pipe);
+        for (&terminal.resize_wake_pipe) |*fd| {
+            if (fd.* >= 0) {
+                _ = std.c.close(fd.*);
+                fd.* = -1;
+            }
+        }
     }
 
     const Peer = struct {
@@ -1779,7 +1716,7 @@ test "inputWaiting finds nothing to read on a closed descriptor, and peekInput r
 
 /// Test support for SIGWINCH. The handler wakes `pollInput` and then counts its
 /// runs, so a peer thread can wait for the handler and for `pollInput` to take
-/// the wake instead of sleeping (RULES.md R7.3).
+/// the wake instead of sleeping (RULES.md V6).
 pub const test_winch = if (builtin.is_test) struct {
     /// How long a test lets `pollInput` or a probe wait. A lost wake waits all
     /// of it; the tests expect the wake in under half, which leaves a loaded
@@ -1802,9 +1739,9 @@ pub const test_winch = if (builtin.is_test) struct {
 
     /// Yields until the handler has run more than `seen` times. False at the deadline.
     pub fn awaitHandled(seen: u32, timeout_ms: i64) bool {
-        const deadline_ms = io_mod.milliTimestamp() + timeout_ms;
+        const deadline_ms = io_mod.awakeMilliTimestamp() + timeout_ms;
         while (count() <= seen) {
-            if (io_mod.milliTimestamp() >= deadline_ms) return false;
+            if (io_mod.awakeMilliTimestamp() >= deadline_ms) return false;
             // A failed yield only spins once more; the deadline still ends the wait.
             std.Thread.yield() catch {};
         }
@@ -1814,12 +1751,12 @@ pub const test_winch = if (builtin.is_test) struct {
     /// Yields until the wake pipe is empty, which means `pollInput` took the
     /// wake. False at the deadline.
     pub fn awaitWakeDrained(wake_fd: std.posix.fd_t, timeout_ms: i64) bool {
-        const deadline_ms = io_mod.milliTimestamp() + timeout_ms;
+        const deadline_ms = io_mod.awakeMilliTimestamp() + timeout_ms;
         while (true) {
             var fds = [_]std.posix.pollfd{.{ .fd = wake_fd, .events = std.posix.POLL.IN, .revents = 0 }};
             const ready = std.posix.poll(&fds, 0) catch return false;
             if (ready == 0) return true;
-            if (io_mod.milliTimestamp() >= deadline_ms) return false;
+            if (io_mod.awakeMilliTimestamp() >= deadline_ms) return false;
             // A failed yield only spins once more; the deadline still ends the wait.
             std.Thread.yield() catch {};
         }
@@ -1835,7 +1772,15 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
 
     var terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
     terminal.installResizeSignal(test_winch.handler);
-    defer terminal.uninstallResizeSignal();
+    defer {
+        terminal.uninstallResizeSignal();
+        for (&terminal.resize_wake_pipe) |*fd| {
+            if (fd.* >= 0) {
+                _ = std.c.close(fd.*);
+                fd.* = -1;
+            }
+        }
+    }
 
     const Sender = struct {
         fn run(pid: std.c.pid_t, polling: *std.Io.Event) void {
@@ -1849,10 +1794,10 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
     var thread = try std.Thread.spawn(.{}, Sender.run, .{ std.c.getpid(), &polling });
     defer thread.join();
 
-    const started_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
     polling.set(io_mod.getIo());
     const poll_result = try terminal.pollInput(test_winch.poll_timeout_ms);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
 
     try std.testing.expect(test_winch.awaitHandled(seen, test_winch.peer_wait_ms));
     try std.testing.expect(!poll_result.readable);
@@ -1864,7 +1809,6 @@ test "pollInput wakes promptly on SIGWINCH during a long timeout" {
     try std.testing.expectEqual(@as(std.posix.fd_t, -1), resize_wake_write_fd.load(.acquire));
     try std.testing.expect(terminal.resize_wake_pipe[0] >= 0 and terminal.resize_wake_pipe[1] >= 0);
     notifyResizeWakePipe();
-    closeWakePipe(&terminal.resize_wake_pipe);
 }
 
 test "pollInputOrWritable wakes when the terminal has room again" {
@@ -1875,9 +1819,9 @@ test "pollInputOrWritable wakes when the terminal has room again" {
     defer closeTestPipe(output_pipe);
 
     const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
-    const started_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
     const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1]);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
 
     try std.testing.expect(!poll_result.readable);
     try std.testing.expect(!poll_result.closed());
@@ -1894,9 +1838,9 @@ test "a hang-up or error on the output leaves the input open" {
     try std.testing.expectEqual(@as(c_int, 0), std.c.close(output_pipe[0]));
 
     const terminal = TerminalState{ .stdin_fd = stdin_pipe[0] };
-    const started_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
     const poll_result = try terminal.pollInputOrWritable(test_winch.poll_timeout_ms, output_pipe[1]);
-    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    const elapsed_ms = io_mod.awakeMilliTimestamp() - started_ms;
 
     try std.testing.expect(!poll_result.hung_up);
     try std.testing.expect(!poll_result.has_error);
@@ -1921,7 +1865,12 @@ test "queryCursorPosition keeps waiting across SIGWINCH until reply arrives" {
     terminal.installResizeSignal(test_winch.handler);
     defer {
         terminal.uninstallResizeSignal();
-        closeWakePipe(&terminal.resize_wake_pipe);
+        for (&terminal.resize_wake_pipe) |*fd| {
+            if (fd.* >= 0) {
+                _ = std.c.close(fd.*);
+                fd.* = -1;
+            }
+        }
     }
 
     const Peer = struct {
@@ -2105,8 +2054,6 @@ test "normalizeStartCursor bounds out-of-range terminal replies" {
         .content_bottom = 45,
         .divider_top_row = 46,
         .input_row = 47,
-        .divider_bottom_row = 48,
-        .hint_row = 49,
     };
     try std.testing.expectEqual(CursorPosition{ .row = 1, .col = 1 }, normalizeStartCursor(layout, .{ .row = 0, .col = 1 }));
     try std.testing.expectEqual(CursorPosition{ .row = 1, .col = 1 }, normalizeStartCursor(layout, .{ .row = 1, .col = 1 }));

@@ -34,7 +34,7 @@ const Sha256 = std.crypto.hash.sha2.Sha256;
 pub const Hash = [Sha256.digest_length]u8;
 /// A hash as hex text: two characters for each byte.
 const hex_length = 2 * Sha256.digest_length;
-pub const HashHex = [hex_length]u8;
+const HashHex = [hex_length]u8;
 
 /// `~/.fx/hooks-trust.json`, or under `$FX_HOME`. The caller owns the result.
 pub fn path(alloc: std.mem.Allocator, home: []const u8) ![]u8 {
@@ -61,13 +61,13 @@ pub const FileState = enum { runs, waits_for_trust, changed };
 pub const Source = struct { path: []const u8, workspace: ?[]const u8 = null };
 
 /// One approved hook source and the hash of its hooks when the person approved it. Owns its strings.
-pub const Approval = struct { path: []u8, workspace: ?[]u8, hooks_sha256: HashHex };
+const Approval = struct { path: []u8, workspace: ?[]u8, hooks_sha256: HashHex };
 
 /// One hook the person disabled for one workspace. Both strings are owned.
-pub const Disabled = struct { workspace: []u8, id: []u8 };
+const Disabled = struct { workspace: []u8, id: []u8 };
 
 /// An entry an older fx wrote when it trusted one hook by a digest. fx no longer decides by it, and keeps it on save
-/// so that the older fx still finds its own data (R3.5). Owns its strings.
+/// so that the older fx still finds its own data (RULES H2). Owns its strings.
 const LegacyEntry = struct { digest: HashHex, label: []u8, identity: ?[]u8, by_agent: bool };
 
 /// Everything the trust file holds. Owns its memory; free it with deinit.
@@ -133,7 +133,7 @@ pub const Store = struct {
     }
 
     /// The hash the person approved for `source`, or null when they never approved it.
-    pub fn approvalOf(self: *const Store, source: Source) ?HashHex {
+    fn approvalOf(self: *const Store, source: Source) ?HashHex {
         const index = self.approvalIndex(source) orelse return null;
         return self.approved.items[index].hooks_sha256;
     }
@@ -241,7 +241,7 @@ pub fn hooksSha256(file_hooks: []const hooks.config.Hook, layer: hooks.config.La
 pub const FolderRefusal = enum { filesystem_root, parent_of_home, inside_profile };
 
 /// The refusal for `folder`, or null when the person may trust it. Every path is a real path; a trailing `/` is ignored.
-pub fn folderRefusal(folder: []const u8, home: ?[]const u8, profile_root: ?[]const u8) ?FolderRefusal {
+fn folderRefusal(folder: []const u8, home: ?[]const u8, profile_root: ?[]const u8) ?FolderRefusal {
     const workspace = trimTrailingSlashes(folder);
     if (std.mem.eql(u8, workspace, "/")) return .filesystem_root;
     if (home) |home_path| {
@@ -677,7 +677,7 @@ pub fn refusedForAgent(ai_agent: ?[]const u8) bool {
 }
 
 /// Lowercase hex of a hash.
-pub fn hex(value: Hash) HashHex {
+fn hex(value: Hash) HashHex {
     return std.fmt.bytesToHex(value, .lower);
 }
 
@@ -1039,7 +1039,7 @@ test "a write lock on a trust file is exclusive until it is released" {
     second.release();
 }
 
-test "FXC-2627: a regular lock file is created, taken, and released for the next writer" {
+test "a regular lock file is created, taken, and released for the next writer" {
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);
     defer fixture.deinit(alloc);
@@ -1056,7 +1056,7 @@ test "FXC-2627: a regular lock file is created, taken, and released for the next
     second.release();
 }
 
-test "FXC-2627: a FIFO lock file fails the lock at once, and the lock open never waits for a reader" {
+test "a FIFO lock file fails the lock at once, and the lock open never waits for a reader" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var fixture = try Fixture.init(alloc);

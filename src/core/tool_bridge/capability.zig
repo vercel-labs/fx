@@ -49,7 +49,7 @@ pub const CallStatus = enum { ok, tool_error, failed, busy, too_large };
 
 /// How long a request may wait for room: in the bridge's queue for a call in
 /// flight, and then on its MCP server.
-pub const room_wait_ms: u32 = 120_000;
+const room_wait_ms: u32 = 120_000;
 
 /// `room_wait_ms`, or a shorter wait that `FX_TEST_MCP_CALL_ROOM_WAIT_MS`
 /// names in milliseconds, for a test.
@@ -84,6 +84,10 @@ pub const CallOutcome = struct {
 pub const Lookup = union(enum) {
     /// Every tool of the named server.
     list: []const u8,
+    /// Every tool of the named server from the already-loaded catalog snapshot.
+    /// Internal only (for continuation pagination after an initial search in
+    /// the same operation); not exposed on `tool_bridge/wire.zig`.
+    list_cached: []const u8,
     /// The tools that best match a query.
     search: []const u8,
     /// One tool's arguments and description.

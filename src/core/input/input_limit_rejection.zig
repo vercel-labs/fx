@@ -5,7 +5,7 @@ pub const State = struct {
     owner: ?text_scalar.Owner = null,
 };
 
-pub const BeginTransition = struct {
+const BeginTransition = struct {
     next: State,
     should_report: bool,
 };

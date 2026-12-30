@@ -93,6 +93,13 @@ pub fn snapshot() token_pass.Team {
     return .{ .has_pass = answer == .has_pass or catalogAnswersLocked(), .models = models };
 }
 
+/// Whether the process's team has Token Pass, as `snapshot` says.
+pub fn hasPass() bool {
+    mutex.lockUncancelable(io_mod.getIo());
+    defer mutex.unlock(io_mod.getIo());
+    return answer == .has_pass or catalogAnswersLocked();
+}
+
 /// fx's Token Pass model for a side call, as `token_pass.modelForSideCall`
 /// chooses it for the process's team.
 pub fn modelForSideCall(call: token_pass.SideCall, session_model: []const u8, fallback_model: []const u8) []const u8 {

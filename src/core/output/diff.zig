@@ -13,9 +13,7 @@ pub const max_encoded_line_bytes: usize = 4 * 1024;
 pub const max_encoded_preview_bytes: usize = 24 * 1024;
 pub const max_request_projection_bytes: usize = 32 * 1024;
 
-pub const LineOp = enum(u8) { equal, add, remove };
-
-pub const EditKind = enum(u8) { edited, added };
+const LineOp = enum(u8) { equal, add, remove };
 
 pub const diff_block_start_prefix: []const u8 = "\x1b]9050;";
 pub const diff_block_end_prefix: []const u8 = "\x1b]9051;";
@@ -59,7 +57,7 @@ pub const DeferredFullDiff = struct {
         return .{
             .call_id = owned_call,
             .content_handle = owned_handle,
-            .lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .call_id = lifecycle_call },
+            .lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .step_id = lifecycle_id.step_id, .call_id = lifecycle_call },
         };
     }
 
@@ -70,8 +68,7 @@ pub const DeferredFullDiff = struct {
     }
 
     pub fn matches(self: DeferredFullDiff, lifecycle_id: types.ToolLifecycleId) bool {
-        return self.lifecycle_id.turn_id == lifecycle_id.turn_id and
-            std.mem.eql(u8, self.lifecycle_id.call_id, lifecycle_id.call_id);
+        return self.lifecycle_id.eql(lifecycle_id);
     }
 };
 
@@ -141,14 +138,14 @@ pub fn markedDiffBlockId(bytes: []const u8) ?u32 {
     return id;
 }
 
-pub const DiffLine = struct {
+const DiffLine = struct {
     op: LineOp,
     old_num: ?u32 = null,
     new_num: ?u32 = null,
     text: []const u8,
 };
 
-pub const PreviewOptions = struct {
+const PreviewOptions = struct {
     max_lines: usize = max_preview_lines,
     max_indexed_lines: usize = canonical_max_indexed_lines,
     max_matrix_cells: usize = canonical_max_matrix_cells,
@@ -259,14 +256,14 @@ fn previewLineEql(a: PreviewLine, b: PreviewLine) bool {
         std.mem.eql(u8, a.text, b.text);
 }
 
-pub const ProjectedLine = struct {
+const ProjectedLine = struct {
     op: PreviewOp,
     old_line: ?u32 = null,
     new_line: ?u32 = null,
     text: []u8,
 };
 
-pub const BoundedDiffProjection = struct {
+const BoundedDiffProjection = struct {
     lines: []ProjectedLine,
     additions: usize,
     deletions: usize,
@@ -562,7 +559,7 @@ test "an owned review copies a review at the fallback limit with the same rows" 
     }
 }
 
-pub const FileReviewError = error{
+const FileReviewError = error{
     OutOfMemory,
     ArithmeticOverflow,
 };
@@ -945,11 +942,6 @@ const BoundedPreviewError = error{
     ArithmeticOverflow,
 };
 
-pub const Stats = struct {
-    additions: u32 = 0,
-    deletions: u32 = 0,
-};
-
 pub const FormatStyles = struct {
     added_fg: []const u8 = "\x1b[38;5;252m",
     removed_fg: []const u8 = "\x1b[38;5;252m",
@@ -1115,7 +1107,7 @@ fn escapeLen(text: []const u8) usize {
     return 0;
 }
 
-pub fn compute(alloc: Allocator, old_text: []const u8, new_text: []const u8) ![]DiffLine {
+fn compute(alloc: Allocator, old_text: []const u8, new_text: []const u8) ![]DiffLine {
     var old_lines: std.ArrayList([]const u8) = .empty;
     defer old_lines.deinit(alloc);
     var new_lines: std.ArrayList([]const u8) = .empty;
@@ -1127,17 +1119,47 @@ pub fn compute(alloc: Allocator, old_text: []const u8, new_text: []const u8) ![]
 
     const old_len = old_lines.items.len;
     const new_len = new_lines.items.len;
-    const stride = new_len + 1;
 
-    const table = try alloc.alloc(u32, (old_len + 1) * stride);
+    var prefix: usize = 0;
+    while (prefix < old_len and prefix < new_len and
+        std.mem.eql(u8, old_lines.items[prefix], new_lines.items[prefix])) : (prefix += 1)
+    {}
+    var suffix: usize = 0;
+    while (suffix < old_len - prefix and suffix < new_len - prefix and
+        std.mem.eql(u8, old_lines.items[old_len - 1 - suffix], new_lines.items[new_len - 1 - suffix])) : (suffix += 1)
+    {}
+    const mid_old = old_len - prefix - suffix;
+    const mid_new = new_len - prefix - suffix;
+
+    var result: std.ArrayList(DiffLine) = .empty;
+    errdefer result.deinit(alloc);
+
+    if (mid_old == 0 and mid_new == 0) {
+        try result.ensureTotalCapacity(alloc, old_len);
+        for (old_lines.items, 0..) |line, i| {
+            result.appendAssumeCapacity(.{
+                .op = .equal,
+                .old_num = @intCast(i + 1),
+                .new_num = @intCast(i + 1),
+                .text = line,
+            });
+        }
+        return result.toOwnedSlice(alloc);
+    }
+
+    const old_mid = old_lines.items[prefix .. prefix + mid_old];
+    const new_mid = new_lines.items[prefix .. prefix + mid_new];
+    const stride = mid_new + 1;
+
+    const table = try alloc.alloc(u32, (mid_old + 1) * stride);
     defer alloc.free(table);
     @memset(table, 0);
 
     var old_index: usize = 1;
-    while (old_index <= old_len) : (old_index += 1) {
+    while (old_index <= mid_old) : (old_index += 1) {
         var new_index: usize = 1;
-        while (new_index <= new_len) : (new_index += 1) {
-            if (std.mem.eql(u8, old_lines.items[old_index - 1], new_lines.items[new_index - 1])) {
+        while (new_index <= mid_new) : (new_index += 1) {
+            if (std.mem.eql(u8, old_mid[old_index - 1], new_mid[new_index - 1])) {
                 table[old_index * stride + new_index] = table[(old_index - 1) * stride + new_index - 1] + 1;
             } else {
                 const left = table[old_index * stride + new_index - 1];
@@ -1147,36 +1169,55 @@ pub fn compute(alloc: Allocator, old_text: []const u8, new_text: []const u8) ![]
         }
     }
 
-    var result: std.ArrayList(DiffLine) = .empty;
-    errdefer result.deinit(alloc);
+    var suf_index: usize = 0;
+    while (suf_index < suffix) : (suf_index += 1) {
+        const oi = old_len - suf_index;
+        const ni = new_len - suf_index;
+        try result.append(alloc, .{
+            .op = .equal,
+            .old_num = @intCast(oi),
+            .new_num = @intCast(ni),
+            .text = old_lines.items[oi - 1],
+        });
+    }
 
-    var old_cursor = old_len;
-    var new_cursor = new_len;
+    var old_cursor = mid_old;
+    var new_cursor = mid_new;
     while (old_cursor > 0 or new_cursor > 0) {
-        if (old_cursor > 0 and new_cursor > 0 and std.mem.eql(u8, old_lines.items[old_cursor - 1], new_lines.items[new_cursor - 1])) {
+        if (old_cursor > 0 and new_cursor > 0 and std.mem.eql(u8, old_mid[old_cursor - 1], new_mid[new_cursor - 1])) {
             try result.append(alloc, .{
                 .op = .equal,
-                .old_num = @intCast(old_cursor),
-                .new_num = @intCast(new_cursor),
-                .text = old_lines.items[old_cursor - 1],
+                .old_num = @intCast(prefix + old_cursor),
+                .new_num = @intCast(prefix + new_cursor),
+                .text = old_mid[old_cursor - 1],
             });
             old_cursor -= 1;
             new_cursor -= 1;
         } else if (new_cursor > 0 and (old_cursor == 0 or table[old_cursor * stride + new_cursor - 1] >= table[(old_cursor - 1) * stride + new_cursor])) {
             try result.append(alloc, .{
                 .op = .add,
-                .new_num = @intCast(new_cursor),
-                .text = new_lines.items[new_cursor - 1],
+                .new_num = @intCast(prefix + new_cursor),
+                .text = new_mid[new_cursor - 1],
             });
             new_cursor -= 1;
         } else {
             try result.append(alloc, .{
                 .op = .remove,
-                .old_num = @intCast(old_cursor),
-                .text = old_lines.items[old_cursor - 1],
+                .old_num = @intCast(prefix + old_cursor),
+                .text = old_mid[old_cursor - 1],
             });
             old_cursor -= 1;
         }
+    }
+
+    var pre_cursor = prefix;
+    while (pre_cursor > 0) : (pre_cursor -= 1) {
+        try result.append(alloc, .{
+            .op = .equal,
+            .old_num = @intCast(pre_cursor),
+            .new_num = @intCast(pre_cursor),
+            .text = old_lines.items[pre_cursor - 1],
+        });
     }
 
     std.mem.reverse(DiffLine, result.items);
@@ -1208,7 +1249,7 @@ pub fn buildBoundedPreview(
     );
 }
 
-pub const FileChangeFullView = struct {
+const FileChangeFullView = struct {
     after_content: []const u8,
     lifecycle_id: types.ToolLifecycleId,
 };
@@ -1235,8 +1276,8 @@ pub fn formatFileChangePayload(
     ) catch |err| blk: {
         debug_trace.logf(
             "tool",
-            "committed file full diff formatting unavailable err={s}",
-            .{@errorName(err)},
+            "committed file full diff formatting unavailable err={t}",
+            .{err},
         );
         break :blk null;
     };
@@ -1294,8 +1335,8 @@ fn capturedFullDiff(
     return formatCapturedFullDiff(alloc, rows, lifecycle_id, styles) catch |err| {
         debug_trace.logf(
             "tool",
-            "persisted file full diff formatting unavailable err={s}",
-            .{@errorName(err)},
+            "persisted file full diff formatting unavailable err={t}",
+            .{err},
         );
         return null;
     };
@@ -1325,6 +1366,7 @@ pub fn formatFileChangeFullDiff(
         .content = content,
         .lifecycle_id = .{
             .turn_id = snapshot.lifecycle_id.turn_id,
+            .step_id = snapshot.lifecycle_id.step_id,
             .call_id = call_id,
         },
     };
@@ -1383,15 +1425,18 @@ const CapturedReview = struct {
 /// Captures the rows `formatFileChangeFullDiff` shows for the same contents.
 /// Every row's text, plus one byte per row, counts against `max_text_bytes`;
 /// once the next row would exceed it, the remaining rows are replaced by one
-/// notice row. Borrows both contents only for the duration of the call.
+/// notice row. Borrows both contents only for the duration of the call and
+/// builds temporary diff state in `scratch_alloc` so `alloc` retains only the
+/// captured rows (safe when `alloc` is a long-lived turn arena).
 pub fn captureReviewLines(
     alloc: Allocator,
+    scratch_alloc: Allocator,
     previous_content: ?[]const u8,
     after_content: []const u8,
     max_text_bytes: usize,
 ) FileReviewError!CapturedReview {
-    var review = try FileReview.init(alloc, previous_content orelse "", after_content);
-    defer review.deinit(alloc);
+    var review = try FileReview.init(scratch_alloc, previous_content orelse "", after_content);
+    defer review.deinit(scratch_alloc);
 
     var capture = ReviewCapture{ .alloc = alloc, .max_text_bytes = max_text_bytes };
     errdefer capture.deinit();
@@ -1526,7 +1571,7 @@ fn formatCapturedFullDiff(
     const call_id = try alloc.dupe(u8, lifecycle_id.call_id);
     return .{
         .content = content,
-        .lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .call_id = call_id },
+        .lifecycle_id = .{ .turn_id = lifecycle_id.turn_id, .step_id = lifecycle_id.step_id, .call_id = call_id },
     };
 }
 
@@ -1641,20 +1686,6 @@ fn appendTerminalSafeSegment(
     try out.print(alloc, "{f}", .{text_utils.terminalSafe("\r")});
 }
 
-fn appendDiffElisionLine(
-    alloc: Allocator,
-    out: *std.ArrayList(u8),
-    gutter_width: usize,
-    styles: FormatStyles,
-) !void {
-    try appendDiffRenderLine(alloc, out, .{
-        .op = .elision,
-        .line_number = null,
-        .gutter_width = gutter_width,
-        .text = "⋯",
-    }, styles);
-}
-
 fn previewLineStyle(op: PreviewOp, styles: FormatStyles) []const u8 {
     return switch (op) {
         .addition => styles.added_fg,
@@ -1707,95 +1738,6 @@ fn decimalDigits(value: u32) usize {
     var digits: usize = 1;
     while (remaining >= 10) : (digits += 1) remaining /= 10;
     return digits;
-}
-
-fn diffPreviewOp(op: LineOp) PreviewOp {
-    return switch (op) {
-        .equal => .context,
-        .add => .addition,
-        .remove => .deletion,
-    };
-}
-
-pub fn countStats(diff: []const DiffLine) Stats {
-    var stats: Stats = .{};
-    for (diff) |line| {
-        switch (line.op) {
-            .equal => {},
-            .add => stats.additions += 1,
-            .remove => stats.deletions += 1,
-        }
-    }
-    return stats;
-}
-
-pub const context_lines: usize = 2;
-const max_display_lines: usize = 6;
-
-pub fn formatUnified(
-    alloc: Allocator,
-    diff: []const DiffLine,
-    styles: FormatStyles,
-    path: ?[]const u8,
-    kind: EditKind,
-) ![]u8 {
-    var out: std.ArrayList(u8) = .empty;
-    errdefer out.deinit(alloc);
-
-    _ = kind;
-    _ = path;
-
-    const include = try alloc.alloc(bool, diff.len);
-    defer alloc.free(include);
-    @memset(include, false);
-
-    for (diff, 0..) |line, index| {
-        if (line.op == .equal) continue;
-        const start = if (index >= context_lines) index - context_lines else 0;
-        const end = @min(index + context_lines + 1, diff.len);
-        for (start..end) |include_index| {
-            include[include_index] = true;
-        }
-    }
-
-    var max_num: u32 = 1;
-    for (diff, 0..) |line, index| {
-        if (!include[index]) continue;
-        const line_num = line.new_num orelse line.old_num orelse 0;
-        if (line_num > max_num) max_num = line_num;
-    }
-    const gutter = decimalDigits(max_num);
-
-    var prev_included = false;
-    var emitted_any = false;
-    var emitted_lines: usize = 0;
-    for (diff, 0..) |line, index| {
-        if (!include[index]) {
-            prev_included = false;
-            continue;
-        }
-        if (emitted_lines >= max_display_lines) {
-            try appendDiffElisionLine(alloc, &out, gutter, styles);
-            break;
-        }
-        if (!prev_included and emitted_any) {
-            try appendDiffElisionLine(alloc, &out, gutter, styles);
-        }
-
-        try appendDiffRenderLine(alloc, &out, .{
-            .op = diffPreviewOp(line.op),
-            .line_number = line.new_num orelse line.old_num,
-            .gutter_width = gutter,
-            .text = line.text,
-            .word_span = formatWordSpan(diff, index, styles),
-        }, styles);
-
-        prev_included = true;
-        emitted_any = true;
-        emitted_lines += 1;
-    }
-
-    return out.toOwnedSlice(alloc);
 }
 
 const canonical_max_indexed_lines: usize = 16_384;
@@ -2419,7 +2361,6 @@ test "compute: identical inputs produce only equal ops" {
     for (diff) |line| {
         try std.testing.expectEqual(LineOp.equal, line.op);
     }
-    try std.testing.expectEqual(Stats{}, countStats(diff));
 }
 
 test "compute: pure insert in the middle" {
@@ -2434,7 +2375,6 @@ test "compute: pure insert in the middle" {
     try std.testing.expectEqual(@as(?u32, null), diff[1].old_num);
     try std.testing.expectEqual(@as(?u32, 2), diff[1].new_num);
     try std.testing.expectEqual(LineOp.equal, diff[2].op);
-    try std.testing.expectEqual(Stats{ .additions = 1 }, countStats(diff));
 }
 
 test "compute: pure delete" {
@@ -2443,11 +2383,12 @@ test "compute: pure delete" {
     defer alloc.free(diff);
 
     try std.testing.expectEqual(@as(usize, 3), diff.len);
+    try std.testing.expectEqual(LineOp.equal, diff[0].op);
     try std.testing.expectEqual(LineOp.remove, diff[1].op);
     try std.testing.expectEqualStrings("b", diff[1].text);
     try std.testing.expectEqual(@as(?u32, 2), diff[1].old_num);
     try std.testing.expectEqual(@as(?u32, null), diff[1].new_num);
-    try std.testing.expectEqual(Stats{ .deletions = 1 }, countStats(diff));
+    try std.testing.expectEqual(LineOp.equal, diff[2].op);
 }
 
 test "compute: replace single line" {
@@ -2456,11 +2397,12 @@ test "compute: replace single line" {
     defer alloc.free(diff);
 
     try std.testing.expectEqual(@as(usize, 4), diff.len);
+    try std.testing.expectEqual(LineOp.equal, diff[0].op);
     try std.testing.expectEqual(LineOp.remove, diff[1].op);
     try std.testing.expectEqualStrings("old", diff[1].text);
     try std.testing.expectEqual(LineOp.add, diff[2].op);
     try std.testing.expectEqualStrings("new", diff[2].text);
-    try std.testing.expectEqual(Stats{ .additions = 1, .deletions = 1 }, countStats(diff));
+    try std.testing.expectEqual(LineOp.equal, diff[3].op);
 }
 
 test "compute: trailing-newline-only changes are visible" {
@@ -2468,13 +2410,15 @@ test "compute: trailing-newline-only changes are visible" {
 
     const removed = try compute(alloc, "a\n", "a");
     defer alloc.free(removed);
-    try std.testing.expectEqual(Stats{ .deletions = 1 }, countStats(removed));
+    try std.testing.expectEqual(@as(usize, 2), removed.len);
+    try std.testing.expectEqual(LineOp.equal, removed[0].op);
     try std.testing.expectEqual(LineOp.remove, removed[1].op);
     try std.testing.expectEqualStrings(trailing_newline_removed_marker, removed[1].text);
 
     const added = try compute(alloc, "a", "a\n");
     defer alloc.free(added);
-    try std.testing.expectEqual(Stats{ .additions = 1 }, countStats(added));
+    try std.testing.expectEqual(@as(usize, 2), added.len);
+    try std.testing.expectEqual(LineOp.equal, added[0].op);
     try std.testing.expectEqual(LineOp.add, added[1].op);
     try std.testing.expectEqualStrings(trailing_newline_added_marker, added[1].text);
 }
@@ -2489,7 +2433,6 @@ test "compute: empty old (new-file creation)" {
     try std.testing.expectEqual(@as(?u32, 1), diff[0].new_num);
     try std.testing.expectEqual(LineOp.add, diff[1].op);
     try std.testing.expectEqual(@as(?u32, 2), diff[1].new_num);
-    try std.testing.expectEqual(Stats{ .additions = 2 }, countStats(diff));
 }
 
 test "compute: line numbers increment monotonically" {
@@ -2508,36 +2451,28 @@ test "compute: line numbers increment monotonically" {
     try std.testing.expectEqual(@as(?u32, 4), diff[3].new_num);
 }
 
-test "formatUnified: rows contain signs for changed lines" {
+test "formatFileChangeFullDiff: marker accent colors only the number and sign" {
     const alloc = std.testing.allocator;
-    const diff = try compute(alloc, "a\nold\nc\n", "a\nnew\nc\n");
-    defer alloc.free(diff);
-    const out = try formatUnified(alloc, diff, .{}, null, .edited);
-    defer alloc.free(out);
-
-    try std.testing.expect(std.mem.find(u8, out, "+ new") != null);
-    try std.testing.expect(std.mem.find(u8, out, "- old") != null);
-}
-
-test "formatUnified: marker accent colors only the number and sign" {
-    const alloc = std.testing.allocator;
-    const diff = try compute(alloc, "a\nold\nc\n", "a\nnew\nc\n");
-    defer alloc.free(diff);
     const styles: FormatStyles = .{
         .added_marker_fg = "[G]",
         .removed_marker_fg = "[R]",
     };
-    const out = try formatUnified(alloc, diff, styles, null, .edited);
-    defer alloc.free(out);
+    const full = (try formatFileChangeFullDiff(
+        alloc,
+        "a\nold\nc\n",
+        .{ .after_content = "a\nnew\nc\n", .lifecycle_id = .{ .turn_id = 1, .call_id = "edit_1" } },
+        styles,
+    )).?;
+    defer full.deinit(alloc);
 
     // The accent wraps the number and sign, then the line color is reasserted
     // before the text, so the text stays neutral.
-    try std.testing.expect(std.mem.find(u8, out, "[G]2 +") != null);
-    try std.testing.expect(std.mem.find(u8, out, "[R]2 -") != null);
-    try std.testing.expect(std.mem.find(u8, out, "+\x1b[38;5;252m new") != null);
-    try std.testing.expect(std.mem.find(u8, out, "-\x1b[38;5;252m old") != null);
+    try std.testing.expect(std.mem.find(u8, full.content, "[G]2 +") != null);
+    try std.testing.expect(std.mem.find(u8, full.content, "[R]2 -") != null);
+    try std.testing.expect(std.mem.find(u8, full.content, "+\x1b[38;5;252m new") != null);
+    try std.testing.expect(std.mem.find(u8, full.content, "-\x1b[38;5;252m old") != null);
     // The text is never inside the accent run.
-    try std.testing.expect(std.mem.find(u8, out, "[G]2 + new") == null);
+    try std.testing.expect(std.mem.find(u8, full.content, "[G]2 + new") == null);
 }
 
 fn expectSpan(expected: ?ChangedSpan, actual: ?ChangedSpan) !void {
@@ -2730,16 +2665,9 @@ test "formatter word spans keep file escapes and carriage returns terminal safe"
     try expectTerminalSafeLines(plain);
 }
 
-test "formatUnified and the full review draw word spans" {
+test "full review draws word spans" {
     const alloc = std.testing.allocator;
     const styles: FormatStyles = .{ .added_word = "<AW>", .removed_word = "<RW>" };
-    const diff = try compute(alloc, "a\nold one\nc\n", "a\nnew one\nc\n");
-    defer alloc.free(diff);
-    const unified = try formatUnified(alloc, diff, styles, null, .edited);
-    defer alloc.free(unified);
-    try std.testing.expect(std.mem.find(u8, unified, "- <RW>old\x1b[39m\x1b[38;5;252m one") != null);
-    try std.testing.expect(std.mem.find(u8, unified, "+ <AW>new\x1b[39m\x1b[38;5;252m one") != null);
-
     const full = (try formatFileChangeFullDiff(
         alloc,
         "a\nold one\nc\n",
@@ -2749,76 +2677,6 @@ test "formatUnified and the full review draw word spans" {
     defer full.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, full.content, "- <RW>old\x1b[39m\x1b[38;5;252m one") != null);
     try std.testing.expect(std.mem.find(u8, full.content, "+ <AW>new\x1b[39m\x1b[38;5;252m one") != null);
-}
-
-test "formatUnified: trailing-newline-only edits render markers" {
-    const alloc = std.testing.allocator;
-    const diff = try compute(alloc, "a\n", "a");
-    defer alloc.free(diff);
-    const out = try formatUnified(alloc, diff, .{}, "file.txt", .edited);
-    defer alloc.free(out);
-
-    try std.testing.expect(std.mem.find(u8, out, "- (trailing newline removed)") != null);
-}
-
-test "formatUnified: gutter width fits largest line number" {
-    const alloc = std.testing.allocator;
-    var old_buf: std.ArrayList(u8) = .empty;
-    defer old_buf.deinit(alloc);
-    var new_buf: std.ArrayList(u8) = .empty;
-    defer new_buf.deinit(alloc);
-
-    var index: u32 = 1;
-    while (index <= 12) : (index += 1) {
-        const line = try alloc.print("line{d}\n", .{index});
-        defer alloc.free(line);
-        try old_buf.appendSlice(alloc, line);
-        try new_buf.appendSlice(alloc, line);
-    }
-    try new_buf.appendSlice(alloc, "extra\n");
-
-    const diff = try compute(alloc, old_buf.items, new_buf.items);
-    defer alloc.free(diff);
-    const out = try formatUnified(alloc, diff, .{}, null, .edited);
-    defer alloc.free(out);
-
-    try std.testing.expect(std.mem.find(u8, out, "13 + extra") != null);
-}
-
-test "formatUnified: only emits changed hunks with limited context" {
-    const alloc = std.testing.allocator;
-    var old_buf: std.ArrayList(u8) = .empty;
-    defer old_buf.deinit(alloc);
-    var new_buf: std.ArrayList(u8) = .empty;
-    defer new_buf.deinit(alloc);
-
-    var index: u32 = 1;
-    while (index <= 20) : (index += 1) {
-        const old_line = if (index == 10) "old-line-10\n" else "same\n";
-        const new_line = if (index == 10) "new-line-10\n" else "same\n";
-        try old_buf.appendSlice(alloc, old_line);
-        try new_buf.appendSlice(alloc, new_line);
-    }
-
-    const diff = try compute(alloc, old_buf.items, new_buf.items);
-    defer alloc.free(diff);
-    const out = try formatUnified(alloc, diff, .{}, null, .edited);
-    defer alloc.free(out);
-
-    try std.testing.expect(std.mem.find(u8, out, "+ new-line-10") != null);
-    try std.testing.expect(std.mem.find(u8, out, "- old-line-10") != null);
-    try std.testing.expect(std.mem.find(u8, out, " 1   same") == null);
-    try std.testing.expect(std.mem.find(u8, out, "20   same") == null);
-}
-
-test "formatUnified: single line-number column" {
-    const alloc = std.testing.allocator;
-    const diff = try compute(alloc, "a\nold\nc\n", "a\nnew\nc\n");
-    defer alloc.free(diff);
-    const out = try formatUnified(alloc, diff, .{}, null, .edited);
-    defer alloc.free(out);
-
-    try std.testing.expect(std.mem.find(u8, out, "1 1 ") == null);
 }
 
 test "freeDiffEntryPayload releases all owned buffers" {
@@ -2833,51 +2691,6 @@ test "freeDiffEntryPayload releases all owned buffers" {
             },
         },
     });
-}
-
-test "formatUnified: emits diff lines without header" {
-    const alloc = std.testing.allocator;
-    const diff = try compute(alloc, "a\nold\nc\n", "a\nnew\nc\n");
-    defer alloc.free(diff);
-    const out = try formatUnified(alloc, diff, .{}, "src/app/page.tsx", .added);
-    defer alloc.free(out);
-
-    try std.testing.expect(std.mem.find(u8, out, "+ new") != null);
-    try std.testing.expect(std.mem.find(u8, out, "- old") != null);
-}
-
-test "formatUnified: separated hunks emit vertical elision row" {
-    const alloc = std.testing.allocator;
-    var old_buf: std.ArrayList(u8) = .empty;
-    defer old_buf.deinit(alloc);
-    var new_buf: std.ArrayList(u8) = .empty;
-    defer new_buf.deinit(alloc);
-
-    var index: u32 = 1;
-    while (index <= 16) : (index += 1) {
-        const old_line = if (index == 3)
-            "old-line-3\n"
-        else if (index == 14)
-            "old-line-14\n"
-        else
-            "same\n";
-        const new_line = if (index == 3)
-            "new-line-3\n"
-        else if (index == 14)
-            "new-line-14\n"
-        else
-            "same\n";
-        try old_buf.appendSlice(alloc, old_line);
-        try new_buf.appendSlice(alloc, new_line);
-    }
-
-    const diff = try compute(alloc, old_buf.items, new_buf.items);
-    defer alloc.free(diff);
-    const out = try formatUnified(alloc, diff, .{}, null, .edited);
-    defer alloc.free(out);
-
-    try std.testing.expect(std.mem.find(u8, out, "\xe2\x8b\xaf") != null);
-    try std.testing.expect(std.mem.find(u8, out, "+ new-line-3") != null);
 }
 
 test "persisted edit emits one canonical preview without a full snapshot" {
@@ -2916,7 +2729,7 @@ fn expectCapturedReviewMatchesLive(previous: ?[]const u8, after: []const u8) !vo
     )).?;
     defer live.deinit(alloc);
 
-    const captured = try captureReviewLines(alloc, previous, after, std.math.maxInt(usize));
+    const captured = try captureReviewLines(alloc, alloc, previous, after, std.math.maxInt(usize));
     defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
     try std.testing.expectEqual(@as(usize, 0), captured.omitted_rows);
     const restored = try formatCapturedFullDiff(alloc, captured.rows, lifecycle_id, .{});
@@ -3011,7 +2824,7 @@ test "diff rows show a file's control bytes as text, never as terminal sequences
     try expectTerminalSafeLines(preview);
 
     // Saved rows are text the session store accepts.
-    const captured = try captureReviewLines(alloc, hostile_before, hostile_after, std.math.maxInt(usize));
+    const captured = try captureReviewLines(alloc, alloc, hostile_before, hostile_after, std.math.maxInt(usize));
     defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
     for (captured.rows) |row| try std.testing.expect(std.unicode.utf8ValidateSlice(row.text));
 }
@@ -3047,7 +2860,7 @@ fn fuzzDiffRows(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
     const lifecycle_id: types.ToolLifecycleId = .{ .turn_id = 1, .call_id = "fuzz" };
 
-    const captured = captureReviewLines(alloc, previous, after, std.math.maxInt(usize)) catch |err| switch (err) {
+    const captured = captureReviewLines(alloc, alloc, previous, after, std.math.maxInt(usize)) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return,
     };
@@ -3077,7 +2890,7 @@ test "captured review rows stop at the text budget with one notice row" {
     const total_rows = review.rowCount();
 
     // Each row costs its 5-byte text plus one byte, so 20 bytes keeps 3 rows.
-    const captured = try captureReviewLines(alloc, before, after, 20);
+    const captured = try captureReviewLines(alloc, alloc, before, after, 20);
     defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
 
     try std.testing.expectEqual(@as(usize, 4), captured.rows.len);
@@ -3096,7 +2909,7 @@ test "persisted presentation with captured review rows restores the full diff" {
     defer alloc.free(before);
     const after = try numberedLines(alloc, 40, 20);
     defer alloc.free(after);
-    const captured = try captureReviewLines(alloc, before, after, std.math.maxInt(usize));
+    const captured = try captureReviewLines(alloc, alloc, before, after, std.math.maxInt(usize));
     defer types.freeCommittedFilePresentationLines(alloc, captured.rows);
     const lifecycle_id: types.ToolLifecycleId = .{ .turn_id = 9, .call_id = "edit_9" };
     const preview_lines = [_]types.CommittedFilePresentationLine{
@@ -3184,9 +2997,15 @@ test "buildBoundedPreview preserves admitted compute ordering and line numbers" 
         );
         defer preview.deinit(std.testing.allocator);
 
-        const stats = countStats(full_diff);
-        try std.testing.expectEqual(@as(usize, stats.additions), preview.additions);
-        try std.testing.expectEqual(@as(usize, stats.deletions), preview.deletions);
+        var additions: usize = 0;
+        var deletions: usize = 0;
+        for (full_diff) |line| switch (line.op) {
+            .equal => {},
+            .add => additions += 1,
+            .remove => deletions += 1,
+        };
+        try std.testing.expectEqual(additions, preview.additions);
+        try std.testing.expectEqual(deletions, preview.deletions);
 
         var projected_index: usize = 0;
         for (full_diff) |line| {
@@ -3822,4 +3641,31 @@ test "file change preview validates bounds and line number semantics" {
     invalid.additions = aggregate_lines.len;
     invalid.deletions = 0;
     try invalid.validate();
+}
+
+test "compute trims common prefix and suffix before allocating the LCS matrix" {
+    const alloc = std.testing.allocator;
+    const before = try numberedLines(alloc, 900, null);
+    defer alloc.free(before);
+    const after = try numberedLines(alloc, 900, 450);
+    defer alloc.free(after);
+
+    // Without prefix/suffix trimming, 901x901 u32 needs > 3 MiB.
+    var backing: [128 * 1024]u8 = undefined;
+    var fba = std.heap.FixedBufferAllocator.init(&backing);
+    const lines = try compute(fba.allocator(), before, after);
+    try std.testing.expectEqual(@as(usize, 901), lines.len);
+    try std.testing.expectEqual(LineOp.remove, lines[450].op);
+    try std.testing.expectEqual(@as(?u32, 451), lines[450].old_num);
+    try std.testing.expectEqual(LineOp.add, lines[451].op);
+    try std.testing.expectEqual(@as(?u32, 451), lines[451].new_num);
+
+    fba.reset();
+    const same = try compute(fba.allocator(), before, before);
+    try std.testing.expectEqual(@as(usize, 900), same.len);
+    for (same, 0..) |line, i| {
+        try std.testing.expectEqual(LineOp.equal, line.op);
+        try std.testing.expectEqual(@as(?u32, @intCast(i + 1)), line.old_num);
+        try std.testing.expectEqual(@as(?u32, @intCast(i + 1)), line.new_num);
+    }
 }

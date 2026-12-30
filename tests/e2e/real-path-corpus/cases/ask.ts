@@ -208,7 +208,7 @@ const c19: Case = {
 const c20: Case = {
   id: "C20",
   title: "a resize while fx ask writes loses no row and shows none twice",
-  bugs: ["FXC-3849", "#6511"],
+  bugs: ["#6511"],
   covers: ASK_FILES,
   splits: ["wider-narrower-shorter"],
   openBug: "#6511",

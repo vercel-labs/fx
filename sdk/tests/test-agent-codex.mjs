@@ -218,11 +218,10 @@ await assert.rejects(createFxEngine({ ...backendOptions }), /apiKey is required/
   assert.deepEqual(world.log, []);
 }
 
-// 6. A reply that spends its whole output limit with nothing to show is asked
-// again only when the request can change. Codex picks its own output limit and
-// the request never carries one, so a larger limit is no change: at low
-// effort the turn ends after one request, and with no effort set the one
-// resend asks for low effort.
+// 6. A reply that spends its whole output limit with nothing to show gets a
+// note to take a smaller step, up to two notes in a row. Codex picks its own
+// output limit and the request never carries one, and each resend keeps the
+// configured effort.
 {
   const cutOff =
     'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"reasoning"}}\n\n' +
@@ -260,9 +259,10 @@ await assert.rejects(createFxEngine({ ...backendOptions }), /apiKey is required/
   const unset = await cutOffTurn("gpt-5.6-luna");
   assert.equal(unset.requests.length, 3, "two notes, then the third cut reply ends the turn");
   assert.equal(unset.requests[0].reasoning?.effort, undefined);
-  assert.equal(unset.requests[1].reasoning?.effort, "low", "the step after the first note reasons at low effort");
-  assert.equal(unset.requests[2].reasoning?.effort, undefined, "only that step reasons less");
-  assert.ok(unset.shown.includes("Asking the model to take a smaller step, at low effort."), "the notice names the lower effort");
+  assert.equal(unset.requests[1].reasoning?.effort, undefined, "the step after the first note keeps the configured effort");
+  assert.equal(unset.requests[2].reasoning?.effort, undefined, "the step after the second note keeps the configured effort");
+  assert.ok(unset.shown.includes("Asking the model to take a smaller step."), "the notice says what fx asks");
+  assert.equal(unset.shown.includes("at low effort"), false, "the notice does not claim the effort was lowered");
   assert.equal(unset.shown.includes("The next requests allow"), false, "the notice does not claim a limit Codex never gets");
 }
 

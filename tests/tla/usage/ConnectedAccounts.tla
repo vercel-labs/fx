@@ -307,7 +307,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 ---------------------------------------------------------------------------
-(* Requirements of FXC-4534.                                               *)
+(* Requirements.                                                           *)
 
 \* Each account runs at most one fetch, a manual retry too.
 OneFetchPerAccount == \A p \in Procs, a \in Accts : Cardinality(fetch[p][a]) <= 1

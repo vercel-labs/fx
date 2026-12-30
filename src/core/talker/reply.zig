@@ -21,11 +21,11 @@ const ask_user_question = @import("../../tools/agent/ask_user_question.zig");
 const Allocator = std.mem.Allocator;
 
 /// The longest reply text kept, after trimming.
-pub const max_reply_bytes: usize = 4 * 1024;
+const max_reply_bytes: usize = 4 * 1024;
 /// The longest text a reply's JSON object may come in.
 pub const max_reply_json_bytes: usize = 16 * 1024;
 /// The longest `ask_user_question` arguments kept.
-pub const max_question_bytes: usize = 16 * 1024;
+const max_question_bytes: usize = 16 * 1024;
 
 pub const ask_tool_name = "ask_user_question";
 

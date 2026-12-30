@@ -1,9 +1,9 @@
 const std = @import("std");
+const build_options = @import("build_options");
 const observation = @import("observation.zig");
 const types = @import("../../shared/types.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const io_mod = @import("../../shared/io.zig");
-const diff = @import("../../output/diff.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const tool_result_errors = @import("../../tooling/tool_result_errors.zig");
 const result_store = @import("../../session/result_store.zig");
@@ -28,7 +28,6 @@ const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 
 pub const StepBatchState = struct {
     observer: ?*observation.Observer = null,
-    step_error_count: usize = 0,
     step_total_count: usize = 0,
     /// Whether a write or edit in this step succeeded and changed a file.
     step_changed_files: bool = false,
@@ -43,15 +42,12 @@ pub const StepBatchState = struct {
     stop_reason: ?[]const u8 = null,
     /// The turn's user hooks, which see each executed tool's result; null in tests and outside a turn.
     user_hooks: ?*runtime_user_hooks.TurnHooks = null,
-
-    pub fn allToolResultsFailed(self: StepBatchState) bool {
-        return self.step_total_count > 0 and self.step_error_count == self.step_total_count;
-    }
 };
 
-pub const ToolResultAccounting = struct {
+const ToolResultAccounting = struct {
     increment_total: bool = true,
     increment_error: bool = false,
+    escalate: bool = true,
     record_completion: bool = false,
     status: ?types.PersistedToolStatus = null,
     /// The tool ran, so the user's post-tool hooks see this result.
@@ -83,6 +79,7 @@ pub fn toolResultMessage(
     memory: ?types.ToolResultMemory,
     status: types.PersistedToolStatus,
 ) !ChatMessage {
+    const provenance = tool_call.executionProvenance();
     return .{
         .role = .tool,
         .content = content,
@@ -91,8 +88,8 @@ pub fn toolResultMessage(
         .tool_result_status = status,
         .tool_result_memory = memory,
         .tool_result_created_at_ms = io_mod.milliTimestamp(),
-        .user_answer = try types.isUserAnswer(arena, tool_call.name, status, content),
-        .user_answer_source = try types.userAnswerSource(arena, tool_call.name, status, content, memory),
+        .user_answer = try types.isUserAnswer(arena, tool_call.name, provenance, status, content),
+        .user_answer_source = try types.userAnswerSource(arena, tool_call.name, provenance, status, content, memory),
     };
 }
 
@@ -107,7 +104,6 @@ pub fn appendToolResultContent(
     accounting: ToolResultAccounting,
 ) !void {
     if (accounting.increment_total) batch.step_total_count += 1;
-    if (accounting.increment_error) batch.step_error_count += 1;
     var content = model_output;
     var result_memory = memory;
     var hook_replaced = false;
@@ -131,13 +127,16 @@ pub fn appendToolResultContent(
     // final output, so a hook's replacement keeps the escalation text.
     if (tool_call.argument_integrity == .valid) {
         if (batch.identical_failure_escalation) |escalation| {
-            const failure_count = try escalation.observe(arena, tool_call, accounting.increment_error);
-            if (failure_count >= 2) {
-                content = try runtime_tool_admission.appendIdenticalFailureEscalation(
-                    arena,
-                    content,
-                    failure_count,
-                );
+            const record_failure = accounting.increment_error and accounting.escalate;
+            if (record_failure or result_status == .success) {
+                const failure_count = try escalation.observe(arena, tool_call, record_failure, if (record_failure) content else "");
+                if (failure_count >= 2) {
+                    content = try runtime_tool_admission.appendIdenticalFailureEscalation(
+                        arena,
+                        content,
+                        failure_count,
+                    );
+                }
             }
         }
     }
@@ -235,13 +234,11 @@ pub fn prepareParallelResult(
         &prepared.memory,
         execution.tool_result_memory,
     );
-    // The parallel run's attempts are deinitialized when this scope exits,
-    // but history keeps prepared.memory. ArenaAllocator.free genuinely
-    // reclaims most-recent and dedicated-chunk allocations, so the
-    // attempt-owned slices must be transferred into the history arena
-    // before that deinit runs.
+    // ParallelBatchScope releases `parallel_run_arena` when the parallel group
+    // exits, while history keeps `prepared.memory` on the turn arena. Transfer
+    // attempt-owned slices into `arena` before that batch arena is freed.
     prepared.memory = try types.dupeToolResultMemory(arena, prepared.memory);
-    try runtime_execution_memory.retainToolImages(arena, config, max_tool_result_bytes, call, &prepared);
+    try runtime_execution_memory.retainToolImages(arena, config, call, &prepared);
     return prepared;
 }
 
@@ -263,6 +260,22 @@ pub fn prepareParallelPrecomputed(
     return prepared;
 }
 
+// libfx artifacts start no subagent host, so live-authority rejections never occur there.
+const live_tool_authority_built = !build_options.libfx;
+
+pub fn isLiveAuthorityNotExecuted(execution: *const ToolExecutionResult) bool {
+    if (comptime !live_tool_authority_built) return false;
+    return execution.failure_kind == .denied and
+        std.mem.eql(u8, execution.model_output, types.deferred_tool_result_output);
+}
+
+pub noinline fn recordToolActivity(hooks: *const AgentRuntimeDeps, call: ToolCall, phase: runtime_deps.ToolActivityPhase, step_ctx: TraceContext) void {
+    const recorder = hooks.tool_activity_recorder orelse return;
+    recorder.record(call.id, call.name, phase) catch |err| {
+        debug_trace.eventf("subagent", "tool_activity_projection_lag", step_ctx, "call_id={s} tool_name={s} phase={s} outcome={t}", .{ call.id, call.name, @tagName(phase), err });
+    };
+}
+
 pub fn assembleParallelToolResults(
     arena: Allocator,
     hooks: *const AgentRuntimeDeps,
@@ -279,6 +292,7 @@ pub fn assembleParallelToolResults(
     parallel_attempts: []const runtime_parallel_execution.ParallelToolAttempt,
     parallel_status_started: []const bool,
     parallel_status_terminalized: []const bool,
+    precomputed_skip_escalation: []const bool,
     turn_id: u64,
     advertised_dynamic_tool_names: []const []const u8,
     step_ctx: TraceContext,
@@ -330,26 +344,7 @@ pub fn assembleParallelToolResults(
                 advertised_dynamic_tool_names,
             );
             debug_trace.eventf("tool", "after_tool_execution", step_ctx, "call_id={s} name={s} result_kind={s} model_output_bytes={d}", .{ original_call.id, original_call.name, runtime_telemetry.toolExecutionResultKind(execution), safe_tool_output.len });
-            if (hooks.tool_activity_recorder) |recorder| {
-                const phase: runtime_deps.ToolActivityPhase = if (execution.status == .success)
-                    .succeeded
-                else
-                    .failed;
-                recorder.record(original_call.id, original_call.name, phase) catch |err| {
-                    debug_trace.eventf(
-                        "subagent",
-                        "tool_activity_projection_lag",
-                        step_ctx,
-                        "call_id={s} tool_name={s} phase={s} outcome={s}",
-                        .{
-                            original_call.id,
-                            original_call.name,
-                            @tagName(phase),
-                            @errorName(err),
-                        },
-                    );
-                };
-            }
+            recordToolActivity(hooks, original_call, if (execution.status == .success) .succeeded else .failed, step_ctx);
         } else if (original_call.argument_integrity != .valid) {
             _ = try provisional_statuses.finishExecutedCall(
                 hooks,
@@ -400,7 +395,19 @@ pub fn assembleParallelToolResults(
         for (execution.context_notices) |notice| {
             try hooks.pushContextNotice(notice);
         }
+        if (execution.system_notice) |notice| {
+            try appendToolNotice(arena, batch, notice);
+        }
+        if (execution.interactive_notice) |notice| {
+            if (hooks.push_interactive_notice) |push_notice| {
+                try push_notice(hooks.ctx, notice);
+            } else {
+                try hooks.push_system_notice(hooks.ctx, notice.body);
+            }
+        }
         debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind={s} model_output_bytes={d}", .{ original_call.id, original_call.name, runtime_telemetry.toolExecutionResultKind(execution), safe_tool_output.len });
+        // Subsumes `isLiveAuthorityNotExecuted` (also `.failure_kind == .denied`).
+        const is_denied = precomputed != null and execution.failure_kind == .denied;
         try appendToolResultContent(
             arena,
             within_turn_suffix,
@@ -409,7 +416,11 @@ pub fn assembleParallelToolResults(
             original_call,
             safe_tool_output,
             prepared.memory,
-            .{
+            if (is_denied) .{
+                .increment_total = false,
+                .increment_error = false,
+                .status = .failure,
+            } else .{
                 .increment_error = execution.status == .failure or tool_result_errors.isToolOutputError(safe_tool_output),
                 .record_completion = execution.status == .success,
                 .post_hook = precomputed == null,
@@ -417,6 +428,7 @@ pub fn assembleParallelToolResults(
                     execution.status,
                     safe_tool_output,
                 ),
+                .escalate = precomputed == null or !precomputed_skip_escalation[original_index],
             },
         );
     }
@@ -450,39 +462,33 @@ pub fn processCommittedFileResult(
     const committed_contract_degraded =
         execution.status != .success or
         !execution.tool_result_memory_prepared or
-        execution.tool_result_memory == null or
-        execution.diff_entry != null or
-        execution.finish_turn;
+        execution.tool_result_memory == null;
     if (committed_contract_degraded) {
         debug_trace.eventf(
             "tool",
             "committed_result_contract_degraded",
             step_ctx,
-            "call_id={s} name={s} status={s} memory={s} diff={s} finish_turn={s}",
+            "call_id={s} name={s} status={s} memory={s}",
             .{
                 tool_call.id,
                 tool_call.name,
                 @tagName(execution.status),
                 if (execution.tool_result_memory_prepared and
                     execution.tool_result_memory != null) "true" else "false",
-                if (execution.diff_entry != null) "true" else "false",
-                if (execution.finish_turn) "true" else "false",
             },
         );
-        if (execution.diff_entry) |payload| {
-            diff.freeDiffEntryPayload(std.heap.c_allocator, payload);
-        }
     }
 
     var prepared_memory = result_memory;
     prepared_memory.committed_file_presentation = runtime_execution_memory.captureCommittedFilePresentation(
         history_allocator,
+        presentation_allocator,
         handoff,
     ) catch |err| blk: {
         debug_trace.logf(
             "session",
-            "committed file resume presentation unavailable call_id={s} err={s}",
-            .{ tool_call.id, @errorName(err) },
+            "committed file resume presentation unavailable call_id={s} err={t}",
+            .{ tool_call.id, err },
         );
         break :blk null;
     };
@@ -562,8 +568,8 @@ pub fn processCommittedFileResult(
             "tool",
             "committed_status_publication_failed",
             step_ctx,
-            "call_id={s} name={s} err={s}",
-            .{ tool_call.id, tool_call.name, @errorName(err) },
+            "call_id={s} name={s} err={t}",
+            .{ tool_call.id, tool_call.name, err },
         );
     };
     if (execution.deferred_tool_completion) |deferred_completion| {
@@ -597,8 +603,8 @@ pub fn processCommittedFileResult(
                 "tool",
                 "committed_reporting_warning_failed",
                 step_ctx,
-                "call_id={s} name={s} err={s}",
-                .{ tool_call.id, tool_call.name, @errorName(err) },
+                "call_id={s} name={s} err={t}",
+                .{ tool_call.id, tool_call.name, err },
             );
         };
     }
@@ -622,7 +628,7 @@ pub fn processCommittedFileResult(
     completed_tool_names.appendAssumeCapacity(committed_file_tool_name);
 }
 
-pub fn appendOrdinaryExecutedResult(
+pub noinline fn appendOrdinaryExecutedResult(
     tool_registry: tool_dispatch.Registry,
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
@@ -896,4 +902,116 @@ test "malformed argument rejections never escalate through the identical failure
         try std.testing.expectEqualStrings(rejected_output, message.content.?);
     }
     try std.testing.expectEqual(@as(usize, 0), escalation.counts.items.len);
+}
+
+test "prepareParallelResult copies tool images once and keeps store scratch off the turn arena" {
+    const TurnArena = @import("../../shared/testing_allocator.zig").TurnArena;
+    const session_child_store = @import("../../session/session_child_store.zig");
+    const tool_image_display = @import("../../images/tool_image_display.zig");
+    const tool_result_limits = @import("../../tooling/tool_result_limits.zig");
+    const alloc = std.testing.allocator;
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    var capability = try session_child_store.SessionChildCapability.initLegacyRoute(alloc, root, .tool_results, .writable);
+    defer capability.deinit();
+
+    const png = try tool_image_display.testPng(alloc, 320, 180, 64 * 1024);
+    defer alloc.free(png);
+    const encoded = try alloc.alloc(u8, std.base64.standard.Encoder.calcSize(png.len));
+    defer alloc.free(encoded);
+    _ = std.base64.standard.Encoder.encode(encoded, png);
+    const mime = try alloc.dupe(u8, "image/png");
+    defer alloc.free(mime);
+    const images = [_]types.ToolImage{.{ .data = encoded, .mime_type = mime }};
+    const call: ToolCall = .{ .id = "call_par_img", .name = "read_file", .arguments_json = "{\"path\":\"frame.png\"}" };
+    const execution: ToolExecutionResult = .{
+        .model_output = "<path>frame.png</path>",
+        .tool_result_memory = .{ .tool_images = &images },
+    };
+
+    var cancel = std.atomic.Value(bool).init(false);
+    var saved_turn = TurnArena.init();
+    defer saved_turn.deinit();
+    const saved = try prepareParallelResult(
+        saved_turn.allocator(),
+        .{
+            .system_prompt = "",
+            .gateway_retry_count = 0,
+            .agent_step_limit = 1,
+            .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
+            .session_child_capability = &capability,
+        },
+        tool_result_limits.min_configured_tool_result_bytes,
+        call,
+        execution,
+    );
+    try std.testing.expect(saved.memory.tool_image_handle != null);
+    try std.testing.expectEqual(@as(usize, 1), saved.memory.tool_images.len);
+    try std.testing.expect(saved.memory.tool_images[0].data.ptr != encoded.ptr);
+    try std.testing.expectEqualStrings(encoded, saved.memory.tool_images[0].data);
+    // Only the single arena copy of the image lands on the turn arena; store
+    // serialization scratch stays off the turn arena.
+    try std.testing.expect(saved_turn.requested_bytes < encoded.len + 4096);
+
+    // Without a session store, the inline image is still copied into the turn arena.
+    var unsaved_turn = TurnArena.init();
+    defer unsaved_turn.deinit();
+    const unsaved = try prepareParallelResult(
+        unsaved_turn.allocator(),
+        .{
+            .system_prompt = "",
+            .gateway_retry_count = 0,
+            .agent_step_limit = 1,
+            .cancel_flag = &cancel,
+            .recovery_retry_budget_ms = null,
+        },
+        tool_result_limits.min_configured_tool_result_bytes,
+        call,
+        execution,
+    );
+    try std.testing.expect(unsaved.memory.tool_image_handle == null);
+    try std.testing.expectEqual(@as(usize, 1), unsaved.memory.tool_images.len);
+    try std.testing.expect(unsaved.memory.tool_images[0].data.ptr != encoded.ptr);
+}
+
+test "identical failure escalation: denials, deferrals, and escalate=false preserve streak while success and changed error reset it" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const alloc = arena_state.allocator();
+    var suffix: std.ArrayList(ChatMessage) = .empty;
+    var completed: std.ArrayList([]u8) = .empty;
+    var escalation: runtime_tool_admission.IdenticalFailureEscalationState = .{};
+    defer escalation.deinit(alloc);
+    var batch: StepBatchState = .{ .identical_failure_escalation = &escalation };
+    const call: ToolCall = .{ .id = "c1", .name = "read_file", .arguments_json = "{\"path\":\"a.txt\"}" };
+
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "err-a", null, .{ .increment_error = true });
+    try std.testing.expectEqualStrings("err-a", suffix.items[0].content.?);
+    // Denials and deferrals carry increment_error=false with status=.failure and do not reset or escalate.
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "denied", null, .{ .increment_total = false, .status = .failure });
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "deferred", null, .{ .increment_total = false, .status = .failure });
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "invalid args", null, .{ .increment_error = true, .escalate = false });
+    try std.testing.expectEqualStrings("denied", suffix.items[1].content.?);
+    try std.testing.expectEqualStrings("deferred", suffix.items[2].content.?);
+    try std.testing.expectEqualStrings("invalid args", suffix.items[3].content.?);
+    // Next matching failure still escalates to 2.
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "err-a", null, .{ .increment_error = true });
+    try std.testing.expect(std.mem.find(u8, suffix.items[4].content.?, "already failed 2 times this turn") != null);
+    // A different error output resets the count to 1.
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "err-b", null, .{ .increment_error = true });
+    try std.testing.expectEqualStrings("err-b", suffix.items[5].content.?);
+    // Success clears the tracked entry.
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "ok", null, .{});
+    try std.testing.expectEqual(@as(usize, 0), escalation.counts.items.len);
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, call, "err-b", null, .{ .increment_error = true });
+    try std.testing.expectEqualStrings("err-b", suffix.items[7].content.?);
+    // Shell JSON timing jitter preserves the streak.
+    const sh: ToolCall = .{ .id = "s1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"false\"}" };
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, sh, "{\"state\":\"completed\",\"exit_code\":1,\"duration_ms\":4,\"output_delta\":\"fail\\n\"}", null, .{ .increment_error = true });
+    try appendToolResultContent(alloc, &suffix, &completed, &batch, sh, "{\"state\":\"completed\",\"exit_code\":1,\"duration_ms\":91,\"output_delta\":\"fail\\n\"}", null, .{ .increment_error = true });
+    try std.testing.expect(std.mem.find(u8, suffix.items[9].content.?, "already failed 2 times this turn") != null);
 }

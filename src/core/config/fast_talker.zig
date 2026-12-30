@@ -33,16 +33,16 @@ pub const key = "fast_talker";
 
 /// The most entries the map holds: one for each provider fx can name, as the
 /// `models` map allows.
-pub const max_entries = model_preferences.max_preferences;
+const max_entries = model_preferences.max_preferences;
 
 /// The most problems kept for `fx doctor`; the rest are counted.
-pub const max_problems = 8;
+const max_problems = 8;
 
 /// The most bytes of a key the person wrote that a problem path keeps.
 const max_key_bytes = 64;
 
 /// What an entry's `model` asks for.
-pub const ModelChoice = union(enum) {
+const ModelChoice = union(enum) {
     /// No model: the main model.
     main,
     /// A model id on the entry's provider, owned by the settings.
@@ -52,7 +52,7 @@ pub const ModelChoice = union(enum) {
 };
 
 /// What an entry's `effort` asks for.
-pub const EffortChoice = union(enum) {
+const EffortChoice = union(enum) {
     /// No effort: the lowest level the Talker model lists.
     lowest,
     /// A level by name, or `.auto` to send no effort and let the provider choose.
@@ -306,15 +306,13 @@ fn effortFor(choice: EffortChoice, levels: Levels) EffortPick {
 }
 
 /// The lowest level by rank, `none` included, or null when no level is
-/// known or none is on the ladder. `effectiveEffortIn` places a wish of
-/// `none` at the lowest listed rank and never ranks a custom name by its order.
+/// known or none is on the ladder.
 fn lowestEffort(levels: Levels) ?types.ReasoningEffort {
     const listed = switch (levels) {
         .unread => return null,
         .listed => |listed| listed,
     };
-    const lowest = model_capabilities.effectiveEffortIn(listed, .literal("none"));
-    return if (lowest.isDefault()) null else lowest;
+    return model_capabilities.lowestReasoningEffortIn(listed);
 }
 
 const testing = std.testing;

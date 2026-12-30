@@ -69,7 +69,12 @@ TOP_FOLDERS = ("src", "sdk", "tests", "scripts", "ci", "docs", "benchmarks", ".g
 #   group gets that group's name, and its seconds stay as they are. As
 #   before, only while the weights file stays where it is.
 ARM_FILES = (*DETECTORS, *ARM_DETECTORS)
+# A case arm's last line: its patterns, then `)` and what follows it, as
+# scripts/arch_move_ci.py finds the `)` it adds paths before.
+ARM_END = re.compile(r"(.*)\)(\s*)")
 HUNK_START = re.compile(r"^@@ -([0-9]+)")
+# The patch header of an edited submodule, mode 160000 (a gitlink).
+SUBMODULE_INDEX = re.compile(r"index [0-9a-f]+\.\.[0-9a-f]+ 160000")
 GROUP_FILES = (arch_move.WEIGHTS,)
 GROUP_LINE = re.compile(r'^(\s*)"(\w+(?:/\w+)*)"(:\s*[0-9.]+,?)$')
 # Stands in for a rewritten path in the move script's output. The move
@@ -166,6 +171,38 @@ def _same_but_paths(removed: str, added: str) -> bool:
     return without_paths(removed) == without_paths(added)
 
 
+def module_imports(names: tuple[str, ...]) -> re.Pattern[str] | None:
+    """An import of a named module by its name, with the name of a file
+    in its door after it, as scripts/arch-move.py writes an import of a file
+    moved into the module's folder."""
+    if not names:
+        return None
+    return re.compile(rf'@import\("(?:{"|".join(re.escape(name) for name in names)})"\)(?:\.[A-Za-z_][A-Za-z0-9_]*)?')
+
+
+def _same_but_import_paths(removed: str, added: str, modules: re.Pattern[str] | None) -> bool:
+    """_same_but_paths, where an import of a named module by its name counts
+    as a path too."""
+    if modules is None:
+        return _same_but_paths(removed, added)
+    return _same_but_paths(*(modules.sub('@import("<path>")', line) for line in (removed, added)))
+
+
+def _new_lines(old_lines: list[str], change: FileChange) -> list[str] | None:
+    """The lines of the file after the change, from its lines in the merge
+    base and its -U0 hunks, or None when the hunks do not fit those lines. A
+    hunk that removes no line adds its lines after the line it names."""
+    lines: list[str] = []
+    done = 0
+    for start, (removed, added) in zip(change.hunk_starts, change.hunks):
+        at = start - 1 if removed else start
+        if at < done or old_lines[at : at + len(removed)] != list(removed):
+            return None
+        lines += old_lines[done:at] + list(added)
+        done = at + len(removed)
+    return lines + old_lines[done:]
+
+
 # One part of a line as the move script may write it: text it writes, or a
 # folder path it writes as it was or as the folder's new path.
 LinePart = str | tuple[str, str]
@@ -176,7 +213,7 @@ def _parents(path: str) -> Iterator[str]:
     return ("/".join(parts[:end]) for end in range(1, len(parts)))
 
 
-def whole_folders(files: dict[str, str], modes: dict[str, str]) -> dict[str, str]:
+def _whole_folders(files: dict[str, str], modes: dict[str, str]) -> dict[str, str]:
     """Each folder whose tracked files all move in `files`, each keeping its
     place in the folder, to one new folder, so the move map may name it as
     `old/ -> new/`: the old folder to the new one, both without the `/`."""
@@ -241,21 +278,25 @@ def same_but_arm_paths(removed: str, added: str, addition: ArmAddition | None, a
     it, or one with ` | <path>` alternatives at the end of a case arm's
     patterns as the move script adds them: each one of `addition.paths`, at
     most once, and only when the arm's other patterns miss it. The removed
-    line keeps all its patterns, so a move cannot drop one."""
+    line keeps all its patterns, so a move cannot drop one, and keeps what
+    follows its `)`, as the move script does."""
     if allows(added):
         return True
-    line = added.rstrip()
-    count = line.count(" | ") - removed.count(" | ")
-    if addition is None or count < 1 or not line.endswith(")"):
+    end = ARM_END.fullmatch(added)
+    if addition is None or end is None:
         return False
-    parts = line[:-1].split(" | ")
+    patterns, after = end.groups()
+    count = patterns.count(" | ") - removed.count(" | ")
+    if count < 1:
+        return False
+    parts = patterns.split(" | ")
     paths = parts[-count:]
     if len(set(paths)) != count or not set(paths) <= addition.paths:
         return False
     others = CaseArm(addition.arm.block, addition.arm.last_line, addition.arm.patterns[:-count])
     if any(arm_matches(others, path) for path in paths):
         return False
-    return allows(" | ".join(parts[:-count]) + ")")
+    return allows(" | ".join(parts[:-count]) + ")" + after)
 
 
 def _same_but_group(removed: str, added: str, renames: frozenset[tuple[str, str]]) -> bool:
@@ -293,7 +334,7 @@ class MoveRule:
         # The move script moves no other file: it refuses a path with shell or
         # glob syntax, and a file the move check runs.
         self.files = {old: new for old, new in renamed.items() if is_safe_path(old) and is_safe_path(new) and old not in CHECK_FILES}
-        self.folders = whole_folders(self.files, tree.modes)
+        self.folders = _whole_folders(self.files, tree.modes)
         self.names = {**self.files, **self.folders}
         self.entries = sorted(self.names)
         # The move script's rewriter with a mark for each name in place of
@@ -301,33 +342,42 @@ class MoveRule:
         marks = {old: f"{MARK}{n}{MARK}" for n, old in enumerate(self.entries)}
         folders = frozenset(self.folders)
         self.rewriter = arch_move.PathRewriter(marks, folders) if marks else None
-        self.moves = arch_move.Moves(files=self.files, names=marks, folders=folders)
+        modules = arch_move.named_modules(self.tracked)
+        self.moves = arch_move.Moves(files=self.files, names=marks, folders=folders, modules=modules)
+        self.module_imports = module_imports(tuple(module.name for module in modules))
 
-    def _written(self, change: FileChange) -> str:
-        """The file's text as the move script writes it, with a mark for each
-        rewritten path. It keeps the files that the move script keeps as
-        they are: a symlink, a submodule, a frozen file, and a file it keeps
-        as written."""
+    def _written(self, change: FileChange) -> tuple[str, str] | None:
+        """The file's text with the lines the move script adds or drops, and
+        that text as the move script writes it, with a mark for each
+        rewritten path. None for a file that the move script keeps as it
+        is: a symlink, a submodule, a binary file (one with a NUL byte, which
+        git may show as text), a frozen file, a file it keeps as written,
+        and a file whose rename it refuses, since it then writes nothing; and
+        for a Zig file whose import the move script cannot write, since it
+        then stops the move."""
         text = change.old_text
         if (
             self.rewriter is None
+            or (change.old_path != change.new_path and change.old_path not in self.files)
             or MARK in text
             or self.tree.modes.get(change.old_path) in arch_move.SYMLINK_OR_SUBMODULE
             or change.old_path in arch_move.KEEP_AS_WRITTEN
             or matches(change.old_path, FROZEN_PATHS)
         ):
-            return text
+            return None
         if change.old_path.endswith(".zig"):
-            code, _ = arch_move.zig_path_builtins(text)
-            return arch_move.rewrite_zig(text, code, change.old_path, change.new_path, self.moves, self.tracked, self.rewriter)
-        return self.rewriter.rewrite(text)
+            try:
+                return arch_move.rewrite_zig_file(text, change.old_path, change.new_path, self.moves, self.tracked, self.rewriter)
+            except MoveError:
+                return None
+        return text, self.rewriter.rewrite(text)
 
-    def line_parts(self, change: FileChange) -> list[list[LinePart]]:
+    def _line_parts(self, written: str) -> list[list[LinePart]]:
         """The parts of each line, from 0, of the file as the move script
-        writes it. A renamed file's path is always rewritten; a whole
-        folder's path may stay, when the map names each file in it."""
+        writes it (_written). A renamed file's path is always rewritten; a
+        whole folder's path may stay, when the map names each file in it."""
         lines: list[list[LinePart]] = [[]]
-        for n, piece in enumerate(self._written(change).split(MARK)):
+        for n, piece in enumerate(written.split(MARK)):
             if n % 2:
                 old = self.entries[int(piece)]
                 lines[-1].append(self.names[old] if old in self.files else (old, self.names[old]))
@@ -354,13 +404,31 @@ class MoveRule:
         script's own lines were checked, so the rule only became stricter."""
         if change.opaque or len(change.hunk_starts) != len(change.hunks):
             return False
+        replay = self._written(change)
+        if replay is None:
+            # The move script keeps the file as it is: it adds no case arm
+            # path and renames no unit test group in it either.
+            return not change.hunks
+        edited, written = replay
         old_lines = change.old_text.split("\n")
-        parts = self.line_parts(change)
+        parts = self._line_parts(written)
 
         def allows(line: int, removed: str, added: str) -> bool:
-            return _same_but_paths(removed, added) and line_allows(parts[line], added)
+            return _same_but_import_paths(removed, added, self.module_imports) and line_allows(parts[line], added)
 
-        if change.new_path in ARM_FILES:
+        if edited != change.old_text:
+            # The move script added or dropped lines (arch_move.zig_structure),
+            # so the file after the change must be those lines, each line as
+            # the move script writes it.
+            new_lines = _new_lines(old_lines, change)
+            edited_lines = edited.split("\n")
+            if new_lines is None or len(new_lines) != len(edited_lines):
+                return False
+            return all(before == after or allows(line, before, after) for line, (before, after) in enumerate(zip(edited_lines, new_lines)))
+
+        # The move script adds case arm paths only to a detector at its own
+        # path, as it does with unit test groups.
+        if change.old_path in ARM_FILES and change.new_path in ARM_FILES:
             additions = _arm_additions(change.old_text, change.new_text, self.files)
 
             def same(line: int, removed: str, added: str) -> bool:
@@ -442,10 +510,12 @@ def diff_changes(repo: pathlib.Path, base: str, head: str) -> list[FileChange]:
     the files in the same order. git lists a type change, such as a file that
     became a symlink, once by name but writes it as two patches, the old file
     deleted and the new one added, so it takes both. `-l0` lifts the limit on
-    rename detection, so a large move is still a move."""
+    rename detection, so a large move is still a move. `--submodule=short`
+    writes an edited submodule as the patch that changed_lines reads, whatever
+    `diff.submodule` a git config sets."""
     common = ["--no-color", "--no-ext-diff", "-M", "-l0", "--end-of-options", f"{base}...{head}"]
     names = git(repo, "diff", "--name-status", "-z", *common)
-    patch = git(repo, "diff", "-U0", "--src-prefix=a/", "--dst-prefix=b/", *common)
+    patch = git(repo, "diff", "-U0", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/", *common)
     entries = parse_name_status(names)
     blocks = [block for block in re.split(r"(?m)^(?=diff --git )", patch) if block.startswith("diff --git ")]
     wanted = sum(2 if status == "T" else 1 for status, _, _ in entries)
@@ -530,13 +600,15 @@ def changed_lines(
     block: str,
 ) -> tuple[tuple[str, ...], tuple[str, ...], bool, tuple[tuple[tuple[str, ...], tuple[str, ...]], ...], tuple[int, ...]]:
     """The added and removed lines of one file's -U0 patch, whether it changes
-    binary content or the file mode, which have no lines, the removed and
-    added lines of each hunk, and the old line each hunk starts at."""
+    binary content, the file mode, or a submodule's commit, which have no
+    lines, the removed and added lines of each hunk, and the old line each
+    hunk starts at. git writes a submodule's commit as a hunk, but the merge
+    base holds no file to read for it."""
     hunks: list[tuple[list[str], list[str]]] = []
     starts: list[int] = []
     opaque = False
     for line in block.split("\n"):
-        if not hunks and line.startswith(("Binary files ", "old mode ", "new mode ")):
+        if not hunks and (line.startswith(("Binary files ", "old mode ", "new mode ")) or SUBMODULE_INDEX.fullmatch(line)):
             opaque = True
         elif line.startswith("@@"):
             start = HUNK_START.match(line)

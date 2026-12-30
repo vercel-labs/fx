@@ -80,10 +80,6 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
 }
 
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 fn freeOptionalStrings(alloc: Allocator, strings: ?[][]u8) void {
     const values = strings orelse return;
     for (values) |value| alloc.free(value);
@@ -211,7 +207,7 @@ test "web_search decode rejects invalid argument shapes" {
     );
 }
 
-test "FXC-4866: web_search names every field it does not take and a wrong query in one refusal" {
+test "web_search names every field it does not take and a wrong query in one refusal" {
     try expectDecodeFailure(
         "{\"q\":\"zig\",\"limit\":3}",
         "web_search fields \"q\", \"limit\" are not supported; field \"query\" is required",
@@ -287,7 +283,7 @@ test "web_search decode encodes control bytes and quotes in unsupported field na
     }
 }
 
-test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM" {
+test "decode returns OutOfMemory instead of invalid JSON on parse OOM" {
     const alloc = testing_allocator.no_resize;
     const FailOnce = struct {
         backing: Allocator,

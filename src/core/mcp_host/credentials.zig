@@ -65,14 +65,10 @@ pub const Key = struct {
     name: []const u8,
     url: []const u8,
     workspace: ?[]const u8 = null,
-    mod_name: ?[]const u8 = null,
 
     fn matches(k: Key, e: Entry) bool {
-        return optEql(k.workspace, e.workspace) and optEql(k.mod_name, e.mod_name) and std.mem.eql(u8, e.name, k.name) and std.mem.eql(u8, e.url, k.url);
-    }
-
-    fn optEql(a: ?[]const u8, b: ?[]const u8) bool {
-        return if (a) |av| (if (b) |bv| std.mem.eql(u8, av, bv) else false) else b == null;
+        const same_workspace = if (k.workspace) |w| (if (e.workspace) |ew| std.mem.eql(u8, w, ew) else false) else e.workspace == null;
+        return same_workspace and std.mem.eql(u8, e.name, k.name) and std.mem.eql(u8, e.url, k.url);
     }
 };
 
@@ -81,7 +77,7 @@ pub const Store = struct {
     home: []const u8,
     backend: Backend,
 
-    pub fn selectBackend(
+    fn selectBackend(
         os_tag: std.Target.Os.Tag,
         disable_switch: ?[]const u8,
         default_keychain_available: bool,
@@ -197,7 +193,7 @@ pub const Store = struct {
     /// `Snapshot.droppedReason`.
     pub fn droppedRecord(s: Store, alloc: Allocator, key: Key) ?dropped_logins.Record {
         var locked = s.lock() catch |err| {
-            debug_trace.logf("mcp", "MCP dropped login not read err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP dropped login not read err={t}", .{err});
             return null;
         };
         defer locked.release();
@@ -382,7 +378,7 @@ pub const Store = struct {
         return Doc.parse(alloc, bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                debug_trace.logf("mcp", "MCP credential store unreadable, left as it is err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp", "MCP credential store unreadable, left as it is err={t}", .{err});
                 return error.CredentialStoreUnreadable;
             },
         };
@@ -428,14 +424,10 @@ const RefreshLockName = [refresh_lock_prefix.len + 16 + refresh_lock_suffix.len]
 
 /// What names one login in files beside the store, without its name or
 /// address: its refresh lock, and the record of why it was dropped.
-pub fn keyDigest(key: Key) [32]u8 {
+fn keyDigest(key: Key) [32]u8 {
     var h: std.crypto.hash.sha2.Sha256 = .init(.{});
     for ([_][]const u8{ key.name, key.url, key.workspace orelse "" }) |part| {
         h.update(part);
-        h.update(&.{0});
-    }
-    if (key.mod_name) |mod_name| {
-        h.update(mod_name);
         h.update(&.{0});
     }
     var d: [32]u8 = undefined;
@@ -483,7 +475,7 @@ pub const Snapshot = struct {
 
 /// The records of dropped logins in the store's directory: none when there is
 /// no file, `error.DroppedLoginsUnreadable` for one this fx can't read, which
-/// is then never written over (R3.5).
+/// is then never written over (RULES H2).
 fn readDropped(alloc: Allocator, dir: *io_mod.VerifiedDir) !dropped_logins.Doc {
     var file = io_mod.openExistingReadOnlyRegularFile(dir.dir, dropped_logins.file_name, .no_follow) catch |err| switch (err) {
         error.FileNotFound => return .{},
@@ -503,7 +495,7 @@ fn readDropped(alloc: Allocator, dir: *io_mod.VerifiedDir) !dropped_logins.Doc {
 /// say why a login went, so a status without them is still true.
 fn readDroppedOrEmpty(alloc: Allocator, dir: *io_mod.VerifiedDir) dropped_logins.Doc {
     return readDropped(alloc, dir) catch |err| {
-        debug_trace.logf("mcp", "MCP dropped logins not read err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "MCP dropped logins not read err={t}", .{err});
         return .{};
     };
 }
@@ -511,20 +503,20 @@ fn readDroppedOrEmpty(alloc: Allocator, dir: *io_mod.VerifiedDir) dropped_logins
 /// Records why the login under `record.key` was dropped. A failure loses only
 /// those words, so it is logged, not returned.
 fn recordDropped(alloc: Allocator, dir: *io_mod.VerifiedDir, record: dropped_logins.Record) void {
-    var doc = readDropped(alloc, dir) catch |err| return debug_trace.logf("mcp", "MCP dropped login not recorded err={s}", .{@errorName(err)});
+    var doc = readDropped(alloc, dir) catch |err| return debug_trace.logf("mcp", "MCP dropped login not recorded err={t}", .{err});
     defer doc.deinit(alloc);
-    doc.put(alloc, record) catch |err| return debug_trace.logf("mcp", "MCP dropped login not recorded err={s}", .{@errorName(err)});
-    writeDropped(alloc, dir, &doc) catch |err| debug_trace.logf("mcp", "MCP dropped login not recorded err={s}", .{@errorName(err)});
+    doc.put(alloc, record) catch |err| return debug_trace.logf("mcp", "MCP dropped login not recorded err={t}", .{err});
+    writeDropped(alloc, dir, &doc) catch |err| debug_trace.logf("mcp", "MCP dropped login not recorded err={t}", .{err});
 }
 
 /// Forgets why the last login under `key` was dropped. A record that stays
 /// after a failure says nothing while a login is saved under its key
 /// (`Snapshot.droppedReason`), so a failure is logged, not returned.
 fn clearDropped(alloc: Allocator, dir: *io_mod.VerifiedDir, key: Key) void {
-    var doc = readDropped(alloc, dir) catch |err| return debug_trace.logf("mcp", "MCP dropped login not cleared err={s}", .{@errorName(err)});
+    var doc = readDropped(alloc, dir) catch |err| return debug_trace.logf("mcp", "MCP dropped login not cleared err={t}", .{err});
     defer doc.deinit(alloc);
     if (!doc.clear(dropped_logins.keyHex(keyDigest(key)))) return;
-    writeDropped(alloc, dir, &doc) catch |err| debug_trace.logf("mcp", "MCP dropped login not cleared err={s}", .{@errorName(err)});
+    writeDropped(alloc, dir, &doc) catch |err| debug_trace.logf("mcp", "MCP dropped login not cleared err={t}", .{err});
 }
 
 /// Replaces the file atomically, private to the user like the store's.
@@ -545,7 +537,7 @@ fn readFile(alloc: Allocator, dir: *io_mod.VerifiedDir, s: Store) !?[]u8 {
     var wiping: secret.Wiping = .init(alloc);
     return store_file.read(wiping.allocator(), dir.dir, file_name, s.place(&place_buffer), .secret, max_store_bytes + 1) catch |err| switch (err) {
         error.DurablePathUnsafe, error.CredentialFileRefused => {
-            debug_trace.logf("mcp", "MCP credential store refused, left as it is err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp", "MCP credential store refused, left as it is err={t}", .{err});
             return error.CredentialStoreUnreadable;
         },
         else => return err,
@@ -557,8 +549,6 @@ const Entry = struct {
     url: []u8,
     /// The workspace a `.mcp.json` server's credential belongs to; null for others.
     workspace: ?[]u8 = null,
-    /// The mod a `.mod` server's credential belongs to; null for others.
-    mod_name: ?[]u8 = null,
     credential: []u8,
 
     /// Copies of `key` and `credential`, owned by `alloc`.
@@ -569,16 +559,13 @@ const Entry = struct {
         errdefer alloc.free(url);
         const workspace = if (key.workspace) |w| try alloc.dupe(u8, w) else null;
         errdefer if (workspace) |w| alloc.free(w);
-        const mod_name = if (key.mod_name) |m| try alloc.dupe(u8, m) else null;
-        errdefer if (mod_name) |m| alloc.free(m);
-        return .{ .name = name, .url = url, .workspace = workspace, .mod_name = mod_name, .credential = try alloc.dupe(u8, credential) };
+        return .{ .name = name, .url = url, .workspace = workspace, .credential = try alloc.dupe(u8, credential) };
     }
 
     fn deinit(e: *Entry, alloc: Allocator) void {
         alloc.free(e.name);
         alloc.free(e.url);
         if (e.workspace) |w| alloc.free(w);
-        if (e.mod_name) |m| alloc.free(m);
         secret.zeroAndFree(alloc, e.credential);
     }
 };
@@ -624,9 +611,11 @@ const Doc = struct {
 
     fn parse(alloc: Allocator, bytes: []const u8) !Doc {
         // An older fx's `imported_v1` flag is ignored. The name, address,
-        // mod and credential read only from JSON strings, as fx writes them.
+        // and credential read only from JSON strings, as fx writes them.
         // The workspace is a folder's path, which need not be UTF-8 and then
-        // is saved as an array of numbers, so it reads from either.
+        // is saved as an array of numbers, so it reads from either. Orphaned
+        // `mod_name` entries written by earlier dev builds are dropped rather
+        // than loaded as profile credentials (RULES.md S3).
         const Saved = struct {
             version: u32,
             servers: []const struct { name: json_decode.Text, url: json_decode.Text, workspace: ?[]const u8 = null, mod_name: ?json_decode.Text = null, credential: json_decode.Text },
@@ -642,8 +631,11 @@ const Doc = struct {
         errdefer doc.deinit(alloc);
         try doc.entries.ensureTotalCapacity(alloc, saved.servers.len);
         for (saved.servers) |entry| {
-            const mod_name = if (entry.mod_name) |name| name.text else null;
-            doc.entries.appendAssumeCapacity(try Entry.of(alloc, .{ .name = entry.name.text, .url = entry.url.text, .workspace = entry.workspace, .mod_name = mod_name }, entry.credential.text));
+            if (entry.mod_name != null) {
+                std.crypto.secureZero(u8, @constCast(entry.credential.text));
+                continue;
+            }
+            doc.entries.appendAssumeCapacity(try Entry.of(alloc, .{ .name = entry.name.text, .url = entry.url.text, .workspace = entry.workspace }, entry.credential.text));
             std.crypto.secureZero(u8, @constCast(entry.credential.text));
         }
         return doc;
@@ -776,7 +768,7 @@ fn writeV1(home: []const u8) !void {
         \\"token_endpoint_auth_method":"none","authorization_endpoint":"https://linear.app/oauth/authorize",
         \\"token_endpoint":"https://linear.app/oauth/token","revocation_endpoint":null,"expires_at_ms":null
     ;
-    try io_mod.durableReplaceVerified(testing.allocator, &dir, profile_paths.mcp_credentials_file_name, "{\"version\":1,\"credentials\":[" ++
+    try io_mod.durableReplaceVerified(testing.allocator, &dir, "credentials.json", "{\"version\":1,\"credentials\":[" ++
         "{\"server_identity\":\"linear\",\"token_type\":\"Bearer\"," ++ entry ++ "}," ++
         "{\"server_identity\":\"bound\",\"token_type\":\"DPoP\"," ++ entry ++ "}]}");
 }
@@ -888,14 +880,12 @@ fn fuzzStoreDocument(_: void, smith: *std.testing.Smith) !void {
         try testing.expectEqualStrings(a.credential, b.credential);
         try testing.expectEqualStrings(a.workspace orelse "", b.workspace orelse "");
         try testing.expectEqual(a.workspace == null, b.workspace == null);
-        try testing.expectEqualStrings(a.mod_name orelse "", b.mod_name orelse "");
-        try testing.expectEqual(a.mod_name == null, b.mod_name == null);
     }
 }
 
-test "a saved server's name, address, mod and credential read only from JSON strings, and its workspace from either" {
+test "a saved server's name, address and credential read only from JSON strings, and its workspace from either" {
     const alloc = testing.allocator;
-    const saved = "{\"version\":2,\"servers\":[{\"name\":\"github\",\"url\":\"https://mcp.example.com/mcp\",\"workspace\":\"/w\",\"mod_name\":\"alpha\",\"credential\":\"{}\"}]}";
+    const saved = "{\"version\":2,\"servers\":[{\"name\":\"github\",\"url\":\"https://mcp.example.com/mcp\",\"workspace\":\"/w\",\"credential\":\"{}\"}]}";
     // `parse` wipes the credential in the bytes it reads, so each parse gets
     // its own copy.
     const whole = try alloc.dupe(u8, saved);
@@ -906,7 +896,6 @@ test "a saved server's name, address, mod and credential read only from JSON str
     for ([_][2][]const u8{
         .{ "\"github\"", "[103,105,116,104,117,98]" },
         .{ "\"https://mcp.example.com/mcp\"", "[104,116,116,112,115]" },
-        .{ "\"alpha\"", "[97,108,112,104,97]" },
         .{ "\"{}\"", "[123,125]" },
     }) |swap| {
         const bytes = try std.mem.replaceOwned(u8, alloc, saved, swap[0], swap[1]);
@@ -941,7 +930,7 @@ test "a store document that parses always saves back readable" {
             // workspace path that is not UTF-8, which it does.
             "{\"version\":2,\"servers\":[{\"name\":[103],\"url\":\"u\",\"credential\":\"{}\"}]}",
             "{\"version\":2,\"servers\":[{\"name\":\"g\",\"url\":\"u\",\"workspace\":[47,255],\"credential\":\"{}\"}]}",
-            // A mod server's login.
+            // An orphaned mod-scoped login from an earlier dev build, ignored on read.
             "{\"version\":2,\"servers\":[{\"name\":\"fs\",\"url\":\"https://a.example/mcp\",\"mod_name\":\"alpha\",\"credential\":\"{}\"}]}",
             "not json",
         }) ++ @import("fuzz_corpus").mcp_credential_store.*),
@@ -1391,7 +1380,7 @@ test "a refused login removes only its own: one another fx saved since stays" {
     try testing.expectEqual(@as(?[]u8, null), try store.get(testing.allocator, .{ .name = "linear", .url = url }));
 }
 
-test "mod credentials stay separate per mod_name, and old entries without mod_name read as non-mod" {
+test "legacy saved entries with mod_name are ignored rather than loaded as profile credentials" {
     var tmp = testing.tmpDir(.{});
     defer tmp.cleanup();
     const home = try testHome(&tmp);
@@ -1399,35 +1388,20 @@ test "mod credentials stay separate per mod_name, and old entries without mod_na
     const store: Store = .{ .home = home, .backend = .file };
     const url = "https://mcp.linear.app/mcp";
 
-    // Seed an older v2 entry without `mod_name`.
     const dir_rel = ".fx/" ++ profile_paths.mcp_credentials_dir_name;
     try tmp.dir.createDirPath(testing.io, dir_rel);
     try tmp.dir.writeFile(testing.io, .{
         .sub_path = dir_rel ++ "/" ++ file_name,
-        .data = "{\"version\":2,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"credential\":\"{\\\"access\\\":\\\"profile\\\"}\"}]}",
+        .data = "{\"version\":2,\"servers\":[{\"name\":\"linear\",\"url\":\"https://mcp.linear.app/mcp\",\"mod_name\":\"alpha\",\"credential\":\"{\\\"access\\\":\\\"mod\\\"}\"}]}",
         .flags = .{ .permissions = .fromMode(0o600) },
     });
 
     const profile_key: Key = .{ .name = "linear", .url = url };
-    const alpha_key: Key = .{ .name = "linear", .url = url, .mod_name = "alpha" };
-    const beta_key: Key = .{ .name = "linear", .url = url, .mod_name = "beta" };
-
-    // Older entry matches only non-mod key.
-    const old_got = (try store.get(testing.allocator, profile_key)).?;
-    defer secret.zeroAndFree(testing.allocator, old_got);
-    try testing.expectEqualStrings("{\"access\":\"profile\"}", old_got);
-    try testing.expectEqual(@as(?[]u8, null), try store.get(testing.allocator, alpha_key));
-
-    // Separate mod logins coexist on the same server name and URL.
-    try store.put(testing.allocator, alpha_key, "{\"access\":\"a\"}");
-    try store.put(testing.allocator, beta_key, "{\"access\":\"b\"}");
-    var snap = try store.snapshot(testing.allocator);
-    defer snap.deinit(testing.allocator);
-    try testing.expectEqualStrings("{\"access\":\"profile\"}", snap.get(profile_key).?);
-    try testing.expectEqualStrings("{\"access\":\"a\"}", snap.get(alpha_key).?);
-    try testing.expectEqualStrings("{\"access\":\"b\"}", snap.get(beta_key).?);
-    try testing.expect(!std.mem.eql(u8, &refreshLockName(profile_key), &refreshLockName(alpha_key)));
-    try testing.expect(!std.mem.eql(u8, &refreshLockName(alpha_key), &refreshLockName(beta_key)));
+    try testing.expectEqual(@as(?[]u8, null), try store.get(testing.allocator, profile_key));
+    try store.put(testing.allocator, profile_key, "{\"access\":\"profile\"}");
+    const got = (try store.get(testing.allocator, profile_key)).?;
+    defer secret.zeroAndFree(testing.allocator, got);
+    try testing.expectEqualStrings("{\"access\":\"profile\"}", got);
 }
 
 test "a saved MCP sign-ins file open to others or with another hard link is refused, names the fix, and is never written over" {
@@ -1466,7 +1440,7 @@ test "a saved MCP sign-ins file open to others or with another hard link is refu
     try testing.expectEqualStrings(saved, again);
 }
 
-// --- Wiped store reads, writes and parses (R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased) ---
+// --- Wiped store reads, writes and parses (RULES S3, `tests/tla/secret/SecretWipe.tla` NoSecretReleased) ---
 // A `ReleaseScan` tells a wipe from a free only in ReleaseFast and ReleaseSmall, where a free
 // does not overwrite the block.
 

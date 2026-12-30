@@ -24,7 +24,7 @@
 \*                   unless a sign-out forgot it
 \*
 \* Planted mutants (check.sh): Unlocked writes without the lock, as fx did
-\* before (FXC-3086). Mode = "overwrite_unread" writes over a file the fx
+\* before the lock. Mode = "overwrite_unread" writes over a file the fx
 \* cannot read as if it were empty, as fx did before the store's rule.
 EXTENDS Naturals, FiniteSets
 

@@ -231,7 +231,7 @@ fn plainFits(server: []const u8, tool: []const u8, base: []const u8) bool {
 /// Whether the plain aliases of two servers' tools could be the same name:
 /// the servers spell the same segment, or one's segment and `_` start the
 /// other's, as `a` and `a_b` do (`mcp_a_b_c` is `a`'s `b_c` and `a_b`'s `c`).
-pub fn serversOverlap(left: []const u8, right: []const u8) bool {
+fn serversOverlap(left: []const u8, right: []const u8) bool {
     const a = if (left.len == 0) "server" else left;
     const b = if (right.len == 0) "server" else right;
     const short, const long = if (a.len <= b.len) .{ a, b } else .{ b, a };
@@ -255,17 +255,6 @@ fn hashedAlias(alloc: Allocator, base: []const u8, identity: []const u8) Allocat
     const hex = std.fmt.bytesToHex(digest[0 .. hash_hex_digits / 2].*, .lower);
     const start = base[0..@min(base.len, hashed_start_bytes)];
     return std.mem.concat(alloc, u8, &.{ start, "_", &hex });
-}
-
-/// The hashed alias of `tool` on `server`, as `Registry.name` gives it to a
-/// tool that may not keep its plain name, without giving it out. Owned by
-/// `alloc`.
-pub fn hashedAliasOf(alloc: Allocator, server: []const u8, tool: []const u8) Allocator.Error![]u8 {
-    const identity = try fmt_rt.allocPrint(alloc, "{d}:{s}{s}", .{ server.len, server, tool });
-    defer alloc.free(identity);
-    const base = buildBaseToolName(alloc, server, tool) catch return error.OutOfMemory;
-    defer alloc.free(base);
-    return hashedAlias(alloc, base, identity);
 }
 
 /// Whether `alias` has the shape of a hashed alias: `mcp_`, a start, `_`, and
@@ -302,10 +291,6 @@ pub fn matchesServer(name: []const u8, server_name: []const u8) bool {
 pub fn permissionNameOf(alloc: Allocator, server: []const u8, tool: []const u8) Allocator.Error![]u8 {
     return buildBaseToolName(alloc, server, tool) catch error.OutOfMemory;
 }
-
-/// The plain alias `tool` on `server` keeps when `Registry` lets it:
-/// `permissionNameOf`.
-pub const plainAliasOf = permissionNameOf;
 
 /// Whether a rule that names `name` names an MCP tool the way only an older
 /// fx did (`hasOlderFxAliasShape`). An allow of it may cover no tool now: an
@@ -402,7 +387,7 @@ test "an exact allow is known to name no tool's alias from the trusted servers a
 /// a name cut short was, or one that ends in `_` and a number from 2, as a
 /// name taken by another tool was. A tool whose plain name has that shape
 /// still has it, so a caller says "if".
-pub fn hasOlderFxAliasShape(name: []const u8) bool {
+fn hasOlderFxAliasShape(name: []const u8) bool {
     if (!core_types.isMcpToolName(name) or name.len > max_alias_bytes or isHashedAlias(name)) return false;
     return name.len == max_alias_bytes or olderNumberedStart(name) != null;
 }
@@ -461,8 +446,8 @@ test "a hashed alias whose hex is all digits is no older numbered name, so it fi
     const alloc = std.testing.allocator;
     // Found by a search: this tool's hex has no letter and starts with 1 to 9,
     // as about one tool in 2,000 has, so it reads like `_` and a number.
-    const hashed = try hashedAliasOf(alloc, server, "tool_1054");
-    defer alloc.free(hashed);
+    var buf: [max_alias_bytes]u8 = undefined;
+    const hashed = expectedHashedAlias(&buf, "mcp_" ++ server ++ "_tool_1054", server, "tool_1054");
     try std.testing.expectEqualStrings("mcp_a-server-name-long-enough-that-an-older-fx-_5454970473835212", hashed);
     const sibling = try permissionNameOf(alloc, server, "safe_read");
     defer alloc.free(sibling);

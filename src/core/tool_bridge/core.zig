@@ -64,7 +64,7 @@ pub const SessionId = enum(u32) {
 };
 
 /// The bridge's own owner is in the first chat, as the model's `s1`.
-pub const main_session: SessionId = @fromBackingInt(1);
+const main_session: SessionId = @fromBackingInt(1);
 
 /// A request's id, unique within one process. Ids are never reused, so an
 /// answer that names one can never reach a later request.
@@ -579,7 +579,7 @@ fn letGo(state: *State, out: *Output, index: usize) void {
 
 /// The owner whose token this is. Every registered token is compared in
 /// constant time, so the time taken says nothing about which one matched.
-pub fn ownerOf(state: *const State, token: Token) ?OwnerId {
+fn ownerOf(state: *const State, token: Token) ?OwnerId {
     var found: ?OwnerId = null;
     for (&state.owners) |*slot| {
         const owner = slot.* orelse continue;

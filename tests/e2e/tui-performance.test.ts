@@ -14,10 +14,11 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN } from "../evals/eval-helpers";
+import { FX_BIN, makeSkillFixtureRoot } from "../evals/eval-helpers";
 import { MAX_TAPE_FRAME_BYTES, readTapeFrames, readWholeStdoutFrames, readWholeTape, type TapeFrame } from "./render-lab/tape";
 import { tapeHoldsText, writtenBytes, writtenBytesHolding } from "./tape-writes";
 import { tapeBytes } from "./render-lab/joined-stdout";
+import { parseToolResultJson } from "./tool-result-json";
 import {
   composerContains,
   FAKE_GATEWAY_MODEL,
@@ -48,15 +49,15 @@ const TAPE_FRAME_WAIT_TIMEOUT_MS = 100;
 const SKILLS_QUERY_TAPE_MARKER = "needle-skill-002";
 // The open skills list's header. The slash menu for a typed `/skills` lists
 // the same skill names, so a name alone does not show the list is open.
-const SKILLS_LIST_MARKER = "skills   < All >";
+const SKILLS_LIST_MARKER = "Skills   < All >";
 const CONTROL_U = 0x15;
 
 const LOCAL_MENU_ACTIONS = [
   { name: "helpOpen", command: "/help", marker: "[All]  General" },
   { name: "settingsOpen", command: "/settings", marker: "Settings" },
-  { name: "modelOpen", command: "/model", marker: "models" },
+  { name: "modelOpen", command: "/model", marker: "Models" },
   { name: "resumeOpen", command: "/resume", marker: "Sessions " },
-  { name: "mcpOpen", command: "/mcp", marker: "no MCP servers." },
+  { name: "mcpOpen", command: "/mcp", marker: "No MCP servers." },
   { name: "usageOpen", command: "/usage", marker: "Usage: API key" },
   { name: "statuslineOpen", command: "/statusline", marker: "Status line" },
   { name: "workspaceOpen", command: "/workspace", marker: "Additional directories" },
@@ -96,7 +97,7 @@ type ResourceSnapshot = {
 function findSessionId(value: unknown): string | undefined {
   if (typeof value === "string") {
     try {
-      return findSessionId(JSON.parse(value));
+      return findSessionId(parseToolResultJson(value));
     } catch {
       return undefined;
     }
@@ -136,7 +137,7 @@ function summary(values: readonly number[]) {
 
 function stripTerminalEscapes(text: string): string {
   // CSI and OSC first, then every other ECMA-35 escape, such as ESC 7 or
-  // ESC ( B, so no byte of one is left as text (FXC-4133).
+  // ESC ( B, so no byte of one is left as text.
   return text.replace(/\x1b\[[0-9:;<=>?]*[ -\/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[ -\/]*[0-~]/g, "");
 }
 
@@ -405,7 +406,7 @@ function longTranscript(): string {
 }
 
 function createFixture() {
-  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-performance-")));
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   const skillsRoot = join(workspace, ".agents", "skills");
@@ -488,7 +489,7 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForComposer(TIMEOUT);
       await session.sendText("/skills");
       await session.waitForText("↓ 284 more", TIMEOUT);
-      await closeSurface(session, "skills   < All >");
+      await closeSurface(session, "Skills   < All >");
 
       const newest = writeGenerationSkill(fixture.generationSkillPath, 999);
       sendOverlappingSkillCommands(session, newest);
@@ -537,7 +538,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Submit without an optional home directory.");
       const pane = await active.waitForText("MISSING_HOME_PROMPT_OK", 5_000);
       expect(pane).not.toContain("HomeNotSet");
-      // With no HOME the chat cannot be saved, and fx says so in words (RULES R3.8).
+      // With no HOME the chat cannot be saved, and fx says so in words (RULES D9).
       expect(pane).toContain("Sessions are not saved: HOME is not set");
       expect(noHomeGateway.requestCount()).toBe(1);
       expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
@@ -581,7 +582,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       await active.sendText("/skills");
       await active.waitForText("↓ 284 more", TIMEOUT);
-      await closeSurface(active, "skills   < All >");
+      await closeSurface(active, "Skills   < All >");
 
       writeFileSync(
         join(candidate, "SKILL.md"),
@@ -644,16 +645,16 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForComposer(TIMEOUT);
       active.sendLiteralImmediate("$global");
       await active.waitForText("global-skill", TIMEOUT);
-      await closeSurface(active, "skills   < All >");
+      await closeSurface(active, "Skills   < All >");
 
       sendOverlappingSkillCommands(active, "global-skill");
       await active.waitForText("global-skill", 5_000);
-      await closeSurface(active, "skills   <");
+      await closeSurface(active, "Skills   <");
       // `/skills show` scrolls to its skill; from the top, the more row
       // counts the whole catalog: 5 shown and 285 below.
       await active.sendText("/skills");
       await active.waitForText("↓ 285 more", 5_000);
-      await closeSurface(active, "skills   <");
+      await closeSurface(active, "Skills   <");
 
       await active.sendText("Submit after canonical home refresh.");
       await active.waitForText("SYMLINKED_HOME_PROMPT_OK", TIMEOUT);
@@ -928,7 +929,7 @@ test.skipIf(!ENABLED || !tmuxAvailable())(
           () => session!.waitForText("↓ 139 more", TIMEOUT),
           SKILLS_QUERY_TAPE_MARKER,
         );
-        await closeSurface(session, "skills   < All >");
+        await closeSurface(session, "Skills   < All >");
         if (cycle >= WARMUPS) {
           appendMeasured(samples.dollarOpen, dollarOpen);
           appendMeasured(samples.dollarQuery, dollarQuery);
@@ -1343,9 +1344,8 @@ describe("tape helpers", () => {
     }
   });
 
-  // FXC-4196: two checks that a secret never reached the terminal searched
-  // the tape file, where a frame header sits between two writes, so a secret
-  // that fx wrote in two writes passed them unseen.
+  // In the tape file a frame header sits between two writes, so a check that
+  // searched only the file would miss a secret that fx wrote in two writes.
   test("tapeHoldsText finds a text that two writes split, and one in a frame of another kind", () => {
     const dir = mkdtempSync(join(tmpdir(), "tape-helpers-secret-"));
     try {
@@ -1406,9 +1406,9 @@ describe("tape helpers", () => {
     }
   });
 
-  // fx records a write after the terminal takes it, so a test that read the
-  // tape once right after the screen showed a state could miss the write that
-  // drew it (FXC-4296).
+  // fx records a write after the terminal takes it, so a test that reads the
+  // tape once right after the screen shows a state can miss the write that
+  // drew it.
   test("writtenBytesHolding waits for a write fx records late, and names what never came", async () => {
     const dir = mkdtempSync(join(tmpdir(), "tape-helpers-"));
     const timers: ReturnType<typeof setTimeout>[] = [];

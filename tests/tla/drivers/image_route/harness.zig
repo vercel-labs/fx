@@ -7,6 +7,7 @@
 //!   in:  {"event":"turn_started","view":{"kind":"listed","vision":true,"file_input":false}}
 //!        {"event":"request_ready","req":{"user_images":false,"earlier_images":true,...}}
 //!        {"event":"capabilities_resolved","view":{"kind":"down","vision":false,"file_input":false}}
+//!        {"event":"model_changed","view":{"kind":"listed","vision":false,"file_input":true}}
 //!   out: {"state":{"support":"unknown","resolved":false,"notified":false,"pending":[]},"out":[...]}
 //!
 //! `state` is `image_route.abstract`, and `out` is the effects `step`
@@ -57,6 +58,9 @@ fn event(input: Input) error{ InvalidView, InvalidEvent }!image_route.Event {
     }
     if (std.mem.eql(u8, input.event, "capabilities_resolved")) {
         return .{ .capabilities_resolved = image_route.supportFromCatalog(try catalogView(input.view orelse return error.InvalidEvent)) };
+    }
+    if (std.mem.eql(u8, input.event, "model_changed")) {
+        return .{ .model_changed = image_route.supportFromCatalog(try catalogView(input.view orelse return error.InvalidEvent)) };
     }
     if (std.mem.eql(u8, input.event, "request_ready")) {
         return .{ .request_ready = input.req orelse return error.InvalidEvent };

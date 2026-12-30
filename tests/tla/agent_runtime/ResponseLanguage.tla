@@ -196,7 +196,7 @@ ClearEnglish(p) ==
     /\ p.word
     /\ ~p.bare
 
-\* #809: the expectation follows the request's language. fx never expects a
+\* The expectation follows the request's language. fx never expects a
 \* script for, and so never rejects the reply to, a request written in another
 \* language that shows it, whatever English it quotes.
 RequestedLanguageAccepted ==

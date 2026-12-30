@@ -1,7 +1,7 @@
 #!/bin/sh
 # Model-check the durable libfx protocol models (sdk/durable/) with TLC.
 # Every spec must pass. Resumption-each and Resumption-moved hold resume
-# notice rules that are wrong (#1584 and #1615), and each must break the
+# notice rules that are wrong, and each must break the
 # property named on its line.
 #
 # Every spec is bounded (MaxEvents, MaxCrashes, finite sets), so terminal

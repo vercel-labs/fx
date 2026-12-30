@@ -94,7 +94,7 @@ fn writeQuotedBlockContent(
 }
 
 /// How `writeListLine` draws ordered list numbers.
-pub const OrderedMarkers = enum {
+const OrderedMarkers = enum {
     as_written,
     /// Padded by `orderedMarkerPad`. The caller moves the lines nested in
     /// the item by the same amount.
@@ -164,11 +164,12 @@ pub fn writeDefinitionLine(
     try out.append(alloc, '\n');
 }
 
-pub fn writeTaskListMarker(alloc: Allocator, out: *std.ArrayList(u8), task: bp.ParsedTaskListItem) !void {
+fn writeTaskListMarker(alloc: Allocator, out: *std.ArrayList(u8), task: bp.ParsedTaskListItem) !void {
     if (task.completed) {
-        try out.appendSlice(alloc, ansi.task_completed_open);
+        const task_mark = ansi.taskCompletedMark();
+        try out.appendSlice(alloc, task_mark.open);
         try out.appendSlice(alloc, ansi.task_completed_marker);
-        try out.appendSlice(alloc, ansi.task_completed_close);
+        try out.appendSlice(alloc, task_mark.close);
         if (task.has_separator) try out.append(alloc, ' ');
         return;
     }
@@ -179,30 +180,17 @@ pub fn writeTaskListMarker(alloc: Allocator, out: *std.ArrayList(u8), task: bp.P
     try out.appendSlice(alloc, ansi.dim_close);
 }
 
-/// The rows of a held table that are still open: rows from `first` on render with `mode`.
-pub const OpenRows = struct {
-    first: ?usize = null,
-    mode: inline_render.Mode = .committed,
-};
-
-/// Renders the rows of a held table; `open` marks the rows the stream has not finished.
+/// Renders the rows of a held table.
 pub fn renderTable(
     alloc: Allocator,
     buf: []const u8,
     out: *std.ArrayList(u8),
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
-    open: OpenRows,
 ) !void {
-    var table = try parseTablePayloadWithFootnotes(alloc, buf, footnotes, link_id, open);
+    var table = try parseTablePayloadWithFootnotes(alloc, buf, footnotes, link_id);
     defer table.deinit(alloc);
     try renderTablePayload(alloc, table, out);
-}
-
-fn rowMode(open: OpenRows, line_idx: usize) inline_render.Mode {
-    if (comptime !inline_render.builds_previews) return .committed;
-    const first = open.first orelse return .committed;
-    return if (line_idx >= first) open.mode else .committed;
 }
 
 fn splitCells(line: []const u8, alloc: Allocator, cells: *std.ArrayList([]const u8)) !void {
@@ -358,16 +346,11 @@ fn maxTablePayloadRowLen(rows: []const payload.TableRow) usize {
     return max;
 }
 
-pub fn parseTablePayload(alloc: Allocator, buf: []const u8, link_id: *u32) !payload.TablePayload {
-    return parseTablePayloadWithFootnotes(alloc, buf, null, link_id, .{});
-}
-
 pub fn parseTablePayloadWithFootnotes(
     alloc: Allocator,
     buf: []const u8,
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
-    open: OpenRows,
 ) !payload.TablePayload {
     var rows: std.ArrayList(payload.TableRow) = .empty;
     errdefer {
@@ -398,7 +381,7 @@ pub fn parseTablePayloadWithFootnotes(
         for (raw.items) |raw_cell| {
             var rendered: std.ArrayList(u8) = .empty;
             errdefer rendered.deinit(alloc);
-            try inline_render.writeTableCellInline(alloc, raw_cell, &rendered, line_idx == 0, footnotes, link_id, rowMode(open, line_idx));
+            try inline_render.writeTableCellInline(alloc, raw_cell, &rendered, line_idx == 0, footnotes, link_id, .committed);
             rendered_cells.appendAssumeCapacity(try rendered.toOwnedSlice(alloc));
         }
 
@@ -521,11 +504,11 @@ test "builtin markdown structure keeps its terminal attributes" {
 }
 
 test "a live switch retints a heading or a link drawn with inline styles as a render in the new theme draws it" {
-    // From #5311's deep review (T5a, T5b, T6a, T6b, T7a, in 256 colors): the
-    // retint paired a link's `ESC[24m` and an emphasis's `ESC[23m` with no
-    // open, and sixteen inline code spans in a heading filled its span
-    // stack, so the close of the link's or the heading's new open was never
-    // written, and bold or italic leaked past it into the next paragraph.
+    // In 256 colors too, the retint pairs no link's `ESC[24m` or emphasis's
+    // `ESC[23m` with a missing open, and sixteen inline code spans in a
+    // heading do not fill its span stack, so the close of the link's or the
+    // heading's new open is written, and no bold or italic leaks past it into
+    // the next paragraph.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -556,7 +539,7 @@ test "a live switch retints a heading or a link drawn with inline styles as a re
     var boldlink_italichead = boldlink;
     boldlink_italichead.name = "boldlink-italichead";
     boldlink_italichead.heading_open = italichead.heading_open;
-    // From #6288's deep review: emphasis inside a link label must not change
+    // Emphasis inside a link label must not change
     // the label's escapes with the theme's link style, or a switch leaks styles.
     const styled_labels = "before [**PR** #536](https://example.com) after_bold [*it* rest](https://example.com) after_it";
 
@@ -650,8 +633,8 @@ test "emphasis inside a link label or a heading leaves the theme's bold, italic,
 }
 
 test "a link label or heading keeps the theme's bold or italic after a span closes inside another span" {
-    // From #6323's deep review: a close inside an open span skipped the
-    // link style or heading color, so the theme's bold or italic dropped.
+    // A close inside an open span draws the link style or heading color
+    // again, so the theme's bold or italic stays.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -833,8 +816,7 @@ fn expectSameStylesInEveryThemeWithNotes(
 }
 
 test "a code span or a link inside emphasis in a link label or a heading keeps the emphasis and the base on after it" {
-    // From #6351's deep review (follow-up 3): `DrawnStyles.redrawBase` with
-    // styles drawn on top of the base.
+    // `DrawnStyles.redrawBase` with styles drawn on top of the base.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -847,8 +829,8 @@ test "a code span or a link inside emphasis in a link label or a heading keeps t
 }
 
 test "an unfinished heading closes the emphasis it draws on its base at the end of the line" {
-    // From #6351's deep review (follow-up 3): the `closeAll` at the end of
-    // an open-end heading, whose emphasis has no close yet.
+    // The `closeAll` at the end of an open-end heading, whose emphasis has
+    // no close yet.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -866,8 +848,8 @@ test "an unfinished heading closes the emphasis it draws on its base at the end 
 }
 
 test "a heading or bold text keeps its style after a footnote marker" {
-    // From #6351's deep review (follow-up 4): the marker's dim close also
-    // ended the heading's bold and the bold around it.
+    // The marker's dim close does not end the heading's bold or the bold
+    // around it.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -882,9 +864,9 @@ test "a heading or bold text keeps its style after a footnote marker" {
 }
 
 test "a code span in a link label keeps the emphasis and the heading around the link on after it" {
-    // From #6458's deep review (blocking 1): a code style's bold or italic
-    // close in a label ended the emphasis and the heading's bold or dim
-    // around the link, and the label drew only the link style again.
+    // A code style's bold or italic close in a label does not end the
+    // emphasis or the heading's bold or dim around the link, and the label
+    // draws them again, not only the link style.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -900,9 +882,9 @@ test "a code span in a link label keeps the emphasis and the heading around the 
 }
 
 test "a link in an underlined heading or inside emphasis leaves the heading and the emphasis on after it" {
-    // From #6351's deep review (follow-up 4): the underline drawn again after
-    // a link went on top of the heading color, and a bold or italic link
-    // style's close ended the emphasis around the link.
+    // The underline drawn again after a link does not go on top of the
+    // heading color, and a bold or italic link style's close does not end the
+    // emphasis around the link.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -917,14 +899,12 @@ test "a link in an underlined heading or inside emphasis leaves the heading and 
 }
 
 test "a table header cell stays bold around links and emphasis, and a live switch draws it as the new theme does" {
-    // From #6351's deep review (follow-up 4): the header put a bold open after
-    // every bold close in the cell, also after a close inside a link, so the
-    // bold went on top of the link's underline and color. From #6458's deep
-    // review: a code span in a label ended the header's bold (blocking 1),
-    // the italic around a link stayed open for a live switch (follow-up 2),
-    // and no test drew a footnote marker in a header (follow-up 1). From
-    // #6585's deep review (follow-up 1): an italic or strikethrough that the
-    // span's close did not end stayed open under the bold drawn again.
+    // The header puts no bold open after a close inside a link, so the bold
+    // never goes on top of the link's underline and color. A code span in a
+    // label does not end the header's bold, the italic around a link does not
+    // stay open for a live switch, and a footnote marker in a header draws
+    // too. An italic or strikethrough that the span's close leaves open does
+    // not stay open under the bold drawn again.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -959,9 +939,9 @@ test "a table header cell stays bold around links and emphasis, and a live switc
 }
 
 test "a heading with no heading color closes the emphasis around a span before it draws the level again, so a live switch keeps none open" {
-    // From #6585's deep review (follow-up 1): in a theme with no heading
-    // color, as the builtins, an italic or strikethrough that the span's
-    // close did not end stayed open under the level's bold or dim drawn again.
+    // In a theme with no heading color, as the builtins, an italic or
+    // strikethrough that the span's close leaves open does not stay open
+    // under the level's bold or dim drawn again.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -994,9 +974,8 @@ test "a heading with no heading color closes the emphasis around a span before i
 }
 
 test "emphasis in a link label keeps an italic heading's italic on the label after it" {
-    // From #6585's deep review (follow-up 3): the italic's close in the label
-    // ended the heading color's italic, and the label drew only the link
-    // style again.
+    // The italic's close in the label does not end the heading color's
+    // italic, and the label draws it again, not only the link style.
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
@@ -1015,7 +994,6 @@ fn registerTestNote(ctx: *anyopaque, _: Allocator, _: []const u8) anyerror!usize
 /// Makes `theme` the theme a render draws in, its code style too. Test helper.
 fn activateTestTheme(theme: shared_theme.Theme) void {
     shared_theme.activate(theme);
-    ansi.applyTheme(theme);
 }
 
 /// `table` drawn in `theme`. Test helper.
@@ -1023,7 +1001,7 @@ fn renderTableIn(alloc: Allocator, theme: shared_theme.Theme, table: []const u8,
     activateTestTheme(theme);
     var out: std.ArrayList(u8) = .empty;
     var link_id: u32 = 0;
-    try renderTable(alloc, table, &out, footnotes, &link_id, .{});
+    try renderTable(alloc, table, &out, footnotes, &link_id);
     return out.toOwnedSlice(alloc);
 }
 
@@ -1033,8 +1011,7 @@ fn renderOpenHeadingThenDone(alloc: Allocator, theme: shared_theme.Theme, text: 
     activateTestTheme(theme);
     var out: std.ArrayList(u8) = .empty;
     var link_id: u32 = 0;
-    var fired = false;
-    try writeHeading(alloc, 2, text, &out, null, &link_id, .{ .open_end = &fired });
+    try writeHeading(alloc, 2, text, &out, null, &link_id, .open_end);
     try out.appendSlice(alloc, "\r\nDONE");
     return out.toOwnedSlice(alloc);
 }
@@ -1124,7 +1101,7 @@ test "a table row draws a cell's <br> as a new line of the cell, with its style 
     var link_id: u32 = 1;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
-    try renderTable(alloc, "| a | b |\n|---|--:|\n| x<br>yy | **p<br>q** |\n| `c<br>d` | z |\n", &out, null, &link_id, .{});
+    try renderTable(alloc, "| a | b |\n|---|--:|\n| x<br>yy | **p<br>q** |\n| `c<br>d` | z |\n", &out, null, &link_id);
 
     var plain: std.ArrayList(u8) = .empty;
     defer plain.deinit(alloc);
@@ -1149,8 +1126,6 @@ test "a table row draws a cell's <br> as a new line of the cell, with its style 
     try std.testing.expect(std.mem.endsWith(u8, lines.next().?, ansi.bold_open ++ "q" ++ ansi.bold_close));
 }
 
-// From #6272's security review: each line of a cell wrote again every style
-// before it, so a reply of many spans and breaks drew hundreds of megabytes.
 test "a table cell of many styled spans and line breaks draws in bytes linear in its source" {
     const alloc = std.testing.allocator;
     const spans = 2000;
@@ -1162,13 +1137,13 @@ test "a table cell of many styled spans and line breaks draws in bytes linear in
     var link_id: u32 = 1;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
-    try renderTable(alloc, source.items, &out, null, &link_id, .{});
+    try renderTable(alloc, source.items, &out, null, &link_id);
     try std.testing.expectEqual(@as(usize, spans + 3), std.mem.count(u8, out.items, "\n"));
     try std.testing.expect(out.items.len < 64 * source.items.len);
 }
 
 test "a table payload cell closes the link it opens and drops a lone close and an opener after its text" {
-    // From #5567's review: a caller that builds a table payload itself can
+    // A caller that builds a table payload itself can
     // leave a link open into the padding and the column rule.
     const alloc = std.testing.allocator;
     var header = [_][]u8{ @constCast("H1"), @constCast("H2") };
@@ -1200,13 +1175,13 @@ test "a table payload cell closes the link it opens and drops a lone close and a
 }
 
 test "a table payload's header and aligned body cells keep each link on its own text in the grid" {
-    // From #5677's review: a header cell with an open link, BEL and id=
+    // A header cell with an open link, BEL and id=
     // openers, centered and right-aligned padding, and an opener followed
     // only by a zero-width character. In the grid, `a` and `b` carry their
     // links, and no padding space, `o`, or column rule carries one.
     const alloc = std.testing.allocator;
     // The centered header is two cells wider than its body cell, so that
-    // cell takes a space on each side (FXC-4187).
+    // cell takes a space on each side.
     var header = [_][]u8{ @constCast(link_rows.test_link_a ++ "aaa"), @constCast("oo") };
     var first = [_][]u8{ @constCast("\x1b]8;;https://a.example\x07a"), @constCast("\x1b]8;id=x;https://b.example\x1b\\b") };
     var second = [_][]u8{ @constCast("o"), @constCast(link_rows.test_link_b ++ "\u{200b}") };

@@ -170,7 +170,7 @@ test "question answer codec exposes structural and allocation failures" {
     );
 }
 
-test "FXC-2140: encodeJson allocation sweep returns OutOfMemory without leaks" {
+test "encodeJson allocation sweep returns OutOfMemory without leaks" {
     const entries = [_]types.QuestionBatchEntry{
         .{ .question = "Which depth?", .options = &.{} },
         .{ .question = "Ship \"it\"?", .options = &.{} },

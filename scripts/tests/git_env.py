@@ -2,8 +2,7 @@
 
 A developer's shell, or a git hook, can set variables that point git at
 another repository, such as GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE. A test
-that inherits one writes to that repository instead of its own (the review
-and the gate of #4560).
+that inherits one writes to that repository instead of its own.
 """
 
 from __future__ import annotations

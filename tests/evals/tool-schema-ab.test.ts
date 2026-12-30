@@ -641,7 +641,7 @@ describe("tool call counts of a run", () => {
     expect(calls[1].input).toEqual({ path: "a" });
   });
 
-  // The deep review of #6623, BLOCKING 4 and 5: fx takes a call's tool and
+  // fx takes a call's tool and
   // arguments from its input parts when the tool-call part leaves them out,
   // and joins input parts under a provisional id to the call with the same
   // tool and arguments (`src/gateway/client.zig`).
@@ -663,7 +663,7 @@ describe("tool call counts of a run", () => {
     ]);
   });
 
-  // The deep review of #6736, BLOCKING 2: fx keeps a second call with an id
+  // fx keeps a second call with an id
   // that an earlier call of the same response took, under a new id
   // (`src/gateway/client.zig` SseCallIds).
   test("a second call with the id of a call that ended in the same response counts as a call of its own", () => {
@@ -689,7 +689,7 @@ describe("tool call counts of a run", () => {
   const toolCall = (id: string, name: string, input: string) => ({ role: "assistant", content: [{ type: "tool-call", toolCallId: id, toolName: name, input }] });
   const toolResult = (id: string, type: string, value: string) => ({ role: "tool", content: [{ type: "tool-result", toolCallId: id, output: { type, value } }] });
 
-  // The deep review of #6736, BLOCKING 1: fx gives a call whose id an earlier
+  // fx gives a call whose id an earlier
   // call took a new `fx_call_<n>` id (`src/gateway/tool_call_ids.zig`
   // ReplyIds.assign), so the requests and fx's report name it by that id.
   test("a call fx gave a new id keeps its streamed arguments and its own outcome", () => {
@@ -753,7 +753,6 @@ describe("tool call counts of a run", () => {
     ]);
   });
 
-  // The deep review of #6623, BLOCKING 2.
   test("a call that sends an earlier id again still counts, with the outcome fx reported last", () => {
     const failing = '{"action":"run","command":"exit 3"}';
     const call = { role: "assistant", content: [{ type: "tool-call", toolCallId: "same_id", toolName: "shell", input: failing }] };
@@ -771,7 +770,6 @@ describe("tool call counts of a run", () => {
     expect(calls.map((c) => JSON.parse(c.resultText).try)).toEqual([1, 2, 3]);
   });
 
-  // The deep review of #6623, BLOCKING 3.
   test("a subagent call with the root call's id leaves the root call's streamed arguments alone", () => {
     const delegate = '{"agent":"reader","message":"read notes"}';
     const requests = [
@@ -788,7 +786,7 @@ describe("tool call counts of a run", () => {
     expect(modelInput(calls[0])).toEqual(JSON.parse(delegate));
   });
 
-  // The deep review of #6623, BLOCKING 1: fx shows a call's arguments and
+  // fx shows a call's arguments and
   // result masked and cut, a toolbox run as the tool it ran, and arguments it
   // could not read as null (`src/core/cli/ask_tool_call_json.zig`).
   test("a call that ended the turn keeps the model's arguments, and a shell command fx reports a result for counts as started", () => {
@@ -856,9 +854,9 @@ describe("tool call counts of a run", () => {
     }
   }, 120_000);
 
-  // The deep review of #6623, BLOCKING 1, 2, and 4, through the real fx: a
-  // call whose tool-call part leaves out its tool and arguments, then three
-  // failing commands that name a secret word and send the same id each time.
+  // Through the real fx: a call whose tool-call part leaves out its tool
+  // and arguments, then three failing commands that name a secret word and
+  // send the same id each time.
   test("runOne counts a reused id's last call as an exited command, not a repair, and sees a repair of input-part arguments", async () => {
     const failing = '{"action":"run","command":"echo token=abc && exit 3"}';
     const upstream = startFakeGateway([
@@ -923,7 +921,6 @@ describe("tool call counts of a run", () => {
     }
   };
 
-  // The deep review of #6736, BLOCKING 2, through the real fx.
   test("runOne gives each of two calls with one id in one response its own arguments", async () => {
     const result = await runWithResponses("count-duplicate-id", [
       fakeGatewaySse([
@@ -942,7 +939,6 @@ describe("tool call counts of a run", () => {
     expect(result.repairedCalls).toBe(0);
   }, 120_000);
 
-  // The deep review of #6736, BLOCKING 1, through the real fx.
   test("runOne counts each failing command whose reused id fx replaced", async () => {
     const failing = '{"action":"run","command":"exit 3"}';
     const result = await runWithResponses("count-renamed-id", [
@@ -959,7 +955,7 @@ describe("tool call counts of a run", () => {
     expect([result.allErrors, result.exitedCalls, result.targetErrors]).toEqual([3, 3, 3]);
   }, 120_000);
 
-  // The deep review of #6736, BLOCKING 1: fx runs no call of a response that
+  // fx runs no call of a response that
   // ends for a reason it does not know, and ends the turn.
   test("runOne leaves a call that ended the turn unanswered when fx never ran it, even with the id of a call that ran", async () => {
     const result = await runWithResponses("count-unrun-final-call", [
@@ -978,7 +974,6 @@ describe("tool call counts of a run", () => {
     expect(result.allErrors).toBe(0);
   }, 120_000);
 
-  // The deep review of #6623, FOLLOW-UP 2.
   test("a summary adds up repaired calls, with none for a run stored before they were counted, and the table shows them", () => {
     const run = (arm: string, repairedCalls?: number) =>
       ({ arm, pass: true, targetCalls: 1, targetErrors: 0, allErrors: 0, rejectedCalls: 0, exitedCalls: 0, repairedCalls, offSchemaFields: [], inputTokens: 10, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 1, agentRequests: 1, toolsBytes: 100 }) as unknown as RunResult;
@@ -993,10 +988,9 @@ describe("tool call counts of a run", () => {
 });
 
 describe("killPort", () => {
-  // The deep review of #5042, FOLLOW-UP 1: the lsof that a task's cleanup
-  // ran through `sh -c` had no deadline, and a failed lsof read as no
-  // process. Each case runs killPort in its own Bun with a fake lsof first
-  // on PATH, since a child that Bun starts without an env does not see a
+  // The lsof that a task's cleanup runs through `sh -c` has a deadline, and a
+  // failed lsof never reads as no process. Each case runs killPort in its
+  // own Bun with a fake lsof first on PATH, since a child that Bun starts without an env does not see a
   // change to process.env.
   test("ends what lsof names, reads lsof's exit 1 as nothing, and fails on a run that says nothing", async () => {
     const dir = mkdtempSync(join(tmpdir(), "fx-kill-port-"));

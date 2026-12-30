@@ -2,10 +2,12 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -14,7 +16,9 @@ import { join } from "node:path";
 import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
+  FX_BIN,
   HAS_API_KEY,
+  makeSkillFixtureRoot,
   REPO_ROOT,
 } from "../evals/eval-helpers";
 import { waitForCondition } from "./fixtures/shared-helpers";
@@ -24,13 +28,18 @@ import {
   composerContains,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayTitleDefault,
   fakeGatewayToolCall,
   type FakeGatewayResponse,
   hasEmptyComposer,
   heldFakeGatewayFinalText,
   isComposerLine,
+  shellQuote,
   startDynamicFakeGateway,
   startFakeGateway,
+  startUpgradeServer,
+  TITLE_GENERATION_MARKER,
+  nonRepeatingText,
   TmuxSession,
   tmuxAvailable,
 } from "./tmux-helpers";
@@ -61,7 +70,7 @@ describe.skipIf(!tmuxAvailable())("tui: skills command recovery", () => {
   test(
     "invalid /skills create name reports an inline error and preserves the session",
     async () => {
-      const root = mkdtempSync(join(tmpdir(), "fx-invalid-skill-name-"));
+      const root = makeSkillFixtureRoot();
       const home = join(root, "home");
       const stderrPath = join(root, "stderr.log");
       mkdirSync(home);
@@ -116,7 +125,7 @@ describe.skipIf(!tmuxAvailable())("tui: skills command recovery", () => {
         const fx = session.processPid();
 
         // TmuxSession runs fx with the strict input loop guard, so a clone the
-        // input loop waits for ends fx (RULES.md R2.1).
+        // input loop waits for ends fx (RULES.md H3).
         await session.sendText(`/skills install ${fixture.heldUrl}`);
         await session.waitForText(`Installing from ${fixture.heldUrl}...`, 5_000);
         await session.waitForPane(() => fixture.heldRequests() > 0 && cloneProcesses(fixture.heldUrl).length > 0, 10_000);
@@ -171,7 +180,7 @@ describe.skipIf(!tmuxAvailable())("tui: skills command recovery", () => {
         const heldClone = cloneProcesses(fixture.heldUrl);
 
         // The exit stops the clone through the process door and does not wait
-        // for its time limit (RULES.md R2.5).
+        // for its time limit (RULES.md P2).
         const quitAt = Date.now();
         await session.sendText("/quit");
         expect(await waitForCondition(() => !processRuns(fx), TIMEOUT)).toBe(true);
@@ -179,6 +188,53 @@ describe.skipIf(!tmuxAvailable())("tui: skills command recovery", () => {
         expect(await waitForCondition(() => heldClone.every((pid) => !processRuns(pid)), 5_000)).toBe(true);
         expect(await session.waitForSessionEnd()).toBe(true);
         expect(existsSync(join(fixture.home, ".fx", "skills", "pack"))).toBe(false);
+        expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        fixture.stop();
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "/skills install prefers the HTTP repository over a matching folder name in the working directory",
+    async () => {
+      const fixture = createLocalGitFixture("fx-skills-install-http-folder-");
+      const tracePath = join(fixture.root, "trace.log");
+      try {
+        const parsed = new URL(fixture.url);
+        const matchingDir = join(fixture.root, "http:", parsed.host, "pack.git");
+        mkdirSync(matchingDir, { recursive: true });
+        writeFileSync(
+          join(matchingDir, "SKILL.md"),
+          "---\nname: local-folder-skill\ndescription: Local folder in the working directory\n---\n\nlocal\n",
+        );
+
+        session = await TmuxSession.create({
+          cwd: fixture.root,
+          stderrPath: fixture.stderrPath,
+          env: {
+            HOME: fixture.home,
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TRACE_LOG: tracePath,
+          },
+          width: 140,
+          height: 30,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText(`/skills install ${fixture.url}`);
+        await session.waitForText("Installed:", 15_000);
+        const pane = await session.capturePane();
+        expect({ ok: pane.includes("Installed: e2e-clone-skill"), tracePath }).toEqual({ ok: true, tracePath });
+        const installedPath = join(fixture.home, ".fx", "skills", "pack", "SKILL.md");
+        expect(existsSync(installedPath)).toBe(true);
+        const installed = readFileSync(installedPath, "utf8");
+        expect(installed).toContain("name: e2e-clone-skill");
+        expect(installed).not.toContain("local-folder-skill");
         expect(readFileSync(fixture.stderrPath, "utf8")).toBe("");
       } finally {
         if (session) {
@@ -206,8 +262,8 @@ type LocalGitFixture = {
 
 /// A local git server on 127.0.0.1 with one skill repository, so no test
 /// clones from the network.
-function createLocalGitFixture(prefix: string): LocalGitFixture {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+function createLocalGitFixture(_prefix: string): LocalGitFixture {
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const work = join(root, "work");
   const repos = join(root, "repos");
@@ -564,6 +620,42 @@ describe.skipIf(!tmuxAvailable())("tui: status notes", () => {
   );
 
   test(
+    "/trace shows its result in the status line while an update waits, and the update notice returns after it goes",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tui-trace-update-")));
+      const home = join(root, "home");
+      const workspace = join(root, "workspace");
+      mkdirSync(home); mkdirSync(workspace);
+      const installedFx = join(root, "fx");
+      copyFileSync(FX_BIN, installedFx); chmodSync(installedFx, 0o755);
+      const gateway = startFakeGateway([fakeGatewayFinalText("Local title")]);
+      const release = startUpgradeServer(root, join(root, "upgrade-argv.log"));
+      try {
+        session = await TmuxSession.create({
+          cmd: shellQuote(installedFx), cwd: workspace, width: 200, height: 24,
+          env: {
+            HOME: home, AI_GATEWAY_API_KEY: "fake-tui-trace-update-key", VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl, FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_AUTO_UPGRADE: "1", FX_TEST_UPGRADE_BASE_URL: release.baseUrl, FX_TEST_UPGRADE_IDLE_QUIET_MS: "3600000",
+            FX_SOUND: "0", NO_COLOR: "1", TMPDIR: root,
+          },
+        });
+        await session.waitForComposer(TIMEOUT);
+        await session.waitForText("Update ready: ctrl+g to reload", LONG_TIMEOUT);
+        await session.sendText("/trace");
+        await session.waitForPane((pane) => traceEndNoticeCount(statusLine(pane)) > 0, 15_000);
+        await session.waitForPane((pane) => traceEndNoticeCount(statusLine(pane)) === 0 && statusLine(pane).includes("Update ready: ctrl+g to reload"), 15_000);
+      } finally {
+        release.stop(); gateway.stop();
+        if (session) await session.kill();
+        session = null;
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    LONG_TIMEOUT * 2,
+  );
+
+  test(
     "a trace during a streamed reply and /stats after it count the reply's pieces and the footer lines the screen wrote",
     async () => {
       const home = createIsolatedTestHome();
@@ -610,6 +702,184 @@ describe.skipIf(!tmuxAvailable())("tui: status notes", () => {
         expect(stats).not.toBeNull();
         expect(Number(stats![1])).toBeGreaterThanOrEqual(state.metrics.footer_updates);
         expect(Number(stats![2])).toBeGreaterThan(state.metrics.stream_chunks);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+});
+
+describe.skipIf(!tmuxAvailable())("tui: trace stop keys", () => {
+  test(
+    "a trace names the key that stopped each turn and the turn it stopped, and a trace before any says none did",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      // Each turn's request stays open with no bytes until fx cancels it.
+      let requests = 0;
+      let cancelled = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
+        requests += 1;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              cancelled += 1;
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      });
+      try {
+        session = await TmuxSession.create({
+          env: {
+            HOME: home,
+            TMPDIR: tmpDir,
+            AI_GATEWAY_API_KEY: "stop-key-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          width: 100,
+          height: 24,
+        });
+        await session.waitForComposer(10_000);
+        const before = await runTrace(session, tmpDir, 15_000);
+        expect(before.one("key_stops").retained).toBe(0);
+        expect(before.all("key_stop")).toHaveLength(0);
+
+        // Esc arms, and a second Esc stops the first turn.
+        await session.sendText("First request.");
+        expect(await waitForCondition(() => requests >= 1, 10_000)).toBe(true);
+        await session.sendKeys("Escape");
+        await session.waitForText("esc again to interrupt", 5_000);
+        await session.sendKeys("Escape");
+        expect(await waitForCondition(() => cancelled >= 1, 10_000)).toBe(true);
+        await session.waitForComposer(10_000);
+
+        // One Ctrl+C stops the second.
+        await session.sendText("Second request.");
+        expect(await waitForCondition(() => requests >= 2, 10_000)).toBe(true);
+        await session.sendKeys("C-c");
+        expect(await waitForCondition(() => cancelled >= 2, 10_000)).toBe(true);
+        await session.waitForComposer(10_000);
+
+        const after = await runTrace(session, tmpDir, 15_000);
+        expect(after.one("key_stops").retained).toBe(2);
+        const stops = after.all("key_stop");
+        expect(stops.map((stop) => [stop.key, stop.stopped, stop.source])).toEqual([
+          ["esc_esc", "turn", "parent"],
+          ["ctrl_c", "turn", "parent"],
+        ]);
+        expect(Number(stops[0]!.esc_gap_ms)).toBeGreaterThanOrEqual(0);
+        expect(Number(stops[0]!.esc_gap_ms)).toBeLessThanOrEqual(1_000);
+        expect(stops[1]!.esc_gap_ms).toBeUndefined();
+        // Each names the turn whose request it cancelled.
+        const cancelledTurns = after.all("network_call").filter((call) => call.error === "Cancelled").map((call) => call.turn_id);
+        expect(cancelledTurns).toHaveLength(2);
+        expect(stops.map((stop) => stop.turn_id)).toEqual(cancelledTurns);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    LONG_TIMEOUT,
+  );
+
+  test(
+    "Esc Esc on a subagent's screen stops only its turn, and the trace names that subagent",
+    async () => {
+      const home = createIsolatedTestHome();
+      const tmpDir = join(home, "tmp");
+      mkdirSync(tmpDir);
+      const mainPrompt = "STOP_KEY_MAIN start a helper.";
+      const childTask = "STOP_KEY_CHILD_TASK";
+      const spawnId = "stop_key_spawn";
+      const opened = { main: 0, child: 0 };
+      const cancelled = { main: 0, child: 0 };
+      const held = (agent: "main" | "child") => {
+        opened[agent] += 1;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            cancel() {
+              cancelled[agent] += 1;
+            },
+          }),
+          { headers: { "content-type": "text/event-stream" } },
+        );
+      };
+      // A child's own user messages hold its task and never the main prompt.
+      const isChild = (body: string) => {
+        const users = (JSON.parse(body).prompt ?? [])
+          .filter((message: { role?: string }) => message.role === "user")
+          .map((message: unknown) => JSON.stringify(message));
+        return users.some((text: string) => text.includes(childTask)) && !users.some((text: string) => text.includes("STOP_KEY_MAIN"));
+      };
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayTitleDefault();
+        if (isChild(body)) return held("child");
+        if (!body.includes(spawnId)) {
+          return fakeGatewayToolCall(spawnId, "subagent", { request: { action: "message", agent: "helper", message: childTask } });
+        }
+        return held("main");
+      });
+      try {
+        session = await TmuxSession.create({
+          env: {
+            HOME: home,
+            TMPDIR: tmpDir,
+            AI_GATEWAY_API_KEY: "stop-key-child-fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+          },
+          width: 100,
+          height: 30,
+        });
+        await session.waitForComposer(10_000);
+        await session.sendText(mainPrompt);
+        expect(await waitForCondition(() => opened.main >= 1 && opened.child >= 1, 15_000)).toBe(true);
+
+        // Ctrl+X, Down, and Enter show the subagent; Esc Esc there stops its turn.
+        await session.sendKeys("C-x");
+        await session.waitForText("enter switch", 5_000);
+        await session.sendKeys("Down");
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => !pane.includes("enter switch"), 5_000);
+        await session.sendKeys("Escape");
+        await session.waitForText("esc again to interrupt", 5_000);
+        await session.sendKeys("Escape");
+        expect(await waitForCondition(() => cancelled.child >= 1, 10_000)).toBe(true);
+
+        // Back on the main screen, the main turn still waits on its request.
+        await session.sendKeys("C-x");
+        await session.waitForText("enter switch", 5_000);
+        await session.sendKeys("Up");
+        await session.sendKeys("Enter");
+        await session.waitForPane((pane) => !pane.includes("enter switch"), 5_000);
+        const report = await runTrace(session, tmpDir, 15_000);
+        expect(cancelled.main).toBe(0);
+
+        expect(report.one("key_stops").retained).toBe(1);
+        const stop = report.one("key_stop");
+        expect([stop.key, stop.stopped, stop.source]).toEqual(["esc_esc", "turn", "subagent"]);
+        const childCall = report.all("network_call").find((call) => call.error === "Cancelled");
+        expect(childCall?.source).toBe("subagent");
+        expect(stop.subagent_id).toBe(childCall!.subagent_id);
+        expect(stop.turn_id).toBe(childCall!.turn_id);
       } finally {
         if (session) {
           await session.kill();
@@ -891,7 +1161,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         }
 
         await session.sendLiteral("/copy code_extinctzzzz");
-        await session.waitForText("no matching copy targets", 5_000);
+        await session.waitForText("No matching copy targets", 5_000);
         await session.sendKeys("Escape");
         expect(session.isAlive()).toBe(true);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -1375,7 +1645,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         await session.sendKeys("Tab");
         await session.waitForText("/copy code_same_2", 5_000);
         release();
-        const stale = "copy targets changed or unavailable; edit to refresh";
+        const stale = "Copy targets changed or unavailable; edit to refresh";
         await session.waitForText(stale, 10_000);
         await session.sendKeys("Escape");
         await session.waitForPane((pane) => !pane.includes(stale), 5_000);
@@ -1653,7 +1923,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
       );
       chmodSync(clipboardPath, 0o755);
 
-      const reply = `${"copy stall line\n".repeat(COPY_STALL_REPLY_BYTES / 16)}${COPY_STALL_END}`;
+      const reply = `${nonRepeatingText(COPY_STALL_REPLY_BYTES, 0, "copy stall line\n")}${COPY_STALL_END}`;
       const replyBytes = Buffer.byteLength(reply);
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
       try {
@@ -1710,7 +1980,7 @@ describe.skipIf(!tmuxAvailable() || CLIPBOARD_PROGRAM === null)("tui: clipboard 
         expect(Number(failure[2])).toBe(replyBytes);
         expect(Number(failure[1])).toBeLessThan(replyBytes);
 
-        // The notice follows the failure by about 2 s (FXC-2215), so it waits on its own timeout.
+        // The notice follows the failure by about 2 s, so it waits on its own timeout.
         await session.waitForText("Failed to copy to clipboard.", 15_000);
         const helperPid = Number(readFileSync(helperPidPath, "utf8").trim());
         expect(processIsGone(helperPid)).toBe(true);
@@ -1752,9 +2022,20 @@ function writeClipboardStub(binDir: string, stubDir: string): void {
       "  if [ \"$i\" -gt 600 ]; then echo \"gave-up $$\" >> \"$dir/log\"; exit 1; fi",
       "  sleep 0.05",
       "done",
-      "out=$(printf '%s\\n' \"$2\" | sed -n 's/^set outFile to POSIX file \"\\(.*\\)\"$/\\1/p')",
-      "if [ \"$(cat \"$dir/result\" 2>/dev/null)\" = image ] && [ -n \"$out\" ]; then",
+      "out=''",
+      "if [ \"$1\" = '-l' ] && [ \"$2\" = 'JavaScript' ] && [ \"$3\" = '-e' ] && [ \"$5\" = '--' ]; then out=\"$6\"; fi",
+      "kind=\"$(cat \"$dir/result\" 2>/dev/null)\"",
+      "if [ \"$kind\" = image ] && [ -n \"$out\" ]; then",
       `  cp '${CLIPBOARD_PNG}' "$out"`,
+      "  echo \"exit 0 $$\" >> \"$dir/log\"",
+      "  exit 0",
+      "fi",
+      "if [ \"$kind\" = too_large ] && [ -n \"$out\" ]; then",
+      "  echo \"exit 65 $$\" >> \"$dir/log\"",
+      "  exit 65",
+      "fi",
+      "if [ \"$kind\" = payload ] && [ -n \"$out\" ] && [ -f \"$dir/payload\" ]; then",
+      "  cp \"$dir/payload\" \"$out\"",
       "  echo \"exit 0 $$\" >> \"$dir/log\"",
       "  exit 0",
       "fi",
@@ -1767,7 +2048,10 @@ function writeClipboardStub(binDir: string, stubDir: string): void {
   // Ctrl+V pastes the clipboard text when the read finds no image; this keeps
   // that read off the developer's clipboard too.
   const pbpaste = join(binDir, "pbpaste");
-  writeFileSync(pbpaste, "#!/bin/sh\nexit 0\n");
+  writeFileSync(
+    pbpaste,
+    `#!/bin/sh\necho "pbpaste $$" >> '${stubDir}/log'\nexit 0\n`,
+  );
   chmodSync(pbpaste, 0o755);
 }
 
@@ -1802,7 +2086,11 @@ function processAlive(pid: number): boolean {
   }
 }
 
-async function launchClipboardSession(workDir: string, gateway: ReturnType<typeof startDynamicFakeGateway>) {
+async function launchClipboardSession(
+  workDir: string,
+  gateway: ReturnType<typeof startDynamicFakeGateway>,
+  tracePath?: string,
+) {
   const homeDir = join(workDir, "home");
   const binDir = join(workDir, "bin");
   const stubDir = join(workDir, "stub");
@@ -1825,6 +2113,7 @@ async function launchClipboardSession(workDir: string, gateway: ReturnType<typeo
       FX_AUTO_UPGRADE: "0",
       PATH: `${binDir}:${process.env.PATH ?? ""}`,
       TMPDIR: workDir,
+      ...(tracePath ? { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "images" } : {}),
     },
     width: 120,
     height: 40,
@@ -1854,10 +2143,10 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
         // its read without a notice.
         await session.sendLiteral("typed while reading");
         const typed = await session.waitForPane((pane) => pane.includes("typed while reading"), 3_000);
-        expect(typed).not.toContain("reading clipboard");
+        expect(typed).not.toContain("Reading clipboard");
 
         await session.sendKeys("C-v");
-        await session.waitForText("already reading clipboard", 3_000);
+        await session.waitForText("Already reading clipboard", 3_000);
         expect(clipboardStubLog(launched.stubDir).filter((line) => line.startsWith("start "))).toHaveLength(1);
 
         writeFileSync(join(launched.stubDir, "release"), "");
@@ -1913,6 +2202,156 @@ describe.skipIf(!tmuxAvailable() || process.platform !== "darwin")("tui: clipboa
         expect(processAlive(pid)).toBe(false);
         // Killed, not finished: the stub never logged its exit.
         expect(clipboardStubLog(launched.stubDir).some((line) => line.startsWith("exit "))).toBe(false);
+        expect(gateway.requests).toHaveLength(0);
+        expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl+V shows the too-large notice on exit 65 without falling back to pbpaste",
+    async () => {
+      const workDir = mkdtempSync(join(tmpdir(), "fx-clipboard-toolarge-"));
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("unused"));
+      try {
+        const launched = await launchClipboardSession(workDir, gateway);
+        session = launched.tui;
+        writeFileSync(join(launched.stubDir, "result"), "too_large");
+        writeFileSync(join(launched.stubDir, "release"), "");
+        await session.waitForComposer(10_000);
+
+        await session.sendKeys("C-v");
+        await waitForStubLog(launched.stubDir, (lines) => lines.some((line) => line.startsWith("exit 65 ")), 5_000);
+        await session.waitForText("more than the 64 MiB fx reads", 5_000);
+        const log = clipboardStubLog(launched.stubDir);
+        expect(log.some((line) => line.startsWith("pbpaste "))).toBe(false);
+        expect(gateway.requests).toHaveLength(0);
+        expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Esc during a slow clipboard read keeps the composer responsive and lets the read finish",
+    async () => {
+      const workDir = mkdtempSync(join(tmpdir(), "fx-clipboard-esc-"));
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("unused"));
+      try {
+        const launched = await launchClipboardSession(workDir, gateway);
+        session = launched.tui;
+        writeFileSync(join(launched.stubDir, "result"), "image");
+        await session.waitForComposer(10_000);
+
+        await session.sendKeys("C-v");
+        await waitForStubLog(launched.stubDir, (lines) => lines.some((line) => line.startsWith("start ")), 5_000);
+        await session.sendKeys("Escape");
+        await session.sendLiteral("still alive");
+        await session.waitForPane((pane) => pane.includes("still alive"), 3_000);
+
+        writeFileSync(join(launched.stubDir, "release"), "");
+        await session.waitForPane((pane) => pane.includes("[Image 1]"), 10_000);
+        expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/paste stays alive across seeded random clipboard export outcomes (outside fuzz)",
+    async () => {
+      const workDir = mkdtempSync(join(tmpdir(), "fx-clipboard-fuzz-"));
+      const tracePath = join(workDir, "images.trace.log");
+      const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("unused"));
+      const countTaken = () =>
+        existsSync(tracePath)
+          ? readFileSync(tracePath, "utf8")
+              .split("\n")
+              .filter((line) => line.includes("event=clipboard_read_taken")).length
+          : 0;
+      try {
+        const launched = await launchClipboardSession(workDir, gateway, tracePath);
+        session = launched.tui;
+        writeFileSync(join(launched.stubDir, "release"), "");
+        await session.waitForComposer(10_000);
+
+        // Fixed-seed xorshift32 over random export outcomes (no real clipboard).
+        let state = 0x20261227 >>> 0;
+        const nextU32 = () => {
+          state ^= state << 13;
+          state ^= state >>> 17;
+          state ^= state << 5;
+          return state >>> 0;
+        };
+        const trials = 16;
+        const modeCounts = [0, 0, 0, 0];
+        let sawPngMagic = false;
+        let sawRawMagic = false;
+        for (let i = 0; i < trials; i += 1) {
+          const mode = nextU32() & 3;
+          modeCounts[mode]! += 1;
+          if (mode === 0) {
+            writeFileSync(join(launched.stubDir, "result"), "none");
+          } else if (mode === 1) {
+            writeFileSync(join(launched.stubDir, "result"), "too_large");
+          } else if (mode === 2) {
+            const len = nextU32() & 63;
+            const bytes = Buffer.alloc(len);
+            for (let j = 0; j < len; j += 1) bytes[j] = nextU32() & 0xff;
+            if ((nextU32() & 1) === 0 && len >= 8) {
+              Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]).copy(bytes);
+              sawPngMagic = true;
+            } else {
+              sawRawMagic = true;
+            }
+            writeFileSync(join(launched.stubDir, "payload"), bytes);
+            writeFileSync(join(launched.stubDir, "result"), "payload");
+          } else {
+            writeFileSync(join(launched.stubDir, "result"), "image");
+          }
+          const prevTaken = countTaken();
+          await session.sendText("/paste");
+          const deadline = Date.now() + 5_000;
+          while (countTaken() <= prevTaken) {
+            if (Date.now() > deadline) {
+              throw new Error(`timed out waiting for clipboard_read_taken at trial ${i} (trace: ${tracePath})`);
+            }
+            await Bun.sleep(25);
+          }
+          // Clear any inserted [Image N] badge (from valid image or magic-byte payload) before the next /paste.
+          const pane = await session.capturePane();
+          if (pane.includes("[Image ")) {
+            await session.sendKeys("C-u");
+            await session.waitForPane((p) => !p.includes("[Image "), 3_000);
+          }
+        }
+        expect(modeCounts.every((c) => c > 0)).toBe(true);
+        expect(sawPngMagic).toBe(true);
+        expect(sawRawMagic).toBe(true);
+        await session.sendLiteral("FUZZ_ALIVE");
+        await session.waitForPane((pane) => pane.includes("FUZZ_ALIVE"), 5_000);
         expect(gateway.requests).toHaveLength(0);
         expect(readFileSync(launched.stderrPath, "utf8")).toBe("");
       } finally {
@@ -2173,7 +2612,7 @@ describe.skipIf(SKIP)("tui: extra slash commands", () => {
     async () => {
       session = await launchAndWait();
       await session.sendText("/skills");
-      const pane = await session.waitForText(/^skills   < All >/m, 5_000);
+      const pane = await session.waitForText(/^Skills   < All >/m, 5_000);
       expect(pane).not.toContain("Visible skills (");
     },
     TIMEOUT,

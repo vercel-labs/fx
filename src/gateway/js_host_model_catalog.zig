@@ -108,7 +108,7 @@ fn fetchWith(
     return .{ .catalog = catalog };
 }
 
-test "FXC-4107: a browser catalog answer that quotes a secret goes back wiped, a refusal too" {
+test "a browser catalog answer that quotes a secret goes back wiped, a refusal too" {
     const credentials = @import("../core/auth/credentials.zig");
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     const QuotingHost = struct {
@@ -129,7 +129,7 @@ test "FXC-4107: a browser catalog answer that quotes a secret goes back wiped, a
         QuotingHost.status = status;
         var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
         var result = try fetchWith(QuotingHost.call, scan.allocator(), .{
-            .access = credentials.catalogAccessForCredential(.ai_gateway_api_key, "test-key", null),
+            .access = credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "test-key", null, null),
             .endpoint = builtin_gateway.models_path,
         });
         switch (result) {

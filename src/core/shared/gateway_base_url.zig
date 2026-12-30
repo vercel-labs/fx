@@ -13,9 +13,9 @@ const Allocator = std.mem.Allocator;
 pub const env_name = "FX_GATEWAY_BASE_URL";
 
 /// The most bytes of the value the warning shows before `…`.
-pub const max_shown_bytes = 200;
+const max_shown_bytes = 200;
 
-pub const Refusal = enum {
+const Refusal = enum {
     invalid_url,
     not_http,
     has_credentials,
@@ -33,7 +33,7 @@ pub const Refusal = enum {
     }
 };
 
-pub const Decision = union(enum) {
+const Decision = union(enum) {
     unset,
     accepted: []const u8,
     refused: Refusal,
@@ -165,15 +165,16 @@ test "decide names the credentials, not a bad URL, for a user and password befor
     }
 }
 
-// The warning shows the value as `url_reader.writeDisplay` shows every URL (FXC-3024): user info and credential
-// values are hidden, the rest of the query and the fragment show, and a value no URL reader reads the same way shows
-// as `[redacted URL]`.
-test "warningText hides credentials and credential values, and keeps the rest of the URL" {
+// The warning shows the value as `url_reader.writeDisplay` shows every URL: user info is hidden,
+// a redacted credential value drops the rest of the query and fragment, and a URL that fails
+// `url_reader`'s safety checks (such as an unreadable URL or an `@` after a single-label host)
+// shows as `[redacted URL]`.
+test "warningText hides credentials and cuts the query and fragment after a credential value" {
     const alloc = std.testing.allocator;
     const text = try warningText(alloc, "http://user:pa@ss@127.0.0.1:8080/v1?token=abc&page=2#frag", .has_credentials);
     defer alloc.free(text);
     try std.testing.expectEqualStrings(
-        "FX_GATEWAY_BASE_URL=http://[redacted]@127.0.0.1:8080/v1?token=[redacted]&page=2#frag is ignored: it has a user name or password. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+        "FX_GATEWAY_BASE_URL=http://[redacted]@127.0.0.1:8080/v1?token=[redacted] is ignored: it has a user name or password. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
         text,
     );
 
@@ -203,13 +204,14 @@ test "warningText redacts a user name or password that holds a slash" {
     );
 }
 
-test "warningText reads the text before a question mark as the host, as every URL reader does" {
-    // The '?' ends the authority, so "user" is the host and the rest is a query segment with no '='.
+test "warningText redacts a single-label host URL when an at sign follows a question mark" {
+    // The '?' ends the authority, so "user" is a single-label host and the query holds '@';
+    // `url_reader.writeDisplay` hides the whole URL as `[redacted URL]`.
     try expectWarning(
         "http://user?x@127.0.0.1:8080",
         .host_not_loopback,
-        "FX_GATEWAY_BASE_URL=http://user?x@127.0.0.1:8080 is ignored: its host is not a loopback address." ++ warning_tail,
-        &.{},
+        "FX_GATEWAY_BASE_URL=[redacted URL] is ignored: its host is not a loopback address." ++ warning_tail,
+        &.{ "user", "user?x", "x@", "@127.0.0.1" },
     );
 }
 
@@ -232,12 +234,12 @@ test "warningText redacts a password that holds a fragment mark, and the query a
     );
 }
 
-test "warningText shows a value with no at sign as it is, with its credential values redacted" {
+test "warningText hides a credential value and trailing query and fragment when there is no at sign" {
     try expectWarning(
         "https://example.com/v1?token=abc&q=zig#frag",
         .not_http,
-        "FX_GATEWAY_BASE_URL=https://example.com/v1?token=[redacted]&q=zig#frag is ignored: it is not an http:// address." ++ warning_tail,
-        &.{"abc"},
+        "FX_GATEWAY_BASE_URL=https://example.com/v1?token=[redacted] is ignored: it is not an http:// address." ++ warning_tail,
+        &.{ "abc", "q=zig", "#frag" },
     );
 }
 

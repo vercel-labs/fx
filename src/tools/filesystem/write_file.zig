@@ -6,10 +6,10 @@ const testing_allocator = @import("../../core/shared/testing_allocator.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
-const max_content_bytes: usize = 4 * 1024 * 1024;
+const max_content_bytes = file_mutation_contract.max_preparation_bytes;
 
 /// Typed input for the built-in write_file tool.
-pub const Input = struct {
+const Input = struct {
     path: []u8,
     content: []u8,
 
@@ -75,16 +75,10 @@ pub fn validate(
 ) tool_dispatch.DispatchError!?[]u8 {
     const input = tool_input.as(Input);
     if (input.path.len > std.Io.Dir.max_path_bytes) {
-        return try ctx.allocator.dupe(
-            u8,
-            "file mutation preparation failed: path exceeds the preparation limit",
-        );
+        return try ctx.allocator.dupe(u8, file_mutation_contract.path_limit_failure);
     }
     if (input.content.len > max_content_bytes) {
-        return try ctx.allocator.dupe(
-            u8,
-            "write_file failed: content exceeds the 4 MiB preparation limit",
-        );
+        return try ctx.allocator.dupe(u8, file_mutation_contract.write_content_limit_failure);
     }
     return null;
 }
@@ -102,11 +96,6 @@ pub fn call(
 /// Reports that write_file mutates filesystem state.
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return false;
-}
-
-/// Reports that write_file can destroy prior file content.
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return true;
 }
 
 fn noopInputDeinit(_: *anyopaque, _: Allocator) void {}
@@ -136,7 +125,7 @@ test "write_file decodes invalid argument shapes as failures" {
         .{ .json = "{\"path\":1,\"content\":\"x\"}", .reason = "write_file field \"path\" must be a string" },
         .{ .json = "{\"path\":\"/tmp/x\"}", .reason = "write_file requires string field \"content\"" },
         .{ .json = "{\"path\":\"/tmp/x\",\"content\":1}", .reason = "write_file field \"content\" must be a string" },
-        // FXC-4152: every wrong field at once.
+        // Every wrong field at once.
         .{ .json = "{}", .reason = "write_file requires string fields \"path\", \"content\"" },
         .{
             .json = "{\"file_path\":\"/tmp/x\",\"text\":\"x\"}",

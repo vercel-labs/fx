@@ -2,9 +2,11 @@
 // (src/core/auth/oauth_session.zig `LoginStore`): the index
 // ~/.fx/logins.json, an entry per login key in ~/.fx/logins/<key>.json, which
 // holds no secret, and the tokens in ~/.fx/credentials/<id>.json. An older fx
-// saved one login in ~/.fx/auth.json, which a new fx moves into this store on
-// its first read. These helpers read the store, and change it the way another
-// fx process does, each file replaced in one rename.
+// saved one login in ~/.fx/auth.json, which stays the old fx's: a new fx
+// reads and renews it in place and never moves it, and an entry whose
+// credential is OLD_RECORD_CREDENTIAL takes its tokens from it. These helpers
+// read the store, and change it the way another fx process does, each file
+// replaced in one rename.
 import { createHash } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -68,7 +70,11 @@ function entryPath(home: string, key: string): string {
   return join(fxDir(home), "logins", `${key}.json`);
 }
 
+/** The credential id an entry names for the old one-login record, ~/.fx/auth.json. */
+export const OLD_RECORD_CREDENTIAL = "_auth";
+
 function credentialPath(home: string, id: string): string {
+  if (id === OLD_RECORD_CREDENTIAL) return join(fxDir(home), "auth.json");
   return join(fxDir(home), "credentials", `${id}.json`);
 }
 
@@ -112,6 +118,18 @@ export function fxLoginCredentialPath(home: string, key = lastFxLoginKey(home)):
   return credentialPath(home, entry.credential);
 }
 
+/**
+ * The file that holds the tokens of the login fx reads now: the last key's
+ * credential (the old record for an entry that names it), else the old
+ * record, ~/.fx/auth.json, when there is one. Null when there is neither.
+ */
+export function fxLoginTokensPath(home: string): string | null {
+  const keyed = fxLoginCredentialPath(home);
+  if (keyed && existsSync(keyed)) return keyed;
+  const old = join(fxDir(home), "auth.json");
+  return existsSync(old) ? old : null;
+}
+
 /** `key`'s login, or the last key's, as fx reads it; null when the store holds none. */
 export function storedKeyedFxLogin(home: string, key = lastFxLoginKey(home)): StoredFxLogin | null {
   if (!key) return null;
@@ -119,13 +137,30 @@ export function storedKeyedFxLogin(home: string, key = lastFxLoginKey(home)): St
   const entry = readJson(entryPath(home, key));
   const credential = path ? readJson(path) : null;
   if (!entry || !credential) return null;
-  const { version: _version, ...tokens } = credential;
+  // The old record also holds old fx's own team, which the entry's replaces.
+  const { version: _version, team_id: _teamId, team_slug: _teamSlug, ...tokens } = credential;
   return {
     ...tokens,
     ...(entry.team_id ? { team_id: entry.team_id } : {}),
     ...(entry.team_slug ? { team_slug: entry.team_slug } : {}),
     ...(entry.account_id ? { account_id: entry.account_id } : {}),
   };
+}
+
+/**
+ * The login fx reads now: the last key's in the store, else the old record,
+ * which a new fx reads in place. Null when there is neither.
+ */
+export function storedFxLogin(home: string): StoredFxLogin | null {
+  return storedKeyedFxLogin(home) ?? oldFxRecord(home);
+}
+
+/** The old one-login record, ~/.fx/auth.json, as old fx reads it; null when there is none. */
+export function oldFxRecord(home: string): StoredFxLogin | null {
+  const old = readJson(join(fxDir(home), "auth.json"));
+  if (!old) return null;
+  const { version: _version, ...login } = old;
+  return login;
 }
 
 /** Whether any fx login is stored: a key the index lists, or an old record. */

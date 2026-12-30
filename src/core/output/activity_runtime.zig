@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const types = @import("../shared/types.zig");
 
 pub const ToolLifecyclePhase = enum {
@@ -7,7 +8,7 @@ pub const ToolLifecyclePhase = enum {
     terminal,
 };
 
-pub const CancellationPresentation = enum {
+const CancellationPresentation = enum {
     none,
     pending,
     tool_status,
@@ -32,10 +33,13 @@ pub const ToolPresentationRecord = struct {
     cancellation_presentation: CancellationPresentation = .none,
     phase: ToolLifecyclePhase,
     focus_seq: u64,
+    /// Host wall clock (`io_mod.milliTimestamp`) when this call first entered
+    /// `.authoritative`, or 0 while provisional/unset.
+    started_ms: i64 = 0,
     /// The row's own line, owned, from the first status of the command the
     /// call runs or follows (`fx session status`) until a new line of the
     /// row's own replaces it: each status shows after it.
-    command_status_base: ?[]u8 = null,
+    command_status_base: if (experiment_build.included) ?[]u8 else void = if (experiment_build.included) null else {},
 
     /// Forgets the row's own line kept for a status: a new line of the
     /// row's own replaces it, and the next status shows after the new one.
@@ -82,17 +86,8 @@ pub const ActivityProjection = union(enum) {
         tone: Tone = .thinking,
     };
 
-    pub const ToolSlot = struct {
-        entry_id: u32,
-        fallback_label: []const u8,
-        active: bool,
-        kind: types.ToolActivityKind,
-        thinking_label: ?[]const u8 = null,
-    };
-
     none,
     turn_thinking: TurnThinking,
-    tool_slot: ToolSlot,
 };
 
 /// Immutable view of lifecycle state. Slice fields borrow presenter-owned
@@ -102,7 +97,6 @@ pub const LifecycleSnapshot = struct {
     active_tool_count: usize,
     focused_entry_id: ?u32,
     focused_activity_kind: ?types.ToolActivityKind,
-    activity: ActivityProjection,
 };
 
 /// Result of one lifecycle mutation. Any slices in the terminal record share
@@ -161,7 +155,7 @@ pub const FallbackRecord = struct {
     was_provisional: bool,
 };
 
-pub const StartAdmission = union(enum) {
+const StartAdmission = union(enum) {
     accepted,
     invalid_identity,
     finalized: u64,
@@ -169,11 +163,11 @@ pub const StartAdmission = union(enum) {
 
 const LifecycleContext = struct {
     pub fn hash(_: LifecycleContext, id: types.ToolLifecycleId) u64 {
-        return std.hash.Wyhash.hash(id.turn_id, id.call_id);
+        return id.hash();
     }
 
     pub fn eql(_: LifecycleContext, a: types.ToolLifecycleId, b: types.ToolLifecycleId) bool {
-        return a.turn_id == b.turn_id and std.mem.eql(u8, a.call_id, b.call_id);
+        return a.eql(b);
     }
 };
 
@@ -236,6 +230,16 @@ pub const ToolActivityState = struct {
         return count;
     }
 
+    pub fn earliestAuthoritativeStartMs(self: *const ToolActivityState) ?i64 {
+        var earliest: ?i64 = null;
+        var iterator = self.records.valueIterator();
+        while (iterator.next()) |record_ptr| {
+            if (record_ptr.phase != .authoritative or record_ptr.started_ms <= 0) continue;
+            earliest = if (earliest) |current| @min(current, record_ptr.started_ms) else record_ptr.started_ms;
+        }
+        return earliest;
+    }
+
     pub fn needsTurnCancellationNoticeAfterTerminal(
         self: *const ToolActivityState,
         id: types.ToolLifecycleId,
@@ -254,9 +258,7 @@ pub const ToolActivityState = struct {
         }
         var iterator = self.records.valueIterator();
         while (iterator.next()) |record_ptr| {
-            if (record_ptr.id.turn_id != id.turn_id or
-                std.mem.eql(u8, record_ptr.id.call_id, id.call_id))
-            {
+            if (record_ptr.id.turn_id != id.turn_id or record_ptr.id.eql(id)) {
                 continue;
             }
             switch (record_ptr.cancellation_presentation) {
@@ -586,7 +588,9 @@ fn freeRecord(
 ) void {
     alloc.free(@constCast(record.id.call_id));
     if (record.tool_name) |tool_name| alloc.free(@constCast(tool_name));
-    if (record.command_status_base) |base| alloc.free(base);
+    if (comptime experiment_build.included) {
+        if (record.command_status_base) |base| alloc.free(base);
+    }
 }
 
 test "tool activity start admission describes invalid and finalized identities" {
@@ -620,7 +624,6 @@ test "lifecycle transition reports focus changes from immutable snapshots" {
             .active_tool_count = 1,
             .focused_entry_id = 4,
             .focused_activity_kind = .read,
-            .activity = .none,
         },
         .applied_activity_kind = .read,
         .terminal_record = null,

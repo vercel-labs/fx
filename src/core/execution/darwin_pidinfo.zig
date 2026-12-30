@@ -145,7 +145,7 @@ const FakeRaw = struct {
     }
 };
 
-test "FXC-2261: read clears stale errno before proc_pidinfo and handles out-of-range errno" {
+test "read clears stale errno before proc_pidinfo and handles out-of-range errno" {
     var info: BsdInfo = undefined;
     const bytes = std.mem.asBytes(&info);
 
@@ -184,7 +184,7 @@ test "FXC-2261: read clears stale errno before proc_pidinfo and handles out-of-r
     try std.testing.expectEqual(std.c.E.SUCCESS, read(FakeRaw, 7, bsd_info_flavor, 0, bytes).errno);
 }
 
-test "FXC-2261: readFd clears stale errno before proc_pidfdinfo and handles out-of-range errno" {
+test "readFd clears stale errno before proc_pidfdinfo and handles out-of-range errno" {
     var info: BsdInfo = undefined;
     const bytes = std.mem.asBytes(&info);
 

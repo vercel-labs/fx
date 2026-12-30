@@ -1,7 +1,7 @@
 //! One read of terminal input after a poll said it was ready. A terminal
 //! that reads without waiting can still have nothing then, and its read
 //! reports `error.WouldBlock`: the terminal is still there, so the reader
-//! waits again (vercel-labs/fx#5870 review F3, vercel-labs/fx#6224 review).
+//! waits again.
 //! Every probe read loop and the late-answer read take this one rule.
 
 /// What one read after a ready poll gave.

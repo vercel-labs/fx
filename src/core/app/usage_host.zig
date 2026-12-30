@@ -196,7 +196,7 @@ fn fromParts(
 
 /// What fx found signed in for each built-in provider. Owns the credentials;
 /// free it with `deinit`.
-pub const SignIns = struct {
+const SignIns = struct {
     found: std.EnumArray(usage.Provider, Found) = .initFill(.not_connected),
     labels: std.EnumArray(usage.Provider, LabelBuffer) = undefined,
 
@@ -244,7 +244,7 @@ pub const SignIns = struct {
 /// API key, never both. A sign-in past its refresh deadline is unavailable
 /// until a message renews it. Reads files and the secret store, so call it
 /// off the input path. Caller owns the result.
-pub fn readSignIns(
+fn readSignIns(
     alloc: Allocator,
     secret_store: host_api.SecretStore,
     active: ?credentials.Credential,
@@ -274,7 +274,7 @@ fn readSignIn(
     };
     const resolution = credentials.resolveForProvider(alloc, oauth_transport.unavailable_provider, secret_store, .stored, id, preferred) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        debug_trace.logf("usage", "stored sign-in read failed provider={t} err={s}", .{ provider, @errorName(err) });
+        debug_trace.logf("usage", "stored sign-in read failed provider={t} err={t}", .{ provider, err });
         return .{ .unavailable = unreadable(provider) };
     };
     if (resolution.credential) |c| return .{ .credential = c };
@@ -373,9 +373,9 @@ fn send(
         error.Cancelled => return error.Cancelled,
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("usage", "usage fetch failed service={s} reason={s}", .{
+            debug_trace.logf("usage", "usage fetch failed service={s} reason={t}", .{
                 @tagName(request.service),
-                @errorName(err),
+                err,
             });
             // The size cap is fx's own limit, so classify does not sort it.
             const malformed = err == error.UsageResponseTooLarge or catalog_fetch_failure.classify(err).category == .malformed_response;
@@ -634,7 +634,8 @@ fn storeGooglePlan(alloc: Allocator, access_token: []const u8) !void {
     const kp = try dpop.keyPairFromSeed(seed);
     const dpop_key = try dpop.encodeSecretKeyAlloc(alloc, kp);
     defer secret.zeroAndFree(alloc, dpop_key);
-    var mutation = try google_session.beginMutation(alloc);
+    const never_cancel: std.atomic.Value(bool) = .init(false);
+    var mutation = try google_session.beginCancellableMutation(alloc, &never_cancel);
     defer mutation.deinit(alloc);
     var record = google_session.Record{};
     defer record.deinit(alloc);

@@ -12,14 +12,14 @@ const crc32c = std.hash.crc.@"CRC-32/ISCSI";
 pub const segment_bytes: usize = 4 * 1024 * 1024;
 pub const format_version: u16 = 1;
 pub const segment_header_bytes: usize = 64;
-pub const segment_magic = "FXFR";
+const segment_magic = "FXFR";
 
-pub const segment_format_version_at: usize = 4;
-pub const segment_header_size_at: usize = 6;
-pub const segment_instance_at: usize = 8;
-pub const segment_index_at: usize = 16;
-pub const segment_created_wall_at: usize = 24;
-pub const segment_capacity_at: usize = 32;
+const segment_format_version_at: usize = 4;
+const segment_header_size_at: usize = 6;
+const segment_instance_at: usize = 8;
+const segment_index_at: usize = 16;
+const segment_created_wall_at: usize = 24;
+const segment_capacity_at: usize = 32;
 pub const segment_cursor_at: usize = 40;
 pub const segment_overflowed_at: usize = 48;
 pub const segment_dropped_at: usize = 56;
@@ -27,26 +27,26 @@ pub const segment_dropped_at: usize = 56;
 pub const frame_header_bytes: usize = 48;
 pub const frame_trailer_bytes: usize = 8;
 /// The bytes "FRM1", read as a little-endian u32.
-pub const frame_magic: u32 = 0x314D_5246;
+const frame_magic: u32 = 0x314D_5246;
 /// The bytes "COMT", read as a little-endian u32.
-pub const commit_magic: u32 = 0x544D_4F43;
+const commit_magic: u32 = 0x544D_4F43;
 pub const max_payload_bytes: usize = 64 * 1024;
 pub const flag_continues: u16 = 1 << 0;
 
-pub const frame_magic_at: usize = 0;
-pub const frame_crc_at: usize = 4;
-pub const frame_payload_len_at: usize = 8;
-pub const frame_kind_at: usize = 12;
-pub const frame_flags_at: usize = 14;
-pub const frame_thread_at: usize = 16;
-pub const frame_reservation_at: usize = 20;
-pub const frame_seq_at: usize = 24;
-pub const frame_mono_at: usize = 32;
-pub const frame_wall_at: usize = 40;
+const frame_magic_at: usize = 0;
+const frame_crc_at: usize = 4;
+const frame_payload_len_at: usize = 8;
+const frame_kind_at: usize = 12;
+const frame_flags_at: usize = 14;
+const frame_thread_at: usize = 16;
+const frame_reservation_at: usize = 20;
+const frame_seq_at: usize = 24;
+const frame_mono_at: usize = 32;
+const frame_wall_at: usize = 40;
 
 const frame_crc_covers_from: usize = 8;
 
-pub const cursor_offset_bits: u6 = 40;
+const cursor_offset_bits: u6 = 40;
 pub const cursor_offset_mask: u64 = (1 << cursor_offset_bits) - 1;
 pub const cursor_count_one: u64 = 1 << cursor_offset_bits;
 pub const max_cursor_count: u32 = (1 << 24) - 1;
@@ -135,7 +135,7 @@ pub const FrameHeader = struct {
     wall_ms: u64,
 };
 
-pub const FrameHeaderError = error{ TooShort, BadMagic, BadHeaderCrc, PayloadTooLong };
+const FrameHeaderError = error{ TooShort, BadMagic, BadHeaderCrc, PayloadTooLong };
 
 pub fn encodeFrameHeader(header: FrameHeader) [frame_header_bytes]u8 {
     var bytes: [frame_header_bytes]u8 = @splat(0);
@@ -214,7 +214,7 @@ pub const Piece = struct {
 
 /// Yields the payload ranges of a payload split into frames of at most
 /// `max_payload_bytes`. Every piece but the last has `flag_continues`.
-pub const Splitter = struct {
+const Splitter = struct {
     payload_len: usize,
     start: usize = 0,
     finished: bool = false,

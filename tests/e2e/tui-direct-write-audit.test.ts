@@ -178,7 +178,7 @@ function unwrappedStdoutFixture(
 
 // The .zig files under `root` whose text holds one of `needles`, each with
 // its text. A search of the raw bytes skips the other files before any
-// decoding (FXC-4260); each needle is ASCII, so it finds the same files.
+// decoding; each needle is ASCII, so it finds the same files.
 function zigSourcesNaming(root: string, needles: readonly string[]): Array<{ path: string; source: string }> {
   const files: Array<{ path: string; source: string }> = [];
   const visit = (dir: string): void => {
@@ -2091,7 +2091,7 @@ fn rogue(bytes: []const u8) void {
       productionCoordinator.match(/attemptRequestedFrame\(app, agent, snapshot\)/g) ?? [],
     ).toHaveLength(1);
     // It searches every file under src/, which on a loaded runner can pass
-    // Bun's 5 s default (FXC-4260).
+    // Bun's 5 s default.
   }, 30_000);
 
   test("reads the names a rule lists, with a shared prefix or suffix, each once", () => {

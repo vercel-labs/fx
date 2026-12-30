@@ -8,12 +8,12 @@ const registered_entities = @import("../../core/input/registered_entities.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 pub const Direction = enum { up, down };
-pub const BreakKind = enum { hard_newline, soft_wrap, input_end };
-pub const InputPrefix = struct {
+const BreakKind = enum { hard_newline, soft_wrap, input_end };
+const InputPrefix = struct {
     bytes: []const u8,
     cell_width: usize,
 };
-pub const UnitKind = union(enum) {
+const UnitKind = union(enum) {
     text,
     tab,
     paste_placeholder,
@@ -51,7 +51,7 @@ pub const Source = struct {
     selection: ?RawRange = null,
 };
 
-pub const CursorPoint = struct {
+const CursorPoint = struct {
     raw_offset: usize,
     row_index: usize,
     content_column: usize,
@@ -712,7 +712,7 @@ pub fn projectedAnchorColumn(summary: Summary, terminal_cols: u16) u16 {
     }, terminal_cols);
 }
 
-pub fn tabAdvance(prefix_cell_width: usize, content_column: usize, terminal_cols: u16) usize {
+fn tabAdvance(prefix_cell_width: usize, content_column: usize, terminal_cols: u16) usize {
     if (terminal_cols == 0) return 0;
     const cols: usize = terminal_cols;
     const absolute_zero_based = prefix_cell_width +| content_column;

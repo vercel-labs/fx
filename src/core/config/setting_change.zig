@@ -11,7 +11,7 @@ const types = @import("../shared/types.zig");
 pub const SettingFeedback = enum { none, announce, silent, saved, named };
 
 /// The model a picker pick chose, with the speed it chose. It waits behind the effort's check: once the effort is
-/// allowed, the model changes with it (R2.1).
+/// allowed, the model changes with it (RULES H3).
 pub const PickedModel = struct {
     model: []const u8,
     fast_mode: bool,
@@ -19,6 +19,9 @@ pub const PickedModel = struct {
     /// The model list was not read, so the pick's effort stands as typed
     /// though no levels are known (`model_capabilities.effortVerdict`).
     effort_stands: bool = false,
+    /// Active root/instance missing-model wait generation captured when the
+    /// user submitted the pick (0 means no wait existed at submission).
+    expected_missing_model_wait_gen: u64 = 0,
 };
 
 /// A setting change: which setting, the hook fields it presents (`source`, `old_value`, `new_value`, and the key, which

@@ -78,10 +78,6 @@ pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return false;
 }
 
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
 fn failure(alloc: Allocator, message: []const u8) Allocator.Error!tool_dispatch.DecodeResult {
     return .{ .failure = try alloc.dupe(u8, message) };
 }
@@ -107,7 +103,7 @@ test "browser shell accepts only completion run input" {
     }
 }
 
-test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM" {
+test "decode returns OutOfMemory instead of invalid JSON on parse OOM" {
     const alloc = testing_allocator.no_resize;
     const FailOnce = struct {
         backing: Allocator,

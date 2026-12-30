@@ -329,6 +329,6 @@ NewerSavedExact == saved_by = "newer" => saved = Interval(1, items)
 SavedTurnExactOrLabeled == saved # <<>> => (saved = Interval(1, items) \/ saved[1] = 0)
 
 \* Once a newer fx wrote two lines, an older fx's tail check sees no line it
-\* refuses: it opens the session (R3.5).
+\* refuses: it opens the session (RULES H2).
 OlderReads == written = 2 => ~TailRaised
 =============================================================================

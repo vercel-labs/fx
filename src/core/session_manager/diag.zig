@@ -5,6 +5,34 @@
 
 const std = @import("std");
 
+/// Only the shutdown thread reports its synchronous work, including the
+/// index writes of final replies saved before Session.close. Other workers
+/// never see the borrowed sink. The callback must not block or reenter.
+pub const CloseTrace = struct {
+    context: *anyopaque,
+    begin_fn: *const fn (*anyopaque, []const u8) void,
+
+    threadlocal var active: ?CloseTrace = null;
+
+    pub const Scope = struct {
+        previous: ?CloseTrace,
+
+        pub fn end(scope: Scope) void {
+            active = scope.previous;
+        }
+    };
+
+    pub fn start(trace: CloseTrace) Scope {
+        const previous = active;
+        active = trace;
+        return .{ .previous = previous };
+    }
+
+    pub fn begin(comptime name: []const u8) void {
+        if (active) |trace| trace.begin_fn(trace.context, name);
+    }
+};
+
 pub const Kind = enum {
     /// A torn or bad-checksum final line was cut on open. `count`: bytes cut.
     torn_tail_cut,
@@ -20,8 +48,6 @@ pub const Kind = enum {
     /// its entry could not be checked against the log. The listing goes on
     /// with the entry as it stands (D107).
     index_unreadable,
-    /// Rebuild removed `count` leftover `.tmp` or `.trash` entries.
-    rebuild_swept,
     /// An index write failed after the session change it records had
     /// succeeded; the entry is stale until the next change or a rebuild.
     index_stale,

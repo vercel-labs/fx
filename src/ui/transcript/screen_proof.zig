@@ -28,7 +28,7 @@ pub const Expected = struct {
 
 /// A bug a test plants in the run, so that it can show its laws catch it
 /// (`src/ui/resize_tests.zig`).
-pub const TestPlant = enum {
+const TestPlant = enum {
     none,
     /// A run one row longer than the shadow shows.
     one_row_too_many,
@@ -57,7 +57,7 @@ pub fn run(alloc: Allocator, shadow: *const vt.Grid, expected: Expected, area_to
 
 /// What a recovering frame knows when it decides whether its screen follows
 /// its progress, so that it may scroll from there.
-pub const ProgressFacts = struct {
+const ProgressFacts = struct {
     /// Rows behind the live view are owed: no scroll from the progress
     /// writes them.
     owes_rows_behind_view: bool,
@@ -77,10 +77,8 @@ pub const ProgressFacts = struct {
 };
 
 /// A bug a test plants in `screenFollowsProgress`.
-pub const TestPlantFollows = enum {
+const TestPlantFollows = enum {
     none,
-    /// Without an append, a run one row short of the planned rows is enough.
-    planned_short_one,
     /// A recovery that scrolls from its progress plans one row more than
     /// the flow has after it (`TranscriptRuntime`'s recovering plan).
     scroll_past_flow,
@@ -99,9 +97,8 @@ pub var test_plant_follows: if (builtin.is_test) TestPlantFollows else void = if
 /// neither, and trusting it would frame without end.
 pub fn screenFollowsProgress(facts: ProgressFacts) bool {
     if (facts.owes_rows_behind_view) return false;
-    const plant = if (builtin.is_test) test_plant_follows else TestPlantFollows.none;
     const needed: u32 = if (!facts.append_writes_unproven_rows)
-        if (plant == .planned_short_one) facts.planned_rows -| 1 else facts.planned_rows
+        facts.planned_rows
     else if (facts.unwritten_under_run and facts.proven_run > 0)
         facts.proven_run
     else

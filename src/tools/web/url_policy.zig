@@ -1,5 +1,6 @@
 const std = @import("std");
 const fmt_rt = @import("../../core/shared/fmt_rt.zig");
+const mcp = @import("../../mcp/mcp.zig");
 
 const Allocator = std.mem.Allocator;
 const IpAddress = std.Io.net.IpAddress;
@@ -30,20 +31,20 @@ pub const Error = error{
     OutOfMemory,
 };
 
-pub const max_url_bytes: usize = 2000;
+const max_url_bytes: usize = 2000;
 
 pub const Scheme = enum {
     http,
     https,
 
-    pub fn defaultPort(self: Scheme) u16 {
+    fn defaultPort(self: Scheme) u16 {
         return switch (self) {
             .http => 80,
             .https => 443,
         };
     }
 
-    pub fn text(self: Scheme) []const u8 {
+    fn text(self: Scheme) []const u8 {
         return switch (self) {
             .http => "http",
             .https => "https",
@@ -76,12 +77,12 @@ pub const ValidatedUrl = struct {
     }
 };
 
-pub const RedirectKind = enum {
+const RedirectKind = enum {
     follow,
     cross_host,
 };
 
-pub const RedirectDecision = struct {
+const RedirectDecision = struct {
     kind: RedirectKind,
     target: ?ValidatedUrl = null,
     cross_host_url: ?[]u8 = null,
@@ -160,12 +161,7 @@ fn readError(reason: url_reader.Unreadable) Error {
     };
 }
 
-pub fn isPublicAddress(address: IpAddress) bool {
-    return switch (address) {
-        .ip4 => |ip4| isPublicIpv4(ip4.bytes),
-        .ip6 => |ip6| isPublicIpv6(ip6.bytes),
-    };
-}
+pub const isPublicAddress = mcp.auth.discovery.isPublicAddress;
 
 pub fn redirectTarget(alloc: Allocator, current: ValidatedUrl, location: []const u8) Error!RedirectDecision {
     if (location.len == 0) return error.MalformedLocation;
@@ -478,67 +474,6 @@ fn stripOneWww(host: []const u8) []const u8 {
     return host;
 }
 
-fn isPublicIpv4(bytes: [4]u8) bool {
-    const ranges = [_]struct {
-        prefix: [4]u8,
-        bits: u6,
-    }{
-        .{ .prefix = .{ 0, 0, 0, 0 }, .bits = 8 },
-        .{ .prefix = .{ 10, 0, 0, 0 }, .bits = 8 },
-        .{ .prefix = .{ 100, 64, 0, 0 }, .bits = 10 },
-        .{ .prefix = .{ 127, 0, 0, 0 }, .bits = 8 },
-        .{ .prefix = .{ 169, 254, 0, 0 }, .bits = 16 },
-        .{ .prefix = .{ 172, 16, 0, 0 }, .bits = 12 },
-        .{ .prefix = .{ 192, 0, 0, 0 }, .bits = 24 },
-        .{ .prefix = .{ 192, 0, 2, 0 }, .bits = 24 },
-        .{ .prefix = .{ 192, 88, 99, 0 }, .bits = 24 },
-        .{ .prefix = .{ 192, 168, 0, 0 }, .bits = 16 },
-        .{ .prefix = .{ 198, 18, 0, 0 }, .bits = 15 },
-        .{ .prefix = .{ 198, 51, 100, 0 }, .bits = 24 },
-        .{ .prefix = .{ 203, 0, 113, 0 }, .bits = 24 },
-        .{ .prefix = .{ 224, 0, 0, 0 }, .bits = 4 },
-        .{ .prefix = .{ 240, 0, 0, 0 }, .bits = 4 },
-    };
-    for (ranges) |range| {
-        if (ipv4InCidr(bytes, range.prefix, range.bits)) return false;
-    }
-    return true;
-}
-
-fn ipv4InCidr(bytes: [4]u8, prefix: [4]u8, bits: u6) bool {
-    const value = std.mem.readInt(u32, &bytes, .big);
-    const prefix_value = std.mem.readInt(u32, &prefix, .big);
-    const mask: u32 = if (bits == 0) 0 else blk: {
-        const shift: u8 = @intCast(32 - bits);
-        break :blk std.math.shl(u32, std.math.maxInt(u32), shift);
-    };
-    return (value & mask) == (prefix_value & mask);
-}
-
-/// The RFC 6052 well-known NAT64 prefix, 64:ff9b::/96.
-const nat64_well_known_prefix = [12]u8{ 0x00, 0x64, 0xff, 0x9b, 0, 0, 0, 0, 0, 0, 0, 0 };
-
-fn isPublicIpv6(bytes: [16]u8) bool {
-    // DNS64 puts a host's IPv4 address in the last 32 bits of the well-known
-    // prefix, and a NAT64 gateway forwards the packet there, so the IPv4 rule
-    // decides. The local-use prefix 64:ff9b:1::/48 stays non-public: the
-    // network chooses where it translates (`tests/tla/web/FetchAdmission.tla`
-    // NoUnsafeDial, PublicHostAdmitted).
-    if (std.mem.eql(u8, bytes[0..12], &nat64_well_known_prefix)) return isPublicIpv4(bytes[12..16].*);
-
-    const in_ipv6_global_unicast = (bytes[0] & 0xe0) == 0x20;
-    if (std.Io.net.Ip4Address.fromIp6(.{ .bytes = bytes, .port = 0 })) |ip4| {
-        return isPublicIpv4(ip4.bytes) and in_ipv6_global_unicast;
-    }
-
-    if (!in_ipv6_global_unicast) return false;
-    if (bytes[0] == 0x20 and bytes[1] == 0x01 and (bytes[2] & 0xfe) == 0x00) return false;
-    if (bytes[0] == 0x20 and bytes[1] == 0x01 and bytes[2] == 0x0d and bytes[3] == 0xb8) return false;
-    if (bytes[0] == 0x20 and bytes[1] == 0x02) return false;
-    if (bytes[0] == 0x3f and (bytes[1] & 0xf0) == 0xf0) return false;
-    return true;
-}
-
 test "web_fetch rejects non http schemes credentials single label hosts and overlong urls before services" {
     const alloc = std.testing.allocator;
 
@@ -732,7 +667,7 @@ test "web_fetch relative redirect resolves before admission and malformed locati
     try std.testing.expectError(error.MalformedLocation, redirectTarget(alloc, current, "https://exa mple.com/"));
 }
 
-test "FXC-2539: redirect normalization returns OutOfMemory at every allocation index" {
+test "redirect normalization returns OutOfMemory at every allocation index" {
     const alloc = testing_allocator.no_resize;
 
     var current = try normalize(alloc, "https://example.com/a/b/page");
@@ -1037,7 +972,7 @@ const fuzz_ampersand_passwords = [_][]const u8{ "pw", "1234", "" };
 /// the authority or the user info at, but that user info can run past.
 const fuzz_user_info_breaks = [_][]const u8{ "", "a/b&", "a@/b&" };
 /// The same in a query or fragment, where a `?` is no end of it either. In
-/// the path, a `?` starts the query, which shows by its own rule (FXC-3605).
+/// the path, a `?` starts the query, which shows by its own rule.
 const fuzz_pairs_user_info_breaks = fuzz_user_info_breaks ++ [_][]const u8{ "a?b&", "a@?b&" };
 /// The `@` that can end such user info: in the nested URL, or after the `#`
 /// that starts the fragment of the URL it is nested in.
@@ -1185,7 +1120,7 @@ fn fuzzUrlReader(_: void, smith: *std.testing.Smith) anyerror!void {
     try expectReaderLaws(alloc, built.items, fuzz_marker);
 }
 
-/// F1 to F5 of the FXC-3024 URL reader for one input.
+/// F1 to F5 of the URL reader for one input.
 fn expectReaderLaws(alloc: Allocator, text: []const u8, marker: ?[]const u8) !void {
     var shown: std.Io.Writer.Allocating = .init(alloc);
     defer shown.deinit();
@@ -1203,7 +1138,7 @@ fn expectReaderLaws(alloc: Allocator, text: []const u8, marker: ?[]const u8) !vo
     for (output) |byte| try std.testing.expect(byte >= 0x20 and byte != 0x7f);
     switch (url_reader.read(text)) {
         .unreadable => try std.testing.expectEqualStrings("[redacted URL]", output),
-        .url => try std.testing.expect(output.len <= text.len + std.mem.count(u8, output, "[redacted]") * "[redacted]".len),
+        .url => try std.testing.expect(output.len <= text.len + std.mem.count(u8, output, "[redacted]") * "[redacted]".len or std.mem.eql(u8, output, "[redacted URL]")),
     }
     // F4: showing the output again changes nothing.
     var again: std.Io.Writer.Allocating = .init(alloc);
@@ -1212,4 +1147,142 @@ fn expectReaderLaws(alloc: Allocator, text: []const u8, marker: ?[]const u8) !vo
     try std.testing.expectEqualStrings(output, again.written());
     // F3: a shown host is the host the fetch reads, and a URL the fetch takes reads.
     _ = try expectReaderMatchesFetch(alloc, text);
+}
+
+test "single_url_rule: seeded url fuzz checks laws and trace" {
+    const text_utils = @import("../../core/shared/text_utils.zig");
+    const debug_trace = @import("../../core/shared/debug_trace.zig");
+    const alloc = std.testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    var tf = try debug_trace.TestTraceFile.start(alloc, "url-fuzz.log", "core");
+    defer tf.deinit(alloc);
+    var prng = std.Random.DefaultPrng.init(0x2026_1229);
+    const rng = prng.random();
+    const schemes = [_][]const u8{ "http://", "https://", "https:/", "https:\\\\", "https:", "postgres://" };
+    const normal_hosts = [_][]const u8{ "example.com", "a.b.example" };
+    const odd_hosts = [_][]const u8{ "example.com:8080", "user:1234", "[::1]", "a.", ".a", "" };
+    const paths = [_][]const u8{ "", "/", "/p/item", "/@writer/post", "/react@18/index.js", "/My%20File.md", "/caf\u{e9}/menu", "/a%40b" };
+    const uis = [_][]const u8{ "U@", "user:P@", "user:p@P@", "user:12'P@", "U:P%40@", "TOKEN=U@", "u:password=P@" };
+    const tails = [_][]const u8{ "/x;token=", "?token=", "#token=#", "?sig%20=", "/r/http://user:", "?next=https%3A%2F%2Fevil.com%3Ftoken%3D" };
+    const clean_paths = [_][]const u8{ "/x", "/docs/page", "/cb" };
+    const clean_queries = [_][]const u8{ "", "?q=zig", "?page=2" };
+    const enc_paths = [_][]const u8{ "%2Fx", "%2Fdocs%2Fpage", "%2Fcb" };
+    const enc_queries = [_][]const u8{ "", "%3Fq%3Dzig", "%3Fpage%3D2" };
+    const enc2_paths = [_][]const u8{ "%252Fx", "%252Fdocs%252Fpage", "%252Fcb" };
+    const bad_pcts = [_][]const u8{ "%2", "%ZZ", "%+1", "%_1", "%00" };
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    var into_buf: [513]u8 = undefined;
+    for (0..3000) |i| {
+        buf.clearRetainingCapacity();
+        const mode = rng.uintLessThan(usize, 8);
+        const host = normal_hosts[rng.uintLessThan(usize, normal_hosts.len)];
+        const scheme = if (mode == 5) schemes[rng.uintLessThan(usize, schemes.len)] else if (rng.boolean()) "https://" else "http://";
+        try buf.appendSlice(alloc, scheme);
+        var expect_clean = false;
+        switch (mode) {
+            0 => {
+                const ui = uis[rng.uintLessThan(usize, uis.len)];
+                const pos = std.mem.findAny(u8, ui, "UP").?;
+                try buf.print(alloc, "{s}{s}{s}{s}{s}", .{ ui[0..pos], fuzz_marker, ui[pos..], host, paths[rng.uintLessThan(usize, paths.len)] });
+                if (i % 17 == 0) {
+                    try buf.append(alloc, '/');
+                    try buf.appendNTimes(alloc, 'a', 520);
+                }
+            },
+            1 => try buf.print(alloc, "{s}/{s}A@other.com", .{ odd_hosts[rng.uintLessThan(usize, odd_hosts.len)], fuzz_marker }),
+            2 => {
+                try buf.appendSlice(alloc, host);
+                if (i % 17 == 0) {
+                    try buf.append(alloc, '/');
+                    try buf.appendNTimes(alloc, 'p', 490 + rng.uintLessThan(usize, 50));
+                }
+                const suffix = if (rng.boolean()) "@other.com/x" else "";
+                try buf.print(alloc, "{s}{s}V{s}", .{ tails[rng.uintLessThan(usize, tails.len)], fuzz_marker, suffix });
+            },
+            3 => try buf.print(alloc, "{s}/r/https://user:1234?x={s}N@other.com/x", .{ host, fuzz_marker }),
+            4 => try buf.print(alloc, "{s}/p/foo%20sk-{s}ABCDEFGH", .{ host, fuzz_marker }),
+            5 => try buf.print(alloc, "bob:{s}S@db.example/prod", .{fuzz_marker}),
+            6 => {
+                expect_clean = true;
+                const h2 = normal_hosts[rng.uintLessThan(usize, normal_hosts.len)];
+                const h3 = normal_hosts[rng.uintLessThan(usize, normal_hosts.len)];
+                const s2 = if (rng.boolean()) "https" else "http";
+                const s3 = if (rng.boolean()) "https" else "http";
+                switch (rng.uintLessThan(usize, 4)) {
+                    0 => try buf.print(alloc, "{s}/?next={s}://{s}{s}{s}", .{
+                        host,
+                        s2,
+                        h2,
+                        clean_paths[rng.uintLessThan(usize, clean_paths.len)],
+                        clean_queries[rng.uintLessThan(usize, clean_queries.len)],
+                    }),
+                    1 => try buf.print(alloc, "{s}/?next={s}%3A%2F%2F{s}{s}{s}", .{
+                        host,
+                        s2,
+                        h2,
+                        enc_paths[rng.uintLessThan(usize, enc_paths.len)],
+                        enc_queries[rng.uintLessThan(usize, enc_queries.len)],
+                    }),
+                    2 => try buf.print(alloc, "{s}/?next={s}://{s}/r?next={s}://{s}{s}", .{
+                        host,
+                        s2,
+                        h2,
+                        s3,
+                        h3,
+                        clean_paths[rng.uintLessThan(usize, clean_paths.len)],
+                    }),
+                    else => try buf.print(alloc, "{s}/?next={s}%3A%2F%2F{s}%2Fr%3Fnext%3D{s}%253A%252F%252F{s}{s}", .{
+                        host,
+                        s2,
+                        h2,
+                        s3,
+                        h3,
+                        enc2_paths[rng.uintLessThan(usize, enc2_paths.len)],
+                    }),
+                }
+            },
+            else => switch (rng.uintLessThan(usize, 4)) {
+                0 => try buf.print(alloc, "{s}/cb?next=https%3A%2F%2Fevil.com%2F%3Ftoken%3D{s}N", .{ host, fuzz_marker }),
+                1 => try buf.print(alloc, "{s}/?next=https%3A%2F%2Fb.example%2F%3Fnext%3Dhttps%253A%252F%252Fc.example%252F%253Fnext%253Dhttps%25253A%25252F%25252Fd.example%25252F%25253Fv%25253D{s}D", .{ host, fuzz_marker }),
+                2 => try buf.print(alloc, "{s}/?next=https://b.example/?next=https://c.example/?next=https://d.example/x?v={s}R", .{ host, fuzz_marker }),
+                else => try buf.print(alloc, "{s}/?next=https%3A%2F%2Fa.example%2F{s}{s}M", .{
+                    host,
+                    bad_pcts[rng.uintLessThan(usize, bad_pcts.len)],
+                    fuzz_marker,
+                }),
+            },
+        }
+        const input = buf.items;
+        errdefer std.debug.print("iter={d} input={s}\n", .{ i, input });
+        const shown = try url_reader.displayAlloc(alloc, input);
+        defer alloc.free(shown);
+        if (expect_clean) {
+            try std.testing.expectEqualStrings(input, shown);
+            try std.testing.expect(std.mem.find(u8, shown, "[redacted]") == null);
+        } else {
+            try std.testing.expect(std.mem.find(u8, shown, fuzz_marker) == null);
+        }
+        for (shown) |b| try std.testing.expect(b >= 0x20 and b != 0x7f);
+        const again = try url_reader.displayAlloc(alloc, shown);
+        defer alloc.free(again);
+        try std.testing.expectEqualStrings(shown, again);
+        _ = arena.reset(.retain_capacity);
+        const masked = try text_utils.maskSecretsCutShort(arena.allocator(), input);
+        if (expect_clean) {
+            try std.testing.expectEqualStrings(input, masked);
+        } else {
+            try std.testing.expect(std.mem.find(u8, masked, fuzz_marker) == null);
+        }
+        try std.testing.expectEqualStrings(masked, try text_utils.maskSecretsCutShort(arena.allocator(), masked));
+        const into = text_utils.maskSecretsCutShortInto(513, &into_buf, input);
+        try std.testing.expect(into.len <= into_buf.len);
+        if (!expect_clean) try std.testing.expect(std.mem.find(u8, into, fuzz_marker) == null);
+        try std.testing.expect(std.mem.startsWith(u8, masked, into));
+    }
+    const log = try tf.finish(alloc, 4 * 1024 * 1024);
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.find(u8, log, fuzz_marker) == null);
+    try std.testing.expect(std.mem.find(u8, log, "event=secret_redacted_v1") != null);
 }

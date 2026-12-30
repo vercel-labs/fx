@@ -3,6 +3,7 @@
 //! thing. Output goes to the writers the caller passes in; nothing here reads a terminal.
 
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const io_mod = @import("../shared/io.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
@@ -18,6 +19,8 @@ const output_contracts = @import("../output/output_contracts.zig");
 const hooks_host = @import("../hooks_host/hooks_host.zig");
 const folder_trust = hooks_host.folder_trust;
 const config_runtime = @import("../config/config_runtime.zig");
+const project_config = @import("../mcp/project_config.zig");
+const workspace_config = @import("../mcp/workspace_config.zig");
 const hook_engine = @import("../../hooks/hooks.zig");
 const control_names = @import("../tooling/control_names.zig");
 
@@ -40,7 +43,7 @@ pub const Context = struct {
     /// The CLI reads it from the environment when it starts; the TUI's `/hook` job reads it on the UI thread
     /// when the job is created.
     agent_is_fx: bool,
-    /// Stops the hooks of `test` when set, as Esc does in the TUI. The CLI passes null: its signal handler ends the hook groups (R3.9).
+    /// Stops the hooks of `test` when set, as Esc does in the TUI. The CLI passes null: its signal handler ends the hook groups (RULES D7).
     cancel: ?*const std.atomic.Value(bool) = null,
 };
 
@@ -344,6 +347,17 @@ pub fn loadSummary(
     home: []const u8,
     workspace_root: []const u8,
 ) !output_contracts.HooksSummary {
+    if (comptime !experiment_build.included) {
+        return .{
+            .enabled = false,
+            .count = 0,
+            .trusted = 0,
+            .waiting = 0,
+            .disabled = 0,
+            .trust_refused = false,
+            .problems = &.{},
+        };
+    }
     var loaded = try hooks_host.loader.load(arena, .{ .home = home, .workspace_root = workspace_root });
     defer loaded.deinit(arena);
     var summary: output_contracts.HooksSummary = .{
@@ -377,6 +391,7 @@ pub fn loadSummary(
 /// The hooks line of `fx status`. A read failure is traced and shown as unavailable: status never
 /// fails because of a hook file.
 pub fn statusHooks(arena: Allocator, enabled: bool, home: ?[]const u8, workspace_root: []const u8) output_contracts.HooksStatus {
+    if (comptime !experiment_build.included) return .not_checked;
     const home_path = home orelse {
         debug_trace.logf("hooks", "status did not read the hooks: no home folder", .{});
         return .unavailable;
@@ -801,7 +816,10 @@ fn runHookTrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, ho
         _ = folder_trust.apply(alloc, home, &listed) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_trust", err);
     }
     if (has_mcp) {
-        var attempt = config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .approve_all);
+        var attempt: config_runtime.CommitAttempt = blk: {
+            const ws = workspace_config.load(arena, ctx.workspace_root, .workspace, .{}) catch |err| break :blk .{ .failure = .{ .err = err } };
+            break :blk config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .{ .approve_all = try project_config.formatEntries(arena, ws.configs.items, false) });
+        };
         defer attempt.deinit(arena);
         switch (attempt) {
             .failure => |failure| {
@@ -843,8 +861,7 @@ fn projectMcpExists(arena: Allocator, workspace_root: []const u8) bool {
 }
 
 /// `fx hook untrust`: takes back what `fx hook trust` gave: this folder's trust, the approvals of its own hook files,
-/// and the flag that trusts every server in its .mcp.json. A server the person approved or rejected by itself keeps
-/// that choice.
+/// and all approved servers in its .mcp.json. Explicitly rejected servers stay rejected.
 fn runHookUntrust(alloc: Allocator, ctx: Context, arena: Allocator, json: bool, home: []const u8, trust_file: []const u8, format: output_contracts.OutputFormat) !u8 {
     const removed = folder_trust.untrust(alloc, home, ctx.workspace_root) catch |err| return writeTrustStepFailure(alloc, ctx, json, "hook_untrust", err);
     var attempt = config_runtime.attemptProjectMcpMutation(arena, ctx.workspace_root, .revoke_all);

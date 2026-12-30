@@ -5,7 +5,7 @@
 // tool, or instructions. Later Intercom work adds its own cases here, each
 // with the switch off as well as on.
 //
-// Discovery (FXC-4547): an fx with Intercom on offers the chat it has open
+// Discovery: an fx with Intercom on offers the chat it has open
 // in `~/.fx/intercom/<id>.json`, beside a lock it holds, from its first frame
 // on, so another fx of the profile finds the chat before it holds a turn.
 // These tests read that folder as a reader's scan does; the scan's own rules

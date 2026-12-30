@@ -1,6 +1,8 @@
-"""Nightly fuzzing driver for `.github/workflows/fuzz.yml`.
+"""Nightly and PR fuzzing driver for `.github/workflows/nightly.yml` and `pr.yml`.
 
-`matrix` prints the job matrix from `tests/fuzz/targets.json`.
+`matrix` prints the job matrix from `tests/fuzz/targets.json`: the targets in
+groups of at most `MAX_MATRIX_JOBS`, one for each parallel fuzz group job in
+`.github/workflows/nightly.yml`.
 
 `run` builds one target's instrumented test binary with a single iteration,
 then fuzzes it in rounds of `zig build fuzz --fuzz=<iterations>` until its
@@ -18,7 +20,7 @@ already open.
 
 `check` runs one Debug fuzz search (`zig build fuzz --fuzz=<iterations>`,
 without `-Doptimize=`) and verifies the registered `Fuzz test:` and a
-non-zero `Coverage:` line, used by `.github/workflows/fuzz-debug-search.yml`.
+non-zero `Coverage:` line, used by `pr.yml`'s `fuzz-debug-search` job.
 
 Two Zig 0.17 behaviors shape this script. `zig build --fuzz` exits 0 even
 when it finds a failure, so a round is judged by its `error: test` line. The
@@ -61,6 +63,12 @@ COVERAGE_HEADER = struct.Struct("<QQQ")
 INPUT_FILE_NAME = re.compile(r"in[0-9a-f]+")
 # The command `zig build --verbose` prints for the test binary it runs.
 TEST_START_COMMAND = re.compile(r"^.* --seed=0x[0-9a-f]+ --listen=-$")
+
+# GitHub refuses a matrix of more than 256 jobs and then runs none of them
+# (https://docs.github.com/en/actions/reference/limits), so `matrix` splits
+# the targets into groups of at most this many, and each group is a matrix of
+# its own in .github/workflows/nightly.yml.
+MAX_MATRIX_JOBS = 256
 
 DEFAULT_BUDGET_SECONDS = 20 * 60
 DEFAULT_CHECK_ITERATIONS = 1000
@@ -142,6 +150,27 @@ def matrix_names(targets: Sequence[Target], only: str = "") -> list[str]:
     if only:
         return [find_target(targets, only).name]
     return [target.name for target in targets]
+
+
+def matrix_groups(names: Sequence[str], limit: int = MAX_MATRIX_JOBS) -> list[list[str]]:
+    """`names` in order, cut into the fewest groups of at most `limit` names,
+    whose sizes differ by at most one."""
+    count = math.ceil(len(names) / limit)
+    groups: list[list[str]] = []
+    start = 0
+    for index in range(count):
+        end = start + len(names) // count + (1 if index < len(names) % count else 0)
+        groups.append(list(names[start:end]))
+        start = end
+    return groups
+
+
+def matrix_output(names: Sequence[str]) -> str:
+    """The `matrix` GitHub output line for nightly.yml: one entry for each group
+    of `matrix_groups`, with its number and its names as a JSON list in a
+    string, which the fuzz group jobs read back with fromJSON."""
+    include = [{"group": number, "targets": json.dumps(group)} for number, group in enumerate(matrix_groups(names), 1)]
+    return f"matrix={json.dumps({'include': include})}"
 
 
 def fuzz_command(
@@ -358,9 +387,9 @@ def confirm_reproducer(
     if runner(fuzz_command(target.name, None), root, timeout).returncode != 0:
         return None
     # Each candidate waits in a folder outside the source tree, and the build
-    # replays it from there. Written into tests/fuzz/corpus/, a candidate that
-    # a stopped run left there was replayed by every later build and by
-    # `zig build test` (FXC-4208).
+    # replays it from there. A candidate that a stopped run left in
+    # tests/fuzz/corpus/ would be replayed by every later build and by
+    # `zig build test`.
     with tempfile.TemporaryDirectory(prefix="fx-fuzz-candidate-") as folder:
         for data in candidates:
             path = pathlib.Path(folder) / f"{target.name}-{input_digest(data)}"
@@ -397,7 +426,7 @@ def fuzz_target(
     # first replays the target's saved inputs and its own seeds. A build that
     # runs out of time before its test starts has not started fuzzing, so it
     # is not a hang. One that runs out of time after hung on one of those
-    # inputs (FXC-4124).
+    # inputs.
     status, outcome = fuzz_run(target, root, 1, build_timeout, runner, verbose=True)
     if status == STATUS_HANG and not _test_started(outcome.output):
         status = STATUS_BUILD_ERROR
@@ -649,8 +678,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         if args.command == "matrix":
-            names = matrix_names(load_targets(), args.only)
-            print(f"targets={json.dumps(names)}")
+            print(matrix_output(matrix_names(load_targets(), args.only)))
             return 0
         if args.command == "check":
             return _run_debug_check(args.target, args.iterations)

@@ -1,5 +1,6 @@
 import { expect, test } from "bun:test";
 import { processAlive } from "./process-alive";
+import { parseToolResultJson } from "./tool-result-json";
 import { spawn, type SpawnOptions } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
@@ -24,7 +25,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
-import { FX_BIN, fxChildEnv, plainEnv, runFx } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, plainEnv, runFx } from "../evals/eval-helpers";
 import {
   FAKE_GATEWAY_MODEL,
   type FakeGatewayOptions,
@@ -45,6 +46,7 @@ import {
   droppedPath,
   shellQuote,
   answeredToolRun,
+  nonRepeatingText,
   ProcessToolFailed,
 } from "./tmux-helpers";
 import { ignoresFileModes } from "./file-modes";
@@ -65,8 +67,8 @@ const fileModesIgnored = ignoresFileModes();
 
 type Fixture = { root: string; home: string; workspace: string };
 
-function createFixture(prefix: string): Fixture {
-  const root = mkdtempSync(join(tmpdir(), prefix));
+function createFixture(_prefix: string): Fixture {
+  const root = makeSkillFixtureRoot();
   const home = join(root, "home");
   const workspace = join(root, "workspace");
   mkdirSync(home);
@@ -385,7 +387,7 @@ function expectTurnCaptures(fixture: Fixture, id: string, head: string, turns: n
   expect(fixtureGit(fixture, ["ls-tree", "--name-only", end.tree], store).split("\n")).not.toContain(".env");
 }
 
-test("fx ask records the repository at each turn's start and end only with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask records the repository at each turn's start and end only with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-");
   fixtureGit(fixture, ["init", "-q", "-b", "main"]);
   writeFileSync(join(fixture.workspace, "a.txt"), "one\n");
@@ -470,7 +472,7 @@ test("fx ask ignores experimental.workspace_capture in a project's .fx.json", as
   }
 }, TIMEOUT);
 
-test("fx ask captures another repository a tool writes in before the write, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask captures another repository a tool writes in before the write, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-reach-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -524,7 +526,7 @@ test("fx ask captures another repository a tool writes in before the write, with
   }
 }, TIMEOUT);
 
-test("fx ask sends the turn's request while its start capture runs, and saves that capture before the tool writes, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask sends the turn's request while its start capture runs, and saves that capture before the tool writes, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-beside-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -565,7 +567,7 @@ test("fx ask sends the turn's request while its start capture runs, and saves th
   }
 }, TIMEOUT);
 
-test("fx started by runFx or spawnAsk ignores a start capture hold left in the developer's environment, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx started by runFx or spawnAsk ignores a start capture hold left in the developer's environment, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-inherited-hold-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -606,7 +608,7 @@ test("fx started by runFx or spawnAsk ignores a start capture hold left in the d
   }
 }, TIMEOUT);
 
-test("fx ask killed while its start capture is held keeps the prompt, and the resumed turn records its own captures, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask killed while its start capture is held keeps the prompt, and the resumed turn records its own captures, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-kill-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -651,7 +653,7 @@ test("fx ask killed while its start capture is held keeps the prompt, and the re
   }
 }, TIMEOUT);
 
-test("fx ask finishes and leaves a FIFO alone when one sits at its start capture's hold marker, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask finishes and leaves a FIFO alone when one sits at its start capture's hold marker, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-fifo-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -679,7 +681,7 @@ test("fx ask finishes and leaves a FIFO alone when one sits at its start capture
   }
 }, TIMEOUT * 2);
 
-test("fx ask never captures a repository at the home folder that a tool writes in, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask never captures a repository at the home folder that a tool writes in, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-home-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -722,7 +724,7 @@ test("fx ask never captures a repository at the home folder that a tool writes i
   }
 }, TIMEOUT);
 
-test("fx ask never captures a home folder kept as a repository when the session works inside it, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask never captures a home folder kept as a repository when the session works inside it, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-private-");
   enableWorkspaceCapture(fixture);
   // The home folder kept as a dotfiles repository, with a secret beside the
@@ -768,7 +770,7 @@ test("fx ask never captures a home folder kept as a repository when the session 
   }
 }, TIMEOUT);
 
-test("fx ask leaves fx's profile folder out of a captured repository that holds it, with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask leaves fx's profile folder out of a captured repository that holds it, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-capture-profile-");
   const head = makeCaptureRepository(fixture);
   // fx's folder, `$FX_HOME`, inside the captured repository, holding the
@@ -813,7 +815,7 @@ test("fx ask leaves fx's profile folder out of a captured repository that holds 
   }
 }, TIMEOUT);
 
-test("fx ask records a budget refusal and writes nothing while the captures folder is over its budget", async () => {
+test("[dev-experiment:workspace_capture] fx ask records a budget refusal and writes nothing while the captures folder is over its budget", async () => {
   const fixture = createFixture("fx-v2-capture-budget-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -888,16 +890,15 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
     expect(first.output).toBe("V2_FIRST_ANSWER");
     const id: string = first.session_id;
     expect(id.length).toBeGreaterThan(0);
-    // The first turn saves the toolbox menu it sent (D103), the rules its
-    // instructions hold (D93), and the runtime context it captured (D94)
-    // right after its user message, checkpoints recovery before the model
-    // call and clears it after the call completes, alongside the model call
-    // (D96).
+    // The first turn saves the rules its instructions hold (D93) and the
+    // runtime context it captured (D94) right after its user message (an empty
+    // catalog omits `item:toolbox_menu`, D103), checkpoints recovery before the
+    // model call and clears it after the call completes, alongside the model
+    // call (D96).
     expect(shape(logLines(fixture.home, id))).toEqual([
       "session_created",
       "turn_started",
       "item:user",
-      "item:toolbox_menu",
       "item:sent_rules",
       "item:runtime_context",
       "item:recovery",
@@ -929,7 +930,7 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
     expect(kinds.filter((kind) => kind === "turn_committed").length).toBe(3);
     // The resumed turns send the saved copies and save none of their own.
     expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:runtime_context").length).toBe(1);
-    expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:toolbox_menu").length).toBe(1);
+    expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:toolbox_menu").length).toBe(0);
     expect(shape(logLines(fixture.home, id)).filter((kind) => kind === "item:sent_rules").length).toBe(1);
     expectNoV1Sessions(fixture);
   } finally {
@@ -938,7 +939,7 @@ test("fx ask saves to v2, resumes by id and by last, and never writes v1", async
   }
 }, TIMEOUT * 3);
 
-test("fx session fork refuses a session with lines of a newer format after its last turn, as fx ask --resume does, and leaves it as it was (R3.5)", async () => {
+test("fx session fork refuses a session with lines of a newer format after its last turn, as fx ask --resume does, and leaves it as it was (RULES H2)", async () => {
   const fixture = createFixture("fx-newer-fork-");
   const gateway = startFakeGateway([fakeGatewayFinalText("NEWER_FIRST_ANSWER")]);
   const run = (args: string[]) => runFx(args, { cwd: fixture.workspace, env: env(fixture, gateway), timeoutMs: TIMEOUT });
@@ -1127,7 +1128,7 @@ test("a session whose subagent role cannot be checked is listed and never cached
   }
 }, TIMEOUT * 3);
 
-test("a listing with a held index lock answers within one wait (D107, R2.3)", async () => {
+test("a listing with a held index lock answers within one wait (D107, RULES D10)", async () => {
   const fixture = createFixture("fx-v2-index-lock-");
   const gateway = startFakeGateway([
     fakeGatewayFinalText("LOCK_ONE"),
@@ -1187,7 +1188,7 @@ test("a listing with a held index lock answers within one wait (D107, R2.3)", as
   }
 }, TIMEOUT * 3);
 
-test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals the index once it can write (D107, R3.1)", async () => {
+test.skipIf(fileModesIgnored)("a listing answers on a read-only store, and heals the index once it can write (D107, RULES S6)", async () => {
   const fixture = createFixture("fx-v2-index-readonly-");
   const gateway = startFakeGateway([fakeGatewayFinalText("READONLY_ANSWER")]);
   const store = storeRoot(fixture.home);
@@ -1601,7 +1602,8 @@ test("a long command output is kept as one read-only blob, and the model pages i
     // blob's raw frames: the matching line comes back as the model sees it.
     const afterRead = gateway.requests.findLast((request: any) => request.body.includes("replay-read-1"))!.body;
     expect(afterRead).toContain("<command_output_query handle=");
-    expect(afterRead).toContain("150001\\\\x0a");
+    expect(afterRead).toContain("150001\\n\\n[/stdout]\\n");
+    expect(afterRead).not.toContain("150001\\\\x0a");
     expectWholeLog(fixture, id);
     expectNoV1Sessions(fixture);
   } finally {
@@ -1952,7 +1954,7 @@ test.skipIf(!tmuxAvailable())("a flipped byte in a turn the newest compaction ke
 
 test("a blob that went missing stops resume as damage, not as a missing session", async () => {
   const fixture = createFixture("fx-v2-lost-blob-");
-  const big = "LOST_BLOB_START " + "blob-body ".repeat(30_000) + "LOST_BLOB_END";
+  const big = "LOST_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 1, "blob-body ") + "LOST_BLOB_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big)]);
   try {
     const created = await ask(fixture, gateway, ["Answer at great length."]);
@@ -2946,11 +2948,24 @@ test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting wi
     };
     const before = await listed();
     expect(before.map((entry: any) => entry.title)).toEqual(titles);
-    const ages = before.map((entry: any) => ({ title: entry.title, age: `${Math.floor((Date.now() - entry.updated) / DAY_MS)}d` }));
-    const showsTheList = (pane: string) => JSON.stringify(pickerRows(pane, titles)) === JSON.stringify(ages);
+    const startedAt = Date.now();
+    const ageDaysAt = (updated: number, now: number) => `${Math.floor((now - updated) / DAY_MS)}d`;
+    const showsTheList = (openedAt: number) => (pane: string) => {
+      const rows = pickerRows(pane, titles);
+      if (rows.length !== before.length) return false;
+      const now = Date.now();
+      return before.every((entry: any, index: number) => {
+        const row = rows[index]!;
+        return (
+          row.title === entry.title &&
+          (row.age === ageDaysAt(entry.updated, openedAt) || row.age === ageDaysAt(entry.updated, now))
+        );
+      });
+    };
 
     const stderrPath = join(fixture.root, "picker-stderr.log");
     const openPicker = async () => {
+      const openedAt = Date.now();
       writeFileSync(stderrPath, "");
       picker = await TmuxSession.create({
         cmd: `${shellQuote(FX_BIN)} -r`,
@@ -2960,13 +2975,13 @@ test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting wi
         width: 120,
         height: 30,
       });
-      return picker;
+      return { session: picker, openedAt };
     };
 
     // The oldest, converted one, then the one still in the old format.
     for (const title of ["CONV_FIRST 1", "CONV_FIRST remembered"]) {
-      const session = await openPicker();
-      await session.waitForPane(showsTheList, TIMEOUT);
+      const { session, openedAt } = await openPicker();
+      await session.waitForPane(showsTheList(openedAt), TIMEOUT);
       await session.sendLiteralText(title);
       await session.waitForPane((pane) => pickerRows(pane, titles).map((row) => row.title).join() === title, TIMEOUT);
       await session.sendKeys("Enter");
@@ -2981,11 +2996,13 @@ test.skipIf(!tmuxAvailable())("opening a session from the picker and quitting wi
     }
 
     // Each keeps the age of its last turn and its place below newer ones.
-    const again = await openPicker();
-    await again.waitForPane(showsTheList, TIMEOUT);
+    const { session: again, openedAt: reopenedAt } = await openPicker();
+    await again.waitForPane(showsTheList(reopenedAt), TIMEOUT);
     const after = await listed();
     expect(after.map((entry: any) => entry.title)).toEqual(titles);
-    for (const [index, entry] of after.entries()) expect(Date.now() - entry.updated).toBeGreaterThan(DAY_MS * Number.parseInt(ages[index]!.age));
+    for (const [index, entry] of after.entries()) {
+      expect(Date.now() - entry.updated).toBeGreaterThan(DAY_MS * Math.floor((startedAt - before[index]!.updated) / DAY_MS));
+    }
     expect(after.find((entry: any) => entry.title === "CONV_FIRST 1").updated).toBe(before.find((entry: any) => entry.title === "CONV_FIRST 1").updated);
     expect(gateway.requests).toHaveLength(0);
   } finally {
@@ -3142,7 +3159,7 @@ test("a whole session with turn lines and no message lists at its created time (
   }
 }, TIMEOUT * 2);
 
-test("a session at the largest turn number refuses a new turn and never writes one fx cannot read (R3.1)", async () => {
+test("a session at the largest turn number refuses a new turn and never writes one fx cannot read (RULES S6)", async () => {
   const fixture = createFixture("fx-v2-turn-top-");
   const gateway = replyToLatest([["First ask.", "First answer."], ["Next ask.", "Next answer."]]);
   try {
@@ -4372,7 +4389,7 @@ for (const [label, key] of [["n", "n"], ["Esc", "Escape"]] as const) {
 
 // `/fork`'s question is a decision. A paste that starts over it and stalls
 // stays open until its end marker, and an Esc byte it sends may be its own, so
-// that Esc only closes the question and never forks (vercel-labs/fx/181).
+// that Esc only closes the question and never forks.
 test.skipIf(!tmuxAvailable())("an Esc while a paste over /fork's question is open closes the question and makes no fork", async () => {
   const { fixture, gateway, app, source } = await startChatWithSubagents("fx-v2-app-fork-paste-esc-");
   let open: { session: TmuxSession; stderrPath: string } | undefined = app;
@@ -4435,19 +4452,19 @@ test.skipIf(!tmuxAvailable())("a copy of a subagent whose turn runs across the f
   const typed = ["Long prompt one.", "Long prompt two."];
   const releases: Array<() => void> = [];
   let held = false;
+  let resolveHeld!: () => void;
+  const heldReady = new Promise<void>((resolve) => { resolveHeld = resolve; });
   const gateway = startDynamicFakeGateway((body) => {
     if (isAppChildRequest(body, typed)) {
       held = true;
+      resolveHeld();
       return new Promise<Response>((resolve) => releases.push(() => resolve(fakeGatewayFinalText("LONG_CHILD_DONE"))));
     }
     if (isReportTurn(body)) return fakeGatewayFinalText("LONG_REPORT");
     // The first turn ends once runner's turn is open, so the fork point
     // falls inside it.
     if (answeredCall(body) === "long-one") {
-      return (async () => {
-        while (!held) await Bun.sleep(10);
-        return fakeGatewayFinalText("LONG_PARENT_ONE");
-      })();
+      return heldReady.then(() => fakeGatewayFinalText("LONG_PARENT_ONE"));
     }
     const latest = latestUserText(body);
     if (latest.includes("Long prompt one.")) return delegate("long-one", "runner", "Work on LONG_TASK for a long time.");
@@ -4493,6 +4510,7 @@ test.skipIf(!tmuxAvailable())("a copy of a subagent whose turn runs across the f
     app = undefined;
     for (const id of savedSessionIds(fixture.home)) expectWholeLog(fixture, id);
   } finally {
+    resolveHeld();
     for (const release of releases) release();
     await app?.session.kill();
     gateway.stop();
@@ -4735,7 +4753,7 @@ function acpPrompt(text: string) {
   return { prompt: [{ type: "text", text }] };
 }
 
-test.skipIf(!tmuxAvailable())("the app records the repository at each turn's start and end with experimental.workspace_capture", async () => {
+test.skipIf(!tmuxAvailable())("[dev-experiment:workspace_capture] the app records the repository at each turn's start and end with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-app-capture-");
   const head = makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -4765,7 +4783,7 @@ test.skipIf(!tmuxAvailable())("the app records the repository at each turn's sta
   }
 }, TIMEOUT * 2);
 
-test.skipIf(!tmuxAvailable())("the app keeps a turn's start capture when a follow-up is sent while it runs, with experimental.workspace_capture", async () => {
+test.skipIf(!tmuxAvailable())("[dev-experiment:workspace_capture] the app keeps a turn's start capture when a follow-up is sent while it runs, with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-app-capture-follow-up-");
   makeCaptureRepository(fixture);
   // Enough untracked files that the first capture takes a while.
@@ -4821,7 +4839,7 @@ test.skipIf(!tmuxAvailable())("the app keeps a turn's start capture when a follo
   }
 }, TIMEOUT * 4);
 
-test.skipIf(!tmuxAvailable())("the app gives each turn only its own workspace_capture items when two prompts end while the first answer is still drawn", async () => {
+test.skipIf(!tmuxAvailable())("[dev-experiment:workspace_capture] the app gives each turn only its own workspace_capture items when two prompts end while the first answer is still drawn", async () => {
   const fixture = createFixture("fx-v2-app-capture-steer-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -4892,7 +4910,7 @@ test.skipIf(!tmuxAvailable())("the app gives each turn only its own workspace_ca
   }
 }, TIMEOUT * 4);
 
-test.skipIf(!tmuxAvailable())("/fork gives the fork the source's workspace_capture refs without waiting for them", async () => {
+test.skipIf(!tmuxAvailable())("[dev-experiment:workspace_capture] /fork gives the fork the source's workspace_capture refs without waiting for them", async () => {
   const fixture = createFixture("fx-v2-app-capture-fork-");
   makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -4937,7 +4955,7 @@ test.skipIf(!tmuxAvailable())("/fork gives the fork the source's workspace_captu
   }
 }, TIMEOUT * 2);
 
-test("ACP records the repository at each turn's start and end with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] ACP records the repository at each turn's start and end with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-acp-capture-");
   const head = makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -5302,8 +5320,6 @@ function notedImagePaths(body: string): string[] {
   }
   return paths;
 }
-
-const PNG_SIGNATURE = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
 
 test("fx ask saves an image as its session's blob, names it to the model, and resume sends it again (D89)", async () => {
   const fixture = createFixture("fx-v2-image-");
@@ -5692,8 +5708,8 @@ test("holdChildAnswerInOrder holds each answer for main's save, and names a miss
   }
 });
 
-// FXC-4299: a failed wait answered 500, which fx sends again, so a run whose
-// hold failed waited out runFx's whole bound before the test could name the
+// A failed wait answers 500, which fx sends again, so a run whose hold
+// failed would wait out runFx's whole bound before the test could name the
 // failed wait.
 test("a failed holdChildAnswerInOrder wait ends the fx ask run at once, with one request of the child's", async () => {
   const fixture = createFixture("fx-v2-hold-failed-");
@@ -5848,13 +5864,17 @@ test("fx ask: main's deny refuses a subagent's approval request with its reason"
   // The child's first step waits until main has saved the turn that sent
   // its message, so its approval request starts main's next turn.
   const hold = holdChildAnswerInOrder(fixture.home);
+  let childAfter: string | null = null;
   const gateway = startDynamicFakeGateway(async (body) => {
     if (isChildRequest(body) && !body.includes("call_child_shell")) {
       const refused = await hold.answer();
       if (refused) return refused;
       return fakeGatewayToolCall("call_child_shell", "shell", { request: { action: "run", command: "touch approved.txt" } });
     }
-    if (isChildRequest(body)) return fakeGatewayFinalText(body.includes("not in this workspace") ? "CHILD_SAW_DENY" : "CHILD_NO_REASON");
+    if (isChildRequest(body)) {
+      childAfter = body;
+      return fakeGatewayFinalText(body.includes("not in this workspace") ? "CHILD_SAW_DENY" : "CHILD_NO_REASON");
+    }
     if (body.includes("I wait for your approval to run") && !body.includes("call_main_deny")) {
       return fakeGatewayToolCall("call_main_deny", "subagent", { action: "deny", agent: "asker", message: "not in this workspace" });
     }
@@ -5879,6 +5899,57 @@ test("fx ask: main's deny refuses a subagent's approval request with its reason"
     const lines = childLines(fixture.home, output.session_id);
     const childLog = logLines(fixture.home, lines[0].child) as any[];
     expect(JSON.stringify(childLog)).toContain("CHILD_SAW_DENY");
+    expect(childAfter).not.toBeNull();
+    expect(childAfter!).toContain("Permission denied by parent agent");
+    expect(childAfter!).toContain("parent_denied");
+    expect(childAfter!).not.toContain("Permission denied by user");
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("fx ask: subagent wait returns right away when the only working child waits on main's approval", async () => {
+  const fixture = createFixture("fx-v2-subagent-approval-wait-");
+  const profileDir = join(fixture.home, ".fx", "agents", "asker");
+  mkdirSync(profileDir, { recursive: true });
+  writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"], permission_mode: "ask" }));
+  const hold = holdChildAnswerInOrder(fixture.home);
+  let waitResult = "";
+  const gateway = startDynamicFakeGateway(async (body) => {
+    if (isChildRequest(body) && !body.includes("call_child_shell")) {
+      const refused = await hold.answer();
+      if (refused) return refused;
+      return fakeGatewayToolCall("call_child_shell", "shell", { request: { action: "run", command: "touch waited.txt" } });
+    }
+    if (isChildRequest(body)) return fakeGatewayFinalText("CHILD_RAN");
+    if (isReportTurn(body)) return fakeGatewayFinalText("PARENT_DONE");
+    if (body.includes("I wait for your approval to run")) {
+      if (!body.includes("call_main_wait")) {
+        return fakeGatewayToolCall("call_main_wait", "subagent", { request: { action: "wait" } });
+      }
+      if (!body.includes("call_main_approve")) {
+        waitResult = body.slice(body.lastIndexOf("call_main_wait"));
+        return fakeGatewayToolCall("call_main_approve", "subagent", { action: "approve", agent: "asker" });
+      }
+      return fakeGatewayFinalText("MAIN_APPROVED");
+    }
+    if (body.includes("delegate-asker")) {
+      await hold.childAsked();
+      return fakeGatewayFinalText("PARENT_SENT");
+    }
+    hold.message();
+    return fakeGatewayToolCall("delegate-asker", "subagent", { request: { action: "message", agent: "asker", profile: "asker", message: "Touch waited.txt." } });
+  }, { classifierDecision: "clear" });
+  try {
+    const result = await ask(fixture, gateway, ["Delegate the command."]);
+    hold.check(1);
+    expect(result.code).toBe(0);
+    expect(result.stderr).not.toContain("panic");
+    expect(waitResult).toContain("Every working subagent is waiting for your approval");
+    expect(existsSync(join(fixture.workspace, "waited.txt"))).toBe(true);
+    const output = JSON.parse(result.stdout);
+    expect(output.output).toContain("PARENT_DONE");
   } finally {
     gateway.stop();
     rmSync(fixture.root, { recursive: true, force: true });
@@ -5943,7 +6014,7 @@ test("fx ask: main's stop refuses a subagent's approval request, and nothing run
 test("fx ask: main's approve is refused when main's own review holds the action", async () => {
   const fixture = createFixture("fx-v2-subagent-approval-caution-");
   // The same subagent as the approve test, but main's own safety review holds
-  // the child's command, so approve must refuse it (RULES.md R4.2, R4.3).
+  // the child's command, so approve must refuse it (RULES.md S1, RULES S7).
   const profileDir = join(fixture.home, ".fx", "agents", "asker");
   mkdirSync(profileDir, { recursive: true });
   writeFileSync(join(profileDir, "profile.json"), JSON.stringify({ description: "Runs one command", tools: ["shell"], permission_mode: "ask" }));
@@ -6037,6 +6108,9 @@ test("fx ask: a subagent's approval request that main leaves unanswered is refus
     expect(existsSync(join(fixture.workspace, "approved.txt"))).toBe(false);
     expect(childAfter).not.toBeNull();
     expect(childAfter!).toContain("ended its turn without answering");
+    expect(childAfter!).toContain("Permission denied because the parent agent did not answer");
+    expect(childAfter!).toContain("parent_unanswered");
+    expect(childAfter!).not.toContain("Permission denied by user");
     const lines = childLines(fixture.home, output.session_id);
     const childLog = logLines(fixture.home, lines[0].child) as any[];
     expect(JSON.stringify(childLog)).toContain("CHILD_SAW_FALLBACK");
@@ -6435,7 +6509,7 @@ function expectChildCaptures(fixture: Fixture, parentId: string, head: string) {
   expectWholeLog(fixture, childId);
 }
 
-test("fx ask records a subagent's repository in its own session with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] fx ask records a subagent's repository in its own session with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-subagent-capture-");
   const head = makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -6456,7 +6530,7 @@ test("fx ask records a subagent's repository in its own session with experimenta
   }
 }, TIMEOUT * 2);
 
-test.skipIf(!tmuxAvailable())("the app records a subagent's repository in its own session with experimental.workspace_capture", async () => {
+test.skipIf(!tmuxAvailable())("[dev-experiment:workspace_capture] the app records a subagent's repository in its own session with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-app-subagent-capture-");
   const head = makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -6482,7 +6556,7 @@ test.skipIf(!tmuxAvailable())("the app records a subagent's repository in its ow
   }
 }, TIMEOUT * 3);
 
-test("ACP records a subagent's repository in its own session with experimental.workspace_capture", async () => {
+test("[dev-experiment:workspace_capture] ACP records a subagent's repository in its own session with experimental.workspace_capture", async () => {
   const fixture = createFixture("fx-v2-acp-subagent-capture-");
   const head = makeCaptureRepository(fixture);
   enableWorkspaceCapture(fixture);
@@ -7570,14 +7644,14 @@ function shellOutput(bodies: string[], call: string): string | undefined {
     for (const message of JSON.parse(body).prompt ?? []) {
       if (message.role !== "tool" || !Array.isArray(message.content)) continue;
       for (const part of message.content) {
-        if (part.toolCallId === call) return JSON.parse(part.output.value).output_delta;
+        if (part.toolCallId === call) return parseToolResultJson(part.output).output_delta;
       }
     }
   }
   return undefined;
 }
 
-test("fx session current reads the session a command of fx's agent runs in, and outside fx says there is none", async () => {
+test("[dev-experiment:child_cooperation] fx session current reads the session a command of fx's agent runs in, and outside fx says there is none", async () => {
   const fixture = createFixture("fx-v2-current-");
   enableChildCooperation(fixture);
   // Main's command and then its subagent's each read their own session.
@@ -7641,10 +7715,11 @@ test("fx session current reads the session a command of fx's agent runs in, and 
   }
 }, TIMEOUT * 3);
 
-test("in auto mode fx session current runs with no safety review, and fx session last still gets one", async () => {
+test("in auto mode fx session current and fx session last both get a safety review", async () => {
   // With experimental.child_cooperation off, `current` is a session id like
-  // any other, so the read gets the review that `fx session last` gets.
-  for (const experiment of [true, false]) {
+  // any other; in either state it is outside the direct read-only commands, so
+  // both calls go to automatic review.
+  for (const experiment of process.env.FX_E2E_BUILD_CHANNEL === "dev" ? [true, false] : [false]) {
     const fixture = createFixture("fx-v2-current-auto-");
     if (experiment) enableChildCooperation(fixture);
     const run = (call: string, command: string) => fakeGatewayToolCall(call, "shell", { request: { action: "run", command } });
@@ -7665,7 +7740,7 @@ test("in auto mode fx session current runs with no safety review, and fx session
       if (experiment) expect(JSON.parse(read!)).toMatchObject({ kind: "session_detail", id });
       else expect(JSON.parse(read!).kind).not.toBe("session_detail");
       const reviewed = gateway.classifierRequests.map((request: any) => request.body as string);
-      expect({ experiment, reviewed: reviewed.some((body: string) => body.includes("fx session current")) }).toEqual({ experiment, reviewed: !experiment });
+      expect({ experiment, reviewed: reviewed.some((body: string) => body.includes("fx session current")) }).toEqual({ experiment, reviewed: true });
       expect(reviewed.some((body: string) => body.includes("fx session last"))).toBe(true);
     } finally {
       gateway.stop();
@@ -8493,7 +8568,7 @@ test("doctor reports a damaged session and removes only old terminal and side fo
 
 test("doctor reports a session whose blob went missing, and recover copies the turns before it", async () => {
   const fixture = createFixture("fx-v2-lost-blob-recover-");
-  const big = "RECOVER_BLOB_START " + "blob-body ".repeat(30_000) + "RECOVER_BLOB_END";
+  const big = "RECOVER_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 2, "blob-body ") + "RECOVER_BLOB_END";
   const gateway = startFakeGateway([
     fakeGatewayFinalText("RECOVER_TURN_ONE"),
     fakeGatewayFinalText(big),
@@ -8539,7 +8614,7 @@ test("doctor reports a session whose blob went missing, and recover copies the t
 
 test("plain doctor only checks that each blob is there, --deep reads it, and the time limit is reported", async () => {
   const fixture = createFixture("fx-v2-doctor-deep-");
-  const big = "DEEP_BLOB_START " + "blob-body ".repeat(30_000) + "DEEP_BLOB_END";
+  const big = "DEEP_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 3, "blob-body ") + "DEEP_BLOB_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big), fakeGatewayFinalText("DEEP_TURN_TWO")]);
   try {
     const id = JSON.parse((await ask(fixture, gateway, ["Deep question one."])).stdout).session_id;
@@ -8585,7 +8660,7 @@ test("plain doctor only checks that each blob is there, --deep reads it, and the
 
 test("fx ask keeps a piece over 256 KB as a blob, and resume sends it whole", async () => {
   const fixture = createFixture("fx-v2-blob-");
-  const big = "BLOB_PIECE_START " + "blob-body ".repeat(30_000) + "BLOB_PIECE_END";
+  const big = "BLOB_PIECE_START " + nonRepeatingText("blob-body ".length * 30_000, 4, "blob-body ") + "BLOB_PIECE_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big), fakeGatewayFinalText("AFTER_BLOB_RESUME")]);
   try {
     const created = await ask(fixture, gateway, ["Answer at great length."]);
@@ -9263,7 +9338,7 @@ test.skipIf(fileModesIgnored)("ACP refuses a damaged or read-only session and le
 
 test.skipIf(!tmuxAvailable())("the app and ACP refuse a session whose blob went missing as damaged, not missing", async () => {
   const fixture = createFixture("fx-v2-lost-blob-hosts-");
-  const big = "HOST_BLOB_START " + "blob-body ".repeat(30_000) + "HOST_BLOB_END";
+  const big = "HOST_BLOB_START " + nonRepeatingText("blob-body ".length * 30_000, 5, "blob-body ") + "HOST_BLOB_END";
   const gateway = startFakeGateway([fakeGatewayFinalText(big)]);
   let client: AcpRpc | undefined;
   try {
@@ -9793,7 +9868,7 @@ const GRID_SAYS: Record<"damaged" | "denied" | "busy" | "full", Record<GridHost,
 };
 
 /// A first reply over the blob limit, so every base session has a blob.
-const GRID_BIG = `GRID_BIG_START ${"grid-body ".repeat(30_000)}GRID_BIG_END`;
+const GRID_BIG = `GRID_BIG_START ${nonRepeatingText("grid-body ".length * 30_000, 6, "grid-body ")}GRID_BIG_END`;
 
 /// One saved home per exit and host, made once and copied into every case.
 /// The first turn is always `fx ask`'s; the app's `-c` continues only a

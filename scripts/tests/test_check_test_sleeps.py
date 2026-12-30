@@ -120,9 +120,8 @@ class TreeTests(unittest.TestCase):
                 self.assertEqual(sleeps.sleeps(self.root), {"src/a.zig": [line]})
 
     def test_a_quoted_name_is_the_same_name(self) -> None:
-        # The deep review of #4366: `fn @"wait"` called as `wait()`, and the
-        # other way around, did not count as a use, so the helper's sleep
-        # was not counted.
+        # `fn @"wait"` called as `wait()`, and the other way around, counts as
+        # a use, so the helper's sleep counts.
         for declared, called in (('@"wait"', "wait"), ("wait", '@"wait"')):
             with self.subTest(declared=declared):
                 self.write(
@@ -181,7 +180,7 @@ class TreeTests(unittest.TestCase):
         problems = sleeps.check(self.root)
         self.assertIn("sleep 5 times", problems[0])
         self.assertIn("allows 4", problems[0])
-        self.assertIn("R7.3", problems[0])
+        self.assertIn("RULES.md V6", problems[0])
         self.assertEqual(problems[1:], ["src/core/c.zig: 1 sleeps, 0 allowed, on lines 2"])
 
     def test_write_refuses_a_new_sleep(self) -> None:

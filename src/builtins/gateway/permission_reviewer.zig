@@ -2,14 +2,15 @@ const std = @import("std");
 const gateway_client = @import("../../gateway/client.zig");
 const permission_auto_classifier = @import("../../core/permissions/auto_classifier.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
+const http_pool = @import("../../core/shared/http_pool.zig");
 const types = @import("../../core/shared/types.zig");
 const vercel_protocol = @import("../../gateway/vercel_protocol.zig");
 const vercel_model_policy = @import("../../gateway/vercel_model_policy.zig");
 const model_capabilities = @import("../../core/config/model_capabilities.zig");
-const typesafe_permission_reviewer = @import("typesafe_permission_reviewer.zig");
 const token_pass = @import("../../core/gateway/token_pass.zig");
 const token_pass_team = @import("../../core/gateway/token_pass_team.zig");
 const refusal_reason = @import("refusal_reason.zig");
+const config_runtime = @import("../../core/config/config_runtime.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -30,7 +31,11 @@ const StreamFn = *const fn (
     *std.atomic.Value(bool),
 ) anyerror!gateway_client.StreamResult;
 
-var default_stream_ctx: u8 = 0;
+const ReviewerStreamContext = struct {
+    shared_pool: ?*http_pool.HttpPool = null,
+};
+
+var default_stream_ctx: ReviewerStreamContext = .{};
 
 const GatewayConfig = struct {
     api_key: ?[]const u8,
@@ -47,12 +52,15 @@ const GatewayConfig = struct {
 pub const provider = permission_auto_classifier.Provider{ .review_fn = reviewGateway };
 
 fn reviewGateway(
-    _: ?*anyopaque,
+    context: ?*anyopaque,
     alloc: Allocator,
     input: permission_auto_classifier.ProviderInput,
     request: permission_auto_classifier.ReviewRequest,
 ) anyerror!permission_auto_classifier.ParseOutcome {
-    return reviewGatewayWithStream(alloc, input, request, @ptrCast(&default_stream_ctx), streamGatewayReviewer);
+    var stream_ctx: ReviewerStreamContext = .{
+        .shared_pool = if (context) |ctx| @ptrCast(@alignCast(ctx)) else null,
+    };
+    return reviewGatewayWithStream(alloc, input, request, @ptrCast(&stream_ctx), streamGatewayReviewer);
 }
 
 fn reviewGatewayWithStream(
@@ -63,22 +71,17 @@ fn reviewGatewayWithStream(
     stream_fn: StreamFn,
 ) anyerror!permission_auto_classifier.ParseOutcome {
     // AI Gateway gets only a sign-in it takes, even from a caller that
-    // skips `Classifier.withProvider` (R4.8). The Jev route below can send
-    // the same sign-in through AI Gateway, so the check comes first.
+    // skips `Classifier.withProvider` (RULES S3).
     if (permission_auto_classifier.refusedSignIn(.gateway, input.credential_source)) |refused| return refused;
     // The review_model setting (or FX_REVIEW_MODEL) overrides the reviewer
-    // model. typesafeai/jev selects the TypeSafe System One reviewer; any
-    // other value stays on this gateway chat path with that model id. Every
-    // composition site selects this provider, so the override covers
-    // interactive, ask, and subagent reviews uniformly. Without one, a
-    // session on a Token Pass model of a team with Token Pass is reviewed by
-    // a Token Pass model, so its reviews stay on Token Pass credit too.
+    // model on this gateway chat path. Every composition site selects this
+    // provider, so the override covers interactive, ask, and subagent reviews
+    // uniformly. Without one, a session on a Token Pass model of a team with
+    // Token Pass is reviewed by a Token Pass model, so its reviews stay on
+    // Token Pass credit too.
     const team = token_pass_team.snapshot();
-    const selected = selectedReviewerModel(input.reviewer_model, request.review_turn.model, &team);
-    if (typesafe_permission_reviewer.isJevModelId(selected)) {
-        debug_trace.logf("permission", "event=auto_review_provider_selected provider={s}", .{typesafe_permission_reviewer.review_model_id});
-        return typesafe_permission_reviewer.review(null, alloc, input, request);
-    }
+    const override = if (config_runtime.isRemovedReviewerModel(input.reviewer_model)) "" else input.reviewer_model;
+    const selected = selectedReviewerModel(override, request.review_turn.model, &team);
     return reviewGatewayConfig(.{
         .api_key = if (input.credential_source == .host_managed) null else input.credential,
         .credential_source = input.credential_source,
@@ -94,6 +97,16 @@ fn reviewGatewayWithStream(
 fn selectedReviewerModel(override: []const u8, session_model: []const u8, team: *const token_pass.Team) []const u8 {
     if (override.len > 0) return override;
     return token_pass.modelForSideCall(.review, session_model, reviewer_model, team);
+}
+
+test "removed TypeSafe reviewer model ids are refused before sending" {
+    const isRemovedReviewerModel = config_runtime.isRemovedReviewerModel;
+    try std.testing.expect(isRemovedReviewerModel("typesafeai/jev"));
+    try std.testing.expect(isRemovedReviewerModel("typesafe-ai/jev"));
+    try std.testing.expect(isRemovedReviewerModel(" TypeSafe-AI/jev-1.16.0 "));
+    try std.testing.expect(!isRemovedReviewerModel("openai/gpt-5.6-luna"));
+    try std.testing.expect(!isRemovedReviewerModel("openai/gpt-6-luna"));
+    try std.testing.expect(!isRemovedReviewerModel("typesafeai"));
 }
 
 test "the reviewer follows the override, then Token Pass, then the default" {
@@ -205,7 +218,7 @@ fn sendGatewayReview(
         deadline,
         &delivery,
         cancel_flag,
-    ) catch |err| return mapTransportError(err, cancel_flag);
+    ) catch |err| return mapTransportError(err, delivery.load(), cancel_flag);
     var stream_owned = true;
     defer if (stream_owned) stream.deinit(alloc);
 
@@ -252,24 +265,26 @@ fn sendGatewayReview(
 
 fn mapTransportError(
     err: anyerror,
+    delivery: gateway_client.DeliveryCertainty.State,
     cancel_flag: *std.atomic.Value(bool),
 ) error{OutOfMemory}!permission_auto_classifier.TransportOutcome {
     if (err == error.OutOfMemory) return error.OutOfMemory;
-    const outcome = permission_auto_classifier.TransportOutcome.ofSendError(err, cancel_flag.load(.seq_cst), gateway_client.networkFailureCause(err));
+    const cause = if (gateway_client.networkFailureEvidence(err, delivery)) |evidence| evidence.cause else null;
+    const outcome = permission_auto_classifier.TransportOutcome.ofSendError(err, cancel_flag.load(.seq_cst), cause);
     const failure = switch (outcome) {
         .failed => |failure| failure,
         else => return outcome,
     };
     debug_trace.logf(
         "permission",
-        "event=auto_review_transport result=failed kind={s} reason=transport_error error={s}",
-        .{ @tagName(failure.kind), @errorName(err) },
+        "event=auto_review_transport result=failed kind={s} reason=transport_error error={t}",
+        .{ @tagName(failure.kind), err },
     );
     return .{ .failed = failure };
 }
 
 fn streamGatewayReviewer(
-    _: *anyopaque,
+    raw_ctx: *anyopaque,
     alloc: Allocator,
     api_key: []const u8,
     team: ?[]const u8,
@@ -281,6 +296,7 @@ fn streamGatewayReviewer(
     delivery: *gateway_client.DeliveryCertainty,
     cancel_flag: *std.atomic.Value(bool),
 ) !gateway_client.StreamResult {
+    const stream_ctx: *const ReviewerStreamContext = @ptrCast(@alignCast(raw_ctx));
     return gateway_client.streamGatewayRequiredToolCompletionBounded(
         alloc,
         .{
@@ -291,6 +307,8 @@ fn streamGatewayReviewer(
             .chat_url = chat_url,
             .payload = payload,
             .delivery = delivery,
+            .shared_pool = stream_ctx.shared_pool,
+            .pool_drain_budget_ms = gateway_client.side_call_pool_drain_budget_ms,
         },
         deadline,
         cancel_flag,
@@ -302,7 +320,6 @@ const FakeOutcome = enum {
     malformed,
     transient_error,
     permanent_error,
-    ambiguous_error,
     timeout,
     cancelled,
     /// A cancel that the proxy tunnel hands on, spelled `Canceled`.
@@ -311,6 +328,8 @@ const FakeOutcome = enum {
     permanent_http,
     /// No connection opened in time: the path to the gateway is down.
     offline_error,
+    /// Dead-peer timeout after the request left.
+    post_send_timeout_error,
     unauthorized_http,
     /// AI Gateway's answer once the key's user budget is spent.
     budget_http,
@@ -361,16 +380,16 @@ const FakeStream = struct {
             .malformed => malformedStream(alloc),
             .transient_error => error.ConnectionResetByPeer,
             .permanent_error => error.AccessDenied,
-            .ambiguous_error => {
-                delivery.markPossiblySent();
-                return error.ConnectionResetByPeer;
-            },
             .timeout => error.Timeout,
             .cancelled => error.Cancelled,
             .proxy_canceled => error.Canceled,
             .transient_http => .{ .status = @fromBackingInt(@intCast(429)) },
             .permanent_http => .{ .status = @fromBackingInt(@intCast(400)) },
             .offline_error => error.ConnectionSetupTimedOut,
+            .post_send_timeout_error => {
+                delivery.markPossiblySent();
+                return error.ConnectionTimedOut;
+            },
             .unauthorized_http => .{ .status = @fromBackingInt(@intCast(401)) },
             .budget_http => .{ .status = .payment_required, .err_body = try alloc.dupe(u8, budget_exceeded_body) },
             .key_quoting_http => .{ .status = .payment_required, .err_body = try alloc.dupe(u8, "{\"error\":{\"message\":\"Key test-key has no budget left.\"}}") },
@@ -704,6 +723,8 @@ test "gateway transport preserves cancellation timeout transient and permanent o
         .timeout,
         .transient_error,
         .permanent_error,
+        .offline_error,
+        .post_send_timeout_error,
     } };
     var config = GatewayConfig{
         .api_key = "test-key",
@@ -716,7 +737,7 @@ test "gateway transport preserves cancellation timeout transient and permanent o
         .clock = .awake,
         .raw = .fromMilliseconds(100),
     });
-    const expected = [_]?permission_auto_classifier.TransportFailure.Kind{ null, null, .timed_out, .dropped, .rejected };
+    const expected = [_]?permission_auto_classifier.TransportFailure.Kind{ null, null, .timed_out, .dropped, .rejected, .offline, .dropped };
     for (expected) |expected_kind| {
         const outcome = try sendGatewayReview(
             @ptrCast(&config),
@@ -834,4 +855,99 @@ test "a refused review without a body keeps no reason" {
     const attempt = log.last().?;
     try std.testing.expectEqual(@as(u16, 400), attempt.http_status);
     try std.testing.expectEqualStrings("", attempt.gateway_reason.text());
+}
+
+test "gateway reviewer reuses one TCP connection across sequential reviews on side_call pool" {
+    if (comptime @import("builtin").single_threaded) return error.SkipZigTest;
+    const testing_listener = @import("../../core/shared/testing_listener.zig");
+    const alloc = std.testing.allocator;
+    const sse =
+        "data: {\"type\":\"tool-input-start\",\"id\":\"review_1\",\"toolName\":\"permission_decision\"}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"review_1\",\"toolName\":\"permission_decision\",\"input\":{\"risk\":\"low\",\"decision\":\"clear\",\"rationale\":\"Narrow authorized action.\"}}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n";
+    const answer = std.fmt.comptimePrint(
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\n\r\n",
+        .{sse.len},
+    ) ++ sse;
+    const Server = struct {
+        io_backend: std.Io.Threaded = .init_single_threaded,
+        server: std.Io.net.Server,
+        stopping: std.atomic.Value(bool) = .init(false),
+        accepted: std.atomic.Value(usize) = .init(0),
+        served: std.atomic.Value(usize) = .init(0),
+        failure: ?anyerror = null,
+
+        fn run(self: *@This()) void {
+            self.serve() catch |err| {
+                self.failure = err;
+            };
+        }
+
+        fn serve(self: *@This()) !void {
+            const zio = self.io_backend.io();
+            while (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) |stream| {
+                defer stream.close(zio);
+                _ = self.accepted.fetchAdd(1, .seq_cst);
+                var read_buf: [8192]u8 = undefined;
+                var reader = stream.reader(zio, &read_buf);
+                var write_buf: [1024]u8 = undefined;
+                var writer = stream.writer(zio, &write_buf);
+                conn_loop: while (true) {
+                    var content_length: usize = 0;
+                    const prefix = "content-length:";
+                    while (true) {
+                        const line = reader.interface.takeDelimiterInclusive('\n') catch break :conn_loop;
+                        if (line.len <= 2) break;
+                        if (line.len >= prefix.len and std.ascii.eqlIgnoreCase(line[0..prefix.len], prefix)) {
+                            const raw = std.mem.trim(u8, line[prefix.len..], " \t\r\n");
+                            content_length = try std.fmt.parseInt(usize, raw, 10);
+                        }
+                    }
+                    if (content_length > 0) reader.interface.discardAll(content_length) catch break :conn_loop;
+                    try writer.interface.writeAll(answer);
+                    try writer.interface.flush();
+                    _ = self.served.fetchAdd(1, .seq_cst);
+                }
+            }
+        }
+    };
+
+    var server: Server = .{ .server = undefined };
+    var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+    server.server = try address.listen(server.io_backend.io(), .{ .reuse_address = true });
+    defer server.server.deinit(server.io_backend.io());
+    const thread = try std.Thread.spawn(.{}, Server.run, .{&server});
+    var thread_joined = false;
+    defer if (!thread_joined) {
+        server.stopping.store(true, .seq_cst);
+        thread.join();
+    };
+    const url = try alloc.print("http://127.0.0.1:{d}/chat", .{server.server.socket.address.getPort()});
+    defer alloc.free(url);
+
+    var side_pool: http_pool.HttpPool = undefined;
+    side_pool.init(alloc);
+    defer _ = side_pool.deinit();
+
+    var cancel = std.atomic.Value(bool).init(false);
+    for (0..4) |_| {
+        var outcome = try reviewGateway(@ptrCast(&side_pool), alloc, .{
+            .credential = "tok_test_123",
+            .credential_source = .ai_gateway_api_key,
+            .endpoint = url,
+            .cancel_flag = &cancel,
+        }, testRequest());
+        defer outcome.deinit(alloc);
+        try std.testing.expect(outcome == .valid);
+        try std.testing.expectEqual(permission_auto_classifier.Decision.clear, outcome.valid.decision);
+        try std.testing.expectEqual(@as(usize, 1), side_pool.freeConnectionCount());
+    }
+    try std.testing.expectEqual(@as(usize, 1), server.accepted.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, 4), server.served.load(.seq_cst));
+
+    _ = side_pool.deinit();
+    server.stopping.store(true, .seq_cst);
+    thread.join();
+    thread_joined = true;
+    if (server.failure) |err| return err;
 }

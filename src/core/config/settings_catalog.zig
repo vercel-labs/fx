@@ -107,12 +107,12 @@ pub const Change = struct {
     value: []const u8,
 };
 
-pub const StatuslineChoice = struct {
+const StatuslineChoice = struct {
     label: []const u8,
     description: []const u8,
     setting: SettingId,
 
-    pub fn isEnabled(self: StatuslineChoice, snapshot: Snapshot) bool {
+    fn isEnabled(self: StatuslineChoice, snapshot: Snapshot) bool {
         return std.mem.eql(u8, snapshot.value(self.setting), "on");
     }
 
@@ -225,7 +225,7 @@ pub const StatuslineMenu = struct {
         return true;
     }
 
-    pub fn selectedChoice(self: *const StatuslineMenu) ?StatuslineChoice {
+    fn selectedChoice(self: *const StatuslineMenu) ?StatuslineChoice {
         if (!self.active) return null;
         return statuslineChoiceAt(self.selected_index % packed_catalog.choices.len);
     }
@@ -404,7 +404,7 @@ fn cycleChange(snapshot: *const Snapshot, id: SettingId, delta: i32) ?Change {
     return changeAt(snapshot, id, @intCast(next));
 }
 
-pub fn selectedOptionIndex(snapshot: *const Snapshot, id: SettingId) ?usize {
+fn selectedOptionIndex(snapshot: *const Snapshot, id: SettingId) ?usize {
     const current = snapshot.*.value(id);
     var index: usize = 0;
     while (index < optionCount(snapshot, id)) : (index += 1) {
@@ -414,7 +414,7 @@ pub fn selectedOptionIndex(snapshot: *const Snapshot, id: SettingId) ?usize {
     return null;
 }
 
-pub fn changeAt(snapshot: *const Snapshot, id: SettingId, option_index: usize) ?Change {
+fn changeAt(snapshot: *const Snapshot, id: SettingId, option_index: usize) ?Change {
     return .{
         .setting = id,
         .value = optionAt(snapshot, id, option_index) orelse return null,

@@ -50,7 +50,7 @@
 (*                    while the forwarder still holds the signal          *)
 (* UseHangupDoor:     the hang-up's stop closes the door; otherwise a run *)
 (*                    can start after it, before the default comes back   *)
-(*                    (the idle hang-up of #4464)                          *)
+(*                    (the idle hang-up)                                  *)
 (***************************************************************************)
 EXTENDS Naturals, FiniteSets
 

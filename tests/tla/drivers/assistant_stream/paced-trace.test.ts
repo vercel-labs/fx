@@ -6,8 +6,7 @@
 // (FX_RECORD) that complete paragraphs appear in one paint frame without
 // intermediate timed word steps, parses FX_TRACE_LOG (FX_TRACE_SCOPES=pacer),
 // and checks each trace with TLC against TraceNextFrameShowsAll and
-// TraceNoLossAtFinish. A paint fx wrote in two writes counts as one frame
-// (FXC-3825).
+// TraceNoLossAtFinish. A paint fx wrote in two writes counts as one frame.
 import { describe, expect, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -20,8 +19,7 @@ const { readWholeStdoutFrames } = await targetModule("render-lab/tape.ts");
 
 const TIMEOUT_MS = 30_000;
 
-// FXC-4133: the driver's screen reader took ESC and one byte as an escape,
-// so the B of ESC ( B stayed on the row as a cell.
+// The driver's screen reader takes an escape whole, not as ESC and one byte.
 test("the screen reader leaves no byte of ESC 7 or ESC ( B on a row", () => {
   const row = observedScreen("w1 \x1b7w2\x1b(B w3\x1b$(B", { headingKey: "none" }, 1).rows[0]!;
   expect({ text: row.text, cells: row.cells.map((cell) => cell.text) }).toEqual({ text: "w1 w2 w3", cells: ["w1", "w2", "w3"] });
@@ -390,8 +388,8 @@ async function runFixtureInTui(
   }
 }
 
-// FXC-3978: with no synchronized updates, as with FX_SYNC_UPDATES=0, the
-// counts read each write as a paint and could not fail.
+// With no synchronized updates, as with FX_SYNC_UPDATES=0, the counts must
+// not read each write as a paint, or they could never fail.
 describe("wordsOutsideSyncUpdates", () => {
   const frame = (text: string): TapeFrame => ({ payload: Buffer.from(text, "utf8") });
   const update = (text: string): string => `${SYNC_BEGIN}\x1b[?25l${text}${SYNC_END}\x1b[?25h`;
@@ -600,8 +598,8 @@ describe("newWordsPerFrame", () => {
   });
 
   test("a write cut inside an escape outside a paint leaves the escape whole", () => {
-    // FXC-3978: ESC 7 was no escape to the counter, so the `7` began the
-    // next paint and hid the word after it.
+    // The counter takes ESC 7 as an escape, so the `7` never begins the
+    // next paint and hides the word after it.
     for (const escape of OTHER_ESCAPES) {
       for (let cut = 1; cut < escape.length; cut += 1) {
         const frames = [frame(`pa01 ${escape.slice(0, cut)}`), frame(`${escape.slice(cut)}pa02`)];
@@ -632,8 +630,8 @@ describe("newWordsPerFrame", () => {
   });
 
   test("a paint fx wrote in two writes counts as one frame, wherever the cut fell", () => {
-    // FXC-3825: a write the terminal took only in part leaves the rest of the
-    // paint to a later write, and 13 new words read as 7 and 6.
+    // A write the terminal takes only in part leaves the rest of the paint
+    // to a later write; 13 new words must not read as 7 and 6.
     const cuts = { between_words: burst.indexOf("pa08"), mid_word: burst.indexOf("pa08") + 2, in_begin: burst.indexOf(SYNC_BEGIN) + 3, in_end: burst.indexOf(SYNC_END) + 3 };
     for (const [where, cut] of Object.entries(cuts)) {
       for (const pattern of [FIXTURE_A_WORDS, ANY_WORD]) {
@@ -648,8 +646,8 @@ describe("newWordsPerFrame", () => {
   });
 
   test("a write cut inside a paint's end marker leaves the paint whole", () => {
-    // FXC-4004: the paint ended at the marker's first byte, so the rest of
-    // the marker, `2026l`, began a paint of its own and read as a word.
+    // The paint ends at the marker's last byte, so no rest of the marker,
+    // such as `2026l`, begins a paint of its own and reads as a word.
     const end = burst.indexOf(SYNC_END) + SYNC_END.length;
     for (let cut = burst.indexOf(SYNC_END) + 1; cut < end; cut += 1) {
       const frames = [frame(burst.slice(0, cut)), frame(burst.slice(cut)), frame(next)];

@@ -30,6 +30,7 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .project_replay_fn = responses_protocol.selectReplayParts,
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
         .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+        .image_limits_fn = vercel_model_policy.conservativeImageLimits,
     };
 }
 
@@ -292,7 +293,7 @@ test "host Grok catalog joins the subscription list and modalities through the h
     try std.testing.expectEqualStrings("grok-4.5", catalog.items[0].id);
 }
 
-test "FXC-4107: host Grok catalog gives back wiped every block of both answers, which quote a secret" {
+test "host Grok catalog gives back wiped every block of both answers, which quote a secret" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // Each answer outgrows the 16 KiB read, and quotes the secret in a field
     // the catalog does not keep.

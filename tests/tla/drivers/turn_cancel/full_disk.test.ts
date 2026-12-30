@@ -24,7 +24,7 @@
 // A second run cancels while compaction records wait for the next write,
 // on a disk that filled while the session was live: the mark must go alone,
 // into the reserve, and not take the records along
-// (current-full-mark-takes-records, #5918's deep review).
+// (current-full-mark-takes-records).
 //
 //   bun test ./tests/tla/drivers/turn_cancel/full_disk.test.ts
 //
@@ -327,9 +327,9 @@ const COMPACT_AT_TOKENS = 7_800;
 const CONTEXT_WINDOW = COMPACT_AT_TOKENS * 10 + 8192;
 
 test.skipIf(!ready)("the app: a cancel while compaction records wait, on a disk that filled while the session was live, lands alone in the log's reserve, and the next launch does not continue the turn", async () => {
-  // #5918's deep review: the mark took the records that waited, so it was no
-  // lone mark, and the full disk refused it (`TurnCancel.tla`
-  // FullDiskCancelKept, current-full-mark-takes-records).
+  // The mark must not take the records that wait, or it is no lone mark and
+  // the full disk refuses it (`TurnCancel.tla` FullDiskCancelKept,
+  // current-full-mark-takes-records).
   const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-tla-full-disk-records-")));
   const workspace = join(root, "workspace");
   mkdirSync(workspace);

@@ -11,7 +11,7 @@ const tool_result_errors = @import("../../core/tooling/tool_result_errors.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Input = struct {
+const Input = struct {
     source: []u8,
     skill: ?[]u8,
 
@@ -103,7 +103,7 @@ pub fn executeRunCommand(
     return .{ .success = output };
 }
 
-pub fn executeFromSource(alloc: Allocator, skills_dir: []const u8, source: []const u8, filter: ?[]const u8) ![]u8 {
+fn executeFromSource(alloc: Allocator, skills_dir: []const u8, source: []const u8, filter: ?[]const u8) ![]u8 {
     if (skills_dir.len == 0) return fmt_rt.allocPrint(alloc, "Skill installation is unavailable in this runtime.", .{});
 
     var result = try builtin_skills.installFromSource(alloc, skills_dir, source, filter);
@@ -135,10 +135,6 @@ fn formatNoMatchOutput(alloc: Allocator, source: []const u8) ![]u8 {
 }
 
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
     return false;
 }
 
@@ -363,7 +359,7 @@ test "install_skill owner reports status when an unsafe root cannot be installed
     try expectContains(output, "No matching skills were installed into fx from");
 }
 
-test "FXC-2206: decode returns OutOfMemory instead of invalid JSON on parse OOM" {
+test "decode returns OutOfMemory instead of invalid JSON on parse OOM" {
     const alloc = testing_allocator.no_resize;
     const FailOnce = struct {
         backing: Allocator,

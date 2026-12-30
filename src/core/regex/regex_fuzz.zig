@@ -57,6 +57,10 @@ fn fuzzCompile(_: void, smith: *testing.Smith) !void {
     const first = compiled.matches(text);
     const second = compiled.matches(text);
     try testing.expectEqual(first, second);
+    var stream: regex.Stream = .{ .re = compiled };
+    stream.reset();
+    for (text) |byte| stream.feedByte(byte);
+    try testing.expectEqual(first, stream.finish());
 
     if (pattern.len == 0) {
         try testing.expect(first);

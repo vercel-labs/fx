@@ -230,10 +230,10 @@ def unused_in(path: str, source: str) -> list[UnusedImport]:
     return [UnusedImport(path, toks[decl].line, toks[decl].text) for decl in decls if uses[toks[decl].text] == 0]
 
 
-def tracked_zig_files(root: Path) -> list[str]:
+def tracked_zig_files(root: Path, pathspec: str = f"{ROOT_DIR}/*.zig") -> list[str]:
     try:
         listed = child_process.run(
-            git_command(root, "ls-files", "-z", "--", f"{ROOT_DIR}/*.zig"),
+            git_command(root, "ls-files", "-z", "--", pathspec),
             timeout_s=GIT_SECONDS,
             cwd=root,
             env=clean_git_environment(),

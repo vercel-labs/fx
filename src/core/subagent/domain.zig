@@ -9,12 +9,11 @@ const durable_model = @import("../shared/durable_model.zig");
 const Allocator = std.mem.Allocator;
 
 pub const max_model_bytes: usize = durable_model.max_bytes;
-pub const max_prompt_bytes: usize = 64 * 1024;
 pub const max_message_bytes: usize = 64 * 1024;
 pub const max_agent_name_bytes: usize = 64;
 pub const max_instructions_bytes: usize = 64 * 1024;
 pub const max_admission_items: usize = 256;
-pub const max_admission_item_bytes: usize = 4096;
+const max_admission_item_bytes: usize = 4096;
 
 pub const QueuedMessage = struct {
     id: []u8,
@@ -49,6 +48,7 @@ pub const AdmissionSnapshot = struct {
     model: []u8,
     provider: model_provider.ProviderId = .gateway,
     effort: types.ReasoningEffort,
+    fast_mode: bool = false,
     ultrafast_mode: bool = false,
     permission_mode: types.PermissionMode = .yolo,
     tool_names: [][]u8,
@@ -66,6 +66,7 @@ pub const AdmissionSnapshot = struct {
             .model = self.model,
             .provider = self.provider,
             .effort = self.effort,
+            .fast_mode = self.fast_mode,
             .ultrafast_mode = self.ultrafast_mode,
             .permission_mode = self.permission_mode,
             .tool_names = self.tool_names,
@@ -91,12 +92,13 @@ pub const AdmissionSnapshot = struct {
     }
 };
 
-pub const AdmissionInput = struct {
+const AdmissionInput = struct {
     parent_id: []const u8,
     source_id: []const u8,
     model: []const u8,
     provider: model_provider.ProviderId = .gateway,
     effort: types.ReasoningEffort,
+    fast_mode: bool = false,
     ultrafast_mode: bool = false,
     permission_mode: types.PermissionMode = .yolo,
     tool_names: []const []const u8 = &.{},
@@ -107,7 +109,7 @@ pub const AdmissionInput = struct {
     mcp_view: ?mcp_access.View = null,
 };
 
-pub const AdmissionError = error{
+const AdmissionError = error{
     OutOfMemory,
     InvalidModel,
     TooManyAdmissionItems,
@@ -174,6 +176,7 @@ pub fn captureAdmission(
         .model = model,
         .provider = input.provider,
         .effort = input.effort,
+        .fast_mode = input.fast_mode,
         .ultrafast_mode = input.ultrafast_mode,
         .permission_mode = input.permission_mode,
         .tool_names = tool_names,
@@ -185,7 +188,7 @@ pub fn captureAdmission(
     };
 }
 
-pub const ValidationError = error{
+const ValidationError = error{
     InvalidId,
 };
 
@@ -230,10 +233,8 @@ fn validateBoundedText(text: []const u8, max_bytes: usize) error{InvalidText}!vo
     for (text) |byte| if (byte == 0) return error.InvalidText;
 }
 
-fn cloneStrings(
-    alloc: Allocator,
-    source: []const []const u8,
-) Allocator.Error![][]u8 {
+/// Caller owns the returned slice and each cloned string.
+pub fn cloneStrings(alloc: Allocator, source: anytype) Allocator.Error![][]u8 {
     const result = try alloc.alloc([]u8, source.len);
     var built: usize = 0;
     errdefer {

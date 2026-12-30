@@ -13,7 +13,7 @@
 \* The code meets L7 only for frames without a content change: a content
 \* change projects the tool groups again only from the first one it changed
 \* (`src/ui/transcript/derived/`), but its commit still copies the store and
-\* the frozen prefix's key still reads every entry (FXC-1862).
+\* the frozen prefix's key still reads every entry.
 \*
 \* Rows are whole terminal rows; columns, colors and wrapping are left to the
 \* transcript window model. `screen` is S rows. A row reaches native
@@ -81,12 +81,12 @@
 \*   "mutant_replay_keeps_receipt" a replay retried after a try the terminal
 \*                                took no byte of keeps the ledger of the
 \*                                receipt that try left, as if no row were in
-\*                                scrollback (FXC-3767).
+\*                                scrollback.
 \*   "mutant_replay_extra_line"   a replay whose screen is full moves down one
 \*                                row more after the flow's last row than the
 \*                                rows under it, so one more row scrolls into
 \*                                scrollback than fx counts, while the screen
-\*                                still shows the view (FXC-3766: the cursor
+\*                                still shows the view (the cursor
 \*                                stays on the transcript area's last row).
 \*   "mutant_frame_while_owed"    the frames do not wait while the tail of a
 \*                                cut replay is owed: one is planned, and its
@@ -163,17 +163,17 @@
 \*                                leaves its first rows on screen, but only a
 \*                                whole deferred frame counts as one, so the next
 \*                                frame scrolls from the recovery's progress.
-\*   "mutant_cut_top_trusted"      as #4787's first head: a deferred frame cut
+\*   "mutant_cut_top_trusted"      a deferred frame cut
 \*                                in its paint before the area's top row was
 \*                                whole (CutDeferPaintTop) counts as one that
 \*                                painted nothing, so the next frame scrolls
 \*                                that half-painted row from the progress.
-\*   "mutant_shadow_lost_trusted"  as #4787: a deferred paint the terminal took
+\*   "mutant_shadow_lost_trusted"  a deferred paint the terminal took
 \*                                whole while fx's shadow failed to follow it
 \*                                (ShadowLostPaint) keeps the screen top it
 \*                                had, so the next frame scrolls the view's top
 \*                                row from the progress.
-\*   "mutant_rebase_keeps_top"     as #4787: a retention rebase while fx
+\*   "mutant_rebase_keeps_top"     a retention rebase while fx
 \*                                recovers (RetainWhileRecovering) moves every
 \*                                row of the receipt but the screen top, whose
 \*                                old row can then pass for the progress's.
@@ -192,10 +192,15 @@
 \* shell's text and that row count as the shell's and scroll into
 \* scrollback above fx (`invented`). Only these variants model the launch;
 \* the others start with it settled, so their state spaces do not grow:
-\*   "launch_design"        waits for the answer until cursor_reply_deadline_ms
-\*                          after the query, so a late answer (LateCursorReply)
-\*                          is still read; only a terminal that never answers
-\*                          leaves fx to guess, and fx traces it.
+\*   "launch_design"        never waits for the answer before the first frame:
+\*                          when no answer has arrived yet, fx draws a
+\*                          provisional first frame (`ProvisionalFirstFrame`)
+\*                          without scrolling, and reanchors right below the
+\*                          shell's text when a late answer arrives
+\*                          (`LateCursorReply`); only a terminal that never
+\*                          answers leaves fx to guess, and fx traces it.
+\*   "mutant_launch_no_reanchor" draws provisionally without waiting, but
+\*                          forgets to reanchor when a late answer arrives.
 \*   "launch_main"          the code before it: fx stopped waiting 100 ms
 \*                          after a query it sent late, guessed, and traced
 \*                          nothing.
@@ -259,7 +264,7 @@ VARIABLES
                 \* (`TranscriptRuntime.screenProofRun` in
                 \* `src/ui/transcript/runtime.zig`).
     grown,      \* the area grew back after a deferred paint
-    launch,     \* "asking" until fx reads the cursor answer, then "known" or "guessed"
+    launch,     \* "asking" or "provisional" until fx reads the cursor answer, then "known" or "guessed"
     invented,   \* blank rows above fx's first row that fx counts as the shell's
     answered,   \* the terminal answered within cursor_reply_deadline_ms
     traced,     \* fx traced `launch_cursor_unknown`
@@ -279,9 +284,12 @@ Damaged == <<"x">>
 Min(a, b) == IF a < b THEN a ELSE b
 Max(a, b) == IF a > b THEN a ELSE b
 LaunchModeled == Variant \in {"launch_main", "launch_design", "mutant_launch_silent",
-                              "launch_before_fence", "mutant_fence_drops_answer"}
+                              "launch_before_fence", "mutant_fence_drops_answer",
+                              "mutant_launch_no_reanchor"}
 \* The variants where the fence ends the wait.
-FenceEndsWait == Variant \in {"launch_design", "mutant_fence_drops_answer"}
+FenceEndsWait == Variant \in {"launch_design", "mutant_fence_drops_answer", "mutant_launch_no_reanchor"}
+\* The variants where the first frame draws provisionally without waiting.
+LaunchNonBlocking == Variant \in {"launch_design", "mutant_launch_no_reanchor"}
 
 PreRow(i) == <<"p", i>>
 \* The rows fx counts as the shell's: its text, then any blank rows fx
@@ -908,7 +916,7 @@ ReplayRows == RelRun(1, Max(0, Len(ViewFlow) - S)) + S
 \* whole flow as a replay does, so its ledger is the rows it writes, not
 \* those of the receipt the refused try left; mutant_replay_keeps_receipt
 \* keeps that receipt's (`resolveTransitionTarget` in
-\* `src/ui/transcript/runtime.zig`, FXC-3767).
+\* `src/ui/transcript/runtime.zig`).
 ReplayRefused ==
     /\ Take > 0
     /\ ReplayKeeping(Variant = "mutant_replay_keeps_receipt")
@@ -925,7 +933,7 @@ Resize == Replay /\ owed' = 0
 \* while the tail is owed (OneFrameOwed, NoBusyFrames), so the screen's
 \* laws wait for the frame after it. The same holds for a theme change,
 \* whose replay is the same frame. fx once ended here instead, with its
-\* busy redraw message (FXC-3067); a replay the terminal took part of is
+\* busy redraw message; a replay the terminal took part of is
 \* now drained and lands whole.
 ResizeCut == Replay /\ \E k \in 1..ReplayRows : owed' = k
 
@@ -1018,57 +1026,115 @@ OthersUnchanged == UNCHANGED <<screen, sb, preLost, ledger, live, liveFinal, car
                                gen, alt, framed, written, prepared, resets, changes, idle, phase>>
                    /\ UNCHANGED keyVars /\ UNCHANGED recoveryVars
 
-\* The terminal answers at once.
+\* First frame draws immediately without waiting for the launch cursor answer:
+\* in `launch_design`, fx renders relative to the shell's cursor right below
+\* the `P` shell rows (`pres' = P`), never overwriting shell text or inventing
+\* blank rows (`terminal_diff.zig` `flushProvisionalRelativeFrame`). The mutant
+\* draws at the absolute fallback row `Max(P, S - 1)` and forgets to reanchor.
+ProvisionalFirstFrame ==
+    /\ LaunchNonBlocking
+    /\ launch = "asking" /\ ~fenced /\ sb = <<>>
+    /\ LET provPres == IF Variant = "mutant_launch_no_reanchor" THEN Max(P, S - 1) ELSE P
+           provOwned == S - provPres
+       IN /\ launch' = "provisional"
+          /\ pres' = provPres
+          /\ screen' = [i \in 1..S |->
+                IF i <= provPres THEN screen[i] ELSE Viewport(provOwned)[i - provPres]]
+          /\ framed' = TRUE
+          /\ written' = provOwned
+          /\ prepared' = Len(live) + (IF card THEN 1 ELSE 0)
+    /\ UNCHANGED <<sb, preLost, ledger, live, liveFinal, card, prepLive, paced,
+                   gen, alt, resets, changes, idle, phase, invented, answered, traced, fenced>>
+    /\ UNCHANGED keyVars /\ UNCHANGED recoveryVars
+
+\* The terminal answers at once (before the provisional first frame).
 CursorReply ==
     /\ launch = "asking" /\ ~fenced
     /\ launch' = "known" /\ answered' = TRUE
     /\ UNCHANGED <<pres, invented, traced, fenced>> /\ OthersUnchanged
 
-\* The answer comes after the 100 ms fx used to wait, but within
-\* cursor_reply_deadline_ms of the query. The design still waits for it;
+\* The answer comes after the 100 ms fx used to wait (or after the provisional
+\* first frame), within cursor_reply_deadline_ms of the query. The design
+\* reanchors right below the shell's text (`reanchorLaunchViewport`);
 \* main had stopped waiting and guessed, silently.
 LateCursorReply ==
-    /\ launch = "asking" /\ ~fenced
+    /\ launch \in {"asking", "provisional"} /\ ~fenced
     /\ answered' = TRUE
     /\ IF Variant = "launch_main"
-       THEN Guess(FALSE)
-       ELSE launch' = "known" /\ UNCHANGED <<pres, invented, traced>>
-    /\ UNCHANGED fenced /\ OthersUnchanged
+       THEN Guess(FALSE) /\ UNCHANGED <<screen, framed, written, prepared>>
+       ELSE IF Variant = "mutant_launch_no_reanchor" /\ launch = "provisional"
+       THEN /\ launch' = "known"
+            /\ invented' = Max(0, S - 1 - P)
+            /\ UNCHANGED <<pres, traced, screen, framed, written, prepared>>
+       ELSE /\ launch' = "known"
+            /\ pres' = P
+            /\ invented' = 0
+            /\ screen' = IF launch = "provisional"
+                         THEN [i \in 1..S |-> IF i <= P THEN PreRow(i) ELSE Viewport(S - P)[i - P]]
+                         ELSE screen
+            /\ framed' = IF launch = "provisional" THEN TRUE ELSE framed
+            /\ written' = IF launch = "provisional" THEN S - P ELSE written
+            /\ prepared' = IF launch = "provisional" THEN Len(live) + (IF card THEN 1 ELSE 0) ELSE prepared
+            /\ UNCHANGED traced
+    /\ UNCHANGED <<sb, preLost, ledger, live, liveFinal, card, prepLive, paced,
+                   gen, alt, resets, changes, idle, phase, fenced>>
+    /\ UNCHANGED keyVars /\ UNCHANGED recoveryVars
 
 \* No answer within cursor_reply_deadline_ms, as from a terminal that
-\* ignores the query: fx guesses, and the design traces it.
+\* ignores the query: fx traces `launch_cursor_unknown`; a relative provisional
+\* launch (`launch_design` in `"provisional"`) keeps its shell-relative rows
+\* with zero invented blank rows.
 NoCursorReply ==
-    /\ launch = "asking"
+    /\ launch \in {"asking", "provisional"}
     /\ answered' = FALSE
-    /\ Guess(Variant \in {"launch_design", "launch_before_fence", "mutant_fence_drops_answer"})
+    /\ IF Variant = "launch_design" /\ launch = "provisional"
+       THEN /\ launch' = "guessed"
+            /\ traced' = TRUE
+            /\ UNCHANGED <<pres, invented>>
+       ELSE Guess(Variant \in {"launch_design", "launch_before_fence", "mutant_fence_drops_answer", "mutant_launch_no_reanchor"})
     /\ UNCHANGED fenced /\ OthersUnchanged
 
 \* The terminal ignores the cursor query and answers the theme probe's
-\* later one, up to its fence (`theme_detection.zig`
-\* `readBackgroundReplyUntilDeadline`). The answer can no longer come.
+\* later one, up to its fence (`theme_monitor.zig` `takeResponseFence`).
+\* The answer can no longer come.
 FenceFirst ==
-    /\ launch = "asking" /\ ~fenced
+    /\ launch \in {"asking", "provisional"} /\ ~fenced
     /\ fenced' = TRUE /\ answered' = FALSE
     /\ IF FenceEndsWait
-       THEN Guess(TRUE)
+       THEN IF Variant = "launch_design" /\ launch = "provisional"
+            THEN /\ launch' = "guessed"
+                 /\ traced' = TRUE
+                 /\ UNCHANGED <<pres, invented>>
+            ELSE Guess(TRUE)
        ELSE UNCHANGED <<launch, pres, invented, traced>>
     /\ OthersUnchanged
 
-\* The answer and the fence come in one read. The theme probe hands the
-\* answer on before it reports the fence, so fx knows its row.
+\* The answer and the fence come in one read. The answer stands before the
+\* fence ends the wait, so fx knows its row.
 AnswerThenFence ==
-    /\ launch = "asking" /\ ~fenced
+    /\ launch \in {"asking", "provisional"} /\ ~fenced
     /\ fenced' = TRUE /\ answered' = TRUE
     /\ IF Variant = "mutant_fence_drops_answer"
-       THEN Guess(TRUE)
-       ELSE launch' = "known" /\ UNCHANGED <<pres, invented, traced>>
-    /\ OthersUnchanged
+       THEN Guess(TRUE) /\ UNCHANGED <<screen, framed, written, prepared>>
+       ELSE /\ launch' = "known"
+            /\ pres' = P
+            /\ invented' = 0
+            /\ screen' = IF launch = "provisional"
+                         THEN [i \in 1..S |-> IF i <= P THEN PreRow(i) ELSE Viewport(S - P)[i - P]]
+                         ELSE screen
+            /\ framed' = IF launch = "provisional" THEN TRUE ELSE framed
+            /\ written' = IF launch = "provisional" THEN S - P ELSE written
+            /\ prepared' = IF launch = "provisional" THEN Len(live) + (IF card THEN 1 ELSE 0) ELSE prepared
+            /\ UNCHANGED traced
+    /\ UNCHANGED <<sb, preLost, ledger, live, liveFinal, card, prepLive, paced,
+                   gen, alt, resets, changes, idle, phase>>
+    /\ UNCHANGED keyVars /\ UNCHANGED recoveryVars
 
-LaunchStep == CursorReply \/ LateCursorReply \/ NoCursorReply \/ FenceFirst \/ AnswerThenFence
+LaunchStep == ProvisionalFirstFrame \/ CursorReply \/ LateCursorReply \/ NoCursorReply \/ FenceFirst \/ AnswerThenFence
 
-\* Every other step waits until fx knows where its rows begin: the first
-\* frame needs it.
-Settled(A) == launch # "asking" /\ A /\ UNCHANGED launchVars
+\* Steady-state transitions run once launch has resolved (or after the
+\* provisional first frame resolves).
+Settled(A) == launch \in {"known", "guessed"} /\ A /\ UNCHANGED launchVars
 
 Next == LaunchStep \/ Settled(Frame \/ FramePartial \/ LiveAppend \/ LiveReplace \/ LiveFinalize \/ Submit \/ Adopt
      \/ SourceRewrite \/ Theme \/ Resize \/ CtrlOOpen \/ CtrlOClose \/ SessionSwitch \/ KeyPressed \/ KeyHandled \/ Quit
@@ -1146,10 +1212,10 @@ NoInventedRows == invented > 0 => (~answered /\ traced)
 
 \* fx never waits past the theme probe's fence for a cursor answer, which
 \* the terminal would have sent before it.
-WaitEndsAtFence == fenced => launch # "asking"
+WaitEndsAtFence == fenced => launch \notin {"asking", "provisional"}
 
 TypeOK == /\ ledger \in Nat /\ pres \in 0..S /\ Len(screen) = S /\ prepLive \in Nat
-          /\ launch \in {"asking", "known", "guessed"} /\ invented \in Nat
+          /\ launch \in {"asking", "provisional", "known", "guessed"} /\ invented \in Nat
           /\ answered \in BOOLEAN /\ traced \in BOOLEAN /\ fenced \in BOOLEAN
           /\ key \in BOOLEAN /\ keyWork \in Nat /\ keyOwed \in BOOLEAN /\ shownSlice \in Nat
           /\ recovering \in BOOLEAN /\ liveSincePartial \in BOOLEAN /\ behind \in BOOLEAN

@@ -18,7 +18,7 @@ pub const SkillInfo = struct {
     managed_install: bool,
 };
 
-pub const FindSkillFn = *const fn (ctx: *anyopaque, name: []const u8) ?SkillInfo;
+const FindSkillFn = *const fn (ctx: *anyopaque, name: []const u8) ?SkillInfo;
 
 pub const CommandRequest = struct {
     skills_dir: []const u8,
@@ -42,7 +42,7 @@ pub const Command = union(enum) {
     usage,
 };
 
-pub const Notice = struct {
+const Notice = struct {
     text: []u8,
     reload: bool = false,
 };
@@ -85,8 +85,8 @@ pub const InstallFn = *const fn (
     stop: InstallStop,
 ) anyerror!CommandResult;
 
-pub const ParseCommandFn = *const fn (rest: []const u8) Command;
-pub const ExecuteCommandFn = *const fn (
+const ParseCommandFn = *const fn (rest: []const u8) Command;
+const ExecuteCommandFn = *const fn (
     alloc: Allocator,
     command: Command,
     request: CommandRequest,

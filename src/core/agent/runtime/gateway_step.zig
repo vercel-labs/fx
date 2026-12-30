@@ -66,6 +66,7 @@ pub fn streamModelCompletion(
         return agent_stream_provider.failResult(error.Cancelled);
     }
     const started_at_ms = io_mod.milliTimestamp();
+    const started_awake = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     // The trace lists the request while it runs; its network record comes
     // when it settles.
     const in_flight = diagnostics.beginInFlight(.{
@@ -104,9 +105,15 @@ pub fn streamModelCompletion(
         if (observed) |call| call.emit(.{ .model_end = .{ .id = call.id, .error_name = @errorName(err), .cancelled = err == error.Cancelled or request.cancel_flag.load(.seq_cst) } });
         // A call cancelled or timed out after it streamed output keeps when
         // that output arrived.
-        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, null, null, request.trace_ctx, @errorName(err), "", .{}, .{
+        var facts: runtime_telemetry.GatewayCallFacts = .{
             .first_output_ms = firstOutputMs(started_at_ms, observed_events.first_output_at_ms),
+        };
+        applyAttemptMetric(&facts, .{
+            .started_awake = started_awake,
+            .evidence = request.attempt_evidence,
+            .delivery = request.delivery,
         });
+        runtime_telemetry.recordGatewayCallMetricWithDiagnostics(request.model, provider.trace_name, started_at_ms, 0, 0, null, null, request.trace_ctx, @errorName(err), "", .{}, facts);
         return err;
     };
     defer result.deinit(request_alloc);
@@ -119,7 +126,11 @@ pub fn streamModelCompletion(
         .failed => |value| .{ .id = call.id, .error_name = @tagName(value.kind), .cancelled = request.cancel_flag.load(.seq_cst) },
     } });
 
-    recordProviderResultMetric(request.model, provider.trace_name, started_at_ms, result, request.trace_ctx, request.credential.secret(), request.provider_options.reasoning, observed_events.first_output_at_ms);
+    recordProviderResultMetric(request.model, provider.trace_name, started_at_ms, result, request.trace_ctx, request.credential.secret(), request.provider_options.reasoning, observed_events.first_output_at_ms, .{
+        .started_awake = started_awake,
+        .evidence = request.attempt_evidence,
+        .delivery = request.delivery,
+    });
     return switch (result) {
         .completed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
         .failed => |value| if (value.ownership == .borrowed) result else try result.dupe(alloc),
@@ -163,12 +174,39 @@ fn gatewayCallFacts(completion: types.ModelCompletion, sent_effort: *const ?type
         .effort = if (sent_effort.*) |*effort| effort.label() else "",
         .cache_read_tokens = clampTokenCount(completion.usage.cache_read_tokens),
         .cache_write_tokens = clampTokenCount(completion.usage.cache_write_tokens),
+        .failure_cause = completion.provider_failure_cause,
     };
 }
 
 fn checkedText(text: ?[]const u8) []const u8 {
     const value = text orelse return "";
     return if (types.validModelCallText(value)) value else "";
+}
+
+const AttemptMetric = struct {
+    started_awake: ?std.Io.Clock.Timestamp = null,
+    evidence: ?*const AttemptEvidence = null,
+    delivery: ?*const DeliveryCertainty = null,
+};
+
+fn applyAttemptMetric(facts: *runtime_telemetry.GatewayCallFacts, attempt: AttemptMetric) void {
+    if (attempt.started_awake) |started_awake| {
+        const elapsed_ms = started_awake.durationTo(std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake)).raw.toMilliseconds();
+        facts.awake_ms = @as(u32, @intCast(std.math.clamp(elapsed_ms, 0, std.math.maxInt(u32))));
+    }
+    if (attempt.evidence) |evidence| {
+        facts.host = evidence.host();
+        facts.dns_error = evidence.dnsError();
+        facts.so_error = evidence.soError();
+        facts.x_vercel_id = evidence.xVercelId();
+        facts.request_bytes = evidence.request_bytes;
+    }
+    if (attempt.delivery) |delivery| {
+        facts.delivery = switch (delivery.load()) {
+            .definitely_unsent => .definitely_unsent,
+            .possibly_sent => .possibly_sent,
+        };
+    }
 }
 
 fn recordProviderResultMetric(
@@ -180,6 +218,7 @@ fn recordProviderResultMetric(
     credential: ?[]const u8,
     sent_effort: ?types.ReasoningEffort,
     first_output_at_ms: ?i64,
+    attempt: AttemptMetric,
 ) void {
     const completion: types.ModelCompletion = switch (result) {
         .completed => |value| value.completion,
@@ -203,10 +242,10 @@ fn recordProviderResultMetric(
     const input_tokens = clampTokenCount(completion.usage.input_tokens);
     const output_tokens = clampTokenCount(completion.usage.output_tokens);
     const terminal_stop_reason = if (completion.finish_reason) |reason| reason.label() else "";
-    const error_message: ?[]u8 = if (failure) |value| if (value.http_status) |status| if (value.detail) |detail|
-        traceErrorMessage(std.heap.c_allocator, status, detail, credential) catch null
-    else
-        null else null else null;
+    const error_message = providerFailureWords(std.heap.c_allocator, result, credential) catch |err| message: {
+        debug_trace.logf("agent", "trace error message dropped err={t} dropped=provider_failure_words", .{err});
+        break :message null;
+    };
     defer if (error_message) |message| std.heap.c_allocator.free(message);
 
     runtime_telemetry.recordGatewayCallMetricWithDiagnostics(
@@ -229,6 +268,7 @@ fn recordProviderResultMetric(
         facts: {
             var facts = gatewayCallFacts(completion, &sent_effort);
             facts.first_output_ms = firstOutputMs(started_at_ms, first_output_at_ms);
+            applyAttemptMetric(&facts, attempt);
             // The rule the turn takes a reply by, so a reply that did not
             // answer, such as one cut off before its finish, is no success.
             if (failure == null) facts.disposition = types.classifyProviderCompletion(completion);
@@ -304,7 +344,7 @@ test "a model call's output starts at its first output, once" {
     var capture: Capture = .{};
     var observer: observation.Observer = .{ .sink = .{ .context = &capture, .emit_fn = Capture.emit } };
     const data: agent_stream_provider.RequestData = .{ .model = "fixture", .messages = &.{}, .tool_choice = .none, .provider_options = .{} };
-    var call = observer.beginModel(data, .agent);
+    var call = observer.beginModelForTool(data, .agent, null);
     var upstream: u8 = 0;
     var events: ObservedEvents = .{ .upstream = .{ .context = &upstream, .emit_fn = Upstream.emit }, .observed = &call };
     ObservedEvents.emit(&events, .{ .content_delta = "" });
@@ -353,7 +393,7 @@ test "token counts reach the trace as reported: zero stays zero, unreported stay
     } } };
     const failed: agent_stream_provider.Result = .{ .failed = .{ .kind = .server_error, .http_status = .internal_server_error } };
     for ([_]agent_stream_provider.Result{ unreported, zero, huge, failed }) |result| {
-        recordProviderResultMetric("test/model", "", 0, result, .{}, null, null, null);
+        recordProviderResultMetric("test/model", "", 0, result, .{}, null, null, null, .{});
     }
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
@@ -380,8 +420,8 @@ test "a reply's generation ID and served-by reach the trace only as valid text" 
         .generation_id = "gen_01JC7P5XQ2M8VZ000000000001",
         .resolved_provider = "bedrock",
     } } };
-    recordProviderResultMetric("test/model", "", 0, forged, .{}, null, null, null);
-    recordProviderResultMetric("test/model", "", 0, valid, .{}, null, null, null);
+    recordProviderResultMetric("test/model", "", 0, forged, .{}, null, null, null, .{});
+    recordProviderResultMetric("test/model", "", 0, valid, .{}, null, null, null, .{});
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
     const count = diagnostics.snapshotNetworkCalls(&calls);
@@ -390,6 +430,25 @@ test "a reply's generation ID and served-by reach the trace only as valid text" 
     try std.testing.expectEqualStrings("", calls[0].servedBy());
     try std.testing.expectEqualStrings("gen_01JC7P5XQ2M8VZ000000000001", calls[1].generationId());
     try std.testing.expectEqualStrings("bedrock", calls[1].servedBy());
+}
+
+test "a provider error event's words and its cause reach the trace, with this call's key masked" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const key = "fixture-secret-key";
+    const refused: agent_stream_provider.Result = .{ .completed = .{ .completion = .{
+        .finish_reason = .provider_error,
+        .provider_failure_cause = .non_retryable,
+        .provider_failure_detail = "cyber_policy: This content was flagged for possible cybersecurity risk. Key " ++ key ++ " was sent.",
+    } } };
+    recordProviderResultMetric("test/model", "", 0, refused, .{ .turn_id = 1, .step_id = 1, .try_number = 1 }, key, null, null, .{});
+
+    var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
+    try std.testing.expectEqual(@as(usize, 1), diagnostics.snapshotNetworkCalls(&calls));
+    const words = calls[0].gatewayErrorMessage();
+    try std.testing.expect(std.mem.startsWith(u8, words, "cyber_policy: This content was flagged for possible cybersecurity risk."));
+    try std.testing.expect(std.mem.find(u8, words, key) == null);
+    try std.testing.expectEqual(@as(?types.ProviderFailureCause, .non_retryable), calls[0].failure_cause);
 }
 
 test "a reply that came back with status 200 but did not answer is a failed call in the trace, with its try" {
@@ -404,7 +463,7 @@ test "a reply that came back with status 200 but did not answer is a failed call
     const answered: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "done", .finish_reason = .stop } } };
     const at_limit: agent_stream_provider.Result = .{ .completed = .{ .completion = .{ .content = "long", .finish_reason = .length } } };
     for ([_]agent_stream_provider.Result{ cut, error_frame, mismatched, answered, at_limit }) |result| {
-        recordProviderResultMetric("test/model", "", 0, result, ctx, null, null, null);
+        recordProviderResultMetric("test/model", "", 0, result, ctx, null, null, null, .{});
     }
 
     var calls: [diagnostics.network_ring_capacity]diagnostics.NetworkCall = undefined;
@@ -598,6 +657,25 @@ test "the trace names the provider of a finished and a failed call" {
     try std.testing.expectEqual(@as(?u32, null), calls[1].output_tokens);
 }
 
+/// What the provider said about a call that failed, masked as
+/// `traceErrorMessage` masks it: an HTTP error's body, or the error event
+/// that ended a stream with status 200. Null when the provider said nothing.
+/// The trace and the saved call record both read it. The caller owns the
+/// result.
+pub fn providerFailureWords(alloc: Allocator, result: agent_stream_provider.Result, credential: ?[]const u8) !?[]u8 {
+    switch (result) {
+        .failed => |failure| {
+            const status = failure.http_status orelse return null;
+            const detail = failure.detail orelse return null;
+            return try traceErrorMessage(alloc, status, detail, credential);
+        },
+        .completed => |completed| {
+            const detail = completed.completion.provider_failure_detail orelse return null;
+            return try maskedErrorDetail(alloc, detail, credential);
+        },
+    }
+}
+
 /// The provider's words for `/trace`, clipped the way fx shows them, with
 /// the credential this call sent masked, when it sent one, and every token
 /// of a known shape. Not every provider masks its error body, a provider can
@@ -605,10 +683,16 @@ test "the trace names the provider of a finished and a failed call" {
 /// it for every provider, in the whole body, with its JSON escapes decoded,
 /// before the clip. The caller owns the result.
 fn traceErrorMessage(alloc: Allocator, status: std.http.Status, detail: []const u8, credential: ?[]const u8) ![]u8 {
-    var key_slot: [1][]const u8 = undefined;
-    const masked = try chat_completions_protocol.redact_error_detail(alloc, detail, chat_completions_protocol.secretList(&key_slot, credential));
+    const masked = try maskedErrorDetail(alloc, detail, credential);
     defer secret.zeroAndFree(alloc, masked);
     return gateway_error_format.formatHttpRecoveryDiagnostic(alloc, status, masked);
+}
+
+/// `detail` with `credential` and every token of a known shape masked. The
+/// caller owns the result.
+fn maskedErrorDetail(alloc: Allocator, detail: []const u8, credential: ?[]const u8) ![]u8 {
+    var key_slot: [1][]const u8 = undefined;
+    return chat_completions_protocol.redact_error_detail(alloc, detail, chat_completions_protocol.secretList(&key_slot, credential));
 }
 
 test "the trace's error message masks the key before clipping and after decoding" {
@@ -699,10 +783,8 @@ fn clampTokenCount(value: ?u64) ?u32 {
 
 pub const VisionToolMode = agent_stream_provider.VisionMode;
 
-pub const ToolImageProjection = struct {
+const ToolImageProjection = struct {
     messages: []const types.ChatMessage,
-    /// True when at least one stored tool image was withheld from the request.
-    stripped: bool,
 };
 
 /// Projects stored tool images into the request as `disposition` says, which
@@ -717,7 +799,7 @@ pub fn projectToolImageMessages(
     text_limit: usize,
 ) !ToolImageProjection {
     const notice: []const u8 = switch (disposition) {
-        .none, .attached => return .{ .messages = messages, .stripped = false },
+        .none, .attached => return .{ .messages = messages },
         .withheld_fallback => "[Tool images were retained but not sent: this model receives image input through the vision tool, not inline. Call vision with the image file's local path to inspect it.]\n",
         .withheld_dead_end => "[Tool images were retained but not sent: this model does not accept inline images and no vision fallback is available. Ask the user to attach the image directly or switch to a vision-capable model.]\n",
         .withheld_unknown => "[Tool images were retained but not sent: fx could not confirm image input support for this model (the model is not listed in the model catalog, or the catalog is unavailable). This can recover later in the session, so a retry may succeed; otherwise ask the user to attach the image directly.]\n",
@@ -735,11 +817,11 @@ pub fn projectToolImageMessages(
         out[index].tool_result_memory = memory;
         out[index].content = try std.mem.concat(alloc, u8, &.{ notice[0..@min(notice.len, text_limit)], content[0..keep] });
     }
-    return .{ .messages = projected orelse messages, .stripped = projected != null };
+    return .{ .messages = projected orelse messages };
 }
 
-fn freeProjection(alloc: Allocator, projection: ToolImageProjection) void {
-    if (!projection.stripped) return;
+fn freeProjection(alloc: Allocator, source: []const types.ChatMessage, projection: ToolImageProjection) void {
+    if (projection.messages.ptr == source.ptr) return;
     for (projection.messages) |message| alloc.free(message.content.?);
     alloc.free(projection.messages);
 }
@@ -752,15 +834,14 @@ const shot_messages = [_]types.ChatMessage{.{
 
 test "projectToolImageMessages passes images through when they are attached" {
     const projected = try projectToolImageMessages(std.testing.allocator, &shot_messages, .attached, 1024);
-    try std.testing.expect(!projected.stripped);
     try std.testing.expect(projected.messages.ptr == (&shot_messages).ptr);
 }
 
 test "projectToolImageMessages explains the vision fallback for non native models" {
     const alloc = std.testing.allocator;
     const projected = try projectToolImageMessages(alloc, &shot_messages, .withheld_fallback, 1024);
-    defer freeProjection(alloc, projected);
-    try std.testing.expect(projected.stripped);
+    defer freeProjection(alloc, &shot_messages, projected);
+    try std.testing.expect(projected.messages.ptr != (&shot_messages).ptr);
     const memory = projected.messages[0].tool_result_memory.?;
     try std.testing.expectEqual(@as(usize, 0), memory.tool_images.len);
     try std.testing.expect(std.mem.startsWith(u8, projected.messages[0].content.?, "[Tool images were retained but not sent: this model receives image input through the vision tool"));
@@ -770,8 +851,8 @@ test "projectToolImageMessages explains the vision fallback for non native model
 test "projectToolImageMessages tells the truth when the catalog is unavailable" {
     const alloc = std.testing.allocator;
     const projected = try projectToolImageMessages(alloc, &shot_messages, .withheld_unknown, 1024);
-    defer freeProjection(alloc, projected);
-    try std.testing.expect(projected.stripped);
+    defer freeProjection(alloc, &shot_messages, projected);
+    try std.testing.expect(projected.messages.ptr != (&shot_messages).ptr);
     const content = projected.messages[0].content.?;
     try std.testing.expect(std.mem.find(u8, content, "could not confirm image input support") != null);
     try std.testing.expect(std.mem.find(u8, content, "does not support image input") == null);
@@ -780,8 +861,8 @@ test "projectToolImageMessages tells the truth when the catalog is unavailable" 
 test "projectToolImageMessages names the dead end when no fallback exists" {
     const alloc = std.testing.allocator;
     const projected = try projectToolImageMessages(alloc, &shot_messages, .withheld_dead_end, 1024);
-    defer freeProjection(alloc, projected);
-    try std.testing.expect(projected.stripped);
+    defer freeProjection(alloc, &shot_messages, projected);
+    try std.testing.expect(projected.messages.ptr != (&shot_messages).ptr);
     try std.testing.expect(std.mem.find(u8, projected.messages[0].content.?, "no vision fallback is available") != null);
 }
 
@@ -792,7 +873,6 @@ test "projectToolImageMessages leaves image free history untouched" {
     }};
     for ([_]image_route.ToolImages{ .none, .withheld_unknown }) |disposition| {
         const projected = try projectToolImageMessages(std.testing.allocator, &messages, disposition, 1024);
-        try std.testing.expect(!projected.stripped);
         try std.testing.expect(projected.messages.ptr == (&messages).ptr);
     }
 }
@@ -1115,7 +1195,7 @@ test "selected MCP schemas replace old definitions without duplicate names" {
     try std.testing.expect(!properties.contains("old_value"));
 }
 
-test "FXC-2296: gatewayHttpErrorDetail allocation sweep returns OutOfMemory and never WriteFailed" {
+test "gatewayHttpErrorDetail allocation sweep returns OutOfMemory and never WriteFailed" {
     const Sweep = struct {
         fn run(alloc: Allocator) !void {
             const detail = gatewayHttpErrorDetail(

@@ -1,5 +1,5 @@
 // Runs the built fx along tests/tla/agents/WorkerStart.tla design-a: when a
-// chat's worker thread starts, and when it is joined (FXC-4422).
+// chat's worker thread starts, and when it is joined.
 //
 // Each walk drives the terminal app in tmux against a fake gateway: it opens
 // chats with `/launch` or `--instances`, types prompts, closes chats with
@@ -19,7 +19,7 @@
 // listed (StopGuard).
 //
 //   bun test ./tests/tla/drivers/agents/
-//   FX_TLA_BIN=<an fx built before FXC-4422>   must fail: its chats hold threads while idle
+//   FX_TLA_BIN=<an fx that starts a thread when its chat opens>   must fail: its chats hold threads while idle
 //   FX_TLA_AGENTS_WALKS="idle-chats,close-after-work"   runs only those walks
 //
 // Linux only: it reads /proc. Needs tmux, Java with tla2tools.jar, and a

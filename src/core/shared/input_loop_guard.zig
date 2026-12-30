@@ -1,7 +1,7 @@
 //! Marks the thread that runs the TUI input loop. Work on that thread that
 //! waits on something outside it, a network request, a child process, or
 //! another thread, freezes typing and drawing until that answers (RULES.md
-//! R2.1), so the doors such work goes through report it: the request door,
+//! RULES H3), so the doors such work goes through report it: the request door,
 //! the process door, every await and cancel of a `std.Io` task or group
 //! (`wrap`, on the `std.Io` that `io.zig` hands out), the joins of raw threads
 //! that the input loop reaches, the MCP host's waits for its owner thread, and
@@ -29,7 +29,7 @@ threadlocal var stale_reports_for_test: u32 = 0;
 var report_count_for_test: std.atomic.Value(u32) = .init(0);
 
 /// The door a wait goes through, which names what it waits for.
-pub const WaitKind = enum {
+const WaitKind = enum {
     process_run,
     process_spawn,
     process_spawn_outliving,
@@ -57,7 +57,7 @@ const WaitKinds = std.EnumSet(WaitKind);
 /// panic in the terminal tests, so a fix removes its entry and its
 /// `beginKnownWait`. The list only shrinks: a new wait gets its fix, never an
 /// entry.
-pub const KnownWait = enum {
+const KnownWait = enum {
     /// N906: closing agents joins their worker threads (`stopSet`).
     close_agent_workers,
     /// N906: closing an instance joins its worker thread (`closeInContext`).
@@ -65,7 +65,7 @@ pub const KnownWait = enum {
     /// N906: turning the subagent host off joins its slot threads.
     subagent_slots_join,
     /// N906: a close stops the commands, awaits their stops, and joins their
-    /// threads (`stopAllAndJoin`). Bounded since #5433.
+    /// threads (`stopAllAndJoin`). Bounded.
     command_threads_stop,
     /// N963, macOS only: a sound cue starts `afplay`.
     sound_cue_spawn,
@@ -138,7 +138,7 @@ pub fn beginFinishedWait(done: bool) FinishedWait {
     return .{ .counted = true };
 }
 
-pub const FinishedWait = struct {
+const FinishedWait = struct {
     counted: bool,
 
     pub fn end(self: FinishedWait) void {

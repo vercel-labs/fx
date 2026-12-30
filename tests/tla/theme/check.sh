@@ -21,7 +21,7 @@
 #
 # ThemeReads.tla is how the theme monitor reads the terminal's mode while a paste or
 # the native clear probe can hold fx's input: reads-design.cfg must pass, and each
-# reads-mutant-*.cfg plants one of #5329's review bugs that its rule must catch;
+# reads-mutant-*.cfg plants one bug that its rule must catch;
 # reads-mutant-paint-before-read.cfg gives the terminal fx's background while a
 # read waits to ask, as the frames of a held switch did, so the read settles on
 # the guess, reads-mutant-paint-over-owed-read.cfg gives it while a query is

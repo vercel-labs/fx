@@ -1,0 +1,16 @@
+{
+  "ticket": "FXC-5147",
+  "state": "enforced",
+  "checks": [
+    {
+      "name": "the move rule neither crashes on nor reads its marks in a text file with a late NUL byte, judges an edited submodule without reading it as a file, keeps a case arm's spaces after its `)`, and writes a refused rename's imports from its old place",
+      "argv": ["python3", "-m", "unittest", "discover", "-s", "ci/arch-v2", "-t", "ci/arch-v2", "-p", "test_run.py", "-k", "MoveRuleEdgeTests"],
+      "passes": true
+    },
+    {
+      "name": "a real arch-move.py move of files in a case arm with spaces after its `)` passes the move rule",
+      "argv": ["python3", "-m", "unittest", "scripts.tests.test_arch_move", "-k", "test_an_arm_line_with_trailing_spaces_passes"],
+      "passes": true
+    }
+  ]
+}

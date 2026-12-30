@@ -59,7 +59,7 @@ const c11: Case = {
     const at = RED.indexOf("\x1b");
     const cut = { whole: [], "after-esc": [at + 1], "after-bracket": [at + 2], "after-3": [at + 3], "after-31": [at + 4] }[ctx.split] as number[];
     const { live, loaded } = await promptAndLoad(ctx, [() => new Reply(cutText(RED, cut)).response()]);
-    // #6238: the second chunk showed "[31mred" or "1mred" on main.
+    // The second chunk never shows "[31mred" or "1mred".
     expect(agentText(live)).toBe("Before red after");
     expect(agentText(loaded)).toBe("Before red after");
     expect(assistantTexts(await saved(ctx.run.home, rootSession(ctx.run.home)))).toEqual([RED]);
@@ -90,7 +90,7 @@ const c12: Case = {
     }[ctx.split] as number[];
     const { live, loaded } = await promptAndLoad(ctx, [() => new Reply(cutText(LINK, cut)).response()]);
     for (const text of [agentText(live), agentText(loaded)]) {
-      // #6238: "https://a.examplelink" lost the address, and "]8;;" showed as text.
+      // The link keeps its address, never "https://a.examplelink", and "]8;;" never shows as text.
       expect(text).not.toContain("]8;;");
       expect(text).not.toContain("\x1b");
       expect(text).toContain("](https://a.example)");
@@ -109,7 +109,7 @@ const c13: Case = {
   async run(ctx) {
     // The first write fills the runner's 4096-byte chunk and ends inside the
     // escape; the command waits until the client showed it, so the rest of
-    // the line comes as the next chunk, as in #6238's report.
+    // the line comes as the next chunk.
     const hold = new Held(ctx.run.workspace, "hold");
     const command = `printf '%4095s' '' | tr ' ' x; printf '\\033'; ${hold.command} > /dev/null; printf '[31mred\\033[0m\\n'`;
     const { live, loaded } = await promptAndLoad(ctx, [
@@ -149,7 +149,7 @@ const c14: Case = {
       const finals = toolTexts(updates.filter((update) => update.status === "completed" || update.sessionUpdate === "tool_call_update"));
       const preview = finals.filter((text) => text.includes("output truncated")).at(-1);
       expect(preview).toBeDefined();
-      // #6212: "...000utput truncated ...", a lost marker, or a marker inside a link.
+      // No "...000utput truncated ...", no lost marker, and no marker inside a link.
       expect(preview!.endsWith("\n... output truncated ...")).toBe(true);
       const body = preview!.slice(0, -"\n... output truncated ...".length);
       expect(Buffer.byteLength(body)).toBeLessThanOrEqual(200);
@@ -180,7 +180,7 @@ const c15: Case = {
       return new Response(encoder.encode(events.map((event) => `data: ${JSON.stringify(event)}\n\n`).join("") + "data: [DONE]\n\n"), { headers: { "content-type": "text/event-stream" } });
     };
     const { live, loaded } = await promptAndLoad(ctx, [stream]);
-    // #6360: a tool in the middle of a reply ends the reply's escapes; the
+    // A tool in the middle of a reply ends the reply's escapes; the
     // text after it is the model's own new text and stands alone, so
     // "1mafter" shows as text instead of ending the escape before the tool.
     expect(agentText(live)).toBe("Escape 1mafter");

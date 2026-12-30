@@ -22,7 +22,7 @@ pub const max_record_bytes = 16 * 1024;
 pub const max_id_bytes = 128;
 pub const max_title_bytes = 1024;
 pub const max_folder_bytes = 4096;
-pub const max_mode_bytes = 32;
+const max_mode_bytes = 32;
 /// The longest host name a record holds, as POSIX's HOST_NAME_MAX.
 pub const max_host_bytes = 255;
 
@@ -49,11 +49,6 @@ pub const Contact = struct {
     /// computers share holds both computers' records; a reader lists only
     /// its own computer's.
     host: []const u8,
-
-    /// Whether `other` names the same process launch.
-    pub fn sameLaunch(self: Contact, other: Contact) bool {
-        return self.pid == other.pid and self.started_ms == other.started_ms and std.mem.eql(u8, self.host, other.host);
-    }
 };
 
 pub const DecodeError = error{ Invalid, Incompatible, OutOfMemory };

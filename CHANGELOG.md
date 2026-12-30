@@ -1,8 +1,100 @@
 # fx
 
-## 0.0.20
+## 0.0.21
 
 <!-- release:start -->
+
+**fx uses 85% less memory on macOS (100 file reads). `/resume` reopens 30× faster on Linux (10,000 saved chats). Unsent prompts are now durable. The Holiday Builder Bundle gives eligible teams their first month of Pro and Token Pass for $10.**
+
+### Improvements
+
+- From December 18, 2026 through January 3, 2027, eligible teams can get their first month of Vercel Pro and Token Pass for $10 with the [Holiday Builder Bundle](https://vercel.com/get/token-pass).
+- Token Pass covers up to $100 in monthly usage at list price on supported models in fx at standard speed, depending on the model.
+- Vercel Pro and Token Pass renew automatically at a combined $25/month after the first month, plus overages and applicable taxes.
+- With 10,000 saved chats on Linux, reopening `/resume` takes a median of 3.39 ms instead of 105.02 ms.
+- After 100 file reads on macOS, fx uses 21 MiB instead of 145 MiB for the same results.
+- 3.9× less typing lag at peak load (six commands streaming output on macOS).
+- Lighter startup: fx loads cached tool lists without starting MCP servers.
+- fx flags local MCP servers that can't start because their launch command is missing.
+- On macOS, fx displays the first words of short replies 2.4× faster after the provider sends them (10 ms instead of 24 ms).
+- The transcript shows pending tool calls at a glance and groups repeated reads, edits, and commands.
+- The agent can see errors and summaries at the end of long command and MCP results, even after you resume a chat.
+- The terminal stays responsive while `/skills install` downloads a skill.
+- The agent can recover from a mistyped filename using suggestions from the same folder.
+- Skill and tool searches now match individual words in descriptions across writing systems.
+- When a task spans multiple repositories, fx uses each project's own `AGENTS.md` instructions.
+- fx hot-reloads `AGENTS.md` changes on the next turn without a restart.
+- With long instructions or many tools, fx keeps more of the conversation in context before summarizing older messages.
+- `/model`, `fx models ls`, and libfx's `listModels()` now include your team's AI Gateway virtual models.
+- When a PNG attachment is too large for the model, fx can send a resized JPEG copy without changing the original.
+- Custom `anthropic-messages` connections now allow 16,384 output tokens by default, up from 4,096.
+- `--tool-placement` and `tool_placement` accept `always` and `on_demand` in place of `direct` and `toolbox`, and the old names still work.
+- The main agent now knows why a subagent needs your input or which provider error stopped it.
+- ACP clients that support forms can show the agent's questions and accept a custom answer for each one.
+- Creating a libfx session with `agent.session()` needs no storage access until you use it.
+
+### New Features
+
+- The composer saves your draft and restores it after a crash or restart.
+- If fx can't send a prompt, you can edit it or retry without retyping it.
+- `/fork` lets you branch from the current turn once it finishes, including the reply and tool results.
+- You can fork a chat from `/resume` while the original stays open in another terminal.
+- Run `/rename` without a title to generate one from the latest messages.
+- Preview themes across the terminal as you move through `/theme`, then press Enter to save or Esc to go back.
+- Switching Vercel accounts or teams in one terminal leaves your other terminals unchanged.
+- For AI Gateway aliases, the status line and Ctrl+O show which model answers each request.
+- If you run out of AI Gateway credits or reach your Google AI Ultra monthly limit, you can retry the same prompt with another provider.
+- `/usage` and `fx usage` show your Google AI Ultra monthly allowance, reset time, and each model's share of usage.
+- You can sign in to MCP servers that require a client ID metadata document, including tldraw.
+- Editors that support ACP terminal sign-in can start `fx login` for you.
+- Local libfx apps with an approved Google desktop OAuth client can use a Google AI Ultra plan by passing `googlePlan: true` and supplying a short-lived access token.
+- Set `gateway_endpoint` in `~/.fx/settings.json` to use a local AI Gateway proxy across terminals and editors.
+- AI Gateway and custom providers can read bearer tokens from private `.key` files in your fx profile.
+- For edits limited to a range of lines, fx checks that the file still matches the version the agent read.
+- `fx ask --json` includes each tool call's ID, arguments, start and end times, duration, and a preview of the result.
+
+### Bug Fixes
+
+- When you resume a chat with an unanswered question, fx shows the same choices and waits for your answer.
+- After a crash, saved chats keep the prompts you sent and a record of which tool calls may have started.
+- fx restores missing chats and forks to the session list after a crash.
+- If compaction fails and the chat grows too large to reopen in full, fx loads the newest 20 MiB of turns and keeps the rest on disk.
+- Forks keep the original chat's saved permission rules.
+- Project instructions stay up to date after compaction.
+- If a provider rejects a request with new images, fx can retry without those images and keep the chat going.
+- If a model is no longer available, choosing another in `/model` resumes the turn without a new prompt.
+- Temporary login renewal errors no longer sign you out.
+- Sign-in and model loading work again in Termux.
+- Streaming replies stay visible when an earlier command prints more output.
+- In Ctrl+O, you can now scroll past trimmed command output without skipping part of the transcript.
+- When your project and profile define MCP servers with the same name, `/mcp` removes the one you select.
+- On Linux, opening a chat in another folder works again after a background update.
+- If you switch permission modes in an ACP client during a turn, the next tool step uses the new mode.
+- In durable libfx sessions, retrying a prompt with the same `messageId` avoids running its tools twice, even hundreds of turns later.
+- When a libfx retry joins a running turn, both the result and the final stream event report `repeated: true`.
+- Aborting a completed libfx prompt no longer cancels a later turn.
+
+### Security
+
+- Even in full access mode, file tools need your approval to edit `~/.fx/mcp.json` or change permission settings in `~/.fx/settings.json`.
+- Only a chat request or your own `~/.fx/AGENTS.md` can grant permission to commit, push, or open a pull request.
+- Text you paste during startup stays in the input box, and fx ignores approval keys until the prompt appears.
+- fx strips terminal escape sequences from tool previews and replayed messages before sending them to ACP clients.
+- `fx ask --json` and `--stream-events` mask sensitive fields and cut off free text before the first line that names a secret.
+- fx masks more passwords, cookies, and partial API keys in errors and traces.
+- MCP permission rules stay with the right tool when a server reorders its tools, even for rules that use older names.
+
+### Breaking Changes
+
+- fx no longer loads skills from other tools' folders or a bare `skills/` directory, so move them to `.fx/skills` or `.agents/skills` in your project or home directory.
+- ACP prompt responses now use `cachedReadTokens`, `cachedWriteTokens`, and `thoughtTokens` in place of `cacheReadTokens`, `cacheWriteTokens`, and `reasoningTokens`, and omit `usage` when input or output counts are missing.
+- If a libfx tool calls `turn.steer()`, await the result outside the tool because the turn accepts the message only after the tool finishes.
+- If you supply an ID to `turn.steer()`, you can't reuse it in the same turn, even after withdrawing the message.
+- After `agent.close()`, libfx rejects calls through the agent's old session objects, even if another agent has reopened the session.
+
+<!-- release:end -->
+
+## 0.0.20
 
 **fx now runs Gemini on your Google AI Ultra plan or a Gemini API key. Long sessions use 3× less memory, and subagents auto-recover on resume.**
 
@@ -74,8 +166,6 @@
 ### Breaking Changes
 
 - `fx acp --provider <name>` without `--model` refuses `initialize` when the settings name no model for that provider.
-
-<!-- release:end -->
 
 ## 0.0.19
 

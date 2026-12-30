@@ -477,7 +477,7 @@ fn writableEntry(dir: std.Io.Dir, comptime prefix: []const u8, buffer: *Writable
 }
 
 /// Which member of a family a refused folder is, for its reason.
-pub const MemberRole = enum { root, subagent };
+const MemberRole = enum { root, subagent };
 
 /// Records in `problem` that others can write `id`'s v1 folder or what is
 /// in it, and the command that makes it private (D61). The command names
@@ -570,6 +570,7 @@ pub const Family = struct {
 /// `error.InvalidSessionFormat` with `problem` set when the registry or
 /// relationship index cannot be read.
 pub fn lockFamily(alloc: Allocator, store: *session_store.Store, root_id: []const u8, wait_ms: u64, problem: *Problem) !Family {
+    @branchHint(.cold);
     const started = io_mod.milliTimestamp();
     var family: Family = .{ .alloc = alloc, .registry = try child_state.Registry.init(alloc, root_id) };
     errdefer family.release();
@@ -1342,11 +1343,11 @@ fn withImages(a: Allocator, dir: *io_mod.VerifiedDir, id: []const u8, images: []
 fn capturePathOnly(a: Allocator, id: []const u8, image: *types.ImageAttachment) !bool {
     const folder = try image_attachments.createTempSnapshotDir(a);
     defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), folder) catch |err|
-        debug_trace.logf("convert", "action=ImageCaptureLeftover session={s} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("convert", "action=ImageCaptureLeftover session={s} err={t}", .{ id, err });
     image_attachments.captureImageSnapshot(a, image, folder) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => {
-            debug_trace.logf("convert", "action=ImageDropped session={s} image={d} err={s}", .{ id, image.id, @errorName(err) });
+            debug_trace.logf("convert", "action=ImageDropped session={s} image={d} err={t}", .{ id, image.id, err });
             return false;
         },
     };
@@ -1436,20 +1437,20 @@ pub fn removeFolder(store: *session_store.Store, id: []const u8, why: []const u8
     const io = io_mod.getIo();
     const sessions = &(store.canonical_root.sessions orelse return false);
     var trash = io_mod.openOrCreateVerifiedPrivateDir(sessions, trash_dir_name) catch |err| {
-        debug_trace.logf("convert", "action=DeleteRefused session={s} why={s} step=trash err={s}", .{ id, why, @errorName(err) });
+        debug_trace.logf("convert", "action=DeleteRefused session={s} why={s} step=trash err={t}", .{ id, why, err });
         return false;
     };
     defer trash.close();
     // A same-id entry left by an earlier removal; if it stays, the rename
     // below fails and says so.
     trash.dir.deleteTree(io, id) catch |err|
-        debug_trace.logf("convert", "action=TrashKept entry={s} err={s}", .{ id, @errorName(err) });
+        debug_trace.logf("convert", "action=TrashKept entry={s} err={t}", .{ id, err });
     std.Io.Dir.rename(sessions.dir, id, trash.dir, id, io) catch |err| {
-        debug_trace.logf("convert", "action=DeleteRefused session={s} why={s} step=rename err={s}", .{ id, why, @errorName(err) });
+        debug_trace.logf("convert", "action=DeleteRefused session={s} why={s} step=rename err={t}", .{ id, why, err });
         return false;
     };
     trash.dir.deleteTree(io, id) catch |err| {
-        debug_trace.logf("convert", "action=DeleteRefused session={s} why={s} step=remove err={s}", .{ id, why, @errorName(err) });
+        debug_trace.logf("convert", "action=DeleteRefused session={s} why={s} step=remove err={t}", .{ id, why, err });
         return true;
     };
     debug_trace.logf("convert", "action=Deleted session={s} why={s}", .{ id, why });
@@ -1462,7 +1463,7 @@ pub fn emptyTrash(alloc: Allocator, store: *session_store.Store) void {
     const io = io_mod.getIo();
     const sessions = &(store.canonical_root.sessions orelse return);
     var trash = (io_mod.openVerifiedPrivateDirIfPresent(sessions, trash_dir_name) catch |err| {
-        debug_trace.logf("convert", "action=TrashKept entry=- err={s}", .{@errorName(err)});
+        debug_trace.logf("convert", "action=TrashKept entry=- err={t}", .{err});
         return;
     }) orelse return;
     defer trash.close();
@@ -1473,20 +1474,20 @@ pub fn emptyTrash(alloc: Allocator, store: *session_store.Store) void {
     }
     var it = trash.dir.iterate();
     while (it.next(io) catch |err| {
-        debug_trace.logf("convert", "action=TrashKept entry=- err={s}", .{@errorName(err)});
+        debug_trace.logf("convert", "action=TrashKept entry=- err={t}", .{err});
         return;
     }) |entry| {
         names.ensureUnusedCapacity(alloc, 1) catch |err| {
-            debug_trace.logf("convert", "action=TrashKept entry={s} err={s}", .{ entry.name, @errorName(err) });
+            debug_trace.logf("convert", "action=TrashKept entry={s} err={t}", .{ entry.name, err });
             return;
         };
         names.appendAssumeCapacity(alloc.dupe(u8, entry.name) catch |err| {
-            debug_trace.logf("convert", "action=TrashKept entry={s} err={s}", .{ entry.name, @errorName(err) });
+            debug_trace.logf("convert", "action=TrashKept entry={s} err={t}", .{ entry.name, err });
             return;
         });
     }
     for (names.items) |name| trash.dir.deleteTree(io, name) catch |err| {
-        debug_trace.logf("convert", "action=TrashKept entry={s} err={s}", .{ name, @errorName(err) });
+        debug_trace.logf("convert", "action=TrashKept entry={s} err={t}", .{ name, err });
     };
 }
 
@@ -1598,7 +1599,7 @@ test "a v1 child's parent is read only from a JSON string" {
     }
 }
 
-test "FXC-2254: kindOf, parentOf, and isConversationMetadata return OutOfMemory on parse OOM" {
+test "kindOf, parentOf, and isConversationMetadata return OutOfMemory on parse OOM" {
     const alloc = testing_allocator.no_resize;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -1670,7 +1671,7 @@ test "FXC-2254: kindOf, parentOf, and isConversationMetadata return OutOfMemory 
     try std.testing.expect(meta_failing.has_induced_failure);
 }
 
-test "FXC-2450: readMember returns OutOfMemory when validating session.json runs out of memory" {
+test "readMember returns OutOfMemory when validating session.json runs out of memory" {
     const alloc = testing_allocator.no_resize;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -1715,7 +1716,7 @@ test "FXC-2450: readMember returns OutOfMemory when validating session.json runs
     try std.testing.expect(saw_non_oom);
 }
 
-test "FXC-2589: kindProblem never blames invalid JSON when its JSON check runs out of memory" {
+test "kindProblem never blames invalid JSON when its JSON check runs out of memory" {
     const alloc = testing_allocator.no_resize;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -1765,7 +1766,7 @@ test "FXC-2589: kindProblem never blames invalid JSON when its JSON check runs o
     try std.testing.expect(saw_non_oom);
 }
 
-test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs out of memory" {
+test "FrameReader.frame returns OutOfMemory when event validation runs out of memory" {
     const alloc = testing_allocator.no_resize;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1802,7 +1803,7 @@ test "FXC-2450: FrameReader.frame returns OutOfMemory when event validation runs
     try std.testing.expect(saw_non_oom);
 }
 
-test "FXC-2450: FrameReader.frame names valid JSON that is not an event, and runs out of memory cleanly" {
+test "FrameReader.frame names valid JSON that is not an event, and runs out of memory cleanly" {
     const alloc = testing_allocator.no_resize;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1844,7 +1845,7 @@ test "FXC-2450: FrameReader.frame names valid JSON that is not an event, and run
     try std.testing.expect(saw_non_oom);
 }
 
-test "FXC-2575: describe returns OutOfMemory when the JSON check runs out of memory" {
+test "describe returns OutOfMemory when the JSON check runs out of memory" {
     const alloc = testing_allocator.no_resize;
     var arena = std.heap.ArenaAllocator.init(alloc);
     defer arena.deinit();
@@ -1910,7 +1911,7 @@ const SingleFailAt = struct {
     }
 };
 
-test "FXC-2254: strayChildren returns OutOfMemory when child kindOf fails with OOM" {
+test "strayChildren returns OutOfMemory when child kindOf fails with OOM" {
     const alloc = testing_allocator.no_resize;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -1952,7 +1953,7 @@ test "FXC-2254: strayChildren returns OutOfMemory when child kindOf fails with O
     try std.testing.expect(saw_oom);
 }
 
-test "FXC-2254: strayChildren returns OutOfMemory when parent kindOf fails with OOM" {
+test "strayChildren returns OutOfMemory when parent kindOf fails with OOM" {
     const alloc = testing_allocator.no_resize;
     const io = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});

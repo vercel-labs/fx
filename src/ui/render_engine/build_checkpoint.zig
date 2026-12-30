@@ -40,7 +40,7 @@ pub const BuildCheckpoint = struct {
 
 /// Hands the bytes a shared scan reads, such as
 /// `display_width.countedPrefixByWidthIgnoringAnsi`, to `checkpoint` as work.
-pub const Work = struct {
+const Work = struct {
     checkpoint: ?*BuildCheckpoint,
 
     pub fn consume(self: Work, units: usize) error{InputPending}!void {

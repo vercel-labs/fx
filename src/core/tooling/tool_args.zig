@@ -108,7 +108,7 @@ pub fn nullablePlaceholderStringArg(args: std.json.ObjectMap, key: []const u8) ?
 /// no command, a null placeholder such as "null" or " NULL ", or only spaces.
 /// The monitor tool runs by this reading, and admission, presentation, and
 /// preparation read a start the same way, so none of them can take a reminder
-/// for a command (`vercel-labs/fx/116`). Borrows from `args`.
+/// for a command. Borrows from `args`.
 pub fn monitorStartCommand(args: std.json.ObjectMap) ?[]const u8 {
     return monitorStartCommandText(optionalStringArg(args, "command") orelse return null);
 }
@@ -161,12 +161,6 @@ pub fn optionalBoolArg(args: std.json.ObjectMap, key: []const u8) ?bool {
     const value = args.get(key) orelse return null;
     if (value != .bool) return null;
     return value.bool;
-}
-
-pub fn optionalIntArg(args: std.json.ObjectMap, key: []const u8) ?i64 {
-    const value = args.get(key) orelse return null;
-    if (value != .integer) return null;
-    return value.integer;
 }
 
 /// Reads a built-in tool's JSON arguments. The first problem becomes the
@@ -389,7 +383,7 @@ test "onlyFields names each field a tool does not take, written as JSON text" {
     );
 }
 
-test "FXC-4152: onlyFields names every field a tool does not take, and counts past eight" {
+test "onlyFields names every field a tool does not take, and counts past eight" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -439,7 +433,7 @@ fn decodeEveryWrongFieldAllocation(alloc: std.mem.Allocator) !void {
     return error.TestExpectedFailure;
 }
 
-test "FXC-4866: checkFields keeps allocation failures as errors and leaks nothing" {
+test "checkFields keeps allocation failures as errors and leaks nothing" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, decodeEveryWrongFieldAllocation, .{});
 }
 
@@ -487,10 +481,6 @@ test "optional typed args return payloads only for matching tags" {
     try std.testing.expectEqual(true, optionalBoolArg(args, "enabled").?);
     try std.testing.expect(optionalBoolArg(args, "missing") == null);
     try std.testing.expect(optionalBoolArg(args, "name") == null);
-
-    try std.testing.expectEqual(@as(i64, 3), optionalIntArg(args, "count").?);
-    try std.testing.expect(optionalIntArg(args, "missing") == null);
-    try std.testing.expect(optionalIntArg(args, "other") == null);
 }
 
 test "null placeholder reads treat textual nulls as absent" {
@@ -765,7 +755,7 @@ test "ArgsDecoder keeps allocation failures as errors and leaks nothing" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, decodeRequiredPathAllocation, .{});
 }
 
-test "FXC-2206: ArgsDecoder.parse returns OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
+test "ArgsDecoder.parse returns OutOfMemory when the parse runs out of memory, and bad JSON stays invalid" {
     var once: testing_allocator.OneShotFailure = .{ .child = testing_allocator.no_resize, .fail_index = 0 };
     var decoder: ArgsDecoder = .{ .alloc = std.testing.allocator, .scratch = once.allocator(), .tool = "demo_tool" };
     try std.testing.expectError(error.OutOfMemory, decoder.parse("{\"path\":\"a.txt\"}"));

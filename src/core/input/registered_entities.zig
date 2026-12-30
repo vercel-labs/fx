@@ -25,7 +25,7 @@ pub const Kind = enum {
     skill,
 };
 
-pub const Entity = struct {
+const Entity = struct {
     kind: Kind,
     index: usize,
     id: usize = 0,

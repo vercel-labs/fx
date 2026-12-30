@@ -41,7 +41,12 @@ export class Tui {
       stderrPath: run.stderr,
     });
     const tui = new Tui(session, run);
-    await session.waitForComposer(WAIT_MS);
+    try {
+      await session.waitForComposer(WAIT_MS);
+    } catch (err) {
+      await session.kill();
+      throw err;
+    }
     return tui;
   }
 

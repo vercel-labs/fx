@@ -10,7 +10,7 @@
 (* keep checking the traps they avoid.                                     *)
 (*                                                                         *)
 (* The person's spec: the request goes to main, which answers `approve` or *)
-(* `deny` under its own permissions, as in Part 1 (PR #2198). It still     *)
+(* `deny` under its own permissions, as in Part 1. It still                *)
 (* shows on the subagent's own screen, so the person can answer there; a   *)
 (* turn the person typed on that screen stays with the person; main's      *)
 (* screen no longer borrows the request; the footer and the agent list stop *)
@@ -531,7 +531,7 @@ Stop(k) ==
   /\ UNCHANGED <<decision, answers, shown, freed, policy, typed, seen, main,
                  authorized, lost, screen_took>>
 
-\* The child's turn ends or is cancelled (RULES.md R2.4): its request is
+\* The child's turn ends or is cancelled (RULES.md D6): its request is
 \* withdrawn and its review memory freed (worker_runtime.zig:978-995).
 ChildTurnEnds(k) ==
   /\ kid[k] = "waiting"
@@ -597,7 +597,7 @@ TypedStaysWithPerson ==
   \A k \in typed : k \notin posted /\ k \notin mail /\ k \notin seen
 
 \* An action runs only when main's own check allowed it, or the person allowed
-\* it (RULES.md R4.3, with the person added).
+\* it (RULES.md S7, with the person added).
 Authority == \A k \in Kids : kid[k] = "ran" => k \in authorized
 
 \* Main's answer always finds the request its note named, while that request

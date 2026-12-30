@@ -1,6 +1,5 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
-const config_runtime = @import("../config/config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const session_child_store = @import("session_child_store.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
@@ -8,9 +7,9 @@ const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const relative_dir = "artifacts/web-fetch";
-pub const default_max_bytes: usize = 50 * 1024 * 1024;
-pub const default_max_files: usize = 1024;
+const relative_dir = "artifacts/web-fetch";
+const default_max_bytes: usize = 50 * 1024 * 1024;
+const default_max_files: usize = 1024;
 
 pub const Limits = struct {
     max_bytes: usize = default_max_bytes,
@@ -418,7 +417,7 @@ fn normalizedMime(alloc: Allocator, mime_type: []const u8) ![]u8 {
     return out;
 }
 
-pub fn extensionForMime(mime_type: []const u8) []const u8 {
+fn extensionForMime(mime_type: []const u8) []const u8 {
     const parameter_start = std.mem.findScalar(u8, mime_type, ';') orelse mime_type.len;
     const trimmed = std.mem.trim(u8, mime_type[0..parameter_start], " \t\r\n");
     if (std.ascii.eqlIgnoreCase(trimmed, "application/pdf")) return "pdf";
@@ -466,7 +465,7 @@ fn createFileAbsolute(path: []const u8, bytes: []const u8) !void {
     try file.writeStreamingAll(io_mod.getIo(), bytes);
 }
 
-test "FXC-2762: a FIFO artifact is refused at once as a corrupt store, and the open never waits for a writer" {
+test "a FIFO artifact is refused at once as a corrupt store, and the open never waits for a writer" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
@@ -487,7 +486,7 @@ test "FXC-2762: a FIFO artifact is refused at once as a corrupt store, and the o
     try std.testing.expectError(error.CorruptArtifactStore, opened);
 }
 
-test "FXC-2762: a regular artifact opens through the regular-file helper" {
+test "a regular artifact opens through the regular-file helper" {
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "artifact-plain.bin", .data = "artifact body" });
@@ -498,7 +497,7 @@ test "FXC-2762: a regular artifact opens through the regular-file helper" {
     try std.testing.expectEqualStrings("artifact body", buffer[0..len]);
 }
 
-test "FXC-2788: a symlink artifact is refused as a corrupt store, and its target is never opened" {
+test "a symlink artifact is refused as a corrupt store, and its target is never opened" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -513,7 +512,7 @@ test "FXC-2788: a symlink artifact is refused as a corrupt store, and its target
     }
 }
 
-test "FXC-2810: a symlinked store folder is refused by contains and read, and the folder it names is never read" {
+test "a symlinked store folder is refused by contains and read, and the folder it names is never read" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const zio = io_mod.getIo();
@@ -544,7 +543,7 @@ test "FXC-2810: a symlinked store folder is refused by contains and read, and th
     }
 }
 
-test "FXC-2810: a store folder swapped for a link after the store is ready takes no write" {
+test "a store folder swapped for a link after the store is ready takes no write" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const zio = io_mod.getIo();
@@ -572,7 +571,7 @@ test "FXC-2810: a store folder swapped for a link after the store is ready takes
     try std.testing.expect((try iter.next(zio)) == null);
 }
 
-test "FXC-2827: the store setup makes web-fetch inside the artifacts folder it checked, even after that name is swapped for a link" {
+test "the store setup makes web-fetch inside the artifacts folder it checked, even after that name is swapped for a link" {
     if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const zio = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
@@ -601,7 +600,7 @@ test "FXC-2827: the store setup makes web-fetch inside the artifacts folder it c
     try std.testing.expect((try iter.next(zio)) == null);
 }
 
-test "FXC-2827: read gives ArtifactNotFound for a missing artifact, also before the store folder exists, and refuses a bad name" {
+test "read gives ArtifactNotFound for a missing artifact, also before the store folder exists, and refuses a bad name" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
@@ -697,7 +696,7 @@ test "web_fetch artifact quota reconciles existing files on resume" {
     defer alloc.free(session_dir);
     const artifact_dir = try std.Io.Dir.path.join(alloc, &.{ session_dir, relative_dir });
     defer alloc.free(artifact_dir);
-    try config_runtime.makeAbsolutePath(artifact_dir);
+    try @import("../config/config_runtime.zig").makeAbsolutePath(artifact_dir);
     const existing_path = try std.Io.Dir.path.join(alloc, &.{ artifact_dir, "artifact-existing.bin" });
     defer alloc.free(existing_path);
     try createFileAbsolute(existing_path, "abc");
@@ -740,7 +739,7 @@ test "web_fetch failed artifact write rolls back quota reservation" {
 
     const final_dir = try std.Io.Dir.path.join(alloc, &.{ store.dir, "artifact-conflict.bin" });
     defer alloc.free(final_dir);
-    try config_runtime.makeAbsolutePath(final_dir);
+    try @import("../config/config_runtime.zig").makeAbsolutePath(final_dir);
 
     try std.testing.expectError(error.IsDir, store.writeWithHandleForTest(alloc, "artifact-conflict.bin", "application/octet-stream", "ab"));
     try std.testing.expectEqual(@as(usize, 0), store.usedBytesForTest());
@@ -762,7 +761,7 @@ test "web_fetch artifact store refuses symlinks and partial temp files determini
         defer alloc.free(session_dir);
         const artifact_dir = try std.Io.Dir.path.join(alloc, &.{ session_dir, relative_dir });
         defer alloc.free(artifact_dir);
-        try config_runtime.makeAbsolutePath(artifact_dir);
+        try @import("../config/config_runtime.zig").makeAbsolutePath(artifact_dir);
         const temp_path = try std.Io.Dir.path.join(alloc, &.{ artifact_dir, ".artifact-leftover.tmp" });
         defer alloc.free(temp_path);
         try createFileAbsolute(temp_path, "partial");
@@ -840,7 +839,7 @@ test "web_fetch corrupt durable artifact store fails instead of degrading to sto
     defer alloc.free(session_dir);
     const artifact_dir = try std.Io.Dir.path.join(alloc, &.{ session_dir, relative_dir });
     defer alloc.free(artifact_dir);
-    try config_runtime.makeAbsolutePath(artifact_dir);
+    try @import("../config/config_runtime.zig").makeAbsolutePath(artifact_dir);
     const corrupt_path = try std.Io.Dir.path.join(alloc, &.{ artifact_dir, "not-managed.bin" });
     defer alloc.free(corrupt_path);
     try createFileAbsolute(corrupt_path, "corrupt");

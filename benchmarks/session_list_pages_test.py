@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """session_list_pages.py names a failure in one line and keeps its work dir,
-also when `fx sessions convert` does not end within its deadline (the deep
-review of #5042, FOLLOW-UP 2: the TimeoutExpired was a traceback)."""
+also when `fx sessions convert` does not end within its deadline, where a
+`TimeoutExpired` must not end as a traceback."""
 
 import contextlib
 import importlib.util

@@ -277,8 +277,6 @@ test "a panel value with runs of spaces draws no blank line and no shifted line"
 }
 
 test "a panel with no columns needs no rows" {
-    // From #4683's review: the panel wrapped every character onto a line of
-    // its own at 0 columns, and reserved those rows, though it draws nothing.
     const rows = [_]Row{ .{ .label = "Model", .value = "anthropic/claude" }, .{ .label = "Folder", .value = "/Users/example/work" } };
     const projection: Projection = .{ .active = true, .title = "Status", .rows = &rows };
     try std.testing.expect(desiredRowCount(projection, 40) > 0);
@@ -287,10 +285,8 @@ test "a panel with no columns needs no rows" {
 }
 
 test "a panel with no columns has no lines, so it never overflows or scrolls" {
-    // From #4794's review: at 0 columns the panel took no rows, but its line
-    // count still wrapped every character at 1 column, so every panel, a
-    // short one too, overflowed its 0 visible lines, and ↑↓ scrolled through
-    // lines that no row draws.
+    // At 0 columns the panel's line count is 0 too, so no panel overflows its
+    // 0 visible lines, and ↑↓ never scrolls through lines that no row draws.
     const short = [_]Row{.{ .label = "Mode", .value = "auto" }};
     const long = [_]Row{
         .{ .label = "Model", .value = "anthropic/claude" },

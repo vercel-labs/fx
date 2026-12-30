@@ -1,8 +1,10 @@
 // Activity rendering is surface-owned.
 
 const std = @import("std");
+const activity_runtime = @import("../../core/output/activity_runtime.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const footer_row_text = @import("../footer/row_text.zig");
 const render_request = @import("../render_request.zig");
 const ui_render = @import("../render.zig");
 const render_engine = @import("../render_engine.zig");
@@ -15,26 +17,16 @@ const paint_plan = render_engine.paint_plan;
 
 const surface_shimmer_paint_trace_fmt = "shimmer_surface_paint row={d} visible={s} over_footer={s} label_bytes={d} label_hash={x}";
 
-pub const ActivityPaintInput = struct {
+const ActivityPaintInput = struct {
     label: []const u8,
-    tool_label: ?[]const u8 = null,
     shimmer_pos: i16,
-    style: ActivityPaintStyle = .thinking,
+    tone: activity_runtime.ActivityProjection.Tone = .thinking,
+    max_rows: u8 = 1,
+    dim_from: ?usize = null,
     /// How the bullet of a thinking or live row shows: on the row's own
     /// clock, or with `shimmer_pos` for a row with none.
-    thinking_blink: render_request.ActivityBlink = .animation,
-};
-
-pub const ActivityPaintStyle = enum {
-    thinking,
-    /// `thinking`'s bullet, color, and blink with a still label, for a
-    /// status that is not the thinking row itself.
-    live,
-    tool_marker,
-    neutral,
-    warning,
-    success,
-    danger,
+    blink: render_request.ActivityBlink = .animation,
+    clip_ellipsis: bool = false,
 };
 
 fn activityRowLabel(label: []const u8) []const u8 {
@@ -82,11 +74,11 @@ fn previewActivityRowLabel(alloc: std.mem.Allocator, label: []const u8, cols: u1
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     // The cut text leaves out a close that closes nothing, as a label that
-    // fits does (#5352's deep review).
+    // fits does.
     var held: ?[]const u8 = null;
     try link_rows.appendRowText(alloc, &out, prefix, &held);
     // The cut takes the sequences off the text's end; the ones that end a
-    // style stay, as on a wrapped label's last row (FXC-3392).
+    // style stay, as on a wrapped label's last row.
     try transcript_blocks.appendStyleEnds(alloc, &out, prefix, row[prefix.len..]);
     // A link that the cut leaves open would take in the marker, so it closes
     // first, and the marker draws outside the text's blank-cell styles, as a
@@ -150,8 +142,7 @@ fn widestUnitWidth(text: []const u8, cells: usize) usize {
 /// that `max_rows` rows of `row` can draw, at least one column. That
 /// character's width decides it only when fewer columns are left than the
 /// widest any can be, so it reads `row` only then, and only as far as those
-/// rows reach: a long label costs a frame no more than a short one
-/// (FXC-3984).
+/// rows reach: a long label costs a frame no more than a short one.
 fn leavesRoomForWidest(row: []const u8, width: usize, cols: usize, max_rows: usize) bool {
     if (width + display_width.max_cell_width <= cols) return true;
     if (width + 1 > cols) return false;
@@ -160,7 +151,7 @@ fn leavesRoomForWidest(row: []const u8, width: usize, cols: usize, max_rows: usi
 
 /// Whether `row` fits in `cols` columns. It reads `row` only up to its first
 /// character past `cols` columns, so a long label costs a frame no more than
-/// a short one (FXC-3984). At no columns, only a row that draws no cell fits.
+/// a short one. At no columns, only a row that draws no cell fits.
 fn fitsColumns(row: []const u8, cols: u16) bool {
     if (cols == 0) return firstUnitWidth(row) == 0;
     return display_width.prefixByWidthIgnoringAnsi(row, cols).len == row.len;
@@ -304,7 +295,7 @@ const StaticLabelRows = struct {
         }
         // The indent under a kept marker takes the marker's columns, which
         // the check above found room beside, so only a one-column indent
-        // needs a check of its own (FXC-3984).
+        // needs a check of its own.
         const continuation_indent_width: usize = if (prefix_width > 0)
             prefix_width
         else if (leavesRoomForWidest(row, 1, cols, max_rows)) 1 else 0;
@@ -381,7 +372,7 @@ pub fn staticActivityLabelRows(label: []const u8, cols: u16, max_rows: u16) u16 
 }
 
 /// `previewActivityRowLabel`, with a close after a link that the row leaves
-/// open, so the cells after the label take no link (FXC-3779).
+/// open, so the cells after the label take no link.
 fn activityRowPreview(alloc: std.mem.Allocator, label: []const u8, cols: u16) !ActivityLabelPreview {
     const preview = try previewActivityRowLabel(alloc, label, cols);
     if (!transcript_blocks.linkOpenAfter(preview.bytes)) return preview;
@@ -471,69 +462,35 @@ fn wrappedStaticActivityLabel(
         },
     };
     // A link that the label leaves open, or that its rest closes, closes on
-    // its last row, so the cells after the label take no link (FXC-3779).
+    // its last row, so the cells after the label take no link.
     if (transcript_blocks.linkOpenAfter(out.items)) try out.appendSlice(alloc, transcript_blocks.link_close);
 
     const allocation = try out.toOwnedSlice(alloc);
     return .{ .bytes = allocation, .allocation = allocation };
 }
 
-pub fn paintActivityIntoSurface(
+pub fn paintLiveRow(
     surface: *frame_surface.FrameSurface,
     input: ActivityPaintInput,
 ) !paint_plan.ActivityPaintResult {
-    return switch (surface.plan.activity) {
-        .none => .{ .painted = false, .row = 0, .overlay = false },
-        .transient_row => |activity| blk: {
-            if (activity.tool_row) |tool_row| {
-                const tool_label = input.tool_label orelse return error.MissingToolActivityLabel;
-                _ = try paintPlannedActivityRow(surface, .{
-                    .label = tool_label,
-                    .shimmer_pos = input.shimmer_pos,
-                    .style = .tool_marker,
-                }, tool_row, false);
-            }
-            const primary = if (activity.tool_row == null) if (input.tool_label) |tool_label|
-                ActivityPaintInput{
-                    .label = tool_label,
-                    .shimmer_pos = input.shimmer_pos,
-                    .style = .tool_marker,
-                }
-            else
-                input else input;
-            break :blk try paintPlannedActivityRow(surface, primary, activity.row, false);
-        },
-        .overlay_entry => |row| try paintPlannedActivityRow(surface, input, row, true),
-    };
-}
-
-fn paintPlannedActivityRow(
-    surface: *frame_surface.FrameSurface,
-    input: ActivityPaintInput,
-    row: u16,
-    overlay: bool,
-) !paint_plan.ActivityPaintResult {
-    if (overlay) {
-        if (!surface.plan.transcript_band.containsRow(row)) return error.WriteOutsideBand;
-    } else {
-        if (!surface.plan.activity_band.containsRow(row)) return error.WriteOutsideBand;
-    }
+    const band = surface.plan.activity orelse return .{ .painted = false };
+    const row = band.row;
+    if (!surface.plan.activity_band.containsRow(row)) return error.WriteOutsideBand;
 
     traceSurfaceShimmerPaint(surface, row, input.label);
 
-    const max_rows = if (overlay)
-        @as(u16, 1)
-    else
-        surface.plan.activity_band.bottom -| row +| 1;
-    const static_status = switch (input.style) {
-        .live, .neutral, .warning, .success, .danger => true,
-        .thinking, .tool_marker => false,
+    const band_rows = surface.plan.activity_band.bottom -| row +| 1;
+    const wraps = input.max_rows > 1;
+    const max_rows = if (wraps) @min(band_rows, @as(u16, input.max_rows)) else 1;
+    const preserve_trailing_context = switch (input.tone) {
+        .live, .warning, .danger => true,
+        .thinking, .neutral, .success => false,
     };
-    const preserve_trailing_context = switch (input.style) {
-        .warning, .danger => true,
-        .thinking, .live, .tool_marker, .neutral, .success => false,
-    };
-    const preview = if (static_status)
+    const style_first = !wraps and input.clip_ellipsis;
+    if (style_first and surface.cols == 0) return .{ .painted = false };
+    const preview: ActivityLabelPreview = if (style_first)
+        .{ .bytes = activityRowLabel(input.label) }
+    else if (wraps)
         try wrappedStaticActivityLabel(
             surface.alloc,
             input.label,
@@ -545,69 +502,54 @@ fn paintPlannedActivityRow(
         try activityRowPreview(surface.alloc, input.label, surface.cols);
     defer preview.deinit(surface.alloc);
     var buf: [4096]u8 = undefined;
-    const text = switch (input.style) {
+    const text = switch (input.tone) {
         .thinking, .live => writeThinkingBlinkText(
             &buf,
             preview.bytes,
-            input.thinking_blink.visible(input.shimmer_pos),
+            input.blink.visible(input.shimmer_pos),
+            if (preview.allocation == null) input.dim_from else null,
         ),
-        .tool_marker => writeToolMarkerBlinkText(&buf, preview.bytes, input.shimmer_pos),
         .neutral => writeStaticStyledText(&buf, preview.bytes, ui_render.dim_style),
         .warning => writeStaticStyledText(&buf, preview.bytes, ui_render.warning_style),
         .success => writeStaticStyledText(&buf, preview.bytes, ui_render.green_style),
         .danger => writeStaticStyledText(&buf, preview.bytes, ui_render.red_style),
     };
-    const result = if (static_status and max_rows > 1)
-        try surface.writeAnsiBandNoWrap(
-            row,
-            max_rows,
-            text,
-            .activity,
-            if (overlay) .activity_over_transcript else .same_owner,
-        )
-    else
-        try surface.writeAnsiBandNoWrap(
-            row,
-            1,
-            text,
-            .activity,
-            if (overlay) .activity_over_transcript else .same_owner,
-        );
+    var clipped: std.ArrayList(u8) = .empty;
+    defer clipped.deinit(surface.alloc);
+    if (style_first) try footer_row_text.appendClippedEllipsized(surface.alloc, &clipped, text, surface.cols);
+    const result = try surface.writeAnsiBandNoWrap(row, max_rows, if (style_first) clipped.items else text, .activity, .same_owner);
     std.debug.assert(result.rows_touched <= max_rows);
 
     return .{
         .painted = true,
-        .row = row,
-        .overlay = overlay,
     };
 }
 
-fn writeThinkingBlinkText(out: []u8, label: []const u8, marker_visible: bool) []const u8 {
+fn writeBlinkMarker(w: *std.Io.Writer, visible: bool) std.Io.Writer.Error!void {
+    if (visible) try w.print("{s}•{s}", .{ ui_render.accent_style, ui_render.reset_style }) else try w.writeByte(' ');
+}
+
+fn writeThinkingBlinkText(out: []u8, label: []const u8, marker_visible: bool, dim_from: ?usize) []const u8 {
     const marker = "•";
     if (!std.mem.startsWith(u8, label, marker)) {
         return writeStaticStyledText(out, label, ui_render.dim_style);
     }
     var w: std.Io.Writer = .fixed(out);
-    if (marker_visible) {
-        w.print("{s}{s}{s}", .{ ui_render.accent_style, marker, ui_render.reset_style }) catch return label;
-    } else {
-        w.writeAll(" ") catch return label;
-    }
-    const rest = label[marker.len..];
-    // The token suffix recedes into the muted gray; the verb and elapsed
-    // counter keep the brighter label gray.
-    if (std.mem.find(u8, rest, " (↑")) |token_suffix| {
+    writeBlinkMarker(&w, marker_visible) catch return label;
+    var split = if (dim_from) |offset| @min(@max(offset, marker.len), label.len) else label.len;
+    while (split < label.len and (label[split] & 0xc0) == 0x80) split += 1;
+    if (split < label.len) {
         w.print("{s}{s}{s}{s}{s}", .{
             ui_render.permission_auto_style,
-            rest[0..token_suffix],
+            label[marker.len..split],
             ui_render.dim_style,
-            rest[token_suffix..],
+            label[split..],
             ui_render.reset_style,
         }) catch return label;
     } else {
         w.print("{s}{s}{s}", .{
             ui_render.permission_auto_style,
-            rest,
+            label[marker.len..],
             ui_render.reset_style,
         }) catch return label;
     }
@@ -616,7 +558,8 @@ fn writeThinkingBlinkText(out: []u8, label: []const u8, marker_visible: bool) []
 
 test "thinking blink keeps the counter bright and dims only the token suffix" {
     var out: [256]u8 = undefined;
-    const result = writeThinkingBlinkText(&out, "• Thinking (5s) (↑10 ↓20)", true);
+    const sample = "• Thinking (5s) (↑10 ↓20)";
+    const result = writeThinkingBlinkText(&out, sample, true, std.mem.find(u8, sample, " (↑"));
 
     const label_idx = std.mem.find(u8, result, "Thinking (5s)") orelse return error.TestUnexpectedResult;
     const dim_idx = std.mem.find(u8, result, ui_render.dim_style) orelse return error.TestUnexpectedResult;
@@ -624,7 +567,7 @@ test "thinking blink keeps the counter bright and dims only the token suffix" {
     try std.testing.expect(label_idx < dim_idx);
     try std.testing.expect(dim_idx < tokens_idx);
 
-    const plain = writeThinkingBlinkText(&out, "• Thinking (5s)", true);
+    const plain = writeThinkingBlinkText(&out, "• Thinking (5s)", true, null);
     try std.testing.expect(std.mem.find(u8, plain, ui_render.dim_style) == null);
 }
 
@@ -653,60 +596,6 @@ test "activity status styles paint static colored text" {
     try std.testing.expectEqualStrings(expected, result);
 }
 
-fn writeToolMarkerBlinkText(out: []u8, label: []const u8, shimmer_pos: i16) []const u8 {
-    var marker_start: usize = 0;
-    while (marker_start < label.len and label[marker_start] == 0x1b) {
-        const ansi_end = display_width.ansiSequenceEnd(label, marker_start);
-        if (ansi_end <= marker_start) break;
-        marker_start = ansi_end;
-    }
-    const marker_unit = display_width.displayUnitAt(label, marker_start);
-    if (marker_unit.byte_len == 0) return label;
-    const marker_end = @min(marker_start + marker_unit.byte_len, label.len);
-    const marker = label[marker_start..marker_end];
-    if (!std.mem.eql(u8, marker, "●") and !std.mem.eql(u8, marker, "└")) return label;
-
-    var marker_buf: [64]u8 = undefined;
-    var marker_writer: std.Io.Writer = .fixed(&marker_buf);
-    if (render_request.markerBlinkVisible(shimmer_pos)) {
-        marker_writer.print("{s}{s}{s}", .{
-            ui_render.accent_style,
-            label[marker_start..marker_end],
-            ui_render.reset_style,
-        }) catch return label;
-    } else {
-        marker_writer.writeAll(" ") catch return label;
-    }
-    const animated_marker = marker_writer.buffered();
-    const prefix = label[0..marker_start];
-    const suffix = label[marker_end..];
-    const required = prefix.len * 2 + animated_marker.len + suffix.len + ui_render.reset_style.len;
-    if (required > out.len) return label;
-
-    var end: usize = 0;
-    @memcpy(out[end .. end + prefix.len], prefix);
-    end += prefix.len;
-    @memcpy(out[end .. end + animated_marker.len], animated_marker);
-    end += animated_marker.len;
-    @memcpy(out[end .. end + prefix.len], prefix);
-    end += prefix.len;
-    @memcpy(out[end .. end + suffix.len], suffix);
-    end += suffix.len;
-    @memcpy(out[end .. end + ui_render.reset_style.len], ui_render.reset_style);
-    end += ui_render.reset_style.len;
-    return out[0..end];
-}
-
-test "tool marker shimmer accepts the minimal final connector" {
-    var out: [256]u8 = undefined;
-    const result = writeToolMarkerBlinkText(&out, "└ Running zig build", 0);
-    try std.testing.expect(std.mem.find(u8, result, "Running zig build") != null);
-    try std.testing.expect(!std.mem.eql(u8, result, "└ Running zig build"));
-
-    const unchanged = writeToolMarkerBlinkText(&out, "├ Read runtime.zig", 0);
-    try std.testing.expectEqualStrings("├ Read runtime.zig", unchanged);
-}
-
 fn traceSurfaceShimmerPaint(surface: *const frame_surface.FrameSurface, row: u16, label: []const u8) void {
     debug_trace.logf(
         "paint",
@@ -722,7 +611,7 @@ fn traceSurfaceShimmerPaint(surface: *const frame_surface.FrameSurface, row: u16
 }
 
 fn testPlan(
-    activity: render_engine.activity_overlay.ActivityPlacement,
+    activity: ?paint_plan.LiveBand,
     activity_band: paint_plan.FrameBand,
 ) paint_plan.PaintPlan {
     return .{
@@ -732,8 +621,6 @@ fn testPlan(
             .content_bottom = 4,
             .divider_top_row = 5,
             .input_row = 5,
-            .divider_bottom_row = 5,
-            .hint_row = 6,
         },
         .viewport = .{
             .top_row = 2,
@@ -764,8 +651,6 @@ fn testPlan(
         .footer_clean_allowed = true,
         .synchronized_update = true,
         .cursor_target = .{ .row = 5, .col = 1, .visible = true },
-        .bottom_reserved_rows = 0,
-        .preserve_scrollback = true,
     };
 }
 
@@ -784,17 +669,15 @@ fn testSurface(plan: paint_plan.PaintPlan) !struct {
 
 test "activity surface painter writes transient activity only on planned row" {
     var fixtures = try testSurface(testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
+        .{ .row = 4, .gap_above = 0 },
         .{ .top = 4, .bottom = 4, .owner = .activity },
     ));
     defer fixtures.surface.deinit();
     defer fixtures.shadow.deinit();
 
-    const result = try paintActivityIntoSurface(&fixtures.surface, .{ .label = "thinking", .shimmer_pos = 0 });
+    const result = try paintLiveRow(&fixtures.surface, .{ .label = "thinking", .shimmer_pos = 0 });
 
     try std.testing.expect(result.painted);
-    try std.testing.expect(!result.overlay);
-    try std.testing.expectEqual(@as(u16, 4), result.row);
     try std.testing.expectEqual(@as(u21, 't'), fixtures.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(paint_plan.CellOwner.activity, fixtures.surface.cellAt(4, 1).?.owner);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(3, 1).?.codepoint);
@@ -804,7 +687,7 @@ test "activity surface painter writes transient activity only on planned row" {
 
 test "activity surface painter clamps long transient label to one row" {
     var plan = testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
+        .{ .row = 4, .gap_above = 0 },
         .{ .top = 4, .bottom = 4, .owner = .activity },
     );
     plan.layout.cols = 8;
@@ -812,13 +695,12 @@ test "activity surface painter clamps long transient label to one row" {
     defer fixtures.surface.deinit();
     defer fixtures.shadow.deinit();
 
-    const result = try paintActivityIntoSurface(&fixtures.surface, .{
+    const result = try paintLiveRow(&fixtures.surface, .{
         .label = "abcdefghijklmnopqrstuvwxyz",
         .shimmer_pos = -8,
     });
 
     try std.testing.expect(result.painted);
-    try std.testing.expectEqual(@as(u16, 4), result.row);
     try std.testing.expectEqual(@as(u21, 'a'), fixtures.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '.'), fixtures.surface.cellAt(4, 6).?.codepoint);
     try std.testing.expectEqual(@as(u21, '.'), fixtures.surface.cellAt(4, 7).?.codepoint);
@@ -829,7 +711,7 @@ test "activity surface painter clamps long transient label to one row" {
 
 test "activity surface painter wraps static status labels under marker" {
     var plan = testPlan(
-        .{ .transient_row = .{ .row = 3, .row_count = 3, .gap_above_rows = 0 } },
+        .{ .row = 3, .row_count = 3, .gap_above = 0 },
         .{ .top = 3, .bottom = 5, .owner = .activity },
     );
     plan.layout.rows = 7;
@@ -848,14 +730,14 @@ test "activity surface painter wraps static status labels under marker" {
     defer fixtures.surface.deinit();
     defer fixtures.shadow.deinit();
 
-    const result = try paintActivityIntoSurface(&fixtures.surface, .{
+    const result = try paintLiveRow(&fixtures.surface, .{
         .label = "⚠ API access denied · HTTP 403 · Provider: wafer · Your team has restricted access to this provider. Contact the owner of the account.",
         .shimmer_pos = -8,
-        .style = .danger,
+        .tone = .danger,
+        .max_rows = 3,
     });
 
     try std.testing.expect(result.painted);
-    try std.testing.expectEqual(@as(u16, 3), result.row);
     try std.testing.expectEqual(@as(u21, '⚠'), fixtures.surface.cellAt(3, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(4, 2).?.codepoint);
@@ -927,7 +809,7 @@ test "activity label cuts close a link that the cut leaves open before the marke
     // The marker comes before the kept end, after a row that left the link
     // open. The link closes at that row's end, so the indent and the marker
     // are out of it. The kept end is still inside the link, so it opens again,
-    // and the label never closes it, so it closes at the end (FXC-3779).
+    // and the label never closes it, so it closes at the end.
     const trailing = try wrappedStaticActivityLabel(alloc, "\u{26a0} " ++ link ++ "aaaa bbbb cccc dddd eeee ffff", 10, 2, true);
     defer trailing.deinit(alloc);
     try std.testing.expectEqualStrings("\u{26a0} " ++ link ++ "aaaa" ++ close ++ "\n  ..." ++ link ++ " ffff" ++ close, trailing.bytes);
@@ -1035,8 +917,6 @@ test "a cut activity label draws no character wider than the room before its mar
 }
 
 test "a wrapped activity label that starts with a wide character fits every row in 1 to 8 columns" {
-    // From FXC-3368: at 4 columns, a label that starts with a wide character
-    // drew rows one column too wide.
     const alloc = std.testing.allocator;
     const labels = [_][]const u8{
         "\u{6f22} aaaa bbbb cccc",
@@ -1072,10 +952,6 @@ test "a wrapped activity label that starts with a wide character fits every row 
     try std.testing.expectEqualStrings("\u{6f22}\n \u{5b57}\n ...", four.bytes);
 }
 
-// From FXC-3741: at 1 column a wrapped label broke at a tab, which draws no
-// cell, before the row drew one, and an empty row came first; and what the
-// label held after its last break, a tab, a zero-width joiner, or only
-// sequences, started a row that drew nothing.
 test "a wrapped activity label at 1 column writes no row that draws nothing" {
     const alloc = std.testing.allocator;
     const Case = struct { label: []const u8, drawn: []const u8 };
@@ -1111,9 +987,6 @@ test "a wrapped activity label at 1 column writes no row that draws nothing" {
     };
 }
 
-// From #5639's deep review (FXC-4027): a combining mark between two spaces,
-// which a break leaves alone, drew a blank row, or started the next row with
-// the space after it, which split the word after that space.
 test "a wrapped activity label draws no row for a zero-width character that a break leaves alone" {
     const alloc = std.testing.allocator;
     const Case = struct { label: []const u8, cols: u16, drawn: []const u8 };
@@ -1145,9 +1018,6 @@ test "a wrapped activity label draws no row for a zero-width character that a br
     };
 }
 
-// From #5471's deep review (FXC-3797): the activity band took its height
-// from a copy of the painter's wrap that had drifted from it, so the band
-// held a row that the label left empty, or too few rows for the label.
 test "the activity band holds as many rows as a static status label paints, at every width" {
     const alloc = std.testing.allocator;
     const render_input = @import("../footer/render_input.zig");
@@ -1171,7 +1041,7 @@ test "the activity band holds as many rows as a static status label paints, at e
         "\u{26a0} Error  ",
         "\u{26a0} Error \u{0301}",
         "\u{26a0} aaaa bbbbb  ",
-        // Zero-width characters that a break leaves alone (FXC-4027).
+        // Zero-width characters that a break leaves alone.
         "\u{2022} a \u{301} b",
         "\u{2022} aaaaaaaaaa \u{301} bbbbbbbbbb",
         "\u{2022} \u{301} bbbbbb",
@@ -1181,10 +1051,12 @@ test "the activity band holds as many rows as a static status label paints, at e
     for (labels) |label| for ([_]bool{ false, true }) |keeps_end| for (1..41) |cols_usize| {
         const cols: u16 = @intCast(cols_usize);
         // A danger status keeps the label's end, a neutral one its start.
-        const band_rows = render_input.activityProjectionRows(.{ .turn_thinking = .{
+        const band_rows = (render_input.LiveRow{
+            .kind = .status,
             .label = label,
             .tone = if (keeps_end) .danger else .neutral,
-        } }, cols);
+            .max_rows = max_rows,
+        }).rowCount(cols);
         const painted = try wrappedStaticActivityLabel(alloc, label, cols, max_rows, keeps_end);
         defer painted.deinit(alloc);
         errdefer std.debug.print("label {f} at {d} columns, keeps end {}: band of {d} rows, painted {f}\n", .{
@@ -1198,15 +1070,12 @@ test "the activity band holds as many rows as a static status label paints, at e
     };
 }
 
-// From #5520's gate (FXC-3826): the band count measured the whole label, and
-// read it again for its widest character, on every frame, so a label of 3 KB
-// took about 3 times as long to count as before #5520.
 test "the activity band count of a long label reads only the rows the band holds" {
     const alloc = std.testing.allocator;
     const Case = struct { lead: []const u8, cols: []const u16 };
     for ([_]Case{
         .{ .lead = "", .cols = &.{ 20, 40 } },
-        // From #5559's gate (FXC-3863): with one column left after the
+        // With one column left after the
         // marker, the label's widest character decides whether the marker
         // hangs, so the count reads the label up to its first character as
         // wide as any can be, here the one right after the marker.
@@ -1228,9 +1097,6 @@ test "the activity band count of a long label reads only the rows the band holds
     }
 }
 
-// From #5559's deep review (FXC-3984): a one-row activity label measured its
-// whole text on every frame to learn whether it fits, so a long label took
-// longer to draw than a short one.
 test "a one-row activity label reads its text only up to the columns of its row" {
     const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;
@@ -1249,11 +1115,6 @@ test "a one-row activity label reads its text only up to the columns of its row"
     try std.testing.expectEqual(reads[0], reads[1]);
 }
 
-// From #5559's deep review and #5695's gate (FXC-3984): with one column left
-// after the marker, the wrap read the label for its widest character to keep
-// the marker, then again for the indent under it, and after #5695 still once
-// in whole, so a long label cost each frame more than a short one. It reads
-// now only the characters that the rows can draw.
 test "a static label with one column left after its marker reads only what its rows can draw for its widest character" {
     const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;
@@ -1271,10 +1132,9 @@ test "a static label with one column left after its marker reads only what its r
     try std.testing.expectEqual(reads[0], reads[1]);
 }
 
-// From #5695's deep review (FXC-3984): a label with no marker read itself
-// for its widest character at one column, only to drop a marker it did not
-// have. With no row limit the bound above reads all of it, so this pins
-// that it reads none.
+// A label with no marker has no marker to drop, so at one column it never
+// reads itself for its widest character. With no row limit the bound above
+// reads all of it, so this pins that it reads none.
 test "a static label with no marker reads nothing for its widest character" {
     const alloc = std.testing.allocator;
     var reads: [2]usize = undefined;
@@ -1292,7 +1152,7 @@ test "a static label with no marker reads nothing for its widest character" {
     try std.testing.expectEqual(reads[0], reads[1]);
 }
 
-// FXC-3984: the marker stays unless a character that the rows can draw has
+// The marker stays unless a character that the rows can draw has
 // no room beside it. The spaces that a break drops do not count toward the
 // rows' reach, so a wide character after them still drops the marker.
 test "a static label keeps its marker unless a wide character its rows reach has no room" {
@@ -1321,9 +1181,8 @@ test "a static label keeps its marker unless a wide character its rows reach has
     }
 }
 
-// From #5695's gate and deep review (FXC-3984): no test pinned that the fit
-// check counts no escape bytes as cells, or what fits at no columns: only a
-// row that draws no cell.
+// The fit check counts no escape bytes as cells, and at no columns only a
+// row that draws no cell fits.
 test "a row fits its columns by the cells it draws, and at no columns only when it draws none" {
     const alloc = std.testing.allocator;
     try std.testing.expect(fitsColumns("\x1b[1mab\x1b[22m", 2));
@@ -1348,9 +1207,6 @@ test "a row fits its columns by the cells it draws, and at no columns only when 
 
 const LeftOn = enum { link, link_and_styles };
 
-// Found with FXC-3797: the band gave a label that is wider than its rows
-// only by the spaces at its end the rows that its wrap draws, but the
-// painter measured those spaces too, so it cut the label's last row.
 test "a static status label wider than its rows only by the spaces at its end draws whole" {
     const alloc = std.testing.allocator;
     const Case = struct { label: []const u8, cols: u16, max_rows: u16, want: []const u8 };
@@ -1390,11 +1246,6 @@ fn expectNothingLeftOn(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, c
     if (check == .link_and_styles) try std.testing.expect(cell.style.eql(.{}));
 }
 
-// From #5471's deep review (FXC-3797): no test checked that the style ends
-// and the link close in what a label holds after its last break, which
-// draws no cell, end on the row above, or any width above 1 column. From
-// FXC-3779: a label that opened a link and never closed it left the link
-// open after its last row.
 test "an activity label ends the styles it ends and closes its link on its last row" {
     const alloc = std.testing.allocator;
     const link = "\x1b]8;id=k1;https://a.example\x1b\\";
@@ -1431,10 +1282,6 @@ test "an activity label ends the styles it ends and closes its link on its last 
     };
 }
 
-// From #5520's gate (FXC-3826): a label that opens a link at its end, with no
-// cell after the opener, wrote the opener and then a close, a link with no
-// cell in it. No row writes an opener after its last cell
-// (`link_rows.appendRowText`), so such a label writes neither.
 test "an activity label that ends in a link opener writes neither the opener nor a close" {
     const alloc = std.testing.allocator;
     const openers = [_][]const u8{ "\x1b]8;;https://a.example\x1b\\", "\x1b]8;;https://a.example\x07", "\x1b]8;id=k1;https://a.example\x1b\\" };
@@ -1488,9 +1335,6 @@ test "expectNothingLeftOn fails for a style or a link left on" {
     }
 }
 
-// From #5471's deep review (FXC-3797): a label that starts with `ESC SP`
-// took the escape and the space as its status prefix and split the escape,
-// so its first row drew nothing.
 test "a wrapped activity label that starts with an escape draws a cell on every row" {
     const alloc = std.testing.allocator;
     const Case = struct { label: []const u8, drawn: []const u8 };
@@ -1532,9 +1376,9 @@ test "a wrapped activity label that starts with an escape draws a cell on every 
 }
 
 test "a last activity row that draws only its marker keeps the row above's style and link out of it" {
-    // From #4670's deep review: for a label that keeps its start, the row
-    // above wrote a style that opens for the text after its break, and left a
-    // link open, so the indent and the marker took them.
+    // For a label that keeps its start, the row above writes a style that
+    // opens for the text after its break, and leaves a link open, and the
+    // indent and the marker must not take them.
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://example.com\x1b\\";
     const close = "\x1b]8;;\x1b\\";
@@ -1556,9 +1400,8 @@ test "a last activity row that draws only its marker keeps the row above's style
 }
 
 test "a wrapped activity label draws its indent and marker outside the text's reverse video and link" {
-    // From #4700's and #4663's deep reviews: a continuation row's indent, and
-    // the marker after it, took the reverse video and the link that the row
-    // above left on.
+    // A continuation row's indent, and the marker after it, must not take
+    // the reverse video and the link that the row above leaves on.
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://example.com\x1b\\";
     const Case = struct { label: []const u8, cols: u16, keeps_end: bool };
@@ -1625,8 +1468,8 @@ fn expectPlainMarker(alloc: std.mem.Allocator, bytes: []const u8, cols: u16, row
 }
 
 test "a one-row activity cut draws its marker outside the text's reverse video" {
-    // From #4752's review: the wrapped rows' marker drew outside the text's
-    // blank-cell styles, but the one-row cut's still drew in reverse video.
+    // The one-row cut's marker draws outside the text's blank-cell styles,
+    // as the wrapped rows' marker does.
     const alloc = std.testing.allocator;
     const preview = try previewActivityRowLabel(alloc, "\u{25cf} \x1b[7mfirst word second word", 10);
     defer preview.deinit(alloc);
@@ -1634,9 +1477,8 @@ test "a one-row activity cut draws its marker outside the text's reverse video" 
 }
 
 test "a style that ends right before an activity cut stays ended over the marker" {
-    // From #4752's review and FXC-3392: the cut took every sequence off the
-    // end of the text before it, so it dropped a `22` that ended bold there,
-    // and the marker after it drew bold.
+    // The cut keeps the sequences off the end of the text before it, so a
+    // `22` that ends bold there still ends it before the marker.
     const alloc = std.testing.allocator;
     const Case = struct { label: []const u8, keeps_end: bool };
     for ([_]Case{
@@ -1654,10 +1496,9 @@ test "a style that ends right before an activity cut stays ended over the marker
 }
 
 test "a one-row activity cut keeps the style ends right before it" {
-    // From #4839's review: the one-row cut kept none of the sequences right
-    // before it, so a 22, a 23, or a 0 there was lost, and the marker drew
-    // bold, italic, or in the text's color. An end after a zero-width mark
-    // was lost on every row too.
+    // The one-row cut keeps the sequences right before it, so a 22, a 23, or
+    // a 0 there stays, and the marker never draws bold, italic, or in the
+    // text's color. An end after a zero-width mark stays on every row too.
     const alloc = std.testing.allocator;
     for ([_][]const u8{
         "\u{25cf} \x1b[1mabcde\x1b[22mfghij",
@@ -1675,9 +1516,8 @@ test "a one-row activity cut keeps the style ends right before it" {
 }
 
 test "a wrapped activity cut keeps the style ends after a zero-width mark" {
-    // From #4839's review: the scan of the sequences that the cut takes off
-    // stopped at the first zero-width mark, so a 22 after it was lost and
-    // the marker drew bold.
+    // The scan of the sequences that the cut takes off goes past a zero-width
+    // mark, so a 22 after it stays and the marker never draws bold.
     const alloc = std.testing.allocator;
     for ([_][]const u8{
         "\u{26a0} aaaa \x1b[1mbbbb\x1b[4m\u{0301}\x1b[22;24m cccc dddd",
@@ -1692,9 +1532,8 @@ test "a wrapped activity cut keeps the style ends after a zero-width mark" {
 }
 
 test "an activity cut keeps the ends of dim, underline, strike, a background, and a link before the marker" {
-    // From #5300's deep review: no test fed these through expectPlainMarker,
-    // so a helper that checked only reverse, bold, italic, and the
-    // foreground still passed every test.
+    // These go through expectPlainMarker, so a helper that checks only
+    // reverse, bold, italic, and the foreground fails here.
     const alloc = std.testing.allocator;
     const link = "\x1b]8;;https://example.com\x1b\\";
     const Style = struct { open: []const u8, end: []const u8 };
@@ -1714,7 +1553,7 @@ test "an activity cut keeps the ends of dim, underline, strike, a background, an
 
         // A style on the second row reaches the marker only in the cut that
         // drops the label's end, and one that ends on the first row only in
-        // the cut that keeps it (#5308's review), so both labels take both cuts.
+        // the cut that keeps it, so both labels take both cuts.
         const second_row_label = try std.mem.concat(alloc, u8, &.{ "\u{26a0} aaaa ", style.open, "bbbb", style.end, " cccc dddd" });
         defer alloc.free(second_row_label);
         const first_row_label = try std.mem.concat(alloc, u8, &.{ "\u{26a0} ", style.open, "aaaa", style.end, " bbbb cccc dddd" });
@@ -1729,7 +1568,7 @@ test "an activity cut keeps the ends of dim, underline, strike, a background, an
 }
 
 test "expectPlainMarker fails for a marker in any style, color, or link" {
-    // From #5300's deep review: pins the helper itself, so a check that
+    // This pins the helper itself, so a check that
     // reads only some of the style's fields fails here.
     const alloc = std.testing.allocator;
     try expectPlainMarker(alloc, "ab...", 5, 1);
@@ -1745,10 +1584,9 @@ test "expectPlainMarker fails for a marker in any style, color, or link" {
 }
 
 test "an activity cut keeps no style end that comes after a tab" {
-    // From #5258's deep review (FXC-3631): the scan of the sequences that the
-    // cut takes off crossed a tab, which moves the cursor as a character
-    // does, so the 22 after it, which is for the text after the tab, ended
-    // the bold of the text before the cut, and the marker drew outside it.
+    // The scan of the sequences that the cut takes off stops at a tab, which
+    // moves the cursor as a character does, so the 22 after it, which is for
+    // the text after the tab, never ends the bold of the text before the cut.
     const alloc = std.testing.allocator;
     const Case = struct { bytes: []const u8, cols: u16, rows: u16 };
     const one_row = try previewActivityRowLabel(alloc, "\u{25cf} \x1b[1mabcde\x1b[4m\t\x1b[22mfghij", 10);
@@ -1782,9 +1620,9 @@ test "an activity cut keeps no style end that comes after a tab" {
 }
 
 test "a one-row activity cut that draws nothing keeps no style end of its label" {
-    // From #5168's deep review (FXC-3631): with no column drawn, the label
-    // opened no style for the end to end, so it ended the color the painter
-    // puts around the label, and the marker drew outside it.
+    // With no column drawn, the label
+    // opens no style for the end to end, so an end would end the color the
+    // painter puts around the label, and the marker would draw outside it.
     const alloc = std.testing.allocator;
     const preview = try previewActivityRowLabel(alloc, "\x1b[39mhello world", 3);
     defer preview.deinit(alloc);
@@ -1792,9 +1630,9 @@ test "a one-row activity cut that draws nothing keeps no style end of its label"
 }
 
 test "a wrapped activity row opens no link that closes before its text" {
-    // From #4752's ship gate: a link that closes right after the space where
-    // the row breaks opened again after the next row's indent, and closed at
-    // once, with no text.
+    // A link that closes right after the space where the row breaks does not
+    // open again after the next row's indent only to close at once, with no
+    // text.
     const alloc = std.testing.allocator;
     const open = "\x1b]8;;https://fx.sh/billing\x1b\\";
     const label = "\u{26a0} Add credits at " ++ open ++ "fx.sh/billing \x1b]8;;\x1b\\or switch the model now";
@@ -1832,19 +1670,17 @@ test "a wrapped activity row opens no link that closes before its text" {
 }
 
 test "a wrapped activity label links each cell as its text does, and opens no link it draws nothing in, at every width" {
-    // From #5305's deep review (FXC-3693): a row took the label's link back
-    // when only the sequences at its start left it open, so a zero-width
-    // character before a close or another link opened it with no cell in
-    // it, and a row that drew nothing wrote its close with no link open.
+    // A row takes the label's link back only for a cell in it, so a
+    // zero-width character before a close or another link never opens it
+    // with no cell in it, and a row that draws nothing writes no close with
+    // no link open.
     const alloc = std.testing.allocator;
     for (link_rows.test_texts ++ link_rows.test_cut_mark_texts) |case| {
         const text = case.text;
         // A label draws only its text before the first line break, so a
-        // link that opens right before the break opens for no cell there
-        // (FXC-3739).
+        // link that opens right before the break opens for no cell there.
         if (std.mem.findScalar(u8, text, '\t') != null) continue;
-        // One row is the cut `previewActivityRowLabel` draws (#5352's deep
-        // review).
+        // One row is the cut `previewActivityRowLabel` draws.
         for (1..33) |cols_usize| for ([_]u16{ 1, 16 }) |max_rows| for ([_]bool{ false, true }) |keeps_end| {
             const cols: u16 = @intCast(cols_usize);
             const preview = try wrappedStaticActivityLabel(alloc, text, cols, max_rows, keeps_end);
@@ -1873,7 +1709,7 @@ test "static status truncation preserves leading context for non-error statuses"
 
 test "activity surface painter breaks static status rows at word boundaries" {
     var plan = testPlan(
-        .{ .transient_row = .{ .row = 3, .row_count = 2, .gap_above_rows = 0 } },
+        .{ .row = 3, .row_count = 2, .gap_above = 0 },
         .{ .top = 3, .bottom = 4, .owner = .activity },
     );
     plan.layout.cols = 12;
@@ -1881,10 +1717,11 @@ test "activity surface painter breaks static status rows at word boundaries" {
     defer fixtures.surface.deinit();
     defer fixtures.shadow.deinit();
 
-    const result = try paintActivityIntoSurface(&fixtures.surface, .{
+    const result = try paintLiveRow(&fixtures.surface, .{
         .label = "⚠ aaaaaa bbbb",
         .shimmer_pos = -8,
-        .style = .danger,
+        .tone = .danger,
+        .max_rows = 3,
     });
 
     try std.testing.expect(result.painted);
@@ -1895,29 +1732,6 @@ test "activity surface painter breaks static status rows at word boundaries" {
     try std.testing.expectEqual(@as(u21, 'b'), fixtures.surface.cellAt(4, 3).?.codepoint);
     try std.testing.expectEqual(@as(u21, 'b'), fixtures.surface.cellAt(4, 6).?.codepoint);
     try fixtures.surface.validate();
-}
-
-test "activity surface painter falls back to the tool label when the stack cannot fit" {
-    var fixtures = try testSurface(testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
-        .{ .top = 4, .bottom = 4, .owner = .activity },
-    ));
-    defer fixtures.surface.deinit();
-    defer fixtures.shadow.deinit();
-
-    _ = try paintActivityIntoSurface(&fixtures.surface, .{
-        .label = "• Thinking",
-        .tool_label = "● Running read_file",
-        .shimmer_pos = 0,
-    });
-
-    var row: std.ArrayList(u8) = .empty;
-    defer row.deinit(std.testing.allocator);
-    var target = try fixtures.surface.copyToTargetGrid(std.testing.allocator);
-    defer target.deinit();
-    try target.rowText(4, &row);
-    try std.testing.expect(std.mem.find(u8, row.items, "Running read_file") != null);
-    try std.testing.expect(std.mem.find(u8, row.items, "Thinking") == null);
 }
 
 test "activity surface painter uses width-fitting omission markers" {
@@ -1933,7 +1747,7 @@ test "activity surface painter uses width-fitting omission markers" {
 
     for (cases) |case| {
         var plan = testPlan(
-            .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
+            .{ .row = 4, .gap_above = 0 },
             .{ .top = 4, .bottom = 4, .owner = .activity },
         );
         plan.layout.cols = case.cols;
@@ -1941,7 +1755,7 @@ test "activity surface painter uses width-fitting omission markers" {
         defer fixtures.surface.deinit();
         defer fixtures.shadow.deinit();
 
-        const result = try paintActivityIntoSurface(&fixtures.surface, .{
+        const result = try paintLiveRow(&fixtures.surface, .{
             .label = "\x1b[1mabcdefg\x1b[0m",
             .shimmer_pos = -8,
         });
@@ -1958,7 +1772,7 @@ test "activity surface painter uses width-fitting omission markers" {
 
 test "activity surface painter treats multiline transient label as one row" {
     var plan = testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
+        .{ .row = 4, .gap_above = 0 },
         .{ .top = 4, .bottom = 4, .owner = .activity },
     );
     plan.layout.cols = 12;
@@ -1966,90 +1780,21 @@ test "activity surface painter treats multiline transient label as one row" {
     defer fixtures.surface.deinit();
     defer fixtures.shadow.deinit();
 
-    const result = try paintActivityIntoSurface(&fixtures.surface, .{
+    const result = try paintLiveRow(&fixtures.surface, .{
         .label = "cat > ~/Desktop/hello-world.html <<'EOF'\n<html>\nEOF",
         .shimmer_pos = -8,
     });
 
     try std.testing.expect(result.painted);
-    try std.testing.expectEqual(@as(u16, 4), result.row);
     try std.testing.expectEqual(@as(u21, 'c'), fixtures.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '.'), fixtures.surface.cellAt(4, 12).?.codepoint);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(5, 1).?.codepoint);
     try std.testing.expectEqual(paint_plan.CellOwner.footer, fixtures.surface.cellAt(5, 1).?.owner);
 }
 
-test "activity surface painter overlays planned transcript row" {
-    var fixtures = try testSurface(testPlan(
-        .{ .overlay_entry = 3 },
-        paint_plan.FrameBand.empty(.activity),
-    ));
-    defer fixtures.surface.deinit();
-    defer fixtures.shadow.deinit();
-
-    _ = try fixtures.surface.writeAnsiBand(3, 1, "body", .transcript, .same_owner);
-    try std.testing.expectEqual(@as(u21, 'b'), fixtures.surface.cellAt(3, 1).?.codepoint);
-    try std.testing.expectEqual(paint_plan.CellOwner.transcript, fixtures.surface.cellAt(3, 1).?.owner);
-
-    const result = try paintActivityIntoSurface(&fixtures.surface, .{ .label = "go", .shimmer_pos = 0 });
-
-    try std.testing.expect(result.painted);
-    try std.testing.expect(result.overlay);
-    try std.testing.expectEqual(@as(u16, 3), result.row);
-    try std.testing.expectEqual(@as(u21, 'g'), fixtures.surface.cellAt(3, 1).?.codepoint);
-    try std.testing.expectEqual(paint_plan.CellOwner.activity, fixtures.surface.cellAt(3, 1).?.owner);
-    try fixtures.surface.validate();
-}
-
-test "activity surface painter limits tool animation to its marker" {
-    const plan = testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
-        .{ .top = 4, .bottom = 4, .owner = .activity },
-    );
-    var first = try testSurface(plan);
-    defer first.surface.deinit();
-    defer first.shadow.deinit();
-    var second = try testSurface(plan);
-    defer second.surface.deinit();
-    defer second.shadow.deinit();
-
-    const label = "● Running command\x1b[0m";
-    _ = try paintActivityIntoSurface(&first.surface, .{
-        .label = label,
-        .shimmer_pos = -8,
-        .style = .tool_marker,
-    });
-    _ = try paintActivityIntoSurface(&second.surface, .{
-        .label = label,
-        .shimmer_pos = 4,
-        .style = .tool_marker,
-    });
-
-    const first_marker = first.surface.cellAt(4, 1).?;
-    const second_marker = second.surface.cellAt(4, 1).?;
-    const first_text = first.surface.cellAt(4, 3).?;
-    const second_text = second.surface.cellAt(4, 3).?;
-    try std.testing.expectEqual(@as(u21, '●'), first_marker.codepoint);
-    try std.testing.expectEqual(@as(u21, ' '), second_marker.codepoint);
-    try std.testing.expect(first_text.style.eql(second_text.style));
-    try std.testing.expect(first_text.codepoint == 'R' and first_text.style.eql(.{}));
-
-    _ = try paintActivityIntoSurface(&first.surface, .{
-        .label = "thinking",
-        .shimmer_pos = -8,
-        .style = .thinking,
-    });
-    _ = try paintActivityIntoSurface(&second.surface, .{
-        .label = "thinking",
-        .shimmer_pos = 0,
-        .style = .thinking,
-    });
-    try std.testing.expect(first.surface.cellAt(4, 1).?.style.fg.eql(second.surface.cellAt(4, 1).?.style.fg));
-}
-
 test "activity surface painter honors the thinking blink override" {
     const plan = testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
+        .{ .row = 4, .gap_above = 0 },
         .{ .top = 4, .bottom = 4, .owner = .activity },
     );
     var hidden = try testSurface(plan);
@@ -2059,15 +1804,15 @@ test "activity surface painter honors the thinking blink override" {
     defer visible.surface.deinit();
     defer visible.shadow.deinit();
 
-    _ = try paintActivityIntoSurface(&hidden.surface, .{
+    _ = try paintLiveRow(&hidden.surface, .{
         .label = "• Thinking (1s)",
         .shimmer_pos = -render_request.animation_padding,
-        .thinking_blink = .dark,
+        .blink = .dark,
     });
-    _ = try paintActivityIntoSurface(&visible.surface, .{
+    _ = try paintLiveRow(&visible.surface, .{
         .label = "• Thinking (1s)",
         .shimmer_pos = 4,
-        .thinking_blink = .lit,
+        .blink = .lit,
     });
 
     try std.testing.expectEqual(@as(u21, ' '), hidden.surface.cellAt(4, 1).?.codepoint);
@@ -2076,7 +1821,7 @@ test "activity surface painter honors the thinking blink override" {
 
 test "activity surface painter blinks the live bullet with the thinking row" {
     const plan = testPlan(
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } },
+        .{ .row = 4, .gap_above = 0 },
         .{ .top = 4, .bottom = 4, .owner = .activity },
     );
     var hidden = try testSurface(plan);
@@ -2088,17 +1833,17 @@ test "activity surface painter blinks the live bullet with the thinking row" {
 
     // A retry status blinks its bullet in step with the thinking row, and
     // its text holds still.
-    _ = try paintActivityIntoSurface(&hidden.surface, .{
+    _ = try paintLiveRow(&hidden.surface, .{
         .label = "• Gateway error · retrying (try 2)",
-        .style = .live,
+        .tone = .live,
         .shimmer_pos = -render_request.animation_padding,
-        .thinking_blink = .dark,
+        .blink = .dark,
     });
-    _ = try paintActivityIntoSurface(&visible.surface, .{
+    _ = try paintLiveRow(&visible.surface, .{
         .label = "• Gateway error · retrying (try 2)",
-        .style = .live,
+        .tone = .live,
         .shimmer_pos = 4,
-        .thinking_blink = .lit,
+        .blink = .lit,
     });
     try std.testing.expectEqual(@as(u21, ' '), hidden.surface.cellAt(4, 1).?.codepoint);
     try std.testing.expectEqual(@as(u21, '•'), visible.surface.cellAt(4, 1).?.codepoint);
@@ -2106,9 +1851,43 @@ test "activity surface painter blinks the live bullet with the thinking row" {
     try std.testing.expectEqual(@as(u21, 'G'), visible.surface.cellAt(4, 3).?.codepoint);
 }
 
+test "activity surface painter keeps trailing context when a live row truncates" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { label: []const u8, cols: u16, suffix: []const u8 }{
+        .{ .label = "• Waiting for reply (12s) · try 14", .cols = 14, .suffix = "try 14" },
+        .{ .label = "• Cannot resolve host (check network) · retrying (try 14)", .cols = 16, .suffix = "(try 14)" },
+    };
+    for (cases) |case| {
+        var plan = testPlan(
+            .{ .row = 3, .row_count = 2, .gap_above = 0 },
+            .{ .top = 3, .bottom = 4, .owner = .activity },
+        );
+        plan.layout.cols = case.cols;
+        var fixtures = try testSurface(plan);
+        defer fixtures.surface.deinit();
+        defer fixtures.shadow.deinit();
+
+        _ = try paintLiveRow(&fixtures.surface, .{
+            .label = case.label,
+            .tone = .live,
+            .max_rows = 3,
+            .shimmer_pos = 4,
+            .blink = .lit,
+        });
+        var row: std.ArrayList(u8) = .empty;
+        defer row.deinit(alloc);
+        var target = try fixtures.surface.copyToTargetGrid(alloc);
+        defer target.deinit();
+        try target.rowText(4, &row);
+        try std.testing.expect(std.mem.find(u8, row.items, "...") != null);
+        try std.testing.expect(std.mem.find(u8, row.items, case.suffix) != null);
+        try fixtures.surface.validate();
+    }
+}
+
 test "activity surface painter rejects activity over footer" {
     var fixtures = try testSurface(testPlan(
-        .{ .overlay_entry = 5 },
+        .{ .row = 5, .gap_above = 0 },
         paint_plan.FrameBand.empty(.activity),
     ));
     defer fixtures.surface.deinit();
@@ -2116,23 +1895,21 @@ test "activity surface painter rejects activity over footer" {
 
     try std.testing.expectError(
         error.WriteOutsideBand,
-        paintActivityIntoSurface(&fixtures.surface, .{ .label = "go", .shimmer_pos = 0 }),
+        paintLiveRow(&fixtures.surface, .{ .label = "go", .shimmer_pos = 0 }),
     );
 }
 
 test "activity surface painter skips none placement without writing cells" {
     var fixtures = try testSurface(testPlan(
-        .none,
+        null,
         paint_plan.FrameBand.empty(.activity),
     ));
     defer fixtures.surface.deinit();
     defer fixtures.shadow.deinit();
 
-    const result = try paintActivityIntoSurface(&fixtures.surface, .{ .label = "hidden", .shimmer_pos = 0 });
+    const result = try paintLiveRow(&fixtures.surface, .{ .label = "hidden", .shimmer_pos = 0 });
 
     try std.testing.expect(!result.painted);
-    try std.testing.expect(!result.overlay);
-    try std.testing.expectEqual(@as(u16, 0), result.row);
     try std.testing.expectEqual(@as(u21, ' '), fixtures.surface.cellAt(2, 1).?.codepoint);
     try std.testing.expectEqual(paint_plan.CellOwner.transcript, fixtures.surface.cellAt(2, 1).?.owner);
 }
@@ -2149,4 +1926,222 @@ test "activity paint trace formats omit label payload" {
     );
     try std.testing.expect(std.mem.find(u8, surface_line, "label=\"") == null);
     try std.testing.expect(std.mem.find(u8, surface_line, label) == null);
+}
+
+test "paintLiveRow clips single-row ellipsis labels after styling and clamps dim_from" {
+    const alloc = std.testing.allocator;
+    const label = "• Waiting on 2 subagents (1 retrying · Gateway error) (2m7s) · summary";
+    const dim_from = std.mem.find(u8, label, " · summary").?;
+    var plan = testPlan(.{ .row = 4, .gap_above = 0 }, .{ .top = 4, .bottom = 4, .owner = .activity });
+    plan.layout.cols = 40;
+    var fx = try testSurface(plan);
+    defer fx.surface.deinit();
+    defer fx.shadow.deinit();
+    const painted = try paintLiveRow(&fx.surface, .{ .label = label, .shimmer_pos = 0, .tone = .live, .dim_from = dim_from, .blink = .lit, .clip_ellipsis = true });
+    try std.testing.expect(painted.painted);
+    try std.testing.expectEqual(@as(u21, '•'), fx.surface.cellAt(4, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '…'), fx.surface.cellAt(4, 40).?.codepoint);
+    var out: [256]u8 = undefined;
+    var marker_buf: [64]u8 = undefined;
+    const expected_marker = try std.mem.print(&marker_buf, "{s}•{s}", .{ ui_render.accent_style, ui_render.reset_style });
+    const clamped = writeThinkingBlinkText(&out, "• Waiting", true, 1);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(clamped));
+    try std.testing.expect(std.mem.startsWith(u8, clamped, expected_marker));
+    const over = writeThinkingBlinkText(&out, "• Waiting", true, 999);
+    try std.testing.expect(std.mem.find(u8, over, ui_render.dim_style) == null);
+    plan.layout.cols = 1;
+    var one = try testSurface(plan);
+    defer one.surface.deinit();
+    defer one.shadow.deinit();
+    try std.testing.expect((try paintLiveRow(&one.surface, .{ .label = label, .shimmer_pos = 0, .tone = .live, .clip_ellipsis = true })).painted);
+    try std.testing.expectEqual(@as(u21, '…'), one.surface.cellAt(4, 1).?.codepoint);
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(alloc);
+    var grid = try fx.surface.copyToTargetGrid(alloc);
+    defer grid.deinit();
+    try grid.rowText(4, &row_text);
+    try std.testing.expect(std.mem.find(u8, row_text.items, "...") == null);
+}
+
+test "paintLiveRow fuzz: marker alignment, clipping, and dim_from bounds" {
+    const alloc = std.testing.allocator;
+    const cols_sweep = [_]u16{ 0, 1, 2, 3, 10, 20, 50, 80 };
+    const tones = std.meta.tags(activity_runtime.ActivityProjection.Tone);
+    const samples = [_][]const u8{
+        "• Working (12s) (↑10 ↓20)",
+        "• Waiting on 2 subagents (1 retrying · Gateway error) (2m7s) · summary",
+        "• Waiting on 1 subagent (1 retrying · café 日本語) · tail",
+        "plain status label without bullet",
+        "",
+    };
+
+    var out: [4096]u8 = undefined;
+    var row_text: std.ArrayList(u8) = .empty;
+    defer row_text.deinit(alloc);
+    var lit_marker_buf: [64]u8 = undefined;
+    const lit_marker = try std.mem.print(&lit_marker_buf, "{s}•{s}", .{ ui_render.accent_style, ui_render.reset_style });
+
+    // Explicit boundary sweep over cols, lit, clip_ellipsis, dim_from, UTF-8, and tones.
+    for (samples) |label| {
+        const dims = [_]?usize{ null, 0, 1, std.mem.find(u8, label, " · ") orelse std.mem.find(u8, label, " (↑") orelse 4, label.len, label.len + 10 };
+        for (cols_sweep) |cols| {
+            var plan = testPlan(.{ .row = 4, .gap_above = 0 }, .{ .top = 4, .bottom = 4, .owner = .activity });
+            plan.layout.cols = cols;
+            for ([_]bool{ true, false }) |lit| {
+                for ([_]bool{ true, false }) |clip_ellipsis| {
+                    for (dims) |dim_from| {
+                        const styled = writeThinkingBlinkText(&out, label, lit, dim_from);
+                        try std.testing.expect(std.unicode.utf8ValidateSlice(styled));
+                        if (std.mem.startsWith(u8, label, "•")) {
+                            try std.testing.expect(std.mem.startsWith(u8, styled, if (lit) lit_marker else " "));
+                        }
+                        if (dim_from != null and dim_from.? >= label.len and std.mem.startsWith(u8, label, "•")) {
+                            try std.testing.expect(std.mem.find(u8, styled, ui_render.dim_style) == null);
+                        }
+                        for (tones) |tone| {
+                            const input: ActivityPaintInput = .{
+                                .label = label,
+                                .shimmer_pos = if (lit) 4 else -render_request.animation_padding,
+                                .tone = tone,
+                                .dim_from = dim_from,
+                                .blink = if (lit) .lit else .dark,
+                                .clip_ellipsis = clip_ellipsis,
+                            };
+                            if (cols == 0) {
+                                var zero: frame_surface.FrameSurface = .{
+                                    .alloc = alloc,
+                                    .rows = plan.layout.rows,
+                                    .cols = 0,
+                                    .cells = &.{},
+                                    .plan = plan,
+                                    .cursor_target = null,
+                                };
+                                defer zero.deinit();
+                                if (clip_ellipsis) {
+                                    try std.testing.expect(!(try paintLiveRow(&zero, input)).painted);
+                                } else if (paintLiveRow(&zero, input)) |res| {
+                                    try std.testing.expect(!res.painted);
+                                } else |err| {
+                                    try std.testing.expectEqual(error.InvalidGridSize, err);
+                                }
+                                continue;
+                            }
+                            var fx = try testSurface(plan);
+                            defer fx.surface.deinit();
+                            defer fx.shadow.deinit();
+                            const res = try paintLiveRow(&fx.surface, input);
+                            try std.testing.expect(res.painted);
+                            if (clip_ellipsis and cols == 1 and !display_width.fitsWidthIgnoringAnsi(label, 1)) {
+                                try std.testing.expectEqual(@as(u21, '…'), fx.surface.cellAt(4, 1).?.codepoint);
+                            }
+                            if (clip_ellipsis and cols >= 2 and !display_width.fitsWidthIgnoringAnsi(label, cols)) {
+                                row_text.clearRetainingCapacity();
+                                var grid = try fx.surface.copyToTargetGrid(alloc);
+                                defer grid.deinit();
+                                try grid.rowText(4, &row_text);
+                                try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row_text.items, " "), "…"));
+                            }
+                            if (!clip_ellipsis and cols == 10 and std.mem.eql(u8, label, samples[0])) {
+                                row_text.clearRetainingCapacity();
+                                var grid = try fx.surface.copyToTargetGrid(alloc);
+                                defer grid.deinit();
+                                try grid.rowText(4, &row_text);
+                                try std.testing.expect(std.mem.endsWith(u8, std.mem.trimEnd(u8, row_text.items, " "), "..."));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Col-1 marker and zero horizontal jitter between lit and dark phases.
+    for ([_]u16{ 6, 10, 20, 50 }) |cols| {
+        for ([_]activity_runtime.ActivityProjection.Tone{ .thinking, .live }) |tone| {
+            for ([_]bool{ true, false }) |clip_ellipsis| {
+                var plan = testPlan(.{ .row = 4, .gap_above = 0 }, .{ .top = 4, .bottom = 4, .owner = .activity });
+                plan.layout.cols = cols;
+                var lit_fx = try testSurface(plan);
+                defer lit_fx.surface.deinit();
+                defer lit_fx.shadow.deinit();
+                var dark_fx = try testSurface(plan);
+                defer dark_fx.surface.deinit();
+                defer dark_fx.shadow.deinit();
+                const sample = samples[1];
+                const dim_from = std.mem.find(u8, sample, " · summary").?;
+                _ = try paintLiveRow(&lit_fx.surface, .{ .label = sample, .shimmer_pos = 4, .tone = tone, .dim_from = dim_from, .blink = .lit, .clip_ellipsis = clip_ellipsis });
+                _ = try paintLiveRow(&dark_fx.surface, .{ .label = sample, .shimmer_pos = -4, .tone = tone, .dim_from = dim_from, .blink = .dark, .clip_ellipsis = clip_ellipsis });
+                try std.testing.expectEqual(@as(u21, '•'), lit_fx.surface.cellAt(4, 1).?.codepoint);
+                try std.testing.expectEqual(@as(u21, ' '), dark_fx.surface.cellAt(4, 1).?.codepoint);
+                try std.testing.expectEqual(@as(u21, 'W'), lit_fx.surface.cellAt(4, 3).?.codepoint);
+                for (2..cols + 1) |c| {
+                    const col: u16 = @intCast(c);
+                    try std.testing.expectEqual(dark_fx.surface.cellAt(4, col).?.codepoint, lit_fx.surface.cellAt(4, col).?.codepoint);
+                }
+            }
+        }
+    }
+
+    // 500-iteration PRNG fuzz over widths, tones, blink, clip_ellipsis, dim_from, and UTF-8 labels.
+    var prng = std.Random.DefaultPrng.init(20261229);
+    const rng = prng.random();
+    const parts = [_][]const u8{ "A", "b", " ", " · ", " (↑1 ↓2)", "é", "日", "—", "…", "(5s)", "\nignored" };
+    var label_buf: std.ArrayList(u8) = .empty;
+    defer label_buf.deinit(alloc);
+    for (0..500) |_| {
+        label_buf.clearRetainingCapacity();
+        const prefixed = rng.uintLessThan(u8, 4) != 0;
+        if (prefixed) try label_buf.appendSlice(alloc, "• A");
+        const count = rng.intRangeAtMost(usize, 0, 20);
+        for (0..count) |_| try label_buf.appendSlice(alloc, parts[rng.uintLessThan(usize, parts.len)]);
+        const label = label_buf.items;
+        const cols: u16 = @intCast(rng.intRangeAtMost(u16, 0, 80));
+        const lit = rng.boolean();
+        const clip_ellipsis = rng.boolean();
+        const tone = tones[rng.uintLessThan(usize, tones.len)];
+        const dim_from: ?usize = if (rng.boolean()) rng.intRangeAtMost(usize, 0, label.len + 16) else null;
+        const max_rows: u8 = @intCast(rng.intRangeAtMost(u8, 1, 3));
+        const styled = writeThinkingBlinkText(&out, label, lit, dim_from);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(styled));
+
+        var plan = testPlan(.{ .row = 4, .gap_above = 0 }, .{ .top = 4, .bottom = 4, .owner = .activity });
+        plan.layout.cols = cols;
+        const input: ActivityPaintInput = .{
+            .label = label,
+            .shimmer_pos = rng.intRangeAtMost(i16, -20, 40),
+            .tone = tone,
+            .max_rows = max_rows,
+            .dim_from = dim_from,
+            .blink = if (lit) .lit else .dark,
+            .clip_ellipsis = clip_ellipsis,
+        };
+        if (cols == 0) {
+            var zero: frame_surface.FrameSurface = .{
+                .alloc = alloc,
+                .rows = plan.layout.rows,
+                .cols = 0,
+                .cells = &.{},
+                .plan = plan,
+                .cursor_target = null,
+            };
+            defer zero.deinit();
+            if (clip_ellipsis and max_rows == 1) {
+                try std.testing.expect(!(try paintLiveRow(&zero, input)).painted);
+            } else if (paintLiveRow(&zero, input)) |res| {
+                try std.testing.expect(!res.painted);
+            } else |err| {
+                try std.testing.expectEqual(error.InvalidGridSize, err);
+            }
+            continue;
+        }
+        var fx = try testSurface(plan);
+        defer fx.surface.deinit();
+        defer fx.shadow.deinit();
+        const res = try paintLiveRow(&fx.surface, input);
+        try std.testing.expect(res.painted);
+        if (prefixed and max_rows == 1 and cols >= 6 and (tone == .thinking or tone == .live)) {
+            try std.testing.expectEqual(@as(u21, if (lit) '•' else ' '), fx.surface.cellAt(4, 1).?.codepoint);
+            try std.testing.expectEqual(@as(u21, 'A'), fx.surface.cellAt(4, 3).?.codepoint);
+        }
+    }
 }

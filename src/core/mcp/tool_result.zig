@@ -19,13 +19,11 @@ const image_data = @import("../images/image_data.zig");
 const types = @import("../shared/types.zig");
 const Allocator = std.mem.Allocator;
 
-pub const ExtractOptions = struct {
+const ExtractOptions = struct {
     server_name: []const u8,
     tool_name: []const u8,
     response: []const u8,
     max_tool_result_bytes: usize,
-    protocol: tools_feature.Protocol,
-    output_schema_json: ?[]const u8 = null,
     /// The model, unless a caller names `.as_sent` for every content item as the server sent it.
     view: tool_mcp_runtime.ResultView = .model,
 };
@@ -36,8 +34,6 @@ pub fn extract(alloc: Allocator, options: ExtractOptions) !tool_mcp_runtime.Call
     var outcome = tools_feature.parseCallOutcome(
         alloc,
         options.response,
-        options.protocol,
-        options.output_schema_json,
         @max(options.max_tool_result_bytes, image_data.max_result_frame_bytes),
         .{},
     ) catch |err| {
@@ -95,7 +91,7 @@ fn protocolFailure(alloc: Allocator, tool_name: []const u8, err: anyerror, max_t
 }
 
 /// A call's answer, as `commandData` reads it.
-pub const CommandDataOptions = struct {
+const CommandDataOptions = struct {
     tool_name: []const u8,
     /// The answer's `content` array, as the server wrote it.
     content_json: []const u8,
@@ -333,7 +329,7 @@ fn envelope_without_copies(
     max_tool_result_bytes: usize,
 ) !EnvelopeWithoutCopies {
     var arena_impl = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_impl);
+    defer mem_utils.deinit_arena_ref(&arena_impl);
     const arena = arena_impl.allocator();
     const without = try without_structured_text_copies(alloc, arena, result) orelse return .no_copies;
     var single = std.Io.Writer.Allocating.init(arena);
@@ -393,7 +389,7 @@ fn is_structured_text_copy(alloc: Allocator, item: std.json.Value, structured: s
     if (!std.meta.eql(text_structure_marks(text), structured_marks)) return false;
     if (json_depth.exceedsDepth(text, server_json_depth.max_server_json_depth)) return false;
     var parse_arena = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(parse_arena);
+    defer mem_utils.deinit_arena_ref(&parse_arena);
     const parsed = std.json.parseFromSliceLeaky(std.json.Value, parse_arena.allocator(), text, .{ .parse_numbers = false }) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return false,
@@ -537,7 +533,7 @@ fn render_owned_protocol_error(
     max_tool_result_bytes: usize,
 ) !tool_mcp_runtime.CallResult {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
     var raw: std.Io.Writer.Allocating = .init(scratch);
     try write_protocol_diagnostic(
@@ -825,7 +821,7 @@ fn serialize_capped(
     max_tool_result_bytes: usize,
 ) ![]u8 {
     var arena_impl = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_impl);
+    defer mem_utils.deinit_arena_ref(&arena_impl);
     const arena = arena_impl.allocator();
 
     var full = std.Io.Writer.Allocating.init(arena);
@@ -849,7 +845,7 @@ fn serialize_cut(
     max_tool_result_bytes: usize,
 ) ![]u8 {
     var arena_impl = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(arena_impl);
+    defer mem_utils.deinit_arena_ref(&arena_impl);
     const arena = arena_impl.allocator();
 
     const combined = try collect_result_text(arena, result);
@@ -1071,7 +1067,6 @@ fn extract_legacy(alloc: Allocator, response: []const u8) !tool_mcp_runtime.Call
         .tool_name = "mcp__server__tool",
         .response = response,
         .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
-        .protocol = .legacy,
         .view = .as_sent,
     });
 }
@@ -1086,7 +1081,6 @@ fn extract_for_model_capped(alloc: Allocator, max_tool_result_bytes: usize, resp
         .tool_name = "mcp__server__tool",
         .response = response,
         .max_tool_result_bytes = max_tool_result_bytes,
-        .protocol = .legacy,
         .view = .model,
     });
 }
@@ -1215,7 +1209,6 @@ test "a response extracted with no view named gets the model's envelope, without
         .tool_name = "mcp__server__tool",
         .response = structured_copy_response,
         .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
-        .protocol = .legacy,
     });
     defer unnamed.deinit(alloc);
     var for_model = try extract_for_model(alloc, structured_copy_response);
@@ -1230,7 +1223,6 @@ test "a structured result the cap would cut keeps its text copy, as a command's 
         .tool_name = "mcp__server__tool",
         .response = structured_copy_response,
         .max_tool_result_bytes = 384,
-        .protocol = .legacy,
         .view = .as_sent,
     });
     defer as_sent.deinit(alloc);
@@ -1261,7 +1253,6 @@ test "a cut result names its whole length whichever items are copies" {
             .tool_name = "mcp__server__tool",
             .response = response,
             .max_tool_result_bytes = 384,
-            .protocol = .legacy,
             .view = .as_sent,
         });
         defer as_sent.deinit(alloc);
@@ -1346,7 +1337,6 @@ fn extract_peak_bytes(response: []const u8, view: tool_mcp_runtime.ResultView, m
         .tool_name = "mcp__server__tool",
         .response = response,
         .max_tool_result_bytes = max_tool_result_bytes,
-        .protocol = .legacy,
         .view = view,
     });
     result.deinit(alloc);
@@ -1393,7 +1383,6 @@ fn expect_kept_at_a_command_views_cost(response: []const u8) !void {
         .tool_name = "mcp__server__tool",
         .response = response,
         .max_tool_result_bytes = small_cap_bytes,
-        .protocol = .legacy,
         .view = .as_sent,
     });
     defer as_sent.deinit(alloc);
@@ -1625,7 +1614,6 @@ test "modern tool results validate result type and retain typed error data" {
         .tool_name = "mcp__server__tool",
         .response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":-32602,\"message\":\"Invalid tool arguments\",\"data\":{\"field\":\"path\"}}}",
         .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
-        .protocol = .modern,
         .view = .as_sent,
     });
     defer rendered.deinit(alloc);
@@ -1644,7 +1632,6 @@ test "modern tool results validate result type and retain typed error data" {
         .tool_name = "mcp__server__tool",
         .response = "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"content\":[]}}",
         .max_tool_result_bytes = tool_result_limits.default_max_tool_result_bytes,
-        .protocol = .modern,
         .view = .as_sent,
     });
     defer missing.deinit(alloc);
@@ -1660,7 +1647,6 @@ test "a -32042 answer reaches the model as a protocol error, as the host hands i
         .tool_name = "mcp_server_authorize",
         .response = "{\"jsonrpc\":\"2.0\",\"id\":0,\"error\":{\"code\":-32042,\"message\":\"URL elicitation required\"}}",
         .max_tool_result_bytes = 64 * 1024,
-        .protocol = .modern,
         .view = .model,
     });
     defer result.deinit(alloc);
@@ -1696,7 +1682,6 @@ test "large tool results stay valid, bounded, and verbatim" {
         .tool_name = "mcp__filesystem__dump",
         .response = response,
         .max_tool_result_bytes = 1024,
-        .protocol = .legacy,
         .view = .as_sent,
     });
     defer result.deinit(alloc);
@@ -2328,7 +2313,6 @@ fn fuzz_extract(arena: Allocator, response: []const u8, view: tool_mcp_runtime.R
         .tool_name = "mcp__server__tool",
         .response = response,
         .max_tool_result_bytes = cap_bytes,
-        .protocol = .legacy,
         .view = view,
     });
     defer result.deinit(alloc);
@@ -2400,7 +2384,7 @@ fn fuzzCommandData(_: void, smith: *std.testing.Smith) !void {
 
     const alloc = std.testing.allocator;
     // The whole envelope: no fuzzed answer reaches this cap.
-    var envelope = try extract(alloc, .{ .server_name = "server", .tool_name = "mcp__server__tool", .response = response, .max_tool_result_bytes = fuzz_whole_cap_bytes, .protocol = .modern, .view = .as_sent });
+    var envelope = try extract(alloc, .{ .server_name = "server", .tool_name = "mcp__server__tool", .response = response, .max_tool_result_bytes = fuzz_whole_cap_bytes, .view = .as_sent });
     defer envelope.deinit(alloc);
     var data = try commandData(alloc, .{ .tool_name = "mcp__server__tool", .content_json = content_json, .structured_json = structured_json, .is_error = is_error, .max_bytes = cap_bytes });
     defer data.deinit(alloc);
@@ -2639,7 +2623,6 @@ test "capped MCP results keep both head and tail on valid UTF-8 boundaries with 
             .tool_name = "mcp_fixture_dump",
             .response = resp_buf.writer.buffered(),
             .max_tool_result_bytes = cap,
-            .protocol = .modern,
             .view = .model,
         });
         defer extracted.deinit(alloc);
@@ -2672,7 +2655,6 @@ test "capped MCP results keep both head and tail on valid UTF-8 boundaries with 
             .tool_name = "mcp_fixture_utf8",
             .response = resp_buf.writer.buffered(),
             .max_tool_result_bytes = cap,
-            .protocol = .modern,
             .view = .model,
         });
         defer extracted.deinit(alloc);
@@ -2707,7 +2689,6 @@ test "a 20 KiB zod invalid-params refusal capped at 16 KiB keeps the exact cause
         .tool_name = "mcp_fixture_search",
         .response = resp_buf.writer.buffered(),
         .max_tool_result_bytes = cap,
-        .protocol = .modern,
         .view = .model,
     });
     defer extracted.deinit(alloc);

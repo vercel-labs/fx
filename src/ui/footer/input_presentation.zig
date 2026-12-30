@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../../core/config/experiment_build.zig");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const credentials = @import("../../core/auth/credentials.zig");
@@ -22,30 +23,25 @@ const InputRuntime = core_input_runtime.Runtime;
 const RenderContext = render_input.RenderContext;
 
 const max_status_line_len: usize = 512;
-pub const max_top_row_len = row_text.max_top_row_len;
 pub const max_model_picker_rows: u16 = list_window.default_max_picker_rows;
-pub const composeDividerRow = row_text.composeDividerRow;
-pub const appendClipped = row_text.appendClipped;
-pub const appendAbsoluteColumn = row_text.appendAbsoluteColumn;
 
 pub const PickerKind = enum { model_stage, copy_stage, provider_stage, models, effort, file, slash, skills, help, settings, sessions, fork, agents, mcp, monitors, usage, auth };
-pub const CappedInputRows = struct {
+const CappedInputRows = struct {
     row_limit: usize,
     total_lines: u16,
     input_extra: u16,
 };
 
-pub const RawInputGeometry = struct {
+const RawInputGeometry = struct {
     summary: visual_layout.Summary,
     window: visual_layout.VisibleWindow,
     total_lines: u16,
     input_extra: u16,
-    slash_completion_count: usize,
     show_slash_query: bool,
     picker_start_col: u16,
 };
 
-pub const ComposedInputRows = struct {
+const ComposedInputRows = struct {
     rows: std.ArrayList(std.ArrayList(u8)) = .empty,
 
     pub fn deinit(self: *ComposedInputRows, alloc: Allocator) void {
@@ -323,7 +319,7 @@ fn slashCompletionPickerActive(ctx: RenderContext, modal_active: bool, show_mode
     return slashCompletionPickerPrefix(ctx, modal_active, show_model_query, show_file_query) != null;
 }
 
-pub fn slashCompletionPickerCount(ctx: RenderContext, modal_active: bool, show_model_query: bool, show_file_query: bool) usize {
+fn slashCompletionPickerCount(ctx: RenderContext, modal_active: bool, show_model_query: bool, show_file_query: bool) usize {
     const prefix = slashCompletionPickerPrefix(ctx, modal_active, show_model_query, show_file_query) orelse return 0;
     return picker_presentation.mixedSlashCompletionCount(ctx.slash_registry, prefix, ctx.skills_menu.items);
 }
@@ -333,50 +329,6 @@ fn slashRawAnchor(input_items: []const u8, prefix: []const u8) ?usize {
     if (slash_anchor == 0 or prefix.len > input_items.len or slash_anchor > prefix.len) return null;
     const leading_ws = input_items.len - prefix.len;
     return leading_ws + slash_anchor;
-}
-
-pub fn measureRawInputGeometry(
-    ctx: RenderContext,
-    terminal_cols: u16,
-    content_bottom: u16,
-    input_visible: bool,
-    modal_active: bool,
-    show_model_query: bool,
-    show_file_query: bool,
-) RawInputGeometry {
-    return measureRawInputGeometryPrepared(
-        ctx,
-        terminal_cols,
-        content_bottom,
-        input_visible,
-        modal_active,
-        show_model_query,
-        show_file_query,
-        null,
-    );
-}
-
-pub fn measureRawInputGeometryPrepared(
-    ctx: RenderContext,
-    terminal_cols: u16,
-    content_bottom: u16,
-    input_visible: bool,
-    modal_active: bool,
-    show_model_query: bool,
-    show_file_query: bool,
-    prepared_slash_completion_count: ?usize,
-) RawInputGeometry {
-    return measureRawInputGeometryPreparedWithProvider(
-        ctx,
-        terminal_cols,
-        content_bottom,
-        input_visible,
-        modal_active,
-        show_model_query,
-        false,
-        show_file_query,
-        prepared_slash_completion_count,
-    );
 }
 
 pub fn measureRawInputGeometryPreparedWithProvider(
@@ -434,7 +386,6 @@ pub fn measureRawInputGeometryPreparedWithProvider(
         .window = window,
         .total_lines = capped.total_lines,
         .input_extra = capped.input_extra,
-        .slash_completion_count = slash_completion_count,
         .show_slash_query = show_slash_query,
         .picker_start_col = picker_start_col,
     };
@@ -597,31 +548,34 @@ pub fn composeHintRow(
     }
     // The right side reads status, then the background work, then the agent
     // indicator, as in "update ready: ctrl+g to reload · 1 subagent working ·
-    // 1 monitor · fx 1/3 ↓". When the row is short the background work first
-    // drops its verb, then gives way as one, so no count hides another. It
-    // gives way before the status, which names a key to press.
+    // 1 monitor · fx 1/3 ↓". A fresh status note shows for its short time
+    // above the long statuses, which keep their own order and return when the
+    // note goes. Only a hidden agent's waiting note outranks it. When the row
+    // is short the background work first drops its verb, then gives way as
+    // one, so no count hides another. It gives way before the status, which
+    // names a key to press.
     var note_buf: [max_status_line_len]u8 = undefined;
     const fitted_note = fitStatusNote(ctx.status_note, ctx.agent_label, width, &note_buf);
-    const shows_note = ctx.waiting_note.len == 0 and ctx.upgrade_status.len == 0 and ctx.gate_status.len == 0 and
-        ctx.hook_status.len == 0 and ctx.status_note.len > 0;
+    const shows_note = ctx.waiting_note.len == 0 and ctx.status_note.len > 0;
     const status_text = if (ctx.waiting_note.len > 0)
         ctx.waiting_note
+    else if (ctx.status_note.len > 0)
+        fitted_note
     else if (ctx.upgrade_status.len > 0)
         ctx.upgrade_status
     else if (ctx.gate_status.len > 0)
         ctx.gate_status
     else if (ctx.hook_status.len > 0)
         ctx.hook_status
-    else if (ctx.status_note.len > 0)
-        fitted_note
     else if (ctx.trace_status.len > 0)
         ctx.trace_status
     else
         ctx.mcp_status;
+    const visible_background = ctx.background;
     var whole_background_buf: [max_background_note_len]u8 = undefined;
-    const whole_background = backgroundNote(ctx.background, .whole, &whole_background_buf);
+    const whole_background = backgroundNote(visible_background, .whole, &whole_background_buf);
     var short_background_buf: [max_background_note_len]u8 = undefined;
-    const short_background = backgroundNote(ctx.background, .short, &short_background_buf);
+    const short_background = backgroundNote(visible_background, .short, &short_background_buf);
     var indicated_buf: [max_status_line_len + 192]u8 = undefined;
     const indicated_text = joinStatusParts(&indicated_buf, &.{ status_text, whole_background, ctx.agent_label });
     var short_buf: [max_status_line_len + 192]u8 = undefined;
@@ -711,8 +665,8 @@ fn joinStatusParts(buf: []u8, parts: []const []const u8) []const u8 {
     return writer.buffered();
 }
 
-/// Room for the background note: two counts of up to 20 digits and their words.
-const max_background_note_len: usize = 96;
+/// Three counts of up to 20 digits and their labels.
+const max_background_note_len: usize = 112;
 
 /// How the right side names the background work: whole, or without the
 /// subagents' verb when the row is short.
@@ -727,9 +681,13 @@ fn backgroundNote(work: render_input.BackgroundWork, form: BackgroundForm, buf: 
         writer.print("{d} subagent{s}", .{ work.working_subagents, if (work.working_subagents == 1) "" else "s" }) catch return "";
         if (form == .whole) writer.writeAll(" working") catch return "";
     }
-    if (work.monitors > 0) {
+    if (experiment_build.included and work.monitors > 0) {
         if (writer.end > 0) writer.writeAll(" · ") catch return "";
         writer.print("{d} monitor{s}", .{ work.monitors, if (work.monitors == 1) "" else "s" }) catch return "";
+    }
+    if (experiment_build.included and work.reminders > 0) {
+        if (writer.end > 0) writer.writeAll(" · ") catch return "";
+        writer.print("{d} reminder{s}", .{ work.reminders, if (work.reminders == 1) "" else "s" }) catch return "";
     }
     return writer.buffered();
 }
@@ -805,7 +763,11 @@ pub fn addStatusNote(alloc: Allocator, row: *std.ArrayList(u8), ctx: RenderConte
     const used = display_width.visibleWidthIgnoringAnsi(row.items);
     const style = if (ctx.status_note_warns) ui_render.red_style else ui_render.dim_style;
     var note_buf: [max_status_line_len]u8 = undefined;
-    if (used + note_gap_columns + min_note_columns <= width_usize) {
+    const needed_side_columns = if (ctx.status_note_replaces_hint)
+        display_width.visibleWidth(ctx.status_note)
+    else
+        min_note_columns;
+    if (used + note_gap_columns + needed_side_columns <= width_usize) {
         const note = cutNote(ctx.status_note, width_usize - used - note_gap_columns, &note_buf);
         try row_text.appendAbsoluteColumn(alloc, row, @intCast(width_usize - display_width.visibleWidth(note) + 1));
         try row.appendSlice(alloc, style);
@@ -882,7 +844,7 @@ pub fn dangerStatusText(
 
 /// What a catalog menu can do right now, so its hint names only keys that
 /// act: moving and choosing need items, and tab needs another tab to go to.
-pub const CatalogHintState = struct {
+const CatalogHintState = struct {
     has_items: bool = true,
     can_tab: bool = true,
 };
@@ -1379,8 +1341,8 @@ test "composer badge labels a later-turn image with its own id" {
 }
 
 test "composer rows that run out of memory while an image badge grows are freed" {
-    // From #4679's deep review: the badge hands the row to a writer, and a
-    // write that failed left the writer holding the row's bytes.
+    // The badge hands the row to a writer, and a failed write must not leave
+    // the writer holding the row's bytes.
     const path = "/tmp/" ++ text_utils.repeat("p", 300) ++ ".png";
     const images = [_]types.ImageAttachment{
         .{ .id = 2, .path = @constCast(path), .media_type = @constCast("image/png") },
@@ -1620,8 +1582,8 @@ test "footer raw input row composition matches hard newlines and soft wraps" {
     try soft_input.edit_state.input.appendSlice(alloc, "abcdefgh");
     soft_input.edit_state.cursor = soft_input.edit_state.input.items.len;
 
-    const hard = measureRawInputGeometry(testRenderContext(&hard_input), 6, 20, true, false, false, false);
-    const soft = measureRawInputGeometry(testRenderContext(&soft_input), 6, 20, true, false, false, false);
+    const hard = measureRawInputGeometryPreparedWithProvider(testRenderContext(&hard_input), 6, 20, true, false, false, false, false, null);
+    const soft = measureRawInputGeometryPreparedWithProvider(testRenderContext(&soft_input), 6, 20, true, false, false, false, false, null);
     try std.testing.expectEqual(@as(u16, 2), hard.total_lines);
     try std.testing.expectEqual(hard.total_lines, soft.total_lines);
 }
@@ -1637,7 +1599,7 @@ test "footer tabs are modeled spaces and anchors use modeled columns" {
     ctx.model_completion_anchor = 1;
     // The tab consumes 6 cells, leaving 4 on row 0; "/model" (6 cells) word
     // wraps whole onto row 1, so the anchor projects to column 3.
-    const geometry = measureRawInputGeometry(ctx, 10, 20, true, false, true, false);
+    const geometry = measureRawInputGeometryPreparedWithProvider(ctx, 10, 20, true, false, true, false, false, null);
     try std.testing.expectEqual(@as(u16, 3), geometry.picker_start_col);
 }
 
@@ -1647,7 +1609,7 @@ test "footer raw geometry windows capped input around the cursor" {
     defer input.deinit(alloc);
     try input.edit_state.input.appendSlice(alloc, text_utils.repeat("x", 5000));
     input.edit_state.cursor = input.edit_state.input.items.len;
-    const geometry = measureRawInputGeometry(testRenderContext(&input), 80, 8, true, false, false, false);
+    const geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 8, true, false, false, false, false, null);
     try std.testing.expect(geometry.summary.total_rows > geometry.window.row_count);
     try std.testing.expect(geometry.window.first_row <= geometry.summary.cursor.row_index);
     try std.testing.expect(geometry.summary.cursor.row_index < geometry.window.first_row + geometry.window.row_count);
@@ -1672,7 +1634,7 @@ test "footer image badges wrap atomically and close clipped OSC output" {
     ctx.file_query_active = true;
     ctx.file_completion_anchor = "a[Image #5]".len;
 
-    const geometry = measureRawInputGeometry(ctx, 10, 20, true, false, false, true);
+    const geometry = measureRawInputGeometryPreparedWithProvider(ctx, 10, 20, true, false, false, false, true, null);
     try std.testing.expect(geometry.summary.total_rows > 1);
     try std.testing.expect(geometry.picker_start_col > 1);
 }
@@ -1685,7 +1647,7 @@ test "footer unknown and overflowing placeholders stay literal" {
     try input.edit_state.input.appendSlice(alloc, text);
     input.edit_state.cursor = input.edit_state.input.items.len;
 
-    const geometry = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+    const geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expectEqual(text.len, geometry.summary.cursor.raw_offset);
     try std.testing.expectEqual(@as(u16, 1), geometry.picker_start_col);
 }
@@ -1710,11 +1672,11 @@ test "footer picker anchors project raw offsets before inside and after badges" 
     ctx.file_query_active = true;
 
     ctx.file_completion_anchor = 0;
-    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometry(ctx, 80, 20, true, false, false, true).picker_start_col);
+    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometryPreparedWithProvider(ctx, 80, 20, true, false, false, false, true, null).picker_start_col);
     ctx.file_completion_anchor = 3;
-    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometry(ctx, 80, 20, true, false, false, true).picker_start_col);
+    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometryPreparedWithProvider(ctx, 80, 20, true, false, false, false, true, null).picker_start_col);
     ctx.file_completion_anchor = "[Image #5]".len;
-    try std.testing.expectEqual(@as(u16, 12), measureRawInputGeometry(ctx, 80, 20, true, false, false, true).picker_start_col);
+    try std.testing.expectEqual(@as(u16, 12), measureRawInputGeometryPreparedWithProvider(ctx, 80, 20, true, false, false, false, true, null).picker_start_col);
 }
 
 test "footer model and file anchors on earlier soft rows project to cursor row start" {
@@ -1726,12 +1688,12 @@ test "footer model and file anchors on earlier soft rows project to cursor row s
     var ctx = testRenderContext(&input);
     ctx.model_query_active = true;
     ctx.model_completion_anchor = 1;
-    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometry(ctx, 5, 20, true, false, true, false).picker_start_col);
+    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometryPreparedWithProvider(ctx, 5, 20, true, false, true, false, false, null).picker_start_col);
 
     ctx.model_query_active = false;
     ctx.file_query_active = true;
     ctx.file_completion_anchor = 1;
-    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometry(ctx, 5, 20, true, false, false, true).picker_start_col);
+    try std.testing.expectEqual(@as(u16, 3), measureRawInputGeometryPreparedWithProvider(ctx, 5, 20, true, false, false, false, true, null).picker_start_col);
 }
 
 test "footer slash anchor contract handles top level and argument completions" {
@@ -1741,7 +1703,7 @@ test "footer slash anchor contract handles top level and argument completions" {
         defer input.deinit(alloc);
         try input.edit_state.input.appendSlice(alloc, text);
         input.edit_state.cursor = input.edit_state.input.items.len;
-        const geometry = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+        const geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
         try std.testing.expect(geometry.summary.anchor == null);
         try std.testing.expectEqual(@as(u16, 1), geometry.picker_start_col);
     }
@@ -1750,7 +1712,7 @@ test "footer slash anchor contract handles top level and argument completions" {
     defer arg.deinit(alloc);
     try arg.edit_state.input.appendSlice(alloc, "  /permissions ");
     arg.edit_state.cursor = arg.edit_state.input.items.len;
-    const arg_geometry = measureRawInputGeometry(testRenderContext(&arg), 80, 20, true, false, false, false);
+    const arg_geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&arg), 80, 20, true, false, false, false, false, null);
     try std.testing.expectEqual(@as(usize, 2 + "/permissions ".len), arg_geometry.summary.anchor.?.raw_offset);
     try std.testing.expectEqual(@as(usize, 2 + "/permissions ".len), arg_geometry.summary.anchor.?.content_column);
     try std.testing.expectEqual(@as(u16, 3 + 2 + "/permissions ".len), arg_geometry.picker_start_col);
@@ -1769,19 +1731,17 @@ test "footer slash completion remains active across capped input rows" {
     defer roomy.deinit(alloc);
     try roomy.edit_state.input.appendSlice(alloc, "       /mo");
     roomy.edit_state.cursor = roomy.edit_state.input.items.len;
-    const roomy_geometry = measureRawInputGeometry(testRenderContext(&roomy), 8, 10, true, false, false, false);
+    const roomy_geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&roomy), 8, 10, true, false, false, false, false, null);
     try std.testing.expect(roomy_geometry.input_extra > 0);
     try std.testing.expect(roomy_geometry.show_slash_query);
-    try std.testing.expect(roomy_geometry.slash_completion_count > 0);
 
     const capped = cappedInputRows(3, 4, true);
     try std.testing.expectEqual(@as(usize, 1), capped.row_limit);
     try std.testing.expectEqual(@as(u16, 1), capped.total_lines);
     try std.testing.expectEqual(@as(u16, 0), capped.input_extra);
 
-    const tiny_geometry = measureRawInputGeometry(testRenderContext(&roomy), 8, 4, true, false, false, false);
+    const tiny_geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&roomy), 8, 4, true, false, false, false, false, null);
     try std.testing.expect(tiny_geometry.show_slash_query);
-    try std.testing.expect(tiny_geometry.slash_completion_count > 0);
 }
 
 test "footer slash completion follows candidate visibility transitions" {
@@ -1790,19 +1750,16 @@ test "footer slash completion follows candidate visibility transitions" {
     defer input.deinit(alloc);
 
     try input.textReplacementState().replace(alloc, "/mo");
-    const matching = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+    const matching = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expect(matching.show_slash_query);
-    try std.testing.expect(matching.slash_completion_count > 0);
 
     try input.textReplacementState().replace(alloc, "/mozzzzz");
-    const no_match = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+    const no_match = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expect(!no_match.show_slash_query);
-    try std.testing.expectEqual(@as(usize, 0), no_match.slash_completion_count);
 
     try input.textReplacementState().replace(alloc, "/mo");
-    const restored = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+    const restored = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expect(restored.show_slash_query);
-    try std.testing.expect(restored.slash_completion_count > 0);
 }
 
 test "footer slash completion preserves command argument ownership" {
@@ -1811,14 +1768,13 @@ test "footer slash completion preserves command argument ownership" {
     defer input.deinit(alloc);
 
     try input.textReplacementState().replace(alloc, "/resume ");
-    const no_args = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+    const no_args = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expect(!no_args.show_slash_query);
-    try std.testing.expectEqual(@as(usize, 0), no_args.slash_completion_count);
 
     try input.textReplacementState().replace(alloc, "/permissions ");
-    const arguments = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
+    const arguments = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expect(arguments.show_slash_query);
-    try std.testing.expectEqual(@as(usize, 6), arguments.slash_completion_count);
+    try std.testing.expectEqual(@as(usize, 6), slashCompletionPickerCount(testRenderContext(&input), false, false, false));
 }
 
 test "footer slash completion opens after multiline whitespace" {
@@ -1827,10 +1783,9 @@ test "footer slash completion opens after multiline whitespace" {
     defer input.deinit(alloc);
     try input.textReplacementState().replace(alloc, "\n   /");
 
-    const geometry = measureRawInputGeometry(testRenderContext(&input), 72, 12, true, false, false, false);
+    const geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 72, 12, true, false, false, false, false, null);
     try std.testing.expectEqual(@as(u16, 1), geometry.input_extra);
     try std.testing.expect(geometry.show_slash_query);
-    try std.testing.expect(geometry.slash_completion_count > 0);
 }
 
 test "footer slash completion projection honors dismissed input state" {
@@ -1844,8 +1799,7 @@ test "footer slash completion projection honors dismissed input state" {
     input.picker.dismissInlinePicker(&input.edit_state, .slash);
     try std.testing.expectEqual(@as(usize, 0), slashCompletionPickerCount(testRenderContext(&input), false, false, false));
 
-    const geometry = measureRawInputGeometry(testRenderContext(&input), 80, 20, true, false, false, false);
-    try std.testing.expectEqual(@as(usize, 0), geometry.slash_completion_count);
+    const geometry = measureRawInputGeometryPreparedWithProvider(testRenderContext(&input), 80, 20, true, false, false, false, false, null);
     try std.testing.expect(!geometry.show_slash_query);
     try std.testing.expectEqualStrings("/mo", input.edit_state.input.items);
 }
@@ -1884,8 +1838,7 @@ test "footer suppresses slash rows for streaming model-shaped input" {
         ctx.stream = .{ .active = true };
 
         try std.testing.expectEqual(@as(usize, 0), slashCompletionPickerCount(ctx, false, false, false));
-        const geometry = measureRawInputGeometry(ctx, 80, 20, true, false, false, false);
-        try std.testing.expectEqual(@as(usize, 0), geometry.slash_completion_count);
+        const geometry = measureRawInputGeometryPreparedWithProvider(ctx, 80, 20, true, false, false, false, false, null);
         try std.testing.expect(!geometry.show_slash_query);
     }
 
@@ -1899,9 +1852,8 @@ test "footer suppresses slash rows for streaming model-shaped input" {
     try std.testing.expect(slashCompletionPickerCount(generic_ctx, false, false, false) > 0);
 }
 
-// From #5695's deep review (FXC-4044): the hint row measured its whole left
-// text on every frame only to see whether it fit, so a long hint cost each
-// frame more than a short one (R2.1). It reads now only up to its columns.
+// The hint row reads its left text only up to its columns to see whether it
+// fits, so a long hint costs a frame no more than a short one (RULES H3).
 test "the hint row reads its left text only up to the columns it has" {
     const alloc = std.testing.allocator;
     var reads: [2][2]usize = undefined;
@@ -2542,6 +2494,8 @@ test "the background note names the working subagents and the monitors, whole an
         .{ .work = .{ .working_subagents = 3 }, .whole = "3 subagents working", .short = "3 subagents" },
         .{ .work = .{ .monitors = 1 }, .whole = "1 monitor", .short = "1 monitor" },
         .{ .work = .{ .monitors = 2 }, .whole = "2 monitors", .short = "2 monitors" },
+        .{ .work = .{ .reminders = 1 }, .whole = "1 reminder", .short = "1 reminder" },
+        .{ .work = .{ .monitors = 1, .reminders = 2 }, .whole = "1 monitor · 2 reminders", .short = "1 monitor · 2 reminders" },
         .{ .work = .{ .working_subagents = 2, .monitors = 1 }, .whole = "2 subagents working · 1 monitor", .short = "2 subagents · 1 monitor" },
     };
     for (cases) |case| {
@@ -2723,6 +2677,41 @@ test "a hidden agent's waiting note takes the subagents' count's place and keeps
     try std.testing.expectEqualStrings("helper needs approval · 1 monitor · main ↓", hintRowRightText(row.items, &right_buf));
 }
 
+test "monitor activity: hint row renders ctx.background directly once inline wait hosting zeroes duplicate counts" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var right_buf: [256]u8 = undefined;
+
+    // Hosted inline: render runtime zeroes both counts, leaving the right side empty or agent_label only.
+    var ctx = testRenderContext(&input);
+    var idle_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
+    defer idle_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("", hintRowRightText(idle_row.items, &right_buf));
+
+    ctx.agent_label = "main ↓";
+    var hosted_row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
+    defer hosted_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("main ↓", hintRowRightText(hosted_row.items, &right_buf));
+
+    // Unhosted (busy turn, approval, or no summary host): ctx.background carries both counts.
+    ctx.background = .{ .working_subagents = 1, .monitors = 1 };
+    var busy_ctx = ctx;
+    busy_ctx.stream.active = true;
+    var busy_row = try composeHintRow(std.testing.allocator, false, busy_ctx, .hidden, 120);
+    defer busy_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("1 subagent working · 1 monitor · main ↓", hintRowRightText(busy_row.items, &right_buf));
+
+    var approval_row = try composeHintRow(std.testing.allocator, true, ctx, .hidden, 120);
+    defer approval_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("1 subagent working · 1 monitor · main ↓", hintRowRightText(approval_row.items, &right_buf));
+
+    var mon_ctx = testRenderContext(&input);
+    mon_ctx.background = .{ .monitors = 1 };
+    var mon_row = try composeHintRow(std.testing.allocator, false, mon_ctx, .hidden, 120);
+    defer mon_row.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("1 monitor", hintRowRightText(mon_row.items, &right_buf));
+}
+
 test "compose hint row shows a status note in place of the trace status, in red when it says something failed" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
@@ -2742,12 +2731,12 @@ test "compose hint row shows a status note in place of the trace status, in red 
     try std.testing.expectEqualStrings("Failed to copy to clipboard.", hintRowRightText(failed.items, &right_buf));
     try std.testing.expect(std.mem.find(u8, failed.items, ui_render.red_style) != null);
 
-    // A running /hook command keeps the row, and a gone note gives it back to the trace status.
+    // A fresh note keeps the row over a running /hook command, and a gone note gives it back to the trace status.
     ctx.hook_status = "Running /hook test… Esc twice stops it";
     var hook = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
     defer hook.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("Running /hook test… Esc twice stops it", hintRowRightText(hook.items, &right_buf));
-    try std.testing.expect(std.mem.find(u8, hook.items, ui_render.red_style) == null);
+    try std.testing.expectEqualStrings("Failed to copy to clipboard.", hintRowRightText(hook.items, &right_buf));
+    try std.testing.expect(std.mem.find(u8, hook.items, ui_render.red_style) != null);
     ctx.hook_status = "";
     ctx.status_note = "";
     var gone = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 120);
@@ -2755,6 +2744,64 @@ test "compose hint row shows a status note in place of the trace status, in red 
     try std.testing.expectEqualStrings("Preparing trace…", hintRowRightText(gone.items, &right_buf));
 }
 
+const LongStatus = enum { upgrade, gate, hook, trace, mcp };
+fn setLongStatus(ctx: *RenderContext, field: LongStatus, text: []const u8) void {
+    switch (field) {
+        .upgrade => ctx.upgrade_status = text,
+        .gate => ctx.gate_status = text,
+        .hook => ctx.hook_status = text,
+        .trace => ctx.trace_status = text,
+        .mcp => ctx.mcp_status = text,
+    }
+}
+test "compose hint row shows a fresh note over every long state and returns the state text" {
+    const cases = [_]struct { field: LongStatus, text: []const u8 }{
+        .{ .field = .upgrade, .text = "Update ready: ctrl+g to reload" },
+        .{ .field = .upgrade, .text = "Update ready · restarts when idle · ctrl+g to cancel" },
+        .{ .field = .upgrade, .text = "Restart pending · ctrl+g to cancel" },
+        .{ .field = .upgrade, .text = "Update failed" },
+        .{ .field = .gate, .text = "Checking hooks for the model change… Esc twice stops it" },
+        .{ .field = .hook, .text = "Running /hook test… Esc twice stops it" },
+        .{ .field = .trace, .text = "Preparing trace…" },
+        .{ .field = .mcp, .text = "MCP: 1 server needs sign-in" },
+    };
+    const note = "Trace saved. Review and redact it before sharing.";
+    for (cases) |case| {
+        var input = InputRuntime{};
+        defer input.deinit(std.testing.allocator);
+        var ctx = testRenderContext(&input);
+        var right_buf: [512]u8 = undefined;
+        setLongStatus(&ctx, case.field, case.text);
+        ctx.status_note = note;
+        var noted = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 160);
+        defer noted.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(note, hintRowRightText(noted.items, &right_buf));
+        ctx.status_note = "";
+        var returned = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 160);
+        defer returned.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(case.text, hintRowRightText(returned.items, &right_buf));
+    }
+}
+test "compose hint row without a note shows update, gate, hook, trace, and mcp in that order" {
+    const states = [_]struct { field: LongStatus, text: []const u8 }{
+        .{ .field = .upgrade, .text = "Update ready: ctrl+g to reload" },
+        .{ .field = .gate, .text = "Checking hooks for the permission mode… Esc twice stops it" },
+        .{ .field = .hook, .text = "Running /hook test… Esc twice stops it" },
+        .{ .field = .trace, .text = "Preparing trace…" },
+        .{ .field = .mcp, .text = "MCP: 1 server needs sign-in" },
+    };
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var ctx = testRenderContext(&input);
+    var right_buf: [512]u8 = undefined;
+    for (states) |state| setLongStatus(&ctx, state.field, state.text);
+    for (states) |state| {
+        var row = try composeHintRow(std.testing.allocator, false, ctx, .hidden, 160);
+        defer row.deinit(std.testing.allocator);
+        try std.testing.expectEqualStrings(state.text, hintRowRightText(row.items, &right_buf));
+        setLongStatus(&ctx, state.field, "");
+    }
+}
 test "compose hint row cuts a status note that would not fit, and keeps the model name" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);

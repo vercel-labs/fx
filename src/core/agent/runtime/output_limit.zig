@@ -14,9 +14,9 @@ const std = @import("std");
 
 /// Notes fx sends after cut replies in a row. The next cut reply ends the turn
 /// (`tests/tla/agent_runtime/OutputLimit.tla` EndsAfterThird).
-pub const max_notes_in_a_row: usize = 2;
+const max_notes_in_a_row: usize = 2;
 
-pub const Reply = struct {
+const Reply = struct {
     /// Cut replies in a row before this one. A step that ends without a cut
     /// starts the count again.
     earlier_cuts: usize,

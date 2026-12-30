@@ -61,7 +61,7 @@ Signals == {"text", "encrypted"}  \* kinds whose provider says that reasoning st
 VARIABLES
   kind,          \* what the model does
   started,       \* Enter was pressed
-  grace,         \* the start wait has not lasted wait_grace_ms yet
+  grace,         \* the start wait's first 300 ms, which only design "current" shows
   startWait,     \* the turn waits to start (wait.starting_turn)
   retrying,      \* a retry status holds the row until the send's first output
   send,          \* the current send, 1..MaxSends
@@ -237,7 +237,7 @@ Spec == Init /\ [][Next]_vars
 \* The row never shows a bullet with no word.
 NoBareDot == Row # "dot"
 
-\* A slow start keeps the word Working (Pranit, Dec 9).
+\* A slow start keeps the word Working.
 NoStartingWord == Row # "Starting"
 
 \* Thinking shows only when the model reasons in the send whose update the
@@ -251,7 +251,7 @@ ThinkingOnSignal ==
    /\ Cur.reason /\ ~Cur.text /\ ~Cur.tool) => Row = "Thinking"
 
 \* Within a burst of calls the row never goes from Running to Working: only
-\* a message that joined the turn brings Working back (Pranit, Dec 15).
+\* a message that joined the turn brings Working back.
 NoWorkingInBurst == [][(Row = "Running" /\ Row' = "Working") => joined']_vars
 
 \* The provider's admission ends the start wait.

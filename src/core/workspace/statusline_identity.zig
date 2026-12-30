@@ -9,7 +9,7 @@ const max_git_metadata_bytes = repo_root.max_metadata_bytes;
 const max_encoded_workspace_bytes: usize = std.Io.Dir.max_path_bytes * 4;
 const max_encoded_branch_bytes: usize = 512;
 
-pub const Snapshot = struct {
+const Snapshot = struct {
     workspace_label: []const u8 = "",
     git_branch: ?[]const u8 = null,
 };
@@ -350,7 +350,7 @@ test "workspace statusline identity rejects malformed detached HEAD" {
     try std.testing.expect(snapshot.git_branch == null);
 }
 
-test "FXC-2533: reading a FIFO as HEAD refuses at once instead of waiting for a writer" {
+test "reading a FIFO as HEAD refuses at once instead of waiting for a writer" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();

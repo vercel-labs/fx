@@ -17,7 +17,7 @@ pub const segment_bytes: usize = format.segment_bytes;
 const min_session_segments: u64 = 3;
 pub const max_session_bytes: u64 = 1024 * 1024 * 1024;
 pub const sync_interval_ms: u32 = 1000;
-pub const startup_buffer_bytes: usize = 256 * 1024;
+const startup_buffer_bytes: usize = 256 * 1024;
 
 pub const GapHook = *const fn (ctx: ?*anyopaque, gap_name: []const u8, seg_name: []const u8) void;
 
@@ -838,7 +838,7 @@ pub const Writer = struct {
                 continue;
             }
             // An `.open` file of another instance is a dead run's leftover. A session has one live writer (RULES.md
-            // R3.6), so no live writer still writes or seals it, and eviction may count and remove it like a sealed one.
+            // D2), so no live writer still writes or seals it, and eviction may count and remove it like a sealed one.
             const name = try self.gpa.dupe(u8, entry.name);
             errdefer self.gpa.free(name);
             try listing.candidates.append(self.gpa, .{

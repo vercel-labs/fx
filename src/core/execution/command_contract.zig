@@ -22,7 +22,7 @@ pub const CommandResult = struct {
     stdout_file: ?[]const u8 = null,
     stderr_file: ?[]const u8 = null,
 
-    pub fn writeJson(self: CommandResult, writer: *std.Io.Writer) !void {
+    fn writeJson(self: CommandResult, writer: *std.Io.Writer) !void {
         try writeCommandJson(self, writer);
     }
 
@@ -47,7 +47,7 @@ pub const CommandStatus = union(enum) {
     indeterminate,
 };
 
-pub const CommandResultSnapshot = struct {
+const CommandResultSnapshot = struct {
     command: []const u8,
     cwd: []const u8,
     status: CommandStatus,

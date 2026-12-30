@@ -1,5 +1,12 @@
 const std = @import("std");
 
+/// A half-open byte range `[start, end)` in expanded text, such as a pasted
+/// block saved alongside a draft (`draft_file.zig`).
+pub const ByteRange = struct {
+    start: usize,
+    end: usize,
+};
+
 pub const Span = struct {
     raw_start: usize,
     raw_end: usize,

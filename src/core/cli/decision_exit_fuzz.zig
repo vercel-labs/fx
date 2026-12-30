@@ -2,8 +2,8 @@
 //! stream of typed lines and pastes, with forged and cut markers inside the
 //! pastes, cut into deliveries that come before the command starts, before
 //! its question, at once, or only when fx waits for input. It goes through a
-//! real terminal into the reads, drops and settles of a decision: `fx mod add`
-//! and `update` with their question, an early exit and an error after the
+//! real terminal into the reads, drops and settles of a decision: a spanned
+//! `[y/N]` question with a question, an early exit and an error after the
 //! drop; a `[y/N]` question with no span; `fx login google`'s reader and retry
 //! question; and fx ask's approval and exit. After fx gives the terminal back,
 //! what is still queued is what the shell gets, and fx must have read whole
@@ -42,9 +42,9 @@ const shell_read_end = "#fx-end#";
 const shell_read_deadline_ms = 5_000;
 
 const Path = enum {
-    mods_question,
-    mods_early_exit,
-    mods_error_after_drop,
+    span_question,
+    span_early_exit,
+    span_error_after_drop,
     plain_question,
     sign_in,
     fx_ask,
@@ -68,7 +68,7 @@ const Slot = enum {
 };
 
 const Case = struct {
-    path: Path = .mods_question,
+    path: Path = .span_question,
     stream: [max_stream_bytes]u8 = undefined,
     len: usize = 0,
     /// `clean[i]`: the first `i` bytes end at a real end marker or a typed
@@ -329,7 +329,7 @@ fn runPath(shared: *Shared, fd: std.posix.fd_t) void {
     var question: OneShot = .{ .fd = fd };
     shared.writeFromFx(.before_command);
     switch (case.path) {
-        .mods_question => {
+        .span_question => {
             question.beginSpan();
             shared.writeFromFx(.before_question);
             question.begin();
@@ -337,12 +337,12 @@ fn runPath(shared: *Shared, fd: std.posix.fd_t) void {
             question.end();
             question.endSpan();
         },
-        .mods_early_exit => {
+        .span_early_exit => {
             question.beginSpan();
             shared.writeFromFx(.before_question);
             question.endSpan();
         },
-        .mods_error_after_drop => {
+        .span_error_after_drop => {
             question.beginSpan();
             shared.writeFromFx(.before_question);
             question.begin();
@@ -482,8 +482,7 @@ fn check(case: *const Case, left: *[max_stream_bytes]u8, left_len: *usize) !Outc
 /// Whether `bytes`, fed to `view`, leave a line open, by the test's own copy
 /// of the rule, so a bug in fx's (`paste_marks.feedLineByte`) cannot hide
 /// itself: a byte that is no marker leaves a line open unless it ends one,
-/// and a whole end marker leaves one open, since it may be forged
-/// (vercel-labs/fx/250).
+/// and a whole end marker leaves one open, since it may be forged.
 fn viewLeavesLineOpen(view: *paste_marks.Tracker, bytes: []const u8) bool {
     var open = false;
     for (bytes) |byte| {

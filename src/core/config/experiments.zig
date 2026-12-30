@@ -14,14 +14,13 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const experiment_build = @import("experiment_build.zig");
 const config_runtime = @import("config_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const io_mod = @import("../shared/io.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 
 pub const Experiment = enum {
-    /// Installed mods, `fx mod`, and `/mods`.
-    mods,
     /// Images a tool returned, drawn in the transcript by a terminal that
     /// takes Kitty graphics (`src/ui/terminal/inline_images.zig`).
     inline_tool_images,
@@ -51,6 +50,11 @@ var test_answers: [experiment_count]bool = @splat(true);
 
 /// Whether `experiment` is on for this process.
 pub fn on(experiment: Experiment) bool {
+    return onWith(experiment, experiment_build.included);
+}
+
+fn onWith(experiment: Experiment, comptime include_experiments: bool) bool {
+    if (comptime !include_experiments) return false;
     if (builtin.is_test) return test_answers[@backingInt(experiment)];
     // libfx has no profile, so nothing turns an experiment on there.
     if (comptime build_options.libfx) return false;
@@ -120,16 +124,16 @@ fn expectFile(text: []const u8, experiment: Experiment, expected: bool) !void {
 }
 
 test "an experiment is on only when the profile's top level sets it to true" {
-    try expectFile("{\"experimental\":{\"mods\":true}}", .mods, true);
-    try expectFile("{\"experimental\":{\"mods\":false}}", .mods, false);
-    try expectFile("{\"experimental\":{\"mods\":\"true\"}}", .mods, false);
-    try expectFile("{\"experimental\":true}", .mods, false);
-    try expectFile("{}", .mods, false);
-    try expectFile("{not json", .mods, false);
+    try expectFile("{\"experimental\":{\"inline_tool_images\":true}}", .inline_tool_images, true);
+    try expectFile("{\"experimental\":{\"inline_tool_images\":false}}", .inline_tool_images, false);
+    try expectFile("{\"experimental\":{\"inline_tool_images\":\"true\"}}", .inline_tool_images, false);
+    try expectFile("{\"experimental\":true}", .inline_tool_images, false);
+    try expectFile("{}", .inline_tool_images, false);
+    try expectFile("{not json", .inline_tool_images, false);
 }
 
 test "a workspace override in the profile can't turn an experiment on" {
-    try expectFile("{\"workspaces\":{\"/w\":{\"experimental\":{\"mods\":true}}}}", .mods, false);
+    try expectFile("{\"workspaces\":{\"/w\":{\"experimental\":{\"inline_tool_images\":true}}}}", .inline_tool_images, false);
 }
 
 test "a missing profile settings file leaves every experiment off" {
@@ -140,5 +144,11 @@ test "a missing profile settings file leaves every experiment off" {
     defer alloc.free(dir);
     const path = try std.Io.Dir.path.join(alloc, &.{ dir, "settings.json" });
     defer alloc.free(path);
-    try std.testing.expect(!enabledInFile(alloc, path, .mods));
+    try std.testing.expect(!enabledInFile(alloc, path, .inline_tool_images));
+}
+
+test "stable builds compile every experiment to off" {
+    inline for (std.meta.tags(Experiment)) |experiment| {
+        try std.testing.expect(!onWith(experiment, false));
+    }
 }

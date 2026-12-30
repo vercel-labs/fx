@@ -27,6 +27,10 @@ JOB_HEADER_LINE = re.compile(r"  [A-Za-z0-9_-]+:(?:[ \t]+(?:#.*)?)?")
 # A whole trigger header line in `on:`: a plain name at two spaces, maybe
 # `{}` (group 2), and maybe a comment after whitespace.
 TRIGGER_HEADER_LINE = re.compile(r"  ([A-Za-z_]+):(?:[ \t]+(\{\}))?(?:[ \t]+(?:#.*)?)?")
+# A job's own `uses:` line that calls a reusable workflow of this repository,
+# with the called file's name (group 1). A comment after whitespace is not
+# part of the name; a `#` glued to it is, as YAML reads it.
+CALLED_WORKFLOW = re.compile(r"(?m)^    uses: \./\.github/workflows/([^\s@]+)(?:[ \t]+(?:#.*)?)?$")
 
 
 def workflow_files(folder: pathlib.Path = WORKFLOWS) -> list[pathlib.Path]:
@@ -583,3 +587,58 @@ def read_workflow(text: str) -> dict[str, object]:
     WorkflowYamlError. The repository has no YAML library, so this reads the
     subset that the workflows use and refuses everything else."""
     return _Reader(text).document()
+
+
+def workflow_name(workflow: str) -> str:
+    """The workflow's top-level `name:`, read with key_value, so a comment is
+    never part of it. A workflow without one raises."""
+    name = key_value(workflow, "", "name")
+    if not name:
+        raise AssertionError("the workflow has no name")
+    return name
+
+
+def concurrency(workflow: str) -> tuple[str, str]:
+    """The group and cancel-in-progress of the workflow's top-level
+    `concurrency:` block, read with top_level_block and key_value, so a header
+    with a comment after it is read as one, and a comment is never a key or
+    part of a value. A block without either raises."""
+    block = top_level_block(workflow, "concurrency")
+    values = []
+    for key in ("group", "cancel-in-progress"):
+        value = key_value(block, "  ", key)
+        if not value:
+            raise AssertionError(f"the workflow's concurrency has no {key}")
+        values.append(value)
+    return values[0], values[1]
+
+
+def called_and_dispatched(workflow: str) -> bool:
+    """Whether the workflow's on: block, read with trigger_blocks, has both a
+    `workflow_call` and a `workflow_dispatch` trigger."""
+    return {"workflow_call", "workflow_dispatch"} <= set(trigger_blocks(workflow))
+
+
+def top_level_triggers(workflow: str) -> dict[str, str]:
+    """Returns each trigger under `on:` with its lines indented four spaces or
+    more. The triggers are read with trigger_blocks, so a header with a comment
+    after it reads as the trigger, and a header that YAML does not read as
+    one, such as `  merge_group:#note`, raises."""
+    return {
+        name: "".join(line for line in block.splitlines(keepends=True) if line.startswith("    "))
+        for name, block in trigger_blocks(workflow).items()
+    }
+
+
+def render(template: str, github: dict[str, str]) -> str:
+    """Fill in ${{ github.<key> }} the way GitHub does. Any other expression
+    fails the test, so it can't hide a group this check doesn't understand."""
+
+    def value(match: re.Match[str]) -> str:
+        expression = match.group(1).strip()
+        key = re.fullmatch(r"github\.([a-z_]+)", expression)
+        if key is None:
+            raise AssertionError(f"unexpected expression in the group: {expression}")
+        return github[key.group(1)]
+
+    return re.sub(r"\$\{\{(.*?)\}\}", value, template)

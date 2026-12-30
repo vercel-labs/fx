@@ -25,7 +25,7 @@ const Allocator = std.mem.Allocator;
 
 /// The facts part of a message at most: every fact at its caps, each text
 /// escaped at most six bytes a byte, and room for the field names.
-pub const max_facts_bytes: usize = 6 * (task_snapshot.max_request_bytes +
+const max_facts_bytes: usize = 6 * (task_snapshot.max_request_bytes +
     task_snapshot.max_facts * (task_snapshot.max_key_bytes + task_snapshot.max_text_bytes + task_snapshot.max_output_bytes)) +
     task_snapshot.max_facts * 256 + 256;
 

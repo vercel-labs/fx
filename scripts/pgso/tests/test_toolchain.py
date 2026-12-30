@@ -272,7 +272,7 @@ esac""",
             self.discover()
 
     def test_a_query_that_fails_with_no_message_gives_its_exit_code_alone(self) -> None:
-        # The deep review of #4577: an empty stderr left ": " at the end.
+        # An empty stderr leaves no ": " at the end.
         for stderr, message in (("\n", "could not query zig: exit code 3"), ("bad\n", "could not query zig: exit code 3: bad")):
             with self.subTest(stderr=stderr):
                 done = subprocess.CompletedProcess(["zig"], 3, "", stderr)

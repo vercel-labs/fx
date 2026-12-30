@@ -9,6 +9,7 @@ const io_mod = @import("../shared/io.zig");
 const provider_order = @import("../shared/provider_order.zig");
 const agent_steps = @import("agent_steps.zig");
 const env_settings = @import("env_settings.zig");
+const experiment_build = @import("experiment_build.zig");
 const config_runtime = @import("config_runtime.zig");
 const shortcut_rules = @import("../shortcuts/shortcuts.zig");
 const auth_runtime = @import("../auth/auth_runtime.zig");
@@ -158,6 +159,12 @@ pub const StartupState = struct {
     notification_max: bool = false,
     experimental_hooks: bool = false,
     theme_monitor_enabled: bool = false,
+    /// Interactive startup wrote `theme_background_query_with_fence` without
+    /// blocking so `terminal_theme_monitor` owns its asynchronous reply.
+    /// True when startup's launch theme background probe failed/partially wrote
+    /// its DA1 fence query so the interactive DA1 ledger starts unknown (RULES S1).
+    theme_background_probe_write_uncertain: bool = false,
+    theme_background_probe_asked: bool = false,
     theme: ?[]const u8 = null,
     /// Where the settings set `theme`: `user_global`, `user_workspace`, or
     /// `compiled_default` when none does.
@@ -348,7 +355,7 @@ pub const StartupState = struct {
         return value;
     }
 
-    /// Moves the held custom-theme source (and any mod pin) out.
+    /// Moves the held custom-theme source out.
     pub fn takeThemeSource(self: *StartupState) themes.Source {
         const value = self.theme_source;
         self.theme_source = .{};
@@ -357,7 +364,7 @@ pub const StartupState = struct {
 };
 
 /// Where `fx status` found the selected model.
-pub const ModelOrigin = enum {
+const ModelOrigin = enum {
     env,
     settings,
     default,
@@ -379,7 +386,7 @@ pub const ModelOrigin = enum {
 pub const StartupStatus = struct {
     workspace_root: []u8,
     provider_endpoint: ?[]u8 = null,
-    /// The credential's missing help, naming the connection's mod or settings.json
+    /// The credential's missing help, including any refused key file fix
     /// (`auth_runtime.StatusSnapshot.missingHelpFor`). Null when a credential is set.
     auth_help: ?[]u8 = null,
     provider: model_provider.ProviderId = .gateway,
@@ -448,7 +455,7 @@ pub fn loadStartupStateWithAuthMode(
 /// settings and binds configured provider names like the launch flag does.
 /// `model_override` is the run's `--model`. It stands in for a provider without
 /// a saved model; callers still apply it over the selected or resumed model.
-pub fn loadStartupStateForRun(
+fn loadStartupStateForRun(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     secret_store: host.SecretStore,
@@ -635,16 +642,17 @@ pub fn loadStartupStatusWithAuthMode(
             .google_connected = true,
         }
     else
-        try auth_runtime.loadStatusSnapshotForProvider(
+        try auth_runtime.loadStatusSnapshotForProviderWithOptions(
             alloc,
             secret_store,
             configured_selection.provider,
             settings.credential_source,
+            .{ .probe_other_providers = configured_selection.provider != .gateway },
         );
     errdefer auth_status.deinit(alloc);
 
     const definitions: @import("../config/configured_provider.zig").Registry = settings.providers orelse .{};
-    const auth_help = try auth_status.missingHelpFor(alloc, .cli, definitions.get(configured_selection.provider.label()));
+    const auth_help = try auth_status.missingHelpFor(alloc, .cli);
     errdefer if (auth_help) |help| alloc.free(help);
     const result = StartupStatus{
         .workspace_root = workspace_root,
@@ -666,7 +674,7 @@ pub fn loadStartupStatusWithAuthMode(
         .agent_step_limit = loadAgentStepLimit(default_agent_step_limit, settings.max_agent_steps),
         .update_channel = settings.update_channel orelse .stable,
         .config_diagnostics = detailed.diagnostics,
-        .experimental_hooks = settings.experimental_hooks orelse false,
+        .experimental_hooks = if (comptime experiment_build.included) (settings.experimental_hooks orelse false) else false,
     };
     auth_status.owned_team = null;
     detailed.diagnostics = &.{};
@@ -685,11 +693,6 @@ pub fn applyWorkspaceLaunch(
         command_line_directories,
         saved_suppressed,
     );
-}
-
-fn loadStartupStateForWorkspace(alloc: Allocator, workspace_root: []const u8, default_model: []const u8, default_agent_step_limit: usize) !StartupState {
-    const owned_workspace_root = try alloc.dupe(u8, workspace_root);
-    return loadStartupStateFromOwnedWorkspace(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, owned_workspace_root, default_model, default_agent_step_limit, .local, null, null, null, null);
 }
 
 const CredentialLoadMode = credentials.LoadMode;
@@ -793,6 +796,7 @@ fn loadStartupStateWithKeychainRead(
     keychain_read: KeychainRead,
     settings_overrides: []const config_runtime.SettingOverride,
 ) !StartupState {
+    config_runtime.setProfileRefusal(null);
     var state = StartupState{
         .agent_step_limit = default_agent_step_limit,
         .auth_mode = auth_mode,
@@ -806,6 +810,9 @@ fn loadStartupStateWithKeychainRead(
     const default_provider: config_runtime.DefaultProvider = if (provider_override != null) .chosen_by_caller else .resolve;
     var detailed = try config_runtime.loadMergedSettingsDetailedFor(alloc, profile_home orelse io_mod.homeDir(), state.workspace_root, default_provider);
     defer detailed.deinit(alloc);
+    if (comptime !experiment_build.included) {
+        if (detailed.unsupported_isolation.any()) return error.UnsupportedIsolationSetting;
+    }
     // The gateway endpoint setting is read with the other settings, so no
     // later reader of it, such as the footer's credential label, reads disk.
     _ = gateway_endpoint.current();
@@ -820,7 +827,7 @@ fn loadStartupStateWithKeychainRead(
     // A provider the settings name with no model, which fx has none of its
     // own for, starts a new session with that provider and no model
     // (`session_codec.no_model`): never with this run's FX_MODEL, and never
-    // on another provider (R4.7).
+    // on another provider (RULES H7).
     const seed_provider = detailed.profile_provider orelse .gateway;
     const seed = config_runtime.selectProviderModel(default_model, &detailed.settings, seed_provider, null) catch
         model_provider.ProviderSelection{ .provider = seed_provider, .model = model_provider.no_model };
@@ -842,21 +849,23 @@ fn loadStartupStateWithKeychainRead(
     for (detailed.diagnostics) |diagnostic| {
         if (diagnostic.refusedEnvOverride()) |override| return override.startupError();
     }
-    // A rejected local profile cannot safely identify the destination of model data.
-    if (auth_mode == .local) for (detailed.diagnostics) |diagnostic| {
+    // A rejected profile cannot safely identify permission rules or the destination of model data.
+    for (detailed.diagnostics) |diagnostic| {
         if (diagnostic.layer != .user) continue;
-        switch (diagnostic.cause) {
-            .durable_path_unsafe => {
-                if (credential_mode != .stored) return error.InvalidProfileConfiguration;
+        const refuse = switch (diagnostic.cause) {
+            .durable_path_unsafe => blk: {
+                if (credential_mode != .stored) break :blk true;
                 state.model_requests_blocked = true;
+                break :blk false;
             },
-            .malformed_settings,
-            .settings_too_large,
-            .invalid_model_id,
-            => return error.InvalidProfileConfiguration,
-            else => {},
+            .malformed_settings, .settings_too_large, .private_state_permissions_unsupported, .invalid_model_id => true,
+            .private_state_permissions_tightened, .ignored_project_user_only_setting, .legacy_workspace_preferences, .manual_backup_available, .retired_skill_match_fuzzy, .invalid_context_limits, .invalid_tool_placement, .older_tool_placement_words, .invalid_shortcuts, .invalid_intercom, .invalid_additional_directories, .invalid_skill_symlink_authorities, .invalid_env_allow, .invalid_ultrafast_mode_override, .invalid_provider_order_override, .invalid_provider_strict_override, .invalid_review_model_override, .invalid_permission_mode_override, .invalid_max_agent_steps_override, .invalid_auto_compact_percent_override, .reserved_provider_id, .unsupported_proxy, .refused_gateway_base_url, .removed_review_model => false,
+        };
+        if (refuse) {
+            config_runtime.setProfileRefusal(diagnostic.cause);
+            return error.InvalidProfileConfiguration;
         }
-    };
+    }
 
     state.workspace_access = try workspace_access.WorkspaceAccess.init(
         alloc,
@@ -870,7 +879,9 @@ fn loadStartupStateWithKeychainRead(
     try skill_runtime.setConfiguredSymlinkAuthorities(settings.skill_symlink_authorities orelse &.{});
     // The agent's commands start from every surface, so the allowed names are
     // installed process-wide in the same way.
-    try env_secrets.setAllowed(settings.env_allow orelse &.{});
+    if (comptime experiment_build.included) {
+        try env_secrets.setAllowed(settings.env_allow orelse &.{});
+    }
 
     // A launch --provider override must bind configured provider names against
     // the registry just like the settings and FX_PROVIDER paths do.
@@ -931,6 +942,10 @@ fn loadStartupStateWithKeychainRead(
         }
     }
     try resolveSettings(alloc, &state, &detailed);
+    if (config_runtime.isRemovedReviewerModel(settings.review_model orelse "") and !state.model_requests_blocked) {
+        state.config_diagnostics = try alloc.realloc(state.config_diagnostics, state.config_diagnostics.len + 1);
+        state.config_diagnostics[state.config_diagnostics.len - 1] = .{ .layer = .user, .cause = .removed_review_model };
+    }
     state.settings_models = detailed.settings.models;
     detailed.settings.models = .{};
     state.default_model = default_model;
@@ -990,7 +1005,8 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     state.theme = if (settings.theme) |value| try alloc.dupe(u8, value) else null;
     state.theme_setting_source = detailed.sources.theme;
     state.effort = settings.effort orelse .auto;
-    state.review_model = try alloc.dupe(u8, settings.review_model orelse "");
+    const review_model = settings.review_model orelse "";
+    state.review_model = try alloc.dupe(u8, if (config_runtime.isRemovedReviewerModel(review_model)) "" else review_model);
     state.first_call_tool_choice = settings.first_call_tool_choice orelse .auto;
     state.provider_strict = settings.provider_strict orelse false;
     if (settings.provider_order) |order| {
@@ -1026,16 +1042,26 @@ pub fn resolveSettings(alloc: Allocator, state: *StartupState, detailed: *const 
     const sound_on_override: ?bool = if (sound_override) |level| level != .off else null;
     const max_override: ?bool = if (sound_override) |level| level == .max else null;
     state.notification_turn_end = sound_on_override orelse settings.notification_turn_end orelse notification_sound.default_enabled;
-    state.workspace_capture = settings.experimental_workspace_capture orelse false;
-    state.sandbox_execution = settings.experimental_sandbox_execution orelse false;
-    state.monitor = settings.experimental_monitor orelse false;
-    state.intercom = settings.experimental_intercom orelse false;
-    state.respond_style_short = settings.experimental_respond_style_short orelse false;
-    state.sandbox_team = try alloc.dupe(u8, settings.sandbox_team orelse "");
-    state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
+    if (comptime experiment_build.included) {
+        state.workspace_capture = settings.experimental_workspace_capture orelse false;
+        state.sandbox_execution = settings.experimental_sandbox_execution orelse false;
+        state.monitor = settings.experimental_monitor orelse false;
+        state.intercom = settings.experimental_intercom orelse false;
+        state.respond_style_short = settings.experimental_respond_style_short orelse false;
+        state.sandbox_team = try alloc.dupe(u8, settings.sandbox_team orelse "");
+        state.sandbox_project = try alloc.dupe(u8, settings.sandbox_project orelse "");
+    } else {
+        state.workspace_capture = false;
+        state.sandbox_execution = false;
+        state.monitor = false;
+        state.intercom = false;
+        state.respond_style_short = false;
+        state.sandbox_team = &.{};
+        state.sandbox_project = &.{};
+    }
     state.notification_attention_required = sound_on_override orelse settings.notification_attention_required orelse notification_sound.default_enabled;
     state.notification_max = max_override orelse settings.notification_max orelse false;
-    state.experimental_hooks = settings.experimental_hooks orelse false;
+    state.experimental_hooks = if (comptime experiment_build.included) (settings.experimental_hooks orelse false) else false;
 }
 
 const StartupFastMode = struct {
@@ -1150,7 +1176,7 @@ test "loadStartupState starts Codex from FX_PROVIDER and FX_MODEL without a save
     });
     defer env.deinit();
 
-    var state = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default/model", 25);
+    var state = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, workspace_root), "default/model", 25, .local, null, null, null, null);
     defer state.deinit(std.testing.allocator);
     try std.testing.expectEqual(model_provider.ProviderId.codex, state.provider);
     try std.testing.expectEqualStrings("gpt-env", state.selected_model);
@@ -1166,7 +1192,7 @@ test "loadStartupState starts Codex from FX_PROVIDER and FX_MODEL without a save
     defer blank_env.deinit();
     try std.testing.expectError(
         error.CodexModelNotSelected,
-        loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default/model", 25),
+        loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, workspace_root), "default/model", 25, .local, null, null, null, null),
     );
 }
 
@@ -1404,14 +1430,14 @@ test "ultrafast startup separates profile preferences from process overrides" {
         .{ .key = "FX_ULTRAFAST", .value = "1" },
     });
     defer env.deinit();
-    var profile_off_env_on = try loadStartupStateForWorkspace(alloc, profile_off_root, "default/model", 25);
+    var profile_off_env_on = try loadStartupStateFromOwnedWorkspace(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, profile_off_root), "default/model", 25, .local, null, null, null, null);
     defer profile_off_env_on.deinit(alloc);
     try std.testing.expect(!profile_off_env_on.configured_ultrafast_mode);
     try std.testing.expect(profile_off_env_on.ultrafast_mode);
     try std.testing.expectEqual(@as(?bool, true), profile_off_env_on.ultrafast_process_override);
 
     try env.map.put("FX_ULTRAFAST", "0");
-    var profile_on_env_off = try loadStartupStateForWorkspace(alloc, profile_on_root, "default/model", 25);
+    var profile_on_env_off = try loadStartupStateFromOwnedWorkspace(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, profile_on_root), "default/model", 25, .local, null, null, null, null);
     defer profile_on_env_off.deinit(alloc);
     try std.testing.expect(profile_on_env_off.configured_ultrafast_mode);
     try std.testing.expect(!profile_on_env_off.ultrafast_mode);
@@ -1420,7 +1446,7 @@ test "ultrafast startup separates profile preferences from process overrides" {
     try env.map.put("FX_ULTRAFAST", "paid");
     try std.testing.expectError(
         error.InvalidUltrafastOverride,
-        loadStartupStateForWorkspace(alloc, profile_on_root, "default/model", 25),
+        loadStartupStateFromOwnedWorkspace(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, profile_on_root), "default/model", 25, .local, null, null, null, null),
     );
 }
 
@@ -1456,14 +1482,14 @@ test "startup refuses an FX_PROVIDER_ORDER, FX_PROVIDER_STRICT, FX_REVIEW_MODEL,
     };
     for (cases) |case| {
         try env.map.put(case.key, case.value);
-        try std.testing.expectError(case.err, loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25));
+        try std.testing.expectError(case.err, loadStartupStateFromOwnedWorkspace(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, null, null, null));
         _ = env.map.swapRemove(case.key);
     }
 
     // The values each accepts still apply.
     try env.map.put("FX_PROVIDER_ORDER", "azure,anthropic");
     try env.map.put("FX_PROVIDER_STRICT", "yes");
-    var state = try loadStartupStateForWorkspace(alloc, workspace_root, "default/model", 25);
+    var state = try loadStartupStateFromOwnedWorkspace(alloc, oauth_transport.unavailable_provider, host.unavailable_secret_store, try alloc.dupe(u8, workspace_root), "default/model", 25, .local, null, null, null, null);
     defer state.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 2), state.provider_order.len);
     try std.testing.expect(state.provider_strict);
@@ -1591,38 +1617,38 @@ test "loadStartupState defaults fast mode off and requires bound explicit prefer
     var env = try TestEnv.install(std.testing.allocator, &.{.{ .key = "HOME", .value = home_root }});
     defer env.deinit();
 
-    var absent = try loadStartupStateForWorkspace(std.testing.allocator, absent_root, "zai/glm-5.2", 25);
+    var absent = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, absent_root), "zai/glm-5.2", 25, .local, null, null, null, null);
     defer absent.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("zai/glm-5.2", absent.selected_model);
     try std.testing.expectEqualStrings("zai/glm-5.2", absent.configured_model);
     try std.testing.expect(!absent.fast_mode);
     try std.testing.expect(!absent.fast_mode_model_bound);
 
-    var configured = try loadStartupStateForWorkspace(std.testing.allocator, configured_root, "zai/glm-5.2", 25);
+    var configured = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, configured_root), "zai/glm-5.2", 25, .local, null, null, null, null);
     defer configured.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("openai/gpt-5", configured.selected_model);
     try std.testing.expectEqualStrings("openai/gpt-5", configured.configured_model);
     try std.testing.expect(!configured.fast_mode);
     try std.testing.expect(!configured.fast_mode_model_bound);
 
-    var disabled = try loadStartupStateForWorkspace(std.testing.allocator, disabled_root, "zai/glm-5.2", 25);
+    var disabled = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, disabled_root), "zai/glm-5.2", 25, .local, null, null, null, null);
     defer disabled.deinit(std.testing.allocator);
     try std.testing.expect(!disabled.fast_mode);
     try std.testing.expect(!disabled.fast_mode_model_bound);
 
-    var legacy_fast = try loadStartupStateForWorkspace(std.testing.allocator, legacy_fast_root, "zai/glm-5.2", 25);
+    var legacy_fast = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, legacy_fast_root), "zai/glm-5.2", 25, .local, null, null, null, null);
     defer legacy_fast.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("zai/glm-5.3", legacy_fast.selected_model);
     try std.testing.expect(legacy_fast.fast_mode);
     try std.testing.expect(!legacy_fast.fast_mode_model_bound);
 
-    var bound_fast = try loadStartupStateForWorkspace(std.testing.allocator, bound_fast_root, "zai/glm-5.2", 25);
+    var bound_fast = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, bound_fast_root), "zai/glm-5.2", 25, .local, null, null, null, null);
     defer bound_fast.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings("provider/fast-toggle", bound_fast.selected_model);
     try std.testing.expect(bound_fast.fast_mode);
     try std.testing.expect(bound_fast.fast_mode_model_bound);
 
-    var codex = try loadStartupStateForWorkspace(std.testing.allocator, codex_root, "zai/glm-5.2", 25);
+    var codex = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, codex_root), "zai/glm-5.2", 25, .local, null, null, null, null);
     defer codex.deinit(std.testing.allocator);
     try std.testing.expectEqual(model_provider.ProviderId.codex, codex.provider);
     try std.testing.expectEqualStrings("gpt-5.4-mini", codex.selected_model);
@@ -1644,12 +1670,12 @@ test "loadStartupState resolves slash menu categories default and explicit false
     var env = try TestEnv.install(std.testing.allocator, &.{.{ .key = "HOME", .value = home_root }});
     defer env.deinit();
 
-    var initial = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
+    var initial = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, workspace_root), "default-model", 25, .local, null, null, null, null);
     defer initial.deinit(std.testing.allocator);
     try std.testing.expect(initial.slash_menu_categories);
 
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"slash_menu_categories\":false}\n");
-    var hidden = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
+    var hidden = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, workspace_root), "default-model", 25, .local, null, null, null, null);
     defer hidden.deinit(std.testing.allocator);
     try std.testing.expect(!hidden.slash_menu_categories);
 }
@@ -1669,17 +1695,17 @@ test "loadStartupState resolves experimental.respond_style_short off by default 
     var env = try TestEnv.install(std.testing.allocator, &.{.{ .key = "HOME", .value = home_root }});
     defer env.deinit();
 
-    var initial = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
+    var initial = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, workspace_root), "default-model", 25, .local, null, null, null, null);
     defer initial.deinit(std.testing.allocator);
     try std.testing.expect(!initial.respond_style_short);
 
     try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{\"experimental\":{\"respond_style_short\":true}}\n");
-    var project = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
+    var project = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, workspace_root), "default-model", 25, .local, null, null, null, null);
     defer project.deinit(std.testing.allocator);
     try std.testing.expect(!project.respond_style_short);
 
     try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"experimental\":{\"respond_style_short\":true}}\n");
-    var on = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
+    var on = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, workspace_root), "default-model", 25, .local, null, null, null, null);
     defer on.deinit(std.testing.allocator);
     try std.testing.expect(on.respond_style_short);
 }
@@ -1704,15 +1730,15 @@ test "loadStartupState resolves max_agent_steps default zero and positive values
     const positive_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "positive");
     defer std.testing.allocator.free(positive_root);
 
-    var absent = try loadStartupStateForWorkspace(std.testing.allocator, absent_root, "default-model", agent_steps.default_max_agent_steps);
+    var absent = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, absent_root), "default-model", agent_steps.default_max_agent_steps, .local, null, null, null, null);
     defer absent.deinit(std.testing.allocator);
     try std.testing.expectEqual(agent_steps.default_max_agent_steps, absent.agent_step_limit);
 
-    var zero = try loadStartupStateForWorkspace(std.testing.allocator, zero_root, "default-model", agent_steps.default_max_agent_steps);
+    var zero = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, zero_root), "default-model", agent_steps.default_max_agent_steps, .local, null, null, null, null);
     defer zero.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 0), zero.agent_step_limit);
 
-    var positive = try loadStartupStateForWorkspace(std.testing.allocator, positive_root, "default-model", agent_steps.default_max_agent_steps);
+    var positive = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, positive_root), "default-model", agent_steps.default_max_agent_steps, .local, null, null, null, null);
     defer positive.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 50), positive.agent_step_limit);
 }
@@ -1733,11 +1759,11 @@ test "loadStartupState resolves max_tool_result_bytes default and explicit value
     const explicit_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "explicit");
     defer std.testing.allocator.free(explicit_root);
 
-    var absent = try loadStartupStateForWorkspace(std.testing.allocator, absent_root, "default-model", 25);
+    var absent = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, absent_root), "default-model", 25, .local, null, null, null, null);
     defer absent.deinit(std.testing.allocator);
     try std.testing.expectEqual(tool_result_limits.default_max_tool_result_bytes, absent.max_tool_result_bytes);
 
-    var explicit = try loadStartupStateForWorkspace(std.testing.allocator, explicit_root, "default-model", 25);
+    var explicit = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, explicit_root), "default-model", 25, .local, null, null, null, null);
     defer explicit.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 131072), explicit.max_tool_result_bytes);
 }
@@ -1755,7 +1781,7 @@ test "loadStartupState falls back to auto for invalid first_call_tool_choice" {
     const workspace_root = try io_mod.dirRealpathAlloc(std.testing.allocator, tmp.dir, "workspace");
     defer std.testing.allocator.free(workspace_root);
 
-    var state = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
+    var state = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, workspace_root), "default-model", 25, .local, null, null, null, null);
     defer state.deinit(std.testing.allocator);
 
     try std.testing.expectEqual(types.ToolChoice.auto, state.first_call_tool_choice);
@@ -1777,7 +1803,7 @@ test "loadStartupState diagnoses the retired fuzzy skill setting" {
     var env = try TestEnv.install(std.testing.allocator, &.{.{ .key = "HOME", .value = home_root }});
     defer env.deinit();
 
-    var state = try loadStartupStateForWorkspace(std.testing.allocator, workspace_root, "default-model", 25);
+    var state = try loadStartupStateFromOwnedWorkspace(std.testing.allocator, oauth_transport.unavailable_provider, host.unavailable_secret_store, try std.testing.allocator.dupe(u8, workspace_root), "default-model", 25, .local, null, null, null, null);
     defer state.deinit(std.testing.allocator);
     try std.testing.expectEqual(@as(usize, 1), state.config_diagnostics.len);
     try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.retired_skill_match_fuzzy, state.config_diagnostics[0].cause);
@@ -2123,4 +2149,122 @@ test "takeCredential leaves no startup read to take" {
     var credential = state.takeCredential().?;
     defer credential.deinit(alloc);
     try std.testing.expect(state.takeCredentialRead(.gateway, .fx_login, .refresh_if_needed) == null);
+}
+
+test "host-managed startup enforces profile refusal and preserves rules on skipped fields" {
+    const alloc = std.testing.allocator;
+    defer config_runtime.setProfileRefusal(null);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+
+    var env = try TestEnv.install(alloc, &.{.{ .key = "HOME", .value = home_root }});
+    defer env.deinit();
+
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{broken");
+    try std.testing.expectError(
+        error.InvalidProfileConfiguration,
+        loadStartupStateWithKeychainRead(
+            alloc,
+            oauth_transport.unavailable_provider,
+            host.unavailable_secret_store,
+            try alloc.dupe(u8, workspace_root),
+            "default-model",
+            12,
+            .host_managed,
+            home_root,
+            null,
+            null,
+            null,
+            .deferred,
+            &.{},
+        ),
+    );
+    const msg = (try config_runtime.configuredProviderMessage(alloc, error.InvalidProfileConfiguration)).?;
+    defer alloc.free(msg);
+    try std.testing.expectEqualStrings("~/.fx/settings.json is ignored: fx can't read it as settings", msg);
+
+    // Entry resets any stale refusal; skipped field leaves permission rules intact.
+    config_runtime.setProfileRefusal(.settings_too_large);
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"permission\":{\"edit\":\"deny\"},\"tool_placement\":123}");
+    var ok = try loadStartupStateWithKeychainRead(
+        alloc,
+        oauth_transport.unavailable_provider,
+        host.unavailable_secret_store,
+        try alloc.dupe(u8, workspace_root),
+        "default-model",
+        12,
+        .host_managed,
+        home_root,
+        null,
+        null,
+        null,
+        .deferred,
+        &.{},
+    );
+    defer ok.deinit(alloc);
+    try std.testing.expect((try config_runtime.configuredProviderMessage(alloc, error.InvalidProfileConfiguration)) == null);
+    try std.testing.expectEqual(@as(usize, 1), ok.config_diagnostics.len);
+    try std.testing.expectEqual(config_runtime.ConfigDiagnosticCause.invalid_tool_placement, ok.config_diagnostics[0].cause);
+    try std.testing.expectEqual(@as(usize, 1), ok.permission_rules.rules.len);
+    try std.testing.expectEqual(types.PermissionAction.deny, ok.permission_rules.rules[0].action);
+}
+
+test "removed reviewer model falls back, notifies once, and suppresses when blocked" {
+    const a = std.testing.allocator;
+    const notice = "Jev is no longer available. fx uses its default safety check now.";
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", "{\"review_model\":\"typesafeai/jev\"}\n");
+    const home = try io_mod.dirRealpathAlloc(a, tmp.dir, "home");
+    defer a.free(home);
+    var env = try TestEnv.install(a, &.{.{ .key = "HOME", .value = home }});
+    defer env.deinit();
+    for ([_]struct { ?[]const u8, []const u8, usize }{
+        .{ null, "", 1 }, .{ "typesafe-ai/jev", "", 1 }, .{ "openai/custom", "openai/custom", 0 },
+    }) |c| {
+        if (c[0]) |v| try env.map.put("FX_REVIEW_MODEL", v);
+        var s = try loadStartupStateFromOwnedWorkspace(a, oauth_transport.unavailable_provider, host.unavailable_secret_store, try a.dupe(u8, home), "default-model", 12, .local, null, null, null, null);
+        defer s.deinit(a);
+        try std.testing.expectEqualStrings(c[1], s.review_model);
+        try std.testing.expectEqual(c[2], s.config_diagnostics.len);
+        if (c[2] == 1) try std.testing.expectEqualStrings(notice, s.config_diagnostics[0].note().?);
+    }
+    try tmp.dir.deleteFile(io_mod.getIo(), "home/.fx/settings.json");
+    try tmp.dir.symLink(io_mod.getIo(), "../../target.json", "home/.fx/settings.json", .{});
+    try env.map.put("FX_REVIEW_MODEL", "typesafeai/jev");
+    var b = try loadCatalogStartupStateWithAuthMode(a, host.unavailable_secret_store, "m", 12, .local, null, null);
+    defer b.deinit(a);
+    try std.testing.expect(b.model_requests_blocked);
+    for (b.config_diagnostics) |d| try std.testing.expect(d.note() == null);
+}
+
+test "removed reviewer model resolution handles random inputs" {
+    const a = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x2026_1228);
+    const rand = prng.random();
+    const prefixes = [_][]const u8{ "typesafeai/", "typesafe-ai/", "openai/", "typesafeai" };
+    var buf: [48]u8 = undefined;
+    for (0..256) |i| {
+        const p = prefixes[i % prefixes.len];
+        const lead = rand.uintLessThan(usize, 3);
+        const slen = rand.uintLessThan(usize, 12);
+        const tail = rand.uintLessThan(usize, 3);
+        for (0..lead) |k| buf[k] = " \t\r\n"[rand.uintLessThan(usize, 4)];
+        for (p, 0..) |ch, k| buf[lead + k] = if (rand.boolean()) std.ascii.toUpper(ch) else ch;
+        for (0..slen) |k| buf[lead + p.len + k] = 'a' + rand.uintLessThan(u8, 26);
+        for (0..tail) |k| buf[lead + p.len + slen + k] = " \t\r\n"[rand.uintLessThan(usize, 4)];
+        var state: StartupState = .{ .agent_step_limit = 1 };
+        defer state.deinit(a);
+        const in = buf[0 .. lead + p.len + slen + tail];
+        try resolveSettings(a, &state, &.{ .settings = .{ .review_model = in } });
+        try std.testing.expectEqualStrings(if (i % prefixes.len < 2) "" else in, state.review_model);
+    }
 }

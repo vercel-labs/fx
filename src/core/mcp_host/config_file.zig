@@ -71,7 +71,7 @@ pub const Removed = struct {
 };
 
 /// The file without `name`, or null when `name` isn't in it.
-pub fn remove(alloc: Allocator, file: File, text: []const u8, name: []const u8) Error!?Removed {
+fn remove(alloc: Allocator, file: File, text: []const u8, name: []const u8) Error!?Removed {
     try requireShallow(text);
     var arena: std.heap.ArenaAllocator = .init(alloc);
     defer arena.deinit();
@@ -202,14 +202,14 @@ pub fn read(alloc: Allocator, path: []const u8) !?[]u8 {
 const profile_lock_deadline_ms: u64 = 2_000;
 
 /// The lock every MCP config write holds, in the profile directory.
-pub fn lockProfile(profile_path: []const u8) !io_mod.TimedAdvisoryLock {
+fn lockProfile(profile_path: []const u8) !io_mod.TimedAdvisoryLock {
     var dir = try profileDir(profile_path);
     defer dir.close();
     return io_mod.acquireTimedAdvisoryLock(&dir, "mcp.lock", profile_lock_deadline_ms);
 }
 
 /// Replaces the profile file durably, readable only by its owner.
-pub fn replaceProfile(alloc: Allocator, profile_path: []const u8, text: []const u8) !void {
+fn replaceProfile(alloc: Allocator, profile_path: []const u8, text: []const u8) !void {
     var dir = try profileDir(profile_path);
     defer dir.close();
     try io_mod.durableReplaceVerified(alloc, &dir, std.Io.Dir.path.basename(profile_path), text);
@@ -560,7 +560,6 @@ test "read takes a file of exactly max_read_bytes and refuses one byte more" {
 }
 
 test "the profile is replaced durably: a held descriptor keeps the old file, the new one is private, and nothing else is left" {
-    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const io = io_mod.getIo();
     var tmp = testing.tmpDir(.{});
@@ -615,7 +614,6 @@ test "the profile is replaced durably: a held descriptor keeps the old file, the
 }
 
 test "a symlinked profile is refused, and the file it points to is left as it was" {
-    if (@import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     const alloc = testing.allocator;
     const io = io_mod.getIo();
     var tmp = testing.tmpDir(.{});

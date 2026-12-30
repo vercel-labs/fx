@@ -19,7 +19,7 @@ import { basename, join } from "node:path";
 // never gets there or never ends reaches them, not a runner that stalls fx for
 // a few seconds. With the longest hold a caller asks for, 1.5 s, they add up
 // to 24.5 s, inside the callers' 30 s test timeouts, so a real hang fails in
-// the caller's check with fx killed and its waits printed (FXC-3856).
+// the caller's check with fx killed and its waits printed.
 const NEEDLE_BOUND_MS = 8_000;
 const EXIT_BOUND_MS = 15_000;
 

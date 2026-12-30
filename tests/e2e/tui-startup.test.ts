@@ -1,10 +1,12 @@
-import { afterEach, describe, expect, test } from "bun:test";
+import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
+  closeSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  openSync,
   readFileSync,
   realpathSync,
   rmSync,
@@ -17,11 +19,15 @@ import {
   createIsolatedTestHome,
   FX_BIN,
   HAS_API_KEY,
+  makeSkillFixtureRoot,
   runFx,
 } from "../evals/eval-helpers";
 import {
+  expectedBuild,
+  HELP_COMMAND_COUNT,
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
   fakeShellRun,
   hasEmptyComposer,
   startDynamicFakeGateway,
@@ -34,6 +40,7 @@ import { endPending, untilStopped } from "./fixtures/held-replies";
 import { waitForCondition } from "./fixtures/shared-helpers";
 import { catalogMenuItemCount } from "./tui-render-assertions";
 import { execFxSync } from "./fx-spawn";
+import { PtySession } from "./pty-session";
 import { readWholeStdoutFrames, stdoutFrames } from "./render-lab/tape";
 
 const SKIP = !tmuxAvailable() || !HAS_API_KEY;
@@ -80,7 +87,7 @@ describe.skipIf(SKIP)("tui: startup and exit", () => {
       session = await TmuxSession.create();
       await session.waitForComposer(10_000);
       await session.sendText("/help");
-      const pane = await session.waitForText("Commands 45", 5_000);
+      const pane = await session.waitForText(`Commands ${HELP_COMMAND_COUNT}`, 5_000);
       expect(pane).toContain("[All]");
       expect(pane).toContain("tab category");
       expect(pane).toContain("enter open");
@@ -292,8 +299,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
 
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -352,8 +358,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "session.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -412,8 +417,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("FIXTURE_REPLY_OK"));
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -647,8 +651,7 @@ describe.skipIf(SKIP_TMUX)("tui: fresh-session commands", () => {
       const tapePath = join(root, "resize.fxtape");
       mkdirSync(home, { recursive: true });
       writeFileSync(stderrPath, "");
-      const version = execFxSync(["--version"], { encoding: "utf8" }).trim();
-      const banner = `𝒇x v${version} · Run /help for commands`;
+      const banner = `𝒇x v${expectedBuild().banner} · Run /help for commands`;
 
       try {
         session = await TmuxSession.create({
@@ -1483,9 +1486,9 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
   test(
     "a /theme switch out of a pinned theme draws the variant for the terminal's mode, as a start in that theme does",
     async () => {
-      // From FXC-3652: a launch with the theme pinned never learns the
-      // terminal's mode, so in a light terminal `/theme geist` drew geist's
-      // dark variant. tmux answers OSC 11 only with a pane background, and
+      // A launch with the theme pinned never learns the terminal's mode, so
+      // in a light terminal `/theme geist` could draw geist's dark
+      // variant. tmux answers OSC 11 only with a pane background, and
       // then it sends its color-scheme report too, which fx followed before.
       let reply = "";
       const gateway = startDynamicFakeGateway(() => fakeGatewayFinalText(reply));
@@ -1549,14 +1552,14 @@ describe.skipIf(SKIP_TMUX)("tui: custom themes", () => {
           // report says light before any OSC 11 reply.
           { name: "off, dark terminal", start: "off", terminal: { colorFgBg: "15;0" }, heading: true },
           { name: "off, light pane", start: "off", terminal: { paneBackground: "#ffffff" }, heading: true },
-          // From #5298's gate: a dark terminal whose COLORFGBG still says
+          // A dark terminal whose COLORFGBG still says
           // light, as a tmux or ssh session started from a light terminal
           // keeps it. The terminal's own reply wins.
           { name: "off, dark pane, light COLORFGBG", start: "off", terminal: { colorFgBg: "0;15", paneBackground: "#000000" }, heading: true },
-          // From #5573's deep review: on a dark 256-color terminal, a switch
-          // out of fx's own dark theme drew inline code in the hint color
-          // (38;5;254) and the check mark in the warning color (38;5;214),
-          // because those builtin slots shared one escape.
+          // On a dark 256-color terminal, a switch out of fx's own dark theme
+          // must not draw inline code in the hint color (38;5;254) or the
+          // check mark in the warning color (38;5;214), as it would if those
+          // builtin slots shared one escape.
           { name: "dark, dark terminal", start: "dark", terminal: { colorFgBg: "15;0" }, heading: false, task: true },
         ]) {
           const task = "task" in scenario && scenario.task === true;
@@ -2087,7 +2090,7 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   test(
     "a new repository sends the launch prompt and starts profile MCP servers at once, and holds an unapproved project server",
     async () => {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-new-folder-prompt-")));
+      const root = makeSkillFixtureRoot();
       const home = realpathSync(createIsolatedTestHome());
       const repo = join(root, "repo");
       const stderrPath = join(root, "stderr.log");
@@ -2278,7 +2281,8 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   function trustSaved(settingsPath: string, repoKey: string): boolean {
     if (!existsSync(settingsPath)) return false;
     const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
-    return settings.workspaces?.[repoKey]?.enableAllProjectMcpServers === true;
+    const approved = settings.workspaces?.[repoKey]?.enabledMcpjsonServers;
+    return Array.isArray(approved) && approved.some((e: string) => /@[0-9a-f]{16}$/.test(e));
   }
 
   test(
@@ -2313,7 +2317,8 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
           15_000,
         );
         const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
-        expect(settings.workspaces[repoKey].enableAllProjectMcpServers).toBe(true);
+        expect(settings.workspaces[repoKey].enableAllProjectMcpServers).toBeUndefined();
+        expect(settings.workspaces[repoKey].enabledMcpjsonServers).toEqual([expect.stringMatching(/^project@[0-9a-f]{16}$/)]);
         await session.kill();
         session = null;
         rmSync(pidPath, { force: true });
@@ -2561,6 +2566,101 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   );
 
   test(
+    "/trust prints only server names without commands, args, or URLs",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-names-")));
+      try {
+        const cases = [
+          {
+            label: "two",
+            config: {
+              mcpServers: {
+                docs: {
+                  command: "/usr/bin/true",
+                  args: [
+                    "postgres://alice:tok_test_TRUST_PG@db/app",
+                    "--token",
+                    "tok_test_TRUST_T",
+                    "--secret=tok_test_TRUST_S",
+                    "-H",
+                    "Authorization: Bearer tok_test_TRUST_H",
+                  ],
+                },
+                db: { type: "http", url: "http://127.0.0.1:1/mcp?token=tok_test_TRUST_HTTP" },
+              },
+            },
+            want: "Trusted this folder. Approved its MCP servers: docs, db",
+            hidden: ["tok_test_TRUST", "postgres://", "--token", "Authorization", "127.0.0.1", "/usr/bin/true"],
+          },
+          {
+            label: "five",
+            config: {
+              mcpServers: Object.fromEntries(
+                [1, 2, 3, 4, 5].map((i) => [`s${i}`, { command: "/usr/bin/true", args: [`--token=tok_test_TRUST_${i}`] }]),
+              ),
+            },
+            want: "Trusted this folder. Approved its MCP servers: s1, s2, s3 and 2 more",
+            hidden: ["tok_test_TRUST", "/usr/bin/true", "s4"],
+          },
+        ] as const;
+
+        for (const tc of cases) {
+          const home = realpathSync(createIsolatedTestHome());
+          const repo = join(root, tc.label);
+          const stderrPath = join(root, `${tc.label}-stderr.log`);
+          const tracePath = join(home, "trust.log");
+          const settingsPath = join(home, ".fx", "settings.json");
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          mkdirSync(repo, { recursive: true });
+          execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+          writeFileSync(join(repo, ".mcp.json"), `${JSON.stringify(tc.config)}\n`);
+          writeFileSync(stderrPath, "");
+          const repoKey = realpathSync(repo);
+          try {
+            session = await TmuxSession.create({
+              cwd: repo,
+              env: {
+                HOME: home,
+                AI_GATEWAY_API_KEY: undefined,
+                VERCEL_OIDC_TOKEN: undefined,
+                FX_AUTO_UPGRADE: "0",
+                FX_DISABLE_KEYCHAIN: "1",
+                FX_TEST_SKIP_ONBOARDING: "1",
+                FX_TRACE_LOG: tracePath,
+                FX_TRACE_SCOPES: "mcp",
+              },
+              stderrPath,
+              width: 120,
+              height: 30,
+            });
+            await session.waitForComposer(15_000);
+            await session.waitForText(TRUST_LINE, 15_000);
+            await session.sendText("/trust");
+            const pane = await session.waitForPane(
+              (text) => text.includes(tc.want) && trustSaved(settingsPath, repoKey),
+              15_000,
+            );
+            const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+            for (const bad of tc.hidden) {
+              expect(pane, `case=${tc.label} trace=${tracePath}`).not.toContain(bad);
+            }
+            expect(trace, `case=${tc.label} trace=${tracePath}`).not.toContain("tok_test_TRUST");
+          } finally {
+            if (session) {
+              await session.kill();
+              session = null;
+            }
+            cleanupIsolatedTestHome(home);
+          }
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
     "Ctrl+C exits at startup",
     async () => {
       const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-ctrl-c-")));
@@ -2590,5 +2690,712 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
       }
     },
     TIMEOUT,
+  );
+});
+
+describe.skipIf(SKIP_TMUX)("tui: exit cleanup", () => {
+  test(
+    "/exit while a reply streams clears the Generating row and matches the resumed conversation text",
+    async () => {
+      const home = createIsolatedTestHome();
+      const encoder = new TextEncoder();
+      let closeStream: (() => void) | null = null;
+      const gateway = startDynamicFakeGateway(() => {
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const sendChunk = (delta: string) => {
+              const payload = JSON.stringify({
+                type: "text-delta",
+                id: "answer_1",
+                delta,
+              });
+              controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
+            };
+            sendChunk("streamed complete line 01\nstreamed complete line 02\n");
+            sendChunk("partial streamed line 99");
+            closeStream = () => {
+              try { controller.close(); } catch {}
+            };
+          },
+        });
+        return new Response(body, {
+          status: 200,
+          headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+        });
+      });
+
+      const sharedEnv = {
+        HOME: home,
+        FX_AUTO_UPGRADE: "0",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TEST_SKIP_ONBOARDING: "1",
+        AI_GATEWAY_API_KEY: "test-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "ask",
+      };
+
+      const extractConversationLines = (pane: string) =>
+        pane
+          .split("\n")
+          .map((line) => line.trim())
+          .filter((line) => !line.startsWith("» session resumed:") && (line.includes("streamed") || line.includes("stream please")));
+
+      try {
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)}; printf 'FX_EXITED\\n'; sleep 30`,
+          width: 90,
+          height: 26,
+          env: sharedEnv,
+        });
+        await session.waitForComposer(15_000);
+        await session.sendText("stream please");
+        await session.waitForText("partial streamed line 99", 10_000);
+        await session.sendText("/exit");
+        const finalPane = await session.waitForText("FX_EXITED", 10_000);
+        expect(finalPane).not.toContain("Generating");
+        expect(finalPane).toContain("Resume this session with:");
+        const resumeId = finalPane.match(/Resume this session with:\s*\n\s*fx --resume (\S+)/)?.[1];
+        expect(resumeId).toBeTruthy();
+        const exitConversation = extractConversationLines(finalPane);
+        expect(exitConversation).toEqual([
+          "┃ stream please",
+          "streamed complete line 01",
+          "streamed complete line 02",
+          "partial streamed line 99",
+        ]);
+        await session.kill();
+        session = null;
+
+        // Resume the saved session and verify the rendered conversation text matches exactly.
+        session = await TmuxSession.create({
+          cmd: `${shellQuote(FX_BIN)} --resume ${shellQuote(resumeId!)}`,
+          width: 90,
+          height: 26,
+          env: sharedEnv,
+        });
+        await session.waitForComposer(15_000);
+        const resumedPane = await session.waitForText("partial streamed line 99", 10_000);
+        expect(extractConversationLines(resumedPane)).toEqual(exitConversation);
+      } finally {
+        closeStream?.();
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "idle SIGTERM preserves conversation and shell lines, clears footer, and prints resume hint",
+    async () => {
+      const home = createIsolatedTestHome();
+      const gateway = startDynamicFakeGateway(() =>
+        fakeGatewayFinalText("completed reply stays on screen"),
+      );
+      try {
+        session = await TmuxSession.create({
+          cmd: `/bin/sh -c 'printf "SHELL-ABOVE-SIGNAL\\n"; exec "$1"' _ ${shellQuote(FX_BIN)}`,
+          width: 90,
+          height: 26,
+          remainOnExit: true,
+          stderrPath: join(home, "sigterm-stderr.log"),
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            AI_GATEWAY_API_KEY: "test-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_PERMISSION_MODE: "ask",
+          },
+        });
+        await session.waitForComposer(15_000);
+        await session.sendText("keep this turn");
+        await session.waitForReplyAndTurnEnd("completed reply stays on screen", 10_000);
+        process.kill(session.processPid(), "SIGTERM");
+        expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(143);
+        const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(finalPane).toContain("SHELL-ABOVE-SIGNAL");
+        expect(finalPane).toContain("keep this turn");
+        expect(finalPane).toContain("completed reply stays on screen");
+        expect(finalPane).toContain("Resume this session with:");
+        expect(finalPane).toMatch(/fx --resume \S+/);
+        expect(finalPane).not.toContain(`ask · ${FAKE_GATEWAY_MODEL}`);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "Ctrl+O SIGTERM leaves alternate screen, clears stale footer, and prints resume hint",
+    async () => {
+      const home = createIsolatedTestHome();
+      const gateway = startDynamicFakeGateway(() =>
+        fakeGatewayFinalText("reply before full transcript"),
+      );
+      try {
+        session = await TmuxSession.create({
+          width: 90,
+          height: 26,
+          remainOnExit: true,
+          stderrPath: join(home, "ctrlo-sigterm-stderr.log"),
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            AI_GATEWAY_API_KEY: "test-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_PERMISSION_MODE: "ask",
+          },
+        });
+        await session.waitForComposer(15_000);
+        await session.sendText("show full transcript");
+        await session.waitForReplyAndTurnEnd("reply before full transcript", 10_000);
+        await session.sendKeys("C-o");
+        await session.waitForText("esc close", 10_000);
+        process.kill(session.processPid(), "SIGTERM");
+        expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(143);
+        const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(finalPane).toContain("reply before full transcript");
+        expect(finalPane).toContain("Resume this session with:");
+        expect(finalPane).not.toContain(`ask · ${FAKE_GATEWAY_MODEL}`);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "full-screen file approval SIGTERM clears stale Working row and footer and prints resume hint",
+    async () => {
+      const home = createIsolatedTestHome();
+      const ws = mkdtempSync(join(tmpdir(), "fx-sig-edit-"));
+      writeFileSync(join(ws, "notes.txt"), "alpha\nbeta\ngamma\n");
+      const gateway = startDynamicFakeGateway(() =>
+        fakeGatewayToolCall("call_sig_edit_1", "edit_file", {
+          path: "notes.txt",
+          old_string: "beta",
+          new_string: "BETA",
+        }),
+      );
+      try {
+        session = await TmuxSession.create({
+          cwd: ws,
+          width: 90,
+          height: 26,
+          remainOnExit: true,
+          stderrPath: join(home, "fileappr-sigterm-stderr.log"),
+          env: {
+            HOME: home,
+            FX_AUTO_UPGRADE: "0",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_TEST_SKIP_ONBOARDING: "1",
+            AI_GATEWAY_API_KEY: "test-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_GATEWAY_BASE_URL: gateway.baseUrl,
+            FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_PERMISSION_MODE: "ask",
+          },
+        });
+        await session.waitForComposer(15_000);
+        await session.sendText("edit notes.txt");
+        await session.waitForText("Apply this change", 10_000);
+        process.kill(session.processPid(), "SIGTERM");
+        expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
+        expect(session.paneStatus().status).toBe(143);
+        const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+        expect(finalPane).toContain("edit notes.txt");
+        expect(finalPane).toContain("Resume this session with:");
+        expect(finalPane).not.toContain("Working");
+        expect(finalPane).not.toContain(`ask · ${FAKE_GATEWAY_MODEL}`);
+      } finally {
+        if (session) {
+          await session.kill();
+          session = null;
+        }
+        gateway.stop();
+        cleanupIsolatedTestHome(home);
+        rmSync(ws, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "SIGTERM right after resize during streaming or file approval clears stale Generating and Working rows",
+    async () => {
+      // 1. Streaming + resize 80x24 -> 54x12 + immediate SIGTERM.
+      {
+        const home = createIsolatedTestHome();
+        const encoder = new TextEncoder();
+        let closeStream: (() => void) | null = null;
+        const gateway = startDynamicFakeGateway(() => {
+          const body = new ReadableStream<Uint8Array>({
+            start(controller) {
+              const payload = JSON.stringify({
+                type: "text-delta",
+                id: "rz_stream_1",
+                delta: "resize stream line 01\nresize stream line 02\nresize stream line 03\n",
+              });
+              controller.enqueue(encoder.encode(`data: ${payload}\n\n`));
+              closeStream = () => {
+                try { controller.close(); } catch {}
+              };
+            },
+          });
+          return new Response(body, {
+            status: 200,
+            headers: { "content-type": "text/event-stream", "cache-control": "no-cache" },
+          });
+        });
+        try {
+          session = await TmuxSession.create({
+            width: 80,
+            height: 24,
+            remainOnExit: true,
+            stderrPath: join(home, "stream-rz-stderr.log"),
+            env: {
+              HOME: home,
+              FX_AUTO_UPGRADE: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_SKIP_ONBOARDING: "1",
+              AI_GATEWAY_API_KEY: "test-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_PERMISSION_MODE: "ask",
+            },
+          });
+          await session.waitForComposer(15_000);
+          await session.sendText("stream before resize");
+          await session.waitForText("resize stream line 03", 10_000);
+          await session.resizeWindow(54, 12, 0);
+          process.kill(session.processPid(), "SIGTERM");
+          expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
+          expect(session.paneStatus().status).toBe(143);
+          const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+          expect(finalPane).toContain("Resume this session with:");
+          expect(finalPane).not.toContain("Generating");
+          expect(finalPane).not.toContain(`ask · ${FAKE_GATEWAY_MODEL}`);
+        } finally {
+          closeStream?.();
+          if (session) {
+            await session.kill();
+            session = null;
+          }
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      // 2. Full-screen file approval + resize 80x24 -> 54x12 + SIGTERM after alt-screen resize.
+      {
+        const home = createIsolatedTestHome();
+        const ws = mkdtempSync(join(tmpdir(), "fx-sig-rz-edit-"));
+        writeFileSync(join(ws, "notes.txt"), "alpha\nbeta\ngamma\n");
+        const gateway = startDynamicFakeGateway(() =>
+          fakeGatewayToolCall("call_sig_rz_edit_1", "edit_file", {
+            path: "notes.txt",
+            old_string: "beta",
+            new_string: "BETA",
+          }),
+        );
+        try {
+          session = await TmuxSession.create({
+            cwd: ws,
+            width: 80,
+            height: 24,
+            remainOnExit: true,
+            stderrPath: join(home, "fileappr-rz-stderr.log"),
+            env: {
+              HOME: home,
+              FX_AUTO_UPGRADE: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_TEST_SKIP_ONBOARDING: "1",
+              AI_GATEWAY_API_KEY: "test-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_PERMISSION_MODE: "ask",
+            },
+          });
+          await session.waitForComposer(15_000);
+          await session.sendText("edit after resize");
+          await session.waitForText("Apply this change", 10_000);
+          await session.resizeWindow(54, 12, 300);
+          process.kill(session.processPid(), "SIGTERM");
+          expect(await waitForCondition(() => session!.paneStatus().dead, 10_000)).toBe(true);
+          expect(session.paneStatus().status).toBe(143);
+          const finalPane = (await session.captureFullScrollback()).replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "");
+          expect(finalPane).toContain("Resume this session with:");
+          expect(finalPane).not.toContain("Working");
+          expect(finalPane).not.toContain(`ask · ${FAKE_GATEWAY_MODEL}`);
+        } finally {
+          if (session) {
+            await session.kill();
+            session = null;
+          }
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+          rmSync(ws, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+});
+
+describe("tui: startup worker loop wakes", () => {
+  const MAX_WAKE_LATENCY_MS = 100;
+  const TRACE_WAIT_MS = 10_000;
+  const SETUP_TIMEOUT_MS = 120_000;
+  const CLEANUP_TIMEOUT_MS = 60_000;
+  const WAKE_TRACE_SCOPES = "auth,core,keychain,loop,workspace";
+  const FILES_PER_DIR = 5;
+  const TIER_DIRS = [400, 800, 1_600, 3_000] as const;
+  const TIER_MIN_FILES = [
+    ...TIER_DIRS.map((dirs) => dirs * FILES_PER_DIR),
+    TIER_DIRS.reduce((sum, dirs) => sum + dirs, 0) * FILES_PER_DIR,
+  ];
+  const CRASH_SIGNALS = new Set(["SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGSEGV", "SIGTRAP"]);
+
+  let poolRoot = "";
+  let emptyWorkspace = "";
+  let workspaces: string[] = [];
+  let warmHomes: string[] = [];
+  let modelsDelayMs = 0;
+  let gateway: ReturnType<typeof startDynamicFakeGateway> | null = null;
+  let runSeq = 0;
+
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+      mixed = (mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed;
+      return ((mixed ^ (mixed >>> 14)) >>> 0) / 4_294_967_296;
+    };
+  }
+
+  function readTraceText(tracePath: string): string {
+    return existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+  }
+
+  function traceTimestamps(trace: string, pattern: RegExp): number[] {
+    const out: number[] = [];
+    for (const line of trace.split("\n")) {
+      if (!pattern.test(line)) continue;
+      const match = /^(\d+)\s/.exec(line);
+      if (match) out.push(Number(match[1]));
+    }
+    return out;
+  }
+
+  function fileIndexDeltas(trace: string): Array<{ generation: number; deltaMs: number; count: number | null; fromCache: boolean }> {
+    const ready = new Map<number, number>();
+    const joined = new Map<number, number>();
+    const adopted = new Map<number, { count: number; fromCache: boolean }>();
+    for (const line of trace.split("\n")) {
+      const tsMatch = /^(\d+)\s/.exec(line);
+      if (!tsMatch) continue;
+      const ts = Number(tsMatch[1]);
+      const readyMatch = /file index generation ready generation=(\d+)/.exec(line);
+      if (readyMatch) ready.set(Number(readyMatch[1]), ts);
+      const joinedMatch = /file index generation joined generation=(\d+)/.exec(line);
+      if (joinedMatch) joined.set(Number(joinedMatch[1]), ts);
+      const adoptedMatch = /file index generation adopted generation=(\d+)\s+count=(\d+)\s+from_cache=(true|false)/.exec(line);
+      if (adoptedMatch) {
+        adopted.set(Number(adoptedMatch[1]), {
+          count: Number(adoptedMatch[2]),
+          fromCache: adoptedMatch[3] === "true",
+        });
+      }
+    }
+    return [...joined.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([generation, joinedAt]) => {
+        const readyAt = ready.get(generation);
+        if (readyAt === undefined) {
+          throw new Error(`missing ready timestamp for file index generation ${generation}\n${trace}`);
+        }
+        const entry = adopted.get(generation);
+        return {
+          generation,
+          deltaMs: joinedAt - readyAt,
+          count: entry?.count ?? null,
+          fromCache: entry?.fromCache ?? false,
+        };
+      });
+  }
+
+  async function launchAndWaitTrace(
+    cwd: string,
+    env: Record<string, string>,
+    ready: (trace: string) => boolean,
+    label: string,
+  ): Promise<{ tracePath: string; trace: string }> {
+    const dir = join(poolRoot, `run-${++runSeq}`);
+    const ptyDir = join(dir, "pty");
+    const tracePath = join(dir, "trace.log");
+    mkdirSync(ptyDir, { recursive: true });
+    let pty: PtySession | null = null;
+    try {
+      pty = await PtySession.launch({
+        bin: FX_BIN,
+        cwd,
+        dir: ptyDir,
+        env: { ...env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: WAKE_TRACE_SCOPES },
+      });
+      const matched = await waitForCondition(() => ready(readTraceText(tracePath)), TRACE_WAIT_MS, 5);
+      const trace = readTraceText(tracePath);
+      if (!matched) {
+        throw new Error(`${label}: expected trace event did not appear within ${TRACE_WAIT_MS} ms (${tracePath})\n${trace}`);
+      }
+      try {
+        process.kill(pty.pid, "SIGINT");
+      } catch {
+        // Process already exited before SIGINT.
+      }
+      const exited = await pty.waitForExit(2_000);
+      expect(exited, `${label}: fx did not exit after SIGINT (${tracePath})`).not.toBeNull();
+      if (exited?.signal !== null && exited?.signal !== undefined) {
+        expect(CRASH_SIGNALS.has(exited.signal), `${label}: crashed with ${exited.signal} (${tracePath})`).toBe(false);
+        expect(exited.signal).toBe("SIGINT");
+      } else {
+        expect(
+          exited?.code === 0 || exited?.code === 130,
+          `${label}: unexpected exit code ${exited?.code} (${tracePath})\n${trace}`,
+        ).toBe(true);
+      }
+      return { tracePath, trace };
+    } finally {
+      if (pty) await pty.dispose();
+    }
+  }
+
+  function fileIndexEnv(home: string): Record<string, string> {
+    return {
+      HOME: home,
+      PATH: "/usr/bin:/bin",
+      TERM: "xterm-256color",
+      NO_COLOR: "1",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      AI_GATEWAY_API_KEY: "test-key",
+      FX_GATEWAY_BASE_URL: gateway!.baseUrl,
+    };
+  }
+
+  function startupCredentialEnv(home: string): Record<string, string> {
+    return {
+      HOME: home,
+      USER: "fx-e2e-empty",
+      PATH: "/usr/bin:/bin",
+      TERM: "xterm-256color",
+      NO_COLOR: "1",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_GATEWAY_BASE_URL: gateway!.baseUrl,
+    };
+  }
+
+  function assertFileIndexAdopted(trace: string, minCount: number, label: string, tracePath: string): void {
+    const deltas = fileIndexDeltas(trace);
+    expect(deltas.length, `${label}: no joined file index generation (${tracePath})\n${trace}`).toBeGreaterThan(0);
+    expect(trace, `${label}: missing file index adoption (${tracePath})\n${trace}`).toContain(
+      "file index generation adopted",
+    );
+    for (const entry of deltas) {
+      expect(
+        entry.count,
+        `${label}: generation=${entry.generation} missing adopted count (${tracePath})\n${trace}`,
+      ).not.toBeNull();
+      expect(
+        entry.count!,
+        `${label}: generation=${entry.generation} adopted count ${entry.count} < ${minCount} (${tracePath})\n${trace}`,
+      ).toBeGreaterThanOrEqual(minCount);
+      expect(
+        entry.deltaMs,
+        `${label}: generation=${entry.generation} from_cache=${entry.fromCache} wake latency ${entry.deltaMs} ms >= ${MAX_WAKE_LATENCY_MS} ms (${tracePath})\n${trace}`,
+      ).toBeLessThan(MAX_WAKE_LATENCY_MS);
+    }
+  }
+
+  function assertStartupCredentialSettled(trace: string, label: string, tracePath: string): void {
+    expect(trace, `${label}: startup credential was not deferred (${tracePath})\n${trace}`).toContain(
+      "model_cache_warmup_deferred reason=startup_credential_pending",
+    );
+    const settled = traceTimestamps(trace, /\[auth\] startup credential settled\b/);
+    expect(settled.length, `${label}: missing settled event (${tracePath})\n${trace}`).toBeGreaterThan(0);
+    const settledAt = settled[0]!;
+    const keychainEnds = traceTimestamps(trace, /\[keychain\] load failed\b/).filter(
+      (ts) => ts <= settledAt,
+    );
+    expect(keychainEnds.length, `${label}: missing keychain completion before settlement (${tracePath})\n${trace}`).toBeGreaterThan(0);
+    const deltaMs = settledAt - keychainEnds.at(-1)!;
+    expect(
+      deltaMs,
+      `${label}: startup credential wake latency ${deltaMs} ms >= ${MAX_WAKE_LATENCY_MS} ms (${tracePath})\n${trace}`,
+    ).toBeLessThan(MAX_WAKE_LATENCY_MS);
+  }
+
+  function allExpectedGenerationsAdopted(trace: string): boolean {
+    if (!trace.includes("file index generation adopted generation=1")) return false;
+    if (/file index generation adopted generation=1\b.*from_cache=true/.test(trace)) {
+      return trace.includes("file index generation adopted generation=2");
+    }
+    return true;
+  }
+
+  beforeAll(() => {
+    poolRoot = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-wake-loop-")));
+    emptyWorkspace = join(poolRoot, "empty");
+    mkdirSync(emptyWorkspace, { recursive: true });
+    const allRoot = join(poolRoot, "all");
+    workspaces = [];
+    for (let t = 0; t < TIER_DIRS.length; t++) {
+      const tierDir = join(allRoot, `t${t}`);
+      for (let d = 0; d < TIER_DIRS[t]!; d++) {
+        const sub = join(tierDir, `d${d}`);
+        mkdirSync(sub, { recursive: true });
+        for (let f = 0; f < FILES_PER_DIR; f++) {
+          closeSync(openSync(join(sub, `f${f}.txt`), "w"));
+        }
+      }
+      workspaces.push(tierDir);
+    }
+    workspaces.push(allRoot);
+    warmHomes = workspaces.map((_, i) => {
+      const dir = join(poolRoot, `warm-home-${i}`);
+      mkdirSync(dir, { recursive: true });
+      return dir;
+    });
+    gateway = startDynamicFakeGateway(() => fakeGatewayFinalText("ok"), {
+      models: async () => {
+        if (modelsDelayMs > 0) await Bun.sleep(modelsDelayMs);
+        return [];
+      },
+    });
+  }, SETUP_TIMEOUT_MS);
+
+  afterAll(() => {
+    gateway?.stop();
+    gateway = null;
+    if (poolRoot) rmSync(poolRoot, { recursive: true, force: true });
+  }, CLEANUP_TIMEOUT_MS);
+
+  test(
+    "file index completion wakes the idle loop promptly with zero stdin",
+    async () => {
+      modelsDelayMs = 0;
+      const home = join(poolRoot, `cold-fi-${++runSeq}`);
+      mkdirSync(home, { recursive: true });
+      const { tracePath, trace } = await launchAndWaitTrace(
+        workspaces[3]!, // 15,000 files at 5 files/dir
+        fileIndexEnv(home),
+        (text) => text.includes("file index generation adopted"),
+        "file_index_single",
+      );
+      assertFileIndexAdopted(trace, TIER_MIN_FILES[3]!, "file_index_single", tracePath);
+    },
+    TIMEOUT,
+  );
+
+  test.skipIf(process.platform !== "darwin")(
+    "startup credential completion wakes the idle loop promptly on macOS",
+    async () => {
+      modelsDelayMs = 0;
+      const home = join(poolRoot, `cold-sc-${++runSeq}`);
+      mkdirSync(home, { recursive: true });
+      const { tracePath, trace } = await launchAndWaitTrace(
+        emptyWorkspace,
+        startupCredentialEnv(home),
+        (text) => text.includes("startup credential settled"),
+        "startup_credential_single",
+      );
+      assertStartupCredentialSettled(trace, "startup_credential_single", tracePath);
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "seeded startup worker trials avoid idle-poll stalls across 20 runs",
+    async () => {
+      const rand = mulberry32(0x5f3759df);
+      const delays = [0, 5, 15, 30] as const;
+
+      for (let trial = 0; trial < 20; trial++) {
+        const tier = Math.floor(rand() * workspaces.length);
+        const warm = rand() >= 0.5;
+        modelsDelayMs = delays[Math.floor(rand() * delays.length)]!;
+        const home = warm ? warmHomes[tier]! : join(poolRoot, `fuzz-fi-${trial}-${++runSeq}`);
+        if (!warm) mkdirSync(home, { recursive: true });
+        const label = `file_index_fuzz[${trial}] tier=${tier} warm=${warm} delay=${modelsDelayMs}`;
+        const { tracePath, trace } = await launchAndWaitTrace(
+          workspaces[tier]!,
+          fileIndexEnv(home),
+          allExpectedGenerationsAdopted,
+          label,
+        );
+        assertFileIndexAdopted(trace, TIER_MIN_FILES[tier]!, label, tracePath);
+      }
+
+      if (process.platform === "darwin") {
+        for (let trial = 0; trial < 20; trial++) {
+          modelsDelayMs = delays[Math.floor(rand() * delays.length)]!;
+          const home = join(poolRoot, `fuzz-sc-${trial}-${++runSeq}`);
+          mkdirSync(home, { recursive: true });
+          const label = `startup_credential_fuzz[${trial}] delay=${modelsDelayMs}`;
+          const { tracePath, trace } = await launchAndWaitTrace(
+            emptyWorkspace,
+            startupCredentialEnv(home),
+            (text) => text.includes("startup credential settled"),
+            label,
+          );
+          assertStartupCredentialSettled(trace, label, tracePath);
+        }
+      }
+    },
+    SETUP_TIMEOUT_MS,
   );
 });

@@ -6,8 +6,6 @@ const zstd_decompress = @import("zstd_decompress.zig");
 
 const Reader = std.Io.Reader;
 
-pub const zstd_block_size_max: usize = zstd_decompress.block_size_max;
-pub const zstd_default_window_len: usize = zstd_decompress.default_window_len;
 pub const zstd_decompress_buffer_bytes: usize = zstd_decompress.recommended_buffer_len;
 pub const ZstdError = zstd_decompress.Error;
 

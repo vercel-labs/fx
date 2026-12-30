@@ -16,7 +16,7 @@ pub const Limits = struct {
     max_bytes: usize,
 };
 
-pub const Fitted = struct {
+const Fitted = struct {
     /// Owned by the allocator passed to `fitPng`.
     jpeg: []u8,
     width: u32,

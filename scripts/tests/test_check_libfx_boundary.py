@@ -300,9 +300,8 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         self.assertIn("reached by src/wasm_core_main.zig -> src/acp/server.zig", stderr.getvalue())
 
     def test_an_import_path_with_a_nul_byte_fails_with_its_line(self) -> None:
-        # The #3949 deep review: the path went to the file system, which
-        # raises ValueError for it or, on newer Pythons, finds no such file,
-        # so the import was skipped and the check passed.
+        # The file system raises ValueError for such a path or, on newer
+        # Pythons, finds no such file, so the check must not skip the import.
         status, err = self.run_main({"src/acp/server.zig": 'const std = @import("std");\nconst x = @import("a\\x00b.zig");\n'})
         self.assertEqual(1, status)
         self.assertIn("src/acp/server.zig:2: an import path holds a NUL byte", err)
@@ -323,8 +322,8 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
         self.assertIn("src/acp/server.zig:2 imports loopdir/x.zig, which cannot be read", stderr.getvalue())
 
     def test_a_root_or_an_import_that_is_not_a_regular_file_fails_with_its_name(self) -> None:
-        # The deep review of #4260: a named pipe as an entry point hung the
-        # check, and one as an import, like a folder, was skipped.
+        # A named pipe as an entry point must not hang the check, and one as
+        # an import, like a folder, must not be skipped.
         cases = {
             "a named pipe as an entry point": ("src/wasm_core_main.zig", os.mkfifo, "libfx boundary check: src/wasm_core_main.zig: is not a regular file"),
             "a named pipe as an import": ("src/acp/server.zig", os.mkfifo, "libfx boundary check: src/wasm_core_main.zig:1 imports acp/server.zig, which is not a regular file"),
@@ -408,7 +407,7 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
                 root = pathlib.Path(tmp)
                 write_tree(root, {**ROOTS, **{f"{folder}placeholder.zig": "" for folder in check_libfx_boundary.BANNED if folder != gone}}, banned=False)
                 self.assertEqual([gone], check_libfx_boundary.missing_banned(root))
-                # The #5561 deep review: the script alone passed with the folder gone.
+                # The script alone fails with the folder gone, too.
                 stderr = io.StringIO()
                 with redirect_stderr(stderr):
                     status = check_libfx_boundary.main(["--repo", str(root)])
@@ -416,7 +415,6 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
                 self.assertIn(f"libfx boundary check: {gone} is named in the check but is not a folder in the tree", stderr.getvalue())
 
     def test_a_banned_path_that_is_not_a_folder_is_named(self) -> None:
-        # The #5671 deep review: only a folder that is gone was tested.
         first, *rest = check_libfx_boundary.BANNED
         for kind in ("a file", "a link to nothing", "a link loop"):
             with self.subTest(kind=kind), tempfile.TemporaryDirectory() as tmp:
@@ -450,8 +448,8 @@ class CheckLibfxBoundaryTests(unittest.TestCase):
             self.assertEqual(f"libfx boundary check: {names} are named in the check but are not folders in the tree\n", stderr.getvalue())
 
     def test_this_repository_holds_every_banned_folder(self) -> None:
-        # The #5542 deep review: a banned folder that moved left the check
-        # nothing to guard, and it passed. CI runs this test after the check.
+        # A banned folder that moves leaves the check nothing to guard, so it
+        # would pass. CI runs this test after the check.
         self.assertEqual([], check_libfx_boundary.missing_banned(REPO_ROOT))
 
 

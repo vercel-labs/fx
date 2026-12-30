@@ -5,10 +5,10 @@ const Allocator = std.mem.Allocator;
 const legacy_schema_version: u8 = 1;
 pub const schema_version: u8 = 2;
 pub const max_rules: usize = 1024;
-pub const max_identity_bytes: usize = 4096;
-pub const max_display_identity_bytes: usize = 4096;
+const max_identity_bytes: usize = 4096;
+const max_display_identity_bytes: usize = 4096;
 
-pub const RuleId = struct {
+const RuleId = struct {
     value: u64,
 };
 
@@ -54,7 +54,7 @@ pub const StateDecision = enum {
     unresolved,
 };
 
-pub const Rule = struct {
+const Rule = struct {
     id: RuleId,
     key: RuleKey,
     display_identity: []u8,
@@ -302,14 +302,14 @@ pub fn migrateV1ToV2(alloc: Allocator, state: State) !State {
     return migrated;
 }
 
-pub const SetEvent = struct {
+const SetEvent = struct {
     key: RuleKey,
     display_identity: []const u8,
     decision: Decision,
     expected_generation: ?u64,
 };
 
-pub const RevokeEvent = struct {
+const RevokeEvent = struct {
     id: RuleId,
     expected_generation: u64,
 };
@@ -358,7 +358,7 @@ pub const OwnedConfirmedRuleEvent = struct {
     }
 };
 
-pub const ApplyResult = union(enum) {
+const ApplyResult = union(enum) {
     applied: State,
     stale,
     full,
@@ -373,13 +373,6 @@ pub const ApplyResult = union(enum) {
             else => null,
         };
     }
-};
-
-pub const ApplyStatus = enum {
-    applied,
-    stale,
-    full,
-    invalid,
 };
 
 pub fn apply(

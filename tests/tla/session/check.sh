@@ -85,6 +85,16 @@
 # shows fifo reaches a compaction after a late copy. Pass `readback` to run
 # only these.
 #
+# GiveBack models a prompt fx gives back to the composer after the model
+# answered nothing: one log write drops the turn and keeps the prompt as an
+# unsent input, and the log withdraws it once the draft file names it.
+# giveback-design must pass. giveback-today is fx before the change, which
+# kept the turn as well, so a resend carried the prompt twice. Each
+# giveback-mutant-* plants one bug that its property must catch.
+# giveback-send-window lets a crash come between a send and the draft write
+# that follows it, which can bring the sent text back: a known gap that it
+# must show. Pass `giveback` to run only these.
+#
 # Run the real binary along the models and have TLC check every run:
 #   bun test ../drivers/session/
 #
@@ -100,6 +110,8 @@ if [ "$#" -gt 0 ]; then
     for arg in "$@"; do
         if [ "$arg" = "readback" ]; then
             expanded="$expanded readback-current-pre-cut readback-current-multi-hop readback-design-a readback-design-b readback-restated readback-mutant-a-no-pre-cut readback-mutant-a-log-number readback-mutant-a-no-pending readback-mutant-b-no-pre-cut readback-current-idle-compact readback-a-idle-compact readback-current-failed-request readback-design-a-replay readback-design-a-by-number readback-current-compact-in-dropped readback-mutant-a-pieces-only readback-mutant-a-number-only readback-witness-failed-request readback-witness-multi-hop-cut readback-witness-pre-cut readback-witness-copy-cut readback-witness-stale readback-witness-retry readback-design-a-rewrite readback-mutant-a-one-turn readback-design-a-summaries readback-design-a-summaries-rewrite readback-mutant-a-hold-unflushed readback-mutant-a-inner-sinks readback-late-fifo readback-late-compact-first readback-late-owner-gate readback-late-owner-gate-reload readback-witness-late-copy readback-simulate-ideal readback-simulate-nonideal"
+        elif [ "$arg" = "giveback" ]; then
+            expanded="$expanded giveback-design giveback-today giveback-send-window giveback-mutant-withdraw-early giveback-mutant-draft-unnamed giveback-mutant-draft-unnamed-clear giveback-mutant-two-writes"
         elif [ "$arg" = "accepted" ]; then
             expanded="$expanded accepted-current-survives accepted-design-a accepted-design-a2 accepted-design-b accepted-mutant-a-two-lines accepted-mutant-a-show-before-write accepted-mutant-b-no-dedupe accepted-mutant-a-withdraw-after-drop accepted-mutant-a2-marker-later accepted-mutant-a2-withdraw-before-composer accepted-current-failed-write accepted-mutant-a2-cut-back-full-only accepted-simulate-ideal accepted-simulate-nonideal"
         else
@@ -193,6 +205,13 @@ AcceptedInput accepted-current-failed-write DeliveredNeverRestored
 AcceptedInput accepted-mutant-a2-cut-back-full-only DeliveredNeverRestored
 AcceptedInput accepted-simulate-ideal simulate $sim_accepted
 AcceptedInput accepted-simulate-nonideal simulate $sim_accepted
+GiveBack giveback-design -
+GiveBack giveback-today NoDoubleInstruction
+GiveBack giveback-send-window NoDoubleInstruction
+GiveBack giveback-mutant-withdraw-early NoLoss
+GiveBack giveback-mutant-draft-unnamed OnceAfterReopen
+GiveBack giveback-mutant-draft-unnamed-clear NotResurrected
+GiveBack giveback-mutant-two-writes NoLoss
 HistoryReadBack readback-current-pre-cut LiveIsReload
 HistoryReadBack readback-current-multi-hop LiveIsReload
 HistoryReadBack readback-design-a -

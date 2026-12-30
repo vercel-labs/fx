@@ -19,18 +19,18 @@
 \*
 \* Constants choose the code:
 \*   StaleCopy  observeDirtyResize decides with a copy of "a reset is queued"
-\*              taken before the recovery from invalid dimensions settles
-\*              (#4694, the review's B1). Without it, the read that recovers
+\*              taken before the recovery from invalid dimensions settles.
+\*              Without it, the read that recovers
 \*              ends once the recovery settled the resize.
 \*   TwoFlags   branches read the owed-reflow flag to mean "a reset is
-\*              queued", as after #4665.
+\*              queued".
 \*   NoRebase   a settle while a reset is queued requests a second reset
-\*              instead of moving the queued one (before #4694).
+\*              instead of moving the queued one.
 \*   CutDrop    where fx drops the kept paint besides a requested reset:
-\*              "never" (#4694, the review's B2), "observe" (when fx reads a
+\*              "never", "observe" (when fx reads a
 \*              size other than the one the paint was cut at, or an
-\*              unreadable one), "signal" (when a resize signal arrives,
-\*              #4746), "signal_read" (when a resize signal arrives and when
+\*              unreadable one), "signal" (when a resize signal arrives),
+\*              "signal_read" (when a resize signal arrives and when
 \*              any read of the size finds one other than fx's layout, or an
 \*              unreadable one: readTerminalLayout), "signal_observe" (as
 \*              "signal_read", but the settle's read does not drop it).
@@ -53,8 +53,8 @@
 \*              (resumeTerminalAfterJobControl): "read" takes a size fx draws
 \*              as the layout and holds frames at one it cannot
 \*              (adoptResumedLayout); "keep" keeps the dimensions flag as it
-\*              was, and the layout at a size fx cannot draw (before
-\*              FXC-3729); "none" leaves Ctrl+Z out.
+\*              was, and the layout at a size fx cannot draw (earlier
+\*              fx); "none" leaves Ctrl+Z out.
 \*
 \* fx draws no frame while the dimensions are invalid
 \* (flushRequestedFrame), and NoFrameAtBad says no frame commits at a size fx

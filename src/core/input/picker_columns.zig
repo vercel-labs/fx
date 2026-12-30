@@ -106,7 +106,7 @@ pub const ProviderWordFacts = struct {
     next_stage: ?ProviderPickerStage = null,
 };
 
-pub const ProviderPlace = struct {
+const ProviderPlace = struct {
     stage: ProviderPickerStage,
     /// Where the active column's query starts in the text.
     query_start: usize,

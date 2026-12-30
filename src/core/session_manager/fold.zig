@@ -56,7 +56,7 @@ pub const Child = struct {
 
 /// An input the log accepted that it has neither delivered nor withdrawn:
 /// its id and its `input_accepted` line.
-pub const OpenInput = struct {
+const OpenInput = struct {
     id: u64,
     seq: u64,
     offset: u64,
@@ -64,7 +64,7 @@ pub const OpenInput = struct {
 
 /// The most open inputs the state keeps. Past it the state stops keeping
 /// them, and readers scan the log for them, as before the state kept them.
-pub const max_open_inputs = 256;
+const max_open_inputs = 256;
 
 /// Everything the log implies about a session except its identity, which
 /// is line 1. Owns every slice; free with `deinit`.
@@ -252,7 +252,7 @@ pub const State = struct {
     /// continues an earlier one, which the earlier one already counts (D111).
     pub fn listedTurns(state: *const State) u64 {
         // Saturating: an older snapshot counted from lines that disagree
-        // with it must not crash a listing (R3.1).
+        // with it must not crash a listing (RULES S6).
         return (state.committed +| state.interrupted) -| state.continued;
     }
 
@@ -261,7 +261,7 @@ pub const State = struct {
     /// outside data and its counts may sit at the top of the range, so the
     /// end is counted only while the ended turns still sum below the largest
     /// `u64`: past it, the next snapshot would be one `decodeSnapshotState`
-    /// refuses (R3.1). `continued` moves with them, so it never passes them.
+    /// refuses (RULES S6). `continued` moves with them, so it never passes them.
     fn endTurn(state: *State, comptime counter: enum { committed, interrupted }) void {
         defer state.open_turn_continues = false;
         if (state.committed +| state.interrupted == std.math.maxInt(u64)) return;
@@ -418,7 +418,7 @@ pub fn plan(state: *const State, events: []const Event, out: []schema.Body) Tran
         out[i] = switch (event) {
             .turn_started => blk: {
                 if (open_turn != null) return error.InvalidTransition;
-                // No turn follows the largest number a reader accepts (R3.1).
+                // No turn follows the largest number a reader accepts (RULES S6).
                 if (last_turn >= schema.max_turn) return error.InvalidTransition;
                 last_turn += 1;
                 open_turn = last_turn;
@@ -556,7 +556,7 @@ fn printOptional(gpa: std.mem.Allocator, out: *std.ArrayList(u8), value: ?u64) e
 /// `continued` reads 0 until the caller counts them (D111). Without open
 /// inputs, `inputs_unknown` says the fold that wrote it gave up on them, so
 /// counting them from the lines before it gives no more (D114).
-pub const DecodedState = struct {
+const DecodedState = struct {
     state: State,
     counts_continued: bool,
     inputs_unknown: bool = false,
@@ -600,7 +600,7 @@ pub fn decodeSnapshotState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw
     } else state.inputs_known = false;
     const inputs_unknown = !state.inputs_known and (try f.opt(bool, "open_inputs_unknown") orelse false);
     // Only a cache: a place in any other shape is dropped, and the open
-    // reads the report lines from line 1 (D115, FXC-3593). Every other
+    // reads the report lines from line 1 (D115). Every other
     // field keeps its strict rule.
     var reports_from_unreadable = false;
     if (f.raw("reports_from")) |raw_from| {
@@ -628,7 +628,7 @@ pub fn decodeSnapshotState(gpa: std.mem.Allocator, arena: std.mem.Allocator, raw
         });
     }
     // A turn continues another only once it ended, so more continued turns
-    // than ended ones, or counts that overflow, are a damaged snapshot (R3.1).
+    // than ended ones, or counts that overflow, are a damaged snapshot (RULES S6).
     const ended = std.math.add(u64, state.committed, state.interrupted) catch return error.BadBody;
     if (state.continued > ended) return error.BadBody;
     if (state.last_turn > schema.max_turn) return error.BadBody;
@@ -930,7 +930,7 @@ test "snapshot state round trips" {
     try testing.expectEqual(@as(?[]u8, null), decoded.prefs);
 }
 
-test "a report place in a shape this fx can't read decodes as none, and every other field stays strict (D115, FXC-3593)" {
+test "a report place in a shape this fx can't read decodes as none, and every other field stays strict (D115)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1276,7 +1276,7 @@ test "a snapshot without open inputs, as an older fx wrote it, decodes to a stat
     try testing.expect(!state.inputs_known);
 }
 
-test "a snapshot with more continued turns than ended ones, or counts that overflow, is damaged, and the listed count never underflows (D111, R3.1)" {
+test "a snapshot with more continued turns than ended ones, or counts that overflow, is damaged, and the listed count never underflows (D111, RULES S6)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const tail = ",\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}";
@@ -1296,7 +1296,7 @@ test "a snapshot with more continued turns than ended ones, or counts that overf
     try testing.expectEqual(@as(u64, std.math.maxInt(u64)), huge.listedTurns());
 }
 
-test "folding past counts at the top of the range saturates instead of crashing (R3.1)" {
+test "folding past counts at the top of the range saturates instead of crashing (RULES S6)" {
     const max = std.math.maxInt(u64);
     var state: State = .{ .committed = max, .interrupted = max, .continued = max, .last_turn = 1 };
     defer state.deinit(testing.allocator);
@@ -1329,7 +1329,7 @@ fn fuzzSnapshotState(_: void, smith: *testing.Smith) anyerror!void {
     };
     var state = read.state;
     defer state.deinit(testing.allocator);
-    // What decodes holds counts a listing can use without crashing (R3.1).
+    // What decodes holds counts a listing can use without crashing (RULES S6).
     const ended = try std.math.add(u64, state.committed, state.interrupted);
     try testing.expect(state.continued <= ended);
     const turns = state.listedTurns();
@@ -1345,7 +1345,7 @@ fn fuzzSnapshotState(_: void, smith: *testing.Smith) anyerror!void {
     try testing.expectEqual(turns, reread.listedTurns());
     // The whole state, not only its counts, survives the round trip.
     try testing.expect(state.eql(&reread));
-    // And whatever turns end after it, what fx writes next still reads (R3.1).
+    // And whatever turns end after it, what fx writes next still reads (RULES S6).
     reread.open_turn_continues = true;
     try apply(testing.allocator, &reread, 0, .{ .seq = 2, .offset = 0, .body = .{ .turn_committed = .{ .turn = 1 } } });
     try apply(testing.allocator, &reread, 0, .{ .seq = 3, .offset = 0, .body = .{ .turn_interrupted = .{ .turn = 2, .reason = .cancel } } });
@@ -1363,7 +1363,7 @@ test "every saved input of the snapshot_state fuzz target starts with the length
     try @import("testing_corpus.zig").expectSavedSlicesWithin(@import("build_options").fuzz_corpus_snapshot_state, snapshot_state_buffer_bytes);
 }
 
-test "a snapshot whose last turn has no next number is damaged, and no turn starts past it (R3.1)" {
+test "a snapshot whose last turn has no next number is damaged, and no turn starts past it (RULES S6)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const tail = ",\"committed\":0,\"interrupted\":0,\"continued\":0,\"last_interrupted\":null,\"children\":[],\"last_compaction_seq\":null,\"compaction_offset\":null}";
@@ -1374,7 +1374,7 @@ test "a snapshot whose last turn has no next number is damaged, and no turn star
     try testing.expectError(error.InvalidTransition, plan(&top, &.{.turn_started}, &out));
 }
 
-test "plan starts a turn at the largest number a reader accepts, and none after it (R3.1)" {
+test "plan starts a turn at the largest number a reader accepts, and none after it (RULES S6)" {
     var out: [1]schema.Body = undefined;
     const below: State = .{ .last_turn = schema.max_turn - 1 };
     try plan(&below, &.{.turn_started}, &out);
@@ -1383,7 +1383,7 @@ test "plan starts a turn at the largest number a reader accepts, and none after 
     try testing.expectError(error.InvalidTransition, plan(&top, &.{.turn_started}, &out));
 }
 
-test "a turn's end at the top of the ended count changes nothing, so the next snapshot still reads (R3.1)" {
+test "a turn's end at the top of the ended count changes nothing, so the next snapshot still reads (RULES S6)" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const max = std.math.maxInt(u64);

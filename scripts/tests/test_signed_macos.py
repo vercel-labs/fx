@@ -106,10 +106,10 @@ class SignedMacosComparisonTests(unittest.TestCase):
 
 class ToolFailureTests(unittest.TestCase):
     """A tool that fails or cannot start is a ValueError with its reason, and
-    the script prints it without a traceback (the review of #4540)."""
+    the script prints it without a traceback."""
 
     def test_a_reason_that_comes_as_bytes_is_kept(self) -> None:
-        # The review of #4567: a call without text=True lost its reason.
+        # A call without text=True keeps its reason.
         with self.assertRaisesRegex(ValueError, r"^sh failed with status 7: bytes-reason$"):
             run(["sh", "-c", "echo bytes-reason >&2; exit 7"], 5)
         failed = subprocess.CalledProcessError(1, ["codesign"], output=b"", stderr=b"bad \xff reason\n")
@@ -169,8 +169,7 @@ FAKE_TOOLS = {
 
 class EntryPointTests(unittest.TestCase):
     """The script's own run, with signed binaries a fake codesign accepts:
-    each way it stops prints its reason, never a traceback (the gate of
-    #4567)."""
+    each way it stops prints its reason, never a traceback."""
 
     def run_script(self, folder: pathlib.Path, output: pathlib.Path) -> subprocess.CompletedProcess:
         tools = folder / "bin"

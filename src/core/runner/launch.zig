@@ -51,7 +51,7 @@ pub const Launch = struct {
     builtin: ?Builtin = null,
 };
 
-pub const InvocationError = error{ LocalPlacement, UnknownProfile } || std.mem.Allocator.Error;
+const InvocationError = error{ LocalPlacement, UnknownProfile } || std.mem.Allocator.Error;
 
 /// The one POSIX shell string that runs `command` through the runner in `cwd`. `exec` is the
 /// only word left bare. Every other word is quoted by `command_lex.quoteWord`, which leaves a
@@ -126,45 +126,46 @@ fn buildInvocation(
     return out.toOwnedSlice(arena);
 }
 
-/// A deep copy that owns its strings, so it outlives the arena that built the
-/// source. Every field is copied here, so a new field cannot be dropped by a copy.
-pub fn duplicate(source: *const Launch, alloc: std.mem.Allocator) std.mem.Allocator.Error!Launch {
+/// A deep copy in `arena`, so it outlives the arena that built the source.
+/// The caller frees the copy by freeing `arena` (`Launch` has no `deinit`).
+/// Every field is copied here, so a new field cannot be dropped by a copy.
+pub fn duplicate(source: *const Launch, arena: std.mem.Allocator) std.mem.Allocator.Error!Launch {
     return .{
-        .provider = try dupeStrings(alloc, source.provider),
-        .provider_args = try dupeStrings(alloc, source.provider_args),
-        .state_dir = try alloc.dupe(u8, source.state_dir),
-        .workspace_root = try alloc.dupe(u8, source.workspace_root),
-        .env = try dupeStrings(alloc, source.env),
-        .profiles = try dupeProfiles(alloc, source.profiles),
+        .provider = try dupeStrings(arena, source.provider),
+        .provider_args = try dupeStrings(arena, source.provider_args),
+        .state_dir = try arena.dupe(u8, source.state_dir),
+        .workspace_root = try arena.dupe(u8, source.workspace_root),
+        .env = try dupeStrings(arena, source.env),
+        .profiles = try dupeProfiles(arena, source.profiles),
         .grace_ms = source.grace_ms,
-        .builtin = if (source.builtin) |value| try dupeBuiltin(alloc, value) else null,
+        .builtin = if (source.builtin) |value| try dupeBuiltin(arena, value) else null,
     };
 }
 
-fn dupeStrings(alloc: std.mem.Allocator, items: []const []const u8) std.mem.Allocator.Error![]const []const u8 {
-    const out = try alloc.alloc([]const u8, items.len);
-    for (items, out) |item, *slot| slot.* = try alloc.dupe(u8, item);
+fn dupeStrings(arena: std.mem.Allocator, items: []const []const u8) std.mem.Allocator.Error![]const []const u8 {
+    const out = try arena.alloc([]const u8, items.len);
+    for (items, out) |item, *slot| slot.* = try arena.dupe(u8, item);
     return out;
 }
 
-fn dupeProfiles(alloc: std.mem.Allocator, items: []const Profile) std.mem.Allocator.Error![]const Profile {
-    const out = try alloc.alloc(Profile, items.len);
+fn dupeProfiles(arena: std.mem.Allocator, items: []const Profile) std.mem.Allocator.Error![]const Profile {
+    const out = try arena.alloc(Profile, items.len);
     for (items, out) |item, *slot| {
-        slot.* = .{ .name = try alloc.dupe(u8, item.name), .args = try dupeStrings(alloc, item.args) };
+        slot.* = .{ .name = try arena.dupe(u8, item.name), .args = try dupeStrings(arena, item.args) };
     }
     return out;
 }
 
-fn dupeBuiltin(alloc: std.mem.Allocator, value: Builtin) std.mem.Allocator.Error!Builtin {
+fn dupeBuiltin(arena: std.mem.Allocator, value: Builtin) std.mem.Allocator.Error!Builtin {
     return .{
-        .team_id = try alloc.dupe(u8, value.team_id),
-        .team_slug = try alloc.dupe(u8, value.team_slug),
-        .project_id = try alloc.dupe(u8, value.project_id),
-        .project_name = try alloc.dupe(u8, value.project_name),
-        .user_id = try alloc.dupe(u8, value.user_id),
-        .token_sha256 = try alloc.dupe(u8, value.token_sha256),
-        .include = try dupeStrings(alloc, value.include),
-        .bring_back = try dupeStrings(alloc, value.bring_back),
+        .team_id = try arena.dupe(u8, value.team_id),
+        .team_slug = try arena.dupe(u8, value.team_slug),
+        .project_id = try arena.dupe(u8, value.project_id),
+        .project_name = try arena.dupe(u8, value.project_name),
+        .user_id = try arena.dupe(u8, value.user_id),
+        .token_sha256 = try arena.dupe(u8, value.token_sha256),
+        .include = try dupeStrings(arena, value.include),
+        .bring_back = try dupeStrings(arena, value.bring_back),
         .vcpus = value.vcpus,
     };
 }

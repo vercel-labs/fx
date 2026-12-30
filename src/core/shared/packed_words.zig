@@ -7,7 +7,7 @@
 
 const std = @import("std");
 
-pub fn packedLen(comptime words: anytype) usize {
+fn packedLen(comptime words: anytype) usize {
     @setEvalBranchQuota(100_000);
     comptime var total: usize = 0;
     inline for (words) |word| {
@@ -30,7 +30,7 @@ pub fn pack(comptime words: anytype) [packedLen(words)]u8 {
     return buf;
 }
 
-pub fn packedPairsLen(comptime pairs: anytype) usize {
+fn packedPairsLen(comptime pairs: anytype) usize {
     @setEvalBranchQuota(100_000);
     comptime var total: usize = 0;
     inline for (pairs) |pair| {
@@ -93,12 +93,12 @@ pub const Iter = struct {
     }
 };
 
-pub const Pair = struct {
+const Pair = struct {
     first: []const u8,
     second: []const u8,
 };
 
-pub const PairIter = struct {
+const PairIter = struct {
     bytes: []const u8,
     offset: usize = 0,
 
@@ -128,14 +128,6 @@ pub fn containsIgnoreCase(packed_bytes: []const u8, target: []const u8) bool {
     var iter: Iter = .{ .bytes = packed_bytes };
     while (iter.next()) |word| {
         if (std.ascii.eqlIgnoreCase(target, word)) return true;
-    }
-    return false;
-}
-
-pub fn startsWithAny(packed_bytes: []const u8, target: []const u8) bool {
-    var iter: Iter = .{ .bytes = packed_bytes };
-    while (iter.next()) |prefix| {
-        if (std.mem.startsWith(u8, target, prefix)) return true;
     }
     return false;
 }
@@ -173,6 +165,18 @@ pub fn hasPairIgnoreCase(packed_pairs: []const u8, first: []const u8, second: []
     return false;
 }
 
+pub fn typeContainsPointer(comptime T: type) bool {
+    return switch (@typeInfo(T)) {
+        .pointer => true,
+        .optional => |opt| typeContainsPointer(opt.child),
+        .@"struct" => |info| inline for (info.field_types) |field_type| {
+            if (typeContainsPointer(field_type)) break true;
+        } else false,
+        .array => |arr| typeContainsPointer(arr.child),
+        else => false,
+    };
+}
+
 test "pack and packPairs round-trip every entry without pointers" {
     const words_src = [_][]const u8{ "alpha", "", "beta-2" };
     const words = pack(words_src);
@@ -188,7 +192,6 @@ test "pack and packPairs round-trip every entry without pointers" {
     try std.testing.expect(contains(&words, "beta-2"));
     try std.testing.expect(!contains(&words, "BETA-2"));
     try std.testing.expect(containsIgnoreCase(&words, "BETA-2"));
-    try std.testing.expect(startsWithAny(&words, "alpha-extra"));
     try std.testing.expect(startsWithAnyIgnoreCase(&words, "ALPHA-extra"));
     try std.testing.expect(endsWithAnyIgnoreCase(&words, "file-BETA-2"));
 

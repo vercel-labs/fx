@@ -22,7 +22,7 @@ pub const Layout = struct {
     prefix: []const u8,
 };
 
-pub const DiscoverError = error{ OutOfMemory, InvalidGitFile };
+const DiscoverError = error{ OutOfMemory, InvalidGitFile };
 
 /// Returns the innermost repository containing the absolute directory
 /// `start`, or null when there is none. All memory belongs to `arena`. As in
@@ -53,7 +53,7 @@ pub fn discover(arena: Allocator, start: []const u8) DiscoverError!?Layout {
     }
 }
 
-pub const NestedRepo = enum { none, repository, invalid };
+const NestedRepo = enum { none, repository, invalid };
 
 /// Classifies whether the absolute directory `dir` holds a repository of its
 /// own, distinguishing a malformed `.git` file so fail-closed callers do not
@@ -100,7 +100,7 @@ fn readGitFile(arena: Allocator, dir: []const u8, dot_git: []const u8) Allocator
     const prefix = "gitdir: ";
     if (!std.mem.startsWith(u8, content, prefix)) return null;
     const raw = std.mem.trimEnd(u8, content[prefix.len..], " \t\r\n");
-    if (raw.len == 0) return null;
+    if (raw.len == 0 or std.mem.findScalar(u8, raw, 0) != null) return null;
     return try std.Io.Dir.path.resolveAlloc(arena, &.{ dir, raw });
 }
 
@@ -123,7 +123,7 @@ fn gitDirs(arena: Allocator, git_dir: []const u8) Allocator.Error!?GitDirs {
     const common_dir = switch (try bounded_read.readAt(arena, dir, "commondir", max_metadata_bytes)) {
         .content => |bytes| blk: {
             const raw = std.mem.trimEnd(u8, bytes, " \t\r\n");
-            if (raw.len == 0) return null;
+            if (raw.len == 0 or std.mem.findScalar(u8, raw, 0) != null) return null;
             break :blk try std.Io.Dir.path.resolveAlloc(arena, &.{ git_dir, raw });
         },
         .missing => git_dir,
@@ -281,4 +281,24 @@ test "layout discovery accepts exactly the git directories git accepts" {
         const found = (try discover(arena, try std.Io.Dir.path.join(arena, &.{ root, case.start }))).?;
         try std.testing.expectEqualStrings(try std.Io.Dir.path.join(arena, &.{ root, case.worktree }), found.worktree_root);
     }
+}
+
+test "git config null byte rejected in gitdir and commondir" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try makeTestRepo(tmp.dir, "main/.git");
+    try writeTestFile(tmp.dir, "wt/.git", "gitdir: ../main/.git\x00ignored\n");
+    try writeTestFile(tmp.dir, "main/.git/worktrees/wt2/HEAD", "ref: refs/heads/main\n");
+    try writeTestFile(tmp.dir, "main/.git/worktrees/wt2/commondir", "../..\x00ignored\n");
+    try writeTestFile(tmp.dir, "wt2/.git", "gitdir: ../main/.git/worktrees/wt2\n");
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    const wt_dir = try std.Io.Dir.path.join(arena, &.{ root, "wt" });
+    const wt_dot_git = try std.Io.Dir.path.join(arena, &.{ wt_dir, ".git" });
+    try std.testing.expectEqual(@as(?[]const u8, null), try readGitFile(arena, wt_dir, wt_dot_git));
+    try std.testing.expectError(error.InvalidGitFile, discover(arena, wt_dir));
+    try std.testing.expectError(error.InvalidGitFile, discover(arena, try std.Io.Dir.path.join(arena, &.{ root, "wt2" })));
 }

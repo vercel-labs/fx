@@ -1,5 +1,5 @@
 // Walks the built fx along tests/tla/intercom/IntercomSwitch.tla, the
-// experimental.intercom switch (FXC-4543), spec to code: TLC dumps the state
+// experimental.intercom switch, spec to code: TLC dumps the state
 // graph of a walk-*.cfg, and each step the model allows is done on the real
 // fx, in a profile and workspace of its own:
 //
@@ -214,7 +214,7 @@ class Code {
     }
     await session.kill();
     const said = existsSync(stderr) ? readFileSync(stderr, "utf8") : "";
-    if (said !== "fx: invalid profile configuration\n") this.problems.push(`fx ended at start without the refusal: ${JSON.stringify(said)}`);
+    if (!said.startsWith("fx: ~/.fx/settings.json is ignored: ") || !said.endsWith("\n")) this.problems.push(`fx ended at start without the refusal: ${JSON.stringify(said)}`);
     this.launched = "refused";
   }
 

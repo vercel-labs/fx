@@ -7,6 +7,8 @@ const managed_execution = @import("../execution/managed_execution.zig");
 
 const Allocator = std.mem.Allocator;
 
+pub const PartialWrite = client.PartialWrite;
+
 pub const Context = struct {
     alloc: Allocator,
     lifecycle_allocator: Allocator,
@@ -17,6 +19,7 @@ pub const Context = struct {
     /// read-only waits pass it: cancelling one leaves the session running.
     yield_flag: ?*const std.atomic.Value(bool) = null,
     yield_grace_ms: i64 = 0,
+    partial_write: if (@hasField(PartialWrite, "total")) ?*PartialWrite else void = if (@hasField(PartialWrite, "total")) null else {},
 };
 
 pub fn execute(
@@ -49,6 +52,9 @@ pub fn execute(
         if (ctx.runtime.takeCompletionFor(correlation_id)) |completion_value| {
             var completion = completion_value;
             defer completion.deinit();
+            if (comptime @hasField(PartialWrite, "total")) {
+                if (ctx.partial_write) |out| out.* = completion.partial_write;
+            }
             if (completion.response) |*response| {
                 return contracts.OwnedResult.init(ctx.alloc, response.value.view()) catch |err| {
                     endUndeliveredStart(ctx.runtime, request, response.value.view());
@@ -64,8 +70,8 @@ pub fn execute(
                     .disconnected => .session_lost,
                     .response => .invalid_request,
                 },
-                completion.kind == .disconnected and
-                    disconnectedActionIsRetryable(request.action()),
+                ((comptime @hasField(PartialWrite, "total")) and completion.partial_write.total > 0) or
+                    (completion.kind == .disconnected and disconnectedActionIsRetryable(request.action())),
             );
         }
         if (!cancellation_sent) {

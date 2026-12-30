@@ -15,7 +15,7 @@ const minimum_clause_words: usize = 3;
 pub const probe_limit_bytes: usize = 4096;
 
 pub const Script = language_script.Script;
-pub const Evidence = language_script.Profile;
+const Evidence = language_script.Profile;
 
 pub const Decision = enum {
     accept,
@@ -25,12 +25,11 @@ pub const Decision = enum {
     undecidable,
 };
 
-pub const DecisionInput = struct {
+const DecisionInput = struct {
     expected: ?Script,
     candidate: Evidence,
     correction_attempted: bool = false,
     has_tool_calls: bool = false,
-    cancelled: bool = false,
 };
 
 /// The script of a reply, or no script when the text is not clearly in one.
@@ -87,7 +86,6 @@ pub noinline fn infer_expectation(prompt: []const u8) ?Script {
 }
 
 pub fn decide(input: DecisionInput) Decision {
-    if (input.cancelled) return .undecidable;
     const expected = input.expected orelse return .undecidable;
     const actual = input.candidate.script orelse return .undecidable;
     if (actual == expected) return .accept;
@@ -461,7 +459,7 @@ test "response language expectation follows the current human unless a switch ma
 
 test "response language expectation abstains for non-English requests that quote English" {
     const requests = [_][]const u8{
-        // Vietnamese asks for a Korean translation (#809).
+        // Vietnamese asks for a Korean translation.
         "Dịch nội dung sau sang tiếng Hàn. The lockfile is broken again.",
         // Latin-script languages written in ASCII only.
         "Terjemahkan ke bahasa Korea. The lockfile is broken again.",
@@ -750,11 +748,6 @@ test "response language decision is pure conservative and bounded" {
         .expected = expected,
         .candidate = mismatching,
         .has_tool_calls = true,
-    }));
-    try std.testing.expectEqual(Decision.undecidable, decide(.{
-        .expected = expected,
-        .candidate = mismatching,
-        .cancelled = true,
     }));
     try std.testing.expectEqual(Decision.undecidable, decide(.{
         .expected = expected,

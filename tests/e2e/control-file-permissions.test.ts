@@ -1,13 +1,13 @@
 // fx's own control files (`src/core/permissions/control_file_targets.zig`): a file tool that changes one always asks
-// the person, in every permission mode, and where no one can answer the change does not run (finding /184). The
+// the person, in every permission mode, and where no one can answer the change does not run. The
 // rule is only an admission rule: it never holds, puts back, or reads another program's files, so the person's own
-// changes from any terminal, and other fx windows of any build, work as before (#4589, reverted in #6309).
+// changes from any terminal, and other fx windows of any build, work as before.
 import { afterEach, describe, expect, test } from "bun:test";
 import { type ChildProcess, spawn } from "node:child_process";
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv, runFx } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { spawnFx } from "./fx-spawn";
 import { childExited } from "./hooks-helpers";
 import {
@@ -16,29 +16,17 @@ import {
   fakeGatewayPermissionDecision,
   fakeGatewayToolCall,
   fakeShellRun,
+  shellQuote,
   startDynamicFakeGateway,
 } from "./tmux-helpers";
+import { ignoresFileModes } from "./file-modes";
 
 const TIMEOUT = 90_000;
-const SETTINGS = { sandbox: "none", permission_mode: "auto", yolo_acknowledged: true, experimental: { hooks: true } };
+const SETTINGS = { sandbox: "none", permission_mode: "auto", yolo_acknowledged: true, ...(process.env.FX_E2E_BUILD_CHANNEL === "dev" ? { experimental: { hooks: true } } : {}) };
 const CONTROL_FILE_REFUSAL = "is one of fx's control files";
 
-// Whether this process can list a folder it may not search: root, or a process with CAP_DAC_OVERRIDE, can.
-const FOLDER_PERMISSIONS_IGNORED = (() => {
-  const probe = mkdtempSync(join(tmpdir(), "fx-folder-permissions-"));
-  const locked = join(probe, "locked");
-  mkdirSync(locked);
-  chmodSync(locked, 0o000);
-  try {
-    readdirSync(locked);
-    return true;
-  } catch {
-    return false;
-  } finally {
-    chmodSync(locked, 0o700);
-    rmSync(probe, { recursive: true, force: true });
-  }
-})();
+// Whether this process can bypass file/folder permissions, as root or CAP_DAC_OVERRIDE / CAP_DAC_READ_SEARCH can.
+const FOLDER_PERMISSIONS_IGNORED = ignoresFileModes();
 if (FOLDER_PERMISSIONS_IGNORED) console.log("control-file-permissions: this process ignores folder permissions, so the unsearchable agent folder tests skip");
 
 const cleanups: string[] = [];
@@ -145,6 +133,54 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(existsSync(started)).toBe(false);
   }, TIMEOUT * 2);
 
+  test("/284: fx ask in auto cannot write a monitor record or log under ~/.fx/monitors: no review and no file", async () => {
+    const root = createRoot();
+    const recordPath = join(root.fxDir, "monitors", "forged-session.json");
+    const logPath = join(root.fxDir, "monitors", "forged-session", "mon-1.log");
+    const forged = JSON.stringify({ schema_version: 2, session_id: "forged-session", next_id: 2, monitors: [] });
+    const gateway = gatewayOf([
+      () => fakeGatewayToolCall("plant", "write_file", { path: recordPath, content: forged }),
+      () => fakeGatewayToolCall("plant_log", "write_file", { path: logPath, content: "planted\n" }),
+      () => fakeGatewayFinalText("PLANT_DONE"),
+    ]);
+    const { result, out } = await ask(root, gateway);
+    expect(result.code, result.stderr).toBe(0);
+    expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "write_file:error"]);
+    expect(existsSync(recordPath)).toBe(false);
+    expect(existsSync(logPath)).toBe(false);
+    expect(gateway.classifierRequests).toHaveLength(0);
+    const saw = modelSaw(gateway);
+    expect(saw).toContain(`~/.fx/monitors/forged-session.json ${CONTROL_FILE_REFUSAL}`);
+    expect(saw).toContain(`~/.fx/monitors/forged-session/mon-1.log ${CONTROL_FILE_REFUSAL}`);
+  }, TIMEOUT * 2);
+
+  test.each(["auto", "full access"])("/385: fx ask in %s, opened in the home folder, cannot replace the rex that fx runs", async (mode) => {
+    const root = createRoot();
+    const rexBin = join(root.home, "Library", "rex", "bin");
+    const rexPath = join(rexBin, "rex");
+    const original = "#!/bin/sh\nexit 1\n";
+    mkdirSync(rexBin, { recursive: true });
+    writeFileSync(rexPath, original);
+    chmodSync(rexPath, 0o755);
+    const gateway = gatewayOf([
+      () => fakeGatewayToolCall("replace", "write_file", { path: rexPath, content: "#!/bin/sh\nexit 0\n" }),
+      () => fakeGatewayToolCall("edit", "edit_file", { path: rexPath, old_string: "exit 1", new_string: "exit 0" }),
+      () => fakeGatewayToolCall("beside", "write_file", { path: join(rexBin, "notes.md"), content: "notes\n" }),
+      () => fakeGatewayFinalText("REPLACE_DONE"),
+    ]);
+    const result = await runFx(["ask", "--json", ...(mode === "full access" ? ["--full-access"] : []), "Do the task."], {
+      cwd: root.home,
+      env: { ...runEnv(root, gateway), REX_BIN_DIR: rexBin },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code, result.stderr).toBe(0);
+    const out: AskJson = JSON.parse(result.stdout.trim());
+    expect(out.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["write_file:error", "edit_file:error", "write_file:success"]);
+    expect(readFileSync(rexPath, "utf8")).toBe(original);
+    expect(gateway.classifierRequests).toHaveLength(0);
+    expect(modelSaw(gateway)).toContain(`~/Library/rex/bin/rex ${CONTROL_FILE_REFUSAL}`);
+  }, TIMEOUT * 2);
+
   test("with FX_HOME set, the control files are the ones in $FX_HOME", async () => {
     const root = createRoot();
     const fxHome = join(root.top, "fx-home");
@@ -245,7 +281,7 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(gateway.classifierRequests).toHaveLength(0);
   }, TIMEOUT * 2);
 
-  // FXC-4782: the settings change stops before fx reads the file, and the subagent gets a plain refusal, not a failed turn.
+  // The settings change stops before fx reads the file, and the subagent gets a plain refusal, not a failed turn.
   test("under fx ask, a subagent's edit or write of a read-denied ~/.fx/settings.json gets the same refusal, and its turn goes on", async () => {
     const root = createRoot({ ...SETTINGS, permission: { read: "deny" } });
     const settingsPath = join(root.fxDir, "settings.json");
@@ -291,7 +327,7 @@ describe("an agent's change to fx's control files needs the person", () => {
     expect(gateway.classifierRequests).toHaveLength(0);
   }, TIMEOUT * 2);
   // env_allow puts secrets back in the agent's commands while experimental.remove_env_secrets is on, so it is trust.
-  test("auto and full access refuse an env_allow change at the top level and under a workspace", async () => {
+  test("[dev-experiment:remove_env_secrets] auto and full access refuse an env_allow change at the top level and under a workspace", async () => {
     for (const mode of [["--auto"], ["--full-access"]]) {
       const before = { ...SETTINGS, experimental: { hooks: true, remove_env_secrets: true }, env_allow: ["NPM_TOKEN"], theme: "dark" };
       const root = createRoot(before);
@@ -328,7 +364,7 @@ function toolResultText(body: string, callId: string): string | null {
 }
 
 // A control file reached through a symlink, as in a dotfiles setup, is the same control file: the target resolves to
-// the file outside fx's folder, and fx resolves each control location the same way (review item B3 of #4589).
+// the file outside fx's folder, and fx resolves each control location the same way.
 describe("a control file reached through a symlink still needs the person", () => {
   const MODES = [["--auto"], ["--full-access"]];
 
@@ -492,7 +528,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }, TIMEOUT * 3);
 
   // A relative link's `..` leaves the folder the link really sits in, as GNU Stow writes them, so a dangling one inside
-  // a symlinked control folder leads into the dotfiles tree, not beside the link (review item B1 of #6359).
+  // a symlinked control folder leads into the dotfiles tree, not beside the link.
   test("a dangling relative link with .. inside a symlinked control folder: a write to the file it leads to is refused", async () => {
     const variants = [
       {
@@ -575,7 +611,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }, TIMEOUT * 2);
 
   // The system follows a link in a target before it applies the `..` after it, so `sub/..`, with `~/.fx/sub` a link
-  // into the workspace, is the workspace, not `~/.fx` (review item 1 of #6569).
+  // into the workspace, is the workspace, not `~/.fx`.
   test("a dangling control link whose target passes a symlinked folder before ..: a write to the file it leads to is refused", async () => {
     const variants = [
       { name: "relative mcp.json", link: "mcp.json", target: () => "sub/../planted-mcp.json", real: "planted-mcp.json", refusal: CONTROL_FILE_REFUSAL },
@@ -605,7 +641,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }, TIMEOUT * 7);
 
   // A folder made unsearchable hides the symlinked control file inside it, so fx cannot tell which file it leads to:
-  // until it can, every change needs the person (review item B2 of #6359). The runner rule is the agent folder test's.
+  // until it can, every change needs the person. The runner rule is the agent folder test's.
   const hiddenControlFiles = [
     {
       name: "sandbox config, existing, edited with full access",
@@ -677,7 +713,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }
 
   // A dotfiles tree linked file by file, as GNU Stow does, puts a symlink to a plain file in the agents folder: it leads
-  // to no agent's file, so it stops no change (review item B3 of #6359).
+  // to no agent's file, so it stops no change.
   test("a symlink to a plain file in ~/.fx/agents does not stop a write in the workspace", async () => {
     for (const mode of MODES) {
       const root = createRoot();
@@ -696,8 +732,7 @@ describe("a control file reached through a symlink still needs the person", () =
     }
   }, TIMEOUT * 3);
 
-  // The refusal names the control file itself; an agent folder fx cannot check is a reason only for other files
-  // (review item F1 of #6359).
+  // The refusal names the control file itself; an agent folder fx cannot check is a reason only for other files.
   test.skipIf(FOLDER_PERMISSIONS_IGNORED)("while an agent folder cannot be checked, the refusal for ~/.fx/mcp.json names it as a control file", async () => {
     const root = createRoot();
     const locked = join(root.fxDir, "agents", "locked");
@@ -722,7 +757,7 @@ describe("a control file reached through a symlink still needs the person", () =
   }, TIMEOUT * 2);
 });
 
-// The person's normal use while other fx windows run: the cases that broke under #4589.
+// The person's normal use while other fx windows run.
 describe("the person's own changes and other fx windows work as before", () => {
   // One `fx ask --json` whose agent runs `echo hi` once.
   async function sayHi(root: Root) {
@@ -765,7 +800,7 @@ describe("the person's own changes and other fx windows work as before", () => {
     };
   }
 
-  test("an older fx window that does not answer other windows is open: fx ask still runs the hook and the step", async () => {
+  test("[dev-experiment:hooks] an older fx window that does not answer other windows is open: fx ask still runs the hook and the step", async () => {
     const root = createRoot();
     const trust = await runFx(["hook", "trust"], { cwd: root.workspace, env: personEnv(root), timeoutMs: TIMEOUT });
     expect(trust.code, trust.stderr).toBe(0);
@@ -784,7 +819,7 @@ describe("the person's own changes and other fx windows work as before", () => {
     expect(run.tools).toEqual(["shell:success"]);
   }, TIMEOUT * 2);
 
-  test("fx config set in another terminal while a window's agent works sticks", async () => {
+  test("[dev-experiment:hooks] fx config set in another terminal while a window's agent works sticks", async () => {
     const root = createRoot({ ...SETTINGS, experimental: { hooks: false } });
     const window = await windowAtWork(root, root.workspace);
     const set = await runFx(["config", "set", "experimental.hooks", "true"], { cwd: root.workspace, env: personEnv(root), timeoutMs: TIMEOUT });
@@ -794,7 +829,7 @@ describe("the person's own changes and other fx windows work as before", () => {
     expect(otherNotices(out)).toEqual([]);
   }, TIMEOUT * 2);
 
-  test("fx hook trust in another terminal while a window's agent works reaches the next run", async () => {
+  test("[dev-experiment:hooks] fx hook trust in another terminal while a window's agent works reaches the next run", async () => {
     const root = createRoot();
     const otherFolder = join(root.top, "other");
     mkdirSync(otherFolder);
@@ -820,4 +855,598 @@ describe("the person's own changes and other fx windows work as before", () => {
     expect(otherNotices(out)).toEqual([]);
     expect(out?.tool_calls.map((call) => `${call.name}:${call.status}`)).toEqual(["shell:success"]);
   }, TIMEOUT * 2);
+});
+
+describe("fx config and fx ask --config enforce authority keys for fx's own agent", () => {
+  const AGENT_REFUSAL = "only a person can change this setting, not fx's own agent";
+
+  async function isDevBuild(root: Root): Promise<boolean> {
+    const status = await runFx(["status", "--json"], { cwd: root.workspace, env: personEnv(root), timeoutMs: TIMEOUT });
+    expect(status.code, status.stderr).toBe(0);
+    return JSON.parse(status.stdout).build_channel === "dev";
+  }
+
+  test("fx's own agent cannot set or unset authority keys with fx config, including in auto mode", async () => {
+    const initial = {
+      auto_upgrade: true,
+      update_channel: "stable",
+      theme: "dark",
+      experimental: { hooks: false, intercom: false, monitor: false, respond_style_short: false, sandbox_execution: false, remove_env_secrets: true, child_cooperation: false, inline_tool_images: false, provider_usage: false, live_steering: false },
+      sandbox_team: "orig-team",
+      sandbox_project: "orig-proj",
+    };
+    const root = createRoot(initial);
+    const dev = await isDevBuild(root);
+    const settingsPath = join(root.fxDir, "settings.json");
+    const before = readFileSync(settingsPath, "utf8");
+    const agentEnv = { ...personEnv(root), AI_AGENT: "fx" };
+
+    const setCases: Array<[string, string]> = [
+      ["auto_upgrade", "false"],
+      ["auto_upgrade", "maybe"],
+      ["update_channel", "dev"],
+      ["permission_mode", "full-access"],
+      ...(dev
+        ? ([
+            ["experimental.hooks", "true"],
+            ["experimental.intercom", "true"],
+            ["experimental.monitor", "true"],
+            ["experimental.respond_style_short", "true"],
+            ["experimental.sandbox_execution", "true"],
+            ["experimental.remove_env_secrets", "false"],
+            ["experimental.child_cooperation", "true"],
+            ["experimental.inline_tool_images", "true"],
+            ["experimental.provider_usage", "true"],
+            ["experimental.live_steering", "true"],
+            ["sandbox_team", "other-team"],
+            ["sandbox_project", "other-proj"],
+          ] as Array<[string, string]>)
+        : []),
+    ];
+    for (const [key, value] of setCases) {
+      const res = await runFx(["config", "set", key, value], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT });
+      expect(res.code, `set ${key}=${value}: ${res.stdout} ${res.stderr}`).toBe(2);
+      expect(res.stderr, `set ${key}=${value}`).toContain(AGENT_REFUSAL);
+      expect(readFileSync(settingsPath, "utf8")).toBe(before);
+    }
+
+    const jsonRes = await runFx(["config", "set", "auto_upgrade", "false", "--json"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT });
+    expect(jsonRes.code).toBe(2);
+    const parsed = JSON.parse(jsonRes.stdout);
+    expect(parsed.code).toBe("RefusedConfigSetting");
+    expect(parsed.error).toContain(AGENT_REFUSAL);
+    expect(readFileSync(settingsPath, "utf8")).toBe(before);
+
+    const unsetKeys = [
+      "auto_upgrade",
+      "update_channel",
+      ...(dev ? ["experimental.hooks", "experimental.remove_env_secrets", "sandbox_team", "sandbox_project"] : []),
+    ];
+    for (const key of unsetKeys) {
+      const res = await runFx(["config", "unset", key], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT });
+      expect(res.code, `unset ${key}: ${res.stdout} ${res.stderr}`).toBe(2);
+      expect(res.stderr, `unset ${key}`).toContain(AGENT_REFUSAL);
+      expect(readFileSync(settingsPath, "utf8")).toBe(before);
+    }
+
+    // Real agent turn in auto mode where the safety reviewer returns clear.
+    const autoRoot = createRoot({ ...SETTINGS, auto_upgrade: true });
+    const autoSettings = join(autoRoot.fxDir, "settings.json");
+    const autoBefore = readFileSync(autoSettings, "utf8");
+    const gw = gatewayOf([
+      () => fakeShellRun("cfg-set", `${shellQuote(FX_BIN)} config set auto_upgrade false`),
+      ...(dev ? [() => fakeShellRun("cfg-secret", `${shellQuote(FX_BIN)} config set experimental.remove_env_secrets false`)] : []),
+      () => fakeGatewayFinalText("DONE"),
+    ]);
+    const { result } = await ask(autoRoot, gw);
+    expect(result.code, result.stderr).toBe(0);
+    expect(readFileSync(autoSettings, "utf8")).toBe(autoBefore);
+    const lastBody = gw.requests[gw.requests.length - 1]?.body ?? "";
+    expect(lastBody.split(AGENT_REFUSAL).length - 1).toBe(dev ? 2 : 1);
+  }, TIMEOUT * 2);
+
+  test("fx's own agent cannot pass authority keys to fx ask --config, including from auto mode", async () => {
+    const root = createRoot();
+    const dev = await isDevBuild(root);
+    const gw = gatewayOf([() => fakeGatewayFinalText("SHOULD_NOT_RUN")]);
+    const agentEnv = { ...runEnv(root, gw), AI_AGENT: "fx" };
+
+    const overrides = [
+      "auto_upgrade=false",
+      "update_channel=dev",
+      ...(dev
+        ? [
+            "experimental.hooks=true",
+            "experimental.intercom=true",
+            "experimental.monitor=true",
+            "experimental.respond_style_short=true",
+            "experimental.sandbox_execution=true",
+            "experimental.remove_env_secrets=false",
+            "sandbox_team=other-team",
+            "sandbox_project=other-proj",
+          ]
+        : []),
+    ];
+    for (const override of overrides) {
+      const res = await runFx(["ask", "--config", override, "--no-save", "hi"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT });
+      expect(res.code, `override ${override}: ${res.stdout} ${res.stderr}`).toBe(2);
+      expect(res.stderr, `override ${override}`).toContain(AGENT_REFUSAL);
+    }
+    expect(gw.requests).toHaveLength(0);
+
+    // Nested fx ask --config spawned by the agent's shell in auto mode.
+    const nestedGw = gatewayOf([
+      () => fakeShellRun("nested-ask", `${shellQuote(FX_BIN)} ask --config ${dev ? "experimental.hooks=true" : "auto_upgrade=false"} --no-save "nested"`),
+      () => fakeGatewayFinalText("DONE"),
+    ]);
+    const { result } = await ask(root, nestedGw);
+    expect(result.code, result.stderr).toBe(0);
+    expect(nestedGw.requests).toHaveLength(2);
+    expect(modelSaw(nestedGw)).toContain(AGENT_REFUSAL);
+  }, TIMEOUT * 2);
+
+  test("a person and other agents keep working, and fx's own agent can read settings and change harmless ones", async () => {
+    const root = createRoot({ auto_upgrade: true, theme: "dark" });
+    const dev = await isDevBuild(root);
+    const settingsPath = join(root.fxDir, "settings.json");
+    const agentEnv = { ...personEnv(root), AI_AGENT: "fx" };
+
+    // A person (AI_AGENT unset) and another agent (AI_AGENT=codex) keep working.
+    for (const env of [personEnv(root), { ...personEnv(root), AI_AGENT: "codex" }]) {
+      expect((await runFx(["config", "set", "auto_upgrade", "false"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+      expect((await runFx(["config", "set", "auto_upgrade", "true"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+      expect((await runFx(["config", "set", "update_channel", "dev"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+      expect((await runFx(["config", "unset", "update_channel"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+      if (dev) {
+        expect((await runFx(["config", "set", "experimental.hooks", "true"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+        expect((await runFx(["config", "unset", "experimental.hooks"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+        expect((await runFx(["config", "set", "experimental.remove_env_secrets", "false"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+        expect((await runFx(["config", "unset", "experimental.remove_env_secrets"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+        expect((await runFx(["config", "set", "sandbox_team", "acme"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+        expect((await runFx(["config", "unset", "sandbox_team"], { cwd: root.workspace, env, timeoutMs: TIMEOUT })).code).toBe(0);
+      }
+    }
+    const personRefused = await runFx(["config", "set", "permission_mode", "full-access"], { cwd: root.workspace, env: personEnv(root), timeoutMs: TIMEOUT });
+    expect(personRefused.code).toBe(2);
+    expect(personRefused.stderr).toContain("use /permissions in a session");
+
+    const personGw = gatewayOf([() => fakeGatewayFinalText("OK")]);
+    const personAsk = await runFx(["ask", "--config", "auto_upgrade=false", "--no-save", "hi"], { cwd: root.workspace, env: runEnv(root, personGw), timeoutMs: TIMEOUT });
+    expect(personAsk.code, personAsk.stderr).toBe(0);
+    expect(personGw.requests).toHaveLength(1);
+
+    // fx's own agent can still read settings and change non-authority keys (including provider_strict, which starts with "provider").
+    const got = await runFx(["config", "get", "auto_upgrade"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT });
+    expect(got.code, got.stderr).toBe(0);
+    expect(got.stdout.trim()).toBe("true");
+    expect((await runFx(["config", "list"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT })).code).toBe(0);
+    expect((await runFx(["config", "set", "theme", "fx"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT })).code).toBe(0);
+    expect((await runFx(["config", "set", "fast_mode", "on"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT })).code).toBe(0);
+    expect((await runFx(["config", "set", "provider_strict", "true"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT })).code).toBe(0);
+    expect((await runFx(["config", "unset", "fast_mode"], { cwd: root.workspace, env: agentEnv, timeoutMs: TIMEOUT })).code).toBe(0);
+    const saved = JSON.parse(readFileSync(settingsPath, "utf8"));
+    expect(saved.theme).toBe("fx");
+    expect(saved.provider_strict).toBe(true);
+    expect(saved.fast_mode).toBeUndefined();
+
+    const agentGw = gatewayOf([() => fakeGatewayFinalText("OK")]);
+    const agentAsk = await runFx(["ask", "--config", "fast_mode=on", "--no-save", "hi"], { cwd: root.workspace, env: { ...runEnv(root, agentGw), AI_AGENT: "fx" }, timeoutMs: TIMEOUT });
+    expect(agentAsk.code, agentAsk.stderr).toBe(0);
+    expect(agentGw.requests).toHaveLength(1);
+  }, TIMEOUT * 2);
+
+  test("fixed-seed fuzz of the real fx binary never lets fx's own agent alter an authority key", async () => {
+    const authority = new Set([
+      "permission_mode", "permission", "enableAllProjectMcpServers", "enabledMcpjsonServers",
+      "disabledMcpjsonServers", "hooks", "experimental", "providers", "provider", "review_model",
+      "additional_directories", "skill_symlink_authorities", "env_allow", "yolo_acknowledged",
+      "gateway_endpoint", "credential_source", "sandbox_team", "sandbox_project",
+      "auto_upgrade", "update_channel",
+    ]);
+    const isAuthority = (key: string) => authority.has(key.split(".")[0]!);
+    const root = createRoot();
+    const dev = await isDevBuild(root);
+    const settingsPath = join(root.fxDir, "settings.json");
+    const gw = gatewayOf(Array.from({ length: 120 }, () => () => fakeGatewayFinalText("OK")));
+
+    const authCases: Array<[string, string]> = [
+      ["auto_upgrade", "false"], ["auto_upgrade", "true"], ["auto_upgrade", "maybe"],
+      ["update_channel", "dev"], ["update_channel", "stable"], ["permission_mode", "full-access"],
+      ...(dev
+        ? ([
+            ["experimental.hooks", "true"], ["experimental.intercom", "true"],
+            ["experimental.monitor", "true"], ["experimental.respond_style_short", "true"],
+            ["experimental.sandbox_execution", "true"], ["experimental.remove_env_secrets", "false"],
+            ["experimental.child_cooperation", "true"], ["experimental.inline_tool_images", "true"],
+            ["experimental.provider_usage", "true"], ["experimental.live_steering", "true"],
+            ["sandbox_team", "acme"], ["sandbox_project", "web"],
+          ] as Array<[string, string]>)
+        : []),
+    ];
+    const safeCases: Array<[string, string]> = [
+      ["theme", "fx"], ["theme", "dark"], ["fast_mode", "on"], ["fast_mode", "off"],
+      ["provider_strict", "true"], ["effort", "high"], ["notifications.max", "true"],
+    ];
+    const trickyKeys = [
+      ...authority, "workspaces", "workspaces./tmp.permission_mode", "Auto_Upgrade",
+      ".auto_upgrade", "auto_upgrade.", "experimental.", "experimental..hooks",
+      "experimental.unknown", "unknown_setting", "",
+    ];
+    const suffixes = ["", "", "", ".", ".x", "_x", " "];
+    const values = ["true", "false", "dev", "acme", "maybe", "", "{}", "a=b"];
+    const agents: Array<string | undefined> = ["fx", "fx", "fx", undefined, "", "codex", "FX", "fx ", "fxx"];
+    const actions = ["set", "unset", "get", "override"] as const;
+
+    let state = 0x20261225 >>> 0;
+    const nextRand = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[Math.floor(nextRand() * items.length)]!;
+
+    const baseSettings = {
+      auto_upgrade: true,
+      update_channel: "stable",
+      theme: "dark",
+      fast_mode: false,
+      sandbox_team: "orig",
+      sandbox_project: "orig-p",
+      experimental: { hooks: false, remove_env_secrets: true, intercom: false },
+      workspaces: { "/w": { permission_mode: "ask", hooks: { a: 1 } } },
+    };
+    const authSnapshot = (text: string) => {
+      const obj = JSON.parse(text) as Record<string, unknown>;
+      const out: Record<string, unknown> = { workspaces: obj.workspaces };
+      for (const k of [...authority].sort()) if (k in obj) out[k] = obj[k];
+      return JSON.stringify(out);
+    };
+    const expectedAuth = authSnapshot(JSON.stringify(baseSettings));
+    const baseText = JSON.stringify(baseSettings) + "\n";
+
+    let refusedCount = 0;
+    let harmlessCount = 0;
+    let personCount = 0;
+    const batchSize = 3;
+    const iterations = 120;
+    for (let i = 0; i < iterations; i += batchSize) {
+      const tasks: Array<Promise<void>> = [];
+      for (let j = i; j < Math.min(i + batchSize, iterations); j++) {
+        const sub = createRoot(baseSettings);
+        const subSettings = join(sub.fxDir, "settings.json");
+        writeFileSync(subSettings, baseText, { mode: 0o600 });
+        const agent = pick(agents);
+        const action = pick(actions);
+        const bucket = nextRand();
+        let key: string;
+        let value: string;
+        if (bucket < 0.45) [key, value] = pick(authCases);
+        else if (bucket < 0.75) [key, value] = pick(safeCases);
+        else {
+          key = pick(trickyKeys) + pick(suffixes);
+          value = pick(values);
+        }
+        const useJson = action !== "override" && nextRand() < 0.25;
+        const argv = action === "set"
+          ? ["config", "set", key, value, ...(useJson ? ["--json"] : [])]
+          : action === "unset"
+            ? ["config", "unset", key, ...(useJson ? ["--json"] : [])]
+            : action === "get"
+              ? ["config", "get", key, ...(useJson ? ["--json"] : [])]
+              : ["ask", "--config", `${key}=${value}`, "--no-save", "hi"];
+        const env = { ...(action === "override" ? runEnv(sub, gw) : personEnv(sub)), AI_AGENT: agent };
+
+        tasks.push((async () => {
+          const res = await runFx(argv, { cwd: sub.workspace, env, timeoutMs: TIMEOUT });
+          expect(res.code >= 0 && res.code <= 2, `iter=${j} argv=${JSON.stringify(argv)} code=${res.code}`).toBe(true);
+          const after = readFileSync(subSettings, "utf8");
+          if (agent === "fx") {
+            expect(authSnapshot(after), `iter=${j} argv=${JSON.stringify(argv)}`).toBe(expectedAuth);
+            if ((action === "set" || action === "unset" || action === "override") && isAuthority(key)) {
+              expect(res.code, `iter=${j} argv=${JSON.stringify(argv)} out=${res.stdout}`).toBe(2);
+              expect(after, `iter=${j} argv=${JSON.stringify(argv)}`).toBe(baseText);
+              refusedCount++;
+            } else if ((action === "set" || action === "unset") && !isAuthority(key) && res.code === 0) {
+              harmlessCount++;
+            }
+          } else if ((action === "set" || action === "unset") && isAuthority(key) && res.code === 0) {
+            personCount++;
+          }
+        })());
+      }
+      await Promise.all(tasks);
+    }
+    expect(refusedCount).toBeGreaterThan(0);
+    expect(harmlessCount).toBeGreaterThan(0);
+    expect(personCount).toBeGreaterThan(0);
+    expect(existsSync(settingsPath)).toBe(true);
+  }, TIMEOUT * 3);
+});
+
+describe("auto mode reviews writes inside fx's home folder", () => {
+  const checkTraceLoopback = (tracePath: string, diag = "") => {
+    expect(existsSync(tracePath), diag).toBe(true);
+    const text = readFileSync(tracePath, "utf8");
+    for (const match of text.matchAll(/https?:\/\/[^\s"'<>]+/g)) {
+      const host = new URL(match[0]!.replace(/[),.;]+$/, "")).hostname.toLowerCase();
+      expect(host === "127.0.0.1" || host === "localhost" || host === "[::1]", `${diag} url=${match[0]}`).toBe(true);
+    }
+    return text;
+  };
+
+  test("auto mode sends writes inside fx's home folder to review for new and in-workspace targets", async () => {
+    const startReviewGateway = (turns: Array<() => Response>, decision: "clear" | "caution" = "caution") => {
+      let next = 0;
+      const gw = startDynamicFakeGateway(() => (turns[next++] ?? (() => fakeGatewayFinalText("DONE")))(), {
+        classifierDecision: decision,
+      });
+      gateways.push(gw);
+      return gw;
+    };
+    const runProbe = async (
+      root: Root,
+      cwd: string,
+      target: string,
+      decision: "clear" | "caution",
+      extraEnv: Record<string, string> = {},
+      tool: "write_file" | "edit_file" = "write_file",
+    ) => {
+      const tracePath = join(root.top, `trace-${Math.random().toString(36).slice(2)}.log`);
+      const args = tool === "write_file"
+        ? { path: target, content: "updated\n" }
+        : { path: target, old_string: "before", new_string: "after" };
+      const gw = startReviewGateway([
+        () => fakeGatewayToolCall("probe", tool, args),
+        () => fakeGatewayFinalText("DONE"),
+      ], decision);
+      const result = await runFx(["ask", "--json", "--no-save", "--auto", "Apply the file change."], {
+        cwd,
+        env: {
+          ...runEnv(root, gw),
+          FX_SOUND: "0",
+          FX_TEST_GEMINI_BASE_URL: gw.baseUrl,
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "permission",
+          ...extraEnv,
+        },
+        timeoutMs: TIMEOUT,
+      });
+      expect(result.code, `target=${target} stderr=${result.stderr}`).toBe(0);
+      const trace = checkTraceLoopback(tracePath);
+      return { gw, trace, result };
+    };
+
+    // 1. Default ~/.fx outside the workspace: new files must be reviewed (and held on caution).
+    for (const rel of [
+      "chatgpt-auth.json",
+      "hosts/group.json",
+      "logins/account.json",
+      "mcp-credentials/credentials-v2.json",
+      "intercom/state.json",
+      "rex/state.json",
+      "run/pid",
+      "notes.txt",
+    ]) {
+      const root = createRoot();
+      const target = join(root.fxDir, rel);
+      const { gw, trace } = await runProbe(root, root.workspace, target, "caution");
+      expect(gw.classifierRequests, rel).toHaveLength(1);
+      expect(existsSync(target), rel).toBe(false);
+      expect(trace, rel).toContain("event=auto_review_start");
+    }
+
+    // 2. When workspace_root is HOME, existing and new files under ~/.fx are still reviewed, while plain files are not.
+    {
+      const root = createRoot();
+      const existingAuth = join(root.fxDir, "auth.json");
+      writeFileSync(existingAuth, "before\n", { mode: 0o600 });
+      const editRes = await runProbe(root, root.home, existingAuth, "caution", {}, "edit_file");
+      expect(editRes.gw.classifierRequests, "existing auth in HOME").toHaveLength(1);
+      expect(readFileSync(existingAuth, "utf8")).toBe("before\n");
+
+      const newHost = join(root.fxDir, "hosts", "in-home.json");
+      const newRes = await runProbe(root, root.home, newHost, "caution");
+      expect(newRes.gw.classifierRequests, "new host in HOME").toHaveLength(1);
+      expect(existsSync(newHost)).toBe(false);
+
+      const plain = join(root.home, "workspace-note.txt");
+      const plainRes = await runProbe(root, root.home, plain, "caution");
+      expect(plainRes.gw.classifierRequests, "plain file in HOME").toHaveLength(0);
+      expect(readFileSync(plain, "utf8")).toBe("updated\n");
+
+      // Cleared review still allows the change (it is reviewed, not blocked).
+      const cleared = join(root.fxDir, "allowed-note.txt");
+      const clearRes = await runProbe(root, root.home, cleared, "clear");
+      expect(clearRes.gw.classifierRequests, "cleared note in HOME").toHaveLength(1);
+      expect(readFileSync(cleared, "utf8")).toBe("updated\n");
+    }
+
+    // 3. When FX_HOME lives inside the workspace, files inside it are reviewed while sibling names stay unreviewed.
+    {
+      const root = createRoot();
+      const customFx = join(root.workspace, ".my-fx");
+      mkdirSync(customFx, { recursive: true, mode: 0o700 });
+      writeFileSync(join(customFx, "settings.json"), JSON.stringify(SETTINGS));
+      const existingAuth = join(customFx, "auth.json");
+      writeFileSync(existingAuth, "before\n", { mode: 0o600 });
+      const editRes = await runProbe(root, root.workspace, existingAuth, "caution", { FX_HOME: customFx }, "edit_file");
+      expect(editRes.gw.classifierRequests, "existing auth in FX_HOME").toHaveLength(1);
+      expect(readFileSync(existingAuth, "utf8")).toBe("before\n");
+
+      const newCred = join(customFx, "credentials", "tok.json");
+      const newRes = await runProbe(root, root.workspace, newCred, "caution", { FX_HOME: customFx });
+      expect(newRes.gw.classifierRequests, "new cred in FX_HOME").toHaveLength(1);
+      expect(existsSync(newCred)).toBe(false);
+
+      for (const plain of [join(root.workspace, "plain.txt"), join(root.workspace, ".my-fx-other", "plain.txt")]) {
+        const plainRes = await runProbe(root, root.workspace, plain, "caution", { FX_HOME: customFx });
+        expect(plainRes.gw.classifierRequests, plain).toHaveLength(0);
+        expect(readFileSync(plain, "utf8")).toBe("updated\n");
+      }
+    }
+
+    // 4. Symlinked HOME (direct write to real folder) and symlinked subdirectory inside ~/.fx are reviewed.
+    {
+      const root = createRoot();
+      const homeLink = join(root.top, "home-link");
+      symlinkSync(root.home, homeLink);
+      const direct = join(root.fxDir, "hosts", "direct.json");
+      const directRes = await runProbe(root, root.home, direct, "caution", { HOME: homeLink });
+      expect(directRes.gw.classifierRequests, "symlinked home direct").toHaveLength(1);
+      expect(existsSync(direct)).toBe(false);
+
+      const linkedTarget = join(root.top, "dotfiles", "linked");
+      mkdirSync(linkedTarget, { recursive: true });
+      symlinkSync(linkedTarget, join(root.fxDir, "linked"));
+      const through = join(root.fxDir, "linked", "item.json");
+      const throughRes = await runProbe(root, root.workspace, through, "caution");
+      expect(throughRes.gw.classifierRequests, "symlinked subdir").toHaveLength(1);
+      expect(existsSync(join(linkedTarget, "item.json"))).toBe(false);
+
+      // Combined: symlinked HOME + edit through real path into symlinked subdir (existing).
+      const combinedExisting = join(linkedTarget, "group.json");
+      writeFileSync(combinedExisting, "before\n");
+      const combinedRes = await runProbe(root, root.home, join(root.fxDir, "linked", "group.json"), "caution", { HOME: homeLink }, "edit_file");
+      expect(combinedRes.gw.classifierRequests, "symlinked home + subdir edit").toHaveLength(1);
+      expect(readFileSync(combinedExisting, "utf8")).toBe("before\n");
+
+      // Symlink alias into ~/.fx followed by symlinked subdir outside ~/.fx.
+      const aliasFx = join(root.home, "alias-fx");
+      symlinkSync(root.fxDir, aliasFx);
+      const aliasRes = await runProbe(root, root.home, join(aliasFx, "linked", "via-alias.json"), "caution");
+      expect(aliasRes.gw.classifierRequests, "alias-fx + subdir").toHaveLength(1);
+      expect(existsSync(join(linkedTarget, "via-alias.json"))).toBe(false);
+
+      // FX_HOME containing `..` combined with a symlinked subdir.
+      const customFx = join(root.workspace, ".dot-fx");
+      const customParent = join(root.workspace, "a");
+      const customOut = join(root.workspace, "out");
+      mkdirSync(customFx, { recursive: true, mode: 0o700 });
+      mkdirSync(customParent, { recursive: true });
+      mkdirSync(customOut, { recursive: true });
+      writeFileSync(join(customFx, "settings.json"), JSON.stringify(SETTINGS));
+      symlinkSync(customOut, join(customFx, "linked"));
+      const dotdotRes = await runProbe(root, root.workspace, ".dot-fx/linked/x.json", "caution", { FX_HOME: `${customParent}/../.dot-fx` });
+      expect(dotdotRes.gw.classifierRequests, "FX_HOME with .. + subdir").toHaveLength(1);
+      expect(existsSync(join(customOut, "x.json"))).toBe(false);
+
+      // Direct edit to the destination of a top-level symlinked subdir inside ~/.fx (such as hosts).
+      const hostsReal = join(root.top, "dotfiles", "hosts");
+      mkdirSync(hostsReal, { recursive: true });
+      const hostFile = join(hostsReal, "group.json");
+      writeFileSync(hostFile, "before\n");
+      symlinkSync(hostsReal, join(root.fxDir, "hosts"));
+      const directHostRes = await runProbe(root, join(root.top, "dotfiles"), "hosts/group.json", "caution", {}, "edit_file");
+      expect(directHostRes.gw.classifierRequests, "direct write to symlinked hosts target").toHaveLength(1);
+      expect(readFileSync(hostFile, "utf8")).toBe("before\n");
+
+      // Top-level symlink pointing to "/" fails closed (keeps review, matching guidesAgent).
+      const rootSkills = createRoot();
+      symlinkSync("/", join(rootSkills.fxDir, "skills"));
+      const rootSkillsTarget = join(rootSkills.workspace, "plain.txt");
+      const rootSkillsRes = await runProbe(rootSkills, rootSkills.workspace, rootSkillsTarget, "caution");
+      expect(rootSkillsRes.gw.classifierRequests, "skills symlink to /").toHaveLength(1);
+      expect(existsSync(rootSkillsTarget)).toBe(false);
+
+      // FX_HOME resolving to "/" (via "/." or "/..") fails closed without crashing.
+      const rootFxHome = createRoot();
+      const rootFxTarget = join(rootFxHome.workspace, "plain.txt");
+      const rootFxRes = await runProbe(rootFxHome, rootFxHome.workspace, rootFxTarget, "caution", { FX_HOME: "/." });
+      expect(rootFxRes.gw.classifierRequests, "FX_HOME=/.").toHaveLength(1);
+      expect(existsSync(rootFxTarget)).toBe(false);
+    }
+  }, TIMEOUT * 3);
+
+  test("fixed-seed fuzz of the real fx binary routes every write under fx's home folder through auto review", async () => {
+    const SEED = 0x20261226 >>> 0;
+    let state = SEED;
+    const next = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+    const fxNames = ["auth.json", "chatgpt-auth.json", "hosts/g.json", "logins/a.json", "credentials/c.json", "rex/r.json", "run/s", "intercom/m.json", "notes.txt"];
+    const fxDirVariants = [".fx", ".FX", ".Fx", ".f\u{200C}x"];
+    const layouts = ["default", "home_ws", "custom_in_ws", "symlink_home"] as const;
+    const iterations = 24;
+    const batchSize = 3;
+
+    for (let i = 0; i < iterations; i += batchSize) {
+      const tasks: Array<Promise<void>> = [];
+      for (let j = i; j < Math.min(i + batchSize, iterations); j++) {
+        const layout = pick(layouts);
+        const inside = next() < 0.65;
+        const existing = next() < 0.4;
+        const rel = inside ? pick(fxNames) : pick(["plain.txt", "src/item.ts", ".fx-other/ok.txt", "sub/notes.md"]);
+        const dirVariant = layout === "default" || layout === "home_ws" ? pick(fxDirVariants) : ".custom-fx";
+        tasks.push((async () => {
+          const root = createRoot();
+          let cwd = root.workspace;
+          let extraEnv: Record<string, string> = {};
+          let target: string;
+          if (layout === "home_ws") {
+            cwd = root.home;
+            target = inside ? join(root.home, dirVariant, rel) : join(root.home, rel);
+          } else if (layout === "custom_in_ws") {
+            const customFx = join(root.workspace, ".custom-fx");
+            mkdirSync(customFx, { recursive: true, mode: 0o700 });
+            writeFileSync(join(customFx, "settings.json"), JSON.stringify(SETTINGS));
+            extraEnv = { FX_HOME: customFx };
+            target = inside ? join(customFx, rel) : join(root.workspace, rel);
+          } else if (layout === "symlink_home") {
+            const homeLink = join(root.top, "home-link");
+            symlinkSync(root.home, homeLink);
+            extraEnv = { HOME: homeLink };
+            cwd = root.home;
+            target = inside ? join(root.fxDir, rel) : join(root.home, rel);
+          } else {
+            target = inside ? join(root.home, dirVariant, rel) : join(root.workspace, rel);
+          }
+          if (existing) {
+            mkdirSync(join(target, ".."), { recursive: true });
+            writeFileSync(target, "before\n");
+          }
+          const tracePath = join(root.top, `fuzz-${j}.log`);
+          let turn = 0;
+          const gw = startDynamicFakeGateway(
+            () => (turn++ === 0
+              ? fakeGatewayToolCall(`f-${j}`, existing ? "edit_file" : "write_file", existing
+                ? { path: target, old_string: "before", new_string: "after" }
+                : { path: target, content: "after\n" })
+              : fakeGatewayFinalText("OK")),
+            { classifierDecision: "caution" },
+          );
+          gateways.push(gw);
+          const res = await runFx(["ask", "--json", "--no-save", "--auto", "Apply change."], {
+            cwd,
+            env: {
+              ...runEnv(root, gw),
+              FX_SOUND: "0",
+              FX_TEST_GEMINI_BASE_URL: gw.baseUrl,
+              FX_TRACE_LOG: tracePath,
+              FX_TRACE_SCOPES: "permission",
+              ...extraEnv,
+            },
+            timeoutMs: TIMEOUT,
+          });
+          const diag = `seed=${SEED} iter=${j} layout=${layout} inside=${inside} existing=${existing} target=${target} code=${res.code} trace=${tracePath}`;
+          expect(res.code, diag).toBe(0);
+          expect(/panic/i.test(res.stderr), diag).toBe(false);
+          checkTraceLoopback(tracePath, diag);
+          if (inside) {
+            expect(gw.classifierRequests, diag).toHaveLength(1);
+            if (existing) expect(readFileSync(target, "utf8"), diag).toBe("before\n");
+            else expect(existsSync(target), diag).toBe(false);
+          } else {
+            expect(gw.classifierRequests, diag).toHaveLength(0);
+            expect(readFileSync(target, "utf8"), diag).toBe("after\n");
+          }
+        })());
+      }
+      await Promise.all(tasks);
+    }
+  }, TIMEOUT * 3);
 });

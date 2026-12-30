@@ -22,7 +22,7 @@ const error_sequence = "\x1b]9;4;2;100\x1b\\";
 
 /// Ghostty clears an OSC 9;4 indicator after ~15 seconds without an update.
 /// Re-emitting active states on this cadence keeps long turns and waits alive.
-pub const keepalive_interval_ms: i64 = 5_000;
+const keepalive_interval_ms: i64 = 5_000;
 
 pub const State = enum {
     clear,
@@ -31,7 +31,7 @@ pub const State = enum {
     @"error",
 };
 
-pub const Environment = struct {
+const Environment = struct {
     term: ?[]const u8 = null,
     term_program: ?[]const u8 = null,
     term_program_version: ?[]const u8 = null,
@@ -72,7 +72,7 @@ pub fn supported() bool {
 }
 
 /// Pure terminal capability check against supplied environment values.
-pub fn supportedFor(env: Environment) bool {
+fn supportedFor(env: Environment) bool {
     if (env.term) |term| {
         if (std.mem.eql(u8, term, "dumb")) return false;
         if (std.mem.startsWith(u8, term, "tmux") or std.mem.startsWith(u8, term, "screen")) return false;

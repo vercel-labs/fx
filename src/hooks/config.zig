@@ -11,7 +11,7 @@ const limits = @import("limits.zig");
 pub const Layer = enum { profile, workspace, project };
 
 /// The profile key that once made fx read hooks from Claude Code settings files. fx reads hooks only from its own
-/// files now (`RULES.md` R4.10), so a file that still sets it is told why its Claude Code hooks stopped.
+/// files now (`RULES.md` H5), so a file that still sets it is told why its Claude Code hooks stopped.
 const removed_claude_settings_key = "claude_settings";
 const removed_claude_settings_message = "fx no longer reads Claude Code settings files, so this key does nothing; move their hooks into an fx hook file such as ~/.fx/hooks.json";
 
@@ -100,11 +100,6 @@ fn defaultId(hash: [std.crypto.hash.sha2.Sha256.digest_length]u8) [default_id_ha
         id[index * 2 + 1] = digits[byte & 0x0f];
     }
     return id;
-}
-
-/// Whether the hook has no id of its own: its id is the default one its hash makes.
-pub fn hasDefaultId(hook: *const Hook) bool {
-    return std.mem.eql(u8, hook.id, &defaultId(hook.hash));
 }
 
 /// Frees the memory of one hook.

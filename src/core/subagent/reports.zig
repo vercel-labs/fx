@@ -4,6 +4,7 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const child_state = @import("child_state.zig");
+const recovery_rules = @import("../recovery/recovery.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const types = @import("../shared/types.zig");
@@ -164,7 +165,7 @@ pub fn pendingReports(alloc: Allocator, lines: []const session_adapter.ReportLin
 /// Where in report lines a later read may start: before line `before`, or
 /// after the last line. The fold holds nothing there, so folding the lines
 /// from there gives what folding them all gives (D115).
-pub const QuietPoint = union(enum) { before: usize, after_last };
+const QuietPoint = union(enum) { before: usize, after_last };
 
 /// The last place in `lines` where the fold holds no started work and no
 /// owed report, or null when there are no lines.
@@ -262,6 +263,7 @@ pub fn message(alloc: Allocator, report: Report, max_output_bytes: usize) error{
     errdefer out.deinit();
     // An allocating writer fails only when it cannot grow.
     out.writer.writeAll(header) catch return error.OutOfMemory;
+    var fb_buf: [64]u8 = undefined;
     std.json.Stringify.value(.{
         .agent = report.agent,
         .child_id = report.child_id,
@@ -273,25 +275,43 @@ pub fn message(alloc: Allocator, report: Report, max_output_bytes: usize) error{
         // the parent sent would, so only the user's turns are named.
         .started_by = if (report.end.started_by == .user) @as(?[]const u8, "user") else null,
         .cause = if (report.end.cause) |cause| @as(?[]const u8, @tagName(cause)) else null,
+        .model_fallback = recovery_rules.refusalFallbackNotice(&fb_buf, report.end.refusal_fallback),
         // A parent tends to start a new subagent for each task and leave
         // the finished ones idle; this keeps the one it has in view, and
         // asks for its judgment on it.
-        .next = if (report.idle) @as(?[]const u8, try idleNote(scratch.allocator(), report.agent)) else null,
+        .next = if (report.idle) @as(?[]const u8, try idleNote(scratch.allocator(), report.agent, report.outcome != .completed or report.end.recovered_from_retry)) else null,
     }, .{ .emit_null_optional_fields = false }, &out.writer) catch return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
     return out.toOwnedSlice();
 }
 
 /// A report's `next` when its subagent is idle. Caller owns the result.
-fn idleNote(alloc: Allocator, agent: []const u8) error{OutOfMemory}![]const u8 {
+fn idleNote(alloc: Allocator, agent: []const u8, summarize: bool) error{OutOfMemory}![]const u8 {
+    if (summarize) {
+        return fmt_rt.allocPrint(alloc, "{s} is idle now and keeps this conversation. Summarize the overall state of all your subagents for the user, including any failures or recoveries, then decide whether to keep, close, or ask about each.", .{agent});
+    }
     return fmt_rt.allocPrint(alloc, "{s} is idle now and keeps this conversation. Keep it if related work may follow, close it if its work is done, or ask the user if you cannot tell.", .{agent});
 }
 
 test "a report says its subagent is idle only when it is" {
     const alloc = std.testing.allocator;
-    const idle = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .failed, .output = "boom", .idle = true }, 4096);
+    const summary_next = "reviewer is idle now and keeps this conversation. Summarize the overall state of all your subagents for the user, including any failures or recoveries, then decide whether to keep, close, or ask about each.";
+    const generic_next = "reviewer is idle now and keeps this conversation. Keep it if related work may follow, close it if its work is done, or ask the user if you cannot tell.";
+    const idle = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .completed, .output = "done", .idle = true }, 4096);
     defer alloc.free(idle);
-    try std.testing.expect(std.mem.endsWith(u8, idle, ",\"next\":\"reviewer is idle now and keeps this conversation. Keep it if related work may follow, close it if its work is done, or ask the user if you cannot tell.\"}\n"));
+    try std.testing.expect(std.mem.endsWith(u8, idle, ",\"next\":\"" ++ generic_next ++ "\"}\n"));
+    const recovered = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .completed, .output = "done", .end = .{ .recovered_from_retry = true }, .idle = true }, 4096);
+    defer alloc.free(recovered);
+    try std.testing.expect(std.mem.endsWith(u8, recovered, ",\"next\":\"" ++ summary_next ++ "\"}\n"));
+    for ([_]child_state.Outcome{ .failed, .interrupted, .cancelled, .lost }) |outcome| {
+        const non_clean = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = outcome, .output = "boom", .idle = true }, 4096);
+        defer alloc.free(non_clean);
+        try std.testing.expect(std.mem.endsWith(u8, non_clean, ",\"next\":\"" ++ summary_next ++ "\"}\n"));
+        const non_clean_busy = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = outcome, .output = "boom", .idle = false }, 4096);
+        defer alloc.free(non_clean_busy);
+        try std.testing.expect(std.mem.find(u8, non_clean_busy, "\"next\"") == null);
+    }
+    try std.testing.expect(!reportable(.never, .parent, .completed, false));
     // Readers that take only the sender still read it.
     const sender = (try agent_frame.reportSender(alloc, idle)).?;
     defer sender.deinit();
@@ -299,13 +319,23 @@ test "a report says its subagent is idle only when it is" {
     // A screen shows the same row with or without the note.
     var with_note = (try row(alloc, .{ .text = idle, .author = .child })).?;
     defer with_note.deinit(alloc);
-    const busy = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .failed, .output = "boom" }, 4096);
+    const busy = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .completed, .output = "done" }, 4096);
     defer alloc.free(busy);
     try std.testing.expect(std.mem.find(u8, busy, "\"next\"") == null);
     var without_note = (try row(alloc, .{ .text = busy, .author = .child })).?;
     defer without_note.deinit(alloc);
     try std.testing.expectEqualStrings(without_note.status, with_note.status);
     try std.testing.expectEqualStrings(without_note.text, with_note.text);
+    try std.testing.expect(std.mem.find(u8, idle, "\"model_fallback\"") == null);
+    for ([_]child_state.Outcome{ .completed, .failed }) |outcome| {
+        const inactive = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = outcome, .output = "done", .end = .{ .refusal_fallback = .{ .from = 0, .to = 3, .active = false } }, .idle = true }, 4096);
+        defer alloc.free(inactive);
+        try std.testing.expect(std.mem.find(u8, inactive, "\"model_fallback\"") == null);
+        const msg = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = outcome, .output = "done", .end = .{ .refusal_fallback = .{ .from = 0, .to = 3, .active = true } }, .idle = true }, 4096);
+        defer alloc.free(msg);
+        const fb_at = std.mem.find(u8, msg, "\"model_fallback\":\"Opus 5.6 refused this. fx uses Opus 4.8 for this turn.\"").?;
+        try std.testing.expect(fb_at < std.mem.find(u8, msg, "\"next\":").?);
+    }
 }
 
 /// Traces a report when the agent it was sent to takes it into its history:
@@ -411,6 +441,9 @@ pub const Row = struct {
     status: []u8,
     /// The message, or the report's output: the row's full detail. Owned.
     text: []u8,
+    /// Whether a monitor sent it, not a subagent, so a screen names the
+    /// monitor as its sender.
+    from_monitor: bool = false,
 
     /// The call the row shows as: a subagent call with no arguments, so its
     /// detail is the text alone.
@@ -475,7 +508,7 @@ pub fn row(alloc: Allocator, user: types.UserTurn) error{OutOfMemory}!?Row {
         .completed, .cancelled => false,
         .failed, .interrupted, .lost => true,
     } else false;
-    return .{ .outcome = if (failed) .failed else .completed, .status = status, .text = try alloc.dupe(u8, body) };
+    return .{ .outcome = if (failed) .failed else .completed, .status = status, .text = try alloc.dupe(u8, body), .from_monitor = is_monitor };
 }
 
 test "a frame whose agent, outcome, output or message is an array of numbers draws as no row" {
@@ -509,8 +542,28 @@ test "a monitor's event draws as a message from the monitor" {
     try std.testing.expect(std.mem.startsWith(u8, shown.status, "from ci"));
     try std.testing.expectEqualStrings("build ok\nlint ok", shown.text);
     try std.testing.expect(shown.outcome == .completed);
+    // The row says it is a monitor's, so a screen never calls it a subagent's.
+    try std.testing.expect(shown.from_monitor);
     // Typed by the user, the same words are no frame.
     try expectNoRow(alloc, .{ .text = @constCast(frame), .author = .user });
+
+    // Earlier saved sessions wrote another header for command monitors.
+    const legacy = agent_frame.legacy_monitor_header ++ "{\"agent\":\"ci\",\"child_id\":\"shell-1\",\"source\":\"monitor\",\"message\":\"build ok\"}\n";
+    var legacy_row = (try row(alloc, .{ .text = @constCast(legacy), .author = .child })).?;
+    defer legacy_row.deinit(alloc);
+    try std.testing.expect(legacy_row.from_monitor);
+
+    // A subagent's message and report are not a monitor's.
+    const sent = try messageText(alloc, "reviewer", "c1", "need the schema", 4096, null, &.{});
+    defer alloc.free(sent);
+    var note = (try row(alloc, .{ .text = sent, .author = .child })).?;
+    defer note.deinit(alloc);
+    try std.testing.expect(!note.from_monitor);
+    const report = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = .completed, .output = "done" }, 4096);
+    defer alloc.free(report);
+    var reported = (try row(alloc, .{ .text = report, .author = .child })).?;
+    defer reported.deinit(alloc);
+    try std.testing.expect(!reported.from_monitor);
 }
 
 test "a completed work the user closed names the close beside the count" {
@@ -615,7 +668,7 @@ test "a subagent row keeps control characters out of what it shows" {
 }
 
 /// Fails unless `status` is text that a terminal shows as it is: whole
-/// characters, none of them a control character (R4.6).
+/// characters, none of them a control character (RULES S8).
 fn expectShowable(status: []const u8) !void {
     const view = try std.unicode.Utf8View.init(status);
     var characters = view.iterator();

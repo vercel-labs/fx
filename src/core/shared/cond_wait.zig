@@ -12,7 +12,7 @@ const input_loop_guard = @import("input_loop_guard.zig");
 /// Test builds only: called with the condition, under its mutex, just before
 /// each wait, so a test's waker can broadcast while the wait waits. A test
 /// that sets it puts back null before it returns.
-pub var test_before_wait: if (builtin.is_test) std.atomic.Value(?*const fn (*std.Io.Condition) void) else void = if (builtin.is_test) .init(null) else {};
+var test_before_wait: if (builtin.is_test) std.atomic.Value(?*const fn (*std.Io.Condition) void) else void = if (builtin.is_test) .init(null) else {};
 
 /// Waits on `condition`, with `mutex` held, until `ready.done()` is true or
 /// `limit` passes. Returns true when the state holds at the call or after a

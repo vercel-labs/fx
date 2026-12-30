@@ -35,7 +35,7 @@ pub fn Runtime(comptime App: type) type {
                 try status_note.showOn(app, .{
                     .topic = "images",
                     .tone = .neutral,
-                    .body = "still waiting for the clipboard image from the terminal",
+                    .body = "Still waiting for the clipboard image from the terminal",
                 });
                 return;
             };
@@ -44,8 +44,8 @@ pub fn Runtime(comptime App: type) type {
             app.terminal.requestClipboardImage() catch |err| {
                 reader.cancel();
                 app.terminal_input_runtime.pending_clipboard_read = .none;
-                debug_trace.logf("clipboard", "clipboard request write failed err={s}", .{@errorName(err)});
-                const line = try app.alloc.print("failed to paste clipboard image: {s}", .{@errorName(err)});
+                debug_trace.logf("clipboard", "clipboard request write failed err={t}", .{err});
+                const line = try app.alloc.print("Failed to paste clipboard image: {s}", .{@errorName(err)});
                 defer app.alloc.free(line);
                 try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = line });
                 return;
@@ -115,8 +115,8 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             // A bracketed paste may have begun while the terminal answered;
-            // the placeholder would land among its bytes, as #5841's text
-            // rule says of a reply's text (`pasteArriving`).
+            // the placeholder would land among its bytes, as `pasteArriving`
+            // says of a reply's text.
             const paste_rt = input_paste_runtime.PasteEditRuntime(App);
             if (outcome == .image and paste_rt.pasteArriving(app)) {
                 debug_trace.logf(
@@ -138,7 +138,7 @@ pub fn Runtime(comptime App: type) type {
                 try status_note.showOn(app, .{
                     .topic = "images",
                     .tone = .neutral,
-                    .body = "image not attached while the model picker is open; paste again",
+                    .body = "Image not attached while the model picker is open; paste again",
                 });
                 return;
             }
@@ -197,7 +197,7 @@ pub fn Runtime(comptime App: type) type {
                 .no_text => try status_note.showOn(app, .{
                     .topic = "input",
                     .tone = .neutral,
-                    .body = "clipboard is empty",
+                    .body = "Clipboard is empty",
                 }),
                 .denied => try disablePasteEventsAfterDenial(app),
                 .too_large => try reportTextTooLarge(app, kept),
@@ -205,17 +205,17 @@ pub fn Runtime(comptime App: type) type {
                 .timed_out => try status_note.showOn(app, .{
                     .topic = "input",
                     .tone = .@"error",
-                    .body = "terminal didn't send the clipboard text; paste again",
+                    .body = "Terminal didn't send the clipboard text; paste again",
                 }),
                 .malformed => try status_note.showOn(app, .{
                     .topic = "input",
                     .tone = .@"error",
-                    .body = "terminal sent unreadable clipboard text; paste again",
+                    .body = "Terminal sent unreadable clipboard text; paste again",
                 }),
                 .unsupported => try status_note.showOn(app, .{
                     .topic = "input",
                     .tone = .@"error",
-                    .body = "this terminal can't send clipboard text",
+                    .body = "This terminal can't send clipboard text",
                 }),
             }
         }
@@ -258,12 +258,12 @@ pub fn Runtime(comptime App: type) type {
                     .timed_out => try status_note.showOn(app, .{
                         .topic = "input",
                         .tone = .@"error",
-                        .body = "terminal didn't send the clipboard paste; paste again",
+                        .body = "Terminal didn't send the clipboard paste; paste again",
                     }),
                     .malformed => try status_note.showOn(app, .{
                         .topic = "input",
                         .tone = .@"error",
-                        .body = "terminal sent an unreadable clipboard paste; paste again",
+                        .body = "Terminal sent an unreadable clipboard paste; paste again",
                     }),
                     .paste_event => |*event| {
                         app.terminal_input_runtime.paste_events_seen = true;
@@ -325,7 +325,7 @@ pub fn Runtime(comptime App: type) type {
                 try status_note.showOn(app, .{
                     .topic = "input",
                     .tone = .neutral,
-                    .body = if (empty) "clipboard is empty" else "the clipboard holds nothing fx can paste",
+                    .body = if (empty) "Clipboard is empty" else "The clipboard holds nothing fx can paste",
                 });
                 return;
             };
@@ -367,8 +367,8 @@ pub fn Runtime(comptime App: type) type {
             app.terminal.requestClipboardPasteRead(request_bytes) catch |err| {
                 reader.cancel();
                 app.terminal_input_runtime.pending_clipboard_read = .none;
-                debug_trace.logf("clipboard", "paste event read write failed err={s}", .{@errorName(err)});
-                const line = try app.alloc.print("failed to read clipboard paste: {s}; paste again", .{@errorName(err)});
+                debug_trace.logf("clipboard", "paste event read write failed err={t}", .{err});
+                const line = try app.alloc.print("Failed to read clipboard paste: {s}; paste again", .{@errorName(err)});
                 defer app.alloc.free(line);
                 try status_note.showOn(app, .{ .topic = "input", .tone = .@"error", .body = line });
                 return;
@@ -379,7 +379,7 @@ pub fn Runtime(comptime App: type) type {
         /// the inline `/provider` key field while its key saves, reads
         /// nothing: the clipboard may hold that key, and a reply that came
         /// after the entry let the composer go would land there
-        /// (`RULES.md` R4.8). It is refused before any read, as Ctrl+V is
+        /// (`RULES.md` S3). It is refused before any read, as Ctrl+V is
         /// (`app_input_runtime` `refuseCtrlVOverKeyEntry`).
         fn refusePasteEventOverKeyEntry(app: *App) !void {
             const late: provider_picker_runtime.LateComposerWrite = .entry_holds_composer;
@@ -406,10 +406,12 @@ pub fn Runtime(comptime App: type) type {
 
         fn disablePasteEventsAfterDenial(app: *App) !void {
             app.terminal_input_runtime.paste_events_enabled = false;
+            app.terminal_input_runtime.paste_events_suppressed_for_decision = false;
+            app.terminal_input_runtime.decision_paste_events_desired_suppressed = false;
             var disable_failed = false;
             app.terminal.disablePasteEvents() catch |err| {
                 disable_failed = true;
-                debug_trace.logf("clipboard", "paste_events_disable_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("clipboard", "paste_events_disable_failed err={t}", .{err});
             };
             // One note, since a second would take the first one's place.
             try status_note.showOn(app, .{
@@ -428,7 +430,6 @@ const TestSessionRuntime = @import("app_session_runtime.zig");
 const TestAuthRuntime = @import("../auth/auth_runtime.zig");
 const TestCoreInputRuntime = @import("../input/runtime.zig");
 const TestQuestionPrompt = @import("../agent/question_prompt.zig");
-const TestWaitCard = @import("../agent/wait_card.zig");
 const TestShellRuntime = @import("../../ui/shell_runtime.zig");
 const TestTranscriptRuntime = @import("../../ui/transcript/runtime.zig");
 const TestTypes = @import("../shared/types.zig");
@@ -449,7 +450,6 @@ const ClipboardTestFakeApp = struct {
         pending_images: TestStd.ArrayList(TestTypes.ImageAttachment) = .empty,
         question_prompt: TestQuestionPrompt.QuestionPrompt = .{},
         approval_prompt: TestApprovalPrompt.ApprovalPrompt = .{},
-        wait_card_prompt: TestWaitCard.WaitCardPrompt = .{},
         session_persistence: TestSessionRuntime.Persistence = .{},
         stream: TestTypes.StreamState = .{},
     } = .{},
@@ -652,7 +652,7 @@ test "terminal clipboard paste event dropped at a question prompt leaves an open
 
     try TestStd.testing.expectEqualStrings("", app.writtenBytes());
     try TestStd.testing.expect(app.main_agent.session_persistence.fork_menu.active());
-    try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+    try TestStd.testing.expectEqualStrings("This prompt doesn't take pasted text", app.notice_body.items);
 }
 
 test "terminal clipboard paste event over a compact command menu reads nothing, keeps the draft and the /fork list, and says so once" {
@@ -684,7 +684,7 @@ test "terminal clipboard paste event over a compact command menu reads nothing, 
             .workspace => try TestStd.testing.expect(app.input_runtime.workspace_menu.active),
         }
         try TestStd.testing.expectEqual(@as(usize, 1), app.notice_count);
-        try TestStd.testing.expectEqualStrings("paste not added while a menu is open; paste again", app.notice_body.items);
+        try TestStd.testing.expectEqualStrings("Paste not added while a menu is open; paste again", app.notice_body.items);
     }
 }
 
@@ -740,7 +740,8 @@ test "terminal clipboard paste event over a wait card never opens the sign-in co
     defer app.deinit();
     app.attachWriteSink();
     try enterTestSignIn(&app, true);
-    app.main_agent.wait_card_prompt.active = true;
+    app.main_agent.question_prompt.active = true;
+    app.main_agent.question_prompt.wait = .{ .asked = 1, .kind = .rejected, .model_missing = false };
 
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);
@@ -749,7 +750,7 @@ test "terminal clipboard paste event over a wait card never opens the sign-in co
     // goes out and the code entry behind it stays closed.
     try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
     try TestStd.testing.expectEqualStrings("", app.writtenBytes());
-    try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try TestStd.testing.expect(app.main_agent.question_prompt.isWait());
 }
 
 test "terminal clipboard paste event under a turn that hides the sign-in pastes into the composer and opens no code entry" {
@@ -969,7 +970,7 @@ test "terminal clipboard listing while decision prompt is open sends no request 
     try TestStd.testing.expect(!app.terminal_input_runtime.terminal_clipboard_reader.pending());
     try TestStd.testing.expectEqual(@as(usize, 1), app.notice_count);
     try TestStd.testing.expectEqual(TestTypes.NoticeTone.neutral, app.notice_tone.?);
-    try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+    try TestStd.testing.expectEqualStrings("This prompt doesn't take pasted text", app.notice_body.items);
 }
 
 test "terminal clipboard paste event into the key field answers no card that shows while the terminal reads it" {
@@ -988,7 +989,8 @@ test "terminal clipboard paste event into the key field answers no card that sho
     );
 
     // A card shows after fx asked for the text and before the text came.
-    app.main_agent.wait_card_prompt.active = true;
+    app.main_agent.question_prompt.active = true;
+    app.main_agent.question_prompt.wait = .{ .asked = 1, .kind = .rejected, .model_missing = false };
     deliverTestClipboardPacket(&app, "type=read:status=OK");
     try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "sk-1\r");
     deliverTestClipboardPacket(&app, "type=read:status=DONE");
@@ -996,7 +998,7 @@ test "terminal clipboard paste event into the key field answers no card that sho
 
     // The paste was the key field's from its start, so its text goes there
     // and its Enter submits nothing; the card is still waiting.
-    try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try TestStd.testing.expect(app.main_agent.question_prompt.isWait());
     try TestStd.testing.expect(app.auth.apiKeyEntryActive());
     try TestStd.testing.expectEqualStrings("sk-1", app.auth.api_key_input.items);
     try TestStd.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
@@ -1074,7 +1076,7 @@ test "terminal clipboard paste event fills an open API key field, and a non-code
         try TestStd.testing.expectEqualStrings("", app.writtenBytes());
         try TestStd.testing.expectEqual(@as(usize, 1), app.notice_count);
         try TestStd.testing.expectEqual(TestTypes.NoticeTone.neutral, app.notice_tone.?);
-        try TestStd.testing.expectEqualStrings("this prompt doesn't take pasted text", app.notice_body.items);
+        try TestStd.testing.expectEqualStrings("This prompt doesn't take pasted text", app.notice_body.items);
     }
 }
 
@@ -1130,7 +1132,7 @@ test "terminal clipboard empty listing shows notice and sends no request" {
 
     try TestStd.testing.expectEqualStrings("", app.writtenBytes());
     try TestStd.testing.expectEqual(@as(usize, 1), app.notice_count);
-    try TestStd.testing.expectEqualStrings("clipboard is empty", app.notice_body.items);
+    try TestStd.testing.expectEqualStrings("Clipboard is empty", app.notice_body.items);
 }
 
 test "terminal clipboard paste-event denial disables mode 5522, shows notice, and stops re-arming 5522h" {

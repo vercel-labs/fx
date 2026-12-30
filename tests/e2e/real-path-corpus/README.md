@@ -1,6 +1,6 @@
 # Real-path regression corpus
 
-Fixed cases from real rendering, terminal, ACP, and session bugs that came back after a ship gate passed. Each case runs the built fx the way a person or an editor does, with its input cut at chosen boundaries, and checks two things:
+Fixed cases from real rendering, terminal, ACP, and session bugs that came back after their tests passed. Each case runs the built fx the way a person or an editor does, with its input cut at chosen boundaries, and checks two things:
 
 1. **The screen.** For the TUI and `fx ask`, the bytes fx wrote are replayed through fx's own VT engine with `fx replay --cells`, which prints each row's text with the runs of cells that carry a style or a link, the cursor, and the terminal modes. For ACP, the screen is the text the client gets in `session/update`.
 2. **The saved session.** The session's `log.jsonl` (no torn or superseded lines), and the session as the next fx reads it (`fx session --id <id> --json`, or `session/load` for ACP).
@@ -38,7 +38,7 @@ Model replies come from a fake gateway (`lib/gateway.ts`): each part is its own 
 
 ## CI and the path map
 
-`.github/workflows/real-path-corpus.yml` runs only the cases that cover a file a pull request changes: each case lists its files in `covers`. A change to a file in `SHARED_FILES` (`lib/case.ts`), such as the corpus, its helpers, or the replay, runs every case. Every push to `main` runs every case. `--check-map` fails when a glob matches no file, so a move or a rename cannot leave a case behind.
+The `real-path-corpus` job in `.github/workflows/pr.yml` runs only the cases that cover a file a pull request changes: each case lists its files in `covers`. A change to a file in `SHARED_FILES` (`lib/case.ts`), such as the corpus, its helpers, or the replay, runs every case. Every push to `main` runs every case. `--check-map` fails when a glob matches no file, so a move or a rename cannot leave a case behind.
 
 A case of a bug that is still open on `main` sets `openBug`. It fails as expected until the fix lands, and CI leaves it out: `--select` and `--changed-from` never take it. Name it with `--cases` to run it. When the fix lands, remove `openBug` in the same pull request.
 

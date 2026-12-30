@@ -19,6 +19,7 @@ const oauth_session = @import("oauth_session.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
+const session_presence = @import("session_presence.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
@@ -50,10 +51,10 @@ const teams_page_first_max_bytes: usize = 1024 * 1024;
 /// Pages of `/v2/teams` fx reads, at the default 20 teams a page.
 const max_team_pages: usize = 10;
 const poll_wait_slice_ms: u64 = 100;
-pub const poll_request_timeout_ms: i64 = 15_000;
+const poll_request_timeout_ms: i64 = 15_000;
 const max_poll_interval_ms = std.math.maxInt(u64) / std.time.ns_per_ms;
 
-pub const LoginError = error{
+const LoginError = error{
     ClientIdMissing,
     LoginTimedOut,
     NoSession,
@@ -101,7 +102,7 @@ pub const Team = struct {
     }
 };
 
-pub const SelectedTeam = struct {
+const SelectedTeam = struct {
     id: []u8,
     slug: []u8,
 
@@ -395,7 +396,7 @@ fn checkTeamBatch(
         if (futures[slot] == null) jobs[slot].run();
     }
     // Every job of the batch lives in this frame, so all of them finish
-    // before any failure returns (RULES.md R3.9).
+    // before any failure returns (RULES.md D7).
     for (futures[0..batch.len]) |*slot_future| {
         if (slot_future.*) |*future| future.await(io_mod.getIo());
         slot_future.* = null;
@@ -539,7 +540,7 @@ pub const TeamValidationResult = enum {
     unanswered,
 };
 
-pub const TeamValidator = struct {
+const TeamValidator = struct {
     context: ?*anyopaque = null,
     validate_fn: *const fn (
         ?*anyopaque,
@@ -556,7 +557,7 @@ pub const TeamValidator = struct {
 
 /// Validates the proposed token/team authority before the existing selection
 /// mutation acquires its lock and commits durable state.
-pub fn validateAndSelectTeam(
+fn validateAndSelectTeam(
     alloc: Allocator,
     selection: *const TeamSelection,
     selected_index: usize,
@@ -572,7 +573,7 @@ pub fn validateAndSelectTeam(
     return selection.select(alloc, selected_index);
 }
 
-pub const SignInState = enum {
+const SignInState = enum {
     idle,
     polling,
     /// The save passed its gate and writes; a cancel now is too late.
@@ -598,9 +599,9 @@ pub const max_manual_code_bytes: usize = 4096;
 /// terminal (`decision_line.OneShot.beginSpan`), what a sign-in reads from
 /// stdin goes through the command's paste tracker too, so the command's end
 /// finishes a paste or line the read took part of before the terminal goes
-/// back (vercel-labs/fx/206, FXC-4585). The command sets it, on the thread
+/// back. The command sets it, on the thread
 /// that reads, and clears it at its end.
-pub const StdinWatch = struct {
+const StdinWatch = struct {
     ctx: *anyopaque,
     note: *const fn (*anyopaque, []const u8) void,
 };
@@ -614,7 +615,7 @@ pub fn noteStdinBytes(bytes: []const u8) void {
 
 /// `code` without bracketed paste markers, in `buffer`: a code pasted while
 /// paste mode is on comes between `ESC [ 200 ~` and `ESC [ 201 ~`, which are
-/// no part of it (FXC-4585). A code longer than `buffer` is returned as is.
+/// no part of it. A code longer than `buffer` is returned as is.
 fn withoutPasteMarkers(buffer: []u8, code: []const u8) []const u8 {
     if (code.len > buffer.len) return code;
     var kept: usize = 0;
@@ -675,7 +676,7 @@ pub const PreparedLogin = struct {
     }
 };
 
-pub const BrowserPreparedOptions = struct {
+const BrowserPreparedOptions = struct {
     issuer: []const u8,
     authorization_endpoint_suffix: []const u8,
     /// Ownership transfers to the returned login on success.
@@ -726,7 +727,7 @@ pub fn prepareBrowserLogin(
     };
 }
 
-pub const CompleteSignInFn = *const fn (
+const CompleteSignInFn = *const fn (
     ?*anyopaque,
     Allocator,
     oauth_transport.Provider,
@@ -737,13 +738,13 @@ pub const CompleteSignInFn = *const fn (
 /// Saves a sign-in's login. It passes `SaveGate.enter` under its store's
 /// lock, right before it writes, and returns `error.Cancelled` when the gate
 /// refuses.
-pub const SaveSignInFn = *const fn (?*anyopaque, Allocator, SignInCompletion, SaveGate) anyerror!void;
+const SaveSignInFn = *const fn (?*anyopaque, Allocator, SignInCompletion, SaveGate) anyerror!void;
 pub const SaveGate = save_gate.SaveGate;
-pub const FinishSignInFn = *const fn (?*anyopaque, Allocator, bool) void;
-pub const DeinitSignInContextFn = *const fn (?*anyopaque, Allocator) void;
-pub const SubmitManualCodeFn = *const fn (?*anyopaque, Allocator, []const u8) anyerror!void;
+const FinishSignInFn = *const fn (?*anyopaque, Allocator, bool) void;
+const DeinitSignInContextFn = *const fn (?*anyopaque, Allocator) void;
+const SubmitManualCodeFn = *const fn (?*anyopaque, Allocator, []const u8) anyerror!void;
 
-pub const SignInRuntimeDeps = struct {
+const SignInRuntimeDeps = struct {
     ctx: ?*anyopaque = null,
     deinit_ctx: ?DeinitSignInContextFn = null,
     oauth_transport: oauth_transport.Provider = oauth_transport.unavailable_provider,
@@ -762,7 +763,7 @@ pub const SignInRuntimeDeps = struct {
 };
 
 /// What a team sign-in needs besides the sign-in itself.
-pub const TeamSignInOptions = struct {
+const TeamSignInOptions = struct {
     team_id: []const u8,
     /// Checks the teams with the new login; null skips the checks.
     checker: ?TeamChecker = null,
@@ -887,7 +888,7 @@ pub const DiscardedSignIn = struct {
 /// Tokens a retired sign-in attempt dropped after its provider granted them,
 /// with the source that attempt signed in to, so the caller revokes them as
 /// that source even after a newer sign-in started (`SignInRuntime.takeLate`).
-pub const LateSignIn = struct {
+const LateSignIn = struct {
     tokens: DiscardedSignIn,
     source: credentials.Source,
 };
@@ -896,7 +897,7 @@ pub const LateSignIn = struct {
 /// uses: its flow, its deps and their context, its own cancel flag, and the
 /// tokens it drops. The worker reaches the runtime only to publish, under the
 /// runtime's mutex, while the attempt is still the current one, so a cancel
-/// retires an attempt at once and never waits for its poll (R2.1).
+/// retires an attempt at once and never waits for its poll (RULES H3).
 const Attempt = struct {
     alloc: Allocator,
     deps: SignInRuntimeDeps,
@@ -1093,13 +1094,23 @@ pub const SignInRuntime = struct {
         }, false);
     }
 
-    /// Whether `token` is the access token the newest sign-in saved.
+    /// Whether `token` is the access token the newest sign-in saved before its
+    /// team choice finished.
     pub fn savedToken(self: *Self, token: []const u8) bool {
         self.mutex.lockUncancelable(io_mod.getIo());
         defer self.mutex.unlock(io_mod.getIo());
         const saved = self.saved_token_digest orelse return false;
         const digest = tokenDigest(token);
         return std.mem.eql(u8, &saved, &digest);
+    }
+
+    /// Forgets the saved access token once the sign-in finishes choosing a
+    /// team, so a request that enters sign-in wait afterward may take the
+    /// stored login instead of skipping it forever as `saved_by_this_session`.
+    pub fn clearSavedToken(self: *Self) void {
+        self.mutex.lockUncancelable(io_mod.getIo());
+        defer self.mutex.unlock(io_mod.getIo());
+        self.saved_token_digest = null;
     }
 
     /// Returns true once after the worker publishes a device code.
@@ -1118,15 +1129,6 @@ pub const SignInRuntime = struct {
         deps: SignInRuntimeDeps,
     ) !bool {
         return self.startPreparedWithMode(alloc, prepared, deps, host_target.is_wasm);
-    }
-
-    fn startPreparedCooperative(
-        self: *Self,
-        alloc: Allocator,
-        prepared: PreparedLogin,
-        deps: SignInRuntimeDeps,
-    ) !bool {
-        return self.startPreparedWithMode(alloc, prepared, deps, true);
     }
 
     /// Without `prepared`, the worker requests the device code before it
@@ -1185,7 +1187,7 @@ pub const SignInRuntime = struct {
     }
 
     /// Stops the running sign-in and returns at once: its attempt goes on
-    /// `retired` and its worker ends on its own (R2.1). Whatever it gets
+    /// `retired` and its worker ends on its own (RULES H3). Whatever it gets
     /// after this is dropped, and any tokens its provider grants it reach
     /// `takeLate` once it ended, for the caller to revoke. A cancel after the
     /// save passed its gate is too late: it leaves the attempt current, which
@@ -1729,11 +1731,11 @@ pub const SignInRuntime = struct {
         const state: SignInState = if (self.attempt == attempt) self.state else .cancelled;
         switch (failedSaveEnd(state, attempt.cancelled())) {
             .cancelled => {
-                debug_trace.logf("auth", "sign-in discarded session after cancel err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "sign-in discarded session after cancel err={t}", .{err});
                 attempt.keepDiscardedCompletion(completion);
             },
             .failed => {
-                debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
+                debug_trace.logf("auth", "sign-in session save failed err={t}", .{err});
                 self.failure = signInPersistenceError(err);
                 self.state = .failed;
                 self.state_changed.broadcast(io_mod.getIo());
@@ -1747,8 +1749,8 @@ pub const SignInRuntime = struct {
         if (!self.currentLocked(attempt)) {
             debug_trace.logf(
                 "auth",
-                "sign-in suppressed post-cancel failure err={s} state={t}",
-                .{ @errorName(err), self.state },
+                "sign-in suppressed post-cancel failure err={t} state={t}",
+                .{ err, self.state },
             );
             return;
         }
@@ -1896,7 +1898,7 @@ fn dropUnsavedLogin(
         if (err == error.OutOfMemory) return error.OutOfMemory;
         if (cancel_flag.load(.seq_cst)) return;
         const kept = pending_revocation.retryable(err) and pending_revocation.keepUnleased(alloc, .fx_login, keptTokens(selection.session.?));
-        debug_trace.logf("auth", "unsaved new login not revoked err={s} kept={}", .{ @errorName(err), kept });
+        debug_trace.logf("auth", "unsaved new login not revoked err={t} kept={}", .{ err, kept });
         sign_in_trace.record(kind, true, "outcome=revoke_failed", .{});
     };
     var session = selection.session.?;
@@ -1952,7 +1954,7 @@ const supports_cli_interrupt = !builtin.is_test and switch (builtin.target.os.ta
 
 /// Which signal a `CliInterrupt` scope took. A hang-up wins over a Ctrl+C:
 /// once the terminal is gone, fx ends quietly.
-pub const CaughtSignal = enum(u8) {
+const CaughtSignal = enum(u8) {
     none,
     interrupt,
     hang_up,
@@ -1968,7 +1970,7 @@ pub const CaughtSignal = enum(u8) {
     }
 };
 
-pub const CliInterruptOptions = struct {
+const CliInterruptOptions = struct {
     /// Also take SIGHUP, the terminal's hang-up.
     hang_up: bool = false,
     /// Set when a signal comes, so the request in flight stops. Borrowed: it
@@ -2052,23 +2054,32 @@ pub const LoginCheck = struct {
     kept_text: ?*?[]u8 = null,
 };
 
+/// Formats the CLI device-authorization prompt with terminal-safe escaping on
+/// issuer-supplied URLs and user codes (`RULES.md` S8). Caller owns the
+/// returned bytes and frees them with `alloc`.
+fn formatDevicePrompt(alloc: Allocator, display_url: []const u8, user_code: []const u8) Allocator.Error![]u8 {
+    return alloc.print("Open {f}\nCode: {f}\n\n", .{
+        text_utils.terminalSafe(display_url),
+        text_utils.terminalSafe(user_code),
+    });
+}
+
 pub fn runLogin(
     alloc: Allocator,
     transport: oauth_transport.Provider,
     url_opener: host.UrlOpener,
     check: LoginCheck,
 ) !void {
+    @branchHint(.cold);
     // A hung-up terminal ends the sign-in before any request or address (`tests/tla/drivers/cli_hangup/cli_hangup.test.ts` "fx login vercel with stdin hung up and stdout captured prints no address and makes no request").
     try failIfTerminalHungUp(std.posix.STDIN_FILENO, std.posix.STDOUT_FILENO);
     var prepared = try prepareLogin(alloc, transport);
     defer prepared.deinit(alloc);
 
     const display_url = prepared.device.verification_uri_complete orelse prepared.device.verification_uri;
-    try writeStdout("Open ");
-    try writeStdout(display_url);
-    try writeStdout("\nCode: ");
-    try writeStdout(prepared.device.user_code);
-    try writeStdout("\n\n");
+    const prompt = try formatDevicePrompt(alloc, display_url, prepared.device.user_code);
+    defer alloc.free(prompt);
+    try writeStdout(prompt);
 
     var browser_prompt = try BrowserOpenPrompt.init(display_url);
     try browser_prompt.writeWaitingMessage();
@@ -2139,7 +2150,7 @@ pub fn runLogin(
     }
 
     oauth_session.saveNewSession(alloc, session) catch |err| {
-        debug_trace.logf("auth", "sign-in session save failed err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "sign-in session save failed err={t}", .{err});
         return signInPersistenceError(err);
     };
 }
@@ -2192,7 +2203,7 @@ fn checkBeforeReplacing(
 /// (`pending_revocation.keepUnleased`).
 fn keepUnsavedLogin(alloc: Allocator, token: *const oauth.TokenSet, issuer: []const u8, client_id: []const u8, err: anyerror) void {
     const refresh = token.refresh_token orelse {
-        debug_trace.logf("auth", "sign-in stopped before save err={s} kept=false reason=no_refresh_token", .{@errorName(err)});
+        debug_trace.logf("auth", "sign-in stopped before save err={t} kept=false reason=no_refresh_token", .{err});
         return;
     };
     const kept = pending_revocation.keepUnleased(alloc, .fx_login, .{
@@ -2201,20 +2212,20 @@ fn keepUnsavedLogin(alloc: Allocator, token: *const oauth.TokenSet, issuer: []co
         .issuer = issuer,
         .client_id = client_id,
     });
-    debug_trace.logf("auth", "sign-in stopped before save err={s} kept={}", .{ @errorName(err), kept });
+    debug_trace.logf("auth", "sign-in stopped before save err={t} kept={}", .{ err, kept });
 }
 
 /// `keepUnsavedLogin` for a login that is already a session.
 fn keepUnsavedSession(alloc: Allocator, session: oauth_session.Session, err: anyerror) void {
     const kept = pending_revocation.keepUnleased(alloc, .fx_login, keptTokens(session));
-    debug_trace.logf("auth", "sign-in stopped before save err={s} kept={}", .{ @errorName(err), kept });
+    debug_trace.logf("auth", "sign-in stopped before save err={t} kept={}", .{ err, kept });
 }
 
 /// Why fx kept the saved fx login and did not save a new one, with the team
 /// the new login would have been saved with, or null when it had none. The
 /// team's name and slug come from Vercel, so they are written terminal-safe.
 /// The caller owns the returned text.
-pub fn newLoginKeptText(alloc: Allocator, target: ?Team) Allocator.Error![]u8 {
+fn newLoginKeptText(alloc: Allocator, target: ?Team) Allocator.Error![]u8 {
     const kept = "fx kept your earlier login.";
     const team = target orelse return alloc.dupe(u8, "Vercel lists no team for the new login, so " ++ kept);
     const name = text_utils.terminalSafe(team.name);
@@ -2256,7 +2267,7 @@ const SavedLogin = struct {
 /// trace says why a login starts on the first team, without naming the team.
 fn savedLogin(alloc: Allocator, teams: []const Team) SavedLogin {
     var saved = oauth_session.load(alloc) catch |err| {
-        debug_trace.logf("auth", "saved login not read for the team choice err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "saved login not read for the team choice err={t}", .{err});
         return .{ .present = true, .team = keptTeamStart(alloc, teams) };
     };
     defer if (saved) |*session| session.deinit(alloc);
@@ -2411,6 +2422,7 @@ pub fn loadTeamSelection(
 
         var loaded = (try mutation.load(alloc)) orelse return LoginError.NoSession;
         errdefer loaded.deinit(alloc);
+        try credentials.readyOldLoginForPick(alloc, transport, &mutation, &loaded);
         if (loaded.expired(io_mod.milliTimestamp())) {
             try credentials.refreshFxSession(alloc, transport, &mutation, &loaded);
         }
@@ -2471,7 +2483,18 @@ pub const LocalLogout = struct {
 
 /// Deletes the saved fx login session without contacting the issuer. Revoke
 /// the returned session with `revokeLoggedOutSession`, then release it.
-pub fn logoutLocally(alloc: Allocator) LogoutError!LocalLogout {
+fn logoutLocally(alloc: Allocator) LogoutError!LocalLogout {
+    return logoutLocallyImpl(alloc, true);
+}
+
+/// Like `logoutLocally`, leaving the Token Pass answer cleanup to the caller
+/// so the interactive TUI can route the forget through its ordered Token Pass
+/// background queue after any queued or in-flight save.
+pub fn logoutLocallyDeferringTokenPassForget(alloc: Allocator) LogoutError!LocalLogout {
+    return logoutLocallyImpl(alloc, false);
+}
+
+fn logoutLocallyImpl(alloc: Allocator, forget_token_pass: bool) LogoutError!LocalLogout {
     var session: ?oauth_session.Session = null;
     var session_load_failed = false;
     var kept: ?pending_revocation.Lease = null;
@@ -2497,13 +2520,14 @@ pub fn logoutLocally(alloc: Allocator) LogoutError!LocalLogout {
         if (mutation.forgetTeam()) |forgotten| {
             if (forgotten) debug_trace.logf("auth", "kept team forgotten reason=logout", .{});
         } else |err| {
-            debug_trace.logf("auth", "kept team not forgotten err={s}", .{@errorName(err)});
+            debug_trace.logf("auth", "kept team not forgotten err={t}", .{err});
         }
         break :blk deleted;
     };
+    if (delete_result.session_deleted) session_presence.bumpAuthStamp(true);
     // The Token Pass answer is saved under the login's account and its
     // gateway team, the team id or else the slug.
-    if (delete_result.session_deleted) if (session) |gone| if (io_mod.homeDir()) |home| {
+    if (forget_token_pass and delete_result.session_deleted) if (session) |gone| if (io_mod.homeDir()) |home| {
         token_pass_check.forgetSignedOut(alloc, home, .fx_login, null, gone.account_id, gone.team_id orelse gone.team_slug);
     };
     if (kept != null and !delete_result.session_deleted) {
@@ -2607,7 +2631,7 @@ fn pollForTokenWithPrompt(
     });
 }
 
-pub const LoginPollDeps = struct {
+const LoginPollDeps = struct {
     ctx: ?*anyopaque = null,
     now_ms: *const fn (?*anyopaque) i64 = realNowMs,
     poll_device_token: *const fn (
@@ -2867,7 +2891,7 @@ fn realSleepMs(_: ?*anyopaque, ms: u64) void {
 
 /// Reads no input, so it sleeps out the wait and reports no Enter. Returning at
 /// once would spin `waitBetweenPolls` when a caller enables the prompt without
-/// a reader (RULES R3.9).
+/// a reader (RULES D7).
 fn unavailableWaitForEnter(_: ?*anyopaque, timeout_ms: u64) error{TerminalHungUp}!bool {
     realSleepMs(null, timeout_ms);
     return false;
@@ -2938,7 +2962,7 @@ fn fetchTeamsForSignIn(
         // The wasm host's error set has no `Cancelled`, so compare as `anyerror`.
         const any_err: anyerror = err;
         if (any_err == error.OutOfMemory or any_err == error.Cancelled) return err;
-        debug_trace.logf("auth", "sign-in team list not loaded err={s}", .{@errorName(err)});
+        debug_trace.logf("auth", "sign-in team list not loaded err={t}", .{err});
         return error.TeamRequestFailed;
     };
 }
@@ -2968,7 +2992,7 @@ fn fetchTeams(
         const url = if (until) |cursor| try alloc.print("{s}?until={d}", .{ endpoint, cursor }) else try alloc.dupe(u8, endpoint);
         defer alloc.free(url);
         const body = try fetchTeamsPage(alloc, transport, access_token, url);
-        // The page can quote the access token (R4.8).
+        // The page can quote the access token (RULES S3).
         defer secret.zeroAndFree(alloc, body);
         const next = try parseTeamsPage(alloc, body, &teams);
         pages = page + 1;
@@ -3027,7 +3051,7 @@ fn fetchTeamsPage(
 fn parseTeamsPage(alloc: Allocator, bytes: []const u8, teams: *std.ArrayList(Team)) !?i64 {
     // The page can quote the access token, and a JSON escape decodes it
     // only in the parse, so the parse lives on a scratch arena that is wiped
-    // before it gives its blocks back (R4.8). `dupeTeam` copies every field
+    // before it gives its blocks back (RULES S3). `dupeTeam` copies every field
     // a team keeps onto `alloc`, so no team points into the scratch arena.
     var wiping: secret.Wiping = .init(alloc);
     var scratch: std.heap.ArenaAllocator = .init(wiping.allocator());
@@ -3064,14 +3088,6 @@ fn parseTeamsPage(alloc: Allocator, bytes: []const u8, teams: *std.ArrayList(Tea
         };
     }
     return nextPageCursor(root.object);
-}
-
-/// The teams of one page, as a list the caller owns.
-fn parseTeams(alloc: Allocator, bytes: []const u8) !std.ArrayList(Team) {
-    var teams: std.ArrayList(Team) = .empty;
-    errdefer freeTeams(alloc, &teams);
-    _ = try parseTeamsPage(alloc, bytes, &teams);
-    return teams;
 }
 
 /// What the team list says about the login's access: `limited` with its
@@ -3231,8 +3247,9 @@ pub fn pickRow(alloc: Allocator, heading: []const u8, rows: []const []const u8, 
     var drawn_cols: ?usize = null;
     try renderPickerRows(alloc, rows, selected, &drawn_cols);
 
+    var key_decoder = TeamPickerKeyDecoder{};
     while (true) {
-        switch (try readTeamPickerKey()) {
+        switch (try readTeamPickerKey(&key_decoder)) {
             .up => {
                 selected = if (selected == 0) rows.len - 1 else selected - 1;
                 try renderPickerRows(alloc, rows, selected, &drawn_cols);
@@ -3551,25 +3568,175 @@ const TeamPickerKey = union(enum) {
     ignored,
 };
 
-fn readTeamPickerKey() !TeamPickerKey {
-    return readTeamPickerKeyFromFd(std.posix.STDIN_FILENO);
-}
+const TeamPickerKeyDecoder = struct {
+    const paste_end = "\x1b[201~";
 
-fn readTeamPickerKeyFromFd(fd: std.posix.fd_t) !TeamPickerKey {
-    var buf: [8]u8 = undefined;
-    const first_read = std.posix.read(fd, buf[0..1]) catch |err| {
-        if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
-        return err;
-    };
-    if (first_read == 0) {
-        if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
-        return .ignored;
+    state: enum { idle, esc, ss3, csi, in_paste } = .idle,
+    csi_buf: [16]u8 = undefined,
+    csi_len: usize = 0,
+    csi_overflow: bool = false,
+    paste_end_match: usize = 0,
+    paste_dropped_bytes: usize = 0,
+
+    fn needsEscapeTimeout(self: *const TeamPickerKeyDecoder) bool {
+        return self.state == .esc;
     }
 
-    var len = first_read;
-    if (buf[0] == 0x1b) {
-        while (len < buf.len) {
-            if (escapeSequenceComplete(buf[0..len])) break;
+    fn flushEscapeTimeout(self: *TeamPickerKeyDecoder) ?TeamPickerKey {
+        if (self.state != .esc) return null;
+        self.state = .idle;
+        return .cancel;
+    }
+
+    fn feed(self: *TeamPickerKeyDecoder, byte: u8) ?TeamPickerKey {
+        switch (self.state) {
+            .idle => return switch (byte) {
+                0x1b => {
+                    self.state = .esc;
+                    return null;
+                },
+                '\r', '\n' => .enter,
+                3, 4 => .cancel,
+                '1'...'9' => .{ .number = @intCast(byte - '0') },
+                else => .ignored,
+            },
+            .esc => switch (byte) {
+                '[' => {
+                    self.state = .csi;
+                    self.csi_len = 0;
+                    self.csi_overflow = false;
+                    return null;
+                },
+                'O' => {
+                    self.state = .ss3;
+                    return null;
+                },
+                0x1b, 3, 4 => {
+                    self.state = .idle;
+                    return .cancel;
+                },
+                else => {
+                    self.state = .idle;
+                    return .ignored;
+                },
+            },
+            .ss3 => {
+                self.state = .idle;
+                return switch (byte) {
+                    'A' => .up,
+                    'B' => .down,
+                    3, 4 => .cancel,
+                    0x1b => {
+                        self.state = .esc;
+                        return null;
+                    },
+                    else => .ignored,
+                };
+            },
+            .csi => switch (byte) {
+                3, 4 => {
+                    debug_trace.logf(
+                        "auth",
+                        "login picker discarded pending csi bytes={d} reason=ctrl_c",
+                        .{self.csi_len},
+                    );
+                    self.state = .idle;
+                    self.csi_len = 0;
+                    self.csi_overflow = false;
+                    return .cancel;
+                },
+                0x1b => {
+                    debug_trace.logf(
+                        "auth",
+                        "login picker discarded pending csi bytes={d} reason=escape",
+                        .{self.csi_len},
+                    );
+                    self.state = .esc;
+                    self.csi_len = 0;
+                    self.csi_overflow = false;
+                    return null;
+                },
+                0x20...0x3f => {
+                    if (self.csi_len < self.csi_buf.len) {
+                        self.csi_buf[self.csi_len] = byte;
+                        self.csi_len += 1;
+                    } else {
+                        self.csi_overflow = true;
+                    }
+                    return null;
+                },
+                0x40...0x7e => {
+                    const len = self.csi_len;
+                    const overflow = self.csi_overflow;
+                    self.csi_len = 0;
+                    self.csi_overflow = false;
+                    self.state = .idle;
+                    if (!overflow and len == 0) {
+                        if (byte == 'A') return .up;
+                        if (byte == 'B') return .down;
+                    }
+                    if (!overflow and byte == '~' and std.mem.eql(u8, self.csi_buf[0..len], "200")) {
+                        self.state = .in_paste;
+                        self.paste_end_match = 0;
+                        self.paste_dropped_bytes = 0;
+                        return null;
+                    }
+                    return .ignored;
+                },
+                else => {
+                    self.state = .idle;
+                    self.csi_len = 0;
+                    self.csi_overflow = false;
+                    return .ignored;
+                },
+            },
+            .in_paste => {
+                if (byte == 3 or byte == 4) {
+                    debug_trace.logf(
+                        "auth",
+                        "login picker dropped pasted bytes={d} reason=ctrl_c",
+                        .{self.paste_dropped_bytes + self.paste_end_match},
+                    );
+                    self.state = .idle;
+                    self.paste_end_match = 0;
+                    self.paste_dropped_bytes = 0;
+                    return .cancel;
+                }
+                if (byte == paste_end[self.paste_end_match]) {
+                    self.paste_end_match += 1;
+                    if (self.paste_end_match == paste_end.len) {
+                        debug_trace.logf(
+                            "auth",
+                            "login picker dropped pasted bytes={d} reason=bracketed_paste",
+                            .{self.paste_dropped_bytes},
+                        );
+                        self.state = .idle;
+                        self.paste_end_match = 0;
+                        self.paste_dropped_bytes = 0;
+                        return .ignored;
+                    }
+                    return null;
+                }
+                self.paste_dropped_bytes += self.paste_end_match;
+                if (byte == paste_end[0]) {
+                    self.paste_end_match = 1;
+                } else {
+                    self.paste_end_match = 0;
+                    self.paste_dropped_bytes += 1;
+                }
+                return null;
+            },
+        }
+    }
+};
+
+fn readTeamPickerKey(decoder: *TeamPickerKeyDecoder) !TeamPickerKey {
+    return readTeamPickerKeyFromFdWithDecoder(std.posix.STDIN_FILENO, decoder);
+}
+
+fn readTeamPickerKeyFromFdWithDecoder(fd: std.posix.fd_t, decoder: *TeamPickerKeyDecoder) !TeamPickerKey {
+    while (true) {
+        if (decoder.needsEscapeTimeout()) {
             var fds = [_]std.posix.pollfd{.{
                 .fd = fd,
                 .events = std.posix.POLL.IN,
@@ -3579,56 +3746,101 @@ fn readTeamPickerKeyFromFd(fd: std.posix.fd_t) !TeamPickerKey {
                 if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
                 return err;
             };
-            if (ready == 0) break;
+            if (ready == 0) {
+                if (decoder.flushEscapeTimeout()) |key| return key;
+                continue;
+            }
             if ((fds[0].revents & (std.posix.POLL.ERR | std.posix.POLL.NVAL)) != 0 and
                 terminal_hangup.terminalInputGone(fd))
             {
                 return error.TerminalHungUp;
             }
-            if ((fds[0].revents & std.posix.POLL.IN) == 0) break;
-            const n = std.posix.read(fd, buf[len .. len + 1]) catch |err| {
-                if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
-                return err;
-            };
-            if (n == 0) {
+            if ((fds[0].revents & std.posix.POLL.IN) == 0) {
                 if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
-                break;
+                if (decoder.flushEscapeTimeout()) |key| return key;
+                continue;
             }
-            len += n;
+        }
+
+        var byte_buf: [1]u8 = undefined;
+        const n = std.posix.read(fd, byte_buf[0..1]) catch |err| {
+            if (terminal_hangup.terminalGone(fd, err)) return error.TerminalHungUp;
+            return err;
+        };
+        if (n == 0) {
+            if (terminal_hangup.terminalInputGone(fd)) return error.TerminalHungUp;
+            return .ignored;
+        }
+        if (decoder.feed(byte_buf[0])) |key| return key;
+    }
+}
+
+const paste_mode_on = "\x1b[?2004h";
+const paste_mode_off = "\x1b[?2004l";
+
+const picker_close_signal_list = [_]std.posix.SIG{ .TERM, .HUP, .INT };
+
+fn pickerCloseSignalMask() std.posix.sigset_t {
+    var mask = std.posix.sigemptyset();
+    for (picker_close_signal_list) |sig| std.posix.sigaddset(&mask, sig);
+    return mask;
+}
+
+/// Restores bracketed paste mode and the original terminal attributes when
+/// SIGTERM, SIGHUP, or an outside SIGINT terminates the process while
+/// `TeamPickerRawMode` is active, leaving ignored signals ignored
+/// (`signal_disposition.zig`).
+const picker_close_signals = if (supports_cli_interrupt) struct {
+    const signals = picker_close_signal_list;
+    var saved_termios: std.posix.termios = undefined;
+    var active: std.atomic.Value(bool) = .init(false);
+    var old: [signals.len]?std.posix.Sigaction = @splat(null);
+
+    fn install(original: std.posix.termios) void {
+        saved_termios = original;
+        active.store(true, .release);
+        const action: std.posix.Sigaction = .{
+            .handler = .{ .handler = handle },
+            .mask = pickerCloseSignalMask(),
+            .flags = 0,
+        };
+        for (signals, &old) |sig, *slot| {
+            slot.* = signal_disposition.installUnlessIgnored(sig, &action);
         }
     }
 
-    return parseTeamPickerKey(buf[0..len]);
-}
-
-fn escapeSequenceComplete(bytes: []const u8) bool {
-    if (bytes.len < 3 or bytes[0] != 0x1b) return false;
-    if (bytes[1] != '[' and bytes[1] != 'O') return true;
-    const final = bytes[bytes.len - 1];
-    return (final >= 'A' and final <= 'Z') or final == '~';
-}
-
-fn parseTeamPickerKey(bytes: []const u8) TeamPickerKey {
-    if (bytes.len == 0) return .ignored;
-    return switch (bytes[0]) {
-        '\r', '\n' => .enter,
-        3, 4 => .cancel,
-        '1'...'9' => .{ .number = @intCast(bytes[0] - '0') },
-        0x1b => parseEscapeTeamPickerKey(bytes),
-        else => .ignored,
-    };
-}
-
-fn parseEscapeTeamPickerKey(bytes: []const u8) TeamPickerKey {
-    if (bytes.len >= 3 and (bytes[1] == '[' or bytes[1] == 'O')) {
-        return switch (bytes[2]) {
-            'A' => .up,
-            'B' => .down,
-            else => .ignored,
-        };
+    fn uninstall() void {
+        for (signals, &old) |sig, *slot| {
+            const previous = slot.* orelse continue;
+            std.posix.sigaction(sig, &previous, null);
+            slot.* = null;
+        }
+        active.store(false, .release);
     }
-    return .cancel;
-}
+
+    /// Async-signal-safe: atomic swap, write(2), tcsetattr(3), sigaction(2),
+    /// sigprocmask(2), and raise(3).
+    fn handle(sig: std.posix.SIG) callconv(.c) void {
+        if (active.swap(false, .acq_rel)) {
+            // Signal context cannot recover from a failed write or tcsetattr.
+            _ = std.c.write(std.posix.STDOUT_FILENO, paste_mode_off.ptr, paste_mode_off.len);
+            _ = std.c.tcsetattr(std.posix.STDIN_FILENO, .NOW, &saved_termios);
+        }
+        const default_action: std.posix.Sigaction = .{
+            .handler = .{ .handler = std.posix.SIG.DFL },
+            .mask = std.posix.sigemptyset(),
+            .flags = 0,
+        };
+        std.posix.sigaction(sig, &default_action, null);
+        var unblock = std.posix.sigemptyset();
+        std.posix.sigaddset(&unblock, sig);
+        std.posix.sigprocmask(std.posix.SIG.UNBLOCK, &unblock, null);
+        _ = std.c.raise(sig);
+    }
+} else struct {
+    fn install(_: std.posix.termios) void {}
+    fn uninstall() void {}
+};
 
 const TeamPickerRawMode = struct {
     original: std.posix.termios = undefined,
@@ -3658,42 +3870,31 @@ const TeamPickerRawMode = struct {
         raw.lflag.IEXTEN = false;
         raw.lflag.ISIG = false;
 
-        const vmin_idx = vminIndex();
-        const vtime_idx = vtimeIndex();
+        const vmin_idx = io_mod.vminIndex();
+        const vtime_idx = io_mod.vtimeIndex();
         if (vmin_idx < raw.cc.len and vtime_idx < raw.cc.len) {
             raw.cc[vmin_idx] = 1;
             raw.cc[vtime_idx] = 0;
         }
 
+        picker_close_signals.install(self.original);
+        errdefer picker_close_signals.uninstall();
         try terminal_hangup.tcsetattrOrHangUp(std.posix.STDIN_FILENO, raw);
+        // Best-effort bracketed-paste enable: if stdout hangs up, the next frame write surfaces the error.
+        writeStdout(paste_mode_on) catch {};
         self.active = true;
         return self;
     }
 
     fn disable(self: *TeamPickerRawMode) void {
         if (!self.active) return;
+        // Best-effort cleanup on exit: terminal may already be gone during hangup/cancel.
+        writeStdout(paste_mode_off) catch {};
         io_mod.setTerminalMode(std.posix.STDIN_FILENO, self.original) catch {};
+        picker_close_signals.uninstall();
         self.active = false;
     }
 };
-
-fn vminIndex() usize {
-    return switch (builtin.target.os.tag) {
-        .linux => 6,
-        .macos, .ios, .tvos, .watchos, .visionos => 16,
-        .freebsd, .netbsd, .dragonfly, .openbsd => 16,
-        else => 16,
-    };
-}
-
-fn vtimeIndex() usize {
-    return switch (builtin.target.os.tag) {
-        .linux => 5,
-        .macos, .ios, .tvos, .watchos, .visionos => 17,
-        .freebsd, .netbsd, .dragonfly, .openbsd => 17,
-        else => 17,
-    };
-}
 
 fn dupeTeam(alloc: Allocator, source_id: []const u8, source_slug: []const u8, source_name: []const u8, listed: team_readiness.Listed) !Team {
     const id = try alloc.dupe(u8, source_id);
@@ -3713,7 +3914,10 @@ fn dupeTeam(alloc: Allocator, source_id: []const u8, source_slug: []const u8, so
 
 test "parseTeams keeps only teams fx can use, under a name that is safe for the terminal" {
     const alloc = std.testing.allocator;
-    var teams = try parseTeams(alloc,
+    var teams: std.ArrayList(Team) = .empty;
+    defer freeTeams(alloc, &teams);
+    _ = try parseTeamsPage(
+        alloc,
         \\{"teams":[
         \\{"id":"team_1","slug":"one","name":"One"},
         \\{"id":"team_2","slug":"\u001b[2Jtwo","name":"Two"},
@@ -3723,8 +3927,9 @@ test "parseTeams keeps only teams fx can use, under a name that is safe for the 
         \\{"id":"team_6","slug":"six","name":"Équipe Café"},
         \\{"id":"team_7","slug":"seven","name":""}
         \\]}
+    ,
+        &teams,
     );
-    defer freeTeams(alloc, &teams);
     const expected = [_][3][]const u8{
         .{ "team_1", "one", "One" },
         .{ "team_4", "four", "four" },
@@ -3741,10 +3946,14 @@ test "parseTeams keeps only teams fx can use, under a name that is safe for the 
 
     // A list with no usable team is an empty list, as for an account with
     // no teams.
-    var none = try parseTeams(alloc,
-        \\{"teams":[{"id":"team x","slug":"x","name":"X"},{"id":"team_y","slug":"y\u0007","name":"Y"}]}
-    );
+    var none: std.ArrayList(Team) = .empty;
     defer freeTeams(alloc, &none);
+    _ = try parseTeamsPage(
+        alloc,
+        \\{"teams":[{"id":"team x","slug":"x","name":"X"},{"id":"team_y","slug":"y\u0007","name":"Y"}]}
+    ,
+        &none,
+    );
     try std.testing.expectEqual(@as(usize, 0), none.items.len);
 }
 
@@ -3826,12 +4035,83 @@ test "every saved input of the teams_page fuzz target starts with the length of 
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").teams_page, teams_page_buffer_bytes);
 }
 
+const login_picker_keys_buffer_bytes = 512;
+
+fn fuzzTeamPickerKeyDecoder(_: void, smith: *std.testing.Smith) anyerror!void {
+    var buffer: [login_picker_keys_buffer_bytes]u8 = undefined;
+    const len: usize = @intCast(smith.slice(&buffer));
+    const input = buffer[0..len];
+
+    // 1. Arbitrary byte stream + escape-timeout firing stays bounded and valid.
+    var raw_dec: TeamPickerKeyDecoder = .{};
+    for (input, 0..) |b, idx| {
+        if (raw_dec.feed(b)) |key| {
+            switch (key) {
+                .number => |n| try std.testing.expect(n >= 1 and n <= 9),
+                else => {},
+            }
+        }
+        try std.testing.expect(raw_dec.csi_len <= raw_dec.csi_buf.len);
+        try std.testing.expect(raw_dec.paste_end_match <= TeamPickerKeyDecoder.paste_end.len);
+        if (raw_dec.needsEscapeTimeout() and (idx & 3) == 0) {
+            try std.testing.expectEqual(@as(?TeamPickerKey, .cancel), raw_dec.flushEscapeTimeout());
+            try std.testing.expectEqual(@as(usize, 0), raw_dec.csi_len);
+        }
+    }
+    if (raw_dec.needsEscapeTimeout()) {
+        try std.testing.expectEqual(@as(?TeamPickerKey, .cancel), raw_dec.flushEscapeTimeout());
+    }
+
+    // 2. Bracketed-paste isolation: no fuzzed bytes inside `\x1b[200~ ... \x1b[201~`
+    // (scrubbing embedded end-marker bytes and Ctrl+C/D) can ever emit a selection or
+    // navigation key, and partial paste start markers never arm the 25 ms Esc timeout.
+    var paste_dec: TeamPickerKeyDecoder = .{};
+    const paste_start = "\x1b[200~";
+    for (paste_start, 0..) |b, idx| {
+        try std.testing.expectEqual(@as(?TeamPickerKey, null), paste_dec.feed(b));
+        if (idx >= 1) try std.testing.expect(!paste_dec.needsEscapeTimeout());
+    }
+    for (input) |raw_b| {
+        // Keep payload inside the paste by scrubbing `~` (cannot form `\x1b[201~`)
+        // and Ctrl+C/D (which intentionally cancel out of an open paste).
+        const b: u8 = if (raw_b == '~' or raw_b == 0x03 or raw_b == 0x04) '1' else raw_b;
+        try std.testing.expectEqual(@as(?TeamPickerKey, null), paste_dec.feed(b));
+        try std.testing.expect(!paste_dec.needsEscapeTimeout());
+    }
+    for (TeamPickerKeyDecoder.paste_end, 0..) |b, idx| {
+        const expected: ?TeamPickerKey = if (idx + 1 == TeamPickerKeyDecoder.paste_end.len) .ignored else null;
+        try std.testing.expectEqual(expected, paste_dec.feed(b));
+    }
+    // After the paste ends cleanly, navigation keys work immediately.
+    try std.testing.expectEqual(@as(?TeamPickerKey, null), paste_dec.feed(0x1b));
+    try std.testing.expectEqual(@as(?TeamPickerKey, null), paste_dec.feed('['));
+    try std.testing.expectEqual(@as(?TeamPickerKey, .down), paste_dec.feed('B'));
+}
+
+test "TeamPickerKeyDecoder keeps bracketed paste isolated and CSI state bounded on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzTeamPickerKeyDecoder, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "\x1b[200~1\r\x1b[201~",
+            "\x1b[200~123\n\x1b[A\x1b[201~\x1b[B",
+            "\x1b[200",
+            "\x1b[",
+            "\x1b[?2004h\x1b[1;5A\x1bOA\x03",
+        }) ++ @import("fuzz_corpus").login_picker_keys.*),
+    });
+}
+
+test "every saved input of the login_picker_keys fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").login_picker_keys, login_picker_keys_buffer_bytes);
+}
+
 fn check_parse_teams_allocation_failures(alloc: Allocator) !void {
-    var teams = try parseTeams(
+    var teams: std.ArrayList(Team) = .empty;
+    defer freeTeams(alloc, &teams);
+    _ = try parseTeamsPage(
         alloc,
         "{\"teams\":[{\"id\":\"team-1\",\"slug\":\"one\",\"name\":\"One\"},{\"id\":\"team-2\",\"slug\":\"two\",\"name\":\"Two\"}]}",
+        &teams,
     );
-    defer freeTeams(alloc, &teams);
 }
 
 fn check_take_login_session_allocation_failures(alloc: Allocator) !void {
@@ -4000,12 +4280,6 @@ test "login session transfer cleans up allocation failures" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, check_take_login_session_allocation_failures, .{});
 }
 
-fn readLineFromFile(alloc: Allocator, file: std.Io.File) ![]u8 {
-    var read_buf: [1024]u8 = undefined;
-    var reader = file.readerStreaming(io_mod.getIo(), &read_buf);
-    return readTeamLine(alloc, file, &reader);
-}
-
 fn readTeamLine(alloc: Allocator, file: std.Io.File, reader: *std.Io.File.Reader) ![]u8 {
     const line = reader.interface.takeDelimiter('\n') catch |err| {
         if (terminal_hangup.lineReadGone(file.handle, err, reader.err) or
@@ -4028,15 +4302,35 @@ fn writeStdout(text: []const u8) !void {
 }
 
 test "login flow parses teams" {
-    var teams = try parseTeams(
+    var teams: std.ArrayList(Team) = .empty;
+    defer freeTeams(std.testing.allocator, &teams);
+    _ = try parseTeamsPage(
         std.testing.allocator,
         "{\"teams\":[{\"id\":\"team_1\",\"slug\":\"vercel-labs\",\"name\":\"Vercel Labs\"},{\"id\":\"team_2\",\"slug\":\"personal\"}]}",
+        &teams,
     );
-    defer freeTeams(std.testing.allocator, &teams);
     try std.testing.expectEqual(@as(usize, 2), teams.items.len);
     try std.testing.expectEqualStrings("team_1", teams.items[0].id);
     try std.testing.expectEqualStrings("Vercel Labs", teams.items[0].name);
     try std.testing.expectEqualStrings("personal", teams.items[1].name);
+}
+
+test "formatDevicePrompt escapes terminal control sequences in verification URLs and user codes" {
+    const alloc = std.testing.allocator;
+    const clean = try formatDevicePrompt(alloc, "https://vercel.test/verify", "ABCD-EFGH");
+    defer alloc.free(clean);
+    try std.testing.expectEqualStrings("Open https://vercel.test/verify\nCode: ABCD-EFGH\n\n", clean);
+
+    const escaped = try formatDevicePrompt(
+        alloc,
+        "https://vercel.test/verify?c=\x1b]52;c;dGVzdA==\x07\xc2\x9b",
+        "AB\x1b[31mCD",
+    );
+    defer alloc.free(escaped);
+    try std.testing.expect(std.mem.findScalar(u8, escaped, '\x1b') == null);
+    try std.testing.expect(std.mem.findScalar(u8, escaped, '\x07') == null);
+    try std.testing.expect(std.mem.find(u8, escaped, "\xc2\x9b") == null);
+    try std.testing.expect(std.mem.find(u8, escaped, "https://vercel.test/verify") != null);
 }
 
 const ScriptedPollResult = enum {
@@ -4337,7 +4631,7 @@ test "sign-in notifies once after persistence succeeds or fails" {
         var state = CooperativeSignInTestState.init(alloc, &.{.success});
         defer state.deinit();
         state.fail_save = fail_save;
-        try std.testing.expect(try runtime.startPreparedCooperative(alloc, try makeTestPreparedLogin(alloc), state.deps()));
+        try std.testing.expect(try runtime.startPreparedWithMode(alloc, try makeTestPreparedLogin(alloc), state.deps(), true));
         try std.testing.expectEqual(@as(usize, 0), state.finish_count);
         runtime.pulseCooperative(alloc);
         try std.testing.expectEqual(@as(usize, 1), state.finish_count);
@@ -4362,7 +4656,7 @@ test "a sign-in remembers the access token it saved, and only once it is saved" 
         var state = CooperativeSignInTestState.init(alloc, &.{.success});
         defer state.deinit();
         state.fail_save = fail_save;
-        try std.testing.expect(try runtime.startPreparedCooperative(alloc, try makeTestPreparedLogin(alloc), state.deps()));
+        try std.testing.expect(try runtime.startPreparedWithMode(alloc, try makeTestPreparedLogin(alloc), state.deps(), true));
         try std.testing.expect(!runtime.savedToken("access"));
         runtime.pulseCooperative(alloc);
         try std.testing.expectEqual(!fail_save, runtime.savedToken("access"));
@@ -4375,6 +4669,9 @@ test "a sign-in remembers the access token it saved, and only once it is saved" 
         }
         // Taking the result keeps it: the team choice comes after.
         try std.testing.expectEqual(!fail_save, runtime.savedToken("access"));
+        // Finishing the sign-in clears it so later waiters can read the login.
+        runtime.clearSavedToken();
+        try std.testing.expect(!runtime.savedToken("access"));
     }
 }
 
@@ -4397,7 +4694,7 @@ test "sign-in cancellation notifies failure without saving" {
     defer runtime.deinit(alloc);
     var state = CooperativeSignInTestState.init(alloc, &.{.success});
     defer state.deinit();
-    try std.testing.expect(try runtime.startPreparedCooperative(alloc, try makeTestPreparedLogin(alloc), state.deps()));
+    try std.testing.expect(try runtime.startPreparedWithMode(alloc, try makeTestPreparedLogin(alloc), state.deps(), true));
     try std.testing.expect(runtime.cancel(alloc));
     try std.testing.expectEqual(@as(usize, 1), state.finish_count);
     try std.testing.expectEqual(@as(usize, 0), state.saves_at_finish);
@@ -4483,12 +4780,12 @@ test "a sign-in whose team list fails fails without saving" {
     var saves: usize = 0;
     var runtime: SignInRuntime = .{};
     defer runtime.deinit(alloc);
-    try std.testing.expect(try runtime.startPreparedCooperative(alloc, try makeTestPreparedLogin(alloc), .{
+    try std.testing.expect(try runtime.startPreparedWithMode(alloc, try makeTestPreparedLogin(alloc), .{
         .ctx = &saves,
         .oauth_transport = refused.provider(),
         .poll = poll.deps(),
         .save = countSave,
-    }));
+    }, true));
     runtime.pulseCooperative(alloc);
     switch (runtime.pollTransition(alloc)) {
         .failed => |err| try std.testing.expectEqual(@as(anyerror, error.TeamRequestFailed), err),
@@ -4514,7 +4811,7 @@ test "a team sign-in's device page asks for the team, and a team id that is not 
         try std.testing.expectError(error.InvalidTeamId, withTeamQuery(alloc, "https://vercel.com/oauth/device", bad));
     }
 
-    var device = try oauth.parseDeviceAuthorization(alloc, "{\"device_code\":\"d\",\"user_code\":\"U\",\"verification_uri\":\"https://vercel.com/oauth/device\",\"expires_in\":60,\"interval\":1}");
+    var device = try oauth.parseDeviceAuthorizationForIssuer(alloc, "{\"device_code\":\"d\",\"user_code\":\"U\",\"verification_uri\":\"https://vercel.com/oauth/device\",\"expires_in\":60,\"interval\":1}", false);
     defer device.deinit(alloc);
     try addTeamToDevice(alloc, &device, "team_Tt9");
     try std.testing.expectEqualStrings("https://vercel.com/oauth/device?team_id=team_Tt9", device.verification_uri_complete.?);
@@ -4522,7 +4819,7 @@ test "a team sign-in's device page asks for the team, and a team id that is not 
 
     // The link on the sign-in screen carries the code and the team, so a
     // page opened by hand asks for the team's sign-in too.
-    var complete = try oauth.parseDeviceAuthorization(alloc, "{\"device_code\":\"d\",\"user_code\":\"U\",\"verification_uri\":\"https://vercel.com/oauth/device\",\"verification_uri_complete\":\"https://vercel.com/oauth/device?user_code=U\",\"expires_in\":60,\"interval\":1}");
+    var complete = try oauth.parseDeviceAuthorizationForIssuer(alloc, "{\"device_code\":\"d\",\"user_code\":\"U\",\"verification_uri\":\"https://vercel.com/oauth/device\",\"verification_uri_complete\":\"https://vercel.com/oauth/device?user_code=U\",\"expires_in\":60,\"interval\":1}", false);
     defer complete.deinit(alloc);
     try addTeamToDevice(alloc, &complete, "team_Tt9");
     try std.testing.expectEqualStrings("https://vercel.com/oauth/device?user_code=U&team_id=team_Tt9", complete.verification_uri);
@@ -4724,8 +5021,8 @@ test "a team sign-in checks its own team first, so a team past the list's checks
     const answers: TeamAnswers = .{ .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }}, .calls = &calls };
     var cancel_flag = std.atomic.Value(bool).init(false);
     const context = try testTeamSignInContext(alloc, "team_saml", &answers, &cancel_flag);
-    sign_in_trace.reset();
-    defer sign_in_trace.reset();
+    sign_in_trace.resetForTest();
+    defer sign_in_trace.resetForTest();
     defer TeamSignInContext.deinit(context, alloc);
     var token = try testTokenSet(alloc);
     defer token.deinit(alloc);
@@ -4891,8 +5188,8 @@ test "a team check that fails waits for every other check of its batch before it
 
 test "a team sign-in keeps the new login only when AI Gateway serves the team with it, and revokes it otherwise" {
     const alloc = std.testing.allocator;
-    // Dec 3, with fx's own client: after SSO the target team is no longer
-    // limited, and Vercel Labs becomes limited instead.
+    // With fx's own client, after SSO the target team is no longer limited,
+    // and Vercel Labs becomes limited instead.
     const signed_in_teams =
         \\{"teams":[
         \\{"id":"team_saml","slug":"internal-playground","name":"Internal Playground","limited":false,"saml":{"enforced":true}},
@@ -4927,10 +5224,10 @@ test "a team sign-in keeps the new login only when AI Gateway serves the team wi
         .{ .teams_body = signed_in_teams, .answers = &.{.{ .team_id = "team_saml", .answer = .{ .http_status = 403 } }}, .saved = false, .target_state = .{ .refused = .{ .reason = .no_access, .http_status = 403 } }, .requests = 1, .trace = &.{"team=1 outcome=refused reason=no_access http_status=403 tries=1"} },
         .{ .teams_body = other_account_teams, .answers = &.{}, .saved = false, .target_state = null, .requests = 0, .trace = &.{} },
     };
-    sign_in_trace.reset();
-    defer sign_in_trace.reset();
+    sign_in_trace.resetForTest();
+    defer sign_in_trace.resetForTest();
     for (cases) |case| {
-        sign_in_trace.reset();
+        sign_in_trace.resetForTest();
         var calls = std.atomic.Value(usize).init(0);
         const answers: TeamAnswers = .{ .answers = case.answers, .calls = &calls };
         var transport: TeamSignInTransport = .{ .teams_body = case.teams_body };
@@ -5023,7 +5320,7 @@ test "a team sign-in that cannot start frees its checker once" {
     defer runtime.deinit(alloc);
     var poll = LoginPollTestState.init(alloc, &.{.pending});
     defer poll.deinit();
-    try std.testing.expect(try runtime.startPreparedCooperative(alloc, try makeTestPreparedLogin(alloc), .{ .poll = poll.deps() }));
+    try std.testing.expect(try runtime.startPreparedWithMode(alloc, try makeTestPreparedLogin(alloc), .{ .poll = poll.deps() }, true));
     const answers: TeamAnswers = .{ .answers = &.{} };
     try std.testing.expect(!try runtime.startTeamSignIn(alloc, oauth_transport.unavailable_provider, .{
         .team_id = "team_saml",
@@ -5039,9 +5336,10 @@ fn makeTestPreparedLogin(alloc: Allocator) !PreparedLogin {
         "{\"issuer\":\"https://vercel.test\",\"device_authorization_endpoint\":\"https://vercel.test/device\",\"token_endpoint\":\"https://vercel.test/token\"}",
     );
     errdefer metadata.deinit(alloc);
-    var device = try oauth.parseDeviceAuthorization(
+    var device = try oauth.parseDeviceAuthorizationForIssuer(
         alloc,
         "{\"device_code\":\"device\",\"user_code\":\"USER-CODE\",\"verification_uri\":\"https://vercel.test/oauth/device\",\"verification_uri_complete\":\"https://vercel.test/oauth/device?code=USER-CODE\",\"expires_in\":60,\"interval\":1}",
+        false,
     );
     errdefer device.deinit(alloc);
     return .{
@@ -5090,13 +5388,14 @@ test "sign-in runtime releases an owned provider context exactly once" {
     const alloc = std.testing.allocator;
     var cleanup_count: usize = 0;
     var runtime: SignInRuntime = .{};
-    try std.testing.expect(try runtime.startPreparedCooperative(
+    try std.testing.expect(try runtime.startPreparedWithMode(
         alloc,
         try makeTestPreparedLogin(alloc),
         .{
             .ctx = &cleanup_count,
             .deinit_ctx = Cleanup.run,
         },
+        true,
     ));
     try std.testing.expect(runtime.cancel(alloc));
     runtime.deinit(alloc);
@@ -5114,7 +5413,7 @@ test "sign-in snapshot reports preparing only until the device code exists" {
     try std.testing.expect(!runtime.takeBrowserPending());
     runtime.state = .idle;
 
-    try std.testing.expect(try runtime.startPreparedCooperative(alloc, try makeTestPreparedLogin(alloc), .{}));
+    try std.testing.expect(try runtime.startPreparedWithMode(alloc, try makeTestPreparedLogin(alloc), .{}, true));
     const prepared = runtime.snapshot();
     try std.testing.expectEqual(SignInState.polling, prepared.state);
     try std.testing.expect(!prepared.preparing);
@@ -5187,9 +5486,10 @@ fn makeLoopbackPreparedLogin(alloc: Allocator, token_endpoint: []const u8) !Prep
     errdefer alloc.free(device_endpoint);
     const owned_token_endpoint = try alloc.dupe(u8, token_endpoint);
     errdefer alloc.free(owned_token_endpoint);
-    var device = try oauth.parseDeviceAuthorization(
+    var device = try oauth.parseDeviceAuthorizationForIssuer(
         alloc,
         "{\"device_code\":\"device\",\"user_code\":\"USER-CODE\",\"verification_uri\":\"https://vercel.test/oauth/device\",\"expires_in\":60,\"interval\":1}",
+        false,
     );
     errdefer device.deinit(alloc);
     return .{
@@ -5213,10 +5513,11 @@ test "cooperative sign-in polls once per pulse and shares pending and slow_down 
     defer runtime.deinit(alloc);
     var state = CooperativeSignInTestState.init(alloc, &.{ .pending, .slow_down, .success });
     defer state.deinit();
-    try std.testing.expect(try runtime.startPreparedCooperative(
+    try std.testing.expect(try runtime.startPreparedWithMode(
         alloc,
         try makeTestPreparedLogin(alloc),
         state.deps(),
+        true,
     ));
 
     runtime.pulseCooperative(alloc);
@@ -5251,10 +5552,11 @@ test "cooperative sign-in cancellation publishes no session" {
     defer runtime.deinit(alloc);
     var state = CooperativeSignInTestState.init(alloc, &.{.pending});
     defer state.deinit();
-    try std.testing.expect(try runtime.startPreparedCooperative(
+    try std.testing.expect(try runtime.startPreparedWithMode(
         alloc,
         try makeTestPreparedLogin(alloc),
         state.deps(),
+        true,
     ));
     runtime.pulseCooperative(alloc);
 
@@ -5272,7 +5574,7 @@ test "cooperative sign-in reports device-code expiry without another poll" {
     defer state.deinit();
     var prepared = try makeTestPreparedLogin(alloc);
     prepared.device.expires_in = 1;
-    try std.testing.expect(try runtime.startPreparedCooperative(alloc, prepared, state.deps()));
+    try std.testing.expect(try runtime.startPreparedWithMode(alloc, prepared, state.deps(), true));
     state.poll.now_ms = 1000;
     runtime.pulseCooperative(alloc);
 
@@ -5301,10 +5603,11 @@ test "cooperative sign-in store failure is traced and becomes a recoverable tran
     var state = CooperativeSignInTestState.init(alloc, &.{.success});
     defer state.deinit();
     state.fail_save = true;
-    try std.testing.expect(try runtime.startPreparedCooperative(
+    try std.testing.expect(try runtime.startPreparedWithMode(
         alloc,
         try makeTestPreparedLogin(alloc),
         state.deps(),
+        true,
     ));
     runtime.pulseCooperative(alloc);
 
@@ -6129,7 +6432,7 @@ test "VT-8(e) withheld token HTTP poll has bounded timeout cancel restart and de
     if (deinit_fixture.failure) |err| return err;
 }
 
-test "FXC-2532: a login wait checks the terminal before each slice while the browser prompt is off" {
+test "a login wait checks the terminal before each slice while the browser prompt is off" {
     const alloc = std.testing.allocator;
     var state = LoginPollTestState.init(alloc, &.{});
     state.hang_up_at = 2;
@@ -6142,7 +6445,7 @@ test "FXC-2532: a login wait checks the terminal before each slice while the bro
     try std.testing.expectEqual(@as(usize, 0), state.wait_calls.items.len);
 }
 
-test "FXC-2532: a login wait checks the terminal before each slice after the browser prompt opened" {
+test "a login wait checks the terminal before each slice after the browser prompt opened" {
     const alloc = std.testing.allocator;
     var state = LoginPollTestState.init(alloc, &.{});
     state.hang_up_at = 2;
@@ -6155,7 +6458,7 @@ test "FXC-2532: a login wait checks the terminal before each slice after the bro
     try std.testing.expectEqual(@as(usize, 0), state.wait_calls.items.len);
 }
 
-test "FXC-2532: a login wait checks the terminal before each slice while it waits for Enter" {
+test "a login wait checks the terminal before each slice while it waits for Enter" {
     const alloc = std.testing.allocator;
     var state = LoginPollTestState.init(alloc, &.{});
     state.hang_up_at = 2;
@@ -6169,17 +6472,17 @@ test "FXC-2532: a login wait checks the terminal before each slice while it wait
     try std.testing.expectEqual(@as(usize, 0), state.open_count);
 }
 
-test "FXC-2568: a login poll checks process stdio for a hang-up only when the CLI asks for it" {
+test "a login poll checks process stdio for a hang-up only when the CLI asks for it" {
     const defaults: LoginPollDeps = .{};
     try std.testing.expect(defaults.terminal_hung_up == &unavailableTerminalHungUp);
 }
 
-test "FXC-2595: a login poll reads process stdin for Enter only when the CLI asks for it" {
+test "a login poll reads process stdin for Enter only when the CLI asks for it" {
     const defaults: LoginPollDeps = .{};
     try std.testing.expect(defaults.wait_for_enter == &unavailableWaitForEnter);
 }
 
-test "FXC-2615: an unavailable Enter wait sleeps its timeout before it reports no Enter" {
+test "an unavailable Enter wait sleeps its timeout before it reports no Enter" {
     const started = std.Io.Clock.Timestamp.now(io_mod.getIo(), .awake);
     try std.testing.expect(!(try unavailableWaitForEnter(null, 25)));
     // The sleep runs on the real clock and this reads the awake clock in whole
@@ -6187,7 +6490,7 @@ test "FXC-2615: an unavailable Enter wait sleeps its timeout before it reports n
     try std.testing.expect(elapsedAwakeMs(started) >= 15);
 }
 
-test "FXC-2532: failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {
+test "failIfTerminalHungUp reports a hang-up only on a checked descriptor that hung up" {
     const test_pty = @import("../shared/test_pty.zig");
     if (!test_pty.supports_test_pty) return error.SkipZigTest;
 
@@ -6642,8 +6945,121 @@ test "login team picker readLineFromFile and readTeamPickerKeyFromFd return Term
     master.?.close(io_mod.getIo());
     master = null;
 
-    try std.testing.expectError(error.TerminalHungUp, readLineFromFile(std.testing.allocator, slave));
-    try std.testing.expectError(error.TerminalHungUp, readTeamPickerKeyFromFd(slave.handle));
+    var read_buf: [1024]u8 = undefined;
+    var reader = slave.readerStreaming(io_mod.getIo(), &read_buf);
+    try std.testing.expectError(error.TerminalHungUp, readTeamLine(std.testing.allocator, slave, &reader));
+    var decoder = TeamPickerKeyDecoder{};
+    try std.testing.expectError(error.TerminalHungUp, readTeamPickerKeyFromFdWithDecoder(slave.handle, &decoder));
+}
+
+test "login picker ignores bracketed paste and split paste start markers instead of selecting row 1" {
+    const test_pty = @import("../shared/test_pty.zig");
+    if (!test_pty.supports_test_pty) return error.SkipZigTest;
+
+    const pty = try test_pty.TestPty.open();
+    const master: std.Io.File = .{ .handle = pty.master, .flags = .{ .nonblocking = false } };
+    defer master.close(io_mod.getIo());
+    const slave: std.Io.File = .{ .handle = pty.slave, .flags = .{ .nonblocking = false } };
+    defer slave.close(io_mod.getIo());
+    var raw = try io_mod.tcgetattr(slave.handle);
+    raw.lflag.ICANON = false;
+    raw.lflag.ECHO = false;
+    raw.lflag.ISIG = false;
+    try terminal_hangup.tcsetattrOrHangUp(slave.handle, raw);
+
+    // 1. Complete bracketed paste "\x1b[200~1\r\x1b[201~" followed by Down arrow "\x1b[B":
+    //    must ignore the pasted '1' and '\r' and return .down.
+    try master.writeStreamingAll(io_mod.getIo(), "\x1b[200~1\r\x1b[201~\x1b[B");
+    var decoder = TeamPickerKeyDecoder{};
+    var got: TeamPickerKey = .ignored;
+    for (0..16) |_| {
+        got = try readTeamPickerKeyFromFdWithDecoder(slave.handle, &decoder);
+        if (got != .ignored) break;
+    }
+    try std.testing.expectEqual(TeamPickerKey.down, got);
+}
+
+test "TeamPickerKeyDecoder handles split paste start markers, stalled CSI replies, traces drops, and preserves keys" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(root);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ root, "login-picker-paste.log" });
+    defer alloc.free(trace_path);
+
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "auth");
+
+    // 1. Split paste start marker at every split point 1..5 with quiet pauses.
+    const marker = "\x1b[200~";
+    for (1..marker.len) |split| {
+        var decoder = TeamPickerKeyDecoder{};
+        for (marker[0..split]) |byte| {
+            try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+        }
+        if (split == 1) {
+            // Bare Esc times out safely as .cancel (never selects a row).
+            try std.testing.expect(decoder.needsEscapeTimeout());
+            try std.testing.expectEqual(@as(?TeamPickerKey, .cancel), decoder.flushEscapeTimeout());
+        } else {
+            // Partial CSI paste start markers (ESC[, ESC[2, ESC[20, ESC[200) never quiet-expire.
+            try std.testing.expect(!decoder.needsEscapeTimeout());
+            try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.flushEscapeTimeout());
+            for (marker[split..]) |byte| {
+                try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+            }
+            for ("1\r\x1b[201") |byte| {
+                try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+            }
+            try std.testing.expectEqual(@as(?TeamPickerKey, .ignored), decoder.feed('~'));
+            // Following Down arrow works normally.
+            try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(0x1b));
+            try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed('['));
+            try std.testing.expectEqual(@as(?TeamPickerKey, .down), decoder.feed('B'));
+        }
+    }
+
+    // 2. Stalled DECRPM / DA1 CSI replies split after "\x1b[?" never select row 1 or 2.
+    for ([_][]const u8{ "5522;2$y", "62;22c" }) |tail| {
+        var decoder = TeamPickerKeyDecoder{};
+        for ("\x1b[?") |byte| try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+        try std.testing.expect(!decoder.needsEscapeTimeout());
+        for (tail[0 .. tail.len - 1]) |byte| try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+        try std.testing.expectEqual(@as(?TeamPickerKey, .ignored), decoder.feed(tail[tail.len - 1]));
+    }
+
+    // 3. Ctrl+C cancels cleanly inside pending CSI and inside bracketed paste.
+    {
+        var decoder = TeamPickerKeyDecoder{};
+        for ("\x1b[2") |byte| try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+        try std.testing.expectEqual(@as(?TeamPickerKey, .cancel), decoder.feed(0x03));
+    }
+    {
+        var decoder = TeamPickerKeyDecoder{};
+        for ("\x1b[200~12") |byte| try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(byte));
+        try std.testing.expectEqual(@as(?TeamPickerKey, .cancel), decoder.feed(0x03));
+    }
+
+    // 4. Normal picker keys remain unchanged.
+    {
+        var decoder = TeamPickerKeyDecoder{};
+        try std.testing.expectEqual(@as(?TeamPickerKey, .enter), decoder.feed('\r'));
+        try std.testing.expectEqual(@as(?TeamPickerKey, .{ .number = 2 }), decoder.feed('2'));
+        try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed(0x1b));
+        try std.testing.expectEqual(@as(?TeamPickerKey, null), decoder.feed('O'));
+        try std.testing.expectEqual(@as(?TeamPickerKey, .up), decoder.feed('A'));
+    }
+
+    debug_trace.shutdown();
+    var file = try std.Io.Dir.openFileAbsolute(std.testing.io, trace_path, .{});
+    defer file.close(std.testing.io);
+    const trace = try io_mod.readFileToEnd(alloc, &file, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "login picker dropped pasted bytes=2 reason=bracketed_paste") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "login picker discarded pending csi bytes=1 reason=ctrl_c") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "login picker dropped pasted bytes=2 reason=ctrl_c") != null);
 }
 
 test "the words for a kept login name the team, why AI Gateway will not serve it, and that the earlier login stays" {
@@ -6748,4 +7164,12 @@ test "a pasted code loses its bracketed paste markers, and other bytes stay" {
     try std.testing.expectEqualStrings("plain\x1b[2Jcode", withoutPasteMarkers(&buffer, "plain\x1b[2Jcode"));
     const long: [65]u8 = @splat('a');
     try std.testing.expectEqual(@as(usize, 65), withoutPasteMarkers(&buffer, &long).len);
+}
+
+test "picker_close_signals action mask blocks SIGTERM, SIGHUP, and SIGINT" {
+    if (builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const mask = pickerCloseSignalMask();
+    try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.TERM));
+    try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.HUP));
+    try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.INT));
 }

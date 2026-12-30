@@ -35,12 +35,14 @@ pub const cli_model_catalog_provider = gateway_provider.CliModelCatalogProvider{
     .fetch_fn = fetchCliModelCatalog,
 };
 
-fn fetchCliModelCatalog(
-    _: ?*anyopaque,
+/// Fetches `provider`'s full model catalog with public fallback and projects its
+/// model IDs into a CLI catalog result. The returned result owns `loaded.ids`.
+pub fn fetchCliModelCatalogFor(
+    provider: model_catalog.Provider,
     alloc: std.mem.Allocator,
     input: gateway_provider.CliModelCatalogInput,
 ) gateway_provider.CliModelCatalogResult {
-    return switch (model_catalog.fetchWithPublicFallback(model_catalog_provider, alloc, .{
+    return switch (model_catalog.fetchWithPublicFallback(provider, alloc, .{
         .access = input.access,
         .endpoint = input.endpoint,
         .cancel_flag = input.cancel_flag,
@@ -61,6 +63,14 @@ fn fetchCliModelCatalog(
         },
         .failed => |failure| .{ .failure = failure },
     };
+}
+
+fn fetchCliModelCatalog(
+    _: ?*anyopaque,
+    alloc: std.mem.Allocator,
+    input: gateway_provider.CliModelCatalogInput,
+) gateway_provider.CliModelCatalogResult {
+    return fetchCliModelCatalogFor(model_catalog_provider, alloc, input);
 }
 
 fn fetchCatalogForProvider(
@@ -367,7 +377,7 @@ test "Codex catalog parser keeps visible API models and live capabilities" {
     try std.testing.expectEqual(@as(u32, 272_000), model.context_window);
 }
 
-test "FXC-4107: the Codex catalog parse gives back wiped every block that held a quoted secret" {
+test "the Codex catalog parse gives back wiped every block that held a quoted secret" {
     const testing_allocator = @import("../core/shared/testing_allocator.zig");
     // Escaped, the secret is only in the copies the parse decodes.
     const json =

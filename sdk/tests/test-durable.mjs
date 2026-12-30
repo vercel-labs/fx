@@ -464,7 +464,7 @@ const until = async (check, what, ms = 10_000) => {
 
 // A prompt the fake model echoes back, so its turn stores more than 64 KiB
 // and its end saves a checkpoint.
-const bulky = "x".repeat(40 * 1024);
+const bulky = Array.from({ length: 160 }, (_, i) => `${i.toString(36).padStart(7, "0")}${"x".repeat(249)}`).join("");
 
 // A child process for the crash tests. With a tool, it starts a turn whose
 // tool never finishes and prints the session id once the tool runs. With
@@ -1054,6 +1054,85 @@ if (durabilityKind === "memory") {
     assert.ok(endLine - endRecord < 200, `the end showed ${endLine - endRecord} ms after its record landed`);
     probe.slowReadsMs = 0;
     await agent.close();
+  });
+
+  test("a deadline that fires after a turn's end record lands still shows the turn's end", async () => {
+    const [durability, probe] = probeLogs(await durabilityFor());
+    const agent = createFxAgent(agentOptions(durability));
+    const session = agent.session();
+    let fired = false;
+    probe.onAppend = (entry) => {
+      if (!fired && entry.k === "record" && (entry.marks ?? []).some((mark) => mark.end === true)) {
+        fired = true;
+        agent[Symbol.for("libfx.durableInternals")].stopAtDeadline(session.id);
+      }
+    };
+    let timer;
+    const outcome = await Promise.race([
+      collect(session.prompt("hello")),
+      new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timed out waiting for turn_end after late deadline")), 5000); }),
+    ]);
+    clearTimeout(timer);
+    assert.equal(fired, true, "the deadline fired right after the end record landed");
+    assert.equal(outcome.result.stopReason, "end_turn");
+    assert.equal(outcome.text, "echo: hello");
+    await agent.close();
+  });
+
+  test("a delivery whose claim finishes past the hard-stop margin yields instead of running without a deadline", async () => {
+    const base = await durabilityFor({ maxDurationMs: 200, reserveMs: 100 });
+    const create = base.create;
+    let leases = 0;
+    let delayed = false;
+    const wrapped = new WeakMap();
+    const durability = {
+      ...base,
+      create() {
+        const backend = create();
+        if (!wrapped.has(backend)) {
+          wrapped.set(backend, {
+            ...backend,
+            async session(id) {
+              const log = await backend.session(id);
+              return {
+                ...log,
+                async append(entry) {
+                  // Delivery 2 resumes the open turn (`!early`) and awaits its
+                  // lease before setting `hardStop`: delaying that lease past
+                  // `deadline - stopMargin` leaves `hardStop` unset if not handled.
+                  if (entry.k === "lease") {
+                    leases += 1;
+                    if (leases === 2) {
+                      delayed = true;
+                      await new Promise((resolve) => setTimeout(resolve, 220));
+                    }
+                  }
+                  return log.append(entry);
+                },
+              };
+            },
+          });
+        }
+        return wrapped.get(backend);
+      },
+    };
+    const held = gate("lookup");
+    const agent = createFxAgent(agentOptions(durability));
+    let timer;
+    try {
+      const outcome = await Promise.race([
+        collect(agent.prompt("use lookup")),
+        new Promise((_, reject) => { timer = setTimeout(() => reject(new Error("timed out: delivery ran without hardStop after slow claim")), 6000); }),
+      ]);
+      clearTimeout(timer);
+      assert.equal(delayed, true, "the resumed delivery's lease claim finished past deadline - stopMargin");
+      assert.equal(outcome.result.stopReason, "end_turn");
+    } finally {
+      clearTimeout(timer);
+      gates.delete("lookup");
+      held.open();
+      await agent.close();
+    }
   });
 }
 

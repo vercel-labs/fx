@@ -1,6 +1,6 @@
 //! Pure refresh and token-response rules for Google DPoP-bound plan logins.
 //!
-//! No I/O, no clock, and no allocation (`RULES.md` R1.5). The caller takes the
+//! No I/O, no clock, and no allocation (`RULES.md` A2). The caller takes the
 //! cross-process lock, reads the saved login inside the lock, asks `decide`,
 //! and runs the plan (`tests/tla/gemini_auth/GeminiDpopRefresh.tla`).
 
@@ -9,9 +9,9 @@ const std = @import("std");
 /// Refresh when 300 seconds or fewer remain on the access token.
 pub const refresh_margin_s: i64 = 300;
 /// Cap `use_dpop_nonce` retries at one per refresh (`tests/tla/gemini_auth/GeminiDpopRefresh.tla` NonceRetryAtMostOnce).
-pub const max_nonce_retries: u8 = 1;
+const max_nonce_retries: u8 = 1;
 /// Cap `invalid_dpop_proof` clock-sync retries at one per refresh.
-pub const max_clock_retries: u8 = 1;
+const max_clock_retries: u8 = 1;
 
 pub const SavedAccess = struct {
     access_token: []const u8,
@@ -47,7 +47,7 @@ pub fn decideForAccount(
 }
 
 /// Which account is active after a sign-out, decided inside google-auth.lock.
-pub const ActiveAfterSignOut = enum {
+const ActiveAfterSignOut = enum {
     /// The active account stays active.
     keep,
     /// No account is active until the person picks one by signing in.
@@ -65,7 +65,7 @@ pub fn activeAfterSignOut(active_subject: ?[]const u8, signed_out_subject: []con
 
 /// Decides inside the refresh lock whether to adopt a live saved access token,
 /// refresh it, or ask the person to sign in again.
-pub fn decide(saved: ?SavedAccess, rejected_access_token: ?[]const u8, now_s: i64) Decision {
+fn decide(saved: ?SavedAccess, rejected_access_token: ?[]const u8, now_s: i64) Decision {
     const current = saved orelse return .sign_in_required;
     // Do not adopt or refresh after the 7-day grant ends (`tests/tla/gemini_auth/GeminiDpopRefresh.tla` NoUseAfterExpiry).
     if (current.refresh_token_expires_at_s <= now_s) return .sign_in_required;
@@ -99,7 +99,7 @@ pub const Attempt = struct {
     }
 };
 
-pub const HttpResponse = struct {
+const HttpResponse = struct {
     status: u16,
     error_code: ?[]const u8 = null,
     dpop_nonce: ?[]const u8 = null,

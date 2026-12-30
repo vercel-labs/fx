@@ -34,6 +34,12 @@
 #                       a request once                                     NotSentResendsOnRelaunch
 #   pick-dropped        a model picked during a sign-in wait's resend
 #                       changes nothing when that resend fails             PickAnswersPoll
+#   fallback-twice      a refusal fallback switches a second time in one turn  FallbackOnce
+#   fallback-mutates-choice  a refusal fallback changes the chosen model   FallbackKeepsChoice
+#   fallback-replays-tool    a refusal fallback executes a tool twice      FallbackNoDoubleTool
+#   fallback-no-end     a refusal on the fallback model keeps resending    FallbackEnds
+#   fallback-retries-next  a refusal on a fallback retries the same model  FallbackSingleTry
+#   fallback-skips-chosen-retry  a first refusal skips retrying the chosen model  FallbackBounded
 #
 # RecoveryTimed.tla adds a discrete clock. recovery-timed.cfg must pass, and
 # each of its mutations plants one defect:
@@ -258,6 +264,12 @@ Recovery recovery-mutation-updates-return DropsUpdatesOnce
 Recovery recovery-mutation-not-sent-ends NeverGivesUp
 Recovery recovery-mutation-not-sent-relaunch-asks NotSentResendsOnRelaunch
 Recovery recovery-mutation-pick-dropped PickAnswersPoll
+Recovery recovery-mutation-fallback-twice FallbackOnce
+Recovery recovery-mutation-fallback-mutates-choice FallbackKeepsChoice
+Recovery recovery-mutation-fallback-replays-tool FallbackNoDoubleTool
+Recovery recovery-mutation-fallback-no-end FallbackEnds
+Recovery recovery-mutation-fallback-retries-next FallbackSingleTry
+Recovery recovery-mutation-fallback-skips-chosen-retry FallbackBounded
 RecoveryTimed recovery-timed -
 RecoveryTimed recovery-mutation-unbounded-wait WaitBounded
 RecoveryTimed recovery-mutation-frozen-countdown StatusFresh
@@ -371,4 +383,19 @@ SessionHold session-hold-close-current NoEndAfterMark
 SessionHold session-hold-write-current RefusedWritesNothing
 SessionHold session-hold-mutation-leave-before-mark HeldIsMarked
 SessionHold session-hold-mutation-admit-each-batch RefusedWritesNothing
+ModelRecovery model-recovery - -deadlock -coverage 1
+ModelRecovery model-recovery-current ModelPickResumesMissingModel -deadlock
+ModelRecovery model-recovery-mutation-ordinary-resends OrdinaryRejectedWaits -deadlock
+ModelRecovery model-recovery-mutation-unknown-resends UnknownNeverResends -deadlock
+ModelRecovery model-recovery-mutation-same-model OnlyDifferentValidModel -deadlock
+ModelRecovery model-recovery-mutation-replays-tool NoToolReplay -deadlock
+ModelRecovery model-recovery-mutation-stale-pick NoStaleOrCancelledSend -deadlock
+ModelRecovery model-recovery-mutation-cross-team SameAccountAndTeam -deadlock
+ModelRecovery model-recovery-mutation-double-send OneSendPerPick -deadlock
+ModelRecovery model-recovery-mutation-new-turn SameTurnNoExtraTurn -deadlock
+ModelRecovery model-recovery-mutation-subagent-blocked SubagentPreserved -deadlock
+ModelRecovery model-recovery-witness-progress NoFullProgress -deadlock
+ModelRecovery model-recovery-mutation-drops-early-pick NoStrandedPick -deadlock
+ModelRecovery model-recovery-witness-early-claim NoEarlyClaimSent -deadlock
+ModelRecovery model-recovery-simulate simulate -deadlock -simulate num=20000 -depth 20 -seed 1
 EOF

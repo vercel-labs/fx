@@ -94,8 +94,8 @@ class CleanupTest(unittest.TestCase):
             self.assertEqual(open_fd_count(), before)
 
     def test_an_interrupt_kills_and_reaps_fx_and_stops_the_fixture(self):
-        # The deep review of #6802: fx runs in its own session, so Ctrl+C
-        # reaches only the benchmark, and fx was left running.
+        # fx runs in its own session, so Ctrl+C reaches only the benchmark,
+        # which must kill fx itself.
         with tempfile.TemporaryDirectory() as folder:
             binary = fake_fx(pathlib.Path(folder), FX_THAT_WAITS)
             spawned = []
@@ -127,8 +127,8 @@ class CleanupTest(unittest.TestCase):
                         proc.wait()
 
     def test_an_fx_that_exits_while_its_status_is_read_ends_the_sampling(self):
-        # The deep review of #6802: reading /proc/<pid>/status of a process
-        # that is exiting can raise ProcessLookupError, not FileNotFoundError.
+        # Reading /proc/<pid>/status of a process that is exiting can raise
+        # ProcessLookupError, not FileNotFoundError.
         with tempfile.TemporaryDirectory() as folder:
             release = pathlib.Path(folder) / "release"
             os.mkfifo(release)
