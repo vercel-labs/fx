@@ -21,6 +21,7 @@ const scripts = [
   "test-agent-request-context.mjs",
   "test-agent-transport-retry.mjs",
   "test-agent-codex.mjs",
+  "test-subscription-redaction.mjs",
   "test-subscription-refresh.mjs",
   "test-chatgpt-sign-in.mjs",
   "test-agent-grok.mjs",
