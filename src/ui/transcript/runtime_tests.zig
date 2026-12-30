@@ -16591,3 +16591,37 @@ test "pending turn summary holds hidden mark, survives flush OOM, swaps with slo
     runtime.clearTranscript(alloc);
     try std.testing.expect(runtime.pending_turn_summary == null);
 }
+
+test "provisional live_lines persist across authoritative_started and snapshot cloning" {
+    const alloc = std.testing.allocator;
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22 } };
+    defer runtime.deinit(alloc);
+    const id: types.ToolLifecycleId = .{ .turn_id = 1, .step_id = 1, .call_id = "w1" };
+
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+        .target = "out.txt",
+        .live_lines = .{ .added = 42, .removed = 0 },
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
+        .id = id,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+        .target = "out.txt",
+        .live_lines = .{ .added = 140, .removed = 0 },
+    } });
+    _ = try runtime.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "write_file",
+        .activity_kind = .write,
+        .arguments_json = "{\"path\":\"out.txt\",\"content\":\"x\"}",
+    } });
+    const detail = runtime.notebook.tool_details.items[0];
+    try std.testing.expectEqual(types.LiveLineCounts{ .added = 140, .removed = 0 }, detail.live_lines);
+    var cloned = try transcript_store.cloneToolDetailForSnapshot(alloc, detail);
+    defer cloned.deinit(alloc);
+    try std.testing.expectEqual(types.LiveLineCounts{ .added = 140, .removed = 0 }, cloned.live_lines);
+}

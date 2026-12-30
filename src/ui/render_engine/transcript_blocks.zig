@@ -148,6 +148,7 @@ pub const ToolDetailRecord = struct {
     /// place a call that is still streaming by it. Null for a call core has
     /// named nothing for, and for a restored row.
     live_target: ?[]u8 = null,
+    live_lines: types.LiveLineCounts = .{},
     invalid_field_count: u16 = 0,
 
     pub fn isCapturedCommand(self: ToolDetailRecord) bool {

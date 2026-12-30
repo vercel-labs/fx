@@ -677,6 +677,7 @@ pub fn onStreamToolInputProgress(ctx: *anyopaque, tool_id: []const u8, arguments
         stream_ctx.turn_id,
         tool_id,
         arguments,
+        io_mod.awakeMilliTimestamp(),
     ) catch |err| {
         debug_trace.logf("ui_activity", "streamed tool row not named call_id={s} err={t}", .{ tool_id, err });
     };

@@ -7147,3 +7147,166 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT * 4,
 );
+
+test.skipIf(!tmuxAvailable())(
+  "streaming file edits and writes show live line counts while pending, waiting, and collapsed",
+  async () => {
+    const WAIT_COUNT = 15_000;
+    const writeBody = Array.from({ length: 140 }, (_, i) => `row-${i + 1}\n`).join("");
+    const oldBody = "l1\nl2\nl3\nl4\n";
+    const newBody = Array.from({ length: 18 }, (_, i) => `n${i + 1}\n`).join("");
+    const initialMain = Array.from({ length: 10 }, (_, i) => `l${i + 1}\n`).join("");
+    const writeJson = JSON.stringify({ path: "out.txt", content: writeBody });
+    const splitAt = Math.floor(writeJson.length / 2);
+
+    // 1. Full view at 100 and 51 cols, then held waiting behind a gated tty shell.
+    {
+      const root = rowsRoot();
+      const traceLog = join(root.root, "trace-full.log");
+      const outFile = join(root.workspace, "out.txt");
+      const mainFile = join(root.workspace, "main.zig");
+      const gateScript = join(root.workspace, "gate.sh");
+      const gateReady = join(root.workspace, "gate.ready");
+      const gateFifo = join(root.workspace, "gate.fifo");
+      writeFileSync(mainFile, initialMain);
+      writeFileSync(gateScript, "#!/bin/sh\nprintf 'ready\\n' > gate.ready\nread _ < gate.fifo\nprintf 'done\\n'\n");
+      const mk = spawnSync("mkfifo", [gateFifo]);
+      expect(mk.status).toBe(0);
+
+      const stream = createHeldSseStream();
+      const gateway = startFakeGateway([() => stream.response, fakeGatewayFinalText("ALL_DONE")]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        cwd: root.workspace,
+        env: { ...storyEnv(root, gateway), FX_TRACE_LOG: traceLog },
+        width: 100,
+        height: 30,
+      });
+      sessions.push(session);
+      try {
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("Gate then write and edit.");
+        stream.sendRaw(gatewayStreamedCall({
+          id: "g1",
+          name: "shell",
+          args: { action: "run", command: "sh gate.sh", tty: true, yield_time_ms: 30_000 },
+        }));
+        stream.sendRaw([
+          { type: "tool-input-start", id: "w1", toolName: "write_file" },
+          { type: "tool-input-delta", id: "w1", delta: writeJson.slice(0, splitAt) },
+          { type: "tool-input-delta", id: "w1", delta: writeJson.slice(splitAt) },
+          { type: "tool-input-end", id: "w1" },
+          { type: "tool-call", toolCallId: "w1", toolName: "write_file", input: { path: "out.txt", content: writeBody } },
+        ].map(sseData).join(""));
+        await session.waitForText("Writing out.txt +140", WAIT_COUNT);
+
+        stream.sendRaw([
+          { type: "tool-input-start", id: "e1", toolName: "edit_file" },
+          { type: "tool-input-delta", id: "e1", delta: `{"path":"main.zig","old_string":${JSON.stringify(oldBody)}` },
+        ].map(sseData).join(""));
+        await session.waitForText("Writing an edit for main.zig -4", WAIT_COUNT);
+
+        stream.sendRaw([
+          { type: "tool-input-delta", id: "e1", delta: `,"new_string":${JSON.stringify(newBody)}}` },
+          { type: "tool-input-end", id: "e1" },
+          { type: "tool-call", toolCallId: "e1", toolName: "edit_file", input: { path: "main.zig", old_string: oldBody, new_string: newBody } },
+        ].map(sseData).join(""));
+        const pendingWide = await session.waitForText("Writing an edit for main.zig +18/-4", WAIT_COUNT);
+        expect(pendingWide).toContain("Writing out.txt +140");
+        expect(existsSync(outFile)).toBe(false);
+
+        await session.resizeWindow(51, 30);
+        const pendingNarrow = await session.waitForSteadyPane(
+          (pane) => pane.includes("Writing out.txt +140") && pane.includes("Writing an edit for main.zig +18/-4"),
+          WAIT_COUNT,
+        );
+        expect(pendingNarrow).toContain("+140");
+        expect(pendingNarrow).toContain("+18/-4");
+        await session.resizeWindow(100, 30);
+
+        stream.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
+        stream.close();
+        const waiting = await session.waitForSteadyPane(
+          (pane) => existsSync(gateReady) && pane.includes("Writing out.txt +140"),
+          TIMEOUT,
+        );
+        expect(existsSync(outFile)).toBe(false);
+        expect(waiting).toContain("Writing out.txt +140");
+        expect(waiting).toContain("Writing an edit for main.zig +18/-4");
+
+        writeFileSync(gateFifo, "go\n");
+        const finished = await session.waitForReplyAndTurnEnd("ALL_DONE", TIMEOUT);
+        expect(finished).toContain("Wrote out.txt +140");
+        expect(finished).toContain("Edited main.zig +18/-4");
+        expect(readFileSync(outFile, "utf8")).toBe(writeBody);
+        expect(readFileSync(mainFile, "utf8").split("\n").length - 1).toBe(24);
+      } finally {
+        stream.close();
+      }
+    }
+
+    // 2. Collapsed view at 100 and 51 cols for lone streaming write and edit rows.
+    {
+      const root = rowsRoot({ collapse_tool_calls: true });
+      const traceLog = join(root.root, "trace-collapsed.log");
+      writeFileSync(join(root.workspace, "main.zig"), initialMain);
+      const writeStream = createHeldSseStream();
+      const editStream = createHeldSseStream();
+      const gateway = startFakeGateway([
+        () => writeStream.response,
+        fakeGatewayFinalText("WROTE_DONE"),
+        () => editStream.response,
+        fakeGatewayFinalText("EDIT_DONE"),
+      ]);
+      gateways.push(gateway);
+      const session = await TmuxSession.create({
+        cwd: root.workspace,
+        env: { ...storyEnv(root, gateway), FX_TRACE_LOG: traceLog },
+        width: 100,
+        height: 24,
+      });
+      sessions.push(session);
+      try {
+        await session.waitForComposer(TIMEOUT);
+        await session.sendText("Write out.txt.");
+        writeStream.sendRaw([
+          { type: "tool-input-start", id: "cw1", toolName: "write_file" },
+          { type: "tool-input-delta", id: "cw1", delta: writeJson.slice(0, splitAt) },
+          { type: "tool-input-delta", id: "cw1", delta: writeJson.slice(splitAt) },
+          { type: "tool-input-end", id: "cw1" },
+          { type: "tool-call", toolCallId: "cw1", toolName: "write_file", input: { path: "out.txt", content: writeBody } },
+        ].map(sseData).join(""));
+        await session.waitForText("Writing out.txt +140", WAIT_COUNT);
+        await session.resizeWindow(51, 24);
+        await session.waitForSteadyPane((pane) => pane.includes("Writing out.txt +140"), WAIT_COUNT);
+        writeStream.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
+        writeStream.close();
+        const wrote = await session.waitForReplyAndTurnEnd("WROTE_DONE", TIMEOUT);
+        expect(wrote).toContain("Wrote out.txt +140");
+
+        await session.sendText("Edit main.zig.");
+        editStream.sendRaw([
+          { type: "tool-input-start", id: "ce1", toolName: "edit_file" },
+          { type: "tool-input-delta", id: "ce1", delta: `{"path":"main.zig","old_string":${JSON.stringify(oldBody)}` },
+        ].map(sseData).join(""));
+        await session.waitForText("Writing an edit for main.zig -4", WAIT_COUNT);
+        editStream.sendRaw([
+          { type: "tool-input-delta", id: "ce1", delta: `,"new_string":${JSON.stringify(newBody)}}` },
+          { type: "tool-input-end", id: "ce1" },
+          { type: "tool-call", toolCallId: "ce1", toolName: "edit_file", input: { path: "main.zig", old_string: oldBody, new_string: newBody } },
+        ].map(sseData).join(""));
+        await session.waitForText("Writing an edit for main.zig +18/-4", WAIT_COUNT);
+        await session.resizeWindow(100, 24);
+        await session.waitForSteadyPane((pane) => pane.includes("Writing an edit for main.zig +18/-4"), WAIT_COUNT);
+        editStream.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
+        editStream.close();
+        const edited = await session.waitForReplyAndTurnEnd("EDIT_DONE", TIMEOUT);
+        expect(edited).toContain("Edited main.zig +18/-4");
+      } finally {
+        writeStream.close();
+        editStream.close();
+      }
+    }
+  },
+  TIMEOUT,
+);

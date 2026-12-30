@@ -3066,6 +3066,7 @@ pub fn cloneToolDetailForSnapshot(alloc: Allocator, source: ToolDetailRecord) !T
         .command_session_id = command_session_id,
         .cancelled_summary = cancelled_summary,
         .live_target = live_target,
+        .live_lines = source.live_lines,
         .stopped_question = source.stopped_question,
         .toolbox_entry = source.toolbox_entry,
         .invalid_field_count = source.invalid_field_count,

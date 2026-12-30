@@ -463,6 +463,8 @@ pub const ToolLifecycleEvent = union(enum) {
         /// As `authoritative_started.cancelled_summary`, for a call that a
         /// cancel stops before it starts (`finishTrackedCancelled`).
         cancelled_summary: ?[]const u8 = null,
+        /// Live added/removed line counts streamed so far for `write_file` or `edit_file`.
+        live_lines: LiveLineCounts = .{},
     },
     authoritative_started: struct {
         id: ToolLifecycleId,

@@ -479,7 +479,7 @@ fn streamedStringFieldIn(json: []const u8, parent: ?[]const u8, key: []const u8,
 /// Incremental `O(N)` streaming JSON line counter for `write_file` (`content`)
 /// and `edit_file` (`new_string` / `old_string`) cumulative argument slices.
 /// Owns an optional `std.json.Scanner` nesting stack; caller calls `deinit`.
-const StreamedLineScanner = struct {
+pub const StreamedLineScanner = struct {
     scanner: ?std.json.Scanner = null,
     cursor: usize = 0,
     counts: types.LiveLineCounts = .{},
@@ -488,7 +488,7 @@ const StreamedLineScanner = struct {
     state: enum { init, key, skip, added, removed, done, failed } = .init,
     at_start: bool = true,
 
-    fn deinit(self: *StreamedLineScanner) void {
+    pub fn deinit(self: *StreamedLineScanner) void {
         if (self.scanner) |*s| s.deinit();
         self.* = .{};
     }
@@ -498,7 +498,7 @@ const StreamedLineScanner = struct {
         return self.counts;
     }
 
-    fn feed(self: *StreamedLineScanner, alloc: Allocator, is_edit: bool, json: []const u8) types.LiveLineCounts {
+    pub noinline fn feed(self: *StreamedLineScanner, alloc: Allocator, is_edit: bool, json: []const u8) types.LiveLineCounts {
         if (json.len < self.cursor) self.deinit();
         if (self.state == .done or self.state == .failed or json.len == self.cursor) return self.counts;
         if (self.scanner == null) self.scanner = .initStreaming(alloc);

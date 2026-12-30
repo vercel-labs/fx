@@ -8781,6 +8781,7 @@ pub fn dupeToolLifecycleEvent(
                 .blocks_steering = started.blocks_steering,
                 .step_order = started.step_order,
                 .cancelled_summary = cancelled_summary,
+                .live_lines = started.live_lines,
                 .target = target,
                 .toolbox_entry = started.toolbox_entry,
             } };

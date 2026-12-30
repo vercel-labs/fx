@@ -6056,7 +6056,7 @@ fn editRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, row: *const Sto
         if (findByte(named, ' ')) |space| .{ .label = named[0 .. space + 1], .path = path } else return null
     else
         return null;
-    const totals = if (merged or row.preparing > 0) row.diff else diffTotalsOfPhrase(phrase);
+    const totals = if (merged or row.preparing > 0 or record.outcome == null) row.diff else diffTotalsOfPhrase(phrase);
     var out: std.Io.Writer.Allocating = .init(scratch);
     try out.writer.writeAll(target.label);
     // The link goes to the file the change wrote, which a symlink or "./"
@@ -7313,6 +7313,9 @@ fn collectStoryRows(
                 const totals = diffTotalsOfPhrase(try entryStatus(scratch, entry) orelse "");
                 target.diff.added +|= totals.added;
                 target.diff.removed +|= totals.removed;
+            } else if (detail.?.outcome == null) {
+                target.diff.added +|= detail.?.live_lines.added;
+                target.diff.removed +|= detail.?.live_lines.removed;
             }
             if (try fileChangeOf(scratch, detail)) |change| if (std.mem.eql(u8, change.tool, "write_file")) {
                 target.writes += 1;
@@ -23481,5 +23484,171 @@ test "a failed subagent call without an action shows its result code or argument
         defer alloc.free(text);
         errdefer std.debug.print("read:\n{s}\n", .{text});
         try std.testing.expect(std.mem.find(u8, text, "invalid JSON arguments") == null);
+    }
+}
+
+fn testProjectLiveLines(
+    alloc: std.mem.Allocator,
+    entries: []const TranscriptEntry,
+    details: []const ToolDetailRecord,
+    cols: u16,
+    collapsed: bool,
+) ![]u8 {
+    var group = try buildStyledFocusedInterruptible(alloc, entries, details, cols, null, collapsed, false, .{}, .{}, null);
+    defer group.deinit(alloc);
+    var painted: std.ArrayList(u8) = .empty;
+    defer painted.deinit(alloc);
+    for (group.entry_actions.items) |action| switch (action) {
+        .override => |override| {
+            try painted.appendSlice(alloc, override.bytes);
+            try painted.append(alloc, '\n');
+        },
+        else => {},
+    };
+    return visibleLinesForTest(alloc, painted.items, cols);
+}
+
+test "live line counts show on streaming, waiting, merged, and narrow rows without leaking into settled headers" {
+    const alloc = std.testing.allocator;
+
+    // 1. Streaming write_file +140 in both full and collapsed views.
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Writing out.txt\n")};
+        const details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = @constCast("write_file"),
+            .activity_kind = .write,
+            .streaming = true,
+            .live_target = @constCast("out.txt"),
+            .live_lines = .{ .added = 140 },
+        }};
+        for ([_]bool{ false, true }) |collapsed| {
+            const text = try testProjectLiveLines(alloc, &entries, &details, 100, collapsed);
+            defer alloc.free(text);
+            try std.testing.expectEqualStrings("● Writing out.txt +140", std.mem.trim(u8, text, "\n"));
+        }
+    }
+
+    // 2. Streaming edit_file -4 then +18/-4, and zero live_lines emits no +0.
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Writing an edit for main.zig\n")};
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = @constCast("edit_file"),
+            .activity_kind = .edit,
+            .streaming = true,
+            .live_target = @constCast("main.zig"),
+            .live_lines = .{ .added = 0, .removed = 4 },
+        }};
+        const rem = try testProjectLiveLines(alloc, &entries, &details, 100, false);
+        defer alloc.free(rem);
+        try std.testing.expectEqualStrings("● Writing an edit for main.zig -4", std.mem.trim(u8, rem, "\n"));
+
+        details[0].live_lines = .{ .added = 18, .removed = 4 };
+        const both = try testProjectLiveLines(alloc, &entries, &details, 100, false);
+        defer alloc.free(both);
+        try std.testing.expectEqualStrings("● Writing an edit for main.zig +18/-4", std.mem.trim(u8, both, "\n"));
+
+        details[0].live_lines = .{};
+        const zero = try testProjectLiveLines(alloc, &entries, &details, 100, false);
+        defer alloc.free(zero);
+        try std.testing.expectEqualStrings("● Writing an edit for main.zig", std.mem.trim(u8, zero, "\n"));
+    }
+
+    // 3. Waiting/running (streaming = false, outcome = null) preserves live_lines until completed.
+    {
+        var entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Editing main.zig\n")};
+        var details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = @constCast("edit_file"),
+            .activity_kind = .edit,
+            .arguments_json = @constCast("{\"path\":\"main.zig\"}"),
+            .streaming = false,
+            .live_lines = .{ .added = 18, .removed = 4 },
+        }};
+        const running = try testProjectLiveLines(alloc, &entries, &details, 100, false);
+        defer alloc.free(running);
+        try std.testing.expectEqualStrings("● Editing main.zig +18/-4", std.mem.trim(u8, running, "\n"));
+
+        const running_collapsed = try testProjectLiveLines(alloc, &entries, &details, 100, true);
+        defer alloc.free(running_collapsed);
+        try std.testing.expectEqualStrings("● Editing main.zig +18/-4", std.mem.trim(u8, running_collapsed, "\n"));
+
+        details[0].outcome = .completed;
+        entries[0] = rowsEntryForTest(1, "● Edited main.zig +16 / -2\n");
+        const done = try testProjectLiveLines(alloc, &entries, &details, 100, false);
+        defer alloc.free(done);
+        try std.testing.expectEqualStrings("● Edited main.zig +16/-2", std.mem.trim(u8, done, "\n"));
+    }
+
+    // 4. Merged second edit: +0/-0 keeps +1/-1; +2/-1 becomes +3/-2.
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Edited src/main.ts +1/-1\n"),
+            rowsEntryForTest(2, "● Writing an edit for src/main.ts\n"),
+        };
+        var details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast("{\"path\":\"src/main.ts\"}"), .outcome = .completed },
+            .{ .entry_id = 2, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .streaming = true, .live_target = @constCast("src/main.ts"), .live_lines = .{} },
+        };
+        const base = try testProjectLiveLines(alloc, &entries, &details, 100, false);
+        defer alloc.free(base);
+        try std.testing.expectEqualStrings("● Writing an edit for main.ts +1/-1", std.mem.trim(u8, base, "\n"));
+
+        details[1].live_lines = .{ .added = 2, .removed = 1 };
+        const summed = try testProjectLiveLines(alloc, &entries, &details, 100, false);
+        defer alloc.free(summed);
+        try std.testing.expectEqualStrings("● Writing an edit for main.ts +3/-2", std.mem.trim(u8, summed, "\n"));
+    }
+
+    // 5. Filename containing " +1" is not misparsed as a diff stat.
+    {
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Writing foo +1.txt\n")};
+        const details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = @constCast("write_file"),
+            .activity_kind = .write,
+            .streaming = true,
+            .live_target = @constCast("foo +1.txt"),
+            .live_lines = .{ .added = 5 },
+        }};
+        const text = try testProjectLiveLines(alloc, &entries, &details, 100, false);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings("● Writing foo +1.txt +5", std.mem.trim(u8, text, "\n"));
+    }
+
+    // 6. Narrow 51-col clipping keeps diff counts visible.
+    {
+        const long_name = "very-long-generated-module-output-filename-example.txt";
+        const entries = [_]TranscriptEntry{rowsEntryForTest(1, "● Writing " ++ long_name ++ "\n")};
+        const details = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .tool_name = @constCast("write_file"),
+            .activity_kind = .write,
+            .streaming = true,
+            .live_target = @constCast(long_name),
+            .live_lines = .{ .added = 140 },
+        }};
+        const narrow = try testProjectLiveLines(alloc, &entries, &details, 51, false);
+        defer alloc.free(narrow);
+        const line = std.mem.trim(u8, narrow, "\n");
+        try std.testing.expect(std.mem.endsWith(u8, line, "+140"));
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= 51);
+    }
+
+    // 7. Collapsed multi-file header does not leak pending live_lines into settled totals.
+    {
+        const entries = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Edited a.zig +1/-1\n"),
+            rowsEntryForTest(2, "● Writing b.zig\n"),
+        };
+        const details = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast("{\"path\":\"a.zig\"}"), .outcome = .completed },
+            .{ .entry_id = 2, .tool_name = @constCast("write_file"), .activity_kind = .write, .streaming = true, .live_target = @constCast("b.zig"), .live_lines = .{ .added = 140 } },
+        };
+        const collapsed = try testProjectLiveLines(alloc, &entries, &details, 100, true);
+        defer alloc.free(collapsed);
+        try std.testing.expect(std.mem.find(u8, collapsed, "140") == null);
+        try std.testing.expect(std.mem.find(u8, collapsed, "141") == null);
     }
 }
