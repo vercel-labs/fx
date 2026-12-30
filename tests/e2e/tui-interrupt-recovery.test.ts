@@ -1213,7 +1213,7 @@ while :; do sleep 1; done
       await session.waitForStableComposer(TIMEOUT);
       await session.sendText("UNSENT_PROMPT_TEXT_517 keep me");
       const failed = await session.waitForText("Not sent: invalid e2e gateway url", TIMEOUT);
-      expect(failed).toContain("Enter to send again, ↑ to edit, Esc to stop");
+      expect(failed).toContain("enter to send again, ↑ to edit, esc to stop");
       expect(failed).toContain("UNSENT_PROMPT_TEXT_517 keep me");
       expect(failed).not.toContain("Request failed");
       await session.sendText("/quit");
@@ -1266,7 +1266,7 @@ while :; do sleep 1; done
         stderrPath, env,
       });
       // The relaunch sends it once, fx fails again, and it asks again.
-      await session.waitForText("Enter to send again, ↑ to edit, Esc to stop", TIMEOUT);
+      await session.waitForText("enter to send again, ↑ to edit, esc to stop", TIMEOUT);
       await session.sendKeys("Up");
       const recalled = await session.waitForPane(
         (pane) => (lastComposerLine(pane) ?? "").includes("UNSENT_RECALL_TEXT_519"),
