@@ -9,7 +9,6 @@ const permission_request = @import("../../core/permissions/permission_request.zi
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const file_index = @import("../../core/workspace/file_index.zig");
 const types = @import("../../core/shared/types.zig");
-const activity_runtime = @import("../../core/output/activity_runtime.zig");
 const footer_viewport = @import("viewport.zig");
 const approval_ui = @import("approval_ui.zig");
 const compact_command_menu_presentation = @import("compact_command_menu_presentation.zig");
@@ -28,7 +27,6 @@ const fork_menu_presentation = @import("fork_menu_presentation.zig");
 const agents_menu_presentation = @import("agents_menu_presentation.zig");
 const usage_presentation = @import("usage_presentation.zig");
 const question_ui = @import("question_ui.zig");
-const wait_card_ui = @import("wait_card_ui.zig");
 const render_input = @import("render_input.zig");
 const surface_invalidation = @import("surface_invalidation.zig");
 const footer_paint_plan = @import("paint_plan.zig");
@@ -40,11 +38,10 @@ const transcript_runtime = @import("../transcript/runtime.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
-const activity_overlay = render_engine.activity_overlay;
 const footer_layout = render_engine.footer_layout;
 const paint_plan = render_engine.paint_plan;
-const ActivityProjection = activity_runtime.ActivityProjection;
-const ActivityPlacement = activity_overlay.ActivityPlacement;
+const LiveBand = paint_plan.LiveBand;
+const LiveRow = render_input.LiveRow;
 const FooterRows = footer_layout.FooterRows;
 const FrameInvalidationSet = paint_plan.FrameInvalidationSet;
 const PaintPlan = paint_plan.PaintPlan;
@@ -61,42 +58,20 @@ pub const SurfaceFooterFrame = struct {
     paint: PaintPlan,
     composed: footer_viewport.ComposedFooterFrame,
     activity_label: std.ArrayList(u8) = .empty,
-    tool_activity_label: std.ArrayList(u8) = .empty,
     shimmer_pos: i16 = -render_request.animation_padding,
-    thinking_blink: render_request.ActivityBlink = .animation,
+    live_row: ?LiveRow = null,
 
     pub fn deinit(self: *SurfaceFooterFrame, alloc: Allocator) void {
         self.composed.deinit(alloc);
         self.activity_label.deinit(alloc);
-        self.tool_activity_label.deinit(alloc);
     }
 
     pub fn label(self: *const SurfaceFooterFrame) []const u8 {
         return self.activity_label.items;
     }
-
-    pub fn toolLabel(self: *const SurfaceFooterFrame) ?[]const u8 {
-        return if (self.tool_activity_label.items.len > 0) self.tool_activity_label.items else null;
-    }
-};
-
-const FooterSurfaceActivity = struct {
-    projection: ActivityProjection,
-
-    fn resolve(
-        buf: []u8,
-        shell: *TranscriptRuntime,
-        approval: ?ApprovalProjection,
-        ctx: RenderContext,
-    ) FooterSurfaceActivity {
-        return .{
-            .projection = render_input.frameOwnedActivityProjection(buf, shell, ctx, approval),
-        };
-    }
 };
 
 const FooterSurfaceProjection = struct {
-    activity_projection: ActivityProjection,
     input_summary: visual_layout.Summary,
     input_window: visual_layout.VisibleWindow,
     input_extra: u16,
@@ -207,21 +182,16 @@ fn buildFooterSurfaceProjection(
     shell: *TranscriptRuntime,
     approval: ?ApprovalProjection,
     ctx: RenderContext,
-    activity: FooterSurfaceActivity,
 ) !FooterSurfaceProjection {
     const viewer_active = ctx.transcript_depth.active();
-    const activity_projection: ActivityProjection = if (viewer_active) .none else activity.projection;
     const approval_active = approval != null;
     const question_projection = if (!viewer_active and !approval_active) ctx.question else null;
-    // The wait card takes the block the question panel takes, and only when
-    // no approval or question has it.
-    const wait_card_projection = if (!viewer_active and !approval_active and question_projection == null) ctx.wait_card else null;
-    const compact_command_menu = if (!viewer_active and !approval_active and question_projection == null and wait_card_projection == null)
+    const compact_command_menu = if (!viewer_active and !approval_active and question_projection == null)
         render_input.activeCompactCommandMenu(ctx)
     else
         null;
     const compact_command_active = compact_command_menu != null;
-    const modal_active = !viewer_active and (approval_active or question_projection != null or wait_card_projection != null or compact_command_active);
+    const modal_active = !viewer_active and (approval_active or question_projection != null or compact_command_active);
     const input_visible = !modal_active and !viewer_active;
     const composer_top_chrome_rows = footer_paint_plan.composerTopChromeRows();
     // The menu block draws only the surface on top, the one the keys go to
@@ -467,8 +437,6 @@ fn buildFooterSurfaceProjection(
             shell.layout.cols,
             question_ui.questionPanelRowBudget(shell.layout.rows, banner_rows),
         )
-    else if (wait_card_projection) |card|
-        wait_card_ui.rowCount(card, question_ui.questionPanelRowBudget(shell.layout.rows, banner_rows))
     else if (compact_command_menu) |menu|
         compact_command_menu_presentation.footerRowCount(menu, shell.layout.cols, shell.layout.rows)
     else if (show_auth_picker)
@@ -548,7 +516,6 @@ fn buildFooterSurfaceProjection(
         0;
     const picker_extra: u16 = footer_layout.pickerBlockRows(input_visible, picker_rows);
     return .{
-        .activity_projection = activity_projection,
         .input_summary = geometry.summary,
         .input_window = geometry.window,
         .input_extra = geometry.input_extra,
@@ -583,8 +550,6 @@ fn buildFooterSurfaceProjection(
             approvalSurface(request)
         else if (question_projection != null)
             "question"
-        else if (wait_card_projection != null)
-            "wait_card"
         else if (compact_command_active)
             "compact_command"
         else if (show_picker)
@@ -594,61 +559,42 @@ fn buildFooterSurfaceProjection(
     };
 }
 
-fn appendActivityLabels(
-    alloc: Allocator,
-    primary: *std.ArrayList(u8),
-    tool: *std.ArrayList(u8),
-    projection: ActivityProjection,
-    ctx: RenderContext,
-    cols: u16,
-) !void {
-    var primary_buf: [256]u8 = undefined;
-    try primary.appendSlice(alloc, render_input.activityFallbackLabel(&primary_buf, projection, ctx));
-    try render_input.appendActivityToolLabel(alloc, tool, projection, cols);
-}
-
 const FooterFrameTraceInput = struct {
     rows: FooterRows,
-    activity: ActivityPlacement,
+    activity: ?LiveBand,
     footer_clean_allowed: bool,
-    activity_projection: ActivityProjection,
+    live_row: ?LiveRow,
     force_redraw: bool,
 };
 
 fn recordFooterFrameTrace(
     shell: *TranscriptRuntime,
-    ctx: RenderContext,
     input: FooterFrameTraceInput,
 ) void {
-    const activity_kind_id: u8 = switch (input.activity) {
-        .none => 0,
-        .transient_row => 1,
-    };
+    const activity_kind_id: u8 = if (input.activity != null) 1 else 0;
+    const activity_row: ?u16 = if (input.activity) |band| band.row else null;
+    const activity_reserved: u16 = if (input.activity) |band| band.gap_below else 0;
     const trace_external_invalid = !input.footer_clean_allowed and
         shell.paint_trace.transcript_log_frame;
     const footer_trace_frame = !shell.paint_trace.footer_initialized or
         shell.paint_trace.footer_top != input.rows.top or
         shell.paint_trace.footer_input_base != input.rows.input_base or
         shell.paint_trace.footer_hint != input.rows.hint or
-        shell.paint_trace.footer_activity_row != input.activity.row() or
-        shell.paint_trace.footer_activity_reserved != input.activity.reservedFooterRows() or
+        shell.paint_trace.footer_activity_row != activity_row or
+        shell.paint_trace.footer_activity_reserved != activity_reserved or
         shell.paint_trace.footer_activity_kind != activity_kind_id or
         trace_external_invalid;
     shell.paint_trace.footer_initialized = true;
     shell.paint_trace.footer_top = input.rows.top;
     shell.paint_trace.footer_input_base = input.rows.input_base;
     shell.paint_trace.footer_hint = input.rows.hint;
-    shell.paint_trace.footer_activity_row = input.activity.row();
-    shell.paint_trace.footer_activity_reserved = input.activity.reservedFooterRows();
+    shell.paint_trace.footer_activity_row = activity_row;
+    shell.paint_trace.footer_activity_reserved = activity_reserved;
     shell.paint_trace.footer_activity_kind = activity_kind_id;
 
     if (footer_trace_frame) {
-        const activity_kind: []const u8 = switch (input.activity) {
-            .none => "none",
-            .transient_row => "transient",
-        };
-        var fallback_label_buf: [256]u8 = undefined;
-        const label = render_input.activityFallbackLabel(&fallback_label_buf, input.activity_projection, ctx);
+        const activity_kind: []const u8 = if (input.activity != null) "transient" else "none";
+        const label = if (input.live_row) |row| row.label else "";
         debug_trace.logf(
             "frame_plan",
             "footer_layout top={d} top_divider={d} input_base={d} bottom_divider={d} hint={d} activity_kind={s} activity_row={d} activity_reserved={d} force_redraw={s} external_invalid={s} cursor={d},{d} label_bytes={d} label_hash={x}",
@@ -659,8 +605,8 @@ fn recordFooterFrameTrace(
                 input.rows.bottom_divider,
                 input.rows.hint,
                 activity_kind,
-                input.activity.row() orelse 0,
-                input.activity.reservedFooterRows(),
+                activity_row orelse 0,
+                activity_reserved,
                 if (input.force_redraw) "true" else "false",
                 if (!input.footer_clean_allowed) "true" else "false",
                 shell.cursor_row,
@@ -675,7 +621,7 @@ fn recordFooterFrameTrace(
 const SurfaceFooterFrameAssembly = struct {
     paint: PaintPlan,
     planner_input: FooterPlannerInput,
-    activity_projection: ActivityProjection,
+    live_row: ?LiveRow,
 };
 
 fn assembleSurfaceFooterFrame(
@@ -702,24 +648,18 @@ fn assembleSurfaceFooterFrame(
 
     var activity_label: std.ArrayList(u8) = .empty;
     errdefer activity_label.deinit(alloc);
-    var tool_activity_label: std.ArrayList(u8) = .empty;
-    errdefer tool_activity_label.deinit(alloc);
-    try appendActivityLabels(
-        alloc,
-        &activity_label,
-        &tool_activity_label,
-        assembly.activity_projection,
-        assembly.planner_input.ctx,
-        shell.layout.cols,
-    );
+    var live_row = assembly.live_row;
+    if (live_row) |*row| {
+        try activity_label.appendSlice(alloc, row.label);
+        row.label = activity_label.items;
+    }
 
     return .{
         .paint = paint,
         .composed = composed,
         .activity_label = activity_label,
-        .tool_activity_label = tool_activity_label,
         .shimmer_pos = assembly.planner_input.ctx.shimmer_pos,
-        .thinking_blink = render_input.frameActivityBlink(assembly.planner_input.ctx),
+        .live_row = live_row,
     };
 }
 
@@ -747,7 +687,7 @@ fn retargetFooterRow(row: u16, old_footer: footer_layout.FooterRows, new_footer:
 
 pub const SurfaceFooterMeasurement = struct {
     active_label: std.ArrayList(u8) = .empty,
-    activity_projection: ActivityProjection = .none,
+    live_row: ?LiveRow = null,
     input_summary: visual_layout.Summary = .{
         .total_rows = 1,
         .cursor = .{ .raw_offset = 0, .row_index = 0, .content_column = 0 },
@@ -782,7 +722,7 @@ pub const SurfaceFooterMeasurement = struct {
     transcript_viewer_active: bool = false,
     /// The surface on top of the footer, the one the keys go to: `composer`,
     /// `full_transcript`, `file_approval`, `approval`, `question`,
-    /// `wait_card`, `compact_command`, or a picker's kind, such as `models`
+    /// `compact_command`, or a picker's kind, such as `models`
     /// or `slash`. Static text; never anything the person typed.
     shown_surface: []const u8 = "composer",
 
@@ -954,34 +894,20 @@ pub noinline fn measureSurfaceFooter(
     var measurement = SurfaceFooterMeasurement{};
     errdefer measurement.deinit(alloc);
 
-    var active_buf: [256]u8 = undefined;
-    const activity = FooterSurfaceActivity.resolve(&active_buf, shell, approval, ctx);
+    var active_buf: [512]u8 = undefined;
+    if (render_input.buildLiveRow(&active_buf, shell, ctx, approval)) |row| {
+        try measurement.active_label.appendSlice(alloc, row.label);
+        var owned = row;
+        owned.label = measurement.active_label.items;
+        measurement.live_row = owned;
+    }
     var projection = try buildFooterSurfaceProjection(
         alloc,
         shell,
         approval,
         ctx,
-        activity,
     );
     defer projection.deinit(alloc);
-    switch (projection.activity_projection) {
-        .none => {},
-        .tool_slot => |slot| {
-            var copied = slot;
-            if (slot.thinking_label) |label| {
-                try measurement.active_label.appendSlice(alloc, label);
-                copied.thinking_label = measurement.active_label.items;
-            }
-            measurement.activity_projection = .{ .tool_slot = copied };
-        },
-        .turn_thinking => |thinking| {
-            try measurement.active_label.appendSlice(alloc, thinking.label);
-            measurement.activity_projection = .{ .turn_thinking = .{
-                .label = measurement.active_label.items,
-                .tone = thinking.tone,
-            } };
-        },
-    }
 
     measurement.input_summary = projection.input_summary;
     measurement.input_window = projection.input_window;
@@ -1011,12 +937,6 @@ pub noinline fn measureSurfaceFooter(
     measurement.footer_gap_active = projection.footer_gap_active;
     measurement.banner_active = projection.banner_active;
     measurement.banner_rows = projection.banner_rows;
-    if (measurement.footer_gap_active) {
-        switch (measurement.activity_projection) {
-            .tool_slot => measurement.activity_projection = .none,
-            .none, .turn_thinking => {},
-        }
-    }
     measurement.footer_extra = projection.footer_extra;
 
     return measurement;
@@ -1044,18 +964,18 @@ pub noinline fn prepareMeasuredSurfaceFooterFrameForPlan(
     if (footer_reservation_changed) paint.footer_clean_allowed = false;
     try paint.validate();
 
-    recordFooterFrameTrace(shell, ctx, .{
+    recordFooterFrameTrace(shell, .{
         .rows = paint.footer,
         .activity = paint.activity,
         .footer_clean_allowed = paint.footer_clean_allowed,
-        .activity_projection = measurement.activity_projection,
+        .live_row = measurement.live_row,
         .force_redraw = force_redraw.*,
     });
 
     return assembleSurfaceFooterFrame(alloc, shell, .{
         .paint = paint,
         .planner_input = measurement.plannerInput(ctx, approval),
-        .activity_projection = measurement.activity_projection,
+        .live_row = measurement.live_row,
     });
 }
 
@@ -1109,13 +1029,13 @@ pub noinline fn currentSurfaceFooterTranscriptState(shell: *const TranscriptRunt
     };
 }
 
-fn footerGeometryForRows(rows: FooterRows, activity: ActivityPlacement) footer_viewport.Geometry {
+fn footerGeometryForRows(rows: FooterRows, activity: ?LiveBand) footer_viewport.Geometry {
     return .{
         .top = rows.top,
         .top_divider = rows.top_divider,
         .input_base = rows.input_base,
         .hint = rows.hint,
-        .activity_row = activity.row(),
+        .activity_row = if (activity) |band| band.row else null,
     };
 }
 
@@ -1143,13 +1063,10 @@ fn prepareMeasuredTestFooterFrameFromMeasurement(
     ctx: RenderContext,
     measurement: *const SurfaceFooterMeasurement,
 ) !SurfaceFooterFrame {
-    const frame_activity: render_engine.frame_layout.ActivityState = switch (measurement.activity_projection) {
-        .none => .none,
-        .turn_thinking, .tool_slot => .{ .thinking = .{
-            .gap_above_activity = 0,
-            .footer_gap_after_activity = if (measurement.footer_gap_active) 0 else 1,
-        } },
-    };
+    const frame_activity: ?LiveBand = if (measurement.live_row != null) .{
+        .gap_above = 0,
+        .gap_below = if (measurement.footer_gap_active) 0 else 1,
+    } else null;
     const solved = render_engine.frame_layout.solve(.{
         .terminal = shell.layout,
         .owned_top = shell.owned_top_row,
@@ -1158,15 +1075,10 @@ fn prepareMeasuredTestFooterFrameFromMeasurement(
         .activity = frame_activity,
     });
     const footer_rows = measurement.frameLayoutRows(shell.layout.rows, solved.footer_area.top);
-    const activity = render_engine.activity_placement.resolve(
-        measurement.activity_projection,
-        frame_activity,
-        solved,
-    );
     const plan = solved.toPaintPlan(.{
         .footer_rows = footer_rows,
         .viewport = currentSurfaceFooterTranscriptState(shell).selection,
-        .activity = activity,
+        .activity = frame_activity,
         .cursor_target = .{
             .row = @min(footer_rows.input_base, shell.layout.rows),
             .col = 1,
@@ -1227,7 +1139,6 @@ test "a change of the footer's top surface is one renderer event with the screen
 
 test "the measured footer names the surface the keys go to: the transcript, a prompt, a menu, or the composer" {
     const question_prompt = @import("../../core/agent/question_prompt.zig");
-    const wait_card = @import("../../core/agent/wait_card.zig");
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
     defer input.deinit(alloc);
@@ -1249,12 +1160,13 @@ test "the measured footer names the surface the keys go to: the transcript, a pr
     const options = [_]types.QuestionOption{ .{ .label = "Alpha" }, .{ .label = "Bravo" } };
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Which way?", .options = &options }};
     try question.syncFrom(alloc, &entries);
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: @import("../../core/agent/question_prompt.zig").QuestionPrompt = .{};
+    defer card.deinit(alloc);
     var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .quota };
     const reason = "Out of credits";
     @memcpy(status.text.bytes[0..reason.len], reason);
     status.text.len = reason.len;
-    _ = card.sync(1, status, "payer");
+    _ = try card.syncFromWait(alloc, 1, status, "payer");
 
     const Cover = enum { none, full_transcript, file_approval, approval, question, wait_card, compact_command, help, slash };
     const cases = [_]struct { cover: Cover, name: []const u8 }{
@@ -1264,7 +1176,7 @@ test "the measured footer names the surface the keys go to: the transcript, a pr
         .{ .cover = .file_approval, .name = "file_approval" },
         .{ .cover = .approval, .name = "approval" },
         .{ .cover = .question, .name = "question" },
-        .{ .cover = .wait_card, .name = "wait_card" },
+        .{ .cover = .wait_card, .name = "question" },
         .{ .cover = .compact_command, .name = "compact_command" },
         .{ .cover = .help, .name = "help" },
         .{ .cover = .slash, .name = "slash" },
@@ -1282,7 +1194,7 @@ test "the measured footer names the surface the keys go to: the transcript, a pr
             .file_approval => shown_approval = file_approval.projection(),
             .approval => shown_approval = command_approval.projection(),
             .question => ctx.question = question.projection(),
-            .wait_card => ctx.wait_card = &card,
+            .wait_card => ctx.question = card.projection(),
             .compact_command => ctx.statusline_menu.active = true,
             .help => ctx.help_menu.active = true,
         }
@@ -1313,7 +1225,7 @@ test "surface footer frame snapshots manual compaction blink with an inactive st
     ctx.now_ms = 1_500;
     var frame = try prepareMeasuredTestFooterFrame(alloc, &shell, &force_redraw, null, ctx);
     defer frame.deinit(alloc);
-    try std.testing.expectEqual(render_request.ActivityBlink.dark, frame.thinking_blink);
+    try std.testing.expectEqual(render_request.ActivityBlink.dark, frame.live_row.?.blink);
     try std.testing.expect(std.mem.find(u8, frame.activity_label.items, "Compacting 0% (0s)") != null);
     try std.testing.expect(!ctx.stream.active);
 }
@@ -1348,7 +1260,7 @@ test "surface footer frame snapshots the thinking blink from the frame clock" {
         );
         defer frame.deinit(alloc);
 
-        try std.testing.expectEqual(render_request.ActivityBlink.of(case.expected), frame.thinking_blink);
+        try std.testing.expectEqual(render_request.ActivityBlink.of(case.expected), frame.live_row.?.blink);
     }
 }
 
@@ -1364,7 +1276,6 @@ test "a waiting prompt's first frame paints its bullet whatever animation phase 
     // A prompt sent while "Waiting on 1 subagent" was animating, at a phase
     // in the bullet's off half. Its clock starts at that Enter.
     var ctx = surfaceTestContext(&input);
-    ctx.pending_prompt_activity = true;
     ctx.waiting_clock = .{ .started_ms = 20_000 };
     ctx.now_ms = 20_000;
     ctx.shimmer_pos = 4;
@@ -1378,15 +1289,14 @@ test "a waiting prompt's first frame paints its bullet whatever animation phase 
     defer shadow.deinit();
     var surface = try render_engine.frame_surface.FrameSurface.initFromShadow(alloc, frame.paint, shadow);
     defer surface.deinit();
-    const painted = try shimmer_runtime.paintActivityIntoSurface(&surface, .{
+    const painted = try shimmer_runtime.paintLiveRow(&surface, .{
         .label = frame.label(),
-        .tool_label = frame.toolLabel(),
         .shimmer_pos = frame.shimmer_pos,
-        .style = .live,
-        .thinking_blink = frame.thinking_blink,
+        .tone = .live,
+        .blink = frame.live_row.?.blink,
     });
     try std.testing.expect(painted.painted);
-    try std.testing.expectEqual(@as(u21, '•'), surface.cellAt(surface.plan.activity.row().?, 1).?.codepoint);
+    try std.testing.expectEqual(@as(u21, '•'), surface.cellAt(surface.plan.activity.?.row, 1).?.codepoint);
 }
 
 fn surfaceTestShell(rows: u16, cols: u16) TranscriptRuntime {
@@ -1443,25 +1353,15 @@ test "surface footer measurement preserves the narrow tool activity projection" 
         .stream = .{ .active = true, .last_activity_kind = .read, .read_count = 1 },
         .has_api_key = true,
         .model = "gpt-5.1",
-        .activity = .{ .tool_slot = .{
-            .entry_id = 123,
-            .fallback_label = "reading src/main.zig",
-            .active = true,
-            .kind = .read,
-        } },
         .input = &input,
     };
 
     var measurement = try measureSurfaceFooter(alloc, &shell, approval.projection(), ctx);
     defer measurement.deinit(alloc);
 
-    switch (measurement.activity_projection) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Working", thinking.label);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    const row = measurement.live_row orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(@FieldType(LiveRow, "tone"), .thinking), row.tone);
+    try std.testing.expectEqualStrings("• Working", row.label);
 }
 
 test "surface footer measurement preserves route recovery status tone" {
@@ -1487,13 +1387,9 @@ test "surface footer measurement preserves route recovery status tone" {
     var measurement = try measureSurfaceFooter(alloc, &shell, approval.projection(), ctx);
     defer measurement.deinit(alloc);
 
-    switch (measurement.activity_projection) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqual(ActivityProjection.Tone.danger, thinking.tone);
-            try std.testing.expectEqualStrings("⚠ blocked · content filter", thinking.label);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    const row = measurement.live_row orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(@FieldType(LiveRow, "tone"), .danger), row.tone);
+    try std.testing.expectEqualStrings("⚠ blocked · content filter", row.label);
 }
 
 test "surface footer measurement keeps clipped command status transcript-owned" {
@@ -1515,7 +1411,7 @@ test "surface footer measurement keeps clipped command status transcript-owned" 
 
     var metrics = types.Metrics{};
     try shell.writeTranscript(alloc, &metrics, "one\ntwo\nthree\nfour\n", true);
-    const status_id = try shell.appendRawTranscriptEntryClassified(alloc, "running read-only tools\n", .tool_status);
+    _ = try shell.appendRawTranscriptEntryClassified(alloc, "running read-only tools\n", .tool_status);
     shell.last_viewport_selection = .{
         .top_row = 1,
         .bottom_row = 20,
@@ -1535,25 +1431,15 @@ test "surface footer measurement keeps clipped command status transcript-owned" 
         },
         .has_api_key = true,
         .model = "gpt-5.1",
-        .activity = .{ .tool_slot = .{
-            .entry_id = status_id,
-            .fallback_label = "running read-only tools",
-            .active = true,
-            .kind = .command,
-        } },
         .input = &input,
     };
 
     var measurement = try measureSurfaceFooter(alloc, &shell, approval.projection(), ctx);
     defer measurement.deinit(alloc);
 
-    switch (measurement.activity_projection) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Working (↑10 ↓20)", thinking.label);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    const row = measurement.live_row orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(@FieldType(LiveRow, "tone"), .thinking), row.tone);
+    try std.testing.expectEqualStrings("• Working (↑10 ↓20)", row.label);
 }
 
 test "surface footer measurement reserves rows for vertical slash completions" {
@@ -1798,7 +1684,6 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
     const auth_runtime = @import("../../core/auth/auth_runtime.zig");
     const question_prompt = @import("../../core/agent/question_prompt.zig");
     const session_adapter = @import("../../core/session/session_adapter.zig");
-    const wait_card = @import("../../core/agent/wait_card.zig");
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
     defer input.deinit(alloc);
@@ -1825,13 +1710,15 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
     const team_hint = "type to search     ↑↓ navigate     enter use     esc back";
     const key_hint = "enter saves";
     const model_line = "gpt-5.1";
+    const card_hint_five = "1–5 choose now    ↑↓ options    enter answer    esc cancel";
 
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: @import("../../core/agent/question_prompt.zig").QuestionPrompt = .{};
+    defer card.deinit(alloc);
     var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .sign_in };
     const reason = "Sign-in expired";
     @memcpy(status.text.bytes[0..reason.len], reason);
     status.text.len = reason.len;
-    _ = card.sync(1, status, "helper");
+    _ = try card.syncFromWait(alloc, 1, status, "helper");
 
     var question = question_prompt.QuestionPrompt{};
     defer question.deinit(alloc);
@@ -1850,9 +1737,9 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
         hides: ?[]const u8,
     }{
         .{ .picker = team_picker, .cover = .none, .shows = team_hint, .hides = model_line },
-        // The card covers the picker and takes its keys, so the hint row
-        // says the model, as under the card alone.
-        .{ .picker = team_picker, .cover = .wait_card, .shows = model_line, .hides = team_hint },
+        // The card covers the picker and takes its keys, so the hint row is
+        // the card's question hint, named for the subagent that waits.
+        .{ .picker = team_picker, .cover = .wait_card, .shows = card_hint_five, .hides = team_hint },
         .{ .picker = team_picker, .cover = .question, .shows = "enter answer", .hides = team_hint },
         .{ .picker = team_picker, .cover = .approval, .shows = "esc", .hides = team_hint },
         .{ .picker = team_picker, .cover = .fork_question, .shows = "enter yes", .hides = team_hint },
@@ -1864,7 +1751,7 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
         // running turn too, but not under a prompt.
         .{ .picker = key_field, .cover = .none, .shows = key_hint, .hides = null },
         .{ .picker = key_field, .cover = .turn, .shows = key_hint, .hides = null },
-        .{ .picker = key_field, .cover = .wait_card, .shows = model_line, .hides = key_hint },
+        .{ .picker = key_field, .cover = .wait_card, .shows = card_hint_five, .hides = key_hint },
     };
     for (cases) |case| {
         errdefer std.debug.print("stage={t} cover={t}\n", .{ case.picker.stage, case.cover });
@@ -1872,7 +1759,7 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
         ctx.auth_picker = case.picker;
         switch (case.cover) {
             .none, .approval => {},
-            .wait_card => ctx.wait_card = &card,
+            .wait_card => ctx.question = card.projection(),
             .question => ctx.question = question.projection(),
             .fork_question => ctx.fork_menu = .{ .points = &points, .question = 1 },
             .turn => ctx.stream.active = true,
@@ -1888,6 +1775,10 @@ test "the hint row names the sign-in picker's keys only while the footer draws t
         errdefer std.debug.print("hint row: {s}\n", .{row.items});
         try std.testing.expect(std.mem.find(u8, row.items, case.shows) != null);
         if (case.hides) |hidden| try std.testing.expect(std.mem.find(u8, row.items, hidden) == null);
+        if (case.cover == .wait_card) {
+            try std.testing.expect(std.mem.find(u8, row.items, model_line) == null);
+            try std.testing.expect(std.mem.endsWith(u8, row.items, "helper asks"));
+        }
     }
 }
 
@@ -1925,7 +1816,6 @@ test "the key field, and its row while the key saves, shows in the composer colu
     const auth_runtime = @import("../../core/auth/auth_runtime.zig");
     const provider_picker_catalog = @import("../../core/auth/provider_picker_catalog.zig");
     const question_prompt = @import("../../core/agent/question_prompt.zig");
-    const wait_card = @import("../../core/agent/wait_card.zig");
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
     defer input.deinit(alloc);
@@ -1956,13 +1846,15 @@ test "the key field, and its row while the key saves, shows in the composer colu
     const field_row = "\u{2022}\u{2022}\u{2022}";
     const key_hint = "enter saves";
     const model_line = "gpt-5.1";
+    const card_hint_four = "1–4 choose now    ↑↓ options    enter answer    esc cancel";
 
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: @import("../../core/agent/question_prompt.zig").QuestionPrompt = .{};
+    defer card.deinit(alloc);
     var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .quota };
     const reason = "Out of credits";
     @memcpy(status.text.bytes[0..reason.len], reason);
     status.text.len = reason.len;
-    _ = card.sync(1, status, "payer");
+    _ = try card.syncFromWait(alloc, 1, status, "payer");
 
     var question = question_prompt.QuestionPrompt{};
     defer question.deinit(alloc);
@@ -1989,7 +1881,7 @@ test "the key field, and its row while the key saves, shows in the composer colu
         .{ .column = .key_field, .cover = .none, .shows = &.{ field_row, key_hint }, .hides = &.{model_line} },
         .{ .column = .key_field, .cover = .turn, .shows = &.{ field_row, key_hint }, .hides = &.{model_line} },
         // A prompt over the field takes its keys, so neither shows.
-        .{ .column = .key_field, .cover = .wait_card, .shows = &.{model_line}, .hides = &.{ field_row, key_hint } },
+        .{ .column = .key_field, .cover = .wait_card, .shows = &.{card_hint_four}, .hides = &.{ field_row, key_hint, model_line } },
         .{ .column = .key_field, .cover = .question, .shows = &.{"enter answer"}, .hides = &.{ field_row, key_hint } },
         .{ .column = .key_field, .cover = .approval, .shows = &.{"esc"}, .hides = &.{ field_row, key_hint } },
         // The column stays in the composer while its key saves, so its row
@@ -2027,7 +1919,7 @@ test "the key field, and its row while the key saves, shows in the composer colu
         switch (case.cover) {
             .none, .approval => {},
             .turn => ctx.stream.active = true,
-            .wait_card => ctx.wait_card = &card,
+            .wait_card => ctx.question = card.projection(),
             .question => ctx.question = question.projection(),
         }
         const shown_approval = if (case.cover == .approval) approval.projection() else no_approval.projection();
@@ -2350,16 +2242,16 @@ test "surface footer keeps the Vercel team query and cursor in bounds at 1 to 4 
 }
 
 test "surface footer renders menus and viewers at 1 to 4 rows with cursor in bounds" {
-    const wait_card = @import("../../core/agent/wait_card.zig");
     const alloc = std.testing.allocator;
     var input = InputRuntime{};
     defer input.deinit(alloc);
-    var card: wait_card.WaitCardPrompt = .{};
+    var card: @import("../../core/agent/question_prompt.zig").QuestionPrompt = .{};
+    defer card.deinit(alloc);
     var status: types.RouteRecoveryStatus = .{ .kind = .need_user, .need = .quota };
     const reason = "Out of credits";
     @memcpy(status.text.bytes[0..reason.len], reason);
     status.text.len = reason.len;
-    _ = card.sync(1, status, "payer");
+    _ = try card.syncFromWait(alloc, 1, status, "payer");
 
     const Surface = enum { composer, slash, help, settings, statusline, wait_card, full_transcript };
     for ([_]u16{ 1, 2, 3, 4 }) |rows| {
@@ -2373,7 +2265,7 @@ test "surface footer renders menus and viewers at 1 to 4 rows with cursor in bou
                 .help => ctx.help_menu.active = true,
                 .settings => ctx.settings_menu.active = true,
                 .statusline => ctx.statusline_menu.active = true,
-                .wait_card => ctx.wait_card = &card,
+                .wait_card => ctx.question = card.projection(),
                 .full_transcript => ctx.transcript_depth = .full,
             }
             var force_redraw = false;
@@ -2549,7 +2441,7 @@ test "measured footer preparation skips stale off-screen invalidation and stays 
     const plan = solved.toPaintPlan(.{
         .footer_rows = footer_rows,
         .viewport = currentSurfaceFooterTranscriptState(&shell).selection,
-        .activity = .none,
+        .activity = null,
         .cursor_target = .{ .row = footer_rows.input_base, .col = 1, .visible = true },
     });
     try plan.validate();
@@ -2615,7 +2507,7 @@ test "measured footer preparation propagates invalid zero geometry" {
     const plan = solved.toPaintPlan(.{
         .footer_rows = footer_rows,
         .viewport = currentSurfaceFooterTranscriptState(&shell).selection,
-        .activity = .none,
+        .activity = null,
         .cursor_target = .{ .row = footer_rows.input_base, .col = 1, .visible = true },
     });
 
@@ -2897,7 +2789,7 @@ test "command approval footer sizing paths use the complete command" {
 
 test "surface footer measurement rows do not reserve activity space" {
     const measurement = SurfaceFooterMeasurement{
-        .activity_projection = .{ .turn_thinking = .{ .label = "thinking" } },
+        .live_row = .{ .kind = .turn, .label = "thinking" },
         .input_extra = 1,
         .footer_extra = 1,
     };
@@ -3102,7 +2994,7 @@ fn surfaceTestRetargetPaintPlan(top: u16) PaintPlan {
             .line_count = 0,
         },
         .footer = rows,
-        .activity = .none,
+        .activity = null,
         .preserved_band = paint_plan.FrameBand.empty(.preserved_shell),
         .transcript_band = .{ .top = 1, .bottom = top - 1, .owner = .transcript },
         .activity_band = paint_plan.FrameBand.empty(.activity),
@@ -3226,7 +3118,7 @@ test "surface footer measurement matches footer layout when an active inline pic
     const plan = solved.toPaintPlan(.{
         .footer_rows = footer_rows,
         .viewport = currentSurfaceFooterTranscriptState(&shell).selection,
-        .activity = .none,
+        .activity = null,
         .cursor_target = .{ .row = footer_rows.input_base, .col = 1, .visible = true },
     });
     try plan.validate();

@@ -74,8 +74,8 @@ pub fn makePersistedToolResult(
             ) catch |err| blk: {
                 debug_trace.logf(
                     "session",
-                    "committed file resume presentation unavailable call_id={s} err={s}",
-                    .{ tool_call_id_src, @errorName(err) },
+                    "committed file resume presentation unavailable call_id={s} err={t}",
+                    .{ tool_call_id_src, err },
                 );
                 break :blk null;
             };
@@ -1105,7 +1105,7 @@ test "display masking hides a URL whose host holds a key that a dot starts, and 
         const shown = try maskTextForDisplay(alloc, text);
         defer alloc.free(shown);
         // A URL runs to whitespace, so its `:` goes with it.
-        try std.testing.expectEqualStrings("Opening Fixture to [redacted URL] done", shown);
+        try std.testing.expectEqualStrings("Opening Fixture to [redacted] done", shown);
     }
     // A URL in another URL's path, or the authority after a `//` in its
     // path, hides by the same rule.

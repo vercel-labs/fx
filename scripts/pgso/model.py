@@ -11,6 +11,7 @@ import stat
 import uuid
 from collections.abc import Iterator
 
+from scripts.split_opt.ir_helpers import PgsoError
 from scripts.zig_imports import display
 
 
@@ -40,10 +41,6 @@ MIB = 1_048_576
 # A candidate under its ceiling but with less room than this left is not
 # adopted (size_gate, preferred_headroom_met).
 PREFERRED_HEADROOM_MIB = 0.250
-
-
-class PgsoError(RuntimeError):
-    pass
 
 
 def copy_notes(source: BaseException, target: BaseException) -> BaseException:

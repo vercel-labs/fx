@@ -84,6 +84,7 @@
         "src/core/runner/vercel/bring_back.zig",
         "src/core/runner/vercel/credentials.zig",
         "src/core/runner/vercel/stream.zig",
+        "src/core/session/cancel_marker.zig",
         "src/core/session/command_replay_store.zig",
         "src/core/session/session_layout.zig",
         "src/core/session_manager/log.zig",
@@ -156,6 +157,7 @@
         "scripts/pgso/",
         "scripts/sign-and-notarize-macos.sh",
         "scripts/smoke-binary.sh",
+        "scripts/split_opt/",
         "scripts/tests/__init__.py",
         "scripts/tests/test_binary_size.py",
         "scripts/tests/test_macos_signing.py",
@@ -189,6 +191,7 @@
         "tests/e2e/tui-auth-source-selection.test.ts",
         "tests/e2e/tui-cache-warming-stop.test.ts",
         "tests/e2e/tui-command-permissions.test.ts",
+        "tests/e2e/tui-deferred-shell-run.test.ts",
         "tests/e2e/tui-full-transcript-brutal.test.ts",
         "tests/e2e/tui-host-instances.test.ts",
         "tests/e2e/tui-interrupt-recovery.test.ts",
@@ -197,6 +200,7 @@
         "tests/e2e/tui-resume-history-fill.test.ts",
         "tests/e2e/tui-resume.test.ts",
         "tests/e2e/tui-slash-extra.test.ts",
+        "tests/e2e/tui-startup.test.ts",
         "tests/e2e/tui-terminal-tool.test.ts",
         "tests/e2e/tui-tool-story.test.ts",
         "tests/e2e/tui-wait-wakeups.test.ts",
@@ -293,7 +297,6 @@
         "src/acp/mcp_servers.zig",
         "src/acp/prompt.zig",
         "src/builtins/context.zig",
-        "src/builtins/gateway/typesafe_permission_reviewer.zig",
         "src/core/agent/assistant_presentation.zig",
         "src/core/agent/execution_memory.zig",
         "src/core/agent/presentation/inline_render.zig",
@@ -433,7 +436,6 @@
         "src/core/tool_repair/tool_repair.zig",
         "src/core/tooling/command_output_content.zig",
         "src/core/tooling/command_policy.zig",
-        "src/core/tooling/edit_range.zig",
         "src/core/tooling/file_mutation.zig",
         "src/core/tooling/tool_mcp_registry.zig",
         "src/core/tooling/tool_presentation.zig",
@@ -514,6 +516,7 @@
         "scripts/pgso/",
         "scripts/release_dry_run.py",
         "scripts/smoke-binary.sh",
+        "scripts/split_opt/",
         "scripts/zig_imports.py",
         "scripts/zig_verbose.py"
       ],
@@ -524,6 +527,27 @@
         "pgso-stale-linux-arm64"
       ],
       "why": "Linux arm64 stale-profile PGSO candidate check when PGSO pipeline files change."
+    },
+    "split-opt-ir": {
+      "covers": [
+        "src/core/shared/pgso_inflate.zig"
+      ],
+      "own": [
+        ".github/actions/setup-llvm/",
+        "scripts/__init__.py",
+        "scripts/split_opt/",
+        "scripts/split_opt_artifact_baseline.json",
+        "scripts/split_opt_build.py",
+        "scripts/split_opt_hot_prefixes.txt",
+        "scripts/split_opt_rodata_exclude_prefixes.txt",
+        "scripts/split_opt_std_neutral.txt",
+        "scripts/zig_imports.py",
+        "scripts/zig_verbose.py"
+      ],
+      "jobs": [
+        "split-opt-ir-tests"
+      ],
+      "why": "LLVM 22 split-opt IR and outliner-suffix pass tests (and native Zig-compiled inflate/helper checks) when split-opt files or pgso_inflate.zig change."
     },
     "fuzz:acp_command_output_utf8": {
       "covers": [
@@ -707,6 +731,19 @@
       },
       "why": "Fuzz target cert_chain_check covering src/core/shared/cert_chain_check.zig."
     },
+    "fuzz:cert_name_constraints": {
+      "covers": [
+        "src/core/shared/cert_chain_check.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/cert_name_constraints/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "cert_name_constraints"
+      },
+      "why": "Fuzz target cert_name_constraints covering src/core/shared/cert_chain_check.zig."
+    },
     "fuzz:cert_der_check": {
       "covers": [
         "src/core/shared/cert_der_check.zig"
@@ -745,19 +782,6 @@
         "zig-test": "checkpoint_provider_block"
       },
       "why": "Fuzz target checkpoint_provider_block covering src/core/compactor/compactor.zig."
-    },
-    "fuzz:checksum_hex": {
-      "covers": [
-        "src/core/upgrade/upgrade_helpers.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/checksum_hex/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "checksum_hex"
-      },
-      "why": "Fuzz target checksum_hex covering src/core/upgrade/upgrade_helpers.zig."
     },
     "fuzz:cli_config_authority": {
       "covers": [
@@ -1149,19 +1173,6 @@
         "zig-test": "edit_failure_hints"
       },
       "why": "Fuzz target edit_failure_hints covering src/core/tooling/file_mutation.zig."
-    },
-    "fuzz:edit_range": {
-      "covers": [
-        "src/core/tooling/edit_range.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/edit_range/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "edit_range"
-      },
-      "why": "Fuzz target edit_range covering src/core/tooling/edit_range.zig."
     },
     "fuzz:effort_update_refusal": {
       "covers": [
@@ -1774,19 +1785,6 @@
         "zig-test": "intercom_contact"
       },
       "why": "Fuzz target intercom_contact covering src/core/intercom/contact.zig."
-    },
-    "fuzz:jev_decision": {
-      "covers": [
-        "src/builtins/gateway/typesafe_permission_reviewer.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/jev_decision/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "jev_decision"
-      },
-      "why": "Fuzz target jev_decision covering src/builtins/gateway/typesafe_permission_reviewer.zig."
     },
     "fuzz:journal_crash_count": {
       "covers": [

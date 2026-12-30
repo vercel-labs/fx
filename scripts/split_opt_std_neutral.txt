@@ -1,0 +1,9 @@
+# Shared std helper prefixes left unmarked (neither minsize/optsize/cold nor
+# nooutline/alwaysinline) so LLVM's inliner naturally inlines them into -O3 hot
+# callers while leaving them out-of-line for cold size-optimized callers.
+mem.
+Io.
+array_list.
+array_hash_map.
+hash_map.
+ascii.

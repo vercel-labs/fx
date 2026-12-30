@@ -44,7 +44,7 @@ pub fn Runtime(comptime App: type) type {
             app.terminal.requestClipboardImage() catch |err| {
                 reader.cancel();
                 app.terminal_input_runtime.pending_clipboard_read = .none;
-                debug_trace.logf("clipboard", "clipboard request write failed err={s}", .{@errorName(err)});
+                debug_trace.logf("clipboard", "clipboard request write failed err={t}", .{err});
                 const line = try app.alloc.print("Failed to paste clipboard image: {s}", .{@errorName(err)});
                 defer app.alloc.free(line);
                 try status_note.showOn(app, .{ .topic = "images", .tone = .@"error", .body = line });
@@ -367,7 +367,7 @@ pub fn Runtime(comptime App: type) type {
             app.terminal.requestClipboardPasteRead(request_bytes) catch |err| {
                 reader.cancel();
                 app.terminal_input_runtime.pending_clipboard_read = .none;
-                debug_trace.logf("clipboard", "paste event read write failed err={s}", .{@errorName(err)});
+                debug_trace.logf("clipboard", "paste event read write failed err={t}", .{err});
                 const line = try app.alloc.print("Failed to read clipboard paste: {s}; paste again", .{@errorName(err)});
                 defer app.alloc.free(line);
                 try status_note.showOn(app, .{ .topic = "input", .tone = .@"error", .body = line });
@@ -411,7 +411,7 @@ pub fn Runtime(comptime App: type) type {
             var disable_failed = false;
             app.terminal.disablePasteEvents() catch |err| {
                 disable_failed = true;
-                debug_trace.logf("clipboard", "paste_events_disable_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("clipboard", "paste_events_disable_failed err={t}", .{err});
             };
             // One note, since a second would take the first one's place.
             try status_note.showOn(app, .{
@@ -430,7 +430,6 @@ const TestSessionRuntime = @import("app_session_runtime.zig");
 const TestAuthRuntime = @import("../auth/auth_runtime.zig");
 const TestCoreInputRuntime = @import("../input/runtime.zig");
 const TestQuestionPrompt = @import("../agent/question_prompt.zig");
-const TestWaitCard = @import("../agent/wait_card.zig");
 const TestShellRuntime = @import("../../ui/shell_runtime.zig");
 const TestTranscriptRuntime = @import("../../ui/transcript/runtime.zig");
 const TestTypes = @import("../shared/types.zig");
@@ -451,7 +450,6 @@ const ClipboardTestFakeApp = struct {
         pending_images: TestStd.ArrayList(TestTypes.ImageAttachment) = .empty,
         question_prompt: TestQuestionPrompt.QuestionPrompt = .{},
         approval_prompt: TestApprovalPrompt.ApprovalPrompt = .{},
-        wait_card_prompt: TestWaitCard.WaitCardPrompt = .{},
         session_persistence: TestSessionRuntime.Persistence = .{},
         stream: TestTypes.StreamState = .{},
     } = .{},
@@ -742,7 +740,8 @@ test "terminal clipboard paste event over a wait card never opens the sign-in co
     defer app.deinit();
     app.attachWriteSink();
     try enterTestSignIn(&app, true);
-    app.main_agent.wait_card_prompt.active = true;
+    app.main_agent.question_prompt.active = true;
+    app.main_agent.question_prompt.wait = .{ .asked = 1, .kind = .rejected, .model_missing = false };
 
     try deliverTestListing(&app, ":pw=c2VjcmV0MTIz", "text/plain");
     try Runtime(ClipboardTestFakeApp).collectFacts(&app);
@@ -751,7 +750,7 @@ test "terminal clipboard paste event over a wait card never opens the sign-in co
     // goes out and the code entry behind it stays closed.
     try TestStd.testing.expect(!app.auth.signInCodeEntryActive());
     try TestStd.testing.expectEqualStrings("", app.writtenBytes());
-    try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try TestStd.testing.expect(app.main_agent.question_prompt.isWait());
 }
 
 test "terminal clipboard paste event under a turn that hides the sign-in pastes into the composer and opens no code entry" {
@@ -990,7 +989,8 @@ test "terminal clipboard paste event into the key field answers no card that sho
     );
 
     // A card shows after fx asked for the text and before the text came.
-    app.main_agent.wait_card_prompt.active = true;
+    app.main_agent.question_prompt.active = true;
+    app.main_agent.question_prompt.wait = .{ .asked = 1, .kind = .rejected, .model_missing = false };
     deliverTestClipboardPacket(&app, "type=read:status=OK");
     try deliverTestDataChunk(&app, "dGV4dC9wbGFpbg==", "sk-1\r");
     deliverTestClipboardPacket(&app, "type=read:status=DONE");
@@ -998,7 +998,7 @@ test "terminal clipboard paste event into the key field answers no card that sho
 
     // The paste was the key field's from its start, so its text goes there
     // and its Enter submits nothing; the card is still waiting.
-    try TestStd.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try TestStd.testing.expect(app.main_agent.question_prompt.isWait());
     try TestStd.testing.expect(app.auth.apiKeyEntryActive());
     try TestStd.testing.expectEqualStrings("sk-1", app.auth.api_key_input.items);
     try TestStd.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);

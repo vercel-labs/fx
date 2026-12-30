@@ -16,6 +16,7 @@ import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
   FX_BIN,
+  makeSkillFixtureRoot,
   runFx,
 } from "../evals/eval-helpers";
 import { rootSessionIds, savedText, storeRoot, unlessGone } from "./saved-sessions";
@@ -321,227 +322,6 @@ describe("failed edit hints", () => {
       }));
       expect(toolResults).toContain("old_string not found in file. Re-read the file");
       expect(toolResults).not.toContain(SECRET);
-    },
-    TIMEOUT,
-  );
-});
-
-describe("verified line range edits", () => {
-  function lastToolResultText(requestBody: string): string {
-    const prompt = JSON.parse(requestBody).prompt as Array<{
-      role: string;
-      content?: unknown;
-    }>;
-    const toolMessages = prompt.filter((message) => message.role === "tool");
-    const latest = toolMessages[toolMessages.length - 1];
-    return JSON.stringify(latest ?? {});
-  }
-
-  function extractEditRange(toolResultJson: string): string {
-    const match = toolResultJson.match(/<edit_range>(v1:\d+:\d+:[0-9a-f]{64})<\/edit_range>/);
-    if (!match?.[1]) {
-      throw new Error(`expected <edit_range> token in tool result: ${toolResultJson}`);
-    }
-    return match[1];
-  }
-
-  test("edit_range alone cannot overwrite the wrong function after formatting", async () => {
-    const root = createIsolatedRoot("fx-range-guard-");
-    try {
-      const file = join(root.workspace, "queue.rs");
-      const before = "fn first() {\n    emit(42);\n}\nfn second() {\n    emit(42);\n}\n";
-      writeFileSync(file, before);
-      const { result, gateway } = await runWithFakeGateway(root,
-        ["ask", "--auto", "--json", "--no-save", "Change 42 to 43 only in second."],
-        [
-          fakeGatewayToolCall("read", "read_file", { path: "queue.rs", start_line: 2, line_count: 1, for_edit: true }),
-          (body) => fakeGatewayToolCall("blind", "edit_file", {
-            path: "queue.rs",
-            edit_range: extractEditRange(lastToolResultText(body)),
-            new_string: "    emit(43);",
-          }),
-          fakeGatewayFinalText("done"),
-        ],
-      );
-      expect(readFileSync(file, "utf8")).toBe(before);
-      expect(withoutCallDetails(parseFxJson(result).tool_calls)).toEqual([
-        { name: "read_file", status: "success" },
-        { name: "edit_file", status: "error" },
-      ]);
-      expect(lastToolResultText(gateway.requests[2]!.body)).toContain("old_string");
-    } finally {
-      rmSync(root.root, { recursive: true, force: true });
-    }
-  }, TIMEOUT);
-
-  test(
-    "edit_file restricts a unique replacement to a verified line range",
-    async () => {
-      const root = createIsolatedRoot("fx-edit-range-");
-      try {
-        const target = join(root.workspace, "target.rs");
-        const secretTarget = join(root.external, "secret.txt");
-        const deniedTarget = join(root.external, "denied.rs");
-        const SECRET = "FX_E2E_RANGE_SECRET_VALUE";
-        const initialRust = [
-          "fn first() {",
-          "    emit(",
-          "        alpha,",
-          "        beta,",
-          "    );",
-          "}",
-          "fn second() {",
-          "    emit(",
-          "        alpha,",
-          "        beta,",
-          "    );",
-          "}",
-          "",
-        ].join("\n");
-        const expectedAfterRangeEdit = [
-          "fn first() {",
-          "    emit(",
-          "        alpha,",
-          "        beta,",
-          "    );",
-          "}",
-          "fn second() {",
-          "    emit(",
-          "        alpha,",
-          "        gamma,",
-          "    );",
-          "}",
-          "",
-        ].join("\n");
-        const deniedContent = "fn keep() {\n    stay();\n}\n";
-        writeFileSync(target, initialRust);
-        writeFileSync(secretTarget, `token = ${SECRET}\n`);
-        writeFileSync(deniedTarget, deniedContent);
-        writeFileSync(
-          join(root.home, ".fx", "settings.json"),
-          JSON.stringify({
-            permission: {
-              read: { [secretTarget]: "deny" },
-              edit: {
-                [`${root.workspace}/**`]: "allow",
-                [root.external]: "allow",
-                [secretTarget]: "allow",
-                [deniedTarget]: "deny",
-              },
-            },
-          }),
-        );
-
-        let targetRange = "";
-        let deniedRange = "";
-        let staleResultText = "";
-        let blindResultText = "";
-        let wrongPathResultText = "";
-        let deniedResultText = "";
-
-        const { result } = await runWithFakeGateway(
-          root,
-          [
-            "ask",
-            "--json",
-            "--no-save",
-            "--auto",
-            "Update only the second wrapped emit call in target.rs using a verified line range.",
-          ],
-          [
-            fakeGatewayToolCall("range_read_target", "read_file", {
-              path: "target.rs",
-              start_line: 7,
-              line_count: 6,
-              for_edit: true,
-            }),
-            (body) => {
-              targetRange = extractEditRange(lastToolResultText(body));
-              expect(targetRange).toMatch(/^v1:7:6:[0-9a-f]{64}$/);
-              return fakeGatewayToolCall("range_edit_target", "edit_file", {
-                path: "target.rs",
-                edit_range: targetRange,
-                old_string: "fn second() {\n    emit(\n        alpha,\n        beta,",
-                new_string: "fn second() {\n    emit(\n        alpha,\n        gamma,",
-              });
-            },
-            () => {
-              expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
-              return fakeGatewayToolCall("range_edit_stale", "edit_file", {
-                path: "target.rs",
-                edit_range: targetRange,
-                old_string: "gamma",
-                new_string: "    stale();",
-              });
-            },
-            (body) => {
-              staleResultText = lastToolResultText(body);
-              expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
-              return fakeGatewayToolCall("range_edit_blind", "edit_file", {
-                path: "target.rs",
-                edit_range: targetRange,
-                new_string: "delta",
-              });
-            },
-            (body) => {
-              blindResultText = lastToolResultText(body);
-              expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
-              return fakeGatewayToolCall("range_edit_wrong_secret", "edit_file", {
-                path: secretTarget,
-                edit_range: targetRange,
-                old_string: "token",
-                new_string: "token = overwritten",
-              });
-            },
-            (body) => {
-              wrongPathResultText = lastToolResultText(body);
-              expect(readFileSync(secretTarget, "utf8")).toBe(`token = ${SECRET}\n`);
-              return fakeGatewayToolCall("range_read_denied", "read_file", {
-                path: deniedTarget,
-                start_line: 1,
-                line_count: 3,
-                for_edit: true,
-              });
-            },
-            (body) => {
-              deniedRange = extractEditRange(lastToolResultText(body));
-              expect(deniedRange).toMatch(/^v1:1:3:[0-9a-f]{64}$/);
-              return fakeGatewayToolCall("range_edit_denied", "edit_file", {
-                path: deniedTarget,
-                edit_range: deniedRange,
-                old_string: "fn keep()",
-                new_string: "fn changed()",
-              });
-            },
-            (body) => {
-              deniedResultText = lastToolResultText(body);
-              return fakeGatewayFinalText("verified line range test complete");
-            },
-          ],
-        );
-
-        const output = parseFxJson(result);
-        expect(withoutCallDetails(output.tool_calls)).toEqual([
-          { name: "read_file", status: "success" },
-          { name: "edit_file", status: "success" },
-          { name: "edit_file", status: "error" },
-          { name: "edit_file", status: "error" },
-          { name: "edit_file", status: "error" },
-          { name: "read_file", status: "success" },
-          { name: "edit_file", status: "error" },
-        ]);
-        expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
-        expect(readFileSync(secretTarget, "utf8")).toBe(`token = ${SECRET}\n`);
-        expect(readFileSync(deniedTarget, "utf8")).toBe(deniedContent);
-        expect(staleResultText).toContain("edit_range does not match");
-        expect(blindResultText).toContain("old_string");
-        expect(blindResultText).toContain("requires string field");
-        expect(wrongPathResultText).toContain("edit_range does not match");
-        expect(wrongPathResultText).not.toContain(SECRET);
-        expect(deniedResultText).toContain("denied");
-      } finally {
-        rmSync(root.root, { recursive: true, force: true });
-      }
     },
     TIMEOUT,
   );
@@ -2800,4 +2580,130 @@ describe("denied-read file mutation disclosure", () => {
     },
     TIMEOUT,
   );
+});
+
+describe("scoped rules skip node_modules and external temp roots", () => {
+  type Base = "ws" | "home" | "tmpdir" | "ext";
+  type Spec = { base: Base; rel: string; git?: true; skip?: string; link?: string; parent?: string };
+  const SPECS: Record<string, Spec> = {
+    nm: { base: "ws", rel: "node_modules/pkg", skip: "node_modules" },
+    nested_nm: { base: "ws", rel: "packages/app/node_modules/dep", skip: "node_modules", parent: "packages/app" },
+    lookalike: { base: "ws", rel: "my_node_modules" },
+    tmp_sub: { base: "ws", rel: "tmp/wt-1" },
+    build_sub: { base: "ws", rel: "build" },
+    ok: { base: "ws", rel: "ok" },
+    ext_tmp: { base: "ext", rel: "repo", git: true, skip: "temp_root" },
+    ext_tmpdir: { base: "tmpdir", rel: "repo", git: true, skip: "temp_root" },
+    ext_home: { base: "home", rel: "code/front", git: true },
+    link_nm: { base: "ws", rel: "node_modules/linked", skip: "node_modules", link: "link-nm" },
+    link_tmp: { base: "ext", rel: "linked_repo", git: true, skip: "temp_root", link: "link-tmp" },
+  };
+  function writeFixture(dir: string, rule: string, body: string, git = false): void {
+    mkdirSync(git ? join(dir, ".git") : dir, { recursive: true });
+    writeFileSync(join(dir, "AGENTS.md"), `${rule}\n`);
+    writeFileSync(join(dir, "a.txt"), `${body}\n`);
+    if (git) writeFileSync(join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
+  }
+  function collectStrings(value: unknown): string {
+    if (typeof value === "string") return value;
+    return value && typeof value === "object" ? Object.values(value).map(collectStrings).join("\n") : "";
+  }
+  async function runSkipCase(wsInTmp: boolean, items: ReadonlyArray<readonly [string, boolean]>, label: string) {
+    const dirsToRemove: string[] = [];
+    try {
+      const root = makeSkillFixtureRoot("0-", wsInTmp ? "/tmp" : "/var/tmp");
+      dirsToRemove.push(root);
+      const ext = realpathSync(mkdtempSync(join("/tmp", "fx-scope-skip-")));
+      dirsToRemove.push(ext);
+      const tracePath = join(root, "trace.log");
+      for (const rel of ["home/.fx", "ws", "home/td"]) mkdirSync(join(root, rel), { recursive: true });
+      const real = (rel: string) => realpathSync(join(root, rel));
+      const bases = { ws: real("ws"), home: real("home"), tmpdir: real("home/td"), ext };
+      const responses: FakeGatewayResponse[] = [];
+      const expected = items.map(([kind, isWrite], index) => {
+        const spec = SPECS[kind]!;
+        const targetDir = join(bases[spec.base], spec.rel);
+        const ruleTok = `SK_${kind}_${index}_X`;
+        const bodyTok = `SB_${kind}_${index}_X`;
+        writeFixture(targetDir, ruleTok, bodyTok, spec.git);
+        const parentTok = spec.parent ? `SP_${index}_X` : undefined;
+        if (spec.parent && parentTok) writeFixture(join(bases.ws, spec.parent), parentTok, "parent");
+        const callDir = spec.link ? join(bases.ws, spec.link) : targetDir;
+        if (spec.link) symlinkSync(targetDir, callDir);
+        const required = parentTok ? [parentTok] : spec.skip ? [] : [ruleTok];
+        const deferred = isWrite && required.length > 0;
+        const callPath = join(callDir, isWrite ? "w.txt" : "a.txt");
+        if (!isWrite) required.push(bodyTok);
+        const args = isWrite ? { path: callPath, content: "x\n" } : { path: callPath };
+        responses.push(fakeGatewayToolCall(`c${index}`, isWrite ? "write_file" : "read_file", args));
+        const outFile = isWrite ? join(targetDir, "w.txt") : undefined;
+        const forbidden = spec.skip ? [ruleTok] : [];
+        const canonDir = realpathSync(targetDir);
+        return { callId: `c${index}`, required, forbidden, deferred, outFile, skip: spec.skip, canonDir };
+      });
+      responses.push(fakeGatewayFinalText("done"));
+      const { gateway, result } = await runWithFakeGateway(
+        { root, home: bases.home, workspace: bases.ws, external: "" },
+        ["ask", "--full-access", "--json", "--no-save", "run"], responses,
+        { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context,permission,tool", TMPDIR: bases.tmpdir, LC_ALL: "C" },
+      );
+      parseFxJson(result);
+      const promptText = gateway.requests.map((req) => collectStrings(JSON.parse(req.body))).join("\n");
+      const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      const traceLines = trace.split("\n");
+      const hasLine = (pre: string, suf: string) => traceLines.some((line) => line.includes(pre) && line.endsWith(suf));
+      const check = (cond: boolean, msg: string) => {
+        if (cond) return;
+        const excerpt = traceLines.filter((line) => /scoped_rules|context_deferred|read policy/.test(line)).join("\n");
+        throw new Error(`${label}: ${msg}\n${excerpt}`);
+      };
+      for (const item of expected) {
+        for (const tok of item.forbidden) check(!promptText.includes(tok), `${item.callId} leaked ${tok}`);
+        for (const tok of item.required) check(promptText.includes(tok), `${item.callId} missing ${tok}`);
+        if (item.outFile) {
+          check(existsSync(item.outFile) === !item.deferred, `${item.callId} write defer=${item.deferred}`);
+          if (!item.deferred) check(readFileSync(item.outFile, "utf8") === "x\n", `${item.callId} write content`);
+        }
+      }
+      check(!trace.includes("read policy refuses"), "unexpected read policy refusal");
+      for (const item of expected) {
+        const suffix = `path=${item.canonDir}`;
+        check(hasLine("event=scoped_rules_collect v=1", suffix), `${item.callId} missing collect ${item.canonDir}`);
+        const deferNeedle = `call_id=${item.callId} name=write_file result_kind=context_deferred`;
+        check(trace.includes(deferNeedle) === item.deferred, `${item.callId} defer trace mismatch`);
+        const skipSuf = `phase=target_walk reason=${item.skip} ${suffix}`;
+        if (item.skip) check(hasLine("event=scoped_rules_skip v=1 ", skipSuf), `${item.callId} missing ${skipSuf}`);
+        else check(!hasLine("event=scoped_rules_skip", suffix), `${item.callId} unexpected skip ${item.canonDir}`);
+      }
+    } finally {
+      for (const dir of dirsToRemove) rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("scoped rules skip node_modules and external temp roots", async () => {
+    for (const [name, wsInTmp, items] of [
+      ["nested", false, [["nested_nm", false], ["ok", false]]],
+      ["write", false, [["nm", true], ["ok", false]]],
+      ["keep", false, [["build_sub", false], ["tmp_sub", false], ["lookalike", false], ["ok", false]]],
+      ["ext", false, [["ext_tmp", false], ["ext_tmpdir", false], ["ext_home", false], ["ok", false]]],
+      ["links", false, [["link_nm", false], ["link_tmp", false], ["ok", false]]],
+      ["scratch", true, [["ext_home", false], ["ext_tmp", false], ["nm", false], ["ok", false]]],
+    ] as const) await runSkipCase(wsInTmp, items, name);
+  }, TIMEOUT);
+
+  test("seeded outside fuzz verifies scoped-rule skip invariants", async () => {
+    let state = 0x9e3779b9;
+    const next = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      const mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+      return ((mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed) >>> 0;
+    };
+    for (let trial = 0; trial < 12; trial += 1) {
+      const wsInTmp = (next() & 1) === 1;
+      const pool = Object.keys(SPECS).filter((kind) => kind !== "ok");
+      const pick = (): readonly [string, boolean] => [pool.splice(next() % pool.length, 1)[0]!, (next() & 1) === 1];
+      const items = [pick(), pick(), pick(), ["ok", false] as const];
+      await runSkipCase(wsInTmp, items, `seed=0x9e3779b9 steps=${JSON.stringify({ trial, wsInTmp, items })}`);
+    }
+  }, TIMEOUT);
 });

@@ -111,6 +111,15 @@ pub const OwedBytes = struct {
     /// owed, and while one is owed that fx could not follow.
     held: ?terminal_diff.HeldScreen = null,
 
+    pub fn initInto(self: *OwedBytes) void {
+        const info = @typeInfo(OwedBytes).@"struct";
+        inline for (info.field_names, info.field_types, info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "buf") or
+                std.mem.eql(u8, field_name, "segments")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+    }
+
     pub fn deinit(self: *OwedBytes) void {
         const remaining = self.framePending().len;
         if (remaining > 0) {
@@ -219,7 +228,7 @@ pub const OwedBytes = struct {
         const held = if (self.held) |*value| value else return;
         var stats: vt_emulator.FeedStats = .{};
         held.grid.feedWithStats(sent, &stats) catch |err| {
-            debug_trace.logf("terminal", "held screen dropped err={s}: fx cannot follow what the terminal holds", .{@errorName(err)});
+            debug_trace.logf("terminal", "held screen dropped err={t}: fx cannot follow what the terminal holds", .{err});
             return self.dropHeld();
         };
         held.rest_scrolls -|= stats.scroll_rows;
@@ -508,8 +517,8 @@ pub fn drainOwedBytes(shell: anytype, metrics: *Metrics) !void {
             }
             if (partial.err != error.WouldBlock) debug_trace.logf(
                 "terminal",
-                "owed bytes drain failed owed={d} err={s}",
-                .{ shell.terminal_owed.totalOwed(), @errorName(partial.err) },
+                "owed bytes drain failed owed={d} err={t}",
+                .{ shell.terminal_owed.totalOwed(), partial.err },
             );
         },
     }
@@ -679,7 +688,7 @@ pub fn waitForRoom(output: std.posix.fd_t, wake: std.posix.fd_t) Room {
             .{ .fd = wake, .events = std.posix.POLL.IN, .revents = 0 },
         };
         const outcome = poll_once.pollOnce(&fds, std.math.maxInt(i32)) catch |err| {
-            debug_trace.logf("terminal", "wait for room failed err={s}", .{@errorName(err)});
+            debug_trace.logf("terminal", "wait for room failed err={t}", .{err});
             return .hung_up;
         };
         if (outcome != .ready) continue;
@@ -990,7 +999,7 @@ fn busyTestPlan() paint_plan.PaintPlan {
         .layout = .{ .rows = 4, .cols = 8, .content_bottom = 2, .divider_top_row = 3, .input_row = 3 },
         .viewport = .{ .top_row = 2, .bottom_row = 2, .start_line = 0, .partial_skip_rows = 0, .line_count = 1, .last_visible_row = 2 },
         .footer = .{ .top = 3, .top_divider = 3, .banner = 3, .banner_active = false, .input_base = 3, .picker_divider = 3, .picker_start = 4, .bottom_divider = 3, .hint = 4, .total_rows = 2 },
-        .activity = .none,
+        .activity = null,
         .preserved_band = .{ .top = 1, .bottom = 1, .owner = .preserved_shell },
         .transcript_band = .{ .top = 2, .bottom = 2, .owner = .transcript },
         .activity_band = paint_plan.FrameBand.empty(.activity),

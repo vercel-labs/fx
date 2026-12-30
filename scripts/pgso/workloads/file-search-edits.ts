@@ -98,16 +98,11 @@ await runWorkload("file-search-edits", async (ctx) => {
           path: targetRel,
           start_line: 1,
           line_count: 5,
-          for_edit: true,
         });
       }
       if (n === 4) {
-        const readOut = lastToolResult(body);
-        const match = /<edit_range>(v1:\d+:\d+:[0-9a-f]{64})<\/edit_range>/.exec(readOut);
-        assert(match?.[1], `expected <edit_range> token in read_file output: ${readOut}`);
-        return fakeGatewayToolCall("c_edit_range", "edit_file", {
+        return fakeGatewayToolCall("c_edit_needle", "edit_file", {
           path: targetRel,
-          edit_range: match[1],
           old_string: "export const NEEDLE_TOKEN = 41;",
           new_string: "export const NEEDLE_TOKEN = 42;",
         });
@@ -154,7 +149,7 @@ await runWorkload("file-search-edits", async (ctx) => {
   assert(!grepResult.includes("ignored_dir/secret.ts"), "grep_files must respect .gitignore");
 
   const updated = readFileSync(targetAbs, "utf8");
-  assertIncludes(updated, "export const NEEDLE_TOKEN = 42;", "verified edit_range edit");
+  assertIncludes(updated, "export const NEEDLE_TOKEN = 42;", "needle edit_file edit");
   assertIncludes(updated, "return x + 18;", "plain edit_file edit");
   assert(existsSync(createdAbs), "write_file must create summary.ts");
   assertEqual(

@@ -1374,12 +1374,21 @@ class NightlyNameTests(unittest.TestCase):
 
     def test_each_target_reads_the_aggregate_job_and_artifact_its_nightly_writes(self) -> None:
         self.assertEqual(set(self.PGSO_WORKFLOWS), set(stale.TARGETS))
-        nightly = (WORKFLOWS / stale.NIGHTLY_WORKFLOW).read_text(encoding="utf-8")
+        # Both release-dry-run.yml and release.yml now call _release-build.yml
+        # (split-opt); keep checking the legacy PGSO aggregate workflow names
+        # and artifact prefixes until stale.py is deleted with PGSO.
+        dry_run = (WORKFLOWS / stale.NIGHTLY_WORKFLOW).read_text(encoding="utf-8")
+        self.assertEqual("build", caller_job(dry_run, "_release-build.yml"))
+        release = (WORKFLOWS / "release.yml").read_text(encoding="utf-8")
+        self.assertEqual("build", caller_job(release, "_release-build.yml"))
+        legacy_callers = {"aarch64-linux": "build-linux-aarch64", "aarch64-macos": "build-macos-arm64"}
         for target, workflow in self.PGSO_WORKFLOWS.items():
             text = (WORKFLOWS / workflow).read_text(encoding="utf-8")
-            caller = caller_job(nightly, workflow)
-            self.assertIsNotNone(caller, f"{stale.NIGHTLY_WORKFLOW} does not call {workflow}")
-            self.assertEqual(f"{caller} / {job_name(text, 'aggregate')}", stale.TARGETS[target].aggregate_job, target)
+            self.assertEqual(
+                f"{legacy_callers[target]} / {job_name(text, 'aggregate')}",
+                stale.TARGETS[target].aggregate_job,
+                target,
+            )
             self.assertIn(f"name: {stale.TARGETS[target].artifact_prefix}${{{{ github.sha }}}}-attempt-", text, target)
 
     def test_the_job_readers_read_only_whole_job_lines(self) -> None:
@@ -2334,18 +2343,15 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
             self.assertIn('profile_stale', cand)
             self.assertIn(f"name: pgso-stale-profile-{slug}\n", ref)
 
-        # Finding 8: bisect find-profile steps in both release-draft and pgso-bisect.yml handle exit 75 under set +e.
-        for path in (
-            PGSO.parents[1] / ".github" / "release-draft" / "release.yml",
-            WORKFLOWS / "pgso-bisect.yml",
-        ):
-            bisect_text = path.read_text(encoding="utf-8")
-            marker = "- name: Find the newest qualified night's profile"
-            self.assertIn(marker, bisect_text, str(path))
-            step = bisect_text.split(marker, 1)[1].split("\n      - name:", 1)[0]
-            self.assertIn("set +e", step, str(path))
-            self.assertIn('-eq 75', step, str(path))
-            self.assertIn('printf \'%s\\n\' "$night"', step, str(path))
+        # Finding 8: bisect find-profile step in pgso-bisect.yml handles exit 75 under set +e.
+        bisect_path = WORKFLOWS / "pgso-bisect.yml"
+        bisect_text = bisect_path.read_text(encoding="utf-8")
+        marker = "- name: Find the newest qualified night's profile"
+        self.assertIn(marker, bisect_text, str(bisect_path))
+        step = bisect_text.split(marker, 1)[1].split("\n      - name:", 1)[0]
+        self.assertIn("set +e", step, str(bisect_path))
+        self.assertIn('-eq 75', step, str(bisect_path))
+        self.assertIn('printf \'%s\\n\' "$night"', step, str(bisect_path))
 
         # Finding 9: scripts/pgso/README.md documents exit 75, stale refresh, and the profile-too-old issue.
         readme = (PGSO / "README.md").read_text(encoding="utf-8")
@@ -2358,7 +2364,7 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
             self.assertNotIn("scripts.pgso.stale", rel_text)
             self.assertNotIn("pgso-stale-profile-", rel_text)
 
-    def test_nightly_report_and_recheck_and_bisect_shell_scripts(self) -> None:
+    def test_nightly_report_and_recheck_shell_scripts(self) -> None:
         import os
         import subprocess
 
@@ -2450,35 +2456,6 @@ class ProfileStaleRefreshDesignTests(unittest.TestCase):
                 self.assertEqual(expected_rc, res.returncode, (py_rc, payload, res.stdout, res.stderr))
                 if expected_out is not None:
                     self.assertIn(expected_out, gh_out.read_text(encoding="utf-8"))
-
-            # 3. Execute the release-draft bisect find-profile snippet on exit 75: prints $night and exits 75.
-            draft_text = (PGSO.parents[1] / ".github" / "release-draft" / "release.yml").read_text(encoding="utf-8")
-            bisect_step = draft_text.split("- name: Find the newest qualified night's profile\n", 1)[1].split("\n      - name:", 1)[0]
-            bisect_script = "\n".join(
-                line[10:] if line.startswith(" " * 10) else line
-                for line in bisect_step.split("run: |\n", 1)[1].splitlines()
-            ) + "\n"
-            (stub_bin / "python3").write_text(
-                '#!/bin/sh\nprintf \'{"status":"profile_stale","failing_nightly_url":"https://example/fail"}\\n\'\nexit 75\n',
-                encoding="utf-8",
-            )
-            (stub_bin / "python3").chmod(0o755)
-            gh_out = root / "bisect_out"
-            gh_out.write_text("", encoding="utf-8")
-            res = subprocess.run(
-                ["bash", "-euo", "pipefail", "-c", bisect_script],
-                env={
-                    "PATH": f"{stub_bin}:{os.environ.get('PATH', '')}",
-                    "GITHUB_REPOSITORY": "o/r",
-                    "TARGET": "aarch64-linux",
-                    "GITHUB_OUTPUT": str(gh_out),
-                },
-                capture_output=True,
-                text=True,
-            )
-            self.assertEqual(75, res.returncode)
-            self.assertIn('"status":"profile_stale"', res.stdout)
-            self.assertIn("No fresh PGSO stale profile is available", res.stdout)
 
     def test_stale_run_candidate_keeps_cold_pre_minsize_off_for_fx(self) -> None:
         class _Stop(Exception):
