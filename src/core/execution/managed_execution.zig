@@ -238,6 +238,7 @@ const TtyUpdate = struct {
     replay_output: ?[]const u8 = null,
     next_cursor: ?TtyCursor = null,
     output_incomplete: bool = false,
+    output_truncated: bool = false,
     error_name: ?[]const u8 = null,
     max_output_bytes: usize,
     published_running: bool,
@@ -769,6 +770,7 @@ const Entry = struct {
         };
         errdefer entry.output.deinit(runtime.alloc);
         try entry.appendBoundedOutput(input.output);
+        entry.output_truncated, entry.ever_output_truncated = .{ entry.output_truncated or input.output_truncated or input.output_incomplete, entry.ever_output_truncated or input.output_truncated or input.output_incomplete };
         if (entry.isTerminal()) entry.finalizeReplayLocked();
         return entry;
     }
@@ -2663,8 +2665,7 @@ fn applyTtyUpdateLocked(entry: *Entry, input: TtyUpdate) !void {
         }
     }
     try entry.appendBoundedOutput(input.output);
-    entry.output_truncated = entry.output_truncated or input.output_incomplete;
-    if (input.output_incomplete) entry.ever_output_truncated = true;
+    entry.output_truncated, entry.ever_output_truncated = .{ entry.output_truncated or input.output_truncated or input.output_incomplete, entry.ever_output_truncated or input.output_truncated or input.output_incomplete };
     entry.output_incomplete = entry.output_incomplete or input.output_incomplete;
     if (input.error_name) |error_name| {
         entry.error_name = try entry.arena.allocator().dupe(u8, error_name);
@@ -6329,4 +6330,117 @@ test "deferred_wait_pending preserves active_waiter and ceiling invariants on fu
             &.{ 0, 6, 1, 0, 7, 3 },
         }) ++ @import("fuzz_corpus").deferred_wait_pending.*),
     });
+}
+
+test "registerTty and updateTty propagate output_truncated and output_incomplete" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    // initTty with output_truncated=true sets both flags and preserves prior_output_truncated after commitDelivery.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-init-trunc",
+            .command = "less",
+            .state = .running,
+            .output = "page1\n",
+            .replay_output = "\x1b[?1049hpage1\n",
+            .output_truncated = true,
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        try std.testing.expect(p1.snapshot.output_truncated);
+        try std.testing.expect(p1.snapshot.prior_output_truncated);
+        try runtime.commitDelivery(p1.snapshot.execution_id, p1.reservation_id);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-init-trunc",
+            .command = "",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(!p2.snapshot.output_truncated);
+        try std.testing.expect(p2.snapshot.prior_output_truncated);
+        try std.testing.expect(p2.snapshot.output_file != null);
+        try runtime.commitDelivery(p2.snapshot.execution_id, p2.reservation_id);
+    }
+
+    // initTty with output_incomplete=true sets output_truncated and prior_output_truncated.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-init-incomp",
+            .command = "cat",
+            .state = .running,
+            .output = "gap\n",
+            .output_incomplete = true,
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        try std.testing.expect(p1.snapshot.output_truncated);
+        try std.testing.expect(p1.snapshot.output_incomplete);
+        try std.testing.expect(p1.snapshot.prior_output_truncated);
+        try runtime.commitDelivery(p1.snapshot.execution_id, p1.reservation_id);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-init-incomp",
+            .command = "",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "done\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(p2.snapshot.prior_output_truncated);
+        try std.testing.expect(p2.snapshot.output_file != null);
+        try runtime.commitDelivery(p2.snapshot.execution_id, p2.reservation_id);
+    }
+
+    // applyTtyUpdateLocked with output_truncated=true persists across commitDelivery to terminal snapshot.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-upd-trunc",
+            .command = "sh",
+            .state = .running,
+            .output = "hi\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        try std.testing.expect(!p1.snapshot.output_truncated);
+        try std.testing.expect(!p1.snapshot.prior_output_truncated);
+        try runtime.commitDelivery(p1.snapshot.execution_id, p1.reservation_id);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-upd-trunc",
+            .command = "",
+            .state = .running,
+            .output = "alt\n",
+            .output_truncated = true,
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(p2.snapshot.output_truncated);
+        try std.testing.expect(p2.snapshot.prior_output_truncated);
+        try runtime.commitDelivery(p2.snapshot.execution_id, p2.reservation_id);
+
+        var p3 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-upd-trunc",
+            .command = "",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "after\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p3.deinit(alloc);
+        try std.testing.expect(!p3.snapshot.output_truncated);
+        try std.testing.expect(p3.snapshot.prior_output_truncated);
+        try std.testing.expect(p3.snapshot.output_file != null);
+        try runtime.commitDelivery(p3.snapshot.execution_id, p3.reservation_id);
+    }
 }

@@ -1586,6 +1586,30 @@
       "requires_tmux": true
     },
     {
+      "name": "verify-tty-output-preserve",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tty-output-preserve.test.ts"
+      ],
+      "test_file": "tty-output-preserve.test.ts",
+      "requires_tmux": false
+    },
+    {
+      "name": "verify-tty-output-preserve-fuzz",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tty-output-preserve-fuzz.test.ts"
+      ],
+      "test_file": "tty-output-preserve-fuzz.test.ts",
+      "requires_tmux": false
+    },
+    {
       "name": "verify-tui-mail-yield-shell-wait",
       "argv": [
         "bun",
