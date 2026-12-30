@@ -100,7 +100,7 @@ pub fn holdConfigChange(app: anytype, agent: anytype, change: setting_change.Set
     const session_id = app_session_runtime.Runtime(@TypeOf(app.*)).activeSessionId(agent);
     const started = app.hook_gate.begin(lifecycle, .{ .setting = change }, @intFromPtr(agent), session_id) catch |err| {
         switch (err) {
-            error.HookGateBusy => app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "A hook check is still running. Press Esc twice to stop it."),
+            error.HookGateBusy => app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "A hook check is still running. Press esc twice to stop it."),
             else => {
                 debug_trace.logf("hooks", "refused the setting change: its hook check could not start: {t}", .{err});
                 app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "The setting change was refused: its hook check could not start.");
@@ -358,12 +358,15 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// A subagent's tools work under its run's admission, never main's
-        /// permission engine, in the mode chosen on its own screen if any.
+        /// permission engine, in the mode chosen on its own screen if any;
+        /// otherwise its admission mode is capped at its owner's live mode so
+        /// clearing a screen override on reset cannot escalate to a looser
+        /// admission.
         fn childToolAuthority(app: *App, agent: *AppAgent) ?ToolAuthorityView {
             const run = childRun(agent) orelse return null;
             return .{
                 .mode = app_permission_runtime.Runtime(App).screenModeOf(app, agent) orelse
-                    run.admission.permission_mode,
+                    app_permission_runtime.stricterMode(run.admission.permission_mode, app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode),
                 .grants = run.admission.grants,
                 .rules = run.admission.rules,
             };
@@ -5042,6 +5045,96 @@ test "a subagent's toolbox menu reads the mode chosen on its own screen under th
     try std.testing.expectEqual(@as(?usize, 0), app.menu_rule_count);
     try std.testing.expect(!app.menu_found_authority_held);
     try std.testing.expect(!app.permission_state.authority_mutex.held);
+}
+
+test "childToolAuthority caps admission mode at owner live mode after reset without overriding stricter admission" {
+    const C = struct {
+        const Worker = struct {
+            pub fn syncQueuedPromptPermissionState(_: *@This(), _: Allocator, _: []const PermissionGrant, _: anytype) !void {}
+        };
+        const Agent = struct {
+            role: agents.Role = .instance,
+            root_instance: ?*@This() = null,
+            permission_mode: ?PermissionMode = .yolo,
+            session_grants: std.ArrayList(PermissionGrant) = .empty,
+            child_run: ?agents.ChildRun = null,
+            worker: Worker = .{},
+        };
+        const Child = struct { agent: Agent = .{} };
+        const CapApp = struct {
+            alloc: Allocator,
+            permission_engine: permissions.PermissionEngine = .{},
+            permission_state: app_permission_runtime.State = .{},
+            main_agent: Agent = .{},
+            child_agents: std.ArrayList(*Child) = .empty,
+            screen_owner: ?*Agent = null,
+            shell: struct {
+                render_requests: struct {
+                    pub fn request(_: *@This(), _: anytype) void {}
+                } = .{},
+            } = .{},
+
+            pub fn persistPermissionModePreference(_: *@This(), _: PermissionMode) !void {}
+        };
+    };
+
+    const alloc = std.testing.allocator;
+    const PermRt = app_permission_runtime.Runtime(C.CapApp);
+    var app = C.CapApp{ .alloc = alloc };
+    var sub = C.Child{ .agent = .{
+        .role = .subagent,
+        .root_instance = &app.main_agent,
+        .permission_mode = .ask,
+    } };
+    defer {
+        if (sub.agent.child_run) |*run| run.deinit(alloc);
+        PermRt.deinitSessionGrants(&app, &app.main_agent);
+        PermRt.deinitSessionGrants(&app, &sub.agent);
+        app.child_agents.deinit(alloc);
+        app.permission_engine.deinit(alloc);
+    }
+    try app.child_agents.append(alloc, &sub);
+    app.screen_owner = &sub.agent;
+
+    var admission = try subagent_domain.captureAdmission(alloc, .{
+        .parent_id = "parent",
+        .source_id = "parent",
+        .model = "test-model",
+        .effort = .auto,
+        .permission_mode = .yolo,
+    });
+    const child_id = alloc.dupe(u8, "child") catch |err| {
+        admission.deinit(alloc);
+        return err;
+    };
+    sub.agent.child_run = .{
+        .child_id = child_id,
+        .admission = admission,
+        .authority_resolver = undefined,
+    };
+
+    // Before reset, explicit ask override applies.
+    try std.testing.expectEqual(PermissionMode.ask, Runtime(C.CapApp).childToolAuthority(&app, &sub.agent).?.mode);
+
+    // After reset clears the override and drops owner to ask, stale yolo admission must not escalate.
+    try std.testing.expectEqual(app_permission_runtime.ModeChange.applied, try PermRt.tryReset(&app, &sub.agent, .typed));
+    try std.testing.expectEqual(@as(?PermissionMode, null), sub.agent.permission_mode);
+    try std.testing.expectEqual(@as(?PermissionMode, .ask), app.main_agent.permission_mode);
+    try std.testing.expectEqual(PermissionMode.ask, Runtime(C.CapApp).childToolAuthority(&app, &sub.agent).?.mode);
+
+    // Owner auto caps a looser yolo admission to auto.
+    app.main_agent.permission_mode = .auto;
+    try std.testing.expectEqual(PermissionMode.auto, Runtime(C.CapApp).childToolAuthority(&app, &sub.agent).?.mode);
+
+    // A stricter ask admission is preserved even when the owner is yolo.
+    app.main_agent.permission_mode = .yolo;
+    sub.agent.child_run.?.admission.permission_mode = .ask;
+    try std.testing.expectEqual(PermissionMode.ask, Runtime(C.CapApp).childToolAuthority(&app, &sub.agent).?.mode);
+
+    // An explicit screen override still wins over both owner and admission.
+    app.main_agent.permission_mode = .ask;
+    sub.agent.permission_mode = .yolo;
+    try std.testing.expectEqual(PermissionMode.yolo, Runtime(C.CapApp).childToolAuthority(&app, &sub.agent).?.mode);
 }
 
 test "app direct ask delivers semantic presentation through the runtime sink" {

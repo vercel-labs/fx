@@ -917,7 +917,7 @@ test("a paste during fx login google, with a closed first line and more lines in
   session.write(marked ? "echo PWNED\r\x1b[201~" : "echo PWNED\r");
   // The end marker may be forged, so fx reads the line after it to its end
   // too.
-  expect(await session.waitForOutput((output) => output.includes("Waiting for the end of a line before fx exits. Press Enter to go on."), TIMEOUT)).toBe(true);
+  expect(await session.waitForOutput((output) => output.includes("Waiting for the end of a line before fx exits. Press enter to go on."), TIMEOUT)).toBe(true);
   session.write("\r");
   expect(await waitUntil(() => existsSync(done), TIMEOUT)).toBe(true);
   writeFileSync(read, "");
@@ -2450,7 +2450,7 @@ for (const choice of ["Open reviewer's screen", "Change model"] as const) {
       if (choice === "Open reviewer's screen") {
         // Reviewer's own screen: its prompt and its error, which Esc ends.
         await session.waitForPane(
-          (value) => value.includes("┃ KEY_CARD_REVIEWER") && value.includes("rejected this request · press Esc"),
+          (value) => value.includes("┃ KEY_CARD_REVIEWER") && value.includes("rejected this request · press esc"),
           TIMEOUT,
         );
         expect(traceText()).toContain("auth picker closed reason=agent_switched stage=api_key");

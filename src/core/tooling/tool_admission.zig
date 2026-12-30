@@ -107,14 +107,45 @@ fn isWorkspaceTrusted(arena: Allocator, home: []const u8, ws: []const u8) Alloca
     for ([2][]const u8{ ws, cw }, 0..) |r, idx| if (idx == 0 or !std.mem.eql(u8, r, ws)) if ((@import("../config/config_runtime.zig").loadProjectMcpChoicesFromHome(arena, home, r) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false).choices.enable_all) return true;
     return false;
 }
-fn loadAgentsMd(arena: Allocator, ws: []const u8) Allocator.Error!struct { global: ?[]u8 = null, project: ?[]u8 = null, incomplete: bool = false } {
+fn agentsPathAllowed(arena: Allocator, rules: types.PermissionRuleSet, ws: []const u8, ws_canon: []const u8, cand: []const u8) Allocator.Error!bool {
+    for ([2][]const u8{ ws, ws_canon }, 0..) |root, idx| {
+        if (idx == 1 and std.mem.eql(u8, root, ws)) continue;
+        const rr: permissions.InstructionReadRules = .{ .mode = .auto, .rules = rules, .workspace_root = root };
+        const pol = rr.policy();
+        if (!pol.allows(pol.context, cand)) return false;
+    }
+    if (ws.len > 0 and pathing.pathInside(ws, cand)) {
+        const rel = permissions.ruleDecisionFor(arena, rules, ws, "read_file", cand, .path_existing) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else false;
+        if (rel == .none) {
+            const abs_rr: permissions.InstructionReadRules = .{ .mode = .auto, .rules = rules, .workspace_root = "" };
+            const abs_pol = abs_rr.policy();
+            if (!abs_pol.allows(abs_pol.context, cand)) return false;
+        }
+    }
+    return true;
+}
+fn loadAgentsMd(arena: Allocator, ws: []const u8, rules: types.PermissionRuleSet) Allocator.Error!struct { global: ?[]u8 = null, project: ?[]u8 = null, incomplete: bool = false } {
     if (comptime host_target.is_wasm or build_options.libfx) return .{};
     const home = io_mod.homeDir() orelse profile_paths.fxHomeParent() orelse "";
+    const ws_canon = if (ws.len > 0) try canonicalPathTrimmed(arena, ws) else ws;
     var st: struct { out: [2]?[]u8 = .{ null, null }, incomplete: bool = false, gcanon: ?[]const u8 = null } = .{};
     for ([2]?[]const u8{ try profile_paths.activeRoot(arena, if (home.len > 0) home else null), if (ws.len > 0 and try isWorkspaceTrusted(arena, home, ws)) ws else null }, 0..) |mr, i| if (mr) |r| {
         const p = try std.Io.Dir.path.join(arena, &.{ r, "AGENTS.md" });
-        if (i == 0) st.gcanon = try canonicalPathTrimmed(arena, p) else if (st.gcanon != null and std.mem.eql(u8, st.gcanon.?, try canonicalPathTrimmed(arena, p))) continue;
-        var f = if (std.Io.Dir.path.isAbsolute(p)) io_mod.openExistingReadOnlyRegularFileWithStat(std.Io.Dir.cwd(), p, .no_follow) catch continue else continue;
+        if (!std.Io.Dir.path.isAbsolute(p) or !try agentsPathAllowed(arena, rules, ws, ws_canon, p)) continue;
+        const r_real = io_mod.realpathAlloc(arena, r) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else continue;
+        const pc = try std.Io.Dir.path.join(arena, &.{ r_real, "AGENTS.md" });
+        if (!std.mem.eql(u8, pc, p) and !try agentsPathAllowed(arena, rules, ws, ws_canon, pc)) continue;
+        const link = pathing.symlinkTargetAbsolute(arena, p) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else continue;
+        if (link) |lt| {
+            _ = try agentsPathAllowed(arena, rules, ws, ws_canon, lt);
+            continue;
+        }
+        const rp = io_mod.realpathAlloc(arena, p) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else continue;
+        if (!std.mem.eql(u8, rp, p) and !std.mem.eql(u8, rp, pc) and !try agentsPathAllowed(arena, rules, ws, ws_canon, rp)) continue;
+        if (i == 0) st.gcanon = rp else if (st.gcanon != null and std.mem.eql(u8, st.gcanon.?, rp)) continue;
+        var dir = io_mod.openDirAbsoluteNoFollow(r_real, .{}) catch continue;
+        defer dir.close(io_mod.getIo());
+        var f = io_mod.openExistingReadOnlyRegularFileWithStat(dir, "AGENTS.md", .no_follow) catch continue;
         defer f.file.close(io_mod.getIo());
         if (io_mod.readFileToEnd(arena, &f.file, 32 * 1024 + 1)) |data| st.out[i] = data else |e| if (e == error.OutOfMemory) return error.OutOfMemory else st.incomplete = st.incomplete or e == error.StreamTooLong;
     };
@@ -122,7 +153,7 @@ fn loadAgentsMd(arena: Allocator, ws: []const u8) Allocator.Error!struct { globa
 }
 fn agentsForbid(input: Input, arena: Allocator, tool: []const u8, cmd: []const u8, targets: []const []const u8, inst: bool) Allocator.Error!bool {
     if ((comptime host_target.is_wasm or build_options.libfx) or (inst and (if (registeredTool(input, tool)) |r| r.executor_kind == .read_file else false))) return false;
-    const a = try loadAgentsMd(arena, input.workspace_root);
+    const a = try loadAgentsMd(arena, input.workspace_root, input.permission_rules);
     return a.incomplete or auto_review.prohibitionMatchesAction(a.global, a.project, tool, cmd, targets);
 }
 const ControlTarget = struct { control: file_mutation_contract.ControlFile, resolved: []const u8 };
@@ -1743,7 +1774,7 @@ fn automaticReviewOutcome(
     if (request.action == .command) request.action.command.git_config_warning = git_config_warning;
     request.attempt_log = &attempt_log;
     if (review_turn.prefetched_review == null) {
-        const agents = try loadAgentsMd(arena, request.review_turn.workspace_root);
+        const agents = try loadAgentsMd(arena, request.review_turn.workspace_root, input.permission_rules);
         request.review_turn.global_agents_md = agents.global;
         request.review_turn.project_agents_md = agents.project;
         request.review_turn.agents_md_incomplete = agents.incomplete;
@@ -20742,21 +20773,103 @@ test "auto_review isWorkspaceTrusted and loadAgentsMd handle trust stores and sy
         .{ .ws = ws_sym, .trusted = true, .project = null },
     }) |c| {
         try std.testing.expectEqual(c.trusted, try isWorkspaceTrusted(arena, home, c.ws));
-        const loaded = try loadAgentsMd(arena, c.ws);
+        const loaded = try loadAgentsMd(arena, c.ws, .{});
         try std.testing.expectEqualStrings("global rule", loaded.global.?);
         if (c.project) |want| try std.testing.expectEqualStrings(want, loaded.project.?) else try std.testing.expect(loaded.project == null);
     }
     try std.Io.Dir.cwd().setFilePermissions(io, trust_path, std.Io.File.Permissions.fromMode(0o666), .{});
     try std.testing.expect(!try isWorkspaceTrusted(arena, home, ws_hooks));
     try std.testing.expect(!try isWorkspaceTrusted(arena, home, ws_mcp));
-    try std.testing.expect((try loadAgentsMd(arena, ws_mcp)).project == null);
+    try std.testing.expect((try loadAgentsMd(arena, ws_mcp, .{})).project == null);
     // Oversized AGENTS.md (> 32 KiB) marks incomplete instead of returning null silently.
     const big = try alloc.alloc(u8, 32 * 1024 + 1);
     defer alloc.free(big);
     @memset(big, 'a');
     try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = big });
-    const loaded_big = try loadAgentsMd(arena, ws_untrusted);
+    const loaded_big = try loadAgentsMd(arena, ws_untrusted, .{});
     try std.testing.expect(loaded_big.global == null and loaded_big.incomplete);
+}
+
+test "loadAgentsMd respects read_file deny and ask rules" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = io_mod.getIo();
+    for ([_][]const u8{ "home/.fx", "real-ws", "sym-ws", "dangle-ws" }) |d| try tmp.dir.createDirPath(io, d);
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const home = try std.Io.Dir.path.join(arena, &.{ root, "home" });
+    const fx_home = try std.Io.Dir.path.join(arena, &.{ home, ".fx" });
+    const real_ws = try std.Io.Dir.path.join(arena, &.{ root, "real-ws" });
+    const link_ws = try std.Io.Dir.path.join(arena, &.{ root, "link-ws" });
+    const sym_ws = try std.Io.Dir.path.join(arena, &.{ root, "sym-ws" });
+    const dangle_ws = try std.Io.Dir.path.join(arena, &.{ root, "dangle-ws" });
+    const global_agents = try std.Io.Dir.path.join(arena, &.{ fx_home, "AGENTS.md" });
+    const global_glob = try std.Io.Dir.path.join(arena, &.{ fx_home, "**" });
+    const real_agents = try std.Io.Dir.path.join(arena, &.{ real_ws, "AGENTS.md" });
+    const link_agents = try std.Io.Dir.path.join(arena, &.{ link_ws, "AGENTS.md" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = "global body" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "real-ws/AGENTS.md", .data = "project body" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "sym-ws/target.md", .data = "target body" });
+    try tmp.dir.symLink(io, real_ws, "link-ws", .{ .is_directory = true });
+    try tmp.dir.symLink(io, "target.md", "sym-ws/AGENTS.md", .{ .is_directory = false });
+    try tmp.dir.symLink(io, "missing.md", "dangle-ws/AGENTS.md", .{ .is_directory = false });
+    try profile_paths.useFxHome(fx_home, null);
+    defer profile_paths.resetFxHomeForTest();
+    const hooks_host = @import("../hooks_host/hooks_host.zig");
+    const trust_path = try hooks_host.trust.path(arena, home);
+    var store: hooks_host.trust.Store = .{};
+    defer store.deinit(alloc);
+    for ([_][]const u8{ real_ws, link_ws, sym_ws, dangle_ws }) |w| _ = try store.trustFolder(alloc, w);
+    try hooks_host.trust.save(alloc, trust_path, &store);
+
+    const mk = struct {
+        fn rule(perm: []const u8, pat: []const u8, act: types.PermissionAction) types.PermissionRule {
+            return .{ .permission = @constCast(perm), .pattern = @constCast(pat), .action = act };
+        }
+    }.rule;
+
+    const Case = struct { ws: []const u8, rules: []const types.PermissionRule, want_global: ?[]const u8, want_project: ?[]const u8 };
+    const cases = [_]Case{
+        .{ .ws = real_ws, .rules = &.{}, .want_global = "global body", .want_project = "project body" },
+        .{ .ws = real_ws, .rules = &.{ mk("read", global_agents, .allow), mk("read", "AGENTS.md", .allow) }, .want_global = "global body", .want_project = "project body" },
+        .{ .ws = real_ws, .rules = &.{mk("read", global_agents, .deny)}, .want_global = null, .want_project = "project body" },
+        .{ .ws = real_ws, .rules = &.{mk("read", global_agents, .ask)}, .want_global = null, .want_project = "project body" },
+        .{ .ws = real_ws, .rules = &.{mk("read", global_glob, .deny)}, .want_global = null, .want_project = "project body" },
+        .{ .ws = real_ws, .rules = &.{mk("read", "AGENTS.md", .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = real_ws, .rules = &.{mk("read", "AGENTS.md", .ask)}, .want_global = "global body", .want_project = null },
+        .{ .ws = real_ws, .rules = &.{mk("read", real_agents, .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = real_ws, .rules = &.{mk("read", real_agents, .ask)}, .want_global = "global body", .want_project = null },
+        .{ .ws = real_ws, .rules = &.{mk("read", "**/AGENTS.md", .deny)}, .want_global = null, .want_project = null },
+        .{ .ws = real_ws, .rules = &.{mk("read_file", "*", .deny)}, .want_global = null, .want_project = null },
+        .{ .ws = real_ws, .rules = &.{ mk("read", "*", .deny), mk("read", "AGENTS.md", .allow) }, .want_global = null, .want_project = "project body" },
+        .{ .ws = link_ws, .rules = &.{}, .want_global = "global body", .want_project = "project body" },
+        .{ .ws = link_ws, .rules = &.{mk("read", real_agents, .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = link_ws, .rules = &.{mk("read", real_agents, .ask)}, .want_global = "global body", .want_project = null },
+        .{ .ws = link_ws, .rules = &.{mk("read", link_agents, .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = link_ws, .rules = &.{mk("read", "AGENTS.md", .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = sym_ws, .rules = &.{mk("read", "target.md", .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = sym_ws, .rules = &.{}, .want_global = "global body", .want_project = null },
+        .{ .ws = dangle_ws, .rules = &.{mk("read", "missing.md", .deny)}, .want_global = "global body", .want_project = null },
+        .{ .ws = dangle_ws, .rules = &.{}, .want_global = "global body", .want_project = null },
+    };
+    for (cases) |c| {
+        const got = try loadAgentsMd(arena, c.ws, .{ .rules = @constCast(c.rules) });
+        try std.testing.expect(!got.incomplete);
+        if (c.want_global) |w| try std.testing.expectEqualStrings(w, got.global.?) else try std.testing.expect(got.global == null);
+        if (c.want_project) |w| try std.testing.expectEqualStrings(w, got.project.?) else try std.testing.expect(got.project == null);
+    }
+
+    // Denied oversized file is skipped before reading, keeping incomplete false.
+    const big = try alloc.alloc(u8, 32 * 1024 + 1);
+    defer alloc.free(big);
+    @memset(big, 'b');
+    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/AGENTS.md", .data = big });
+    const denied_big = try loadAgentsMd(arena, real_ws, .{ .rules = @constCast(&[_]types.PermissionRule{mk("read", global_agents, .deny)}) });
+    try std.testing.expect(denied_big.global == null and !denied_big.incomplete);
+    try std.testing.expectEqualStrings("project body", denied_big.project.?);
 }
 
 test "auto_review instructionReadAllowed vs spoofed call_id and ask rule vs AGENTS.md" {
