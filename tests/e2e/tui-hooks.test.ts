@@ -819,9 +819,9 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForPane((pane) => pane.includes("┃ draft"), 5_000);
       expect(footerStatus(await session.capturePane())).toContain("No assistant reply to copy.");
       await session.sendHexBytes(["07"]);
-      await session.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
+      await session.waitForText("fx restarts for the update when idle; ctrl+g cancels", TIMEOUT);
       await session.sendHexBytes(["07"]);
-      await session.waitForText("restart cancelled; Ctrl+G restarts for the update later", TIMEOUT);
+      await session.waitForText("restart cancelled; ctrl+g restarts for the update later", TIMEOUT);
     } finally {
       release.stop();
     }
@@ -858,7 +858,7 @@ test.skipIf(!tmuxAvailable())(
     await session.sendKeys("BTab");
     await session.waitForText("Checking hooks for the permission mode", 5_000);
     await session.sendKeys("BTab");
-    await session.waitForText("A hook check is still running. Press Esc twice to stop it.", 5_000);
+    await session.waitForText("A hook check is still running. Press esc twice to stop it.", 5_000);
 
     // Esc twice stops the first check, so the test ends with no hook left running.
     await session.sendKeys("Escape");

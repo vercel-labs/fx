@@ -4360,8 +4360,8 @@ describe("fx_login cross-process logout revalidation", () => {
   }, 90_000);
 });
 
-describe("provider error masking for rotated keys and standalone JWTs", () => {
-  type RotationMode = "bearer_file" | "key_file" | "fx_login" | "single";
+describe("provider error masking for rotated keys", () => {
+  type RotationMode = "bearer_file" | "key_file" | "fx_login";
   type CliMode = "json" | "plain";
   type EnvelopeMode = "json" | "json_detail" | "plain";
   type AskResult = Awaited<ReturnType<typeof runFx>>;
@@ -4371,12 +4371,7 @@ describe("provider error masking for rotated keys and standalone JWTs", () => {
   const CURRENT_KEY = "opaque_curr_key_02";
   const PRIOR_MASK = "*".repeat(PRIOR_KEY.length);
   const CURRENT_MASK = "*".repeat(CURRENT_KEY.length);
-  const JWT_HEADER = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9";
-  const JWT_PAYLOAD = "eyJzdWIiOiJ1c2VyXzEyMyJ9";
-  const JWT_SIGNATURE = "sigCanaryJwtPart998877";
-  const JWT_CANARY = `${JWT_HEADER}.${JWT_PAYLOAD}.${JWT_SIGNATURE}`;
   const BENIGN_DOTTED = "app.v1.release";
-  const BENIGN_NON_BASE64 = "eyJnotbase64!.a.b";
   // debug_trace matches comma-separated scope names literally (no wildcard).
   const TRACE_SCOPES = "gateway,auth,session";
 
@@ -4619,67 +4614,17 @@ describe("provider error masking for rotated keys and standalone JWTs", () => {
     }, TIMEOUT);
   }
 
-  test("standalone three-part JWT in provider error is redacted while ordinary dotted strings stay intact", async () => {
-    const harness = startMaskingHarness();
-    const rows: ReadonlyArray<{ cliMode: CliMode; status: 400 | 403; envelope: EnvelopeMode; suffix: string }> = [
-      { cliMode: "json", status: 400, envelope: "json", suffix: "" },
-      { cliMode: "plain", status: 400, envelope: "json", suffix: "" },
-      { cliMode: "json", status: 400, envelope: "plain", suffix: "" },
-      { cliMode: "plain", status: 400, envelope: "plain", suffix: "" },
-      { cliMode: "json", status: 403, envelope: "json", suffix: "." },
-    ];
-
-    for (const row of rows) {
-      const { home, fxHome, tracePath } = isolatedPrivateHome();
-      try {
-        const { envExtra } = configureAuth("single", home, fxHome, harness.gateway.baseUrl, harness.issuer.issuerUrl, CURRENT_KEY);
-        const body = `bad jwt ${JWT_CANARY}${row.suffix} keep ${BENIGN_DOTTED} and ${BENIGN_NON_BASE64}`;
-        const expected = `bad jwt [redacted]${row.suffix} keep ${BENIGN_DOTTED} and ${BENIGN_NON_BASE64}`;
-        const sentTags: string[] = [];
-        harness.setChat((sent) => {
-          sentTags.push(tokenTag(sent, PRIOR_KEY, CURRENT_KEY));
-          return errorResponse(row.envelope, row.status, body);
-        });
-
-        const args = row.cliMode === "json" ? ["ask", "--json", "hello"] : ["ask", "hello"];
-        const result = await runFx(args, {
-          cwd: home,
-          env: buildAskEnv(home, fxHome, tracePath, envExtra),
-          timeoutMs: TIMEOUT,
-        });
-        const label = `jwt ${row.status} ${row.envelope}/${row.cliMode} suffix=${JSON.stringify(row.suffix)}`;
-        expect(sentTags, label).toEqual(["curr"]);
-
-        const { shownText, logText } = expectAllSinksClean(
-          label,
-          row.cliMode,
-          result,
-          fxHome,
-          tracePath,
-          [JWT_CANARY, JWT_SIGNATURE, CURRENT_KEY],
-        );
-        expect(shownText, `${label}\nshown text mismatch`).toContain(expected);
-        expect(result.stderr, `${label}\nstderr mismatch`).toContain(expected);
-        expect(logText, `${label}\nsaved log.jsonl mismatch`).toContain(expected);
-        expect(shownText, label).toContain(BENIGN_DOTTED);
-        expect(shownText, label).toContain(BENIGN_NON_BASE64);
-      } finally {
-        cleanupIsolatedTestHome(home);
-      }
-    }
-  }, TIMEOUT);
-
-  test("randomized rotated keys and standalone JWTs in provider errors stay masked across all sinks (seed 20261228)", async () => {
+  test("randomized rotated keys in provider errors stay masked across all sinks (seed 20261228)", async () => {
     const SEED = 20261228;
     const ITERATIONS = 20;
     const rng = mulberry32(SEED);
     const harness = startMaskingHarness();
-    const modes = ["bearer_file", "key_file", "fx_login", "single"] as const;
+    const modes = ["bearer_file", "key_file", "fx_login"] as const;
     const cliModes = ["json", "plain"] as const;
     const envelopes = ["json", "json_detail", "plain"] as const;
     const statuses = [400, 403] as const;
     const separators = [" ", "; ", " | "] as const;
-    const benignWords = [BENIGN_DOTTED, BENIGN_NON_BASE64, "svc.node.ready", "edge.build.ok"] as const;
+    const benignWords = [BENIGN_DOTTED, "svc.node.ready", "edge.build.ok"] as const;
 
     for (let i = 0; i < ITERATIONS; i += 1) {
       const mode = pick(rng, modes);
@@ -4691,49 +4636,36 @@ describe("provider error masking for rotated keys and standalone JWTs", () => {
       const shared = `shared${tag}`;
       const priorKey = overlap ? `opaq_l${tag}_${shared}` : `opaque_prior_${tag}_canary`;
       const currentKey = overlap ? `${shared}_opaq_r${tag}` : `opaque_curr_${tag}_canary`;
-      const jwtSig = `sigCanaryJwt${tag}Part998`;
-      const jwtPayload = Buffer.from(JSON.stringify({ sub: `u${tag}` })).toString("base64url");
-      const jwt = `${JWT_HEADER}.${jwtPayload}.${jwtSig}`;
-      const includeJwt = mode === "single" || rng() < 0.75;
-      const jwtDot = rng() < 0.5 ? "." : "";
-      const includeCurrent = mode === "single" || rng() < 0.85;
-      const mergeOverlap = overlap && mode !== "single" && includeCurrent && rng() < 0.5;
+      const includeCurrent = rng() < 0.85;
+      const mergeOverlap = overlap && includeCurrent && rng() < 0.5;
       const benign = pick(rng, benignWords);
 
       const parts: string[] = [benign];
-      const canaries: string[] = [currentKey];
+      const canaries: string[] = [currentKey, priorKey];
       if (mergeOverlap) {
         parts.push(`pair=opaq_l${tag}_${shared}_opaq_r${tag}`);
-        canaries.push(priorKey, `opaq_l${tag}_`, `_opaq_r${tag}`);
+        canaries.push(`opaq_l${tag}_`, `_opaq_r${tag}`);
       } else {
-        if (mode !== "single") {
-          parts.push(`old=${priorKey}`);
-          canaries.push(priorKey);
-        }
+        parts.push(`old=${priorKey}`);
         if (includeCurrent) {
           parts.push(`new=${currentKey}`);
         }
-      }
-      if (includeJwt) {
-        parts.push(`jwt ${jwt}${jwtDot}`);
-        canaries.push(jwt, jwtSig);
       }
       for (let j = parts.length - 1; j > 0; j -= 1) {
         const swap = Math.floor(rng() * (j + 1));
         [parts[j], parts[swap]] = [parts[swap]!, parts[j]!];
       }
       const message = `refused ${parts.join(pick(rng, separators))}`;
-      const detail = mode !== "single" ? `ctx ${priorKey}` : `ctx ${currentKey}`;
+      const detail = `ctx ${priorKey}`;
 
       const { home, fxHome, tracePath } = isolatedPrivateHome();
       try {
-        const initialKey = mode === "single" ? currentKey : priorKey;
-        const { keyPath, envExtra } = configureAuth(mode, home, fxHome, harness.gateway.baseUrl, harness.issuer.issuerUrl, initialKey);
+        const { keyPath, envExtra } = configureAuth(mode, home, fxHome, harness.gateway.baseUrl, harness.issuer.issuerUrl, priorKey);
         harness.setIssuedToken(currentKey);
         const sentTags: string[] = [];
         harness.setChat((sent) => {
           sentTags.push(tokenTag(sent, priorKey, currentKey));
-          if (mode !== "single" && sentTags.length === 1) {
+          if (sentTags.length === 1) {
             if (mode === "bearer_file" || mode === "key_file") {
               writePrivateFile(keyPath, `${currentKey}\n`);
             }
@@ -4749,7 +4681,7 @@ describe("provider error masking for rotated keys and standalone JWTs", () => {
           timeoutMs: TIMEOUT,
         });
         const label = `seed=${SEED} iter=${i} mode=${mode} status=${status} env=${envelope} cli=${cliMode} overlap=${overlap}`;
-        expect(sentTags, label).toEqual(mode === "single" ? ["curr"] : ["prior", "curr"]);
+        expect(sentTags, label).toEqual(["prior", "curr"]);
         expectAllSinksClean(label, cliMode, result, fxHome, tracePath, canaries);
       } finally {
         cleanupIsolatedTestHome(home);

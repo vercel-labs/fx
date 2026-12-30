@@ -121,9 +121,7 @@ noinline fn loadStampedParts(alloc: Allocator, workspace_root: []const u8, home:
         false,
     );
     defer workspace.deinit(alloc);
-    if (pin_legacy and try pinLegacyWorkspaceConfigs(alloc, home, workspace_root, choice_load.choices, workspace.configs.items)) {
-        if (home) |dir| parts.choices = choicesOnDisk(alloc, dir, workspace_root);
-    }
+    if (pin_legacy) _ = try pinLegacyWorkspaceConfigs(alloc, home, workspace_root, choice_load.choices, workspace.configs.items);
     try workspace_config.expand(alloc, &workspace);
     traceWorkspaceDiagnostics("", workspace.diagnostics.items);
     try mergeNativeConfigs(alloc, &loaded, &profile, &workspace);
@@ -143,8 +141,11 @@ pub noinline fn pinLegacyWorkspaceConfigs(alloc: Allocator, home: ?[]const u8, w
             if (config_runtime.loadProjectMcpChoicesFromHome(alloc, dir, workspace_root)) |loaded| {
                 var c = loaded;
                 defer c.deinit(alloc);
-                for (configs) |*cfg| if (cfg.needs_pin and project_config.resolveAdmission(cfg.name, cfg.fingerprint, c.choices) != .approved) {
-                    cfg.workspace_admission = .pending;
+                for (configs) |*cfg| if (cfg.workspace_admission == .approved) {
+                    const adm = project_config.resolveAdmission(cfg.name, cfg.fingerprint, c.choices);
+                    if (adm == .approved) continue;
+                    cfg.workspace_admission = if (adm == .rejected) .rejected else .pending;
+                    if (adm == .changed) cfg.approval_changed = true;
                 };
                 return true;
             } else |err| keepCancel(err);
@@ -1625,9 +1626,9 @@ test "a load stamps the bytes it read: the files' stamp while they stay so, not 
     defer parsed_p.deinit(alloc);
     const pinned_p = try project_config.formatEntry(alloc, "p", parsed_p.configs.items[0].fingerprint);
     defer alloc.free(pinned_p);
-    const approved = try alloc.print("{{\"workspaces\":{{\"{s}\":{{\"" ++ project_config.enabled_servers_key ++ "\":[\"{s}\"]}}}}}}", .{ workspace, pinned_p });
-    defer alloc.free(approved);
-    try tmp.dir.writeFile(io, .{ .sub_path = "home/.fx/settings.json", .data = approved });
+    var save_p = config_runtime.attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve = pinned_p });
+    defer save_p.deinit(alloc);
+    try std.testing.expect(save_p == .outcome);
     const before = configStamp(alloc, home, workspace);
 
     // Once the load read the config, before it applies the change, `fx mcp remove b` runs in another session.
@@ -1909,4 +1910,73 @@ test "inspectLocalConfig suppresses .mcp.json file diagnostics when profile sett
     var inspection = try inspectLocalConfig(alloc, workspace);
     defer inspection.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 0), inspection.snapshot.configuration_issues.len);
+}
+
+test "pinLegacyWorkspaceConfigs demotes concurrently rejected or changed servers and keeps pre-migration stamp" {
+    const alloc = std.testing.allocator;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    try tmp.dir.writeFile(io, .{ .sub_path = "workspace/.mcp.json", .data = "{\"mcpServers\":{\"a\":{\"command\":\"true\"},\"b\":{\"command\":\"true\"}}}" });
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var home_guard = try TestHome.install(alloc, home);
+    defer home_guard.deinit();
+
+    var initial_ws = try workspace_config.load(alloc, workspace, .workspace, .{});
+    defer initial_ws.deinit(alloc);
+    const fp_a = initial_ws.configs.items[0].fingerprint;
+    const pin_a = try project_config.formatEntry(alloc, "a", fp_a);
+    defer alloc.free(pin_a);
+    var old_approved = [_][]u8{ pin_a, @constCast("b") };
+    const old_choices: project_config.ProjectMcpChoices = .{ .approved = &old_approved };
+
+    // Case 1: `a` is concurrently rejected on disk while `b` is still legacy.
+    var seed_b = config_runtime.attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve = "b" });
+    defer seed_b.deinit(alloc);
+    var seed_rej = config_runtime.attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .reject = "a" });
+    defer seed_rej.deinit(alloc);
+    var ws1 = try workspace_config.load(alloc, workspace, .workspace, old_choices);
+    defer ws1.deinit(alloc);
+    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.approved, ws1.configs.items[0].workspace_admission.?);
+    try std.testing.expect(try pinLegacyWorkspaceConfigs(alloc, home, workspace, old_choices, ws1.configs.items));
+    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.rejected, ws1.configs.items[0].workspace_admission.?);
+    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.approved, ws1.configs.items[1].workspace_admission.?);
+
+    // Case 2: `a` is concurrently changed to a different pin on disk while `b` is still legacy.
+    var reset = config_runtime.attemptProjectMcpMutationInHome(alloc, home, workspace, .reset);
+    defer reset.deinit(alloc);
+    const other_pin_a = try project_config.formatEntry(alloc, "a", fp_a ^ 2);
+    defer alloc.free(other_pin_a);
+    var seed_other = config_runtime.attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve = other_pin_a });
+    defer seed_other.deinit(alloc);
+    var seed_b2 = config_runtime.attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve = "b" });
+    defer seed_b2.deinit(alloc);
+    var ws2 = try workspace_config.load(alloc, workspace, .workspace, old_choices);
+    defer ws2.deinit(alloc);
+    try std.testing.expect(try pinLegacyWorkspaceConfigs(alloc, home, workspace, old_choices, ws2.configs.items));
+    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.pending, ws2.configs.items[0].workspace_admission.?);
+    try std.testing.expect(ws2.configs.items[0].approval_changed);
+
+    // Case 3: loadNativeConfigsStamped returns the pre-migration stamp and converges on the second call.
+    var reset2 = config_runtime.attemptProjectMcpMutationInHome(alloc, home, workspace, .reset);
+    defer reset2.deinit(alloc);
+    var seed_a = config_runtime.attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve = pin_a });
+    defer seed_a.deinit(alloc);
+    var seed_b3 = config_runtime.attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve = "b" });
+    defer seed_b3.deinit(alloc);
+    const pre_stamp = configStamp(alloc, home, workspace);
+    var stamp1: ?u64 = null;
+    var loaded1 = try loadNativeConfigsStamped(alloc, workspace, &stamp1, true);
+    defer loaded1.deinit(alloc);
+    try std.testing.expectEqual(pre_stamp, stamp1.?);
+    try std.testing.expect(stamp1.? != configStamp(alloc, home, workspace));
+    var stamp2: ?u64 = null;
+    var loaded2 = try loadNativeConfigsStamped(alloc, workspace, &stamp2, true);
+    defer loaded2.deinit(alloc);
+    try std.testing.expectEqual(configStamp(alloc, home, workspace), stamp2.?);
 }

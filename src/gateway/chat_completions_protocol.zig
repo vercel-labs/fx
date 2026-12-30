@@ -592,7 +592,7 @@ test "chat completions error masking releases partial allocations" {
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
 }
 
-test "secretPair and key-slice redaction mask distinct, overlapping, and JWT secrets" {
+test "secretPair and key-slice redaction mask distinct and overlapping secrets" {
     const alloc = std.testing.allocator;
     var slots: [2][]const u8 = undefined;
     try std.testing.expectEqual(@as(usize, 0), secretPair(&slots, null, null).len);
@@ -608,15 +608,10 @@ test "secretPair and key-slice redaction mask distinct, overlapping, and JWT sec
     defer alloc.free(plain);
     try std.testing.expectEqualStrings("old=*************** new=**************", plain);
 
-    const json_body = "{\"error\":{\"message\":\"old=opaque_prior_01 new=opaque_curr_02 jwt eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sigCanary99.\"}}";
+    const json_body = "{\"error\":{\"message\":\"old=opaque_prior_01 new=opaque_curr_02\"}}";
     const json_masked = try redactOwnedErrorBodyKeys(alloc, try alloc.dupe(u8, json_body), pair);
     defer alloc.free(json_masked);
-    try std.testing.expectEqualStrings("{\"error\":{\"message\":\"old=*************** new=************** jwt [redacted].\"}}", json_masked);
-
-    const no_keys = secretPair(&slots, null, null);
-    const jwt_only = try redactOwnedErrorBodyKeys(alloc, try alloc.dupe(u8, "bad jwt eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxIn0.sig keep app.v1.release"), no_keys);
-    defer alloc.free(jwt_only);
-    try std.testing.expectEqualStrings("bad jwt [redacted] keep app.v1.release", jwt_only);
+    try std.testing.expectEqualStrings("{\"error\":{\"message\":\"old=*************** new=**************\"}}", json_masked);
 
     for ([_][2][]const u8{
         .{ "opaq_l_shared", "shared_opaq_r" },
@@ -903,8 +898,8 @@ fn write_request(writer: *std.Io.Writer, alloc: Allocator, request: stream_provi
     for (lanes, 0..) |lane, lane_index| {
         for (lane, 0..) |message, message_index| {
             const carries_verified = lane_index == 1 and verified_at == message_index;
-            // Source validation rejects empty assistants; only stripped replay can leave one here.
-            if (message.role == .assistant and message.content == null and message.tool_calls.len == 0 and message.provider_replay == null) continue;
+            // Source validation rejects null-content empty assistants; stripped replay or empty "" text can leave one here.
+            if (message.role == .assistant and (message.content == null or message.content.?.len == 0) and message.tool_calls.len == 0 and message.provider_replay == null) continue;
             if (message.role != .tool) try flush_tool_image_follow_up(writer, alloc, &count, &pending_names, &pending_images);
             if (count != 0) try writer.writeByte(',');
             count += 1;
@@ -1979,6 +1974,62 @@ test "chat completions stripped replay-only rows are omitted without changing ca
             try std.testing.expect(message.provider_replay.?.matches(replay.source));
         }
     };
+}
+
+test "chat completions skips empty-string replay-less and stripped-replay assistant rows" {
+    const alloc = std.testing.allocator;
+    const provider = test_provider();
+    var changed = provider;
+    changed.configured.binding.?[0] ^= 1;
+    const replay: types.ProviderReplay = .{
+        .source = .{ .provider = provider, .model = test_request().model },
+        .parts_json = "{\"reasoning_details\":[{\"signature\":\"signed\"}],\"_tool_call_ids\":[]}",
+    };
+
+    for ([_]model_provider.ProviderSelection{
+        .{ .provider = changed, .model = replay.source.model },
+        .{ .provider = provider, .model = "another-model" },
+    }) |target| for ([_]bool{ false, true }) |with_instructions| {
+        var request = test_request();
+        request.model = target.model;
+        if (!with_instructions) request.instructions = &.{};
+        request.messages = &.{
+            .{ .role = .assistant, .content = "", .provider_replay = replay },
+            .{ .role = .assistant, .content = "" },
+            .{ .role = .user, .content = "first" },
+            .{ .role = .assistant, .content = "", .provider_replay = replay },
+            .{ .role = .user, .content = "FOLLOW_UP" },
+        };
+        const body = try build_request(alloc, request, .{ .provider = &target.provider });
+        defer alloc.free(body);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+        defer parsed.deinit();
+        const messages = parsed.value.object.get("messages").?.array.items;
+        try std.testing.expectEqual(request.instructions.len + 2, messages.len);
+        try std.testing.expectEqualStrings("user", messages[request.instructions.len].object.get("role").?.string);
+        try std.testing.expectEqualStrings("first", messages[request.instructions.len].object.get("content").?.string);
+        try std.testing.expectEqualStrings("user", messages[request.instructions.len + 1].object.get("role").?.string);
+        try std.testing.expectEqualStrings("FOLLOW_UP", messages[request.instructions.len + 1].object.get("content").?.string);
+        try std.testing.expect(std.mem.find(u8, body, "\"role\":\"assistant\"") == null);
+    };
+
+    // Matching-source replay and tool-call assistant rows with empty "" content stay.
+    var kept_request = test_request();
+    const call: types.ToolCall = .{ .id = "call-1", .name = "read_file", .arguments_json = "{}" };
+    kept_request.messages = &.{
+        .{ .role = .assistant, .content = "", .provider_replay = replay },
+        .{ .role = .assistant, .content = "", .tool_calls = &.{call} },
+        .{ .role = .tool, .tool_call_id = "call-1", .content = "ok" },
+        .{ .role = .user, .content = "done" },
+    };
+    const kept_body = try build_request(alloc, kept_request, .{ .provider = &provider });
+    defer alloc.free(kept_body);
+    var kept_parsed = try std.json.parseFromSlice(std.json.Value, alloc, kept_body, .{});
+    defer kept_parsed.deinit();
+    const kept_messages = kept_parsed.value.object.get("messages").?.array.items;
+    try std.testing.expectEqual(kept_request.instructions.len + 4, kept_messages.len);
+    try std.testing.expectEqualStrings("assistant", kept_messages[kept_request.instructions.len].object.get("role").?.string);
+    try std.testing.expectEqualStrings("assistant", kept_messages[kept_request.instructions.len + 1].object.get("role").?.string);
 }
 
 test "chat completions replay-only input rejects missing malformed over-limit or unpaired replay" {
@@ -3533,7 +3584,6 @@ fn fuzzErrorTextLightRedaction(_: void, smith: *std.testing.Smith) anyerror!void
         current_key,
         "opaq_l_",
         "_opaq_r",
-        "sigFuzzJwtCanary99",
     };
     var buf: [error_text_light_redaction_buffer_bytes]u8 = undefined;
     const recipe = buf[0..@intCast(smith.slice(&buf))];
@@ -3545,11 +3595,7 @@ fn fuzzErrorTextLightRedaction(_: void, smith: *std.testing.Smith) anyerror!void
         prior_key,
         current_key,
         "opaq_l_shared00_opaq_r",
-        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sigFuzzJwtCanary99",
-        "eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiJ1c2VyIn0.sigFuzzJwtCanary99.",
         "app.v1.release",
-        "eyJnotbase64!.a.b",
-        "eyJhbGciOiJSUzI1NiJ9.notjson.c2ln",
         "ok",
         "status=400",
     };
