@@ -2492,8 +2492,10 @@ fn secretEndsLine(line: []const u8, after: []const u8) bool {
         else
             span.in_string;
         last_end = if (open_at_end) span.prefix_end + span.value_len else null;
-        // A curl user value can wrap a standalone token or URL secret that ends at the break.
-        if (last_end == null and span.prefix_end + span.value_len == tail.len and std.mem.eql(u8, span.kind, "curl_user") and knownSecretEnds(tail[span.prefix_end..], 0, span.value_len, span.value_len)) return true;
+        // A curl user value can wrap a standalone token or URL secret that ends at the break;
+        // keep a single immediately preceding `"` so double-quoted assignment rules see it.
+        const inner = tail[span.prefix_end - @intFromBool(span.prefix_end > 0 and tail[span.prefix_end - 1] == '"') ..];
+        if (last_end == null and span.prefix_end + span.value_len == tail.len and std.mem.eql(u8, span.kind, "curl_user") and knownSecretEnds(inner, 0, inner.len, inner.len)) return true;
     }
     if (last_end == tail.len) return true;
     // A line no longer than the window was read whole.
@@ -2600,6 +2602,9 @@ test "curl user values preserve split-token continuation for inner standalone se
         .{ .input = "curl --user " ++ sk ++ "\nSUF_SP1 ok", .suffix = "SUF_SP1" },
         .{ .input = "curl -u 'user':" ++ sk ++ "\nSUF_JOIN1 ok", .suffix = "SUF_JOIN1" },
         .{ .input = "curl -u \"" ++ sk ++ "\nSUF_DQ1\" ok", .suffix = "SUF_DQ1" },
+        .{ .input = "curl -u \"API_KEY=foo bar\nSUF_DQ2\" ok", .suffix = "SUF_DQ2" },
+        .{ .input = "curl -u \"password=foo bar\nSUF_DQ3\" ok", .suffix = "SUF_DQ3" },
+        .{ .input = "curl -u \"API_KEY=$VAR\nSUF_DQ4\" ok", .suffix = "SUF_DQ4" },
         .{ .input = "curl -u '" ++ sk ++ "\nSUF_SQ1' ok", .suffix = "SUF_SQ1" },
         .{ .input = "curl -u \"curl -u " ++ sk ++ "\nSUF_NEST1\" ok", .suffix = "SUF_NEST1" },
         .{ .input = "curl -u " ++ sk ++ "\\nSUF_ESC1 ok", .suffix = "SUF_ESC1" },
@@ -2631,6 +2636,18 @@ test "curl user values preserve split-token continuation for inner standalone se
         "curl -u \"" ++ sk ++ "SUF_J2\" ok",
         try joinLinesInsideSecrets(arena, "curl -u \"" ++ sk ++ "\nSUF_J2\" ok"),
     );
+    try std.testing.expectEqualStrings(
+        "curl -u \"API_KEY=foo barSUF_J3\" ok",
+        try joinLinesInsideSecrets(arena, "curl -u \"API_KEY=foo bar\nSUF_J3\" ok"),
+    );
+    try std.testing.expectEqualStrings(
+        "curl -u \"password=foo barSUF_J4\" ok",
+        try joinLinesInsideSecrets(arena, "curl -u \"password=foo bar\nSUF_J4\" ok"),
+    );
+    try std.testing.expectEqualStrings(
+        "curl -u \"API_KEY=$VARSUF_J5\" ok",
+        try joinLinesInsideSecrets(arena, "curl -u \"API_KEY=$VAR\nSUF_J5\" ok"),
+    );
 
     // Plain credentials, closed quotes, trailing colons, and PEM blocks that close
     // on the line must NOT mask the following line.
@@ -2638,6 +2655,9 @@ test "curl user values preserve split-token continuation for inner standalone se
         .{ .input = "curl -u alice:secret\necho done", .keep = "echo done" },
         .{ .input = "curl -u alice:plainpass\necho ok", .keep = "echo ok" },
         .{ .input = "curl -u \"alice:secret\"\necho done", .keep = "echo done" },
+        .{ .input = "curl -u \"API_KEY=foo\"bar\nKEEP", .keep = "KEEP" },
+        .{ .input = "curl -u \"API_KEY=$VAR\"\nKEEP", .keep = "KEEP" },
+        .{ .input = "curl -u \"API_KEY=foo bar\"\nKEEP", .keep = "KEEP" },
         .{ .input = "curl -u \"" ++ sk ++ "\"\necho done", .keep = "echo done" },
         .{ .input = "curl -u " ++ sk ++ ":\necho done", .keep = "echo done" },
         .{ .input = "curl -u https://user:secret@example.com\necho done", .keep = "echo done" },
@@ -2650,8 +2670,17 @@ test "curl user values preserve split-token continuation for inner standalone se
         try std.testing.expect(std.mem.find(u8, masked, case.keep) != null);
         try std.testing.expect(std.mem.find(u8, masked, pem_body) == null);
     }
-    const plain = "curl -u alice:secret\necho done";
-    try std.testing.expectEqual(plain.ptr, (try joinLinesInsideSecrets(arena, plain)).ptr);
+    for ([_][]const u8{
+        "curl -u alice:secret\necho done",
+        "curl -u \"API_KEY=foo\"bar\nKEEP",
+        "curl -u \"alice:secret\nKEEP\"",
+        "curl -u \"API_KEY=$VAR\"\nKEEP",
+        "curl -u \"API_KEY=foo bar\"\nKEEP",
+        "curl -u 'API_KEY=foo bar\nKEEP'",
+    }) |unjoined| {
+        errdefer std.debug.print("unexpected join: {s}\n", .{unjoined});
+        try std.testing.expectEqual(unjoined.ptr, (try joinLinesInsideSecrets(arena, unjoined)).ptr);
+    }
 }
 
 test "seeded fuzz curl user split tokens always redact opaque next-line suffixes" {

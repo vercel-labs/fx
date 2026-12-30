@@ -7844,11 +7844,17 @@ test "trace export masks newline-split standalone tokens inside curl user values
     });
 
     var user_msg = ("curl -u " ++ sk ++ "\nSPLITTR1 ok").*;
+    var dq_msg = "curl -u \"API_KEY=foo bar\nSPLITTR4\" ok".*;
+    var dq_pw_msg = "curl -u \"password=foo bar\nSPLITTR5\" ok".*;
     var entries = [_]TestTranscriptEntry{
         .{ .user_turn = .{ .id = 1, .turn = .{ .text = &user_msg } } },
         .{ .raw_bytes = .{ .id = 2, .bytes = "curl -u user:" ++ ghp ++ "\nSPLITTR2 ok" } },
         .{ .raw_bytes = .{ .id = 3, .bytes = "curl -u \"" ++ sk ++ "\nSPLITTR3\" ok" } },
         .{ .raw_bytes = .{ .id = 4, .bytes = "curl -u alice:secret\nKEEPTR4" } },
+        .{ .user_turn = .{ .id = 5, .turn = .{ .text = &dq_msg } } },
+        .{ .raw_bytes = .{ .id = 6, .bytes = "curl -u \"API_KEY=foo\"bar\nKEEPTR5" } },
+        .{ .raw_bytes = .{ .id = 7, .bytes = "curl -u \"API_KEY=foo bar\"\nKEEPTR6" } },
+        .{ .user_turn = .{ .id = 8, .turn = .{ .text = &dq_pw_msg } } },
     };
 
     const w = try TestWriter.create();
@@ -7860,10 +7866,13 @@ test "trace export masks newline-split standalone tokens inside curl user values
     try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
 
     const written = w.out.written();
-    for ([_][]const u8{ "SPLITREAL1", "SPLITESC2", "SPLITVCK3", "SPLITTR1", "SPLITTR2", "SPLITTR3", pem_body }) |hidden| {
+    for ([_][]const u8{ "SPLITREAL1", "SPLITESC2", "SPLITVCK3", "SPLITTR1", "SPLITTR2", "SPLITTR3", "SPLITTR4", "SPLITTR5", pem_body }) |hidden| {
         try expectNotIn(written, hidden);
     }
-    for ([_][]const u8{ "KEEPSAFE4", "KEEPPEM5", "KEEPTR4" }) |kept| {
+    try std.testing.expect(secrets.seen.contains("API_KEY=foo barSPLITTR4"));
+    try std.testing.expect(secrets.seen.contains("password=foo barSPLITTR5"));
+    try std.testing.expect(!secrets.seen.contains("API_KEY=foo\"barKEEPTR5"));
+    for ([_][]const u8{ "KEEPSAFE4", "KEEPPEM5", "KEEPTR4", "KEEPTR6" }) |kept| {
         try std.testing.expect(std.mem.find(u8, written, kept) != null);
     }
 }
