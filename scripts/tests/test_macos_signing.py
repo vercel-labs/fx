@@ -1194,7 +1194,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         checked, mutable_references, external_references = self._collect_workflow_uses(
             PUBLISH_LIBFX_WORKFLOW_PATH
         )
-        for action_name in ("setup-zig", "setup-llvm", "save-zig-cache"):
+        for action_name in ("setup-llvm",):
             self.assertIn(
                 REPO_ROOT / ".github" / "actions" / action_name / "action.yml",
                 checked,
@@ -1344,9 +1344,9 @@ class MacosSigningWorkflowTests(unittest.TestCase):
 
     def test_privileged_files_and_jobs_pin_every_external_action(self) -> None:
         gh = REPO_ROOT / ".github"
-        full_files = (*(gh / "workflows" / n for n in ("_release-build.yml", "cdn-backfill.yml", "main-ci-rerun.yml", "maintenance.yml", "pr-retrigger-hint.yml")), DEV_RELEASE_WORKFLOW_PATH, gh / "actions/binary-size-report/action.yml", RELEASE_WORKFLOW_PATH, PUBLISH_LIBFX_WORKFLOW_PATH, gh / "actions/setup-zig/action.yml")
+        full_files = (*(gh / "workflows" / n for n in ("_release-build.yml", "cdn-backfill.yml", "main-ci-rerun.yml", "maintenance.yml", "nightly.yml", "pr-retrigger-hint.yml", "pr.yml", "simulator.yml")), DEV_RELEASE_WORKFLOW_PATH, gh / "actions/binary-size-report/action.yml", RELEASE_WORKFLOW_PATH, PUBLISH_LIBFX_WORKFLOW_PATH, gh / "actions/setup-zig/action.yml")
         expected_jobs = sorted((
-            "_release-build.yml:build-macos-x86_64 _release-build.yml:build-split-opt cdn-backfill.yml:backfill dev.yml:build dev.yml:build-green dev.yml:deploy-web dev.yml:publish main-ci-rerun.yml:rerun-once maintenance.yml:macos-build maintenance.yml:prune nightly.yml:acp-live nightly.yml:binary-size-macos-build nightly.yml:dry-run-report nightly.yml:fuzz-1 "
+            "_release-build.yml:build-macos-x86_64 _release-build.yml:build-split-opt cdn-backfill.yml:backfill dev.yml:build dev.yml:build-green dev.yml:deploy-web dev.yml:publish main-ci-rerun.yml:rerun-once maintenance.yml:macos-build maintenance.yml:prune nightly.yml:binary-size-macos-build nightly.yml:dry-run-report nightly.yml:fuzz-1 "
             "nightly.yml:fuzz-2 nightly.yml:fuzz-3 nightly.yml:macos-e2e-report nightly.yml:pgso-stale-linux-arm64-report nightly.yml:pgso-stale-macos-arm64-report pgso-linux-arm64.yml:seed pgso-linux-x86_64.yml:seed pgso-macos-arm64.yml:seed pgso-weekly-e2e.yml:report pr-retrigger-hint.yml:hint pr.yml:binary-size publish-libfx.yml:publish "
             "release-dry-run.yml:report release.yml:build release.yml:release release.yml:sign-macos-arm64 release.yml:sign-macos-x86_64 release.yml:sign-release sign-macos-arm64-from-run.yml:sign-macos-arm64"
         ).split())

@@ -23,6 +23,8 @@ on:
 permissions:
   contents: read
 
+cache-mode: none
+
 # A run whose metadata job will skip (the same condition as its `if`) gets a
 # group of its own, so it cannot replace the real run that waits in its
 # channel's group, such as one held for npm approval.
@@ -171,12 +173,12 @@ jobs:
         with:
           ref: ${{ needs.metadata.outputs.sha }}
 
+      # No Zig cache: a cache from an earlier run must not reach a published package.
       - name: Setup Zig
-        id: zig
-        uses: ./.github/actions/setup-zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: "0.17.1"
-          cache-key: publish-libfx-native-${{ matrix.package_platform }}
+          use-cache: false
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -203,12 +205,6 @@ jobs:
       - name: Build ReleaseSafe addon
         if: ${{ !matrix.profile }}
         run: zig build libfx-napi -Dnapi-surface=core -Dupdate-channel=${{ needs.metadata.outputs.channel }} ${{ matrix.target_flags }}
-
-      - name: Save Zig cache
-        uses: ./.github/actions/save-zig-cache
-        with:
-          cache-key: ${{ steps.zig.outputs.cache-key }}
-          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
       - name: Check Linux ABI baseline
         if: startsWith(matrix.package_platform, 'linux-')
@@ -270,12 +266,12 @@ jobs:
         with:
           ref: ${{ needs.metadata.outputs.sha }}
 
+      # No Zig cache: a cache from an earlier run must not reach a published package.
       - name: Setup Zig
-        id: zig
-        uses: ./.github/actions/setup-zig
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: "0.17.1"
-          cache-key: publish-libfx-wasm
+          use-cache: false
 
       - name: Setup Node
         uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
@@ -286,12 +282,6 @@ jobs:
         run: |
           zig build -Dwasm-surface=core -Doptimize=ReleaseSmall -Dupdate-channel=${{ needs.metadata.outputs.channel }}
           zig build -Dwasm-surface=term -Doptimize=ReleaseSmall -Dupdate-channel=${{ needs.metadata.outputs.channel }}
-
-      - name: Save Zig cache
-        uses: ./.github/actions/save-zig-cache
-        with:
-          cache-key: ${{ steps.zig.outputs.cache-key }}
-          cache-hit: ${{ steps.zig.outputs.cache-hit }}
 
       - name: Shrink WebAssembly surfaces with wasm-opt
         run: |
@@ -330,6 +320,7 @@ jobs:
         uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.4.2"
+          no-cache: true
 
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:

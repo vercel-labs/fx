@@ -29,7 +29,7 @@ import { createServer, type AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { FX_BIN, fxChildEnv, HAS_API_KEY, makeSkillFixtureRoot, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
+import { FX_BIN, fxChildEnv, makeSkillFixtureRoot, pinnedClientVersions, REPO_ROOT, runFx, runTeardownSync } from "../evals/eval-helpers";
 import { waitForPath } from "./fixtures/shared-helpers";
 import { runSubagentCancelScenario } from "./deferred-shell-helpers";
 import {
@@ -30437,7 +30437,7 @@ describe("acp: model catalog authentication", () => {
 
 });
 
-describe.skipIf(!HAS_API_KEY)("acp: model-backed protocol", () => {
+describe("acp: model-backed protocol", () => {
   let client: AcpClient;
 
   afterEach(async () => {

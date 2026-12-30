@@ -125,7 +125,7 @@ jobs:
     outputs:
       jobs: ${{ steps.plan.outputs.jobs }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # The build writes this folder's path into fx, and every coverage job
       # writes there: the runner's temp folder has the same path on each runner.
@@ -134,7 +134,7 @@ jobs:
 
       # build.zig locates node_api.h through the node on PATH for libfx-napi.
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
@@ -157,7 +157,7 @@ jobs:
         run: printf 'jobs=%s\n' "$(python3 -m scripts.coverage_map plan)" >> "$GITHUB_OUTPUT"
 
       - name: Share the binary with the coverage jobs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fx-linux-x86_64-coverage
           path: zig-out/bin/fx
@@ -165,7 +165,7 @@ jobs:
           retention-days: 1
 
       - name: Share libfx addon with the coverage jobs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: libfx-linux-x64-coverage
           path: zig-out/lib/libfx.node
@@ -183,7 +183,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 40
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Name the coverage folder
         run: printf 'COVERAGE_FOLDER=%s/fx-coverage\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
@@ -199,7 +199,7 @@ jobs:
         run: zig build install-fuzz-coverage -Doptimize=ReleaseSafe -Dcpu=baseline -Dstrip=false -Dcoverage="$COVERAGE_FOLDER"
 
       - name: Share the fuzz coverage binaries with the coverage jobs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fuzz-coverage-binaries
           path: |
@@ -222,19 +222,19 @@ jobs:
       VERCEL_OIDC_TOKEN: ""
       FX_REQUIRE_TMUX: "1"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Name the coverage folder
         run: printf 'COVERAGE_FOLDER=%s/fx-coverage\n' "$RUNNER_TEMP" >> "$GITHUB_ENV"
 
       - name: Download fx
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fx-linux-x86_64-coverage
           path: zig-out/bin
 
       - name: Download fuzz coverage binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fuzz-coverage-binaries
           path: zig-out/bin
@@ -251,7 +251,7 @@ jobs:
           cache-key: pr-e2e-fixtures
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.3.14"
 
@@ -330,7 +330,7 @@ jobs:
 
       - name: Setup Node for MCP conformance and libfx measurements
         if: contains(matrix.checks, 'group:mcp-conformance') || contains(matrix.checks, 'group:sdk') || contains(matrix.checks, 'group:macos-sdk-native')
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
@@ -341,14 +341,14 @@ jobs:
 
       - name: Download libfx coverage addon
         if: contains(matrix.checks, 'group:sdk') || contains(matrix.checks, 'group:macos-sdk-native')
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: libfx-linux-x64-coverage
           path: zig-out/lib
 
       - name: Setup Bun for libfx measurements
         if: contains(matrix.checks, 'group:sdk') || contains(matrix.checks, 'group:macos-sdk-native')
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.4.2"
 
@@ -376,7 +376,7 @@ jobs:
           python3 -m scripts.coverage_map run --binary zig-out/bin/fx --libfx-binary zig-out/lib/libfx.node --folder "$COVERAGE_FOLDER" --out "coverage-part-$JOB.json" "${checks[@]}"
 
       - name: Share the part
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-part-${{ strategy.job-index }}
           path: coverage-part-${{ strategy.job-index }}.json
@@ -389,10 +389,10 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download the parts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: coverage-part-*
           merge-multiple: true
@@ -402,7 +402,7 @@ jobs:
         run: python3 -m scripts.coverage_map merge --out coverage-map.json parts/*.json
 
       - name: Save the map
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: coverage-map
           path: coverage-map.json
@@ -428,7 +428,7 @@ jobs:
       group_2: ${{ steps.list.outputs.group_2 }}
       group_3: ${{ steps.list.outputs.group_3 }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: List targets
         id: list
@@ -699,7 +699,7 @@ jobs:
       # time, so it is off.
       TSAN_OPTIONS: halt_on_error=0:abort_on_error=0:exitcode=0:atexit_sleep_ms=0
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # Restores main's unit-test cache for the dependencies, compiler_rt, and
       # libc it keeps. This job never saves a cache.
@@ -773,7 +773,7 @@ jobs:
 
       - name: Upload the log
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: tsan-log-${{ matrix.shard.id }}-run-${{ matrix.run }}
           path: tsan.log
@@ -796,7 +796,7 @@ jobs:
     outputs:
       run: ${{ steps.gate.outputs.run }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Compare with the last finished run
         id: gate
@@ -818,7 +818,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -839,7 +839,7 @@ jobs:
           grep -q 'Mach-O 64-bit arm64 executable' "$RUNNER_TEMP/fx-file.txt"
 
       - name: Share the binary with the E2E shards
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fx-macos-arm64-e2e
           path: zig-out/bin/fx
@@ -873,12 +873,12 @@ jobs:
       FX_REQUIRE_TMUX: "1"
       SHARD_INDEX: ${{ matrix.shard.index }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
       - name: Download the shared binary
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fx-macos-arm64-e2e
           path: zig-out/bin
@@ -891,13 +891,13 @@ jobs:
 
       # Some E2E fixtures build small Zig helpers.
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: "0.17.1"
           use-cache: false
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.3.14"
 
@@ -945,7 +945,7 @@ jobs:
 
       - name: Keep the list of failed files
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: macos-e2e-failed-${{ matrix.shard.index }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/fx-e2e-failed
@@ -955,7 +955,7 @@ jobs:
       # The folder holds files only when a row failed, and nothing is uploaded when it is empty.
       - name: Keep what a failing E2E row saw
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fx-e2e-evidence-shard-${{ matrix.shard.index }}-attempt-${{ github.run_attempt }}
           path: ${{ runner.temp }}/fx-e2e-evidence
@@ -1971,7 +1971,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Zig
         id: zig
@@ -1986,7 +1986,7 @@ jobs:
           zig build fx-term-wasm -Dwasm-surface=term -Doptimize=ReleaseSmall
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
@@ -1997,7 +1997,7 @@ jobs:
           node sdk/scripts/optimize-wasm.mjs zig-out/bin/fx-core.wasm zig-out/bin/fx-term.wasm
 
       - name: Share WASM surfaces with SDK model check
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sdk-wasm
           path: |
@@ -2014,11 +2014,11 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # build.zig locates node_api.h through the node on PATH.
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
@@ -2036,7 +2036,7 @@ jobs:
           cp zig-out/lib/libfx.node native-addons/libfx.linux-x64.node
 
       - name: Share the addon with SDK model check
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: sdk-napi-linux-x64
           path: native-addons/libfx.linux-x64.node
@@ -2055,26 +2055,26 @@ jobs:
       matrix:
         part: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.4.2"
 
       - name: Download WASM surfaces
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: sdk-wasm
           path: zig-out/bin
 
       - name: Download Linux addon
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: sdk-napi-linux-x64
           path: native-addons
@@ -2116,7 +2116,7 @@ jobs:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Zig
         id: zig
@@ -2132,7 +2132,7 @@ jobs:
         run: scripts/smoke-binary.sh zig-out/bin/fx
 
       - name: Share the binary with nightly jobs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: fx-linux-x86_64-nightly
           path: zig-out/bin/fx
@@ -2196,10 +2196,10 @@ jobs:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download fx
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fx-linux-x86_64-nightly
           path: zig-out/bin
@@ -2208,7 +2208,7 @@ jobs:
         run: chmod +x zig-out/bin/fx
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.3.14"
 
@@ -2237,7 +2237,7 @@ jobs:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       # The MCP driver builds its labs against src/mcp/.
       - name: Setup Zig
@@ -2247,7 +2247,7 @@ jobs:
           cache-key: pr-build-ReleaseSafe
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.3.14"
 
@@ -2285,10 +2285,10 @@ jobs:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.3.14"
 
@@ -2327,10 +2327,10 @@ jobs:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download fx
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fx-linux-x86_64-nightly
           path: zig-out/bin
@@ -2345,7 +2345,7 @@ jobs:
           cache-key: pr-build-ReleaseSafe
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.3.14"
 
@@ -2382,7 +2382,7 @@ jobs:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
@@ -2391,7 +2391,7 @@ jobs:
           cache-key: pr-build-ReleaseSafe
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.3.14"
 
@@ -2416,7 +2416,7 @@ jobs:
       matrix:
         part: ["main-1", "main-2", "main-3"]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Model-check the logins kept per team
         env:
@@ -2438,7 +2438,7 @@ jobs:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Model-check the deep subagent configs
         run: |
@@ -2459,7 +2459,7 @@ jobs:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Model-check subagent messages, turn cancel, session writes, live sessions, accepted input, and the submit gate
         run: |
@@ -2484,10 +2484,10 @@ jobs:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download fx
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fx-linux-x86_64-nightly
           path: zig-out/bin
@@ -2496,7 +2496,7 @@ jobs:
         run: chmod +x zig-out/bin/fx
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.3.14"
 
@@ -2535,7 +2535,7 @@ jobs:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Zig
         id: zig
@@ -2545,7 +2545,7 @@ jobs:
           cache-key: pr-checks
 
       - name: Download fx
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fx-linux-x86_64-nightly
           path: zig-out/bin
@@ -2554,7 +2554,7 @@ jobs:
         run: chmod +x zig-out/bin/fx
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.3.14"
 
@@ -2580,10 +2580,10 @@ jobs:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download fx
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: fx-linux-x86_64-nightly
           path: zig-out/bin
@@ -2592,7 +2592,7 @@ jobs:
         run: chmod +x zig-out/bin/fx
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.3.14"
 
@@ -2617,7 +2617,7 @@ jobs:
       AI_GATEWAY_API_KEY: ""
       VERCEL_OIDC_TOKEN: ""
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
@@ -2626,7 +2626,7 @@ jobs:
           cache-key: pr-build-ReleaseSafe
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.3.14"
 
@@ -2650,7 +2650,7 @@ jobs:
       VERCEL_OIDC_TOKEN: ""
       FX_SOUND: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Zig
         uses: ./.github/actions/setup-zig
@@ -2659,7 +2659,7 @@ jobs:
           cache-key: pr-build-ReleaseSafe
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.3.14"
 
@@ -2880,10 +2880,10 @@ jobs:
       EXPECTED_FILE: ${{ format('Mach-O 64-bit executable {0}', matrix.arch == 'aarch64' && 'arm64' || 'x86_64') }}
       EVIDENCE_NAME: macos-${{ matrix.arch }}-${{ github.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Download macOS binaries
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           name: binary-size-input-${{ env.EVIDENCE_NAME }}
           path: ${{ runner.temp }}/fx-binary-size-evidence
@@ -2918,7 +2918,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Zig
         id: zig
@@ -2938,7 +2938,7 @@ jobs:
 
       - name: Upload long-turn memory evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: long-turn-memory-${{ github.sha }}
           path: |
@@ -2953,7 +2953,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Zig
         id: zig
@@ -2972,7 +2972,7 @@ jobs:
 
       - name: Upload agent capacity evidence
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: agent-capacity-${{ github.sha }}
           path: |
@@ -2986,7 +2986,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
       - name: Setup Zig
         id: zig
@@ -2996,12 +2996,12 @@ jobs:
           cache-key: pr-build-ReleaseSafe
 
       - name: Setup Node
-        uses: actions/setup-node@v4
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "24"
 
       - name: Setup Bun
-        uses: oven-sh/setup-bun@v2
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
         with:
           bun-version: "1.4.2"
 
@@ -3038,7 +3038,7 @@ jobs:
 
       - name: Upload raw libfx TTFT samples
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: libfx-ttft-${{ github.sha }}
           path: benchmarks/results/libfx/*.json
@@ -3263,5 +3263,3 @@ jobs:
       - name: Run full ACP tests
         run: bun test acp.test.ts
         working-directory: tests/e2e
-        env:
-          AI_GATEWAY_API_KEY: ${{ secrets.AI_GATEWAY_API_KEY }}
