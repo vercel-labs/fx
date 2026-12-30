@@ -2272,6 +2272,7 @@ pub const RequestEstimate = struct {
     /// later request that only adds images. Null when an fx from before it
     /// saved the estimate, or the request had too many images to order.
     image_order: ?ImageOrderDigest = null,
+    opaque_bytes: ?u64 = null,
 
     /// An image identity is a hash, which is seldom UTF-8, so `std.json`
     /// writes it as an array of numbers, which the session log's text-only
@@ -2286,6 +2287,7 @@ pub const RequestEstimate = struct {
             image_identity: ?[32]u8 = null,
             compaction_count: ?u64 = null,
             image_order: ?ImageOrderDigest = null,
+            opaque_bytes: ?u64 = null,
         };
         const wire = try json_decode.innerParse(Wire, alloc, source, options);
         var estimate: RequestEstimate = undefined;
