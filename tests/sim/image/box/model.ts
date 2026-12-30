@@ -7,7 +7,7 @@ import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
 type ToolSpec = { tool: string; input: object; id?: string };
-type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; chat?: string; status?: number; body?: object; finish?: string };
+type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; hold?: boolean; providerMetadata?: Record<string, unknown>; seconds?: number; chat?: string; status?: number; body?: object; finish?: string };
 const { answers, pingSeconds, reviewerQuotes, models: listedModels, recordResults, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: string[]; recordResults?: boolean; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
@@ -89,11 +89,14 @@ const toolResultsOf = (body: string): string[] | undefined => {
 };
 const requests: { rest: string; headers: Record<string, string> }[] = [];
 let calls = 0;
+let releaseHeld: (() => void) | null = null;
+let heldReleased = false;
 
 Bun.serve({
   port: 8080, hostname: "127.0.0.1", idleTimeout: 0, maxRequestBodySize: 512 << 20,
   async fetch(req) {
     const path = new URL(req.url).pathname;
+    if (path === "/_sim/release") { heldReleased = true; releaseHeld?.(); releaseHeld = null; return new Response("ok"); }
     const signedIn = await signIn(req, path);
     if (signedIn) return signedIn;
     if (path.endsWith("/models")) return Response.json({ data: models });
@@ -123,6 +126,27 @@ Bun.serve({
       return Response.json(answer.body ?? {}, { status: answer.status, headers: { "content-type": "application/json" } });
     }
     if (answer.finish === "content_filter") return sse({ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } });
+    if (answer.calls && answer.hold) {
+      const enc = new TextEncoder();
+      const gate = heldReleased ? Promise.resolve() : new Promise<void>((r) => { releaseHeld = r; });
+      const specs = answer.calls.map((c) => ({ id: c.id ?? `call_${++calls}`, tool: c.tool, input: c.input }));
+      return new Response(new ReadableStream({
+        async start(ctrl) {
+          for (const c of specs) {
+            for (const ev of [
+              { type: "tool-input-start", id: c.id, toolName: c.tool },
+              { type: "tool-input-delta", id: c.id, delta: JSON.stringify(c.input) },
+              { type: "tool-input-end", id: c.id },
+              { type: "tool-call", toolCallId: c.id, toolName: c.tool, input: c.input },
+            ]) ctrl.enqueue(enc.encode(`data: ${JSON.stringify(ev)}\n\n`));
+          }
+          await gate;
+          heldReleased = false;
+          ctrl.enqueue(enc.encode(`data: ${JSON.stringify(end("tool-calls"))}\n\ndata: [DONE]\n\n`));
+          ctrl.close();
+        },
+      }), { headers: { "content-type": "text/event-stream" } });
+    }
     if (answer.calls) return sse(...answer.calls.map((c) => ({ type: "tool-call", toolCallId: c.id ?? `call_${++calls}`, toolName: c.tool, input: c.input })), end("tool-calls"));
     return answer.tool ? call(`call_${++calls}`, answer.tool, answer.input!, answer.providerMetadata) : sse({ type: "text-delta", id: "a", delta: answer.say }, end("stop"));
   },

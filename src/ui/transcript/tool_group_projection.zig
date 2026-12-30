@@ -8665,6 +8665,57 @@ fn isRunningCall(detail: ?*const ToolDetailRecord) bool {
     return !(record.activity_kind == .command and record.command_process_presentation != null);
 }
 
+/// Step progress suffix ` · M of N` for a single active call in a collapsed
+/// group when its step queued at least two non-ask calls, in `scratch`. Scans
+/// `details` (not `rows` or `status_indices`) so merged rows, fixed/folded
+/// retries, and `ask_user_question` entries omitted from `status_indices` are
+/// all accounted for, and counts completed calls so out-of-order completions
+/// never move `M` backward.
+noinline fn stepProgressNote(
+    scratch: std.mem.Allocator,
+    active_detail: ?*const ToolDetailRecord,
+    details: []const ToolDetailRecord,
+) ![]const u8 {
+    const active = active_detail orelse return "";
+    const order = active.step_order orelse return "";
+    if (order.step_id == 0 or order.total <= 1) return "";
+    const active_turn = if (active.lifecycle_id) |id| id.turn_id else null;
+    var done: u32 = 0;
+    var asks: u32 = 0;
+    for (details) |*detail| {
+        const entry_order = detail.step_order orelse continue;
+        if (entry_order.step_id != order.step_id) continue;
+        const entry_turn = if (detail.lifecycle_id) |id| id.turn_id else null;
+        if (entry_turn != active_turn) continue;
+        if (detail.activity_kind == .ask or std.mem.eql(u8, detail.tool_name, "ask_user_question")) {
+            asks +|= 1;
+        } else if (!isPendingRequest(detail) and !isRunningCall(detail)) {
+            done +|= 1;
+        }
+    }
+    const total = order.total -| asks;
+    if (total <= 1) return "";
+    var buf: [32]u8 = undefined;
+    var out = std.Io.Writer.fixed(&buf);
+    writeCount(&out, " · ", @min(done +| 1, total), " of ") catch return error.OutOfMemory;
+    writeCount(&out, "", total, "") catch return error.OutOfMemory;
+    return scratch.dupe(u8, out.buffered());
+}
+
+/// Pending batch suffix ` · N subagents` for a collapsed header promoted to
+/// `last_pending` when multiple rows wait and every waiting row is a subagent.
+/// Allocated in `scratch`.
+noinline fn pendingBatchNote(scratch: std.mem.Allocator, rows: []const StoryRow, pending_rows: usize) ![]const u8 {
+    if (pending_rows <= 1) return "";
+    for (rows) |*row| {
+        if (!rowWaits(row)) continue;
+        const is_subagent = row.identity.kind == .subagent or
+            (row.detail != null and row.detail.?.activity_kind == .subagent);
+        if (!is_subagent) return "";
+    }
+    return countNoun(scratch, " · ", pending_rows, " subagent", " subagents");
+}
+
 /// Header for a collapsed group with at least one actively running call, in
 /// `scratch`. One running call displays its own row label (no trailing `...`);
 /// two or more display counted running verbs over only the active calls.
@@ -8703,8 +8754,12 @@ fn formatCollapsedActiveHeader(
             break;
         }
         const text = try storyRowText(scratch, &active_rows.items[0], style, cols);
+        const progress_note = try stepProgressNote(scratch, active_rows.items[0].detail, details);
         const fail_mark = if (has_failure) try std.mem.concat(scratch, u8, &.{ " ", try inFailureStyle(scratch, "✗", style) }) else "";
-        const tail = if (fail_mark.len > 0 or states.len > 0) try std.mem.concat(scratch, u8, &.{ fail_mark, states }) else "";
+        const tail = if (progress_note.len > 0 or fail_mark.len > 0 or states.len > 0)
+            try std.mem.concat(scratch, u8, &.{ progress_note, fail_mark, states })
+        else
+            "";
         return try applySummaryStyle(scratch, try clipStoryRow(scratch, "● ", &active_rows.items[0], &text, tail, cols, style), style);
     }
 
@@ -8925,7 +8980,11 @@ fn writeGroupBlock(
         const base_mark = if (succeeded_command) " ✓" else if (unnamed_failure) try std.mem.concat(scratch, u8, &.{ " ", try inFailureStyle(scratch, "✗", style) }) else "";
         // When collapsed, a promoted single row is the visible header itself,
         // so leave out the waiting calls its own text already names (UI-4.1, UI-4.14).
-        const mark = if (runner_note.len > 0) try std.mem.concat(scratch, u8, &.{ runner_note, base_mark }) else base_mark;
+        const batch_note = if (collapse_tool_calls and rowWaits(row)) try pendingBatchNote(scratch, rows.items, pending_rows) else "";
+        const mark = if (batch_note.len > 0 or runner_note.len > 0)
+            try std.mem.concat(scratch, u8, &.{ batch_note, runner_note, base_mark })
+        else
+            base_mark;
         break :blk try applySummaryStyle(scratch, try clipStoryRow(scratch, "● ", row, &single_text_value, mark, cols, style), style);
     } else if (try formatStoryHeader(scratch, tally, summary, rows.items, style, collapse_tool_calls, header_pending)) |story| blk: {
         var visible = story;
@@ -23853,7 +23912,7 @@ test "pr1 shows long pending calls and keeps Writing while waiting in both views
         const collapsed = try render(alloc, &e, &d, null, true);
         defer alloc.free(collapsed);
         errdefer std.debug.print("4 subagents collapsed: {s}\n", .{collapsed});
-        try std.testing.expectEqualStrings("● Writing task for agent-4", std.mem.trim(u8, collapsed, "\n"));
+        try std.testing.expectEqualStrings("● Writing task for agent-4 · 4 subagents", std.mem.trim(u8, collapsed, "\n"));
     }
 
     // Approval open: focused pending call + hidden pending short call -> "".
@@ -24630,5 +24689,399 @@ test "pending tool row edge regressions: failed header, awaitsStatus, sub_seen, 
         defer alloc.free(raw);
         try std.testing.expectEqual(@as(usize, 2), std.mem.countScalar(u8, std.mem.trim(u8, raw, "\n"), '\n') + 1);
         try std.testing.expect(std.mem.find(u8, raw, "Writing task for") == null);
+    }
+}
+
+fn testRenderGroupLine(
+    alloc: std.mem.Allocator,
+    entries: []const TranscriptEntry,
+    details: []const ToolDetailRecord,
+    cols: u16,
+    collapsed: bool,
+    style: SummaryStyle,
+) ![]u8 {
+    var projection = try buildStyledFocusedInterruptible(alloc, entries, details, cols, null, collapsed, false, style, .{}, null);
+    defer projection.deinit(alloc);
+    var painted: std.ArrayList(u8) = .empty;
+    defer painted.deinit(alloc);
+    for (projection.entry_actions.items, 0..) |action, i| switch (action) {
+        .override => |o| {
+            try painted.appendSlice(alloc, o.bytes);
+            try painted.append(alloc, '\n');
+        },
+        .keep => if (entries[i] == .raw_bytes and entries[i].raw_bytes.class == .tool_status) {
+            try painted.appendSlice(alloc, entries[i].raw_bytes.bytes);
+        },
+        .hide => {},
+    };
+    if (painted.items.len == 0) return alloc.dupe(u8, "");
+    return visibleLinesForTest(alloc, painted.items, cols);
+}
+
+fn expectCollapsedHeader(
+    alloc: std.mem.Allocator,
+    entries: []const TranscriptEntry,
+    details: []const ToolDetailRecord,
+    cols: u16,
+    style: SummaryStyle,
+    want: []const u8,
+) !void {
+    const raw = try testRenderGroupLine(alloc, entries, details, cols, true, style);
+    defer alloc.free(raw);
+    const got = std.mem.trim(u8, raw, "\n");
+    errdefer std.debug.print("got={s} want={s}\n", .{ got, want });
+    try std.testing.expectEqualStrings(want, got);
+}
+
+fn testParseStepProgress(note: []const u8) ?struct { m: u32, n: u32 } {
+    if (note.len == 0) return null;
+    if (!std.mem.startsWith(u8, note, " · ")) return null;
+    const rest = note[" · ".len..];
+    const sep = std.mem.find(u8, rest, " of ") orelse return null;
+    const m = std.fmt.parseInt(u32, rest[0..sep], 10) catch return null;
+    const n = std.fmt.parseInt(u32, rest[sep + " of ".len ..], 10) catch return null;
+    return .{ .m = m, .n = n };
+}
+
+test "collapsed header step progress and pending subagent batch suffix" {
+    try std.testing.expectEqual(@as(usize, 16), @sizeOf(types.ToolStepOrder));
+    const alloc = std.testing.allocator;
+    const g: types.ToolPresentationGroupId = .{ .turn_id = 1, .anchor_step_id = 1 };
+    const lc = struct {
+        fn make(turn_id: u64, step_id: u64, call_id: []const u8) types.ToolLifecycleId {
+            return .{ .turn_id = turn_id, .step_id = step_id, .call_id = call_id };
+        }
+    }.make;
+
+    // 1. Mixed 12-call step with merged completed reads and hidden pending short calls.
+    {
+        var r1 = storyReadDetailForTest(1, "a.zig");
+        r1.presentation_group_id = g;
+        r1.lifecycle_id = lc(1, 1, "g1");
+        r1.step_order = .{ .step_id = 1, .ordinal = 0, .total = 12 };
+        var r2 = storyReadDetailForTest(2, "b.zig");
+        r2.presentation_group_id = g;
+        r2.lifecycle_id = lc(1, 1, "g2");
+        r2.step_order = .{ .step_id = 1, .ordinal = 1, .total = 12 };
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Read a.zig\n"),
+            rowsEntryForTest(2, "● Read b.zig\n"),
+            rowsEntryForTest(3, "● Running sh gate.sh\n"),
+            rowsEntryForTest(4, "● " ++ tooling_presentation.pending_subagent_target_label ++ " agent-2\n"),
+            rowsEntryForTest(5, "● Preparing to monitor echo x\n"),
+            rowsEntryForTest(6, "● Writing out.txt\n"),
+            rowsEntryForTest(7, "● " ++ tooling_presentation.pending_edit_target_label ++ " a.zig\n"),
+            rowsEntryForTest(8, "● Preparing to search retry\n"),
+            rowsEntryForTest(9, "● " ++ tooling_presentation.pending_subagent_target_label ++ " agent-3\n"),
+            rowsEntryForTest(10, "● Preparing to read d.zig\n"),
+            rowsEntryForTest(11, "● " ++ tooling_presentation.pending_command_label ++ "\n"),
+            rowsEntryForTest(12, "● Preparing to wait\n"),
+        };
+        const d = [_]ToolDetailRecord{
+            r1,
+            r2,
+            .{ .entry_id = 3, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "g3"), .step_order = .{ .step_id = 1, .ordinal = 2, .total = 12 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"sh gate.sh\"}"), .command_display = @constCast("sh gate.sh") },
+            .{ .entry_id = 4, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "g4"), .step_order = .{ .step_id = 1, .ordinal = 3 }, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"agent-2\",\"message\":\"go\"}"), .streaming = true },
+            .{ .entry_id = 5, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "g5"), .step_order = .{ .step_id = 1, .ordinal = 4 }, .tool_name = @constCast("monitor"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"start\",\"command\":\"echo x\"}"), .streaming = true },
+            .{ .entry_id = 6, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "g6"), .step_order = .{ .step_id = 1, .ordinal = 5 }, .tool_name = @constCast("write_file"), .activity_kind = .write, .arguments_json = @constCast("{\"path\":\"out.txt\",\"content\":\"ok\"}"), .streaming = true },
+            .{ .entry_id = 7, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "g7"), .step_order = .{ .step_id = 1, .ordinal = 6 }, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast("{\"path\":\"a.zig\",\"old_string\":\"x\",\"new_string\":\"y\"}"), .streaming = true },
+            .{ .entry_id = 8, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "g8"), .step_order = .{ .step_id = 1, .ordinal = 7 }, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast("{\"pattern\":\"retry\"}"), .streaming = true },
+            .{ .entry_id = 9, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "g9"), .step_order = .{ .step_id = 1, .ordinal = 8 }, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"agent-3\",\"message\":\"go\"}"), .streaming = true },
+            .{ .entry_id = 10, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "g10"), .step_order = .{ .step_id = 1, .ordinal = 9 }, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"d.zig\"}"), .streaming = true },
+            .{ .entry_id = 11, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "g11"), .step_order = .{ .step_id = 1, .ordinal = 10 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"echo hi\"}"), .streaming = true },
+            .{ .entry_id = 12, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "g12"), .step_order = .{ .step_id = 1, .ordinal = 11 }, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"wait\"}"), .streaming = true },
+        };
+        try expectCollapsedHeader(alloc, &e, &d, 100, .{}, "● Running sh gate.sh · 3 of 12");
+        try expectCollapsedHeader(alloc, &e, &d, 51, .{}, "● Running sh gate.sh · 3 of 12");
+        try expectCollapsedHeader(alloc, &e, &d, 100, .{ .running_stage = .still_running }, "● Running sh gate.sh · 3 of 12 · still running");
+        const full = try testRenderGroupLine(alloc, &e, &d, 100, false, .{});
+        defer alloc.free(full);
+        try std.testing.expect(std.mem.find(u8, full, "· 3 of 12") == null);
+    }
+
+    // 2. Progress precedes failure mark, failure count, and pace note; fits and clips cleanly at 51 cols.
+    {
+        var r1 = storyReadDetailForTest(1, "a.zig");
+        r1.presentation_group_id = g;
+        r1.step_order = .{ .step_id = 1, .ordinal = 0, .total = 6 };
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Read a.zig\n"),
+            rowsEntryForTest(2, "● Exited 1 sh fail.sh\n"),
+            rowsEntryForTest(3, "● Ran echo ok\n"),
+            rowsEntryForTest(4, "● Running sh step4.sh\n"),
+        };
+        const d = [_]ToolDetailRecord{
+            r1,
+            .{ .entry_id = 2, .presentation_group_id = g, .step_order = .{ .step_id = 1, .ordinal = 1, .total = 6 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"sh fail.sh\"}"), .outcome = .completed, .command_process_presentation = .{ .exit_code = 1 } },
+            .{ .entry_id = 3, .presentation_group_id = g, .step_order = .{ .step_id = 1, .ordinal = 2, .total = 6 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"echo ok\"}"), .outcome = .completed, .command_process_presentation = .{ .exit_code = 0 } },
+            .{ .entry_id = 4, .presentation_group_id = g, .step_order = .{ .step_id = 1, .ordinal = 3, .total = 6 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"sh step4.sh\"}"), .command_display = @constCast("sh step4.sh") },
+        };
+        try expectCollapsedHeader(alloc, &e, &d, 100, .{}, "● Running sh step4.sh · 4 of 6 ✗ · 1 failed");
+        try expectCollapsedHeader(alloc, &e, &d, 51, .{}, "● Running sh step4.sh · 4 of 6 ✗ · 1 failed");
+        try expectCollapsedHeader(alloc, &e, &d, 100, .{ .running_stage = .still_running }, "● Running sh step4.sh · 4 of 6 ✗ · 1 failed · still running");
+        // Long command at 51 cols keeps the 22-cell tail (22 * 2 = 44 <= 51).
+        var long_d = d;
+        long_d[3].command_display = @constCast("sh very_long_verification_script_name.sh");
+        const clipped = try testRenderGroupLine(alloc, &e, &long_d, 51, true, .{});
+        defer alloc.free(clipped);
+        const trimmed = std.mem.trim(u8, clipped, "\n");
+        try std.testing.expect(std.mem.endsWith(u8, trimmed, " · 4 of 6 ✗ · 1 failed"));
+        try std.testing.expect(display_width.visibleWidthIgnoringAnsi(trimmed) <= 51);
+    }
+
+    // 3. Multi-step group where step 1 finished 1 call and step 2 has total = 1 omits suffix.
+    {
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Ran echo alpha\n"),
+            rowsEntryForTest(2, "● Running sh step2.sh\n"),
+        };
+        const d = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "c1"), .step_order = .{ .step_id = 1, .ordinal = 0, .total = 1 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"echo alpha\"}"), .outcome = .completed, .command_process_presentation = .{ .exit_code = 0 } },
+            .{ .entry_id = 2, .presentation_group_id = g, .lifecycle_id = lc(1, 2, "c2"), .step_order = .{ .step_id = 2, .ordinal = 0, .total = 1 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"sh step2.sh\"}"), .command_display = @constCast("sh step2.sh") },
+        };
+        try expectCollapsedHeader(alloc, &e, &d, 100, .{}, "● Running sh step2.sh");
+    }
+
+    // 4. Out-of-order concurrent completion counts done + 1 (not ordinal + 1).
+    {
+        var r2 = storyReadDetailForTest(2, "b.zig");
+        r2.presentation_group_id = g;
+        r2.lifecycle_id = lc(1, 1, "c2");
+        r2.step_order = .{ .step_id = 1, .ordinal = 1, .total = 3 };
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Running sh slow.sh\n"),
+            rowsEntryForTest(2, "● Read b.zig\n"),
+            rowsEntryForTest(3, "● Writing c.txt\n"),
+        };
+        const d = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "c1"), .step_order = .{ .step_id = 1, .ordinal = 0, .total = 3 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"sh slow.sh\"}"), .command_display = @constCast("sh slow.sh") },
+            r2,
+            .{ .entry_id = 3, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "c3"), .step_order = .{ .step_id = 1, .ordinal = 2, .total = 3 }, .tool_name = @constCast("write_file"), .activity_kind = .write, .arguments_json = @constCast("{\"path\":\"c.txt\",\"content\":\"hi\"}"), .streaming = true },
+        };
+        try expectCollapsedHeader(alloc, &e, &d, 100, .{}, "● Running sh slow.sh · 2 of 3");
+    }
+
+    // 5. Concurrent active_indices.len == 2 omits step progress.
+    {
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Running sh a.sh\n"),
+            rowsEntryForTest(2, "● Running sh b.sh\n"),
+        };
+        const d = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .step_order = .{ .step_id = 1, .ordinal = 0, .total = 4 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"sh a.sh\"}") },
+            .{ .entry_id = 2, .presentation_group_id = g, .step_order = .{ .step_id = 1, .ordinal = 1, .total = 4 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"sh b.sh\"}") },
+        };
+        try expectCollapsedHeader(alloc, &e, &d, 100, .{}, "● Running 2 commands");
+    }
+
+    // 6. Merged reads, ask_user_question subtraction, turn_id scoping, and total <= 1 / null / step_id == 0 omission.
+    {
+        // ask_user_question reduces total from 3 to 2 (1 of 2), and from 2 to 1 (omitted).
+        const e3 = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Running sh a.sh\n"),
+            rowsEntryForTest(2, "● Writing a question\n"),
+            rowsEntryForTest(3, "● Writing b.txt\n"),
+        };
+        const d3 = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "c1"), .step_order = .{ .step_id = 1, .ordinal = 0, .total = 3 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"sh a.sh\"}"), .command_display = @constCast("sh a.sh") },
+            .{ .entry_id = 2, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "c2"), .step_order = .{ .step_id = 1, .ordinal = 1, .total = 3 }, .tool_name = @constCast("ask_user_question"), .activity_kind = .ask, .streaming = true },
+            .{ .entry_id = 3, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "c3"), .step_order = .{ .step_id = 1, .ordinal = 2, .total = 3 }, .tool_name = @constCast("write_file"), .activity_kind = .write, .arguments_json = @constCast("{\"path\":\"b.txt\",\"content\":\"hi\"}"), .streaming = true },
+        };
+        try expectCollapsedHeader(alloc, &e3, &d3, 100, .{}, "● Running sh a.sh · 1 of 2\n● Writing a question");
+
+        var d2 = d3[0..2].*;
+        d2[0].step_order.?.total = 2;
+        d2[1].step_order.?.total = 2;
+        try expectCollapsedHeader(alloc, e3[0..2], &d2, 100, .{}, "● Running sh a.sh\n● Writing a question");
+
+        // Different turn_id with same step_id is not counted in done or asks.
+        const d_turn = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .lifecycle_id = lc(1, 1, "old"), .step_order = .{ .step_id = 1, .ordinal = 0, .total = 2 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"echo old\"}"), .outcome = .completed, .command_process_presentation = .{ .exit_code = 0 } },
+            .{ .entry_id = 2, .presentation_group_id = g, .lifecycle_id = lc(2, 1, "cur"), .step_order = .{ .step_id = 1, .ordinal = 0, .total = 3 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"sh cur.sh\"}"), .command_display = @constCast("sh cur.sh") },
+        };
+        const e_turn = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Ran echo old\n"),
+            rowsEntryForTest(2, "● Running sh cur.sh\n"),
+        };
+        try expectCollapsedHeader(alloc, &e_turn, &d_turn, 100, .{}, "● Running sh cur.sh · 1 of 3");
+
+        // total = 0, total = 1, step_id = 0, step_order = null all omit suffix.
+        for ([_]?types.ToolStepOrder{
+            null,
+            .{ .step_id = 1, .ordinal = 0, .total = 0 },
+            .{ .step_id = 1, .ordinal = 0, .total = 1 },
+            .{ .step_id = 0, .ordinal = 0, .total = 4 },
+        }) |order| {
+            const e_one = [_]TranscriptEntry{rowsEntryForTest(1, "● Running sh x.sh\n")};
+            const d_one = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .step_order = order, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"sh x.sh\"}"), .command_display = @constCast("sh x.sh") }};
+            try expectCollapsedHeader(alloc, &e_one, &d_one, 100, .{}, "● Running sh x.sh");
+        }
+    }
+
+    // 7. Pending batch suffix: 4 subagents (with and without an earlier completed read), merged commands, mixed pending.
+    {
+        const e_subs = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● " ++ tooling_presentation.pending_subagent_target_label ++ " scout\n"),
+            rowsEntryForTest(2, "● " ++ tooling_presentation.pending_subagent_target_label ++ " audit\n"),
+            rowsEntryForTest(3, "● " ++ tooling_presentation.pending_subagent_target_label ++ " trace\n"),
+            rowsEntryForTest(4, "● " ++ tooling_presentation.pending_subagent_target_label ++ " security\n"),
+        };
+        const d_subs = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"scout\",\"message\":\"go\"}"), .streaming = true },
+            .{ .entry_id = 2, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"audit\",\"message\":\"go\"}"), .streaming = true },
+            .{ .entry_id = 3, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"trace\",\"message\":\"go\"}"), .streaming = true },
+            .{ .entry_id = 4, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"security\",\"message\":\"go\"}"), .streaming = true },
+        };
+        try expectCollapsedHeader(alloc, &e_subs, &d_subs, 100, .{}, "● Writing task for security · 4 subagents");
+        const full_subs = try testRenderGroupLine(alloc, &e_subs, &d_subs, 100, false, .{});
+        defer alloc.free(full_subs);
+        try std.testing.expect(std.mem.find(u8, full_subs, "· 4 subagents") == null);
+
+        // Earlier completed read in step 1 + 4 pending subagents in step 2 still shows · 4 subagents.
+        var r0 = storyReadDetailForTest(1, "plan.md");
+        r0.presentation_group_id = g;
+        var e_multi: [5]TranscriptEntry = undefined;
+        var d_multi: [5]ToolDetailRecord = undefined;
+        e_multi[0] = rowsEntryForTest(1, "● Read plan.md\n");
+        d_multi[0] = r0;
+        for (0..4) |i| {
+            e_multi[i + 1] = rowsEntryForTest(@intCast(i + 2), "● " ++ tooling_presentation.pending_subagent_target_label ++ "\n");
+            d_multi[i + 1] = d_subs[i];
+            d_multi[i + 1].entry_id = @intCast(i + 2);
+        }
+        try expectCollapsedHeader(alloc, &e_multi, &d_multi, 100, .{}, "● Writing task for security · 4 subagents");
+
+        // 3 merged identical pending commands stay "● Writing 3 commands" (pending_rows == 1).
+        const e_cmds = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● " ++ tooling_presentation.pending_command_label ++ "\n"),
+            rowsEntryForTest(2, "● " ++ tooling_presentation.pending_command_label ++ "\n"),
+            rowsEntryForTest(3, "● " ++ tooling_presentation.pending_command_label ++ "\n"),
+        };
+        const d_cmds = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo 1\"}"), .streaming = true },
+            .{ .entry_id = 2, .presentation_group_id = g, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo 1\"}"), .streaming = true },
+            .{ .entry_id = 3, .presentation_group_id = g, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo 1\"}"), .streaming = true },
+        };
+        try expectCollapsedHeader(alloc, &e_cmds, &d_cmds, 100, .{}, "● Writing 3 commands");
+
+        // Mixed pending (write_file + subagent) omits · N subagents.
+        const e_mix = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Writing out.txt\n"),
+            rowsEntryForTest(2, "● " ++ tooling_presentation.pending_subagent_target_label ++ " scout\n"),
+        };
+        const d_mix = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("write_file"), .activity_kind = .write, .arguments_json = @constCast("{\"path\":\"out.txt\",\"content\":\"hi\"}"), .streaming = true },
+            .{ .entry_id = 2, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"scout\",\"message\":\"go\"}"), .streaming = true },
+        };
+        try expectCollapsedHeader(alloc, &e_mix, &d_mix, 100, .{}, "● Writing task for scout");
+
+        // In-step folded failed edit counts both completed calls while keeping the failure mark.
+        const e_fold = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Failed to edit a.zig\n"),
+            rowsEntryForTest(2, "● Edited a.zig\n"),
+            rowsEntryForTest(3, "● Running sh check.sh\n"),
+        };
+        const d_fold = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .step_order = .{ .step_id = 1, .ordinal = 0, .total = 4 }, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast("{\"path\":\"a.zig\",\"old_string\":\"x\",\"new_string\":\"y\"}"), .outcome = .failed },
+            .{ .entry_id = 2, .presentation_group_id = g, .step_order = .{ .step_id = 1, .ordinal = 1, .total = 4 }, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast("{\"path\":\"a.zig\",\"old_string\":\"x\",\"new_string\":\"z\"}"), .outcome = .completed },
+            .{ .entry_id = 3, .presentation_group_id = g, .step_order = .{ .step_id = 1, .ordinal = 2, .total = 4 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"sh check.sh\"}"), .command_display = @constCast("sh check.sh") },
+        };
+        try expectCollapsedHeader(alloc, &e_fold, &d_fold, 100, .{}, "● Running sh check.sh · 3 of 4 ✗ · 1 failed");
+
+        // In-step fixed shell retry counts both calls even though the failed try is hidden from tally.
+        const e_retry = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Exited 1 echo ok\n"),
+            rowsEntryForTest(2, "● Ran echo ok\n"),
+            rowsEntryForTest(3, "● Running sh check.sh\n"),
+        };
+        const d_retry = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .step_order = .{ .step_id = 1, .ordinal = 0, .total = 4 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo ok\"}"), .outcome = .completed, .command_process_presentation = .{ .exit_code = 1 } },
+            .{ .entry_id = 2, .presentation_group_id = g, .step_order = .{ .step_id = 1, .ordinal = 1, .total = 4 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"echo ok\"}"), .outcome = .completed, .command_process_presentation = .{ .exit_code = 0 } },
+            .{ .entry_id = 3, .presentation_group_id = g, .step_order = .{ .step_id = 1, .ordinal = 2, .total = 4 }, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"sh check.sh\"}"), .command_display = @constCast("sh check.sh") },
+        };
+        try expectCollapsedHeader(alloc, &e_retry, &d_retry, 100, .{}, "● Running sh check.sh · 3 of 4");
+    }
+}
+
+test "fuzz: collapsed step progress is bounded and monotonic" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x524f5734);
+    const rng = prng.random();
+    const State = enum(u2) { pending, running, done, failed };
+
+    for (0..200) |seq| {
+        const total: usize = rng.intRangeAtMost(usize, 1, 32);
+        var is_ask: [32]bool = @splat(false);
+        var states: [32]State = @splat(.pending);
+        var details: [32]ToolDetailRecord = undefined;
+        var ask_count: u32 = 0;
+        for (0..total) |i| {
+            is_ask[i] = rng.intRangeLessThan(u8, 0, 6) == 0;
+            if (is_ask[i]) ask_count += 1;
+            details[i] = .{
+                .entry_id = @intCast(i + 1),
+                .lifecycle_id = .{ .turn_id = 1, .step_id = 7, .call_id = "c" },
+                .step_order = .{ .step_id = 7, .ordinal = @intCast(i), .total = @intCast(total) },
+                .tool_name = @constCast(if (is_ask[i]) "ask_user_question" else "shell"),
+                .activity_kind = if (is_ask[i]) .ask else .command,
+                .streaming = true,
+            };
+        }
+        var prev_m: u32 = 0;
+        var prev_done: u32 = 0;
+        const expected_n: u32 = @as(u32, @intCast(total)) -| ask_count;
+        var order: [64]usize = undefined;
+        for (0..total) |i| {
+            order[i * 2] = i;
+            order[i * 2 + 1] = i;
+        }
+        rng.shuffle(usize, order[0 .. total * 2]);
+
+        for (order[0 .. total * 2], 0..) |idx, step| {
+            switch (states[idx]) {
+                .pending => {
+                    states[idx] = .running;
+                    details[idx].streaming = false;
+                },
+                .running => {
+                    const fail = rng.boolean();
+                    states[idx] = if (fail) .failed else .done;
+                    details[idx].outcome = if (fail) .failed else .completed;
+                },
+                .done, .failed => continue,
+            }
+            var active_count: usize = 0;
+            var active_idx: usize = 0;
+            var done_count: u32 = 0;
+            for (0..total) |i| {
+                if (is_ask[i]) continue;
+                switch (states[i]) {
+                    .running => {
+                        active_count += 1;
+                        active_idx = i;
+                    },
+                    .done, .failed => done_count += 1,
+                    .pending => {},
+                }
+            }
+            if (active_count == 1) {
+                const note = try stepProgressNote(alloc, &details[active_idx], details[0..total]);
+                defer if (note.len > 0) alloc.free(note);
+                errdefer std.debug.print("seq={d} step={d} total={d} asks={d} done={d} note='{s}'\n", .{ seq, step, total, ask_count, done_count, note });
+                if (expected_n <= 1) {
+                    try std.testing.expectEqualStrings("", note);
+                } else {
+                    const parsed = testParseStepProgress(note) orelse return error.TestUnexpectedResult;
+                    try std.testing.expectEqual(expected_n, parsed.n);
+                    try std.testing.expect(parsed.m >= 1 and parsed.m <= parsed.n and parsed.n <= total);
+                    try std.testing.expect(parsed.m >= prev_m);
+                    if (done_count > prev_done and prev_m > 0 and prev_m < expected_n) {
+                        try std.testing.expect(parsed.m > prev_m);
+                    }
+                    prev_m = parsed.m;
+                    prev_done = done_count;
+                }
+            }
+        }
     }
 }

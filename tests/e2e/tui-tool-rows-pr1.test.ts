@@ -634,6 +634,7 @@ describe("T2: long_body_writing_and_mixed_batch", () => {
               expectNoForbidden(header, `T2b ${view}/${cols} header`, tracePath);
               expect(pane).toMatch(/Read a\.zig,\s*b\.zig/);
               expect(pane).toContain("Running sh gate.sh");
+              expect(pane).not.toContain("· 3 of 12");
               expect(pane).toContain("Writing task for agent-2");
               expect(pane).toContain("Writing task for agent-3");
               expect(pane).toContain("Writing out.txt");
@@ -641,8 +642,8 @@ describe("T2: long_body_writing_and_mixed_batch", () => {
               expect(pane).toContain("Writing a command: echo");
               expect(foundWords(pane, ["d.zig", "retry", "grep_files", "monitor", "watch"])).toEqual([]);
             } else {
-              expect(pane).toMatch(/^[●• ] ?Running sh gate\.sh( · still running)?$/m);
-              expect(pane).not.toMatch(/Running sh gate\.sh · (?!still running)/);
+              expect(pane).toMatch(/^[●• ] ?Running sh gate\.sh · 3 of 12( · still running)?$/m);
+              expect(pane).not.toMatch(/Running sh gate\.sh · 3 of 12 · (?!still running)/);
             }
 
             // Release the gate so g4..g12 execute and settle cleanly.
@@ -655,6 +656,85 @@ describe("T2: long_body_writing_and_mixed_batch", () => {
         );
       }, 60_000);
     }
+  }
+
+  for (const view of VIEWS) {
+    test.skipIf(!tmuxAvailable())(`4 pending subagents show count suffix only when collapsed (${view})`, async () => {
+      const held = createHeldSseStream();
+      const req1 = Promise.withResolvers<void>();
+      let parentTurn = 0;
+      const gateway = startDynamicFakeGateway((body) => {
+        if (body.includes("You are the subagent")) return fakeGatewayFinalText("CHILD_OK");
+        parentTurn += 1;
+        if (parentTurn === 1) {
+          req1.resolve();
+          return held.response;
+        }
+        return fakeGatewayFinalText("DONE_T2C");
+      });
+      const agents = ["scout", "audit", "trace", "security"] as const;
+
+      await withTui(
+        {
+          view,
+          cols: 100,
+          files: {},
+          gateway,
+          onFinally: () => held.close(),
+        },
+        async ({ session, tracePath }) => {
+          await session.sendText("Fan out to four.");
+          await req1.promise;
+
+          held.sendRaw(
+            agents
+              .map((agent, index) =>
+                startDelta(`sub_${index + 1}`, "subagent", `{"action":"message","agent":"${agent}","message":"Check ${agent}","report":"never"`),
+              )
+              .join(""),
+          );
+
+          const pendingPane = await waitForSseAndSteady(
+            session,
+            tracePath,
+            "tool-input-delta",
+            agents.length,
+            (pane) => pane.includes("Writing task for security"),
+          );
+
+          expectNoForbidden(pendingPane, `T2c ${view} pending`, tracePath);
+          if (view === "collapsed") {
+            expect(toolRowLines(pendingPane), `T2c collapsed rows (trace: ${tracePath})`).toEqual([
+              "● Writing task for security · 4 subagents",
+            ]);
+          } else {
+            expect(pendingPane).toContain("Setting up subagents");
+            expect(pendingPane).toContain("Writing task for security");
+            expect(pendingPane).not.toContain("· 4 subagents");
+          }
+
+          held.sendRaw(
+            agents
+              .map((agent, index) =>
+                finishCall(`sub_${index + 1}`, "subagent", "}", {
+                  action: "message",
+                  agent,
+                  message: `Check ${agent}`,
+                  report: "never",
+                }),
+              )
+              .join("") +
+              gatewayFinishToolCalls() +
+              sseData("[DONE]"),
+          );
+          held.close();
+
+          const settled = await session.waitForReplyAndTurnEnd("DONE_T2C", TIMEOUT * 2);
+          expectNoForbidden(settled, `T2c ${view} settled`, tracePath);
+          expect(settled).toContain("DONE_T2C");
+        },
+      );
+    }, 60_000);
   }
 });
 

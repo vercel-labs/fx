@@ -414,10 +414,13 @@ pub const CommandPlacement = enum {
 
 /// Position of a tool call within one model step so provisional rows for later
 /// known calls keep exact model order when an earlier unknown call creates its
-/// transcript entry only at authoritative start. In-memory only (RULES H2).
+/// transcript entry only at authoritative start. `total` holds the number of
+/// calls queued to run once step execution begins (0 while streaming).
+/// In-memory only (RULES H2).
 pub const ToolStepOrder = struct {
     step_id: u64,
     ordinal: u32,
+    total: u32 = 0,
 };
 
 pub const SubagentActionKind = enum { message, wait, other };
