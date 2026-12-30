@@ -3556,38 +3556,45 @@ const CopyCredential = struct {
     }
 };
 
-/// Public access and an fx login, whose team is in the URL, need no name. An
-/// API key or an OIDC token without a team header can read a private catalog
-/// of its own team, so it is named as its saved Token Pass answer is
-/// (`token_pass_check.name`): a hash of the key, or of the team and project
-/// the OIDC token names, never the secret. Null when it cannot be named,
-/// such as an OIDC token without those claims.
+/// Public access and an accounted fx login (whose team is in the URL and whose
+/// account is in the scope) need no credential name; an fx login without an
+/// account id cannot be named and keeps no disk copy. An API key or an OIDC
+/// token without a team header can read a private catalog of its own team, so
+/// it is named as its saved Token Pass answer is (`token_pass_check.name`): a
+/// hash of the key, or of the team and project the OIDC token names, never the
+/// secret. Null when it cannot be named, such as an OIDC token without those
+/// claims.
 fn modelCatalogCopyCredential(alloc: Allocator, access: credentials.CatalogAccess) ?CopyCredential {
     const authenticated = switch (access) {
         .public_only => return .{},
         .host_managed => return null,
         .authenticated => |value| value,
     };
-    if (authenticated.source == .fx_login) return .{};
+    if (authenticated.source == .fx_login) return if (access.accountId() != null) .{} else null;
     const named = token_pass_check.name(alloc, access.credentialSource() orelse return null, authenticated.credential, null, access.teamContext()) orelse return null;
     return .{ .name = named.saved_as orelse return null };
 }
 
 test "each gateway, team, and account names its own catalog copy scope" {
     const alloc = std.testing.allocator;
-    const fx_login = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", null));
+    const fx_login = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", "acct_test_1"));
     defer if (fx_login) |scope| alloc.free(scope);
-    const renewed = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-b", "team_1", null));
+    const renewed = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-b", "team_1", "acct_test_1"));
     defer if (renewed) |scope| alloc.free(scope);
-    const other_team = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_2", null));
+    const other_account = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", "acct_test_2"));
+    defer if (other_account) |scope| alloc.free(scope);
+    const other_team = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_2", "acct_test_1"));
     defer if (other_team) |scope| alloc.free(scope);
     const key_team = try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.ai_gateway_api_key, "key", "team_1", null));
     defer if (key_team) |scope| alloc.free(scope);
     // A renewed token reads the same catalog; the scope never holds a credential.
     try std.testing.expectEqualStrings(fx_login.?, renewed.?);
     try std.testing.expect(std.mem.find(u8, fx_login.?, "token-a") == null);
+    try std.testing.expect(!std.mem.eql(u8, fx_login.?, other_account.?));
     try std.testing.expect(!std.mem.eql(u8, fx_login.?, other_team.?));
     try std.testing.expect(!std.mem.eql(u8, fx_login.?, key_team.?));
+    try std.testing.expect((try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", null))) == null);
+    try std.testing.expect((try modelCatalogCopyScope(alloc, models_path, credentials.catalogAccessForCredentialAndAccount(.fx_login, "token-a", "team_1", ""))) == null);
     try std.testing.expect((try modelCatalogCopyScope(alloc, models_path, .host_managed)) == null);
 }
 
