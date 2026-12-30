@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { strict as assert } from "node:assert";
 import { spawnSync } from "node:child_process";
-import { copyFileSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -11,6 +11,24 @@ const scriptPath = fileURLToPath(import.meta.url);
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const addonPath = resolve(process.argv[2] || resolve(scriptDir, "../../zig-out/lib/libfx.node"));
 const mode = process.env.LIBFX_HANDLE_TAG_MODE || "";
+
+if (mode === "node-sdk-paths") {
+  const { homedir } = await import("node:os");
+  const { createFxEngine } = await import(pathToFileURL(resolve(scriptDir, "../node.js")).href);
+  const options = JSON.parse(process.env.LIBFX_HANDLE_TAG_OPTIONS);
+  const rawExpect = process.env.LIBFX_HANDLE_TAG_EXPECT_CODE || "";
+  const expectCode = rawExpect === "EMPTY_HOMEDIR" ? (homedir() === "" ? "LIBFX_INVALID_ARGUMENT" : "") : rawExpect;
+  if (expectCode) {
+    await assert.rejects(
+      () => createFxEngine({ backend: "native", nativeAddon: addonPath, apiKey: "test-key", ...options }),
+      { code: expectCode },
+    );
+  } else {
+    const engine = await createFxEngine({ backend: "native", nativeAddon: addonPath, apiKey: "test-key", ...options });
+    await engine.close();
+  }
+  process.exit(0);
+}
 
 if (mode === "path-child") {
   const require = createRequire(import.meta.url);
@@ -203,10 +221,8 @@ try {
 
   for (const [field, bad] of [
     ["home", ""],
-    ["home", "rel"],
     ["home", "/tmp/a\0b"],
     ["workspaceRoot", ""],
-    ["workspaceRoot", "rel"],
     ["workspaceRoot", "/tmp/a\0b"],
   ]) {
     runChild(
@@ -254,6 +270,33 @@ try {
   const emptyKeyCore = addon.createCore({ apiKey: "", model: "", home: validDir, workspaceRoot: validDir });
   addon.closeCore(emptyKeyCore);
   addon.destroyCore(emptyKeyCore);
+
+  // Verify sdk/node.js resolves relative paths ('.', 'ws'), keeps missing defaults working,
+  // and passes empty paths through without crashing.
+  mkdirSync(join(workDir, "ws"), { recursive: true });
+  for (const [label, opts, envOverride, expectCode] of [
+    ["dot home and dot ws", { home: ".", workspaceRoot: "." }, { HOME: validDir }, ""],
+    ["dot home and rel ws", { home: ".", workspaceRoot: "ws" }, { HOME: validDir }, ""],
+    ["rel home and dot ws", { home: "ws", workspaceRoot: "." }, { HOME: validDir }, ""],
+    ["missing home and ws", {}, { HOME: validDir }, ""],
+    ["empty home", { home: "", workspaceRoot: "." }, { HOME: validDir }, "LIBFX_INVALID_ARGUMENT"],
+    ["empty ws", { home: ".", workspaceRoot: "" }, { HOME: validDir }, "LIBFX_INVALID_ARGUMENT"],
+    ["missing home with empty HOME", { workspaceRoot: "." }, { HOME: "" }, "EMPTY_HOMEDIR"],
+  ]) {
+    const res = spawnSync(process.execPath, [scriptPath, addonPath], {
+      cwd: workDir,
+      env: {
+        ...process.env,
+        ...envOverride,
+        LIBFX_HANDLE_TAG_MODE: "node-sdk-paths",
+        LIBFX_HANDLE_TAG_OPTIONS: JSON.stringify(opts),
+        LIBFX_HANDLE_TAG_EXPECT_CODE: expectCode,
+      },
+      encoding: "utf8",
+      timeout: 30_000,
+    });
+    assert.equal(res.status, 0, `${label}: status=${res.status} signal=${res.signal}\n${res.stderr}`);
+  }
 
   console.log("native core path and handle tag checks passed");
 } finally {

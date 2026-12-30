@@ -361,13 +361,14 @@ function createNativeCoreRuntime(addon, options) {
     error.code = "LIBFX_NATIVE_CAPABILITY_UNAVAILABLE";
     throw error;
   }
+  const resolveCorePath = (value) => (typeof value === "string" && value.length > 0 ? resolve(value) : value);
   const core = addon.createCore({
     ...(apiKey === undefined ? {} : { apiKey }),
     ...(provider === undefined ? {} : { provider }),
     ...(googlePlan === undefined ? {} : { googlePlan }),
     ...(customProvider === undefined ? {} : { configuredProviders: customProvider.json }),
-    home: options.home ?? homedir(),
-    workspaceRoot: options.workspaceRoot ?? process.cwd(),
+    home: resolveCorePath(options.home ?? homedir()),
+    workspaceRoot: resolveCorePath(options.workspaceRoot ?? process.cwd()),
     ...(model === undefined ? {} : { model }),
     ...(effort === undefined ? {} : { effort }),
     ...(fast === undefined ? {} : { fast }),
