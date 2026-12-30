@@ -1326,7 +1326,8 @@ noinline fn trust(c: Context, arena: Allocator, only: ?[]const u8, reject: bool,
     }
     // `--all` approves each server shown here, so a server added later still
     // waits for approval.
-    for (targets.items) |s| {
+    const entries = try arena.alloc([]u8, targets.items.len);
+    for (targets.items, 0..) |s, i| {
         if (!reject and expected != 0) {
             var live: u64 = 0;
             if (workspace_config.load(arena, c.workspace_root, .workspace, .{})) |ws| {
@@ -1341,7 +1342,9 @@ noinline fn trust(c: Context, arena: Allocator, only: ?[]const u8, reject: bool,
         }
         const one: project_config.ProjectMcpAction = if (reject) .{ .reject = s.name } else blk: {
             if (s.fingerprint == 0) return 1;
-            break :blk .{ .approve = try project_config.formatEntry(arena, s.name, s.fingerprint) };
+            entries[i] = try project_config.formatEntry(arena, s.name, s.fingerprint);
+            if (only == null and i + 1 < targets.items.len) continue;
+            break :blk if (only == null) .{ .approve_all = entries } else .{ .approve = entries[i] };
         };
         var attempt = config_runtime.attemptProjectMcpMutation(arena, c.workspace_root, one);
         defer attempt.deinit(arena);
@@ -1354,10 +1357,11 @@ noinline fn trust(c: Context, arena: Allocator, only: ?[]const u8, reject: bool,
         }
     }
     c.hosts.changed(c.hosts.context);
+    const after: project_config.ProjectMcpChoices = if (only == null) if (config_runtime.loadProjectMcpChoices(arena, c.workspace_root)) |l| l.choices else |_| .{} else .{};
     for (targets.items) |s| {
         if (reject) {
             try fmt_rt.print(c.out, "Rejected {s}. fx won't start it in this project.\n", .{try safe(arena, s.name)});
-        } else {
+        } else if (only != null or project_config.resolveAdmission(s.name, s.fingerprint, after) == .approved) {
             const target = s.command orelse s.url orelse "";
             const how = if (s.command != null) "runs" else "connects to";
             try fmt_rt.print(c.out, "Approved {s}, which {s}: {s}\n", .{ try safe(arena, s.name), how, try safe(arena, target) });
