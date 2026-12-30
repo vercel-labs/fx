@@ -22,6 +22,14 @@ const { bunSpawnFx } = await import("./fx-spawn");
 
 const HEAD = "HISTORY_HEAD_29b7";
 const TAIL = "HISTORY_TAIL_16d3";
+function countTrace(tracePath: string, needle: string): number {
+  if (!existsSync(tracePath)) return 0;
+  const text = readFileSync(tracePath, "utf8");
+  let count = 0;
+  for (let at = text.indexOf(needle); at >= 0; at = text.indexOf(needle, at + needle.length)) count++;
+  return count;
+}
+
 function heldReadFileCall(id: string, path: string) {
   const stream = createHeldSseStream();
   stream.sendRaw(sseData({
@@ -397,7 +405,9 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
   const handoff = "Facts:\nF1: FOLDED_HANDOFF_51aa: the user asked to read three files.";
   let phase: "seed" | "turn" | "next" | "reopen" = "seed";
   let turnSteps = 0;
+  let thirdReadStarted = false;
   const thirdRead = heldReadFileCall("read_c", "c.txt");
+  const liveTracePath = join(root, "live.trace");
   const bodies: { phase: typeof phase; summary: boolean; body: string }[] = [];
   const gateway = startDynamicFakeGateway((raw) => {
     const request = JSON.parse(raw);
@@ -425,7 +435,7 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
         message: "This model's maximum context length is 128000 tokens. The request exceeds the context window.",
       } }, { status: 400 })] : []),
       () => fakeGatewayToolCall("read_b", "read_file", { path: "b.txt" }),
-      () => thirdRead.response,
+      () => { thirdReadStarted = true; return thirdRead.response; },
     ];
     return steps[turnSteps - 1]?.() ?? fakeGatewayFinalText(DONE);
   }, { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: FOLDED_AUTO_CONTEXT_WINDOW, max_tokens: 8192 }] });
@@ -443,7 +453,8 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
   async function launch(resume: string | null) {
     const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
     stderrPaths.push(stderrPath);
-    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)}${resume ? ` --resume ${shellQuote(resume)}` : ""}`;
+    const launchEnv = resume ? env : { ...env, FX_TRACE_LOG: liveTracePath, FX_TRACE_SCOPES: "sse" };
+    const command = `/usr/bin/env -i ${Object.entries(launchEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)}${resume ? ` --resume ${shellQuote(resume)}` : ""}`;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
       stderrPath, width: 100, height: 40, startupWaitMs: 0,
@@ -466,7 +477,17 @@ async function foldedReadAfterReopen(trigger: "auto" | "overflow") {
     await live.waitForPane((pane) => finished(pane, "SEED_DONE") && /^  (?:[^\n]* · )?\d+s(?: \(↑[^\n]*\))?$/m.test(pane), 20_000);
     phase = "turn";
     await live.sendText(PROMPT);
-    await live.waitForText("Preparing to read c.txt · 1 completed", 30_000);
+    const whilePending = await live.waitForSteadyPane(
+      (pane) =>
+        thirdReadStarted &&
+        countTrace(liveTracePath, "[sse] event type=tool-call") >= 4 &&
+        pane.includes("● Read b.txt") &&
+        /Running \(/.test(pane),
+      30_000,
+      350,
+    );
+    expect(whilePending).not.toContain("Preparing");
+    expect(turnRows(whilePending)).not.toContain("c.txt");
     thirdRead.finish();
     const liveRows = turnRows(await live.waitForPane((pane) => finished(pane, DONE) && /Explored \d files/.test(pane), 30_000));
     expect(bodies.some((entry) => entry.phase === "turn" && entry.summary)).toBe(true);
@@ -1407,9 +1428,12 @@ async function readAroundNotice(middle: NoticeMiddle) {
   const seedReply = `${nonRepeatingText(seedLine.length * seedLines, 0, seedLine)}SEED_DONE`;
   let seeding = compacts;
   let steps = 0;
+  let thirdReadStarted = false;
   let releaseSecondRead = () => {};
   const secondReadReleased = new Promise<void>((resolve) => { releaseSecondRead = resolve; });
   const thirdRead = heldReadFileCall("read_c", "c.txt");
+  const liveTracePath = join(root, "live.trace");
+  const expectedToolCalls = compacts ? 4 : 3;
   const turnSteps: Array<() => Response | Promise<Response>> = [
     () => fakeGatewayToolCall("read_a", "read_file", { path: "a.txt" }),
     ...(middle === "overflow" ? [() => Response.json({ error: {
@@ -1429,7 +1453,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
         return fakeGatewayToolCall("read_b", "read_file", { path: "b.txt" });
       }
       : () => fakeGatewayToolCall("read_b", "read_file", { path: "b.txt" }),
-    () => thirdRead.response,
+    () => { thirdReadStarted = true; return thirdRead.response; },
     () => fakeGatewayFinalText(NOTICE_DONE),
   ];
   const gateway = startDynamicFakeGateway((raw) => {
@@ -1467,7 +1491,8 @@ async function readAroundNotice(middle: NoticeMiddle) {
   async function launch(args: string) {
     const stderrPath = join(root, `terminal-${stderrPaths.length + 1}.stderr`);
     stderrPaths.push(stderrPath);
-    const command = `/usr/bin/env -i ${Object.entries(env).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} ${args}`;
+    const launchEnv = args === "" ? { ...env, FX_TRACE_LOG: liveTracePath, FX_TRACE_SCOPES: "sse" } : env;
+    const command = `/usr/bin/env -i ${Object.entries(launchEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ")} ${shellQuote(FX_BIN)} ${args}`;
     terminal = await TmuxSession.create({
       cmd: command, cwd: workspace, env: { HOME: home, FX_SOUND: "0" }, isolated: true,
       stderrPath, width: 100, height: 40, startupWaitMs: 0,
@@ -1495,7 +1520,17 @@ async function readAroundNotice(middle: NoticeMiddle) {
       await live.waitForText("Next turn will use reasoning effort high", 10_000);
       releaseSecondRead();
     }
-    await live.waitForText("Preparing to read c.txt · 1 completed", 15_000);
+    const whilePending = await live.waitForSteadyPane(
+      (pane) =>
+        thirdReadStarted &&
+        countTrace(liveTracePath, "[sse] event type=tool-call") >= expectedToolCalls &&
+        pane.includes("● Read b.txt") &&
+        /Running \(/.test(pane),
+      15_000,
+      350,
+    );
+    expect(whilePending).not.toContain("Preparing");
+    expect(whilePending.slice(whilePending.lastIndexOf(`┃ ${NOTICE_PROMPT}`))).not.toContain("c.txt");
     thirdRead.finish();
     const livePane = await live.waitForPane(noticeTurnDone, 20_000);
     expect(livePane).not.toContain("Preparing to read");

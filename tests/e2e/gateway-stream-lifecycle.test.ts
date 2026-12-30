@@ -3900,27 +3900,33 @@ describe("gateway stream lifecycle", () => {
       return fakeGatewayFinalText("SKILL_LABEL_CHECK_COMPLETE");
     });
     const stderrPath = join(root.root, "stderr.log");
+    const tracePath = join(root.root, "trace.log");
+    const countToolCalls = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8").split("[sse] event type=tool-call").length - 1 : 0);
     let tui: TmuxSession | null = null;
     try {
       tui = await TmuxSession.create({
         cmd: shellQuote(binary),
         cwd: root.workspace,
-        env: { ...fixtureEnv(root, gateway, join(root.root, "trace.log")), FX_RECORD: tape },
+        env: { ...fixtureEnv(root, gateway, tracePath), FX_TRACE_SCOPES: "agent,core,gateway,stream,sse", FX_RECORD: tape },
         width: 120,
         height: 16,
         stderrPath,
       });
       await tui.waitForComposer(15_000);
       await tui.sendText("Read the workflow and its supporting rules.");
-      const single = await tui.waitForText(`● Reading skill ${skillName}`, 10_000);
-      const row = single.split("\n").findIndex((line) => line.includes(`● Reading skill ${skillName}`));
-      expect(row).toBeGreaterThanOrEqual(0);
+      // Pending skill opens stay hidden until execution starts after finish.
+      const single = await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane) && countToolCalls() >= 1, 10_000, 250);
+      expect(toolRowLines(single)).toEqual([]);
+      expect(single).not.toContain("Preparing");
+      expect(single).not.toContain(`Reading skill ${skillName}`);
+      expect(single).not.toContain("different-directory");
       for (const name of additionalSkills) {
         held.sendRaw(gatewayStreamedCall({ id: name, name: "toolbox", args: { open: name } }));
       }
-      const batch = await tui.waitForText(`● Reading skills ${skills}`, 10_000);
-      expect(batch.split("\n")[row]?.trimEnd()).toBe(`● Reading skills ${skills}`);
+      const batch = await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane) && countToolCalls() >= 1 + additionalSkills.length, 10_000, 250);
+      expect(toolRowLines(batch)).toEqual([]);
       expect(batch).not.toContain("Preparing to open");
+      expect(batch).not.toContain("Reading skill");
       expect(gateway.requestCount()).toBe(1);
       held.sendRaw(gatewayStandaloneCall({ id: "label_reference", name: "toolbox", args: { open: skillName, resource: "references/rules.md" } }));
       held.sendRaw(gatewayFinishToolCalls());
@@ -3942,14 +3948,13 @@ describe("gateway stream lifecycle", () => {
       tui = null;
       expect(readFileSync(stderrPath, "utf8")).toBe("");
       const frames = [...replayGrids(binary, tape, join(root.root, "replay")).values()];
-      const first = frames.findIndex((grid) => grid[row]?.trimEnd() === `● Reading skill ${skillName}`);
-      const last = frames.findIndex((grid) => grid[row]?.trimEnd() === `● Reading skills ${skills}`);
-      expect(first).toBeGreaterThanOrEqual(0);
-      expect(last).toBeGreaterThan(first);
-      for (const grid of frames.slice(first, last + 1)) {
-        expect(grid[row]).toStartWith("● Reading skill");
-        expect(grid.some((line) => /^[├└] /.test(line))).toBe(false);
+      for (const grid of frames) {
+        const joined = grid.join("\n");
+        expect(joined).not.toContain("Preparing to open");
+        expect(joined).not.toContain("different-directory");
+        expect(joined).not.toContain("Read skill skill");
       }
+      expect(frames.some((grid) => grid.some((line) => line.includes(`├ Read skills ${skills}`)))).toBe(true);
       const resultsDirectory = join(sessionDir(root.home, onlySessionId(root.home)), "blobs");
       const mainArtifacts = readdirSync(resultsDirectory).filter((name) =>
         readFileSync(join(resultsDirectory, name), "utf8").includes("MAIN_LABEL_BODY"));
@@ -4068,6 +4073,7 @@ describe("gateway stream lifecycle", () => {
           }
           return fakeGatewayFinalText("HELD_SKILL_LATER_INPUT_OK");
         }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
+        const tracePath = join(root.root, "trace.log");
         let tui: TmuxSession | null = null;
         try {
           tui = await TmuxSession.create({
@@ -4079,7 +4085,8 @@ describe("gateway stream lifecycle", () => {
             height: 40,
             stderrPath,
             env: {
-              ...fixtureEnv(root, gateway, join(root.root, "trace.log")),
+              ...fixtureEnv(root, gateway, tracePath),
+              FX_TRACE_SCOPES: "agent,core,gateway,stream,sse",
               FX_AUTO_UPGRADE: "0",
               FX_PERMISSION_MODE: "auto",
               FX_RECORD: tapePath,
@@ -4108,7 +4115,16 @@ describe("gateway stream lifecycle", () => {
             type: "tool-call", toolCallId: resourceCallId, toolName: "toolbox",
             input: scenario.resourceFirst ? { resource, open: location } : { open: location, resource },
           });
-          await tui.waitForPane((pane) => pane.includes(`Preparing to read skill resource ${resource}`), 10_000);
+          // Pending skill resource reads stay hidden until execution starts after finish.
+          const expectedToolCalls = attached ? 1 : 2;
+          await tui.waitForSteadyPane(
+            (pane) =>
+              RUNNING_ROW.test(pane) &&
+              existsSync(tracePath) &&
+              readFileSync(tracePath, "utf8").split("[sse] event type=tool-call").length - 1 >= expectedToolCalls,
+            10_000,
+            250,
+          );
           // Observe a held interval, not just the first render, without releasing finish.
           const heldUntil = Date.now() + 250;
           while (Date.now() < heldUntil) {
@@ -4117,9 +4133,10 @@ describe("gateway stream lifecycle", () => {
             await Bun.sleep(25);
           }
           const held = await tui.captureFullScrollback();
-          // A row names the skill, never an opaque skill location.
+          // A row names the skill, never an opaque skill location, and hides the pending resource call.
           expect(held).not.toMatch(/skill:[0-9a-f]{16}:/);
-          expect(held).toContain(`Preparing to read skill resource ${resource}`);
+          expect(held).not.toContain("Preparing");
+          expect(toolRowLines(await tui.capturePane())).toEqual([attached ? `└ Loaded skill ${skillName}` : `● Read skill ${skillName}`]);
           expect(held).not.toContain(`Reading skill resource ${resource}`);
           expect(held).not.toContain(`Read skill resource ${resource}`);
           expect(finishReleased).toBe(false);
@@ -23927,8 +23944,16 @@ async function runHeldThreeToolParity(options: {
     await tui.waitForStableComposer(15_000);
     await tui.sendText(options.prompt);
 
-    await tui.waitForPane((pane) => pane.includes("Preparing to read one.txt"), 15_000);
-    const afterOne = await tui.captureFullScrollback();
+    // Pending short calls stay hidden in the compact transcript until finish;
+    // inspect Ctrl+O's raw transcript to confirm each adapter emits them in order.
+    const compactBefore = await tui.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), 15_000, 250);
+    expect(compactBefore).not.toContain("Preparing");
+    expect(compactBefore).not.toContain("one.txt");
+    expect(compactBefore).not.toContain("Reading one.txt");
+    expect(compactBefore).not.toContain("Read one.txt");
+    await tui.sendKeys("C-o");
+    await tui.waitForPane((pane) => pane.includes("esc close") && pane.includes("Preparing to read one.txt"), 15_000);
+    const afterOne = await tui.capturePane();
     expect(afterOne).toContain("Preparing to read one.txt");
     expect(afterOne).not.toContain("Reading one.txt");
     expect(afterOne).not.toContain("two.txt");
@@ -23938,7 +23963,7 @@ async function runHeldThreeToolParity(options: {
 
     await options.sendCall2();
     await tui.waitForPane((pane) => pane.includes("two.txt"), 15_000);
-    const afterTwo = await tui.captureFullScrollback();
+    const afterTwo = await tui.capturePane();
     expect(afterTwo.indexOf("one.txt")).toBeGreaterThan(-1);
     expect(afterTwo.indexOf("two.txt")).toBeGreaterThan(afterTwo.indexOf("one.txt"));
     expect(afterTwo).not.toContain(options.needle);
@@ -23946,7 +23971,7 @@ async function runHeldThreeToolParity(options: {
 
     options.sendCall3();
     await tui.waitForPane((pane) => pane.includes(options.needle), 15_000);
-    const afterThree = await tui.captureFullScrollback();
+    const afterThree = await tui.capturePane();
     const i1 = afterThree.indexOf("one.txt");
     const i2 = afterThree.indexOf("two.txt");
     const i3 = afterThree.indexOf(options.needle);
@@ -23954,6 +23979,13 @@ async function runHeldThreeToolParity(options: {
     expect(i2).toBeGreaterThan(i1);
     expect(i3).toBeGreaterThan(i2);
     expect(options.requestCount()).toBe(1);
+
+    await tui.sendKeys("C-o");
+    const compactAfterThree = await tui.waitForSteadyPane((pane) => !pane.includes("esc close") && RUNNING_ROW.test(pane), 15_000, 250);
+    expect(compactAfterThree).not.toContain("Preparing");
+    expect(compactAfterThree).not.toContain("one.txt");
+    expect(compactAfterThree).not.toContain("two.txt");
+    expect(compactAfterThree).not.toContain(options.needle);
 
     // Overwrite files before releasing finish: any premature execution would observe PRE_FINISH_*.
     writeFileSync(onePath, "POST_FINISH_ONE\n");

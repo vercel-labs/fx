@@ -191,14 +191,25 @@ function streamedToolCalls(calls: ToolCallSpec[]) {
   return sse([...toolCallEvents(calls, true), TOOL_CALLS_FINISH]);
 }
 
-// Holds a tool-call step open after its call events until the caller sees
-// `waitFor` painted, then releases `finish` (`commitCompactToolRows`).
-function heldToolCalls(calls: ToolCallSpec[], waitFor: string, streamed = false, beforeQuestions = false) {
+// Holds a tool-call step open after its call events until the SSE trace shows
+// `minToolCalls` calls arrived and the pane stays steady with `visible` (and
+// without `hidden` or `Preparing`), then releases `finish` (`commitCompactToolRows`).
+function heldToolCalls(
+  calls: ToolCallSpec[],
+  wait: { visible: string; hidden: string; minToolCalls: number },
+  streamed = false,
+  beforeQuestions = false,
+) {
   const held = createHeldSseStream();
   held.sendRaw(toolCallEvents(calls, streamed).map(sseData).join(""));
+  let served = false;
   return {
-    response: held.response,
-    waitFor,
+    response: () => {
+      served = true;
+      return held.response;
+    },
+    isServed: () => served,
+    ...wait,
     beforeQuestions,
     release() {
       held.sendRaw(sseData(TOOL_CALLS_FINISH) + sseData("[DONE]"));
@@ -1239,18 +1250,29 @@ async function expectAnsweredQuestionOrder(
   settings: Record<string, unknown> = {},
   heldGate?: ReturnType<typeof heldToolCalls>,
 ) {
-  const ctx = await launchScenario(responses, "input", {}, "auto", undefined, {}, settings);
+  const ctx = await launchScenario(responses, heldGate ? "input,sse" : "input", {}, "auto", undefined, {}, settings);
+  const waitAndReleaseHeld = async () => {
+    const pane = await ctx.session.waitForSteadyPane(
+      (p) =>
+        heldGate!.isServed() &&
+        countOccurrences(readTrace(ctx.tracePath), "[sse] event type=tool-call") >= heldGate!.minToolCalls &&
+        p.includes(heldGate!.visible),
+      TIMEOUT,
+      350,
+    );
+    expect(pane).not.toContain("Preparing");
+    expect(pane).not.toContain(heldGate!.hidden);
+    heldGate!.release();
+  };
   try {
     for (const name of ORDER_FILES) writeFileSync(join(ctx.root.workspace, name), `${name}\n`);
     await ctx.session.sendText(ORDER_PROMPT);
     if (heldGate?.beforeQuestions) {
-      await ctx.session.waitForText(heldGate.waitFor, TIMEOUT);
-      heldGate.release();
+      await waitAndReleaseHeld();
     }
     await answerQuestions(ctx.session, questions);
     if (heldGate && !heldGate.beforeQuestions) {
-      await ctx.session.waitForText(heldGate.waitFor, TIMEOUT);
-      heldGate.release();
+      await waitAndReleaseHeld();
     }
   } finally {
     heldGate?.close();
@@ -5198,7 +5220,7 @@ sys.stdin.read()
   test(
     "calls after an answered question draw below it, live and after resume",
     async () => {
-      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed");
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], { visible: "● Read second.txt", hidden: "third.txt", minToolCalls: 4 });
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerQuestionCall(),
@@ -5220,7 +5242,7 @@ sys.stdin.read()
   test(
     "a question asked through toolbox draws as a direct one, live and after resume",
     async () => {
-      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed");
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], { visible: "● Read second.txt", hidden: "third.txt", minToolCalls: 4 });
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerToolCalls([TOOLBOX_QUESTION_CALL]),
@@ -5243,7 +5265,7 @@ sys.stdin.read()
   test(
     "a question streamed through toolbox draws as a direct one, live and after resume",
     async () => {
-      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed", true);
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], { visible: "● Read second.txt", hidden: "third.txt", minToolCalls: 4 }, true);
       await expectAnsweredQuestionOrder([
         streamedToolCalls([readCall("read_1", "first.txt")]),
         streamedToolCalls([TOOLBOX_QUESTION_CALL]),
@@ -5527,7 +5549,7 @@ sys.stdin.read()
   test(
     "prose before the calls after an answered question keeps them below it, live and after resume",
     async () => {
-      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed");
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], { visible: "● Read second.txt", hidden: "third.txt", minToolCalls: 4 });
       await expectAnsweredQuestionOrder([
         outerToolCalls([readCall("read_1", "first.txt")]),
         outerQuestionCall(),
@@ -5579,7 +5601,7 @@ sys.stdin.read()
   test(
     "streamed calls after an answered question draw below it, live and after resume",
     async () => {
-      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], "Preparing to read third.txt · 1 completed", true);
+      const heldThird = heldToolCalls([readCall("read_3", "third.txt")], { visible: "● Read second.txt", hidden: "third.txt", minToolCalls: 4 }, true);
       await expectAnsweredQuestionOrder([
         streamedToolCalls([readCall("read_1", "first.txt")]),
         streamedToolCalls([QUESTION_CALL]),
@@ -5603,7 +5625,7 @@ sys.stdin.read()
     async () => {
       const heldSecond = heldToolCalls(
         [readCall("read_2", "second.txt"), QUESTION_CALL],
-        "Preparing to read second.txt",
+        { visible: "● Read first.txt", hidden: "second.txt", minToolCalls: 3 },
         false,
         true,
       );

@@ -5006,7 +5006,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       held: '{"path":"a.md"',
       rest: "}",
       input: { path: "a.md" },
-      whileHeld: "● Preparing to read a.md",
+      // Pending short reads stay hidden until execution starts.
+      whileHeld: null,
       done: "● Read a.md",
     },
     {
@@ -5025,7 +5026,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       held: '{"open":"nope-skill"}',
       rest: "",
       input: { open: "nope-skill" },
-      whileHeld: "● Preparing to open nope-skill",
+      // Pending toolbox opens stay hidden until execution starts.
+      whileHeld: null,
       done: "● Couldn't",
     },
   ]) {
@@ -5037,7 +5039,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         let timer: ReturnType<typeof setInterval> | undefined;
         let heartbeats = 0;
         let sendRest: (() => void) | undefined;
-        await launchRouteRecoveryTui("fx-named-row-", [
+        const { tracePath } = await launchRouteRecoveryTui("fx-named-row-", [
           () =>
             new Response(
               new ReadableStream<Uint8Array>({
@@ -5067,7 +5069,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
               { headers: { "content-type": "text/event-stream" } },
             ),
           () => fakeGatewayFinalText(finalSentinel),
-        ]);
+        ], { traceScopes: "sse" });
         writeFileSync(join(root!, "workspace", "a.md"), "alpha\n");
         await session!.sendText("Do the step.");
         const toolRows = (pane: string) =>
@@ -5080,8 +5082,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         const bare = /^(●|├|└) [A-Z][a-z]+$/;
         const held: string[][] = [];
         if (scenario.whileHeld) await session!.waitForText(scenario.whileHeld, TIMEOUT);
-        // A call whose target has not arrived has no row at all.
-        else expect(toolRows(await session!.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT))).toEqual([]);
+        // Pending short calls stay hidden until execution starts.
+        else expect(toolRows(await session!.waitForSteadyPane((pane) => RUNNING_ROW.test(pane) && existsSync(tracePath) && countOccurrences(readFileSync(tracePath, "utf8"), "[sse] event type=tool-input-delta") >= 1, TIMEOUT))).toEqual([]);
         for (let frame = 0; frame < 20; frame += 1) {
           const seen = heartbeats;
           await waitForCondition(() => heartbeats > seen, "a heartbeat of the held named-row call");
@@ -5143,14 +5145,26 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await waitForCondition(() => bad.heartbeats > seen, "a heartbeat of the held malformed read");
         expect(await session!.capturePane()).not.toContain("notes.txt");
       }
+      await session!.sendKeys("C-o");
+      const badFull = await session!.waitForText("esc close", TIMEOUT);
+      expect(badFull).not.toContain("notes.txt");
+      await session!.sendKeys("C-o");
+      await session!.waitForPane((pane) => !pane.includes("esc close"), TIMEOUT);
       bad.release?.();
       await session!.waitForReplyAndTurnEnd(badSentinel, TIMEOUT);
       await session!.waitForStableComposer(TIMEOUT);
 
-      // The control's pending row names the file once its path is complete.
+      // Pending short reads stay hidden in the compact view; Ctrl+O shows the
+      // control's pending row naming the file once its path is complete.
       await session!.sendText("Read the notes again.");
       await waitForCondition(() => control.started, "the held control read");
-      await session!.waitForText("● Preparing to read notes.txt", TIMEOUT);
+      const controlCompact = await session!.waitForSteadyPane((pane) => RUNNING_ROW.test(pane), TIMEOUT, 250);
+      expect(controlCompact).not.toContain("Preparing");
+      expect(controlCompact).not.toContain("notes.txt");
+      await session!.sendKeys("C-o");
+      await session!.waitForPane((pane) => pane.includes("esc close") && pane.includes("● Preparing to read notes.txt"), TIMEOUT);
+      await session!.sendKeys("C-o");
+      await session!.waitForPane((pane) => !pane.includes("esc close"), TIMEOUT);
       control.release?.();
       await session!.waitForReplyAndTurnEnd(controlSentinel, TIMEOUT);
       await session!.waitForStableComposer(TIMEOUT);
@@ -5166,7 +5180,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const encoder = new TextEncoder();
       let timer: ReturnType<typeof setInterval> | undefined;
       let sendRest: (() => void) | undefined;
-      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+      const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui(
         "fx-tui-toolbox-streamed-label-",
         [
           () =>
@@ -5202,20 +5216,33 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
             ),
           () => fakeGatewayFinalText(finalSentinel),
         ],
+        { traceScopes: "sse" },
       );
 
       await session!.sendText("Find the markdown files.");
       // The tool's name and its pattern are in and the rest of the
-      // arguments are not, so the pending row reads as a direct glob_files
-      // call without claiming execution before finish.
-      const streaming = await waitForScrollback(
-        session!,
-        (value) => value.includes("● Preparing to match *.md"),
-        "the toolbox row reading as its pending tool while its arguments stream in",
+      // arguments are not; pending short toolbox runs stay hidden in the
+      // compact view, while Ctrl+O still names the direct glob_files call
+      // without claiming execution before finish.
+      const streaming = await session!.waitForSteadyPane(
+        (pane) => RUNNING_ROW.test(pane) && existsSync(tracePath) && countOccurrences(readFileSync(tracePath, "utf8"), "[sse] event type=tool-input-delta") >= 2,
+        TIMEOUT,
+        250,
       );
+      expect(toolRowLines(streaming)).toEqual([]);
+      expect(streaming).not.toContain("Preparing");
       expect(streaming).not.toContain("Running glob_files");
       expect(streaming).not.toContain("Using");
       expect(streaming).not.toContain("Matching *.md");
+      await session!.sendKeys("C-o");
+      const streamingFull = await session!.waitForPane(
+        (pane) => pane.includes("esc close") && pane.includes("● Preparing to match *.md"),
+        TIMEOUT,
+      );
+      expect(streamingFull).not.toContain("Running glob_files");
+      expect(streamingFull).not.toContain("Matching *.md");
+      await session!.sendKeys("C-o");
+      await session!.waitForPane((pane) => !pane.includes("esc close"), TIMEOUT);
       expect(queuedGateway.requests).toHaveLength(1);
 
       sendRest?.();
@@ -5237,7 +5264,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       let timer: ReturnType<typeof setInterval> | undefined;
       let sendTarget: (() => void) | undefined;
       let sendRest: (() => void) | undefined;
-      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+      const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui(
         "fx-tui-toolbox-run-verbs-",
         [
           () =>
@@ -5285,6 +5312,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           fakeGatewayToolCall("toolbox_read", "toolbox", { run: "read_file", arguments: { path: "notes.txt" } }),
           () => fakeGatewayFinalText(finalSentinel),
         ],
+        { traceScopes: "sse" },
       );
       writeFileSync(join(root!, "workspace", "notes.txt"), "toolbox run notes\n");
 
@@ -5296,14 +5324,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(unnamed).not.toContain("Preparing to fetch");
       expect(unnamed).not.toContain("Running web_fetch");
       expect(unnamed).not.toContain("Fetching");
-      // Its url is in and the rest of its arguments are not, so the pending
-      // row names web_fetch's page and host without claiming execution.
+      // Its url is in and the rest of its arguments are not; pending short
+      // toolbox runs stay hidden until execution starts after finish.
       sendTarget?.();
-      const named = await waitForScrollback(
-        session!,
-        (value) => value.includes("● Preparing to fetch page · 127.0.0.1"),
-        "the toolbox run's pending row naming web_fetch's page while its arguments stream in",
+      const named = await session!.waitForSteadyPane(
+        (pane) => RUNNING_ROW.test(pane) && existsSync(tracePath) && countOccurrences(readFileSync(tracePath, "utf8"), "[sse] event type=tool-input-delta") >= 2,
+        TIMEOUT,
+        250,
       );
+      expect(toolRowLines(named)).toEqual([]);
+      expect(named).not.toContain("Preparing");
       expect(named).not.toContain("Running web_fetch");
       expect(named).not.toContain("Fetching");
       expect(queuedGateway.requests).toHaveLength(1);
@@ -5375,7 +5405,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       let sendRest: (() => void) | undefined;
       let sendFinish: (() => void) | undefined;
       const startSecond = Promise.withResolvers<void>();
-      const { stderrPath } = await launchRouteRecoveryTui("fx-tui-subagent-pending-row-", [
+      const { stderrPath, tracePath } = await launchRouteRecoveryTui("fx-tui-subagent-pending-row-", [
         () => fakeGatewayToolCall("status_first", "subagent", { action: "status" }),
         () => startSecond.promise.then(() =>
           new Response(
@@ -5413,7 +5443,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
             { headers: { "content-type": "text/event-stream" } },
           )),
         () => fakeGatewayFinalText(finalSentinel),
-      ]);
+      ], { traceScopes: "sse" });
       const treeRows = (pane: string) =>
         pane.split("\n").map((line) => line.trim()).filter((line) => /^(●|├|└) /.test(line));
       await session!.sendText("Check the subagents twice.");
@@ -5433,7 +5463,13 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       }
       const beforeRest = frames.length;
       sendRest?.();
-      await waitForScrollback(session!, (value) => value.includes("Preparing a subagent request · 1 completed"), "the subagent row once its arguments are whole");
+      // Pending non-message subagent calls stay hidden until execution starts,
+      // leaving the completed status row unchanged while arguments are held.
+      await session!.waitForSteadyPane(
+        (pane) => treeRows(pane).length > 0 && existsSync(tracePath) && countOccurrences(readFileSync(tracePath, "utf8"), "[sse] event type=tool-call") >= 2,
+        TIMEOUT,
+        250,
+      );
       const firstPending = frames.length;
       // The arguments are complete but the call has not run yet.
       for (let i = 0; i < 15; i += 1) {
@@ -5452,8 +5488,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       for (const frame of frames) expect(frame.some((row) => row.includes("Managing"))).toBe(false);
       for (const frame of frames.slice(0, beforeRest)) expect(frame).toEqual(["● Checked subagents"]);
       for (const frame of frames.slice(firstPending, beforeFinish)) {
-        expect(frame).toEqual(["● Preparing a subagent request · 1 completed"]);
-        expect(frame.some((row) => row.includes("Checking"))).toBe(false);
+        expect(frame).toEqual(["● Checked subagents"]);
+        expect(frame.some((row) => row.includes("Preparing") || row.includes("Checking"))).toBe(false);
       }
       const last = frames[frames.length - 1];
       expect(last).toEqual(["● Checked subagents"]);
@@ -6582,7 +6618,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         toolName: "read_file",
         input: { path: "after.txt" },
       }));
-      const { queuedGateway, stderrPath } = await launchRouteRecoveryTui(
+      const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui(
         "fx-tui-recovery-tool-lifecycle-",
         [
           fakeGatewayToolCall("read_before_pause", "read_file", { path: "before.txt" }),
@@ -6590,13 +6626,26 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
           secondRead.response,
           fakeGatewayFinalText(finalText),
         ],
+        { traceScopes: "sse" },
       );
       writeFileSync(join(root!, "workspace", "before.txt"), "before\n");
       writeFileSync(join(root!, "workspace", "after.txt"), "after\n");
 
       await session!.sendText("Read both fixture files across recovery.");
       try {
-        await session!.waitForText("Preparing to read after.txt · 1 completed", TIMEOUT);
+        // Pending short reads stay hidden until finish, preserving the completed row.
+        const heldPane = await session!.waitForSteadyPane(
+          (pane) =>
+            queuedGateway.requests.length >= 12 &&
+            RUNNING_ROW.test(pane) &&
+            pane.includes("● Read before.txt") &&
+            existsSync(tracePath) &&
+            countOccurrences(readFileSync(tracePath, "utf8"), "[sse] event type=tool-call") >= 2,
+          TIMEOUT,
+          250,
+        );
+        expect(heldPane).not.toContain("Preparing to read");
+        expect(heldPane).not.toContain("after.txt");
         expect(queuedGateway.requests).toHaveLength(12);
         secondRead.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
       } finally {
@@ -10831,6 +10880,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const home = join(root, "home");
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
       const pre_tool_lines = Array.from(
         { length: 10 },
         (_, index) => `SCROLL_PRE_${String(index + 1).padStart(2, "0")}`,
@@ -10887,6 +10937,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         FX_GATEWAY_CHAT_URL: scrollback_gateway.chatUrl,
         FX_TEST_GATEWAY_CHAT_URL: scrollback_gateway.chatUrl,
         FX_MODEL: MODEL,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "sse",
       };
       session = await TmuxSession.create({
         cwd: workspace,
@@ -10900,7 +10952,19 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read both fixtures.");
       try {
-        await session.waitForText("Preparing to read one.txt, two.txt", TIMEOUT);
+        // Pending short reads stay hidden until finish.
+        const heldPane = await session.waitForSteadyPane(
+          (pane) =>
+            pane.includes(pre_tool_lines[pre_tool_lines.length - 1]!) &&
+            RUNNING_ROW.test(pane) &&
+            existsSync(tracePath) &&
+            countOccurrences(readFileSync(tracePath, "utf8"), "[sse] event type=tool-call") >= 2,
+          TIMEOUT,
+          250,
+        );
+        expect(heldPane).not.toContain("Preparing to read");
+        expect(heldPane).not.toContain("one.txt");
+        expect(heldPane).not.toContain("two.txt");
         readBatch.sendRaw(sseData({
           type: "finish",
           finishReason: { unified: "tool-calls", raw: "tool-calls" },
@@ -11058,6 +11122,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const home = join(root, "home");
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 16 * 1024 }));
       // Long absolute paths, which the row once cut before the file names.
@@ -11114,6 +11179,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         FX_GATEWAY_CHAT_URL: readGateway.chatUrl,
         FX_TEST_GATEWAY_CHAT_URL: readGateway.chatUrl,
         FX_MODEL: MODEL,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "sse",
       };
       session = await TmuxSession.create({
         cwd: workspace,
@@ -11126,7 +11193,18 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read both reference files, then read more of each.");
       try {
-        await session.waitForText("Preparing to read more output from SKILL.md, rules.md", TIMEOUT);
+        // Pending read_tool_result calls stay hidden until finish.
+        const heldPane = await session.waitForSteadyPane(
+          (pane) =>
+            RUNNING_ROW.test(pane) &&
+            pane.includes("SKILL.md") &&
+            existsSync(tracePath) &&
+            countOccurrences(readFileSync(tracePath, "utf8"), "[sse] event type=tool-call") >= 4,
+          TIMEOUT,
+          250,
+        );
+        expect(heldPane).not.toContain("Preparing");
+        expect(heldPane).not.toContain("more output");
         moreBatch.sendRaw(sseData({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } }) + sseData("[DONE]"));
       } finally {
         moreBatch.close();
@@ -11181,6 +11259,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const home = join(root, "home");
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(join(workspace, "notes"), { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 16 * 1024 }));
@@ -11256,24 +11335,33 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         FX_GATEWAY_CHAT_URL: searchGateway.chatUrl,
         FX_TEST_GATEWAY_CHAT_URL: searchGateway.chatUrl,
         FX_MODEL: MODEL,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "sse",
       };
       session = await TmuxSession.create({ cwd: workspace, width: 140, height: 35, stderrPath, env });
       const toolRows = (pane: string) =>
         pane.split("\n").map((line) => line.trim()).filter((line) => /^[●├└] /.test(line));
-      const pendingRow = '● Preparing to search reference-notes.md output for "alpha", "beta", "gamma"';
       const done = '● Searched reference-notes.md output for "alpha", "beta", "gamma"';
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read the notes, then search them.");
-      await session.waitForText(pendingRow, TIMEOUT);
-      // While the calls wait before finish, the preparing group names the
-      // file and its queries in one row: never the handle, and never claiming
-      // execution before finish.
+      // Pending read_tool_result searches stay hidden until finish.
+      await session.waitForSteadyPane(
+        (pane) =>
+          pane.includes("Searching the notes.") &&
+          RUNNING_ROW.test(pane) &&
+          existsSync(tracePath) &&
+          countOccurrences(readFileSync(tracePath, "utf8"), "[sse] event type=tool-call") >= 1 + words.length,
+        TIMEOUT,
+        250,
+      );
+      // While the calls wait before finish, no pending search row appears:
+      // never the handle, never Preparing, and never claiming execution.
       for (let frame = 0; frame < 30; frame += 1) {
         const rows = toolRows(await session.capturePane());
         expect(rows.filter((row) => row.includes("result-"))).toEqual([]);
-        expect(rows.filter((row) => /Searching|Reading/.test(row))).toEqual([]);
-        expect(rows.filter((row) => row.includes("output for "))).toEqual([pendingRow]);
+        expect(rows.filter((row) => /Searching|Reading|Preparing/.test(row))).toEqual([]);
+        expect(rows.filter((row) => row.includes("output for "))).toEqual([]);
       }
       sendRest?.();
       await session.waitForReplyAndTurnEnd(finalText, TIMEOUT);
@@ -11559,6 +11647,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       const home = join(root, "home");
       const workspace = join(root, "workspace");
       const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
       mkdirSync(join(home, ".fx"), { recursive: true });
       mkdirSync(join(workspace, "notes"), { recursive: true });
       writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ max_tool_result_bytes: 16 * 1024 }));
@@ -11619,6 +11708,8 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         FX_GATEWAY_CHAT_URL: searchGateway.chatUrl,
         FX_TEST_GATEWAY_CHAT_URL: searchGateway.chatUrl,
         FX_MODEL: MODEL,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "sse",
       };
       session = await TmuxSession.create({ cwd: workspace, width: 140, height: 35, stderrPath, env });
       const compactRows = (pane: string) =>
@@ -11627,7 +11718,18 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
 
       await session.waitForComposer(TIMEOUT);
       await session.sendText("Read the notes, then search them.");
-      await session.waitForText('Preparing to search reference-notes.md output for "alpha", "beta"', TIMEOUT);
+      // Pending read_tool_result searches stay hidden until finish or cancel.
+      const heldPane = await session.waitForSteadyPane(
+        (pane) =>
+          pane.includes("Searching the notes.") &&
+          RUNNING_ROW.test(pane) &&
+          existsSync(tracePath) &&
+          countOccurrences(readFileSync(tracePath, "utf8"), "[sse] event type=tool-call") >= 1 + words.length,
+        TIMEOUT,
+        250,
+      );
+      expect(heldPane).not.toContain("Preparing");
+      expect(heldPane).not.toContain("output for ");
       await session.sendInterruptEscapePair(TIMEOUT);
       await session.waitForText(cancelled[1], TIMEOUT);
       await session.waitForStableComposer(TIMEOUT);
@@ -15097,17 +15199,20 @@ test.skipIf(!tmuxAvailable())(
               controller.enqueue(sse({ type: "text-start", id: "t1" }));
               controller.enqueue(sse({ type: "text-delta", id: "t1", delta: paragraph }));
               controller.enqueue(sse({ type: "text-end", id: "t1" }));
-              controller.enqueue(sse({ type: "tool-input-start", id: "read_immediate", toolName: "read_file" }));
+              // Use write_file so the held call has a visible pending header
+              // (pending short reads stay hidden until execution starts).
+              const writeInput = { path: "README.md", content: "Run zig build test.\n" };
+              controller.enqueue(sse({ type: "tool-input-start", id: "write_immediate", toolName: "write_file" }));
               controller.enqueue(
-                sse({ type: "tool-input-delta", id: "read_immediate", delta: JSON.stringify({ path: "README.md" }) }),
+                sse({ type: "tool-input-delta", id: "write_immediate", delta: JSON.stringify(writeInput) }),
               );
-              controller.enqueue(sse({ type: "tool-input-end", id: "read_immediate" }));
+              controller.enqueue(sse({ type: "tool-input-end", id: "write_immediate" }));
               controller.enqueue(
                 sse({
                   type: "tool-call",
-                  toolCallId: "read_immediate",
-                  toolName: "read_file",
-                  input: { path: "README.md" },
+                  toolCallId: "write_immediate",
+                  toolName: "write_file",
+                  input: writeInput,
                 }),
               );
               await finishReleased;
@@ -15161,11 +15266,11 @@ test.skipIf(!tmuxAvailable())(
       // Both the entire 24-word paragraph and the following tool header must
       // appear while the gateway response is still held open before finish.
       await session.waitForText("npw24", TIMEOUT);
-      await session.waitForText("README.md", TIMEOUT);
+      await session.waitForText("Writing README.md", TIMEOUT);
       const heldPane = await session.capturePane();
       expect(heldPane).toContain("npw01");
       expect(heldPane).toContain("npw24");
-      expect(heldPane).toContain("README.md");
+      expect(heldPane).toContain("Writing README.md");
     } finally {
       releaseFinish();
     }

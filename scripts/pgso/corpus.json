@@ -840,6 +840,17 @@
       "test_file": "tui-gateway-stream-lifecycle.test.ts"
     },
     {
+      "name": "verify-tui-tool-rows-pr1",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-tool-rows-pr1.test.ts"
+      ],
+      "test_file": "tui-tool-rows-pr1.test.ts"
+    },
+    {
       "name": "verify-tui-tool-story",
       "argv": [
         "bun",
