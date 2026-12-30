@@ -44,7 +44,7 @@ pub fn load(alloc: Allocator, path: []const u8, roots: []const []const u8) Alloc
             return null;
         },
         else => {
-            debug_trace.logf("indexer", "snapshot ignored reason={s}", .{@errorName(err)});
+            debug_trace.logf("indexer", "snapshot ignored reason={t}", .{err});
             arena_state.deinit();
             return null;
         },
@@ -86,6 +86,7 @@ fn readAdmitted(arena: Allocator, path: []const u8) ![]const u8 {
 /// tree is empty the file is deleted instead, so stale entries are never
 /// painted.
 pub fn save(alloc: Allocator, path: []const u8, trees: []const Tree) !void {
+    for (trees) |tree| if (tree.dir_filtered) return error.DirFiltered;
     const io = io_mod.getIo();
     var empty = true;
     for (trees) |tree| empty = empty and tree.entries.len == 0;
@@ -317,6 +318,9 @@ test "snapshot round trips, rejects tampering, other scopes and v1 files, and an
     };
 
     try std.testing.expect((try load(alloc, path, &roots)) == null);
+    var filtered = trees[0];
+    filtered.dir_filtered = true;
+    try std.testing.expectError(error.DirFiltered, save(alloc, path, &.{filtered}));
     try save(alloc, path, &trees);
     {
         var loaded = (try load(alloc, path, &roots)).?;

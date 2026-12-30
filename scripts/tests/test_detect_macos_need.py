@@ -10,8 +10,14 @@ import unittest
 
 from scripts.tests import workflow_text
 from scripts.tests.job_files import files_job_runs
-from scripts.tests.test_pgso_concurrency import concurrency
-from scripts.tests.workflow_text import TRIGGER_HEADER_LINE, space_indent, top_level_block, workflow_files, workflow_jobs
+from scripts.tests.workflow_text import (
+    TRIGGER_HEADER_LINE,
+    concurrency,
+    space_indent,
+    top_level_block,
+    workflow_files,
+    workflow_jobs,
+)
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -1576,7 +1582,7 @@ class MacosWorkflowConcurrencyTests(unittest.TestCase):
             "    if: github.event.pull_request.state == 'open' && "
             "((github.event.action == 'edited' && (github.event.changes.base != null || contains(github.event.pull_request.labels.*.name, 'architecture'))) || "
             "((github.event.action == 'labeled' || (github.event.action == 'unlabeled' && (github.event.label.name == 'architecture' || github.event.label.name == 'size-ok'))) && "
-            'contains(fromJSON(\'["architecture","ci:fuzz","ci:macos","ci:pgso-stale","ci:sdk","ci:sdk-model","ci:tla-configured-provider","ci:tla-mcp-call","ci:tsan","macos","size-ok"]\'), github.event.label.name)))\n'
+            'contains(fromJSON(\'["architecture","ci:fuzz","ci:macos","ci:sdk","ci:sdk-model","ci:tla-configured-provider","ci:tla-mcp-call","ci:tsan","macos","size-ok"]\'), github.event.label.name)))\n'
         )
         types_line = "    types: [labeled, unlabeled, edited]\n"
         return {

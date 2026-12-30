@@ -166,9 +166,10 @@ pub fn writeDefinitionLine(
 
 fn writeTaskListMarker(alloc: Allocator, out: *std.ArrayList(u8), task: bp.ParsedTaskListItem) !void {
     if (task.completed) {
-        try out.appendSlice(alloc, ansi.task_completed_open);
+        const task_mark = ansi.taskCompletedMark();
+        try out.appendSlice(alloc, task_mark.open);
         try out.appendSlice(alloc, ansi.task_completed_marker);
-        try out.appendSlice(alloc, ansi.task_completed_close);
+        try out.appendSlice(alloc, task_mark.close);
         if (task.has_separator) try out.append(alloc, ' ');
         return;
     }
@@ -179,30 +180,17 @@ fn writeTaskListMarker(alloc: Allocator, out: *std.ArrayList(u8), task: bp.Parse
     try out.appendSlice(alloc, ansi.dim_close);
 }
 
-/// The rows of a held table that are still open: rows from `first` on render with `mode`.
-pub const OpenRows = struct {
-    first: ?usize = null,
-    mode: inline_render.Mode = .committed,
-};
-
-/// Renders the rows of a held table; `open` marks the rows the stream has not finished.
+/// Renders the rows of a held table.
 pub fn renderTable(
     alloc: Allocator,
     buf: []const u8,
     out: *std.ArrayList(u8),
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
-    open: OpenRows,
 ) !void {
-    var table = try parseTablePayloadWithFootnotes(alloc, buf, footnotes, link_id, open);
+    var table = try parseTablePayloadWithFootnotes(alloc, buf, footnotes, link_id);
     defer table.deinit(alloc);
     try renderTablePayload(alloc, table, out);
-}
-
-fn rowMode(open: OpenRows, line_idx: usize) inline_render.Mode {
-    if (comptime !inline_render.builds_previews) return .committed;
-    const first = open.first orelse return .committed;
-    return if (line_idx >= first) open.mode else .committed;
 }
 
 fn splitCells(line: []const u8, alloc: Allocator, cells: *std.ArrayList([]const u8)) !void {
@@ -358,16 +346,11 @@ fn maxTablePayloadRowLen(rows: []const payload.TableRow) usize {
     return max;
 }
 
-pub fn parseTablePayload(alloc: Allocator, buf: []const u8, link_id: *u32) !payload.TablePayload {
-    return parseTablePayloadWithFootnotes(alloc, buf, null, link_id, .{});
-}
-
 pub fn parseTablePayloadWithFootnotes(
     alloc: Allocator,
     buf: []const u8,
     footnotes: ?*const payload.FootnoteSink,
     link_id: *u32,
-    open: OpenRows,
 ) !payload.TablePayload {
     var rows: std.ArrayList(payload.TableRow) = .empty;
     errdefer {
@@ -398,7 +381,7 @@ pub fn parseTablePayloadWithFootnotes(
         for (raw.items) |raw_cell| {
             var rendered: std.ArrayList(u8) = .empty;
             errdefer rendered.deinit(alloc);
-            try inline_render.writeTableCellInline(alloc, raw_cell, &rendered, line_idx == 0, footnotes, link_id, rowMode(open, line_idx));
+            try inline_render.writeTableCellInline(alloc, raw_cell, &rendered, line_idx == 0, footnotes, link_id, .committed);
             rendered_cells.appendAssumeCapacity(try rendered.toOwnedSlice(alloc));
         }
 
@@ -1011,7 +994,6 @@ fn registerTestNote(ctx: *anyopaque, _: Allocator, _: []const u8) anyerror!usize
 /// Makes `theme` the theme a render draws in, its code style too. Test helper.
 fn activateTestTheme(theme: shared_theme.Theme) void {
     shared_theme.activate(theme);
-    ansi.applyTheme(theme);
 }
 
 /// `table` drawn in `theme`. Test helper.
@@ -1019,7 +1001,7 @@ fn renderTableIn(alloc: Allocator, theme: shared_theme.Theme, table: []const u8,
     activateTestTheme(theme);
     var out: std.ArrayList(u8) = .empty;
     var link_id: u32 = 0;
-    try renderTable(alloc, table, &out, footnotes, &link_id, .{});
+    try renderTable(alloc, table, &out, footnotes, &link_id);
     return out.toOwnedSlice(alloc);
 }
 
@@ -1029,8 +1011,7 @@ fn renderOpenHeadingThenDone(alloc: Allocator, theme: shared_theme.Theme, text: 
     activateTestTheme(theme);
     var out: std.ArrayList(u8) = .empty;
     var link_id: u32 = 0;
-    var fired = false;
-    try writeHeading(alloc, 2, text, &out, null, &link_id, .{ .open_end = &fired });
+    try writeHeading(alloc, 2, text, &out, null, &link_id, .open_end);
     try out.appendSlice(alloc, "\r\nDONE");
     return out.toOwnedSlice(alloc);
 }
@@ -1120,7 +1101,7 @@ test "a table row draws a cell's <br> as a new line of the cell, with its style 
     var link_id: u32 = 1;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
-    try renderTable(alloc, "| a | b |\n|---|--:|\n| x<br>yy | **p<br>q** |\n| `c<br>d` | z |\n", &out, null, &link_id, .{});
+    try renderTable(alloc, "| a | b |\n|---|--:|\n| x<br>yy | **p<br>q** |\n| `c<br>d` | z |\n", &out, null, &link_id);
 
     var plain: std.ArrayList(u8) = .empty;
     defer plain.deinit(alloc);
@@ -1156,7 +1137,7 @@ test "a table cell of many styled spans and line breaks draws in bytes linear in
     var link_id: u32 = 1;
     var out: std.ArrayList(u8) = .empty;
     defer out.deinit(alloc);
-    try renderTable(alloc, source.items, &out, null, &link_id, .{});
+    try renderTable(alloc, source.items, &out, null, &link_id);
     try std.testing.expectEqual(@as(usize, spans + 3), std.mem.count(u8, out.items, "\n"));
     try std.testing.expect(out.items.len < 64 * source.items.len);
 }

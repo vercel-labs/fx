@@ -565,12 +565,12 @@ fn loopbackBase(buffer: []u8, port: u16) !transport.BaseUrl {
 }
 
 /// Counts the bytes an allocator holds at once, so a test can show a copy stays bounded.
-const CountingAllocator = struct {
+pub const CountingAllocator = struct {
     inner: std.mem.Allocator,
     live: usize = 0,
     peak: usize = 0,
 
-    fn allocator(self: *CountingAllocator) std.mem.Allocator {
+    pub fn allocator(self: *CountingAllocator) std.mem.Allocator {
         return .{ .ptr = self, .vtable = &vtable };
     }
 

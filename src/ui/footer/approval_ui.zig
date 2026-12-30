@@ -143,15 +143,6 @@ pub fn composeFileApprovalScreenRow(
     };
 }
 
-pub fn inlineApprovalPanelRows(
-    alloc: Allocator,
-    label: []const u8,
-    width: u16,
-    terminal_rows: u16,
-) !u16 {
-    return inlineApprovalPanelRowsForCommand(alloc, label, null, width, terminal_rows);
-}
-
 pub fn inlineApprovalPanelRowsForCommand(
     alloc: Allocator,
     label: []const u8,
@@ -500,7 +491,7 @@ const FileApprovalProjection = struct {
         return self.rows[0..self.row_count];
     }
 
-    pub fn affirmativeEligible(self: FileApprovalProjection) bool {
+    fn affirmativeEligible(self: FileApprovalProjection) bool {
         return self.complete_basename_visible and
             self.all_choice_labels_visible and
             self.changed_or_notice_visible and
@@ -509,7 +500,7 @@ const FileApprovalProjection = struct {
     }
 };
 
-pub fn fileApprovalDesiredRows(preview: diff_mod.FileChangePreview) u16 {
+fn fileApprovalDesiredRows(preview: diff_mod.FileChangePreview) u16 {
     return @intCast(
         file_approval_static_rows +
             @min(preview.lines.len, diff_mod.max_preview_lines),
@@ -1653,10 +1644,6 @@ fn approvalActionRowIndex(row_index: u16, row_count: u16) bool {
         row_index == 3;
 }
 
-fn buildApprovalPanelLine(buf: []u8, approval: ApprovalProjection, row_index: u16, row_count: u16, width: u16) []const u8 {
-    return buildApprovalPanelLineWithLabel(buf, approval, shownLabel(approval.request), row_index, row_count, width);
-}
-
 /// The label the panel shows: the request's label without fx's own risk
 /// note, which the panel draws as the reason (`PermissionRequest.risk_note`).
 /// Text in the label that only looks like a note stays part of the action.
@@ -2484,11 +2471,11 @@ test "file approval affirmative readiness requires settled committed geometry" {
     defer prompt.deinit(alloc);
     const preview = diff_mod.FileChangePreview{ .path = "note.txt", .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }}, .additions = 1, .deletions = 0, .truncated = false };
     try std.testing.expect(try prompt.syncRequest(alloc, .{ .id = 41, .label = "ignored", .file = .{ .kind = .edit, .intent = .mutation, .preview = preview, .scope = .workspace_files } }));
-    var shell = TranscriptRuntime{ .layout = .{ .rows = 24, .cols = 96, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+    var shell = TranscriptRuntime{ .layout = .{ .rows = 24, .cols = 96, .content_bottom = 20, .divider_top_row = 21, .input_row = 22 } };
     defer shell.deinit(alloc);
     try std.testing.expect(!fileApprovalAffirmativeReady(&shell, prompt.projection().?));
     shell.footer_viewport.has_frame = true;
-    shell.footer_viewport.geometry = .{ .top = 1, .top_divider = 1, .input_base = 2, .bottom_divider = fileApprovalDesiredRows(preview), .hint = fileApprovalDesiredRows(preview) };
+    shell.footer_viewport.geometry = .{ .top = 1, .top_divider = 1, .input_base = 2, .hint = fileApprovalDesiredRows(preview) };
     try std.testing.expect(fileApprovalAffirmativeReady(&shell, prompt.projection().?));
 }
 
@@ -2498,10 +2485,10 @@ test "inline file approval stays answerable through footer work but not a pendin
     defer prompt.deinit(alloc);
     const preview = diff_mod.FileChangePreview{ .path = "note.txt", .lines = &.{.{ .op = .addition, .new_line = 1, .text = "after" }}, .additions = 1, .deletions = 0, .truncated = false };
     try std.testing.expect(try prompt.syncRequest(alloc, .{ .id = 41, .label = "ignored", .file = .{ .kind = .edit, .intent = .mutation, .preview = preview, .scope = .workspace_files } }));
-    var shell = TranscriptRuntime{ .layout = .{ .rows = 24, .cols = 96, .content_bottom = 20, .divider_top_row = 21, .input_row = 22, .divider_bottom_row = 23, .hint_row = 24 } };
+    var shell = TranscriptRuntime{ .layout = .{ .rows = 24, .cols = 96, .content_bottom = 20, .divider_top_row = 21, .input_row = 22 } };
     defer shell.deinit(alloc);
     shell.footer_viewport.has_frame = true;
-    shell.footer_viewport.geometry = .{ .top = 1, .top_divider = 1, .input_base = 2, .bottom_divider = fileApprovalDesiredRows(preview), .hint = fileApprovalDesiredRows(preview) };
+    shell.footer_viewport.geometry = .{ .top = 1, .top_divider = 1, .input_base = 2, .hint = fileApprovalDesiredRows(preview) };
     try std.testing.expect(fileApprovalAffirmativeReady(&shell, prompt.projection().?));
 
     // A status update, such as a new session title, repaints the footer.
@@ -2669,10 +2656,12 @@ test "approval panel shows control bytes in an explanation as text" {
         .label = "shell.run touch marker.txt",
         .explanation = "Safety review unavailable: \x1b]0;PLANTED\x07\x1b[5i(HTTP 400).",
     }));
+    const approval = prompt.projection().?;
     var reason_buf: [512]u8 = undefined;
-    const reason = buildApprovalPanelLine(
+    const reason = buildApprovalPanelLineWithLabel(
         &reason_buf,
-        prompt.projection().?,
+        approval,
+        shownLabel(approval.request),
         3,
         interaction_state.approval_panel_rows_spacious,
         120,
@@ -2696,10 +2685,12 @@ test "approval panel keeps the start of an explanation whose escapes outgrow the
         .label = "shell.run touch marker.txt",
         .explanation = &explanation,
     }));
+    const approval = prompt.projection().?;
     var reason_buf: [row_text.max_top_row_len]u8 = undefined;
-    const reason = buildApprovalPanelLine(
+    const reason = buildApprovalPanelLineWithLabel(
         &reason_buf,
-        prompt.projection().?,
+        approval,
+        shownLabel(approval.request),
         3,
         interaction_state.approval_panel_rows_spacious,
         120,
@@ -2720,18 +2711,21 @@ test "approval panel renders the shared auto-permission explanation as its reaso
         .risk_note = "command may discard version-control state",
         .explanation = "Auto agent couldn’t approve because deterministic test decision",
     }));
+    const approval = prompt.projection().?;
     var reason_buf: [512]u8 = undefined;
-    const reason = buildApprovalPanelLine(
+    const reason = buildApprovalPanelLineWithLabel(
         &reason_buf,
-        prompt.projection().?,
+        approval,
+        shownLabel(approval.request),
         3,
         interaction_state.approval_panel_rows_spacious,
         120,
     );
     var action_buf: [512]u8 = undefined;
-    const action = buildApprovalPanelLine(
+    const action = buildApprovalPanelLineWithLabel(
         &action_buf,
-        prompt.projection().?,
+        approval,
+        shownLabel(approval.request),
         4,
         interaction_state.approval_panel_rows_spacious,
         120,
@@ -2750,10 +2744,12 @@ test "ordinary command approval leaves the reason row blank" {
         .command = "zig build test",
     }));
 
+    const approval = prompt.projection().?;
     var reason_buf: [512]u8 = undefined;
-    const reason = buildApprovalPanelLine(
+    const reason = buildApprovalPanelLineWithLabel(
         &reason_buf,
-        prompt.projection().?,
+        approval,
+        shownLabel(approval.request),
         3,
         interaction_state.approval_panel_rows_spacious,
         120,
@@ -2796,10 +2792,12 @@ test "approval panel never reads its reason or cuts its action from text inside 
         var prompt = ApprovalPrompt{};
         defer prompt.deinit(std.testing.allocator);
         try std.testing.expect(try prompt.syncRequest(std.testing.allocator, case.request));
+        const approval = prompt.projection().?;
         var reason_buf: [512]u8 = undefined;
-        const reason = buildApprovalPanelLine(
+        const reason = buildApprovalPanelLineWithLabel(
             &reason_buf,
-            prompt.projection().?,
+            approval,
+            shownLabel(approval.request),
             3,
             interaction_state.approval_panel_rows_spacious,
             120,
@@ -2808,9 +2806,10 @@ test "approval panel never reads its reason or cuts its action from text inside 
         try std.testing.expect(std.mem.find(u8, reason, "none") == null);
         if (case.reason) |expected| try std.testing.expect(std.mem.find(u8, reason, expected) != null);
         var action_buf: [512]u8 = undefined;
-        const action = buildApprovalPanelLine(
+        const action = buildApprovalPanelLineWithLabel(
             &action_buf,
-            prompt.projection().?,
+            approval,
+            shownLabel(approval.request),
             4,
             interaction_state.approval_panel_rows_spacious,
             120,
@@ -2852,7 +2851,7 @@ test "inline command panel wraps the complete target before its controls" {
     }));
 
     const request = prompt.request.?.view();
-    const row_count = try inlineApprovalPanelRows(alloc, request.label, 32, 24);
+    const row_count = try inlineApprovalPanelRowsForCommand(alloc, request.label, null, 32, 24);
     try std.testing.expect(row_count > interaction_state.approval_panel_rows_compact);
 
     var panel: std.ArrayList(u8) = .empty;
@@ -2890,7 +2889,7 @@ test "inline command panel uses full command when label is bounded" {
     }));
 
     const request = prompt.request.?.view();
-    const clipped_rows = try inlineApprovalPanelRows(alloc, request.label, 80, 24);
+    const clipped_rows = try inlineApprovalPanelRowsForCommand(alloc, request.label, null, 80, 24);
     const full_rows = try inlineApprovalPanelRowsForCommand(alloc, request.label, request.command, 80, 24);
     try std.testing.expect(full_rows > clipped_rows);
 
@@ -3362,7 +3361,7 @@ test "inline command rows account for terminal-safe escape width" {
 
     try std.testing.expectEqual(
         interaction_state.approval_panel_rows_compact,
-        try inlineApprovalPanelRows(alloc, label.items, 80, 12),
+        try inlineApprovalPanelRowsForCommand(alloc, label.items, null, 80, 12),
     );
 }
 
@@ -3818,7 +3817,7 @@ test "inline approval rows that run out of memory while they grow are freed" {
         var prompt = ApprovalPrompt{};
         defer prompt.deinit(alloc);
         try std.testing.expect(try prompt.syncRequest(alloc, request));
-        const row_count = try inlineApprovalPanelRows(alloc, prompt.request.?.view().label, case.width, 24);
+        const row_count = try inlineApprovalPanelRowsForCommand(alloc, prompt.request.?.view().label, null, case.width, 24);
         var fail_index: usize = 0;
         while (true) : (fail_index += 1) {
             var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });

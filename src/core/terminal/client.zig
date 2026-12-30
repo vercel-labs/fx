@@ -429,15 +429,6 @@ pub const Runtime = struct {
         return false;
     }
 
-    pub fn takeCompletion(self: *Runtime) ?Completion {
-        const zio = io_mod.getIo();
-        self.mutex.lockUncancelable(zio);
-        defer self.mutex.unlock(zio);
-        const completion = self.completions.take() orelse return null;
-        self.consumeCompletionLocked(completion);
-        return completion;
-    }
-
     pub fn takeCompletionFor(
         self: *Runtime,
         correlation_id: contracts.CorrelationId,
@@ -711,8 +702,8 @@ pub const Runtime = struct {
         self.projection.observe(self.alloc.?, request, response.value.view()) catch |err| {
             debug_trace.logf(
                 "terminal_client",
-                "ui projection update failed err={s}",
-                .{@errorName(err)},
+                "ui projection update failed err={t}",
+                .{err},
             );
         };
     }
@@ -839,8 +830,8 @@ const RequestWorker = struct {
         const backend = self.runtime.openBackend() catch |err| {
             debug_trace.logf(
                 "terminal_client",
-                "terminal backend unavailable err={s}",
-                .{@errorName(err)},
+                "terminal backend unavailable err={t}",
+                .{err},
             );
             return .{ .kind = .unavailable, .correlation_id = correlation_id };
         };
@@ -851,8 +842,8 @@ const RequestWorker = struct {
         var result = execute(alloc, backend, request, &self.cancelled, &partial_write) catch |err| {
             debug_trace.logf(
                 "terminal_client",
-                "request failed correlation={d} action={s} err={s}",
-                .{ correlation_id.value, @tagName(request.action()), @errorName(err) },
+                "request failed correlation={d} action={s} err={t}",
+                .{ correlation_id.value, @tagName(request.action()), err },
             );
             return .{ .kind = .disconnected, .correlation_id = correlation_id };
         };
@@ -932,8 +923,8 @@ fn closeCancelledStart(
     var closed = execute(alloc, backend, close_request, &not_cancelled, &ignored) catch |err| {
         debug_trace.logf(
             "terminal_client",
-            "cancelled start close failed session={s} err={s}",
-            .{ session_id, @errorName(err) },
+            "cancelled start close failed session={s} err={t}",
+            .{ session_id, err },
         );
         return;
     };
@@ -960,8 +951,8 @@ fn persistCancellation(backend: *Backend, request: contracts.ActionRequest) void
     backend.registry.cancelAuthorized(session_id, claim) catch |err| {
         debug_trace.logf(
             "terminal_client",
-            "cancellation persistence failed session={s} err={s}",
-            .{ session_id, @errorName(err) },
+            "cancellation persistence failed session={s} err={t}",
+            .{ session_id, err },
         );
     };
 }
@@ -1028,8 +1019,8 @@ fn ensureFileDescriptorBudget() void {
     var limits = std.posix.getrlimit(.NOFILE) catch |err| {
         debug_trace.logf(
             "terminal_client",
-            "file descriptor limit unavailable err={s}",
-            .{@errorName(err)},
+            "file descriptor limit unavailable err={t}",
+            .{err},
         );
         return;
     };
@@ -1041,8 +1032,8 @@ fn ensureFileDescriptorBudget() void {
     std.posix.setrlimit(.NOFILE, limits) catch |err| {
         debug_trace.logf(
             "terminal_client",
-            "file descriptor limit unchanged target={d} err={s}",
-            .{ target, @errorName(err) },
+            "file descriptor limit unchanged target={d} err={t}",
+            .{ target, err },
         );
         return;
     };
@@ -1197,7 +1188,7 @@ test "runtime correlation stays reserved until its completion is taken" {
         .correlation_id = correlation_id,
     });
     try std.testing.expect(runtime.live_correlations.contains(correlation_id));
-    var completion = runtime.takeCompletion().?;
+    var completion = runtime.takeCompletionFor(correlation_id).?;
     completion.deinit();
     try std.testing.expect(!runtime.live_correlations.contains(correlation_id));
     try admitTestIntent(&runtime, 23);
@@ -1214,7 +1205,7 @@ test "runtime queued cancellation releases only the target correlation" {
     try std.testing.expect(runtime.live_correlations.contains(.{ .value = 1 }));
     try std.testing.expect(runtime.live_correlations.contains(.{ .value = 2 }));
     try std.testing.expect(runtime.live_correlations.contains(.{ .value = 3 }));
-    var completion = runtime.takeCompletion().?;
+    var completion = runtime.takeCompletionFor(.{ .value = 2 }).?;
     try std.testing.expectEqual(CompletionKind.cancelled, completion.kind);
     try std.testing.expectEqual(
         @as(u64, 2),
@@ -1502,21 +1493,35 @@ const LiveTerminalFixture = struct {
         session_id: []const u8,
         pattern: []const u8,
     ) !void {
-        var waited = try fixture.run(.{ .wait = .{
-            .session_id = session_id,
-            .return_when = .{ .match = pattern },
-            .safety_ceiling_ms = 15_000,
-            .authority = fixture.claim(),
-        } });
-        defer waited.deinit(std.testing.allocator);
-        const outcome = switch (waited.view()) {
-            .success => |success| switch (success) {
-                .wait => |value| value.outcome,
-                else => return error.TestUnexpectedResult,
-            },
-            .failure => return error.TestUnexpectedResult,
-        };
-        if (outcome != .condition_met) return error.TestUnexpectedResult;
+        const alloc = std.testing.allocator;
+        const store = fixture.runtime.storeForTest() orelse return error.TestNoBackend;
+        const deadline_ms = io_mod.awakeMilliTimestamp() + 15_000;
+        var cursor: contracts.RawCursor = .{ .segment = 1, .offset = 0 };
+        var seen: std.ArrayList(u8) = .empty;
+        defer seen.deinit(alloc);
+        while (true) {
+            const seq = store.output_seq_for_test();
+            var read = try fixture.run(.{ .read = .{
+                .session_id = session_id,
+                .cursor = cursor,
+                .authority = fixture.claim(),
+            } });
+            defer read.deinit(alloc);
+            const page = switch (read.view()) {
+                .success => |success| switch (success) {
+                    .read => |value| value,
+                    else => return error.TestUnexpectedResult,
+                },
+                .failure => return error.TestUnexpectedResult,
+            };
+            if (page.output.len != 0) try seen.appendSlice(alloc, page.output);
+            if (page.raw_range) |range| cursor = range.end;
+            if (std.mem.find(u8, seen.items, pattern) != null) return;
+            if (page.output.len == 0 and page.session.lifecycle != .starting and page.session.lifecycle != .running) {
+                return error.TestUnexpectedResult;
+            }
+            try store.wait_output_change_for_test(seq, deadline_ms);
+        }
     }
 
     fn write(
@@ -1950,7 +1955,7 @@ fn expectTraceHas(alloc: Allocator, tmp: std.testing.TmpDir, name: []const u8, l
 fn finishAndTakeCancelled(runtime: *Runtime, worker: *RequestWorker) !void {
     const correlation_id = worker.intent.correlation_id;
     runtime.finishActive(worker, .{ .kind = .cancelled, .correlation_id = correlation_id });
-    var completion = runtime.takeCompletion().?;
+    var completion = runtime.takeCompletionFor(correlation_id).?;
     defer completion.deinit();
     try std.testing.expectEqual(CompletionKind.cancelled, completion.kind);
 }
@@ -1960,11 +1965,12 @@ fn finishAndTakeCancelled(runtime: *Runtime, worker: *RequestWorker) !void {
 fn finishEveryActive(runtime: *Runtime) void {
     for (runtime.active) |entry| {
         const worker = entry orelse continue;
-        runtime.finishActive(worker, .{ .kind = .cancelled, .correlation_id = worker.intent.correlation_id });
-    }
-    while (runtime.takeCompletion()) |completion| {
-        var done = completion;
-        done.deinit();
+        const correlation_id = worker.intent.correlation_id;
+        runtime.finishActive(worker, .{ .kind = .cancelled, .correlation_id = correlation_id });
+        if (runtime.takeCompletionFor(correlation_id)) |completion| {
+            var done = completion;
+            done.deinit();
+        }
     }
 }
 
@@ -1985,7 +1991,7 @@ test "a request whose worker allocation fails ends disconnected, and the next re
     const spare = failing.allocator().create(RequestWorker) catch null;
     try std.testing.expectEqual(Taken{ .unstarted = {} }, takeAndRegister(&runtime, spare));
 
-    var dropped = runtime.takeCompletion().?;
+    var dropped = runtime.takeCompletionFor(.{ .value = 31 }).?;
     defer dropped.deinit();
     try std.testing.expectEqual(CompletionKind.disconnected, dropped.kind);
     try std.testing.expectEqual(@as(u64, 31), dropped.correlation_id.?.value);

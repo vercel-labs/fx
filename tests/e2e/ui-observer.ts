@@ -50,7 +50,7 @@ type ScenarioName =
   | "tool-cancelled";
 
 type ArmKind = "normal" | "alternate_screen";
-type ActivityKind = "none" | "turn_thinking" | "tool_slot";
+type ActivityKind = "none" | "turn_thinking";
 
 type ScenarioContext = {
   workspace: string;
@@ -479,11 +479,11 @@ async function setupScenario(
         },
       ]);
       checkpoint = "running";
-      activityKind = "tool_slot";
+      activityKind = "turn_thinking";
       contains = "Running sleep 5";
       trigger = async () => gate.release();
       expected = (record) =>
-        hasActivityKind(record, "tool_slot") &&
+        hasActivityKind(record, "turn_thinking") &&
         recordContains(record, "Running sleep 5") &&
         recordContains(record, "Thinking");
       break;

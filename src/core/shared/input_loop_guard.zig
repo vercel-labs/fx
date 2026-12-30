@@ -29,7 +29,7 @@ threadlocal var stale_reports_for_test: u32 = 0;
 var report_count_for_test: std.atomic.Value(u32) = .init(0);
 
 /// The door a wait goes through, which names what it waits for.
-pub const WaitKind = enum {
+const WaitKind = enum {
     process_run,
     process_spawn,
     process_spawn_outliving,

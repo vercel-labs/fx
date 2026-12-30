@@ -39,7 +39,7 @@ pub fn loadVisibleSkillsForTool(
     workspace_root: []const u8,
     skills_dir: []const u8,
 ) !skill_runtime.SkillDiscovery {
-    const home = io_mod.homeDir() orelse homeFromSkillsDir(skills_dir);
+    const home = io_mod.homeDir() orelse skill_runtime.homeFromSkillsDir(skills_dir);
     return skill_runtime.loadVisibleSkills(
         alloc,
         workspace_root,
@@ -49,13 +49,7 @@ pub fn loadVisibleSkillsForTool(
     );
 }
 
-fn homeFromSkillsDir(skills_dir: []const u8) ?[]const u8 {
-    const suffix = "/.fx/skills";
-    if (!std.mem.endsWith(u8, skills_dir, suffix)) return null;
-    return skills_dir[0 .. skills_dir.len - suffix.len];
-}
-
-pub const InstallResult = skill_commands.InstallResult;
+const InstallResult = skill_commands.InstallResult;
 
 const InstallSourceKind = enum { local, remote };
 
@@ -77,9 +71,6 @@ const ParsedSource = struct {
     filter: ?[]const u8 = null,
 };
 
-const clone_output_capture_limit: usize = 64 * 1024;
-
-const SkillInfo = skill_commands.SkillInfo;
 const CommandRequest = skill_commands.CommandRequest;
 const InstallCommand = skill_commands.InstallCommand;
 const Command = skill_commands.Command;
@@ -311,17 +302,115 @@ fn createSkillTemplate(alloc: Allocator, skills_dir: []const u8, name: []const u
     return skill_file_path;
 }
 
+noinline fn logCloneTempDirFailed(stage: []const u8, err: anyerror, path: []const u8) void {
+    debug_trace.logf("skills", "clone temp dir failed stage={s} err={t} path={s}", .{ stage, err, path });
+}
+
+const clone_temp_dir_prefix = "fx-skill-install-";
+const clone_temp_dir_random_bytes = 16;
+const clone_temp_dir_leaf_len = clone_temp_dir_prefix.len + clone_temp_dir_random_bytes * 2;
+
+fn resolveCloneTempBase() []const u8 {
+    return io_mod.getenvAbsolutePath("TMPDIR") orelse "/tmp";
+}
+
+noinline fn writeHexLower(out: []u8, src: []const u8) void {
+    const digits = "0123456789abcdef";
+    for (src, 0..) |b, i| {
+        out[i * 2] = digits[b >> 4];
+        out[i * 2 + 1] = digits[b & 0xf];
+    }
+}
+
+fn formatCloneTempLeaf(entropy: [clone_temp_dir_random_bytes]u8) [clone_temp_dir_leaf_len]u8 {
+    var leaf: [clone_temp_dir_leaf_len]u8 = undefined;
+    @memcpy(leaf[0..clone_temp_dir_prefix.len], clone_temp_dir_prefix);
+    writeHexLower(leaf[clone_temp_dir_prefix.len..], &entropy);
+    return leaf;
+}
+
+/// Exclusive 0o700 clone directory pinned to its canonicalized parent handle; call deinit to remove and free it.
+const CloneTempDir = struct {
+    parent: std.Io.Dir,
+    path: []u8,
+
+    fn create(alloc: Allocator) !CloneTempDir {
+        const zio = io_mod.getIo();
+        var entropy: [clone_temp_dir_random_bytes]u8 = undefined;
+        zio.randomSecure(&entropy) catch |err| {
+            logCloneTempDirFailed("entropy", err, "");
+            return err;
+        };
+        return createAt(alloc, resolveCloneTempBase(), entropy);
+    }
+
+    fn createAt(alloc: Allocator, raw_base: []const u8, entropy: [clone_temp_dir_random_bytes]u8) !CloneTempDir {
+        const zio = io_mod.getIo();
+        // Reject embedded NUL bytes before passing to realpathAlloc, which expects a C string.
+        if (std.mem.findScalar(u8, raw_base, 0) != null) {
+            logCloneTempDirFailed("resolve", error.BadPathName, "");
+            return error.BadPathName;
+        }
+        if (!std.Io.Dir.path.isAbsolute(raw_base)) {
+            logCloneTempDirFailed("resolve", error.InvalidPath, raw_base);
+            return error.InvalidPath;
+        }
+        const base = io_mod.realpathAlloc(alloc, raw_base) catch |err| {
+            logCloneTempDirFailed("resolve", err, raw_base);
+            return err;
+        };
+        const leaf = formatCloneTempLeaf(entropy);
+        var parent: std.Io.Dir = undefined;
+        const path = blk: {
+            defer alloc.free(base);
+            // Opened without .iterate (O_PATH on Linux); only valid as a dirfd for *at operations.
+            parent = io_mod.openDirAbsoluteNoFollow(base, .{}) catch |err| {
+                logCloneTempDirFailed("open", err, base);
+                return err;
+            };
+            errdefer parent.close(zio);
+            // Allocate path before createDir so OOM cannot leave an empty directory behind.
+            break :blk try std.Io.Dir.path.join(alloc, &.{ base, &leaf });
+        };
+        errdefer {
+            alloc.free(path);
+            parent.close(zio);
+        }
+
+        // Fail closed on PathAlreadyExists without retrying or deleting any existing entry.
+        parent.createDir(zio, &leaf, .fromMode(0o700)) catch |err| {
+            logCloneTempDirFailed("create", err, path);
+            return err;
+        };
+        debug_trace.logf("skills", "clone temp dir ready owned=true mode=0700 path={s}", .{path});
+        return .{ .parent = parent, .path = path };
+    }
+
+    noinline fn deinit(self: *CloneTempDir, alloc: Allocator) void {
+        const zio = io_mod.getIo();
+        const leaf = self.path[self.path.len - clone_temp_dir_leaf_len ..];
+        const prev = zio.swapCancelProtection(.blocked);
+        if (self.parent.deleteTree(zio, leaf)) |_| {
+            debug_trace.logf("skills", "clone temp dir removed owned=true path={s}", .{self.path});
+        } else |err| {
+            logCloneTempDirFailed("cleanup", err, self.path);
+        }
+        _ = zio.swapCancelProtection(prev);
+        self.parent.close(zio);
+        alloc.free(self.path);
+        self.* = undefined;
+    }
+};
+
 fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, filter: ?[]const u8, stop: InstallStop) !InstallResult {
-    try io_mod.makeDirRecursive(skills_dir);
-
-    const tmp_dir = try alloc.print("/tmp/fx-skill-install-{d}", .{io_mod.milliTimestamp()});
-    defer alloc.free(tmp_dir);
-    defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir) catch {};
-
     const git_url = try cloneUrlForSource(alloc, url);
     defer alloc.free(git_url);
+    try io_mod.makeDirRecursive(skills_dir);
 
-    const argv = [_][]const u8{ "git", "clone", "--depth", "1", git_url, tmp_dir };
+    var clone_dir = try CloneTempDir.create(alloc);
+    defer clone_dir.deinit(alloc);
+
+    const argv = [_][]const u8{ "git", "clone", "--depth", "1", git_url, clone_dir.path };
     const term = try runClone(alloc, &argv, stop);
 
     switch (term) {
@@ -331,7 +420,7 @@ fn installFromGitHub(alloc: Allocator, skills_dir: []const u8, url: []const u8, 
 
     const copy = try beginCopy(stop);
     defer copy.end();
-    return installFromDirectory(alloc, skills_dir, tmp_dir, extractRepoName(url), filter);
+    return installFromDirectory(alloc, skills_dir, clone_dir.path, extractRepoName(url), filter);
 }
 
 fn installFromDirectory(alloc: Allocator, skills_dir: []const u8, source_dir: []const u8, fallback_name: []const u8, filter: ?[]const u8) !InstallResult {
@@ -517,7 +606,6 @@ fn parseNpxInstallSource(input: []const u8) ?ParsedSource {
             filter = token[8..];
             continue;
         }
-        if (std.mem.eql(u8, token, "--yes")) continue;
         if (std.mem.startsWith(u8, token, "-")) continue;
         if (source == null) {
             source = token;
@@ -579,7 +667,6 @@ fn parseRepoSkillSource(input: []const u8) ?ParsedSource {
 
 fn isLikelyRepoSkillSource(input: []const u8) bool {
     if (std.mem.startsWith(u8, input, "http://") or std.mem.startsWith(u8, input, "https://") or std.mem.startsWith(u8, input, "git@")) return false;
-    if (isExplicitLocalPath(input)) return false;
 
     const at = std.mem.findScalarLast(u8, input, '@') orelse return false;
     const slash = std.mem.findScalarLast(u8, input[0..at], '/') orelse return false;
@@ -651,11 +738,6 @@ fn runClone(alloc: Allocator, argv: []const []const u8, stop: InstallStop) !std.
 /// `stop`, it looks at them between reads and returns error.Canceled or
 /// error.SkillInstallTimedOut, and its caller stops the clone.
 fn drainCloneOutput(alloc: Allocator, child: *std.process.Child, stop: InstallStop) !void {
-    var stdout_capture: std.ArrayList(u8) = .empty;
-    defer stdout_capture.deinit(alloc);
-    var stderr_capture: std.ArrayList(u8) = .empty;
-    defer stderr_capture.deinit(alloc);
-
     var multi_reader_buffer: std.Io.File.MultiReader.Buffer(2) = undefined;
     var multi_reader: std.Io.File.MultiReader = undefined;
     multi_reader.init(alloc, io_mod.getIo(), multi_reader_buffer.toStreams(), &.{ child.stdout.?, child.stderr.? });
@@ -678,26 +760,14 @@ fn drainCloneOutput(alloc: Allocator, child: *std.process.Child, stop: InstallSt
             else => |e| return e,
         };
 
-        try appendCappedOutput(alloc, &stdout_capture, stdout_reader);
-        try appendCappedOutput(alloc, &stderr_capture, stderr_reader);
+        stdout_reader.tossBuffered();
+        stderr_reader.tossBuffered();
 
         if (!keep_reading) break;
         try checkStop(stop);
     }
 
     try multi_reader.checkAnyError();
-}
-
-fn appendCappedOutput(alloc: Allocator, capture: *std.ArrayList(u8), reader: *std.Io.Reader) !void {
-    const buffered = reader.buffered();
-    if (buffered.len == 0) return;
-
-    if (capture.items.len < clone_output_capture_limit) {
-        const remaining = clone_output_capture_limit - capture.items.len;
-        try capture.appendSlice(alloc, buffered[0..@min(remaining, buffered.len)]);
-    }
-
-    reader.tossBuffered();
 }
 
 fn extractRepoName(url: []const u8) []const u8 {
@@ -834,7 +904,7 @@ fn copySkillDirWithOptions(
     var preserve_transaction = false;
     defer if (!preserve_transaction) {
         std.Io.Dir.cwd().deleteTree(io_mod.getIo(), transaction.root) catch |err| {
-            debug_trace.logf("skills", "install transaction cleanup failed path={s} err={s}", .{ transaction.root, @errorName(err) });
+            debug_trace.logf("skills", "install transaction cleanup failed path={s} err={t}", .{ transaction.root, err });
         };
     };
 
@@ -854,8 +924,8 @@ fn copySkillDirWithOptions(
                 preserve_transaction = true;
                 debug_trace.logf(
                     "skills",
-                    "install rollback failed destination={s} transaction={s} backup={s} commit_err={s} rollback_err={s}",
-                    .{ dest_dir, transaction.root, transaction.backup, @errorName(commit_err), @errorName(rollback_err) },
+                    "install rollback failed destination={s} transaction={s} backup={s} commit_err={t} rollback_err={t}",
+                    .{ dest_dir, transaction.root, transaction.backup, commit_err, rollback_err },
                 );
                 return error.SkillInstallRollbackFailed;
             };
@@ -1643,7 +1713,6 @@ test "installFromSource skips a symlinked root skill and installs a valid nested
 
     try writeTempFile(&tmp, "outside/SKILL.md", "---\nname: outside\ndescription: outside root\n---\n\nbody\n");
     try writeTempFile(&tmp, "pack/valid/SKILL.md", "---\nname: valid\ndescription: valid nested skill\n---\n\nbody\n");
-    if (comptime @import("builtin").target.os.tag == .windows) return error.SkipZigTest;
     tmp.dir.symLink(std.testing.io, "../outside/SKILL.md", "pack/SKILL.md", .{ .is_directory = false }) catch |err| {
         if (err == error.AccessDenied or err == error.FileSystem) return error.SkipZigTest;
         return err;
@@ -2587,14 +2656,14 @@ test "copySkillDir rejects invalid managed destination names" {
 
 const StaticSkill = struct {
     name: []const u8,
-    info: SkillInfo,
+    info: skill_commands.SkillInfo,
 };
 
 const StaticSkillCtx = struct {
     skills: []const StaticSkill,
 };
 
-fn findStaticSkill(ctx: *anyopaque, name: []const u8) ?SkillInfo {
+fn findStaticSkill(ctx: *anyopaque, name: []const u8) ?skill_commands.SkillInfo {
     const static_ctx: *StaticSkillCtx = @ptrCast(@alignCast(ctx));
     for (static_ctx.skills) |skill| {
         if (std.mem.eql(u8, skill.name, name)) return skill.info;
@@ -2943,4 +3012,900 @@ test "copyFile: threads that copy into one new deep folder at once all succeed" 
         var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), last, .{});
         file.close(io_mod.getIo());
     }
+}
+
+const CloneTraceEvent = union(enum) {
+    ready: struct { owned: bool, mode_0700: bool, path: []const u8 },
+    removed: struct { owned: bool, path: []const u8 },
+    failed: struct { stage: []const u8, err: []const u8, path: []const u8 },
+    malformed: []const u8,
+};
+
+fn parseCloneTraceLine(line: []const u8) ?CloneTraceEvent {
+    var i: usize = 0;
+    if (i < line.len and line[i] == '-') i += 1;
+    const digits_start = i;
+    while (i < line.len and line[i] >= '0' and line[i] <= '9') i += 1;
+    if (i == digits_start) return null;
+    const marker = " [skills] clone temp dir ";
+    if (!std.mem.startsWith(u8, line[i..], marker)) return null;
+    const body = line[i + marker.len ..];
+    const path_marker = " path=";
+    const path_idx = std.mem.find(u8, body, path_marker) orelse return .{ .malformed = line };
+    const head = body[0..path_idx];
+    const path = body[path_idx + path_marker.len ..];
+    if (std.mem.startsWith(u8, head, "ready owned=")) {
+        const rest = head["ready owned=".len..];
+        const owned = if (std.mem.startsWith(u8, rest, "true "))
+            true
+        else if (std.mem.startsWith(u8, rest, "false "))
+            false
+        else
+            return .{ .malformed = line };
+        const mode_part = rest[if (owned) @as(usize, 5) else 6..];
+        const mode_0700 = if (std.mem.eql(u8, mode_part, "mode=0700"))
+            true
+        else if (std.mem.eql(u8, mode_part, "mode=none"))
+            false
+        else
+            return .{ .malformed = line };
+        return .{ .ready = .{ .owned = owned, .mode_0700 = mode_0700, .path = path } };
+    }
+    if (std.mem.eql(u8, head, "removed owned=true")) return .{ .removed = .{ .owned = true, .path = path } };
+    if (std.mem.eql(u8, head, "removed owned=false")) return .{ .removed = .{ .owned = false, .path = path } };
+    if (std.mem.startsWith(u8, head, "failed stage=")) {
+        const rest = head["failed stage=".len..];
+        const err_idx = std.mem.find(u8, rest, " err=") orelse return .{ .malformed = line };
+        const stage = rest[0..err_idx];
+        const err_name = rest[err_idx + 5 ..];
+        const valid_stage = std.mem.eql(u8, stage, "entropy") or std.mem.eql(u8, stage, "resolve") or
+            std.mem.eql(u8, stage, "open") or std.mem.eql(u8, stage, "create") or std.mem.eql(u8, stage, "cleanup");
+        if (valid_stage and err_name.len > 0 and std.mem.findScalar(u8, err_name, ' ') == null) {
+            return .{ .failed = .{ .stage = stage, .err = err_name, .path = path } };
+        }
+    }
+    return .{ .malformed = line };
+}
+
+fn isCloneTempLeaf(leaf: []const u8) bool {
+    if (!std.mem.startsWith(u8, leaf, clone_temp_dir_prefix) or leaf.len != clone_temp_dir_leaf_len) return false;
+    for (leaf[clone_temp_dir_prefix.len..]) |c| {
+        if (!((c >= '0' and c <= '9') or (c >= 'a' and c <= 'f'))) return false;
+    }
+    return true;
+}
+
+fn clonePathAbsent(path: []const u8) bool {
+    if (std.Io.Dir.cwd().statFile(io_mod.getIo(), path, .{ .follow_symlinks = false })) |_| {
+        return false;
+    } else |err| {
+        return err == error.FileNotFound;
+    }
+}
+
+fn countDirEntries(path: []const u8) !usize {
+    const zio = io_mod.getIo();
+    var dir = try std.Io.Dir.openDirAbsolute(zio, path, .{ .iterate = true });
+    defer dir.close(zio);
+    var count: usize = 0;
+    var it = dir.iterate();
+    while (try it.next(zio)) |_| count += 1;
+    return count;
+}
+
+fn expectPrivateCloneDir(path: []const u8, expected_base: []const u8) !void {
+    const zio = io_mod.getIo();
+    const stat = try std.Io.Dir.cwd().statFile(zio, path, .{ .follow_symlinks = false });
+    try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
+    try std.testing.expectEqual(@as(std.posix.mode_t, 0o700), stat.permissions.toMode() & 0o777);
+    try std.testing.expectEqualStrings(expected_base, std.Io.Dir.path.dirname(path) orelse "");
+    try std.testing.expect(isCloneTempLeaf(std.Io.Dir.path.basename(path)));
+}
+
+const CloneOccupant = enum { none, non_empty_dir, empty_dir, file, symlink_dir, dangling_symlink };
+
+fn plantOccupant(
+    alloc: Allocator,
+    parent_abs: []const u8,
+    leaf: []const u8,
+    ext_dir: []const u8,
+    dangling_target: []const u8,
+    kind: CloneOccupant,
+) !void {
+    const zio = io_mod.getIo();
+    const target = try std.Io.Dir.path.join(alloc, &.{ parent_abs, leaf });
+    defer alloc.free(target);
+    var parent = try std.Io.Dir.openDirAbsolute(zio, parent_abs, .{});
+    defer parent.close(zio);
+    switch (kind) {
+        .none => {},
+        .non_empty_dir => {
+            try parent.createDir(zio, leaf, .default_dir);
+            const child = try std.Io.Dir.path.join(alloc, &.{ target, "keep.txt" });
+            defer alloc.free(child);
+            var f = try std.Io.Dir.createFileAbsolute(zio, child, .{});
+            defer f.close(zio);
+            try f.writeStreamingAll(zio, "keep-dir\n");
+        },
+        .empty_dir => try parent.createDir(zio, leaf, .default_dir),
+        .file => {
+            var f = try std.Io.Dir.createFileAbsolute(zio, target, .{});
+            defer f.close(zio);
+            try f.writeStreamingAll(zio, "keep-file\n");
+        },
+        .symlink_dir => try parent.symLink(zio, ext_dir, leaf, .{ .is_directory = true }),
+        .dangling_symlink => try parent.symLink(zio, dangling_target, leaf, .{}),
+    }
+}
+
+fn verifyOccupant(
+    alloc: Allocator,
+    parent_abs: []const u8,
+    leaf: []const u8,
+    ext_dir: []const u8,
+    dangling_target: []const u8,
+    kind: CloneOccupant,
+) !void {
+    const zio = io_mod.getIo();
+    const target = try std.Io.Dir.path.join(alloc, &.{ parent_abs, leaf });
+    defer alloc.free(target);
+    if (kind == .none) return;
+    const stat = try std.Io.Dir.cwd().statFile(zio, target, .{ .follow_symlinks = false });
+    switch (kind) {
+        .none => unreachable,
+        .non_empty_dir => {
+            try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
+            const child = try std.Io.Dir.path.join(alloc, &.{ target, "keep.txt" });
+            defer alloc.free(child);
+            const data = try readAbsoluteFile(alloc, child, 64);
+            defer alloc.free(data);
+            try std.testing.expectEqualStrings("keep-dir\n", data);
+        },
+        .empty_dir => {
+            try std.testing.expectEqual(std.Io.File.Kind.directory, stat.kind);
+            try std.testing.expectEqual(@as(usize, 0), try countDirEntries(target));
+        },
+        .file => {
+            try std.testing.expectEqual(std.Io.File.Kind.file, stat.kind);
+            const data = try readAbsoluteFile(alloc, target, 64);
+            defer alloc.free(data);
+            try std.testing.expectEqualStrings("keep-file\n", data);
+        },
+        .symlink_dir => {
+            try std.testing.expectEqual(std.Io.File.Kind.sym_link, stat.kind);
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const n = try std.Io.Dir.readLinkAbsolute(zio, target, &buf);
+            try std.testing.expectEqualStrings(ext_dir, buf[0..n]);
+            const ext_keep = try std.Io.Dir.path.join(alloc, &.{ ext_dir, "keep.txt" });
+            defer alloc.free(ext_keep);
+            const data = try readAbsoluteFile(alloc, ext_keep, 64);
+            defer alloc.free(data);
+            try std.testing.expectEqualStrings("keep-ext\n", data);
+        },
+        .dangling_symlink => {
+            try std.testing.expectEqual(std.Io.File.Kind.sym_link, stat.kind);
+            var buf: [std.Io.Dir.max_path_bytes]u8 = undefined;
+            const n = try std.Io.Dir.readLinkAbsolute(zio, target, &buf);
+            try std.testing.expectEqualStrings(dangling_target, buf[0..n]);
+        },
+    }
+}
+
+const CloneTraceExpect = struct {
+    kind: enum { ready, removed, failed },
+    stage: ?[]const u8 = null,
+    err: ?[]const u8 = null,
+    path: []const u8,
+};
+
+const CloneTempEnv = struct {
+    tmp: std.testing.TmpDir,
+    root: []u8,
+    ext_dir: []u8,
+    dangling_target: []u8,
+    prev_umask: std.c.mode_t,
+    env_map: std.process.Environ.Map,
+    trace: debug_trace.TestTraceFile,
+    trace_offset: usize = 0,
+    live: std.StringHashMap(void),
+    seen: std.StringHashMap(void),
+
+    fn init(self: *CloneTempEnv, alloc: Allocator) !void {
+        const zio = io_mod.getIo();
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        try tmp.dir.createDirPath(zio, "ext");
+        try writeTempFile(&tmp, "ext/keep.txt", "keep-ext\n");
+        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        errdefer alloc.free(root);
+        const ext_dir = try std.Io.Dir.path.join(alloc, &.{ root, "ext" });
+        errdefer alloc.free(ext_dir);
+        const dangling = try std.Io.Dir.path.join(alloc, &.{ root, "no-such-target" });
+        errdefer alloc.free(dangling);
+        const trace = try debug_trace.TestTraceFile.start(alloc, "skills-clone.log", "skills");
+        const prev_umask = std.c.umask(0o000);
+        self.* = .{
+            .tmp = tmp,
+            .root = root,
+            .ext_dir = ext_dir,
+            .dangling_target = dangling,
+            .prev_umask = prev_umask,
+            .env_map = std.process.Environ.Map.init(alloc),
+            .trace = trace,
+            .live = std.StringHashMap(void).init(alloc),
+            .seen = std.StringHashMap(void).init(alloc),
+        };
+        io_mod.setEnvironMap(&self.env_map);
+    }
+
+    fn deinit(self: *CloneTempEnv, alloc: Allocator) void {
+        self.trace.deinit(alloc);
+        io_mod.resetEnvironForTest();
+        self.env_map.deinit();
+        _ = std.c.umask(self.prev_umask);
+        self.live.deinit();
+        var it = self.seen.keyIterator();
+        while (it.next()) |k| alloc.free(k.*);
+        self.seen.deinit();
+        alloc.free(self.dangling_target);
+        alloc.free(self.ext_dir);
+        alloc.free(self.root);
+        self.tmp.cleanup();
+    }
+
+    fn dumpRecent(self: *CloneTempEnv, alloc: Allocator, label: []const u8) void {
+        const full = self.trace.read(alloc, 1024 * 1024) catch return;
+        defer alloc.free(full);
+        const tail = if (full.len > 1536) full[full.len - 1536 ..] else full;
+        std.debug.print("\n[clone-temp-dir] {s} trace ({s}):\n{s}\n", .{ label, self.trace.path, tail });
+    }
+
+    fn drain(self: *CloneTempEnv, alloc: Allocator, label: []const u8, allow_cleanup_fail: bool) !usize {
+        const full = try self.trace.read(alloc, 1024 * 1024);
+        defer alloc.free(full);
+        const chunk = full[self.trace_offset..];
+        self.trace_offset = full.len;
+        errdefer self.dumpRecent(alloc, label);
+        var count: usize = 0;
+        var lines = std.mem.splitScalar(u8, chunk, '\n');
+        while (lines.next()) |line| {
+            const ev = parseCloneTraceLine(line) orelse continue;
+            count += 1;
+            switch (ev) {
+                .malformed => return error.MalformedCloneTrace,
+                .ready => |r| {
+                    try std.testing.expect(r.owned);
+                    try std.testing.expect(r.mode_0700);
+                    try std.testing.expect(!self.live.contains(r.path));
+                    try std.testing.expect(!self.seen.contains(r.path));
+                    const key = try alloc.dupe(u8, r.path);
+                    errdefer alloc.free(key);
+                    try self.seen.put(key, {});
+                    errdefer _ = self.seen.remove(key);
+                    try self.live.put(key, {});
+                },
+                .removed => |r| {
+                    try std.testing.expect(r.owned);
+                    try std.testing.expect(self.live.remove(r.path));
+                },
+                .failed => |f| {
+                    if (std.mem.eql(u8, f.stage, "cleanup")) {
+                        try std.testing.expect(allow_cleanup_fail);
+                        try std.testing.expect(self.live.remove(f.path));
+                    }
+                },
+            }
+        }
+        return count;
+    }
+
+    fn expectEvents(
+        self: *CloneTempEnv,
+        alloc: Allocator,
+        label: []const u8,
+        expected: []const CloneTraceExpect,
+        allow_cleanup_fail: bool,
+    ) !void {
+        const full = try self.trace.read(alloc, 1024 * 1024);
+        defer alloc.free(full);
+        const start = self.trace_offset;
+        const count = try self.drain(alloc, label, allow_cleanup_fail);
+        errdefer self.dumpRecent(alloc, label);
+        try std.testing.expectEqual(expected.len, count);
+        var idx: usize = 0;
+        var lines = std.mem.splitScalar(u8, full[start..], '\n');
+        while (lines.next()) |line| {
+            const ev = parseCloneTraceLine(line) orelse continue;
+            const want = expected[idx];
+            idx += 1;
+            switch (ev) {
+                .ready => |r| {
+                    try std.testing.expectEqual(want.kind, .ready);
+                    try std.testing.expectEqualStrings(want.path, r.path);
+                },
+                .removed => |r| {
+                    try std.testing.expectEqual(want.kind, .removed);
+                    try std.testing.expectEqualStrings(want.path, r.path);
+                },
+                .failed => |f| {
+                    try std.testing.expectEqual(want.kind, .failed);
+                    if (want.stage) |s| try std.testing.expectEqualStrings(s, f.stage);
+                    if (want.err) |e| try std.testing.expectEqualStrings(e, f.err);
+                    try std.testing.expectEqualStrings(want.path, f.path);
+                },
+                .malformed => return error.MalformedCloneTrace,
+            }
+        }
+    }
+};
+
+test "clone temp dir enforces private dir and source validation" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or !builtin.link_libc) {
+        return error.SkipZigTest;
+    }
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var env: CloneTempEnv = undefined;
+    try env.init(alloc);
+    defer env.deinit(alloc);
+
+    // 1. formatCloneTempLeaf vectors.
+    const leaf_lo = formatCloneTempLeaf(.{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 });
+    try std.testing.expectEqualStrings("fx-skill-install-000102030405060708090a0b0c0d0e0f", &leaf_lo);
+    const leaf_hi = formatCloneTempLeaf(.{
+        0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10, 0x0f, 0x1e, 0x2d, 0x3c, 0x4b, 0x5a, 0x69, 0x78,
+    });
+    try std.testing.expectEqualStrings("fx-skill-install-fedcba98765432100f1e2d3c4b5a6978", &leaf_hi);
+
+    // 2. resolveCloneTempBase table.
+    const base_cases = [_]struct { val: ?[]const u8, want: []const u8 }{
+        .{ .val = null, .want = "/tmp" },
+        .{ .val = "", .want = "/tmp" },
+        .{ .val = "rel/tmp", .want = "/tmp" },
+        .{ .val = "./rel", .want = "/tmp" },
+        .{ .val = ".", .want = "/tmp" },
+        .{ .val = "/custom/tmp", .want = "/custom/tmp" },
+        .{ .val = "/", .want = "/" },
+        .{ .val = "/tmp/", .want = "/tmp/" },
+    };
+    for (base_cases) |c| {
+        if (c.val) |v| try env.env_map.put("TMPDIR", v) else _ = env.env_map.swapRemove("TMPDIR");
+        try std.testing.expectEqualStrings(c.want, resolveCloneTempBase());
+    }
+
+    // 3. createAt TMPDIR resolution table (valid and invalid).
+    try env.tmp.dir.createDirPath(zio, "sub");
+    try env.tmp.dir.createDirPath(zio, "dir with owned=true space");
+    try env.tmp.dir.symLink(zio, "sub", "sub-link", .{ .is_directory = true });
+    const sub_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, "sub" });
+    defer alloc.free(sub_abs);
+    const sub_real = try io_mod.realpathAlloc(alloc, sub_abs);
+    defer alloc.free(sub_real);
+    const sub_slash = try alloc.print("{s}/", .{sub_abs});
+    defer alloc.free(sub_slash);
+    const sub_link = try std.Io.Dir.path.join(alloc, &.{ env.root, "sub-link" });
+    defer alloc.free(sub_link);
+    const space_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, "dir with owned=true space" });
+    defer alloc.free(space_abs);
+    const space_real = try io_mod.realpathAlloc(alloc, space_abs);
+    defer alloc.free(space_real);
+    const valid_bases = [_]struct { raw: []const u8, real: []const u8 }{
+        .{ .raw = sub_abs, .real = sub_real },
+        .{ .raw = sub_slash, .real = sub_real },
+        .{ .raw = sub_link, .real = sub_real },
+        .{ .raw = space_abs, .real = space_real },
+    };
+    for (valid_bases, 0..) |c, i| {
+        var dir = try CloneTempDir.createAt(alloc, c.raw, @as([16]u8, @splat(@intCast(i + 1))));
+        const saved = try alloc.dupe(u8, dir.path);
+        defer alloc.free(saved);
+        try expectPrivateCloneDir(saved, c.real);
+        dir.deinit(alloc);
+        try std.testing.expect(clonePathAbsent(saved));
+        try env.expectEvents(alloc, "valid-base", &.{
+            .{ .kind = .ready, .path = saved },
+            .{ .kind = .removed, .path = saved },
+        }, false);
+    }
+
+    try writeTempFile(&env.tmp, "reg-file", "x\n");
+    try env.tmp.dir.symLink(zio, "reg-file", "reg-link", .{});
+    try env.tmp.dir.symLink(zio, env.dangling_target, "dangling-base", .{});
+    const missing_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, "missing-base" });
+    defer alloc.free(missing_abs);
+    const dangling_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, "dangling-base" });
+    defer alloc.free(dangling_abs);
+    const reg_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, "reg-file" });
+    defer alloc.free(reg_abs);
+    const reg_real = try io_mod.realpathAlloc(alloc, reg_abs);
+    defer alloc.free(reg_real);
+    const reg_link_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, "reg-link" });
+    defer alloc.free(reg_link_abs);
+    const bad_bases = [_]struct { raw: []const u8, err: anyerror, stage: []const u8, path: []const u8 }{
+        .{ .raw = missing_abs, .err = error.FileNotFound, .stage = "resolve", .path = missing_abs },
+        .{ .raw = dangling_abs, .err = error.FileNotFound, .stage = "resolve", .path = dangling_abs },
+        .{ .raw = reg_abs, .err = error.NotDir, .stage = "open", .path = reg_real },
+        .{ .raw = reg_link_abs, .err = error.NotDir, .stage = "open", .path = reg_real },
+        .{ .raw = "rel/tmp", .err = error.InvalidPath, .stage = "resolve", .path = "rel/tmp" },
+        .{ .raw = "/tmp\x00/nope", .err = error.BadPathName, .stage = "resolve", .path = "" },
+        .{ .raw = "rel\x00/x", .err = error.BadPathName, .stage = "resolve", .path = "" },
+    };
+    for (bad_bases) |c| {
+        try std.testing.expectError(c.err, CloneTempDir.createAt(alloc, c.raw, @as([16]u8, @splat(0x20))));
+        try env.expectEvents(alloc, "bad-base", &.{
+            .{ .kind = .failed, .stage = c.stage, .err = @errorName(c.err), .path = c.path },
+        }, false);
+    }
+    try std.testing.expect(clonePathAbsent(missing_abs));
+
+    // 4. Lifecycle with nested .git/objects/pack and 0o700 under umask(0o000).
+    {
+        var dir = try CloneTempDir.createAt(alloc, sub_abs, @as([16]u8, @splat(0x30)));
+        const saved = try alloc.dupe(u8, dir.path);
+        defer alloc.free(saved);
+        try expectPrivateCloneDir(saved, sub_real);
+        const obj_dir = try std.Io.Dir.path.join(alloc, &.{ saved, ".git", "objects" });
+        defer alloc.free(obj_dir);
+        try io_mod.makeDirRecursive(obj_dir);
+        const pack = try std.Io.Dir.path.join(alloc, &.{ obj_dir, "pack" });
+        defer alloc.free(pack);
+        var pf = try std.Io.Dir.createFileAbsolute(zio, pack, .{});
+        pf.close(zio);
+        dir.deinit(alloc);
+        try std.testing.expect(clonePathAbsent(saved));
+        try env.expectEvents(alloc, "lifecycle", &.{
+            .{ .kind = .ready, .path = saved },
+            .{ .kind = .removed, .path = saved },
+        }, false);
+    }
+
+    // 5. Parent rename/swap proves pinned parent dirfd.
+    {
+        try env.tmp.dir.createDirPath(zio, "base_a");
+        const base_a = try std.Io.Dir.path.join(alloc, &.{ env.root, "base_a" });
+        defer alloc.free(base_a);
+        const base_moved = try std.Io.Dir.path.join(alloc, &.{ env.root, "base_a_moved" });
+        defer alloc.free(base_moved);
+        var dir = try CloneTempDir.createAt(alloc, base_a, @as([16]u8, @splat(0x31)));
+        const saved = try alloc.dupe(u8, dir.path);
+        defer alloc.free(saved);
+        const leaf = std.Io.Dir.path.basename(saved);
+        try std.Io.Dir.renameAbsolute(base_a, base_moved, zio);
+        const dec_dir = try std.Io.Dir.path.join(alloc, &.{ base_a, leaf });
+        defer alloc.free(dec_dir);
+        try io_mod.makeDirRecursive(dec_dir);
+        const sentinel = try std.Io.Dir.path.join(alloc, &.{ dec_dir, "sentinel.txt" });
+        defer alloc.free(sentinel);
+        var sf = try std.Io.Dir.createFileAbsolute(zio, sentinel, .{});
+        try sf.writeStreamingAll(zio, "keep-swap\n");
+        sf.close(zio);
+        dir.deinit(alloc);
+        const moved_leaf = try std.Io.Dir.path.join(alloc, &.{ base_moved, leaf });
+        defer alloc.free(moved_leaf);
+        try std.testing.expect(clonePathAbsent(moved_leaf));
+        const got = try readAbsoluteFile(alloc, sentinel, 64);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("keep-swap\n", got);
+        try env.expectEvents(alloc, "parent-swap", &.{
+            .{ .kind = .ready, .path = saved },
+            .{ .kind = .removed, .path = saved },
+        }, false);
+    }
+
+    // 6. All 5 PathAlreadyExists entry types (no retry, no deletion).
+    const occ_kinds = [_]CloneOccupant{ .non_empty_dir, .empty_dir, .file, .symlink_dir, .dangling_symlink };
+    for (occ_kinds, 0..) |kind, i| {
+        const tok: [16]u8 = @splat(@intCast(0x40 + i));
+        const leaf = formatCloneTempLeaf(tok);
+        const target = try std.Io.Dir.path.join(alloc, &.{ sub_real, &leaf });
+        defer alloc.free(target);
+        try plantOccupant(alloc, sub_real, &leaf, env.ext_dir, env.dangling_target, kind);
+        try std.testing.expectError(error.PathAlreadyExists, CloneTempDir.createAt(alloc, sub_abs, tok));
+        try verifyOccupant(alloc, sub_real, &leaf, env.ext_dir, env.dangling_target, kind);
+        try env.expectEvents(alloc, "collision", &.{
+            .{ .kind = .failed, .stage = "create", .err = "PathAlreadyExists", .path = target },
+        }, false);
+    }
+
+    // 7. Leaf replaced by symlink before deinit leaves victim intact.
+    {
+        try env.tmp.dir.createDirPath(zio, "victim");
+        try writeTempFile(&env.tmp, "victim/keep.txt", "keep-victim\n");
+        const victim = try std.Io.Dir.path.join(alloc, &.{ env.root, "victim" });
+        defer alloc.free(victim);
+        var dir = try CloneTempDir.createAt(alloc, sub_abs, @as([16]u8, @splat(0x50)));
+        const saved = try alloc.dupe(u8, dir.path);
+        defer alloc.free(saved);
+        try std.Io.Dir.deleteDirAbsolute(zio, saved);
+        var parent = try std.Io.Dir.openDirAbsolute(zio, sub_real, .{});
+        defer parent.close(zio);
+        try parent.symLink(zio, victim, std.Io.Dir.path.basename(saved), .{ .is_directory = true });
+        dir.deinit(alloc);
+        try std.testing.expect(clonePathAbsent(saved));
+        const vkeep = try std.Io.Dir.path.join(alloc, &.{ victim, "keep.txt" });
+        defer alloc.free(vkeep);
+        const got = try readAbsoluteFile(alloc, vkeep, 64);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("keep-victim\n", got);
+        try env.expectEvents(alloc, "leaf-symlink-swap", &.{
+            .{ .kind = .ready, .path = saved },
+            .{ .kind = .removed, .path = saved },
+        }, false);
+    }
+
+    // 8. io.randomSecure (not io.random) failure check.
+    {
+        try env.tmp.dir.createDirPath(zio, "ent");
+        const ent_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, "ent" });
+        defer alloc.free(ent_abs);
+        try env.env_map.put("TMPDIR", ent_abs);
+        const hooks = struct {
+            fn rand(_: ?*anyopaque, buf: []u8) void {
+                @memset(buf, 0);
+            }
+            fn randSec(_: ?*anyopaque, _: []u8) std.Io.RandomSecureError!void {
+                return error.EntropyUnavailable;
+            }
+        };
+        var vt = zio.vtable.*;
+        vt.random = hooks.rand;
+        vt.randomSecure = hooks.randSec;
+        const prev_io = io_mod.replaceIoForTest(.{ .userdata = zio.userdata, .vtable = &vt });
+        const res = CloneTempDir.create(alloc);
+        io_mod.restoreIoForTest(prev_io);
+        try std.testing.expectError(error.EntropyUnavailable, res);
+        try std.testing.expectEqual(@as(usize, 0), try countDirEntries(ent_abs));
+        try env.expectEvents(alloc, "entropy", &.{
+            .{ .kind = .failed, .stage = "entropy", .err = "EntropyUnavailable", .path = "" },
+        }, false);
+    }
+
+    // 8b. CloneTempDir.create does not retry and installFromGitHub does not delete on PathAlreadyExists.
+    {
+        try env.tmp.dir.createDirPath(zio, "no-retry");
+        const nr_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, "no-retry" });
+        defer alloc.free(nr_abs);
+        const nr_real = try io_mod.realpathAlloc(alloc, nr_abs);
+        defer alloc.free(nr_real);
+        const nr_skills = try std.Io.Dir.path.join(alloc, &.{ env.root, "nr-skills" });
+        defer alloc.free(nr_skills);
+        const tok: [16]u8 = @splat(0x5a);
+        const leaf = formatCloneTempLeaf(tok);
+        const target = try std.Io.Dir.path.join(alloc, &.{ nr_real, &leaf });
+        defer alloc.free(target);
+        try plantOccupant(alloc, nr_real, &leaf, env.ext_dir, env.dangling_target, .non_empty_dir);
+        try env.env_map.put("TMPDIR", nr_abs);
+        const spy = struct {
+            var calls: usize = 0;
+            fn randSec(_: ?*anyopaque, buf: []u8) std.Io.RandomSecureError!void {
+                calls += 1;
+                @memset(buf, 0x5a);
+            }
+        };
+        spy.calls = 0;
+        var vt = zio.vtable.*;
+        vt.randomSecure = spy.randSec;
+        const prev_io = io_mod.replaceIoForTest(.{ .userdata = zio.userdata, .vtable = &vt });
+        const res = installFromGitHub(alloc, nr_skills, "owner/ok-repo", null, .{});
+        io_mod.restoreIoForTest(prev_io);
+        try std.testing.expectError(error.PathAlreadyExists, res);
+        try std.testing.expectEqual(@as(usize, 1), spy.calls);
+        try verifyOccupant(alloc, nr_real, &leaf, env.ext_dir, env.dangling_target, .non_empty_dir);
+        try env.expectEvents(alloc, "no-retry-collision", &.{
+            .{ .kind = .failed, .stage = "create", .err = "PathAlreadyExists", .path = target },
+        }, false);
+    }
+
+    // 8c. deinit blocks cancelation across deleteTree and restores prior cancel protection.
+    {
+        var dir = try CloneTempDir.createAt(alloc, sub_abs, @as([16]u8, @splat(0x5b)));
+        const saved = try alloc.dupe(u8, dir.path);
+        defer alloc.free(saved);
+        const probe = try std.Io.Dir.path.join(alloc, &.{ saved, "probe" });
+        defer alloc.free(probe);
+        var pf = try std.Io.Dir.createFileAbsolute(zio, probe, .{});
+        pf.close(zio);
+        const spy = struct {
+            var inner: std.Io = undefined;
+            var cur: std.Io.CancelProtection = .unblocked;
+            var initial: std.Io.CancelProtection = .unblocked;
+            var swaps: usize = 0;
+            var deletes: usize = 0;
+            var all_blocked: bool = true;
+            fn swap(ud: ?*anyopaque, new: std.Io.CancelProtection) std.Io.CancelProtection {
+                const prev = inner.vtable.swapCancelProtection(ud, new);
+                if (swaps == 0) initial = prev;
+                swaps += 1;
+                cur = new;
+                return prev;
+            }
+            fn delFile(ud: ?*anyopaque, d: std.Io.Dir, p: []const u8) std.Io.Dir.DeleteFileError!void {
+                deletes += 1;
+                if (cur != .blocked) all_blocked = false;
+                return inner.vtable.dirDeleteFile(ud, d, p);
+            }
+            fn delDir(ud: ?*anyopaque, d: std.Io.Dir, p: []const u8) std.Io.Dir.DeleteDirError!void {
+                deletes += 1;
+                if (cur != .blocked) all_blocked = false;
+                return inner.vtable.dirDeleteDir(ud, d, p);
+            }
+        };
+        spy.inner = zio;
+        spy.swaps = 0;
+        spy.deletes = 0;
+        spy.all_blocked = true;
+        var vt = zio.vtable.*;
+        vt.swapCancelProtection = spy.swap;
+        vt.dirDeleteFile = spy.delFile;
+        vt.dirDeleteDir = spy.delDir;
+        const prev_io = io_mod.replaceIoForTest(.{ .userdata = zio.userdata, .vtable = &vt });
+        dir.deinit(alloc);
+        io_mod.restoreIoForTest(prev_io);
+        try std.testing.expect(spy.swaps >= 2);
+        try std.testing.expect(spy.deletes >= 2);
+        try std.testing.expect(spy.all_blocked);
+        try std.testing.expectEqual(spy.initial, spy.cur);
+        try env.expectEvents(alloc, "cancel-protection", &.{
+            .{ .kind = .ready, .path = saved },
+            .{ .kind = .removed, .path = saved },
+        }, false);
+    }
+
+    // 9. FailingAllocator OOM check (zero leaks, zero leftover dirs).
+    {
+        try env.tmp.dir.createDirPath(zio, "oom");
+        const oom_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, "oom" });
+        defer alloc.free(oom_abs);
+        const tok: [16]u8 = @splat(0x51);
+        var fail_index: usize = 0;
+        while (fail_index < 64) : (fail_index += 1) {
+            var failing: std.testing.FailingAllocator = .init(alloc, .{ .fail_index = fail_index });
+            if (CloneTempDir.createAt(failing.allocator(), oom_abs, tok)) |created| {
+                var d = created;
+                d.deinit(failing.allocator());
+                try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                try std.testing.expectEqual(@as(usize, 0), try countDirEntries(oom_abs));
+                break;
+            } else |err| {
+                try std.testing.expectEqual(@as(anyerror, error.OutOfMemory), @as(anyerror, err));
+                try std.testing.expect(failing.has_induced_failure);
+                try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                try std.testing.expectEqual(@as(usize, 0), try countDirEntries(oom_abs));
+            }
+        }
+        try std.testing.expect(fail_index > 0 and fail_index < 64);
+        _ = try env.drain(alloc, "oom", false);
+        try std.testing.expectEqual(@as(usize, 0), env.live.count());
+    }
+
+    // 10. deinit cleanup failure on read-only parent (skipped when write mode bits are bypassed).
+    const testing_permissions = @import("testing_permissions");
+    if (!testing_permissions.canBypassWritePermissions()) {
+        try env.tmp.dir.createDirPath(zio, "ro");
+        const ro_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, "ro" });
+        defer alloc.free(ro_abs);
+        const ro_z = try alloc.dupeSentinel(u8, ro_abs, 0);
+        defer alloc.free(ro_z);
+        var dir = try CloneTempDir.createAt(alloc, ro_abs, @as([16]u8, @splat(0x52)));
+        const saved = try alloc.dupe(u8, dir.path);
+        defer alloc.free(saved);
+        try std.testing.expectEqual(@as(c_int, 0), std.c.chmod(ro_z.ptr, 0o500));
+        defer {
+            _ = std.c.chmod(ro_z.ptr, 0o700);
+            std.Io.Dir.cwd().deleteTree(zio, saved) catch {};
+        }
+        dir.deinit(alloc);
+        try std.testing.expect(!clonePathAbsent(saved));
+        try env.expectEvents(alloc, "cleanup-fail", &.{
+            .{ .kind = .ready, .path = saved },
+            .{ .kind = .failed, .stage = "cleanup", .path = saved },
+        }, true);
+    }
+
+    // 11. installFromGitHub ordering (invalid rejected before mkdir; valid creates skills_dir).
+    try env.env_map.put("TMPDIR", missing_abs);
+    const bad_urls = [_][]const u8{ "git@foo", "git@:repo", "git@host:", "git@a/b:c" };
+    for (bad_urls) |url| {
+        const sk = try std.Io.Dir.path.join(alloc, &.{ env.root, "no-skills" });
+        defer alloc.free(sk);
+        try std.testing.expectError(error.InvalidSkillInstallSource, installFromGitHub(alloc, sk, url, null, .{}));
+        try std.testing.expect(clonePathAbsent(sk));
+        try std.testing.expect(clonePathAbsent(missing_abs));
+        try env.expectEvents(alloc, "invalid-url", &.{}, false);
+    }
+    const ok_sk = try std.Io.Dir.path.join(alloc, &.{ env.root, "ok-skills" });
+    defer alloc.free(ok_sk);
+    try std.testing.expectError(error.FileNotFound, installFromGitHub(alloc, ok_sk, "owner/ok-repo", null, .{}));
+    try std.testing.expect(!clonePathAbsent(ok_sk));
+    try env.expectEvents(alloc, "valid-url-missing-tmp", &.{
+        .{ .kind = .failed, .stage = "resolve", .err = "FileNotFound", .path = missing_abs },
+    }, false);
+    try std.testing.expectEqual(@as(usize, 0), env.live.count());
+}
+
+test "clone temp dir seeded fuzz preserves siblings and trace order" {
+    const builtin = @import("builtin");
+    if (comptime builtin.os.tag == .windows or builtin.os.tag == .wasi or !builtin.link_libc) {
+        return error.SkipZigTest;
+    }
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var env: CloneTempEnv = undefined;
+    try env.init(alloc);
+    defer env.deinit(alloc);
+
+    var prng: std.Random.DefaultPrng = .init(0x7a3c_91e4_2b08_5d61);
+    const random = prng.random();
+    const occ_all = [_]CloneOccupant{ .none, .non_empty_dir, .empty_dir, .file, .symlink_dir, .dangling_symlink };
+    const bad_urls = [_][]const u8{ "git@foo", "git@a/b:c", "git@host:", "git@:r" };
+    const fallback_vals = [_]?[]const u8{ null, "", "rel/tmp", "./r" };
+
+    for (0..256) |iter| {
+        const kind = random.uintLessThan(usize, 12);
+        const label = try alloc.print("iter={d} kind={d}", .{ iter, kind });
+        defer alloc.free(label);
+        errdefer env.dumpRecent(alloc, label);
+
+        const iter_rel = try alloc.print("it-{d}", .{iter});
+        defer alloc.free(iter_rel);
+        const iter_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, iter_rel });
+        defer alloc.free(iter_abs);
+        defer env.tmp.dir.deleteTree(zio, iter_rel) catch {};
+
+        if (kind == 10) {
+            const fv = fallback_vals[random.uintLessThan(usize, fallback_vals.len)];
+            if (fv) |v| try env.env_map.put("TMPDIR", v) else _ = env.env_map.swapRemove("TMPDIR");
+            try std.testing.expectEqualStrings("/tmp", resolveCloneTempBase());
+        } else if (kind == 11) {
+            const miss = try std.Io.Dir.path.join(alloc, &.{ iter_abs, "miss" });
+            defer alloc.free(miss);
+            const sk = try std.Io.Dir.path.join(alloc, &.{ iter_abs, "sk" });
+            defer alloc.free(sk);
+            try env.env_map.put("TMPDIR", miss);
+            const url = bad_urls[random.uintLessThan(usize, bad_urls.len)];
+            try std.testing.expectError(error.InvalidSkillInstallSource, installFromGitHub(alloc, sk, url, null, .{}));
+            try std.testing.expect(clonePathAbsent(sk));
+            try env.expectEvents(alloc, label, &.{}, false);
+        } else if (kind >= 5) {
+            try env.tmp.dir.createDirPath(zio, iter_rel);
+            const miss = try std.Io.Dir.path.join(alloc, &.{ iter_abs, "m" });
+            defer alloc.free(miss);
+            const reg_rel = try alloc.print("{s}/f", .{iter_rel});
+            defer alloc.free(reg_rel);
+            const reg_abs = try std.Io.Dir.path.join(alloc, &.{ iter_abs, "f" });
+            defer alloc.free(reg_abs);
+            const dlink_abs = try std.Io.Dir.path.join(alloc, &.{ iter_abs, "d" });
+            defer alloc.free(dlink_abs);
+            var raw: []const u8 = miss;
+            var want_err: anyerror = error.FileNotFound;
+            var stage: []const u8 = "resolve";
+            var want_path: []const u8 = miss;
+            if (kind == 6) {
+                try writeTempFile(&env.tmp, reg_rel, "x");
+                raw = reg_abs;
+                want_err = error.NotDir;
+                stage = "open";
+                want_path = reg_abs;
+            } else if (kind == 7) {
+                const drel = try alloc.print("{s}/d", .{iter_rel});
+                defer alloc.free(drel);
+                try env.tmp.dir.symLink(zio, env.dangling_target, drel, .{});
+                raw = dlink_abs;
+                want_path = dlink_abs;
+            } else if (kind == 8) {
+                raw = "rel/tmp";
+                want_err = error.InvalidPath;
+                want_path = "rel/tmp";
+            } else if (kind == 9) {
+                raw = "/tmp\x00/x";
+                want_err = error.BadPathName;
+                want_path = "";
+            }
+            const real_want = if (kind == 6)
+                try io_mod.realpathAlloc(alloc, want_path)
+            else
+                try alloc.dupe(u8, want_path);
+            defer alloc.free(real_want);
+            var tok: [16]u8 = undefined;
+            random.bytes(&tok);
+            try std.testing.expectError(want_err, CloneTempDir.createAt(alloc, raw, tok));
+            try env.expectEvents(alloc, label, &.{
+                .{ .kind = .failed, .stage = stage, .err = @errorName(want_err), .path = real_want },
+            }, false);
+        } else {
+            const sub_name = if (kind == 4) "space owned=true" else "base";
+            const sub_rel = try alloc.print("{s}/{s}", .{ iter_rel, sub_name });
+            defer alloc.free(sub_rel);
+            try env.tmp.dir.createDirPath(zio, sub_rel);
+            const sub_abs = try std.Io.Dir.path.join(alloc, &.{ iter_abs, sub_name });
+            defer alloc.free(sub_abs);
+            const real_base = try io_mod.realpathAlloc(alloc, sub_abs);
+            defer alloc.free(real_base);
+            var raw_buf: ?[]u8 = null;
+            defer if (raw_buf) |b| alloc.free(b);
+            var raw: []const u8 = sub_abs;
+            if (kind == 1) {
+                const lrel = try alloc.print("{s}/l", .{iter_rel});
+                defer alloc.free(lrel);
+                try env.tmp.dir.symLink(zio, sub_abs, lrel, .{ .is_directory = true });
+                raw_buf = try std.Io.Dir.path.join(alloc, &.{ iter_abs, "l" });
+                raw = raw_buf.?;
+            } else if (kind == 2) {
+                const mrel = try alloc.print("{s}/m", .{iter_rel});
+                defer alloc.free(mrel);
+                const trel = try alloc.print("{s}/t", .{iter_rel});
+                defer alloc.free(trel);
+                try env.tmp.dir.symLink(zio, sub_abs, mrel, .{ .is_directory = true });
+                const mabs = try std.Io.Dir.path.join(alloc, &.{ iter_abs, "m" });
+                defer alloc.free(mabs);
+                try env.tmp.dir.symLink(zio, mabs, trel, .{ .is_directory = true });
+                raw_buf = try std.Io.Dir.path.join(alloc, &.{ iter_abs, "t" });
+                raw = raw_buf.?;
+            } else if (kind == 3) {
+                raw_buf = try alloc.print("{s}/", .{sub_abs});
+                raw = raw_buf.?;
+            }
+
+            var tok: [16]u8 = undefined;
+            random.bytes(&tok);
+            const leaf = formatCloneTempLeaf(tok);
+            const occ = occ_all[random.uintLessThan(usize, occ_all.len)];
+            const collide = occ != .none and random.boolean();
+            const occ_leaf: []const u8 = if (collide) &leaf else "sib-keep";
+            try plantOccupant(alloc, real_base, occ_leaf, env.ext_dir, env.dangling_target, occ);
+
+            if (collide) {
+                const target = try std.Io.Dir.path.join(alloc, &.{ real_base, &leaf });
+                defer alloc.free(target);
+                try std.testing.expectError(error.PathAlreadyExists, CloneTempDir.createAt(alloc, raw, tok));
+                try verifyOccupant(alloc, real_base, occ_leaf, env.ext_dir, env.dangling_target, occ);
+                try env.expectEvents(alloc, label, &.{
+                    .{ .kind = .failed, .stage = "create", .err = "PathAlreadyExists", .path = target },
+                }, false);
+            } else {
+                var dir = try CloneTempDir.createAt(alloc, raw, tok);
+                const saved = try alloc.dupe(u8, dir.path);
+                defer alloc.free(saved);
+                try expectPrivateCloneDir(saved, real_base);
+                dir.deinit(alloc);
+                try std.testing.expect(clonePathAbsent(saved));
+                try verifyOccupant(alloc, real_base, occ_leaf, env.ext_dir, env.dangling_target, occ);
+                const want_count: usize = if (occ == .none) 0 else 1;
+                try std.testing.expectEqual(want_count, try countDirEntries(real_base));
+                try env.expectEvents(alloc, label, &.{
+                    .{ .kind = .ready, .path = saved },
+                    .{ .kind = .removed, .path = saved },
+                }, false);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 0), env.live.count());
+    }
+
+    // 16 live CloneTempDirs simultaneously via real CloneTempDir.create (randomSecure).
+    try env.tmp.dir.createDirPath(zio, "uniq");
+    try writeTempFile(&env.tmp, "uniq/keep.txt", "keep-file\n");
+    const uniq_abs = try std.Io.Dir.path.join(alloc, &.{ env.root, "uniq" });
+    defer alloc.free(uniq_abs);
+    const uniq_real = try io_mod.realpathAlloc(alloc, uniq_abs);
+    defer alloc.free(uniq_real);
+    try env.env_map.put("TMPDIR", uniq_abs);
+    var live_dirs: [16]CloneTempDir = undefined;
+    var made: usize = 0;
+    defer for (live_dirs[0..made]) |*d| d.deinit(alloc);
+    for (0..16) |i| {
+        live_dirs[i] = try CloneTempDir.create(alloc);
+        made += 1;
+        try expectPrivateCloneDir(live_dirs[i].path, uniq_real);
+    }
+    try std.testing.expectEqual(@as(usize, 17), try countDirEntries(uniq_real));
+    try std.testing.expectEqual(@as(usize, 16), try env.drain(alloc, "uniq-create", false));
+    try std.testing.expectEqual(@as(usize, 16), env.live.count());
+    for (live_dirs[0..made]) |d| try std.testing.expect(env.live.contains(d.path));
+    for (live_dirs[0..made]) |*d| d.deinit(alloc);
+    made = 0;
+    try std.testing.expectEqual(@as(usize, 16), try env.drain(alloc, "uniq-deinit", false));
+    try std.testing.expectEqual(@as(usize, 0), env.live.count());
+    try std.testing.expectEqual(@as(usize, 1), try countDirEntries(uniq_real));
+    try verifyOccupant(alloc, uniq_real, "keep.txt", env.ext_dir, env.dangling_target, .file);
 }

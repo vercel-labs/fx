@@ -23,7 +23,7 @@ pub const Registry = struct {
     /// The registered mode that applies `permission_mode`: the default mode
     /// when it does, otherwise the first that does, or null when none does.
     /// Sessions use it to start in the saved permission mode.
-    pub fn forPermission(self: Registry, permission_mode: PermissionMode) ?*const ModeSpec {
+    fn forPermission(self: Registry, permission_mode: PermissionMode) ?*const ModeSpec {
         if (self.lookup(self.default_mode_id)) |mode| {
             if (mode.permission_mode == permission_mode) return mode;
         }
@@ -137,10 +137,6 @@ test "mode registry applies tool policy to the supplied tool set" {
             return true;
         }
 
-        fn irreversible(_: tool_dispatch.ToolInput) bool {
-            return false;
-        }
-
         const tools = [_]tool_dispatch.Tool{
             .{
                 .name = "inspect",
@@ -153,7 +149,6 @@ test "mode registry applies tool policy to the supplied tool set" {
                 .decode = decode,
                 .call = call,
                 .reads_only_fn = readsOnly,
-                .irreversible_fn = irreversible,
             },
             .{
                 .name = "mutate",
@@ -166,7 +161,6 @@ test "mode registry applies tool policy to the supplied tool set" {
                 .decode = decode,
                 .call = call,
                 .reads_only_fn = readsOnly,
-                .irreversible_fn = irreversible,
             },
         };
     };

@@ -564,35 +564,39 @@ pub fn snapshotTurnRollups(out: []TurnRollup) usize {
     return n;
 }
 
-pub fn snapshot(out: []NetworkCall) usize {
+pub fn snapshotRing(
+    comptime T: type,
+    comptime capacity: usize,
+    lock: *std.Io.Mutex,
+    buf: *const [capacity]T,
+    ring_head: *const usize,
+    ring_stored: *const usize,
+    out: []T,
+) usize {
     const zio = io_mod.getIo();
-    mutex.lockUncancelable(zio);
-    defer mutex.unlock(zio);
-    const n = @min(stored, out.len);
+    lock.lockUncancelable(zio);
+    defer lock.unlock(zio);
+    const n = @min(ring_stored.*, out.len);
     var i: usize = 0;
     while (i < n) : (i += 1) {
-        const idx = (head + ring_capacity - n + i) % ring_capacity;
-        out[i] = ring[idx];
+        const idx = (ring_head.* + capacity - n + i) % capacity;
+        out[i] = buf[idx];
     }
     return n;
+}
+
+pub fn snapshot(out: []NetworkCall) usize {
+    return snapshotRing(NetworkCall, ring_capacity, &mutex, &ring, &head, &stored, out);
 }
 
 /// Copies the newest kept failed calls into `out`, oldest first. Later
 /// successful calls never remove them; only newer failures and `reset` do.
 pub fn snapshotFailures(out: []NetworkCall) usize {
-    const zio = io_mod.getIo();
-    mutex.lockUncancelable(zio);
-    defer mutex.unlock(zio);
-    const n = @min(failures_stored, out.len);
-    var i: usize = 0;
-    while (i < n) : (i += 1) {
-        const idx = (failures_head + failure_ring_capacity - n + i) % failure_ring_capacity;
-        out[i] = failures[idx];
-    }
-    return n;
+    return snapshotRing(NetworkCall, failure_ring_capacity, &mutex, &failures, &failures_head, &failures_stored, out);
 }
 
-pub fn reset() void {
+pub fn resetForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
@@ -601,13 +605,9 @@ pub fn reset() void {
     failures_head = 0;
     failures_stored = 0;
     lifetime = .{};
-    chat_lifetimes.clear();
+    chat_lifetimes.chats = @splat(0);
     turn_rollups = @as([turn_rollup_capacity]TurnRollup, @splat(.{}));
     turn_rollup_count = 0;
-}
-
-pub fn resetForTest() void {
-    reset();
 }
 
 test "ring keeps last N records in chronological order" {
@@ -979,7 +979,7 @@ test "the failure ring keeps the newest failures in order and a reset clears it"
     try std.testing.expectEqual(@as(u64, failure_ring_capacity - 1), small[0].step_id);
     try std.testing.expectEqual(@as(usize, 0), snapshotFailures(&.{}));
 
-    reset();
+    resetForTest();
     try std.testing.expectEqual(@as(usize, 0), snapshotFailures(&kept));
     try std.testing.expectEqual(@as(u64, 0), lifetimeStats().error_calls);
 }
@@ -999,7 +999,7 @@ test "the network rings match a reference list on seeded random sequences" {
     while (seed < 64) : (seed += 1) {
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
-        reset();
+        resetForTest();
         calls.clearRetainingCapacity();
         failed.clearRetainingCapacity();
         const steps = random.uintAtMost(u64, 300);
@@ -1007,7 +1007,7 @@ test "the network rings match a reference list on seeded random sequences" {
         while (step <= steps) : (step += 1) {
             const roll = random.uintLessThan(u8, 100);
             if (roll == 0) {
-                reset();
+                resetForTest();
                 calls.clearRetainingCapacity();
                 failed.clearRetainingCapacity();
                 continue;

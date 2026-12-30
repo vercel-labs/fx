@@ -208,14 +208,15 @@ pub fn chatTotalTurns(chat: u64) ?u64 {
     return counted.turns;
 }
 
-pub fn reset() void {
+pub fn resetForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
     head = 0;
     stored = 0;
     total = 0;
-    chat_turns.clear();
+    chat_turns.chats = @splat(0);
 }
 
 const testing = std.testing;
@@ -241,8 +242,8 @@ fn freeForTest(turns: []Turn) void {
 }
 
 test "a subagent turn keeps its session, model, prompt, and outcome" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     var start = startForTest(4, "child-cards");
     start.name = "cards";
@@ -268,8 +269,8 @@ test "a subagent turn keeps its session, model, prompt, and outcome" {
 }
 
 test "a turn with no number, and an end with no start, record nothing" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     recordStart(startForTest(0, "child-root"));
     recordEnd(9, "completed", 2000);
@@ -280,8 +281,8 @@ test "a turn with no number, and an end with no start, record nothing" {
 }
 
 test "the ring keeps the newest turns and counts every turn" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     var id: u64 = 1;
     while (id <= ring_capacity + 1) : (id += 1) recordStart(startForTest(id, "child"));
@@ -297,8 +298,8 @@ test "the ring keeps the newest turns and counts every turn" {
 }
 
 test "long values are cut on a UTF-8 boundary" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     var model_name: [max_model_len + 1]u8 = undefined;
     @memset(model_name[0 .. max_model_len - 1], 'a');
@@ -351,11 +352,11 @@ test "a prompt cut keeps no part of a secret the cut splits" {
 }
 
 test "a reset clears the turns" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     recordStart(startForTest(2, "child"));
-    reset();
+    resetForTest();
     const turns = try snapshotForTest();
     defer freeForTest(turns);
     try testing.expectEqual(@as(usize, 0), turns.len);
@@ -363,8 +364,8 @@ test "a reset clears the turns" {
 }
 
 test "the ring matches a reference list on seeded random sequences" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     const Ref = struct { id: u64, ended: bool };
     var reference: std.ArrayList(Ref) = .empty;
@@ -376,7 +377,7 @@ test "the ring matches a reference list on seeded random sequences" {
     while (seed < 64) : (seed += 1) {
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
-        reset();
+        resetForTest();
         reference.clearRetainingCapacity();
         var next_id: u64 = 1;
         const steps = random.uintAtMost(u32, 400);
@@ -384,7 +385,7 @@ test "the ring matches a reference list on seeded random sequences" {
         while (step < steps) : (step += 1) {
             const roll = random.uintLessThan(u8, 100);
             if (roll == 0) {
-                reset();
+                resetForTest();
                 reference.clearRetainingCapacity();
             } else if (roll < 60 or reference.items.len == 0) {
                 recordStart(startForTest(next_id, "child"));
@@ -410,8 +411,8 @@ test "the ring matches a reference list on seeded random sequences" {
 }
 
 test "turns recorded from many threads stay bounded and each end lands on its start" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     const thread_count = 16;
     const per_thread = 10_000;

@@ -997,19 +997,7 @@ pub fn isReplayHandle(handle: []const u8) bool {
         std.mem.endsWith(u8, handle, ".bin");
 }
 
-pub fn handleMatchesContentDigest(
-    handle: []const u8,
-    digest: [Sha256.digest_length]u8,
-) bool {
-    return isReplayHandle(handle) and
-        artifact_digest.handleMatchesContentDigest(
-            handle,
-            ".bin",
-            digest,
-        );
-}
-
-pub fn hasContentDigest(handle: []const u8) bool {
+fn hasContentDigest(handle: []const u8) bool {
     return artifact_digest.hasContentDigest(handle, ".bin");
 }
 
@@ -1460,16 +1448,6 @@ const PageCollector = struct {
     }
 };
 
-pub fn readAgentPageManaged(
-    alloc: Allocator,
-    capability: *session_child_store.SessionChildCapability,
-    handle: []const u8,
-    start_byte: usize,
-    byte_count: usize,
-) ![]u8 {
-    return readAgentPageManagedWithCap(alloc, capability, handle, start_byte, byte_count, tool_result_limits.default_max_tool_result_bytes);
-}
-
 pub fn readAgentPageManagedWithCap(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
@@ -1481,16 +1459,6 @@ pub fn readAgentPageManagedWithCap(
     var reader = try Reader.openHandle(alloc, capability, handle);
     defer reader.deinit();
     return readAgentPage(alloc, &reader, handle, start_byte, byte_count, max_response_bytes);
-}
-
-fn readAgentPageEphemeral(
-    alloc: Allocator,
-    store: *EphemeralStore,
-    handle: []const u8,
-    start_byte: usize,
-    byte_count: usize,
-) ![]u8 {
-    return readAgentPageEphemeralWithCap(alloc, store, handle, start_byte, byte_count, tool_result_limits.default_max_tool_result_bytes);
 }
 
 pub fn readAgentPageEphemeralWithCap(
@@ -1856,7 +1824,7 @@ test "a v2 session keeps a replay as one blob named by its hash, spooled or inli
         try std.testing.expectEqualStrings(expected.payload, frame.payload);
     }
     try std.testing.expect((try reader.next(alloc)) == null);
-    const page = try readAgentPageManaged(alloc, &capability, replay.handle, 1, 4096);
+    const page = try readAgentPageManagedWithCap(alloc, &capability, replay.handle, 1, 4096, tool_result_limits.default_max_tool_result_bytes);
     defer alloc.free(page);
     try std.testing.expect(std.mem.find(u8, page, "long enough") != null);
     // Undoing a publication keeps the blob, which the session owns.
@@ -2002,12 +1970,13 @@ test "ephemeral command replay unlinks backing before publication and remains re
         frame.payload,
     );
 
-    const page = try readAgentPageEphemeral(
+    const page = try readAgentPageEphemeralWithCap(
         alloc,
         &store,
         descriptor.handle,
         1,
         4096,
+        tool_result_limits.default_max_tool_result_bytes,
     );
     defer alloc.free(page);
     try std.testing.expect(std.mem.find(u8, page, "TOKEN=private-value") != null);
@@ -2034,12 +2003,13 @@ test "agent command replay preserves secrets split across callback frames" {
         return error.TestExpectedReplay;
     defer capture.releaseRetained(arena);
 
-    const page = try readAgentPageEphemeral(
+    const page = try readAgentPageEphemeralWithCap(
         alloc,
         &store,
         descriptor.handle,
         1,
         4096,
+        tool_result_limits.default_max_tool_result_bytes,
     );
     defer alloc.free(page);
     try std.testing.expect(std.mem.find(u8, page, "TOKEN=private-value") != null);
@@ -2074,12 +2044,13 @@ test "agent command replay pages stay contiguous across utf8 boundaries" {
         return error.TestExpectedReplay;
     defer capture.releaseRetained(arena);
 
-    const first = try readAgentPageEphemeral(
+    const first = try readAgentPageEphemeralWithCap(
         alloc,
         &store,
         descriptor.handle,
         1,
         12,
+        tool_result_limits.default_max_tool_result_bytes,
     );
     defer alloc.free(first);
     try std.testing.expect(std.mem.find(u8, first, "start_byte=\"1\"") != null);
@@ -2096,12 +2067,13 @@ test "agent command replay pages stay contiguous across utf8 boundaries" {
     try std.testing.expect(std.mem.find(u8, first_body, "ab") != null);
     try std.testing.expect(std.mem.find(u8, first_body, "cd") == null);
 
-    const second = try readAgentPageEphemeral(
+    const second = try readAgentPageEphemeralWithCap(
         alloc,
         &store,
         descriptor.handle,
         12,
         4096,
+        tool_result_limits.default_max_tool_result_bytes,
     );
     defer alloc.free(second);
     try std.testing.expect(std.mem.find(u8, second, "start_byte=\"12\"") != null);
@@ -2132,12 +2104,13 @@ test "agent command replay keeps split utf8 valid and streams oversized secret-b
         return error.TestExpectedReplay;
     defer capture.releaseRetained(arena);
 
-    const page = try readAgentPageEphemeral(
+    const page = try readAgentPageEphemeralWithCap(
         alloc,
         &store,
         descriptor.handle,
         1,
         4096,
+        tool_result_limits.default_max_tool_result_bytes,
     );
     defer alloc.free(page);
     try std.testing.expect(std.unicode.utf8ValidateSlice(page));
@@ -2491,12 +2464,13 @@ test "saved command replay pages and searches beyond eight mebibytes with bounde
         return error.TestExpectedReplay;
     defer capture.releaseRetained(arena);
 
-    const page = try readAgentPageManaged(
+    const page = try readAgentPageManagedWithCap(
         alloc,
         &capability,
         descriptor.handle,
         4 * 1024 * 1024,
         4096,
+        tool_result_limits.default_max_tool_result_bytes,
     );
     defer alloc.free(page);
     try std.testing.expect(page.len < 5000);
@@ -3130,7 +3104,7 @@ test "w11 command_replay page clamps wrapper, coalesces same stream, and separat
     const mix_desc = (try mix.retainRequired(arena)) orelse return error.TestExpectedReplay;
     defer mix.releaseRetained(arena);
 
-    const mix_page = try readAgentPageEphemeral(alloc, &store, mix_desc.handle, 1, 4096);
+    const mix_page = try readAgentPageEphemeralWithCap(alloc, &store, mix_desc.handle, 1, 4096, tool_result_limits.default_max_tool_result_bytes);
     defer alloc.free(mix_page);
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mix_page, "[stdout]"));
     try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mix_page, "[/stdout]"));
@@ -3147,7 +3121,7 @@ test "w11 command_replay page clamps wrapper, coalesces same stream, and separat
     const big_desc = (try big.retainRequired(arena)) orelse return error.TestExpectedReplay;
     defer big.releaseRetained(arena);
 
-    const big_page = try readAgentPageEphemeral(alloc, &store, big_desc.handle, 1, tool_result_limits.default_max_tool_result_bytes);
+    const big_page = try readAgentPageEphemeralWithCap(alloc, &store, big_desc.handle, 1, tool_result_limits.default_max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes);
     defer alloc.free(big_page);
     try std.testing.expect(big_page.len <= tool_result_limits.default_max_tool_result_bytes);
     try std.testing.expect(big_page.len > tool_result_limits.default_max_tool_result_bytes - 512);
@@ -3298,7 +3272,7 @@ test "command replay whitespace: preserves CR LF TAB, escapes controls, and snap
     const desc = (try capture.retainRequired(arena)) orelse return error.TestExpectedReplay;
     defer capture.releaseRetained(arena);
 
-    const full_page = try readAgentPageEphemeral(alloc, &store, desc.handle, 1, 4096);
+    const full_page = try readAgentPageEphemeralWithCap(alloc, &store, desc.handle, 1, 4096, tool_result_limits.default_max_tool_result_bytes);
     defer alloc.free(full_page);
     const full = try parseReplayPageForTest(full_page);
     try std.testing.expectEqualStrings(expected_full, full.body);
@@ -3320,20 +3294,20 @@ test "command replay whitespace: preserves CR LF TAB, escapes controls, and snap
     for ([_][]const u8{ "\\x1b", "\\u{202e}", "\\u{e0041}" }) |needle| {
         const pos = std.mem.find(u8, expected_full, needle) orelse return error.TestExpectedReplay;
         for (1..needle.len) |offset| {
-            const start_mid = try readAgentPageEphemeral(alloc, &store, desc.handle, pos + offset + 1, 128);
+            const start_mid = try readAgentPageEphemeralWithCap(alloc, &store, desc.handle, pos + offset + 1, 128, tool_result_limits.default_max_tool_result_bytes);
             defer alloc.free(start_mid);
             const parsed_start = try parseReplayPageForTest(start_mid);
             try std.testing.expectEqual(pos + needle.len + 1, parsed_start.start_byte);
             try std.testing.expectEqualStrings(expected_full[pos + needle.len ..], parsed_start.body);
 
-            const end_mid = try readAgentPageEphemeral(alloc, &store, desc.handle, 1, pos + offset);
+            const end_mid = try readAgentPageEphemeralWithCap(alloc, &store, desc.handle, 1, pos + offset, tool_result_limits.default_max_tool_result_bytes);
             defer alloc.free(end_mid);
             const parsed_end = try parseReplayPageForTest(end_mid);
             try std.testing.expectEqual(@as(usize, 1), parsed_end.start_byte);
             try std.testing.expectEqual(pos, parsed_end.end_byte);
             try std.testing.expectEqualStrings(expected_full[0..pos], parsed_end.body);
 
-            const tiny = try readAgentPageEphemeral(alloc, &store, desc.handle, pos + 1, offset);
+            const tiny = try readAgentPageEphemeralWithCap(alloc, &store, desc.handle, pos + 1, offset, tool_result_limits.default_max_tool_result_bytes);
             defer alloc.free(tiny);
             const parsed_tiny = try parseReplayPageForTest(tiny);
             try std.testing.expectEqual(pos + 1, parsed_tiny.start_byte);
@@ -3429,7 +3403,7 @@ test "command replay whitespace: reads raw FXRPLY01 file contiguously and clamps
     var steps: usize = 0;
     while (cursor <= expected.len) : (steps += 1) {
         try std.testing.expect(steps < 64);
-        const page = try readAgentPageManaged(alloc, &capability, handle, cursor, 13);
+        const page = try readAgentPageManagedWithCap(alloc, &capability, handle, cursor, 13, tool_result_limits.default_max_tool_result_bytes);
         defer alloc.free(page);
         const parsed = try parseReplayPageForTest(page);
         try std.testing.expectEqual(expected.len, parsed.total_bytes);
@@ -3441,13 +3415,13 @@ test "command replay whitespace: reads raw FXRPLY01 file contiguously and clamps
     try std.testing.expectEqualStrings(expected, joined.items);
 
     const bidi_pos = std.mem.find(u8, expected, "\\u{202e}") orelse return error.TestExpectedReplay;
-    const mid = try readAgentPageManaged(alloc, &capability, handle, bidi_pos + 4, 128);
+    const mid = try readAgentPageManagedWithCap(alloc, &capability, handle, bidi_pos + 4, 128, tool_result_limits.default_max_tool_result_bytes);
     defer alloc.free(mid);
     const parsed_mid = try parseReplayPageForTest(mid);
     try std.testing.expectEqual(bidi_pos + 9, parsed_mid.start_byte);
     try std.testing.expectEqualStrings(expected[bidi_pos + 8 ..], parsed_mid.body);
 
-    const stale = try readAgentPageManaged(alloc, &capability, handle, expected.len + 50, 64);
+    const stale = try readAgentPageManagedWithCap(alloc, &capability, handle, expected.len + 50, 64, tool_result_limits.default_max_tool_result_bytes);
     defer alloc.free(stale);
     const parsed_stale = try parseReplayPageForTest(stale);
     try std.testing.expectEqual(expected.len + 1, parsed_stale.start_byte);
@@ -3642,7 +3616,7 @@ test "command replay whitespace: fixed-seed fuzz paging keeps UTF-8, terminal sa
         const desc = (try capture.retainRequired(carena)) orelse return error.TestExpectedReplay;
         defer capture.releaseRetained(carena);
 
-        const single = try readAgentPageEphemeral(alloc, &store, desc.handle, 1, tool_result_limits.default_max_tool_result_bytes);
+        const single = try readAgentPageEphemeralWithCap(alloc, &store, desc.handle, 1, tool_result_limits.default_max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes);
         defer alloc.free(single);
         const parsed_single = try parseReplayPageForTest(single);
         try std.testing.expectEqualStrings(projected.items, parsed_single.body);
@@ -3652,7 +3626,7 @@ test "command replay whitespace: fixed-seed fuzz paging keeps UTF-8, terminal sa
         var cursor: usize = 1;
         while (cursor <= projected.items.len) {
             const count = rng.intRangeAtMost(usize, 12, 256);
-            const page = try readAgentPageEphemeral(alloc, &store, desc.handle, cursor, count);
+            const page = try readAgentPageEphemeralWithCap(alloc, &store, desc.handle, cursor, count, tool_result_limits.default_max_tool_result_bytes);
             defer alloc.free(page);
             const parsed = try parseReplayPageForTest(page);
             try std.testing.expectEqual(cursor, parsed.start_byte);

@@ -59,7 +59,7 @@ pub fn reapExited(child: *std.process.Child) !?std.process.Child.Term {
     return reapExitedWith(child, &system);
 }
 
-pub const PollResult = enum { still_running, exited, failed };
+const PollResult = enum { still_running, exited, failed };
 
 /// Asks without blocking whether `pid` has exited, and asks again while the
 /// call is interrupted. On `.exited` the child is reaped and `status` holds
@@ -90,7 +90,7 @@ fn reapExitedWith(child: *std.process.Child, waiter: anytype) !?std.process.Chil
     }
 }
 
-fn termFromStatus(status: c_int) std.process.Child.Term {
+pub fn termFromStatus(status: c_int) std.process.Child.Term {
     const raw_status: u32 = @bitCast(status);
     return if (std.c.W.IFEXITED(raw_status))
         .{ .exited = std.c.W.EXITSTATUS(raw_status) }
