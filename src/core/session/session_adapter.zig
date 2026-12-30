@@ -23591,6 +23591,7 @@ test "a model call record keeps its request estimate through the session log" {
             .image_identity = identity,
             .compaction_count = 2,
             .image_order = .{ .count = 3, .digest = std.math.maxInt(u64) },
+            .opaque_bytes = 1200,
         },
     };
     var out: std.Io.Writer.Allocating = .init(a);
@@ -23604,10 +23605,12 @@ test "a model call record keeps its request estimate through the session log" {
     try testing.expectEqual(@as(?[32]u8, identity), estimate.image_identity);
     try testing.expectEqual(@as(?u64, 2), estimate.compaction_count);
     try testing.expectEqual(@as(?types.ImageOrderDigest, .{ .count = 3, .digest = std.math.maxInt(u64) }), estimate.image_order);
+    try testing.expectEqual(@as(?u64, 1200), estimate.opaque_bytes);
 
-    // An estimate an older fx wrote has no image order, and still reads.
+    // An estimate an older fx wrote has no image order or opaque_bytes, and still reads.
     const unordered = (try decodeModelCall(a, "{\"at_ms\":1,\"provider\":\"gateway\",\"model\":\"m\",\"input_tokens\":12,\"request_estimate\":{\"serialized_bytes\":4000,\"text_tokens\":900,\"estimated_input_tokens\":950,\"image_identity\":null,\"compaction_count\":2}}")) orelse return error.TestUnexpectedResult;
     try testing.expectEqual(@as(?types.ImageOrderDigest, null), unordered.request_estimate.?.image_order);
+    try testing.expectEqual(@as(?u64, null), unordered.request_estimate.?.opaque_bytes);
     try testing.expectEqual(@as(?u64, 2), unordered.request_estimate.?.compaction_count);
     // A newer fx's fields inside the estimate are passed over, as an older
     // fx passes over `image_order`.
