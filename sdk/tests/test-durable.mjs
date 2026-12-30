@@ -1158,10 +1158,13 @@ if (!remote) {
         const log1 = await agent1[internals].openLog(sessionId);
         await held.started;
         await s1.steer("held steer text", { messageId: "s1" });
-        await until(
-          async () => (await log1.read()).some((item) => item.entry?.k === "record" && item.entry.marks?.some((mark) => mark.accepted === "s1")),
-          `s1 accepted (${tag})`,
-        );
+        // Native writes input_accepted immediately while the tool runs; Wasm queues steers in the host runtime until the next boundary.
+        if (engineBackend === "native") {
+          await until(
+            async () => (await log1.read()).some((item) => item.entry?.k === "record" && item.entry.marks?.some((mark) => mark.accepted === "s1")),
+            `s1 accepted (${tag})`,
+          );
+        }
         agent1[internals].stopAtDeadline(sessionId);
         held.open();
         gates.delete("lookup");
@@ -1180,7 +1183,7 @@ if (!remote) {
       }
       const snapState = foldSessionLog(snap);
       assert.equal(snapState.openTurn?.id, "p1", `p1 left open (${tag})`);
-      assert.deepEqual(snapState.heldIds, ["s1"], `s1 left held (${tag})`);
+      if (engineBackend === "native") assert.deepEqual(snapState.heldIds, ["s1"], `s1 left held (${tag})`);
 
       const dur2 = await durabilityFor({ maxDurationMs: 600_000, pollMs: 10 });
       const agent2 = createFxAgent(agentOptions(dur2));
@@ -1221,7 +1224,7 @@ if (!remote) {
         const marks2 = (await seedLog.read()).slice(seedCount).flatMap((item) => (item.entry?.k === "record" ? (item.entry.marks ?? []) : []));
         const ui2 = await readLines(s2.stream(1), 128, 100);
         assert.equal(runs.length, runsBefore, `lookup from failed p1 did not rerun (${tag})`);
-        assert.ok(marks2.some((mark) => mark.withdrawn === "s1"), `s1 was withdrawn (${tag})`);
+        if (snapState.heldIds.includes("s1")) assert.ok(marks2.some((mark) => mark.withdrawn === "s1"), `s1 was withdrawn (${tag})`);
         assert.deepEqual(ui2.filter((line) => line.type === "turn_end" && line.messageId === "s1").map((line) => line.stopReason), ["end_turn"], `s1 ran as its own turn (${tag})`);
         assert.ok(requests.slice(reqsBefore).some((prompt) => userTexts(prompt).includes("held steer text")), `s1 reached the model (${tag})`);
         assert.deepEqual(ui2.filter((line) => line.messageId === "p1"), [], `no turn_resume or duplicate turn_end emitted for p1 (${tag})`);
