@@ -2575,9 +2575,7 @@ fn failureStatusDetail(
         }
 
         if (safe_result.len == 0) return detail;
-        // A URL the result already names as `url_reader.writeDisplay` shows
-        // it keeps its tail; the rest of the result keeps its mask.
-        const masked = try url_reader.maskSecretsKeepingShownUrls(arena, safe_result);
+        const masked = try text_utils.maskSecretsCutShort(arena, safe_result);
         const encoded = try text_utils.encodeTerminalSafeInline(arena, masked, 256);
         return if (encoded.bytes.len == 0) detail else encoded.bytes;
     }
@@ -3452,7 +3450,7 @@ test "a streaming builtin call's row names its target once that value arrives, a
 test "a streaming fetch's row names its URL as url_reader.writeDisplay shows it, never a credential" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { arguments: []const u8, shown: []const u8 }{
-        .{ .arguments = "{\"url\":\"https://user:tok_test_S1@example.com/p?token=tok_test_S2&q=zig\"", .shown = "https://[redacted]@example.com/p?token=[redacted]&q=zig" },
+        .{ .arguments = "{\"url\":\"https://user:tok_test_S1@example.com/p?token=tok_test_S2&q=zig\"", .shown = "https://[redacted]@example.com/p?token=[redacted]" },
         .{ .arguments = "{\"url\":\"https://user:pw@host:tok_test_S3/x\"", .shown = "[redacted URL]" },
         // The whole call, once its arguments parse.
         .{ .arguments = "{\"url\":\"https://example.com/p#access_token=tok_test_S4\"}", .shown = "https://example.com/p#access_token=[redacted]" },
@@ -4710,7 +4708,7 @@ test "MCP failure text shows a URL whose host holds a key as a redacted URL" {
         \\{"server":"plain","tool":"mcp_plain_login","result":{"resultType":"complete","isError":true,"content":[{"type":"text","text":"upstream refused https://api.sk-proj-abc.../v1 and https://ya29.a0AfBfakeAccessToken0123456789.example.com/v1 here"}]}}
     ;
     const cause = (try mcpFailureCause(arena_state.allocator(), failure)) orelse return error.TestExpectedCause;
-    try std.testing.expectEqualStrings("upstream refused [redacted URL] and [redacted URL] here", cause);
+    try std.testing.expectEqualStrings("upstream refused [redacted] and [redacted] here", cause);
 }
 
 test "MCP failure text masks a JSON password whole when a key-host URL comes before an escaped quote in it" {

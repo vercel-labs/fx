@@ -49,13 +49,13 @@ const CreatedParentResidue = struct {
     reason: ParentCleanupResidueReason,
 };
 
-const ApplyRejectionReason = enum {
+const ApplyRejectionReason = union(enum) {
     binding_mismatch,
     stale_preimage,
     cancelled,
     traversal_changed,
     staged_source_changed,
-    io_failure,
+    io_failure: anyerror,
 };
 
 pub const ApplyRejection = struct {
@@ -347,30 +347,31 @@ const CreatedParentRecord = struct {
 const PreimageValidation = union(enum) {
     valid: ?std.Io.File.Permissions,
     stale,
-    io_failure,
+    io_failure: anyerror,
 };
 
 const TraversalValidation = union(enum) {
     parent: std.Io.Dir,
     changed,
-    io_failure,
+    io_failure: anyerror,
 };
 
-const StagedSourceValidation = enum {
+const StagedSourceValidation = union(enum) {
     valid,
     changed,
-    io_failure,
+    io_failure: anyerror,
 };
 
-const TargetEntryValidation = enum {
+const TargetEntryValidation = union(enum) {
     valid,
     changed,
-    io_failure,
+    io_failure: anyerror,
 };
 
-const StagedWriteError = error{
-    Canceled,
-    IoFailure,
+const StagedWriteOutcome = union(enum) {
+    ok,
+    cancelled,
+    io_failure: anyerror,
 };
 
 const ApplyResources = struct {
@@ -388,7 +389,7 @@ const ApplyResources = struct {
         self.parent = null;
     }
 
-    fn reject(
+    noinline fn reject(
         self: *ApplyResources,
         reason: ApplyRejectionReason,
     ) ApplyResult {
@@ -465,7 +466,7 @@ pub fn verifyFreshness(
     )) {
         .valid => null,
         .stale => .{ .reason = .stale_preimage, .created_parent_residue = &.{} },
-        .io_failure => .{ .reason = .io_failure, .created_parent_residue = &.{} },
+        .io_failure => |err| .{ .reason = .{ .io_failure = err }, .created_parent_residue = &.{} },
     };
 }
 
@@ -559,7 +560,7 @@ fn applyWithTestControls(
     const destination_permissions = switch (initial_preimage) {
         .valid => |permissions| permissions,
         .stale => return resources.reject(.stale_preimage),
-        .io_failure => return resources.reject(.io_failure),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
     };
 
     var random_bytes: [16]u8 = undefined;
@@ -576,40 +577,36 @@ fn applyWithTestControls(
         .exclusive = true,
         .permissions = destination_permissions orelse .default_file,
         .resolve_beneath = true,
-    }) catch return resources.reject(.io_failure);
+    }) catch |err| return resources.reject(.{ .io_failure = err });
     resources.temp_name = temp_name;
     defer stage.close(io_mod.getIo());
 
-    const initial_stage_stat = stage.stat(io_mod.getIo()) catch
-        return resources.reject(.io_failure);
+    const initial_stage_stat = stage.stat(io_mod.getIo()) catch |err| return resources.reject(.{ .io_failure = err });
     if (initial_stage_stat.kind != .file or initial_stage_stat.nlink != 1) {
         return resources.reject(.staged_source_changed);
     }
     resources.temp_identity = pathing.fileIdentity(
-        pathing.descriptorDevice(stage.handle) catch return resources.reject(.io_failure),
+        pathing.descriptorDevice(stage.handle) catch |err| return resources.reject(.{ .io_failure = err }),
         initial_stage_stat,
     );
     if (destination_permissions) |permissions| {
-        stage.setPermissions(io_mod.getIo(), permissions) catch
-            return resources.reject(.io_failure);
+        stage.setPermissions(io_mod.getIo(), permissions) catch |err| return resources.reject(.{ .io_failure = err });
     }
-    writeStagedContent(
+    switch (writeStagedContent(
         &stage,
         prepared.after_content,
         cancel_flag,
         test_controls,
-    ) catch |err| {
-        return resources.reject(switch (err) {
-            error.Canceled => .cancelled,
-            error.IoFailure => .io_failure,
-        });
-    };
-    stage.sync(io_mod.getIo()) catch return resources.reject(.io_failure);
+    )) {
+        .ok => {},
+        .cancelled => return resources.reject(.cancelled),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
+    }
+    stage.sync(io_mod.getIo()) catch |err| return resources.reject(.{ .io_failure = err });
     if (cancel_flag.load(.seq_cst)) return resources.reject(.cancelled);
 
     if (test_controls.after_stage) |after_stage| {
-        after_stage(test_controls.ctx, parent, temp_name) catch
-            return resources.reject(.io_failure);
+        after_stage(test_controls.ctx, parent, temp_name) catch |err| return resources.reject(.{ .io_failure = err });
     }
     if (!applyBindingValid(call, authorization.policy_targets, prepared)) {
         return resources.reject(.binding_mismatch);
@@ -627,7 +624,7 @@ fn applyWithTestControls(
     )) {
         .valid => {},
         .stale => return resources.reject(.stale_preimage),
-        .io_failure => return resources.reject(.io_failure),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
     }
     switch (validateStagedSource(
         parent,
@@ -638,7 +635,7 @@ fn applyWithTestControls(
     )) {
         .valid => {},
         .changed => return resources.reject(.staged_source_changed),
-        .io_failure => return resources.reject(.io_failure),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
     }
     if (cancel_flag.load(.seq_cst)) return resources.reject(.cancelled);
 
@@ -646,7 +643,7 @@ fn applyWithTestControls(
     var commit_parent = switch (revalidated) {
         .parent => |revalidated_parent| revalidated_parent,
         .changed => return resources.reject(.traversal_changed),
-        .io_failure => return resources.reject(.io_failure),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
     };
     defer commit_parent.close(io_mod.getIo());
 
@@ -657,7 +654,7 @@ fn applyWithTestControls(
     )) {
         .valid => {},
         .changed => return resources.reject(.stale_preimage),
-        .io_failure => return resources.reject(.io_failure),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
     }
     switch (validateStagedSourceIdentity(
         commit_parent,
@@ -668,12 +665,11 @@ fn applyWithTestControls(
     )) {
         .valid => {},
         .changed => return resources.reject(.staged_source_changed),
-        .io_failure => return resources.reject(.io_failure),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
     }
     if (cancel_flag.load(.seq_cst)) return resources.reject(.cancelled);
     if (test_controls.after_final_validation) |after_final_validation| {
-        after_final_validation(test_controls.ctx) catch
-            return resources.reject(.io_failure);
+        after_final_validation(test_controls.ctx) catch |err| return resources.reject(.{ .io_failure = err });
     }
     if (commit_claim.claimed.cmpxchgStrong(
         false,
@@ -695,7 +691,7 @@ fn applyWithTestControls(
         commit_parent,
         target_name,
         io_mod.getIo(),
-    ) catch return resources.reject(.io_failure);
+    ) catch |err| return resources.reject(.{ .io_failure = err });
     resources.temp_name = null;
     resources.temp_identity = null;
     resources.closeParent();
@@ -764,20 +760,20 @@ fn writeStagedContent(
     content: []const u8,
     cancel_flag: *std.atomic.Value(bool),
     test_controls: ApplyTestControls,
-) StagedWriteError!void {
+) StagedWriteOutcome {
     const chunk_bytes: usize = 64 * 1024;
     var offset: usize = 0;
     while (offset < content.len) {
-        if (cancel_flag.load(.seq_cst)) return error.Canceled;
+        if (cancel_flag.load(.seq_cst)) return .cancelled;
         const end = @min(offset + chunk_bytes, content.len);
-        stage.writeStreamingAll(io_mod.getIo(), content[offset..end]) catch
-            return error.IoFailure;
+        stage.writeStreamingAll(io_mod.getIo(), content[offset..end]) catch |err| return .{ .io_failure = err };
         offset = end;
         if (test_controls.after_write_chunk) |after_write_chunk| {
-            after_write_chunk(test_controls.ctx, offset) catch return error.IoFailure;
+            after_write_chunk(test_controls.ctx, offset) catch |err| return .{ .io_failure = err };
         }
     }
-    if (cancel_flag.load(.seq_cst)) return error.Canceled;
+    if (cancel_flag.load(.seq_cst)) return .cancelled;
+    return .ok;
 }
 
 fn rejectedWithoutResidue(
@@ -805,17 +801,16 @@ fn validateStagedSource(
     )) {
         .valid => {},
         .changed => return .changed,
-        .io_failure => return .io_failure,
+        .io_failure => |err| return .{ .io_failure = err },
     }
 
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var reader_buffer: [8192]u8 = undefined;
     var reader = stage.reader(io_mod.getIo(), &reader_buffer);
-    reader.seekTo(0) catch return .io_failure;
+    reader.seekTo(0) catch |err| return .{ .io_failure = err };
     var chunk: [8192]u8 = undefined;
     while (true) {
-        const bytes_read = reader.interface.readSliceShort(&chunk) catch
-            return .io_failure;
+        const bytes_read = reader.interface.readSliceShort(&chunk) catch |err| return .{ .io_failure = reader.err orelse err };
         hasher.update(chunk[0..bytes_read]);
         if (bytes_read < chunk.len) break;
     }
@@ -838,7 +833,7 @@ fn validateStagedSourceIdentity(
     expected_size: usize,
 ) StagedSourceValidation {
     const zio = io_mod.getIo();
-    const stat = stage.stat(zio) catch return .io_failure;
+    const stat = stage.stat(zio) catch |err| return .{ .io_failure = err };
     if (stat.kind != .file or
         stat.nlink != 1 or
         stat.size != expected_size)
@@ -846,7 +841,7 @@ fn validateStagedSourceIdentity(
         return .changed;
     }
     const handle_identity = pathing.fileIdentity(
-        pathing.descriptorDevice(stage.handle) catch return .io_failure,
+        pathing.descriptorDevice(stage.handle) catch |err| return .{ .io_failure = err },
         stat,
     );
     if (!identityEql(handle_identity, expected_identity)) return .changed;
@@ -912,11 +907,11 @@ fn realizeTraversal(
         zio,
         resources.policy.anchorPath(),
         .{ .follow_symlinks = false },
-    ) catch |err| return if (pathStateChanged(err)) .traversal_changed else .io_failure;
+    ) catch |err| return if (pathStateChanged(err)) .traversal_changed else .{ .io_failure = err };
 
-    const anchor_identity = pathing.directoryIdentity(current) catch {
+    const anchor_identity = pathing.directoryIdentity(current) catch |err| {
         current.close(zio);
-        return .io_failure;
+        return .{ .io_failure = err };
     };
     if (!identityEql(anchor_identity, resources.policy.anchor.identity)) {
         current.close(zio);
@@ -935,12 +930,12 @@ fn realizeTraversal(
                     .{ .follow_symlinks = false },
                 ) catch |err| {
                     current.close(zio);
-                    return if (pathStateChanged(err)) .traversal_changed else .io_failure;
+                    return if (pathStateChanged(err)) .traversal_changed else .{ .io_failure = err };
                 };
-                const actual_identity = pathing.directoryIdentity(next) catch {
+                const actual_identity = pathing.directoryIdentity(next) catch |err| {
                     next.close(zio);
                     current.close(zio);
-                    return .io_failure;
+                    return .{ .io_failure = err };
                 };
                 if (!identityEql(actual_identity, expected_identity)) {
                     next.close(zio);
@@ -957,22 +952,22 @@ fn realizeTraversal(
                     return if (pathStateChanged(err) or err == error.PathAlreadyExists)
                         .traversal_changed
                     else
-                        .io_failure;
+                        .{ .io_failure = err };
                 };
                 const next = current.openDir(
                     zio,
                     component,
                     .{ .follow_symlinks = false },
-                ) catch {
+                ) catch |err| {
                     current.deleteDir(zio, component) catch {};
                     current.close(zio);
-                    return .io_failure;
+                    return .{ .io_failure = err };
                 };
-                const actual_identity = pathing.directoryIdentity(next) catch {
+                const actual_identity = pathing.directoryIdentity(next) catch |err| {
                     next.close(zio);
                     current.deleteDir(zio, component) catch {};
                     current.close(zio);
-                    return .io_failure;
+                    return .{ .io_failure = err };
                 };
                 resources.realized[index] = actual_identity;
                 resources.created[resources.created_count] = .{
@@ -996,11 +991,11 @@ fn revalidateTraversal(resources: *ApplyResources) TraversalValidation {
         zio,
         resources.policy.anchorPath(),
         .{ .follow_symlinks = false },
-    ) catch |err| return if (pathStateChanged(err)) .changed else .io_failure;
+    ) catch |err| return if (pathStateChanged(err)) .changed else .{ .io_failure = err };
 
-    const anchor_identity = pathing.directoryIdentity(current) catch {
+    const anchor_identity = pathing.directoryIdentity(current) catch |err| {
         current.close(zio);
-        return .io_failure;
+        return .{ .io_failure = err };
     };
     if (!identityEql(anchor_identity, resources.policy.anchor.identity)) {
         current.close(zio);
@@ -1017,12 +1012,12 @@ fn revalidateTraversal(resources: *ApplyResources) TraversalValidation {
             .{ .follow_symlinks = false },
         ) catch |err| {
             current.close(zio);
-            return if (pathStateChanged(err)) .changed else .io_failure;
+            return if (pathStateChanged(err)) .changed else .{ .io_failure = err };
         };
-        const actual_identity = pathing.directoryIdentity(next) catch {
+        const actual_identity = pathing.directoryIdentity(next) catch |err| {
             next.close(zio);
             current.close(zio);
-            return .io_failure;
+            return .{ .io_failure = err };
         };
         if (!identityEql(actual_identity, resources.realized[index])) {
             next.close(zio);
@@ -1047,12 +1042,12 @@ fn verifyExistingTraversal(
         policy.anchorPath(),
         .{ .follow_symlinks = false },
     ) catch |err| return .{
-        .rejected = if (pathStateChanged(err)) .traversal_changed else .io_failure,
+        .rejected = if (pathStateChanged(err)) .traversal_changed else .{ .io_failure = err },
     };
 
-    const anchor_identity = pathing.directoryIdentity(current) catch {
+    const anchor_identity = pathing.directoryIdentity(current) catch |err| {
         current.close(zio);
-        return .{ .rejected = .io_failure };
+        return .{ .rejected = .{ .io_failure = err } };
     };
     if (!identityEql(anchor_identity, policy.anchor.identity)) {
         current.close(zio);
@@ -1077,13 +1072,13 @@ fn verifyExistingTraversal(
         ) catch |err| {
             current.close(zio);
             return .{
-                .rejected = if (pathStateChanged(err)) .traversal_changed else .io_failure,
+                .rejected = if (pathStateChanged(err)) .traversal_changed else .{ .io_failure = err },
             };
         };
-        const actual_identity = pathing.directoryIdentity(next) catch {
+        const actual_identity = pathing.directoryIdentity(next) catch |err| {
             next.close(zio);
             current.close(zio);
-            return .{ .rejected = .io_failure };
+            return .{ .rejected = .{ .io_failure = err } };
         };
         if (!identityEql(actual_identity, expected_identity)) {
             next.close(zio);
@@ -1096,7 +1091,7 @@ fn verifyExistingTraversal(
     return .{ .parent = current };
 }
 
-fn validatePreimage(
+noinline fn validatePreimage(
     parent: std.Io.Dir,
     target_name: []const u8,
     prepared: PreparedFileMutation,
@@ -1114,7 +1109,7 @@ fn validatePreimage(
                 .{ .follow_symlinks = false },
             ) catch |err| switch (err) {
                 error.FileNotFound => break :blk .{ .valid = null },
-                else => break :blk if (pathStateChanged(err)) .stale else .io_failure,
+                else => break :blk if (pathStateChanged(err)) .stale else .{ .io_failure = err },
             };
             break :blk .stale;
         },
@@ -1123,7 +1118,7 @@ fn validatePreimage(
                 zio,
                 target_name,
                 .{ .follow_symlinks = false },
-            ) catch |err| break :blk if (pathStateChanged(err)) .stale else .io_failure;
+            ) catch |err| break :blk if (pathStateChanged(err)) .stale else .{ .io_failure = err };
             if (path_stat.kind != .file) break :blk .stale;
 
             var file = io_mod.openExistingReadOnlyRegularFile(
@@ -1133,21 +1128,21 @@ fn validatePreimage(
             ) catch |err| break :blk if (err == error.DurablePathUnsafe or pathStateChanged(err))
                 .stale
             else
-                .io_failure;
+                .{ .io_failure = err };
             defer file.close(zio);
 
-            const stat = file.stat(zio) catch break :blk .io_failure;
+            const stat = file.stat(zio) catch |err| break :blk .{ .io_failure = err };
             if (stat.kind != .file or stat.size != expected.content.len) {
                 break :blk .stale;
             }
             const actual_identity = pathing.fileIdentity(
-                pathing.descriptorDevice(file.handle) catch break :blk .io_failure,
+                pathing.descriptorDevice(file.handle) catch |err| break :blk .{ .io_failure = err },
                 stat,
             );
             const expected_identity = prepared.policy_targets.items[0].expected_identity orelse
                 break :blk .stale;
             if (!identityEql(actual_identity, expected_identity)) break :blk .stale;
-            if (require_writable and stat.permissions.toMode() & 0o222 == 0) break :blk .io_failure;
+            if (require_writable and stat.permissions.toMode() & 0o222 == 0) break :blk .{ .io_failure = error.AccessDenied };
             if (expected_permissions) |permissions| {
                 if (stat.permissions.toMode() != permissions.toMode()) break :blk .stale;
             }
@@ -1157,8 +1152,7 @@ fn validatePreimage(
             var reader = file.reader(zio, &read_buffer);
             var chunk: [8192]u8 = undefined;
             while (true) {
-                const bytes_read = reader.interface.readSliceShort(&chunk) catch
-                    break :blk .io_failure;
+                const bytes_read = reader.interface.readSliceShort(&chunk) catch |err| break :blk .{ .io_failure = reader.err orelse err };
                 hasher.update(chunk[0..bytes_read]);
                 if (bytes_read < chunk.len) break;
             }
@@ -1166,13 +1160,12 @@ fn validatePreimage(
                 break :blk .stale;
             }
             if (after_present_read) |after_read| {
-                after_read(test_control_ctx, parent, target_name) catch
-                    break :blk .io_failure;
+                after_read(test_control_ctx, parent, target_name) catch |err| break :blk .{ .io_failure = err };
             }
             switch (validateTargetEntry(parent, target_name, actual_identity)) {
                 .valid => {},
                 .changed => break :blk .stale,
-                .io_failure => break :blk .io_failure,
+                .io_failure => |err| break :blk .{ .io_failure = err },
             }
             break :blk .{ .valid = stat.permissions };
         },
@@ -1192,7 +1185,7 @@ fn validateTargetEntry(
             .{ .follow_symlinks = false },
         ) catch |err| return switch (err) {
             error.FileNotFound => .valid,
-            else => if (pathStateChanged(err)) .changed else .io_failure,
+            else => if (pathStateChanged(err)) .changed else .{ .io_failure = err },
         };
         return .changed;
     }
@@ -1201,13 +1194,13 @@ fn validateTargetEntry(
     // DurablePathUnsafe, which is a change here, as before.
     var file = io_mod.openExistingReadOnlyRegularFile(parent, name, .no_follow) catch |err| return switch (err) {
         error.DurablePathUnsafe => .changed,
-        else => if (pathStateChanged(err)) .changed else .io_failure,
+        else => if (pathStateChanged(err)) .changed else .{ .io_failure = err },
     };
     defer file.close(zio);
-    const stat = file.stat(zio) catch return .io_failure;
+    const stat = file.stat(zio) catch |err| return .{ .io_failure = err };
     if (stat.kind != .file) return .changed;
     const actual_identity = pathing.fileIdentity(
-        pathing.descriptorDevice(file.handle) catch return .io_failure,
+        pathing.descriptorDevice(file.handle) catch |err| return .{ .io_failure = err },
         stat,
     );
     return if (identityEql(actual_identity, expected_identity.?))
@@ -5126,4 +5119,221 @@ test "a write never replaces a target whose preimage could not be read" {
     const old = try readTestFile(std.testing.allocator, &tmp, "cloud.txt");
     defer std.testing.allocator.free(old);
     try std.testing.expectEqualStrings("old\n", old);
+}
+
+test "apply surfaces AccessDenied for read-only 0444 file and 0555 parent directory" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+
+    inline for (.{ "edit_file", "write_file" }) |tool_name| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try createFile(&tmp, "readonly.txt", "before\n");
+        try tmp.dir.setFilePermissions(zio, "readonly.txt", .fromMode(0o444), .{});
+        defer tmp.dir.setFilePermissions(zio, "readonly.txt", .fromMode(0o644), .{}) catch {};
+
+        var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer call_arena_state.deinit();
+        var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer result_arena_state.deinit();
+        const call_alloc = call_arena_state.allocator();
+        const result_alloc = result_arena_state.allocator();
+        const root = try workspaceRoot(call_alloc, tmp);
+        const args = if (comptime std.mem.eql(u8, tool_name, "edit_file"))
+            try editArgumentsJson(call_alloc, "readonly.txt", "before", "after")
+        else
+            try writeArgumentsJson(call_alloc, "readonly.txt", "after\n");
+        const call: types.ToolCall = .{
+            .id = "ro-file-" ++ tool_name,
+            .name = tool_name,
+            .arguments_json = args,
+        };
+        const prepared = try prepareForApply(call_alloc, root, call);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+
+        const rejected = try expectApplyRejected(
+            try apply(call_alloc, result_alloc, call, executionAuthorization(prepared), &cancel_flag),
+            .{ .io_failure = error.AccessDenied },
+        );
+        try std.testing.expectEqual(@as(usize, 0), rejected.created_parent_residue.len);
+        try expectNoStageFiles(root);
+        const disk = try readTestFile(alloc, &tmp, "readonly.txt");
+        defer alloc.free(disk);
+        try std.testing.expectEqualStrings("before\n", disk);
+    }
+
+    const euid = std.c.geteuid();
+    if (euid != 0) {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(zio, "locked");
+        try createFile(&tmp, "locked/target.txt", "before\n");
+        try tmp.dir.setFilePermissions(zio, "locked", .fromMode(0o555), .{});
+        defer tmp.dir.setFilePermissions(zio, "locked", .fromMode(0o755), .{}) catch {};
+
+        var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer call_arena_state.deinit();
+        var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer result_arena_state.deinit();
+        const call_alloc = call_arena_state.allocator();
+        const result_alloc = result_arena_state.allocator();
+        const root = try workspaceRoot(call_alloc, tmp);
+        const call: types.ToolCall = .{
+            .id = "ro-dir-write",
+            .name = "write_file",
+            .arguments_json = try writeArgumentsJson(call_alloc, "locked/target.txt", "after\n"),
+        };
+        const prepared = try prepareForApply(call_alloc, root, call);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+
+        const rejected = try expectApplyRejected(
+            try apply(call_alloc, result_alloc, call, executionAuthorization(prepared), &cancel_flag),
+            .{ .io_failure = error.AccessDenied },
+        );
+        try std.testing.expectEqual(@as(usize, 0), rejected.created_parent_residue.len);
+        try expectNoStageFiles(root);
+        const disk = try readTestFile(alloc, &tmp, "locked/target.txt");
+        defer alloc.free(disk);
+        try std.testing.expectEqualStrings("before\n", disk);
+    }
+}
+
+test "applyWithTestControls threads exact injected error across hooks and keeps error.Canceled distinct from cancel_flag" {
+    const alloc = std.testing.allocator;
+    const Hook = enum {
+        after_write_chunk,
+        after_stage,
+        after_final_preimage_read,
+        after_final_validation,
+    };
+    const Injected = struct {
+        err: anyerror,
+
+        fn failChunk(ctx: ?*anyopaque, _: usize) anyerror!void {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return self.err;
+        }
+
+        fn failDir(ctx: ?*anyopaque, _: std.Io.Dir, _: []const u8) anyerror!void {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return self.err;
+        }
+
+        fn failFinal(ctx: ?*anyopaque) anyerror!void {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return self.err;
+        }
+    };
+    const errors = [_]anyerror{
+        error.NoSpaceLeft,
+        error.ReadOnlyFileSystem,
+        error.InputOutput,
+    };
+    inline for (@typeInfo(Hook).@"enum".field_names) |hook_name| {
+        const hook: Hook = @field(Hook, hook_name);
+        for (errors) |injected_err| {
+            var tmp = std.testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            try createFile(&tmp, "target.txt", "initial\n");
+
+            var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer call_arena_state.deinit();
+            var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer result_arena_state.deinit();
+            const call_alloc = call_arena_state.allocator();
+            const result_alloc = result_arena_state.allocator();
+            const root = try workspaceRoot(call_alloc, tmp);
+            const call: types.ToolCall = .{
+                .id = "inject-" ++ hook_name,
+                .name = "write_file",
+                .arguments_json = try writeArgumentsJson(call_alloc, "target.txt", "updated\n"),
+            };
+            const prepared = try prepareForApply(call_alloc, root, call);
+            var cancel_flag = std.atomic.Value(bool).init(false);
+            var injected: Injected = .{ .err = injected_err };
+            var controls: ApplyTestControls = .{ .ctx = &injected };
+            switch (hook) {
+                .after_write_chunk => controls.after_write_chunk = Injected.failChunk,
+                .after_stage => controls.after_stage = Injected.failDir,
+                .after_final_preimage_read => controls.after_final_preimage_read = Injected.failDir,
+                .after_final_validation => controls.after_final_validation = Injected.failFinal,
+            }
+
+            const rejected = try expectApplyRejected(
+                try applyWithTestControls(
+                    call_alloc,
+                    result_alloc,
+                    call,
+                    executionAuthorization(prepared),
+                    &cancel_flag,
+                    controls,
+                ),
+                .{ .io_failure = injected_err },
+            );
+            try std.testing.expectEqual(@as(usize, 0), rejected.created_parent_residue.len);
+            try expectNoStageFiles(root);
+            const disk = try readTestFile(alloc, &tmp, "target.txt");
+            defer alloc.free(disk);
+            try std.testing.expectEqualStrings("initial\n", disk);
+        }
+    }
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try createFile(&tmp, "target.txt", "initial\n");
+
+    var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer call_arena_state.deinit();
+    var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer result_arena_state.deinit();
+    const call_alloc = call_arena_state.allocator();
+    const result_alloc = result_arena_state.allocator();
+    const root = try workspaceRoot(call_alloc, tmp);
+    const call: types.ToolCall = .{
+        .id = "inject-io-canceled",
+        .name = "write_file",
+        .arguments_json = try writeArgumentsJson(call_alloc, "target.txt", "updated\n"),
+    };
+    const prepared = try prepareForApply(call_alloc, root, call);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var injected: Injected = .{ .err = error.Canceled };
+
+    const rejected = try expectApplyRejected(
+        try applyWithTestControls(
+            call_alloc,
+            result_alloc,
+            call,
+            executionAuthorization(prepared),
+            &cancel_flag,
+            .{ .ctx = &injected, .after_write_chunk = Injected.failChunk },
+        ),
+        .{ .io_failure = error.Canceled },
+    );
+    try std.testing.expect(std.meta.activeTag(rejected.reason) != .cancelled);
+    try expectNoStageFiles(root);
+}
+
+test "verifyFreshness allows unchanged no-op write on 0444 read-only file" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try createFile(&tmp, "readonly.txt", "same\n");
+    try tmp.dir.setFilePermissions(zio, "readonly.txt", .fromMode(0o444), .{});
+    defer tmp.dir.setFilePermissions(zio, "readonly.txt", .fromMode(0o644), .{}) catch {};
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const root = try workspaceRoot(arena, tmp);
+    const call: types.ToolCall = .{
+        .id = "ro-noop-freshness",
+        .name = "write_file",
+        .arguments_json = try writeArgumentsJson(arena, "readonly.txt", "same\n"),
+    };
+    const prepared = try prepareForApply(arena, root, call);
+    try std.testing.expect(file_mutation_contract.preparedMutationIsNoop(prepared.prepared));
+    try std.testing.expect(verifyFreshness(call, executionAuthorization(prepared)) == null);
 }

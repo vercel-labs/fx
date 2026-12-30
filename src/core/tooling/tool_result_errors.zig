@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_reader = @import("../shared/url_reader.zig");
@@ -298,7 +299,6 @@ fn heldSuggestion(
         .transport_call_failed,
         .reviewer_unconfigured,
         .transport_unconfigured,
-        .routing_restricted,
         .invalid_context,
         .construction_failed,
         .provider_context_missing,
@@ -395,8 +395,8 @@ pub fn toolPermissionDenialReason(output: []const u8) ?types.ToolPermissionDenia
 }
 
 pub fn toolReviewHeldField(alloc: Allocator, output: []const u8, comptime field: []const u8) ?[]u8 {
-    var p = std.json.parseFromSlice(struct { @"error": ?struct { type: []const u8 = "", advice: []const u8 = "", target: []const u8 = "" } = null }, alloc, output, .{ .ignore_unknown_fields = true }) catch return null;
-    defer p.deinit();
+    const p = std.json.parseFromSlice(struct { @"error": ?struct { type: []const u8 = "", advice: []const u8 = "", target: []const u8 = "" } = null }, alloc, output, .{ .ignore_unknown_fields = true }) catch return null;
+    defer mem_utils.deinitParsed(p);
     return if (p.value.@"error") |e| (if (std.mem.eql(u8, e.type, "tool_review_held") and @field(e, field).len > 0) alloc.dupe(u8, @field(e, field)) catch null else null) else null;
 }
 pub fn toolExecutionFailureJson(alloc: Allocator, failure: ExecutionFailure) Allocator.Error![]u8 {
@@ -749,7 +749,6 @@ test "non-retryable unavailable review causes do not advise waiting and retrying
         .transport_call_failed,
         .reviewer_unconfigured,
         .transport_unconfigured,
-        .routing_restricted,
         .invalid_context,
         .construction_failed,
         .provider_context_missing,

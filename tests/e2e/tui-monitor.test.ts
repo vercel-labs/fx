@@ -4538,7 +4538,7 @@ scenario("short monitor: 80x12 detail pins action with feedback, detail consumes
 
 const WAIT_SCOPES = "wiring,worker,frame_layout,frame_plan,frame_commit,frame_diff,frame_schedule";
 const IDLE_WAIT_RE = /^[• ] Waiting on /;
-type ObsFrame = { kind: string; bands?: { transcript: [number, number]; activity: [number, number]; footer: [number, number] }; visible_rows?: Array<{ row: number; text: string; provenance?: { entry_class?: string } }> };
+type ObsFrame = { sequence?: number; kind: string; rows?: number; cols?: number; stream_active?: boolean; activity?: { kind: string; label?: string }; bands?: { transcript: [number, number]; activity: [number, number]; footer: [number, number] }; visible_rows?: Array<{ row: number; owner?: string; text: string; provenance?: { entry_id?: number; entry_class?: string } }> };
 const paneLines = (p: string) => p.replace(/\n$/, "").split("\n").map((l) => l.trimEnd());
 const blanksAboveComposer = (lines: string[]) => { let c = lines.length - 1; while (c >= 0 && !lines[c]!.startsWith("┃")) c -= 1; let n = 0; for (let i = c - 1; i >= 0 && lines[i] === ""; i -= 1) n += 1; return c < 0 ? -1 : n; };
 const readObs = (dir: string): ObsFrame[] => { const p = join(dir, "frames.jsonl"); if (!existsSync(p)) return []; const raw = readFileSync(p, "utf8"); return raw.slice(0, raw.lastIndexOf("\n") + 1).split("\n").filter(Boolean).map((l) => JSON.parse(l) as ObsFrame).filter((f) => f.kind === "normal_frame"); };
@@ -4577,12 +4577,16 @@ test.skipIf(!tmuxAvailable())("inline idle wait: full-screen transitions keep co
     expect(blanksAboveComposer(wLines)).toBe(1);
     expect(footerRow(waiting).endsWith("main ↓") && !footerRow(waiting).includes("1 subagent working")).toBe(true);
     const wf = readObs(obsDir).at(-1)!;
-    expect(wf.bands).toEqual({ transcript: [1, 75], activity: [0, 0], footer: [77, 79] });
-    expect(wf.visible_rows?.find((r) => r.row === 75)?.provenance?.entry_class).toBe("turn_summary");
+    expect(wf.bands).toEqual({ transcript: [1, 73], activity: [75, 75], footer: [77, 79] });
+    expect(wf.visible_rows?.find((r) => r.row === 75)?.owner).toBe("activity");
     expect(wf.visible_rows?.find((r) => r.row === 75)?.text).toContain("Waiting on 1 subagent");
     const plain = row75.replace(/^[• ] Waiting on 1 subagent \(\d+s\) · /, "  "), t0 = tapeLen(sh.tape), tr0 = traceLen(profile.wiring);
     one.release("CHILD_ONE_DONE");
-    const done = await sh.session.waitForPane((p) => !p.includes("Waiting on 1 subagent"), 20_000), doneLines = paneLines(done);
+    const done = await sh.session.waitForPane((p) => {
+      if (p.includes("Waiting on 1 subagent") || paneLines(p)[74] !== plain) return false;
+      const f = readObs(obsDir).at(-1);
+      return f?.bands?.activity?.[0] === 0 && f.visible_rows?.find((r) => r.row === 75)?.provenance?.entry_class === "turn_summary";
+    }, 20_000), doneLines = paneLines(done);
     expect(doneLines[74]).toBe(plain);
     expect(blanksAboveComposer(doneLines)).toBe(1);
     expect(footerRow(done).endsWith("main ↓") && !footerRow(done).includes("subagent working")).toBe(true);
@@ -4629,13 +4633,14 @@ test.skipIf(!tmuxAvailable())("inline idle wait: narrow truncation, notice below
     await sh.session.waitForPane((p) => paneLines(p).length === 24 && paneLines(p).some((l) => IDLE_WAIT_RE.test(l)) && traceSince(profile.wiring, trR).some((l) => l.includes("external_damage") && l.includes("outcome=committed")), 10_000);
     const tN = tapeLen(sh.tape), trN = traceLen(profile.wiring); await sh.session.sendText("/shell reload");
     const withNotice = await sh.session.waitForPane((p) => p.includes("shell: The next command reloads"), 10_000);
-    const altRow = paneLines(withNotice).findIndex((l) => IDLE_WAIT_RE.test(l));
-    expect(altRow).toBeGreaterThanOrEqual(0);
+    const withNoticeLines = paneLines(withNotice), noticeRow = withNoticeLines.findIndex((l) => l.includes("shell: The next command reloads")), altRow = withNoticeLines.findIndex((l) => IDLE_WAIT_RE.test(l));
+    expect(noticeRow).toBeGreaterThanOrEqual(0);
+    expect(altRow).toBeGreaterThan(noticeRow);
     expect(footerRow(withNotice).endsWith("main ↓") && !footerRow(withNotice).includes("subagent working")).toBe(true);
     for (const l of traceSince(profile.wiring, trN).filter((x) => x.includes("[frame_commit] wire_frame"))) expect(l).toContain("reset=none");
     expect(countEsc3J(sh.tape, tN)).toBe(0);
     const tA = tapeLen(sh.tape); await sh.session.sendKeys("C-o");
-    await sh.session.waitForPane((p) => p.includes("esc close") && p.includes("Turn ·") && !p.includes("Waiting on"), 10_000);
+    await sh.session.waitForPane((p) => p.includes("esc close") && p.includes("EDGE_IDLE_1") && !p.includes("Turn ·") && !p.includes("Waiting on"), 10_000);
     const trA = traceLen(profile.wiring); one.release("EDGE_A_DONE");
     await sh.session.waitForPane(() => traceSince(profile.wiring, trA).some((l) => l.includes("event=processing_finished")), 15_000);
     const obsA = readObs(obsDir).length, trEsc = traceLen(profile.wiring);
@@ -4659,11 +4664,14 @@ test.skipIf(!tmuxAvailable())("inline idle wait: narrow truncation, notice below
     await sh.session.sendText("EDGE_CANCEL");
     await sh.session.waitForPane((p) => p.includes("Started helper2") && footerRow(p).includes("1 subagent working"), 15_000);
     await sh.session.sendKeys("Escape"); await sh.session.waitForPane((p) => /Esc/i.test(p), 3_000); await sh.session.sendKeys("Escape");
-    const cancelled = await sh.session.waitForPane((p) => p.includes("Cancelled") && footerRow(p).includes("1 subagent working"), 10_000);
-    expect(cancelled).not.toContain("Waiting on");
+    const cancelled = await sh.session.waitForPane((p) => p.includes("Cancelled") && p.includes("Waiting on 1 subagent") && footerRow(p).endsWith("main ↓") && !footerRow(p).includes("1 subagent working"), 10_000);
+    expect(paneLines(cancelled).find((l) => IDLE_WAIT_RE.test(l))).not.toContain("· Ran ");
     const blanks0 = blanksAboveComposer(paneLines(cancelled)), tC = tapeLen(sh.tape);
+    const cancelFooter = readObs(obsDir).at(-1)?.bands?.footer;
     two.release("EDGE_B_DONE"); heldMain.release("X");
-    expect(blanksAboveComposer(paneLines(await sh.session.waitForPane((p) => !footerRow(p).includes("1 subagent working"), 15_000)))).toBe(blanks0);
+    const afterCancel = await sh.session.waitForPane((p) => !p.includes("Waiting on 1 subagent") && !footerRow(p).includes("subagent working") && readObs(obsDir).at(-1)?.bands?.activity?.[0] === 0, 15_000);
+    if (cancelFooter) expect(readObs(obsDir).at(-1)?.bands?.footer).toEqual(cancelFooter);
+    expect(blanksAboveComposer(paneLines(afterCancel))).toBe(blanks0 + 2);
     expect(countEsc3J(sh.tape, tC)).toBe(0); await sh.quit();
     const resumed = await profile.launch({ args: ["--resume", savedId], width: 80, height: 24, env });
     expect(await resumed.session.waitForText("EDGE_IDLE_1", 15_000)).not.toContain("Waiting on");
@@ -4698,8 +4706,8 @@ test.skipIf(!tmuxAvailable())("outside fuzz (fixed seed): idle wait keeps transc
       expect(!wRows[0]!.includes("to view") && [...wRows[0]!].length <= width).toBe(true);
       if (width <= 52) expect(wRows[0]!.endsWith("…")).toBe(true);
       expect(footerRow(waiting)).not.toContain("subagent working");
-      expect(readObs(obsDir).at(-1)!.bands?.activity).toEqual([0, 0]);
       const rIdx = wLines.findIndex((l) => IDLE_WAIT_RE.test(l)), t0 = tapeLen(sh.tape);
+      expect(readObs(obsDir).at(-1)!.bands?.activity).toEqual([rIdx + 1, rIdx + 1]);
       if (op === "resize") {
         await sh.session.resizeWindow(rng.int(45, 155), height, 150);
         expect(paneLines(await sh.session.waitForPane((p) => p.includes("Waiting on"), 10_000)).filter((l) => l.includes("Waiting on"))).toHaveLength(1);
@@ -4712,9 +4720,593 @@ test.skipIf(!tmuxAvailable())("outside fuzz (fixed seed): idle wait keeps transc
         nt.release(`FNO_${step}`); await sh.session.waitForReplyAndTurnEnd(`FNO_${step}`, 15_000);
       }
       for (const h of stepHeld) h.release(`FCO_${step}`);
-      const cleared = await sh.session.waitForPane((p) => !p.includes("Waiting on") && !footerRow(p).includes("subagent"), 20_000);
+      const cleared = await sh.session.waitForPane((p) => !p.includes("Waiting on") && !footerRow(p).includes("subagent") && (op !== "wait_clear" || (paneLines(p)[rIdx] ?? "").includes("Ran 1 command")), 20_000);
       if (op === "wait_clear") { expect(paneLines(cleared)[rIdx]!.trim().length).toBeGreaterThan(0); expect(countEsc3J(sh.tape, t0)).toBe(0); }
     }
     await sh.quit(); passed = true;
   } finally { for (const h of held) h.release("X"); await profile.close(!passed); }
 }, TIMEOUT);
+test.skipIf(!tmuxAvailable())("outside fuzz (20 fixed seeds): live band placement across sizes", async () => {
+  const { profile, obsDir, env } = waitEnv("live-band-fuzz");
+  const held: Array<ReturnType<typeof heldFakeGatewayFinalText>> = [];
+  const buckets = [[4, 5, 6], [7, 8, 10], [20, 24, 40]] as const, colsPool = [35, 50, 80, 120] as const;
+  const disjoint = (a: [number, number], b: [number, number]) => a[0] === 0 || b[0] === 0 || a[1] < b[0] || b[1] < a[0];
+  const lastObs = () => readObs(obsDir).at(-1);
+  let curCols = 80, curRows = 24, seedsCompleted = 0, passed = false;
+  try {
+    const sh = await profile.launch({ width: curCols, height: curRows, env });
+    const waitFrame = async (pred: (p: string, f: ObsFrame) => boolean, ms = 15_000) => {
+      let hit: ObsFrame | undefined;
+      const pane = await sh.session.waitForPane((p) => {
+        const f = lastObs();
+        if (!f || !pred(p, f)) return false;
+        hit = f; return true;
+      }, ms);
+      return { pane, frame: hit! };
+    };
+    const resizeTo = async (cols: number, rows: number) => {
+      if (cols === curCols && rows === curRows) return false;
+      const seq0 = lastObs()?.sequence ?? 0, trR = traceLen(profile.wiring);
+      await sh.session.resizeWindow(cols, rows, 0);
+      await waitFrame((p, f) => paneLines(p).length === rows && (f.sequence ?? 0) > seq0 && f.rows === rows && f.cols === cols && traceSince(profile.wiring, trR).some((l) => l.includes("external_damage") && l.includes("outcome=committed")), 10_000);
+      curCols = cols; curRows = rows; return true;
+    };
+    const checkFrame = (pane: string, f: ObsFrame, hasTranscript: boolean) => {
+      const lines = paneLines(pane), foot = lines[curRows - 1] ?? "";
+      expect(lines).toHaveLength(curRows);
+      expect(processAlive(sh.pid)).toBe(true);
+      if (curRows >= 3) expect(lines.some((l) => l.startsWith("┃"))).toBe(true);
+      const status = lines.filter((l) => /^(?:• |  )(?:Waiting on|Working|Thinking)\b/.test(l));
+      expect(status.length).toBeLessThanOrEqual(1);
+      expect(/Waiting on|Working|Thinking/.test(foot)).toBe(false);
+      if (status.some((l) => l.includes("Waiting on"))) expect(foot).not.toContain("subagent working");
+      const { transcript: tb, activity: ab, footer: fb } = f.bands!;
+      expect(f.rows === curRows && f.cols === curCols).toBe(true);
+      expect(disjoint(ab, tb) && disjoint(ab, fb)).toBe(true);
+      if (ab[0] > 0) expect(ab[0] >= 1 && ab[1] >= ab[0] && ab[1] <= curRows).toBe(true);
+      const plainFooter = fb[0] > 0 && fb[1] - fb[0] + 1 === 3;
+      if (curRows <= 6 && plainFooter) expect(ab).toEqual([0, 0]);
+      if (curRows >= 7 && plainFooter && f.activity?.kind === "turn_thinking") expect(ab[0]).toBeGreaterThanOrEqual(1);
+      if (curRows >= 4 && plainFooter && hasTranscript) expect(tb[0] >= 1 && tb[1] >= tb[0]).toBe(true);
+    };
+    for (let s = 0; s < 20; s += 1) {
+      const rng = new SeededRng(20261229 + s), tag = String(s).padStart(2, "0"), prompt = `LB${tag}`;
+      const bucket = buckets[s % 3]!, rows = bucket[rng.int(0, bucket.length - 1)]!, cols = colsPool[rng.int(0, colsPool.length - 1)]!;
+      const tBeforeResize = tapeLen(sh.tape);
+      const sizeChanged = await resizeTo(cols, rows);
+      let t0 = sizeChanged ? tapeLen(sh.tape) : tBeforeResize;
+      const req0 = profile.gateway.requests.length, seq0 = lastObs()?.sequence ?? 0;
+      if (s % 7 === 1) {
+        const sub = heldFakeGatewayFinalText(), mainFin = heldFakeGatewayFinalText(), task = `LT${tag}`;
+        let subSeen = false; held.push(sub, mainFin);
+        profile.script(prompt, [() => subCall(`ls${tag}`, `la${tag}`, task), () => mainFin.response]);
+        profile.route((b) => subagentRequest(b, task, prompt), () => { subSeen = true; return sub.response; });
+        await sh.session.sendText(prompt);
+        const live = await waitFrame((p, f) => subSeen && paneLines(p).length === curRows && (f.sequence ?? 0) > seq0 && f.rows === curRows && f.cols === curCols && f.activity?.kind === "turn_thinking");
+        checkFrame(live.pane, live.frame, true);
+        const seq1 = lastObs()?.sequence ?? 0; mainFin.release(`M${tag}`);
+        const waiting = await waitFrame((p, f) => paneLines(p).length === curRows && (f.sequence ?? 0) > seq1 && f.rows === curRows && f.cols === curCols && !f.stream_active && (f.activity?.label ?? "").includes("Waiting on"));
+        checkFrame(waiting.pane, waiting.frame, true);
+        const trSub = traceLen(profile.wiring), seq2 = lastObs()?.sequence ?? 0; sub.release(`C${tag}`);
+        const done = await waitFrame((p, f) => paneLines(p).length === curRows && !p.includes("Waiting on") && !footerRow(p).includes("subagent") && (f.sequence ?? 0) > seq2 && f.activity?.kind === "none" && !f.stream_active && traceSince(profile.wiring, trSub).some((l) => l.includes("event=processing_finished")));
+        checkFrame(done.pane, done.frame, true);
+      } else {
+        const h = heldFakeGatewayFinalText(); held.push(h); profile.script(prompt, [() => h.response]);
+        await sh.session.sendText(prompt);
+        const live = await waitFrame((p, f) => profile.gateway.requests.length > req0 && paneLines(p).length === curRows && (f.sequence ?? 0) > seq0 && f.rows === curRows && f.cols === curCols && f.activity?.kind === "turn_thinking");
+        checkFrame(live.pane, live.frame, true);
+        if (s % 6 === 0) {
+          await resizeTo(curCols, curRows <= 6 ? 7 : 5); t0 = tapeLen(sh.tape);
+          const shifted = await waitFrame((p, f) => paneLines(p).length === curRows && f.rows === curRows && f.cols === curCols && f.activity?.kind === "turn_thinking");
+          checkFrame(shifted.pane, shifted.frame, true);
+        }
+        const seqRel = lastObs()?.sequence ?? 0; h.release(`OK${tag}`);
+        const idle = await waitFrame((p, f) => paneLines(p).length === curRows && (f.sequence ?? 0) > seqRel && f.rows === curRows && f.cols === curCols && f.activity?.kind === "none" && !f.stream_active);
+        checkFrame(idle.pane, idle.frame, true);
+      }
+      expect(countEsc3J(sh.tape, t0)).toBe(0);
+      seedsCompleted += 1;
+    }
+    expect(seedsCompleted).toBe(20);
+    await sh.quit(); passed = true;
+  } finally { for (const h of held) h.release("X"); await profile.close(!passed); }
+}, TIMEOUT);
+test.skipIf(!tmuxAvailable())("outside fuzz (20 fixed seeds): live row builder and drawer", async () => {
+  const { profile, obsDir, env } = waitEnv("live-row-fuzz");
+  const held: Array<ReturnType<typeof heldFakeGatewayFinalText>> = [];
+  const gates: string[] = [];
+  const colsPool = [30, 50, 80, 120] as const, rowsPool = [4, 5, 6, 7, 10, 24] as const;
+  const disjoint = (a: [number, number], b: [number, number]) => a[0] === 0 || b[0] === 0 || a[1] < b[0] || b[1] < a[0];
+  const lastObs = () => readObs(obsDir).at(-1);
+  let curCols = 80, curRows = 10, seedsCompleted = 0, passed = false;
+  let seenLit = false, seenDark = false, seenWorking = false, seenRunning = false, seenSuppressed = false, seenNarrow = false;
+  try {
+    const sh = await profile.launch({ width: curCols, height: curRows, env });
+    const waitFrame = async (pred: (p: string, f: ObsFrame) => boolean, ms = 15_000) => {
+      let hit: ObsFrame | undefined;
+      const pane = await sh.session.waitForPane((p) => {
+        const f = lastObs();
+        if (!f || !pred(p, f)) return false;
+        hit = f; return true;
+      }, ms);
+      return { pane, frame: hit! };
+    };
+    const resizeTo = async (cols: number, rows: number) => {
+      if (cols === curCols && rows === curRows) return false;
+      const seq0 = lastObs()?.sequence ?? 0, trR = traceLen(profile.wiring);
+      await sh.session.resizeWindow(cols, rows, 0);
+      await waitFrame((p, f) => paneLines(p).length === rows && (f.sequence ?? 0) > seq0 && f.rows === rows && f.cols === cols && traceSince(profile.wiring, trR).some((l) => l.includes("external_damage") && l.includes("outcome=committed")), 10_000);
+      curCols = cols; curRows = rows; return true;
+    };
+    const checkLive = (pane: string, f: ObsFrame, word: "Working" | "Running", phase?: "lit" | "dark") => {
+      const lines = paneLines(pane);
+      expect(lines).toHaveLength(curRows);
+      expect(processAlive(sh.pid)).toBe(true);
+      const { transcript: tb, activity: ab, footer: fb } = f.bands!;
+      expect(disjoint(ab, tb) && disjoint(ab, fb)).toBe(true);
+      if (ab[0] > 0) expect(ab[0] >= 1 && ab[1] === ab[0] && ab[1] <= curRows).toBe(true);
+      if (curRows <= 6) {
+        expect(ab).toEqual([0, 0]);
+        expect(lines.some((l) => /^[• ] (?:Working|Running)\b/.test(l))).toBe(false);
+        seenSuppressed = true;
+      } else {
+        expect(ab[0]).toBeGreaterThanOrEqual(1);
+        const row = lines[ab[0] - 1] ?? "";
+        expect([...row].length).toBeLessThanOrEqual(curCols);
+        if (phase === "lit") { expect(row).toMatch(new RegExp(`^• ${word}\\b`)); seenLit = true; }
+        else if (phase === "dark") { expect(row).toMatch(new RegExp(`^  ${word}\\b`)); seenDark = true; }
+        else expect(row).toMatch(new RegExp(`^[• ] ${word}\\b`));
+        if (curCols === 30) {
+          seenNarrow = true;
+          if ([...(f.activity?.label ?? "")].length > curCols) expect(row.endsWith("...") || row.endsWith("…")).toBe(true);
+        }
+        if (word === "Working") seenWorking = true; else seenRunning = true;
+      }
+    };
+    for (let s = 0; s < 20; s += 1) {
+      const rng = new SeededRng(20261300 + s), tag = String(s).padStart(2, "0"), prompt = `LR${tag}`;
+      const rows = s === 0 ? 10 : s === 1 ? 10 : rowsPool[rng.int(0, rowsPool.length - 1)]!;
+      const cols = s === 0 ? 80 : s === 1 ? 30 : colsPool[rng.int(0, colsPool.length - 1)]!;
+      const tBefore = tapeLen(sh.tape);
+      const resized = await resizeTo(cols, rows);
+      const t0 = resized ? tapeLen(sh.tape) : tBefore;
+      const seq0 = lastObs()?.sequence ?? 0;
+      const runTool = (s === 1) || (s % 5 === 2 && rows >= 7);
+      if (runTool) {
+        const gate = join(profile.workspace, `lr-gate-${tag}`);
+        gates.push(gate);
+        profile.script(prompt, [
+          () => fakeShellRun(`lrc${tag}`, `while [ ! -e ${JSON.stringify(gate)} ]; do sleep 0.02; done; echo ok-${tag}`),
+          () => fakeGatewayFinalText(`LROK${tag}`),
+        ]);
+        await sh.session.sendText(prompt);
+        const live = await waitFrame((p, f) => {
+          if ((f.sequence ?? 0) <= seq0 || f.rows !== curRows || f.cols !== curCols || f.activity?.kind !== "turn_thinking") return false;
+          if (!(f.activity.label ?? "").includes("Running")) return false;
+          const ab = f.bands?.activity ?? [0, 0];
+          return curRows <= 6 ? ab[0] === 0 : ab[0] >= 1 && (paneLines(p)[ab[0] - 1] ?? "").includes("Running");
+        });
+        checkLive(live.pane, live.frame, "Running");
+        const seqRel = lastObs()?.sequence ?? 0;
+        writeFileSync(gate, "");
+        const idle = await waitFrame((p, f) => paneLines(p).length === curRows && (f.sequence ?? 0) > seqRel && f.rows === curRows && f.cols === curCols && f.activity?.kind === "none" && !f.stream_active);
+        expect(disjoint(idle.frame.bands!.activity, idle.frame.bands!.transcript) && disjoint(idle.frame.bands!.activity, idle.frame.bands!.footer)).toBe(true);
+      } else {
+        const req0 = profile.gateway.requests.length;
+        const h = heldFakeGatewayFinalText(); held.push(h);
+        profile.script(prompt, [() => h.response]);
+        await sh.session.sendText(prompt);
+        if (s === 0) {
+          const lit = await waitFrame((p, f) => {
+            if (profile.gateway.requests.length <= req0 || (f.sequence ?? 0) <= seq0 || f.activity?.kind !== "turn_thinking") return false;
+            const ab = f.bands?.activity ?? [0, 0];
+            const row = ab[0] >= 1 ? (paneLines(p)[ab[0] - 1] ?? "") : "";
+            return row.includes("Working") && row.includes("•");
+          });
+          checkLive(lit.pane, lit.frame, "Working", "lit");
+          const dark = await waitFrame((p, f) => {
+            if (f.activity?.kind !== "turn_thinking") return false;
+            const ab = f.bands?.activity ?? [0, 0];
+            const row = ab[0] >= 1 ? (paneLines(p)[ab[0] - 1] ?? "") : "";
+            return row.includes("Working") && !row.includes("•");
+          });
+          checkLive(dark.pane, dark.frame, "Working", "dark");
+        } else {
+          const live = await waitFrame((p, f) => {
+            if (profile.gateway.requests.length <= req0 || (f.sequence ?? 0) <= seq0 || f.rows !== curRows || f.cols !== curCols || f.activity?.kind !== "turn_thinking") return false;
+            const ab = f.bands?.activity ?? [0, 0];
+            return curRows <= 6 ? ab[0] === 0 : ab[0] >= 1 && (paneLines(p)[ab[0] - 1] ?? "").includes("Working");
+          });
+          checkLive(live.pane, live.frame, "Working");
+        }
+        const seqRel = lastObs()?.sequence ?? 0;
+        h.release(`LROK${tag}`);
+        const idle = await waitFrame((p, f) => paneLines(p).length === curRows && (f.sequence ?? 0) > seqRel && f.rows === curRows && f.cols === curCols && f.activity?.kind === "none" && !f.stream_active);
+        expect(disjoint(idle.frame.bands!.activity, idle.frame.bands!.transcript) && disjoint(idle.frame.bands!.activity, idle.frame.bands!.footer)).toBe(true);
+      }
+      expect(countEsc3J(sh.tape, t0)).toBe(0);
+      seedsCompleted += 1;
+    }
+    expect(seedsCompleted).toBe(20);
+    expect({ seenLit, seenDark, seenWorking, seenRunning, seenSuppressed, seenNarrow }).toEqual({ seenLit: true, seenDark: true, seenWorking: true, seenRunning: true, seenSuppressed: true, seenNarrow: true });
+    await sh.quit(); passed = true;
+  } finally {
+    for (const g of gates) { try { writeFileSync(g, ""); } catch {} }
+    for (const h of held) h.release("X");
+    await profile.close(!passed);
+  }
+}, TIMEOUT);
+test.skipIf(!tmuxAvailable())("two-row live status: notices stay above wait row, wait-end writes once in place, no-wait stays above, and Ctrl+O skips hidden mark", async () => {
+  const { profile, obsDir, env } = waitEnv("two-row-live-status");
+  const worker1 = heldFakeGatewayFinalText(), worker2 = heldFakeGatewayFinalText(), mainFin1 = heldFakeGatewayFinalText(), turn3 = heldFakeGatewayFinalText();
+  let worker1Seen = false, passed = false;
+  const lastRowMatching = (lines: string[], pred: (line: string) => boolean) => { for (let i = lines.length - 1; i >= 0; i -= 1) if (pred(lines[i]!)) return i; return -1; };
+  try {
+    profile.answer("Q2_FILL", Array.from({ length: 85 }, (_, i) => `fill-row-${String(i + 1).padStart(2, "0")}`).join("\n"));
+    profile.script("Q2_WAIT_1", [() => fakeShellRun("q2s1", "echo 1"), () => subCall("q2c1", "worker", "Q2_TASK_1"), () => mainFin1.response]);
+    profile.route((b) => subagentRequest(b, "Q2_TASK_1", "Q2_WAIT_1"), () => { worker1Seen = true; return worker1.response; });
+    profile.script("Q2_NOWAIT", [() => fakeShellRun("q2nw", "echo 2"), () => fakeGatewayFinalText("Q2_NOWAIT_DONE")]);
+    profile.script("Q2_WAIT_2", [() => fakeShellRun("q2s2", "echo 3"), () => subCall("q2c2", "worker2", "Q2_TASK_2"), () => fakeGatewayFinalText("Q2_IDLE_2")]);
+    profile.route((b) => subagentRequest(b, "Q2_TASK_2", "Q2_WAIT_2"), () => worker2.response);
+    profile.script("Q2_TURN_3", [() => turn3.response]);
+    const sh = await profile.launch({ width: 155, height: 79, env });
+    await sh.session.sendText("Q2_FILL"); await sh.session.waitForReplyAndTurnEnd("fill-row-85", 30_000);
+    await sh.session.sendText("Q2_WAIT_1");
+    expect(await sh.session.waitForPane((p) => worker1Seen && footerRow(p).endsWith("1 subagent working · main ↓"), 20_000)).not.toContain("Waiting on");
+    mainFin1.release("Q2_IDLE_1");
+    await sh.session.waitForPane((p) => p.includes("Q2_IDLE_1") && IDLE_WAIT_RE.test(paneLines(p)[74] ?? ""), 20_000);
+    const tNotice = tapeLen(sh.tape);
+    await sh.session.sendText("/shell reload");
+    await sh.session.waitForPane((p) => p.includes("shell: The next command reloads"), 10_000);
+    await sh.session.sendText("/shell reload bad");
+    const withNotices = await sh.session.waitForPane((p) => {
+      const ls = paneLines(p);
+      if (!ls[70]?.includes("shell: The next command reloads") || !ls[72]?.includes("usage: /shell reload") || !IDLE_WAIT_RE.test(ls[74] ?? "")) return false;
+      const f = readObs(obsDir).at(-1);
+      return f?.bands?.activity?.[0] === 75 && f.bands.activity[1] === 75;
+    }, 10_000);
+    const wnLines = paneLines(withNotices);
+    expect(wnLines[70]).toContain("shell: The next command reloads");
+    expect(wnLines[72]).toContain("usage: /shell reload");
+    expect(wnLines[74]).toMatch(/^[• ] Waiting on 1 subagent \(\d+s\) · Ran 1 command · /);
+    expect(readObs(obsDir).at(-1)!.bands).toEqual({ transcript: [1, 73], activity: [75, 75], footer: [77, 79] });
+    expect(countEsc3J(sh.tape, tNotice)).toBe(0);
+    expect(footerRow(withNotices).endsWith("main ↓") && !footerRow(withNotices).includes("1 subagent working")).toBe(true);
+    const plain1 = wnLines[74]!.replace(/^[• ] Waiting on 1 subagent \(\d+s\) · /, "  ");
+    await sh.session.sendKeys("C-o");
+    const ctrlOMid = await sh.session.waitForPane((p) => p.includes("esc close") && p.includes("usage: /shell reload") && !p.includes("Waiting on"), 10_000);
+    const midLines = paneLines(ctrlOMid), midIdleIdx = lastRowMatching(midLines, (l) => l.includes("Q2_IDLE_1"));
+    expect(midIdleIdx).toBeGreaterThanOrEqual(0);
+    expect(midLines.slice(midIdleIdx).filter((l) => l.includes("Turn ·"))).toHaveLength(0);
+    await sh.session.sendKeys("Escape");
+    await sh.session.waitForPane((p) => !p.includes("esc close") && IDLE_WAIT_RE.test(paneLines(p)[74] ?? ""), 10_000);
+    const tEnd = tapeLen(sh.tape);
+    worker1.release("Q2_WORKER_DONE");
+    const done = await sh.session.waitForPane((p) => !p.includes("Waiting on 1 subagent") && paneLines(p)[74] === plain1 && readObs(obsDir).at(-1)?.bands?.activity?.[0] === 0, 20_000);
+    const doneLines = paneLines(done);
+    expect(doneLines[70]).toContain("shell: The next command reloads");
+    expect(doneLines[72]).toContain("usage: /shell reload");
+    expect(doneLines[74]).toBe(plain1);
+    expect(doneLines.filter((l) => l === plain1)).toHaveLength(1);
+    expect(blanksAboveComposer(doneLines)).toBe(1);
+    expect(countEsc3J(sh.tape, tEnd)).toBe(0);
+    const obs0 = readObs(obsDir).length, trSig = traceLen(profile.wiring), tSig = tapeLen(sh.tape);
+    process.kill(sh.pid, "SIGWINCH");
+    await sh.session.waitForPane(() => readObs(obsDir).length > obs0 && traceSince(profile.wiring, trSig).some((l) => l.includes("external_damage") && l.includes("outcome=committed")), 5_000);
+    expect(paneLines(await sh.session.capturePane())).toEqual(doneLines);
+    const tPost = tapeLen(sh.tape), trPost = traceLen(profile.wiring);
+    if (traceSince(profile.wiring, trSig).some((l) => l.includes("reset=clear"))) {
+      await sh.session.waitForPane(() => countEsc3J(sh.tape, tSig) >= 1, 5_000);
+    }
+    const tPostClean = Math.max(tPost, tapeLen(sh.tape));
+    await sh.session.sendText("/shell reload");
+    const postNotice = await sh.session.waitForPane((p) => paneLines(p).filter((l) => l.includes("shell: The next command reloads")).length >= 2, 10_000);
+    const pnLines = paneLines(postNotice), ran1Idx = lastRowMatching(pnLines, (l) => l === plain1), postIdx = lastRowMatching(pnLines, (l) => l.includes("shell: The next command reloads"));
+    expect(ran1Idx).toBeGreaterThanOrEqual(2);
+    expect(pnLines[ran1Idx - 2]).toContain("usage: /shell reload");
+    expect(postIdx).toBeGreaterThan(ran1Idx);
+    for (const l of traceSince(profile.wiring, trPost).filter((x) => x.includes("[frame_commit] wire_frame"))) expect(l).toContain("reset=none");
+    expect(countEsc3J(sh.tape, tPostClean)).toBe(0);
+    await sh.session.sendKeys("C-o");
+    const ctrlOAfter = await sh.session.waitForPane((p) => {
+      if (!p.includes("esc close")) return false;
+      const ls = paneLines(p), ui = lastRowMatching(ls, (l) => l.includes("usage: /shell reload"));
+      return ui >= 0 && ls.slice(ui).some((l) => l.includes("Turn ·"));
+    }, 10_000);
+    const afterLines = paneLines(ctrlOAfter), afterUsageIdx = lastRowMatching(afterLines, (l) => l.includes("usage: /shell reload"));
+    expect(afterUsageIdx).toBeGreaterThanOrEqual(0);
+    expect(afterLines.slice(afterUsageIdx).filter((l) => l.includes("Turn ·"))).toHaveLength(1);
+    await sh.session.sendKeys("Escape");
+    await sh.session.waitForPane((p) => !p.includes("esc close") && p.includes("Q2_IDLE_1"), 10_000);
+    await sh.session.sendText("Q2_NOWAIT");
+    await sh.session.waitForPane((p) => { const ls = paneLines(p); const i = lastRowMatching(ls, (l) => l.includes("Q2_NOWAIT_DONE")); return i >= 0 && lastRowMatching(ls, (l) => l.includes("Ran 1 command")) > i; }, 20_000);
+    await sh.session.sendText("/shell reload");
+    await sh.session.waitForPane((p) => paneLines(p).filter((l) => l.includes("shell: The next command reloads")).length >= 3, 10_000);
+    await sh.session.sendText("/shell reload bad");
+    const noWaitPane = await sh.session.waitForPane((p) => paneLines(p)[74]?.includes("usage: /shell reload") ?? false, 10_000);
+    const nwLines = paneLines(noWaitPane);
+    expect(nwLines[70]).toContain("Ran 1 command");
+    expect(nwLines[72]).toContain("shell: The next command reloads");
+    expect(nwLines[74]).toContain("usage: /shell reload");
+    await sh.session.sendText("Q2_WAIT_2");
+    const wait2 = await sh.session.waitForPane((p) => p.includes("Q2_IDLE_2") && IDLE_WAIT_RE.test(paneLines(p)[74] ?? ""), 20_000);
+    const plain2 = paneLines(wait2)[74]!.replace(/^[• ] Waiting on 1 subagent \(\d+s\) · /, "  ");
+    await sh.session.sendText("Q2_TURN_3");
+    const busy3 = await sh.session.waitForPane((p) => {
+      const ls = paneLines(p);
+      return ls.some((l) => l === "┃ Q2_TURN_3") && footerRow(p).endsWith("1 subagent working · main ↓") && !p.includes("Waiting on");
+    }, 20_000);
+    const b3Lines = paneLines(busy3), p2Idx = lastRowMatching(b3Lines, (l) => l === plain2), t3Idx = lastRowMatching(b3Lines, (l) => l === "┃ Q2_TURN_3");
+    expect(p2Idx).toBeGreaterThanOrEqual(0);
+    expect(t3Idx).toBeGreaterThan(p2Idx);
+    const b3Obs = readObs(obsDir).at(-1)!;
+    expect(b3Obs.bands?.footer).toEqual([77, 79]);
+    expect(b3Obs.bands?.activity).toEqual([75, 75]);
+    turn3.release("Q2_T3_DONE"); worker2.release("Q2_W2_DONE");
+    await sh.session.waitForPane((p) => p.includes("Q2_T3_DONE") && !footerRow(p).includes("subagent"), 20_000);
+    await sh.quit(); passed = true;
+  } finally { worker1.release("X"); worker2.release("X"); mainFin1.release("X"); turn3.release("X"); await profile.close(!passed); }
+}, 120_000);
+test.skipIf(!tmuxAvailable())("outside fuzz (20 fixed seeds): two-row live status and wait-end placement", async () => {
+  const { profile, obsDir, env } = waitEnv("two-row-fuzz-20");
+  const held: Array<ReturnType<typeof heldFakeGatewayFinalText>> = [];
+  const colsPool = [35, 50, 80, 120] as const, rowsPool = [4, 5, 6, 7, 10, 24] as const;
+  const ops = ["nowait", "wait_end", "wait_notices", "new_turn_while_waiting"] as const;
+  const disjoint = (a: [number, number], b: [number, number]) => a[0] === 0 || b[0] === 0 || a[1] < b[0] || b[1] < a[0];
+  const lastIdx = (lines: string[], pred: (l: string) => boolean) => { for (let i = lines.length - 1; i >= 0; i -= 1) if (pred(lines[i]!)) return i; return -1; };
+  const validId = (id: number | undefined) => (id != null && id > 0 && id < 0xffff0000 ? id : 0);
+  const maxEntryId = (f: ObsFrame | undefined, cls: string) => (f?.visible_rows ?? []).reduce((m, r) => (r.provenance?.entry_class === cls && validId(r.provenance.entry_id) > m ? validId(r.provenance.entry_id) : m), 0);
+  const maxRowId = (f: ObsFrame | undefined) => (f?.visible_rows ?? []).reduce((m, r) => (validId(r.provenance?.entry_id) > m ? validId(r.provenance?.entry_id) : m), 0);
+  const lastObs = () => readObs(obsDir).at(-1);
+  let curCols = 80, curRows = 24, seedsCompleted = 0, passed = false;
+  let seenSuppressed = false, seenWaitNotices = false, seenNewTurn = false, seenNoWait = false;
+  try {
+    const sh = await profile.launch({ width: curCols, height: curRows, env });
+    const waitFrame = async (pred: (p: string, f: ObsFrame) => boolean, ms = 15_000) => {
+      let hit: ObsFrame | undefined;
+      const pane = await sh.session.waitForPane((p) => { const f = lastObs(); if (!f || !pred(p, f)) return false; hit = f; return true; }, ms);
+      return { pane, frame: hit! };
+    };
+    const resizeTo = async (cols: number, rows: number) => {
+      if (cols === curCols && rows === curRows) return false;
+      const seq0 = lastObs()?.sequence ?? 0, trR = traceLen(profile.wiring);
+      await sh.session.resizeWindow(cols, rows, 0);
+      await waitFrame((p, f) => paneLines(p).length === rows && (f.sequence ?? 0) > seq0 && f.rows === rows && f.cols === cols && traceSince(profile.wiring, trR).some((l) => l.includes("external_damage") && l.includes("outcome=committed")), 10_000);
+      curCols = cols; curRows = rows; return true;
+    };
+    const checkSettled = (pane: string, f: ObsFrame, idleWaiting: boolean) => {
+      const lines = paneLines(pane);
+      expect(lines).toHaveLength(curRows);
+      expect(processAlive(sh.pid)).toBe(true);
+      const { transcript: tb, activity: ab, footer: fb } = f.bands!;
+      const foot = (fb[1] > 0 ? lines[fb[1] - 1] : lines[curRows - 1]) ?? "";
+      expect(disjoint(ab, tb) && disjoint(ab, fb)).toBe(true);
+      const plainFooter = fb[0] > 0 && fb[1] - fb[0] + 1 === 3;
+      if (curRows <= 6 && plainFooter) {
+        expect(ab).toEqual([0, 0]);
+        if (idleWaiting) { seenSuppressed = true; if (curCols >= 50) expect(foot).toContain("subagent"); }
+      } else if (curRows >= 7 && plainFooter && idleWaiting) {
+        expect(ab[0]).toBeGreaterThanOrEqual(1);
+        expect(ab[1]).toBe(ab[0]);
+        expect(ab[0]).toBe(fb[0] - 2);
+        expect(lines[ab[0] - 1] ?? "").toMatch(IDLE_WAIT_RE);
+        expect(foot).not.toContain("subagent working");
+        expect(foot.endsWith("main ↓")).toBe(true);
+      }
+    };
+    for (let s = 0; s < 20; s += 1) {
+      const rng = new SeededRng(20261400 + s), tag = String(s).padStart(2, "0"), prompt = `TW${tag}`, reply = `TR${tag}`;
+      const rows = s === 0 || s === 3 || s === 4 ? 24 : s === 1 ? 6 : s === 2 ? 7 : rowsPool[rng.int(0, rowsPool.length - 1)]!;
+      const cols = s === 0 || s === 1 || s === 2 || s === 3 || s === 4 ? 80 : colsPool[rng.int(0, colsPool.length - 1)]!;
+      const op = s === 0 || s === 1 || s === 2 ? "wait_notices" : s === 3 ? "new_turn_while_waiting" : s === 4 ? "nowait" : ops[rng.int(0, ops.length - 1)]!;
+      const tBefore = tapeLen(sh.tape);
+      const resized = await resizeTo(cols, rows);
+      const t0 = resized ? tapeLen(sh.tape) : tBefore;
+      const seq0 = lastObs()?.sequence ?? 0, req0 = profile.gateway.requests.length, tr0 = traceLen(profile.wiring), sum0 = maxEntryId(lastObs(), "turn_summary");
+      if (op === "nowait") {
+        profile.script(prompt, [() => fakeShellRun(`ts${tag}`, `echo ${tag}`), () => fakeGatewayFinalText(reply)]);
+        await sh.session.sendText(prompt);
+        const done = await waitFrame((p, f) => {
+          if (profile.gateway.requests.length <= req0 || (f.sequence ?? 0) <= seq0 || f.stream_active || f.activity?.kind !== "none") return false;
+          if (!traceSince(profile.wiring, tr0).some((l) => l.includes("action=EndTurn"))) return false;
+          if (curRows >= 24 && !p.includes(reply)) return false;
+          return maxEntryId(f, "turn_summary") > sum0;
+        });
+        checkSettled(done.pane, done.frame, false);
+        seenNoWait = true;
+      } else {
+        const sub = heldFakeGatewayFinalText(), task = `TT${tag}`;
+        let subSeen = false; held.push(sub);
+        const wantShell = curRows >= 10 || s <= 4;
+        const calls: Array<() => Response> = wantShell ? [() => fakeShellRun(`ts${tag}`, `echo ${tag}`)] : [];
+        calls.push(() => subCall(`tc${tag}`, `ta${tag}`, task), () => fakeGatewayFinalText(reply));
+        profile.script(prompt, calls);
+        profile.route((b) => subagentRequest(b, task, prompt), () => { subSeen = true; return sub.response; });
+        await sh.session.sendText(prompt);
+        const waiting = await waitFrame((p, f) => {
+          if (!subSeen || (f.sequence ?? 0) <= seq0 || f.rows !== curRows || f.cols !== curCols || f.stream_active || !(f.activity?.label ?? "").includes("Waiting on")) return false;
+          const fb = f.bands?.footer ?? [0, 0];
+          const foot = fb[1] > 0 ? (paneLines(p)[fb[1] - 1] ?? "") : "";
+          if (!foot.endsWith("main ↓")) return false;
+          return curRows <= 6 || ((f.bands?.activity?.[0] ?? 0) >= 1 && IDLE_WAIT_RE.test(paneLines(p)[f.bands!.activity[0] - 1] ?? ""));
+        });
+        checkSettled(waiting.pane, waiting.frame, true);
+        if (op === "wait_notices") {
+          const nNotices = s === 0 ? 2 : rng.int(0, 2);
+          for (let k = 0; k < nNotices; k += 1) {
+            const seqN = lastObs()?.sequence ?? 0, nid0 = maxRowId(lastObs());
+            await sh.session.sendText("/shell reload");
+            const wn = await waitFrame((p, f) => (f.sequence ?? 0) > seqN && !f.stream_active && (f.activity?.label ?? "").includes("Waiting on") && maxRowId(f) > nid0 && (f.bands?.footer?.[1] ?? 0) > 0 && (paneLines(p)[f.bands!.footer[1] - 1] ?? "").includes("main ↓"));
+            checkSettled(wn.pane, wn.frame, true);
+          }
+          const trSub = traceLen(profile.wiring), seqEnd = lastObs()?.sequence ?? 0, idBeforeEnd = maxRowId(lastObs());
+          sub.release(`TC${tag}`);
+          const afterEnd = await waitFrame((p, f) => (f.sequence ?? 0) > seqEnd && !f.stream_active && f.activity?.kind === "none" && !p.includes("Waiting on") && !footerRow(p).includes("subagent") && traceSince(profile.wiring, trSub).some((l) => l.includes("event=processing_finished")) && maxEntryId(f, "turn_summary") > Math.max(sum0, idBeforeEnd));
+          checkSettled(afterEnd.pane, afterEnd.frame, false);
+          if (curRows >= 10) {
+            const seqPost = lastObs()?.sequence ?? 0, idPost = maxRowId(lastObs());
+            await sh.session.sendText("/shell reload bad");
+            const afterPost = await waitFrame((p, f) => (f.sequence ?? 0) > seqPost && !f.stream_active && f.activity?.kind === "none" && p.includes("usage: /shell reload") && maxRowId(f) > idPost);
+            checkSettled(afterPost.pane, afterPost.frame, false);
+            const ls = paneLines(afterPost.pane), rIdx = lastIdx(ls, (l) => l.includes(reply));
+            if (rIdx >= 0) {
+              const tail = ls.slice(rIdx);
+              const ranRows = tail.filter((l) => /^\s+Ran /.test(l));
+              if (wantShell) expect(ranRows).toHaveLength(1);
+              const ranIdx = lastIdx(tail, (l) => /^\s+Ran /.test(l));
+              const midIdx = lastIdx(tail, (l) => l.includes("shell: The next command reloads"));
+              const postIdx = lastIdx(tail, (l) => l.includes("usage: /shell reload"));
+              if (curRows >= 24 && curCols >= 80 && nNotices > 0) {
+                expect(midIdx).toBeGreaterThanOrEqual(0);
+                expect(ranIdx).toBeGreaterThan(midIdx);
+                expect(postIdx).toBeGreaterThan(ranIdx);
+                seenWaitNotices = true;
+              } else if (ranIdx >= 0 && postIdx >= 0) {
+                if (midIdx >= 0) expect(ranIdx).toBeGreaterThan(midIdx);
+                expect(postIdx).toBeGreaterThan(ranIdx);
+              }
+            }
+          }
+        } else if (op === "new_turn_while_waiting") {
+          const nt = heldFakeGatewayFinalText(); held.push(nt);
+          const nextPrompt = `TN${tag}`, nextReply = `TNR${tag}`;
+          profile.script(nextPrompt, [() => nt.response]);
+          const seqNt = lastObs()?.sequence ?? 0;
+          await sh.session.sendText(nextPrompt);
+          const busy = await waitFrame((p, f) => (f.sequence ?? 0) > seqNt && Boolean(f.stream_active) && !p.includes("Waiting on") && (curCols < 50 || footerRow(p).includes("subagent")));
+          checkSettled(busy.pane, busy.frame, false);
+          if (curRows >= 24 && curCols >= 80 && wantShell) {
+            const ls = paneLines(busy.pane), rIdx = lastIdx(ls, (l) => l.includes(reply)), ntIdx = lastIdx(ls, (l) => l === `┃ ${nextPrompt}`);
+            if (rIdx >= 0 && ntIdx >= 0) {
+              const between = ls.slice(rIdx, ntIdx);
+              expect(between.filter((l) => /^\s+Ran /.test(l))).toHaveLength(1);
+              seenNewTurn = true;
+            }
+          }
+          const seqNtEnd = lastObs()?.sequence ?? 0, trSub = traceLen(profile.wiring);
+          nt.release(nextReply);
+          sub.release(`TC${tag}`);
+          const idle = await waitFrame((p, f) => (f.sequence ?? 0) > seqNtEnd && !f.stream_active && f.activity?.kind === "none" && !p.includes("Waiting on") && !footerRow(p).includes("subagent") && traceSince(profile.wiring, trSub).some((l) => l.includes("event=processing_finished")));
+          checkSettled(idle.pane, idle.frame, false);
+        } else {
+          const trSub = traceLen(profile.wiring), seqEnd = lastObs()?.sequence ?? 0;
+          sub.release(`TC${tag}`);
+          const afterEnd = await waitFrame((p, f) => (f.sequence ?? 0) > seqEnd && !f.stream_active && f.activity?.kind === "none" && !p.includes("Waiting on") && !footerRow(p).includes("subagent") && traceSince(profile.wiring, trSub).some((l) => l.includes("event=processing_finished")));
+          checkSettled(afterEnd.pane, afterEnd.frame, false);
+        }
+      }
+      expect(countEsc3J(sh.tape, t0)).toBe(0);
+      seedsCompleted += 1;
+    }
+    expect(seedsCompleted).toBe(20);
+    expect({ seenSuppressed, seenWaitNotices, seenNewTurn, seenNoWait }).toEqual({ seenSuppressed: true, seenWaitNotices: true, seenNewTurn: true, seenNoWait: true });
+    await sh.quit(); passed = true;
+  } finally { for (const h of held) h.release("X"); await profile.close(!passed); }
+}, 120_000);
+
+type ScheduledPrefixCase = {
+  label: string;
+  bashRules: Record<string, "deny">;
+  command: string;
+  wantDenied: boolean;
+};
+
+function tickCmd(head: string, tag: "LEAKED" | "RAN"): string {
+  return `${head} 2>/dev/null; [ -e armed ] && printf 'TICK_%s\\n' ${tag}; printf 'TICK_%s\\n' IDLE`;
+}
+
+async function runScheduledPrefixCase(tc: ScheduledPrefixCase): Promise<void> {
+  const profile = new Profile(`sched-id-${tc.label}`, FX_BIN);
+  let passed = false;
+  try {
+    profile.settings({ ...ON, permission: { bash: tc.bashRules } });
+    profile.script("Watch prefix command.", [
+      () => fakeGatewayToolCall("s1", "monitor", { action: "start", every: "1m", command: tc.command, label: "pfx" }),
+      () => fakeGatewayFinalText("PFX_STARTED"),
+    ]);
+    profile.answer("permission rule now denies this monitor", "SAW_DENIED_STOP");
+    profile.answer("TICK_LEAKED", "SAW_TICK_LEAKED");
+    profile.answer("TICK_RAN", "SAW_TICK_RAN");
+    const shell = await profile.launch({
+      env: {
+        FX_TRACE_SCOPES: "wiring,monitor,permission,tool",
+        FX_PERMISSION_MODE: "full-access",
+        FX_TEST_MONITOR_EVERY_MS: "1200",
+      },
+    });
+    await shell.session.sendText("Watch prefix command.");
+    await shell.session.waitForReplyAndTurnEnd("PFX_STARTED", 30_000);
+    await shell.session.waitForText("1 monitor", 30_000);
+    await shell.command("/permissions auto");
+    await shell.session.waitForText("permissions: mode set to auto", 10_000);
+    writeFileSync(join(profile.workspace, "armed"), "");
+
+    const pane = await shell.session.waitForPane(
+      (p) => p.includes("SAW_DENIED_STOP") || p.includes("SAW_TICK_LEAKED") || p.includes("SAW_TICK_RAN"),
+      25_000,
+    );
+    const checks = existsSync(profile.wiring)
+      ? readFileSync(profile.wiring, "utf8")
+          .split("\n")
+          .filter((l) => l.includes("event=perm_identity.schedule_check v=1"))
+      : [];
+    const ctx = `case=${tc.label} trace=${profile.wiring}\n${checks.join("\n")}`;
+    expect(checks.length, ctx).toBeGreaterThan(0);
+    expect(checks.some((l) => l.includes("framed=false")), ctx).toBe(false);
+    expect(checks.some((l) => l.includes(`decision=${tc.wantDenied ? "deny" : "none"}`)), ctx).toBe(true);
+    expect(pane, ctx).toContain(tc.wantDenied ? "SAW_DENIED_STOP" : "SAW_TICK_RAN");
+    expect(monitorTrace(profile, "event=stop id=mon-1 reason=policy_denied"), ctx).toHaveLength(tc.wantDenied ? 1 : 0);
+    await shell.quit();
+    passed = true;
+  } finally {
+    await profile.close(!passed);
+  }
+}
+
+test.skipIf(!tmuxAvailable())(
+  "permission identity: scheduled monitor recheck enforces deny rules without stripping",
+  async () => {
+    const rows: Array<[string, string, string, boolean]> = [
+      ["benign", "nomatch*", "echo safe", false],
+      ["place", "@fx-*", "@fx-placement:remote:prj_1:x", true],
+      ["env", "@fx-*", "@fx-terminal-env:user:8:/bin/zsh::x", true],
+      ["tty", "@fx-*", "@fx-shell-mode:tty:x", true],
+      ["false", "echo safe*", "@fx-placement:remote:prj_1:echo safe", false],
+    ];
+    for (const [label, pattern, head, wantDenied] of rows) {
+      await runScheduledPrefixCase({
+        label,
+        bashRules: { [pattern]: "deny" },
+        command: tickCmd(head, wantDenied ? "LEAKED" : "RAN"),
+        wantDenied,
+      });
+    }
+  },
+  180_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "permission identity: seeded fuzz of scheduled monitor prefix recheck",
+  async () => {
+    const rng = new SeededRng(0x7a314c12);
+    const prefixes = [
+      "@fx-terminal-env:user:8:/bin/zsh::",
+      "@fx-terminal-env:clean:9:/bin/bash::",
+      "@fx-shell-mode:tty:",
+      "@fx-placement:remote:p1:",
+      "@fx-placement:isolated/default:p1:",
+    ] as const;
+    for (let i = 0; i < 4; i += 1) {
+      const p1 = prefixes[rng.int(0, prefixes.length - 1)]!;
+      const p2 = rng.chance(0.5) ? prefixes[rng.int(0, prefixes.length - 1)]! : "";
+      const wantDenied = i % 2 === 0;
+      await runScheduledPrefixCase({
+        label: `fz-${i}`,
+        bashRules: wantDenied ? { [`${p1}${p2}*`]: "deny" } : { "safe_tok*": "deny" },
+        command: tickCmd(`${p1}${p2}safe_tok${i}`, wantDenied ? "LEAKED" : "RAN"),
+        wantDenied,
+      });
+    }
+  },
+  180_000,
+);

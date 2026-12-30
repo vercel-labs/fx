@@ -16,6 +16,7 @@ const io_mod = @import("../../core/shared/io.zig");
 const shared_theme = @import("../../core/shared/theme.zig");
 const activity_status = @import("../../core/output/activity_status.zig");
 const activity_runtime = @import("../../core/output/activity_runtime.zig");
+const turn_clock = @import("../../core/output/turn_clock.zig");
 const transcript_release = @import("../../core/output/transcript_release.zig");
 const transcript_presentation = @import("../../core/output/transcript_presentation.zig");
 const full_transcript_page = @import("../../core/output/full_transcript_page.zig");
@@ -68,6 +69,38 @@ pub const AssistantTurnSegments = transcript_blocks.AssistantTurnSegments;
 pub const RawEntryClass = transcript_blocks.RawEntryClass;
 pub const TranscriptEntry = transcript_blocks.TranscriptEntry;
 pub const TranscriptPreparationSource = source_preparation.TranscriptPreparationSource;
+
+const PendingTurnSummary = struct {
+    summary: types.TurnSummary = .{},
+    recap: transcript_blocks.TurnRecap = .empty,
+    awaiting_monitor_restore: bool = false,
+
+    pub fn deinit(self: *PendingTurnSummary, alloc: Allocator) void {
+        switch (self.recap) {
+            .text => |text| alloc.free(text),
+            .uncomputed, .empty => {},
+        }
+        self.* = .{};
+    }
+
+    pub fn format(self: PendingTurnSummary, buf: []u8) []const u8 {
+        var line_buf: [128]u8 = undefined;
+        const line = std.mem.trimStart(u8, formatTurnSummaryLine(&line_buf, self.summary), " ");
+        var out: std.Io.Writer = .fixed(buf);
+        if (self.recap == .text) {
+            out.writeAll(self.recap.text) catch {
+                out.end = 0;
+                out.writeAll(line) catch return "";
+                return out.buffered();
+            };
+        }
+        const saved = out.end;
+        out.writeAll(line) catch {
+            out.end = saved;
+        };
+        return out.buffered();
+    }
+};
 
 pub const ResizeObservationPhase = enum {
     live,
@@ -1697,9 +1730,9 @@ test "appendTurnSummaryEntry leaves terminal route status visible" {
         .token_progress = .{ .input_tokens = 10_000, .output_tokens = 5_000 },
     });
 
-    switch (runtime.activityProjection()) {
+    switch (runtime.worker_status_state().projection() orelse .none) {
         .turn_thinking => |thinking| try std.testing.expectEqualStrings("⚠ blocked · content filter", thinking.label),
-        .none, .tool_slot => return error.TestUnexpectedResult,
+        .none => return error.TestUnexpectedResult,
     }
     try std.testing.expect(std.mem.find(u8, runtime.notebook.entries.items[0].raw_bytes.bytes, "  2m 10s (↑10k ↓5k)") != null);
 }
@@ -7199,6 +7232,7 @@ const transcript_slot_fields = [_][:0]const u8{
     "transcript_archive",
     "transcript_archive_generation",
     "transcript_archive_prewarm_spent",
+    "pending_turn_summary",
 };
 
 /// Every other field belongs to the physical screen and stays put when a slot
@@ -7269,7 +7303,8 @@ const transcript_screen_fields = [_][:0]const u8{
     "footer_reserved_base_rows",
     "command_output_render",
     "shimmer_active",
-    "shimmer_is_overlay",
+    "live_row_beat_clock",
+    "suppress_idle_wait",
     "loading_marker_active",
     "paint_trace",
     "last_paint_bottom_reserved_rows",
@@ -7476,7 +7511,7 @@ pub const TranscriptRuntime = struct {
     has_committed_frame: bool = false,
     committed_frame_layout: render_engine.frame_layout.CommittedLayoutSnapshot = .{},
     /// Number of rows from the last committed primary frame's cursor row up to
-    /// its earliest transient row (`activity_row`, `tool_activity_row`, or
+    /// its earliest transient row (`activity_row` or
     /// footer top). Retained across resize invalidation (`footer_viewport.has_frame
     /// = false`) so unanchored exit cleanup erases stale activity rows without
     /// touching completed conversation lines above (UI-7.1, RULES A4).
@@ -7635,7 +7670,9 @@ pub const TranscriptRuntime = struct {
     footer_reserved_base_rows: u16 = 3,
     command_output_render: CommandOutputRenderPolicy = .{},
     shimmer_active: bool = false,
-    shimmer_is_overlay: bool = false,
+    live_row_beat_clock: ?turn_clock.Marks = null,
+    suppress_idle_wait: bool = false,
+    pending_turn_summary: ?PendingTurnSummary = null,
     /// The last committed footer showed a loading marker, which needs frames.
     loading_marker_active: bool = false,
     paint_trace: PaintTraceState = .{},
@@ -7765,6 +7802,8 @@ pub const TranscriptRuntime = struct {
         self.full_transcript_window_load.deinit();
         self.full_transcript_page_load.deinit();
         self.discardInstalledFullTranscriptPage();
+        if (self.pending_turn_summary) |*pending| pending.deinit(alloc);
+        self.pending_turn_summary = null;
         self.notebook.compact_transcript_source_cache.deinit(alloc);
         self.frozen_prefix.deinit();
         self.notebook.derived.deinit();
@@ -8412,29 +8451,6 @@ pub const TranscriptRuntime = struct {
         try self.syncTranscriptWindow(alloc);
     }
 
-    pub fn activityProjection(
-        self: *const TranscriptRuntime,
-    ) activity_runtime.ActivityProjection {
-        if (self.notebook.worker_status.projection()) |projection| return projection;
-        const record = self.notebook.lifecycle_state.focusedRecord() orelse {
-            return .none;
-        };
-        const label = transcript_store.toolStatusEntryLabel(self, record.entry_id) orelse {
-            debug_trace.logf(
-                "ui_activity",
-                "focused lifecycle missing transcript entry turn_id={d} entry_id={d}",
-                .{ record.id.turn_id, record.entry_id },
-            );
-            return .none;
-        };
-        return .{ .tool_slot = .{
-            .entry_id = record.entry_id,
-            .fallback_label = label,
-            .active = record.phase != .terminal,
-            .kind = record.activity_kind,
-        } };
-    }
-
     pub fn worker_status_state(self: *TranscriptRuntime) *worker_status.State {
         return &self.notebook.worker_status;
     }
@@ -8647,7 +8663,7 @@ pub const TranscriptRuntime = struct {
             const previous = self.committed_frame_layout;
             if (self.terminal_dimensions_invalid or self.terminal_reset_pending or
                 self.pending_resize_observation != null or self.render_requests.resizeLifecyclePending() or
-                self.render_requests.blocksFrameCommit() or self.fullTranscriptActive() or self.shimmer_is_overlay or
+                self.render_requests.blocksFrameCommit() or self.fullTranscriptActive() or self.transcript_band_dirty or
                 previous.layout_id == 0 or previous.layout_id != anchor.layout_id or
                 previous.terminal_cols != self.layout.cols or previous.terminal_rows != self.layout.rows or
                 shadow.cols != self.layout.cols or shadow.rows != self.layout.rows or
@@ -8705,7 +8721,7 @@ pub const TranscriptRuntime = struct {
                 .hint = terminal_rows,
                 .total_rows = 0,
             },
-            .activity = .none,
+            .activity = null,
             .preserved_band = empty(.preserved_shell),
             .transcript_band = empty(.transcript),
             .blank_band = .{ .top = 1, .bottom = terminal_rows, .owner = .gap },
@@ -8738,6 +8754,8 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn clearTranscript(self: *TranscriptRuntime, alloc: Allocator) void {
+        if (self.pending_turn_summary) |*pending| pending.deinit(alloc);
+        self.pending_turn_summary = null;
         self.resume_committed_history = null;
         if (self.pending_session_scrollback_handoff) |pending| {
             debug_trace.logf("scroll", "session_scrollback_handoff_discard remaining_rows={d} reason=transcript_clear", .{pending.remaining_rows});
@@ -10651,19 +10669,55 @@ pub const TranscriptRuntime = struct {
     }
 
     pub fn appendTurnSummaryEntry(self: *TranscriptRuntime, alloc: Allocator, summary: types.TurnSummary) !u32 {
+        var turn_recap = try tool_group_projection.computeTurnRecap(alloc, self.notebook.entries.items, self.notebook.tool_details.items);
+        errdefer switch (turn_recap) {
+            .text => |text| alloc.free(text),
+            .uncomputed, .empty => {},
+        };
+        var committed = false;
+        return self.appendTurnSummaryEntryWithRecap(alloc, summary, &turn_recap, &committed);
+    }
+
+    pub fn appendTurnEndMark(self: *TranscriptRuntime, alloc: Allocator, at_ms: i64) !void {
+        const bytes = try alloc.dupe(u8, "\n");
+        errdefer alloc.free(bytes);
+        const entry_id = try transcript_store.appendRawBytesEntryClassifiedAt(self, alloc, bytes, .turn_summary, at_ms);
+        _ = self.hideEntryInline(entry_id);
+        self.markTranscriptContentDirtyFrom(entry_id);
+    }
+
+    pub fn holdTurnSummary(self: *TranscriptRuntime, alloc: Allocator, summary: types.TurnSummary, awaiting_monitor_restore: bool) !void {
+        _ = try self.flushPendingTurnSummary(alloc);
+        const recap = try tool_group_projection.computeTurnRecap(alloc, self.notebook.entries.items, self.notebook.tool_details.items);
+        var stored = false;
+        errdefer if (!stored) switch (recap) {
+            .text => |text| alloc.free(text),
+            .uncomputed, .empty => {},
+        };
+        const at_ms = if (summary.completed_at_ms > 0) summary.completed_at_ms else io_mod.milliTimestamp();
+        try self.appendTurnEndMark(alloc, at_ms);
+        self.pending_turn_summary = .{ .summary = summary, .recap = recap, .awaiting_monitor_restore = awaiting_monitor_restore };
+        stored = true;
+        self.render_requests.request(.footer);
+        try self.syncTranscriptWindow(alloc);
+    }
+
+    pub fn flushPendingTurnSummary(self: *TranscriptRuntime, alloc: Allocator) !bool {
+        var pending = self.pending_turn_summary orelse return false;
+        self.pending_turn_summary = null;
+        var committed = false;
+        errdefer if (!committed) {
+            self.pending_turn_summary = pending;
+        };
+        _ = try self.appendTurnSummaryEntryWithRecap(alloc, pending.summary, &pending.recap, &committed);
+        return true;
+    }
+
+    fn appendTurnSummaryEntryWithRecap(self: *TranscriptRuntime, alloc: Allocator, summary: types.TurnSummary, turn_recap: *transcript_blocks.TurnRecap, committed: *bool) !u32 {
         var line_buf: [128]u8 = undefined;
         const line = formatTurnSummaryLine(&line_buf, summary);
         const entry = try alloc.print("{s}{s}{s}\n", .{ ui_render.dim_style, line, ui_render.reset_style });
-        const turn_recap = tool_group_projection.computeTurnRecap(
-            alloc,
-            self.notebook.entries.items,
-            self.notebook.tool_details.items,
-        ) catch |err| {
-            alloc.free(entry);
-            return err;
-        };
-        // The notebook owns `entry` and `turn_recap` once the append succeeds,
-        // so only a failed append frees them here.
+        // The notebook owns `entry` and `turn_recap` once the append succeeds.
         const entry_id = transcript_store.appendRawBytesEntryClassifiedAt(
             self,
             alloc,
@@ -10671,14 +10725,12 @@ pub const TranscriptRuntime = struct {
             .turn_summary,
             if (summary.completed_at_ms > 0) summary.completed_at_ms else io_mod.milliTimestamp(),
         ) catch |err| {
-            switch (turn_recap) {
-                .text => |text| alloc.free(text),
-                .uncomputed, .empty => {},
-            }
             alloc.free(entry);
             return err;
         };
-        self.notebook.entries.items[self.notebook.entries.items.len - 1].raw_bytes.turn_recap = turn_recap;
+        transcript_store.setLastTurnRecap(self, turn_recap.*);
+        turn_recap.* = .empty;
+        committed.* = true;
         derived.noteAt(&self.notebook, self.notebook.entries.items.len - 1);
         self.shrinkSpareEntriesCapacity(alloc);
         self.markTranscriptContentDirtyFrom(entry_id);
@@ -12302,7 +12354,7 @@ pub const TranscriptRuntime = struct {
 
     pub fn forgetShimmer(self: *TranscriptRuntime) void {
         self.shimmer_active = false;
-        self.shimmer_is_overlay = false;
+        self.live_row_beat_clock = null;
     }
 
     pub fn transcriptCommitDiagnostic(self: *const TranscriptRuntime) TranscriptCommitDiagnostic {
@@ -15660,7 +15712,6 @@ pub const TranscriptRuntime = struct {
             scroll_plan,
             scroll_facts,
             destructive_invalidation,
-            false,
         );
     }
 
@@ -15674,7 +15725,6 @@ pub const TranscriptRuntime = struct {
         scroll_plan: render_engine.frame_scroll_plan.FrameScrollPlan,
         scroll_facts: TranscriptScrollFacts,
         destructive_invalidation: bool,
-        _: bool,
     ) !ResolvedTranscriptTarget {
         const target_area = target_layout.transcript_area;
         if (target_area.isEmpty() != projection_area.isEmpty() or
@@ -17259,9 +17309,6 @@ pub const TranscriptRuntime = struct {
         }
         if (self.committed_frame_layout.activity_row) |act_row| {
             if (act_row > 0) row = @min(row, act_row);
-        }
-        if (self.committed_frame_layout.tool_activity_row) |tool_row| {
-            if (tool_row > 0) row = @min(row, tool_row);
         }
         self.last_primary_cursor_to_cleanup_rows = anchor_cursor -| @max(@as(u16, 1), row);
     }
@@ -19898,7 +19945,6 @@ test "pending tail projection seals against the complete frame layout" {
             scroll_plan,
             facts,
             false,
-            false,
         ),
     );
     const resolved = try runtime.resolveTranscriptTransitionTargetForFrameInArea(
@@ -19909,7 +19955,6 @@ test "pending tail projection seals against the complete frame layout" {
         projection_area,
         scroll_plan,
         facts,
-        false,
         false,
     );
     try std.testing.expectEqual(projection_area.bottom, resolved.selection().bottom_row);
@@ -19953,10 +19998,10 @@ test "history recovery preserves retained geometry and stages painted frames" {
             try alloc.dupe(u8, flow.items),
         );
         defer source.deinit(alloc);
-        const activity = render_engine.frame_layout.ActivityState{ .thinking = .{
-            .gap_above_activity = 0,
-            .footer_gap_after_activity = 1,
-        } };
+        const activity = render_engine.paint_plan.LiveBand{
+            .gap_above = 0,
+            .gap_below = 1,
+        };
         const frame_input = render_engine.frame_layout.SolveInput{
             .terminal = layout,
             .owned_top = 1,
@@ -20026,7 +20071,6 @@ test "history recovery preserves retained geometry and stages painted frames" {
             scroll,
             facts,
             repaint,
-            false,
         );
         if (repaint) {
             try std.testing.expect(resolved.target.body_disposition == .paint);
@@ -20053,11 +20097,7 @@ test "history recovery preserves retained geometry and stages painted frames" {
         var plan = candidate.toPaintPlan(.{
             .footer_rows = footer_rows,
             .viewport = resolved.selection(),
-            .activity = render_engine.activity_placement.resolve(
-                .{ .turn_thinking = .{ .label = "Thinking" } },
-                activity,
-                candidate,
-            ),
+            .activity = candidate.placeActivity(activity),
             .cursor_target = .{
                 .row = resolved.cursorRow(),
                 .col = resolved.cursorCol(),
@@ -20536,7 +20576,7 @@ test "terminal reset drops stale mid-scrollback footer clear before reanchor" {
             .hint = 7,
             .total_rows = 4,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = render_engine.paint_plan.FrameBand.empty(.preserved_shell),
         .transcript_band = .{ .top = 1, .bottom = 3, .owner = .transcript },
         .blank_band = render_engine.paint_plan.FrameBand.empty(.gap),
@@ -20836,7 +20876,7 @@ fn expectHistoryReplayBoundary(target_flow: []const u8, source_pending_wrap: boo
             .hint = 8,
             .total_rows = 4,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = render_engine.paint_plan.FrameBand.empty(.preserved_shell),
         .transcript_band = .{ .top = 1, .bottom = 4, .owner = .transcript },
         .activity_band = render_engine.paint_plan.FrameBand.empty(.activity),
@@ -21170,7 +21210,7 @@ fn paintFlowIntoShadowForTest(
             .hint = rows,
             .total_rows = 0,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = empty(.preserved_shell),
         .transcript_band = .{ .top = area.top, .bottom = area.bottom, .owner = .transcript },
         .blank_band = empty(.gap),

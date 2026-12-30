@@ -1,6 +1,9 @@
 const std = @import("std");
 const auto_classifier = @import("auto_classifier.zig");
+const command_admission = @import("command_admission.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const ActionInfo = struct { tool: []const u8, cmd: []const u8, cwd: []const u8, ws: []const u8, origin: []const u8 = "root", git_config_warning: ?[]const u8 = null, monitor_kind: ?[]const u8 = null, monitor_every: ?[]const u8 = null, monitor_until: ?[]const u8 = null, display_path: ?[]const u8 = null, resolved_target: ?[]const u8 = null, preimage: ?[]const u8 = null, schema_json: ?[]const u8 = null, receiver_session_id: ?[]const u8 = null, receiver_launch: ?[]const u8 = null, receiver_screen: ?[]const u8 = null, environment: ?[]const u8 = null, background: bool = false, controls_fx: bool = false, target_os: ?[]const u8 = null };
@@ -110,13 +113,13 @@ pub fn hasAnyDirtyWrite(history: []const types.HistoryTurn, within_turn_msgs: []
 }
 pub fn collectDirtyWrites(alloc: std.mem.Allocator, history: []const types.HistoryTurn, within_turn_msgs: []const types.ChatMessage, pending_call_id: []const u8, cmd: []const u8) std.mem.Allocator.Error!struct { files: []EditedFile, omitted: usize = 0, incomplete: bool = false } {
     var tmp = std.heap.ArenaAllocator.init(alloc);
-    defer tmp.deinit();
+    defer mem_utils.deinit_arena_ref(&tmp);
     var c: struct { calls: std.ArrayList(types.ToolCall) = .empty, list: std.ArrayList(struct { path: []const u8, content: []const u8, seq: usize, rel: bool }) = .empty, un: bool = false } = .{};
     _ = try scanWrites(history, within_turn_msgs, pending_call_id, tmp.allocator(), &c.calls, &c.un);
     for (c.calls.items, 1..) |call, seq| {
         const is_sh = inList(&.{ "shell", "run_command" }, call.name, false);
         const p = std.json.parseFromSliceLeaky(std.json.Value, tmp.allocator(), call.arguments_json, .{}) catch |e| if (e == error.OutOfMemory) return error.OutOfMemory else std.json.Value.null;
-        const path_str: ?[]const u8 = if (p != .object) null else if (is_sh) try tmp.allocator().print("shell:{d}", .{seq}) else if (p.object.get("path")) |pv| (if (pv == .string and pv.string.len > 0) pv.string else null) else null;
+        const path_str: ?[]const u8 = if (p != .object) null else if (is_sh) try fmt_rt.allocPrint(tmp.allocator(), "shell:{d}", .{seq}) else if (p.object.get("path")) |pv| (if (pv == .string and pv.string.len > 0) pv.string else null) else null;
         const text: ?[]const u8 = if (p != .object) null else if (p.object.get(if (is_sh) "command" else if (std.mem.eql(u8, call.name, "edit_file")) "new_string" else "content")) |cv| (if (cv == .string) cv.string else null) else null;
         c.un = c.un or path_str == null or text == null;
         if (path_str == null or text == null) continue;
@@ -147,7 +150,7 @@ pub fn collectDirtyWrites(alloc: std.mem.Allocator, history: []const types.Histo
 fn writeJsonKv(alloc: std.mem.Allocator, w: *std.Io.Writer, prefix: []const u8, text: []const u8, cap: usize) !void {
     try w.writeAll(prefix);
     var s: struct { buf: std.Io.Writer.Allocating, i: usize = 0 } = .{ .buf = .init(alloc) };
-    defer s.buf.deinit();
+    defer mem_utils.deinit_writer_allocating(&s.buf);
     if (cap > 0 and text.len > cap) try text_utils.writeHeadTailBounded(&s.buf.writer, text, cap, " [... omitted ...] ", .down);
     const out = if (cap > 0 and text.len > cap) s.buf.written() else text;
     try w.writeByte('"');
@@ -162,7 +165,7 @@ fn writeJsonKv(alloc: std.mem.Allocator, w: *std.Io.Writer, prefix: []const u8, 
 pub fn formatReviewPayload(alloc: std.mem.Allocator, action: ActionInfo, user_msgs: []const []const u8, global_agents: ?[]const u8, project_agents: ?[]const u8, edited_files: []const EditedFile, meta: PayloadMeta) !?[]u8 {
     if ((if (global_agents) |g| g.len else 0) +| (if (project_agents) |p| p.len else 0) > 32 * 1024) return null;
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     for ([_]struct { []const u8, ?[]const u8 }{ .{ "{\"action\":{\"tool\":", action.tool }, .{ ",\"cmd\":", action.cmd }, .{ ",\"cwd\":", action.cwd }, .{ ",\"ws\":", action.ws }, .{ ",\"origin\":", if (action.origin.len > 0 and !std.mem.eql(u8, action.origin, "root")) action.origin else null }, .{ ",\"git_config_warning\":", action.git_config_warning }, .{ ",\"monitor_kind\":", action.monitor_kind }, .{ ",\"monitor_every\":", action.monitor_every }, .{ ",\"monitor_until\":", action.monitor_until }, .{ ",\"display_path\":", action.display_path }, .{ ",\"resolved_target\":", action.resolved_target }, .{ ",\"preimage\":", action.preimage }, .{ ",\"schema_json\":", action.schema_json }, .{ ",\"receiver_session_id\":", action.receiver_session_id }, .{ ",\"receiver_launch\":", action.receiver_launch }, .{ ",\"receiver_screen\":", action.receiver_screen }, .{ ",\"environment\":", action.environment }, .{ ",\"target_os\":", action.target_os } }, 0..) |f, fi| if (f[1]) |v| if (fi < 4 or v.len > 0) try writeJsonKv(alloc, &out.writer, f[0], v, 0);
     for ([2]struct { bool, []const u8 }{ .{ action.background, ",\"background\":true" }, .{ action.controls_fx, ",\"controls_fx\":true" } }) |f| if (f[0]) try out.writer.writeAll(f[1]);
     try out.writer.writeByte('}');
@@ -192,12 +195,12 @@ pub fn formatReviewPayload(alloc: std.mem.Allocator, action: ActionInfo, user_ms
         };
     }
     for (user_msgs, caps, 0..) |msg, maybe_cap, idx| if (maybe_cap) |cap| {
-        try out.writer.print("{s}{{\"seq\":{d}", .{ if (out.written()[out.written().len - 1] != '[') "," else "", idx + 1 });
+        try fmt_rt.print(&out.writer, "{s}{{\"seq\":{d}", .{ if (out.written()[out.written().len - 1] != '[') "," else "", idx + 1 });
         try writeJsonKv(alloc, &out.writer, ",\"text\":", msg, if (cap < msg.len) cap else 0);
         try out.writer.writeByte('}');
     };
     try out.writer.writeByte(']');
-    if (st.omitted +| meta.prior_omitted_users > 0) try out.writer.print(",\"omitted_user_turns\":{d}", .{st.omitted +| meta.prior_omitted_users});
+    if (st.omitted +| meta.prior_omitted_users > 0) try fmt_rt.print(&out.writer, ",\"omitted_user_turns\":{d}", .{st.omitted +| meta.prior_omitted_users});
     if (meta.context_incomplete or st.older_cut or st.omitted +| meta.prior_omitted_users > 0) try out.writer.writeAll(",\"context_incomplete\":true");
     for ([_]struct { []const u8, ?[]const u8 }{ .{ ",\"global_agents_md\":", global_agents }, .{ ",\"project_agents_md\":", project_agents } }) |p| if (p[1]) |txt| if (txt.len > 0) try writeJsonKv(alloc, &out.writer, p[0], txt, 0);
     for (edited_files, 0..) |f, fi| {
@@ -207,7 +210,7 @@ pub fn formatReviewPayload(alloc: std.mem.Allocator, action: ActionInfo, user_ms
         try out.writer.writeAll(if (fi + 1 == edited_files.len) "}]" else "}");
     }
     if (st.ef_inc) try out.writer.writeAll(",\"edited_files_incomplete\":true");
-    if (meta.omitted_edited_files > 0) try out.writer.print(",\"omitted_edited_files\":{d}", .{meta.omitted_edited_files});
+    if (meta.omitted_edited_files > 0) try fmt_rt.print(&out.writer, ",\"omitted_edited_files\":{d}", .{meta.omitted_edited_files});
     try out.writer.writeByte('}');
     return try out.toOwnedSlice();
 }
@@ -233,8 +236,8 @@ pub fn parseDecision(alloc: std.mem.Allocator, completion: types.ModelCompletion
     if (completion.tool_calls.len != 1) return .{ .invalid = if (completion.tool_calls.len == 0 and (if (completion.content) |c| c.len > 0 else false)) .completion_text else .completion_tool_call_count };
     if (!std.mem.eql(u8, completion.tool_calls[0].name, auto_classifier.tool_name)) return .{ .invalid = .completion_tool_name };
     if (completion.tool_calls[0].argument_integrity != .valid) return .{ .invalid = .completion_argument_integrity };
-    var parsed = std.json.parseFromSlice(std.json.Value, alloc, completion.tool_calls[0].arguments_json, .{}) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .{ .invalid = .arguments_json };
-    defer parsed.deinit();
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, completion.tool_calls[0].arguments_json, .{}) catch |e| return if (e == error.OutOfMemory) error.OutOfMemory else .{ .invalid = .arguments_json };
+    defer mem_utils.deinitParsed(parsed);
     return if (parsed.value == .object and parsed.value.object.count() == 2) (if (parsed.value.object.get("decision")) |dv| (if (dv == .string and (std.mem.eql(u8, dv.string, "clear") or std.mem.eql(u8, dv.string, "caution"))) (if (parsed.value.object.get("rationale")) |rv| (if (rv == .string and std.mem.trim(u8, rv.string, " \t\r\n").len > 0) .{ .valid = .{ .decision = if (dv.string[1] == 'l') .clear else .caution, .rationale = try sanitizeRationale(alloc, rv.string) } } else .{ .invalid = .arguments_shape }) else .{ .invalid = .arguments_shape }) else .{ .invalid = .arguments_decision }) else .{ .invalid = .arguments_decision }) else .{ .invalid = .arguments_shape };
 }
 fn appendAnswerEntry(arena: std.mem.Allocator, msgs: *std.ArrayList([]const u8), verb: *std.ArrayList(bool), ans_bytes: *usize, e: auto_classifier.PriorToolResultEntry, stored: ?auto_classifier.StoredResults) std.mem.Allocator.Error!bool {
@@ -252,21 +255,21 @@ pub fn buildPayloadForRequest(arena: std.mem.Allocator, request: auto_classifier
     if (request.prior_tool_results.older_user_answers_omitted or request.review_turn.agents_md_incomplete or request.review_turn.workspace_root.len > max_b or !(if (request.action == .command) request.action.command.command.len <= max_b and request.action.command.resolved_cwd.len <= max_b and request.action.command.command.len +| request.action.command.resolved_cwd.len <= max_b and (if (request.action.command.git_config_warning) |w| w.len <= max_b else true) and (if (request.action.command.monitor_every) |e| e.len <= max_b else true) and (if (request.action.command.monitor_until) |u| u.len <= max_b else true) and (request.action.command.environment != .clean or request.action.command.environment.clean.len > 0) and (request.action.command.environment != .user or request.action.command.environment.user.len > 0) else if (request.action == .shell_input) request.action.shell_input.receiver != null and request.action.shell_input.arguments_json.len <= max_b and request.action.shell_input.receiver.?.cwd.len <= max_b and request.action.shell_input.receiver.?.session_id.len <= max_b and request.action.shell_input.receiver.?.launch_command.len <= max_b and request.action.shell_input.receiver.?.screen.len <= max_b else if (request.action == .tool) request.action.tool.tool_name.len <= max_b and request.action.tool.arguments_json.len <= max_b and (if (request.action.tool.schema_json) |s| s.len <= max_b else !request.action.tool.schema_required) else request.action.file_mutation.tool_name.len <= max_b and request.action.file_mutation.display_path.len <= max_b and try auto_classifier.serializedFileReviewBytes(arena, request.action.file_mutation.review, cancel_flag) <= max_b)) return null;
     const cmd_str: []const u8 = if (request.action == .command) request.action.command.command else if (request.action == .shell_input) request.action.shell_input.arguments_json else if (request.action == .tool) request.action.tool.arguments_json else blk: {
         var b: struct { w: std.Io.Writer.Allocating, off: usize = 0 } = .{ .w = .init(arena) };
-        b.w.writer.print("{s} (+{d}/-{d})", .{ request.action.file_mutation.display_path, request.action.file_mutation.additions, request.action.file_mutation.deletions }) catch return error.OutOfMemory;
+        fmt_rt.print(&b.w.writer, "{s} (+{d}/-{d})", .{ request.action.file_mutation.display_path, request.action.file_mutation.additions, request.action.file_mutation.deletions }) catch return error.OutOfMemory;
         while (b.off < request.action.file_mutation.review.rowCount()) {
             if (cancel_flag) |cf| if (cf.load(.seq_cst)) return error.Cancelled;
             var vp = try request.action.file_mutation.review.viewport(arena, b.off, 128);
             defer vp.deinit(arena);
             if (vp.lines.len == 0) break;
             for (vp.lines) |l| {
-                b.w.writer.print("\n{c}{s}", .{ @as(u8, if (l.op == .addition) '+' else if (l.op == .deletion) '-' else ' '), l.text }) catch return error.OutOfMemory;
+                fmt_rt.print(&b.w.writer, "\n{c}{s}", .{ @as(u8, if (l.op == .addition) '+' else if (l.op == .deletion) '-' else ' '), l.text }) catch return error.OutOfMemory;
                 if (b.w.written().len > max_b) return null;
             }
             b.off += vp.lines.len;
         }
         break :blk b.w.written();
     };
-    const info: ActionInfo = .{ .tool = if (request.action == .command) "shell" else if (request.action == .shell_input) "shell_input" else if (request.action == .tool) request.action.tool.tool_name else request.action.file_mutation.tool_name, .cmd = cmd_str, .cwd = if (request.action == .command) request.action.command.resolved_cwd else if (request.action == .shell_input) request.action.shell_input.receiver.?.cwd else request.review_turn.workspace_root, .ws = request.review_turn.workspace_root, .origin = @tagName(request.review_turn.origin), .git_config_warning = if (request.action == .command) request.action.command.git_config_warning else null, .monitor_kind = if (request.action == .command and request.action.command.monitor_kind != .none) @tagName(request.action.command.monitor_kind) else null, .monitor_every = if (request.action == .command and request.action.command.monitor_kind != .none) request.action.command.monitor_every else null, .monitor_until = if (request.action == .command and request.action.command.monitor_kind != .none) request.action.command.monitor_until else null, .display_path = if (request.action == .file_mutation) request.action.file_mutation.display_path else null, .resolved_target = if (request.action == .command) request.ctrl_target else null, .preimage = if (request.action == .file_mutation) @tagName(request.action.file_mutation.preimage) else null, .schema_json = if (request.action == .tool) request.action.tool.schema_json else null, .receiver_session_id = if (request.action == .shell_input) request.action.shell_input.receiver.?.session_id else null, .receiver_launch = if (request.action == .shell_input) request.action.shell_input.receiver.?.launch_command else null, .receiver_screen = if (request.action == .shell_input) request.action.shell_input.receiver.?.screen else null, .environment = if (request.action == .command) @tagName(request.action.command.environment) else null, .background = request.action == .command and request.action.command.background, .controls_fx = request.ctrl_target != null, .target_os = if (request.action == .command) @tagName(request.action.command.target_os) else null };
+    const info: ActionInfo = .{ .tool = if (request.action == .command) "shell" else if (request.action == .shell_input) "shell_input" else if (request.action == .tool) request.action.tool.tool_name else request.action.file_mutation.tool_name, .cmd = cmd_str, .cwd = if (request.action == .command) request.action.command.resolved_cwd else if (request.action == .shell_input) request.action.shell_input.receiver.?.cwd else request.review_turn.workspace_root, .ws = request.review_turn.workspace_root, .origin = @tagName(request.review_turn.origin), .git_config_warning = if (request.action == .command) request.action.command.git_config_warning else null, .monitor_kind = if (request.action == .command and request.action.command.monitor_kind != .none) @tagName(request.action.command.monitor_kind) else null, .monitor_every = if (request.action == .command and request.action.command.monitor_kind != .none) request.action.command.monitor_every else null, .monitor_until = if (request.action == .command and request.action.command.monitor_kind != .none) request.action.command.monitor_until else null, .display_path = if (request.action == .file_mutation) request.action.file_mutation.display_path else null, .resolved_target = if (request.action == .command) request.ctrl_target else null, .preimage = if (request.action == .file_mutation) @tagName(request.action.file_mutation.preimage) else null, .schema_json = if (request.action == .tool) request.action.tool.schema_json else null, .receiver_session_id = if (request.action == .shell_input) request.action.shell_input.receiver.?.session_id else null, .receiver_launch = if (request.action == .shell_input) request.action.shell_input.receiver.?.launch_command else null, .receiver_screen = if (request.action == .shell_input) request.action.shell_input.receiver.?.screen else null, .environment = if (request.action == .command) @tagName(request.action.command.environment) else null, .background = request.action == .command and request.action.command.background, .controls_fx = request.ctrl_target != null, .target_os = if (request.action == .command) command_admission.osTagName(request.action.command.target_os) else null };
     var rs: struct { msgs: std.ArrayList([]const u8) = .empty, verb: std.ArrayList(bool) = .empty, ans: usize = 0, meta: PayloadMeta } = .{ .meta = .{ .context_incomplete = request.prior_tool_results.older_entries_omitted } };
     if (request.review_turn.origin == .root) if (!(try @import("auto_classifier_context.zig").appendHistoryUserTurns(arena, &rs.msgs, request.review_turn.history, null)).complete) return null;
     if (request.review_turn.origin == .root and request.review_turn.opener_author == .user) if (request.review_turn.opener_text) |t| if (t.len > 0) try rs.msgs.append(arena, t);
@@ -295,7 +298,7 @@ pub fn review(self: *const auto_classifier.Reviewer, alloc: std.mem.Allocator, t
     const t0 = @import("../shared/io.zig").milliTimestamp();
     debug_trace.logf("permission", "event=auto_review_compose_start origin={s} view=v4 source_model={s} reviewer_model={s} pending_calls={d} trusted_root_bytes={d} target_call_id={s}", .{ @tagName(request.review_turn.origin), request.review_turn.model, self.model, request.review_turn.pending_assistant.tool_calls.len, request.review_turn.trusted_root_context.len, request.review_turn.target_call_id });
     var a_st = std.heap.ArenaAllocator.init(alloc);
-    defer a_st.deinit();
+    defer mem_utils.deinit_arena_ref(&a_st);
     const out: auto_classifier.ParseOutcome = inner: {
         const uc = (if (!auto_classifier.validateReviewTurn(request.review_turn)) null else request.review_payload orelse try buildPayloadForRequest(a_st.allocator(), request, request.review_turn.current_turn_untrusted_messages, cancel_flag)) orelse {
             debug_trace.logf("permission", "event=auto_review_compose_result result={s} outcome={s} root_user_bytes={d} elapsed_ms={d} target_call_id={s}", .{ if (auto_classifier.validateReviewTurn(request.review_turn)) "evidence_incomplete" else "invalid_context", if (auto_classifier.validateReviewTurn(request.review_turn)) "evidence_incomplete" else "invalid_context", request.review_turn.trusted_root_context.len, @import("../shared/io.zig").milliTimestamp() - t0, request.review_turn.target_call_id });
@@ -304,7 +307,7 @@ pub fn review(self: *const auto_classifier.Reviewer, alloc: std.mem.Allocator, t
         const mb = [2]types.ChatMessage{ .{ .role = .user, .content = uc }, .{ .role = .assistant, .tool_calls = if (!self.require_caution_proof) for (request.review_turn.pending_assistant.tool_calls, 0..) |c, i| {
             if (std.mem.eql(u8, c.id, request.review_turn.target_call_id)) break request.review_turn.pending_assistant.tool_calls[i .. i + 1];
         } else &.{} else &.{} } };
-        const pay = transport.build_fn(transport.context, a_st.allocator(), self.model, a_st.allocator().print("[{s}]", .{@import("../tooling/model_tool_schema.zig").builtinFunctionSchemaJsonAlloc(a_st.allocator(), auto_classifier.function_schema) catch |e| break :inner try auto_classifier.constructionFailure(e)}) catch |e| break :inner try auto_classifier.constructionFailure(e), &.{.{ .role = .system, .content = @import("../shared/cold_blob.zig").auto_review_policy.get(), .cache_breakpoint = true }}, mb[0..if (self.require_caution_proof) 1 else 2], &.{}, request.review_turn.target_call_id, deadline, cancel_flag) catch |e| break :inner try auto_classifier.constructionFailure(e);
+        const pay = transport.build_fn(transport.context, a_st.allocator(), self.model, fmt_rt.allocPrint(a_st.allocator(), "[{s}]", .{@import("../tooling/model_tool_schema.zig").builtinFunctionSchemaJsonAlloc(a_st.allocator(), auto_classifier.function_schema) catch |e| break :inner try auto_classifier.constructionFailure(e)}) catch |e| break :inner try auto_classifier.constructionFailure(e), &.{.{ .role = .system, .content = @import("../shared/cold_blob.zig").auto_review_policy.get(), .cache_breakpoint = true }}, mb[0..if (self.require_caution_proof) 1 else 2], &.{}, request.review_turn.target_call_id, deadline, cancel_flag) catch |e| break :inner try auto_classifier.constructionFailure(e);
         debug_trace.logf("permission", "event=auto_review_compose_result result=ready root_user_bytes={d} payload_bytes={d} elapsed_ms={d} target_call_id={s}", .{ request.review_turn.trusted_root_context.len, pay.len, @import("../shared/io.zig").milliTimestamp() - t0, request.review_turn.target_call_id });
         var retries = auto_classifier.Retries.init(request.review_turn.wait_status);
         defer retries.clear();
@@ -314,7 +317,7 @@ pub fn review(self: *const auto_classifier.Reviewer, alloc: std.mem.Allocator, t
             auto_classifier.checkBudget(lr.dl, cancel_flag) catch |e| break :inner try auto_classifier.constructionFailure(e);
             debug_trace.logf("permission", "event=auto_review_send attempt={d} target_call_id={s}", .{ lr.att, request.review_turn.target_call_id });
             const ms = @import("../shared/io.zig").milliTimestamp();
-            const obs = if (request.review_turn.observer) |o| o.beginModelWithSchemas(.{ .model = self.model, .instructions = &.{.{ .role = .system, .content = @import("../shared/cold_blob.zig").auto_review_policy.get(), .cache_breakpoint = true }}, .messages = mb[0..if (self.require_caution_proof) 1 else 2], .tool_choice = .required, .provider_options = .{} }, .permission_review, request.review_turn.target_call_id, a_st.allocator().print("[{s}]", .{@import("../tooling/model_tool_schema.zig").builtinFunctionSchemaJsonAlloc(a_st.allocator(), auto_classifier.function_schema) catch |e| break :inner try auto_classifier.constructionFailure(e)}) catch |e| break :inner try auto_classifier.constructionFailure(e)) else null;
+            const obs = if (request.review_turn.observer) |o| o.beginModelWithSchemas(.{ .model = self.model, .instructions = &.{.{ .role = .system, .content = @import("../shared/cold_blob.zig").auto_review_policy.get(), .cache_breakpoint = true }}, .messages = mb[0..if (self.require_caution_proof) 1 else 2], .tool_choice = .required, .provider_options = .{} }, .permission_review, request.review_turn.target_call_id, fmt_rt.allocPrint(a_st.allocator(), "[{s}]", .{@import("../tooling/model_tool_schema.zig").builtinFunctionSchemaJsonAlloc(a_st.allocator(), auto_classifier.function_schema) catch |e| break :inner try auto_classifier.constructionFailure(e)}) catch |e| break :inner try auto_classifier.constructionFailure(e)) else null;
             var res = transport.send(alloc, self.model, pay, lr.dl, if (lr.att > 1) (request.review_turn.review_cancel_flag orelse cancel_flag) else cancel_flag) catch |e| {
                 if (obs) |c| c.emit(.{ .model_end = .{ .id = c.id, .error_name = @errorName(e), .cancelled = e == error.Cancelled } });
                 if (e == error.OutOfMemory or e == error.Cancelled) if (e == error.Cancelled and lr.att > 1 and !cancel_flag.load(.seq_cst)) break :inner .{ .invalid = .transport_permanent } else return e;

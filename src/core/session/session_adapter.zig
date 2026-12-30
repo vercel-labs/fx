@@ -8425,7 +8425,7 @@ const TurnNumbers = struct {
 /// close. Caller owns the result.
 fn fillVerifiedUserTurnsBefore(src: Source, alloc: Allocator, stop_offset: u64, out: *types.CompactedSummaryHistoryTurn) !void {
     var scratch = std.heap.ArenaAllocator.init(src.store.manager.gpa);
-    defer scratch.deinit();
+    defer mem_utils.deinit_arena_ref(&scratch);
     var col: struct {
         sa: Allocator,
         turns: std.ArrayList([]const u8) = .empty,

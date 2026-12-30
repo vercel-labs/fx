@@ -64,6 +64,29 @@ fn capturedWaitPollMs() i64 {
     return captured_wait_poll_ms;
 }
 
+/// Lifecycle events (v=1) cover captured admission, delete-mark, release, and
+/// live-runtime removal (not TTY admission, tombstone eviction, spawn rollback,
+/// or runtime teardown).
+const trace_scope = "managed-execution";
+
+const TraceId = struct {
+    const max_len = 256;
+    buf: [max_len]u8 = undefined,
+    len: u16 = 0,
+
+    fn capture(trace_on: bool, id: []const u8) ?TraceId {
+        if (!trace_on) return null;
+        const n = @min(id.len, max_len);
+        var out: TraceId = .{ .len = @intCast(n) };
+        @memcpy(out.buf[0..n], id[0..n]);
+        return out;
+    }
+
+    fn slice(self: *const TraceId) []const u8 {
+        return self.buf[0..self.len];
+    }
+};
+
 fn traceDroppedCrossing(
     quiet_wait: quiet_notice.Wait,
     now_ms: i64,
@@ -174,11 +197,16 @@ pub const EndNotice = struct {
 };
 
 pub const PendingRun = struct {
+    /// Non-owning slice aliasing `StartCapturedInput.execution_id` when returned
+    /// by `startCapturedDeferred`; replace with a duplicate to outlive it.
     execution_id: []const u8,
     started_ms: i64,
     yield_time_ms: u32,
     quiet_wait: quiet_notice.Wait,
     steer_yield_immediate: bool = false,
+    /// Non-zero when waiting on an existing execution (`beginWaitDeferred`);
+    /// 0 for a newly started execution (`startCapturedDeferred`).
+    waiter_id: u64 = 0,
 };
 
 const DeferredStart = union(enum) {
@@ -1267,6 +1295,7 @@ pub const Runtime = struct {
         return self.change_seq;
     }
 
+    /// Admits a captured command; `.pending.execution_id` borrows `input.execution_id`.
     pub noinline fn startCapturedDeferred(self: *Runtime, alloc: Allocator, input: *const StartCapturedInput) !DeferredStart {
         if (input.yield_time_ms > contract.max_wait_ceiling_ms) {
             if (input.end_notice) |n| n.send();
@@ -1281,6 +1310,7 @@ pub const Runtime = struct {
             return err;
         };
         const entry = admission.entry;
+        defer self.releaseEntry(entry);
         errdefer if (admission.created) self.cancelUnpublished(entry.execution_id);
         if (!admission.created) {
             if (input.end_notice) |n| n.send();
@@ -1302,7 +1332,13 @@ pub const Runtime = struct {
         const quiet_wait = quiet_notice.beginWait(started_ms, entry.last_output_ms, input.yield_time_ms, limit_ms);
         entry.maybeRefreshBaselineAtWaitStartLocked(quiet_wait.armed, input.yield_time_ms, limit_ms);
         entry.mutex.unlock(zio);
-        return .{ .pending = .{ .execution_id = entry.execution_id, .started_ms = started_ms, .yield_time_ms = input.yield_time_ms, .quiet_wait = quiet_wait, .steer_yield_immediate = input.steer_yield_immediate } };
+        return .{ .pending = .{
+            .execution_id = input.execution_id,
+            .started_ms = started_ms,
+            .yield_time_ms = input.yield_time_ms,
+            .quiet_wait = quiet_wait,
+            .steer_yield_immediate = input.steer_yield_immediate,
+        } };
     }
 
     const CapturedStep = union(enum) { still_running, done: bool, cancelled };
@@ -1325,11 +1361,11 @@ pub const Runtime = struct {
         const step = quiet_notice.poll(pending.quiet_wait, now_ms, last_output_ms, limit_ms);
         pending.quiet_wait = step.wait;
         if (step.end == .ceiling) {
-            yield_test_controls.holdTimedYield();
+            if (pending.waiter_id == 0) yield_test_controls.holdTimedYield();
             return .{ .done = step.crossed };
         }
         if (steerYieldDue(tool_yield_flag, pending.started_ms, now_ms, yield_grace_ms)) {
-            debug_trace.logf("managed-execution", "run yielded for steering execution={s} elapsed_ms={d} grace_ms={d}", .{ entry.execution_id, now_ms - pending.started_ms, yield_grace_ms });
+            debug_trace.logf("managed-execution", "{s} yielded for steering execution={s} elapsed_ms={d} grace_ms={d}", .{ if (pending.waiter_id != 0) "wait" else "run", entry.execution_id, now_ms - pending.started_ms, yield_grace_ms });
             return .{ .done = quiet_notice.crossedAt(pending.quiet_wait, now_ms, last_output_ms, limit_ms) };
         }
         return .still_running;
@@ -1338,17 +1374,32 @@ pub const Runtime = struct {
     pub noinline fn pollPendingRun(self: *Runtime, alloc: Allocator, pending: *PendingRun, cancel_flag: ?*std.atomic.Value(bool), tool_yield_flag: ?*const std.atomic.Value(bool)) !PollPending {
         const entry = self.acquireEntry(pending.execution_id) orelse return error.ExecutionNotFound;
         defer self.releaseEntry(entry);
+        const zio = io_mod.getIo();
+        if (pending.waiter_id != 0) {
+            entry.mutex.lockUncancelable(zio);
+            const preempted = entry.preempted_waiter == pending.waiter_id;
+            const last_output_ms = entry.last_output_ms;
+            entry.mutex.unlock(zio);
+            if (preempted) {
+                traceDroppedCrossing(pending.quiet_wait, io_mod.awakeMilliTimestamp(), last_output_ms, quietLimitMs(), pending.execution_id, "preempted");
+                self.clearActiveWaiter(entry, pending.waiter_id);
+                return error.WaitPreempted;
+            }
+        }
         const quiet_crossed = switch (stepCapturedRun(entry, pending, cancel_flag, tool_yield_flag)) {
             .still_running => return .still_running,
             .cancelled => {
-                self.cancelUnpublished(pending.execution_id);
+                if (pending.waiter_id != 0) self.clearActiveWaiter(entry, pending.waiter_id) else self.cancelUnpublished(pending.execution_id);
                 return .cancelled;
             },
             .done => |crossed| crossed,
         };
+        if (pending.waiter_id != 0) {
+            defer self.clearActiveWaiter(entry, pending.waiter_id);
+            return .{ .ready = try self.prepareSnapshotForEntryWithCrossing(alloc, entry, quiet_crossed) };
+        }
         errdefer self.cancelUnpublished(pending.execution_id);
         const prepared = try self.prepareSnapshotById(alloc, pending.execution_id, quiet_crossed);
-        const zio = io_mod.getIo();
         entry.mutex.lockUncancelable(zio);
         if (prepared.snapshot.state == .running) entry.published_running = true;
         entry.mutex.unlock(zio);
@@ -1664,11 +1715,14 @@ pub const Runtime = struct {
         const entry = self.acquireEntry(execution_id) orelse return;
         defer self.releaseEntry(entry);
         const zio = io_mod.getIo();
+        var woke = false;
         entry.mutex.lockUncancelable(zio);
         if (entry.active_waiter) |waiter_id| {
             entry.preempted_waiter = waiter_id;
+            woke = true;
         }
         entry.mutex.unlock(zio);
+        if (woke) self.signalAnyChanged(zio);
     }
 
     pub fn wait(
@@ -1685,6 +1739,30 @@ pub const Runtime = struct {
 
     /// `wait`, which also returns the command running once `tool_yield_flag`
     /// is set and `steerYieldDue` passes, so steering need not wait for it.
+    pub noinline fn beginWaitDeferred(self: *Runtime, execution_id: []const u8, wait_ceiling_ms: u32, steer_yield_immediate: bool) !PendingRun {
+        if (wait_ceiling_ms > contract.max_wait_ceiling_ms) return error.InvalidWaitCeiling;
+        const entry = self.acquireEntry(execution_id) orelse return error.ExecutionNotFound;
+        defer self.releaseEntry(entry);
+        const zio = io_mod.getIo();
+        const waiter_id = self.nextReservationId();
+        entry.mutex.lockUncancelable(zio);
+        defer entry.mutex.unlock(zio);
+        if (entry.backend() != .captured) return error.TtyEffectRequired;
+        if (entry.active_waiter != null or entry.delivery.reservation != null) return error.ExecutionBusy;
+        entry.active_waiter = waiter_id;
+        const limit_ms = quietLimitMs();
+        const started_ms = io_mod.awakeMilliTimestamp();
+        const quiet_wait = quiet_notice.beginWait(started_ms, entry.last_output_ms, wait_ceiling_ms, limit_ms);
+        entry.maybeRefreshBaselineAtWaitStartLocked(quiet_wait.armed, wait_ceiling_ms, limit_ms);
+        return .{ .execution_id = execution_id, .started_ms = started_ms, .yield_time_ms = wait_ceiling_ms, .quiet_wait = quiet_wait, .steer_yield_immediate = steer_yield_immediate, .waiter_id = waiter_id };
+    }
+
+    pub fn cancelPendingWait(self: *Runtime, execution_id: []const u8, waiter_id: u64) void {
+        const entry = self.acquireEntry(execution_id) orelse return;
+        defer self.releaseEntry(entry);
+        self.clearActiveWaiter(entry, waiter_id);
+    }
+
     pub fn waitOrYield(
         self: *Runtime,
         alloc: Allocator,
@@ -1694,83 +1772,21 @@ pub const Runtime = struct {
         tool_yield_flag: ?*const std.atomic.Value(bool),
         steer_yield_immediate: bool,
     ) !PreparedSnapshot {
-        if (wait_ceiling_ms > contract.max_wait_ceiling_ms) {
-            return error.InvalidWaitCeiling;
-        }
-        const entry = self.acquireEntry(execution_id) orelse return error.ExecutionNotFound;
+        var pending = try self.beginWaitDeferred(execution_id, wait_ceiling_ms, steer_yield_immediate);
+        const entry = self.acquireEntry(execution_id) orelse {
+            self.cancelPendingWait(execution_id, pending.waiter_id);
+            return error.ExecutionNotFound;
+        };
         defer self.releaseEntry(entry);
         const zio = io_mod.getIo();
-        const waiter_id = self.nextReservationId();
-        entry.mutex.lockUncancelable(zio);
-        const captured = entry.backend() == .captured;
-        if (!captured) {
-            entry.mutex.unlock(zio);
-            return error.TtyEffectRequired;
-        }
-        if (entry.active_waiter != null or entry.delivery.reservation != null) {
-            entry.mutex.unlock(zio);
-            return error.ExecutionBusy;
-        }
-        entry.active_waiter = waiter_id;
-        // The wait ends at its ceiling, when the command ends, or at a steering
-        // yield, never early for quiet (`quiet_notice.poll`).
-        const limit_ms = quietLimitMs();
-        const wait_started_ms = io_mod.awakeMilliTimestamp();
-        const yield_grace_ms: i64 = if (tool_yield_flag != null and !steer_yield_immediate) steerYieldGraceMs() else 0;
-        var quiet_wait = quiet_notice.beginWait(wait_started_ms, entry.last_output_ms, wait_ceiling_ms, limit_ms);
-        entry.maybeRefreshBaselineAtWaitStartLocked(quiet_wait.armed, wait_ceiling_ms, limit_ms);
-        entry.mutex.unlock(zio);
-        defer self.clearActiveWaiter(entry, waiter_id);
         const poll_ms = capturedWaitPollMs();
-        var quiet_crossed = false;
         while (true) {
-            entry.mutex.lockUncancelable(zio);
-            const terminal = entry.isTerminal();
-            const preempted = entry.preempted_waiter == waiter_id;
-            const last_output_ms = entry.last_output_ms;
-            entry.maybeRefreshActivityBaselineLocked(!terminal and !preempted, io_mod.awakeMilliTimestamp(), limit_ms);
-            entry.mutex.unlock(zio);
-            if (preempted) {
-                traceDroppedCrossing(
-                    quiet_wait,
-                    io_mod.awakeMilliTimestamp(),
-                    last_output_ms,
-                    limit_ms,
-                    execution_id,
-                    "preempted",
-                );
-                return error.WaitPreempted;
+            switch (try self.pollPendingRun(alloc, &pending, cancel_flag, tool_yield_flag)) {
+                .still_running => entry.waitForWorkerOrPoll(zio, poll_ms),
+                .cancelled => return error.Cancelled,
+                .ready => |prepared| return prepared,
             }
-            if (terminal) break;
-            if (cancel_flag) |flag| {
-                if (flag.load(.seq_cst)) {
-                    traceDroppedCrossing(
-                        quiet_wait,
-                        io_mod.awakeMilliTimestamp(),
-                        last_output_ms,
-                        limit_ms,
-                        execution_id,
-                        "cancelled",
-                    );
-                    return error.Cancelled;
-                }
-            }
-            const now_ms = io_mod.awakeMilliTimestamp();
-            if (steerYieldDue(tool_yield_flag, wait_started_ms, now_ms, yield_grace_ms)) {
-                quiet_crossed = quiet_notice.crossedAt(quiet_wait, now_ms, last_output_ms, limit_ms);
-                debug_trace.logf("managed-execution", "wait yielded for steering execution={s} elapsed_ms={d} grace_ms={d}", .{ execution_id, now_ms - wait_started_ms, yield_grace_ms });
-                break;
-            }
-            const step = quiet_notice.poll(quiet_wait, now_ms, last_output_ms, limit_ms);
-            quiet_wait = step.wait;
-            if (step.end == .ceiling) {
-                quiet_crossed = step.crossed;
-                break;
-            }
-            entry.waitForWorkerOrPoll(zio, poll_ms);
         }
-        // A command that ended as the wait finished is no crossing; an active one is deferred.
-        return self.prepareSnapshotForEntryWithCrossing(alloc, entry, quiet_crossed);
     }
 
     /// The host's note for a placed command (N6, N7), taken once. The first result that reports
@@ -1823,6 +1839,7 @@ pub const Runtime = struct {
             entry.mutex.unlock(zio);
             return error.TtyEffectRequired;
         }
+        var woke = false;
         if (!entry.isTerminal()) {
             const next = contract.transition(entry.state, entry.barrier, .stop_requested);
             entry.state = next.state;
@@ -1835,9 +1852,11 @@ pub const Runtime = struct {
             entry.cancel.store(true, .seq_cst);
             if (entry.active_waiter) |waiter_id| {
                 entry.preempted_waiter = waiter_id;
+                woke = true;
             }
         }
         entry.mutex.unlock(zio);
+        if (woke) self.signalAnyChanged(zio);
         const started_ms = io_mod.awakeMilliTimestamp();
         const poll_ms = capturedWaitPollMs();
         while (true) {
@@ -2202,7 +2221,18 @@ pub const Runtime = struct {
         created: bool,
     };
 
+    /// Caller owns one `active_operations` hold on `entry` and releases it via `releaseEntry`.
     fn admitCaptured(self: *Runtime, input: StartCapturedInput) !AdmissionResult {
+        const trace_on = debug_trace.isScopeEnabled(trace_scope);
+        var admitted: ?struct { created: bool, active_operations: usize, pending_delete: bool } = null;
+        defer if (trace_on) if (admitted) |info| {
+            const id = input.execution_id[0..@min(input.execution_id.len, TraceId.max_len)];
+            debug_trace.logf(
+                trace_scope,
+                "event=execution.entry.admitted v=1 id={s} created={} active_operations={d} pending_delete={}",
+                .{ id, info.created, info.active_operations, info.pending_delete },
+            );
+        };
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
@@ -2211,6 +2241,12 @@ pub const Runtime = struct {
             if (!existing.matchesCapturedInput(input)) {
                 return error.ExecutionIdentityConflict;
             }
+            existing.active_operations += 1;
+            admitted = .{
+                .created = false,
+                .active_operations = existing.active_operations,
+                .pending_delete = existing.pending_delete,
+            };
             return .{ .entry = existing, .created = false };
         }
         const live_count = self.liveCountLocked() + self.pending_admissions;
@@ -2232,9 +2268,15 @@ pub const Runtime = struct {
                 return err;
             };
         }
+        entry.active_operations = 1;
         const next = contract.transition(entry.state, entry.barrier, .child_started);
         entry.state = next.state;
         entry.barrier = next.barrier;
+        admitted = .{
+            .created = true,
+            .active_operations = entry.active_operations,
+            .pending_delete = entry.pending_delete,
+        };
         return .{ .entry = entry, .created = true };
     }
 
@@ -2449,24 +2491,48 @@ pub const Runtime = struct {
     }
 
     fn releaseEntry(self: *Runtime, entry: *Entry) void {
+        const trace_on = debug_trace.isScopeEnabled(trace_scope);
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         std.debug.assert(entry.active_operations > 0);
         entry.active_operations -= 1;
         const destroy = entry.active_operations == 0 and entry.pending_delete;
         if (destroy) self.removeEntryLocked(entry);
+        const active_operations = entry.active_operations;
+        const pending_delete = entry.pending_delete;
+        const trace_id = TraceId.capture(trace_on, entry.execution_id);
         self.mutex.unlock(zio);
+        if (trace_id) |captured| {
+            debug_trace.logf(
+                trace_scope,
+                "event=execution.entry.released v=1 id={s} active_operations={d} pending_delete={} destroy={}",
+                .{ captured.slice(), active_operations, pending_delete, destroy },
+            );
+        }
         if (destroy) {
             self.joinEntry(entry);
             entry.deinit();
+            if (trace_id) |captured| {
+                debug_trace.logf(trace_scope, "event=execution.entry.destroyed v=1 id={s}", .{captured.slice()});
+            }
         }
     }
 
     fn markDelete(self: *Runtime, entry: *Entry) void {
+        const trace_on = debug_trace.isScopeEnabled(trace_scope);
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         entry.pending_delete = true;
+        const trace_id = TraceId.capture(trace_on, entry.execution_id);
+        const active_operations = entry.active_operations;
         self.mutex.unlock(zio);
+        if (trace_id) |captured| {
+            debug_trace.logf(
+                trace_scope,
+                "event=execution.entry.delete_marked v=1 id={s} active_operations={d}",
+                .{ captured.slice(), active_operations },
+            );
+        }
     }
 
     fn clearAuthorityLocked(self: *Runtime, entry: *Entry) void {
@@ -2790,7 +2856,7 @@ const GatedRoute = enum {
 /// Admits the command for `route`, published as a zero-yield run is, whose
 /// worker waits at the closed start gate, in front of its first cancel point,
 /// until the test opens the gate: the order a slow supervisor start gives on
-/// macOS.
+/// macOS. Caller releases the returned entry via `runtime.releaseEntry`.
 fn admitBehindClosedGate(runtime: *Runtime, route: GatedRoute) !*Entry {
     var input = StartCapturedInput{
         .execution_id = gated_execution_id,
@@ -2805,6 +2871,7 @@ fn admitBehindClosedGate(runtime: *Runtime, route: GatedRoute) !*Entry {
     };
     input.authority = testAuthority(input);
     const entry = (try runtime.admitCaptured(input)).entry;
+    errdefer runtime.releaseEntry(entry);
     const zio = io_mod.getIo();
     entry.mutex.lockUncancelable(zio);
     entry.published_running = true;
@@ -2821,6 +2888,7 @@ fn expectStopBeforeStartReportsStopped(route: GatedRoute, mode: Runtime.StopMode
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
     const entry = try admitBehindClosedGate(&runtime, route);
+    defer runtime.releaseEntry(entry);
 
     // A zero settle ceiling requests the stop and returns at once, while the
     // worker still waits at the gate. That unsettled answer is not under test.
@@ -2861,7 +2929,8 @@ fn expectNoStopCancelBeforeStartLeavesLost(route: GatedRoute) !void {
     const alloc = std.testing.allocator;
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
-    _ = try admitBehindClosedGate(&runtime, route);
+    const entry = try admitBehindClosedGate(&runtime, route);
+    defer runtime.releaseEntry(entry);
 
     // Shutdown sets `cancel` with no stop request, then opens the gate and
     // joins the worker.
@@ -3728,7 +3797,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
 
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
     defer trace_file.close(io_mod.getIo());
-    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 64 * 1024);
+    const trace = try io_mod.readFileToEnd(alloc, &trace_file, 1024 * 1024);
     defer alloc.free(trace);
     try std.testing.expect(std.mem.find(u8, trace, "event=quiet_crossing_dropped reason=cancelled execution=managed-cancel-run-quiet quiet_ms=") != null);
     try std.testing.expect(std.mem.find(u8, trace, "event=quiet_crossing_dropped reason=cancelled execution=managed-cancel-wait-quiet quiet_ms=") != null);
@@ -5375,6 +5444,7 @@ test "captured waits, stop settle, and quiet durations ignore wall clock jumps" 
     var runtime = Runtime.init(alloc);
     defer runtime.deinit();
     const entry = try admitBehindClosedGate(&runtime, .shell);
+    defer runtime.releaseEntry(entry);
     defer {
         JumpClock.watched.store(0, .seq_cst);
         JumpClock.virtual_now.store(false, .seq_cst);
@@ -5666,4 +5736,528 @@ test "resolveQuietCrossingLocked defers active crossings until idle and resets o
     try std.testing.expect(!entry.resolveQuietCrossingLocked(false, true, .{}));
     try std.testing.expect(!entry.resolveQuietCrossingLocked(false, false, .{}));
     try std.testing.expectEqual(@as(?i64, null), entry.quiet_deferred_output_ms);
+}
+
+const ev_prefix = "event=execution.entry.";
+const ta = std.testing.allocator;
+const hook_timeout: std.Io.Timeout = .{
+    .duration = .{ .raw = .fromMilliseconds(state_wait_ms), .clock = .awake },
+};
+
+fn pinInput(id: []const u8, cmd: []const u8, yield_ms: u32, cancel: ?*std.atomic.Value(bool)) StartCapturedInput {
+    var input = StartCapturedInput{
+        .execution_id = id,
+        .command = cmd,
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = state_wait_ms,
+        .command_artifact_dir = null,
+        .yield_time_ms = yield_ms,
+        .cancel_flag = cancel,
+    };
+    input.authority = testAuthority(input);
+    return input;
+}
+
+fn commitSnap(rt: *Runtime, prepared: PreparedSnapshot) !void {
+    var snap = prepared;
+    defer snap.deinit(ta);
+    try rt.commitDelivery(snap.snapshot.execution_id, snap.reservation_id);
+}
+
+fn commitTty(rt: *Runtime, prefix: []const u8, index: usize) !void {
+    var buf: [32]u8 = undefined;
+    const id = try std.mem.print(&buf, "{s}{d}", .{ prefix, index });
+    try commitSnap(rt, try rt.registerTty(ta, .{
+        .execution_id = id,
+        .command = "true",
+        .state = .{ .completed = .{ .exit_code = 0 } },
+        .max_output_bytes = 64,
+        .published_running = true,
+    }));
+}
+
+const PinEnv = struct {
+    tmp: std.testing.TmpDir,
+    path: []u8,
+    last: ?[]u8 = null,
+    rt: Runtime,
+
+    fn init() !PinEnv {
+        var tmp = std.testing.tmpDir(.{});
+        errdefer tmp.cleanup();
+        const dir = try io_mod.dirRealpathAlloc(ta, tmp.dir, ".");
+        defer ta.free(dir);
+        const path = try std.Io.Dir.path.join(ta, &.{ dir, "trace.log" });
+        errdefer ta.free(path);
+        debug_trace.resetForTest();
+        try debug_trace.configureForTestWithScopes(ta, path, trace_scope);
+        return .{ .tmp = tmp, .path = path, .rt = Runtime.init(ta) };
+    }
+
+    fn deinit(self: *PinEnv) void {
+        self.rt.deinit();
+        debug_trace.resetForTest();
+        if (self.last) |buf| ta.free(buf);
+        ta.free(self.path);
+        self.tmp.cleanup();
+    }
+
+    fn read(self: *PinEnv) ![]const u8 {
+        var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.path, .{});
+        defer file.close(io_mod.getIo());
+        const buf = try io_mod.readFileToEnd(ta, &file, 1024 * 1024);
+        if (self.last) |old| ta.free(old);
+        self.last = buf;
+        return buf;
+    }
+
+    fn expectSeq(text: []const u8, start: usize, needles: []const []const u8) !void {
+        var pos = start;
+        for (needles) |needle| {
+            const rel = std.mem.find(u8, text[pos..], needle) orelse {
+                std.debug.print("missing: {s}\ntrace:\n{s}\n", .{ needle, text });
+                return error.TestExpectedEqual;
+            };
+            pos += rel + needle.len;
+        }
+    }
+
+    fn parseUint(line: []const u8, key: []const u8) !usize {
+        var i = (std.mem.find(u8, line, key) orelse return error.TestExpectedEqual) + key.len;
+        var value: usize = 0;
+        while (i < line.len and std.ascii.isDigit(line[i])) : (i += 1) {
+            value = value * 10 + (line[i] - '0');
+        }
+        return value;
+    }
+};
+
+const PinHook = struct {
+    var active: ?*PinHook = null;
+
+    env: *PinEnv,
+    id: []const u8,
+    evict_notice_id: u64 = 0,
+    before_len: usize = 0,
+    err: ?anyerror = null,
+    entered: std.Io.Event = .unset,
+    done: std.Io.Event = .unset,
+    fired: std.atomic.Value(bool) = .init(false),
+    aborted: std.atomic.Value(bool) = .init(false),
+
+    fn install(hook: ?*PinHook, use_hold: bool) void {
+        if (!use_hold) yield_test_controls.test_hold = null;
+        active = hook;
+        if (use_hold) yield_test_controls.test_hold = onHold;
+    }
+
+    fn clearAndReturn(err: anyerror) anyerror {
+        install(null, false);
+        return err;
+    }
+
+    fn call(self: *PinHook, thread: std.Thread, input: StartCapturedInput) anyerror!PreparedSnapshot {
+        defer install(null, false);
+        defer thread.join();
+        defer self.abort();
+        return self.env.rt.startCaptured(ta, input);
+    }
+
+    fn onHold() void {
+        onNotify(0);
+    }
+
+    fn onNotify(notice_id: u64) void {
+        const self = active orelse return;
+        if (notice_id != self.evict_notice_id) return;
+        self.fired.store(true, .seq_cst);
+        self.entered.set(io_mod.getIo());
+        // Bounded wait prevents stalling inside a void hook if the helper aborts early.
+        self.done.waitTimeout(io_mod.getIo(), hook_timeout) catch {};
+    }
+
+    fn abort(self: *PinHook) void {
+        self.aborted.store(true, .seq_cst);
+        self.entered.set(io_mod.getIo());
+        self.done.set(io_mod.getIo());
+    }
+
+    fn run(self: *PinHook) void {
+        defer self.done.set(io_mod.getIo());
+        self.err = if (self.work()) |_| null else |err| err;
+    }
+
+    fn work(self: *PinHook) !void {
+        self.entered.waitTimeout(io_mod.getIo(), hook_timeout) catch return;
+        if (self.aborted.load(.seq_cst)) return;
+        if (self.evict_notice_id != 0) {
+            try commitTty(&self.env.rt, "tty-", contract.max_tombstones);
+        } else {
+            var stopped = try self.env.rt.stop_with_ceiling(ta, self.id, true, state_wait_ms);
+            if (std.meta.activeTag(stopped.snapshot.state) != .stopped) {
+                stopped.deinit(ta);
+                return error.TestUnexpectedResult;
+            }
+            try commitSnap(&self.env.rt, stopped);
+        }
+        self.before_len = (try self.env.read()).len;
+    }
+};
+
+fn expectFuzzErr(err: anyerror) !void {
+    switch (err) {
+        error.ExecutionNotFound, error.UnknownReservation, error.ExecutionBusy => {},
+        error.ExecutionIdentityConflict, error.OutOfMemory, error.Cancelled, error.ExecutionCapacityExceeded => {},
+        else => return err,
+    }
+}
+
+fn keepReservation(slot: *?u64, alloc: Allocator, result: anyerror!PreparedSnapshot) !void {
+    var snap = result catch |err| return expectFuzzErr(err);
+    defer snap.deinit(alloc);
+    slot.* = snap.reservation_id;
+}
+
+test "admitCaptured and startCapturedDeferred pin entries and borrow pending id" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows or builtin.single_threaded) return;
+    var env = try PinEnv.init();
+    defer env.deinit();
+
+    // 1. Timed yield stays pinned across concurrent force stop and delivery commit.
+    var y_hook: PinHook = .{ .env = &env, .id = "yield-pin" };
+    PinHook.install(&y_hook, true);
+    const y_thr = std.Thread.spawn(.{}, PinHook.run, .{&y_hook}) catch |e| return PinHook.clearAndReturn(e);
+    var y_res = y_hook.call(y_thr, pinInput("yield-pin", "exec sleep 30", 1, null));
+    defer if (y_res) |*s| s.deinit(ta) else |_| {};
+    const t1 = try env.read();
+    const before = t1[0..y_hook.before_len];
+    try std.testing.expect(y_hook.fired.load(.seq_cst) and y_hook.err == null);
+    try std.testing.expect(std.mem.find(u8, before, "destroy=true") == null);
+    try std.testing.expect(std.mem.find(u8, before, ev_prefix ++ "destroyed v=1 id=yield-pin") == null);
+    try PinEnv.expectSeq(before, 0, &.{
+        ev_prefix ++ "admitted v=1 id=yield-pin created=true active_operations=1 pending_delete=false",
+        ev_prefix ++ "released v=1 id=yield-pin active_operations=0 pending_delete=false destroy=false",
+        ev_prefix ++ "delete_marked v=1 id=yield-pin active_operations=2",
+        ev_prefix ++ "released v=1 id=yield-pin active_operations=1 pending_delete=true destroy=false",
+    });
+    const y_snap = try y_res;
+    try std.testing.expectEqual(.stopped, std.meta.activeTag(y_snap.snapshot.state));
+    try std.testing.expectError(error.UnknownReservation, env.rt.commitReservation(y_snap.reservation_id));
+    try PinEnv.expectSeq(t1, y_hook.before_len, &.{
+        ev_prefix ++ "released v=1 id=yield-pin active_operations=0 pending_delete=true destroy=true",
+        ev_prefix ++ "destroyed v=1 id=yield-pin",
+    });
+
+    // 2. Reusing a tombstoned entry pins it against concurrent tombstone eviction.
+    var tomb_in = pinInput("tomb-0", "printf ok", 0, null);
+    try commitSnap(&env.rt, try env.rt.startCaptured(ta, tomb_in));
+    try commitSnap(&env.rt, try env.rt.wait(ta, "tomb-0", state_wait_ms, null));
+    try std.testing.expect(env.rt.isTombstone("tomb-0"));
+    for (1..contract.max_tombstones) |i| try commitTty(&env.rt, "tty-", i);
+    var e_hook: PinHook = .{ .env = &env, .id = "tomb-0", .evict_notice_id = 91 };
+    tomb_in.end_notice = .{ .id = 91, .notify = PinHook.onNotify };
+    PinHook.install(&e_hook, false);
+    const e_thr = std.Thread.spawn(.{}, PinHook.run, .{&e_hook}) catch |e| return PinHook.clearAndReturn(e);
+    var r_res = e_hook.call(e_thr, tomb_in);
+    defer if (r_res) |*s| s.deinit(ta) else |_| {};
+    const t2 = try env.read();
+    try std.testing.expect(e_hook.fired.load(.seq_cst) and e_hook.err == null);
+    try std.testing.expect(std.mem.find(u8, t2, ev_prefix ++ "destroyed v=1 id=tomb-0") == null);
+    try PinEnv.expectSeq(t2, 0, &.{ev_prefix ++ "admitted v=1 id=tomb-0 created=false active_operations=1"});
+    const reused = try r_res;
+    try std.testing.expectEqualStrings("tomb-0", reused.snapshot.execution_id);
+    try std.testing.expectEqual(.completed, std.meta.activeTag(reused.snapshot.state));
+    try env.rt.commitDelivery(reused.snapshot.execution_id, reused.reservation_id);
+    try std.testing.expect(env.rt.isTombstone("tomb-0"));
+    try std.testing.expectError(error.ExecutionNotFound, env.rt.retainedTerminalSnapshot(ta, "tty-1"));
+
+    // 3. Unpublished-cancel snapshot failure releases the admission hold only after cancelUnpublished.
+    var failing = std.testing.FailingAllocator.init(ta, .{ .fail_index = 0 });
+    const oom_res = env.rt.startCaptured(failing.allocator(), pinInput("unpub-oom", "printf ok", 0, null));
+    try std.testing.expectError(error.OutOfMemory, oom_res);
+    try std.testing.expectError(error.ExecutionNotFound, env.rt.retainedTerminalSnapshot(ta, "unpub-oom"));
+    try PinEnv.expectSeq(try env.read(), 0, &.{
+        ev_prefix ++ "admitted v=1 id=unpub-oom created=true active_operations=1 pending_delete=false",
+        ev_prefix ++ "delete_marked v=1 id=unpub-oom active_operations=2",
+        ev_prefix ++ "released v=1 id=unpub-oom active_operations=1 pending_delete=true destroy=false",
+        ev_prefix ++ "released v=1 id=unpub-oom active_operations=0 pending_delete=true destroy=true",
+        ev_prefix ++ "destroyed v=1 id=unpub-oom",
+    });
+
+    // 4. startCapturedDeferred .pending borrows caller execution_id and releases its hold before return.
+    const def_in = pinInput("def-pin", "exec sleep 30", 1, null);
+    const deferred = try env.rt.startCapturedDeferred(ta, &def_in);
+    var pending = if (deferred == .pending) deferred.pending else return error.TestUnexpectedResult;
+    try std.testing.expectEqual(def_in.execution_id, pending.execution_id);
+    try PinEnv.expectSeq(try env.read(), 0, &.{
+        ev_prefix ++ "admitted v=1 id=def-pin created=true active_operations=1 pending_delete=false",
+        ev_prefix ++ "released v=1 id=def-pin active_operations=0 pending_delete=false destroy=false",
+    });
+    const def_stopped = try env.rt.stop_with_ceiling(ta, "def-pin", true, state_wait_ms);
+    try std.testing.expectEqual(.stopped, std.meta.activeTag(def_stopped.snapshot.state));
+    try commitSnap(&env.rt, def_stopped);
+    try PinEnv.expectSeq(try env.read(), 0, &.{ev_prefix ++ "destroyed v=1 id=def-pin"});
+    try std.testing.expectEqualStrings("def-pin", pending.execution_id);
+    try std.testing.expectError(error.ExecutionNotFound, env.rt.pollPendingRun(ta, &pending, null, null));
+}
+
+test "startCaptured fixed seed random sequence preserves refcount invariants" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows or builtin.single_threaded) return;
+    var env = try PinEnv.init();
+    defer env.deinit();
+    for (0..contract.max_tombstones - 2) |i| try commitTty(&env.rt, "fz-tty-", i);
+    const ids = [_][]const u8{ "fz-0", "fz-1", "fz-2", "fz-3", "fz-4", "fz-5", "fz-6", "fz-7" };
+    var reservations: [ids.len]?u64 = @splat(null);
+    var prng = std.Random.DefaultPrng.init(0x5eed_c0de_1234_5678);
+    const rng = prng.random();
+    for (0..60) |step| {
+        const idx = rng.uintLessThan(usize, ids.len);
+        switch (rng.uintLessThan(u8, 6)) {
+            0 => {
+                var cancel: std.atomic.Value(bool) = .init(rng.boolean());
+                var failing = std.testing.FailingAllocator.init(ta, .{ .fail_index = 0 });
+                const alloc = if (rng.uintLessThan(u8, 6) == 0) failing.allocator() else ta;
+                const input = pinInput(ids[idx], "printf x", rng.uintLessThan(u32, 2), &cancel);
+                try keepReservation(&reservations[idx], alloc, env.rt.startCaptured(alloc, input));
+            },
+            1 => {
+                var hook: PinHook = .{ .env = &env, .id = ids[idx] };
+                PinHook.install(&hook, true);
+                const thr = std.Thread.spawn(.{}, PinHook.run, .{&hook}) catch |e| return PinHook.clearAndReturn(e);
+                const input = pinInput(ids[idx], "exec sleep 30", 1, null);
+                try keepReservation(&reservations[idx], ta, hook.call(thr, input));
+                if (hook.err) |err| try expectFuzzErr(err);
+            },
+            2 => try keepReservation(&reservations[idx], ta, env.rt.stop_with_ceiling(ta, ids[idx], rng.boolean(), 0)),
+            3 => try keepReservation(&reservations[idx], ta, env.rt.waitOrYield(ta, ids[idx], 0, null, null, false)),
+            4 => if (reservations[idx]) |rid| {
+                reservations[idx] = null;
+                const res = switch (rng.uintLessThan(u8, 3)) {
+                    0 => env.rt.commitDelivery(ids[idx], rid),
+                    1 => env.rt.cancelDelivery(ids[idx], rid),
+                    else => env.rt.commitReservation(rid),
+                };
+                res catch |err| try expectFuzzErr(err);
+            },
+            else => try commitTty(&env.rt, "fz-tty-", contract.max_tombstones + step),
+        }
+    }
+    for (ids, &reservations) |id, *slot| {
+        if (slot.*) |rid| env.rt.cancelDelivery(id, rid) catch |err| try expectFuzzErr(err);
+    }
+
+    const State = enum { absent, alive, delete_marked };
+    var states: [ids.len]State = @splat(.absent);
+    var seen_admit = false;
+    var seen_delete = false;
+    var seen_destroy = false;
+    var lines = std.mem.splitScalar(u8, try env.read(), '\n');
+    while (lines.next()) |line| {
+        const start = (std.mem.find(u8, line, " id=fz-") orelse continue) + 4;
+        if (start + 4 > line.len or line[start + 3] < '0' or line[start + 3] > '7') continue;
+        if (start + 4 < line.len and line[start + 4] != ' ') continue;
+        const idx = line[start + 3] - '0';
+        if (std.mem.find(u8, line, ev_prefix ++ "admitted ") != null) {
+            seen_admit = true;
+            const reused = std.mem.find(u8, line, "created=false") != null;
+            // Tombstone eviction is untraced, so an .alive entry may be recreated.
+            try std.testing.expect(try PinEnv.parseUint(line, "active_operations=") >= 1);
+            try std.testing.expect(if (reused) states[idx] != .absent else states[idx] != .delete_marked);
+            if (!reused) states[idx] = .alive;
+        } else if (std.mem.find(u8, line, ev_prefix ++ "delete_marked ") != null) {
+            seen_delete = true;
+            try std.testing.expect(states[idx] != .absent);
+            try std.testing.expect(try PinEnv.parseUint(line, "active_operations=") >= 1);
+            states[idx] = .delete_marked;
+        } else if (std.mem.find(u8, line, ev_prefix ++ "released ") != null) {
+            const ops = try PinEnv.parseUint(line, "active_operations=");
+            const destroyed = std.mem.find(u8, line, "destroy=true") != null;
+            try std.testing.expect(states[idx] != .absent);
+            try std.testing.expectEqual(ops == 0 and states[idx] == .delete_marked, destroyed);
+        } else if (std.mem.find(u8, line, ev_prefix ++ "destroyed ") != null) {
+            seen_destroy = true;
+            try std.testing.expectEqual(.delete_marked, states[idx]);
+            states[idx] = .absent;
+        }
+    }
+    try std.testing.expect(seen_admit and seen_delete and seen_destroy);
+}
+
+test "beginWaitDeferred overlaps waits, rejects busy, wakes on preempt, and cancels without stopping" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    var rt = Runtime.init(ta);
+    defer rt.deinit();
+    try commitSnap(&rt, try rt.startCaptured(ta, pinInput("dw-a", "exec sleep 30", 0, null)));
+    try commitSnap(&rt, try rt.startCaptured(ta, pinInput("dw-b", "exec sleep 30", 0, null)));
+    defer {
+        if (rt.stop(ta, "dw-a", true)) |s| {
+            var mut = s;
+            mut.deinit(ta);
+        } else |_| {}
+        if (rt.stop(ta, "dw-b", true)) |s| {
+            var mut = s;
+            mut.deinit(ta);
+        } else |_| {}
+    }
+
+    try std.testing.expectError(error.InvalidWaitCeiling, rt.beginWaitDeferred("dw-a", contract.max_wait_ceiling_ms + 1, false));
+    try std.testing.expectError(error.ExecutionNotFound, rt.beginWaitDeferred("dw-missing", 100, false));
+
+    const t0 = io_mod.awakeMilliTimestamp();
+    var pa = try rt.beginWaitDeferred("dw-a", 250, false);
+    var pb = try rt.beginWaitDeferred("dw-b", 250, false);
+    try std.testing.expect(pa.waiter_id != 0 and pb.waiter_id != 0 and pa.waiter_id != pb.waiter_id);
+    try std.testing.expectError(error.ExecutionBusy, rt.beginWaitDeferred("dw-a", 100, false));
+
+    var done_a = false;
+    var done_b = false;
+    while (!done_a or !done_b) {
+        const seq = rt.waitAnyChanged(0, 0);
+        if (!done_a) switch (try rt.pollPendingRun(ta, &pa, null, null)) {
+            .still_running => {},
+            .cancelled => return error.TestUnexpectedResult,
+            .ready => |snap| {
+                try std.testing.expectEqual(.running, std.meta.activeTag(snap.snapshot.state));
+                try commitSnap(&rt, snap);
+                done_a = true;
+            },
+        };
+        if (!done_b) switch (try rt.pollPendingRun(ta, &pb, null, null)) {
+            .still_running => {},
+            .cancelled => return error.TestUnexpectedResult,
+            .ready => |snap| {
+                try std.testing.expectEqual(.running, std.meta.activeTag(snap.snapshot.state));
+                try commitSnap(&rt, snap);
+                done_b = true;
+            },
+        };
+        if (!done_a or !done_b) _ = rt.waitAnyChanged(seq, 10);
+    }
+    try std.testing.expect(io_mod.awakeMilliTimestamp() - t0 < 480);
+
+    // Preempt wakes and returns WaitPreempted while clearing active_waiter.
+    var pp = try rt.beginWaitDeferred("dw-a", 5_000, false);
+    const seq_before = rt.waitAnyChanged(0, 0);
+    rt.preemptWait("dw-a");
+    try std.testing.expect(rt.waitAnyChanged(seq_before, 0) != seq_before);
+    try std.testing.expectError(error.WaitPreempted, rt.pollPendingRun(ta, &pp, null, null));
+
+    // cancelPendingWait clears active_waiter without stopping dw-a.
+    const pc = try rt.beginWaitDeferred("dw-a", 5_000, false);
+    rt.cancelPendingWait("dw-a", pc.waiter_id);
+    try std.testing.expectEqual(.running, rt.stateFor("dw-a").?);
+    const pc2 = try rt.beginWaitDeferred("dw-a", 5_000, false);
+    rt.cancelPendingWait("dw-a", pc2.waiter_id);
+
+    // cancel_flag yields .cancelled and clears active_waiter without stopping dw-b.
+    var cancel = std.atomic.Value(bool).init(true);
+    var pf = try rt.beginWaitDeferred("dw-b", 5_000, false);
+    try std.testing.expectEqual(.cancelled, std.meta.activeTag(try rt.pollPendingRun(ta, &pf, &cancel, null)));
+    try std.testing.expectEqual(.running, rt.stateFor("dw-b").?);
+}
+
+const DeferredWaitFuzzCtx = struct {
+    rt: *Runtime,
+    entry: *Entry,
+};
+
+const deferred_wait_pending_buffer_bytes = 256;
+
+fn fuzzDeferredWaitPending(ctx: DeferredWaitFuzzCtx, smith: *std.testing.Smith) !void {
+    var buf: [deferred_wait_pending_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&buf);
+    const ops = buf[0..len];
+    const rt = ctx.rt;
+    const entry = ctx.entry;
+    entry.state = .running;
+    entry.barrier = .{};
+    entry.active_waiter = null;
+    entry.preempted_waiter = null;
+    entry.delivery = .{};
+    var active: ?PendingRun = null;
+    var preempted_active = false;
+    var cancel = std.atomic.Value(bool).init(false);
+    var steer = std.atomic.Value(bool).init(false);
+    for (ops) |b| {
+        switch (b & 7) {
+            0 => {
+                const ceil: u32 = if ((b & 8) != 0) contract.max_wait_ceiling_ms + 1 else if ((b & 16) != 0) 0 else 60_000;
+                const res = rt.beginWaitDeferred(if ((b & 32) != 0) "missing" else "dw-fz", ceil, (b & 64) != 0);
+                if (ceil > contract.max_wait_ceiling_ms) {
+                    try std.testing.expectError(error.InvalidWaitCeiling, res);
+                } else if ((b & 32) != 0) {
+                    try std.testing.expectError(error.ExecutionNotFound, res);
+                } else if (active != null) {
+                    try std.testing.expectError(error.ExecutionBusy, res);
+                } else {
+                    const p = try res;
+                    try std.testing.expect(p.waiter_id != 0);
+                    active = p;
+                    preempted_active = false;
+                }
+            },
+            1 => {
+                if (active != null) {
+                    const res = rt.pollPendingRun(ta, &active.?, &cancel, &steer);
+                    if (preempted_active) {
+                        try std.testing.expectError(error.WaitPreempted, res);
+                        active = null;
+                        preempted_active = false;
+                    } else switch (try res) {
+                        .still_running => {},
+                        .cancelled => active = null,
+                        .ready => |snap| {
+                            var mut = snap;
+                            mut.deinit(ta);
+                            entry.delivery = .{};
+                            active = null;
+                        },
+                    }
+                }
+            },
+            2 => {
+                rt.preemptWait("dw-fz");
+                if (active != null) preempted_active = true;
+            },
+            3 => {
+                if (active) |p| {
+                    rt.cancelPendingWait("dw-fz", p.waiter_id);
+                    active = null;
+                    preempted_active = false;
+                }
+            },
+            4 => cancel.store((b & 8) != 0, .seq_cst),
+            5 => steer.store((b & 8) != 0, .seq_cst),
+            6 => entry.state = if ((b & 8) != 0) .running else .{ .stopped = null },
+            7 => rt.cancelPendingWait("dw-fz", @as(u64, b) +% 999_999),
+            else => unreachable,
+        }
+        try std.testing.expectEqual(if (active) |p| p.waiter_id else null, entry.active_waiter);
+    }
+    if (active) |p| rt.cancelPendingWait("dw-fz", p.waiter_id);
+    try std.testing.expectEqual(@as(?u64, null), entry.active_waiter);
+    try std.testing.expectEqual(@as(?u64, null), entry.preempted_waiter);
+}
+
+test "deferred_wait_pending saved seeds fit buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").deferred_wait_pending, deferred_wait_pending_buffer_bytes);
+}
+
+test "deferred_wait_pending preserves active_waiter and ceiling invariants on fuzzed sequences" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    var rt = Runtime.init(ta);
+    defer rt.deinit();
+    const entry = try Entry.init(&rt, pinInput("dw-fz", "true", 0, null));
+    rt.entries[0] = entry;
+    try std.testing.fuzz(DeferredWaitFuzzCtx{ .rt = &rt, .entry = entry }, fuzzDeferredWaitPending, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            &.{ 0, 1, 2, 1, 3 },
+            &.{ 0, 8, 32, 0, 16, 1 },
+            &.{ 0, 4 | 8, 1, 0, 5 | 8, 1 },
+            &.{ 0, 6, 1, 0, 7, 3 },
+        }) ++ @import("fuzz_corpus").deferred_wait_pending.*),
+    });
 }

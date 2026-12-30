@@ -40,6 +40,7 @@ const served_model = @import("../core/config/served_model.zig");
 const token_pass = @import("../core/gateway/token_pass.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 const vercel_protocol = @import("vercel_protocol.zig");
+const vercel_failure_diagnostics = @import("vercel_failure_diagnostics.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
@@ -497,40 +498,6 @@ test "all TLS ReadError variants unwrap as retryable agent errors without alteri
     }
 }
 
-test "fetchWholeBodyOnOpenJobWithDelivery marks delivery possibly_sent only after open" {
-    var unsent = DeliveryCertainty.init();
-    const refused = fetchWholeBodyOnOpenJobWithDelivery(.{
-        .location = .{ .url = "http://127.0.0.1:1/v1/review" },
-        .method = .POST,
-        .payload = "{}",
-        .redirect_behavior = .unhandled,
-    }, &unsent);
-    try std.testing.expect(std.meta.isError(refused));
-    try std.testing.expectEqual(DeliveryCertainty.State.definitely_unsent, unsent.load());
-
-    const alloc = std.testing.allocator;
-    var server = try raw_answer_testing.AnswerServer.start(alloc, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-    var server_finished = false;
-    errdefer if (!server_finished) server.abandon();
-    const url = try server.url(alloc, "/v1/review");
-    defer alloc.free(url);
-
-    var delivery = DeliveryCertainty.init();
-    var out_buf: [16]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&out_buf);
-    const result = try fetchWholeBodyOnOpenJobWithDelivery(.{
-        .location = .{ .url = url },
-        .method = .POST,
-        .payload = "{}",
-        .response_writer = &out,
-        .redirect_behavior = .unhandled,
-    }, &delivery);
-    try server.finish();
-    server_finished = true;
-    try std.testing.expectEqual(std.http.Status.ok, result.status);
-    try std.testing.expectEqual(DeliveryCertainty.State.possibly_sent, delivery.load());
-}
-
 test "isRetryableGatewayError matches active retryable transport errors" {
     try std.testing.expect(isRetryableGatewayError(error.HttpConnectionClosing));
     try std.testing.expect(isRetryableGatewayError(error.ConnectionResetByPeer));
@@ -538,6 +505,8 @@ test "isRetryableGatewayError matches active retryable transport errors" {
     try std.testing.expect(isRetryableGatewayError(error.ConnectionTimedOut));
     try std.testing.expect(isRetryableGatewayError(error.LocalAddressGone));
     try std.testing.expect(!isRetryableGatewayError(error.AccessDenied));
+    try std.testing.expect(!isRetryableAgentNetworkError(error.TlsCertificateKeyUsageNotAllowed));
+    try std.testing.expect(!isRetryableConnectionSetupError(error.TlsCertificateKeyUsageNotAllowed));
 }
 
 test "native network failure evidence covers setup send read and resume failures" {
@@ -2528,7 +2497,7 @@ fn raceOpens(
         }
         // Proxy 407 requires different credentials; do not keep launching later
         // race attempts while an earlier attempt is still stalled.
-        if (race.last_error) |err| if (err == error.ProxyAuthenticationRequired) {
+        if (race.last_error) |err| if (err == error.ProxyAuthenticationRequired or err == error.TlsCertificateKeyUsageNotAllowed) {
             race.stopAll(uri, options, @errorName(err));
             return err;
         };
@@ -4362,27 +4331,9 @@ const OAuthFetchResult = struct {
 /// followed: `options.redirect_behavior` must be `.unhandled`, and the
 /// caller gets the 3xx status. A plain body shorter than its Content-Length is `error.HttpBodyCutOff`.
 pub fn fetchWholeBodyOnOpenJob(options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
-    return fetchWholeBodyOnOpenJobCore(options, null);
-}
-
-/// Like `fetchWholeBodyOnOpenJob`, claiming `delivery.beginDelivery()` once
-/// the connection opens and before the first request byte is written (returning
-/// `error.Cancelled` if its gate refuses).
-pub fn fetchWholeBodyOnOpenJobWithDelivery(
-    options: std.http.Client.FetchOptions,
-    delivery: *DeliveryCertainty,
-) !std.http.Client.FetchResult {
-    return fetchWholeBodyOnOpenJobCore(options, delivery);
-}
-
-fn fetchWholeBodyOnOpenJobCore(
-    options: std.http.Client.FetchOptions,
-    delivery: ?*DeliveryCertainty,
-) !std.http.Client.FetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
     var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
     defer opened.deinit();
-    if (delivery) |state| if (!state.beginDelivery()) return error.Cancelled;
     return fetchOnRequest(&opened.request, options, true);
 }
 
@@ -6106,10 +6057,12 @@ fn deinitGatewayCompletion(alloc: std.mem.Allocator, completion: *types.ModelCom
     completion.* = .{};
 }
 
-/// The failure detail that a stream's error events name.
+/// The failure detail named by an error or a refused finish.
 const FailureDetail = struct {
     /// Owned, at most `provider_failure_detail_max_bytes`.
     text: ?[]u8 = null,
+    from_refusal_explanation: bool = false,
+    refusal_fallback: types.RefusalFallback = .allow,
     /// The key the request sent. The detail masks it before the trim and the
     /// cut, so a cut that splits it shows none of its bytes (RULES.md S3).
     key: ?[]const u8 = null,
@@ -6771,6 +6724,12 @@ fn parseSseFinishEvent(
     const finish_reason = try parseSseFinishReason(root);
     if (finish_reason == .provider_error) {
         try captureProviderFailureDetail(alloc, provider_failure_detail, root);
+    } else if (finish_reason == .content_filter) {
+        if (vercel_failure_diagnostics.anthropicRefusal(root, &provider_failure_detail.refusal_fallback)) |text| {
+            const prev = provider_failure_detail.text;
+            try replaceProviderFailureDetail(alloc, provider_failure_detail, text);
+            provider_failure_detail.from_refusal_explanation = provider_failure_detail.text != null and (prev == null or provider_failure_detail.text.?.ptr != prev.?.ptr);
+        }
     }
     const usage = parseSseUsage(root);
     return .{
@@ -7777,6 +7736,8 @@ fn consumeSseStreamBounded(
     else
         streamFailureCause(error_event_class, finish_reason_holder, finish_timeout);
     completion.provider_failure_detail = scope.provider_failure_detail.text;
+    completion.has_refusal_explanation = scope.provider_failure_detail.from_refusal_explanation;
+    completion.refusal_fallback = if (finish_reason_holder == .content_filter) scope.provider_failure_detail.refusal_fallback else .allow;
     scope.provider_failure_detail.text = null;
     completion.generation_id = scope.generation_id;
     scope.generation_id = null;
@@ -8421,8 +8382,13 @@ fn fuzzGatewayErrorShowsNoKeyPiece(_: void, smith: *std.testing.Smith) !void {
         "data: {{\"type\":\"error\",\"error\":{{\"code\":\"invalid_api_key\",\"message\":{f}}}}}\n\n",
         "data: {{\"type\":\"error\",\"error\":{f}}}\n\n",
         "data: {{\"type\":\"error\",\"error\":{{\"message\":{f}}}}}\n\n",
+        "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"content-filter\"}},\"providerMetadata\":{{\"anthropic\":{{\"stopDetails\":{{\"explanation\":{f}}}}}}}}}\n\n",
     };
-    const wire = switch (smith.index(shapes.len)) {
+    const cats = [_][]const u8{ "\"cyber\"", "\"reasoning_extraction\"", "\"general_harms\"", "\"future_cat\"", "null", "42" };
+    const choice = smith.index(shapes.len + 1);
+    const wire = if (choice == shapes.len)
+        try arena.print("data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"content-filter\",\"raw\":\"refusal\"}},\"providerMetadata\":{{\"anthropic\":{{\"stopDetails\":{{\"category\":{s},\"explanation\":{f}}}}}}}}}\n\n", .{ cats[smith.index(cats.len)], std.json.fmt(text, .{}) })
+    else switch (choice) {
         inline 0...shapes.len - 1 => |shape| try arena.print(shapes[shape], .{std.json.fmt(text, .{})}),
         else => unreachable,
     };
@@ -8464,6 +8430,10 @@ test "a Gateway error event shows no piece of the held key, wherever the key fal
         fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 25 }, .{ .int = 0 }, .{ .int = 7 } }),
         // Spaces before the key, which the detail trims.
         fuzz_seed.encode(&.{ .{ .bytes = &@as([40]u8, @splat(0xc0)) }, .{ .int = 2 }, .{ .int = 40 }, .{ .int = 40 }, .{ .int = 1 }, .{ .int = 1 } }),
+        // A refusal explanation quotes the key across the display limit.
+        fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 4 }, .{ .int = 3 }, .{ .int = 7 } }),
+        // A categorized refusal explanation quotes the key across the display limit (4 bytes survive before "...").
+        fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 7 }, .{ .int = 4 }, .{ .int = 1 }, .{ .int = 7 } }),
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzGatewayErrorShowsNoKeyPiece, &seeds);
     try std.testing.fuzz({}, fuzzGatewayErrorShowsNoKeyPiece, .{
@@ -9146,6 +9116,46 @@ test "consumeSseStream lets a content filter or a classified code outrank a name
         var completion = try testStreamOutcome(case.payload);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
         try std.testing.expectEqual(case.cause, completion.provider_failure_cause);
+    }
+}
+
+test "consumeSseStream keeps only a refused finish's optional human explanation" {
+    const alloc = std.testing.allocator;
+    const prev_err = "data: {\"type\":\"error\",\"error\":\"earlier error\"}\n\n";
+    const cases = [_]struct { reason: []const u8, metadata: []const u8, previous: []const u8 = "", explanation: ?[]const u8 = null, detail: ?[]const u8 = null, fallback: types.RefusalFallback = .allow }{
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"  Example declined.  \"}}}", .previous = prev_err, .explanation = "Example declined." },
+        .{ .reason = "content-filter", .metadata = "{\"other\":{\"stopDetails\":{\"explanation\":\"not from Anthropic\"}}}" },
+        .{ .reason = "stop", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"general_harms\",\"explanation\":\"not an error\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"  \"}}}", .previous = prev_err, .detail = "provider_error: earlier error" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":42}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":null}}" },
+        .{ .reason = "content-filter", .metadata = "[]" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"cyber\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"bio\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"frontier_llm\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"cryptanalysis\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":null}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\" REASONING_EXTRACTION \"}}}", .fallback = .stop },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"general_harms\"}}}", .fallback = .stop },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"future_cat\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"CYBER\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\" cyber \"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"cyber\\u0000\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"" ++ @as([65]u8, @splat('a')) ++ "\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":42}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"" ++ @as([65_537]u8, @splat('e')) ++ "\"}}}", .previous = prev_err, .detail = "provider_error: earlier error" },
+    };
+    for (cases) |case| {
+        const wire = try alloc.print("{s}data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"{s}\"}},\"providerMetadata\":{s}}}\n\n", .{ case.previous, case.reason, case.metadata });
+        defer alloc.free(wire);
+        var completion = try testStreamOutcome(wire);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqualStrings(case.reason, completion.finish_reason.?.label());
+        try std.testing.expectEqual(case.explanation != null, completion.has_refusal_explanation);
+        try std.testing.expectEqualStrings(case.explanation orelse case.detail orelse "", completion.provider_failure_detail orelse "");
+        try std.testing.expectEqual(case.fallback, completion.refusal_fallback);
+        try std.testing.expect(completion.content == null);
     }
 }
 

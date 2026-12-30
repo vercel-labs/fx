@@ -54,6 +54,24 @@ const signIn = async (req: Request, path: string) => {
     return Response.json({ error: "invalid_grant", error_description: "The refresh token was rejected." }, { status: 400 });
   }
 };
+// The tool-result outputs a request carries, bounded per entry so large chats stay small in `seen`.
+const toolResultsOf = (body: string): string[] | undefined => {
+  if (!body.includes('"tool-result"')) return undefined;
+  try {
+    const prompt = (JSON.parse(body) as { prompt?: Array<{ content?: unknown }> }).prompt;
+    if (!Array.isArray(prompt)) return undefined;
+    const out: string[] = [];
+    for (const msg of prompt) {
+      if (!Array.isArray(msg.content)) continue;
+      for (const part of msg.content as Array<Record<string, unknown>>) {
+        if (part.type !== "tool-result") continue;
+        const text = typeof part.output === "string" ? part.output : JSON.stringify(part.output ?? "");
+        out.push(text.slice(0, 4096));
+      }
+    }
+    return out.length ? out : undefined;
+  } catch { return undefined; }
+};
 const requests: { rest: string; headers: Record<string, string> }[] = [];
 let calls = 0;
 
@@ -65,7 +83,6 @@ Bun.serve({
     if (signedIn) return signedIn;
     if (path.endsWith("/models")) return Response.json({ data: models });
     if (path.endsWith("/credits")) return Response.json({ balance: "100.00", total_used: "0.00" });
-    if (path.endsWith("/evaluation-model")) { seen("review"); return Response.json({ answers: { decision: { type: "choice", choice: "clear", probabilities: { clear: 0.99, caution: 0.01 } } }, rounding: { probabilityDecimals: 2, scoreDecimals: 2 }, usage: { inputTokens: 100, outputTokens: 10 }, warnings: [], providerMetadata: { typesafe: { confidence: { decision: 0.97 } } } }); }
     if (req.method !== "POST") return new Response("not found", { status: 404 });
     const body = await req.text();
     if (body.includes('"permission_decision"')) {
@@ -94,7 +111,8 @@ Bun.serve({
     requests.push({ rest, headers });
     const at = answers.findIndex((a) => (a.chat ?? "main") === chat);
     const answer: Answer = at < 0 ? { say: "NO MORE ANSWERS" } : answers.splice(at, 1)[0]!;
-    seen("request", { n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"] });
+    const toolResults = toolResultsOf(body);
+    seen("request", { n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"], ...(toolResults ? { toolResults } : {}) });
     if (answer.seconds) await clock.hold(answer.seconds);
     if (answer.status) {
       seen("refused", { status: answer.status, chat });

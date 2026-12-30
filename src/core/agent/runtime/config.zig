@@ -55,6 +55,7 @@ pub const Config = struct {
     /// Optional retry budget in milliseconds from a request's first failure.
     /// `fx ask` and its subagents set this; null retries transient failures without a cap.
     recovery_retry_budget_ms: ?u64,
+    omit_reasoning_summary: bool = false,
     /// Call-scoped output flag set when the turn ended because
     /// `recovery_retry_budget_ms` ran out. Only `fx ask`'s parent turn sets this.
     recovery_retry_budget_exhausted: ?*bool = null,
@@ -124,6 +125,7 @@ pub const Config = struct {
     ) model_capabilities.ResolvedProviderOptions {
         var options = resolved;
         options.prompt_caching = self.provider_capabilities.gateway_prompt_caching;
+        options.omit_reasoning_summary = self.omit_reasoning_summary;
         return routing.apply(options, .agent);
     }
 };
@@ -169,4 +171,30 @@ test "a request's provider options keep what its model takes and add the provide
     try std.testing.expect(!options.prompt_caching);
     try std.testing.expectEqualDeep(@as([]const []const u8, &order), options.provider_order);
     try std.testing.expect(options.provider_strict);
+}
+
+test "config defaults and forwards omit reasoning summary" {
+    var cancel = std.atomic.Value(bool).init(false);
+    const default_cfg: Config = .{
+        .system_prompt = "",
+        .gateway_retry_count = 0,
+        .agent_step_limit = 1,
+        .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
+    };
+    try std.testing.expect(!default_cfg.omit_reasoning_summary);
+    const default_opts = default_cfg.requestProviderOptions(.{ .omit_reasoning_summary = true }, .{});
+    try std.testing.expect(!default_opts.omit_reasoning_summary);
+
+    const ask_cfg: Config = .{
+        .system_prompt = "",
+        .gateway_retry_count = 0,
+        .agent_step_limit = 1,
+        .cancel_flag = &cancel,
+        .recovery_retry_budget_ms = null,
+        .omit_reasoning_summary = true,
+    };
+    const order = [_][]const u8{"openai"};
+    const ask_opts = ask_cfg.requestProviderOptions(.{ .omit_reasoning_summary = false }, .on(.gateway, &order, false));
+    try std.testing.expect(ask_opts.omit_reasoning_summary);
 }

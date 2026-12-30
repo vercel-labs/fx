@@ -1,5 +1,6 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 
@@ -101,7 +102,7 @@ pub fn appendHistoryUserTurns(alloc: Allocator, out: *std.ArrayList([]const u8),
 fn forTurnV4(alloc: Allocator, opener: ?Opener, history: []const types.HistoryTurn) ![]u8 {
     var s: struct { turns: std.ArrayList([]const u8) = .empty, out: std.Io.Writer.Allocating, wrote: usize = 0 } = .{ .out = .init(alloc) };
     defer s.turns.deinit(alloc);
-    defer s.out.deinit();
+    defer mem_utils.deinit_writer_allocating(&s.out);
     const st = try appendHistoryUserTurns(alloc, &s.turns, history, null);
     if (opener) |m| if (m.author == .user and m.text.len > 0) try s.turns.append(alloc, m.text);
     for (0..s.turns.items.len) |step| {
