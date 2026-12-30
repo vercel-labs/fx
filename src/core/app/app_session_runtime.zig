@@ -7166,6 +7166,8 @@ pub fn Runtime(comptime App: type) type {
             /// Calls whose saved output later `read_tool_result` rows read, so
             /// those rows name them as the live session did.
             saved_output_sources: tool_presentation.ReplayedSavedOutputSources = .{},
+            in_cancelled_turn: bool = false,
+            wrote_cancelled_call: bool = false,
 
             fn deinit(self: *HistoricalSessionLabels, alloc: Allocator) void {
                 var it = self.map.iterator();
@@ -7758,6 +7760,9 @@ pub fn Runtime(comptime App: type) type {
                         if (promptTime(entry.user, entry.execution.turn_summary)) |at| sink.setCreatedAtMs(at);
                         try appendHistoryUserTurn(sink, entry.user, has_prior_turns.*);
                         has_prior_turns.* = true;
+                        labels.in_cancelled_turn = entry.terminal_reason == .cancelled and entry.cancellation_origin == .turn and !entry.steering_handoff and !entry.yielded;
+                        labels.wrote_cancelled_call = false;
+                        defer labels.in_cancelled_turn = false;
                         try writeExecutionHistoryToSink(app, agent, sink, entry.execution, labels);
                         if (entry.execution.turn_summary) |summary| {
                             sink.setCreatedAtMs(summary.completed_at_ms);
@@ -7770,11 +7775,11 @@ pub fn Runtime(comptime App: type) type {
                             }
                         }
                         try writeModelCallNotices(sink, final_calls, .after);
-                        var wrote_cancelled_call = false;
+                        var wrote_cancelled_call = labels.wrote_cancelled_call;
                         if (entry.cancelled_command) |presentation| {
                             try writeCancelledCommandPresentation(app, agent, sink, entry.tool_call.?, presentation, labels);
                         } else if (try cancelledCallOf(app, agent, entry)) |call| {
-                            wrote_cancelled_call = try writeCancelledCallPresentation(app, agent, sink, call, entry.cancelled_wait, labels);
+                            if (try writeCancelledCallPresentation(app, agent, sink, call, entry.cancelled_wait, labels)) wrote_cancelled_call = true;
                         } else if (try legacyOverwrittenCancelledCommandOf(app, agent, entry)) |call| {
                             try writeCancelledCommandPresentation(app, agent, sink, call, .{}, labels);
                             wrote_cancelled_call = true;
@@ -8259,6 +8264,10 @@ pub fn Runtime(comptime App: type) type {
             call.toolbox_entry = toolbox.savedEntry(call, result);
             if (try writeAnsweredQuestionResult(app, sink, call, result)) return;
             if (try writeCommittedFilePresentation(app, agent, sink, call, result)) return;
+            if (labels.in_cancelled_turn and result.status == .failure and result.command_process_presentation == null and std.mem.eql(u8, result.output, session_runtime.aborted_tool_output)) {
+                if (try writeCancelledPendingCallPresentation(app, agent, sink, model_call, labels)) labels.wrote_cancelled_call = true;
+                return;
+            }
 
             const is_command = try captured_command.isToolCall(
                 app.alloc,
@@ -16006,6 +16015,80 @@ test "replay renders cancelled sibling calls in call order for new and pre-fix m
         try std.testing.expectEqualStrings("sleep 9", details[1].command_display.?);
         try std.testing.expectEqualStrings("read_file", details[2].tool_name);
         try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, details[2].outcome.?);
+    }
+}
+
+test "replay renders aborted execution tool results as cancelled only in cancelled turns" {
+    const alloc = std.testing.allocator;
+    const c1: types.ToolCall = .{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 6\"}" };
+    const c2: types.ToolCall = .{ .id = "c2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo ok\"}" };
+    const c3: types.ToolCall = .{ .id = "c3", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 6\"}" };
+    const aborted = session_runtime.aborted_tool_output;
+    const ok_out = "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":10,\"output_delta\":\"ok\\n\"}";
+    var calls = [_]types.ToolCall{ c1, c2, c3 };
+    var results = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("c1"), .tool_name = @constCast("shell"), .status = .failure, .output = @constCast(aborted), .output_bytes = aborted.len, .stored_output_bytes = aborted.len },
+        .{ .tool_call_id = @constCast("c2"), .tool_name = @constCast("shell"), .status = .success, .output = @constCast(ok_out), .output_bytes = ok_out.len, .stored_output_bytes = ok_out.len, .command_process_presentation = .{ .exit_code = 0 } },
+        .{ .tool_call_id = @constCast("c3"), .tool_name = @constCast("shell"), .status = .failure, .output = @constCast(aborted), .output_bytes = aborted.len, .stored_output_bytes = aborted.len },
+    };
+    var steps = [_]types.ToolExecutionStep{.{ .assistant = @constCast("Running tools."), .tool_calls = &calls, .tool_results = &results }};
+    const cancelled_history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("run three") },
+        .execution = .{ .tool_steps = &steps },
+        .terminal_reason = .cancelled,
+    } }};
+    {
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        var source_runtime: transcript_runtime.TranscriptRuntime = .{};
+        defer source_runtime.deinit(alloc);
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(app.alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){ .app = &app, .projection = &projection, .labels = &labels };
+        try Runtime(TestApp).replayHistoryToSink(&app, (&app).agent(), &sink, &cancelled_history, &labels);
+        try std.testing.expect(labels.wrote_cancelled_call);
+        try std.testing.expect(!labels.in_cancelled_turn);
+        const details = projection.runtime.notebook.tool_details.items;
+        try std.testing.expectEqual(@as(usize, 3), details.len);
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, details[0].outcome.?);
+        try std.testing.expectEqual(types.ToolOutcomeKind.completed, details[1].outcome.?);
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, details[2].outcome.?);
+    }
+    {
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        try replayHistoryForTest(&app, &cancelled_history);
+        try std.testing.expectEqual(@as(usize, 2), app.cancelled_command_detail_count);
+        for (app.raw_transcript_classes.items) |class| {
+            try std.testing.expect(class != .turn_cancellation);
+        }
+    }
+    {
+        var single_calls = [_]types.ToolCall{c1};
+        var single_results = [_]types.PersistedToolResult{results[0]};
+        var single_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &single_calls, .tool_results = &single_results }};
+        const non_cancelled = [_]types.HistoryTurn{
+            .{ .assistant = .{ .user = .{ .text = @constCast("normal") }, .assistant = @constCast("done"), .execution = .{ .tool_steps = &single_steps } } },
+            .{ .interrupted = .{ .user = .{ .text = @constCast("failed") }, .execution = .{ .tool_steps = &single_steps }, .terminal_reason = .failed } },
+        };
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        var source_runtime: transcript_runtime.TranscriptRuntime = .{};
+        defer source_runtime.deinit(alloc);
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(app.alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){ .app = &app, .projection = &projection, .labels = &labels };
+        try Runtime(TestApp).replayHistoryToSink(&app, (&app).agent(), &sink, &non_cancelled, &labels);
+        try std.testing.expect(!labels.wrote_cancelled_call);
+        try std.testing.expect(!labels.in_cancelled_turn);
+        const details = projection.runtime.notebook.tool_details.items;
+        try std.testing.expectEqual(@as(usize, 2), details.len);
+        try std.testing.expectEqual(types.ToolOutcomeKind.failed, details[0].outcome.?);
+        try std.testing.expectEqual(types.ToolOutcomeKind.failed, details[1].outcome.?);
     }
 }
 

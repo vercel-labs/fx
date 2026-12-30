@@ -6,9 +6,10 @@ import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 // On a Mac the clock of the box is a file (mac/clock.ts).
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
-type Answer = { say?: string; tool?: string; input?: object; providerMetadata?: Record<string, unknown>; seconds?: number; chat?: string; status?: number; body?: object; finish?: string; inputTokens?: number; encryptedReasoningBytes?: number };
+type ToolSpec = { tool: string; input: object; id?: string };
+type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; chat?: string; status?: number; body?: object; finish?: string; inputTokens?: number; encryptedReasoningBytes?: number };
 type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
-const { answers, pingSeconds, reviewerQuotes, models: listedModels, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: ModelSpec[]; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
+const { answers, pingSeconds, reviewerQuotes, models: listedModels, recordResults, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: ModelSpec[]; recordResults?: boolean; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const usageOf = (a?: Answer) => a?.inputTokens === undefined ? usage : { inputTokens: { total: a.inputTokens, noCache: a.inputTokens, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
@@ -59,6 +60,21 @@ const signIn = async (req: Request, path: string) => {
     return Response.json({ error: "invalid_grant", error_description: "The refresh token was rejected." }, { status: 400 });
   }
 };
+const summarizeResults = (body: string) => {
+  const toolResults: { callId: string; toolName: string; outputType: string; value: string }[] = [];
+  let imageParts = 0;
+  for (const m of JSON.parse(body).prompt ?? []) {
+    if (!Array.isArray(m?.content)) continue;
+    for (const p of m.content) {
+      if (p?.type === "image" || p?.type === "input_image" || (p?.type === "file" && String(p.mediaType ?? "").startsWith("image/"))) imageParts += 1;
+      if (m.role !== "tool" || p?.type !== "tool-result") continue;
+      const o = p.output, outputType = o && typeof o === "object" && typeof o.type === "string" ? o.type : typeof o;
+      const raw = typeof o === "string" ? o : typeof o?.value === "string" ? o.value : JSON.stringify(o?.value ?? o ?? "");
+      toolResults.push({ callId: String(p.toolCallId ?? ""), toolName: String(p.toolName ?? ""), outputType, value: raw.slice(0, 512) });
+    }
+  }
+  return { toolResults, imageParts };
+};
 // The tool-result outputs a request carries, bounded per entry so large chats stay small in `seen`.
 const toolResultsOf = (body: string): string[] | undefined => {
   if (!body.includes('"tool-result"')) return undefined;
@@ -104,13 +120,14 @@ Bun.serve({
     if (saveRequests) writeFileSync(`/box/run/req-${requests.length}.json`, body);
     const at = answers.findIndex((a) => (a.chat ?? "main") === chat);
     const answer: Answer = at < 0 ? { say: "NO MORE ANSWERS" } : answers.splice(at, 1)[0]!;
-    const toolResults = toolResultsOf(body);
+    const toolResults = recordResults ? undefined : toolResultsOf(body);
+    const resultData = recordResults ? (body.length < (2 << 20) ? summarizeResults(body) : {}) : (toolResults ? { toolResults } : {});
     seen("request", {
       n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"],
       compacted: body.includes("<compacted_conversation>"),
       summary: body.includes("You write compaction notes") || body.includes("Write the compaction notes"),
       opaque: body.includes("reasoningEncryptedContent"),
-      ...(toolResults ? { toolResults } : {}),
+      ...resultData,
     });
     if (answer.seconds) await clock.hold(answer.seconds);
     if (answer.status) {
@@ -118,6 +135,7 @@ Bun.serve({
       return Response.json(answer.body ?? {}, { status: answer.status, headers: { "content-type": "application/json" } });
     }
     if (answer.finish === "content_filter") return sse({ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } });
+    if (answer.calls) return sse(...answer.calls.map((c) => ({ type: "tool-call", toolCallId: c.id ?? `call_${++calls}`, toolName: c.tool, input: c.input })), end("tool-calls"));
     return answer.tool
       ? call(`call_${++calls}`, answer.tool, answer.input!, answer)
       : sse(...reasoningOf(answer, `r_${requests.length}`), { type: "text-delta", id: "a", delta: answer.say }, end("stop", answer));
