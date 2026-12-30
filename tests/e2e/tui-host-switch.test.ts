@@ -7943,6 +7943,22 @@ function cardDigit(pane: string, label: string): string {
   return digit[1]!;
 }
 
+// Wait until `agent`'s prompt is held behind typing (non-empty draft or open
+// picker/key field), then send Ctrl+X to pull the held card onto main without
+// touching the draft.
+async function openHeldCard(session: TmuxSession, agent: string, draft?: string): Promise<void> {
+  const heldPane = await session.waitForPane(
+    (pane) =>
+      pane.includes(`${agent} asks`) ||
+      (pane.includes(`Message from ${agent}`) && (pane.includes("esc close") || pane.includes("↑↓ navigate"))),
+    30_000,
+  );
+  if (draft && heldPane.includes(`${agent} asks`)) {
+    expect(composerContains(heldPane, draft)).toBe(true);
+  }
+  await session.sendKeys("C-x");
+}
+
 describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the person is on", () => {
   test(
     "S1: a refused request shows a card named for the subagent, and its cancel ends only that wait",
@@ -7970,6 +7986,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteral("SWITCH_USER WAIT_S1_DRAFT");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S1_DRAFT"), 10_000);
           childWaits.release();
+          await openHeldCard(session, "reviewer", "WAIT_S1_DRAFT");
           const card = await session.waitForPane(
             (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Open reviewer's screen") && pane.includes("Stop reviewer"),
             30_000,
@@ -8022,6 +8039,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForPane((pane) => composerContains(pane, "/mo") && !listRow(pane, "/model"), 10_000);
 
           childWaits.release();
+          await openHeldCard(session, "reviewer", "/mo");
           const card = await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
           await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
           // The subagent's footer names it: "reviewer ↓", or with a state.
@@ -8047,6 +8065,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           // the card ends that wait and leaves main's draft (S1). Main's own
           // list is still hidden until main's next edit.
           await showAgent(session, "main");
+          await openHeldCard(session, "reviewer", "/mo");
           await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 10_000);
           await session.sendKeys("Escape");
           await session.waitForPane(
@@ -8086,6 +8105,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
 
           // The card opens the subagent's screen, whose draft is empty: no list.
           childWaits.release();
+          await openHeldCard(session, "reviewer", "MAIN_S1C $s1");
           const card = await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
           await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
           const arrived = await session.waitForPane(
@@ -8102,6 +8122,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           // Back on main, the subagent's wait shows its card again, and Esc
           // ends that wait (S1b). Main's draft shows its own list on its own word.
           await showAgent(session, "main");
+          await openHeldCard(session, "reviewer", "MAIN_S1C $s1");
           await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 10_000);
           await session.sendKeys("Escape");
           await session.waitForPane(
@@ -8223,6 +8244,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
             // The card opens the subagent's screen: its list shows its own
             // first row, and the key that takes a row takes that one.
             childWaits.release();
+            await openHeldCard(session, "reviewer");
             const card = await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
             await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
             await session.waitForPane((pane) => !pane.includes("Open reviewer's screen") && pane.includes("WAIT_S1D_CHILD") && !pane.includes("WAIT_S1D_MAIN_DONE"), 15_000);
@@ -8241,6 +8263,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
             // Back on main through the agent list, past the card the wait
             // shows there, main's list shows the row the person moved to.
             await showAgent(session, "main");
+            await openHeldCard(session, "reviewer");
             await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 10_000);
             await session.sendKeys("Escape");
             await session.waitForPane((pane) => !pane.includes("Open reviewer's screen"), 15_000);
@@ -8298,8 +8321,9 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForText("Paste or type a key", 10_000);
           await session.sendLiteral("sk-half");
 
-          // The card switches agents, which Ctrl+X does not while the field is open.
+          // The card stays held behind the key field line; the first Ctrl+X opens it.
           childWaits.release();
+          await openHeldCard(session, "reviewer");
           const card = await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
           await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
           await session.waitForPane(
@@ -8358,8 +8382,9 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForText("Paste or type a key", 10_000);
           await session.sendLiteral("sk-half");
 
-          // The card covers the field, so Ctrl+X reaches the agent list.
+          // The card stays held behind the key field line; the first Ctrl+X opens it over the field.
           childWaits.release();
+          await openHeldCard(session, "reviewer");
           await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
           await session.sendKeys("C-x");
           const list = await session.waitForPane((pane) => pane.includes(LIST_HINT), 10_000);
@@ -8412,6 +8437,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForPane(() => checkStarted, 10_000);
 
           childWaits.release();
+          await openHeldCard(session, "reviewer");
           const card = await session.waitForPane((pane) => pane.includes("Open reviewer's screen"), 30_000);
           await session.sendKeys(cardDigit(card, "Open reviewer's screen"));
           await session.waitForPane(
@@ -8665,6 +8691,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteral("SWITCH_USER WAIT_S2D_DRAFT");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2D_DRAFT"), 10_000);
           childWaits.release();
+          await openHeldCard(session, "payer", "WAIT_S2D_DRAFT");
           const picker = await session.waitForPane(
             (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
             30_000,
@@ -8675,8 +8702,10 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           // The picker the choice asked for closes the list, and its query box
           // starts empty rather than in the list's search.
           await session.waitForPane((pane) => pane.includes(secondModel) && /^┃ \/model *$/m.test(pane) && !pane.includes(LIST_HINT), 15_000);
-          // Esc leaves the picker without a choice: the wait's card comes back.
+          // Esc leaves the picker without a choice: draft returns and holds the card until Ctrl+X.
           await session.sendKeys("Escape");
+          await session.waitForPane((pane) => !pane.includes(secondModel) && pane.includes("payer asks"), 15_000);
+          await session.sendKeys("C-x");
           await session.waitForPane((pane) => !pane.includes(secondModel) && !pane.includes("Switch to another model") && pane.includes("Out of credits. What should fx do?"), 15_000);
           // Esc on the card ends the subagent's wait, and main's draft is back.
           await session.sendKeys("Escape");
@@ -8723,6 +8752,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteral("WAIT_S2Q_DRAFT $s1");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2Q_DRAFT $s1") && pane.includes(S1C_SKILL), 10_000);
           childWaits.release();
+          await openHeldCard(session, "payer", "WAIT_S2Q_DRAFT $s1");
           const picker = await session.waitForPane(
             (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
             30_000,
@@ -8839,6 +8869,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteral("SWITCH_USER WAIT_S2EL_DRAFT");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2EL_DRAFT"), 10_000);
           childWaits.release();
+          await openHeldCard(session, "payer", "WAIT_S2EL_DRAFT");
           const picker = await session.waitForPane(
             (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
             30_000,
@@ -9002,6 +9033,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendKeys("F8");
           await session.waitForPane((pane) => pane.includes("Status") && !composerContains(pane, "WAIT_S2H_DRAFT"), 10_000);
           childWaits.release();
+          await openHeldCard(session, "payer");
           const picker = await session.waitForPane(
             (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
             30_000,
@@ -9107,6 +9139,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteral("WAIT_S2J_DRAFT $");
           await session.waitForPane((pane) => pane.includes("s2j-skill") && composerContains(pane, "WAIT_S2J_DRAFT $"), 10_000);
           childWaits.release();
+          await openHeldCard(session, "payer", "WAIT_S2J_DRAFT $");
           const picker = await session.waitForPane(
             (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
             30_000,
@@ -9167,6 +9200,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteral("mini");
           await session.waitForPane((pane) => composerContains(pane, "mini"), 10_000);
           childWaits.release();
+          await openHeldCard(session, "payer", "mini");
           const picker = await session.waitForPane(
             (pane) => pane.includes("Out of credits. What should fx do?") && pane.includes("Switch to another model"),
             30_000,
@@ -9374,18 +9408,20 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           // close the key field. Pasted, it is text.
           await session.sendHexBytes(pasteHex("\x1b[200~ab\x03"));
           childWaits.release();
-          // The paste goes on while the card comes up: each byte is paste
-          // text, so a slow machine never ends the paste on a stall.
+          // Under the typing gate, the card stays held while the paste is active.
           const cardShows = (pane: string) =>
             pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser");
-          let card: string | null = null;
-          while (card === null) {
-            card = await session.waitForPane(cardShows, 300).catch(() => null);
-            if (card === null) await session.sendHexBytes(pasteHex("x"));
+          let heldPane: string | null = null;
+          while (heldPane === null) {
+            heldPane = await session.waitForPane((pane) => pane.includes("refuser asks"), 300).catch(() => null);
+            if (heldPane === null) await session.sendHexBytes(pasteHex("x"));
           }
-          // Typed, this digit and Enter would stop the subagent. They are the
-          // rest of the paste.
-          await session.sendHexBytes(pasteHex(`${cardDigit(card, "Stop refuser")}\r\x1b[201~`));
+          expect(cardShows(heldPane)).toBe(false);
+          // Finish the paste with the Stop-refuser digit (5) and Enter; neither answers the held card.
+          await session.sendHexBytes(pasteHex("5\r\x1b[201~"));
+          await openHeldCard(session, "refuser");
+          const card = await session.waitForPane(cardShows, 15_000);
+          expect(cardDigit(card, "Stop refuser")).toBe("5");
           // The card still takes its own keys after the paste, so the paste
           // answered nothing.
           await session.sendKeys(cardDigit(card, "Change model"));
@@ -9441,6 +9477,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await until("the stalled paste's late drop to end", () =>
             traceHas(switchTrace, "sign-in paste late input dropped bytes=0 reason=stalled"), 10_000);
           childWaits.release();
+          await openHeldCard(session, "refuser");
           const card = await session.waitForPane(
             (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser"),
             30_000,
@@ -9493,6 +9530,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteral("S2MSECRET");
           await session.waitForPane((pane) => !pane.includes("Paste or type a key"), 10_000);
           childWaits.release();
+          await openHeldCard(session, "refuser");
           const card = await session.waitForPane(
             (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser") && pane.includes("Change model"),
             30_000,
@@ -9556,6 +9594,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteral("WAIT_S2B_DRAFT");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2B_DRAFT"), 10_000);
           childWaits.release();
+          await openHeldCard(session, "refuser", "WAIT_S2B_DRAFT");
           // A refused wait shows the card, and its "Change model" opens the
           // picker for that subagent.
           const card = await session.waitForPane(
@@ -9882,6 +9921,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteral("WAIT_S2C_DRAFT");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S2C_DRAFT"), 10_000);
           childWaits.release();
+          await openHeldCard(session, "reviewer", "WAIT_S2C_DRAFT");
           const first = await session.waitForPane(
             (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Open reviewer's screen") && pane.includes("Change model"),
             30_000,
@@ -9962,6 +10002,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
             await session.sendLiteral("WAIT_S3_DRAFT");
             await session.waitForPane((pane) => composerContains(pane, "WAIT_S3_DRAFT"), 10_000);
             childWaits.release();
+            await openHeldCard(session, "signer", "WAIT_S3_DRAFT");
             const card = await session.waitForPane(
               (pane) => pane.includes("Sign-in expired. What should fx do?") && pane.includes("Sign in") && pane.includes("Open signer's screen"),
               30_000,
@@ -10173,6 +10214,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteralText("SWITCH_USER WAIT_S5D_DRAFT");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S5D_DRAFT"), 15_000);
           childWaits.release();
+          await openHeldCard(session, "keeper", "WAIT_S5D_DRAFT");
           await session.waitForPane((pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop keeper"), 30_000);
           const mark = traceText().length;
           // Raw control bytes, escape-decoded edits, a text paste, and the
@@ -10224,6 +10266,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteralText("/");
           await session.waitForPane((pane) => pane.includes("/help"), 15_000);
           childWaits.release();
+          await openHeldCard(session, "mover", "/");
           const card = await session.waitForPane((pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop mover"), 30_000);
           // Keys are handled in order, so once Stop closes the card, these were handled too.
           for (const key of ["C-k", "C-k", "C-j", "C-k"]) await session.sendKeys(key);
@@ -10270,6 +10313,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteralText("SWITCH_USER WAIT_S5B_DRAFT");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S5B_DRAFT") && pane.includes("[Image 1]"), 15_000);
           childWaits.release();
+          await openHeldCard(session, "stopper", "WAIT_S5B_DRAFT");
           const card = await session.waitForPane(
             (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop stopper"),
             30_000,
@@ -10278,6 +10322,8 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendKeys(cardDigit(card, "Change model"));
           await session.waitForPane((pane) => /^┃ \/model *$/m.test(pane), 15_000);
           await session.sendKeys("Escape");
+          await session.waitForPane((pane) => !/^┃ \/model *$/m.test(pane) && pane.includes("stopper asks"), 15_000);
+          await session.sendKeys("C-x");
           const back = await session.waitForPane((pane) => pane.includes("Stop stopper"), 15_000);
           // Stop closes the subagent; main's draft keeps its image.
           await session.sendKeys(cardDigit(back, "Stop stopper"));
@@ -10775,6 +10821,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.sendLiteral("SWITCH_USER WAIT_S9_DRAFT");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_S9_DRAFT"), 10_000);
           childWaits.release();
+          await openHeldCard(session, "reviewer", "WAIT_S9_DRAFT");
           const card = await session.waitForPane((pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop reviewer"), 30_000);
           await session.sendKeys(cardDigit(card, "Retry"));
           // The Enter beside that digit, as a person may press: no main request.
@@ -10838,6 +10885,7 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForPane((pane) => composerContains(pane, "keep draft"), 10_000);
 
           childWaits.release();
+          await openHeldCard(session, "refuser", "keep draft");
           const card = await session.waitForPane(
             (pane) => pane.includes("The provider rejected this request. What should fx do?") && pane.includes("Stop refuser") && pane.includes("Change model"),
             30_000,
@@ -10849,6 +10897,11 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
 
           // The failed prompt closes the borrowed picker and returns the card; the draft waits behind the card.
           mainFails.release();
+          await session.waitForPane(
+            (pane) => !pane.includes("/model mini") && pane.includes("Request failed") && pane.includes("refuser asks"),
+            20_000,
+          );
+          await session.sendKeys("C-x");
           const returnedCard = await session.waitForPane(
             (pane) => !pane.includes("/model mini") && pane.includes("Change model") && pane.includes("Request failed"),
             20_000,
@@ -10930,6 +10983,11 @@ describe.skipIf(!tmuxAvailable())("a subagent's wait shows in the view the perso
           await session.waitForPane((pane) => pane.includes("/model mini"), 10_000);
 
           emptyMainFails.release();
+          await session.waitForPane(
+            (pane) => !pane.includes("/model mini") && pane.includes("Request failed") && pane.includes("refuser asks"),
+            20_000,
+          );
+          await session.sendKeys("C-x");
           const returnedCard = await session.waitForPane(
             (pane) => !pane.includes("/model mini") && pane.includes("Stop refuser") && pane.includes("Request failed"),
             20_000,
@@ -12234,6 +12292,7 @@ describe.skipIf(!tmuxAvailable())("the wait card drawn by the question panel", (
           await session.sendLiteral("WAIT_CARD_ESC_DRAFT");
           await session.waitForPane((pane) => composerContains(pane, "WAIT_CARD_ESC_DRAFT"), 15_000);
           childGate.release();
+          await openHeldCard(session, WAIT_CARD_SUBAGENT, "WAIT_CARD_ESC_DRAFT");
           const title = "The provider rejected this request. What should fx do?";
           await session.waitForPane(
             (pane) => pane.includes(title) && pane.includes(`Open ${WAIT_CARD_SUBAGENT}'s screen`),
@@ -12282,8 +12341,15 @@ describe.skipIf(!tmuxAvailable())("the wait card drawn by the question panel", (
           );
           assertCardBlock(settled, expected, "Esc card");
           const closedAt = lastFrameWithText(frames, title).index;
-          assertNoCardLeft(frames, closedAt, cardTokens(WAIT_CARD_SUBAGENT, title), "Esc card");
+          const askerToken = `${WAIT_CARD_SUBAGENT}${WAIT_CARD_ASKER_SUFFIX}`;
+          assertNoCardLeft(frames, closedAt, cardTokens(WAIT_CARD_SUBAGENT, title).filter((t) => t !== askerToken), "Esc card");
           const afterFrames = frames.filter((frame) => frame.index > closedAt);
+          // While the child's cancel drains, the held-draft footer may briefly show `<name> asks · main · ctrl+x`,
+          // never a card hint row, and it must be gone by the end.
+          for (const frame of afterFrames) {
+            expect(frame.grid.some((row) => row.includes(askerToken) && !row.includes("ctrl+x"))).toBe(false);
+          }
+          expect(afterFrames.at(-1)!.grid.join("\n")).not.toContain(askerToken);
           expect(afterFrames.some((frame) => frame.grid.join("\n").includes(`${WAIT_CARD_SUBAGENT} was cancelled`))).toBe(true);
           expect(afterFrames.some((frame) => frame.grid.join("\n").includes("WAIT_CARD_ESC_DRAFT"))).toBe(true);
           expect(afterFrames.at(-1)!.grid.join("\n")).toContain("WAIT_CARD_ESC_MAIN_DONE");

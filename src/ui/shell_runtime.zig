@@ -1,5 +1,4 @@
 const std = @import("std");
-const activity_runtime = @import("../core/output/activity_runtime.zig");
 const builtin = @import("builtin");
 const clipboard_protocol = @import("terminal/clipboard_protocol.zig");
 const image_protocol = @import("terminal/image_protocol.zig");
@@ -82,7 +81,7 @@ pub fn queuedInputBytes(fd: std.posix.fd_t) error{QueueUnreadable}!usize {
 /// not read converts nothing, and a trace line says so.
 fn typeaheadFromQueue(found: cooked_typeahead.FoundMode, queued: error{QueueUnreadable}!usize) cooked_typeahead.Typeahead {
     const count = queued catch |err| {
-        debug_trace.logf("input", "event=typeahead_unconverted reason=queue_unreadable err={s}", .{@errorName(err)});
+        debug_trace.logf("input", "event=typeahead_unconverted reason=queue_unreadable err={t}", .{err});
         return .{};
     };
     if (count > 0) debug_trace.logf("input", "event=typeahead_paste bytes={d}", .{count});
@@ -262,7 +261,7 @@ pub const TerminalState = struct {
     fn holdTypeahead(self: *TerminalState) void {
         while (self.typeahead.holding()) {
             const n = self.readTty(self.typeahead.holdSpace()) catch |err| {
-                debug_trace.logf("input", "event=typeahead_dropped reason=read_failed err={s} bytes={d}", .{ @errorName(err), self.typeahead.left });
+                debug_trace.logf("input", "event=typeahead_dropped reason=read_failed err={t} bytes={d}", .{ err, self.typeahead.left });
                 self.typeahead = .{};
                 return;
             };
@@ -296,7 +295,7 @@ pub const TerminalState = struct {
             // A terminal that takes no mode back has hung up or gone; the
             // close or the next read finds that.
             io_mod.tcsetattr(self.stdin_fd, .NOW, self.original_termios) catch |err| {
-                debug_trace.logf("terminal", "terminal mode not put back after the probe err={s}", .{@errorName(err)});
+                debug_trace.logf("terminal", "terminal mode not put back after the probe err={t}", .{err});
             };
         }
         self.raw_enabled = false;
@@ -307,7 +306,7 @@ pub const TerminalState = struct {
 
         if (self.resize_wake_pipe[0] < 0) {
             self.resize_wake_pipe = std.Io.Threaded.pipe2(.{ .NONBLOCK = true, .CLOEXEC = true }) catch |err| blk: {
-                debug_trace.logf("resize", "resize_wake_pipe_failed err={s} fallback=poll_timeout", .{@errorName(err)});
+                debug_trace.logf("resize", "resize_wake_pipe_failed err={t} fallback=poll_timeout", .{err});
                 break :blk .{ -1, -1 };
             };
         }
@@ -781,12 +780,6 @@ pub fn detectHistoryResetUsesRis(_: Allocator) bool {
         io_mod.getenv("TERM_PROGRAM"),
         io_mod.getenv("TMUX"),
     );
-}
-
-pub fn activityProjection(
-    shell: anytype,
-) activity_runtime.ActivityProjection {
-    return shell.activityProjection();
 }
 
 pub fn activeToolActivityCount(shell: anytype) usize {

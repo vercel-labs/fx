@@ -2270,7 +2270,7 @@ const MacosAppearanceWatcher = if (builtin.target.os.tag == .macos and !builtin.
             return;
         }
         var lib = std.DynLib.open(cf_path) catch |err| {
-            debug_trace.logf("theme", "theme_appearance_watcher_unavailable step=open err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "theme_appearance_watcher_unavailable step=open err={t}", .{err});
             self.state = .disabled;
             return;
         };
