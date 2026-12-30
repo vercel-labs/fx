@@ -4,12 +4,12 @@
 //   ├── a previously approved server's entry no longer matches its saved pin
 //   │   └── startup warns without starting the server or rewriting the pin  MCP-1
 //   └── servers are not yet approved
-//       └── /trust shows a names-only summary and saves name@16hex pins     MCP-2
+//       └── /trust shows a names-only summary and saves name\t16hex pins    MCP-2
 import type { Story } from "../run";
 
 const TRUST_LINE = "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.";
 const CHANGED_LINE = 'The MCP server "docs" has changed since you approved it.';
-const STALE_PIN = "docs@0000000000000003";
+const STALE_PIN = "docs\t0000000000000003";
 const SUMMARY_LINE = "Trusted this folder. Approved its MCP servers: s1, s2, s3 and 2 more";
 
 export default [
@@ -91,8 +91,8 @@ export default [
       const expectedNames = ["s1", "s2", "s3", "s4", "s5"];
       const allPinned =
         saved.length === 5 &&
-        expectedNames.every((name, idx) => new RegExp(`^${name}@[0-9a-f]{16}$`).test(saved[idx] ?? ""));
-      const hashes = new Set(saved.map((s) => s.slice(s.lastIndexOf("@") + 1)));
+        expectedNames.every((name, idx) => new RegExp(`^${name}\t[0-9a-f]{16}$`).test(saved[idx] ?? ""));
+      const hashes = new Set(saved.map((s) => s.slice(s.lastIndexOf("\t") + 1)));
       const trace = await fx.box.read("/box/run/trace");
       const drawn = await fx.screens();
       const hidden = ["tok_test_SIM", "--token", "/usr/bin/true", "s4", "s5"];

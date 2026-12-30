@@ -1,13 +1,13 @@
 // The fake outside world, inside the box: the model, and the sign-in service.
 // It answers from /box/run/answers.json and writes each thing it sees to
 // /box/run/seen, one JSON object on each line.
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 
 // On a Mac the clock of the box is a file (mac/clock.ts).
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
 type ToolSpec = { tool: string; input: object; id?: string };
-type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; chat?: string; status?: number; body?: object; finish?: string; inputTokens?: number; encryptedReasoningBytes?: number };
+type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; after?: string; chat?: string; status?: number; body?: object; finish?: string; inputTokens?: number; encryptedReasoningBytes?: number };
 type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
 const { answers, pingSeconds, reviewerQuotes, models: listedModels, recordResults, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: ModelSpec[]; recordResults?: boolean; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
@@ -82,23 +82,31 @@ const summarizeResults = (body: string) => {
   }
   return { toolResults, imageParts };
 };
-// The tool-result outputs a request carries, bounded per entry so large chats stay small in `seen`.
-const toolResultsOf = (body: string): string[] | undefined => {
-  if (!body.includes('"tool-result"')) return undefined;
+// The tool-result outputs and user-message texts a request carries, bounded per entry so large chats stay small in `seen`.
+const promptPartsOf = (body: string): { toolResults?: string[]; userTexts?: string[] } => {
+  if (!body.includes('"tool-result"') && !body.includes('"user"')) return {};
   try {
-    const prompt = (JSON.parse(body) as { prompt?: Array<{ content?: unknown }> }).prompt;
-    if (!Array.isArray(prompt)) return undefined;
-    const out: string[] = [];
+    const prompt = (JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> }).prompt;
+    if (!Array.isArray(prompt)) return {};
+    const toolResults: string[] = [];
+    const userTexts: string[] = [];
     for (const msg of prompt) {
+      if (msg.role === "user" && typeof msg.content === "string") {
+        userTexts.push(msg.content.slice(0, 4096));
+        continue;
+      }
       if (!Array.isArray(msg.content)) continue;
       for (const part of msg.content as Array<Record<string, unknown>>) {
-        if (part.type !== "tool-result") continue;
-        const text = typeof part.output === "string" ? part.output : JSON.stringify(part.output ?? "");
-        out.push(text.slice(0, 4096));
+        if (part.type === "tool-result") {
+          const text = typeof part.output === "string" ? part.output : JSON.stringify(part.output ?? "");
+          toolResults.push(text.slice(0, 4096));
+        } else if (msg.role === "user" && part.type === "text" && typeof part.text === "string") {
+          userTexts.push(part.text.slice(0, 4096));
+        }
       }
     }
-    return out.length ? out : undefined;
-  } catch { return undefined; }
+    return { ...(toolResults.length ? { toolResults } : {}), ...(userTexts.length ? { userTexts } : {}) };
+  } catch { return {}; }
 };
 const requests: { rest: string; headers: Record<string, string> }[] = [];
 let calls = 0;
@@ -127,8 +135,7 @@ Bun.serve({
     if (saveRequests) writeFileSync(`/box/run/req-${requests.length}.json`, body);
     const at = answers.findIndex((a) => (a.chat ?? "main") === chat);
     const answer: Answer = at < 0 ? { say: "NO MORE ANSWERS" } : answers.splice(at, 1)[0]!;
-    const toolResults = recordResults ? undefined : toolResultsOf(body);
-    const resultData = recordResults ? (body.length < (2 << 20) ? summarizeResults(body) : {}) : (toolResults ? { toolResults } : {});
+    const resultData = recordResults ? (body.length < (2 << 20) ? summarizeResults(body) : {}) : promptPartsOf(body);
     seen("request", {
       n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"],
       compacted: body.includes("<compacted_conversation>"),
@@ -136,6 +143,7 @@ Bun.serve({
       opaque: body.includes("reasoningEncryptedContent"),
       ...resultData,
     });
+    if (answer.after) while (!existsSync(answer.after)) await Bun.sleep(20);
     if (answer.seconds) await clock.hold(answer.seconds);
     if (answer.status) {
       seen("refused", { status: answer.status, chat });

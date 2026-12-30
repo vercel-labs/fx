@@ -307,11 +307,13 @@ pub const DispatchContext = struct {
     /// (`WorkerRuntime.tool_yield_requested`). The shell tool then stops
     /// waiting and returns its command running; it never stops the command.
     tool_yield_flag: ?*const std.atomic.Value(bool) = null,
+    mail_yield_since_ms: ?*const managed_execution.AtomicI64 = null,
     /// Set when a later ready call in the same assistant batch is still slated
     /// to execute, so a short captured `run` yield keeps its requested duration.
     has_trailing_ready_call: bool = false,
     defer_wait: bool = false,
     steer_yield_immediate: bool = false,
+    max_wait_ms: ?u32 = null,
     expected_read_identity: ?*const file_mutation_contract.FileIdentity = null,
     output_chunk_lifecycle_id: ?core_types.ToolLifecycleId = null,
     output_chunk_ctx: ?*anyopaque = null,
@@ -526,6 +528,7 @@ const RuntimeProviderKind = enum {
 };
 
 const CapturedCommandFn = *const fn (ToolInput) bool;
+pub const max_wait_ceiling_ms = managed_execution.max_wait_ceiling_ms;
 /// Names the action a model call without one means, or null when it is not
 /// exactly one. See `Tool.infer_action_fn`.
 pub const PendingCall = struct {
