@@ -401,13 +401,14 @@ export function composerTopRow(rows: readonly string[]): number {
 }
 
 function normalizeStableLine(line: string): string {
-  return line.trim().replace(/^[●•○⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+/, "• ");
+  return line.trim().replace(/^[●•○⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+/, "• ").replace(/^└(\s+Running\b)/, "├$1");
 }
 
 function isTransientTranscriptLine(trimmed: string, raw: string): boolean {
   if (trimmed === "" || trimmed === "┃") return true;
   if (trimmed.startsWith("┋")) return true;
   if (/^[• ]\s*(?:Running|Working|Thinking|Generating|Writing|Compacting|Waiting|Stopping|Retrying)\b/.test(raw)) return true;
+  if (/^[├└●•○]\s+Writing\b/.test(trimmed)) return true;
   if (/^[•●○⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]$/.test(trimmed)) return true;
   if (/^\d+[smh]\s*(?:\(|$)/.test(trimmed)) return true;
   if (/^(?:esc again|esc esc|ctrl\+|shift\+|enter to|tab to|↑|↓|queued|editing)/i.test(trimmed)) return true;

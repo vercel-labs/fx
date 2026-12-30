@@ -15907,7 +15907,7 @@ const EarlyCalls = struct {
 
     noinline fn noteCarriedSlow(arena: Allocator, text: []const u8) ![]const u8 {
         const old = "ran none of that reply's tool calls.";
-        const i = comptime std.mem.indexOf(u8, imitated_message_note, old).?;
+        const i = comptime std.mem.find(u8, imitated_message_note, old).?;
         return std.mem.concat(arena, u8, if (std.mem.eql(u8, text, imitated_message_note)) &.{ imitated_message_note[0..i], "did not run its remaining tool calls; earlier started calls were kept above.", imitated_message_note[i + old.len ..] } else &.{ text, " Earlier started tool calls from that reply were kept above." });
     }
 };

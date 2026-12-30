@@ -565,7 +565,7 @@ test.skipIf(!tmuxAvailable())(
   async () => {
     const { root, gateway, session } = await runStory(FAILING_BUILD, {
       prompt: "the desktop build is broken, can you fix it?",
-      showBatch: { step: 0, visible: "● Writing 3 commands" },
+      showBatch: { step: 0, visible: "└ Writing a command: sh build.sh" },
       finalText: "Fixed the build.",
     });
     // The turn's recap shows just after its last words.
