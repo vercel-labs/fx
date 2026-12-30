@@ -3,6 +3,7 @@ const fmt_rt = @import("../../shared/fmt_rt.zig");
 const text_utils = @import("../../shared/text_utils.zig");
 const builtin = @import("builtin");
 const build_options = @import("build_options");
+const experiment_build = @import("../../config/experiment_build.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permissions = @import("../../permissions/permissions.zig");
@@ -1477,7 +1478,7 @@ fn dynamicToolReviewSchema(
     return null;
 }
 
-pub fn requestToolPermissionTraced(
+pub noinline fn requestToolPermissionTraced(
     hooks: *const AgentRuntimeDeps,
     arena: Allocator,
     call: ToolCall,
@@ -1502,7 +1503,7 @@ pub fn requestToolPermissionTraced(
         return permissionErrorOutcome(arena, call, mode, err, target_class, ctx);
     };
     if (hooks.observer) |observer| observer.emit(.{ .permission_end = .{ .call = call, .decision = outcome.decision } });
-    if (revalidation == null) if (outcome.warning) |warning| {
+    if (revalidation == null and !(experiment_build.early_start_built and review_turn.no_prompt_or_review)) if (outcome.warning) |warning| {
         hooks.pushWarningNotice(warning) catch |err| debug_trace.eventf(
             "permission",
             "warning_notice_failed",

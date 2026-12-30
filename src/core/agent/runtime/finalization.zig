@@ -14,6 +14,7 @@ const worker_runtime = @import("../worker_runtime.zig");
 const agent_frame = @import("../../shared/agent_frame.zig");
 const recovery_prompt = @import("../../shared/recovery_prompt.zig");
 const continuation = @import("../../continuation/continuation.zig");
+const experiment_build = @import("../../config/experiment_build.zig");
 
 const track_recorded_searches = !build_options.libfx;
 
@@ -88,6 +89,7 @@ pub const TurnFinalizationGuard = struct {
     /// True once any step of this turn succeeded after an automatic retry.
     recovered_from_retry: bool = false,
     refusal_fallback: types.OpusFallback = .{},
+    early: if (experiment_build.early_start_built) ?struct { ctx: *anyopaque, carry: *const fn (*anyopaque) anyerror!?[]const ChatMessage } else void = if (experiment_build.early_start_built) null else {},
     /// Every message the turn answers is a monitor's event: the prompt that
     /// opened it (`noteOpeningPrompt`) and each message that joined it
     /// (`noteJoined`). One message from the person or another agent makes
@@ -469,6 +471,10 @@ pub const TurnFinalizationGuard = struct {
         if (self.state != .open) return;
         self.cleanup_agent_terminal_leases();
         self.state = .yielded;
+    }
+
+    pub noinline fn carryEarly(self: *TurnFinalizationGuard) !?[]const ChatMessage {
+        return if (comptime experiment_build.early_start_built) if (self.early) |e| try e.carry(e.ctx) else null else null;
     }
 
     pub fn finish(

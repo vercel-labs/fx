@@ -6,3 +6,4 @@ const options = @import("build_options");
 pub const included = builtin.is_test or options.libfx or options.include_experiments;
 
 pub const native = !options.libfx and included;
+pub const early_start_built = native and !@import("../hosts/target.zig").is_wasm;

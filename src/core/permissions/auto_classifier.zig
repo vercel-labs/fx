@@ -464,6 +464,9 @@ pub const ReviewTurnContext = struct {
     /// Host-owned current-turn I/O gate. False short-circuits only if
     /// deterministic admission reaches remote model review.
     review_attempt_available: bool = true,
+    /// When true, silent probe only: never prompt, run PermissionRequest hooks,
+    /// call the remote auto reviewer, run git-safety probes, or record unavailable telemetry.
+    no_prompt_or_review: bool = false,
     /// The PreToolUse hook's answer for this call; `none` when no hook answered.
     hook_permission: HookPermission = .none,
     /// The user's PermissionRequest hooks for this call, or null when none can run.

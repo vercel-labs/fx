@@ -7585,6 +7585,11 @@ fn consumeSseStreamBounded(
             }
             try scope.tool_accumulators.append(alloc, acc);
             acc_owned = false;
+            if (comptime experiment_build.early_start_built) if (on_provider_tool_result) |callback| {
+                const done = &scope.tool_accumulators.items[scope.tool_accumulators.items.len - 1];
+                const trimmed = std.mem.trimStart(u8, done.arguments.items, " \t\r\n");
+                if (done.provenance == .fx_local and done.final_identity == .valid and done.argument_integrity == .valid and !duplicate_final_id and provider_result_identity_failure == null and final_name_compatible and done.name.items.len > 0 and trimmed.len > 0 and trimmed[0] == '{' and (if (scope.call_ids) |*ids| !ids.reply.sent_again.contains(done.id.items) else true) and try replyAdmittedSoFar(alloc, scope.tool_accumulators.items)) callback(callback_ctx, done.borrowedCall());
+            };
             if (stream_index) |index| {
                 scope.streamed_tool_inputs.items[index].state = .finalized;
                 scope.streamed_tool_inputs.items[index].repetition.deinit(alloc);

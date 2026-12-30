@@ -1823,6 +1823,7 @@ fn automaticReviewOutcome(
     reviewable_file: ?ReviewableFileMutation,
     git_config_warning: ?[]const u8,
 ) !command_admission.PermissionOutcome {
+    if (comptime experiment_build.early_start_built) if (input.permission_review_turn) |rt| if (rt.no_prompt_or_review) return .{ .decision = .permission_required };
     if (!input.auto_classifier.enabled()) {
         return reviewerUnavailableOutcome(input, arena, call, .reviewer_unconfigured);
     }
@@ -2027,6 +2028,7 @@ fn resolveOrdinaryPermissionOutcome(
     if (command_call) {
         if (try runCommandContextOrNull(input, arena, call)) |command| {
             const git_scan: command_effect.GitTargetScan = try command_effect.collectGitTargetDirs(arena, command.command, command.resolved_cwd);
+            if (comptime experiment_build.early_start_built) if (git_scan.dirs.len > 0) if (input.permission_review_turn) |rt| if (rt.no_prompt_or_review) return .{ .decision = .permission_required };
             const allow_user_git = !git_scan.incomplete and git_scan.dirs.len > 0 and permission_mode == .auto and command.environment == .user and command.execution_mode == .captured and command.monitor_kind != .scheduled and command.placement == .local and startupNamesForAuto(input, command, try shellCallRequestsReload(arena, call)) == .clear;
             var checked_cwd = false;
             const default_outcome = try defaultRunCommandPermissionOutcome(arena, command, permission_mode, allow_user_git, &checked_cwd);
@@ -2712,8 +2714,12 @@ fn readFilePathArgForSuggestion(arena: Allocator, call: ToolCall) Allocator.Erro
 }
 
 fn requestPermissionOutcomeResolved(input: Input, arena: Allocator, call: ToolCall, permission_mode: PermissionMode, local_grants: []const PermissionGrant, prior: ?RevalidatedApproval, dynamic_availability: ?tool_mcp_runtime.ToolAvailability, lookup_why: ?[]const u8) !command_admission.PermissionOutcome {
+    var eff = input;
+    if (comptime experiment_build.early_start_built) if (input.permission_review_turn) |rt| if (rt.no_prompt_or_review) {
+        eff.permission_prompter = null;
+    };
     var expected_read_identity: ?*const file_mutation_contract.FileIdentity = null;
-    var outcome = try requestPermissionOutcomeResolvedInner(input, arena, call, permission_mode, local_grants, prior, dynamic_availability, lookup_why, &expected_read_identity);
+    var outcome = try requestPermissionOutcomeResolvedInner(eff, arena, call, permission_mode, local_grants, prior, dynamic_availability, lookup_why, &expected_read_identity);
     if (!outcome.decision.isDenied() and outcome.tool_failure == null) outcome.expected_read_identity = expected_read_identity;
     return outcome;
 }

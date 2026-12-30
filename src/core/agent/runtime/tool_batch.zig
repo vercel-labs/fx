@@ -54,7 +54,7 @@ const ToolResultAccounting = struct {
     post_hook: bool = false,
 };
 
-pub fn appendAssistantToolCallStep(
+pub noinline fn appendAssistantToolCallStep(
     arena: Allocator,
     within_turn_suffix: *std.ArrayList(ChatMessage),
     content: ?[]const u8,

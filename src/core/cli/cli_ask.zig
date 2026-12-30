@@ -4053,6 +4053,7 @@ fn finishCliPermissionOutcome(
     outcome: command_admission.PermissionOutcome,
 ) !command_admission.PermissionOutcome {
     if (outcome.decision != .permission_required) return outcome;
+    if (comptime experiment_build.early_start_built) if (tool_ctx.permission_review_turn) |rt| if (rt.no_prompt_or_review) return outcome;
     if (outcome.warning) |warning| try pushSystemNotice(@ptrCast(ctx), warning);
     const label = try tool_presentation.formatPlainAction(arena, .{
         .tool_registry = tool_ctx.tool_registry,

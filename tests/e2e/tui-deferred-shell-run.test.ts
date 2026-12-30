@@ -1,15 +1,15 @@
 import { describe, expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, existsSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
+import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { expectCallDetails } from "./ask-tool-calls";
 import {
   barrierCmd, cleanupFixture, createFixture, fastCmd, fxEnv, gatedCmd, gwToolResults, mtimeMs, parseTrace, readCount, readPid, readStderr,
   releaseGates, runAsk, saveScreen, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, verifyTraceOverlap, isSubagentReq, type Fixture, type Gateway,
 } from "./deferred-shell-helpers";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
-import { bunSpawnFx } from "./fx-spawn";
+import { bunSpawnFx, bunSpawnFxSync } from "./fx-spawn";
 import { processAlive } from "./process-alive";
 import { waitForRootTurnCommitted } from "./saved-sessions";
 import { fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, startFakeGateway, tmuxAvailable, TmuxSession } from "./tmux-helpers";
@@ -957,4 +957,748 @@ describe("deferred shell cancel outcomes", () => {
     expect(sawCompleted, "expected at least one completed shell outcome across fuzz trials").toBeGreaterThanOrEqual(1);
     expect(sawAborted, "expected at least one aborted shell outcome across fuzz trials").toBeGreaterThanOrEqual(1);
   }, 180_000);
+});
+
+const EARLY_BIN = process.env.FX_TEST_BIN ?? FX_BIN;
+const EARLY_TRACE_SCOPES = "agent,early,tool,worker,shell,managed-execution,interrupt,permission,session,subagent,input,mailbox";
+const EARLY_WAIT_MS = 1_500;
+const EARLY_NEG_POLL_MS = 150;
+
+function detectEarlyBuildChannel(bin: string): string | null {
+  if (!existsSync(bin)) return null;
+  const home = createIsolatedTestHome();
+  try {
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), "{}\n");
+    const res = bunSpawnFxSync(["status", "--json"], {
+      bin,
+      cwd: home,
+      env: fxChildEnv({ HOME: home, FX_HOME: join(home, ".fx"), FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", FX_AUTO_UPGRADE: "0" }),
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    if (res.exitCode !== 0) return null;
+    const parsed = JSON.parse(res.stdout.toString());
+    return typeof parsed.build_channel === "string" ? parsed.build_channel : null;
+  } catch {
+    return null;
+  } finally {
+    cleanupIsolatedTestHome(home);
+  }
+}
+
+const EARLY_BUILD_CHANNEL = detectEarlyBuildChannel(EARLY_BIN);
+const EARLY_IS_DEV = EARLY_BUILD_CHANNEL === "dev";
+
+type EarlySseWriter = {
+  send: (event: object) => void;
+  close: () => void;
+  abort: (err?: unknown) => void;
+};
+
+function streamedSse(drive: (w: EarlySseWriter) => Promise<void> | void): Response {
+  const encoder = new TextEncoder();
+  let closed = false;
+  let keepAlive: ReturnType<typeof setInterval> | undefined;
+  const stopKeepAlive = () => {
+    if (keepAlive !== undefined) clearInterval(keepAlive);
+    keepAlive = undefined;
+  };
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        const w: EarlySseWriter = {
+          send(event) {
+            if (closed) return;
+            try { controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`)); } catch { closed = true; stopKeepAlive(); }
+          },
+          close() {
+            if (closed) return;
+            closed = true;
+            stopKeepAlive();
+            try { controller.enqueue(encoder.encode("data: [DONE]\n\n")); } catch {}
+            try { controller.close(); } catch {}
+          },
+          abort(err) {
+            if (closed) return;
+            closed = true;
+            stopKeepAlive();
+            try { controller.error(err ?? new Error("stream aborted")); } catch {}
+          },
+        };
+        keepAlive = setInterval(() => {
+          if (closed) return;
+          try { controller.enqueue(encoder.encode(": hold\n\n")); } catch { closed = true; stopKeepAlive(); }
+        }, 100);
+        Promise.resolve(drive(w)).then(
+          () => w.close(),
+          (err) => w.abort(err),
+        );
+      },
+      cancel() {
+        closed = true;
+        stopKeepAlive();
+      },
+    }),
+    { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } },
+  );
+}
+
+function spacedJson(fields: Record<string, unknown>): string {
+  return `{${Object.entries(fields).map(([k, v]) => `${JSON.stringify(k)}: ${JSON.stringify(v)}`).join(", ")}}`;
+}
+
+function sendStreamedToolCall(w: EarlySseWriter, id: string, name: string, input: string | Record<string, unknown>): void {
+  const delta = typeof input === "string" ? input : JSON.stringify(input);
+  w.send({ type: "tool-input-start", id, toolName: name });
+  w.send({ type: "tool-input-delta", id, delta });
+  w.send({ type: "tool-input-end", id });
+  w.send({ type: "tool-call", toolCallId: id, toolName: name, input });
+}
+
+function createEarlyFixture(tag: string, settings: Record<string, unknown> = {}): Fixture {
+  const f = createFixture(`es-${tag}`);
+  writeFileSync(join(f.home, ".fx", "settings.json"), `${JSON.stringify({ session_titles: false, ...settings })}\n`);
+  return f;
+}
+
+function earlyGatedCmd(f: Fixture, name: string, gate: string, tok: string, steps = 400): string {
+  f.pids.push(join(f.markers, `${name}.pid`));
+  f.releases.push(join(f.markers, gate));
+  return [
+    `printf %s $$ > .m/${name}.pid.tmp && mv .m/${name}.pid.tmp .m/${name}.pid`,
+    `echo x >> .m/${name}.count`,
+    `: > .m/${name}.started.tmp && mv .m/${name}.started.tmp .m/${name}.started`,
+    `i=0; while [ $i -lt ${steps} ] && [ ! -f .m/${gate} ]; do sleep 0.02; i=$((i+1)); done`,
+    `echo ${tok}`,
+    `: > .m/${name}.end`,
+  ].join("; ");
+}
+
+function earlyFastCmd(f: Fixture, name: string, tok: string, extraPrefix = ""): string {
+  f.pids.push(join(f.markers, `${name}.pid`));
+  return [
+    ...(extraPrefix ? [extraPrefix] : []),
+    `printf %s $$ > .m/${name}.pid.tmp && mv .m/${name}.pid.tmp .m/${name}.pid`,
+    `echo x >> .m/${name}.count`,
+    `: > .m/${name}.started.tmp && mv .m/${name}.started.tmp .m/${name}.started`,
+    `echo ${tok}`,
+    `: > .m/${name}.end`,
+  ].join("; ");
+}
+
+function earlyEnv(f: Fixture, gw: Gateway, overrides: Record<string, string | undefined> = {}): Record<string, string | undefined> {
+  return fxEnv(f, gw, {
+    FX_HOME: join(f.home, ".fx"),
+    FX_SOUND: "0",
+    FX_TRACE: "1",
+    FX_TRACE_SCOPES: EARLY_TRACE_SCOPES,
+    FX_TEST_SKIP_ONBOARDING: "1",
+    ...overrides,
+  });
+}
+
+function runEarlyAsk(args: string[], f: Fixture, gw: Gateway, overrides: Record<string, string | undefined> = {}) {
+  return runFx(["ask", ...args], {
+    bin: EARLY_BIN,
+    cwd: f.workspace,
+    env: earlyEnv(f, gw, overrides),
+    timeoutMs: TIMEOUT,
+  });
+}
+
+function countTraceEvents(tracePath: string, eventName: string): number {
+  return parseTrace(tracePath).filter((e) => e.event === eventName).length;
+}
+
+function assistantToolCalls(rawBody: string): Array<{ toolCallId: string; toolName: string }> {
+  const out: Array<{ toolCallId: string; toolName: string }> = [];
+  for (const m of JSON.parse(rawBody).prompt ?? []) {
+    if (m?.role !== "assistant" || !Array.isArray(m.content)) continue;
+    for (const p of m.content) {
+      if (p?.type !== "tool-call") continue;
+      out.push({ toolCallId: String(p.toolCallId ?? ""), toolName: String(p.toolName ?? "") });
+    }
+  }
+  return out;
+}
+
+describe.skipIf(!EARLY_IS_DEV)("[dev-experiment:early_start] early tool start v1", () => {
+  test("two shell run calls with spaced JSON start call 0 before finish and run each once", async () => {
+    const f = createEarlyFixture("two-spaced");
+    const c0Started = join(f.markers, "c0.started");
+    const c0Cmd = earlyGatedCmd(f, "c0", "c0.go", "ES_C0_OK");
+    const c1Cmd = fastCmd(f, "c1", "ES_C1_OK");
+    const chatReqs: string[] = [];
+    let startedBeforeFinish = false;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      chatReqs.push(raw);
+      if (chatReqs.length === 1) {
+        return streamedSse(async (w) => {
+          sendStreamedToolCall(w, "es_c0", "shell", spacedJson({ action: "run", command: c0Cmd, yield_time_ms: 30_000 }));
+          w.send({ type: "tool-input-start", id: "es_c1", toolName: "shell" });
+          startedBeforeFinish = await waitForCondition(() => existsSync(c0Started), EARLY_WAIT_MS, 10);
+          const c1Input = spacedJson({ action: "run", command: c1Cmd, yield_time_ms: 30_000 });
+          w.send({ type: "tool-input-delta", id: "es_c1", delta: c1Input });
+          w.send({ type: "tool-input-end", id: "es_c1" });
+          w.send({ type: "tool-call", toolCallId: "es_c1", toolName: "shell", input: c1Input });
+          w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+          releaseGates(f);
+        });
+      }
+      return fakeGatewayFinalText("ES_TWO_DONE");
+    });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--yolo", "Run two commands."], f, gw, { FX_PERMISSION_MODE: "full-access" });
+      const diag = `code=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 30)}`;
+      expect(res.code, diag).toBe(0);
+      expect(startedBeforeFinish, `expected call 0 to start while SSE stream stayed open\n${diag}`).toBe(true);
+      expect(readCount(f, "c0"), diag).toBe(1);
+      expect(readCount(f, "c1"), diag).toBe(1);
+      expect(chatReqs.length, diag).toBe(2);
+      const results = new Map(gwToolResults(chatReqs[1]!).map((r) => [r.toolCallId, r]));
+      expect(results.get("es_c0")?.outputText, diag).toContain("ES_C0_OK");
+      expect(results.get("es_c1")?.outputText, diag).toContain("ES_C1_OK");
+      expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(1);
+      expect(countTraceEvents(f.tracePath, "early_carried"), diag).toBe(0);
+    } finally {
+      releaseGates(f);
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("single shell run call with trailing text does not start early", async () => {
+    const f = createEarlyFixture("trailing-text");
+    const c0Started = join(f.markers, "c0.started");
+    const c0Cmd = earlyFastCmd(f, "c0", "ES_TEXT_OK");
+    const chatReqs: string[] = [];
+    let startedBeforeFinish = false;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      chatReqs.push(raw);
+      if (chatReqs.length === 1) {
+        return streamedSse(async (w) => {
+          sendStreamedToolCall(w, "es_t0", "shell", spacedJson({ action: "run", command: c0Cmd, yield_time_ms: 30_000 }));
+          w.send({ type: "text-start", id: "txt_1" });
+          w.send({ type: "text-delta", id: "txt_1", delta: "done" });
+          startedBeforeFinish = await waitForCondition(() => existsSync(c0Started), EARLY_NEG_POLL_MS, 10);
+          w.send({ type: "text-end", id: "txt_1" });
+          w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+        });
+      }
+      return fakeGatewayFinalText("ES_TEXT_DONE");
+    });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--yolo", "Run one command."], f, gw, { FX_PERMISSION_MODE: "full-access" });
+      const diag = `code=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 30)}`;
+      expect(res.code, diag).toBe(0);
+      expect(startedBeforeFinish, `trailing text must not start call 0 early\n${diag}`).toBe(false);
+      expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(0);
+      expect(readCount(f, "c0"), diag).toBe(1);
+    } finally {
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("contiguous prefix blocks shell run after edit_file until finish", async () => {
+    const f = createEarlyFixture("prefix");
+    const target = join(f.workspace, "target.txt");
+    writeFileSync(target, "BEFORE\n");
+    const c1Started = join(f.markers, "c1.started");
+    const c1Cmd = earlyFastCmd(f, "c1", "ES_PREFIX_OK");
+    const chatReqs: string[] = [];
+    let startedBeforeFinish = false;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      chatReqs.push(raw);
+      if (chatReqs.length === 1) {
+        return streamedSse(async (w) => {
+          sendStreamedToolCall(w, "es_p0", "edit_file", { path: "target.txt", old_string: "BEFORE", new_string: "AFTER" });
+          sendStreamedToolCall(w, "es_p1", "shell", spacedJson({ action: "run", command: c1Cmd, yield_time_ms: 30_000 }));
+          w.send({ type: "tool-input-start", id: "es_p2", toolName: "read_file" });
+          startedBeforeFinish = await waitForCondition(() => existsSync(c1Started), EARLY_NEG_POLL_MS, 10);
+          const p2Input = JSON.stringify({ path: "target.txt" });
+          w.send({ type: "tool-input-delta", id: "es_p2", delta: p2Input });
+          w.send({ type: "tool-input-end", id: "es_p2" });
+          w.send({ type: "tool-call", toolCallId: "es_p2", toolName: "read_file", input: { path: "target.txt" } });
+          w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+        });
+      }
+      return fakeGatewayFinalText("ES_PREFIX_DONE");
+    });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--yolo", "Edit, run, read."], f, gw, { FX_PERMISSION_MODE: "full-access" });
+      const diag = `code=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 30)}`;
+      expect(res.code, diag).toBe(0);
+      expect(startedBeforeFinish, `shell after edit_file must not start early\n${diag}`).toBe(false);
+      expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(0);
+      expect(readFileSync(target, "utf8"), diag).toBe("AFTER\n");
+      expect(readCount(f, "c1"), diag).toBe(1);
+    } finally {
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("excluded shell forms (tty, interact, stop) and read_file never start early", async () => {
+    const f = createEarlyFixture("excluded");
+    writeFileSync(join(f.workspace, "note.txt"), "NOTE\n");
+    const ttyStarted = join(f.markers, "tty.started");
+    const ttyCmd = earlyFastCmd(f, "tty", "ES_TTY_OK");
+    let ttyStartedBeforeFinish = false;
+    const steps: Array<{ id: string; name: string; input: string | Record<string, unknown>; checkMarker?: string }> = [
+      { id: "ex_tty", name: "shell", input: spacedJson({ action: "run", tty: true, command: ttyCmd, yield_time_ms: 5_000 }), checkMarker: ttyStarted },
+      { id: "ex_int", name: "shell", input: spacedJson({ action: "interact", session_id: "missing-session", chars: "x\n" }) },
+      { id: "ex_stp", name: "shell", input: spacedJson({ action: "stop", session_id: "missing-session" }) },
+      { id: "ex_rd", name: "read_file", input: spacedJson({ path: "note.txt" }) },
+    ];
+    let stepIdx = 0;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      const current = steps[stepIdx++];
+      if (!current) return fakeGatewayFinalText("ES_EXCL_DONE");
+      return streamedSse(async (w) => {
+        sendStreamedToolCall(w, current.id, current.name, current.input);
+        const followId = `${current.id}_next`;
+        w.send({ type: "tool-input-start", id: followId, toolName: "read_file" });
+        if (current.checkMarker) {
+          ttyStartedBeforeFinish = await waitForCondition(() => existsSync(current.checkMarker!), EARLY_NEG_POLL_MS, 10);
+        } else {
+          await waitForCondition(() => countTraceEvents(f.tracePath, "early_start") > 0, EARLY_NEG_POLL_MS, 10);
+        }
+        const followInput = JSON.stringify({ path: "note.txt" });
+        w.send({ type: "tool-input-delta", id: followId, delta: followInput });
+        w.send({ type: "tool-input-end", id: followId });
+        w.send({ type: "tool-call", toolCallId: followId, toolName: "read_file", input: { path: "note.txt" } });
+        w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+      });
+    });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--yolo", "Run excluded calls."], f, gw, { FX_PERMISSION_MODE: "full-access" });
+      const diag = `code=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 40)}`;
+      expect(res.code, diag).toBe(0);
+      expect(ttyStartedBeforeFinish, `tty shell must not start early\n${diag}`).toBe(false);
+      expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(0);
+    } finally {
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("content_filter after call 0 starts early carries call 0 into retry request and json output", async () => {
+    const f = createEarlyFixture("refusal");
+    const c0Started = join(f.markers, "c0.started");
+    const c0Cmd = earlyGatedCmd(f, "c0", "c0.go", "ES_REFUSE_OK");
+    const chatReqs: string[] = [];
+    let startedBeforeFinish = false;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      chatReqs.push(raw);
+      if (chatReqs.length === 1) {
+        return streamedSse(async (w) => {
+          sendStreamedToolCall(w, "es_r0", "shell", spacedJson({ action: "run", command: c0Cmd, yield_time_ms: 30_000 }));
+          w.send({ type: "tool-input-start", id: "es_r1", toolName: "shell" });
+          startedBeforeFinish = await waitForCondition(() => existsSync(c0Started), EARLY_WAIT_MS, 10);
+          w.send({ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } });
+          releaseGates(f);
+        });
+      }
+      return fakeGatewayFinalText("ES_REFUSE_DONE");
+    });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--yolo", "Run before refusal."], f, gw, { FX_PERMISSION_MODE: "full-access" });
+      const diag = `code=${res.code} reqs=${chatReqs.length} stderr=${res.stderr}\n${traceTail(f.tracePath, 40)}`;
+      expect(res.code, diag).toBe(0);
+      expect(startedBeforeFinish, `expected call 0 to start before content_filter\n${diag}`).toBe(true);
+      expect(chatReqs.length, diag).toBeGreaterThanOrEqual(2);
+      expect(assistantToolCalls(chatReqs[1]!).map((c) => c.toolCallId), diag).toContain("es_r0");
+      expect(gwToolResults(chatReqs[1]!).map((r) => r.toolCallId), diag).toContain("es_r0");
+      expect(readCount(f, "c0"), diag).toBe(1);
+      const json = JSON.parse(res.stdout);
+      expect(Array.isArray(json.tool_calls), diag).toBe(true);
+      expect((json.tool_calls as Array<{ call_id?: string }>).some((tc) => tc.call_id === "es_r0"), diag).toBe(true);
+      expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(1);
+      expect(countTraceEvents(f.tracePath, "early_carried"), diag).toBe(1);
+    } finally {
+      releaseGates(f);
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("length cut after call 0 starts early keeps call 0 single-run in follow-up request", async () => {
+    const f = createEarlyFixture("length-cut");
+    writeFileSync(join(f.workspace, "note.txt"), "hello\n");
+    const c0Started = join(f.markers, "c0.started");
+    const c0Cmd = earlyGatedCmd(f, "c0", "c0.go", "ES_LEN_OK");
+    const chatReqs: string[] = [];
+    let startedBeforeFinish = false;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      chatReqs.push(raw);
+      if (chatReqs.length === 1) {
+        return streamedSse(async (w) => {
+          sendStreamedToolCall(w, "es_l0", "shell", spacedJson({ action: "run", command: c0Cmd, yield_time_ms: 30_000 }));
+          w.send({ type: "tool-input-start", id: "es_l1", toolName: "edit_file" });
+          w.send({ type: "tool-input-delta", id: "es_l1", delta: '{"path":"note.txt","old_string":"hel' });
+          startedBeforeFinish = await waitForCondition(() => existsSync(c0Started), EARLY_WAIT_MS, 10);
+          w.send({ type: "finish", finishReason: { unified: "length", raw: "MAX_TOKENS" } });
+          releaseGates(f);
+        });
+      }
+      return fakeGatewayFinalText("ES_LEN_DONE");
+    });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--yolo", "Run before cut."], f, gw, { FX_PERMISSION_MODE: "full-access" });
+      const diag = `code=${res.code} reqs=${chatReqs.length} stderr=${res.stderr}\n${traceTail(f.tracePath, 40)}`;
+      expect(res.code, diag).toBe(0);
+      expect(startedBeforeFinish, `expected call 0 to start before length cut\n${diag}`).toBe(true);
+      expect(readCount(f, "c0"), diag).toBe(1);
+      expect(chatReqs.length, diag).toBeGreaterThanOrEqual(2);
+      expect(assistantToolCalls(chatReqs[1]!).map((c) => c.toolCallId), diag).toContain("es_l0");
+      expect(gwToolResults(chatReqs[1]!).map((r) => r.toolCallId), diag).toContain("es_l0");
+      expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(1);
+    } finally {
+      releaseGates(f);
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("permission: ask mode without allow rule does not start early", async () => {
+    const f = createEarlyFixture("perm-ask-deny");
+    writeFileSync(join(f.workspace, "note.txt"), "NOTE\n");
+    const c0Started = join(f.markers, "c0.started");
+    const script = join(f.markers, "run_c0.sh");
+    writeFileSync(script, `#!/bin/sh\n${earlyFastCmd(f, "c0", "ES_ASK_NO")}\n`, { mode: 0o755 });
+    let startedBeforeFinish = false;
+    let step = 0;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      step += 1;
+      if (step === 1) {
+        return streamedSse(async (w) => {
+          sendStreamedToolCall(w, "es_a0", "shell", spacedJson({ action: "run", command: "sh .m/run_c0.sh", yield_time_ms: 30_000 }));
+          w.send({ type: "tool-input-start", id: "es_a1", toolName: "read_file" });
+          startedBeforeFinish = await waitForCondition(() => existsSync(c0Started), EARLY_NEG_POLL_MS, 10);
+          w.send({ type: "tool-call", toolCallId: "es_a1", toolName: "read_file", input: { path: "note.txt" } });
+          w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+        });
+      }
+      return fakeGatewayFinalText("ES_ASK_NO_DONE");
+    });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--ask", "Run without allow."], f, gw, { FX_PERMISSION_MODE: "ask" });
+      const diag = `code=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 30)}`;
+      expect(startedBeforeFinish, `ask mode without allow rule must not start early\n${diag}`).toBe(false);
+      expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(0);
+    } finally {
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("permission: ask mode with configured bash allow rule starts early", async () => {
+    const f = createEarlyFixture("perm-ask-allow", { permission: { bash: { "sh *": "allow" } } });
+    writeFileSync(join(f.workspace, "note.txt"), "NOTE\n");
+    const c0Started = join(f.markers, "c0.started");
+    const script = join(f.markers, "run_c0.sh");
+    writeFileSync(script, `#!/bin/sh\n${earlyGatedCmd(f, "c0", "c0.go", "ES_ASK_YES")}\n`, { mode: 0o755 });
+    let startedBeforeFinish = false;
+    let step = 0;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      step += 1;
+      if (step === 1) {
+        return streamedSse(async (w) => {
+          sendStreamedToolCall(w, "es_aa0", "shell", spacedJson({ action: "run", command: "sh .m/run_c0.sh", yield_time_ms: 30_000 }));
+          w.send({ type: "tool-input-start", id: "es_aa1", toolName: "read_file" });
+          startedBeforeFinish = await waitForCondition(() => existsSync(c0Started), EARLY_WAIT_MS, 10);
+          w.send({ type: "tool-call", toolCallId: "es_aa1", toolName: "read_file", input: { path: "note.txt" } });
+          w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+          releaseGates(f);
+        });
+      }
+      return fakeGatewayFinalText("ES_ASK_YES_DONE");
+    });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--ask", "Run with allow."], f, gw, { FX_PERMISSION_MODE: "ask" });
+      const diag = `code=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 30)}`;
+      expect(res.code, diag).toBe(0);
+      expect(startedBeforeFinish, `ask mode with bash allow rule must start early\n${diag}`).toBe(true);
+      expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(1);
+      expect(readCount(f, "c0"), diag).toBe(1);
+    } finally {
+      releaseGates(f);
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("permission: auto mode with git status does not start early", async () => {
+    const f = createEarlyFixture("perm-auto-git");
+    writeFileSync(join(f.workspace, "note.txt"), "NOTE\n");
+    execFileSync("git", ["init", "-q"], { cwd: f.workspace, stdio: "ignore" });
+    let step = 0;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      step += 1;
+      if (step === 1) {
+        return streamedSse(async (w) => {
+          sendStreamedToolCall(w, "es_g0", "shell", spacedJson({ action: "run", command: "git status", yield_time_ms: 30_000 }));
+          w.send({ type: "tool-input-start", id: "es_g1", toolName: "read_file" });
+          await waitForCondition(() => countTraceEvents(f.tracePath, "early_start") > 0, EARLY_NEG_POLL_MS, 10);
+          w.send({ type: "tool-call", toolCallId: "es_g1", toolName: "read_file", input: { path: "note.txt" } });
+          w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+        });
+      }
+      return fakeGatewayFinalText("ES_GIT_DONE");
+    }, { classifierDecision: "clear" });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--auto", "Check git status."], f, gw, { FX_PERMISSION_MODE: "auto" });
+      const diag = `code=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 30)}`;
+      expect(res.code, diag).toBe(0);
+      expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(0);
+    } finally {
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("permission: auto mode with clean profile direct_read_only pwd starts early", async () => {
+    const f = createEarlyFixture("perm-auto-clean");
+    writeFileSync(join(f.workspace, "note.txt"), "NOTE\n");
+    let step = 0;
+    let startedBeforeFinish = false;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      step += 1;
+      if (step === 1) {
+        return streamedSse(async (w) => {
+          sendStreamedToolCall(w, "es_cl0", "shell", spacedJson({ action: "run", command: "pwd", profile: "clean", yield_time_ms: 30_000 }));
+          w.send({ type: "tool-input-start", id: "es_cl1", toolName: "read_file" });
+          startedBeforeFinish = await waitForCondition(() => countTraceEvents(f.tracePath, "early_start") > 0, EARLY_WAIT_MS, 10);
+          w.send({ type: "tool-call", toolCallId: "es_cl1", toolName: "read_file", input: { path: "note.txt" } });
+          w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+        });
+      }
+      return fakeGatewayFinalText("ES_CLEAN_DONE");
+    }, { classifierDecision: "clear" });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--auto", "Print working directory."], f, gw, { FX_PERMISSION_MODE: "auto" });
+      const diag = `code=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 30)}`;
+      expect(res.code, diag).toBe(0);
+      expect(startedBeforeFinish, `clean profile pwd must start early in auto mode\n${diag}`).toBe(true);
+      expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(1);
+    } finally {
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("permission: enabled PreToolUse hook disables early start and runs before call 0", async () => {
+    const f = createEarlyFixture("perm-hooks", { experimental: { hooks: true } });
+    writeFileSync(join(f.workspace, "note.txt"), "NOTE\n");
+    const orderLog = join(f.markers, "order.log");
+    const c0Started = join(f.markers, "c0.started");
+    writeFileSync(
+      join(f.home, ".fx", "hooks.json"),
+      JSON.stringify({
+        hooks: {
+          PreToolUse: [
+            {
+              matcher: "shell",
+              hooks: [{ type: "command", id: "early-guard", command: `printf 'hook\\n' >> ${shellQuote(orderLog)}` }],
+            },
+          ],
+        },
+      }),
+      { mode: 0o600 },
+    );
+    const trust = await runFx(["hook", "trust"], {
+      bin: EARLY_BIN,
+      cwd: f.workspace,
+      env: { HOME: f.home, FX_HOME: join(f.home, ".fx"), AI_AGENT: undefined, FX_AUTO_UPGRADE: "0", FX_SOUND: "0" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(trust.code, trust.stderr).toBe(0);
+
+    const c0Cmd = earlyFastCmd(f, "c0", "ES_HOOK_OK", `printf 'cmd\\n' >> ${shellQuote(orderLog)}`);
+    let startedBeforeFinish = false;
+    let hookBeforeFinish = false;
+    let step = 0;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      step += 1;
+      if (step === 1) {
+        return streamedSse(async (w) => {
+          sendStreamedToolCall(w, "es_h0", "shell", spacedJson({ action: "run", command: c0Cmd, yield_time_ms: 30_000 }));
+          w.send({ type: "tool-input-start", id: "es_h1", toolName: "read_file" });
+          await waitForCondition(() => existsSync(c0Started) || existsSync(orderLog), EARLY_NEG_POLL_MS, 10);
+          startedBeforeFinish = existsSync(c0Started);
+          hookBeforeFinish = existsSync(orderLog);
+          w.send({ type: "tool-call", toolCallId: "es_h1", toolName: "read_file", input: { path: "note.txt" } });
+          w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+        });
+      }
+      return fakeGatewayFinalText("ES_HOOK_DONE");
+    });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--yolo", "Run with hook."], f, gw, { FX_PERMISSION_MODE: "full-access" });
+      const diag = `code=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 40)}`;
+      expect(res.code, diag).toBe(0);
+      expect(startedBeforeFinish, `call 0 must not start early with PreToolUse hook\n${diag}`).toBe(false);
+      expect(hookBeforeFinish, `PreToolUse hook must wait for stream end\n${diag}`).toBe(false);
+      expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(0);
+      expect(readFileSync(orderLog, "utf8"), diag).toBe("hook\ncmd\n");
+    } finally {
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+
+  test("SIGINT while call 0 started early kills child and preserves outcome on resume", async () => {
+    const f = createEarlyFixture("sigint");
+    const c0Started = join(f.markers, "c0.started");
+    const c0PidPath = join(f.markers, "c0.pid");
+    const c0Cmd = earlyGatedCmd(f, "c0", "c0.go", "ES_INT_OK", 1_000);
+    const chatReqs: string[] = [];
+    let startedBeforeFinish = false;
+    let firstStreamClosed = false;
+
+    let proc: ReturnType<typeof bunSpawnFx> | undefined;
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      chatReqs.push(raw);
+      if (chatReqs.length === 1) {
+        return streamedSse(async (w) => {
+          sendStreamedToolCall(w, "es_i0", "shell", spacedJson({ action: "run", command: c0Cmd, yield_time_ms: 30_000 }));
+          w.send({ type: "tool-input-start", id: "es_i1", toolName: "shell" });
+          startedBeforeFinish = await waitForCondition(() => existsSync(c0Started) && existsSync(c0PidPath), EARLY_WAIT_MS, 10);
+          if (startedBeforeFinish) {
+            proc?.kill("SIGINT");
+            await waitForCondition(() => firstStreamClosed || proc?.exitCode !== null, 5_000, 20);
+            return;
+          }
+          const c1Input = spacedJson({ action: "run", command: "echo skip", yield_time_ms: 5_000 });
+          w.send({ type: "tool-call", toolCallId: "es_i1", toolName: "shell", input: c1Input });
+          w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+          releaseGates(f);
+        });
+      }
+      return fakeGatewayFinalText("ES_INT_DONE");
+    });
+
+    try {
+      proc = bunSpawnFx(["ask", "--json", "--yolo", "Run interruptible early call."], {
+        bin: EARLY_BIN,
+        cwd: f.workspace,
+        env: fxChildEnv(earlyEnv(f, gw, { FX_PERMISSION_MODE: "full-access" })),
+        stdin: "ignore",
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+
+      const exited = await Promise.race([proc.exited.then(() => true), Bun.sleep(10_000).then(() => false)]);
+      firstStreamClosed = true;
+      if (!exited) {
+        proc.kill("SIGKILL");
+        await proc.exited;
+      }
+      const diag = `exit=${proc.exitCode} started=${startedBeforeFinish}\n${traceTail(f.tracePath, 40)}`;
+      expect(exited, `fx ask did not exit after SIGINT\n${diag}`).toBe(true);
+      expect(startedBeforeFinish, `expected call 0 to start before SIGINT\n${diag}`).toBe(true);
+
+      const c0Pid = readPid(c0PidPath);
+      expect(c0Pid, `missing c0 pid\n${diag}`).not.toBeNull();
+      expect(await waitForCondition(() => !processAlive(c0Pid!), 5_000, 20), `c0 PID ${c0Pid} survived SIGINT\n${diag}`).toBe(true);
+
+      const resumed = await runEarlyAsk(["--json", "--yolo", "--resume", "last", "--", "Go on."], f, gw, { FX_PERMISSION_MODE: "full-access" });
+      const rdiag = `resumeCode=${resumed.code} stderr=${resumed.stderr} reqs=${chatReqs.length}\n${traceTail(f.tracePath, 40)}`;
+      expect(resumed.code, rdiag).toBe(0);
+      expect(chatReqs.length, rdiag).toBeGreaterThanOrEqual(2);
+      expect(assistantToolCalls(chatReqs[1]!).map((c) => c.toolCallId), rdiag).toContain("es_i0");
+      expect(gwToolResults(chatReqs[1]!).map((r) => r.toolCallId), rdiag).toContain("es_i0");
+      expect(readCount(f, "c0"), rdiag).toBe(1);
+      expect(countTraceEvents(f.tracePath, "early_start"), rdiag).toBe(1);
+    } finally {
+      firstStreamClosed = true;
+      releaseGates(f);
+      if (proc && proc.exitCode === null) {
+        try { proc.kill("SIGKILL"); } catch {}
+        await proc.exited;
+      }
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
+});
+
+describe.skipIf(EARLY_IS_DEV)("early tool start stable gate", () => {
+  test("never starts call 0 early on stable binary", async () => {
+    const f = createEarlyFixture("stable-gate");
+    const c0Started = join(f.markers, "c0.started");
+    const c0Cmd = earlyGatedCmd(f, "c0", "c0.go", "ES_STABLE_C0");
+    const c1Cmd = fastCmd(f, "c1", "ES_STABLE_C1");
+    const chatReqs: string[] = [];
+    let startedBeforeFinish = false;
+
+    const gw = startDynamicFakeGateway((raw) => {
+      if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+      chatReqs.push(raw);
+      if (chatReqs.length === 1) {
+        return streamedSse(async (w) => {
+          sendStreamedToolCall(w, "es_s0", "shell", spacedJson({ action: "run", command: c0Cmd, yield_time_ms: 30_000 }));
+          w.send({ type: "tool-input-start", id: "es_s1", toolName: "shell" });
+          startedBeforeFinish = await waitForCondition(() => existsSync(c0Started), EARLY_NEG_POLL_MS, 10);
+          const c1Input = spacedJson({ action: "run", command: c1Cmd, yield_time_ms: 30_000 });
+          w.send({ type: "tool-input-delta", id: "es_s1", delta: c1Input });
+          w.send({ type: "tool-input-end", id: "es_s1" });
+          w.send({ type: "tool-call", toolCallId: "es_s1", toolName: "shell", input: c1Input });
+          w.send({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+          releaseGates(f);
+        });
+      }
+      return fakeGatewayFinalText("ES_STABLE_DONE");
+    });
+
+    try {
+      const res = await runEarlyAsk(["--json", "--yolo", "Run two commands."], f, gw, { FX_PERMISSION_MODE: "full-access" });
+      const diag = `channel=${EARLY_BUILD_CHANNEL} code=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 30)}`;
+      expect(res.code, diag).toBe(0);
+      expect(startedBeforeFinish, `stable binary must never start call 0 early\n${diag}`).toBe(false);
+      expect(countTraceEvents(f.tracePath, "early_start"), diag).toBe(0);
+      expect(readCount(f, "c0"), diag).toBe(1);
+      expect(readCount(f, "c1"), diag).toBe(1);
+    } finally {
+      releaseGates(f);
+      gw.stop();
+      cleanupFixture(f);
+    }
+  }, TIMEOUT);
 });

@@ -1093,11 +1093,12 @@ test "interrupted execution memory keeps fx's prompt to a stalled turn" {
     try std.testing.expectEqualStrings("Summarize what you just did.", recovery_prompt.fromSaved(memory.steering[0].text).?);
 }
 
-fn hasToolResultForCall(
+pub fn hasToolResultForCall(
     result_messages: []const ChatMessage,
     call_id: []const u8,
 ) bool {
     for (result_messages) |result| {
+        if (result.role != .tool) continue;
         if (result.tool_call_id) |result_call_id| {
             if (std.mem.eql(u8, result_call_id, call_id)) return true;
         }
