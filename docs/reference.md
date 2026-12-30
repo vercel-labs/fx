@@ -12,6 +12,7 @@ How-to details copied word for word from the old root `AGENTS.md` and `tests/AGE
 
 * Format changed Zig files with `zig fmt`. Use `camelCase` for functions, `snake_case` for variables, fields, and files, and `PascalCase` for types. Use `pub` only for declarations used outside the file.
 * Write `fx` except in exact identifiers. Use kebab-case for CLI flags. No emoji in code, output, or docs. Don't use double hyphens as punctuation in prose.
+* Write keyboard keys and chords in lowercase (such as `ctrl+g`, `alt+k`, `shift+tab`, `esc`, `enter`, `tab`, `space`, `delete`), keeping arrows as they are; rephrase so a sentence never starts with a key (such as `Press esc to cancel.`). Enforced by `python3 -m scripts.check_key_spelling` (RULES W7).
 * Treat any fixture, screenshot, trace, or example you plan to share as public. Use synthetic data and paths such as `/Users/example/`. Never include personal paths, credentials, team IDs, internal slugs, or private conversations (RULES S3, RULES W9). Don't commit generated state from `.fx/`, `.zig-cache/`, or `zig-out/`.
 
 ## Architecture
@@ -106,11 +107,7 @@ Build fx before running E2E tests. Use a fake gateway for deterministic model in
 
 Set `FX_SOUND=0` locally. On macOS, run named files only. Don't run the full E2E suite, the TUI glob, `notifications.test.ts`, or `tui-command-permissions.test.ts`: tests in those files can enable sound despite that setting and overload the machine. Leave them to Linux CI.
 
-When adding or removing a root `tests/e2e/*.test.ts` file, update CI weights, platform coverage, and PGSO registration in the same change (see [tests/e2e/AGENTS.md](../tests/e2e/AGENTS.md)). Keep `scripts/pgso/tests/test_corpus.py` in corpus order. Recheck the file's classification when adding cases:
-
-* Train on common or performance-sensitive behavior.
-* Use verification-only for rare, recovery, or security cases.
-* Give a reason for excluding live, nondeterministic, sound, or harness-only tests.
+When adding or removing a root `tests/e2e/*.test.ts` file, update CI weights and platform coverage in the same change (see [tests/e2e/AGENTS.md](../tests/e2e/AGENTS.md)).
 
 ### TLA+ models
 
@@ -149,7 +146,7 @@ Before requesting review or marking ready, verify the [required `CI` check](../C
 
 Explain any size growth (RULES P3). The `binary-size` job in `.github/workflows/pr.yml` (and `binary-size-macos` in `.github/workflows/nightly.yml`) compares ReleaseSafe builds. Check `scripts/binary_size.py` and `scripts/binary-size-ceilings.json` for thresholds and enforcement. A ceiling change needs its own PR. An estimate or a missing base binary isn't a release qualification.
 
-The PGSO release ceilings are 8.750 MiB for macOS arm64, 9.000 MiB for Linux arm64, and 11.500 MiB for Linux x86_64. See [scripts/pgso/README.md](../scripts/pgso/README.md) for headroom, performance checks, and failure diagnosis. For pipeline changes, qualify the affected targets with their `pgso-*.yml` workflows. Stale profiles are diagnostic only. `release-dry-run.yml` checks packaging without publishing or signing. It doesn't replace release validation.
+Shipped split-opt binary ceilings live in `scripts/split_opt_artifact_baseline.json` (and `scripts/binary-size-ceilings.json` for plain `ReleaseSafe` builds, including `x86_64-macos`). See `scripts/split_opt/README.md` for shared pass notes. `.github/workflows/release-dry-run.yml` runs `.github/workflows/_release-build.yml` without signing or publishing. It doesn't replace release validation.
 
 ## Documentation
 
