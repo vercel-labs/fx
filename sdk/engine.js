@@ -57,9 +57,11 @@ const maxCheckpointBytes = 4 * 1024 * 1024;
 const maxJournalBytes = 4 * 1024 * 1024;
 // The core's ACP reader drops frames over 8 MiB without a request id to answer
 // (jsonrpc frame_resource_byte_limit), so the SDK must never emit one. The
-// envelope allowance covers the method key and request id.
+// envelope allowance covers the JSON-RPC wrapper, trailing newline, worst-case
+// sessionId (255), turnId (128), yieldAt, inputId/inputAccepted, and per-image
+// stored SHA-256 names (up to maxPromptImages).
 const maxPromptFrameBytes = 8 * 1024 * 1024;
-const promptFrameEnvelopeBytes = 128;
+const promptFrameEnvelopeBytes = 2048;
 const maxSteeringMessageBytes = 64 * 1024;
 const maxSteeringMessages = 64;
 const maxSteeringQueueBytes = 1024 * 1024;
@@ -480,6 +482,13 @@ function validCursor(cursor) {
 
 function encodeJournalRecord(events) {
   return encoder.encode(JSON.stringify({ format: journalRecordFormat, events }));
+}
+
+function wellFormedJson(value) {
+  const raw = JSON.stringify(value);
+  if (raw === undefined) return undefined;
+  const clean = raw.replace(/\\(?:\\|u[dD][89a-fA-F][0-9a-fA-F]{2})/g, (match) => (match === "\\\\" ? match : "\uFFFD"));
+  return clean === raw ? raw : JSON.stringify(JSON.parse(clean));
 }
 
 function persistenceBytes(value, what) {
@@ -1216,10 +1225,10 @@ function typedToolContent({ text, images: given, isError }) {
   let images = given;
   if (promptImageDataBytes(images) > maxPromptImagesDataBytes) images = omitReferencedImageData(images);
   if (promptImageDataBytes(images) > maxPromptImagesDataBytes) throw new RangeError("tool images exceed the result limit");
-  let content = JSON.stringify({ text, images });
+  let content = wellFormedJson({ text, images });
   if (encoder.encode(content).length > maxPromptImagesDataBytes) {
     images = omitReferencedImageData(images);
-    content = JSON.stringify({ text, images });
+    content = wellFormedJson({ text, images });
   }
   if (encoder.encode(content).length > maxPromptImagesDataBytes) throw new RangeError("typed tool result exceeds the result limit");
   return { content, rich: true, isError, images };
@@ -1392,6 +1401,11 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       : calls.filter((call) => onAmbiguous({ executionId: call.id, name: call.name, input: parsedToolInput(call.arguments) }) === "rerun").map((call) => call.id);
     return { rerun, answered: calls.filter((call) => !rerun.includes(call.id)) };
   };
+  const withResumable = (fn) => {
+    const prev = [resumable, ambiguousCalls];
+    resumable = false;
+    try { return fn(); } catch (error) { if (!activeTurn) [resumable, ambiguousCalls] = prev; throw error; }
+  };
   // Continues the open turn: the calls it left running run again or are
   // answered as possibly run, and each answered one ends for the turn's
   // viewers as it does for the model. Modeled in
@@ -1411,6 +1425,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // either: the turn it cancels still ends before `closing` is set.
   const followUps = [];
   let closeBegun = false;
+  let closePromise = null;
   // A follow-up this agent queued starts when the turn ahead of it ends, ahead
   // of any the journal held: those have no caller, so each waits for
   // `resume()` to start it, oldest first.
@@ -1686,7 +1701,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
   // result reaches the core, as a prompt's do, so the session's records name
   // them. The tool has already run, so an image the store refuses is not
   // lost: it stays in the result, and the records hold it inline.
-  const storedToolContent = async (value) => {
+  const storedToolContent = async (value, stopped) => {
+    if (stopped()) return null;
     const normalized = hostToolContent(value);
     if (!imageStore || !normalized.images?.some((image) => image.data !== undefined)) return normalized;
     const stored = new Map();
@@ -1696,6 +1712,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       // Data that is not base64 is the core's to refuse.
       try { bytes = base64ToBytes(image.data); } catch { continue; }
       const name = await imageName(bytes);
+      if (stopped()) return null;
       try {
         await imageStorage.put(name, bytes);
         stored.set(image.data, name);
@@ -1703,6 +1720,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         // Not stored: the result keeps the image, and the records hold it
         // inline.
       }
+      if (stopped()) return null;
     }
     if (!stored.size) return normalized;
     // Stored images carry their names, so the core names them too.
@@ -1724,6 +1742,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     let onAbort;
     const aborted = new Promise((resolve) => { onAbort = () => resolve(); });
     controller.signal.addEventListener("abort", onAbort, { once: true });
+    const stopped = () => controller.signal.aborted || !isCurrentTurn(turn);
+    const storeResult = (result) => {
+      const storing = storedToolContent(result, stopped);
+      storing.catch(() => {});
+      return Promise.race([storing, aborted]);
+    };
     let content = "";
     let rich = false;
     let isError = false;
@@ -1742,17 +1766,19 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         });
       });
       const value = await Promise.race([execution, aborted]);
-      if (!controller.signal.aborted) {
-        const normalized = await storedToolContent(value);
+      if (!stopped()) {
+        const normalized = await storeResult(value);
+        if (!normalized || stopped()) return { content: "", isError: false, rich: false, cancelled: true };
         content = normalized.content;
         rich = normalized.rich;
         isError = normalized.isError === true;
       }
     } catch (error) {
       isError = true;
-      if (error?.toolResult?.type === "libfx.tool-result") {
+      if (!stopped() && error?.toolResult?.type === "libfx.tool-result") {
         try {
-          const normalized = await storedToolContent(error.toolResult);
+          const normalized = await storeResult(error.toolResult);
+          if (!normalized || stopped()) return { content: "", isError: true, rich: false, cancelled: true };
           content = normalized.content;
           rich = normalized.rich;
         } catch {
@@ -1799,7 +1825,12 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     // A cancelled turn sends no prompt, except the resume that ends it as
     // cancelled, which asks the model nothing.
     if (message.method === "session/prompt" && activeTurn?.cancelled && message.params?._meta?.fx?.cancelled !== true) throw new Error("Cancelled");
-    runtime.write(`${JSON.stringify(message)}\n`);
+    const frame = `${wellFormedJson(message)}\n`;
+    if (message.method === "session/prompt" && encoder.encode(frame).length > maxPromptFrameBytes) {
+      runtime.discardAttachments?.();
+      throw new RangeError(`prompt exceeds the ${maxPromptFrameBytes} byte libfx frame limit`);
+    }
+    runtime.write(frame);
     if (message.method === "session/prompt") activeTurn?.promptWritten();
   };
   const request = (method, params = {}) => new Promise((resolve, reject) => {
@@ -2107,16 +2138,14 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       if (turnId !== undefined && !validTurnId(turnId)) throw new TypeError(`turnId must be ${turnIdRule}`);
       checkOnAmbiguous(promptOptions.onAmbiguous);
       if (turnId !== undefined && journal) {
-        if (resumable && turnId === openTurnId) {
-          resumable = false;
-          return resumeOpenTurn(promptOptions);
-        }
+        if (resumable && turnId === openTurnId) return withResumable(() => resumeOpenTurn(promptOptions));
         if (turnId === lastTurnId) return endedTurn(turnId);
       }
       // A new prompt ends a turn the last process left open as interrupted.
-      resumable = false;
-      ambiguousCalls = [];
-      return normalizeTurn(startTurn(input, { ...promptOptions, turnId: turnId ?? `turn_${crypto.randomUUID()}` }));
+      return withResumable(() => {
+        ambiguousCalls = [];
+        return normalizeTurn(startTurn(input, { ...promptOptions, turnId: turnId ?? `turn_${crypto.randomUUID()}` }));
+      });
     },
     /**
      * Continues the turn the last process left open, with no new input, and
@@ -2131,10 +2160,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       if (handedOff) throw handedOffError();
       if (activeTurn) throw new Error("a prompt is already in progress for this session");
       checkOnAmbiguous(promptOptions.onAmbiguous);
-      if (resumable) {
-        resumable = false;
-        return resumeOpenTurn(promptOptions);
-      }
+      if (resumable) return withResumable(() => resumeOpenTurn(promptOptions));
       // With no open turn, the follow-ups the journal held are the work left.
       const next = followUps.find((entry) => entry.held);
       if (!next) return null;
@@ -2206,7 +2232,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       run.then(settle, settle);
       return run;
     },
-    async close() {
+    close() { return (closePromise ??= (async () => {
       hookScopes.clear();
       if (closing) {
         await runtime.exited;
@@ -2219,12 +2245,13 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       closeBegun = true;
       for (const entry of followUps.splice(0)) entry.rejectTurn?.(new Error("fx agent closed before the follow-up ran"));
       const turn = activeTurn;
-      turn?.cancel();
+      // cancel() already aborted tools and host effects; finish shutting down.
+      try { turn?.cancel(); } catch {}
+      if (turn?.cancelFailed && !closing) { closing = true; runtime.closeStdin(); }
       if (turn) await turn.result.catch(() => {});
       // A checkpoint being taken needs the core; it finishes first.
       await checkpointing;
-      closing = true;
-      runtime.closeStdin();
+      if (!closing) { closing = true; runtime.closeStdin(); }
       await runtime.exited;
       // Every append the session started has landed, or close reports why.
       if (journal) {
@@ -2237,7 +2264,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         await closeJournal();
         if (failure) throw failure;
       }
-    },
+    })()); },
   };
   return agent;
 
@@ -2592,16 +2619,21 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         runtime.closeSteering?.();
         resumeOutput?.();
         resumeOutput = null;
-        if (!closing) send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } });
-        for (const controller of toolControllers) controller.abort();
-        // The native core ends its side of the turn's open model request
-        // itself, once it takes the cancel and marks the turn cancelling, so
-        // the request's end ends the turn cancelled
-        // (`tests/tla/sdk/CancelMark.tla` `CancelEnd`, planted bug
-        // AbortFirst): the host aborts only its own fetch. The web core reads
-        // no message while its request is open, so the host ends the request.
-        if (!closing && runtime.cancelHostFetch) runtime.cancelHostFetch();
-        else runtime.abortHostEffects();
+        let sent = false;
+        try {
+          if (!closing) { send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } }); sent = true; }
+        } finally {
+          if (!sent) turn.cancelFailed = true;
+          for (const controller of toolControllers) controller.abort();
+          // The native core ends its side of the turn's open model request
+          // itself, once it takes the cancel and marks the turn cancelling, so
+          // the request's end ends the turn cancelled
+          // (`tests/tla/sdk/CancelMark.tla` `CancelEnd`, planted bug
+          // AbortFirst): the host aborts only its own fetch. The web core reads
+          // no message while its request is open, so the host ends the request.
+          if (sent && runtime.cancelHostFetch) runtime.cancelHostFetch();
+          else runtime.abortHostEffects();
+        }
       },
       [Symbol.asyncIterator]() {
         if (iteratorTaken) throw new Error("a turn has only one event consumer");
@@ -2632,7 +2664,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     }
     activeTurn = turn;
     activeTurnJournalEnded = false;
-    runtime.openSteering?.();
+    runtime.openSteering?.(resuming);
     const abort = () => turn.cancel();
     signal?.addEventListener("abort", abort, { once: true });
     const imagePrepCancelled = asyncImages ? new Promise((resolve, reject) => {
@@ -2720,17 +2752,18 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
           terminalError = reportJournalFailure();
           throw terminalError;
         }
-        if (cancelled && error.message === "Cancelled") {
-          // A cancel the core answered with an error says so only once the
-          // turn's records are stored too, as an answered cancel does
+        const isCancelled = cancelled && error?.message === "Cancelled";
+        if (isCancelled || error?.[coreAnswered] || error?.code === "crash_loop") {
+          // A cancel or error the core answered says so only once the turn's
+          // records are stored too, as an answered turn does
           // (`tests/tla/sdk/CancelMark.tla` `SaidAfterMark`).
           if (journal) await journalSettled().catch(() => {});
           if (journalFailure) {
             terminalError = reportJournalFailure();
             throw terminalError;
           }
-          noteTurnEnded();
-          return { stopReason: "cancelled" };
+          if (isCancelled || activeTurnJournalEnded) noteTurnEnded();
+          if (isCancelled) return { stopReason: "cancelled" };
         }
         terminalError = error;
         throw terminalError;
