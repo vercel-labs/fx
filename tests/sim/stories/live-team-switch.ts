@@ -12,24 +12,18 @@ const BUSY = "Provider switching is unavailable";
 // Matches WARM-2/WARM-10 (agent head-wait is `.patient = true` in gateway/client.zig).
 // Longer than 10s so QEMU polling and macOS's 10s hold-step cannot finish turn 1 early.
 const HOLD_SECONDS = 120;
-const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 
-// On macOS, `mac/box.ts` `waitFor` advances up to 10s per miss while `model.ts` holds
-// a reply (`clock.hold`), risking expiring the hold or `/v2/teams`. Poll in real time
-// on macOS; on Linux keep the polling loop inside the box.
+// Poll through `fx.screen()` in real time so `mac/box.ts` `waitFor` does not advance
+// up to 10s per miss while `model.ts` holds a reply, and tmux stays inside `fx.ts`.
 const waitPane = async (fx: Fx, need: string[], reject: string[] = [], seconds = 30): Promise<boolean> => {
   const ok = (p: string) => need.every((t) => p.includes(t)) && reject.every((t) => !p.includes(t)) && !p.includes(BUSY);
-  if (process.platform === "darwin") {
-    for (const end = Date.now() + seconds * 1000; Date.now() < end; await Bun.sleep(30)) {
-      const pane = await fx.screen();
-      if (pane.includes(BUSY)) return false;
-      if (ok(pane)) return true;
-    }
-    return false;
+  const stepMs = process.platform === "darwin" ? 30 : 200;
+  for (const end = Date.now() + seconds * 1000; Date.now() < end; await Bun.sleep(stepMs)) {
+    const pane = await fx.screen();
+    if (pane.includes(BUSY)) return false;
+    if (ok(pane)) return true;
   }
-  const has = (t: string) => `printf %s "$p" | grep -qF -- ${quote(t)}`;
-  const cond = [...need.map(has), ...reject.map((t) => `! ${has(t)}`)].join(" && ");
-  return (await fx.box.waitFor(`p=$(tmux capture-pane -p -t fx); { ${cond}; } || ${has(BUSY)}`, seconds)) && ok(await fx.screen());
+  return false;
 };
 
 export default [{
