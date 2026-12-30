@@ -21449,6 +21449,7 @@ describe("fx status --json UTF-8", () => {
     },
     45_000,
   );
+});
 
 describe("fx config nesting depth limit", () => {
   test("rejects settings and project config nested past 64 levels without crashing, while allowing 64 and startup", async () => {
