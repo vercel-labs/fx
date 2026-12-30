@@ -52,6 +52,7 @@ const scripts = [
   "test-agent-provider-tools.mjs",
   "test-agent-steering.mjs",
   "test-instruction-limits.mjs",
+  "test-mcp-adapter-bounds.mjs",
 ];
 for (const script of scripts) {
   const args = [fileURLToPath(new URL(script, import.meta.url))];

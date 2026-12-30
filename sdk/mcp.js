@@ -1,5 +1,10 @@
 const maxPages = 64;
+const maxTools = 1024;
+const maxDescriptionBytes = 64 * 1024;
+const maxSchemaBytes = 64 * 1024;
+const maxCatalogBytes = 4 * 1024 * 1024;
 const maxInstructionsBytes = 64 * 1024;
+const encoder = new TextEncoder();
 
 function contentText(content, mode = "tool") {
   if (typeof content === "string") return content;
@@ -49,18 +54,24 @@ export async function createMcpAdapter(client, options = {}) {
     const listed = await client.listTools(cursor === undefined ? undefined : { cursor });
     const tools = Array.isArray(listed) ? listed : listed?.tools;
     if (!Array.isArray(tools)) throw new TypeError("MCP listTools() returned an invalid tool catalog");
-    catalog.push(...tools);
+    for (let i = 0; i < tools.length; i += 1) {
+      if (catalog.length >= maxTools) throw new RangeError(`MCP tool catalog exceeds the ${maxTools} tool libfx limit`);
+      catalog.push(tools[i]);
+    }
     cursor = Array.isArray(listed) ? undefined : listed.nextCursor;
     if (cursor === undefined || cursor === null) break;
     if (typeof cursor !== "string" || cursor.length > 4096 || cursors.has(cursor)) throw new TypeError("MCP listTools() returned an invalid pagination cursor");
     cursors.add(cursor);
   }
   const names = new Set();
+  const seenNames = new Set();
+  let catalogBytes = 0;
   const tools = catalog.map((tool, index) => {
     if (!tool || typeof tool.name !== "string" || tool.name.length === 0 || tool.name.length > 256 || (tool.description !== undefined && typeof tool.description !== "string")) {
       throw new TypeError(`MCP tool ${index} is invalid`);
     }
-    if (catalog.some((previous, previousIndex) => previousIndex < index && previous?.name === tool.name)) throw new TypeError(`MCP tool ${tool.name} is duplicated`);
+    if (seenNames.has(tool.name)) throw new TypeError(`MCP tool ${tool.name} is duplicated`);
+    seenNames.add(tool.name);
     const base = `${prefix}${tool.name}`.replace(/[^A-Za-z0-9_-]/g, "_");
     let name = base.slice(0, 64);
     for (let suffix = 2; names.has(name); suffix += 1) {
@@ -68,10 +79,20 @@ export async function createMcpAdapter(client, options = {}) {
       name = `${base.slice(0, 64 - tail.length)}${tail}`;
     }
     names.add(name);
+    const description = tool.description || "MCP tool";
+    if (description.length > maxDescriptionBytes || encoder.encode(description).length > maxDescriptionBytes) throw new RangeError(`MCP tool ${tool.name} description exceeds the ${maxDescriptionBytes} byte libfx limit`);
+    const inputSchema = tool.inputSchema ?? { type: "object", properties: {} };
+    let schemaJson;
+    try { schemaJson = JSON.stringify(inputSchema); } catch { schemaJson = null; }
+    if (typeof schemaJson !== "string") throw new TypeError(`MCP tool ${tool.name} inputSchema must be JSON-serializable`);
+    const schemaBytes = schemaJson.length > maxSchemaBytes ? maxSchemaBytes + 1 : encoder.encode(schemaJson).length;
+    if (schemaBytes > maxSchemaBytes) throw new RangeError(`MCP tool ${tool.name} inputSchema exceeds the ${maxSchemaBytes} byte libfx limit`);
+    catalogBytes += encoder.encode(JSON.stringify({ name, description })).length + schemaBytes;
+    if (catalogBytes > maxCatalogBytes) throw new RangeError(`MCP tool catalog exceeds the ${maxCatalogBytes} byte libfx limit`);
     return {
       name,
-      description: tool.description || "MCP tool",
-      inputSchema: tool.inputSchema ?? { type: "object", properties: {} },
+      description,
+      inputSchema,
       // The server's hints are not trusted: a call is never run twice on its
       // own. A host that knows a tool is safe to repeat can set this to true.
       idempotent: false,
