@@ -10961,3 +10961,222 @@ for (const exit of GRID_EXITS) {
     define(`fault grid: a session ${exit}, entered by ${entry}, under every fault`, () => gridRow(exit, entry), TIMEOUT * 10);
   }
 }
+
+type RunningMutation = "valid" | "bad_data" | "missing_blob_listed" | "assistant_running_bad_data";
+
+const MISSING_RUNNING_BLOB = "a".repeat(64);
+
+function makeSeededPrng(seed: number): () => number {
+  let state = seed >>> 0;
+  return () => {
+    state = (state + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(state ^ (state >>> 15), 1 | state);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 0x100000000;
+  };
+}
+
+function mutateRunningLine(line: any, mode: RunningMutation): any {
+  if (mode === "valid") return line;
+  if (mode === "assistant_running_bad_data") {
+    if (line.type !== "assistant_running") return line;
+    const { blobs: _blobs, ...rest } = line;
+    return { ...rest, data: { bad: 1 } };
+  }
+  if (line.type !== "tool_running") return line;
+  if (mode === "bad_data") {
+    const { blobs: _blobs, ...rest } = line;
+    return { ...rest, data: { bad: 1 } };
+  }
+  return { ...line, data: { $blob: MISSING_RUNNING_BLOB }, blobs: [MISSING_RUNNING_BLOB] };
+}
+
+function rewriteRunningSession(home: string, id: string, mutations: RunningMutation[], crashLastTurn: number | null) {
+  let droppedAfterRunning = false;
+  let emittedCrash = false;
+  rebuildLog(home, id, (line) => {
+    if (crashLastTurn !== null && line.turn === crashLastTurn) {
+      if (droppedAfterRunning) return null;
+      if (line.kind === "item" && line.type === "tool_running") {
+        droppedAfterRunning = true;
+        emittedCrash = true;
+        return [
+          mutateRunningLine(line, mutations[line.turn - 1] ?? "valid"),
+          { v: 1, seq: 0, ts: line.ts, kind: "turn_interrupted", turn: crashLastTurn, reason: "crash" },
+        ];
+      }
+      if (line.kind === "turn_committed" || line.kind === "turn_interrupted") return null;
+    }
+    if (line.kind === "closed" && crashLastTurn !== null && !emittedCrash) return null;
+    if (line.kind === "item" && typeof line.turn === "number") {
+      return mutateRunningLine(line, mutations[line.turn - 1] ?? "valid");
+    }
+    return line;
+  });
+  if (crashLastTurn !== null) expect(emittedCrash).toBe(true);
+}
+
+function inspectSession(home: string, id: string, trace: string) {
+  return runFx(["session", "--id", id, "--json"], {
+    cwd: home,
+    env: { HOME: home, FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "session" },
+    timeoutMs: TIMEOUT,
+  });
+}
+
+function readTrace(path: string): string {
+  return existsSync(path) ? readFileSync(path, "utf8") : "";
+}
+
+test("lazy running decode: committed tool_running stays unread on inspect and resume, crashed turn fails", async () => {
+  const fixture = createFixture("fx-lazy-running-");
+  writeFileSync(join(fixture.workspace, "note.txt"), "hello note\n");
+  const gateway = startDynamicFakeGateway((body) => {
+    if (body.includes("lazy-follow-up")) return fakeGatewayFinalText("RESUMED_OK");
+    if (body.includes("lazy-read-1")) return fakeGatewayFinalText("READ_OK");
+    return fakeGatewaySse([
+      { type: "text-delta", id: "a1", delta: "opening note" },
+      { type: "tool-call", toolCallId: "lazy-read-1", toolName: "read_file", input: { path: "note.txt" } },
+      { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+    ]);
+  });
+  try {
+    const initial = await runFx(["ask", "--json", "--full-access", "read note.txt"], {
+      cwd: fixture.workspace,
+      env: env(fixture, gateway),
+      timeoutMs: TIMEOUT,
+    });
+    expect(initial.code, initial.stderr).toBe(0);
+    const id = JSON.parse(initial.stdout).session_id as string;
+    const lines = endedLogLines(fixture.home, id) as any[];
+    expect(lines.some((line) => line.kind === "item" && line.type === "tool_running")).toBe(true);
+    expect(lines.some((line) => line.kind === "item" && line.type === "assistant_running")).toBe(true);
+
+    const baseInspect = await inspectSession(fixture.home, id, join(fixture.root, "base-trace.log"));
+    expect(baseInspect.code, baseInspect.stderr).toBe(0);
+    const baseHistory = JSON.parse(baseInspect.stdout).history;
+
+    const cloneHome = (name: string) => {
+      const dir = join(fixture.root, name);
+      cpSync(fixture.home, dir, { recursive: true });
+      return dir;
+    };
+
+    for (const mode of ["bad_data", "missing_blob_listed", "assistant_running_bad_data"] as const) {
+      const home = cloneHome(`committed-${mode}`);
+      const trace = join(fixture.root, `committed-${mode}.trace`);
+      rewriteRunningSession(home, id, [mode], null);
+      const shown = await inspectSession(home, id, trace);
+      expect(shown.code, `${mode} inspect stdout=${shown.stdout} stderr=${shown.stderr}`).toBe(0);
+      expect(JSON.parse(shown.stdout).history, mode).toEqual(baseHistory);
+      expect(readTrace(trace), mode).not.toContain("sessions_v2_blob_unreadable");
+
+      const resumeTrace = join(fixture.root, `resume-${mode}.trace`);
+      const resumed = await runFx(["ask", "--json", "--full-access", "--resume", id, "lazy-follow-up"], {
+        cwd: fixture.workspace,
+        env: { ...env({ ...fixture, home }, gateway), FX_TRACE_LOG: resumeTrace, FX_TRACE_SCOPES: "session" },
+        timeoutMs: TIMEOUT,
+      });
+      expect(resumed.code, `${mode} resume stdout=${resumed.stdout} stderr=${resumed.stderr}`).toBe(0);
+      expect(JSON.parse(resumed.stdout).output, mode).toContain("RESUMED_OK");
+      expect(readTrace(resumeTrace), mode).not.toContain("sessions_v2_blob_unreadable");
+    }
+
+    const crashedValidHome = cloneHome("crashed-valid");
+    rewriteRunningSession(crashedValidHome, id, ["valid"], 1);
+    const crashedValid = await inspectSession(crashedValidHome, id, join(fixture.root, "crashed-valid.trace"));
+    expect(crashedValid.code, `crashed valid stdout=${crashedValid.stdout} stderr=${crashedValid.stderr}`).toBe(0);
+
+    for (const mode of ["bad_data", "missing_blob_listed", "assistant_running_bad_data"] as const) {
+      const home = cloneHome(`crashed-${mode}`);
+      const trace = join(fixture.root, `crashed-${mode}.trace`);
+      rewriteRunningSession(home, id, [mode], 1);
+      const failed = await inspectSession(home, id, trace);
+      expect(failed.code, `crashed ${mode} unexpectedly succeeded`).not.toBe(0);
+      expect(`${failed.stdout}\n${failed.stderr}\n${readTrace(trace)}`, `crashed ${mode}`).toMatch(/InvalidSessionFormat|UnknownField|sessions_v2_blob_unreadable/);
+    }
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 2);
+
+test("lazy running decode: fuzzed multi-turn mutations match inspect parity", async () => {
+  const fixture = createFixture("fx-lazy-running-fuzz-");
+  writeFileSync(join(fixture.workspace, "note.txt"), "fuzz note\n");
+  const gateway = startDynamicFakeGateway((body) => {
+    for (const n of [3, 2, 1]) {
+      if (body.includes(`fuzz-turn-${n}`)) {
+        if (body.includes(`fuzz-call-${n}`)) return fakeGatewayFinalText(`DONE_${n}`);
+        return fakeGatewaySse([
+          { type: "text-delta", id: `a${n}`, delta: `step ${n}` },
+          { type: "tool-call", toolCallId: `fuzz-call-${n}`, toolName: "read_file", input: { path: "note.txt" } },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+        ]);
+      }
+    }
+    return fakeGatewayFinalText("UNEXPECTED");
+  });
+  try {
+    let id = "";
+    for (const n of [1, 2, 3]) {
+      const args = n === 1
+        ? ["ask", "--json", "--full-access", `fuzz-turn-${n}`]
+        : ["ask", "--json", "--full-access", "--resume", id, `fuzz-turn-${n}`];
+      const res = await runFx(args, { cwd: fixture.workspace, env: env(fixture, gateway), timeoutMs: TIMEOUT });
+      expect(res.code, `turn ${n}: ${res.stderr}`).toBe(0);
+      id = JSON.parse(res.stdout).session_id as string;
+    }
+
+    const committedBase = await inspectSession(fixture.home, id, join(fixture.root, "base-ok.trace"));
+    expect(committedBase.code, committedBase.stderr).toBe(0);
+    const committedHistory = JSON.parse(committedBase.stdout).history;
+
+    const crashedBaseHome = join(fixture.root, "base-crash");
+    cpSync(fixture.home, crashedBaseHome, { recursive: true });
+    rewriteRunningSession(crashedBaseHome, id, ["valid", "valid", "valid"], 3);
+    const crashedBase = await inspectSession(crashedBaseHome, id, join(fixture.root, "base-crash.trace"));
+    expect(crashedBase.code, `crashedBase stdout=${crashedBase.stdout} stderr=${crashedBase.stderr}`).toBe(0);
+    const crashedHistory = JSON.parse(crashedBase.stdout).history;
+
+    const modes: RunningMutation[] = ["valid", "bad_data", "missing_blob_listed", "assistant_running_bad_data"];
+    const next = makeSeededPrng(0x7c3e91a5);
+    const seen = { committedBad: 0, committedBlob: 0, committedAsst: 0, crashedValid: 0, crashedBad: 0 };
+
+    for (let i = 0; i < 24; i++) {
+      const endCrashed = next() < 0.4;
+      const mutations: RunningMutation[] = [0, 1, 2].map(() => modes[Math.floor(next() * modes.length)]!);
+      if (i === 0) mutations[2] = "valid";
+      const home = join(fixture.root, `case-${i}`);
+      const trace = join(fixture.root, `case-${i}.trace`);
+      cpSync(fixture.home, home, { recursive: true });
+      rewriteRunningSession(home, id, mutations, endCrashed ? 3 : null);
+
+      const expectedFail = endCrashed && mutations[2] !== "valid";
+      const res = await inspectSession(home, id, trace);
+      const label = `case=${i} crashed=${endCrashed} mutations=${mutations.join(",")}`;
+      if (expectedFail) {
+        seen.crashedBad++;
+        expect(res.code, label).not.toBe(0);
+        expect(`${res.stdout}\n${res.stderr}\n${readTrace(trace)}`, label).toMatch(/InvalidSessionFormat|UnknownField|sessions_v2_blob_unreadable/);
+      } else {
+        if (endCrashed) seen.crashedValid++;
+        if (mutations.slice(0, endCrashed ? 2 : 3).includes("bad_data")) seen.committedBad++;
+        if (mutations.slice(0, endCrashed ? 2 : 3).includes("missing_blob_listed")) seen.committedBlob++;
+        if (mutations.slice(0, endCrashed ? 2 : 3).includes("assistant_running_bad_data")) seen.committedAsst++;
+        expect(res.code, `${label} stdout=${res.stdout} stderr=${res.stderr}`).toBe(0);
+        expect(readTrace(trace), label).not.toContain("sessions_v2_blob_unreadable");
+        expect(JSON.parse(res.stdout).history, label).toEqual(endCrashed ? crashedHistory : committedHistory);
+      }
+      rmSync(home, { recursive: true, force: true });
+    }
+    expect(seen.committedBad).toBeGreaterThan(0);
+    expect(seen.committedBlob).toBeGreaterThan(0);
+    expect(seen.committedAsst).toBeGreaterThan(0);
+    expect(seen.crashedValid).toBeGreaterThan(0);
+    expect(seen.crashedBad).toBeGreaterThan(0);
+  } finally {
+    gateway.stop();
+    rmSync(fixture.root, { recursive: true, force: true });
+  }
+}, TIMEOUT * 4);

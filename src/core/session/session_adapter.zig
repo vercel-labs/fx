@@ -9263,11 +9263,15 @@ noinline fn replay(
     // already answer or hold (D28).
     var turn_arena = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena_ref(&turn_arena);
+    const ta = turn_arena.allocator();
     var running: std.ArrayList(session_event.ConversationToolCall) = .empty;
     var represented: std.ArrayList([]const u8) = .empty;
     // Each streamed prefix starts a new batch of calls. A finished step's
     // own assistant piece supersedes those prefixes (D51).
     var prefixes: std.ArrayList(RunningPrefix) = .empty;
+    // Committed/discarded `tool_running`/`assistant_running` rows are decoded only when materialized; outer CRC32C/envelope still runs on every line, and `verifySession`/`fx doctor`/`openFork` still check all blob refs.
+    var pending_running: std.ArrayList(sm.Cursor) = .empty;
+    var pending_prefixes: std.ArrayList(sm.Cursor) = .empty;
     var from = start;
     reading: while (true) {
         var page = try src.read(src.store.manager.gpa, from, replay_page_lines);
@@ -9280,7 +9284,11 @@ noinline fn replay(
                 // A held turn ended before this line, so it stays kept; the
                 // open one counts when it saved a step the compaction kept.
                 passed_skip = true;
-                const running_step = prefixes.items.len != 0 or hasUnfinishedRunning(running.items, represented.items);
+                var running_step = prefixes.items.len != 0 or pending_prefixes.items.len != 0;
+                if (!running_step and sink.kept != null and !builder.isIdle()) {
+                    try materializeRunning(&src, ta, page.entries, &pending_running, &pending_prefixes, &running, &prefixes);
+                    running_step = hasUnfinishedRunning(running.items, represented.items);
+                }
                 open_kept = if (sink.kept) |counted| counted.openKept(&builder, open_turn, running_step) else false;
                 continue;
             };
@@ -9301,6 +9309,8 @@ noinline fn replay(
                     running = .empty;
                     represented = .empty;
                     prefixes = .empty;
+                    pending_running = .empty;
+                    pending_prefixes = .empty;
                 },
                 .item => |piece| {
                     if (std.mem.eql(u8, piece.type, yielded_type)) {
@@ -9345,28 +9355,24 @@ noinline fn replay(
                     if (std.mem.eql(u8, piece.type, workspace_capture_type)) continue;
                     // A model request's recovery status, for reading the log.
                     if (std.mem.eql(u8, piece.type, model_recovery_type)) continue;
-                    const ta = turn_arena.allocator();
                     if (std.mem.eql(u8, piece.type, running_type)) {
-                        // Kept for the whole turn: copies, not views of the page.
-                        const decoded = try decodePiece(ta, .tool_call, try src.pieceData(ta, piece), .alloc_always);
-                        // The same depth rule the session builder applies, so a resumed call never holds arguments stringify cannot write.
-                        var call = decoded.tool_call;
-                        const saved = types.savedArguments(call.arguments_json, call.argument_integrity);
-                        call.arguments_json = saved.arguments_json;
-                        call.argument_integrity = saved.argument_integrity;
-                        try running.append(ta, call);
-                        if (copy_prompt and containsId(kept_copy.?.call_ids, call.call_id)) open_kept = true;
+                        try pending_running.append(ta, .{ .offset = entry.offset, .seq = entry.seq });
+                        if (copy_prompt and !open_kept) {
+                            try materializeRunning(&src, ta, page.entries, &pending_running, &pending_prefixes, &running, &prefixes);
+                            if (containsId(kept_copy.?.call_ids, running.items[running.items.len - 1].call_id)) open_kept = true;
+                        }
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, running_assistant_type)) {
-                        const value = try decodePiece(ta, .assistant, try src.pieceData(ta, piece), .alloc_always);
-                        try prefixes.append(ta, .{ .first = running.items.len, .text = value.assistant.text });
+                        try pending_prefixes.append(ta, .{ .offset = entry.offset, .seq = entry.seq });
                         continue;
                     }
                     if (std.mem.eql(u8, piece.type, running_discarded_type)) {
                         if (emptyTurnMarkerItem(running_discarded_type, src, &builder, piece)) {
                             running.clearRetainingCapacity();
                             prefixes.clearRetainingCapacity();
+                            pending_running.clearRetainingCapacity();
+                            pending_prefixes.clearRetainingCapacity();
                         }
                         continue;
                     }
@@ -9474,6 +9480,7 @@ noinline fn replay(
                         .model_call => unreachable,
                         .assistant => |value| {
                             prefixes.clearRetainingCapacity();
+                            pending_prefixes.clearRetainingCapacity();
                             try builder.appendAssistant(value);
                             if (copy_prompt and value.provider_replay != null) {
                                 const digest = KeptCopy.replyDigest(value.provider_replay.?);
@@ -9508,6 +9515,7 @@ noinline fn replay(
                             dropReplaced(alloc, &replaced);
                             var interruption = value;
                             interruption.steering_handoff = steering_handoff;
+                            if (interruption.reason == .cancelled) try materializeRunning(&src, ta, page.entries, &pending_running, &pending_prefixes, &running, &prefixes);
                             var turn = try builder.finishInterrupted(interruption);
                             if (interruption.reason == .cancelled) {
                                 _ = answerRunning(alloc, &turn.interrupted, running.items, represented.items, prefixes.items, .recorded_only) catch |err| {
@@ -9538,7 +9546,10 @@ noinline fn replay(
                         // A kept turn's fresh copy follows it; any other
                         // superseded turn leaves nothing a copy keeps.
                         forgetKeptCopy(&kept_copy, &copy_prompt, &copy_arena);
-                        if (open_kept) kept_copy = try KeptCopy.of(copy_arena.allocator(), &builder, running.items);
+                        if (open_kept) {
+                            try materializeRunning(&src, ta, page.entries, &pending_running, &pending_prefixes, &running, &prefixes);
+                            kept_copy = try KeptCopy.of(copy_arena.allocator(), &builder, running.items);
+                        }
                         builder.deinit();
                         builder = session_log.ConversationTurnBuilder.init(alloc);
                         continues_held = false;
@@ -9555,6 +9566,7 @@ noinline fn replay(
                     }
                     dropReplaced(alloc, &replaced);
                     if (interrupted_item or builder.isIdle()) continue;
+                    try materializeRunning(&src, ta, page.entries, &pending_running, &pending_prefixes, &running, &prefixes);
                     var turn = try builder.finishInterrupted(.{ .reason = switch (ended.reason) {
                         .cancel, .closed => .cancelled,
                         .failed, .crash => .failed,
@@ -9610,6 +9622,49 @@ noinline fn replay(
     abandonContinuation(alloc, src.id, "end_of_log", &builder, &continues_held);
     try releaseHeld(sink, &held, &waiting);
     if (!builder.isIdle()) debug_trace.logf("session", "event=sessions_v2_replay_open_turn session={s} dropped=unfinished_pieces", .{src.id});
+}
+
+noinline fn materializeRunning(src: *const Source, ta: Allocator, page_entries: []const sm.Entry, pending_running: *std.ArrayList(sm.Cursor), pending_prefixes: *std.ArrayList(sm.Cursor), running: *std.ArrayList(session_event.ConversationToolCall), prefixes: *std.ArrayList(RunningPrefix)) !void {
+    @branchHint(.cold);
+    const pr = pending_running.items;
+    const pp = pending_prefixes.items;
+    if (pr.len == 0 and pp.len == 0) return;
+    const page_first_seq = if (page_entries.len > 0) page_entries[0].seq else std.math.maxInt(u64);
+    var ri: usize = 0;
+    var pi: usize = 0;
+    while (ri < pr.len or pi < pp.len) {
+        const first = if (pi < pp.len and (ri == pr.len or pp[pi].seq < pr[ri].seq)) pp[pi] else pr[ri];
+        var rpage: ?sm.Page = if (first.seq < page_first_seq) try src.read(src.store.manager.gpa, .{ .at = first }, @intCast(@min(@as(u64, replay_page_lines), page_first_seq - first.seq))) else null;
+        defer if (rpage) |*p| p.deinit();
+        if (rpage) |p| if (p.damaged or p.entries.len == 0) return error.InvalidSessionFormat;
+        const before = ri + pi;
+        for (if (rpage) |p| p.entries else page_entries) |e| {
+            if (ri == pr.len and pi == pp.len) break;
+            const is_prefix = pi < pp.len and (ri == pr.len or pp[pi].seq < pr[ri].seq);
+            const target = if (is_prefix) pp[pi] else pr[ri];
+            if (e.seq < target.seq) continue;
+            if (e.seq != target.seq or e.offset != target.offset or e.body == null or e.body.? != .item) return error.InvalidSessionFormat;
+            const piece = e.body.?.item;
+            if (!std.mem.eql(u8, piece.type, if (is_prefix) running_assistant_type else running_type)) return error.InvalidSessionFormat;
+            if (builtin.is_test) _ = test_running_decode_count.fetchAdd(1, .monotonic);
+            const data = try src.pieceData(ta, piece);
+            if (is_prefix) {
+                try prefixes.append(ta, .{ .first = running.items.len, .text = (try decodePiece(ta, .assistant, data, .alloc_always)).assistant.text });
+                pi += 1;
+            } else {
+                var call = (try decodePiece(ta, .tool_call, data, .alloc_always)).tool_call;
+                const saved = types.savedArguments(call.arguments_json, call.argument_integrity);
+                call.arguments_json = saved.arguments_json;
+                call.argument_integrity = saved.argument_integrity;
+                try running.append(ta, call);
+                ri += 1;
+            }
+        }
+        if (rpage == null or ri + pi == before) break;
+    }
+    if (ri < pr.len or pi < pp.len) return error.InvalidSessionFormat;
+    pending_running.clearRetainingCapacity();
+    pending_prefixes.clearRetainingCapacity();
 }
 
 inline fn failHistoryTurn(err: anytype) @TypeOf(err)!types.HistoryTurn {
@@ -9882,7 +9937,8 @@ fn collectCancelledPendingCalls(
         if (hasExecutionToolCall(turn.execution, call.call_id)) continue;
         if (turn.tool_call) |active| if (std.mem.eql(u8, active.id, call.call_id)) continue;
         if (containsToolCallId(pending.items, call.call_id)) continue;
-        try pending.append(alloc, try types.dupeToolCall(alloc, historyToolCall(call)));
+        try pending.ensureUnusedCapacity(alloc, 1);
+        pending.appendAssumeCapacity(try types.dupeToolCall(alloc, historyToolCall(call)));
     }
     if (pending.items.len == 0) {
         pending.deinit(alloc);
@@ -29681,6 +29737,7 @@ test "input records held before turn 1 publish with turn 1" {
 }
 
 var test_read_to_count: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
+var test_running_decode_count: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
 var test_encode_event_count: if (builtin.is_test) std.atomic.Value(usize) else void = if (builtin.is_test) .init(0) else {};
 var test_encode_event_session: if (builtin.is_test) ?*const Session else void = if (builtin.is_test) null else {};
 var test_reads_from_line_one: if (builtin.is_test) std.atomic.Value(u64) else void = if (builtin.is_test) .init(0) else {};
@@ -31015,5 +31072,427 @@ test "full transcript screen isolation: randomized BlobHost and Store lifetime" 
         };
         debug_trace.shutdown();
         try testing.expectEqual(@as(usize, 1), try countStoreCloseInTrace(alloc, trace_path));
+    }
+}
+
+test "lazy running decode skips committed, discarded, and failed-item turns while materializing interrupted and cross-page turns" {
+    const H = struct {
+        fn free(alloc: Allocator, history: []const types.HistoryTurn) void {
+            for (history) |turn| types.freeHistoryTurn(alloc, turn);
+            alloc.free(history);
+        }
+        fn freeList(alloc: Allocator, list: *std.ArrayList(types.HistoryTurn)) void {
+            for (list.items) |turn| types.freeHistoryTurn(alloc, turn);
+            list.deinit(alloc);
+        }
+        fn call(a: Allocator, id: []const u8, name: []const u8) ![]u8 {
+            return encodePiece(a, .{ .tool_call = .{ .call_id = id, .tool_name = name, .arguments_json = "{}" } });
+        }
+        fn prefix(a: Allocator, text: []const u8) ![]u8 {
+            return encodePiece(a, .{ .assistant = .{ .text = text } });
+        }
+        fn importRow(t: *TestHome, alloc: Allocator, a: Allocator, id: []const u8, item_type: []const u8, is_blob: bool, user_ev: sm.Event, tail: []const sm.Event) !void {
+            const imported = try t.store.manager.openImport(.{ .id = id, .workspace = "/w", .host = .ask, .created_ms = 1000 });
+            defer imported.release();
+            var hash_buf: [artifact_digest.blob_hex_bytes]u8 = undefined;
+            var blobs_buf: [1][]const u8 = undefined;
+            const row_ev: sm.Event = if (is_blob) blk: {
+                hash_buf = try imported.putBlob("{\"unused\":1}");
+                blobs_buf = .{&hash_buf};
+                break :blk .{ .item = .{ .type = item_type, .data = try a.print("{{\"{s}\":\"{s}\"}}", .{ blob_ref_key, &hash_buf }), .blobs = &blobs_buf } };
+            } else .{ .item = .{ .type = item_type, .data = "{\"bad\":1}" } };
+            var evs: std.ArrayList(sm.Event) = .empty;
+            try evs.appendSlice(a, &.{ .turn_started, user_ev, row_ev });
+            try evs.appendSlice(a, tail);
+            _ = try imported.appendAt(evs.items, 2000);
+            try imported.publishImport();
+            if (is_blob) {
+                const blob_path = try t.store.manager.blobPath(alloc, id, &hash_buf);
+                defer alloc.free(blob_path);
+                try std.Io.Dir.deleteFileAbsolute(io_mod.getIo(), blob_path);
+            }
+        }
+    };
+    const alloc = testing.allocator;
+    var arena = std.heap.ArenaAllocator.init(alloc);
+    defer arena.deinit();
+    const a = arena.allocator();
+
+    const user_ev: sm.Event = .{ .item = .{ .type = "user", .data = try encodePiece(a, .{ .user = .{ .text = "go" } }) } };
+    const asst_ev: sm.Event = .{ .item = .{ .type = "assistant", .data = try H.prefix(a, "done") } };
+    const end_ev: sm.Event = .{ .item = .{ .type = "turn_end", .data = try encodePiece(a, .{ .turn_completed = .{} }) } };
+    const pad_ev: sm.Event = .{ .item = .{ .type = model_recovery_type, .data = "{}" } };
+    const discard_ev: sm.Event = .{ .item = .{ .type = running_discarded_type, .data = "{}" } };
+    const cancel_ev: sm.Event = .{ .item = .{ .type = "interruption", .data = try encodePiece(a, .{ .interrupted = .{ .reason = .cancelled } }) } };
+    const fail_ev: sm.Event = .{ .item = .{ .type = "interruption", .data = try encodePiece(a, .{ .interrupted = .{ .reason = .failed } }) } };
+
+    const bad_rows = [_]struct { label: []const u8, item_type: []const u8, is_blob: bool }{
+        .{ .label = "tool-bad", .item_type = running_type, .is_blob = false },
+        .{ .label = "tool-blob", .item_type = running_type, .is_blob = true },
+        .{ .label = "asst-bad", .item_type = running_assistant_type, .is_blob = false },
+        .{ .label = "asst-blob", .item_type = running_assistant_type, .is_blob = true },
+    };
+
+    // 1. Committed, discarded, and .failed interruption never decode running rows (even malformed or missing-blob);
+    //    .cancelled interruption and .crash turn_interrupted decode them and fail without leaking.
+    for (bad_rows) |row| {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+
+        const ok_cases = [_]struct { suffix: []const u8, tail: []const sm.Event }{
+            .{ .suffix = "ok", .tail = &.{ asst_ev, end_ev, .turn_committed } },
+            .{ .suffix = "disc", .tail = &.{ discard_ev, .{ .turn_interrupted = .crash } } },
+            .{ .suffix = "fail", .tail = &.{ fail_ev, .{ .turn_interrupted = .failed } } },
+        };
+        for (ok_cases) |tc| {
+            const id = try a.print("1786460757753-{s}-{s}", .{ row.label, tc.suffix });
+            try H.importRow(&t, alloc, a, id, row.item_type, row.is_blob, user_ev, tc.tail);
+            const before = test_running_decode_count.load(.monotonic);
+            const history = try detailHistory(.{ .store = &t.store, .id = id }, alloc);
+            defer H.free(alloc, history);
+            try testing.expectEqual(before, test_running_decode_count.load(.monotonic));
+            try testing.expectEqual(@as(usize, 1), history.len);
+        }
+
+        const err_cases = [_]struct { suffix: []const u8, tail: []const sm.Event }{
+            .{ .suffix = "cancel", .tail = &.{ cancel_ev, .{ .turn_interrupted = .cancel } } },
+            .{ .suffix = "crash", .tail = &.{.{ .turn_interrupted = .crash }} },
+        };
+        for (err_cases) |tc| {
+            const id = try a.print("1786460757753-{s}-{s}", .{ row.label, tc.suffix });
+            try H.importRow(&t, alloc, a, id, row.item_type, row.is_blob, user_ev, tc.tail);
+            try testing.expectError(if (row.is_blob) error.InvalidSessionFormat else error.UnknownField, detailHistory(.{ .store = &t.store, .id = id }, alloc));
+        }
+    }
+
+    // 2. Cross-page (> 256 lines) interleaved assistant_running + tool_running preserves order,
+    //    RunningPrefix.first alignment, and works with detailHistory (src.handle == null) plus
+    //    a trailing damaged line on the later page.
+    {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+        const id = "1786460757753-lazy-xpage";
+        var evs: std.ArrayList(sm.Event) = .empty;
+        try evs.appendSlice(a, &.{
+            .turn_started,
+            user_ev,
+            .{ .item = .{ .type = running_assistant_type, .data = try H.prefix(a, "P1 ") } },
+            .{ .item = .{ .type = running_type, .data = try H.call(a, "c1", "shell") } },
+        });
+        for (0..replay_page_lines + 8) |_| try evs.append(a, pad_ev);
+        try evs.appendSlice(a, &.{
+            .{ .item = .{ .type = running_assistant_type, .data = try H.prefix(a, "P1 P2") } },
+            .{ .item = .{ .type = running_type, .data = try H.call(a, "c2", "read_file") } },
+            .{ .item = .{ .type = running_type, .data = try H.call(a, "c3", "read_file") } },
+            .{ .turn_interrupted = .crash },
+            .turn_started,
+            .{ .item = .{ .type = model_recovery_type, .data = "{\"tag\":\"TAIL_DMG\"}" } },
+        });
+        try importTurn(&t, id, evs.items);
+        try damageLineWith(&t, id, "TAIL_DMG");
+
+        var history: std.ArrayList(types.HistoryTurn) = .empty;
+        defer H.freeList(alloc, &history);
+        var detail: DetailSink = .{ .alloc = alloc, .history = &history };
+        var sink = ReplaySink.init(&detail);
+        var damaged = false;
+        sink.damaged = &damaged;
+        try replay(.{ .store = &t.store, .id = id }, alloc, .start, null, sink);
+        try testing.expect(damaged);
+        try testing.expectEqual(@as(usize, 1), history.items.len);
+        const steps = history.items[0].interrupted.execution.tool_steps;
+        try testing.expectEqual(@as(usize, 2), steps.len);
+        try testing.expectEqualStrings("P1 ", steps[0].assistant.?);
+        try testing.expectEqual(@as(usize, 1), steps[0].tool_calls.len);
+        try testing.expectEqualStrings("c1", steps[0].tool_calls[0].id);
+        try testing.expectEqualStrings("P2", steps[1].assistant.?);
+        try testing.expectEqual(@as(usize, 2), steps[1].tool_calls.len);
+        try testing.expectEqualStrings("c2", steps[1].tool_calls[0].id);
+        try testing.expectEqualStrings("c3", steps[1].tool_calls[1].id);
+    }
+
+    // 3. .assistant clears pending_prefixes only (keeping pending_running intact);
+    //    skip_offset partial materialization preserves RunningPrefix.first alignment across pages;
+    //    copy_prompt with 2 tool_running items marks open_kept when the 2nd matches kept_copy.
+    {
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+
+        const keep_id = "1786460757753-lazy-asst-clear";
+        try importTurn(&t, keep_id, &.{
+            .turn_started,
+            user_ev,
+            .{ .item = .{ .type = running_assistant_type, .data = "{\"bad\":1}" } },
+            .{ .item = .{ .type = running_type, .data = try H.call(a, "c1", "shell") } },
+            asst_ev,
+            .{ .item = .{ .type = running_assistant_type, .data = try H.prefix(a, "after") } },
+            .{ .item = .{ .type = running_type, .data = try H.call(a, "c2", "shell") } },
+            .{ .turn_interrupted = .crash },
+        });
+        const h = try detailHistory(.{ .store = &t.store, .id = keep_id }, alloc);
+        defer H.free(alloc, h);
+        const steps = h[0].interrupted.execution.tool_steps;
+        try testing.expectEqual(@as(usize, 3), steps.len);
+        try testing.expectEqualStrings("done", steps[0].assistant.?);
+        try testing.expectEqual(@as(usize, 0), steps[0].tool_calls.len);
+        try testing.expectEqual(@as(?[]u8, null), steps[1].assistant);
+        try testing.expectEqualStrings("c1", steps[1].tool_calls[0].id);
+        try testing.expectEqualStrings("after", steps[2].assistant.?);
+        try testing.expectEqualStrings("c2", steps[2].tool_calls[0].id);
+
+        const compacted: sm.Event = .{ .compacted = try jsonValue(a, CompactedData{ .summary = .{ .text = "s" }, .removed_turn_count = 0, .compaction_count = 1 }) };
+        const copy_id = "1786460757753-lazy-copy-prompt";
+        try importTurn(&t, copy_id, &.{
+            .turn_started,
+            user_ev,
+            .{ .item = .{ .type = running_type, .data = try H.call(a, "k2", "shell") } },
+            compacted,
+            .{ .item = .{ .type = running_assistant_type, .data = try H.prefix(a, "later") } },
+            .{ .item = .{ .type = superseded_type, .data = "{}" } },
+            .{ .turn_interrupted = .failed },
+            .turn_started,
+            user_ev,
+            .{ .item = .{ .type = running_type, .data = try H.call(a, "other", "shell") } },
+            .{ .item = .{ .type = running_assistant_type, .data = try H.prefix(a, "mid") } },
+            .{ .item = .{ .type = running_type, .data = try H.call(a, "k2", "shell") } },
+            .{ .turn_interrupted = .crash },
+        });
+        const at = try compactionCursorAt(&t, a, copy_id, 1);
+        var out: std.ArrayList(types.HistoryTurn) = .empty;
+        defer H.freeList(alloc, &out);
+        var detail: DetailSink = .{ .alloc = alloc, .history = &out };
+        var kept: KeptTurns = .{ .keep_from_turn = null, .keep_tool_steps = 0 };
+        var sink = ReplaySink.init(&detail);
+        sink.kept = &kept;
+        try replay(.{ .store = &t.store, .id = copy_id }, alloc, .start, at.offset, sink);
+        try testing.expectEqual(@as(usize, 1), kept.count);
+        const csteps = out.items[0].interrupted.execution.tool_steps;
+        try testing.expectEqual(@as(usize, 2), csteps.len);
+        try testing.expectEqualStrings("other", csteps[0].tool_calls[0].id);
+        try testing.expectEqualStrings("mid", csteps[1].assistant.?);
+        try testing.expectEqualStrings("k2", csteps[1].tool_calls[0].id);
+
+        // When pending_prefixes is non-empty at skip_offset, skip materialization on a committed turn.
+        const pref_skip_id = "1786460757753-lazy-skip-pref";
+        try importTurn(&t, pref_skip_id, &.{
+            .turn_started,
+            user_ev,
+            .{ .item = .{ .type = running_assistant_type, .data = "{\"bad\":1}" } },
+            compacted,
+            asst_ev,
+            end_ev,
+            .turn_committed,
+        });
+        const pat = try compactionCursorAt(&t, a, pref_skip_id, 1);
+        var pout: std.ArrayList(types.HistoryTurn) = .empty;
+        defer H.freeList(alloc, &pout);
+        var pdetail: DetailSink = .{ .alloc = alloc, .history = &pout };
+        var pkept: KeptTurns = .{ .keep_from_turn = null, .keep_tool_steps = 0 };
+        var psink = ReplaySink.init(&pdetail);
+        psink.kept = &pkept;
+        const before = test_running_decode_count.load(.monotonic);
+        try replay(.{ .store = &t.store, .id = pref_skip_id }, alloc, .start, pat.offset, psink);
+        try testing.expectEqual(before, test_running_decode_count.load(.monotonic));
+        try testing.expectEqual(@as(usize, 1), pkept.count);
+
+        // OOM during materializeRunning at both .cancelled and .crash leaks nothing.
+        for ([_]struct { id: []const u8, evs: []const sm.Event }{
+            .{ .id = "1786460757753-lazy-oom-c", .evs = &.{ .turn_started, user_ev, .{ .item = .{ .type = running_type, .data = try H.call(a, "c1", "shell") } }, cancel_ev, .{ .turn_interrupted = .cancel } } },
+            .{ .id = "1786460757753-lazy-oom-x", .evs = &.{ .turn_started, user_ev, .{ .item = .{ .type = running_type, .data = try H.call(a, "c1", "shell") } }, .{ .turn_interrupted = .crash } } },
+        }) |oc| {
+            try importTurn(&t, oc.id, oc.evs);
+            var idx: usize = 0;
+            while (idx < 64) : (idx += 1) {
+                var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = idx });
+                if (detailHistory(.{ .store = &t.store, .id = oc.id }, failing.allocator())) |hist| {
+                    H.free(failing.allocator(), hist);
+                    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                    break;
+                } else |err| {
+                    try testing.expectEqual(error.OutOfMemory, err);
+                    try testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+                }
+            }
+            try testing.expect(idx > 0 and idx < 64);
+        }
+
+        // Direct materializeRunning with a missing target cursor fails instead of looping.
+        {
+            const src: Source = .{ .store = &t.store, .id = "1786460757753-lazy-oom-x" };
+            var pr: std.ArrayList(sm.Cursor) = .empty;
+            defer pr.deinit(alloc);
+            var pp: std.ArrayList(sm.Cursor) = .empty;
+            var r_out: std.ArrayList(session_event.ConversationToolCall) = .empty;
+            var p_out: std.ArrayList(RunningPrefix) = .empty;
+            try pr.append(alloc, .{ .offset = 0, .seq = 999 });
+            try testing.expectError(error.InvalidSessionFormat, materializeRunning(&src, alloc, &.{}, &pr, &pp, &r_out, &p_out));
+        }
+    }
+}
+
+test "lazy running decode fuzz matches reference parity across 4 fixed seeds" {
+    const alloc = testing.allocator;
+    const seeds = [_]u64{ 0x11a2b3c4, 0x22d3e4f5, 0x33f4a5b6, 0x44b5c6d7 };
+    const pad_ev: sm.Event = .{ .item = .{ .type = model_recovery_type, .data = "{}" } };
+    const discard_ev: sm.Event = .{ .item = .{ .type = running_discarded_type, .data = "{}" } };
+
+    for (seeds) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        var t: TestHome = undefined;
+        try t.init();
+        defer t.deinit();
+
+        for (0..8) |case_idx| {
+            var arena = std.heap.ArenaAllocator.init(alloc);
+            defer arena.deinit();
+            const a = arena.allocator();
+            const id = try a.print("1786460757753-fz-{x}-{d}", .{ seed, case_idx });
+            var evs: std.ArrayList(sm.Event) = .empty;
+
+            const ExpectedTurn = struct {
+                is_assistant: bool,
+                prompt: []const u8,
+                step_calls: [][]const u8,
+                step_prefixes: []?[]const u8,
+                cancelled_pending: [][]const u8,
+            };
+            var expected: std.ArrayList(ExpectedTurn) = .empty;
+            var expect_zero_decodes = true;
+            var call_seq: usize = 0;
+
+            const turn_count = rng.intRangeAtMost(usize, 1, 3);
+            for (0..turn_count) |ti| {
+                const prompt = try a.print("p{d}", .{ti});
+                try evs.append(a, .turn_started);
+                try evs.append(a, .{ .item = .{ .type = "user", .data = try encodePiece(a, .{ .user = .{ .text = prompt } }) } });
+
+                var ref_calls: std.ArrayList([]const u8) = .empty;
+                var ref_prefixes: std.ArrayList(RunningPrefix) = .empty;
+                var standalone_count: usize = 0;
+                const ending = if (ti + 1 < turn_count) rng.uintLessThan(u8, 3) else rng.uintLessThan(u8, 4);
+
+                const ops = rng.intRangeAtMost(usize, 1, 6);
+                for (0..ops) |_| {
+                    switch (rng.uintLessThan(u8, 4)) {
+                        0 => {
+                            const cid = try a.print("c{d}", .{call_seq});
+                            call_seq += 1;
+                            const data = if (ending < 3 and rng.boolean()) "{\"bad\":1}" else try encodePiece(a, .{ .tool_call = .{ .call_id = cid, .tool_name = "shell", .arguments_json = "{}" } });
+                            try evs.append(a, .{ .item = .{ .type = running_type, .data = data } });
+                            try ref_calls.append(a, cid);
+                        },
+                        1 => {
+                            const txt = try a.print("t{d}", .{ref_prefixes.items.len});
+                            const data = if (ending < 3 and rng.boolean()) "{\"bad\":1}" else try encodePiece(a, .{ .assistant = .{ .text = txt } });
+                            try evs.append(a, .{ .item = .{ .type = running_assistant_type, .data = data } });
+                            try ref_prefixes.append(a, .{ .first = ref_calls.items.len, .text = txt });
+                        },
+                        2 => {
+                            try evs.append(a, .{ .item = .{ .type = "assistant", .data = try encodePiece(a, .{ .assistant = .{ .text = "mid" } }) } });
+                            ref_prefixes.clearRetainingCapacity();
+                            standalone_count += 1;
+                        },
+                        else => {
+                            try evs.append(a, discard_ev);
+                            ref_calls.clearRetainingCapacity();
+                            ref_prefixes.clearRetainingCapacity();
+                        },
+                    }
+                    if (rng.uintLessThan(u8, 6) == 0) {
+                        for (0..replay_page_lines + 4) |_| try evs.append(a, pad_ev);
+                    }
+                }
+
+                var standalone_prefixes: std.ArrayList(?[]const u8) = .empty;
+                for (0..standalone_count) |_| try standalone_prefixes.append(a, "mid");
+
+                switch (ending) {
+                    0 => {
+                        try evs.append(a, .{ .item = .{ .type = "turn_end", .data = try encodePiece(a, .{ .turn_completed = .{} }) } });
+                        try evs.append(a, .turn_committed);
+                        try expected.append(a, .{ .is_assistant = true, .prompt = prompt, .step_calls = &.{}, .step_prefixes = &.{}, .cancelled_pending = &.{} });
+                    },
+                    1 => {
+                        try evs.append(a, .{ .item = .{ .type = "interruption", .data = try encodePiece(a, .{ .interrupted = .{ .reason = .failed } }) } });
+                        try evs.append(a, .{ .turn_interrupted = .failed });
+                        try expected.append(a, .{ .is_assistant = false, .prompt = prompt, .step_calls = &.{}, .step_prefixes = standalone_prefixes.items, .cancelled_pending = &.{} });
+                    },
+                    2 => {
+                        try evs.append(a, .{ .item = .{ .type = superseded_type, .data = "{}" } });
+                        try evs.append(a, .{ .turn_interrupted = .failed });
+                    },
+                    else => {
+                        if (ref_calls.items.len > 0 or ref_prefixes.items.len > 0) expect_zero_decodes = false;
+                        if (rng.boolean()) {
+                            try evs.append(a, .{ .item = .{ .type = "interruption", .data = try encodePiece(a, .{ .interrupted = .{ .reason = .cancelled } }) } });
+                            try evs.append(a, .{ .turn_interrupted = .cancel });
+                            try expected.append(a, .{ .is_assistant = false, .prompt = prompt, .step_calls = &.{}, .step_prefixes = standalone_prefixes.items, .cancelled_pending = try a.dupe([]const u8, ref_calls.items) });
+                        } else {
+                            try evs.append(a, .{ .turn_interrupted = .crash });
+                            var step_calls: std.ArrayList([]const u8) = .empty;
+                            var step_prefixes = standalone_prefixes;
+                            var prev_text: []const u8 = "";
+                            var cur_text: ?[]const u8 = null;
+                            var pi: usize = 0;
+                            var in_batch = false;
+                            for (ref_calls.items, 0..) |cid, i| {
+                                while (pi < ref_prefixes.items.len and ref_prefixes.items[pi].first == i) : (pi += 1) {
+                                    in_batch = false;
+                                    const ptxt = ref_prefixes.items[pi].text;
+                                    cur_text = if (std.mem.startsWith(u8, ptxt, prev_text)) ptxt[prev_text.len..] else ptxt;
+                                    prev_text = ptxt;
+                                }
+                                if (!in_batch) {
+                                    try step_prefixes.append(a, cur_text);
+                                    in_batch = true;
+                                }
+                                try step_calls.append(a, cid);
+                            }
+                            try expected.append(a, .{ .is_assistant = false, .prompt = prompt, .step_calls = step_calls.items, .step_prefixes = step_prefixes.items, .cancelled_pending = &.{} });
+                        }
+                    },
+                }
+            }
+
+            try importTurn(&t, id, evs.items);
+            const before = test_running_decode_count.load(.monotonic);
+            const got = try detailHistory(.{ .store = &t.store, .id = id }, alloc);
+            defer {
+                for (got) |turn| types.freeHistoryTurn(alloc, turn);
+                alloc.free(got);
+            }
+            if (expect_zero_decodes) try testing.expectEqual(before, test_running_decode_count.load(.monotonic));
+            try testing.expectEqual(expected.items.len, got.len);
+            for (expected.items, got) |exp, turn| {
+                try testing.expectEqual(exp.is_assistant, turn == .assistant);
+                const got_prompt = if (turn == .assistant) turn.assistant.user.text else turn.interrupted.user.text;
+                try testing.expectEqualStrings(exp.prompt, got_prompt);
+                if (!exp.is_assistant) {
+                    try testing.expectEqual(exp.cancelled_pending.len, turn.interrupted.cancelled_pending_calls.len);
+                    for (exp.cancelled_pending, turn.interrupted.cancelled_pending_calls) |ec, gc| {
+                        try testing.expectEqualStrings(ec, gc.id);
+                    }
+                    const steps = turn.interrupted.execution.tool_steps;
+                    try testing.expectEqual(exp.step_prefixes.len, steps.len);
+                    var flat_idx: usize = 0;
+                    for (exp.step_prefixes, steps) |ep, step| {
+                        if (ep) |et| {
+                            try testing.expectEqualStrings(et, step.assistant orelse "");
+                        } else {
+                            try testing.expectEqual(@as(?[]u8, null), step.assistant);
+                        }
+                        for (step.tool_calls) |tc| {
+                            try testing.expectEqualStrings(exp.step_calls[flat_idx], tc.id);
+                            flat_idx += 1;
+                        }
+                    }
+                    try testing.expectEqual(exp.step_calls.len, flat_idx);
+                }
+            }
+        }
     }
 }
