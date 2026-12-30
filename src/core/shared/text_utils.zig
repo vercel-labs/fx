@@ -10,7 +10,26 @@ pub const hasMajorVersionAtLeast = ascii_case.hasMajorVersionAtLeast;
 pub const hasWordIgnoreCase = ascii_case.hasWordIgnoreCase;
 
 pub noinline fn writeJsonString(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
-    return std.json.Stringify.encodeJsonString(value, .{}, writer);
+    const width = std.simd.suggestVectorLength(u8) orelse return std.json.Stringify.encodeJsonString(value, .{}, writer);
+    const Vec = @Vector(width, u8);
+    const trues: @Vector(width, bool) = @splat(true);
+    try writer.writeByte('"');
+    var start: usize = 0;
+    var pos: usize = 0;
+    while (value.len - pos >= width) {
+        const chunk: Vec = value[pos..][0..width].*;
+        const needs_escape = @select(bool, chunk < @as(Vec, @splat(0x20)), trues, @select(bool, chunk == @as(Vec, @splat('"')), trues, chunk == @as(Vec, @splat('\\'))));
+        if (std.simd.firstTrue(needs_escape)) |index| {
+            pos += index;
+            if (pos > start) try writer.writeAll(value[start..pos]);
+            try std.json.Stringify.encodeJsonStringChars(value[pos .. pos + 1], .{}, writer);
+            pos += 1;
+            start = pos;
+        } else pos += width;
+    }
+    if (pos > start) try writer.writeAll(value[start..pos]);
+    if (pos < value.len) try std.json.Stringify.encodeJsonStringChars(value[pos..], .{}, writer);
+    try writer.writeByte('"');
 }
 
 noinline fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) std.Io.Writer.Error!void {
@@ -10347,4 +10366,171 @@ test "writeJsonCompact matches std.json.Stringify.value across string and value 
     );
     defer parsed.deinit();
     try expectSame(alloc, parsed.value);
+}
+
+test "writeJsonString matches std.json.Stringify.encodeJsonString for every byte and lane offset" {
+    // Confirm default wasm32-wasi baseline CPU keeps the scalar fallback (no simd128).
+    comptime {
+        const wasi_os = std.Target.Os.Tag.defaultVersionRange(.wasi, .wasm32, std.Target.Abi.default(.wasm32, .wasi));
+        std.debug.assert(std.simd.suggestVectorLengthForCpu(u8, std.Target.Cpu.baseline(.wasm32, wasi_os)) == null);
+    }
+
+    const width = std.simd.suggestVectorLength(u8) orelse 16;
+    const alloc = std.testing.allocator;
+    var actual: std.Io.Writer.Allocating = .init(alloc);
+    defer actual.deinit();
+    var expected: std.Io.Writer.Allocating = .init(alloc);
+    defer expected.deinit();
+
+    const check = struct {
+        fn run(act: *std.Io.Writer.Allocating, exp: *std.Io.Writer.Allocating, input: []const u8) !void {
+            act.clearRetainingCapacity();
+            exp.clearRetainingCapacity();
+            try writeJsonString(&act.writer, input);
+            try std.json.Stringify.encodeJsonString(input, .{}, &exp.writer);
+            try std.testing.expectEqualSlices(u8, exp.written(), act.written());
+        }
+    }.run;
+
+    try check(&actual, &expected, "");
+    try check(&actual, &expected, "é Ω 界 🚀 \xe2\x80\xa8 \xe2\x80\xa9");
+    try check(&actual, &expected, "\x80\x81\xbf\xc0\xc1\xf5\xfe\xff");
+    try check(&actual, &expected, "\x00\x01\x08\x0c\n\r\t\x1f\"\\");
+
+    const max_len = width * 3 + 5;
+    var buf: [max_len]u8 = undefined;
+
+    for ([_]u8{ 'a', 0x00, 0x1f, 0x20, '"', '\\', 0x7f, 0x80, 0xff }) |fill| {
+        @memset(&buf, fill);
+        for (0..width * 2 + 2) |len| {
+            try check(&actual, &expected, buf[0..len]);
+        }
+    }
+
+    for (0..256) |byte_val| {
+        const b: u8 = @intCast(byte_val);
+        for (0..width * 2 + 2) |offset| {
+            @memset(&buf, 'x');
+            buf[offset] = b;
+            try check(&actual, &expected, buf[0 .. offset + 1]);
+            try check(&actual, &expected, buf[0 .. offset + width + 3]);
+        }
+    }
+
+    const escapes = "\x00\x1f\"\\\n\r\t\x08\x0c";
+    for (0..max_len) |i| buf[i] = escapes[i % escapes.len];
+    for (0..width * 2 + 3) |len| {
+        try check(&actual, &expected, buf[0..len]);
+    }
+
+    // Verify fixed-buffer truncation returns error.WriteFailed identically to std.json.
+    const sample = "prefix_crossing_simd_lane\"\\and\x00\n\x1ftail";
+    try check(&actual, &expected, sample);
+    const exact_len = expected.written().len;
+    var small: [256]u8 = undefined;
+    var w0: std.Io.Writer = .fixed(small[0..0]);
+    try std.testing.expectError(error.WriteFailed, writeJsonString(&w0, sample));
+    var w1: std.Io.Writer = .fixed(small[0..1]);
+    try std.testing.expectError(error.WriteFailed, writeJsonString(&w1, sample));
+    var w_short: std.Io.Writer = .fixed(small[0 .. exact_len - 1]);
+    try std.testing.expectError(error.WriteFailed, writeJsonString(&w_short, sample));
+    var w_exact: std.Io.Writer = .fixed(small[0..exact_len]);
+    try writeJsonString(&w_exact, sample);
+    try std.testing.expectEqualSlices(u8, expected.written(), w_exact.buffered());
+}
+
+test "writeJsonString differential fuzz matches std.json.Stringify.encodeJsonString" {
+    const alloc = std.testing.allocator;
+    var actual: std.Io.Writer.Allocating = .init(alloc);
+    defer actual.deinit();
+    var expected: std.Io.Writer.Allocating = .init(alloc);
+    defer expected.deinit();
+
+    const base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+    const json_heavy = "abcxyz0123{}[]:,\"\\ \n\r\t\x08\x0c\x00\x01\x1f\x7f";
+    const utf8_tokens = [_][]const u8{
+        "a",            "Z",            " ",    "\"",   "\\",
+        "\n",           "\r",           "\t",   "\x00", "\x1f",
+        "\x7f",
+        "é",
+        "Ω",
+        "界",
+        "🚀",
+        "\xe2\x80\xa8", "\xe2\x80\xa9", "\x80", "\xff",
+    };
+    const seeds = [_]u64{
+        0x1111_2222_3333_4444,
+        0x5555_6666_7777_8888,
+        0x9999_aaaa_bbbb_cccc,
+        0xdddd_eeee_ffff_0001,
+    };
+
+    var input_buf: [4096]u8 = undefined;
+    for (seeds) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        for (0..10_000) |_| {
+            const len: usize = switch (rng.uintLessThan(u8, 4)) {
+                0 => rng.uintAtMost(usize, 64),
+                1 => rng.uintAtMost(usize, 256),
+                2 => rng.uintAtMost(usize, 1024),
+                else => rng.uintAtMost(usize, input_buf.len),
+            };
+            const alphabet = rng.uintLessThan(u8, 4);
+            var actual_len: usize = len;
+            switch (alphabet) {
+                0 => {
+                    for (input_buf[0..len]) |*slot| {
+                        slot.* = if (rng.uintLessThan(u8, 128) == 0)
+                            rng.int(u8)
+                        else
+                            base64[rng.uintLessThan(usize, base64.len)];
+                    }
+                },
+                1 => {
+                    for (input_buf[0..len]) |*slot| {
+                        slot.* = json_heavy[rng.uintLessThan(usize, json_heavy.len)];
+                    }
+                },
+                2 => rng.bytes(input_buf[0..len]),
+                else => {
+                    actual_len = 0;
+                    while (actual_len < len) {
+                        const tok = utf8_tokens[rng.uintLessThan(usize, utf8_tokens.len)];
+                        if (actual_len + tok.len > len) break;
+                        @memcpy(input_buf[actual_len..][0..tok.len], tok);
+                        actual_len += tok.len;
+                    }
+                },
+            }
+            const slice = input_buf[0..actual_len];
+            actual.clearRetainingCapacity();
+            expected.clearRetainingCapacity();
+            try writeJsonString(&actual.writer, slice);
+            try std.json.Stringify.encodeJsonString(slice, .{}, &expected.writer);
+            try std.testing.expectEqualSlices(u8, expected.written(), actual.written());
+        }
+    }
+
+    const Fuzz = struct {
+        fn run(_: void, smith: *std.testing.Smith) !void {
+            var buf: [256]u8 = undefined;
+            const n: usize = @intCast(smith.slice(&buf));
+            var act: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer act.deinit();
+            var exp: std.Io.Writer.Allocating = .init(std.testing.allocator);
+            defer exp.deinit();
+            try writeJsonString(&act.writer, buf[0..n]);
+            try std.json.Stringify.encodeJsonString(buf[0..n], .{}, &exp.writer);
+            try std.testing.expectEqualSlices(u8, exp.written(), act.written());
+        }
+    };
+    try std.testing.fuzz({}, Fuzz.run, .{
+        .corpus = &@import("fuzz_seed").slices(.{
+            "",
+            "\"\\\n\r\t\x00\x1f\x20\x7f\x80\xff",
+            "0123456789abcdef\"0123456789abcdef\\0123456789abcdef",
+            "éΩ界🚀\xe2\x80\xa8\xe2\x80\xa9",
+        }),
+    });
 }

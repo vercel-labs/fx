@@ -2002,4 +2002,90 @@ describe("AI Gateway provider replay metadata scope", () => {
     expect(serverErrors).toEqual([]);
     expect(proxy.tried).toEqual([]);
   }, TIMEOUT_MS * 2);
+
+  test("writeJsonString parity: 24 fixed-seed randomized gateway request payloads match JSON.stringify", async () => {
+    const h = await createHarness([toolModel(OPENAI_MODEL)]);
+    const tracePath = join(h.fxHome, "json-string-parity.trace.log");
+    const base64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=";
+    const jsonHeavy = 'abc012{}[]:,"\\ \n\r\t\x08\x0c\x01\x1f\x7f';
+    const utf8Tokens = [
+      "a", "Z", " ", '"', "\\", "\n", "\r", "\t", "\x01", "\x1b", "\x1f",
+      "\x7f", "é", "Ω", "界", "🚀", "\u2028", "\u2029",
+    ];
+    let state = 0x9e3779b9 >>> 0;
+    const nextU32 = () => {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      return state >>> 0;
+    };
+    const lengths = [
+      0, 1, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127,
+      128, 129, 255, 257, 511, 513, 1023, 1025, 2048, 3071, 4096, 4097,
+    ];
+    const payloads: string[] = lengths.map((len, i) => {
+      const mode = i % 3;
+      let out = "";
+      if (mode === 0) {
+        for (let k = 0; k < len; k += 1) {
+          if (nextU32() % 97 === 0) {
+            out += ['"', "\\", "\n", "\x01", "\x1f"][nextU32() % 5]!;
+          } else {
+            out += base64[nextU32() % base64.length]!;
+          }
+        }
+      } else if (mode === 1) {
+        for (let k = 0; k < len; k += 1) {
+          out += jsonHeavy[nextU32() % jsonHeavy.length]!;
+        }
+      } else {
+        while (out.length < len) {
+          out += utf8Tokens[nextU32() % utf8Tokens.length]!;
+        }
+      }
+      return out;
+    });
+
+    writeFileSync(join(h.workspace, "ping.txt"), "ok\n");
+    const replies: Response[] = [];
+    for (let i = 0; i < payloads.length; i += 1) {
+      replies.push(
+        fakeGatewaySse([
+          { type: "reasoning-start", id: `r_${i}` },
+          { type: "reasoning-delta", id: `r_${i}`, delta: payloads[i]! },
+          { type: "reasoning-end", id: `r_${i}`, providerMetadata: { openai: { itemId: `rs_${i}` } } },
+          {
+            type: "tool-call",
+            toolCallId: `call_${i}`,
+            toolName: "read_file",
+            input: { path: "ping.txt" },
+          },
+          finishEvent("tool-calls"),
+        ]),
+      );
+    }
+    replies.push(fakeGatewayFinalText("DONE"));
+    h.setReplies(replies);
+
+    await h.ask(["Run JSON string serialization check."], {
+      FX_MODEL: OPENAI_MODEL,
+      FX_TRACE_LOG: tracePath,
+    });
+
+    const chatBodies = h.gateway.requests
+      .map((req) => req.body)
+      .filter((raw) => !raw.includes(TITLE_GENERATION_MARKER));
+    expect(chatBodies.length, `trace: ${tracePath}`).toBe(payloads.length + 1);
+
+    const finalRaw = chatBodies[chatBodies.length - 1]!;
+    const finalParsed = parseBody(finalRaw);
+    const reasoningTexts = assistantParts(finalParsed)
+      .filter((part) => part.type === "reasoning")
+      .map((part) => part.text);
+    expect(reasoningTexts.length, `trace: ${tracePath}`).toBe(payloads.length);
+    for (let i = 0; i < payloads.length; i += 1) {
+      expect(reasoningTexts[i], `payload ${i} parsed mismatch (trace: ${tracePath})`).toBe(payloads[i]!);
+      expect(finalRaw.includes(JSON.stringify(payloads[i]!)), `payload ${i} wire encoding mismatch (trace: ${tracePath})`).toBe(true);
+    }
+  }, TIMEOUT_MS);
 });
