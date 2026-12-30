@@ -2554,7 +2554,7 @@ describe("fx ask presentation", () => {
       sessions.push(session);
 
       try {
-        await waitForCondition(() => gateway.requestCount() === 1, "the ask request");
+        expect(await waitForCondition(() => gateway.requestCount() === 1, TIMEOUT), "the ask request").toBe(true);
         const working = await session.waitForText("• Working", TIMEOUT);
         expect(working).not.toContain("Thinking");
         sendReasoningStart();

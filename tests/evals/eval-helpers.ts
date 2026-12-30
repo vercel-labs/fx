@@ -719,6 +719,9 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_AGENT",
   "FX_PARENT_SESSION_ID",
   "FX_BIN",
+  // Set on fx's child shells so nested fx knows its caller is an agent;
+  // tests that want agent behavior pass AI_AGENT explicitly.
+  "AI_AGENT",
   // A terminal that supports program resume, such as Rex, gives each shell a
   // token, and every test's fx would then send resume reports with it.
   "OSC7577_TOKEN",

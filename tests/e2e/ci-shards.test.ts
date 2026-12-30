@@ -1912,6 +1912,40 @@ test("u3 passes", () => {
       expect(entries.filter((e) => e.tag === "u2-flaky").every((e) => e.tmux === u2Tmux)).toBe(true);
     });
   });
+
+  test("falls back to a short private /tmp dir and removes it when RUNNER_TEMP is unset and TMPDIR is too long", () => {
+    withFixtureDir((dir) => {
+      const longTmp = join(dir, "a-very-long-temporary-directory-that-exceeds-sun-path");
+      mkdirSync(longTmp, { recursive: true });
+      const seenPath = join(dir, "tmux-dir.txt");
+      writeFileSync(
+        join(dir, "ok.test.ts"),
+        `import { test, expect } from "bun:test";
+import { writeFileSync } from "node:fs";
+test("ok", () => {
+  writeFileSync(${JSON.stringify(seenPath)}, process.env.TMUX_TMPDIR ?? "");
+  expect(1).toBe(1);
+});
+`,
+      );
+      const env: Record<string, string> = {};
+      for (const [k, v] of Object.entries(process.env)) {
+        if (v !== undefined && k !== "RUNNER_TEMP") env[k] = v;
+      }
+      env.TMPDIR = longTmp;
+      env.FX_SOUND = "0";
+      const res = Bun.spawnSync(["bash", join(dir, "ci-run-files.sh"), "ok.test.ts"], {
+        cwd: dir,
+        env,
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(res.exitCode, res.stderr.toString("utf8")).toBe(0);
+      const tmuxDir = readFileSync(seenPath, "utf8");
+      expect(tmuxDir).toMatch(/^\/tmp\/fx-e2e-[^/]+\/fx-e2e-tmux-0$/);
+      expect(existsSync(dirname(tmuxDir))).toBe(false);
+    });
+  });
 });
 
 // Each place in a file under tests/e2e that starts fx directly: FX_BIN as the

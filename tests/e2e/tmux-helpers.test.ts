@@ -2353,6 +2353,9 @@ test("fxChildEnv drops every name on the unset list and keeps the caller's own",
   expect(
     fxChildEnv({ SSH_CONNECTION: "203.0.113.7 52144 198.51.100.9 22" }, { inherited }).SSH_CONNECTION,
   ).toBe("203.0.113.7 52144 198.51.100.9 22");
+  // AI_AGENT from an enclosing fx agent stays out unless a test sets it explicitly.
+  expect(DEFAULT_UNSET_ENV_KEYS).toContain("AI_AGENT");
+  expect(fxChildEnv({ AI_AGENT: "fx" }, { inherited }).AI_AGENT).toBe("fx");
   expect(inherited.FX_TEST_SHELL_YIELD_HELD).toBe("stale-fx_test_shell_yield_held");
 });
 

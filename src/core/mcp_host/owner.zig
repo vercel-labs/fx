@@ -2131,15 +2131,10 @@ test "cancelling a connection's reader ends it without closing the socket" {
     // The owner relies on this: a reader blocked in a socket read ends when
     // its task is cancelled, so a socket is never closed under the read.
     const io = testing.io;
-    const path = "/tmp/fx-owner-cancel-test.sock";
-    std.Io.Dir.cwd().deleteFile(io, path) catch {}; // A file an earlier run left; often there is none.
-    defer std.Io.Dir.cwd().deleteFile(io, path) catch {}; // Cleanup only: nothing is asserted on it.
-    var address = try std.Io.net.UnixAddress.init(path);
-    var listener = try address.listen(io, .{});
-    defer listener.deinit(io);
-    const peer = try address.connect(io);
+    const pair = try testSocketPair("cancel");
+    const peer = pair.peer;
     defer peer.close(io);
-    const stream = try listener.accept(io);
+    const stream = pair.server;
     var closed = false;
     defer if (!closed) stream.close(io);
 
