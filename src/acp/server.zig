@@ -1247,6 +1247,7 @@ noinline fn makeCredentialForRoute(
         .token = try alloc.dupe(u8, state.cfg.credential_override.?),
         .source = .ai_gateway_api_key,
     };
+    if (state.cfg.minimalKernel()) return error.ProviderCredentialUnavailable;
     const matching = if (credentialMatchesProvider(in_use_source, provider)) in_use_source else null;
     const preferred: ?types.CredentialSource = if (provider == .gateway)
         state.gateway_source_preference orelse if (matching) |src| (if (credentials.sourceRefreshable(src)) src else null) else null
@@ -12069,4 +12070,58 @@ test "cancelAndReapActivePrompt aborts host fetch only when a prompt is active" 
     try std.testing.expect(probe.cancelled_at_abort);
     try std.testing.expectEqual(@as(?*ActivePrompt, null), state.active_prompt);
     try std.testing.expect(worker.exited.load(.acquire));
+}
+
+test "makeCredentialForRoute uses only explicit override in minimal kernel" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    try env_map.put("VERCEL_OIDC_TOKEN", "ambient-oidc-placeholder");
+    try env_map.put("AI_GATEWAY_API_KEY", "ambient-gateway-placeholder");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.initCallback(null, discardReply),
+    };
+    state.cfg.auth_mode = .local;
+    state.cfg.provider_auth_mode = .host_managed;
+    const transport = state.cfg.gateway_provider.oauth_transport;
+
+    state.cfg.minimal_kernel = true;
+    state.cfg.credential_override = null;
+    try std.testing.expectError(error.ProviderCredentialUnavailable, makeCredentialForRoute(&state, alloc, transport, .gateway, null));
+    try std.testing.expectError(error.ProviderCredentialUnavailable, makeCredentialForRoute(&state, alloc, transport, .gateway, .ai_gateway_api_key));
+
+    state.cfg.credential_override = "explicit-gateway-placeholder";
+    var explicit = try makeCredentialForRoute(&state, alloc, transport, .gateway, null);
+    defer explicit.deinit(alloc);
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, explicit.source);
+    try std.testing.expectEqualStrings("explicit-gateway-placeholder", explicit.token);
+
+    state.cfg.minimal_kernel = false;
+    state.cfg.credential_override = null;
+    var oidc = try makeCredentialForRoute(&state, alloc, transport, .gateway, null);
+    defer oidc.deinit(alloc);
+    try std.testing.expectEqual(types.CredentialSource.vercel_oidc_token, oidc.source);
+    try std.testing.expectEqualStrings("ambient-oidc-placeholder", oidc.token);
+
+    _ = env_map.swapRemove("VERCEL_OIDC_TOKEN");
+    state.cfg.minimal_kernel = true;
+    try std.testing.expectError(error.ProviderCredentialUnavailable, makeCredentialForRoute(&state, alloc, transport, .gateway, null));
+
+    state.cfg.minimal_kernel = false;
+    var api_key = try makeCredentialForRoute(&state, alloc, transport, .gateway, null);
+    defer api_key.deinit(alloc);
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, api_key.source);
+    try std.testing.expectEqualStrings("ambient-gateway-placeholder", api_key.token);
 }
