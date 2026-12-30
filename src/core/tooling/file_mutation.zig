@@ -4929,11 +4929,12 @@ fn prepareUnreadableWrite(alloc: Allocator, tmp: *std.testing.TmpDir) !void {
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const call: types.ToolCall = .{ .id = "unreadable", .name = "write_file", .arguments_json = try writeArgumentsJson(arena, "cloud.txt", "new\n") };
-    const policy = try evaluatePolicy(arena, try workspaceRoot(arena, tmp.*), call);
+    const root = try workspaceRoot(arena, tmp.*);
+    const policy = try evaluatePolicy(arena, root, call);
     const input = try decodeTestMutationInput(arena, call);
     io_mod.stat_check_for_test = &@import("../shared/dataless_policy_probe.zig").failCloudStat;
     defer io_mod.stat_check_for_test = null;
-    if (prepare(arena, call, input, policy, .plain)) |result| switch (result) {
+    if (prepare(arena, root, call, input, policy, .plain)) |result| switch (result) {
         .prepared => return error.TestUnexpectedResult,
         .semantic_failure => {},
     } else |_| {}
