@@ -19615,10 +19615,10 @@ const FrameProofShrinkTest = struct {
         footer_rows_count: u16,
         preview: render_engine.frame_layout.TranscriptFlowPreview,
     ) render_engine.frame_layout.FrameLayout {
-        const activity = render_engine.frame_layout.ActivityState{ .thinking = .{
-            .gap_above_activity = 0,
-            .footer_gap_after_activity = 0,
-        } };
+        const activity = render_engine.paint_plan.LiveBand{
+            .gap_above = 0,
+            .gap_below = 0,
+        };
         return render_engine.frame_layout.solve(.{
             .terminal = layout,
             .owned_top = 1,
@@ -19637,10 +19637,10 @@ const FrameProofShrinkTest = struct {
         candidate: render_engine.frame_layout.FrameLayout,
         resolved: TranscriptRuntime.ResolvedTranscriptTarget,
     ) render_engine.paint_plan.PaintPlan {
-        const activity = render_engine.frame_layout.ActivityState{ .thinking = .{
-            .gap_above_activity = 0,
-            .footer_gap_after_activity = 0,
-        } };
+        const activity = render_engine.paint_plan.LiveBand{
+            .gap_above = 0,
+            .gap_below = 0,
+        };
         const footer_rows = render_engine.footer_layout.resolve(.{
             .footer_top_for_extra = candidate.footer_area.top,
             .terminal_rows = layout.rows,
@@ -19654,11 +19654,7 @@ const FrameProofShrinkTest = struct {
         return candidate.toPaintPlan(.{
             .footer_rows = footer_rows,
             .viewport = resolved.selection(),
-            .activity = render_engine.activity_placement.resolve(
-                .{ .turn_thinking = .{ .label = "Thinking" } },
-                activity,
-                candidate,
-            ),
+            .activity = candidate.placeActivity(activity),
             .cursor_target = .{
                 .row = resolved.cursorRow(),
                 .col = resolved.cursorCol(),
