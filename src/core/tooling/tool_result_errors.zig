@@ -1,6 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
+const json_decode = @import("../shared/json_decode.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
@@ -395,7 +396,7 @@ pub fn toolPermissionDenialReason(output: []const u8) ?types.ToolPermissionDenia
 }
 
 pub fn toolReviewHeldField(alloc: Allocator, output: []const u8, comptime field: []const u8) ?[]u8 {
-    const p = std.json.parseFromSlice(struct { @"error": ?struct { type: []const u8 = "", advice: []const u8 = "", target: []const u8 = "" } = null }, alloc, output, .{ .ignore_unknown_fields = true }) catch return null;
+    const p = json_decode.text_only.parseFromSlice(struct { @"error": ?struct { type: []const u8 = "", advice: []const u8 = "", target: []const u8 = "" } = null }, alloc, output, .{ .ignore_unknown_fields = true }) catch return null;
     defer mem_utils.deinitParsed(p);
     return if (p.value.@"error") |e| (if (std.mem.eql(u8, e.type, "tool_review_held") and @field(e, field).len > 0) alloc.dupe(u8, @field(e, field)) catch null else null) else null;
 }
@@ -1218,4 +1219,18 @@ test "auto_review tool_result_errors suggestion table" {
     try std.testing.expectEqualStrings("~/.fx/settings.json", tgt);
     try std.testing.expectEqualStrings("not requested", adv);
     try std.testing.expect(isToolReviewHeldOutput(j));
+}
+
+test "tool_result_errors toolReviewHeldField extracts strings and rejects byte arrays" {
+    const alloc = std.testing.allocator;
+    const ok = "{\"error\":{\"type\":\"tool_review_held\",\"advice\":\"not requested\",\"target\":\"~/.fx/settings.json\",\"extra\":1}}";
+    const adv = toolReviewHeldField(alloc, ok, "advice") orelse return error.TestExpectedEqual;
+    defer alloc.free(adv);
+    const tgt = toolReviewHeldField(alloc, ok, "target") orelse return error.TestExpectedEqual;
+    defer alloc.free(tgt);
+    try std.testing.expectEqualStrings("not requested", adv);
+    try std.testing.expectEqualStrings("~/.fx/settings.json", tgt);
+    try std.testing.expect(toolReviewHeldField(alloc, "{\"error\":{\"type\":\"tool_review_held\",\"advice\":[65,66]}}", "advice") == null);
+    try std.testing.expect(toolReviewHeldField(alloc, "{\"error\":{\"type\":\"tool_review_held\",\"target\":[65,66]}}", "target") == null);
+    try std.testing.expect(toolReviewHeldField(alloc, "{\"error\":{\"type\":\"other\",\"advice\":\"ok\"}}", "advice") == null);
 }
