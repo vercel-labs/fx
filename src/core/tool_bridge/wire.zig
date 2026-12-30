@@ -246,7 +246,7 @@ fn nonEmptyString(object: std.json.ObjectMap, key: []const u8) RequestError![]co
     return value.string;
 }
 
-/// Writes one request line. A call's `arguments_json` must be a JSON object.
+/// Writes one request line. A call's `arguments_json` must be a valid JSON object.
 pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Operation) std.Io.Writer.Error!void {
     const hex = tokenHex(token);
     try fmt_rt.print(writer, "{{\"v\":{d},\"token\":\"{s}\",\"op\":\"{s}\"", .{ mcp_call.protocol_version, &hex, @tagName(operation) });
@@ -255,7 +255,7 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
             try writer.writeAll(",\"tool\":");
             try text_utils.writeJsonCompact(value.tool, writer);
             try writer.writeAll(",\"arguments\":");
-            try writer.writeAll(value.arguments_json);
+            try writeOneLine(writer, value.arguments_json);
         },
         .list => |server| try writeField(writer, "server", server),
         .search => |query| try writeField(writer, "query", query),
@@ -264,6 +264,19 @@ pub fn writeRequest(writer: *std.Io.Writer, token: mcp_call.Token, operation: Op
         .hello, .info => {},
     }
     try writer.writeAll("}\n");
+}
+
+/// Writes valid JSON text on one line. Frames end at LF, and valid JSON holds
+/// raw CR or LF only as whitespace between tokens, so each becomes a space,
+/// keeping byte length, string escapes, and numeric literals intact.
+fn writeOneLine(writer: *std.Io.Writer, json: []const u8) std.Io.Writer.Error!void {
+    var rest = json;
+    while (std.mem.findAny(u8, rest, "\r\n")) |index| {
+        try writer.writeAll(rest[0..index]);
+        try writer.writeByte(' ');
+        rest = rest[index + 1 ..];
+    }
+    try writer.writeAll(rest);
 }
 
 fn writeField(writer: *std.Io.Writer, comptime key: []const u8, text: []const u8) std.Io.Writer.Error!void {
@@ -416,6 +429,122 @@ test "a request line round-trips, and a bad token parses as no token" {
 
     const forged = try parseRequestForBuild(arena, "{\"v\":1,\"token\":\"nothex\",\"op\":\"call\",\"tool\":\"t\",\"arguments\":{}}", true);
     try std.testing.expect(forged.token == null);
+}
+
+test "writeRequest frames CR/LF arguments on one line while preserving length, escapes, and numeric literals" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const token: mcp_call.Token = @splat(0xab);
+    const prefix = "{\"v\":1,\"token\":\"" ++ text_utils.repeat("ab", 32) ++ "\",\"op\":\"call\",\"tool\":\"t\",\"arguments\":";
+    const cases = [_]struct { input: []const u8, expected: []const u8 }{
+        .{ .input = "{\"team\":\"ENG\",\"n\":1.00}", .expected = "{\"team\":\"ENG\",\"n\":1.00}" },
+        .{ .input = "{\"team\": \"ENG\", \"n\": 1}", .expected = "{\"team\": \"ENG\", \"n\": 1}" },
+        .{ .input = "{\"team\":\"ENG\"}\n", .expected = "{\"team\":\"ENG\"} " },
+        .{ .input = "{\"team\":\"ENG\"}\r\n", .expected = "{\"team\":\"ENG\"}  " },
+        .{ .input = "\r{\"team\":\"ENG\"}\r", .expected = " {\"team\":\"ENG\"} " },
+        .{
+            .input = "{\r\n  \"nl\":\"a\\nb\",\n  \"lit\":\"a\\\\nb\",\n  \"q\":\"\\\"x\\\"\\\\\",\n  \"s\":\"  a\\tb  \",\n  \"u\":\"\\u0041\\/café\",\n  \"nested\":{\"n\":[1.00,0.10,-0,1e+5,9007199254740993,123456789012345678901234567890,1e309]}\r\n}\n",
+            .expected = "{    \"nl\":\"a\\nb\",   \"lit\":\"a\\\\nb\",   \"q\":\"\\\"x\\\"\\\\\",   \"s\":\"  a\\tb  \",   \"u\":\"\\u0041\\/café\",   \"nested\":{\"n\":[1.00,0.10,-0,1e+5,9007199254740993,123456789012345678901234567890,1e309]}  } ",
+        },
+    };
+    var fixed_buf: [1024]u8 = undefined;
+    for (cases) |case| {
+        var writer: std.Io.Writer = .fixed(&fixed_buf);
+        try writeRequest(&writer, token, .{ .call = .{ .tool = "t", .arguments_json = case.input } });
+        const line = writer.buffered();
+        try std.testing.expect(std.mem.startsWith(u8, line, prefix));
+        try std.testing.expect(std.mem.endsWith(u8, line, "}\n"));
+        const raw_args = line[prefix.len .. line.len - 2];
+        try std.testing.expectEqual(case.input.len, raw_args.len);
+        try std.testing.expectEqualStrings(case.expected, raw_args);
+        const body = line[0 .. line.len - 1];
+        try std.testing.expect(std.mem.findAny(u8, body, "\r\n") == null);
+        try std.testing.expect((try parseRequestForBuild(arena, body, true)).operation == .call);
+    }
+}
+
+test "seeded fuzz writeRequest frames arbitrary whitespace around valid JSON objects" {
+    var prng = std.Random.DefaultPrng.init(0x7759_f022);
+    const rng = prng.random();
+    const token: mcp_call.Token = @splat(0x5a);
+    const ws_alphabet = " \t\r\n";
+    const key_alphabet = "abcXYZ019_-";
+    const val_alphabet = "ab \"\\\n\r\t\x00{}[]09";
+
+    for (0..500) |_| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var compact: std.ArrayList(u8) = .empty;
+        var spaced: std.ArrayList(u8) = .empty;
+        const appendWs = struct {
+            fn push(r: std.Random, a: Allocator, out: *std.ArrayList(u8)) !void {
+                const n = r.intRangeAtMost(usize, 0, 5);
+                for (0..n) |_| try out.append(a, ws_alphabet[r.uintLessThan(usize, ws_alphabet.len)]);
+            }
+        }.push;
+        try appendWs(rng, arena, &spaced);
+        try compact.append(arena, '{');
+        try spaced.append(arena, '{');
+        const fields = rng.intRangeAtMost(usize, 0, 6);
+        for (0..fields) |f| {
+            if (f > 0) {
+                try appendWs(rng, arena, &spaced);
+                try compact.append(arena, ',');
+                try spaced.append(arena, ',');
+            }
+            try appendWs(rng, arena, &spaced);
+            var key_buf: [12]u8 = undefined;
+            const klen = rng.intRangeAtMost(usize, 1, 8);
+            for (0..klen) |i| key_buf[i] = key_alphabet[rng.uintLessThan(usize, key_alphabet.len)];
+            var key_with_idx: [20]u8 = undefined;
+            const key = std.mem.print(&key_with_idx, "{s}{d}", .{ key_buf[0..klen], f }) catch unreachable;
+            try compact.appendSlice(arena, "\"");
+            try compact.appendSlice(arena, key);
+            try compact.appendSlice(arena, "\":");
+            try spaced.appendSlice(arena, "\"");
+            try spaced.appendSlice(arena, key);
+            try spaced.appendSlice(arena, "\"");
+            try appendWs(rng, arena, &spaced);
+            try spaced.append(arena, ':');
+            try appendWs(rng, arena, &spaced);
+
+            var raw_val: [16]u8 = undefined;
+            const vlen = rng.intRangeAtMost(usize, 0, 12);
+            for (0..vlen) |i| raw_val[i] = val_alphabet[rng.uintLessThan(usize, val_alphabet.len)];
+            var enc: std.Io.Writer.Allocating = .init(arena);
+            try text_utils.writeJsonString(&enc.writer, raw_val[0..vlen]);
+            try compact.appendSlice(arena, enc.written());
+            try spaced.appendSlice(arena, enc.written());
+        }
+        try appendWs(rng, arena, &spaced);
+        try compact.append(arena, '}');
+        try spaced.append(arena, '}');
+        try appendWs(rng, arena, &spaced);
+        // Ensure at least one newline/CR on half the cases.
+        if (rng.boolean()) try spaced.append(arena, if (rng.boolean()) '\n' else '\r');
+
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try writeRequest(&out.writer, token, .{ .call = .{ .tool = "t", .arguments_json = spaced.items } });
+        const line = out.written();
+        try std.testing.expect(std.mem.endsWith(u8, line, "}\n"));
+        const body = line[0 .. line.len - 1];
+        try std.testing.expect(std.mem.findAny(u8, body, "\r\n") == null);
+        const parsed = try parseRequestForBuild(arena, body, true);
+        const args_marker = "\"arguments\":";
+        const args_start = std.mem.find(u8, body, args_marker).? + args_marker.len;
+        const raw_args = body[args_start .. body.len - 1];
+        try std.testing.expectEqual(spaced.items.len, raw_args.len);
+        const want = try std.json.parseFromSliceLeaky(std.json.Value, arena, compact.items, .{});
+        const got = try std.json.parseFromSliceLeaky(std.json.Value, arena, parsed.operation.call.arguments_json, .{});
+        var w_sorted: std.Io.Writer.Allocating = .init(arena);
+        var g_sorted: std.Io.Writer.Allocating = .init(arena);
+        try text_utils.writeSortedJson(arena, &w_sorted.writer, want);
+        try text_utils.writeSortedJson(arena, &g_sorted.writer, got);
+        try std.testing.expectEqualStrings(w_sorted.written(), g_sorted.written());
+    }
 }
 
 test "stable bridge accepts MCP requests but not session commands" {

@@ -18638,6 +18638,60 @@ describe("fx ask --json recovery", () => {
   );
 });
 
+describe("fx session --id bidi escaping", () => {
+  test("escapes bidi formatting controls while keeping directional marks and emoji joiners across fixed-seed messages", async () => {
+    const home = createIsolatedTestHome("session-bidi");
+    const ws = mkdtempSync(join(tmpdir(), "fx-session-bidi-ws-"));
+    const traceLog = join(home, "trace.log");
+    const forbidden = ["\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069"];
+    const replies: string[] = [
+      "safe \u202etxet\u202c \u2066iso\u2069 mark\u200f emoji\u{1f469}\u200d\u{1f4bb} \u0645\u0631\u062d\u0628\u0627 \u05e9\u05dc\u05d5\u05dd",
+    ];
+    let seed = 0x74600022;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    const parts = [...forbidden, "\u061c", "\u200e", "\u200f", "\u{1f469}\u200d\u{1f4bb}", "ok", "123"];
+    for (let i = 0; i < 19; i++) {
+      let s = `m${i}_`;
+      for (let j = 0; j < 8; j++) s += parts[next() % parts.length]!;
+      s += forbidden[i % forbidden.length]!;
+      replies.push(s);
+    }
+    const gateway = startFakeGateway(replies.map((r) => fakeGatewayFinalText(r)));
+    try {
+      const env = {
+        HOME: home,
+        FX_SOUND: "0",
+        FX_TRACE_LOG: traceLog,
+        AI_GATEWAY_API_KEY: "test-bidi-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: gateway.model,
+      };
+      for (let i = 0; i < replies.length; i++) {
+        const ask = await runFx(["ask", "--json", `p${i} \u202ex`], { cwd: ws, env });
+        expect(ask.code, `i=${i} stderr=${ask.stderr} trace=${traceLog}`).toBe(0);
+        const sid = JSON.parse(ask.stdout).session_id as string;
+        const sess = await runFx(["session", "--id", sid], { cwd: ws, env });
+        expect(sess.code, `i=${i} stderr=${sess.stderr}`).toBe(0);
+        for (const ch of forbidden) {
+          expect(sess.stdout.includes(ch), `i=${i} leaked U+${ch.codePointAt(0)!.toString(16)}`).toBe(false);
+        }
+        expect(sess.stdout, `i=${i}`).toContain("\\u{202e}");
+        if (i === 0) {
+          expect(sess.stdout).toContain("safe \\u{202e}txet\\u{202c} \\u{2066}iso\\u{2069} mark\u200f emoji\u{1f469}\u200d\u{1f4bb}");
+        }
+      }
+    } finally {
+      gateway.stop();
+      rmSync(ws, { recursive: true, force: true });
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
 describe("cli: ask stream events", () => {
   test(
     "fx ask --stream-events emits turn_start, tool_start, tool_end, result in order and keeps --json the same apart from tool call times",
@@ -21403,57 +21457,50 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
   }, 60_000);
 });
 
-describe("fx session --id bidi escaping", () => {
-  test("escapes bidi formatting controls while keeping directional marks and emoji joiners across fixed-seed messages", async () => {
-    const home = createIsolatedTestHome("session-bidi");
-    const ws = mkdtempSync(join(tmpdir(), "fx-session-bidi-ws-"));
-    const traceLog = join(home, "trace.log");
-    const forbidden = ["\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069"];
-    const replies: string[] = [
-      "safe \u202etxet\u202c \u2066iso\u2069 mark\u200f emoji\u{1f469}\u200d\u{1f4bb} \u0645\u0631\u062d\u0628\u0627 \u05e9\u05dc\u05d5\u05dd",
-    ];
-    let seed = 0x74600022;
-    const next = () => {
-      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
-      return seed;
-    };
-    const parts = [...forbidden, "\u061c", "\u200e", "\u200f", "\u{1f469}\u200d\u{1f4bb}", "ok", "123"];
-    for (let i = 0; i < 19; i++) {
-      let s = `m${i}_`;
-      for (let j = 0; j < 8; j++) s += parts[next() % parts.length]!;
-      s += forbidden[i % forbidden.length]!;
-      replies.push(s);
-    }
-    const gateway = startFakeGateway(replies.map((r) => fakeGatewayFinalText(r)));
-    try {
-      const env = {
-        HOME: home,
-        FX_SOUND: "0",
-        FX_TRACE_LOG: traceLog,
-        AI_GATEWAY_API_KEY: "test-bidi-key",
-        VERCEL_OIDC_TOKEN: undefined,
-        FX_GATEWAY_BASE_URL: gateway.baseUrl,
-        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
-        FX_MODEL: gateway.model,
-      };
-      for (let i = 0; i < replies.length; i++) {
-        const ask = await runFx(["ask", "--json", `p${i} \u202ex`], { cwd: ws, env });
-        expect(ask.code, `i=${i} stderr=${ask.stderr} trace=${traceLog}`).toBe(0);
-        const sid = JSON.parse(ask.stdout).session_id as string;
-        const sess = await runFx(["session", "--id", sid], { cwd: ws, env });
-        expect(sess.code, `i=${i} stderr=${sess.stderr}`).toBe(0);
-        for (const ch of forbidden) {
-          expect(sess.stdout.includes(ch), `i=${i} leaked U+${ch.codePointAt(0)!.toString(16)}`).toBe(false);
-        }
-        expect(sess.stdout, `i=${i}`).toContain("\\u{202e}");
-        if (i === 0) {
-          expect(sess.stdout).toContain("safe \\u{202e}txet\\u{202c} \\u{2066}iso\\u{2069} mark\u200f emoji\u{1f469}\u200d\u{1f4bb}");
-        }
+describe("fx status --json UTF-8", () => {
+  test.skipIf(process.platform === "win32")(
+    "status --json escapes invalid UTF-8 env bytes as \\ufffd across fixed-seed inputs",
+    () => {
+      const home = createIsolatedTestHome("status-invalid-utf8");
+      const traceLog = join(home, "trace.log");
+      try {
+        const script = [
+          "import json, os, random, subprocess, sys",
+          "fx, home, trace_log = sys.argv[1], sys.argv[2], sys.argv[3]",
+          "base = {'PATH': os.environ.get('PATH', ''), 'HOME': home, 'FX_SOUND': '0', 'FX_TRACE_LOG': trace_log}",
+          "fixed = [b'a/b\\xff', b'\\xfe\\xff', b'\\x80\\xbf', b'\\xc0\\xaf', b'\\xe0\\x80\\xaf', b'\\xed\\xa0\\x80', b'\\xf4\\x90\\x80\\x80', b'caf\\xc3\\xa9\\xff', b'q\"s\\\\\\nbad\\xc3']",
+          "rng = random.Random(0x74610022)",
+          "for _ in range(25):",
+          "    fixed.append(bytes(rng.randint(1, 255) for _ in range(rng.randint(1, 20))))",
+          "for idx, raw_model in enumerate(fixed):",
+          "    env = dict(base)",
+          "    env[b'FX_MODEL'] = raw_model",
+          "    p = subprocess.run([fx, 'status', '--json'], env=env, capture_output=True)",
+          "    assert p.returncode == 0, f'case {idx} rc={p.returncode} err={p.stderr!r}'",
+          "    text = p.stdout.decode('utf-8')",
+          "    obj = json.loads(text)",
+          "    assert obj['kind'] == 'status' and obj['model_origin'] == 'FX_MODEL'",
+          "    if raw_model == b'a/b\\xff':",
+          "        assert br'\"model\":\"a/b\\ufffd\"' in p.stdout, p.stdout[:120]",
+          "        assert obj['model'] == 'a/b\\ufffd'",
+          "env_home = dict(base)",
+          "env_home[b'FX_HOME'] = os.fsencode(home) + b'/bad\\xfe'",
+          "p2 = subprocess.run([fx, 'status', '--json'], env=env_home, capture_output=True)",
+          "assert p2.returncode == 0, p2.stderr",
+          "obj2 = json.loads(p2.stdout.decode('utf-8'))",
+          "assert obj2['fx_home'].endswith('bad\\ufffd')",
+          "print('OK')",
+        ].join("\n");
+        const run = spawnSync("python3", ["-c", script, FX_BIN, home, traceLog], {
+          encoding: "utf8",
+          timeout: 30_000,
+        });
+        expect(run.status, `trace=${traceLog}\nstderr=${run.stderr}`).toBe(0);
+        expect(run.stdout.trim(), `trace=${traceLog}`).toBe("OK");
+      } finally {
+        cleanupIsolatedTestHome(home);
       }
-    } finally {
-      gateway.stop();
-      rmSync(ws, { recursive: true, force: true });
-      cleanupIsolatedTestHome(home);
-    }
-  }, 60_000);
+    },
+    45_000,
+  );
 });
