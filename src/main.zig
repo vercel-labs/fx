@@ -13974,7 +13974,7 @@ test "Kitty, CSI-u, and SS3 Enter defer while waiting on worker and stay unsent 
     try std.testing.expect(app.input_runtime.info_panel.active);
 }
 
-test "b9c: loopTimeoutFacts merges pendingWaitWakeMs and loopCommitFrame flushes when notice flips" {
+test "loopTimeoutFacts merges pendingWaitWakeMs and loopCommitFrame flushes when wait notice flips" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -13986,8 +13986,6 @@ test "b9c: loopTimeoutFacts merges pendingWaitWakeMs and loopCommitFrame flushes
             .content_bottom = 21,
             .divider_top_row = 22,
             .input_row = 23,
-            .divider_bottom_row = 24,
-            .hint_row = 22,
         } },
     };
     defer app.deinit();
@@ -14025,7 +14023,7 @@ test "b9c: loopTimeoutFacts merges pendingWaitWakeMs and loopCommitFrame flushes
     try std.testing.expectEqual(@as(?i32, 0), app_session_runtime.Runtime(App).pendingWaitWakeMs(agent));
     try App.loopCommitFrame(&app);
     try std.testing.expect(agent.session_persistence.pending_live_session_wait_notice_shown);
-    try std.testing.expect(std.mem.find(u8, app.status_note.buf[0..app.status_note.len], "Waiting for the current turn to stop") != null);
+    try std.testing.expectEqualStrings("Stopping current turn · esc to cancel", app.status_note.buf[0..app.status_note.len]);
     try std.testing.expect(!app.shell.render_requests.hasPending());
     const shown_ms = app.status_note.shown_ms;
     try std.testing.expectEqual(@as(?i32, null), app_session_runtime.Runtime(App).pendingWaitWakeMs(agent));

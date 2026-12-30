@@ -3711,7 +3711,7 @@ async function runSubagentPermissionTransition(mode: "unescalated" | "escalated_
   }
 }
 
-const TRANSITION_WAIT_NOTICE_TEXT = "Waiting for the current turn to stop";
+const TRANSITION_WAIT_NOTICE_TEXT = "Stopping current turn";
 const TRANSITION_WAIT_HOLD_PY = [
   "import os, signal, sys",
   "signal.signal(signal.SIGINT, signal.SIG_IGN)",
@@ -3810,7 +3810,7 @@ async function runSlowOrFastWaitNotice(mode: "slow_settle" | "slow_esc" | "fast_
       const seenAt = performance.now() - cmdStart;
       expect(saw, `${mode}: wait notice did not appear within 600ms; tail=${JSON.stringify(pty.plain(cmdOff).slice(-250))}`).toBe(true);
       expect(seenAt, `${mode}: wait notice flashed too early at ${seenAt}ms`).toBeGreaterThanOrEqual(150);
-      expect(pty.plain(cmdOff)).toContain("Esc to cancel");
+      expect(pty.plain(cmdOff)).toContain("Stopping current turn · esc to cancel");
       if (mode === "slow_esc") {
         const escOff = pty.output().length;
         pty.write("\x1b");

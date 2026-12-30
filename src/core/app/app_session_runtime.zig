@@ -172,7 +172,7 @@ const Allocator = std.mem.Allocator;
 const live_session_handoff_timeout_ms: u64 = 2_000;
 const live_session_worker_cancel_timeout_ms: u64 = 5_000;
 const live_session_wait_notice_delay_ms: u64 = 200;
-const live_session_wait_notice_body = "Waiting for the current turn to stop · Esc to cancel";
+const live_session_wait_notice_body = "Stopping current turn · esc to cancel";
 
 const LiveSessionTransitionEvent = union(enum) {
     request: BackgroundSessionPolicy,
@@ -502,6 +502,7 @@ test "pending live session targets keep defer, coalesce, and cancel invariants o
                         pending_live_session_policy: ?BackgroundSessionPolicy = null,
                         pending_live_session_wait: ?session_persistence.LiveSessionWait = null,
                         pending_live_session_target: session_persistence.PendingLiveSessionTarget = .fresh,
+                        pending_live_session_wait_notice_shown: bool = false,
                         session_picker_open: PickerOpen = .{},
                     } = .{},
                     worker: Worker = .{},
@@ -624,7 +625,7 @@ test "every saved input of the pending_live_session_target fuzz target starts wi
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").pending_live_session_target, 256);
 }
 
-test "b9c: debounced wait notice due, wakeMs, once-per-wait, and clear on settle/cancel" {
+test "debounced wait notice due, wakeMs, once-per-wait, and clear on settle/cancel" {
     const delay = live_session_wait_notice_delay_ms;
     try std.testing.expectEqual(@as(u64, 200), delay);
     // Not waiting on .worker or not processing -> not due, wake is null.
