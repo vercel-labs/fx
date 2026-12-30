@@ -3014,7 +3014,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
     async () => {
       const finished = new Set<string>();
       const gates = { child: held(), childTask: "2" };
-      await withHost(sameTurn(grantRuns(finished, true), { ...gates, typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      // Keep alpha's incidental GRANT_READY_1 report (queued while BEFORE runs) from yielding call_1 mid-setup under the 1 s mail-yield grace.
+      await withHost(sameTurn(grantRuns(finished, true), { ...gates, typed: true }), { env: { FX_PERMISSION_MODE: "ask", FX_TEST_STEER_YIELD_GRACE_MS: "600000" } }, async ({ home, workspace, session }) => {
         useMcpFixture(home);
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 BEFORE[alpha] MCPCALL[]");
@@ -3050,7 +3051,8 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       const finished = new Set<string>();
       const gates = { later: held() };
       const child = held();
-      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask" } }, async ({ home, workspace, session }) => {
+      // Keep alpha's incidental GRANT_READY_1 report (queued while main waits on gates.later) from yielding call_1 mid-reset under the 1 s mail-yield grace.
+      await withHost(sameTurn(grantRuns(finished, true), { later: gates.later, child, childTask: "1", typed: true }), { env: { FX_PERMISSION_MODE: "ask", FX_TEST_STEER_YIELD_GRACE_MS: "600000" } }, async ({ home, workspace, session }) => {
         useMcpFixture(home);
         await session.waitForComposer(15_000);
         await session.sendText("GRANT_1 LATER[alpha] MCPCALL[]");
@@ -3079,6 +3081,118 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
         expect(await answerMainCommands(session, "GRANT_DONE_1")).toEqual({ commands: 1, mcp: 1 });
         expect(readFileSync(join(workspace, "mcp-exit-2.txt"), "utf8").trim()).toBe("exit=0");
       });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/permissions reset while main's command runs still asks for its later fx mcp call after a subagent report yields it, and main's next command's call asks too",
+    async () => {
+      const finished = new Set<string>();
+      const child = held();
+      const reportGate = held();
+      let holdReached = false;
+      const base = grantRuns(finished, true);
+      const trace = join(tmpdir(), `fx-yield-reset-${process.pid}-${Date.now()}.log`);
+      const traceCount = (needle: string) => (existsSync(trace) ? readFileSync(trace, "utf8").split(needle).length - 1 : 0);
+      const respond = async (body: string): Promise<Response> => {
+        const texts = userTexts(body);
+        const joined = texts.join("\n");
+        const latest = texts.at(-1) ?? "";
+        if (!joined.includes("GRANT_1 ") && latest.includes("HOLD_REPORT")) {
+          holdReached = true;
+          await reportGate.promise;
+          return text("hold_done", "HOLD_REPORT_DONE");
+        }
+        if (joined.includes("GRANT_TASK_1 ") && resultsSince(body, /GRANT_TASK_1 /) === 0) await child.promise;
+        const turn = typedTurn(body);
+        if (turn?.text.startsWith("GRANT_2 ")) {
+          if (turn.results === 0) return call("hold_1", "subagent", { request: { action: "message", agent: "alpha", message: "HOLD_REPORT" } });
+          if (turn.results === 1) return shellRun("call_1", mcpCallCommand(1, true));
+          if (turn.results === 2) return shellRun("then_1", mcpCallCommand(2, false));
+          return text("done_1", "GRANT_DONE_1");
+        }
+        if (reportTurn(body)) return text("ready_ack", "READY_REPORT_ACK");
+        return base(body);
+      };
+      try {
+        await withHost(
+          respond,
+          { env: { FX_PERMISSION_MODE: "ask", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "worker,shell,mcp-call,permission,managed-execution,workspace" } },
+          async ({ home, workspace, session }) => {
+            useMcpFixture(home);
+            const completedExits = () => [1, 2].filter((n) => exitOf(workspace, n) !== "").length;
+            await session.waitForComposer(15_000);
+            // Drain alpha's GRANT_READY_1 report before the test turn so no mail
+            // is queued while /permissions reset runs, even on a slow runner.
+            await session.sendText("GRANT_1 SUB[alpha] MCP[]");
+            await session.waitForReplyAndTurnEnd("READY_REPORT_ACK", 30_000);
+            await typeChildTask(session, "alpha", "GRANT_CHILD_READY_1", "GRANT_TASK_1 MCP[]");
+            await showNamedAgent(session, "main");
+            child.release();
+            await session.waitForText("Subagent alpha needs permission", 45_000);
+            await session.sendKeys("2");
+            await waitUntil("the subagent's two calls", () => finished.has("1"), 45_000, session);
+            await waitShows(session, "the subagent's prompt gone", (pane) => !approvalOpen(pane));
+            // Start a second turn that parks alpha on HOLD_REPORT and runs call_1
+            // with the default 1 s mail-yield grace.
+            await session.waitForComposer(15_000);
+            await session.sendText("GRANT_2 run");
+            await allowOnce(session, await waitShows(session, "main's first command prompt", (pane) => pane.includes(COMMAND_APPROVAL_PROMPT) && !pane.includes("Subagent"), 45_000));
+            await waitUntil("alpha's held report request", () => holdReached, 30_000, session);
+            expect(traceCount("mail=report")).toBe(1);
+            const grants = await resetSessionGrants(session);
+            expect(grants.before).toMatch(/Session grants +1$/);
+            expect(grants.after).toMatch(/Session grants +none$/);
+            expect(traceCount("mail=report")).toBe(1);
+            expect(traceHas(trace, "yielded for steering")).toBe(false);
+            // Release alpha's report now that the reset is finished; call_1 yields
+            // after the default grace and command 2's prompt opens first.
+            reportGate.release();
+            const cmd2Pane = await waitShows(
+              session,
+              "the yielded command and main's second command prompt",
+              (pane) =>
+                pane.includes("Still running sleep, fx mcp call, echo") &&
+                pane.includes(COMMAND_APPROVAL_PROMPT) &&
+                pane.includes("mcp-out-2.txt") &&
+                !pane.includes("Subagent"),
+              45_000,
+            );
+            expect(traceCount("mail=report")).toBe(2);
+            expect(completedExits()).toBe(0);
+            // Let yielded call_1's fx mcp call hit the bridge while command 2's
+            // prompt is open: neither call may run without an approval.
+            writeFileSync(join(workspace, "go"), "");
+            await waitUntil("the yielded command's call reaching the bridge", () => traceCount("workspace.mcp_clone") >= 1, 30_000, session);
+            expect(completedExits()).toBe(0);
+            expect(approvalOpen(await session.capturePane())).toBe(true);
+            await allowOnce(session, cmd2Pane);
+            // Back-to-back MCP prompts render identically on screen, so advance
+            // past each one by waiting for its exit file rather than prompt text.
+            let mcpAsked = 0;
+            for (const expectedAfter of [1, 2]) {
+              await waitShows(
+                session,
+                `MCP prompt ${expectedAfter}`,
+                (pane) => pane.includes(MCP_PROMPT) && !pane.includes("Subagent") && traceCount("workspace.mcp_clone") >= expectedAfter,
+                45_000,
+              );
+              expect(completedExits()).toBe(expectedAfter - 1);
+              await session.sendKeys("1");
+              mcpAsked += 1;
+              await waitUntil(`MCP call ${expectedAfter} finished`, () => completedExits() >= expectedAfter, 30_000, session);
+              expect(completedExits()).toBe(expectedAfter);
+            }
+            expect(mcpAsked).toBe(2);
+            await waitShows(session, "main's turn done", (pane) => pane.includes("GRANT_DONE_1") && !approvalOpen(pane), 45_000);
+            expect(exitOf(workspace, 1)).toBe("exit=0");
+            expect(exitOf(workspace, 2)).toBe("exit=0");
+          },
+        );
+      } finally {
+        rmSync(trace, { force: true });
+      }
     },
     TIMEOUT,
   );

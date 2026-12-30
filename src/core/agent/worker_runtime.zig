@@ -1321,6 +1321,7 @@ pub const WorkerRuntime = struct {
     /// the turn takes its steering and when a turn starts or ends. Written
     /// under `worker_mutex`; tools read it without the lock.
     tool_yield_requested: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    mail_yield_since_ms: @import("../mcp/atomic_value.zig").Value(i64) = .init(0),
     direct_steering_closed: bool = false,
     /// Set by `nudgeWaiter` and cleared by `waitForPostOrNudge`, so a nudge
     /// sent before the wait starts still ends it. Guarded by `worker_mutex`.
@@ -1519,6 +1520,7 @@ pub const WorkerRuntime = struct {
     pub fn beginCompactionActivity(self: *WorkerRuntime, origin: compaction_activity.Origin, turn_id: ?u64) compaction_activity.OperationId {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
+        self.mail_yield_since_ms.store(0, .seq_cst);
         return self.compaction_presentation.begin(origin, turn_id, io_mod.milliTimestamp());
     }
 
@@ -1561,6 +1563,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
         defer self.worker_mutex.unlock(io_mod.getIo());
         self.compaction_presentation.settle(id, feedback, io_mod.milliTimestamp());
+        self.armMailYieldIfReadyLocked();
     }
 
     /// Cheap by-value read; does not clone permissions or allocate.
@@ -2158,6 +2161,13 @@ pub const WorkerRuntime = struct {
             self.handed_off_turn_id != turn_id;
     }
 
+    pub fn noteToolLifecycle(self: *WorkerRuntime, alloc: std.mem.Allocator, event: types.ToolLifecycleEvent) void {
+        self.worker_mutex.lockUncancelable(io_mod.getIo());
+        defer self.worker_mutex.unlock(io_mod.getIo());
+        // Best-effort tracking: on OOM the tool waits out its yield ceiling instead of failing lifecycle delivery.
+        if (self.active_turn_id != 0) self.applyActiveToolTransitionLocked(self.prepareActiveToolTransitionLocked(self.active_tool_allocator orelse alloc, .{ .tool_lifecycle = &event }) catch return);
+    }
+
     pub fn pushEvent(self: *WorkerRuntime, alloc: std.mem.Allocator, event: WorkerEvent) !void {
         const owned = try dupeWorkerEvent(alloc, event);
         errdefer freeWorkerEvent(alloc, owned);
@@ -2389,6 +2399,7 @@ pub const WorkerRuntime = struct {
         queued.delivery = if (joins) .{ .active_turn = self.active_turn_id } else .continuation;
         queued.agent_settings = self.agent_turn_settings;
         try self.enqueuePromptLocked(alloc, queued);
+        self.armMailYieldIfReadyLocked();
         // Under the lock, so the trace orders it against the turn's takes
         // (`tests/tla/drivers/subagent/main-mail.test.ts`).
         // Held mail keeps the running turn as its target, which takes it if the hold ends while the turn runs, but
@@ -3140,6 +3151,12 @@ pub const WorkerRuntime = struct {
     /// Clears a pending tool yield; the caller holds `worker_mutex`.
     fn clearToolYieldLocked(self: *WorkerRuntime) void {
         self.tool_yield_requested.store(false, .seq_cst);
+        self.mail_yield_since_ms.store(0, .seq_cst);
+    }
+
+    fn armMailYieldIfReadyLocked(self: *WorkerRuntime) void {
+        if (!self.worker_processing or self.active_turn_id == 0 or self.batch_depth != 0 or self.switchHeldLocked() or !self.hasActiveToolBoundaryLocked() or self.compactionInFlightLocked() or self.mail_yield_since_ms.load(.seq_cst) != 0) return;
+        for (self.queued_prompts.items) |p| if (p.author == .child and self.joinsActiveTurnLocked(p)) return self.mail_yield_since_ms.store(@max(@as(i64, 1), io_mod.awakeMilliTimestamp()), .seq_cst);
     }
 
     fn sameTurnSteeringEligible(prompt: QueuedPrompt) bool {
@@ -3504,6 +3521,7 @@ pub const WorkerRuntime = struct {
             types.freeHistoryTurnSlice(alloc, self.queued_history);
             self.queued_history = &.{};
         }
+        self.mail_yield_since_ms.store(0, .seq_cst);
         debug_trace.eventf("worker", "prompt_steering_consumed", .{ .turn_id = turn_id }, "count={d}", .{messages.len});
         self.worker_cond.broadcast(io_mod.getIo());
         return messages;
@@ -3516,6 +3534,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.session_transition_held) return false;
         self.session_transition_held = true;
+        self.mail_yield_since_ms.store(0, .seq_cst);
         return true;
     }
 
@@ -3524,6 +3543,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (!self.session_transition_held) return;
         self.session_transition_held = false;
+        self.armMailYieldIfReadyLocked();
         self.worker_cond.broadcast(io_mod.getIo());
     }
 
@@ -3536,6 +3556,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.parent_switch_held) return false;
         self.parent_switch_held = true;
+        self.mail_yield_since_ms.store(0, .seq_cst);
         return true;
     }
 
@@ -3545,6 +3566,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (!self.parent_switch_held) return false;
         self.parent_switch_held = false;
+        self.armMailYieldIfReadyLocked();
         self.worker_cond.broadcast(io_mod.getIo());
         return true;
     }
@@ -3598,6 +3620,7 @@ pub const WorkerRuntime = struct {
         if (self.batch_depth == 0) {
             const should_wake = self.batch_woke or self.queued_prompts.items.len > 0 or self.queued_context_compaction != null;
             self.batch_woke = false;
+            self.armMailYieldIfReadyLocked();
             if (should_wake) self.worker_cond.broadcast(io_mod.getIo());
         }
     }
@@ -4137,7 +4160,7 @@ pub const WorkerRuntime = struct {
         const yield_still_wanted = for (self.queued_prompts.items) |queued| {
             if (queued.delivery.activeTurnId() == self.active_turn_id and yieldsRunningTools(queued)) break true;
         } else false;
-        if (!yield_still_wanted) self.clearToolYieldLocked();
+        if (!yield_still_wanted) self.tool_yield_requested.store(false, .seq_cst);
         const turn_id = prompt.turn_id;
         const remaining = self.queuedWorkCountLocked();
         freeQueuedPrompt(alloc, prompt);
@@ -4474,6 +4497,7 @@ pub const WorkerRuntime = struct {
             .none => {},
             .started => |started| {
                 self.active_tool_calls.putAssumeCapacity(started.call_id, started.step_id);
+                self.armMailYieldIfReadyLocked();
             },
             .terminal => |call_id| {
                 const removed = self.active_tool_calls.fetchRemove(call_id) orelse return;
@@ -17543,4 +17567,276 @@ test "beginBatch and endBatch hold admission until the outermost batch ends and 
     try std.testing.expectEqual(@as(usize, 64), user_drained.len);
     try std.testing.expectEqual(@as(usize, 0), rt.queuedPromptCount());
     rt.finishProcessing();
+}
+
+test "mail_yield arms once on postMail and postReservedMail without bumping or clearing on popQueuedSteerForEdit" {
+    const alloc = std.testing.allocator;
+    var rt = WorkerRuntime{};
+    defer rt.deinit(alloc);
+    const makeChild = struct {
+        fn build(a: std.mem.Allocator, text: []const u8, mail: agent_frame.MailKind) !QueuedPrompt {
+            var p = try makePrompt(a, text, "model");
+            p.author = .child;
+            p.mail = mail;
+            return p;
+        }
+    }.build;
+    const started: types.ToolLifecycleEvent = .{ .authoritative_started = .{ .id = .{ .turn_id = 41, .call_id = "call_1" }, .reconciles_provisional_call_id = null, .tool_name = "shell", .activity_kind = .command } };
+
+    try std.testing.expect(rt.beginDirectProcessing(41));
+    rt.noteToolLifecycle(alloc, started);
+    try std.testing.expectEqual(@as(i64, 0), rt.mail_yield_since_ms.load(.seq_cst));
+    try std.testing.expect(!rt.tool_yield_requested.load(.seq_cst));
+
+    try rt.postMail(alloc, try makeChild(alloc, "r1", .report));
+    const first = rt.mail_yield_since_ms.load(.seq_cst);
+    try std.testing.expect(first > 0);
+    try std.testing.expect(!rt.tool_yield_requested.load(.seq_cst));
+    try std.testing.expect(!rt.isCancelRequested());
+
+    // A second burst mail never bumps the already-armed timestamp.
+    rt.mail_yield_since_ms.store(1, .seq_cst);
+    try rt.postMail(alloc, try makeChild(alloc, "m2", .message));
+    try std.testing.expectEqual(@as(i64, 1), rt.mail_yield_since_ms.load(.seq_cst));
+    try std.testing.expect(!rt.tool_yield_requested.load(.seq_cst));
+
+    const drained = try expectContinuedSteering(try rt.takeSteeringBoundary(alloc, 41, .model));
+    defer freeSteeringMessages(alloc, drained);
+    try std.testing.expectEqual(@as(usize, 2), drained.len);
+    try std.testing.expectEqual(@as(i64, 0), rt.mail_yield_since_ms.load(.seq_cst));
+
+    try std.testing.expect(rt.reserveAgentMessage());
+    try rt.postReservedMail(alloc, try makeChild(alloc, "m3", .message));
+    const reserved_since = rt.mail_yield_since_ms.load(.seq_cst);
+    try std.testing.expect(reserved_since > 0);
+    try std.testing.expect(!rt.tool_yield_requested.load(.seq_cst));
+
+    // Retracting a user steer clears tool_yield_requested only, preserving mail_yield_since_ms.
+    try rt.admitInteractivePrompt(alloc, try makePrompt(alloc, "user steer", "model"));
+    try std.testing.expect(rt.tool_yield_requested.load(.seq_cst));
+    try std.testing.expectEqual(reserved_since, rt.mail_yield_since_ms.load(.seq_cst));
+    const popped = (try rt.popQueuedSteerForEdit(alloc)).?;
+    defer alloc.free(popped);
+    try std.testing.expectEqualStrings("user steer", popped);
+    try std.testing.expect(!rt.tool_yield_requested.load(.seq_cst));
+    try std.testing.expectEqual(reserved_since, rt.mail_yield_since_ms.load(.seq_cst));
+
+    rt.finishProcessing();
+    try std.testing.expectEqual(@as(i64, 0), rt.mail_yield_since_ms.load(.seq_cst));
+}
+
+test "mail_yield respects batching switch holds and compaction" {
+    const alloc = std.testing.allocator;
+    var rt = WorkerRuntime{};
+    defer rt.deinit(alloc);
+    try std.testing.expect(rt.beginDirectProcessing(42));
+    rt.noteToolLifecycle(alloc, .{ .authoritative_started = .{ .id = .{ .turn_id = 42, .call_id = "c1" }, .reconciles_provisional_call_id = null, .tool_name = "shell", .activity_kind = .command } });
+
+    rt.beginBatch();
+    rt.beginBatch();
+    var p = try makePrompt(alloc, "batched", "model");
+    p.author = .child;
+    p.mail = .report;
+    try rt.postMail(alloc, p);
+    try std.testing.expectEqual(@as(i64, 0), rt.mail_yield_since_ms.load(.seq_cst));
+    rt.endBatch();
+    try std.testing.expectEqual(@as(i64, 0), rt.mail_yield_since_ms.load(.seq_cst));
+    rt.endBatch();
+    try std.testing.expect(rt.mail_yield_since_ms.load(.seq_cst) > 0);
+
+    try std.testing.expect(rt.takeSessionTransitionHold());
+    try std.testing.expectEqual(@as(i64, 0), rt.mail_yield_since_ms.load(.seq_cst));
+    try std.testing.expect(rt.holdForParentSwitch());
+    rt.releaseSessionTransitionHold();
+    try std.testing.expectEqual(@as(i64, 0), rt.mail_yield_since_ms.load(.seq_cst));
+    try std.testing.expect(rt.releaseParentSwitchHold());
+    try std.testing.expect(rt.mail_yield_since_ms.load(.seq_cst) > 0);
+
+    try std.testing.expect(rt.holdForParentSwitch());
+    try std.testing.expectEqual(@as(i64, 0), rt.mail_yield_since_ms.load(.seq_cst));
+    try std.testing.expect(rt.releaseParentSwitchHold());
+    try std.testing.expect(rt.mail_yield_since_ms.load(.seq_cst) > 0);
+
+    const op = rt.beginCompactionActivity(.automatic, 42);
+    try std.testing.expectEqual(@as(i64, 0), rt.mail_yield_since_ms.load(.seq_cst));
+    var p2 = try makePrompt(alloc, "during compact", "model");
+    p2.author = .child;
+    p2.mail = .report;
+    try rt.postMail(alloc, p2);
+    try std.testing.expectEqual(@as(i64, 0), rt.mail_yield_since_ms.load(.seq_cst));
+    rt.settleCompactionActivity(op, .{ .outcome = .succeeded });
+    try std.testing.expect(rt.mail_yield_since_ms.load(.seq_cst) > 0);
+    rt.finishProcessing();
+}
+
+test "noteToolLifecycle arms after generation arrival keeps worker_events empty and cancelled drain clears mail_yield" {
+    const alloc = std.testing.allocator;
+    var rt = WorkerRuntime{};
+    defer rt.deinit(alloc);
+    const start43: types.ToolLifecycleEvent = .{ .authoritative_started = .{ .id = .{ .turn_id = 43, .call_id = "c43" }, .reconciles_provisional_call_id = null, .tool_name = "shell", .activity_kind = .command } };
+    const end43: types.ToolLifecycleEvent = .{ .terminal = .{ .id = .{ .turn_id = 43, .call_id = "c43" }, .outcome = .{ .kind = .completed, .summary = "ok" } } };
+
+    // Idle call is a no-op with no allocation or queued event.
+    rt.noteToolLifecycle(alloc, start43);
+    try std.testing.expectEqual(@as(usize, 0), rt.active_tool_calls.count());
+    try std.testing.expectEqual(@as(usize, 0), rt.worker_events.pending().len);
+
+    // Mail during generation does not interrupt or arm until authoritative_started.
+    try std.testing.expect(rt.beginDirectProcessing(43));
+    var gen_mail = try makePrompt(alloc, "during gen", "model");
+    gen_mail.author = .child;
+    gen_mail.mail = .report;
+    try rt.postMail(alloc, gen_mail);
+    try std.testing.expectEqual(@as(i64, 0), rt.mail_yield_since_ms.load(.seq_cst));
+    try std.testing.expect(!rt.isCancelRequested());
+
+    rt.noteToolLifecycle(alloc, start43);
+    try std.testing.expect(rt.mail_yield_since_ms.load(.seq_cst) > 0);
+    try std.testing.expectEqual(@as(usize, 0), rt.worker_events.pending().len);
+    rt.noteToolLifecycle(alloc, end43);
+    try std.testing.expectEqual(@as(usize, 0), rt.active_tool_calls.count());
+    try std.testing.expectEqual(@as(usize, 0), rt.worker_events.pending().len);
+
+    // Draining via .cancelled boundary clears mail_yield_since_ms.
+    try rt.admitInteractivePrompt(alloc, try makePrompt(alloc, "cancel steer", "model"));
+    try std.testing.expect(rt.isCancelRequested());
+    const cancelled = try expectContinuedSteering(try rt.takeSteeringBoundary(alloc, 43, .cancelled));
+    defer freeSteeringMessages(alloc, cancelled);
+    try std.testing.expectEqual(@as(usize, 2), cancelled.len);
+    try std.testing.expectEqual(@as(i64, 0), rt.mail_yield_since_ms.load(.seq_cst));
+    rt.finishProcessing();
+}
+
+test "mail_yield fixed-seed fuzz preserves MailToolYield invariants" {
+    const alloc = std.testing.allocator;
+    var rt = WorkerRuntime{};
+    defer rt.deinit(alloc);
+    var prng = std.Random.DefaultPrng.init(0x1a2b3c4d);
+    const rng = prng.random();
+    var active = false;
+    var turn_id: u64 = 100;
+    var in_tool = false;
+    var compacting = false;
+    var comp_op: ?compaction_activity.OperationId = null;
+    var batch_depth: u32 = 0;
+    var sess_held = false;
+    var parent_held = false;
+    var queued_user = false;
+    var queued_mail: u32 = 0;
+    var interrupted = false;
+    var prev_since: i64 = 0;
+    var synthetic_ts: i64 = 10;
+
+    for (0..500) |_| {
+        const switch_held = sess_held or parent_held;
+        switch (rng.uintLessThan(u8, 16)) {
+            0 => if (!active and !compacting) {
+                turn_id += 1;
+                try std.testing.expect(rt.beginDirectProcessing(turn_id));
+                active = true;
+                interrupted = false;
+            },
+            1 => if (active and !in_tool and !compacting) {
+                const ev: types.ToolLifecycleEvent = .{ .authoritative_started = .{ .id = .{ .turn_id = turn_id, .call_id = "c1" }, .reconciles_provisional_call_id = null, .tool_name = "shell", .activity_kind = .command } };
+                if (rng.boolean()) rt.noteToolLifecycle(alloc, ev) else try rt.pushEvent(alloc, .{ .tool_lifecycle = &ev });
+                in_tool = true;
+            },
+            2 => if (active and in_tool and !compacting) {
+                const ev: types.ToolLifecycleEvent = .{ .terminal = .{ .id = .{ .turn_id = turn_id, .call_id = "c1" }, .outcome = .{ .kind = .completed, .summary = "ok" } } };
+                if (rng.boolean()) rt.noteToolLifecycle(alloc, ev) else try rt.pushEvent(alloc, .{ .tool_lifecycle = &ev });
+                in_tool = false;
+            },
+            3 => if (active and !compacting) {
+                comp_op = rt.beginCompactionActivity(.automatic, turn_id);
+                compacting = true;
+            },
+            4 => if (compacting) {
+                rt.settleCompactionActivity(comp_op.?, .{ .outcome = .succeeded });
+                comp_op = null;
+                compacting = false;
+            },
+            5 => if (batch_depth < 3) {
+                rt.beginBatch();
+                batch_depth += 1;
+            },
+            6 => if (batch_depth > 0) {
+                rt.endBatch();
+                batch_depth -= 1;
+            },
+            7 => if (!sess_held) {
+                try std.testing.expect(rt.takeSessionTransitionHold());
+                sess_held = true;
+            },
+            8 => if (sess_held) {
+                rt.releaseSessionTransitionHold();
+                sess_held = false;
+            },
+            9 => if (!parent_held) {
+                try std.testing.expect(rt.holdForParentSwitch());
+                parent_held = true;
+            },
+            10 => if (parent_held) {
+                try std.testing.expect(rt.releaseParentSwitchHold());
+                parent_held = false;
+            },
+            11 => if (active and !interrupted and queued_mail < 4) {
+                const was_cancel = rt.isCancelRequested();
+                var p = try makePrompt(alloc, "mail", "model");
+                p.author = .child;
+                p.mail = if (rng.boolean()) .report else .message;
+                try rt.postMail(alloc, p);
+                try std.testing.expectEqual(was_cancel, rt.isCancelRequested());
+                queued_mail += 1;
+            },
+            12 => if (active and !queued_user and !interrupted) {
+                try rt.admitInteractivePrompt(alloc, try makePrompt(alloc, "user", "model"));
+                queued_user = true;
+                if (!in_tool and !compacting) interrupted = true;
+            },
+            13 => if (active and queued_user and (in_tool or compacting) and !interrupted) {
+                const popped = (try rt.popQueuedSteerForEdit(alloc)).?;
+                alloc.free(popped);
+                queued_user = false;
+            },
+            14 => if (active and !in_tool and !compacting and !switch_held and (queued_user or queued_mail > 0)) {
+                const kind: SteeringBoundaryKind = if (interrupted) .cancelled else .model;
+                const msgs = try expectContinuedSteering(try rt.takeSteeringBoundary(alloc, turn_id, kind));
+                freeSteeringMessages(alloc, msgs);
+                queued_user = false;
+                queued_mail = 0;
+                interrupted = false;
+            },
+            else => if (active and !in_tool) {
+                rt.finishProcessing();
+                rt.clearQueuedPrompts(alloc, &.{});
+                active = false;
+                compacting = false;
+                comp_op = null;
+                queued_user = false;
+                queued_mail = 0;
+                interrupted = false;
+            },
+        }
+        var evs = rt.takeEvents();
+        for (evs.items) |ev| freeWorkerEvent(alloc, ev);
+        evs.deinit(alloc);
+
+        const held_now = sess_held or parent_held;
+        const since = rt.mail_yield_since_ms.load(.seq_cst);
+        const tool_yield = rt.tool_yield_requested.load(.seq_cst);
+        if (active and in_tool and !compacting and batch_depth == 0 and !held_now and queued_mail > 0) try std.testing.expect(since > 0);
+        if (since > 0) try std.testing.expect(active and queued_mail > 0);
+        if (held_now or compacting or !active) try std.testing.expectEqual(@as(i64, 0), since);
+        if (prev_since > 0 and since > 0) try std.testing.expectEqual(prev_since, since);
+        if (!active) try std.testing.expect(!tool_yield and since == 0);
+        if (batch_depth > 0 and prev_since == 0) try std.testing.expectEqual(@as(i64, 0), since);
+        if (tool_yield) try std.testing.expect(active and queued_user);
+        if (since > 0 and prev_since == 0) {
+            synthetic_ts += 1;
+            rt.mail_yield_since_ms.store(synthetic_ts, .seq_cst);
+            prev_since = synthetic_ts;
+        } else {
+            prev_since = since;
+        }
+    }
 }
