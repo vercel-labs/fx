@@ -39,6 +39,9 @@ pub const Experiment = enum {
     /// keeps working, with the model and effort `fast_talker` sets
     /// (`src/core/config/fast_talker.zig`). Off, fx keeps v1.
     live_steering,
+    /// Cross-session discovery and peer messaging between live fx sessions on
+    /// the same machine and profile (`src/core/intercom/intercom.zig`).
+    walkie_talkie,
 };
 
 const experiment_count = @typeInfo(Experiment).@"enum".field_names.len;
@@ -80,7 +83,7 @@ fn readProfile(experiment: Experiment) bool {
     var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
     defer arena.deinit();
     const alloc = arena.allocator();
-    const root = (profile_paths.activeRoot(alloc, io_mod.getenv("HOME")) catch return false) orelse return false;
+    const root = (profile_paths.activeRoot(alloc, io_mod.homeDir()) catch return false) orelse return false;
     const path = std.Io.Dir.path.join(alloc, &.{ root, "settings.json" }) catch return false;
     return enabledInFile(alloc, path, experiment);
 }
@@ -151,4 +154,15 @@ test "stable builds compile every experiment to off" {
     inline for (std.meta.tags(Experiment)) |experiment| {
         try std.testing.expect(!onWith(experiment, false));
     }
+}
+
+test "walkie_talkie reads only the profile top-level boolean and forceForTest overrides dark state" {
+    try expectFile("{\"experimental\":{\"walkie_talkie\":true}}", .walkie_talkie, true);
+    try expectFile("{\"experimental\":{\"walkie_talkie\":\"true\"}}", .walkie_talkie, false);
+    try expectFile("{\"experimental\":{\"intercom\":true}}", .walkie_talkie, false);
+    try expectFile("{\"workspaces\":{\"/w\":{\"experimental\":{\"walkie_talkie\":true}}}}", .walkie_talkie, false);
+    const previous = on(.walkie_talkie);
+    defer forceForTest(.walkie_talkie, previous);
+    forceForTest(.walkie_talkie, false);
+    try std.testing.expect(!on(.walkie_talkie));
 }

@@ -226,7 +226,7 @@ class Code {
   lastScan: Rec[] = [];
 
   constructor(private readonly labPath: string, private readonly kinds: string[]) {
-    this.profile.settings({ experimental: { intercom: true } });
+    this.profile.settings({ experimental: { walkie_talkie: true } });
     this.reader = new Lab(labPath);
   }
 
@@ -250,9 +250,9 @@ class Code {
 
   private async launchFx(proc: number, args: string[]) {
     const kind = this.kinds[proc - 1]!;
-    if (kind === "off") this.profile.settings({ experimental: { intercom: false } });
+    if (kind === "off") this.profile.settings({ experimental: { walkie_talkie: false } });
     const shell: Shell = await this.profile.launch({ args });
-    if (kind === "off") this.profile.settings({ experimental: { intercom: true } });
+    if (kind === "off") this.profile.settings({ experimental: { walkie_talkie: true } });
     this.procs.set(proc, { kind, shell });
     this.noteLaunch(proc, shell.pid);
     if (proc === 1) await this.reader.ask({ op: "forget" });

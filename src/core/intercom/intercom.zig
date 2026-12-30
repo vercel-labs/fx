@@ -1,4 +1,4 @@
-//! Intercom discovery: how an fx with `experimental.intercom` on offers the
+//! Intercom discovery: how an fx with `experimental.walkie_talkie` on offers the
 //! chat it has open to the other fx processes of the same profile on this
 //! computer, and finds theirs, before either chat holds a turn.
 //!
