@@ -6,6 +6,7 @@ const command_policy = @import("command_policy.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const managed_execution = @import("../execution/managed_execution.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const permission_request = @import("../permissions/permission_request.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -474,6 +475,87 @@ fn streamedStringFieldIn(json: []const u8, parent: ?[]const u8, key: []const u8,
     }
     return null;
 }
+
+/// Incremental `O(N)` streaming JSON line counter for `write_file` (`content`)
+/// and `edit_file` (`new_string` / `old_string`) cumulative argument slices.
+/// Owns an optional `std.json.Scanner` nesting stack; caller calls `deinit`.
+const StreamedLineScanner = struct {
+    scanner: ?std.json.Scanner = null,
+    cursor: usize = 0,
+    counts: types.LiveLineCounts = .{},
+    key_buf: [10]u8 = undefined,
+    key_len: u4 = 0,
+    state: enum { init, key, skip, added, removed, done, failed } = .init,
+    at_start: bool = true,
+
+    fn deinit(self: *StreamedLineScanner) void {
+        if (self.scanner) |*s| s.deinit();
+        self.* = .{};
+    }
+
+    fn stop(self: *StreamedLineScanner, next: @TypeOf(self.state)) types.LiveLineCounts {
+        self.state = next;
+        return self.counts;
+    }
+
+    fn feed(self: *StreamedLineScanner, alloc: Allocator, is_edit: bool, json: []const u8) types.LiveLineCounts {
+        if (json.len < self.cursor) self.deinit();
+        if (self.state == .done or self.state == .failed or json.len == self.cursor) return self.counts;
+        if (self.scanner == null) self.scanner = .initStreaming(alloc);
+        const s = &self.scanner.?;
+        s.feedInput(json[self.cursor..]);
+        self.cursor = json.len;
+        while (true) {
+            const tok = s.next() catch |err| return if (err == error.BufferUnderrun) self.counts else self.stop(.failed);
+            const height = s.stackHeight();
+            const bad = height > json_depth.max_depth or (self.state == .init and tok != .object_begin);
+            if (bad) return self.stop(.failed);
+            if (height == 0) return self.stop(.done);
+            if (self.state == .init) self.state = .key;
+            if (height > 1) continue;
+            switch (tok) {
+                .partial_string => |b| self.onString(b, false, is_edit),
+                inline .partial_string_escaped_1,
+                .partial_string_escaped_2,
+                .partial_string_escaped_3,
+                .partial_string_escaped_4,
+                => |b| self.onString(&b, false, is_edit),
+                .string => |b| self.onString(b, true, is_edit),
+                .object_end, .array_end, .number, .true, .false, .null => self.state = .key,
+                else => {},
+            }
+        }
+    }
+
+    fn onString(self: *StreamedLineScanner, bytes: []const u8, done: bool, is_edit: bool) void {
+        if (self.state == .key) {
+            const cap = self.key_buf.len;
+            if (self.key_len <= cap and bytes.len <= cap - self.key_len) {
+                @memcpy(self.key_buf[self.key_len..][0..bytes.len], bytes);
+                self.key_len += @intCast(bytes.len);
+            } else self.key_len = cap + 1;
+            if (!done) return;
+            const key = if (self.key_len <= cap) self.key_buf[0..self.key_len] else "";
+            self.key_len = 0;
+            self.at_start = true;
+            if (std.mem.eql(u8, key, if (is_edit) "new_string" else "content")) {
+                self.state = .added;
+                self.counts.added = 0;
+            } else if (is_edit and std.mem.eql(u8, key, "old_string")) {
+                self.state = .removed;
+                self.counts.removed = 0;
+            } else self.state = .skip;
+            return;
+        }
+        if ((self.state == .added or self.state == .removed) and bytes.len > 0) {
+            const p = if (self.state == .added) &self.counts.added else &self.counts.removed;
+            const n = std.mem.countScalar(u8, bytes[0 .. bytes.len - 1], '\n') + @intFromBool(self.at_start);
+            p.* +|= @intCast(@min(n, std.math.maxInt(u32)));
+            self.at_start = bytes[bytes.len - 1] == '\n';
+        }
+        if (done) self.state = .key;
+    }
+};
 
 /// `{"path":"notes.txt","note":...}` with a 32 KiB note, so a parse of the
 /// arguments is far larger than any line a row shows. The caller frees it.
@@ -4493,4 +4575,393 @@ test "permission_label_safe: formatPermissionLabelWithRiskNote returns terminal-
 
 test "every saved input of the permission_label_safe fuzz target starts with the length of the bytes it holds, within its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").permission_label_safe, permission_label_safe_buffer_bytes);
+}
+
+const StreamedLineScannerTest = struct {
+    const fuzz_buffer_bytes = 1024;
+};
+
+fn expectStreamedLineChunkInvariant(alloc: Allocator, is_edit: bool, json: []const u8) !struct { counts: types.LiveLineCounts, failed: bool } {
+    const diff_mod = @import("../output/diff.zig");
+    var whole: StreamedLineScanner = .{};
+    defer whole.deinit();
+    const whole_counts = whole.feed(alloc, is_edit, json);
+
+    var by_one: StreamedLineScanner = .{};
+    defer by_one.deinit();
+    var by_one_counts: types.LiveLineCounts = .{};
+    for (0..json.len + 1) |n| {
+        const prefix = json[0..n];
+        by_one_counts = by_one.feed(alloc, is_edit, prefix);
+        if (by_one.state != .done and by_one.state != .failed) {
+            try std.testing.expectEqual(prefix.len, by_one.cursor);
+        }
+    }
+    try std.testing.expectEqual(whole.state == .failed, by_one.state == .failed);
+    if (whole.state != .failed) {
+        try std.testing.expectEqual(whole.state, by_one.state);
+        try std.testing.expectEqual(whole_counts, by_one_counts);
+    }
+
+    if (json_depth.exceeds(json)) return .{ .counts = whole_counts, .failed = whole.state == .failed };
+    const parsed = std.json.parseFromSlice(std.json.Value, alloc, json, .{
+        .duplicate_field_behavior = .use_last,
+    }) catch return .{ .counts = whole_counts, .failed = whole.state == .failed };
+    defer mem_utils.deinitParsed(parsed);
+    if (parsed.value != .object) {
+        try std.testing.expectEqual(.failed, whole.state);
+        try std.testing.expectEqual(types.LiveLineCounts{}, whole_counts);
+        return .{ .counts = whole_counts, .failed = true };
+    }
+    try std.testing.expectEqual(.done, whole.state);
+    var want: types.LiveLineCounts = .{};
+    const obj = parsed.value.object;
+    const add_key = if (is_edit) "new_string" else "content";
+    if (obj.get(add_key)) |v| {
+        if (v == .string) want.added = @intCast(diff_mod.countTextLines(v.string));
+    }
+    if (is_edit) {
+        if (obj.get("old_string")) |v| {
+            if (v == .string) want.removed = @intCast(diff_mod.countTextLines(v.string));
+        }
+    }
+    try std.testing.expectEqual(want, whole_counts);
+    return .{ .counts = whole_counts, .failed = false };
+}
+
+fn expectStreamedLineCounts(alloc: Allocator, is_edit: bool, json: []const u8, want: types.LiveLineCounts) !void {
+    _ = try expectStreamedLineChunkInvariant(alloc, is_edit, json);
+    var s: StreamedLineScanner = .{};
+    defer s.deinit();
+    for (1..json.len + 1) |n| {
+        const copy = try alloc.dupe(u8, json[0..n]);
+        defer alloc.free(copy);
+        _ = s.feed(alloc, is_edit, copy);
+    }
+    try std.testing.expectEqual(.done, s.state);
+    try std.testing.expectEqual(want, s.counts);
+}
+
+test "streamed line scanner matches diff.countTextLines across escapes, keys, nesting, and chunking" {
+    const alloc = std.testing.allocator;
+    const diff_mod = @import("../output/diff.zig");
+
+    const text_cases = [_][]const u8{
+        "",
+        "a",
+        "a\n",
+        "a\nb",
+        "\n",
+        "\n\n",
+        "\r",
+        "\r\n",
+        "\r\n\r\n",
+        "a\n\nb",
+        "\\n",
+        "\\\n",
+        "a\\nb\\nc",
+        "\u{1F600}\n\u{1F600}",
+    };
+    for (text_cases) |raw| {
+        const want_n: u32 = @intCast(diff_mod.countTextLines(raw));
+        const write_json = try alloc.print("{{\"content\":{f}}}", .{std.json.fmt(raw, .{})});
+        defer alloc.free(write_json);
+        try expectStreamedLineCounts(alloc, false, write_json, .{ .added = want_n, .removed = 0 });
+
+        const edit_json = try alloc.print("{{\"old_string\":{f},\"new_string\":\"x\"}}", .{std.json.fmt(raw, .{})});
+        defer alloc.free(edit_json);
+        try expectStreamedLineCounts(alloc, true, edit_json, .{ .added = 1, .removed = want_n });
+    }
+
+    const cases = [_]struct { edit: bool, json: []const u8, added: u32, removed: u32 }{
+        .{ .edit = false, .json = "{}", .added = 0, .removed = 0 },
+        .{ .edit = false, .json = "   \t\n {\"content\":\"a\\nb\"}", .added = 2, .removed = 0 },
+        .{ .edit = false, .json = "{\"content\":\"a\\nb\",\"path\":\"x.zig\"}", .added = 2, .removed = 0 },
+        .{ .edit = false, .json = "{\"content\":\"\\u000a\\uD83D\\uDE00\"}", .added = 2, .removed = 0 },
+        .{ .edit = false, .json = "{\"content\":\"\\\\n\"}", .added = 1, .removed = 0 },
+        .{ .edit = false, .json = "{\"con\\u0074ent\":\"a\\nb\"}", .added = 2, .removed = 0 },
+        .{ .edit = true, .json = "{\"old\\u005fstring\":\"a\\nb\",\"new\\u005fstring\":\"c\"}", .added = 1, .removed = 2 },
+        .{ .edit = true, .json = "{\"content\":\"a\\nb\\nc\",\"old_string\":\"1\",\"new_string\":\"2\\n3\"}", .added = 2, .removed = 1 },
+        .{ .edit = false, .json = "{\"content\":\"a\",\"old_string\":\"1\\n2\",\"new_string\":\"3\\n4\"}", .added = 1, .removed = 0 },
+        .{ .edit = false, .json = "{\"meta\":{\"content\":\"a\\nb\\nc\"},\"content\":\"x\"}", .added = 1, .removed = 0 },
+        .{ .edit = false, .json = "{\"content\":{\"content\":\"a\\nb\\nc\"}}", .added = 0, .removed = 0 },
+        .{ .edit = false, .json = "{\"content\":[\"a\\nb\"]}", .added = 0, .removed = 0 },
+        .{ .edit = false, .json = "{\"content\":null}", .added = 0, .removed = 0 },
+        .{ .edit = false, .json = "{\"content\":true}", .added = 0, .removed = 0 },
+        .{ .edit = false, .json = "{\"content\":false}", .added = 0, .removed = 0 },
+        .{ .edit = false, .json = "{\"line\":1234,\"content\":\"a\\nb\"}", .added = 2, .removed = 0 },
+        .{ .edit = false, .json = "{\"\":\"a\\nb\",\"content_extra_long\":\"x\\ny\\nz\",\"0123456789x\":\"p\\nq\",\"content\":\"ok\"}", .added = 1, .removed = 0 },
+        .{ .edit = false, .json = "{\"content\":\"a\\nb\\nc\",\"content\":\"x\"}", .added = 1, .removed = 0 },
+        .{ .edit = false, .json = "{\"content\":\"a\\nb\\nc\",\"content\":null}", .added = 0, .removed = 0 },
+        .{ .edit = true, .json = "{\"old_string\":\"a\\nb\",\"old_string\":\"c\"}", .added = 0, .removed = 1 },
+    };
+    for (cases) |c| {
+        try expectStreamedLineCounts(alloc, c.edit, c.json, .{ .added = c.added, .removed = c.removed });
+    }
+
+    // Live mid-string streaming counts before the closing quote arrives.
+    var live: StreamedLineScanner = .{};
+    defer live.deinit();
+    const steps = [_]struct { json: []const u8, added: u32, done: bool }{
+        .{ .json = "{\"content\":\"", .added = 0, .done = false },
+        .{ .json = "{\"content\":\"a", .added = 1, .done = false },
+        .{ .json = "{\"content\":\"a\\n", .added = 1, .done = false },
+        .{ .json = "{\"content\":\"a\\nb", .added = 2, .done = false },
+        .{ .json = "{\"content\":\"a\\nb\\n", .added = 2, .done = false },
+        .{ .json = "{\"content\":\"a\\nb\\n\"}", .added = 2, .done = true },
+    };
+    for (steps) |st| {
+        const got = live.feed(alloc, false, st.json);
+        try std.testing.expectEqual(st.added, got.added);
+        try std.testing.expectEqual(st.done, live.state == .done);
+    }
+}
+
+test "streamed line scanner rejects invalid inputs, depth overflow, and handles reset, move, trailing bytes, and OOM" {
+    const alloc = std.testing.allocator;
+
+    // Empty initial slice never allocates a scanner.
+    var empty: StreamedLineScanner = .{};
+    defer empty.deinit();
+    try std.testing.expectEqual(types.LiveLineCounts{}, empty.feed(alloc, false, ""));
+    try std.testing.expectEqual(@as(?std.json.Scanner, null), empty.scanner);
+
+    // Non-object roots and malformed inputs fail cleanly with zero counts (unless prefix was valid).
+    const invalid = [_][]const u8{
+        "[\"a\\nb\"]",
+        "\"hello\"",
+        "123",
+        "true",
+        "false",
+        "null",
+        "{bad",
+        "{\"content\":\"\\x\"}",
+        "{\"content\":\"\\uD800\"}",
+        "{\"content\":\"\xff\"}",
+        "{\"a\":[}]",
+    };
+    for (invalid) |bad| {
+        _ = try expectStreamedLineChunkInvariant(alloc, false, bad);
+        var s: StreamedLineScanner = .{};
+        defer s.deinit();
+        const got = s.feed(alloc, false, bad);
+        try std.testing.expectEqual(.failed, s.state);
+        try std.testing.expectEqual(types.LiveLineCounts{}, got);
+    }
+
+    // Trailing garbage after closing root object is ignored.
+    {
+        var s: StreamedLineScanner = .{};
+        defer s.deinit();
+        const got = s.feed(alloc, false, "{\"content\":\"a\\nb\"}garbage");
+        try std.testing.expectEqual(.done, s.state);
+        try std.testing.expectEqual(types.LiveLineCounts{ .added = 2, .removed = 0 }, got);
+        _ = try expectStreamedLineChunkInvariant(alloc, false, "{\"content\":\"a\\nb\"}garbage");
+    }
+
+    // Depth at max_depth (64) is accepted; max_depth + 1 (65) is rejected.
+    for ([_]usize{ json_depth.max_depth, json_depth.max_depth + 1 }) |depth| {
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(alloc);
+        try buf.append(alloc, '{');
+        try buf.appendSlice(alloc, "\"a\":");
+        for (1..depth) |_| try buf.append(alloc, '[');
+        for (1..depth) |_| try buf.append(alloc, ']');
+        try buf.appendSlice(alloc, ",\"content\":\"x\\ny\"}");
+        _ = try expectStreamedLineChunkInvariant(alloc, false, buf.items);
+        var s: StreamedLineScanner = .{};
+        defer s.deinit();
+        const got = s.feed(alloc, false, buf.items);
+        if (depth == json_depth.max_depth) {
+            try std.testing.expectEqual(.done, s.state);
+            try std.testing.expectEqual(types.LiveLineCounts{ .added = 2, .removed = 0 }, got);
+        } else {
+            try std.testing.expectEqual(.failed, s.state);
+        }
+    }
+
+    // Reset on shorter cumulative slice, same-length idempotence, and double deinit.
+    {
+        var s: StreamedLineScanner = .{};
+        defer s.deinit();
+        _ = s.feed(alloc, false, "{\"content\":\"a\\nb\\nc\"}");
+        try std.testing.expectEqual(types.LiveLineCounts{ .added = 3, .removed = 0 }, s.feed(alloc, false, "{\"content\":\"a\\nb\\nc\"}"));
+        try std.testing.expectEqual(types.LiveLineCounts{ .added = 1, .removed = 0 }, s.feed(alloc, false, "{\"content\":\"z\"}"));
+        // Longer input after .done stays .done; shorter input resets to scan fresh.
+        try std.testing.expectEqual(types.LiveLineCounts{ .added = 1, .removed = 0 }, s.feed(alloc, false, "{bad_longer_than_done"));
+        try std.testing.expectEqual(.done, s.state);
+        _ = s.feed(alloc, false, "{bad_short");
+        try std.testing.expectEqual(.failed, s.state);
+        try std.testing.expectEqual(types.LiveLineCounts{}, s.feed(alloc, false, "{}"));
+        try std.testing.expectEqual(.done, s.state);
+        s.deinit();
+    }
+
+    // Moving the scanner struct mid-stream (as in a reallocating ArrayList) stays valid.
+    {
+        var list: std.ArrayList(StreamedLineScanner) = .empty;
+        defer {
+            for (list.items) |*item| item.deinit();
+            list.deinit(alloc);
+        }
+        try list.append(alloc, .{});
+        try std.testing.expectEqual(types.LiveLineCounts{ .added = 1, .removed = 0 }, list.items[0].feed(alloc, false, "{\"content\":\"a\\"));
+        for (0..32) |_| try list.append(alloc, .{});
+        try std.testing.expectEqual(types.LiveLineCounts{ .added = 2, .removed = 0 }, list.items[0].feed(alloc, false, "{\"content\":\"a\\nb\"}"));
+    }
+
+    // OOM sets failed without leaking or panicking.
+    {
+        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+        var s: StreamedLineScanner = .{};
+        defer s.deinit();
+        const got = s.feed(failing.allocator(), false, "{\"content\":\"a\\nb\"}");
+        try std.testing.expectEqual(.failed, s.state);
+        try std.testing.expectEqual(types.LiveLineCounts{}, got);
+    }
+}
+
+test "streamed line scanner matches diff.countTextLines on 100 KB body in 1-byte and 13-byte chunks" {
+    const alloc = std.testing.allocator;
+    const diff_mod = @import("../output/diff.zig");
+    const line = "0123456789abcdef\n";
+    const repeat = (100 * 1024) / line.len;
+
+    var raw: std.ArrayList(u8) = .empty;
+    defer raw.deinit(alloc);
+    for (0..repeat) |_| try raw.appendSlice(alloc, line);
+    const want_n: u32 = @intCast(diff_mod.countTextLines(raw.items));
+
+    const json = try alloc.print("{{\"content\":{f}}}", .{std.json.fmt(raw.items, .{})});
+    defer alloc.free(json);
+
+    for ([_]usize{ 1, 13 }) |step| {
+        var s: StreamedLineScanner = .{};
+        defer s.deinit();
+        var pos: usize = 0;
+        var prev: u32 = 0;
+        while (pos < json.len) {
+            pos = @min(pos + step, json.len);
+            const got = s.feed(alloc, false, json[0..pos]);
+            try std.testing.expect(got.added >= prev);
+            prev = got.added;
+            if (s.state != .done) try std.testing.expectEqual(pos, s.cursor);
+        }
+        try std.testing.expectEqual(.done, s.state);
+        try std.testing.expectEqual(want_n, s.counts.added);
+    }
+}
+
+test "streamed line scanner seeded PRNG fuzz matches diff.countTextLines and chunk invariance" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x524f5732);
+    const rng = prng.random();
+    const keys = [_][]const u8{
+        "content",
+        "old_string",
+        "new_string",
+        "path",
+        "con\\u0074ent",
+        "old\\u005fstring",
+        "meta",
+        "very_long_ignored_key",
+    };
+    const alphabet = [_][]const u8{ "a", "b", "\\n", "\\r", "\\\\n", "\\u000a", "\\t", "\\\"", " ", "1" };
+
+    for (0..300) |_| {
+        const is_edit = rng.boolean();
+        const allow_dup = rng.boolean();
+        const malformed = rng.uintLessThan(u8, 6) == 0;
+        var buf: std.ArrayList(u8) = .empty;
+        defer buf.deinit(alloc);
+
+        if (malformed and rng.boolean()) {
+            const len = rng.uintLessThan(usize, 64);
+            for (0..len) |_| try buf.append(alloc, rng.int(u8));
+            _ = try expectStreamedLineChunkInvariant(alloc, is_edit, buf.items);
+            continue;
+        }
+
+        try buf.append(alloc, '{');
+        const fields = rng.uintLessThan(usize, 6);
+        var used_add = false;
+        var used_rem = false;
+        var wrote: usize = 0;
+        for (0..fields) |_| {
+            const k = keys[rng.uintLessThan(usize, keys.len)];
+            const k_add = std.mem.eql(u8, k, "content") or std.mem.eql(u8, k, "con\\u0074ent") or std.mem.eql(u8, k, "new_string");
+            const k_rem = std.mem.eql(u8, k, "old_string") or std.mem.eql(u8, k, "old\\u005fstring");
+            if (!allow_dup and ((k_add and used_add) or (k_rem and used_rem))) continue;
+            if (k_add) used_add = true;
+            if (k_rem) used_rem = true;
+            if (wrote > 0) try buf.append(alloc, ',');
+            wrote += 1;
+            try buf.append(alloc, '"');
+            try buf.appendSlice(alloc, k);
+            try buf.appendSlice(alloc, "\":");
+            switch (rng.uintLessThan(u8, 5)) {
+                0, 1, 2 => {
+                    try buf.append(alloc, '"');
+                    const pieces = rng.uintLessThan(usize, 10);
+                    for (0..pieces) |_| try buf.appendSlice(alloc, alphabet[rng.uintLessThan(usize, alphabet.len)]);
+                    try buf.append(alloc, '"');
+                },
+                3 => try buf.appendSlice(alloc, "{\"content\":\"a\\nb\",\"old_string\":\"x\"}"),
+                else => try buf.appendSlice(alloc, switch (rng.uintLessThan(u8, 4)) {
+                    0 => "null",
+                    1 => "true",
+                    2 => "123456",
+                    else => "[\"a\\nb\"]",
+                }),
+            }
+        }
+        try buf.append(alloc, '}');
+        if (malformed) {
+            const cut = rng.uintLessThan(usize, buf.items.len + 1);
+            buf.shrinkRetainingCapacity(cut);
+        }
+
+        const ref = try expectStreamedLineChunkInvariant(alloc, is_edit, buf.items);
+
+        var rand_s: StreamedLineScanner = .{};
+        defer rand_s.deinit();
+        var pos: usize = 0;
+        var prev: types.LiveLineCounts = .{};
+        while (pos < buf.items.len) {
+            pos = @min(pos + 1 + rng.uintLessThan(usize, 17), buf.items.len);
+            const got = rand_s.feed(alloc, is_edit, buf.items[0..pos]);
+            if (!allow_dup) {
+                try std.testing.expect(got.added >= prev.added);
+                try std.testing.expect(got.removed >= prev.removed);
+            }
+            prev = got;
+        }
+        try std.testing.expectEqual(ref.failed, rand_s.state == .failed);
+        if (!ref.failed) try std.testing.expectEqual(ref.counts, rand_s.counts);
+    }
+}
+
+fn fuzzStreamedLineScanner(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [StreamedLineScannerTest.fuzz_buffer_bytes]u8 = undefined;
+    const len = smith.slice(&buffer);
+    if (len == 0) return;
+    _ = try expectStreamedLineChunkInvariant(std.testing.allocator, (buffer[0] & 1) != 0, buffer[1..len]);
+}
+
+test "streamed_line_scanner: StreamedLineScanner counts or refuses fuzzed JSON bytes identically across chunk splits" {
+    try std.testing.fuzz({}, fuzzStreamedLineScanner, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00{\"content\":\"a\\nb\\n\"}",
+            "\x01{\"old_string\":\"a\\nb\",\"new_string\":\"c\"}",
+            "\x00{\"con\\u0074ent\":\"\\u000a\\uD83D\\uDE00\"}",
+            "\x00[1,2,3]",
+            "\x00{bad",
+            "\x01{\"content\":[\"a\\nb\"],\"new_string\":\"x\"}",
+        }) ++ @import("fuzz_corpus").streamed_line_scanner.*),
+    });
+}
+
+test "every saved input of the streamed_line_scanner fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").streamed_line_scanner, StreamedLineScannerTest.fuzz_buffer_bytes);
 }

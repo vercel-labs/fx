@@ -2256,7 +2256,7 @@ fn retainSelected(
     }
 }
 
-fn countTextLines(text: []const u8) usize {
+pub fn countTextLines(text: []const u8) usize {
     if (text.len == 0) return 0;
     var count: usize = 0;
     for (text) |byte| {
