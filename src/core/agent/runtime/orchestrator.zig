@@ -15471,7 +15471,7 @@ const PendingCallScope = struct {
     }
 
     fn findByHandle(self: *const PendingCallScope, handle_id: []const u8) ?usize {
-        for (self.slots[0..self.len], 0..) |slot, i| if (slot.finished == null and std.mem.eql(u8, slot.pending.handle_id, handle_id)) return i;
+        for (self.slots[0..self.len], 0..) |slot, i| if (std.mem.eql(u8, slot.pending.handle_id, handle_id)) return i;
         return null;
     }
 
@@ -15785,12 +15785,11 @@ const EarlyCalls = struct {
     }
 
     noinline fn advance(self: *EarlyCalls, target: usize) void {
-        while (!self.blocked and self.started < target) {
+        while (!self.blocked and self.started < target)
             if (self.stream.own_reply.cut or !(self.start(self.started) catch |err| blk: {
                 debug_trace.logf("agent", "early_start skipped err={t}", .{err});
                 break :blk false;
             })) self.blocked = true;
-        }
     }
 
     noinline fn start(self: *EarlyCalls, i: usize) !bool {
@@ -15845,7 +15844,7 @@ const EarlyCalls = struct {
         var batch: runtime_tool_batch.StepBatchState = .{};
         var scope: PendingCallScope = .{ .deps = sc.deps, .config = self.config, .arena = sc.arena, .provisional_statuses = &self.stream.provisional_statuses, .provisional_alloc = self.stream.alloc, .within_turn_suffix = sc.within_turn_suffix, .completed_tool_names = self.exit.completed_tool_names, .step_batch = &batch, .failure_retry = self.exit.shell_execution_failure_retry, .effective_calls = self.calls[0..self.started], .step_results_base = sc.within_turn_suffix.items.len, .max_tool_result_bytes = sc.job.agent_settings.max_tool_result_bytes, .turn_id = sc.turn_id, .advertised_dynamic_tool_names = self.adv_names, .step_ctx = sc.step_ctx };
         defer scope.cancelAllAndJoin();
-        const n = self.handoff(&scope);
+        const n = try self.handoff(&scope, null);
         try runtime_tool_batch.appendAssistantToolCallStep(sc.arena, sc.within_turn_suffix, if (self.stream.raw_text.items.len > 0) try sc.arena.dupe(u8, self.stream.raw_text.items) else null, self.calls[0..n], null);
         self.stream.raw_text.clearRetainingCapacity();
         scope.step_results_base = sc.within_turn_suffix.items.len;
@@ -15887,11 +15886,13 @@ const EarlyCalls = struct {
         return true;
     }
 
-    noinline fn handoff(self: *EarlyCalls, scope: *PendingCallScope) usize {
+    noinline fn handoff(self: *EarlyCalls, scope: *PendingCallScope, steered: ?*bool) !usize {
         const n = self.started;
         self.started = 0;
         self.sc.finalization.early = null;
         for (self.slots[0..n]) |slot| scope.push(slot);
+        var i: usize = 0;
+        if (steered) |s| while (i < scope.len) if (scope.slots[i].finished != null) try scope.settleSlot(i, s) else i += 1;
         return n;
     }
 
@@ -20783,7 +20784,7 @@ fn processQueuedPromptLoop(
         var steering_yielded = false;
         var pending_scope: PendingCallScope = .{ .deps = deps, .config = &config, .arena = arena, .provisional_statuses = &stream_ctx.provisional_statuses, .provisional_alloc = stream_ctx.alloc, .within_turn_suffix = &within_turn_suffix, .completed_tool_names = &completed_tool_names, .step_batch = &step_batch, .failure_retry = &shell_execution_failure_retry, .effective_calls = effective_tool_calls, .step_results_base = step_results_base, .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes, .turn_id = turn_id, .advertised_dynamic_tool_names = advertised_dynamic_tool_names, .step_ctx = step_ctx, .remaining_wait_ms = initialStepWaitBudgetMs() };
         defer pending_scope.cancelAllAndJoin();
-        parallel_skip_until = if (comptime experiment_build.early_start_built) (if (step_scope.early) |e| e.handoff(&pending_scope) else 0) else 0;
+        parallel_skip_until = if (comptime experiment_build.early_start_built) (if (step_scope.early) |e| try e.handoff(&pending_scope, &steering_yielded) else 0) else 0;
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
             var tool_call_arena_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
