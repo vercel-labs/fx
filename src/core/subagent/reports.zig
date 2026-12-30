@@ -35,6 +35,9 @@ pub const StartedBy = enum {
     /// The child's own child, whose report woke it. That turn works for the
     /// parent, as one the parent sent would.
     child,
+    /// An event of a monitor the child still runs. The parent hears when its
+    /// last one ends (`tests/tla/subagent/MonitorWake.tla`).
+    monitor,
 };
 
 /// Whether a child's turn that ended with `outcome` owes its parent a
@@ -46,7 +49,7 @@ pub fn reportable(rule: Rule, started_by: StartedBy, outcome: child_state.Outcom
         .failed, .interrupted, .lost => true,
         .completed, .cancelled => switch (started_by) {
             .parent, .child => rule != .never,
-            .user => rule == .every_turn,
+            .user, .monitor => rule == .every_turn,
         },
     };
 }
@@ -849,7 +852,7 @@ test "reportable matches the design's table for every rule, starter, and end" {
         for (std.enums.values(StartedBy)) |started_by| {
             for (outcomes) |outcome| {
                 const fails = outcome == .failed or outcome == .interrupted or outcome == .lost;
-                const for_parent = started_by != .user;
+                const for_parent = started_by != .user and started_by != .monitor;
                 const expected = fails or
                     (for_parent and rule != .never) or
                     (!for_parent and rule == .every_turn);

@@ -1054,10 +1054,8 @@ pub fn Runtime(comptime App: type) type {
             expected_placement: ?tool_admission.ExpectedPlacement,
         ) !command_admission.PermissionOutcome {
             if (comptime !@hasField(App, "permission_engine")) return tool_admission.monitorReadmissionHold();
-            if (childRun(agent) != null) return tool_admission.monitorReadmissionHold();
-            if (comptime agents.hasAgentField(App, "role")) {
-                if (agent.role != .instance) return tool_admission.monitorReadmissionHold();
-            }
+            // A subagent starts again only what its profile gives it (RULES S7).
+            if (childRun(agent)) |run| if (!admittedTool(run, "monitor")) return tool_admission.monitorReadmissionHold();
             if (comptime @hasDecl(App, "runsMonitors")) {
                 if (!app.runsMonitors(agent)) return tool_admission.monitorReadmissionHold();
             }
@@ -1070,12 +1068,12 @@ pub fn Runtime(comptime App: type) type {
             defer copy.deinit();
             const workspace = try turnWorkspace(app, copy.allocator());
 
-            const mode = app_permission_runtime.Runtime(App).livePermissionSnapshot(app, agent).mode;
+            const mode = app_permission_runtime.Runtime(App).modeOf(app, agent);
             const rules = try app_permission_runtime.Runtime(App).rulesCopy(app, copy.allocator());
             var session_state: ?session_permission_state.State = null;
             defer if (session_state) |*state| state.deinit(copy.allocator());
             if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
-                session_state = agent.session.snapshotPermissionState(copy.allocator()) catch |err| switch (err) {
+                session_state = app_permission_runtime.Runtime(App).permissionOwner(app, agent).session.snapshotPermissionState(copy.allocator()) catch |err| switch (err) {
                     error.OutOfMemory => return error.OutOfMemory,
                     else => return tool_admission.monitorReadmissionHold(),
                 };
@@ -2145,19 +2143,14 @@ pub fn Runtime(comptime App: type) type {
                 !model_provider.authorizesCredential(admission.provider, base_context.credential_source))
             {
                 // A child run's cancel ends its refresh before the refresh sends.
-                // The own-turn path has no cancel in reach, so it keeps the raw transport.
                 var refresh_transport: oauth_transport.Cancellable = undefined;
                 const transport: oauth_transport.Provider = if (cancel) |flag| blk: {
                     refresh_transport = .{ .inner = base_context.oauth_transport, .cancel_flag = flag, .cancel_until_sent = true };
                     break :blk refresh_transport.provider();
                 } else base_context.oauth_transport;
-                credential = auth_runtime.prepareCredential(
-                    alloc,
-                    transport,
-                    base_context.secret_store,
-                    admission.provider,
-                    base_context.credential_source,
-                ) catch |err| {
+                // An own turn is admitted on the input loop, which never waits for a sign-in server.
+                var saved: ?credentials.Resolution = if (cancel != null) null else credentials.resolveForProvider(alloc, transport, base_context.secret_store, .stored, admission.provider, base_context.credential_source) catch |err| .{ .failure = .{ .source = .fx_login, .err = err } };
+                credential = (if (saved) |*own| auth_runtime.prepareResolvedCredential(alloc, admission.provider, null, own) else auth_runtime.prepareCredential(alloc, transport, base_context.secret_store, admission.provider, base_context.credential_source)) catch |err| {
                     if (err == error.OutOfMemory) return error.OutOfMemory;
                     if (err == error.Cancelled) return error.Cancelled;
                     if (turn) |value| value.setFailureDiagnostic("model_credential_resolution_failed", @errorName(err));

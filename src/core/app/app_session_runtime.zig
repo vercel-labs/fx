@@ -4505,9 +4505,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !monitor.supported) return false;
             if (notice == .fork) return false;
             const enabled = if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
-            const role: agents.Role = if (comptime @hasField(AppAgent, "role")) agent.role else return false;
             const first_open = if (comptime @hasField(App, "instances")) app.instances.first_open else true;
-            if (!app_monitor_runtime.agentRunsMonitors(enabled, role, agent == &app.main_agent, first_open)) return false;
+            if (!app_monitor_runtime.agentRunsMonitors(enabled, agent == &app.main_agent, first_open)) return false;
             const home = io_mod.homeDir() orelse return false;
             const id = activeSessionId(agent) orelse return false;
             return monitor.saved.hasRecord(app.alloc, home, id);
@@ -7554,6 +7553,7 @@ pub fn Runtime(comptime App: type) type {
                 .projection = &projection,
                 .labels = &labels,
                 .agent = agent,
+                .hold_last_summary = mayRestoreMonitorsOnResume(app, agent, .session),
             };
             const visit = try replayResumedHistoryToSink(app, agent, &sink, history, &labels);
             try projection.finalize();
@@ -9066,7 +9066,7 @@ pub fn Runtime(comptime App: type) type {
             host.managed.person_at_root = true;
             // Its children report to this agent, through the main loop.
             if (comptime @hasDecl(App, "postSubagentReport")) {
-                host.report_sink = .{ .context = app, .post_fn = App.postSubagentReport, .mail_waiting_fn = App.subagentMailWaiting };
+                host.report_sink = .{ .context = app, .post_fn = App.postSubagentReport, .mail_waiting_fn = App.subagentMailWaiting, .child_stopped_fn = if (@hasDecl(App, "noteSubagentStopped")) App.noteSubagentStopped else null };
                 // A subagent's own host can message the subagent's parent,
                 // and its children are as deep as fx nests.
                 host.owner_has_parent = agent.role == .subagent;

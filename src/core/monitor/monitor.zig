@@ -42,6 +42,11 @@ pub const supported = @import("../config/experiment_build.zig").included and !@i
 /// The most monitors one agent runs at once.
 pub const max_monitors = saved.max_entries;
 
+/// The most monitors all agents of one fx run together: an emergency brake
+/// for a swarm, checked against the main loop's last count.
+pub const max_running: usize = 256;
+pub var running_in_process: std.atomic.Value(usize) = .init(0);
+
 /// The most events one monitor emits before ending itself.
 pub const max_events: u32 = event_mod.max_events;
 
@@ -863,6 +868,9 @@ pub const Registry = struct {
     /// Set once `releaseSession` runs right before `closeV2Session` drops the
     /// session's exclusive writer lock, preventing late writes after unlock (RULES D2).
     session_released: bool = false,
+    /// The agent's parent stopped it, and the main loop has yet to stop its
+    /// monitors. Set on the parent's thread.
+    stop_asked: std.atomic.Value(bool) = .init(false),
     /// Latched after the first save failure in a streak so the user sees one
     /// warning notice rather than one every second until saves recover.
     save_failure_reported: bool = false,
@@ -1107,6 +1115,14 @@ pub const Registry = struct {
             return true;
         }
         return false;
+    }
+
+    /// The id of the session its monitors belong to, copied into `alloc`.
+    pub fn sessionId(self: *Registry, alloc: Allocator) Allocator.Error!?[]u8 {
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        defer self.mutex.unlock(io);
+        return if (self.session) |id| try alloc.dupe(u8, id) else null;
     }
 
     /// Paused and stopping monitors still own their logs. Copy IDs before doing file I/O.
@@ -3266,6 +3282,21 @@ test "a registry mints mon-N ids, maps exec_ids, and raises next_id past old ids
     const m10 = try registry.start(alloc, .{ .label = "after", .command = "true", .until = null }, .{ .stream = "shell-10" }, 0);
     defer alloc.free(m10);
     try std.testing.expectEqualStrings("mon-10", m10);
+}
+
+test "a monitor's log goes to its own agent's session, not to the chat its command names" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var registry: Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    const config: CaptureConfig = .{ .registry = &registry, .id = "mon-1", .until = null };
+    const chat = try capture.Capture.init(arena_state.allocator(), config, "chat");
+    if (chat.writer) |writer| try std.testing.expectEqualStrings("chat", writer.session);
+    _ = try registry.followSession("child", 1);
+    const own = try capture.Capture.init(arena_state.allocator(), config, "chat");
+    if (own.writer) |writer| try std.testing.expectEqualStrings("child", writer.session);
+    try std.testing.expectEqual(io_mod.homeDir() != null, own.writer != null);
 }
 
 test "the record is saved only when the monitors changed and carries next_id and until" {

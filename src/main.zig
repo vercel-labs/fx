@@ -3635,12 +3635,11 @@ const App = struct {
         );
     }
 
-    /// Whether `agent` runs monitors: every open top-level TUI instance does,
-    /// while subagents and a closed first instance never get the tool.
+    /// Whether `agent` runs monitors: every open instance and subagent does,
+    /// while a closed first instance never gets the tool.
     pub fn runsMonitors(self: *const App, agent: *const agents.Agent) bool {
         return monitor_mod.supported and app_monitor_runtime.agentRunsMonitors(
             self.monitor_enabled,
-            agent.role,
             agent == &self.main_agent,
             AgentsAppRuntime.firstOpen(self),
         );
@@ -3741,6 +3740,15 @@ const App = struct {
     pub fn subagentMailWaiting(raw: ?*anyopaque, waiting_host: *subagent_tool_host.Runtime) bool {
         const self: *App = @ptrCast(@alignCast(raw.?));
         return AgentsAppRuntime.hostMailWaiting(self, waiting_host);
+    }
+
+    /// A parent stopped its subagent `child_id`; the main loop stops its monitors.
+    pub fn noteSubagentStopped(raw: ?*anyopaque, child_id: []const u8) void {
+        if (comptime !monitor_mod.supported) return;
+        const self: *App = @ptrCast(@alignCast(raw.?));
+        self.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+        defer self.permission_state.authority_mutex.unlock(io_mod.getIo());
+        if (AgentsAppRuntime.findChild(self, child_id)) |child| child.agent.monitors.stop_asked.store(true, .release);
     }
 
     /// The user stopped `agent`'s turn on its own screen.

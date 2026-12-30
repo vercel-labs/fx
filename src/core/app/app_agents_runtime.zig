@@ -17,6 +17,7 @@ const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 const assistant_pacer = @import("../../ui/assistant/pacer.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const app_session_runtime = @import("app_session_runtime.zig");
+const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
 const app_commands = @import("app_commands.zig");
 const DroppedPrompts = app_session_runtime.DroppedPrompts;
@@ -56,6 +57,7 @@ const shared_theme = @import("../shared/theme.zig");
 const sort_utils = @import("../shared/sort_utils.zig");
 const ascii_case = @import("../shared/ascii_case.zig");
 const types = @import("../shared/types.zig");
+const agent_frame = @import("../shared/agent_frame.zig");
 const tool_presentation = @import("../tooling/tool_presentation.zig");
 
 const Allocator = std.mem.Allocator;
@@ -110,6 +112,10 @@ pub const ChildAgent = struct {
     /// Whether this agent holds its own session, opened on its first run in
     /// this process and kept until main's session ends.
     session_attached: bool = false,
+    /// When fx next looks for monitors saved with this restored subagent.
+    monitors_look_at_ms: i64 = 0,
+    /// The provider its last own turn was admitted for, also when that failed.
+    asked_provider: @import("../config/model_provider.zig").ProviderId = .gateway,
     /// Last reply in a lazily restored child's saved history. Live turns use
     /// the agent's history; this cache avoids reading disk on every redraw.
     saved_reply_at_ms: i64 = 0,
@@ -179,10 +185,10 @@ pub const ChildAgent = struct {
 
     /// The footer's name for it on its own screen, marked with how its last
     /// turn ended while none of its turns is going: done, failed, or
-    /// stopped, as its row says. Valid until the next call; only the main
-    /// loop paints.
+    /// stopped, as its row says. While it only watches, its row says so. Valid
+    /// until the next call; only the main loop paints.
     fn footerLabel(self: *ChildAgent) []const u8 {
-        if (self.workGoing()) return self.displayName();
+        if (self.workGoing() or (monitor.supported and self.agent.monitors.activity().count > 0)) return self.displayName();
         return std.mem.print(&self.label_buf, "{s} · {s}", .{ self.displayName(), @tagName(self.last_end) }) catch self.displayName();
     }
 
@@ -229,6 +235,27 @@ const LastEnd = enum {
         };
     }
 };
+
+/// Whom a subagent's finished turn answers for its monitors' events, or null
+/// when who opened it decides. While one still runs, a turn that only events
+/// opened and joined is the monitors' own. The last one's end goes to the
+/// parent, also from a turn the user typed (`MonitorWake.tla` EndNotLost).
+fn answersMonitors(turn: types.HistoryTurn, watching: bool) ?subagent_reports.StartedBy {
+    switch (turn) {
+        .compacted_summary => return null,
+        inline else => |value| {
+            const woken = agent_frame.monitorHeaderLen(value.user.text) != null;
+            var events, var mail = .{ woken, false };
+            // A compaction can have cut the first ones from `execution`.
+            const whole = if (@hasField(@TypeOf(value), "saved_execution")) value.saved_execution orelse value.execution else value.execution;
+            for (whole.steering) |joined| {
+                if (agent_frame.monitorHeaderLen(joined.text) != null) events = true else if (agent_frame.isFrame(joined.text)) mail = true;
+            }
+            if (!watching) return if (events) .child else null;
+            return if (woken and !mail) .monitor else null;
+        },
+    }
+}
 
 /// How a turn that ended as `outcome` ends the work it ran for. This is the
 /// one mapping behind the row's mark (`LastEnd`), the host's record of a turn
@@ -618,6 +645,35 @@ const FastModeFakeApp = struct {
     child_agents: struct { items: []const *ChildAgent = &.{} } = .{},
     instances: struct { first_open: bool = true } = .{},
 };
+
+test "seeded fuzz: a subagent's turn answers its monitors by what it took in, not by who opened it" {
+    const monitor_event = agent_frame.monitor_header ++ "{}";
+    const kid_report = agent_frame.report_header ++ "{}";
+    const texts = [_][]const u8{ "typed", monitor_event, kid_report };
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    for (0..2_000) |_| {
+        const opener = random.uintLessThan(usize, 3);
+        var joined: [4]types.PersistedSteering = undefined;
+        var seen: [3]bool = @splat(false);
+        const count = random.uintAtMost(usize, joined.len);
+        for (joined[0..count]) |*item| {
+            const kind = random.uintLessThan(usize, 3);
+            seen[kind] = true;
+            item.* = .{ .text = @constCast(texts[kind]), .after_tool_step_count = 0 };
+        }
+        const user: types.UserTurn = .{ .text = @constCast(texts[opener]) };
+        const execution: types.ExecutionMemory = .{ .steering = joined[0..count] };
+        const turn: types.HistoryTurn = switch (random.uintLessThan(u8, 3)) {
+            0 => .{ .interrupted = .{ .user = user, .execution = execution } },
+            1 => .{ .assistant = .{ .user = user, .assistant = @constCast(""), .saved_execution = execution } },
+            else => .{ .assistant = .{ .user = user, .assistant = @constCast(""), .execution = execution } },
+        };
+        const event = opener == 1 or seen[1];
+        try std.testing.expectEqual(@as(?subagent_reports.StartedBy, if (event) .child else null), answersMonitors(turn, false));
+        try std.testing.expectEqual(@as(?subagent_reports.StartedBy, if (opener == 1 and !seen[2]) .monitor else null), answersMonitors(turn, true));
+    }
+}
 
 test "a closed first instance reads no fast mode from the instance on show" {
     var shown: agents.Agent = .{};
@@ -1739,6 +1795,7 @@ pub fn Runtime(comptime App: type) type {
             const host = hostOf(app, child) orelse return error.SubagentHostUnavailable;
             var admitted = try host.admitUserTurn(app.alloc, child.id, app_permission_runtime.Runtime(App).livePermissionSnapshot(app, &child.agent).mode);
             defer admitted.deinit(app.alloc);
+            child.asked_provider = admitted.admission.provider;
             var run = try app_agent_runtime.Runtime(App).prepareOwnTurnRun(app, child.id, host.authorityResolver(), admitted.instructions, admitted.admission);
             errdefer run.deinit(app.alloc);
             // A user turn the last run opened and never saw end ends now.
@@ -2483,7 +2540,8 @@ pub fn Runtime(comptime App: type) type {
         /// instance itself, or a subagent's `rootInstance`).
         fn monitorOwnerOf(app: *App, target: ?*ChildAgent) AgentsMenu.MonitorOwner {
             const owner_target: ?*ChildAgent = if (target) |child|
-                (if (child.agent.role == .subagent) hostedOf(app, rootInstance(app, child)) else child)
+                // A subagent with no monitors of its own shows its instance's.
+                (if (child.agent.role == .subagent and (!monitor.supported or child.agent.monitors.totalCount() == 0)) hostedOf(app, rootInstance(app, child)) else child)
             else
                 null;
             if (owner_target) |child| return .{ .instance = child };
@@ -2511,7 +2569,7 @@ pub fn Runtime(comptime App: type) type {
             return std.mem.findScalar(*ChildAgent, app.child_agents.items, child) != null;
         }
 
-        fn freeMonitorRows(alloc: Allocator, rows: []monitor.menu.Row) void {
+        pub fn freeMonitorRows(alloc: Allocator, rows: []monitor.menu.Row) void {
             if (comptime !monitor.supported) return;
             for (rows) |row| row.deinit(alloc);
             if (rows.len > 0) alloc.free(rows);
@@ -3094,6 +3152,12 @@ pub fn Runtime(comptime App: type) type {
             return agent.monitors.activity();
         }
 
+        /// Whether a monitor or reminder of `agent` runs, so its events still come.
+        fn watches(app: *App, agent: *AppAgent) bool {
+            const activity = agentMonitorActivity(app, agent);
+            return activity.count + activity.reminders > 0;
+        }
+
         /// Whether the run shown on screen has any active non-reminder monitor
         /// (stream or scheduled command) on its root instance.
         pub fn runMonitorsActive(app: *App) bool {
@@ -3200,7 +3264,7 @@ pub fn Runtime(comptime App: type) type {
             for (app.child_agents.items) |child| {
                 // The cheap checks go first: the tree walk runs only for busy ones.
                 const own_work = &child.agent != screen and (turnInFlight(&child.agent) or resultPending(app, child));
-                const busy = own_work or hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(&child.agent));
+                const busy = own_work or agentMonitorActivity(app, &child.agent).count > 0 or hostBusy(app, app_session_runtime.Runtime(App).ownSubagentHost(&child.agent));
                 if (busy and subagentBelow(app, root, child)) return true;
             }
             return false;
@@ -4088,6 +4152,8 @@ pub fn Runtime(comptime App: type) type {
             }
             const menu = &app.instances.agents_menu;
             stopSet(app, branch.items, null);
+            // Closed for good, so no record starts its monitors again. No turn is left to start one.
+            if (comptime monitor.supported) for (branch.items) |entry| try app_monitor_runtime.Runtime(App).stopEvery(app, &entry.agent);
             debug_trace.eventf("host", "subagent_closed", .{}, "agent={s} subagents={d}", .{ child.id, branch.items.len - 1 });
             total.add(dropSet(app, branch.items));
             // The list's highlight stays on its agent, not on whichever row
@@ -5140,7 +5206,7 @@ pub fn Runtime(comptime App: type) type {
                     .output = post.text,
                     .dropped = post.dropped,
                     .end = post.end,
-                    .idle = post.idle,
+                    .idle = post.idle and (!monitor.supported or !(if (findChild(app, post.child_id)) |child| watches(app, &child.agent) else false)),
                 }, limit),
                 .message => subagent_reports.messageText(app.alloc, sender, post.child_id, post.text, limit, post.started_by, post.typed_lines) catch |err| {
                     target.worker.releaseAgentMessage();
@@ -5361,6 +5427,14 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.eventf("host", "child_session_opened", .{}, "agent={s} turns={d}", .{ child.id, agent.session.agent.history.items.len });
         }
 
+        /// Opens a subagent from before a restart with no turn, admitted as
+        /// for one the user types, so its profile limits its saved monitors.
+        pub fn openRestored(child: *ChildAgent, app: *App, agent: *agents.Agent) anyerror!void {
+            try admitOwnTurn(app, child);
+            try attachSession(app, agent, try ensureChild(app, child.id));
+            if (!child.view_built) try buildFirstRunView(app, agent, child);
+        }
+
         /// Builds a subagent's first-run view from its saved conversation.
         pub fn buildFirstRunView(app: *App, agent: *agents.Agent, child: *ChildAgent) !void {
             const history = agent.session.agent.history.items;
@@ -5375,6 +5449,8 @@ pub fn Runtime(comptime App: type) type {
             // The child's own session holds its conversation. The first
             // run in this process shows it, after a restart too.
             if (!start.child.view_built) try buildFirstRunView(app, agent, start.child);
+            // Before its turn starts one: monitors of a session not yet followed would stop.
+            if (monitor.supported and app.runsMonitors(agent)) _ = app_monitor_runtime.Runtime(App).followOpenSession(app, agent, &agent.monitors);
             // The worker writes the message's card when its turn begins. The
             // turn carries main's work id, so it is saved with it.
             agent.prompt_work_id = start.child.agent.child_run.?.work_id;
@@ -5870,6 +5946,7 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.eventf("host", "child_turn_saved", .{}, "agent={s} work_id={s}", .{ run.child_id, saved_work orelse "none" });
             if (saved_work == null and run.turn_work_id.len > 0) {
                 const host = hostOf(app, hostedOf(app, agent) orelse return) orelse return;
+                if (comptime monitor.supported) if (answersMonitors(finished.turn, watches(app, agent))) |by| host.noteTurnAnswers(run.child_id, by);
                 const reply = switch (finished.turn) {
                     .assistant => |value| value.assistant,
                     .interrupted => |value| value.assistant orelse "",
@@ -6023,6 +6100,8 @@ pub fn Runtime(comptime App: type) type {
         pub fn reconcilePendingTurnSummaries(app: *App) void {
             if (app.shell.sessionScrollbackHandoffPending()) return;
             const screen_agent = agents.screenAgentOf(app);
+            // In a visit the slots are swapped, so each summary is another agent's. The next pass settles them.
+            if (screen_agent != if (app.agent_on_screen) |shown| &shown.agent else &app.main_agent) return;
             if (app.shell.pending_turn_summary) |pending| {
                 if (!pending.awaiting_monitor_restore and !screen_agent.stream.active and !app.pacer.hasPending() and !app.pacer.hasTail() and !agentHasActiveWait(app, screen_agent)) {
                     if (app.shell.flushPendingTurnSummary(app.alloc) catch false) app.shell.render_requests.request(.footer);

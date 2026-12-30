@@ -7,6 +7,9 @@
 
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
+const agent_frame = @import("../shared/agent_frame.zig");
+const worker_runtime = @import("../agent/worker_runtime.zig");
+const auth_runtime = @import("../auth/auth_runtime.zig");
 const command_admission = @import("../permissions/command_admission.zig");
 const command_contract = @import("../execution/command_contract.zig");
 const command_environment = @import("../execution/command_environment.zig");
@@ -34,11 +37,14 @@ const event = monitor.event;
 const saved = monitor.saved;
 const output_log = monitor.output_log;
 
-/// Whether `agent` may run monitors: every open top-level TUI instance does
-/// (first instance while `first_open`, and every launched `.instance`), while
-/// subagents and a closed first instance never do.
-pub fn agentRunsMonitors(monitor_enabled: bool, role: agents.Role, is_first_instance: bool, first_open: bool) bool {
-    return monitor_enabled and role == .instance and (!is_first_instance or first_open);
+/// Whether an agent of the terminal UI may run monitors: every open instance
+/// and subagent does; only a closed first instance does not.
+pub fn agentRunsMonitors(monitor_enabled: bool, is_first_instance: bool, first_open: bool) bool {
+    return monitor_enabled and (!is_first_instance or first_open);
+}
+
+fn isMonitorMail(_: void, _: usize, prompt: *const worker_runtime.QueuedPrompt) bool {
+    return agent_frame.monitorHeaderLen(prompt.prompt) != null;
 }
 
 /// How a monitor domain notice should reach an instance's transcript.
@@ -367,19 +373,58 @@ pub fn Runtime(comptime App: type) type {
             writeNotice(app, agent, .{ .topic = "monitor", .tone = if (failure == null) .neutral else .warning, .body = msg }, "stop_notice_failed");
         }
 
+        /// Stops every monitor of `agent` and drops their waiting events, as its
+        /// parent's stop and a close for good do
+        /// (`tests/tla/subagent/MonitorWake.tla` StopEndsWatching).
+        pub fn stopEvery(app: *App, agent: *AppAgent) !void {
+            errdefer agent.monitors.stop_asked.store(true, .release);
+            const rows = try agent.monitors.snapshotMenuRows(app.alloc, null, null);
+            defer Agents.freeMonitorRows(app.alloc, rows);
+            for (rows) |row| try stopFromSlash(app, agent, row.id);
+            _ = agent.worker.discardQueuedWhere(std.heap.c_allocator, {}, isMonitorMail);
+        }
+
+        /// A subagent's own part of a pass, before its monitors are looked at.
+        fn tickSubagent(app: *App, child: anytype, now_ms: i64) void {
+            if (child.agent.monitors.stop_asked.load(.acquire)) {
+                // A start already on its way lands before the stopped turn ends.
+                const ending = child.agent.worker.turnEndsByExplicitCancel(child.agent.worker.activeTurnId());
+                child.agent.monitors.stop_asked.store(ending, .release);
+                stopEvery(app, &child.agent) catch |err| return debug_trace.logf("monitor", "event=stop_every_failed err={t}", .{err});
+            }
+            // Its parent's session opened again: its monitors start with its parent's.
+            if (child.session_attached or now_ms < child.monitors_look_at_ms or scrollbackHandoffPending(app)) return;
+            const told = child.monitors_look_at_ms > 0;
+            child.monitors_look_at_ms = std.math.maxInt(i64);
+            // A record fx never approved starts nothing, and opening it says so.
+            if (!saved.hasRecord(app.alloc, io_mod.homeDir() orelse return, child.id)) return;
+            Agents.visit(app, child, child, Agents.openRestored) catch |err| {
+                debug_trace.logf("monitor", "event=subagent_restore_failed err={t}", .{err});
+                // Tried again, so a sign-in brings them back. Its instance's screen says why, once.
+                child.monitors_look_at_ms = now_ms + 30_000;
+                const why = if (err == error.ProviderFailed) (auth_runtime.StatusSnapshot{ .required_source = auth_runtime.requestedSource(child.asked_provider, null) }).missingHelp(.interactive) else saved.defaultPauseReason(.uncertain);
+                if (!told) writeNotice(app, child.agent.root_instance orelse &app.main_agent, .{ .topic = "monitor", .tone = .warning, .body = why orelse return }, "restore_notice_failed");
+            };
+        }
+
         /// Saves records when monitors changed, and posts restart notes and
-        /// due events for every open top-level TUI instance. Runs on the main
+        /// due events for every open instance and subagent. Runs on the main
         /// loop each pass, only after the first frame has painted (RULES P1).
         pub fn tick(app: *App) void {
             if (comptime !monitor.supported) return;
             if (firstFramePending(app)) return;
             const now_ms = io_mod.milliTimestamp();
             if (Agents.firstOpen(app)) tickInstance(app, &app.main_agent, now_ms);
+            var running = app.main_agent.monitors.totalCount();
             if (comptime @hasField(App, "child_agents")) {
                 for (app.child_agents.items) |child| {
-                    if (child.agent.role == .instance) tickInstance(app, &child.agent, now_ms);
+                    if (child.agent.role == .subagent) tickSubagent(app, child, now_ms);
+                    // Without a run nothing says what a subagent may start again.
+                    if (child.agent.role == .instance or child.agent.child_run != null) tickInstance(app, &child.agent, now_ms);
+                    running += child.agent.monitors.totalCount();
                 }
             }
+            monitor.running_in_process.store(running, .monotonic);
         }
 
         fn firstFramePending(app: *App) bool {
@@ -937,7 +982,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Follows `agent`'s open session. The monitors of one that closed stop,
         /// and the newly opened session restores only its own monitors.
-        fn followOpenSession(app: *App, agent: *AppAgent, registry: *monitor.Registry) bool {
+        pub fn followOpenSession(app: *App, agent: *AppAgent, registry: *monitor.Registry) bool {
             const followed = registry.followSession(Session.activeSessionId(agent), agent.session_persistence.conversation) catch |err| {
                 debug_trace.logf("monitor", "event=session_follow_deferred err={t}", .{err});
                 return false;
@@ -1322,7 +1367,7 @@ pub fn Runtime(comptime App: type) type {
             if (start_args_json) |args_json| {
                 if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
                     // Rules fx cannot read may deny this reminder, so it stops (`RULES.md` S1).
-                    var state = agent.session.snapshotPermissionState(app.alloc) catch
+                    var state = app_permission_runtime.Runtime(App).permissionOwner(app, agent).session.snapshotPermissionState(app.alloc) catch
                         return "could not check saved permission rules";
                     defer state.deinit(app.alloc);
                     if (state.rules.items.len > 0) {
@@ -1389,7 +1434,7 @@ pub fn Runtime(comptime App: type) type {
                     if (decision == .deny) return "permission rule now denies this monitor";
                     if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
                         // Rules fx cannot read may deny this run, so it stops (`RULES.md` S1).
-                        var state = agent.session.snapshotPermissionState(app.alloc) catch
+                        var state = app_permission_runtime.Runtime(App).permissionOwner(app, agent).session.snapshotPermissionState(app.alloc) catch
                             return "could not check saved permission rules";
                         defer state.deinit(app.alloc);
                         if (state.rules.items.len > 0) {
@@ -1511,14 +1556,13 @@ pub fn Runtime(comptime App: type) type {
     };
 }
 
-test "agentRunsMonitors allows open first and launched instances and excludes subagents and closed first" {
-    try std.testing.expect(agentRunsMonitors(true, .instance, true, true));
-    try std.testing.expect(agentRunsMonitors(true, .instance, false, true));
-    try std.testing.expect(agentRunsMonitors(true, .instance, false, false));
-    try std.testing.expect(!agentRunsMonitors(true, .instance, true, false));
-    try std.testing.expect(!agentRunsMonitors(true, .subagent, false, true));
-    try std.testing.expect(!agentRunsMonitors(false, .instance, true, true));
-    try std.testing.expect(!agentRunsMonitors(false, .instance, false, true));
+test "agentRunsMonitors allows every open instance and subagent and excludes a closed first instance" {
+    try std.testing.expect(agentRunsMonitors(true, true, true));
+    try std.testing.expect(agentRunsMonitors(true, false, true));
+    try std.testing.expect(agentRunsMonitors(true, false, false));
+    try std.testing.expect(!agentRunsMonitors(true, true, false));
+    try std.testing.expect(!agentRunsMonitors(false, true, true));
+    try std.testing.expect(!agentRunsMonitors(false, false, true));
 }
 
 test "noticeTarget routes visible notices directly, hidden notices via visitScreen, and defers during scrollback handoff" {

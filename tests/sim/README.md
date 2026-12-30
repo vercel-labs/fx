@@ -113,7 +113,7 @@ When a story breaks, `out/` keeps its tree, every screen, fx's log, and what the
 | Env and settings | `setup: { env, settings, mode }` |
 | Sign-in | `setup: { login: true }` gives fx a fake Vercel login with two teams |
 | Reviewer of auto mode | It allows every command. `setup: { reviewerQuotes: "rm a.log" }` stops one, with that part of it as proof |
-| Model | `fx.model.says(text, seconds)`, `fx.model.runs(command)`, `fx.model.calls(tool, input)`, `fx.model.subagentSays(text)`, `fx.model.refuses(status, body, chat)`, `fx.model.filters(count, chat)`, `fx.model.models(ids)` |
+| Model | `fx.model.says(text, seconds)`, `fx.model.runs(command)`, `fx.model.calls(tool, input)`, `fx.model.subagentSays(text)`, `fx.model.subagentCalls(tool, input)`, `fx.model.refuses(status, body, chat)`, `fx.model.filters(count, chat)`, `fx.model.models(ids)` |
 | Keys and screen | `fx.type(text)`, `fx.press(key)`, `fx.shows(pattern)`, `fx.screen()` |
 | What happened | `fx.look()`, then `fx.count("trace.armed")` or `fx.all("model.ping")` |
 

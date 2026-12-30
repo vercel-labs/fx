@@ -107,7 +107,7 @@ pub fn Runtime(comptime App: type) type {
         /// root the subagent recorded before its first turn rather than
         /// walking the instances. A subagent not yet bound to a host uses
         /// the first slot, which stays valid after the first instance closes.
-        fn permissionOwner(app: anytype, agent: anytype) @TypeOf(agent) {
+        pub fn permissionOwner(app: anytype, agent: anytype) @TypeOf(agent) {
             if (isSubagent(app, agent)) {
                 if (comptime @hasField(@TypeOf(agent.*), "root_instance")) if (agent.root_instance) |root| return root;
                 return &app.main_agent;

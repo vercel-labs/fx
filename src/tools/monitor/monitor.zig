@@ -204,7 +204,7 @@ fn cleanLabel(alloc: Allocator, scratch: Allocator, raw: []const u8) Allocator.E
 pub fn call(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
     const input = erased.as(Input);
     const registry = ctx.monitors orelse return .{
-        .failure = try ctx.allocator.dupe(u8, "monitor is not available here: only terminal UI instances run monitors."),
+        .failure = try ctx.allocator.dupe(u8, "monitor is not available here: only the terminal UI runs monitors."),
     };
     return switch (input.action) {
         .start => callStart(ctx, registry, input),
@@ -217,6 +217,7 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
     if (registry.totalCount() >= monitor.max_monitors) return .{
         .failure = try fmt_rt.allocPrint(ctx.allocator, "monitor limit reached: {d} monitors run. Stop one first.", .{monitor.max_monitors}),
     };
+    if (monitor.running_in_process.load(.monotonic) >= monitor.max_running) return .{ .failure = try ctx.allocator.dupe(u8, std.fmt.comptimePrint("monitor limit reached: {d} monitors run across all agents. One must stop first.", .{monitor.max_running})) };
     if (input.prompt.len > 0) return callStartReminder(ctx, registry, input);
     if (input.every.len > 0) return callStartScheduledCommand(ctx, registry, input);
     // A monitor is a shell run that returns at once and keeps running, so a
@@ -273,6 +274,7 @@ fn callStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, in
             defer ctx.allocator.free(mon_id);
             const persist_note = try formatStartPersistenceNote(
                 ctx.allocator,
+                ctx.questions_go_to_parent,
                 registry,
                 registry.persistNow(ctx.allocator, io_mod.homeDir(), null, monitor.stop_save_max_attempts),
             );
@@ -313,6 +315,7 @@ fn callStartReminder(ctx: tool_dispatch.DispatchContext, registry: *monitor.Regi
     defer ctx.allocator.free(mon_id);
     const persist_note = try formatStartPersistenceNote(
         ctx.allocator,
+        ctx.questions_go_to_parent,
         registry,
         registry.persistNow(ctx.allocator, io_mod.homeDir(), null, monitor.stop_save_max_attempts),
     );
@@ -357,7 +360,7 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
     defer ctx.allocator.free(mon_id);
 
     const persist_res = registry.persistNow(ctx.allocator, io_mod.homeDir(), null, monitor.stop_save_max_attempts);
-    const persist_note = try formatStartPersistenceNote(ctx.allocator, registry, persist_res);
+    const persist_note = try formatStartPersistenceNote(ctx.allocator, ctx.questions_go_to_parent, registry, persist_res);
     defer ctx.allocator.free(persist_note);
 
     var exec_id_buf: [64]u8 = undefined;
@@ -389,9 +392,9 @@ fn callStartScheduledCommand(ctx: tool_dispatch.DispatchContext, registry: *moni
 
 /// Formats an explicit temporary-only warning whenever a newly started monitor
 /// could not be persisted durably so start acknowledgments never imply false durability.
-fn formatStartPersistenceNote(alloc: Allocator, registry: *monitor.Registry, result: monitor.PersistResult) Allocator.Error![]u8 {
+fn formatStartPersistenceNote(alloc: Allocator, has_parent: bool, registry: *monitor.Registry, result: monitor.PersistResult) Allocator.Error![]u8 {
     return switch (result) {
-        .saved => alloc.dupe(u8, ""),
+        .saved => alloc.dupe(u8, if (has_parent) " Your parent hears when your last monitor ends. To tell it sooner, message it." else ""),
         .unsaved_session => alloc.dupe(u8, " Note: no saved session snapshot is active; this monitor is temporary for this session only and will not recover after restart."),
         .read_only => alloc.dupe(u8, " Warning: monitor snapshot is read-only; this monitor is temporary for this session only and will not recover after restart."),
         .skipped => alloc.dupe(u8, " Warning: monitor snapshot was not written; this monitor is temporary for this session only and will not recover after restart."),
@@ -830,6 +833,25 @@ test "list and stop work on the registry, and stop of an unknown id fails" {
     defer refused.deinit(alloc);
     try std.testing.expect(refused == .failure);
     try std.testing.expect(registry.contains("mon-1"));
+}
+
+test "a subagent hears when its parent does, and a start past the limit of all agents says so" {
+    const alloc = std.testing.allocator;
+    var registry: monitor.Registry = .{ .alloc = alloc };
+    defer registry.deinit();
+    for ([_]bool{ false, true }) |has_parent| {
+        const note = try formatStartPersistenceNote(alloc, has_parent, &registry, .{ .saved = 1 });
+        defer alloc.free(note);
+        try std.testing.expectEqual(has_parent, std.mem.find(u8, note, "Your parent hears when your last monitor ends.") != null);
+    }
+    monitor.running_in_process.store(monitor.max_running, .monotonic);
+    defer monitor.running_in_process.store(0, .monotonic);
+    const start = try testDecode("{\"action\":\"start\",\"every\":\"1d\",\"prompt\":\"look\"}");
+    defer start.deinit(alloc);
+    const refused = try call(.{ .allocator = alloc, .monitors = &registry }, start);
+    defer refused.deinit(alloc);
+    try std.testing.expectEqualStrings("monitor limit reached: 256 monitors run across all agents. One must stop first.", refused.failure);
+    try std.testing.expectEqual(@as(usize, 0), registry.totalCount());
 }
 
 test "the session id comes from a running shell result" {

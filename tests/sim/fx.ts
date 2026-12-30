@@ -46,6 +46,7 @@ export class Fx {
     subagentSays: (say: string, after?: string) => void this.answers.push({ say, chat: "subagent", ...(after ? { after } : {}) }),
     calls: (tool: string, input: object, providerMetadata?: Record<string, unknown>, opts?: AnswerOptions) => void this.answers.push({ tool, input, ...(providerMetadata ? { providerMetadata } : {}), ...opts }),
     callsBatch: (list: { tool: string; input: object; id?: string }[]) => void this.answers.push({ calls: list }),
+    subagentCalls: (tool: string, input: object) => void this.answers.push({ tool, input, chat: "subagent" }),
     runs: (command: string, opts?: AnswerOptions) => void this.answers.push({ tool: "shell", input: { request: { action: "run", command } }, ...opts }),
     /// Answers the next request from `chat` with an HTTP error instead of a
     /// reply, as a provider refuses a request.
