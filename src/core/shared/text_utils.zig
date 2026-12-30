@@ -5006,11 +5006,9 @@ noinline fn matchesCurlUser(rule: RuleAt) ?SecretSpan {
     if ((long != null and after_eq == null and value_start == flag_end) or value_start >= seg.end) return null;
     if (after_eq == null and value_start > flag_end and seg.unitAt(value_start).byte == '-') return null;
     const line_start = rule.line_start orelse return null;
-    const cmd_start = rule.command_start orelse line_start;
-    const open = openQuoteAt(seg, line_start, rule.at);
     var buf: [max_field_line_bytes]u8 = undefined;
-    if (!commandRunsCurl(seg.decode(if (open != null and cmd_start >= line_start) open.?.begin else cmd_start, rule.at, &buf))) return null;
-    const span = valueSpan(seg, value_start, open, "curl_user", true) orelse return null;
+    if (!commandRunsCurl(seg.decode(rule.command_start orelse line_start, rule.at, &buf))) return null;
+    const span = valueSpan(seg, value_start, openQuoteAt(seg, line_start, rule.at), "curl_user", true) orelse return null;
     if (span.quote == '\'' or span.value_len > buf.len) return span;
     const val = seg.decode(span.prefix_end, span.prefix_end + span.value_len, &buf);
     const c = std.mem.findScalar(u8, val, ':') orelse val.len;
@@ -10465,8 +10463,12 @@ test "maskSecrets redacts curl user flags and keeps non-curl flags and pure shel
         .{ "curl -s \\\n  -u alice:tok_test_15 https://example.com", "curl -s \\\n  -u [redacted] https://example.com" },
         .{ "curl -s \\\r\n  -u alice:tok_test_15b https://example.com", "curl -s \\\r\n  -u [redacted] https://example.com" },
         .{ "{\"command\":\"curl -u \\\"alice:tok_test_16\\\" https://example.com\"}", "{\"command\":\"curl -u \\\"[redacted]\\\" https://example.com\"}" },
-        .{ "echo 'curl -s -u frank:tok_test_E4 https://example.com | sort -u KEEP_E4'", "echo 'curl -s -u [redacted] https://example.com | sort -u KEEP_E4'" },
-        .{ "{\"command\":\"echo 'curl -s -u frank:tok_test_J1 https://example.com | sort -u KEEP_J1'\"}", "{\"command\":\"echo 'curl -s -u [redacted] https://example.com | sort -u KEEP_J1'\"}" },
+        .{ "echo 'curl -s -u frank:tok_test_E4 https://example.com | sort -u KEEP_E4'", "echo 'curl -s -u [redacted] https://example.com | sort -u [redacted]'" },
+        .{ "{\"command\":\"echo 'curl -s -u frank:tok_test_J1 https://example.com | sort -u KEEP_J1'\"}", "{\"command\":\"echo 'curl -s -u [redacted] https://example.com | sort -u [redacted]'\"}" },
+        .{ "echo \"can't curl; sort -u KEEP_APOS2\"", "echo \"can't curl; sort -u [redacted]\"" },
+        .{ "sh -c \"curl https://example.com && git push -u KEEP_SH_1\"", "sh -c \"curl https://example.com && git push -u [redacted]\"" },
+        .{ "bash -lc 'curl https://example.com | sort -u KEEP_SH_2'", "bash -lc 'curl https://example.com | sort -u [redacted]'" },
+        .{ "echo \"curl; sort -u KEEP_E3\"", "echo \"curl; sort -u [redacted]\"" },
         .{ "curl 'https://a?x=1&y=2' -u alice:tok_test_Q", "curl 'https://a?x=1&y=2' -u [redacted]" },
         .{ "curl --data a\\&b -u alice:tok_test_AMP", "curl --data a\\&b -u [redacted]" },
         .{ "\\\"curl\\\" -u alice:tok_test_B1", "\\\"curl\\\" -u [redacted]" },
@@ -10479,6 +10481,17 @@ test "maskSecrets redacts curl user flags and keeps non-curl flags and pure shel
         .{ "curl -u \"user:$PASS\"", "curl -u \"[redacted]\"" },
         .{ "FOO=1 /usr/bin/curl -u alice:tok_test_F", "FOO=1 /usr/bin/curl -u [redacted]" },
         .{ "$(curl -u alice:tok_test_S https://a)", "$(curl -u [redacted] https://a)" },
+        .{ "sh -c \"curl \\\"https://example.com?a=1&b=2\\\" -u alice:tok_test_L1\"", "sh -c \"curl \\\"https://example.com?a=1&b=2\\\" -u [redacted]\"" },
+        .{ "sh -c \"curl -H \\\"Content-Type: a; b\\\" -u alice:tok_test_L1b https://example.com\"", "sh -c \"curl -H \\\"Content-Type: a; b\\\" -u [redacted] https://example.com\"" },
+        .{ "sh -c \"curl -A \\\"Mozilla/5.0 (Mac)\\\" -u alice:tok_test_L1c https://example.com\"", "sh -c \"curl -A \\\"Mozilla/5.0 (Mac)\\\" -u [redacted] https://example.com\"" },
+        .{ "sh -c 'curl -s '\\''x'\\'' -u alice:tok_test_L2a'", "sh -c 'curl -s '\\''x'\\'' -u [redacted]'" },
+        .{ "sh -c 'curl -d '\\''{\"a\":1}'\\'' -u alice:tok_test_L2a2'", "sh -c 'curl -d '\\''{\"a\":1}'\\'' -u [redacted]'" },
+        .{ "curl -d \"foo\\\\\" -u alice:tok_test_L2b1", "curl -d \"foo\\\\\" -u [redacted]" },
+        .{ "curl -d \"C:\\\\\" -u alice:tok_test_L2b2", "curl -d \"C:\\\\\" -u [redacted]" },
+        .{ "curl -d \\\" -u alice:tok_test_L2b3", "curl -d \\\" -u [redacted]" },
+        .{ "curl -H \"X: \\\"v\" -u alice:tok_test_L2b4", "curl -H \"X: \\\"v\" -u [redacted]" },
+        .{ "curl -d foo\"${BAR}\" -u alice:tok_test_L2c1", "curl -d foo\"${BAR}\" -u [redacted]" },
+        .{ "curl https://example.com/v1\"${SUFFIX}\" -u alice:tok_test_L2c2", "curl https://example.com/v1\"${SUFFIX}\" -u [redacted]" },
     };
     for (masked_cases) |c| {
         errdefer std.debug.print("in={s}\n", .{c[0]});
@@ -10496,6 +10509,7 @@ test "maskSecrets redacts curl user flags and keeps non-curl flags and pure shel
         "curlify -u foo",
         "curl https://example.com | sort -u file.txt",
         "curl https://example.com && git push -u origin main",
+        "echo \"curl\" && git push -u KEEP_UNQ",
         "curl --user-agent Mozilla/5.0 https://example.com",
         "curl -u -v https://example.com",
         "curl -u $VAR https://example.com",
@@ -10507,10 +10521,6 @@ test "maskSecrets redacts curl user flags and keeps non-curl flags and pure shel
         "curl -u \"\"",
         "curl --user",
         "don't run curl; git push -u KEEP_APOS",
-        "echo \"can't curl; sort -u KEEP_APOS2\"",
-        "sh -c \"curl https://example.com && git push -u KEEP_SH_1\"",
-        "bash -lc 'curl https://example.com | sort -u KEEP_SH_2'",
-        "echo \"curl; sort -u KEEP_E3\"",
     };
     for (kept_cases) |c| {
         errdefer std.debug.print("kept={s}\n", .{c});

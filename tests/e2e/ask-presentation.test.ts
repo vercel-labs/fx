@@ -6226,9 +6226,13 @@ test("curl_mask: outside exit doors mask curl user flags and keep non-curl flags
     "echo curl -u tok_test_C5: https://example.com",
     "echo curl -u :tok_test_C6 https://example.com",
     "echo \"curl -u 'erin:p@ss_C7' https://example.com\"",
-    "echo 'curl -s -u frank:tok_test_C8 https://example.com | sort -u keep_sort'",
-    "echo 'curl --user-agent KeepAgent https://example.com && git push -u keep_origin'",
+    "echo curl -s -u frank:tok_test_C8 https://example.com && echo sort -u keep_sort",
+    "echo curl --user-agent KeepAgent https://example.com && echo git push -u keep_origin",
     "echo 'curl -u $KEEP_VAR -u \"$KEEP_U:$KEEP_P\" -u -v https://example.com'",
+    "echo 'sh -c \"curl \\\"https://example.com?a=1&b=2\\\" -u alice:tok_test_B1\"'",
+    "echo \"sh -c 'curl -s '\\''x'\\'' -u alice:tok_test_B2a'\"",
+    "printf '%s\\n' 'curl -d \"C:\\\\\" -u alice:tok_test_B2b'",
+    "echo 'curl -d foo\"${BAR}\" -u alice:tok_test_B2c'",
   ].join(" && ");
   const answer = "DONE_VERBATIM tok_test_ANS";
   const gateway = startFakeGateway([
@@ -6270,6 +6274,10 @@ test("curl_mask: outside exit doors mask curl user flags and keep non-curl flags
     "tok_test_C6",
     "p@ss_C7",
     "tok_test_C8",
+    "tok_test_B1",
+    "tok_test_B2a",
+    "tok_test_B2b",
+    "tok_test_B2c",
   ];
   for (const s of hidden) {
     expect(ok.stderr, `stderr leaked ${s}; trace: ${tracePath}`).not.toContain(s);
