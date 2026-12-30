@@ -142,10 +142,24 @@ fn recordIgnoreSource(source: IgnoreSource, policy: IgnorePolicy, out: anytype, 
     return kind != .unavailable;
 }
 
+/// Returns true when `path` is not absolute, `root` is `/`, `path` steps into an entry
+/// beneath `root` during lexical traversal, or `path` resolves to `root` or below it.
+fn isWorkspaceLocalPath(root: []const u8, path: []const u8) bool {
+    if (!std.Io.Dir.path.isAbsolute(path) or root.len <= 1) return true;
+    var m: usize, var extra: usize, var it = .{ 0, 0, std.mem.tokenizeScalar(u8, path, '/') };
+    while (it.next()) |seg| if (std.mem.eql(u8, seg, "..")) {
+        if (extra > 0) extra -= 1 else m = std.mem.findScalarLast(u8, root[0..m], '/') orelse 0;
+    } else if (!std.mem.eql(u8, seg, ".")) {
+        if (extra == 0 and m == root.len) return true;
+        if (extra == 0 and std.mem.eql(u8, seg, std.mem.sliceTo(root[m + 1 ..], '/'))) m += 1 + seg.len else extra += 1;
+    };
+    return extra == 0 and m == root.len;
+}
+
 /// Reads `core.excludesFile` and `.git/info/exclude` for a remote run, keeping repository
-/// config, repository-scoped `core.excludesFile`, and `.git/info/exclude` strictly inside
-/// `workspace_root` without following symlinks; system and user `core.excludesFile` follow
-/// symlinks. Read only; bytes belong to `arena`.
+/// config, `.git/info/exclude`, repository-scoped `core.excludesFile`, and any workspace-local
+/// `core.excludesFile` strictly inside `workspace_root` without following symlinks; only
+/// external system and user `core.excludesFile` paths follow symlinks. Read only; bytes belong to `arena`.
 pub fn ignoreFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error!IgnoreFiles {
     const io = io_mod.getIo();
     const fail: IgnoreFiles = .{ .unavailable = true };
@@ -180,7 +194,8 @@ pub fn ignoreFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error
     if (bad_cfg) return finishIgnoreFiles(fail, .config_unavailable);
     var result: IgnoreFiles = .{};
     if (settings.excludes_file) |path| {
-        if (settings.excludes_file_follows_symlinks) {
+        const contained = bounded_read.containedRelative(root, path);
+        if (contained == null and settings.excludes_file_follows_symlinks and !isWorkspaceLocalPath(root, path)) {
             if (std.mem.findScalar(u8, path, 0) != null) {
                 traceIgnoreSource(.excludes_file, .user_follow, .unavailable);
                 return finishIgnoreFiles(fail, .excludes_file_unavailable);
@@ -188,7 +203,7 @@ pub fn ignoreFiles(arena: Allocator, workspace_root: []const u8) Allocator.Error
             const out = try bounded_read.readUserAbsolute(arena, path, cap);
             if (!recordIgnoreSource(.excludes_file, .user_follow, out, &result.excludes_file))
                 return finishIgnoreFiles(fail, .excludes_file_unavailable);
-        } else if (bounded_read.containedRelative(root, path)) |rel| {
+        } else if (contained) |rel| {
             const out = try bounded_read.readContainedRel(arena, root_dir, rel, cap);
             if (!recordIgnoreSource(.excludes_file, .contained, out, &result.excludes_file))
                 return finishIgnoreFiles(fail, .excludes_file_unavailable);
@@ -600,10 +615,23 @@ test "ignoreFiles contains reads within workspace root" {
     for ([_][]const u8{ "../out/s", "a/../b", "@O/s", "~/s", "lf", "ld/s", "my.ignore/" }) |ex| {
         try runIgnoreCase(.{ .ex = ex, .info = true }, &.{ .gd, .cf, .xu }, .excludes_file_unavailable, bad);
     }
-    for ([_][]const u8{ "@R/lf", "@R/a/../lf", "lf", "~/../repo/lf" }) |ex| {
-        try runIgnoreCase(.{ .scope = .global, .ex = ex }, &.{ .gd, .cf, .xf, .im }, .ok, .{ .excludes_file = "SENTINEL_OUT\n" });
+    const local_bad = [_][]const u8{
+        "lf",         "@R/lf",  "ld/s",   "@R/a/../lf",    "~/../repo/lf",
+        "../repo/lf", "@R/lf/", "@R//lf", ".//lf",         ".",
+        "@R",         "@R/",    "@R/.",   "a/../../out/s", "@R/a/../../out/s",
+    };
+    for (local_bad) |ex| {
+        try runIgnoreCase(.{ .scope = .global, .ex = ex }, &.{ .gd, .cf, .xu }, .excludes_file_unavailable, bad);
+        try runIgnoreCase(.{ .scope = .system, .ex = ex }, &.{ .gd, .cf, .xu }, .excludes_file_unavailable, bad);
     }
-    try runIgnoreCase(.{ .scope = .system, .ex = "lf" }, &.{ .gd, .cf, .xf, .im }, .ok, .{ .excludes_file = "SENTINEL_OUT\n" });
+    for ([_][]const u8{ "my.ignore", "./my.ignore", "@R/my.ignore" }) |ex| {
+        try runIgnoreCase(.{ .scope = .global, .ex = ex }, &.{ .gd, .cf, .xl, .im }, .ok, .{ .excludes_file = "IGN\n" });
+        try runIgnoreCase(.{ .scope = .system, .ex = ex }, &.{ .gd, .cf, .xl, .im }, .ok, .{ .excludes_file = "IGN\n" });
+    }
+    for ([_][]const u8{ "../home/gl", "./../home/gl", "~/gl", "@O/../home/gl" }) |ex| {
+        try runIgnoreCase(.{ .scope = .global, .ex = ex }, &.{ .gd, .cf, .xf, .im }, .ok, .{ .excludes_file = "G_OK\n" });
+        try runIgnoreCase(.{ .scope = .system, .ex = ex }, &.{ .gd, .cf, .xf, .im }, .ok, .{ .excludes_file = "G_OK\n" });
+    }
     const rows = [_]struct { IgnoreCase, []const IgnoreEv, IgnoreReason, IgnoreFiles }{
         .{ .{ .scope = .global, .ex = "~/gl" }, &.{ .gd, .cf, .xf, .im }, .ok, .{ .excludes_file = "G_OK\n" } },
         .{ .{ .link = inf_l }, &.{ .gd, .cf, .xm, .iu }, .info_exclude_unavailable, bad },
@@ -639,9 +667,28 @@ test "ignoreFiles contains reads within workspace root" {
         try writeTestFile(ctx.tmp.dir, "gi.cfg", "[core]\nexcludesfile = lf\n");
         try writeTestFile(ctx.tmp.dir, "g.cfg", "[include]\npath = gi.cfg\n");
         try ctx.env.put("GIT_CONFIG_GLOBAL", try std.Io.Dir.path.join(a, &.{ ctx.root, "g.cfg" }));
+        const g_bad, const g_bad_ev = try ctx.call(a, repo);
+        try std.testing.expectEqualDeep(bad, g_bad);
+        try std.testing.expect(std.mem.find(u8, g_bad_ev, "excludes_file policy=contained outcome=unavailable") != null);
+
+        try writeTestFile(ctx.tmp.dir, "gi.cfg", "[core]\nexcludesfile = ../home/gl\n");
         const g_got, const g_ev = try ctx.call(a, repo);
-        try std.testing.expectEqualDeep(IgnoreFiles{ .excludes_file = "SENTINEL_OUT\n" }, g_got);
+        try std.testing.expectEqualDeep(IgnoreFiles{ .excludes_file = "G_OK\n" }, g_got);
         try std.testing.expect(std.mem.find(u8, g_ev, "excludes_file policy=user_follow outcome=loaded") != null);
+
+        // Missing workspace-local file under global scope uses contained policy.
+        try writeTestFile(ctx.tmp.dir, "gi.cfg", "[core]\nexcludesfile = missing\n");
+        const m_got, const m_ev = try ctx.call(a, repo);
+        try std.testing.expectEqualDeep(IgnoreFiles{}, m_got);
+        try std.testing.expect(std.mem.find(u8, m_ev, "excludes_file policy=contained outcome=missing") != null);
+
+        // Sibling directory sharing root prefix stays external under user scope.
+        try writeTestFile(ctx.tmp.dir, "repo2/t", "SIB\n");
+        try ctx.tmp.dir.symLink(std.testing.io, "t", "repo2/ext", .{});
+        try writeTestFile(ctx.tmp.dir, "gi.cfg", "[core]\nexcludesfile = ../repo2/ext\n");
+        const s_got, const s_ev = try ctx.call(a, repo);
+        try std.testing.expectEqualDeep(IgnoreFiles{ .excludes_file = "SIB\n" }, s_got);
+        try std.testing.expect(std.mem.find(u8, s_ev, "excludes_file policy=user_follow outcome=loaded") != null);
 
         try ctx.env.put("GIT_CONFIG_GLOBAL", "/dev/null");
         try writeTestFile(ctx.tmp.dir, "repo/.git/inc.cfg", "[core]\nexcludesfile = lf\n");
@@ -663,6 +710,18 @@ test "ignoreFiles contains reads within workspace root" {
         const n_got, const n_ev = try ctx.call(a, repo);
         try std.testing.expectEqualDeep(bad, n_got);
         try std.testing.expect(std.mem.find(u8, n_ev, ignore_ev_text[@backingInt(IgnoreEv.xuu)]) != null);
+
+        // Direct boundary checks for `isWorkspaceLocalPath`, including `/` and sibling prefixes.
+        for ([_]struct { []const u8, []const u8, bool }{
+            .{ "/", "/etc/ignore", true },                .{ "/", "/", true },
+            .{ "/w/repo", "rel", true },                  .{ "/w/repo", "/w/repo", true },
+            .{ "/w/repo", "/w/repo/", true },             .{ "/w/repo", "/w/repo/.", true },
+            .{ "/w/repo", "/w/repo//x", true },           .{ "/w/repo", "/w/repo/../repo/x", true },
+            .{ "/w/repo", "/w/repo/sub/../../x", true },  .{ "/w/repo", "/w/repo/../repo/sub/../../x", true },
+            .{ "/w/repo", "/w/../../../w/repo/x", true }, .{ "/w/repo", "/w/repo/..", false },
+            .{ "/w/repo", "/w/repo/../ext", false },      .{ "/w/repo", "/w/repo/./../ext", false },
+            .{ "/w/repo", "/w/repo2/ext", false },        .{ "/w/repo2", "/w/repo/ext", false },
+        }) |c| try std.testing.expectEqual(c[2], isWorkspaceLocalPath(c[0], c[1]));
     }
 }
 
@@ -674,18 +733,63 @@ test "ignoreFiles fixed-seed randomized paths stay contained" {
     const a = st.allocator();
     var ctx = try IgnoreFx.init(a);
     defer ctx.deinit();
-    const repo, const gcfg = .{ try pjoin(a, &.{ ctx.root, "repo" }), try pjoin(a, &.{ ctx.root, "g.cfg" }) };
+    const repo, const gcfg, const scfg = .{
+        try pjoin(a, &.{ ctx.root, "repo" }),
+        try pjoin(a, &.{ ctx.root, "g.cfg" }),
+        try pjoin(a, &.{ ctx.root, "s.cfg" }),
+    };
     const out_d = try pjoin(a, &.{ ctx.root, "out/" });
-    const toks = [_][]const u8{ "", ".", "./", "..", "../out/s", "ok", "a", "b", "lf", "ld", "/", "~/", out_d };
+    const repo_d = try pjoin(a, &.{ ctx.root, "repo/" });
+    const toks = [_][]const u8{
+        "", ".", "./", "..", "../out/s", "../home/gl", "../repo/", "ok", "a", "b", "lf", "ld", "/", "//", "~/", out_d, repo_d,
+    };
+    const oracle = struct {
+        fn touchesRepo(alloc: Allocator, repo_path: []const u8, path: []const u8) !bool {
+            if (!std.Io.Dir.path.isAbsolute(path) or std.mem.findScalar(u8, path, 0) != null) return true;
+            var cur: []const u8 = "/";
+            var it = std.mem.tokenizeScalar(u8, path, '/');
+            while (it.next()) |seg| {
+                const next = try std.Io.Dir.path.resolveAlloc(alloc, &.{ cur, seg });
+                if (!std.mem.eql(u8, seg, ".") and !std.mem.eql(u8, seg, "..") and std.mem.eql(u8, cur, repo_path)) return true;
+                cur = next;
+            }
+            if (repo_path.len == 1) return cur.len > 0 and cur[0] == '/';
+            return std.mem.startsWith(u8, cur, repo_path) and (cur.len == repo_path.len or cur[repo_path.len] == '/');
+        }
+        fn classify(alloc: Allocator, root: []const u8, repo_path: []const u8, raw: []const u8, is_user: bool) !struct { IgnoreFiles, bool } {
+            if (raw.len == 0) return .{ .{}, false };
+            const path = if (std.mem.startsWith(u8, raw, "~/"))
+                try std.Io.Dir.path.join(alloc, &.{ root, "home", raw[2..] })
+            else if (std.Io.Dir.path.isAbsolute(raw))
+                raw
+            else
+                try std.Io.Dir.path.join(alloc, &.{ repo_path, raw });
+            if (bounded_read.containedRelative(repo_path, path)) |rel| {
+                var rdir = try io_mod.openDirAbsoluteNoFollow(repo_path, .{});
+                defer rdir.close(io_mod.getIo());
+                return .{ switch (try bounded_read.readContainedRel(alloc, rdir, rel, ignore.max_pattern_file_bytes)) {
+                    .content => |bytes| .{ .excludes_file = bytes },
+                    .missing => .{},
+                    .unavailable => .{ .unavailable = true },
+                }, false };
+            }
+            if (!is_user or try touchesRepo(alloc, repo_path, path)) return .{ .{ .unavailable = true }, false };
+            return .{ switch (try bounded_read.readUserAbsolute(alloc, path, ignore.max_pattern_file_bytes)) {
+                .content => |bytes| .{ .excludes_file = bytes },
+                .missing => .{},
+                .unavailable => .{ .unavailable = true },
+            }, true };
+        }
+    };
     var prng = std.Random.DefaultPrng.init(0x243f6a8885a308d3);
     const rng = prng.random();
-    for (0..256) |trial| {
-        var rb: [256]u8 = undefined;
+    for (0..320) |trial| {
+        var rb: [512]u8 = undefined;
         var w = std.Io.Writer.fixed(&rb);
         for (0..rng.intRangeAtMost(usize, 1, 3)) |_| try w.writeAll(toks[rng.uintLessThan(usize, toks.len)]);
         const raw = w.buffered();
-        const mode = rng.uintLessThan(u8, 3); // 0 = local, 1 = worktree, 2 = global
-        const is_global = mode == 2;
+        const mode = rng.uintLessThan(u8, 4); // 0 = local, 1 = worktree, 2 = global, 3 = system
+        const is_user = mode >= 2;
         const ln = try a.print("[core]\nexcludesfile = {s}\n", .{raw});
         if (mode == 0) {
             try writeTestFile(ctx.tmp.dir, "repo/.git/config", ln);
@@ -697,16 +801,27 @@ test "ignoreFiles fixed-seed randomized paths stay contained" {
             try writeTestFile(ctx.tmp.dir, "repo/.git/config", "");
             try writeTestFile(ctx.tmp.dir, "repo/.git/config.worktree", "");
         }
-        try writeTestFile(ctx.tmp.dir, "g.cfg", if (is_global) ln else "");
-        try ctx.env.put("GIT_CONFIG_GLOBAL", if (is_global) gcfg else "/dev/null");
+        try writeTestFile(ctx.tmp.dir, "g.cfg", if (mode == 2) ln else "");
+        try ctx.env.put("GIT_CONFIG_GLOBAL", if (mode == 2) gcfg else "/dev/null");
+        if (mode == 3) {
+            try writeTestFile(ctx.tmp.dir, "s.cfg", ln);
+            try ctx.env.put("GIT_CONFIG_SYSTEM", scfg);
+            _ = ctx.env.swapRemove("GIT_CONFIG_NOSYSTEM");
+        } else {
+            _ = ctx.env.swapRemove("GIT_CONFIG_SYSTEM");
+            try ctx.env.put("GIT_CONFIG_NOSYSTEM", "1");
+        }
         const got, const ev = try ctx.call(a, repo);
-        const want = if (is_global) try classifyGlobalIgnoreFuzz(a, ctx.root, repo, raw) else classifyIgnoreFuzz(raw);
-        if (!is_global) {
+        const want, const expect_follow = if (is_user or std.mem.startsWith(u8, raw, repo_d))
+            try oracle.classify(a, ctx.root, repo, raw, is_user)
+        else
+            .{ classifyIgnoreFuzz(raw), false };
+        if (!expect_follow) {
             for ([_]?[]const u8{ got.excludes_file, got.info_exclude }) |m| {
                 if (m) |p| try std.testing.expect(find(u8, p, "SENTINEL_OUT") == null);
             }
             try std.testing.expect(find(u8, ev, "policy=user_follow") == null);
-        } else if (raw.len > 0) {
+        } else {
             try std.testing.expect(find(u8, ev, "policy=user_follow") != null);
         }
         std.testing.expectEqualDeep(want, got) catch |err| {
@@ -722,22 +837,6 @@ test "ignoreFiles fixed-seed randomized paths stay contained" {
         if (find(u8, ev, "source=config")) |ci| try std.testing.expect((find(u8, ev, "source=git_dir") orelse ci) < ci);
         try std.testing.expect(find(u8, ev, "policy=uncontained") == null);
     }
-}
-
-fn classifyGlobalIgnoreFuzz(a: Allocator, root: []const u8, repo: []const u8, raw: []const u8) !IgnoreFiles {
-    if (raw.len == 0) return .{};
-    const path = if (std.mem.startsWith(u8, raw, "~/"))
-        try std.Io.Dir.path.join(a, &.{ root, "home", raw[2..] })
-    else if (std.Io.Dir.path.isAbsolute(raw))
-        raw
-    else
-        try std.Io.Dir.path.join(a, &.{ repo, raw });
-    if (std.mem.findScalar(u8, path, 0) != null) return .{ .unavailable = true };
-    return switch (try bounded_read.readUserAbsolute(a, path, ignore.max_pattern_file_bytes)) {
-        .content => |bytes| .{ .excludes_file = bytes },
-        .missing => .{},
-        .unavailable => .{ .unavailable = true },
-    };
 }
 
 test "trackedFiles reads contained sha1 and sha256 indexes and rejects unsafe repositories" {

@@ -4983,7 +4983,7 @@ describe("shell rows and group headers name non-local runners (D8)", () => {
 
 describe("remote runner ignoreFiles containment", () => {
   type Mode = "remote" | "isolated";
-  type Scope = "repo" | "global";
+  type Scope = "repo" | "global" | "system";
   type Case = {
     id: string;
     mode?: Mode;
@@ -5050,12 +5050,13 @@ describe("remote runner ignoreFiles containment", () => {
   };
   beforeAll(() => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ignore-e2e-")));
-    for (const d of ["out", "home", "oi", "p/c", "state", "traces", "cfg"]) mkdirSync(join(root, d), { recursive: true });
+    for (const d of ["out", "out/nested", "home", "oi", "p/c", "state", "traces", "cfg"]) mkdirSync(join(root, d), { recursive: true });
     for (const g of ["ext", "p/.git"]) mkGit(join(root, g));
     for (const f of ["out/s", "home/s", "oi/exclude", "ext/info/exclude", "p/.git/info/exclude"]) {
       writeFileSync(join(root, f), "SENTINEL_OUT\n");
     }
     writeFileSync(join(root, "out/user-ignore"), ".env\n");
+    symlinkSync("out/user-ignore", join(root, "user-ext-link"));
     writeFileSync(join(root, "home/user-ignore-target"), ".env\n");
     symlinkSync("user-ignore-target", join(root, "home/user-ignore-link"));
     srv = Bun.serve({
@@ -5119,6 +5120,7 @@ describe("remote runner ignoreFiles containment", () => {
     mode: Mode,
     globalCfg: string,
     step = "1",
+    systemCfg?: string,
   ): Promise<RunOut> {
     const r = root!;
     const sid = `s_${id}`;
@@ -5131,15 +5133,15 @@ describe("remote runner ignoreFiles containment", () => {
       "--team-slug", fakeTeam.slug, "--project-name", fakeTeam.projects[0]!.name, "--user-id", "u",
       "--grace-ms", "1000", "--", "true",
     ];
-    const env = {
+    const env: Record<string, string> = {
       PATH: "/usr/bin:/bin",
       HOME: `${r}/home`,
       VERCEL_TOKEN: fakeLoginToken,
       FX_TEST_VERCEL_API_URL: `http://127.0.0.1:${srv!.port}`,
-      GIT_CONFIG_NOSYSTEM: "1",
       GIT_CONFIG_GLOBAL: globalCfg,
       FX_TRACE_LOG: trace,
       FX_TRACE_SCOPES: "indexer,remote run",
+      ...(systemCfg ? { GIT_CONFIG_SYSTEM: systemCfg } : { GIT_CONFIG_NOSYSTEM: "1" }),
     };
     const proc = bunSpawnFx(args, { cwd: dir, env, stdin: "ignore", stdout: "pipe", stderr: "pipe" });
     let code: number;
@@ -5182,7 +5184,9 @@ describe("remote runner ignoreFiles containment", () => {
       }
     }
     if (c.rmInfo) rmSync(join(dir, ".git/info"), { recursive: true });
-    const expand = (v: string) => v.replaceAll("@O", `${r}/out`).replaceAll("@R", dir).replaceAll("@H", `${r}/home`);
+    const repoName = c.sub ?? `r_${c.id}`;
+    const expand = (v: string) =>
+      v.replaceAll("@O", `${r}/out`).replaceAll("@R", dir).replaceAll("@H", `${r}/home`).replaceAll("@N", repoName);
     if (c.repoConfig !== undefined) {
       writeFileSync(join(dir, ".git/config"), expand(c.repoConfig));
     } else if (c.ex !== undefined && (c.scope ?? "repo") === "repo") {
@@ -5192,6 +5196,11 @@ describe("remote runner ignoreFiles containment", () => {
     if (c.globalEx !== undefined || (c.ex !== undefined && c.scope === "global")) {
       globalCfg = join(r, "cfg", `${c.id}.cfg`);
       writeFileSync(globalCfg, `[core]\nexcludesfile = ${expand(c.globalEx ?? c.ex!)}\n`);
+    }
+    let systemCfg: string | undefined;
+    if (c.ex !== undefined && c.scope === "system") {
+      systemCfg = join(r, "cfg", `${c.id}.sys.cfg`);
+      writeFileSync(systemCfg, `[core]\nexcludesfile = ${expand(c.ex)}\n`);
     }
     for (const [rel, data] of c.files ?? []) {
       const full = join(dir, rel);
@@ -5211,11 +5220,11 @@ describe("remote runner ignoreFiles containment", () => {
     writeFileSync(join(state, "sandbox.json"), JSON.stringify(sb), { mode: 0o600 });
     const mf = { generation: "gen0", pending_back: [], spent_stamps: [], files: {}, brought: {}, skipped: [] };
     writeFileSync(join(state, "manifest.json"), JSON.stringify(mf), { mode: 0o600 });
-    return { dir, state, globalCfg };
+    return { dir, state, globalCfg, systemCfg };
   }
   async function runCase(c: Case): Promise<RunOut> {
-    const { dir, state, globalCfg } = setupCase(c);
-    return invokeRunner(c.id, dir, state, c.mode ?? "remote", globalCfg);
+    const { dir, state, globalCfg, systemCfg } = setupCase(c);
+    return invokeRunner(c.id, dir, state, c.mode ?? "remote", globalCfg, "1", systemCfg);
   }
   test("table blocks uncontained ignore sources and keeps valid in-repo rules", async () => {
     const baseFiles: [string, string][] = [["marker.txt", "MARKER_OK"], [".env", "SECRET=1\n"]];
@@ -5246,23 +5255,23 @@ describe("remote runner ignoreFiles containment", () => {
       );
     }
   }, TIMEOUT);
-  test("symlinked user relative and absolute excludesFile are followed in remote and isolated modes", async () => {
+  test("external symlinked user and system excludesFile are followed in remote and isolated modes", async () => {
     const baseFiles: [string, string][] = [["marker.txt", "MARKER_OK"], ["notes.txt", "NOTES_OK"], [".env", "SECRET=1\n"]];
-    const variants: Array<{ tag: string; ex: string }> = [
-      { tag: "rel", ex: "my-ignore" },
-      { tag: "tilde", ex: "~/user-ignore-link" },
-      { tag: "abs", ex: "@H/user-ignore-link" },
+    const variants: Array<{ tag: string; scope: Scope; ex: string }> = [
+      { tag: "rel_ext", scope: "global", ex: "../user-ext-link" },
+      { tag: "tilde", scope: "global", ex: "~/user-ignore-link" },
+      { tag: "abs", scope: "global", ex: "@H/user-ignore-link" },
+      { tag: "sys_rel_ext", scope: "system", ex: "../user-ext-link" },
     ];
     for (const mode of ["remote", "isolated"] as const) {
       for (const v of variants) {
         const out = await runCase({
           id: `user_${mode}_${v.tag}`,
           mode,
-          scope: "global",
+          scope: v.scope,
           initGit: true,
           ex: v.ex,
           files: baseFiles,
-          links: [["../out/user-ignore", "my-ignore"]],
           tracked: ["marker.txt"],
         });
         expect(
@@ -5272,6 +5281,62 @@ describe("remote runner ignoreFiles containment", () => {
           { mode, tag: v.tag, m: true, n: true, env: false, ex: ".env\n", notice: "" },
         );
       }
+    }
+  }, TIMEOUT);
+  test("workspace-local symlinks and malformed paths are blocked for user and system excludesFile", async () => {
+    const baseFiles: [string, string][] = [["marker.txt", "MARKER_OK"], [".env", "SECRET=1\n"], [".user-reg", "REG\n"]];
+    const blocked: Array<{ id: string; mode?: Mode; scope: Scope; ex: string }> = [
+      { id: "ul_rel", scope: "global", ex: ".user-link" },
+      { id: "ul_rel_iso", mode: "isolated", scope: "global", ex: ".user-link" },
+      { id: "ul_rel_sys", scope: "system", ex: ".user-link" },
+      { id: "ul_abs", scope: "global", ex: "@R/.user-link" },
+      { id: "ul_abs_iso", mode: "isolated", scope: "global", ex: "@R/.user-link" },
+      { id: "ul_dir", scope: "global", ex: "linkdir/s" },
+      { id: "ul_slash", scope: "global", ex: "@R/.user-link/" },
+      { id: "ul_dslash", scope: "global", ex: "@R//.user-link" },
+      { id: "ul_reenter", scope: "global", ex: "../@N/.user-link" },
+      { id: "ul_reenter_sys", scope: "system", ex: "../@N/.user-link" },
+      { id: "ul_home_reenter", scope: "global", ex: "~/../@N/.user-link" },
+      { id: "ul_sub_escape", scope: "global", ex: "@R/sub/../../out/s" },
+      { id: "ul_dot", scope: "global", ex: "." },
+    ];
+    for (const c of blocked) {
+      const out = await runCase({
+        id: c.id,
+        mode: c.mode,
+        scope: c.scope,
+        initGit: true,
+        ex: c.ex,
+        files: baseFiles,
+        links: [["../out/s", ".user-link"], ["../out", "linkdir"], ["../out/nested", "sub"]],
+        tracked: ["marker.txt", ".user-reg"],
+      });
+      expect(
+        { id: c.id, m: out.files.has("marker.txt"), env: out.files.has(".env"), ex: out.files.get(".git/info/exclude"), leak: out.raw.includes("SENTINEL_OUT"), notice: out.notice },
+        `trace=${out.trace}`,
+      ).toEqual(
+        { id: c.id, m: true, env: false, ex: undefined, leak: false, notice: newNote },
+      );
+    }
+    for (const r of [
+      { id: "ul_reg_global", scope: "global" as const, ex: ".user-reg" },
+      { id: "ul_reg_sys", scope: "system" as const, ex: ".user-reg" },
+      { id: "ul_reg_abs", scope: "global" as const, ex: "@R/.user-reg" },
+    ]) {
+      const out = await runCase({
+        id: r.id,
+        scope: r.scope,
+        initGit: true,
+        ex: r.ex,
+        files: baseFiles,
+        tracked: ["marker.txt", ".user-reg"],
+      });
+      expect(
+        { id: r.id, m: out.files.has("marker.txt"), env: out.files.has(".env"), ex: out.files.get(".git/info/exclude"), notice: out.notice },
+        `trace=${out.trace}`,
+      ).toEqual(
+        { id: r.id, m: true, env: true, ex: "REG\n", notice: "" },
+      );
     }
   }, TIMEOUT);
   test("unreadable ignore rules omit untracked files until git add in remote and isolated modes", async () => {
@@ -5364,49 +5429,58 @@ describe("remote runner ignoreFiles containment", () => {
       { raw: "ld/s", bad: true, want: undefined },
       { raw: "ok/", bad: true, want: undefined },
     ] as const;
-    const globalSpecs = [
-      { raw: "", ignoresEnv: false, want: undefined as string | undefined },
-      { raw: "ok", ignoresEnv: false, want: "OK\n" },
-      { raw: "gl_rel", ignoresEnv: true, want: ".env\n" },
-      { raw: "~/user-ignore-link", ignoresEnv: true, want: ".env\n" },
-      { raw: "@H/user-ignore-link", ignoresEnv: true, want: ".env\n" },
-      { raw: "missing", ignoresEnv: false, want: undefined },
+    const userSpecs = [
+      { raw: "", bad: false, ignoresEnv: false, want: undefined as string | undefined },
+      { raw: "ok", bad: false, ignoresEnv: false, want: "OK\n" },
+      { raw: "@R/ok", bad: false, ignoresEnv: false, want: "OK\n" },
+      { raw: "missing", bad: false, ignoresEnv: false, want: undefined },
+      { raw: "../user-ext-link", bad: false, ignoresEnv: true, want: ".env\n" },
+      { raw: "~/user-ignore-link", bad: false, ignoresEnv: true, want: ".env\n" },
+      { raw: "@H/user-ignore-link", bad: false, ignoresEnv: true, want: ".env\n" },
+      { raw: "lf", bad: true, ignoresEnv: false, want: undefined },
+      { raw: "@R/lf", bad: true, ignoresEnv: false, want: undefined },
+      { raw: "ld/s", bad: true, ignoresEnv: false, want: undefined },
+      { raw: "@R/lf/", bad: true, ignoresEnv: false, want: undefined },
+      { raw: "@R//lf", bad: true, ignoresEnv: false, want: undefined },
+      { raw: "../@N/lf", bad: true, ignoresEnv: false, want: undefined },
+      { raw: "ok/", bad: true, ignoresEnv: false, want: undefined },
+      { raw: "sub/../../out/s", bad: true, ignoresEnv: false, want: undefined },
     ] as const;
     const steps: string[] = [];
     try {
-      for (let i = 0; i < 24; i += 1) {
-        const isGlobal = pick([false, true]);
+      for (let i = 0; i < 32; i += 1) {
+        const scope = pick<Scope>(["repo", "global", "system"]);
+        const isUser = scope !== "repo";
         const hasEnv = pick([false, true]);
-        const spec = isGlobal ? pick(globalSpecs) : pick(repoSpecs);
-        steps.push(`${i}:${isGlobal ? "g" : "r"}:${spec.raw}:env=${hasEnv ? 1 : 0}`);
+        const spec = isUser ? pick(userSpecs) : pick(repoSpecs);
+        steps.push(`${i}:${scope[0]}:${spec.raw}:env=${hasEnv ? 1 : 0}`);
         const files: [string, string][] = [["marker.txt", "MARKER_OK"], ["ok", "OK\n"]];
         if (hasEnv) files.push([".env", "SECRET=1\n"]);
         const links: [string, string][] = [];
         const tracked = ["marker.txt", "ok"];
-        if (spec.raw === "lf") {
+        if (spec.raw.includes("lf")) {
           links.push(["../out/s", "lf"]);
           tracked.push("lf");
         } else if (spec.raw === "ld/s") {
           links.push(["../out", "ld"]);
           tracked.push("ld");
-        } else if (spec.raw === "gl_rel") {
-          links.push(["../out/user-ignore", "gl_rel"]);
-          tracked.push("gl_rel");
+        } else if (spec.raw === "sub/../../out/s") {
+          links.push(["../out/nested", "sub"]);
+          tracked.push("sub");
         }
         const out = await runCase({
           id: `f${i}`,
-          scope: isGlobal ? "global" : "repo",
+          scope,
           initGit: true,
           ex: spec.raw,
           files,
           links,
           tracked,
         });
-        if (!isGlobal) expect(out.raw.includes("SENTINEL_OUT")).toBe(false);
-        const wantBad = isGlobal ? false : (spec as (typeof repoSpecs)[number]).bad;
-        const ignoresEnv = isGlobal ? (spec as (typeof globalSpecs)[number]).ignoresEnv : false;
-        const wantEnv = hasEnv && !wantBad && !ignoresEnv;
-        const wantNotice = wantBad && hasEnv ? newNote : "";
+        expect(out.raw.includes("SENTINEL_OUT")).toBe(false);
+        const ignoresEnv = isUser ? (spec as (typeof userSpecs)[number]).ignoresEnv : false;
+        const wantEnv = hasEnv && !spec.bad && !ignoresEnv;
+        const wantNotice = spec.bad && hasEnv ? newNote : "";
         expect({
           m: out.files.has("marker.txt"),
           env: out.files.has(".env"),
