@@ -6241,9 +6241,25 @@ test("curl_mask: outside exit doors mask curl user flags and keep non-curl flags
 
   const ok = await runFx(["ask", "--json", "--no-save", "--no-color", "run"], { cwd: workspace, env, timeoutMs: TIMEOUT });
   expect(ok.code, `trace: ${tracePath}`).toBe(0);
-  const parsed = JSON.parse(ok.stdout) as { output: string; final_output?: string };
+  const parsed = JSON.parse(ok.stdout) as {
+    output: string;
+    final_output?: string;
+    tool_calls?: Array<{
+      call_id?: string;
+      arguments?: { command?: string };
+      command_result?: { command?: string };
+      result?: { text?: string };
+    }>;
+  };
   expect(parsed.output.trim()).toBe(answer);
   if (parsed.final_output !== undefined) expect(parsed.final_output.trim()).toBe(answer);
+  const call = parsed.tool_calls?.find((c) => c.call_id === "c_curl");
+  const argCmd = call?.arguments?.command ?? "";
+  const resCmd = call?.command_result?.command ?? "";
+  const resText = call?.result?.text ?? "";
+  expect(argCmd, `missing arguments.command; trace: ${tracePath}`).toContain("curl");
+  expect(resCmd, `missing command_result.command; trace: ${tracePath}`).toContain("curl");
+  expect(resText, `missing result.text; trace: ${tracePath}`).toContain("curl");
   const jsonNoAnswer = JSON.stringify({ ...parsed, output: "", final_output: "" });
   const hidden = [
     "tok_test_C1",
@@ -6257,10 +6273,15 @@ test("curl_mask: outside exit doors mask curl user flags and keep non-curl flags
   ];
   for (const s of hidden) {
     expect(ok.stderr, `stderr leaked ${s}; trace: ${tracePath}`).not.toContain(s);
+    expect(argCmd, `arguments.command leaked ${s}; trace: ${tracePath}`).not.toContain(s);
+    expect(resCmd, `command_result.command leaked ${s}; trace: ${tracePath}`).not.toContain(s);
+    expect(resText, `result.text leaked ${s}; trace: ${tracePath}`).not.toContain(s);
     expect(jsonNoAnswer, `json leaked ${s}; trace: ${tracePath}`).not.toContain(s);
   }
   for (const k of ["keep_sort", "KeepAgent", "keep_origin", "$KEEP_VAR", "$KEEP_U:$KEEP_P"]) {
-    expect(ok.stderr + jsonNoAnswer, `missing kept ${k}; trace: ${tracePath}`).toContain(k);
+    expect(argCmd, `arguments.command missing kept ${k}; trace: ${tracePath}`).toContain(k);
+    expect(resCmd, `command_result.command missing kept ${k}; trace: ${tracePath}`).toContain(k);
+    expect(resText, `result.text missing kept ${k}; trace: ${tracePath}`).toContain(k);
   }
 
   const err = await runFx(["ask", "--no-save", "--no-color", "err"], { cwd: workspace, env, timeoutMs: TIMEOUT });

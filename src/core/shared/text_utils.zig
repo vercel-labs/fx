@@ -4940,7 +4940,7 @@ fn matchesPasswordFlag(rule: RuleAt) ?SecretSpan {
 /// Where the spaces and tabs at `at` end, with the shell line continuations
 /// among them: a backslash right before a line break, which a shell takes
 /// out, so the next word is on the next line.
-fn skipShellSpace(seg: Segment, at: usize) usize {
+noinline fn skipShellSpace(seg: Segment, at: usize) usize {
     var i = at;
     while (i < seg.end) {
         const unit = seg.unitAt(i);
@@ -5001,42 +5001,36 @@ noinline fn matchesCurlUser(rule: RuleAt) ?SecretSpan {
     if (!isWordGap(prev) and !escapeSequenceEndsAt(seg.text, rule.at)) return null;
     const long = seg.matchWord(rule.at, "--user", false);
     const flag_end = long orelse seg.matchWord(rule.at, "-u", false) orelse return null;
-    const eq_unit = if (long != null and flag_end < seg.end) seg.unitAt(flag_end) else Unit{ .byte = 0, .len = 0 };
-    const value_start = if (eq_unit.byte == '=') flag_end + eq_unit.len else skipShellSpace(seg, flag_end);
-    const spaced = eq_unit.byte != '=' and value_start > flag_end;
-    if ((long != null and eq_unit.byte != '=' and !spaced) or value_start >= seg.end) return null;
-    if (spaced and seg.unitAt(value_start).byte == '-') return null;
+    const after_eq = if (long != null) seg.matchWord(flag_end, "=", false) else null;
+    const value_start = after_eq orelse skipShellSpace(seg, flag_end);
+    if ((long != null and after_eq == null and value_start == flag_end) or value_start >= seg.end) return null;
+    if (after_eq == null and value_start > flag_end and seg.unitAt(value_start).byte == '-') return null;
     const line_start = rule.line_start orelse return null;
+    const cmd_start = rule.command_start orelse line_start;
+    const open = openQuoteAt(seg, line_start, rule.at);
     var buf: [max_field_line_bytes]u8 = undefined;
-    if (!commandRunsCurl(seg.decode(rule.command_start orelse line_start, rule.at, &buf))) return null;
-    const span = valueSpan(seg, value_start, openQuoteAt(seg, line_start, rule.at), "curl_user", true) orelse return null;
+    if (!commandRunsCurl(seg.decode(if (open != null and cmd_start >= line_start) open.?.begin else cmd_start, rule.at, &buf))) return null;
+    const span = valueSpan(seg, value_start, open, "curl_user", true) orelse return null;
+    if (span.quote == '\'' or span.value_len > buf.len) return span;
     const val = seg.decode(span.prefix_end, span.prefix_end + span.value_len, &buf);
-    const sym = if (std.mem.findScalar(u8, val, ':')) |c|
-        isPureShellVariableReference(val[0..c]) and isPureShellVariableReference(val[c + 1 ..])
-    else
-        isPureShellVariableReference(val);
-    return if (span.quote != '\'' and span.value_len <= buf.len and sym) null else span;
+    const c = std.mem.findScalar(u8, val, ':') orelse val.len;
+    return if (isPureShellVariableReference(val[0..c]) and (c == val.len or isPureShellVariableReference(val[c + 1 ..]))) null else span;
 }
 
 fn commandRunsCurl(line: []const u8) bool {
     var quote: u8 = 0;
-    var seg: usize = 0;
+    var found = false;
     var i: usize = 0;
     while (i < line.len) : (i += 1) {
         switch (line[i]) {
-            '\\' => i += @intFromBool(quote != '\''),
-            '\'', '"' => quote = if (quote == 0) line[i] else if (quote == line[i]) 0 else quote,
-            ';', '|', '&', '(', '`' => if (quote == 0) {
-                seg = i + 1;
-            },
+            '\\' => i += @intFromBool(quote != '\'' and i + 1 < line.len and line[i + 1] != 'c'),
+            '\'', '"' => |c| quote = if (quote == c) 0 else if (quote == 0 and (c == '"' or i == 0 or !std.ascii.isAlphanumeric(line[i - 1]))) c else quote,
+            ';', '|', '&', '(', '`' => found = found and quote != 0,
+            'c' => found = found or (i + 4 < line.len and std.mem.startsWith(u8, line[i..], "curl") and (i == 0 or isWordGap(line[i - 1]) or line[i - 1] == '/' or line[i - 1] == '\\' or escapeSequenceEndsAt(line, i)) and (isWordGap(line[i + 4]) or line[i + 4] == '\\' or line[i + 4] == esc)),
             else => {},
         }
     }
-    for (seg..line.len) |at| {
-        if (at > seg and !(isWordGap(line[at - 1]) or line[at - 1] == '/')) continue;
-        if (std.mem.startsWith(u8, line[at..], "curl") and at + 4 < line.len and isWordGap(line[at + 4])) return true;
-    }
-    return false;
+    return found;
 }
 
 /// The value after the `password` token of a netrc entry: on a line that
@@ -5120,7 +5114,7 @@ fn endsString(open: OpenQuote, quote: QuoteAt) bool {
 /// it, as `'` does in `sh -c "echo 'password x'"` and `\"` does in a source
 /// file's `"{\"password\":\"x\"}"`. So in `Enter the "old" password` no
 /// string is open at `password`.
-fn openQuoteAt(seg: Segment, line_start: usize, to: usize) ?OpenQuote {
+noinline fn openQuoteAt(seg: Segment, line_start: usize, to: usize) ?OpenQuote {
     var stack: [max_quote_depth]OpenQuote = undefined;
     var depth: usize = 0;
     var prev: ?u8 = null;
@@ -5357,7 +5351,7 @@ fn decodedValue(seg: Segment, span: SecretSpan, buf: []u8) DecodedValue {
 /// value with no closing quote, as when a cut ends the text inside it, runs
 /// to the end of its line or segment. Each run of backslashes is read once,
 /// so a long run costs time in proportion to its length.
-fn valueSpan(seg: Segment, start: usize, open: ?OpenQuote, kind: []const u8, shell_word: bool) ?SecretSpan {
+noinline fn valueSpan(seg: Segment, start: usize, open: ?OpenQuote, kind: []const u8, shell_word: bool) ?SecretSpan {
     if (start >= seg.end) return null;
     if (quoteAt(seg, start)) |quote| {
         if (open) |string| {
@@ -10471,6 +10465,20 @@ test "maskSecrets redacts curl user flags and keeps non-curl flags and pure shel
         .{ "curl -s \\\n  -u alice:tok_test_15 https://example.com", "curl -s \\\n  -u [redacted] https://example.com" },
         .{ "curl -s \\\r\n  -u alice:tok_test_15b https://example.com", "curl -s \\\r\n  -u [redacted] https://example.com" },
         .{ "{\"command\":\"curl -u \\\"alice:tok_test_16\\\" https://example.com\"}", "{\"command\":\"curl -u \\\"[redacted]\\\" https://example.com\"}" },
+        .{ "echo 'curl -s -u frank:tok_test_E4 https://example.com | sort -u KEEP_E4'", "echo 'curl -s -u [redacted] https://example.com | sort -u KEEP_E4'" },
+        .{ "{\"command\":\"echo 'curl -s -u frank:tok_test_J1 https://example.com | sort -u KEEP_J1'\"}", "{\"command\":\"echo 'curl -s -u [redacted] https://example.com | sort -u KEEP_J1'\"}" },
+        .{ "curl 'https://a?x=1&y=2' -u alice:tok_test_Q", "curl 'https://a?x=1&y=2' -u [redacted]" },
+        .{ "curl --data a\\&b -u alice:tok_test_AMP", "curl --data a\\&b -u [redacted]" },
+        .{ "\\\"curl\\\" -u alice:tok_test_B1", "\\\"curl\\\" -u [redacted]" },
+        .{ "\\\"curl\\\" -u alice:tok_test_B4 && git push -u KEEP_B4", "\\\"curl\\\" -u [redacted] && git push -u KEEP_B4" },
+        .{ "\\curl -u alice:tok_test_B2", "\\curl -u [redacted]" },
+        .{ "curl\\\n -u alice:tok_test_B3", "curl\\\n -u [redacted]" },
+        .{ "\x1b[32mcurl\x1b[0m -u alice:tok_test_A1", "\x1b[32mcurl\x1b[0m -u [redacted]" },
+        .{ "curl\x1b[0m -u alice:tok_test_A2", "curl\x1b[0m -u [redacted]" },
+        .{ "curl -u \"$USER:tok_test_M\"", "curl -u \"[redacted]\"" },
+        .{ "curl -u \"user:$PASS\"", "curl -u \"[redacted]\"" },
+        .{ "FOO=1 /usr/bin/curl -u alice:tok_test_F", "FOO=1 /usr/bin/curl -u [redacted]" },
+        .{ "$(curl -u alice:tok_test_S https://a)", "$(curl -u [redacted] https://a)" },
     };
     for (masked_cases) |c| {
         errdefer std.debug.print("in={s}\n", .{c[0]});
@@ -10495,6 +10503,14 @@ test "maskSecrets redacts curl user flags and keeps non-curl flags and pure shel
         "curl -u \"$VAR\" https://example.com",
         "curl -u $USER:$PASS https://example.com",
         "curl -u \"$USER:$PASS\" https://example.com",
+        "curl -u \"$USER:$PASS\"",
+        "curl -u \"\"",
+        "curl --user",
+        "don't run curl; git push -u KEEP_APOS",
+        "echo \"can't curl; sort -u KEEP_APOS2\"",
+        "sh -c \"curl https://example.com && git push -u KEEP_SH_1\"",
+        "bash -lc 'curl https://example.com | sort -u KEEP_SH_2'",
+        "echo \"curl; sort -u KEEP_E3\"",
     };
     for (kept_cases) |c| {
         errdefer std.debug.print("kept={s}\n", .{c});
