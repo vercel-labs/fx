@@ -639,7 +639,7 @@ pub const CapabilityResolver = struct {
         if (self.pending_load != null) return;
         if (!self.loadDue(provider, .init(input.access), model_catalog.clockMs())) return;
         self.pending_load = self.startPendingLoadLocked(alloc, provider, input) catch |err| {
-            debug_trace.logf("gateway", "model catalog load not started early err={s}", .{@errorName(err)});
+            debug_trace.logf("gateway", "model catalog load not started early err={t}", .{err});
             return;
         };
     }
@@ -821,7 +821,7 @@ pub const CapabilityResolver = struct {
             const started = self.startPendingLoadLocked(alloc, provider, input) catch |err| {
                 self.load_mutex.unlock(io);
                 locked = false;
-                debug_trace.logf("gateway", "model catalog {s} runs inline err={s}", .{ kind, @errorName(err) });
+                debug_trace.logf("gateway", "model catalog {s} runs inline err={t}", .{ kind, err });
                 return self.refreshIfDue(alloc, provider, input);
             };
             self.pending_load = started;
@@ -1269,7 +1269,7 @@ fn writeCatalogCopy(alloc: Allocator, home: []const u8, copy: *const EncodedCopy
     if (copy_gen.value > generation or copy_gen.last_written >= generation) return;
     if (cancel_requested) |flag| if (flag.load(.seq_cst)) return;
     model_catalog_cache.writeBytes(alloc, home, &copy.name, copy.bytes) catch |err| {
-        debug_trace.logf("gateway", "model catalog copy not saved err={s}", .{@errorName(err)});
+        debug_trace.logf("gateway", "model catalog copy not saved err={t}", .{err});
         return;
     };
     copy_gen.last_written = generation;

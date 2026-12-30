@@ -8411,6 +8411,8 @@ tmuxTest(
     await session.sendLiteral("keep my draft");
     await session.waitForText("keep my draft", TIMEOUT);
     releaseRefusal();
+    await session.waitForPane((pane) => pane.includes("refuser asks"), TIMEOUT);
+    await session.sendKeys("C-x");
     const card = await session.waitForPane(
       (pane) => cardShown(pane, "refuser") && pane.includes("Change model"),
       TIMEOUT,
@@ -8429,8 +8431,9 @@ tmuxTest(
     await waitForTrace(tracePath, "model picker closed and its query cleared reason=auth_picker_opened picker=agent_choice query_bytes=9");
 
     // The person left the picker without a choice, so the subagent's card
-    // comes back, over the sign-in as a refused request card always shows,
-    // with the draft given back behind it.
+    // waits behind the restored draft until Ctrl+X pulls it up.
+    await session.waitForPane((pane) => !pane.includes("┃ /model") && (pane.includes("refuser asks") || pane.includes("Change model")), TIMEOUT);
+    if (!(await session.capturePane()).includes("Change model")) await session.sendKeys("C-x");
     const back = await session.waitForPane((pane) => pane.includes("Change model") && !pane.includes("┃ /model"), TIMEOUT);
     await session.sendKeys(cardOption(back, "Stop refuser"));
 
@@ -8559,6 +8562,8 @@ tmuxTest(
     await session.sendLiteral("keep my draft");
     await session.waitForText("keep my draft", TIMEOUT);
     releaseRefusal();
+    await session.waitForPane((pane) => pane.includes("refuser asks"), TIMEOUT);
+    await session.sendKeys("C-x");
     const card = await session.waitForPane(
       (pane) => cardShown(pane, "refuser") && pane.includes("Change model"),
       TIMEOUT,
@@ -8666,6 +8671,8 @@ async function startRefusedCards(
   await session.sendLiteral("keep my draft");
   await session.waitForText("keep my draft", TIMEOUT);
   releases[0]!();
+  await session.waitForPane((pane) => pane.includes(`${children[0]!} asks`), TIMEOUT);
+  await session.sendKeys("C-x");
   const card = await session.waitForPane(
     (pane) => cardShown(pane, children[0]!) && pane.includes("Change model"),
     TIMEOUT,
@@ -8754,7 +8761,9 @@ tmuxTest(
     await session!.sendKeys("Escape");
     await session!.sendKeys("Escape");
     await session!.waitForText("The model change was cancelled", TIMEOUT);
-    // The refused request still waits, so its card comes back.
+    // The refused request still waits behind "keep my draftx" until Ctrl+X opens it.
+    await session!.waitForPane((pane) => pane.includes("refuser asks"), TIMEOUT);
+    await session!.sendKeys("C-x");
     await session!.waitForPane((pane) => cardShown(pane, "refuser"), TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("refuser was cancelled");
@@ -8790,7 +8799,9 @@ tmuxTest(
     await session!.sendKeys("Escape");
     await session!.sendKeys("Escape");
     await session!.waitForText("The model change was cancelled", TIMEOUT);
-    // Alpha still waits, and its card is the oldest, so it comes back first.
+    // Alpha and beta wait behind "keep my draftx"; Ctrl+X opens the oldest (alpha) first.
+    await session!.waitForPane((pane) => pane.includes("2 agents require attention") || pane.includes("alpha asks"), TIMEOUT);
+    await session!.sendKeys("C-x");
     await session!.waitForPane((pane) => cardShown(pane, "alpha"), TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("beta was cancelled");
@@ -19320,6 +19331,179 @@ test.skipIf(process.platform !== "darwin" || !tmuxAvailable())(
     }
     expect(trace).toContain("startup credential settled");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
+  "fx_login TUI stops new prompt and mid-turn step after cross-process fx logout",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-cross-logout-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    const doneFile = join(home, "logged-out");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const logoutShellCmd = [
+      "env",
+      `HOME=${shellQuote(home)}`,
+      "FX_DISABLE_KEYCHAIN=1",
+      "FX_AUTO_UPGRADE=0",
+      "FX_SOUND=0",
+      "FX_OAUTH_CLIENT_ID=test-client",
+      `FX_TEST_OAUTH_ISSUER_URL=${shellQuote(issuer.issuerUrl)}`,
+      shellQuote(FX_BIN),
+      "logout",
+      "&&",
+      "touch",
+      shellQuote(doneFile),
+    ].join(" ");
+    let calls = 0;
+    gateway = startDynamicFakeGateway((body) => {
+      calls += 1;
+      if (body.includes("MID_TURN_LOGOUT") && calls === 1) {
+        return fakeGatewayToolCall("c_tui_lo", "shell", { request: { action: "run", command: logoutShellCmd, yield_time_ms: 30_000 } });
+      }
+      return fakeGatewayFinalText("TUI_OK");
+    });
+    const runLogout = async () => {
+      const out = await runFx(["logout"], {
+        env: {
+          HOME: home!,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_OAUTH_CLIENT_ID: "test-client",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+        },
+        timeoutMs: 10_000,
+      });
+      expect(out.code, `logout stderr=${out.stderr}`).toBe(0);
+    };
+    try {
+      // Case 1: brand-new prompt after startup (with prewarm already settled) + cross-process logout.
+      writeFxLogin(home, issuer.issuerUrl, "tok-tui-1", { fxAccount: "acct_a" });
+      session = await startFx(home, stderrPath, gateway, issuer.issuerUrl, tracePath, {
+        AI_GATEWAY_API_KEY: undefined,
+        FX_TRACE_SCOPES: "auth,gateway,prompt",
+        FX_SOUND: "0",
+      });
+      await session.waitForComposer(TIMEOUT);
+      await runLogout();
+      await session.sendText("FIRST_AFTER_LOGOUT");
+      await session.waitForPane(
+        (pane) => pane.includes("Sign-in") || pane.includes("sign in") || pane.includes("Request failed") || pane.includes("unavailable") || pane.includes("/login") || pane.includes("TUI_OK"),
+        TIMEOUT,
+      );
+      expect(gateway.requests.map((r) => r.headers.get("authorization")), `trace=${tracePath}`).toEqual([]);
+      await session.kill();
+      session = undefined;
+
+      // Case 2: prompt 1 succeeds, cross-process logout within 30s stops prompt 2.
+      writeFxLogin(home, issuer.issuerUrl, "tok-tui-p1", { fxAccount: "acct_a" });
+      const p2Trace = join(home, "p2-trace.log");
+      session = await startFx(home, stderrPath, gateway, issuer.issuerUrl, p2Trace, {
+        AI_GATEWAY_API_KEY: undefined,
+        FX_TRACE_SCOPES: "auth,gateway,prompt",
+        FX_SOUND: "0",
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("PROMPT_ONE_OK");
+      await session.waitForReplyAndTurnEnd("TUI_OK", TIMEOUT);
+      expect(gateway.requests.map((r) => r.headers.get("authorization")), `trace=${p2Trace}`).toEqual(["Bearer tok-tui-p1"]);
+      await runLogout();
+      await session.sendText("PROMPT_TWO_AFTER_LOGOUT");
+      await session.waitForPane(
+        (pane) => pane.includes("Sign-in") || pane.includes("sign in") || pane.includes("Request failed") || pane.includes("unavailable") || pane.includes("/login") || gateway!.requests.length > 1,
+        TIMEOUT,
+      );
+      expect(gateway.requests.map((r) => r.headers.get("authorization")), `trace=${p2Trace}`).toEqual(["Bearer tok-tui-p1"]);
+      await session.kill();
+      session = undefined;
+
+      // Case 3: mid-turn tool call runs fx logout in a second process.
+      writeFxLogin(home, issuer.issuerUrl, "tok-tui-2", { fxAccount: "acct_a" });
+      calls = 0;
+      const midTrace = join(home, "mid-trace.log");
+      session = await startFx(home, stderrPath, gateway, issuer.issuerUrl, midTrace, {
+        AI_GATEWAY_API_KEY: undefined,
+        FX_TRACE_SCOPES: "auth,gateway,prompt",
+        FX_SOUND: "0",
+      }, home, undefined, ["--yolo"]);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("MID_TURN_LOGOUT");
+      await session.waitForPane(() => existsSync(doneFile), TIMEOUT);
+      await session.waitForPane((pane) => pane.includes("Request failed") || pane.includes("unavailable") || pane.includes("TUI_OK"), TIMEOUT);
+      expect(calls, `trace=${midTrace}`).toBe(1);
+      expect(gateway.requests.map((r) => r.headers.get("authorization")), `trace=${midTrace}`).toEqual(["Bearer tok-tui-p1", "Bearer tok-tui-2"]);
+    } finally {
+      issuer.stop();
+    }
+  },
+  60_000,
+);
+
+tmuxTest(
+  "fx_login TUI subagent stops after cross-process fx logout",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-sub-logout-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    const doneFile = join(home, "sub-logged-out");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const logoutShellCmd = [
+      "env",
+      `HOME=${shellQuote(home)}`,
+      "FX_DISABLE_KEYCHAIN=1",
+      "FX_AUTO_UPGRADE=0",
+      "FX_SOUND=0",
+      "FX_OAUTH_CLIENT_ID=test-client",
+      `FX_TEST_OAUTH_ISSUER_URL=${shellQuote(issuer.issuerUrl)}`,
+      shellQuote(FX_BIN),
+      "logout",
+      "&&",
+      "touch",
+      shellQuote(doneFile),
+    ].join(" ");
+    let mainCalls = 0;
+    let childCalls = 0;
+    gateway = startDynamicFakeGateway((body) => {
+      const isChild = !body.includes("SPAWN_TUI_CHILD");
+      if (isChild) {
+        childCalls += 1;
+        if (childCalls === 1) {
+          return fakeGatewayToolCall("c_sub_lo", "shell", { request: { action: "run", command: logoutShellCmd, yield_time_ms: 30_000 } });
+        }
+        return fakeGatewayFinalText("SUB_MUST_NOT_SEND");
+      }
+      mainCalls += 1;
+      if (mainCalls === 1) {
+        return fakeGatewayToolCall("c_spawn", "subagent", {
+          request: { action: "message", agent: "helper", message: "TUI_CHILD_LOGOUT" },
+        });
+      }
+      if (mainCalls === 2) {
+        return fakeGatewayToolCall("c_wait", "subagent", { request: { action: "wait" } });
+      }
+      return fakeGatewayFinalText("MAIN_MUST_NOT_SEND");
+    });
+    try {
+      writeFxLogin(home, issuer.issuerUrl, "tok-tui-sub", { fxAccount: "acct_a" });
+      session = await startFx(home, stderrPath, gateway, issuer.issuerUrl, tracePath, {
+        AI_GATEWAY_API_KEY: undefined,
+        FX_TRACE_SCOPES: "auth,gateway,prompt",
+        FX_SOUND: "0",
+      }, home, undefined, ["--yolo"]);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("SPAWN_TUI_CHILD");
+      await session.waitForPane(() => existsSync(doneFile), TIMEOUT);
+      await session.waitForPane((pane) => pane.includes("Request failed") || pane.includes("unavailable") || pane.includes("MAIN_MUST_NOT_SEND") || (turnSettled(pane) && mainCalls >= 2), TIMEOUT);
+      expect(childCalls, `trace=${tracePath} mainCalls=${mainCalls}`).toBe(1);
+      expect(mainCalls, `trace=${tracePath}`).toBeLessThanOrEqual(2);
+    } finally {
+      issuer.stop();
+    }
   },
   60_000,
 );

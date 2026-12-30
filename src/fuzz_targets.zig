@@ -12,7 +12,6 @@ test {
     _ = @import("acp/mcp_servers.zig");
     _ = @import("acp/server.zig");
     _ = @import("builtins/context.zig");
-    _ = @import("builtins/gateway/typesafe_permission_reviewer.zig");
     _ = @import("builtins/skills.zig");
     _ = @import("acp/prompt.zig");
     _ = @import("core/agent/assistant_presentation.zig");
@@ -58,6 +57,7 @@ test {
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/fast_talker.zig");
     _ = @import("core/config/settings_store.zig");
+    _ = @import("core/execution/command_environment.zig");
     _ = @import("core/execution/process_tree.zig");
     _ = @import("core/shortcuts/shortcut_map.zig");
     _ = @import("core/app/app_agents_runtime.zig");
@@ -149,12 +149,13 @@ test {
     _ = @import("core/subagent/child_state.zig");
     _ = @import("core/subagent/live_metrics.zig");
     _ = @import("core/subagent/reports.zig");
+    _ = @import("core/subagent/tool_host.zig");
     _ = @import("core/terminal/engine.zig");
+    _ = @import("core/terminal/managed_observer.zig");
     _ = @import("core/terminal/native_session.zig");
     _ = @import("core/terminal/shell_snapshot.zig");
     _ = @import("core/tooling/command_output_content.zig");
     _ = @import("core/tooling/command_policy.zig");
-    _ = @import("core/tooling/edit_range.zig");
     _ = @import("core/tooling/file_mutation.zig");
     _ = @import("core/tooling/tool_result_limits.zig");
     _ = @import("core/workspace/capture_retention.zig");
@@ -221,4 +222,7 @@ test {
     _ = @import("core/mcp_host/saved_tool_names.zig");
     _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
     _ = @import("core/terminal/shell_resolver.zig");
+    _ = @import("core/execution/managed_execution.zig");
+    _ = @import("core/agent/question_prompt.zig");
+    _ = @import("core/input/gesture_state.zig");
 }

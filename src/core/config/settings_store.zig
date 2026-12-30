@@ -604,8 +604,8 @@ pub const Store = struct {
         return self.applyMutationImpl(alloc, mutation, operation, mutation_mode) catch |err| {
             debug_trace.logf(
                 "config",
-                "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=failed error={s}",
-                .{ operation, @tagName(mutation.scope()), mutation_mode, @errorName(err) },
+                "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=failed error={t}",
+                .{ operation, @tagName(mutation.scope()), mutation_mode, err },
             );
             return err;
         };
@@ -652,7 +652,7 @@ pub const Store = struct {
 
             const original_fingerprint = fingerprintOptional(existing);
             var arena_state = std.heap.ArenaAllocator.init(alloc);
-            defer mem_utils.deinit_arena(arena_state);
+            defer mem_utils.deinit_arena_ref(&arena_state);
             const arena = arena_state.allocator();
 
             var root = if (existing) |bytes|
@@ -911,13 +911,13 @@ pub const Store = struct {
 
     fn createBackupBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {
         self.createSequencedCopy(alloc, "backup", bytes, backup_keep_count) catch |err| {
-            debug_trace.logf("config", "settings backup skipped err={s}", .{@errorName(err)});
+            debug_trace.logf("config", "settings backup skipped err={t}", .{err});
         };
     }
 
     fn copyCorruptBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {
         self.createSequencedCopy(alloc, "corrupt", bytes, corrupt_keep_count) catch |err| {
-            debug_trace.logf("config", "settings corrupt copy skipped err={s}", .{@errorName(err)});
+            debug_trace.logf("config", "settings corrupt copy skipped err={t}", .{err});
         };
     }
 
@@ -1036,17 +1036,18 @@ fn validateMutation(mutation: SettingsMutation) !void {
         .project_mcp => |project_mcp| {
             try validateWorkspaceRoot(project_mcp.workspace_root);
             switch (project_mcp.action) {
-                .approve, .reject => |name| {
-                    if (name.len == 0 or name.len > 1024 or
-                        !std.unicode.utf8ValidateSlice(name) or
-                        std.mem.findScalar(u8, name, 0) != null)
-                    {
-                        return error.InvalidDurableField;
-                    }
-                },
-                .approve_all, .revoke_all, .reset => {},
+                .approve, .reject => |entry| try validateProjectMcpEntry(entry),
+                .approve_all, .pin => |entries| for (entries) |entry| try validateProjectMcpEntry(entry),
+                .revoke_all, .reset => {},
             }
         },
+    }
+}
+
+noinline fn validateProjectMcpEntry(entry: []const u8) !void {
+    const name = project_config.splitEntry(entry).name;
+    if (name.len == 0 or name.len > 1024 or !std.unicode.utf8ValidateSlice(entry) or std.mem.findScalar(u8, entry, 0) != null) {
+        return error.InvalidDurableField;
     }
 }
 
@@ -1586,7 +1587,7 @@ pub fn clearCredentialSourceInHome(alloc: Allocator, home: []const u8, expected:
             .absent, .oversized => return false,
         };
         var parsed = std.json.parseFromSlice(std.json.Value, alloc, bytes, .{}) catch |err| return if (err == error.OutOfMemory) err else false;
-        defer parsed.deinit();
+        defer mem_utils.deinitParsed(parsed);
         if (parsed.value != .object or !clearMatchingCredentialSource(&parsed.value.object, workspace_root, @tagName(expected))) return false;
     }
     var store = try Store.initFromHome(alloc, home, .writable);
@@ -2630,8 +2631,8 @@ fn validateCandidate(
         // An action that only takes choices away can leave the workspace entry empty, and an empty entry is removed
         // (removeWorkspaceIfEmpty), so its absence is the valid result.
         .project_mcp => |project_mcp| switch (project_mcp.action) {
-            .reset, .revoke_all => true,
-            .approve, .reject, .approve_all => false,
+            .reset, .revoke_all, .approve_all, .pin => true,
+            .approve, .reject => false,
         },
         else => false,
     };
@@ -2908,7 +2909,7 @@ fn pruneSequencedCopies(
         const stat = dir.statFile(io_mod.getIo(), name, .{ .follow_symlinks = false }) catch continue;
         if (stat.kind != .file or stat.nlink != 1) continue;
         dir.deleteFile(io_mod.getIo(), name) catch |err| {
-            debug_trace.logf("config", "settings backup prune skipped err={s}", .{@errorName(err)});
+            debug_trace.logf("config", "settings backup prune skipped err={t}", .{err});
             continue;
         };
         deleted = true;

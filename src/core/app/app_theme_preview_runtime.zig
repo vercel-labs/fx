@@ -119,7 +119,7 @@ pub fn Runtime(comptime App: type) type {
             const wanted = if (list) |open| open.highlighted() else null;
             show(app, wanted) catch |err| {
                 // The screen keeps the theme in use; the list still works.
-                debug_trace.logf("theme", "theme_preview_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_preview_failed err={t}", .{err});
                 stopShowing(app);
             };
         }
@@ -200,7 +200,7 @@ pub fn Runtime(comptime App: type) type {
             if (shown.from_key != themeKey(now)) return;
             const redraw = if (shown.scrolled_into_history) redrawWithScrollback(app) else redrawScreen(app);
             redraw catch |err| {
-                debug_trace.logf("theme", "theme_preview_redraw_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_preview_redraw_failed err={t}", .{err});
             };
         }
 

@@ -23,6 +23,7 @@ const host_capability = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const diff = @import("../output/diff.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
+const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
@@ -79,6 +80,7 @@ const subagent_authority = @import("../subagent/authority.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const builtin_tools = @import("../../builtins/tools.zig");
 const types = @import("../shared/types.zig");
+const monitor = @import("../monitor/monitor.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
 const history_range = @import("../shared/history_range.zig");
@@ -121,6 +123,11 @@ pub const FolderRelaunch = session_persistence.FolderRelaunch;
 pub fn initPersistence(storage: *Persistence) void {
     Persistence.initInto(storage);
     if (comptime host_target.is_wasm) storage.js_host_store = host_js_store;
+    traceAuthority("instance_init_persistence");
+}
+
+pub noinline fn traceAuthority(step: []const u8) void {
+    debug_trace.eventf("authority", "transition", .{}, "v=1 contract=authority_visibility step={s}", .{step});
 }
 
 /// The wasm host's snapshot store, for the terminal app's sessions.
@@ -893,11 +900,7 @@ pub fn Runtime(comptime App: type) type {
                     .ultrafast_mode = configured_ultrafast_mode,
                 },
             );
-            try replacePreferences(
-                app.alloc,
-                &agent.session_persistence.session_preferences,
-                agent.session_persistence.workspace_preferences.?,
-            );
+            try replaceSessionPreferences(app, agent, agent.session_persistence.workspace_preferences.?);
             agent.session_persistence.fast_mode_model_bound = fast_mode_model_bound;
             if (agent.session_persistence.process_model_override) |model| {
                 app.alloc.free(model);
@@ -1088,17 +1091,12 @@ pub fn Runtime(comptime App: type) type {
         /// Saves the launch's provider and model into `agent`'s open session,
         /// once its catalog let the session keep them (`settleLaunchPair`).
         fn saveLaunchPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) void {
-            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
+            if (agent.session_persistence.session_preferences == null) return;
             // A later instance runs its preferences' model, which the launch's
             // `--model`, `--provider`, or `FX_MODEL` set already
             // (`applyProcessModelOverride`), so only its saved session takes
             // the pair.
-            if (!isLaterInstance(app, agent)) {
-                const model = app.alloc.dupe(u8, pair.model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
-                app.alloc.free(preferences.model);
-                preferences.provider = pair.provider;
-                preferences.model = model;
-            }
+            if (!isLaterInstance(app, agent)) provider_runtime.replacePreferencesModel(app, &agent.session_persistence.session_preferences, pair.provider, pair.model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
             commitJsHostSnapshot(app, agent, "preferences", .keep);
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
@@ -1114,17 +1112,15 @@ pub fn Runtime(comptime App: type) type {
         /// model the session ran, as `fx acp` saves it (`session_pair.savedModel`).
         pub fn saveStartModel(app: *App, agent: *AppAgent, model: []const u8) void {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
-            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            const owned = app.alloc.dupe(u8, model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
-            app.alloc.free(preferences.model);
-            preferences.model = owned;
+            provider_runtime.replacePreferencesModel(app, &agent.session_persistence.session_preferences, null, model) catch |err| return warnPreferenceSaveFailed(app, agent, err);
+            const saved_prefs = agent.session_persistence.session_preferences orelse return;
             commitJsHostSnapshot(app, agent, "preferences", .keep);
             agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = agent.session_persistence.v2 orelse return;
             var saved = v2.currentPreferences(app.alloc) catch |err| return warnPreferenceSaveFailed(app, agent, err);
             defer saved.deinit(app.alloc);
-            v2.setPreferences(saved.withRunChoices(.{ .pair = .{ .provider = preferences.provider, .model = model } })) catch |err| warnPreferenceSaveFailed(app, agent, err);
+            v2.setPreferences(saved.withRunChoices(.{ .pair = .{ .provider = saved_prefs.provider, .model = saved_prefs.model } })) catch |err| warnPreferenceSaveFailed(app, agent, err);
         }
 
         /// Saves `preferences` into `agent`'s open session.
@@ -1145,11 +1141,7 @@ pub fn Runtime(comptime App: type) type {
 
         pub fn applyProcessModelOverride(app: *App, agent: *AppAgent) !void {
             const model = agent.session_persistence.process_model_override orelse return;
-            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            const owned = try app.alloc.dupe(u8, model);
-            app.alloc.free(preferences.model);
-            preferences.model = owned;
-            if (agent.session_persistence.process_provider_override) |provider| preferences.provider = provider;
+            try provider_runtime.replacePreferencesModel(app, &agent.session_persistence.session_preferences, agent.session_persistence.process_provider_override, model);
         }
 
         /// The v2 store's notice that converting a v1 session is slow, as a
@@ -1159,12 +1151,12 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasDecl(App, "writeDomainNotice")) return;
             const app: *App = @ptrCast(@alignCast(context.?));
             const safe = text_utils.dupeTerminalSafeText(app.alloc, text) catch |err| {
-                debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(err)});
+                debug_trace.logf("convert", "action=NoticeDropped err={t}", .{err});
                 return;
             };
             defer app.alloc.free(safe);
             app.writeDomainNotice(.{ .topic = "session", .tone = .information, .body = safe }, true) catch |err|
-                debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(err)});
+                debug_trace.logf("convert", "action=NoticeDropped err={t}", .{err});
         }
 
         /// The reason a v1 session the startup resume refused with `err`
@@ -1188,7 +1180,7 @@ pub fn Runtime(comptime App: type) type {
             // It names a file of the v1 folder, which is outside text (RULES S8).
             const body = std.mem.print(&buffer, "This session can't be converted (InvalidSessionFormat): {f}", .{text_utils.terminalSafeText(problem)}) catch "This session can't be converted (InvalidSessionFormat).";
             app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
-                debug_trace.logf("convert", "action=NoticeDropped err={s}", .{@errorName(write_err)});
+                debug_trace.logf("convert", "action=NoticeDropped err={t}", .{write_err});
         }
 
         /// Says once at start, in a notice, that this chat will not be saved
@@ -1220,7 +1212,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !runtime_profile.allows(App, .durable_sessions)) return;
             const opened = session_adapter.Store.openFromEnv(app.alloc) catch |err| {
                 if (required) return err;
-                debug_trace.logf("session", "event=sessions_v2_unavailable err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "event=sessions_v2_unavailable err={t}", .{err});
                 agent.session_persistence.open_failure = err;
                 return;
             };
@@ -1242,7 +1234,7 @@ pub fn Runtime(comptime App: type) type {
                 if (v2.childCapability()) |capability| {
                     agent.session.configureWebFetchArtifactBlobs(app.alloc, capability, v2.id());
                 } else |err| {
-                    debug_trace.logf("session", "event=sessions_v2_web_fetch_store_unavailable session={s} err={s}", .{ v2.id(), @errorName(err) });
+                    debug_trace.logf("session", "event=sessions_v2_web_fetch_store_unavailable session={s} err={t}", .{ v2.id(), err });
                     agent.session.clearWebFetchArtifacts();
                 }
             }
@@ -1292,7 +1284,7 @@ pub fn Runtime(comptime App: type) type {
                 return null;
             };
             return v2.recordInputAcceptedWithImages(text, images) catch |err| {
-                debug_trace.logf("session", "event=input_accepted_write_failed kind=user bytes={d} err={s}", .{ text.len, @errorName(err) });
+                debug_trace.logf("session", "event=input_accepted_write_failed kind=user bytes={d} err={t}", .{ text.len, err });
                 return null;
             };
         }
@@ -1303,7 +1295,7 @@ pub fn Runtime(comptime App: type) type {
             defer persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = persistence.v2 orelse return;
             v2.recordInputWithdrawn(input_id) catch |err| {
-                debug_trace.logf("session", "event=input_withdrawn_write_failed id={d} err={s}", .{ input_id, @errorName(err) });
+                debug_trace.logf("session", "event=input_withdrawn_write_failed id={d} err={t}", .{ input_id, err });
             };
         }
 
@@ -1387,7 +1379,7 @@ pub fn Runtime(comptime App: type) type {
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             const v2 = agent.session_persistence.v2 orelse return null;
             return v2.currentPreferences(app.alloc) catch |err| {
-                debug_trace.logf("session", "saved preferences unavailable session={s} err={s}; the new session starts from the workspace's", .{ v2.id(), @errorName(err) });
+                debug_trace.logf("session", "saved preferences unavailable session={s} err={t}; the new session starts from the workspace's", .{ v2.id(), err });
                 return null;
             };
         }
@@ -1401,7 +1393,7 @@ pub fn Runtime(comptime App: type) type {
             if (!transcriptInContext(app, agent)) return;
             const saved = if (comptime @hasField(@TypeOf(agent.session_persistence), "v2")) agent.session_persistence.v2 != null else false;
             app.shell.setTranscriptWindowSaved(app.alloc, saved) catch |err| {
-                debug_trace.logf("transcript_window", "save mode not set saved={} err={s}", .{ saved, @errorName(err) });
+                debug_trace.logf("transcript_window", "save mode not set saved={} err={t}", .{ saved, err });
             };
         }
 
@@ -1448,14 +1440,10 @@ pub fn Runtime(comptime App: type) type {
             // A session that carries the preferences of the one before has
             // the launch's flags in them already, with any change made since.
             if (carried == null) try takeLaunchChoices(app.alloc, &preferences, agent.session_persistence.launch_choices);
-            try replacePreferences(
-                app.alloc,
-                &agent.session_persistence.session_preferences,
-                preferences,
-            );
+            try replaceSessionPreferences(app, agent, preferences);
             var permission_state = try agent.session.snapshotPermissionState(app.alloc);
             defer permission_state.deinit(app.alloc);
-            agent.session_persistence.v2 = session_adapter.Session.create(app.alloc, v2_store, app.workspace_root, .app, .{
+            const v2 = session_adapter.Session.create(app.alloc, v2_store, app.workspace_root, .app, .{
                 .preferences = preferences,
                 .language = agent.session.languageSnapshot(),
                 .permission_state = permission_state,
@@ -1463,6 +1451,7 @@ pub fn Runtime(comptime App: type) type {
                 try warnNonDurable(app, "session creation failed", err);
                 return;
             };
+            publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, v2, "session_publish");
             agent.session_persistence.history_ran_here = true;
         }
 
@@ -1471,7 +1460,7 @@ pub fn Runtime(comptime App: type) type {
         fn jsHostSavedPreferences(app: *App, agent: *AppAgent) ?session_codec.DurableSessionPreferences {
             const owner = if (agent.session_persistence.js_host_session) |*value| value else return null;
             return owner.state.preferences.dupe(app.alloc) catch |err| {
-                debug_trace.logf("session", "saved preferences unavailable session={s} err={s}; the new session starts from the workspace's", .{ owner.state.id, @errorName(err) });
+                debug_trace.logf("session", "saved preferences unavailable session={s} err={t}; the new session starts from the workspace's", .{ owner.state.id, err });
                 return null;
             };
         }
@@ -1483,11 +1472,7 @@ pub fn Runtime(comptime App: type) type {
                 return error.SessionPreferencesUnavailable;
             // Borrows the launch's model; both copies below own theirs.
             const preferences = if (carried == null) seed.withRunChoices(agent.session_persistence.launch_choices) else seed;
-            try replacePreferences(
-                app.alloc,
-                &agent.session_persistence.session_preferences,
-                preferences,
-            );
+            try replaceSessionPreferences(app, agent, preferences);
             var state = try freshState(app, agent, preferences);
             errdefer state.deinit(app.alloc);
             if (agent.session_persistence.js_host_session) |*owner| owner.deinit(app.alloc);
@@ -1599,7 +1584,7 @@ pub fn Runtime(comptime App: type) type {
                 => {
                     agent.session_persistence.pending_live_session_policy = policy;
                     app.shell.render_requests.request(.footer);
-                    debug_trace.logf("session", "event=live_session_transition_deferred reason=scrollback_handoff err={s}", .{@errorName(err)});
+                    debug_trace.logf("session", "event=live_session_transition_deferred reason=scrollback_handoff err={t}", .{err});
                     return true;
                 },
                 error.SessionScrollbackHandoffGeometryChanged => {
@@ -1615,7 +1600,7 @@ pub fn Runtime(comptime App: type) type {
                             .tone = .warning,
                             .body = "Session change cancelled after a terminal resize. The old session was kept; an active turn may have been cancelled. Retry the command.",
                         }, true) catch |notice_err| {
-                            debug_trace.logf("session", "event=transition_cancel_notice_dropped err={s}", .{@errorName(notice_err)});
+                            debug_trace.logf("session", "event=transition_cancel_notice_dropped err={t}", .{notice_err});
                         };
                     }
                     return true;
@@ -1876,7 +1861,7 @@ pub fn Runtime(comptime App: type) type {
             var withdrawn: usize = 0;
             for (persistence.switch_recorded_input_ids.items) |id| {
                 v2.recordInputWithdrawn(id) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_write_failed id={d} err={s} reason=switch_failed", .{ id, @errorName(err) });
+                    debug_trace.logf("session", "event=input_withdrawn_write_failed id={d} err={t} reason=switch_failed", .{ id, err });
                     continue;
                 };
                 withdrawn += 1;
@@ -1968,7 +1953,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         fn tracePromptsNoticeLost(notice: PromptsNotice, err: anyerror) void {
-            debug_trace.logf("session", "unstarted prompt notice dropped kind=semantic_notice size=1 prompts={d} back_queued={d} here_queued={d} gone_queued={d} unsaved_queued={d} unconfirmed={d} subagent_unconfirmed={d} subagent_queued={d} queued={d} err={s}", .{ notice.unsent, notice.back, notice.here, notice.gone, notice.unsaved, notice.unconfirmed, notice.subagent_unconfirmed, notice.subagent, notice.dropped, @errorName(err) });
+            debug_trace.logf("session", "unstarted prompt notice dropped kind=semantic_notice size=1 prompts={d} back_queued={d} here_queued={d} gone_queued={d} unsaved_queued={d} unconfirmed={d} subagent_unconfirmed={d} subagent_queued={d} queued={d} err={t}", .{ notice.unsent, notice.back, notice.here, notice.gone, notice.unsaved, notice.unconfirmed, notice.subagent_unconfirmed, notice.subagent, notice.dropped, err });
         }
 
         fn stopSubagentsForSwitch(app: *App, agent: *AppAgent) !@import("app_agents_runtime.zig").SwitchStop {
@@ -2029,11 +2014,7 @@ pub fn Runtime(comptime App: type) type {
         /// sessions. The session saves the pair it carried
         /// (`commitRuntimePreferences`).
         fn keepRunPair(app: *App, agent: *AppAgent, pair: session_codec.ProviderModel) !void {
-            const preferences = if (agent.session_persistence.session_preferences) |*value| value else return;
-            const owned = try app.alloc.dupe(u8, pair.model);
-            app.alloc.free(preferences.model);
-            preferences.model = owned;
-            preferences.provider = pair.provider;
+            try provider_runtime.replacePreferencesModel(app, &agent.session_persistence.session_preferences, pair.provider, pair.model);
         }
 
         fn releaseLiveSessionTransitionHold(app: *App, agent: *AppAgent) void {
@@ -2113,8 +2094,8 @@ pub fn Runtime(comptime App: type) type {
                     if (agent.session_persistence.switch_deferred_save_failure) |previous| {
                         debug_trace.logf(
                             "session",
-                            "save failure notice dropped kind=semantic_notice size=1 reason=superseded_switch save_err={s}",
-                            .{@errorName(previous)},
+                            "save failure notice dropped kind=semantic_notice size=1 reason=superseded_switch save_err={t}",
+                            .{previous},
                         );
                     }
                     agent.session_persistence.switch_deferred_save_failure = failure;
@@ -2164,7 +2145,7 @@ pub fn Runtime(comptime App: type) type {
             // and the notice says it comes back.
             if (persistence.v2) |v2| persistence.switch_recorded_session.keep(v2.id());
             agent.worker.appendPendingRecordedInputIds(app.alloc, &persistence.switch_recorded_input_ids) catch |err| {
-                debug_trace.logf("session", "event=switch_input_ids_unkept err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "event=switch_input_ids_unkept err={t}", .{err});
             };
         }
 
@@ -2197,6 +2178,11 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (!freshSessionResizeReady(app)) return error.SessionScrollbackHandoffUnavailable;
+                if (comptime @hasField(App, "shell") and @hasDecl(@TypeOf(app.shell), "flushPendingTurnSummary")) {
+                    if (app.shell.has_committed_frame and (try app.shell.flushPendingTurnSummary(app.alloc))) {
+                        return error.SessionScrollbackHandoffUnavailable;
+                    }
+                }
                 // The handoff's frame keeps the terminal's background while a
                 // read of it waits to ask, as every frame does
                 // (`tests/tla/theme/ThemeReads.tla` FrameBg).
@@ -2316,7 +2302,7 @@ pub fn Runtime(comptime App: type) type {
                 error.OutOfMemory => return err,
                 else => {
                     // The resume reports a session it cannot read.
-                    debug_trace.logf("session", "event=launch_folder_unread err={s}", .{@errorName(err)});
+                    debug_trace.logf("session", "event=launch_folder_unread err={t}", .{err});
                     return resumeRequestedSessionWithNotice(app, agent, .session);
                 },
             };
@@ -2427,7 +2413,7 @@ pub fn Runtime(comptime App: type) type {
                 .tone = .neutral,
                 .body = "Interrupted turn · /resume to continue",
             }) catch |err| {
-                debug_trace.logf("session", "event=interrupted_turn_hint_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "event=interrupted_turn_hint_failed err={t}", .{err});
             };
         }
 
@@ -2707,14 +2693,14 @@ pub fn Runtime(comptime App: type) type {
             if (id) |session_id| {
                 debug_trace.logf(
                     "session",
-                    "event=js_host_session_restore outcome=dropped stage={s} id={s} err={s}",
-                    .{ stage, session_id, @errorName(err) },
+                    "event=js_host_session_restore outcome=dropped stage={s} id={s} err={t}",
+                    .{ stage, session_id, err },
                 );
             } else {
                 debug_trace.logf(
                     "session",
-                    "event=js_host_session_restore outcome=dropped stage={s} err={s}",
-                    .{ stage, @errorName(err) },
+                    "event=js_host_session_restore outcome=dropped stage={s} err={t}",
+                    .{ stage, err },
                 );
             }
         }
@@ -2808,7 +2794,7 @@ pub fn Runtime(comptime App: type) type {
                 .here => {
                     const v2_store = agent.session_persistence.v2_store orelse return open.dropQuestion("no_store");
                     open.answerHere(v2_store) catch |err| {
-                        debug_trace.logf("session", "event=picker_open_failed stage=start err={s}", .{@errorName(err)});
+                        debug_trace.logf("session", "event=picker_open_failed stage=start err={t}", .{err});
                         const picker = &agent.session_persistence.session_picker;
                         if (picker.active) picker.selection_failure = session_catalog.classifyResumeFailure(err);
                     };
@@ -2820,12 +2806,12 @@ pub fn Runtime(comptime App: type) type {
                         return;
                     }
                     var relaunch = session_persistence.FolderRelaunch.init(question.folder, question.request.session_id) catch |err| {
-                        debug_trace.logf("session", "event=picker_folder_restart_failed err={s}", .{@errorName(err)});
+                        debug_trace.logf("session", "event=picker_folder_restart_failed err={t}", .{err});
                         question.refused = true;
                         return;
                     };
                     relaunch.args = restartArgs(app, agent, app.alloc) catch |err| {
-                        debug_trace.logf("session", "event=picker_folder_restart_failed err={s}", .{@errorName(err)});
+                        debug_trace.logf("session", "event=picker_folder_restart_failed err={t}", .{err});
                         question.refused = true;
                         return;
                     };
@@ -3011,7 +2997,7 @@ pub fn Runtime(comptime App: type) type {
         /// Frees the finished open and starts the one queued behind it.
         fn finishPickerOpen(app: *App, agent: *AppAgent) void {
             agent.session_persistence.session_picker_open.finish() catch |err| {
-                debug_trace.logf("session", "event=picker_open_failed stage=start err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "event=picker_open_failed stage=start err={t}", .{err});
                 const picker = &agent.session_persistence.session_picker;
                 if (picker.active) picker.selection_failure = session_catalog.classifyResumeFailure(err);
             };
@@ -3029,7 +3015,7 @@ pub fn Runtime(comptime App: type) type {
         /// row. Once the selection moved, a notice that names the session
         /// says it; once the install closed the picker, a notice does too.
         fn reportPickerOpenFailure(app: *App, agent: *AppAgent, task: *const session_persistence.SessionPickerOpen.Task, err: anyerror) void {
-            debug_trace.logf("session", "event=picker_open_failed stage={s} session={s} err={s}", .{ @tagName(task.stage), task.request.session_id, @errorName(err) });
+            debug_trace.logf("session", "event=picker_open_failed stage={s} session={s} err={t}", .{ @tagName(task.stage), task.request.session_id, err });
             noteConversionProblem(app, task.store, err);
             const picker = &agent.session_persistence.session_picker;
             const failure = session_catalog.classifyResumeFailure(err);
@@ -3046,7 +3032,7 @@ pub fn Runtime(comptime App: type) type {
             else
                 config_runtime.sessionConnectionNotice(err) orelse config_runtime.modelNotSelectedMessage(err) orelse "Unable to resume selected session.";
             app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
-                debug_trace.logf("session", "event=picker_open_notice_dropped err={s}", .{@errorName(write_err)});
+                debug_trace.logf("session", "event=picker_open_notice_dropped err={t}", .{write_err});
         }
 
         /// The failure of an open whose row is no longer selected, naming
@@ -3191,7 +3177,7 @@ pub fn Runtime(comptime App: type) type {
             defer resumed.deinit(std.heap.c_allocator);
             const v2 = task.takeSession();
             closeWritableSession(app, agent);
-            agent.session_persistence.v2 = v2;
+            publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, v2, "session_publish");
             agent.session_persistence.history_ran_here = task.ran_only_here and !task.request.fork;
             errdefer closeWritableSession(app, agent);
             syncTranscriptWindowSaveMode(app, agent);
@@ -3488,7 +3474,7 @@ pub fn Runtime(comptime App: type) type {
             defer if (resume_model) |model| app.alloc.free(model);
 
             closeWritableSession(app, agent);
-            agent.session_persistence.v2 = v2;
+            publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, v2, "session_publish");
             v2_owned = false;
             errdefer closeWritableSession(app, agent);
             // Before the replay: the resume projection copies the window's
@@ -3544,7 +3530,7 @@ pub fn Runtime(comptime App: type) type {
                     if (app.shell.render_requests.hasReason(.first_frame)) return;
                 }
                 restore.startQueued() catch |err| {
-                    debug_trace.logf("session", "event=pending_input_restore_start_failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("session", "event=pending_input_restore_start_failed err={t}", .{err});
                     return;
                 };
             }
@@ -3635,7 +3621,7 @@ pub fn Runtime(comptime App: type) type {
                     // The saver keeps the draft until the box holds it: a
                     // failed copy is tried again, and no save replaces it.
                     restoreDraft(app, kept.text, kept.pastes) catch |err| {
-                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={s}", .{ kept.text.len, @errorName(err) });
+                        debug_trace.logf("draft", "event=restore_failed bytes={d} err={t}", .{ kept.text.len, err });
                         return;
                     };
                     saver.takeOffered().?.deinit(saver.alloc);
@@ -3645,7 +3631,7 @@ pub fn Runtime(comptime App: type) type {
             const revision = own_draft.revision(holder);
             if (saver.needsNote(revision)) {
                 const draft = own_draft.read(app.alloc, holder) catch |err| {
-                    debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("draft", "event=read_failed err={t}", .{err});
                     if (saver.saveDue(now_ms)) saver.noteReadFailed();
                     return;
                 };
@@ -3654,7 +3640,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (!saver.saveDue(now_ms)) return;
             const draft = own_draft.read(app.alloc, holder) catch |err| {
-                debug_trace.logf("draft", "event=read_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("draft", "event=read_failed err={t}", .{err});
                 saver.noteReadFailed();
                 return;
             };
@@ -3667,7 +3653,7 @@ pub fn Runtime(comptime App: type) type {
         pub fn noteGivenBackPromptNotPlaced(app: *App, kept_in_log: bool) void {
             const body = if (kept_in_log) given_back_kept_in_log else given_back_not_kept;
             status_note.showOn(app, .{ .topic = "input", .tone = .warning, .body = body }) catch |err| {
-                debug_trace.logf("worker", "event=given_back_note_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("worker", "event=given_back_note_failed err={t}", .{err});
             };
         }
 
@@ -3694,14 +3680,14 @@ pub fn Runtime(comptime App: type) type {
                     if (persistence.held_inputs.hold(persistence.draft.alloc, draft_saver.HeldInputs.sessionKey(v2.id()), input_id)) {
                         return;
                     } else |err| {
-                        debug_trace.logf("draft", "event=input_not_held input={d} err={s}", .{ input_id, @errorName(err) });
+                        debug_trace.logf("draft", "event=input_not_held input={d} err={t}", .{ input_id, err });
                     }
                 }
             }
             persistence.write_mutex.lockUncancelable(io_mod.getIo());
             defer persistence.write_mutex.unlock(io_mod.getIo());
             v2.recordInputWithdrawn(input_id) catch |err| {
-                debug_trace.logf("session", "event=input_withdrawn_write_failed id={d} err={s}", .{ input_id, @errorName(err) });
+                debug_trace.logf("session", "event=input_withdrawn_write_failed id={d} err={t}", .{ input_id, err });
             };
         }
 
@@ -3735,7 +3721,7 @@ pub fn Runtime(comptime App: type) type {
             defer persistence.write_mutex.unlock(io_mod.getIo());
             v2.recordInputsWithdrawn(taken) catch |err| {
                 // A draft that names them shows them in their place at a reopen.
-                debug_trace.logf("draft", "event=held_inputs_withdraw_failed count={d} which={s} err={s}", .{ taken.len, @tagName(which), @errorName(err) });
+                debug_trace.logf("draft", "event=held_inputs_withdraw_failed count={d} which={s} err={t}", .{ taken.len, @tagName(which), err });
                 if (which == .kept) persistence.held_inputs.putBack(taken);
                 return;
             };
@@ -3769,13 +3755,13 @@ pub fn Runtime(comptime App: type) type {
         /// the disk: the draft moves to that session's folder.
         fn moveDraft(app: *App, saver: *draft_saver.DraftSaver, v2: anytype, key: u64, max_bytes: usize, now_ms: i64) void {
             const folder = v2.draftFolder(app.alloc, app.workspace_root) catch |err| {
-                debug_trace.logf("draft", "event=folder_unknown err={s}", .{@errorName(err)});
+                debug_trace.logf("draft", "event=folder_unknown err={t}", .{err});
                 return;
             };
             defer app.alloc.free(folder);
             const kind: draft_saver.Place.Kind = if (v2.saved()) .saved_session else .new_session;
             saver.rebind(key, .{ .folder = folder, .kind = kind }, max_bytes, now_ms) catch |err| {
-                debug_trace.logf("draft", "event=bind_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("draft", "event=bind_failed err={t}", .{err});
             };
         }
 
@@ -3884,12 +3870,12 @@ pub fn Runtime(comptime App: type) type {
             // Before the join: the open's read of a kept draft can end only now.
             const untaken = saver.settleForExit() orelse draft_saver.OfferedView{ .text = "", .pastes = &.{} };
             const own = own_draft.read(app.alloc, holder) catch |err| {
-                debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("draft", "event=exit_read_failed err={t}", .{err});
                 return;
             };
             defer own.deinit(app.alloc);
             const last = own_draft.join(app.alloc, own.view(), .{ .text = untaken.text, .pastes = untaken.pastes }) catch |err| {
-                debug_trace.logf("draft", "event=exit_read_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("draft", "event=exit_read_failed err={t}", .{err});
                 return;
             };
             defer last.deinit(app.alloc);
@@ -3915,13 +3901,13 @@ pub fn Runtime(comptime App: type) type {
                 return;
             }
             if (task.failure) |err| {
-                debug_trace.logf("session", "event=pending_input_restore_failed session={s} err={s}", .{ task.session_id, @errorName(err) });
+                debug_trace.logf("session", "event=pending_input_restore_failed session={s} err={t}", .{ task.session_id, err });
                 if (err != error.PendingInputRestoreCancelled) {
                     if (comptime @hasDecl(App, "writeDomainNotice")) {
                         const body = try session_adapter.formatPendingRestoreFailedNotice(app.alloc, err);
                         defer app.alloc.free(body);
                         app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |notice_err| {
-                            debug_trace.logf("session", "event=restore_notice_failed err={s}", .{@errorName(notice_err)});
+                            debug_trace.logf("session", "event=restore_notice_failed err={t}", .{notice_err});
                         };
                     }
                 }
@@ -4033,10 +4019,10 @@ pub fn Runtime(comptime App: type) type {
                 var notice_buf: [288]u8 = undefined;
                 if (formatRestoreNotice(&notice_buf, restored_count, failed_images, pending.unreadable_ids.len)) |body| {
                     if (body.len > 0) app.writeDomainNotice(.{ .topic = "session", .tone = .information, .body = body }, true) catch |err| {
-                        debug_trace.logf("session", "event=restore_notice_failed err={s}", .{@errorName(err)});
+                        debug_trace.logf("session", "event=restore_notice_failed err={t}", .{err});
                     };
                 } else |err| {
-                    debug_trace.logf("session", "event=restore_notice_failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("session", "event=restore_notice_failed err={t}", .{err});
                 }
             }
             // A restored prompt of text alone waits in the log until the
@@ -4057,12 +4043,12 @@ pub fn Runtime(comptime App: type) type {
             defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
             if (withdrawn.items.len > 0) {
                 v2.recordInputsWithdrawn(withdrawn.items) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_batch_failed count={d} err={s}", .{ withdrawn.items.len, @errorName(err) });
+                    debug_trace.logf("session", "event=input_withdrawn_batch_failed count={d} err={t}", .{ withdrawn.items.len, err });
                 };
             }
             if (pending.unreadable_ids.len > 0) {
                 v2.recordInputsWithdrawn(pending.unreadable_ids) catch |err| {
-                    debug_trace.logf("session", "event=input_withdrawn_unreadable_failed count={d} err={s}", .{ pending.unreadable_ids.len, @errorName(err) });
+                    debug_trace.logf("session", "event=input_withdrawn_unreadable_failed count={d} err={t}", .{ pending.unreadable_ids.len, err });
                 };
             }
         }
@@ -4251,7 +4237,7 @@ pub fn Runtime(comptime App: type) type {
             agent.session_persistence.pending_request_resume = null;
             agent.session_persistence.pending_resume_yielded = false;
             const found = (v2.interruptedRequest() catch |err| {
-                debug_trace.logf("recovery", "event=resume_check_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("recovery", "event=resume_check_failed err={t}", .{err});
                 return;
             }) orelse return;
             const now_ms = io_mod.milliTimestamp();
@@ -4279,7 +4265,7 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("recovery", "event=resume_start yielded={}", .{yielded});
             const stop: continuation.Stop = if (yielded) .yielded else .interrupted;
             continueStoppedTurn(app, agent, resumed, stop) catch |err| {
-                debug_trace.logf("recovery", "event=resume_dropped reason=continue_failed stop={s} err={s}", .{ @tagName(stop), @errorName(err) });
+                debug_trace.logf("recovery", "event=resume_dropped reason=continue_failed stop={s} err={t}", .{ @tagName(stop), err });
                 noteResumeDropped(app, err);
             };
         }
@@ -4291,7 +4277,7 @@ pub fn Runtime(comptime App: type) type {
             var buffer: [256]u8 = undefined;
             const body = std.mem.print(&buffer, "fx could not send the interrupted request again ({s}). The turn's work is saved; send a message to go on from it.", .{@errorName(err)}) catch "fx could not send the interrupted request again. The turn's work is saved; send a message to go on from it.";
             app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |write_err|
-                debug_trace.logf("recovery", "event=resume_drop_notice_failed err={s}", .{@errorName(write_err)});
+                debug_trace.logf("recovery", "event=resume_drop_notice_failed err={t}", .{write_err});
         }
 
         /// Continues the turn a previous process stopped, which the resume left
@@ -4366,7 +4352,7 @@ pub fn Runtime(comptime App: type) type {
             const recall = &app.input_runtime.composer_history;
             // One entry past what the launch loaded, so none of those drops.
             recall.record(app.alloc, recall.entries.items.len + 1, user.text, &.{}, &.{}, &.{}, &.{}) catch |err| {
-                debug_trace.logf("recovery", "event=continued_prompt_recall_skipped err={s}", .{@errorName(err)});
+                debug_trace.logf("recovery", "event=continued_prompt_recall_skipped err={t}", .{err});
             };
         }
 
@@ -4402,8 +4388,8 @@ pub fn Runtime(comptime App: type) type {
             ) catch |err| blk: {
                 debug_trace.logf(
                     "session",
-                    "event=stale_shell_handle_scan outcome=skipped err={s}",
-                    .{@errorName(err)},
+                    "event=stale_shell_handle_scan outcome=skipped err={t}",
+                    .{err},
                 );
                 break :blk false;
             };
@@ -4415,13 +4401,14 @@ pub fn Runtime(comptime App: type) type {
             errdefer if (v2_owned) v2.close();
             var resumed = try v2.durableState(app.alloc, app.workspace_root);
             defer resumed.deinit(app.alloc);
-            agent.session_persistence.v2 = v2;
+            publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, v2, "session_publish");
             // A subagent captures its own turns as the first agent does (D98).
             agent.session_persistence.workspace_capture = app.main_agent.session_persistence.workspace_capture;
             v2_owned = false;
             errdefer {
                 clearAcceptedInputHooks(agent);
-                agent.session_persistence.v2 = null;
+                publishAuthority(app, &agent.session_persistence.write_mutex, &agent.session_persistence.v2, null, "session_unpublish");
+                traceAuthority("session_close_begin");
                 v2.close();
             }
             try restoreChildState(app, agent, resumed.state);
@@ -4430,7 +4417,7 @@ pub fn Runtime(comptime App: type) type {
                 if (v2.childCapability()) |capability| {
                     agent.session.configureWebFetchArtifactBlobs(app.alloc, capability, v2.id());
                 } else |err| {
-                    debug_trace.logf("session", "event=child_web_fetch_store_unavailable session={s} err={s}", .{ v2.id(), @errorName(err) });
+                    debug_trace.logf("session", "event=child_web_fetch_store_unavailable session={s} err={t}", .{ v2.id(), err });
                     agent.session.clearWebFetchArtifacts();
                 }
             }
@@ -4451,11 +4438,7 @@ pub fn Runtime(comptime App: type) type {
                 state.permission_state,
             );
             updateStaleShellHandles(app, agent, state.history);
-            try replacePreferences(
-                app.alloc,
-                &agent.session_persistence.session_preferences,
-                state.preferences,
-            );
+            try replaceSessionPreferences(app, agent, state.preferences);
             agent.effort = state.preferences.effort;
             // Its own fast mode from its saved preferences, which started from
             // main's. The child is in context, so this is its own slot.
@@ -4506,11 +4489,7 @@ pub fn Runtime(comptime App: type) type {
                 if (agent.session_persistence.process_provider_override == null) pair.provider = state.preferences.provider;
             }
             const preferences = state.preferences.withRunChoices(choices);
-            try replacePreferences(
-                app.alloc,
-                &agent.session_persistence.session_preferences,
-                preferences,
-            );
+            try replaceSessionPreferences(app, agent, preferences);
             try restoreRuntimePreferences(app, agent, preferences, resume_model);
             // The session's pair with the launch's flags, never the run's
             // model `restoreRuntimePreferences` laid over a later instance's.
@@ -4520,6 +4499,18 @@ pub fn Runtime(comptime App: type) type {
             agents.storeTotal(&agent.total_output_tokens, state.total_output_tokens);
             agents.storeTotal(&agent.total_web_search_requests, 0);
             forgetRoutedModel(agent);
+        }
+
+        fn mayRestoreMonitorsOnResume(app: *App, agent: *AppAgent, notice: ResumeNotice) bool {
+            if (comptime !monitor.supported) return false;
+            if (notice == .fork) return false;
+            const enabled = if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
+            const role: agents.Role = if (comptime @hasField(AppAgent, "role")) agent.role else return false;
+            const first_open = if (comptime @hasField(App, "instances")) app.instances.first_open else true;
+            if (!app_monitor_runtime.agentRunsMonitors(enabled, role, agent == &app.main_agent, first_open)) return false;
+            const home = io_mod.homeDir() orelse return false;
+            const id = activeSessionId(agent) orelse return false;
+            return monitor.saved.hasRecord(app.alloc, home, id);
         }
 
         fn hydrateResumedSession(
@@ -4540,6 +4531,7 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.history_ran_here) historical_labels.file_links = &targets;
             defer historical_labels.deinit(app.alloc);
 
+            const hold_last_summary = mayRestoreMonitorsOnResume(app, agent, notice);
             if (comptime @hasDecl(App, "beginResumeProjection")) {
                 const projection_started_ns = io_mod.nanoTimestamp();
                 var projection = try app.beginResumeProjection(agent);
@@ -4550,6 +4542,7 @@ pub fn Runtime(comptime App: type) type {
                     .labels = &historical_labels,
                     .agent = agent,
                     .resumed_edits = resumedEditsOf(agent),
+                    .hold_last_summary = hold_last_summary,
                 };
                 const visit = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
                 const projection_finished_ns = io_mod.nanoTimestamp();
@@ -4569,7 +4562,7 @@ pub fn Runtime(comptime App: type) type {
                     },
                 );
             } else {
-                var sink = LiveHistorySink(App){ .app = app, .agent = agent, .resumed_edits = resumedEditsOf(agent) };
+                var sink = LiveHistorySink(App){ .app = app, .agent = agent, .resumed_edits = resumedEditsOf(agent), .hold_last_summary = hold_last_summary };
                 _ = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
             }
             if (comptime @hasDecl(App, "restoreSessionCredential")) {
@@ -4843,7 +4836,7 @@ pub fn Runtime(comptime App: type) type {
                 .open_here => openLaunchSessionHere(app, agent, session_id),
             };
             _ = opened catch |err| {
-                debug_trace.logf("session", "event=picker_open_failed stage=start err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "event=picker_open_failed stage=start err={t}", .{err});
                 if (picker.active) picker.selection_failure = session_catalog.classifyResumeFailure(err);
             };
         }
@@ -4883,7 +4876,7 @@ pub fn Runtime(comptime App: type) type {
             } else null;
             const cache = &agent.session_persistence.session_picker_cache;
             cache.installFirstPart(&part, task.request.active_id, page) catch |err| {
-                debug_trace.logf("core", "session picker first part not shown err={s}", .{@errorName(err)});
+                debug_trace.logf("core", "session picker first part not shown err={t}", .{err});
                 return;
             };
             const limit = if (comptime @hasField(App, "shell"))
@@ -4891,7 +4884,7 @@ pub fn Runtime(comptime App: type) type {
             else
                 session_store.default_resume_page_limit;
             applySessionPickerCatalogPage(picker, app.alloc, cache, source.workspace_root, app.input_runtime.edit_state.input.items, null, limit, false) catch |err| {
-                debug_trace.logf("core", "session picker first part not shown err={s}", .{@errorName(err)});
+                debug_trace.logf("core", "session picker first part not shown err={t}", .{err});
                 return;
             };
             requestPickerFrame(app);
@@ -4984,8 +4977,8 @@ pub fn Runtime(comptime App: type) type {
             scheduleMoreSessions(app, agent) catch |err| {
                 debug_trace.logf(
                     "core",
-                    "session picker prefetch failed err={s}",
-                    .{@errorName(err)},
+                    "session picker prefetch failed err={t}",
+                    .{err},
                 );
             };
         }
@@ -5011,8 +5004,8 @@ pub fn Runtime(comptime App: type) type {
             beginInstanceSession(app, agent) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "fresh session after picker cancel unavailable err={s}",
-                    .{@errorName(err)},
+                    "fresh session after picker cancel unavailable err={t}",
+                    .{err},
                 );
                 return;
             };
@@ -5061,8 +5054,8 @@ pub fn Runtime(comptime App: type) type {
                 pending.command_artifact_handle = app.alloc.dupe(u8, handle) catch |err| {
                     debug_trace.logf(
                         "session",
-                        "cancelled command artifact capture unavailable call_id={s} err={s}",
-                        .{ terminal.id.call_id, @errorName(err) },
+                        "cancelled command artifact capture unavailable call_id={s} err={t}",
+                        .{ terminal.id.call_id, err },
                     );
                     return;
                 };
@@ -5154,7 +5147,7 @@ pub fn Runtime(comptime App: type) type {
                     .compacted_summary => {},
                 }
                 _ = applyGeneratedTitle(app, agent) catch |err| {
-                    debug_trace.logf("session", "event=title_generation_apply result=failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("session", "event=title_generation_apply result=failed err={t}", .{err});
                 };
             }
             if (comptime agents.hasAgentField(App, "child_run")) {
@@ -5176,8 +5169,8 @@ pub fn Runtime(comptime App: type) type {
                 app.writeDomainNotice(.{ .topic = "session", .tone = .@"error", .body = body }, true) catch |err| {
                     debug_trace.logf(
                         "session",
-                        "save failure notice dropped kind=semantic_notice size=1 reason=write_failed err={s} save_err={s}",
-                        .{ @errorName(err), @errorName(failure) },
+                        "save failure notice dropped kind=semantic_notice size=1 reason=write_failed err={t} save_err={t}",
+                        .{ err, failure },
                     );
                 };
             }
@@ -5197,12 +5190,12 @@ pub fn Runtime(comptime App: type) type {
                     if (persistence.switch_deferred_save_failure) |previous| {
                         debug_trace.logf(
                             "session",
-                            "save failure notice dropped kind=semantic_notice size=1 reason=superseded_switch save_err={s}",
-                            .{@errorName(previous)},
+                            "save failure notice dropped kind=semantic_notice size=1 reason=superseded_switch save_err={t}",
+                            .{previous},
                         );
                     }
                     persistence.switch_deferred_save_failure = failure;
-                    debug_trace.logf("session", "save failure notice deferred reason=pending_session_switch save_err={s}", .{@errorName(failure)});
+                    debug_trace.logf("session", "save failure notice deferred reason=pending_session_switch save_err={t}", .{failure});
                     return;
                 }
             }
@@ -5288,21 +5281,21 @@ pub fn Runtime(comptime App: type) type {
                 // The pacer's held failure is newer; keep it and trace this one.
                 debug_trace.logf(
                     "session",
-                    "save failure notice dropped kind=semantic_notice size=1 reason=superseded_switch save_err={s}",
-                    .{@errorName(failure)},
+                    "save failure notice dropped kind=semantic_notice size=1 reason=superseded_switch save_err={t}",
+                    .{failure},
                 );
                 return;
             }
             agent.session_persistence.switch_deferred_save_failure = failure;
-            debug_trace.logf("session", "save failure notice carried reason=unpainted_at_switch save_err={s}", .{@errorName(failure)});
+            debug_trace.logf("session", "save failure notice carried reason=unpainted_at_switch save_err={t}", .{failure});
         }
 
         pub fn writeDroppedSaveFailureNotice(app: *App, failure: anyerror, reason: []const u8) void {
             writeSaveFailureNotice(app, failure) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "save failure notice dropped kind=semantic_notice size=1 reason={s} err={s} save_err={s}",
-                    .{ reason, @errorName(err), @errorName(failure) },
+                    "save failure notice dropped kind=semantic_notice size=1 reason={s} err={t} save_err={t}",
+                    .{ reason, err, failure },
                 );
             };
         }
@@ -5411,8 +5404,8 @@ pub fn Runtime(comptime App: type) type {
             const call_id = app.alloc.dupe(u8, id.call_id) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "cancelled command metadata identity unavailable call_id={s} err={s}",
-                    .{ id.call_id, @errorName(err) },
+                    "cancelled command metadata identity unavailable call_id={s} err={t}",
+                    .{ id.call_id, err },
                 );
                 return null;
             };
@@ -5663,6 +5656,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (result.settings_error == null and !subagent) {
                 applyPreferencePatch(
+                    null,
                     app.alloc,
                     &agent.session_persistence.workspace_preferences,
                     patch,
@@ -5751,7 +5745,7 @@ pub fn Runtime(comptime App: type) type {
             const session_id = savedSessionId(agent) orelse return;
             if (!app.program_resume.changed(session_id)) return;
             const folder = sessionFolderRealPath(app.alloc, agent) catch |err| blk: {
-                debug_trace.logf("program_resume", "reason=folder_unavailable err={s}", .{@errorName(err)});
+                debug_trace.logf("program_resume", "reason=folder_unavailable err={t}", .{err});
                 break :blk null;
             };
             defer if (folder) |path| app.alloc.free(path);
@@ -5783,7 +5777,7 @@ pub fn Runtime(comptime App: type) type {
                 .topic = "rex",
                 .tone = .information,
                 .body = body,
-            }) catch |err| debug_trace.logf("rex_rule", "notice dropped err={s}", .{@errorName(err)});
+            }) catch |err| debug_trace.logf("rex_rule", "notice dropped err={t}", .{err});
         }
 
         const ProgramResumeReport = struct {
@@ -5832,7 +5826,7 @@ pub fn Runtime(comptime App: type) type {
             defer scratch.deinit();
             const alloc = scratch.allocator();
             const state_dir = rexStateDir(alloc, agent) catch |err| {
-                debug_trace.logf("rex_rule", "state dir unavailable err={s}", .{@errorName(err)});
+                debug_trace.logf("rex_rule", "state dir unavailable err={t}", .{err});
                 return;
             };
             app.rex_rule.start(app.alloc, .{
@@ -6016,7 +6010,7 @@ pub fn Runtime(comptime App: type) type {
             const prefix = "fx v" ++ build_options.app_version ++ " | ";
             var label_buffer: [prefix.len + std.Io.Dir.max_path_bytes]u8 = undefined;
             const label = std.mem.print(&label_buffer, "{s}{s}", .{ prefix, folder }) catch |err| {
-                debug_trace.logf("session", "terminal title workspace omitted err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "terminal title workspace omitted err={t}", .{err});
                 provider.set("fx v" ++ build_options.app_version);
                 return;
             };
@@ -6139,7 +6133,7 @@ pub fn Runtime(comptime App: type) type {
                 .trace_chat = traceChatOf(app, agent),
             }) catch |err| return .{ .failed = err };
             task.spawn() catch |err| {
-                debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "event=title_generation result=unavailable reason=spawn err={t}", .{err});
                 task.destroy();
                 return .{ .failed = err };
             };
@@ -6243,7 +6237,7 @@ pub fn Runtime(comptime App: type) type {
                 },
                 else => {
                     // The title is set for this process; only the save failed.
-                    debug_trace.logf("session", "event=title_rename_apply result=unsaved session={s} err={s}", .{ task.session_id, @errorName(err) });
+                    debug_trace.logf("session", "event=title_rename_apply result=unsaved session={s} err={t}", .{ task.session_id, err });
                     const notice = try app.alloc.print("renamed for this process but not saved ({s})", .{@errorName(err)});
                     defer app.alloc.free(notice);
                     try writeTitleRenameNotice(app, agent, .warning, notice);
@@ -6341,8 +6335,8 @@ pub fn Runtime(comptime App: type) type {
                     installed = v2.installGeneratedTitle(agent.session.agent.history.items, title) catch |err| {
                         debug_trace.logf(
                             "session",
-                            "event=title_generation_apply result=failed session={s} err={s}",
-                            .{ task.session_id, @errorName(err) },
+                            "event=title_generation_apply result=failed session={s} err={t}",
+                            .{ task.session_id, err },
                         );
                         agent.session_persistence.title_generation.recordDropped(.install_failed, @errorName(err));
                         return false;
@@ -6403,6 +6397,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         pub fn subagentHost(app: *App) ?*subagent_tool_host.Runtime {
+            if (!@import("app_agents_runtime.zig").Runtime(App).firstOpen(app)) return null;
             if (comptime !agents.hasAgentField(App, "session_persistence")) return null;
             return app.main_agent.session_persistence.subagent_host;
         }
@@ -6433,13 +6428,31 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "toolbox_behind")) host.authority_resolver.toolbox_behind = &app.toolbox_behind;
         }
 
+        fn publishAuthority(app: *App, write_mutex: anytype, slot: anytype, value: anytype, step: ?[]const u8) void {
+            const has = comptime @hasField(App, "permission_state") and @typeInfo(@FieldType(App, "permission_state")) == .@"struct" and @hasField(@FieldType(App, "permission_state"), "authority_mutex");
+            if (comptime !has and (!builtin.is_test or @hasField(App, "child_agents") or @hasDecl(App, "runSubagentChild"))) @compileError("App requires permission_state.authority_mutex");
+            if (comptime @TypeOf(write_mutex) != @TypeOf(null)) write_mutex.lockUncancelable(io_mod.getIo());
+            if (comptime has) app.permission_state.authority_mutex.lockUncancelable(io_mod.getIo());
+            const changed = slot.* != value;
+            slot.* = value;
+            if (comptime has) app.permission_state.authority_mutex.unlock(io_mod.getIo());
+            if (comptime @TypeOf(write_mutex) != @TypeOf(null)) write_mutex.unlock(io_mod.getIo());
+            if (changed) if (step) |s| traceAuthority(s);
+        }
+
+        fn clearMainOpen(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "instances") or !@hasField(App, "main_agent") or !@hasField(@FieldType(App, "instances"), "first_open")) return;
+            if (agent == &app.main_agent and app.instances.first_open) publishAuthority(app, null, &app.instances.first_open, false, null);
+        }
+
         /// Stops the subagent host, joining its child threads, before the
         /// session they append to can close (`tests/tla/session_manager/Wiring.tla`
         /// ParentOutlivesChildren).
         fn disableSubagentHost(app: *App, agent: *AppAgent) void {
             if (agent.session_persistence.subagent_host) |host| {
+                publishAuthority(app, null, &agent.session_persistence.subagent_host, null, "host_unpublish");
+                traceAuthority("host_close_begin");
                 host.deinit();
-                agent.session_persistence.subagent_host = null;
             }
             if (agent.session_persistence.v2_children) |children| {
                 children.deinit();
@@ -6462,7 +6475,7 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.shutdown_failure == null) {
                 agent.session_persistence.shutdown_failure = err;
             }
-            debug_trace.logf("session", "shutdown finished prompt persistence failed err={s}", .{@errorName(err)});
+            debug_trace.logf("session", "shutdown finished prompt persistence failed err={t}", .{err});
         }
 
         pub fn finalizePersistenceWithResumeHandoff(app: *App, agent: *AppAgent) ?ResumeHandoff {
@@ -6528,12 +6541,13 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.switch_deferred_save_failure) |failure| {
                 debug_trace.logf(
                     "session",
-                    "save failure notice dropped kind=semantic_notice size=1 reason=persistence_deinit save_err={s}",
-                    .{@errorName(failure)},
+                    "save failure notice dropped kind=semantic_notice size=1 reason=persistence_deinit save_err={t}",
+                    .{failure},
                 );
                 agent.session_persistence.switch_deferred_save_failure = null;
             }
             closeWritableSession(app, agent);
+            clearMainOpen(app, agent);
             agent.session_persistence.deinit(app.alloc);
             closeTraceChat(agent);
         }
@@ -6552,12 +6566,13 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.switch_deferred_save_failure) |failure| {
                 debug_trace.logf(
                     "session",
-                    "save failure notice dropped kind=semantic_notice size=1 reason=process_exit save_err={s}",
-                    .{@errorName(failure)},
+                    "save failure notice dropped kind=semantic_notice size=1 reason=process_exit save_err={t}",
+                    .{failure},
                 );
                 agent.session_persistence.switch_deferred_save_failure = null;
             }
             closeWritableSession(app, agent);
+            clearMainOpen(app, agent);
             agent.session_persistence.deinitForProcessExit(app.alloc);
             finishCaptureMaintenance(app, agent);
         }
@@ -6603,6 +6618,8 @@ pub fn Runtime(comptime App: type) type {
                 /// Keeps the paths of the edits replayed, when this replay
                 /// opens the session (see `recordResumedEdit`).
                 resumed_edits: ?*change_tracker.ChangeTracker = null,
+                hold_last_summary: bool = false,
+                deferred_summary: ?types.TurnSummary = null,
 
                 const Self = @This();
 
@@ -6616,11 +6633,34 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 }
 
+                fn writeTurnSummary(self: *Self, summary: types.TurnSummary) !void {
+                    if (comptime @hasField(SinkApp, "shell") and @hasDecl(@TypeOf(self.app.shell), "appendTurnSummaryEntry")) {
+                        _ = try self.app.shell.appendTurnSummaryEntry(self.app.alloc, summary);
+                    }
+                }
+
                 fn appendTurnSummary(self: *Self, summary: types.TurnSummary) !void {
-                    if (comptime @hasField(SinkApp, "shell")) {
-                        if (comptime @hasDecl(@TypeOf(self.app.shell), "appendTurnSummaryEntry")) {
-                            _ = try self.app.shell.appendTurnSummaryEntry(self.app.alloc, summary);
-                        }
+                    if (self.hold_last_summary) {
+                        try self.flushDeferredTurnSummary();
+                        self.deferred_summary = summary;
+                        return;
+                    }
+                    try self.writeTurnSummary(summary);
+                }
+
+                fn flushDeferredTurnSummary(self: *Self) !void {
+                    const summary = self.deferred_summary orelse return;
+                    self.deferred_summary = null;
+                    try self.writeTurnSummary(summary);
+                }
+
+                fn finishDeferredTurnSummary(self: *Self) !void {
+                    const summary = self.deferred_summary orelse return;
+                    self.deferred_summary = null;
+                    if (comptime @hasField(SinkApp, "shell") and @hasDecl(@TypeOf(self.app.shell), "holdTurnSummary")) {
+                        try self.app.shell.holdTurnSummary(self.app.alloc, summary, true);
+                    } else {
+                        try self.writeTurnSummary(summary);
                     }
                 }
 
@@ -6821,6 +6861,8 @@ pub fn Runtime(comptime App: type) type {
                 /// Keeps the paths of the edits replayed, when this replay
                 /// opens the session (see `recordResumedEdit`).
                 resumed_edits: ?*change_tracker.ChangeTracker = null,
+                hold_last_summary: bool = false,
+                deferred_summary: ?types.TurnSummary = null,
 
                 const Self = @This();
 
@@ -6835,7 +6877,7 @@ pub fn Runtime(comptime App: type) type {
                 /// finished row puts first.
                 fn attachSessionCommandDisplay(self: *Self, entry_id: u32, call: types.ToolCall, label: []const u8) void {
                     var scratch_state = std.heap.ArenaAllocator.init(self.projection.alloc);
-                    defer mem_utils.deinit_arena(scratch_state);
+                    defer mem_utils.deinit_arena_ref(&scratch_state);
                     const scratch = scratch_state.allocator();
                     const reflow = historicalSessionReflow(scratch, self.app.toolRegistry(agents.screenAgentOf(self.app)), self.labels, call) orelse {
                         debug_trace.logf(
@@ -6851,8 +6893,8 @@ pub fn Runtime(comptime App: type) type {
                         label,
                     ) catch |err| debug_trace.logf(
                         "session",
-                        "historical session command metadata unavailable entry_id={d} err={s}",
-                        .{ entry_id, @errorName(err) },
+                        "historical session command metadata unavailable entry_id={d} err={t}",
+                        .{ entry_id, err },
                     );
                 }
 
@@ -6877,8 +6919,8 @@ pub fn Runtime(comptime App: type) type {
                                 row.action_label,
                             ) catch |err| debug_trace.logf(
                                 "session",
-                                "historical command metadata unavailable entry_id={d} err={s}",
-                                .{ entry_id, @errorName(err) },
+                                "historical command metadata unavailable entry_id={d} err={t}",
+                                .{ entry_id, err },
                             );
                         },
                         .session => |label| self.attachSessionCommandDisplay(entry_id, call, label),
@@ -6899,7 +6941,28 @@ pub fn Runtime(comptime App: type) type {
                 }
 
                 fn appendTurnSummary(self: *Self, summary: types.TurnSummary) !void {
+                    if (self.hold_last_summary) {
+                        try self.flushDeferredTurnSummary();
+                        self.deferred_summary = summary;
+                        return;
+                    }
                     try self.projection.appendTurnSummary(summary);
+                }
+
+                fn flushDeferredTurnSummary(self: *Self) !void {
+                    const summary = self.deferred_summary orelse return;
+                    self.deferred_summary = null;
+                    try self.projection.appendTurnSummary(summary);
+                }
+
+                fn finishDeferredTurnSummary(self: *Self) !void {
+                    const summary = self.deferred_summary orelse return;
+                    self.deferred_summary = null;
+                    if (comptime @hasDecl(Projection, "holdTurnSummary")) {
+                        try self.projection.holdTurnSummary(summary, true);
+                    } else {
+                        try self.projection.appendTurnSummary(summary);
+                    }
                 }
 
                 fn appendUserTurn(self: *Self, user: types.UserTurn, _: bool) !void {
@@ -7103,6 +7166,8 @@ pub fn Runtime(comptime App: type) type {
             /// Calls whose saved output later `read_tool_result` rows read, so
             /// those rows name them as the live session did.
             saved_output_sources: tool_presentation.ReplayedSavedOutputSources = .{},
+            in_cancelled_turn: bool = false,
+            wrote_cancelled_call: bool = false,
 
             fn deinit(self: *HistoricalSessionLabels, alloc: Allocator) void {
                 var it = self.map.iterator();
@@ -7214,7 +7279,7 @@ pub fn Runtime(comptime App: type) type {
             result: types.PersistedToolResult,
         ) Allocator.Error!void {
             var scratch_state = std.heap.ArenaAllocator.init(app.alloc);
-            defer mem_utils.deinit_arena(scratch_state);
+            defer mem_utils.deinit_arena_ref(&scratch_state);
             const scratch = scratch_state.allocator();
             const args = tool_args.parseToolArgsObject(scratch, call.arguments_json) catch return;
             if (!tooling_presentation.isCapturedCommandCall(app.toolRegistry(agents.screenAgentOf(app)), call, args)) return;
@@ -7492,7 +7557,8 @@ pub fn Runtime(comptime App: type) type {
             };
             const visit = try replayResumedHistoryToSink(app, agent, &sink, history, &labels);
             try projection.finalize();
-            var scratch: transcript_runtime.TranscriptRuntime = .{};
+            var scratch: transcript_runtime.TranscriptRuntime = undefined;
+            transcript_runtime.TranscriptRuntime.initInto(&scratch);
             defer scratch.deinit(app.alloc);
             // The install prepares history for the screen's width, so the
             // scratch takes the screen's view before anything reads it.
@@ -7501,7 +7567,8 @@ pub fn Runtime(comptime App: type) type {
             // replay is installed, as main's resume does.
             try scratch.setTranscriptWindowSaved(app.alloc, agent.session_persistence.v2 != null);
             try app.installResumeProjectionInto(agent, &projection, &scratch, visit.holds_previous_cycle);
-            var slot: transcript_runtime.TranscriptSlot = .{};
+            var slot: transcript_runtime.TranscriptSlot = undefined;
+            transcript_runtime.TranscriptRuntime.initSlotInto(&slot);
             scratch.swapSlot(&slot);
             app.shell.swapSlot(&slot);
             transcript_runtime.TranscriptRuntime.deinitSlot(&slot, app.alloc);
@@ -7579,6 +7646,7 @@ pub fn Runtime(comptime App: type) type {
                 .fork => {},
             }
             const visit = try replayResumedHistoryToSink(app, agent, sink, history, labels);
+            try sink.finishDeferredTurnSummary();
             switch (notice) {
                 .session => {},
                 .upgrade => {
@@ -7667,6 +7735,7 @@ pub fn Runtime(comptime App: type) type {
             labels: *HistoricalSessionLabels,
         ) !void {
             for (history) |turn| {
+                try sink.flushDeferredTurnSummary();
                 switch (turn) {
                     .compacted_summary => {},
                     .assistant => |entry| {
@@ -7691,6 +7760,9 @@ pub fn Runtime(comptime App: type) type {
                         if (promptTime(entry.user, entry.execution.turn_summary)) |at| sink.setCreatedAtMs(at);
                         try appendHistoryUserTurn(sink, entry.user, has_prior_turns.*);
                         has_prior_turns.* = true;
+                        labels.in_cancelled_turn = entry.terminal_reason == .cancelled and entry.cancellation_origin == .turn and !entry.steering_handoff and !entry.yielded;
+                        labels.wrote_cancelled_call = false;
+                        defer labels.in_cancelled_turn = false;
                         try writeExecutionHistoryToSink(app, agent, sink, entry.execution, labels);
                         if (entry.execution.turn_summary) |summary| {
                             sink.setCreatedAtMs(summary.completed_at_ms);
@@ -7703,11 +7775,11 @@ pub fn Runtime(comptime App: type) type {
                             }
                         }
                         try writeModelCallNotices(sink, final_calls, .after);
-                        var wrote_cancelled_call = false;
+                        var wrote_cancelled_call = labels.wrote_cancelled_call;
                         if (entry.cancelled_command) |presentation| {
                             try writeCancelledCommandPresentation(app, agent, sink, entry.tool_call.?, presentation, labels);
                         } else if (try cancelledCallOf(app, agent, entry)) |call| {
-                            wrote_cancelled_call = try writeCancelledCallPresentation(app, agent, sink, call, entry.cancelled_wait, labels);
+                            if (try writeCancelledCallPresentation(app, agent, sink, call, entry.cancelled_wait, labels)) wrote_cancelled_call = true;
                         } else if (try legacyOverwrittenCancelledCommandOf(app, agent, entry)) |call| {
                             try writeCancelledCommandPresentation(app, agent, sink, call, .{}, labels);
                             wrote_cancelled_call = true;
@@ -7831,7 +7903,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !agents.hasAgentField(App, "session_persistence")) return;
             const session = agent.session_persistence.v2 orelse return;
             agent.session_persistence.tool_identities.remember(std.heap.c_allocator, session, alias, identity) catch |err| {
-                debug_trace.logf("session", "MCP tool identity not recorded for resume tool={s} err={s}", .{ alias, @errorName(err) });
+                debug_trace.logf("session", "MCP tool identity not recorded for resume tool={s} err={t}", .{ alias, err });
             };
         }
 
@@ -7865,7 +7937,7 @@ pub fn Runtime(comptime App: type) type {
             labels: *HistoricalSessionLabels,
         ) !void {
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
-            defer mem_utils.deinit_arena(action_arena);
+            defer mem_utils.deinit_arena_ref(&action_arena);
             const call = try shownHistoricalCall(app, agent, action_arena.allocator(), model_call);
             const action = try app.describeToolActionDeniedWithAdvertised(
                 agent,
@@ -7971,7 +8043,7 @@ pub fn Runtime(comptime App: type) type {
             labels: *HistoricalSessionLabels,
         ) !bool {
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
-            defer mem_utils.deinit_arena(action_arena);
+            defer mem_utils.deinit_arena_ref(&action_arena);
             const arena = action_arena.allocator();
             const call = try namedHistoricalCall(app, agent, sink, arena, try shownHistoricalCall(app, agent, arena, model_call));
             const target = if (cancelled_wait) |wait|
@@ -8192,6 +8264,10 @@ pub fn Runtime(comptime App: type) type {
             call.toolbox_entry = toolbox.savedEntry(call, result);
             if (try writeAnsweredQuestionResult(app, sink, call, result)) return;
             if (try writeCommittedFilePresentation(app, agent, sink, call, result)) return;
+            if (labels.in_cancelled_turn and result.status == .failure and result.command_process_presentation == null and std.mem.eql(u8, result.output, session_runtime.aborted_tool_output)) {
+                if (try writeCancelledPendingCallPresentation(app, agent, sink, model_call, labels)) labels.wrote_cancelled_call = true;
+                return;
+            }
 
             const is_command = try captured_command.isToolCall(
                 app.alloc,
@@ -8203,7 +8279,7 @@ pub fn Runtime(comptime App: type) type {
             const permission_denial_reason = tool_result_errors.toolPermissionDenialReason(result.output);
 
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
-            defer mem_utils.deinit_arena(action_arena);
+            defer mem_utils.deinit_arena_ref(&action_arena);
             const action_target = historicalSessionTarget(action_arena.allocator(), app.toolAdvertisementSet(agent).registry, labels, call) orelse
                 try tool_presentation.readToolResultDisplayTarget(
                     action_arena.allocator(),
@@ -8387,8 +8463,8 @@ pub fn Runtime(comptime App: type) type {
             const capability = activeChildCapability(agent) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "resume command replay capability unavailable handle_bytes={d} err={s}",
-                    .{ descriptor.handle.len, @errorName(err) },
+                    "resume command replay capability unavailable handle_bytes={d} err={t}",
+                    .{ descriptor.handle.len, err },
                 );
                 return false;
             };
@@ -8408,8 +8484,8 @@ pub fn Runtime(comptime App: type) type {
             ) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "resume command replay reopen failed handle_bytes={d} err={s}",
-                    .{ descriptor.handle.len, @errorName(err) },
+                    "resume command replay reopen failed handle_bytes={d} err={t}",
+                    .{ descriptor.handle.len, err },
                 );
                 return false;
             };
@@ -8469,8 +8545,8 @@ pub fn Runtime(comptime App: type) type {
             ) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "event=diff_content_unavailable call_id={s} err={s}; preview only",
-                    .{ deferred.call_id, @errorName(err) },
+                    "event=diff_content_unavailable call_id={s} err={t}; preview only",
+                    .{ deferred.call_id, err },
                 );
                 return;
             };
@@ -8484,8 +8560,8 @@ pub fn Runtime(comptime App: type) type {
             ) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "event=diff_content_unavailable call_id={s} err={s}; preview only",
-                    .{ deferred.call_id, @errorName(err) },
+                    "event=diff_content_unavailable call_id={s} err={t}; preview only",
+                    .{ deferred.call_id, err },
                 );
                 return;
             };
@@ -8510,7 +8586,7 @@ pub fn Runtime(comptime App: type) type {
             const tracker = sink.resumed_edits orelse return;
             tracker.recordResumedEdit(std.heap.c_allocator, path) catch |err| {
                 // Without it the picker lists this file in its usual place.
-                debug_trace.logf("session", "resumed edit not listed as recent err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "resumed edit not listed as recent err={t}", .{err});
             };
         }
 
@@ -8552,8 +8628,8 @@ pub fn Runtime(comptime App: type) type {
                 if (deferred) |value| value.deinit(std.heap.c_allocator);
                 debug_trace.logf(
                     "session",
-                    "resume committed file presentation unavailable call_id={s} err={s}",
-                    .{ result.tool_call_id, @errorName(err) },
+                    "resume committed file presentation unavailable call_id={s} err={t}",
+                    .{ result.tool_call_id, err },
                 );
                 return false;
             };
@@ -8562,7 +8638,7 @@ pub fn Runtime(comptime App: type) type {
             errdefer if (owns_payload) diff.freeDiffEntryPayload(std.heap.c_allocator, payload);
 
             var action_arena = std.heap.ArenaAllocator.init(app.alloc);
-            defer mem_utils.deinit_arena(action_arena);
+            defer mem_utils.deinit_arena_ref(&action_arena);
             const base = try app.describeToolActionCompletedWithAdvertised(
                 agent,
                 action_arena.allocator(),
@@ -8612,7 +8688,7 @@ pub fn Runtime(comptime App: type) type {
                 !@hasDecl(App, "writeHistoricalQuestionResolution")) return false;
 
             var answer_arena = std.heap.ArenaAllocator.init(app.alloc);
-            defer mem_utils.deinit_arena(answer_arena);
+            defer mem_utils.deinit_arena_ref(&answer_arena);
             const answers = (try question_answer.decodeJson(
                 answer_arena.allocator(),
                 result.output,
@@ -8634,8 +8710,8 @@ pub fn Runtime(comptime App: type) type {
             const capability = activeChildCapability(agent) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "resume command replay could not open result handle={s} err={s}",
-                    .{ handle, @errorName(err) },
+                    "resume command replay could not open result handle={s} err={t}",
+                    .{ handle, err },
                 );
                 return false;
             };
@@ -8647,8 +8723,8 @@ pub fn Runtime(comptime App: type) type {
             ) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "resume command replay could not read result handle={s} err={s}",
-                    .{ handle, @errorName(err) },
+                    "resume command replay could not read result handle={s} err={t}",
+                    .{ handle, err },
                 );
                 return false;
             };
@@ -8932,7 +9008,7 @@ pub fn Runtime(comptime App: type) type {
             });
             const handoff: ?ResumeHandoff = if (create_handoff) blk: {
                 const session_id = app.alloc.dupe(u8, v2.id()) catch |err| {
-                    debug_trace.logf("session", "resume handoff unavailable session={s} err={s}", .{ v2.id(), @errorName(err) });
+                    debug_trace.logf("session", "resume handoff unavailable session={s} err={t}", .{ v2.id(), err });
                     break :blk null;
                 };
                 break :blk .{ .session_id = session_id };
@@ -8948,8 +9024,9 @@ pub fn Runtime(comptime App: type) type {
             }
             app_lifecycle.CloseTrace.begin("subagent_host_close");
             disableSubagentHost(app, agent);
+            publishAuthority(app, null, &agent.session_persistence.v2, null, "session_unpublish");
+            traceAuthority("session_close_begin");
             v2.close();
-            agent.session_persistence.v2 = null;
             agent.session_persistence.history_ran_here = false;
             return handoff;
         }
@@ -8959,11 +9036,11 @@ pub fn Runtime(comptime App: type) type {
         fn enableSubagentHostV2(app: *App, agent: *AppAgent, v2: *session_adapter.Session) void {
             disableSubagentHost(app, agent);
             const children = app.alloc.create(subagent_child_state.V2Children) catch |err| {
-                debug_trace.logf("session", "interactive subagent host unavailable session={s} err={s}", .{ v2.id(), @errorName(err) });
+                debug_trace.logf("session", "interactive subagent host unavailable session={s} err={t}", .{ v2.id(), err });
                 return;
             };
             children.* = subagent_child_state.V2Children.init(app.alloc, v2, app.workspace_root);
-            agent.session_persistence.subagent_host = subagent_tool_host.Runtime.create(
+            const host = subagent_tool_host.Runtime.create(
                 app.alloc,
                 children,
                 subagentAuthorityResolver(app),
@@ -8977,24 +9054,27 @@ pub fn Runtime(comptime App: type) type {
                 else
                     .{},
             ) catch |err| {
-                debug_trace.logf("session", "interactive subagent host unavailable session={s} err={s}", .{ v2.id(), @errorName(err) });
+                debug_trace.logf("session", "interactive subagent host unavailable session={s} err={t}", .{ v2.id(), err });
                 children.deinit();
                 app.alloc.destroy(children);
                 return;
             };
             agent.session_persistence.v2_children = children;
-            bindToolboxBehind(app, agent.session_persistence.subagent_host.?);
+            bindToolboxBehind(app, host);
             // The person answers every agent's prompts in the terminal, so a
             // child's change that only a person may allow can reach them.
-            agent.session_persistence.subagent_host.?.managed.person_at_root = true;
+            host.managed.person_at_root = true;
             // Its children report to this agent, through the main loop.
             if (comptime @hasDecl(App, "postSubagentReport")) {
-                const host = agent.session_persistence.subagent_host.?;
                 host.report_sink = .{ .context = app, .post_fn = App.postSubagentReport, .mail_waiting_fn = App.subagentMailWaiting };
                 // A subagent's own host can message the subagent's parent,
                 // and its children are as deep as fx nests.
                 host.owner_has_parent = agent.role == .subagent;
                 host.authority_resolver.children_nest = agent.role != .subagent;
+            }
+            traceAuthority("host_configured");
+            publishAuthority(app, null, &agent.session_persistence.subagent_host, host, "host_publish");
+            if (comptime @hasDecl(App, "postSubagentReport")) {
                 if (comptime runtime_profile.allows(App, .auto_upgrade)) {
                     // Saves the continuations before the reports below, so
                     // the fold skips the works they replace. Their slots start
@@ -9027,7 +9107,7 @@ pub fn Runtime(comptime App: type) type {
         fn subagentParentPermissionMode(raw: ?*anyopaque, alloc: Allocator, parent_id: []const u8) ?types.PermissionMode {
             const app: *App = @ptrCast(@alignCast(raw.?));
             if (parentResolverOf(app, parent_id)) |parent| return parent.currentMode(alloc, parent_id) catch |err| {
-                debug_trace.logf("subagent", "parent permission mode unavailable parent={s} err={s}; using ask", .{ parent_id, @errorName(err) });
+                debug_trace.logf("subagent", "parent permission mode unavailable parent={s} err={t}; using ask", .{ parent_id, err });
                 return .ask;
             };
             if (comptime @hasField(@TypeOf(app.permission_state), "authority_mutex")) {
@@ -9116,7 +9196,7 @@ pub fn Runtime(comptime App: type) type {
         /// one, or null. Call under the authority lock, which guards the list
         /// of hosted agents.
         fn instanceWithSession(app: *App, root_id: []const u8) ?*AppAgent {
-            if (app.main_agent.session_persistence.v2) |v2| if (std.mem.eql(u8, v2.id(), root_id)) return &app.main_agent;
+            if (@import("app_agents_runtime.zig").Runtime(App).firstOpen(app)) if (app.main_agent.session_persistence.v2) |v2| if (std.mem.eql(u8, v2.id(), root_id)) return &app.main_agent;
             if (comptime @hasField(App, "child_agents")) {
                 for (app.child_agents.items) |child| {
                     if (child.agent.role != .instance) continue;
@@ -9281,7 +9361,7 @@ pub fn Runtime(comptime App: type) type {
                 provider_runtime.providerOf(app, agent),
                 provider_runtime.modelOf(app, agent),
             ) catch |err| {
-                debug_trace.logf("session", "event=js_host_session_commit outcome=dropped boundary=turn_piece err={s}", .{@errorName(err)});
+                debug_trace.logf("session", "event=js_host_session_commit outcome=dropped boundary=turn_piece err={t}", .{err});
                 return;
             };
             defer checkpoint.deinit(app.alloc);
@@ -9312,8 +9392,8 @@ pub fn Runtime(comptime App: type) type {
             ) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "event=js_host_session_commit outcome=dropped boundary={s} id={s} err={s}",
-                    .{ boundary, owner.state.id, @errorName(err) },
+                    "event=js_host_session_commit outcome=dropped boundary={s} id={s} err={t}",
+                    .{ boundary, owner.state.id, err },
                 );
                 return;
             };
@@ -9326,12 +9406,12 @@ pub fn Runtime(comptime App: type) type {
             ) catch |err| {
                 debug_trace.logf(
                     "session",
-                    "event=js_host_session_commit outcome=dropped boundary={s} id={s} expected_revision={s} err={s}",
+                    "event=js_host_session_commit outcome=dropped boundary={s} id={s} expected_revision={s} err={t}",
                     .{
                         boundary,
                         owner.state.id,
                         owner.revision orelse "",
-                        @errorName(err),
+                        err,
                     },
                 );
                 return;
@@ -9539,12 +9619,17 @@ pub fn Runtime(comptime App: type) type {
             return agent.session_persistence.fast_mode_model_bound;
         }
 
+        fn replaceSessionPreferences(app: *App, agent: *AppAgent, source: session_codec.DurableSessionPreferences) !void {
+            provider_runtime.publishPreferences(app, app.alloc, &agent.session_persistence.session_preferences, try source.dupe(app.alloc));
+        }
+
         fn applySessionPreferencePatch(
             app: *App,
             agent: *AppAgent,
             patch: SessionPreferencePatch,
         ) !void {
             try applyPreferencePatch(
+                app,
                 app.alloc,
                 &agent.session_persistence.session_preferences,
                 patch,
@@ -9555,8 +9640,8 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.degraded_warning_emitted) {
                 debug_trace.logf(
                     "session",
-                    "canonical persistence remains degraded err={s}",
-                    .{@errorName(err)},
+                    "canonical persistence remains degraded err={t}",
+                    .{err},
                 );
                 return;
             }
@@ -9755,21 +9840,18 @@ test "restored fast mode remains bound only for the configured model selection" 
 }
 
 fn applyPreferencePatch(
+    app: anytype,
     alloc: Allocator,
     target: *?session_codec.DurableSessionPreferences,
     patch: SessionPreferencePatch,
 ) !void {
     var current = target.* orelse return error.SessionPreferencesUnavailable;
     if (patch.provider) |provider| current.provider = provider;
-    if (patch.model) |model| {
-        const replacement = try alloc.dupe(u8, model);
-        alloc.free(current.model);
-        current.model = replacement;
-    }
+    if (patch.model) |model| current.model = try alloc.dupe(u8, model);
     if (patch.effort) |effort| current.effort = effort;
     if (patch.fast_mode) |fast_mode| current.fast_mode = fast_mode;
     if (patch.ultrafast_mode) |ultrafast_mode| current.ultrafast_mode = ultrafast_mode;
-    target.* = current;
+    provider_runtime.publishPreferences(app, alloc, target, current);
 }
 
 const TestHome = struct {
@@ -15933,6 +16015,80 @@ test "replay renders cancelled sibling calls in call order for new and pre-fix m
         try std.testing.expectEqualStrings("sleep 9", details[1].command_display.?);
         try std.testing.expectEqualStrings("read_file", details[2].tool_name);
         try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, details[2].outcome.?);
+    }
+}
+
+test "replay renders aborted execution tool results as cancelled only in cancelled turns" {
+    const alloc = std.testing.allocator;
+    const c1: types.ToolCall = .{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 6\"}" };
+    const c2: types.ToolCall = .{ .id = "c2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo ok\"}" };
+    const c3: types.ToolCall = .{ .id = "c3", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 6\"}" };
+    const aborted = session_runtime.aborted_tool_output;
+    const ok_out = "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":10,\"output_delta\":\"ok\\n\"}";
+    var calls = [_]types.ToolCall{ c1, c2, c3 };
+    var results = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("c1"), .tool_name = @constCast("shell"), .status = .failure, .output = @constCast(aborted), .output_bytes = aborted.len, .stored_output_bytes = aborted.len },
+        .{ .tool_call_id = @constCast("c2"), .tool_name = @constCast("shell"), .status = .success, .output = @constCast(ok_out), .output_bytes = ok_out.len, .stored_output_bytes = ok_out.len, .command_process_presentation = .{ .exit_code = 0 } },
+        .{ .tool_call_id = @constCast("c3"), .tool_name = @constCast("shell"), .status = .failure, .output = @constCast(aborted), .output_bytes = aborted.len, .stored_output_bytes = aborted.len },
+    };
+    var steps = [_]types.ToolExecutionStep{.{ .assistant = @constCast("Running tools."), .tool_calls = &calls, .tool_results = &results }};
+    const cancelled_history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("run three") },
+        .execution = .{ .tool_steps = &steps },
+        .terminal_reason = .cancelled,
+    } }};
+    {
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        var source_runtime: transcript_runtime.TranscriptRuntime = .{};
+        defer source_runtime.deinit(alloc);
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(app.alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){ .app = &app, .projection = &projection, .labels = &labels };
+        try Runtime(TestApp).replayHistoryToSink(&app, (&app).agent(), &sink, &cancelled_history, &labels);
+        try std.testing.expect(labels.wrote_cancelled_call);
+        try std.testing.expect(!labels.in_cancelled_turn);
+        const details = projection.runtime.notebook.tool_details.items;
+        try std.testing.expectEqual(@as(usize, 3), details.len);
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, details[0].outcome.?);
+        try std.testing.expectEqual(types.ToolOutcomeKind.completed, details[1].outcome.?);
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, details[2].outcome.?);
+    }
+    {
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        try replayHistoryForTest(&app, &cancelled_history);
+        try std.testing.expectEqual(@as(usize, 2), app.cancelled_command_detail_count);
+        for (app.raw_transcript_classes.items) |class| {
+            try std.testing.expect(class != .turn_cancellation);
+        }
+    }
+    {
+        var single_calls = [_]types.ToolCall{c1};
+        var single_results = [_]types.PersistedToolResult{results[0]};
+        var single_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &single_calls, .tool_results = &single_results }};
+        const non_cancelled = [_]types.HistoryTurn{
+            .{ .assistant = .{ .user = .{ .text = @constCast("normal") }, .assistant = @constCast("done"), .execution = .{ .tool_steps = &single_steps } } },
+            .{ .interrupted = .{ .user = .{ .text = @constCast("failed") }, .execution = .{ .tool_steps = &single_steps }, .terminal_reason = .failed } },
+        };
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        var source_runtime: transcript_runtime.TranscriptRuntime = .{};
+        defer source_runtime.deinit(alloc);
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(app.alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){ .app = &app, .projection = &projection, .labels = &labels };
+        try Runtime(TestApp).replayHistoryToSink(&app, (&app).agent(), &sink, &non_cancelled, &labels);
+        try std.testing.expect(!labels.wrote_cancelled_call);
+        try std.testing.expect(!labels.in_cancelled_turn);
+        const details = projection.runtime.notebook.tool_details.items;
+        try std.testing.expectEqual(@as(usize, 2), details.len);
+        try std.testing.expectEqual(types.ToolOutcomeKind.failed, details[0].outcome.?);
+        try std.testing.expectEqual(types.ToolOutcomeKind.failed, details[1].outcome.?);
     }
 }
 

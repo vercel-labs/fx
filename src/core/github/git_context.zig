@@ -274,7 +274,7 @@ fn runDirect(
         error.TimeoutExpired => return error.TimeoutExpired,
         error.Cancelled, error.CancelledBeforeExecution => return error.Canceled,
         else => {
-            debug_trace.logf("core", "trace git command left out err={s} limit_bytes={d}", .{ @errorName(err), output_limit });
+            debug_trace.logf("core", "trace git command left out err={t} limit_bytes={d}", .{ err, output_limit });
             return .failed;
         },
     };
@@ -333,7 +333,7 @@ fn prepareHere(arena: Allocator) Allocator.Error!safe_git.Prepared {
     const cwd = io_mod.realpathAlloc(arena, ".") catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
         else => {
-            debug_trace.logf("core", "git snapshot unavailable reason=cwd_unresolved error={s}", .{@errorName(err)});
+            debug_trace.logf("core", "git snapshot unavailable reason=cwd_unresolved error={t}", .{err});
             return .{ .refused = .repo_config_unavailable };
         },
     };

@@ -144,7 +144,7 @@ const FolderScanner = struct {
         const io = io_mod.getIo();
         var dir = std.Io.Dir.openDirAbsolute(io, dir_path, .{ .iterate = true }) catch |err| {
             if (err != error.FileNotFound and err != error.NotDir) {
-                debug_trace.logf("theme", "theme_catalog_folder_unreadable err={s}", .{@errorName(err)});
+                debug_trace.logf("theme", "theme_catalog_folder_unreadable err={t}", .{err});
             }
             return;
         };
@@ -153,7 +153,7 @@ const FolderScanner = struct {
         var it = dir.iterate();
         var listed: usize = 0;
         while (it.next(io) catch |err| blk: {
-            debug_trace.logf("theme", "theme_catalog_listing_stopped err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "theme_catalog_listing_stopped err={t}", .{err});
             break :blk null;
         }) |item| {
             if (self.cancelled()) return;
@@ -280,11 +280,11 @@ pub const Live = struct {
             return;
         }
         const previous = self.current(gpa) catch |err| {
-            debug_trace.logf("theme", "theme_catalog_scan_start_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "theme_catalog_scan_start_failed err={t}", .{err});
             return;
         };
         self.task = ScanTask.start(gpa, previous) catch |err| blk: {
-            debug_trace.logf("theme", "theme_catalog_scan_start_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "theme_catalog_scan_start_failed err={t}", .{err});
             break :blk null;
         };
     }
@@ -341,13 +341,13 @@ pub const Live = struct {
         const same_mark = std.mem.eql(u8, self.rows_current_buf[0..self.rows_current_len], marked);
         if (!self.rows_stale and same_mark) return false;
         const list = self.current(gpa) catch |err| {
-            debug_trace.logf("theme", "theme_rows_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "theme_rows_failed err={t}", .{err});
             return false;
         };
         var next: std.heap.ArenaAllocator = .init(gpa);
         const rows = buildRows(next.allocator(), list.entries, marked) catch |err| {
             next.deinit();
-            debug_trace.logf("theme", "theme_rows_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "theme_rows_failed err={t}", .{err});
             return false;
         };
         if (self.rows_arena) |*old| old.deinit();
@@ -425,7 +425,7 @@ const ScanTask = struct {
         }
         task.future = std.Io.concurrent(io_mod.getIo(), run, .{ task, gpa }) catch |err| blk: {
             // An Io that cannot run the task beside this thread scans here.
-            debug_trace.logf("theme", "theme_catalog_scan_inline err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "theme_catalog_scan_inline err={t}", .{err});
             task.run(gpa);
             break :blk null;
         };
@@ -434,7 +434,7 @@ const ScanTask = struct {
 
     fn run(self: *ScanTask, gpa: Allocator) void {
         self.result = scan(gpa, self.dirs, self.previous, &self.cancel) catch |err| blk: {
-            debug_trace.logf("theme", "theme_catalog_scan_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("theme", "theme_catalog_scan_failed err={t}", .{err});
             break :blk null;
         };
         self.done.store(true, .release);
