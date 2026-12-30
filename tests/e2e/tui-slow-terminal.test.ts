@@ -1,13 +1,29 @@
 import { describe, expect, test } from "bun:test";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import {
+  closeSync,
+  constants,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, runFx } from "../evals/eval-helpers";
+import { NONBLOCKING_TTY, owesTerminal, requireTerminalScope } from "./busy-terminal";
 import { waitForCondition } from "./fixtures/shared-helpers";
+import { exitStatus } from "./resume-fill-harness";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  heldFakeGatewayFinalText,
   shellQuote,
+  startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -586,5 +602,546 @@ describe("a terminal that answers fx's launch cursor query late", () => {
       }
     },
     TIMEOUT * 2,
+  );
+});
+
+// Holds PTY master reads while forwarding stdin (via a FIFO for low-jitter key
+// delivery), fills the slave PTY output buffer with spaces under O_NONBLOCK
+// until EAGAIN on SIGUSR1, and resumes reads on SIGUSR2.
+const BACKPRESSURE_RELAY = String.raw`
+import errno, fcntl, os, pty, select, signal, subprocess, sys, termios, tty
+folder, stderr_path, argv = sys.argv[1], sys.argv[2], sys.argv[3:]
+fifo_path = os.path.join(folder, "cmd.fifo")
+os.mkfifo(fifo_path)
+fifo_fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+master, slave = pty.openpty()
+slave_fill = os.open(os.ttyname(slave), os.O_WRONLY | os.O_NONBLOCK)
+def follow_size():
+    fcntl.ioctl(master, termios.TIOCSWINSZ, fcntl.ioctl(0, termios.TIOCGWINSZ, bytes(8)))
+follow_size()
+err_fd = open(stderr_path, "wb", buffering=0)
+fx = subprocess.Popen(argv, stdin=slave, stdout=slave, stderr=err_fd, start_new_session=True)
+os.close(slave)
+with open(os.path.join(folder, "fx.pid"), "w") as f: f.write(str(fx.pid))
+with open(os.path.join(folder, "relay.pid.tmp"), "w") as f: f.write(str(os.getpid()))
+os.replace(os.path.join(folder, "relay.pid.tmp"), os.path.join(folder, "relay.pid"))
+wake_read, wake_write = os.pipe()
+os.set_blocking(wake_write, False)
+signal.set_wakeup_fd(wake_write)
+state = {"hold": False, "ended": False, "filled": False}
+def on_winch(*_):
+    follow_size()
+    try: os.kill(fx.pid, signal.SIGWINCH)
+    except ProcessLookupError: pass
+def on_usr1(*_):
+    state["hold"] = True
+    state["filled"] = False
+def on_usr2(*_):
+    state["hold"] = False
+    state["filled"] = False
+signal.signal(signal.SIGUSR1, on_usr1)
+signal.signal(signal.SIGUSR2, on_usr2)
+signal.signal(signal.SIGCHLD, lambda *_: state.update(ended=fx.poll() is not None))
+signal.signal(signal.SIGWINCH, on_winch)
+tty.setraw(0)
+held_file = os.path.join(folder, "held")
+chunk = b" " * 4096
+while True:
+    if state["ended"] or fx.poll() is not None:
+        break
+    if state["hold"] and not state["filled"]:
+        total = 0
+        while True:
+            try:
+                n = os.write(slave_fill, chunk)
+                if n <= 0: break
+                total += n
+            except OSError as e:
+                if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK): break
+                raise
+        with open(held_file, "w") as hf: hf.write(str(total))
+        state["filled"] = True
+    reading = not state["hold"]
+    if reading and os.path.exists(held_file): os.remove(held_file)
+    ready, _, _ = select.select([0, wake_read, fifo_fd] + ([master] if reading else []), [], [], 0.05)
+    if wake_read in ready:
+        try: os.read(wake_read, 64)
+        except OSError: pass
+    if fifo_fd in ready:
+        try: cmd_bytes = os.read(fifo_fd, 4096)
+        except OSError: cmd_bytes = b""
+        if cmd_bytes:
+            os.write(master, cmd_bytes)
+        else:
+            os.close(fifo_fd)
+            fifo_fd = os.open(fifo_path, os.O_RDONLY | os.O_NONBLOCK)
+    if 0 in ready:
+        keys = os.read(0, 4096)
+        if keys: os.write(master, keys)
+    if master in ready:
+        try: out = os.read(master, 65536)
+        except OSError: out = b""
+        if not out: break
+        view = memoryview(out)
+        while view:
+            view = view[os.write(1, view):]
+status = fx.wait()
+err_fd.close()
+os.close(slave_fill)
+os.close(fifo_fd)
+os.set_blocking(master, False)
+try:
+    while os.read(master, 65536): pass
+except OSError: pass
+with open(os.path.join(folder, "exit.tmp"), "w") as f: f.write(str(status))
+os.replace(os.path.join(folder, "exit.tmp"), os.path.join(folder, "exit"))
+sys.exit(0)
+`;
+
+const BACKPRESSURE_SCOPES = "scroll,frame_commit,terminal,transcript";
+const BACKPRESSURE_INVALIDATION_LINE = "retention invalidated materialized endpoint after projection change";
+
+function paceMs(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function writeFifoNonBlocking(fifoPath: string, data: string, exitPath: string): Promise<boolean> {
+  const tryWrite = (): "ok" | "retry" => {
+    let fd: number;
+    try {
+      fd = openSync(fifoPath, constants.O_WRONLY | constants.O_NONBLOCK);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ENXIO") return "retry";
+      throw err;
+    }
+    try {
+      writeSync(fd, data);
+      return "ok";
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "EPIPE") return "retry";
+      throw err;
+    } finally {
+      closeSync(fd);
+    }
+  };
+  if (tryWrite() === "ok") return true;
+  let wrote = false;
+  await waitForCondition(
+    () => {
+      if (exitStatus(exitPath) !== undefined) return true;
+      if (tryWrite() === "ok") {
+        wrote = true;
+        return true;
+      }
+      return false;
+    },
+    1_000,
+    5,
+  );
+  if (wrote) return true;
+  if (exitStatus(exitPath) !== undefined) return false;
+  throw new Error(`fifo write returned no reader while waiting for ${exitPath}`);
+}
+
+function backpressureDepsAvailable(): boolean {
+  return tmuxAvailable() && Bun.which("python3") !== null && Bun.which("perl") !== null;
+}
+
+function nextSeededUint(state: { value: number }): number {
+  state.value = (Math.imul(state.value, 1664525) + 1013904223) >>> 0;
+  return state.value;
+}
+
+function parseTransitionPlanRows(line: string): { source: number; target: number } | null {
+  const src = line.match(/source_total_visual_rows=(\d+)/);
+  const dst = line.match(/target_total_visual_rows=(\d+)/);
+  if (src === null || dst === null) return null;
+  return { source: Number(src[1]), target: Number(dst[1]) };
+}
+
+type BackpressureTrialOptions = {
+  delayMs: number;
+  headerLen: number;
+  width: number;
+  height: number;
+  initialTheme: "dark" | "light";
+  targetTheme: "dark" | "light";
+  prefix: string;
+  trigger: string;
+  triggerRest: string;
+  requireRebaseCheckWhenMissed: boolean;
+};
+
+type BackpressureTrialResult = {
+  coalesced: boolean;
+  shrink: boolean;
+  geom: boolean;
+  noRebase: boolean;
+  docAppendAbsent: boolean;
+  zeroByteWouldBlock: boolean;
+  recovering: boolean;
+  crashed: boolean;
+  drained: boolean;
+  sawDone: boolean;
+  exitCode: number | undefined;
+  stderr: string;
+  tracePath: string;
+  keepRoot: () => void;
+  cleanup: () => void;
+  planLine: string;
+  frame2Segment: string;
+  step5Segment: string;
+};
+
+async function runBackpressureShrinkTrial(opts: BackpressureTrialOptions): Promise<BackpressureTrialResult> {
+  requireTerminalScope(BACKPRESSURE_SCOPES);
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-slow-term-bp-")));
+  const home = join(root, "home");
+  const workspace = join(root, "workspace");
+  const relayDir = join(root, "relay");
+  mkdirSync(join(home, ".fx"), { recursive: true });
+  mkdirSync(workspace, { recursive: true });
+  mkdirSync(relayDir, { recursive: true });
+  writeFileSync(
+    join(home, ".fx", "settings.json"),
+    JSON.stringify({ model: FAKE_GATEWAY_MODEL, auto_upgrade: false, theme: opts.initialTheme }),
+  );
+  const tracePath = join(root, "trace.log");
+  const stderrPath = join(root, "stderr.log");
+  const exitPath = join(relayDir, "exit");
+  const heldPath = join(relayDir, "held");
+  const fifoPath = join(relayDir, "cmd.fifo");
+  writeFileSync(tracePath, "");
+  writeFileSync(stderrPath, "");
+
+  const hold = heldFakeGatewayFinalText();
+  const gateway = startDynamicFakeGateway(
+    (body) => {
+      if (!body.includes('"read_file"')) return fakeGatewayFinalText("Shrink probe");
+      return hold.response;
+    },
+    { models: [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"], context_window: 1_000_000, max_tokens: 8192 }] },
+  );
+
+  // Leave NO_COLOR unset so switching themes actually redraws ANSI-styled rows.
+  const fxEnv: Record<string, string> = {
+    HOME: home,
+    PATH: "/usr/bin:/bin",
+    TERM: "xterm-256color",
+    COLORTERM: "truecolor",
+    AI_GATEWAY_API_KEY: "fake-slow-terminal-bp-key",
+    FX_GATEWAY_BASE_URL: gateway.baseUrl,
+    FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+    FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_TEST_SKIP_ONBOARDING: "1",
+    FX_PERMISSION_MODE: "full-access",
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: BACKPRESSURE_SCOPES,
+  };
+  const python = Bun.which("python3")!;
+  const perl = Bun.which("perl")!;
+  const envArgs = Object.entries(fxEnv).map(([key, value]) => shellQuote(`${key}=${value}`)).join(" ");
+  const cmd = `/usr/bin/env -i ${envArgs} ${shellQuote(python)} -c ${shellQuote(BACKPRESSURE_RELAY)} ${shellQuote(relayDir)} ${shellQuote(stderrPath)} ${shellQuote(perl)} -e ${shellQuote(NONBLOCKING_TTY)} ${shellQuote(FX_BIN)}`;
+  const session = await TmuxSession.create({
+    cmd,
+    cwd: workspace,
+    width: opts.width,
+    height: opts.height,
+    isolated: true,
+    env: { HOME: home, FX_SOUND: "0", TERM: "xterm-256color" },
+  });
+  const trace = () => readFileSync(tracePath, "utf8");
+  let keep = false;
+  const cleanup = () => {
+    if (!keep) rmSync(root, { recursive: true, force: true });
+  };
+  let relayPid: number | undefined;
+  try {
+    await session.waitForComposer(TIMEOUT);
+    const relayPidPath = join(relayDir, "relay.pid");
+    let parsedRelayPid = NaN;
+    const hasRelay = await waitForCondition(
+      () => {
+        if (!existsSync(relayPidPath)) return false;
+        parsedRelayPid = Number(readFileSync(relayPidPath, "utf8").trim());
+        return Number.isInteger(parsedRelayPid) && parsedRelayPid > 0;
+      },
+      5_000,
+      10,
+    );
+    if (!hasRelay || !Number.isInteger(parsedRelayPid) || parsedRelayPid <= 0) {
+      throw new Error(`relay did not write a valid relay.pid; trace=${tracePath}`);
+    }
+    relayPid = parsedRelayPid;
+
+    // A pipe-containing header without a leading `|` renders in the provisional
+    // tail until the delimiter row `---|---` confirms it as a held table,
+    // dropping those tail rows without invalidating the stable commit anchor.
+    const marker = "HDRMARK";
+    hold.send(`${opts.prefix}\n\n${"A".repeat(opts.headerLen)}${marker} | col\n`);
+    await session.sendText("Show stream");
+    const sawStable = await waitForCondition(
+      () => trace().includes("transcript_transition_commit state=stable") && !owesTerminal(trace()),
+      10_000,
+      20,
+    );
+    if (!sawStable) throw new Error(`initial stable commit did not appear; trace=${tracePath}`);
+    await session.waitForText(marker, 10_000);
+    await waitForCondition(() => !owesTerminal(trace()), 5_000, 10);
+
+    // Align right after a wire_frame write so an idle spinner beat does not
+    // consume the WouldBlock before our two coalesced inputs arrive.
+    const beforeWire = (trace().match(/\[frame_commit\] wire_frame /g) ?? []).length;
+    await waitForCondition(
+      () => (trace().match(/\[frame_commit\] wire_frame /g) ?? []).length > beforeWire && !owesTerminal(trace()),
+      3_000,
+      5,
+    );
+
+    const mark = trace().length;
+    process.kill(relayPid, "SIGUSR1");
+    await waitForCondition(() => existsSync(heldPath), 3_000, 2);
+
+    // Pacing delay only: aligns the SSE delimiter row and slash-picker key in
+    // the same render frame; trace events below prove whether they coalesced.
+    hold.send("---|---\n");
+    if (opts.delayMs > 0) await paceMs(opts.delayMs);
+    await writeFifoNonBlocking(fifoPath, opts.trigger, exitPath);
+
+    await waitForCondition(
+      () => trace().slice(mark).includes("transcript_transition_commit state=recovering") || exitStatus(exitPath) !== undefined,
+      3_000,
+      10,
+    );
+    const frame2Segment = trace().slice(mark);
+    const planLine = frame2Segment.split("\n").find((line) => line.includes("transcript_transition_plan")) ?? "";
+    const commitLine = frame2Segment.split("\n").find((line) => line.includes("transcript_transition_commit state=recovering")) ?? "";
+    const wireLine = frame2Segment.split("\n").find((line) => line.includes("[frame_commit] wire_frame ")) ?? "";
+    const rows = parseTransitionPlanRows(planLine);
+    const shrink =
+      planLine.includes("source_state=stable") &&
+      planLine.includes("source_compatible=false") &&
+      rows !== null &&
+      rows.source > rows.target;
+    const geom = planLine.includes("footer_reservation_changed=true") && planLine.includes("geometry_rebase=true");
+    const noRebase = planLine.includes("recovery_rebase=false");
+    const finalizeAt = frame2Segment.indexOf("transcript_transition_finalize");
+    const commitAt = frame2Segment.indexOf("transcript_transition_commit state=recovering");
+    const betweenFinalizeAndCommit =
+      finalizeAt !== -1 && commitAt > finalizeAt ? frame2Segment.slice(finalizeAt, commitAt) : frame2Segment;
+    const docAppendAbsent = finalizeAt !== -1 && commitAt > finalizeAt && !betweenFinalizeAndCommit.includes("document_append_plan");
+    const zeroByteWouldBlock =
+      wireLine.includes("accepted_bytes=0") &&
+      wireLine.includes("applied_scroll_rows=0") &&
+      wireLine.includes("cleanup=none") &&
+      wireLine.includes("err=WouldBlock");
+    const recovering =
+      commitLine.includes("state=recovering") &&
+      commitLine.includes("recovery_rebase=false") &&
+      commitLine.includes("append_committed=false") &&
+      commitLine.includes("shadow_state=terminal_partial_write");
+    const coalesced = shrink && geom && noRebase && docAppendAbsent && zeroByteWouldBlock && recovering;
+
+    let step5Segment = "";
+    if (coalesced || opts.requireRebaseCheckWhenMissed) {
+      const step5Mark = trace().length;
+      if (
+        exitStatus(exitPath) === undefined &&
+        (await writeFifoNonBlocking(fifoPath, `${opts.triggerRest} ${opts.targetTheme}\r`, exitPath))
+      ) {
+        await waitForCondition(
+          () => trace().slice(step5Mark).includes("transcript_source_publication_rebased") || exitStatus(exitPath) !== undefined,
+          5_000,
+          15,
+        );
+      }
+      step5Segment = trace().slice(step5Mark);
+    }
+
+    let exitCode = exitStatus(exitPath);
+    let drained = false;
+    let sawDone = false;
+    if (exitCode === undefined) {
+      try { process.kill(relayPid, "SIGUSR2"); } catch {}
+      if (coalesced || opts.requireRebaseCheckWhenMissed) {
+        drained = await waitForCondition(() => !owesTerminal(trace()) || exitStatus(exitPath) !== undefined, 5_000, 15);
+        hold.release("x | y\n\nSTREAM_RECOVERED_DONE\n");
+        if (exitStatus(exitPath) === undefined) {
+          sawDone = await session.waitForText("STREAM_RECOVERED_DONE", 10_000).then(() => true, () => false);
+        }
+        exitCode = exitStatus(exitPath);
+      }
+    }
+    const stderr = readFileSync(stderrPath, "utf8");
+    const crashed = exitCode !== undefined || stderr.includes("panic");
+    return {
+      coalesced,
+      shrink,
+      geom,
+      noRebase,
+      docAppendAbsent,
+      zeroByteWouldBlock,
+      recovering,
+      crashed,
+      drained,
+      sawDone,
+      exitCode,
+      stderr,
+      tracePath,
+      keepRoot: () => { keep = true; },
+      cleanup,
+      planLine,
+      frame2Segment,
+      step5Segment,
+    };
+  } finally {
+    if (relayPid !== undefined) {
+      try { process.kill(relayPid, "SIGUSR2"); } catch {}
+    }
+    hold.release("done");
+    await session.kill();
+    gateway.stop();
+  }
+}
+
+describe("nonblocking terminal backpressure during shrink", () => {
+  test.skipIf(!backpressureDepsAvailable())(
+    "tail shrink coalesced with footer growth under zero-byte WouldBlock survives a theme rewrite",
+    async () => {
+      let lo = 0;
+      let hi = 30;
+      let delayMs = 8;
+      let hit: BackpressureTrialResult | null = null;
+      const maxAttempts = 25;
+      for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+        const result = await runBackpressureShrinkTrial({
+          delayMs,
+          headerLen: 250,
+          width: 80,
+          height: 24,
+          initialTheme: "dark",
+          targetTheme: "light",
+          prefix: "kept prefix line",
+          trigger: "/",
+          triggerRest: "theme",
+          requireRebaseCheckWhenMissed: false,
+        });
+        if (result.coalesced) {
+          hit = result;
+          break;
+        }
+        result.cleanup();
+        if (result.geom && !result.shrink) {
+          lo = delayMs;
+          delayMs = (lo + hi) / 2;
+        } else if (result.shrink && !result.geom) {
+          hi = delayMs;
+          delayMs = (lo + hi) / 2;
+        }
+        if (hi - lo < 0.5) {
+          lo = 0;
+          hi = 30;
+          delayMs = 4 + (attempt % 12);
+        }
+      }
+      if (hit === null) {
+        throw new Error(`failed to coalesce tail shrink and footer growth within ${maxAttempts} attempts`);
+      }
+      const trial = hit;
+      try {
+        if (trial.crashed || trial.stderr !== "") {
+          trial.keepRoot();
+          throw new Error(
+            `fx crashed during recovery rewrite (exit=${String(trial.exitCode)}, trace=${trial.tracePath}):\n${trial.stderr}`,
+          );
+        }
+        expect(trial.shrink).toBe(true);
+        expect(trial.geom).toBe(true);
+        expect(trial.noRebase).toBe(true);
+        expect(trial.docAppendAbsent).toBe(true);
+        expect(trial.zeroByteWouldBlock).toBe(true);
+        expect(trial.recovering).toBe(true);
+        const rebaseAt = trial.step5Segment.indexOf("transcript_retention_rebase state=recovering");
+        const publishedAt = trial.step5Segment.lastIndexOf("transcript_source_publication_rebased");
+        if (rebaseAt === -1 || publishedAt === -1 || publishedAt < rebaseAt) {
+          trial.keepRoot();
+          throw new Error(`expected recovery retention rebase and publication; trace=${trial.tracePath}\n${trial.step5Segment}`);
+        }
+        const rebaseWindow = trial.step5Segment.slice(0, publishedAt);
+        if (rebaseWindow.includes(BACKPRESSURE_INVALIDATION_LINE)) {
+          trial.keepRoot();
+          throw new Error(`unexpected stale materialized endpoint invalidation; trace=${trial.tracePath}\n${rebaseWindow}`);
+        }
+        expect(trial.drained).toBe(true);
+        expect(trial.sawDone).toBe(true);
+        expect(trial.stderr).toBe("");
+      } finally {
+        trial.cleanup();
+      }
+    },
+    TIMEOUT * 6,
+  );
+
+  test.skipIf(!backpressureDepsAvailable())(
+    "seeded shrink, backpressure, and theme rewrite timings never abort or keep a stale endpoint",
+    async () => {
+      const prng = { value: 20261229 };
+      const widths = [72, 80, 96] as const;
+      const heights = [22, 24, 28] as const;
+      const triggers = [
+        ["/", "theme"],
+        ["/t", "heme"],
+        ["/th", "eme"],
+      ] as const;
+      const delays = [0, 2, 4, 6, 7, 8, 9, 10, 11, 12, 14, 16, 20, 24] as const;
+      for (let seed = 0; seed < 20; seed += 1) {
+        const delayMs = delays[nextSeededUint(prng) % delays.length]!;
+        const headerLen = 180 + (nextSeededUint(prng) % 140);
+        const width = widths[nextSeededUint(prng) % widths.length]!;
+        const height = heights[nextSeededUint(prng) % heights.length]!;
+        const [trigger, triggerRest] = triggers[nextSeededUint(prng) % triggers.length]!;
+        const darkToLight = seed % 2 === 0;
+        const trial = await runBackpressureShrinkTrial({
+          delayMs,
+          headerLen,
+          width,
+          height,
+          initialTheme: darkToLight ? "dark" : "light",
+          targetTheme: darkToLight ? "light" : "dark",
+          prefix: `kept seed ${seed}`,
+          trigger,
+          triggerRest,
+          requireRebaseCheckWhenMissed: true,
+        });
+        try {
+          if (trial.crashed || trial.stderr !== "") {
+            trial.keepRoot();
+            throw new Error(
+              `seed=${seed} delayMs=${delayMs} coalesced=${trial.coalesced} crashed (exit=${String(trial.exitCode)}, trace=${trial.tracePath}):\n${trial.stderr}`,
+            );
+          }
+          if (trial.coalesced) {
+            const rebaseAt = trial.step5Segment.indexOf("transcript_retention_rebase state=recovering");
+            const publishedAt = trial.step5Segment.lastIndexOf("transcript_source_publication_rebased");
+            if (rebaseAt === -1 || publishedAt < rebaseAt) {
+              trial.keepRoot();
+              throw new Error(`seed=${seed} missed recovery rebase; trace=${trial.tracePath}`);
+            }
+            if (trial.step5Segment.slice(0, publishedAt).includes(BACKPRESSURE_INVALIDATION_LINE)) {
+              trial.keepRoot();
+              throw new Error(`seed=${seed} retained stale materialized endpoint; trace=${trial.tracePath}`);
+            }
+          }
+        } finally {
+          trial.cleanup();
+        }
+      }
+    },
+    TIMEOUT * 9,
   );
 });

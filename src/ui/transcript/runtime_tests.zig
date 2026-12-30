@@ -418,7 +418,7 @@ fn testPaintPlan(
             .hint = runtime.layout.rows,
             .total_rows = runtime.layout.rows - footer_top + 1,
         },
-        .activity = .none,
+        .activity = null,
         .preserved_band = if (runtime.owned_top_row > 1)
             .{ .top = 1, .bottom = runtime.owned_top_row - 1, .owner = .preserved_shell }
         else
@@ -6561,52 +6561,6 @@ test "recomputeCursorFromTranscript skips ANSI in styled rows" {
     try std.testing.expectEqual(@as(u16, 8), runtime.cursor_col);
 }
 
-test "replaceTrailingTranscriptLine updates latest replaceable line" {
-    var sink = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .write_only });
-    defer sink.close(io_mod.getIo());
-
-    var runtime = TranscriptRuntime{
-        .stdout_file = sink,
-        .layout = .{
-            .rows = 24,
-            .cols = 80,
-            .content_bottom = 21,
-            .divider_top_row = 22,
-            .input_row = 23,
-        },
-    };
-    defer runtime.deinit(std.testing.allocator);
-
-    var metrics = Metrics{};
-    try runtime.writeTranscript(std.testing.allocator, &metrics, "started\n", true);
-    _ = try transcript_store.appendReplaceableTranscriptLine(&runtime, std.testing.allocator, &metrics, "progress one\n");
-    try std.testing.expect(try transcript_store.replaceTrailingTranscriptLine(&runtime, std.testing.allocator, &metrics, "progress two\n"));
-    try std.testing.expectEqualStrings("started\nprogress two\n", runtime.notebook.transcript.items);
-}
-
-test "replaceable line with ansi wrapper does not accumulate historical entries" {
-    var sink = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .write_only });
-    defer sink.close(io_mod.getIo());
-
-    var runtime = TranscriptRuntime{
-        .stdout_file = sink,
-        .layout = .{
-            .rows = 24,
-            .cols = 80,
-            .content_bottom = 21,
-            .divider_top_row = 22,
-            .input_row = 23,
-        },
-    };
-    defer runtime.deinit(std.testing.allocator);
-
-    var metrics = Metrics{};
-    try runtime.writeTranscript(std.testing.allocator, &metrics, "start\n", true);
-    _ = try transcript_store.appendReplaceableTranscriptLine(&runtime, std.testing.allocator, &metrics, "\x1b[38;5;245mline one\n\x1b[0m");
-    try std.testing.expect(try transcript_store.replaceTrailingTranscriptLine(&runtime, std.testing.allocator, &metrics, "\x1b[38;5;245mline two\n\x1b[0m"));
-    try std.testing.expectEqualStrings("start\n\x1b[38;5;245mline two\n\x1b[0m", runtime.notebook.transcript.items);
-}
-
 test "resize reservation never moves viewport above launch-owned row" {
     var sink = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
@@ -8107,14 +8061,14 @@ test "a pinned line takes no replaceable line's place, so a later trailing repla
     _ = try transcript_store.appendReplaceableTranscriptLine(&runtime, alloc, &metrics, "STATUS_ONE\n");
     const pinned = try runtime.appendPinnedLine(alloc, "PINNED_LINE\n", .turn_cancellation);
     try std.testing.expect(!runtime.notebook.replaceable_last_line);
-    try std.testing.expect(!try transcript_store.replaceTrailingTranscriptLine(&runtime, alloc, &metrics, "STATUS_TWO\n"));
+    try std.testing.expect(transcript_store.replaceableEntryId(&runtime) == null);
     try std.testing.expect(try runtime.settlePinnedLine(alloc, pinned, "SETTLED_LINE\n"));
-    try std.testing.expect(!try transcript_store.replaceTrailingTranscriptLine(&runtime, alloc, &metrics, "STATUS_TWO\n"));
+    try std.testing.expect(!runtime.notebook.replaceable_last_line);
+    try std.testing.expect(transcript_store.replaceableEntryId(&runtime) == null);
     var source = try runtime.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_ONE") != null);
     try std.testing.expect(std.mem.find(u8, source.bytes, "SETTLED_LINE") != null);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_TWO") == null);
 }
 
 /// A runtime whose tail is a replaceable line, for the tests below of each
@@ -8127,17 +8081,14 @@ fn runtimeWithReplaceableLine(alloc: std.mem.Allocator, metrics: *Metrics) !Tran
     return runtime;
 }
 
-/// The next trailing replace writes nothing, and the transcript still shows
-/// `kept`.
-fn expectReplaceLeavesTail(runtime: *TranscriptRuntime, metrics: *Metrics, kept: []const u8) !void {
+/// The replaceable state is cleared, and the transcript still shows `kept`.
+fn expectReplaceLeavesTail(runtime: *TranscriptRuntime, kept: []const u8) !void {
     const alloc = std.testing.allocator;
     try std.testing.expect(!runtime.notebook.replaceable_last_line);
     try std.testing.expect(transcript_store.replaceableEntryId(runtime) == null);
-    try std.testing.expect(!try transcript_store.replaceTrailingTranscriptLine(runtime, alloc, metrics, "STATUS_TWO\n"));
     var source = try runtime.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, source.bytes, kept) != null);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_TWO") == null);
 }
 
 /// What a failed write must leave as it was.
@@ -8264,74 +8215,6 @@ test "a replaceable line append that fails an allocation changes nothing" {
     }.write);
 }
 
-test "a trailing replace that fails an allocation keeps the transcript and its line in step" {
-    // A replace changes no entry, and its last step, after the line is
-    // rewritten, can fail too; so the rule is that the transcript and the
-    // tail entry show the same line, the old one or the new one.
-    const alloc = testing_allocator.no_resize;
-    const old_line = "STATUS_ONE\n";
-    const new_line = "STATUS_TWO_LONGER\n";
-    var fail_index: usize = 0;
-    while (true) : (fail_index += 1) {
-        var metrics = Metrics{};
-        var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22 }, .owned_top_row = 1 };
-        defer runtime.deinit(alloc);
-        _ = try transcript_store.appendRawTranscriptEntryClassified(&runtime, alloc, "EARLIER_LINE\n", .question_resolution);
-        const line = try transcript_store.appendReplaceableTranscriptLine(&runtime, alloc, &metrics, old_line);
-        runtime.notebook.transcript.shrinkAndFree(alloc, runtime.notebook.transcript.items.len);
-
-        var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = fail_index });
-        const replaced = transcript_store.replaceTrailingTranscriptLineSilent(&runtime, failing.allocator(), new_line) catch |err| {
-            try std.testing.expectEqual(error.OutOfMemory, err);
-            try std.testing.expectEqual(line, transcript_store.replaceableEntryId(&runtime).?);
-            const entries = runtime.notebook.entries.items;
-            const shown = entries[entries.len - 1].raw_bytes.bytes;
-            try std.testing.expect(std.mem.eql(u8, shown, old_line) or std.mem.eql(u8, shown, new_line));
-            try std.testing.expect(std.mem.endsWith(u8, runtime.notebook.transcript.items, shown));
-            continue;
-        };
-        try std.testing.expect(replaced);
-        if (!failing.has_induced_failure) return;
-    }
-}
-
-/// Replaces the trailing line of a transcript that already holds its whole
-/// cap's room with `new_line`. The capped write keeps no more than the cap,
-/// so the replace writes into the room the transcript has: it keeps its
-/// buffer, and its room stays at the cap.
-fn expectReplaceAtCapStaysWithinCap(new_line: []const u8) !void {
-    const alloc = testing_allocator.no_resize;
-    const cap_bytes: usize = 32;
-    var metrics = Metrics{};
-    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22 }, .owned_top_row = 1 };
-    defer runtime.deinit(alloc);
-    runtime.notebook.max_transcript_bytes = cap_bytes;
-    _ = try transcript_store.appendRawTranscriptEntryClassified(&runtime, alloc, "EARLIER_LINE\n", .question_resolution);
-    _ = try transcript_store.appendReplaceableTranscriptLine(&runtime, alloc, &metrics, "STATUS_ONE\n");
-    runtime.notebook.transcript.shrinkAndFree(alloc, runtime.notebook.transcript.items.len);
-    try runtime.notebook.transcript.ensureTotalCapacityPrecise(alloc, cap_bytes);
-    try std.testing.expect(runtime.notebook.replaceable_start + new_line.len > cap_bytes);
-    const buffer_before = runtime.notebook.transcript.items.ptr;
-
-    try std.testing.expect(try transcript_store.replaceTrailingTranscriptLineSilent(&runtime, alloc, new_line));
-    try std.testing.expectEqual(cap_bytes, runtime.notebook.transcript.capacity);
-    try std.testing.expectEqual(buffer_before, runtime.notebook.transcript.items.ptr);
-    try std.testing.expect(runtime.notebook.transcript.items.len > 0);
-    try std.testing.expect(std.mem.endsWith(u8, new_line, runtime.notebook.transcript.items));
-    const entries = runtime.notebook.entries.items;
-    try std.testing.expectEqualStrings(new_line, entries[entries.len - 1].raw_bytes.bytes);
-}
-
-test "a trailing replace at the transcript's cap takes no room past the cap" {
-    // The replace reserves no room past the cap the capped write keeps, so it
-    // never grows the transcript past the cap or fails when it already holds
-    // the cap's room.
-    // The line fits the cap, and the write trims the lines before it.
-    try expectReplaceAtCapStaysWithinCap("STATUS_TWO_LONGER_LINE\n");
-    // The line alone is over the cap, and the write keeps its tail.
-    try expectReplaceAtCapStaysWithinCap("OVERSIZED_STATUS_LINE_LONGER_THAN_THE_CAP");
-}
-
 test "a recorded write that fails an allocation keeps the shimmer and the untrimmed cache origin" {
     // The write forgets the shimmer only after the append that can fail, and
     // a failed append keeps the cache origin.
@@ -8343,14 +8226,14 @@ test "a recorded write that fails an allocation keeps the shimmer and the untrim
     runtime.notebook.transcript.shrinkAndFree(alloc, runtime.notebook.transcript.items.len);
     runtime.notebook.transcript_cache_origin_untrimmed = true;
     runtime.shimmer_active = true;
-    runtime.shimmer_is_overlay = true;
+    runtime.live_row_beat_clock = .{ .started_ms = 500 };
 
     var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
     try std.testing.expectError(error.OutOfMemory, runtime.writeTranscriptBytes(failing.allocator(), &metrics, "MORE\n", true));
     try std.testing.expectEqualStrings("EARLIER_LINE\n", runtime.notebook.transcript.items);
     try std.testing.expect(runtime.notebook.transcript_cache_origin_untrimmed);
     try std.testing.expect(runtime.shimmer_active);
-    try std.testing.expect(runtime.shimmer_is_overlay);
+    try std.testing.expectEqual(@as(?i64, 500), if (runtime.live_row_beat_clock) |c| c.started_ms else null);
 }
 
 test "a streamed reply chunk that fails an allocation changes nothing" {
@@ -8484,7 +8367,7 @@ test "a turn's summary ends the replaceable line, so a later trailing replace le
     var runtime = try runtimeWithReplaceableLine(alloc, &metrics);
     defer runtime.deinit(alloc);
     _ = try runtime.appendTurnSummaryEntry(alloc, .{ .turn_duration_ms = 61_000 });
-    try expectReplaceLeavesTail(&runtime, &metrics, "1m 1s");
+    try expectReplaceLeavesTail(&runtime, "1m 1s");
 }
 
 test "a notice ends the replaceable line, so a later trailing replace leaves it as it is" {
@@ -8493,7 +8376,7 @@ test "a notice ends the replaceable line, so a later trailing replace leaves it 
     var runtime = try runtimeWithReplaceableLine(alloc, &metrics);
     defer runtime.deinit(alloc);
     _ = try runtime.appendSemanticNotice(alloc, .{ .topic = "", .tone = .neutral, .body = "NOTICE_LINE" });
-    try expectReplaceLeavesTail(&runtime, &metrics, "NOTICE_LINE");
+    try expectReplaceLeavesTail(&runtime, "NOTICE_LINE");
 }
 
 test "a user prompt ends the replaceable line, so a later trailing replace leaves it as it is" {
@@ -8502,7 +8385,7 @@ test "a user prompt ends the replaceable line, so a later trailing replace leave
     var runtime = try runtimeWithReplaceableLine(alloc, &metrics);
     defer runtime.deinit(alloc);
     _ = try transcript_store.appendUserTurnOwnedForTest(&runtime, alloc, .{ .text = try alloc.dupe(u8, "USER_PROMPT"), .images = &.{} });
-    try expectReplaceLeavesTail(&runtime, &metrics, "USER_PROMPT");
+    try expectReplaceLeavesTail(&runtime, "USER_PROMPT");
 }
 
 test "a raw line inserted at the tail ends the replaceable line, so a later trailing replace leaves it as it is" {
@@ -8513,7 +8396,7 @@ test "a raw line inserted at the tail ends the replaceable line, so a later trai
     const tail = transcript_store.replaceableEntryId(&runtime).?;
     _ = (try runtime.insertRawBytesEntryClassifiedAfter(alloc, tail, try alloc.dupe(u8, "INSERTED_LINE\n"), .question_resolution)).?;
     try runtime.rebuildTranscriptCacheFromEntries(alloc, "test insert");
-    try expectReplaceLeavesTail(&runtime, &metrics, "INSERTED_LINE");
+    try expectReplaceLeavesTail(&runtime, "INSERTED_LINE");
 }
 
 test "a pinned tool status moved to the tail ends the replaceable line, so a later trailing replace leaves it as it is" {
@@ -8524,7 +8407,7 @@ test "a pinned tool status moved to the tail ends the replaceable line, so a lat
     const status = try transcript_store.appendPinnedToolStatusAtomic(&runtime, alloc, "● Read notes.txt\n");
     _ = try transcript_store.appendReplaceableTranscriptLine(&runtime, alloc, &metrics, "STATUS_ONE\n");
     try std.testing.expect(try transcript_store.replacePinnedToolStatusAtEndAtomic(&runtime, alloc, status, "● Read notes.txt (2 lines)\n"));
-    try expectReplaceLeavesTail(&runtime, &metrics, "(2 lines)");
+    try expectReplaceLeavesTail(&runtime, "(2 lines)");
 }
 
 test "a rewrite of a tail line that the replace did not write keeps it out of the replace" {
@@ -8535,7 +8418,7 @@ test "a rewrite of a tail line that the replace did not write keeps it out of th
     defer runtime.deinit(alloc);
     const pinned = try runtime.appendPinnedLine(alloc, "PINNED_LINE\n", .turn_cancellation);
     try std.testing.expect(try runtime.updateRawBytesEntry(alloc, pinned, "REWRITTEN_LINE\n"));
-    try expectReplaceLeavesTail(&runtime, &metrics, "REWRITTEN_LINE");
+    try expectReplaceLeavesTail(&runtime, "REWRITTEN_LINE");
 }
 
 test "a rewrite of the replaceable line keeps it replaceable" {
@@ -8545,12 +8428,12 @@ test "a rewrite of the replaceable line keeps it replaceable" {
     defer runtime.deinit(alloc);
     const line = transcript_store.replaceableEntryId(&runtime).?;
     try std.testing.expect(try runtime.updateRawBytesEntry(alloc, line, "STATUS_REWRITTEN\n"));
+    try std.testing.expect(runtime.notebook.replaceable_last_line);
     try std.testing.expectEqual(line, transcript_store.replaceableEntryId(&runtime).?);
-    try std.testing.expect(try transcript_store.replaceTrailingTranscriptLine(&runtime, alloc, &metrics, "STATUS_TWO\n"));
     var source = try runtime.prepareTranscriptSource(alloc, null);
     defer source.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_TWO") != null);
-    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_REWRITTEN") == null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_REWRITTEN") != null);
+    try std.testing.expect(std.mem.find(u8, source.bytes, "STATUS_ONE") == null);
 }
 
 test "a drop of the replaceable line ends it, so a later trailing replace leaves the line before it as it is" {
@@ -8561,7 +8444,7 @@ test "a drop of the replaceable line ends it, so a later trailing replace leaves
     _ = try transcript_store.appendRawTranscriptEntryClassified(&runtime, alloc, "EARLIER_LINE\n", .question_resolution);
     const line = try transcript_store.appendReplaceableTranscriptLine(&runtime, alloc, &metrics, "STATUS_ONE\n");
     try std.testing.expect(try transcript_store.dropEntriesAtomic(&runtime, alloc, &.{line}));
-    try expectReplaceLeavesTail(&runtime, &metrics, "EARLIER_LINE");
+    try expectReplaceLeavesTail(&runtime, "EARLIER_LINE");
 }
 
 test "Esc's Cancelling line becomes Cancelled in place once the cancel is saved, wherever later lines put it (D108)" {
@@ -10058,21 +9941,6 @@ test "classified replaceable append stores raw entry class" {
     const entry_id = try transcript_store.appendReplaceableTranscriptLineSilentClassified(&runtime, alloc, "Thinking...\n", .subagent_status);
 
     try std.testing.expectEqual(RawEntryClass.subagent_status, rawEntryClassForTest(&runtime, entry_id).?);
-}
-
-test "replaceTrailingTranscriptLineSilent swaps the trailing entry's bytes in place" {
-    const alloc = std.testing.allocator;
-    var runtime = TranscriptRuntime{};
-    defer runtime.deinit(alloc);
-
-    _ = try transcript_store.appendReplaceableTranscriptLineSilent(&runtime, alloc, "Thinking...\n");
-    const initial_id = runtime.notebook.entries.items[0].id();
-
-    const replaced = try transcript_store.replaceTrailingTranscriptLineSilent(&runtime, alloc, "Thinking... done\n");
-    try std.testing.expect(replaced);
-    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
-    try std.testing.expectEqual(initial_id, runtime.notebook.entries.items[0].id());
-    try std.testing.expectEqualStrings("Thinking... done\n", runtime.notebook.entries.items[0].raw_bytes.bytes);
 }
 
 test "updateRawBytesEntry swaps bytes when entry is trailing" {
@@ -11852,10 +11720,7 @@ test "transcript lifecycle preserves caller resolved activity metadata" {
     try std.testing.expectEqual(types.ToolActivityKind.open, started_kind);
     try std.testing.expectEqual(types.ToolActivityKind.open, runtime.toolActivityRecord(id).?.activity_kind);
     try std.testing.expectEqual(types.ToolActivityKind.open, runtime.focusedToolActivityKind().?);
-    switch (runtime.activityProjection()) {
-        .tool_slot => |slot| try std.testing.expectEqual(types.ToolActivityKind.open, slot.kind),
-        else => return error.TestExpectedEqual,
-    }
+    try std.testing.expect(runtime.worker_status_state().projection() == null);
 }
 
 test "transcript lifecycle terminal and finalization transitions stay batch safe" {
@@ -11904,7 +11769,7 @@ test "transcript lifecycle terminal and finalization transitions stay batch safe
             );
         try expectRawEntryBytes(&runtime, entry_id, expected_line);
     }
-    try std.testing.expect(runtime.activityProjection() == .none);
+    try std.testing.expect(runtime.worker_status_state().projection() == null);
 
     _ = try runtime.applyToolLifecycle(alloc, .{ .provisional = .{
         .id = lifecycleId(2, "old"),
@@ -11973,7 +11838,7 @@ test "completed tool status projection keeps lifecycle styling without activity 
         runtime.notebook.entries.items[0].raw_bytes.id,
         shared_theme.fx_dark.system_notice_text_style ++ "●\x1b[0m Ran pwd\x1b[0m \x1b[38;5;245mpwd\x1b[0m\n",
     );
-    try std.testing.expect(runtime.activityProjection() == .none);
+    try std.testing.expect(runtime.worker_status_state().projection() == null);
     try std.testing.expectEqual(@as(usize, 0), runtime.toolActivityRecordCount());
 }
 
@@ -16682,4 +16547,47 @@ test "empty view replay defers settle frame while full transcript open request i
         try std.testing.expect(!transition2.history_catchup_pending);
         try std.testing.expect(!transition2.history_settle_pending);
     }
+}
+
+test "pending turn summary holds hidden mark, survives flush OOM, swaps with slot, and clears on clearTranscript" {
+    const alloc = std.testing.allocator;
+    const tb = @import("../render_engine/transcript_blocks.zig");
+    var runtime: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22 } };
+    defer runtime.deinit(alloc);
+
+    try runtime.holdTurnSummary(alloc, .{ .completed_at_ms = 500, .turn_duration_ms = 2_000 }, false);
+    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
+    const mark = runtime.notebook.entries.items[0].raw_bytes;
+    try std.testing.expect(tb.isTurnEndMark(mark));
+    runtime.pending_turn_summary.?.recap = .{ .text = try alloc.dupe(u8, "Ran 1 command · ") };
+
+    // Pre-commit OOM keeps pending_turn_summary intact without leaking or duplicating.
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    try std.testing.expectError(error.OutOfMemory, runtime.flushPendingTurnSummary(failing.allocator()));
+    try std.testing.expect(runtime.pending_turn_summary != null);
+    try std.testing.expectEqual(@as(usize, 1), runtime.notebook.entries.items.len);
+
+    // Slot swap isolates pending_turn_summary per transcript.
+    var slot: transcript_runtime.TranscriptSlot = undefined;
+    TranscriptRuntime.initSlotInto(&slot);
+    defer TranscriptRuntime.deinitSlot(&slot, alloc);
+    runtime.swapSlot(&slot);
+    try std.testing.expect(runtime.pending_turn_summary == null);
+    try std.testing.expect(slot.pending_turn_summary != null);
+    runtime.swapSlot(&slot);
+
+    // Flushing writes once and leaves pending_turn_summary null.
+    try std.testing.expect(try runtime.flushPendingTurnSummary(alloc));
+    try std.testing.expect(runtime.pending_turn_summary == null);
+    try std.testing.expect(!try runtime.flushPendingTurnSummary(alloc));
+    try std.testing.expectEqual(@as(usize, 2), runtime.notebook.entries.items.len);
+    const visible = runtime.notebook.entries.items[1].raw_bytes;
+    try std.testing.expect(!tb.isTurnEndMark(visible));
+    try std.testing.expectEqualStrings("Ran 1 command · ", visible.turn_recap.text);
+
+    // clearTranscript frees any held summary.
+    try runtime.holdTurnSummary(alloc, .{ .turn_duration_ms = 1_000 }, true);
+    runtime.pending_turn_summary.?.recap = .{ .text = try alloc.dupe(u8, "Old · ") };
+    runtime.clearTranscript(alloc);
+    try std.testing.expect(runtime.pending_turn_summary == null);
 }
