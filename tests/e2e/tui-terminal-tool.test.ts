@@ -3396,3 +3396,152 @@ describe("terminal checkpoint combining suffix bounds", () => {
     expect(sawOversized).toBe(true);
   }, TIMEOUT * 3);
 });
+
+describe("tty interact ended-session failure message", () => {
+  const BIN = process.env.FX_TEST_BIN ?? FX_BIN;
+  const ENDED_MSG =
+    "The command already ended, and any remaining output is still available; call interact with this session_id and no chars to read it.";
+
+  function toolOutputText(requestBody: string, callId: string): string {
+    const parsed = JSON.parse(requestBody) as {
+      prompt?: Array<{ role?: string; content?: Array<Record<string, unknown>> }>;
+    };
+    for (const message of parsed.prompt ?? []) {
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content) {
+        if ((part.toolCallId ?? part.tool_call_id) === callId) return contentText(part.output);
+      }
+    }
+    throw new Error(`missing tool output for ${callId}`);
+  }
+
+  function startEndedFlow(fixture: ReturnType<typeof createFixture>) {
+    const readyPath = join(fixture.root, "ready");
+    const goPath = join(fixture.root, "go");
+    const command = `printf PART1_; : > ${shellQuote(readyPath)}; until [ -f ${shellQuote(goPath)} ]; do sleep 0.01; done; printf 'PART2\\n'`;
+    let sessionId = "";
+    let sawPart1 = false;
+    let pollCount = 0;
+    let step: "run" | "poll" | "write" | "read" | "done" = "run";
+    let writeRaw = "";
+    let readRaw = "";
+
+    const gateway = startDynamicFakeGateway(async (body) => {
+      if (step === "run") {
+        step = "poll";
+        return ttyRun("ended_run", command, { yield_time_ms: 300 });
+      }
+      if (step === "poll") {
+        const lastId = pollCount === 0 ? "ended_run" : `ended_poll_${pollCount}`;
+        const raw = toolOutputText(body, lastId);
+        const parsed = parseToolResultJson<{ session_id?: string; state?: string; output_delta?: string }>(raw);
+        if (!sessionId) sessionId = parsed.session_id ?? "";
+        if ((parsed.output_delta ?? "").includes("PART1_")) sawPart1 = true;
+        if (!sawPart1 && pollCount < 5) {
+          await waitForPath(readyPath, TIMEOUT);
+          pollCount += 1;
+          return fakeGatewayToolCall(`ended_poll_${pollCount}`, "shell", {
+            request: { action: "interact", session_id: sessionId, chars: " ", yield_time_ms: 200 },
+          });
+        }
+        if (!sessionId || !sawPart1) {
+          throw new Error(`expected PART1_ and session_id, got ${raw}`);
+        }
+        writeFileSync(goPath, "go\n");
+        const exited = await waitForCondition(() => {
+          try {
+            return terminalRecords(fixture.home).some((r) => r.session_id === sessionId && r.lifecycle === "exited");
+          } catch {
+            return false;
+          }
+        }, TIMEOUT);
+        if (!exited) throw new Error(`terminal ${sessionId} did not transition to exited`);
+        step = "write";
+        return fakeGatewayToolCall("ended_write", "shell", {
+          request: { action: "interact", session_id: sessionId, chars: "g" },
+        });
+      }
+      if (step === "write") {
+        writeRaw = stripCarriedContextNotes(toolOutputText(body, "ended_write")).trim();
+        step = "read";
+        return fakeGatewayToolCall("ended_read", "shell", {
+          request: { action: "interact", session_id: sessionId },
+        });
+      }
+      if (step === "read") {
+        readRaw = stripCarriedContextNotes(toolOutputText(body, "ended_read")).trim();
+        step = "done";
+        return fakeGatewayFinalText("ENDED_RECOVERY_DONE");
+      }
+      return new Response("unexpected request", { status: 500 });
+    });
+    gateways.push(gateway);
+    return {
+      gateway,
+      getWriteRaw: () => writeRaw,
+      getReadRaw: () => readRaw,
+    };
+  }
+
+  test("fx ask reports ended-session message on interact(chars) and recovers output without chars", async () => {
+    const fixture = createFixture("fx-tty-ended-ask-");
+    const flow = startEndedFlow(fixture);
+    const result = await runFx(["ask", "--json", "Run tty and interact after exit."], {
+      cwd: fixture.workspace,
+      env: askEnv(fixture, flow.gateway),
+      timeoutMs: TIMEOUT,
+      bin: BIN,
+    });
+    expect(result.code, `stderr=${result.stderr} trace=${fixture.tracePath}`).toBe(0);
+    expect(result.stderr, `trace=${fixture.tracePath}`).not.toContain("panic:");
+    const writeJson = JSON.parse(flow.getWriteRaw()) as {
+      error?: { tool?: string; code?: string; retryable?: boolean; message?: string };
+    };
+    const readJson = JSON.parse(flow.getReadRaw()) as {
+      state?: string;
+      exit_code?: number;
+      output_delta?: string;
+    };
+    if (process.env.FX_PRINT_SCREEN === "1") {
+      console.log(`ASK_WRITE_RAW=${flow.getWriteRaw()}`);
+      console.log(`ASK_READ_RAW=${flow.getReadRaw()}`);
+      console.log(`ASK_STDOUT=${result.stdout}`);
+    }
+    expect(writeJson, `trace=${fixture.tracePath}`).toEqual({
+      error: {
+        tool: "shell",
+        code: "TerminalNotReady",
+        retryable: false,
+        message: ENDED_MSG,
+      },
+    });
+    expect(readJson.state, `trace=${fixture.tracePath}`).toBe("completed");
+    expect(readJson.exit_code, `trace=${fixture.tracePath}`).toBe(0);
+    expect(readJson.output_delta ?? "", `trace=${fixture.tracePath}`).toContain("PART2");
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable())(
+    "TUI Ctrl-O expanded view shows ended-session interact failure message",
+    async () => {
+      const fixture = createFixture("fx-tty-ended-tui-");
+      const flow = startEndedFlow(fixture);
+      const session = await launch(fixture, flow.gateway, shellQuote(BIN));
+      await session.sendText("Run tty and interact after exit.");
+      await session.waitForReplyAndTurnEnd("ENDED_RECOVERY_DONE", TIMEOUT);
+      await session.waitForStableComposer(TIMEOUT);
+
+      const collapsed = (await session.capturePaneGrid()).map((line) => line.trimEnd());
+      await session.sendKeys("C-o");
+      await session.waitForText("esc close · pgup/pgdn scroll", TIMEOUT);
+      const expanded = (await session.capturePaneGrid()).map((line) => line.trimEnd());
+      if (process.env.FX_PRINT_SCREEN === "1") {
+        console.log("TUI_COLLAPSED_BEGIN\n" + collapsed.join("\n") + "\nTUI_COLLAPSED_END");
+        console.log("TUI_EXPANDED_BEGIN\n" + expanded.join("\n") + "\nTUI_EXPANDED_END");
+      }
+      const normalized = expanded.map((line) => line.trim()).filter(Boolean).join(" ");
+      expect(normalized, `trace=${fixture.tracePath}\n${expanded.join("\n")}`).toContain(ENDED_MSG);
+      expect(readFileSync(fixture.stderrPath, "utf8"), `trace=${fixture.tracePath}`).toBe("");
+    },
+    TIMEOUT,
+  );
+});

@@ -2502,6 +2502,7 @@ fn callTtyInteract(
                 else => return runtimeFailure(ctx, error.InvalidTerminalResult),
             },
         };
+        if (ready_result.session.lifecycle == .exited) return .{ .failure = try ctx.allocator.dupe(u8, "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalNotReady\",\"retryable\":false,\"message\":\"" ++ tty_ended_msg ++ "\"}}") };
         if (ready_result.session.lifecycle != .running) {
             return runtimeFailure(ctx, error.TerminalNotReady);
         }
@@ -2513,7 +2514,7 @@ fn callTtyInteract(
         } }) catch |err| return runtimeFailure(ctx, err);
         defer acquired.deinit(ctx.allocator);
         switch (acquired.result.view()) {
-            .failure => return cloneTerminalFailure(ctx, acquired.result.view()),
+            .failure => return ttyWriteFailure(ctx, session_id, acquired.result.view()),
             .success => |success| switch (success) {
                 .write => {},
                 else => return runtimeFailure(ctx, error.InvalidTerminalResult),
@@ -2534,7 +2535,7 @@ fn callTtyInteract(
                 var buf: [160]u8 = undefined;
                 const msg = std.mem.print(&buf, "PTY input buffer full; wrote {d} of {d} bytes. Send the remaining bytes.", .{ used.partial_write.written, used.partial_write.total }) catch unreachable;
                 return .{ .failure = try std.json.Stringify.valueAlloc(ctx.allocator, .{ .@"error" = .{ .tool = "shell", .code = "Cancelled", .session_id = session_id, .message = msg, .retryable = true } }, .{}) };
-            } else return cloneTerminalFailure(ctx, used.result.view()),
+            } else return ttyWriteFailure(ctx, session_id, used.result.view()),
             .success => |success| switch (success) {
                 .write => |value| value.accepted_bytes,
                 else => return runtimeFailure(ctx, error.InvalidTerminalResult),
@@ -2548,7 +2549,7 @@ fn callTtyInteract(
         } }) catch |err| return runtimeFailure(ctx, err);
         defer released.deinit(ctx.allocator);
         const facts = switch (released.result.view()) {
-            .failure => return cloneTerminalFailure(ctx, released.result.view()),
+            .failure => return ttyWriteFailure(ctx, session_id, released.result.view()),
             .success => |success| switch (success) {
                 .write => |value| value.session,
                 else => return runtimeFailure(ctx, error.InvalidTerminalResult),
@@ -2775,7 +2776,8 @@ fn executeAuthorizedTerminal(
             owned.authority = authority.view();
             break :blk owned;
         } },
-        .start, .inspect, .list => return error.InvalidTerminalRequest,
+        .inspect => |v| .{ .inspect = .{ .session_id = v.session_id, .authority = authority.view() } },
+        .start, .list => return error.InvalidTerminalRequest,
     };
     return executeTerminal(ctx, authorized);
 }
@@ -2844,6 +2846,20 @@ fn reloadTerminalAuthority(
         .transport_role = ctx.terminal_transport_role,
         .actor = .agent,
     });
+}
+
+const tty_ended_msg = "The command already ended, and any remaining output is still available; call interact with this session_id and no chars to read it.";
+
+/// Appends `tty_ended_msg` to a `lease_conflict` or `invalid_lifecycle` write
+/// failure when the terminal has already exited; caller owns the returned bytes.
+noinline fn ttyWriteFailure(ctx: tool_dispatch.DispatchContext, session_id: []const u8, res: terminal_contracts.Result) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    const out = try cloneTerminalFailure(ctx, res);
+    if (res != .failure or !std.mem.endsWith(u8, out.failure, "}}") or (res.failure.code != .lease_conflict and res.failure.code != .invalid_lifecycle)) return out;
+    var insp = executeAuthorizedTerminal(ctx, session_id, .{ .inspect = .{ .session_id = session_id } }) catch return out;
+    defer insp.deinit(ctx.allocator);
+    if (insp.result.view() != .success or insp.result.view().success != .inspect or insp.result.view().success.inspect.session.lifecycle != .exited) return out;
+    defer ctx.allocator.free(out.failure);
+    return .{ .failure = try std.mem.concat(ctx.allocator, u8, &.{ out.failure[0 .. out.failure.len - 2], ",\"message\":\"" ++ tty_ended_msg ++ "\"}}" }) };
 }
 
 fn cloneTerminalFailure(
@@ -10152,4 +10168,139 @@ test "embedded NUL: fixed-seed randomized shell decode invariant" {
         defer interact_decoded.deinit(alloc);
         try std.testing.expectEqualStrings(chars, interact_decoded.as(OwnedInput).value.chars.?);
     }
+}
+
+fn testTtyWriteFailureAlloc(
+    alloc: Allocator,
+    base_ctx: tool_dispatch.DispatchContext,
+    session_id: []const u8,
+    res: terminal_contracts.Result,
+) !void {
+    var ctx = base_ctx;
+    ctx.allocator = alloc;
+    const out = try ttyWriteFailure(ctx, session_id, res);
+    defer out.deinit(alloc);
+    if (std.mem.find(u8, out.failure, "\"message\"") == null) return error.OutOfMemory;
+    try std.testing.expect(std.mem.endsWith(u8, out.failure, tty_ended_msg ++ "\"}}"));
+}
+
+test "tty ended message contract and TerminalNotReady non-exited fallback" {
+    try std.testing.expectEqualStrings(
+        "The command already ended, and any remaining output is still available; call interact with this session_id and no chars to read it.",
+        tty_ended_msg,
+    );
+    for (tty_ended_msg) |b| {
+        try std.testing.expect(b >= 0x20 and b <= 0x7e and b != '"' and b != '\\');
+    }
+    const plain = try runtimeFailure(.{ .allocator = std.testing.allocator }, error.TerminalNotReady);
+    defer plain.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings(
+        "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalNotReady\",\"retryable\":false}}",
+        plain.failure,
+    );
+}
+
+test "tty interact ended failure message across codes lifecycles and OOM" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+    const alloc = t.alloc;
+    const ctx = t.context();
+
+    const sid = try t.startSteeredTty("until [ -f go ]; do sleep 0.01; done; printf PART2", 1);
+    defer alloc.free(sid);
+
+    const lease_err: terminal_contracts.Result = .{ .failure = .{
+        .action = .write,
+        .code = .lease_conflict,
+        .session_id = sid,
+        .retryable = false,
+    } };
+    const lifecycle_err: terminal_contracts.Result = .{ .failure = .{
+        .action = .write,
+        .code = .invalid_lifecycle,
+        .session_id = sid,
+        .retryable = false,
+    } };
+    const missing_err: terminal_contracts.Result = .{ .failure = .{
+        .action = .write,
+        .code = .session_not_found,
+        .session_id = sid,
+        .retryable = false,
+    } };
+
+    // Running (live human-takeover lease_conflict): byte-identical, no message.
+    const raw_lease = try cloneTerminalFailure(ctx, lease_err);
+    defer raw_lease.deinit(alloc);
+    const run_lease = try ttyWriteFailure(ctx, sid, lease_err);
+    defer run_lease.deinit(alloc);
+    try std.testing.expectEqualStrings(raw_lease.failure, run_lease.failure);
+
+    // Let the command exit without observing/finalizing it in managed runtime.
+    try t.tmp.dir.writeFile(std.testing.io, .{ .sub_path = "go", .data = "" });
+    var waited = try executeAuthorizedTerminal(ctx, sid, .{ .wait = .{
+        .session_id = sid,
+        .return_when = .exit,
+        .safety_ceiling_ms = 5_000,
+    } });
+    defer waited.deinit(alloc);
+    try std.testing.expectEqual(terminal_contracts.Lifecycle.exited, waited.result.view().success.wait.session.lifecycle);
+
+    // Exited lease_conflict and invalid_lifecycle: exact message, fields intact.
+    for ([_]struct { res: terminal_contracts.Result, code: []const u8 }{
+        .{ .res = lease_err, .code = "lease_conflict" },
+        .{ .res = lifecycle_err, .code = "invalid_lifecycle" },
+    }) |case| {
+        const res = try ttyWriteFailure(ctx, sid, case.res);
+        defer res.deinit(alloc);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, res.failure, .{});
+        defer parsed.deinit();
+        const fail = parsed.value.object.get("failure").?.object;
+        try std.testing.expectEqualStrings("write", fail.get("action").?.string);
+        try std.testing.expectEqualStrings(case.code, fail.get("code").?.string);
+        try std.testing.expectEqualStrings(sid, fail.get("session_id").?.string);
+        try std.testing.expectEqual(false, fail.get("retryable").?.bool);
+        try std.testing.expectEqualStrings(tty_ended_msg, fail.get("message").?.string);
+    }
+
+    // Unrelated code: byte-identical, no message, zero inspect RPCs.
+    const raw_missing = try cloneTerminalFailure(ctx, missing_err);
+    defer raw_missing.deinit(alloc);
+    const corr_before = t.client.nextCorrelationId().value;
+    const got_missing = try ttyWriteFailure(ctx, sid, missing_err);
+    defer got_missing.deinit(alloc);
+    const corr_after = t.client.nextCorrelationId().value;
+    try std.testing.expectEqualStrings(raw_missing.failure, got_missing.failure);
+    try std.testing.expectEqual(corr_before +% 1, corr_after);
+
+    // OOM across cloneTerminalFailure, inspect, and message append path.
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, testTtyWriteFailureAlloc, .{
+        ctx,
+        sid,
+        lease_err,
+    });
+
+    // TerminalNotReady on exited session with chars -> exact message, then recover without chars.
+    const write_res = try callTtyInteract(ctx, .{ .action = .interact, .session_id = sid, .chars = "g" }, 5_000);
+    defer write_res.deinit(alloc);
+    try std.testing.expectEqualStrings(
+        "{\"error\":{\"tool\":\"shell\",\"code\":\"TerminalNotReady\",\"retryable\":false,\"message\":\"" ++ tty_ended_msg ++ "\"}}",
+        write_res.failure,
+    );
+
+    const read_res = try callTtyInteract(ctx, .{ .action = .interact, .session_id = sid }, 5_000);
+    defer read_res.deinit(alloc);
+    var read_parsed = try std.json.parseFromSlice(std.json.Value, alloc, read_res.success, .{});
+    defer read_parsed.deinit();
+    try std.testing.expectEqualStrings("completed", read_parsed.value.object.get("state").?.string);
+    try std.testing.expectEqual(@as(i64, 0), read_parsed.value.object.get("exit_code").?.integer);
+    try std.testing.expect(std.mem.find(u8, read_parsed.value.object.get("output_delta").?.string, "PART2") != null);
+
+    // Closed session: invalid_lifecycle stays byte-identical with no message.
+    const raw_lifecycle = try cloneTerminalFailure(ctx, lifecycle_err);
+    defer raw_lifecycle.deinit(alloc);
+    const closed_lifecycle = try ttyWriteFailure(ctx, sid, lifecycle_err);
+    defer closed_lifecycle.deinit(alloc);
+    try std.testing.expectEqualStrings(raw_lifecycle.failure, closed_lifecycle.failure);
 }
