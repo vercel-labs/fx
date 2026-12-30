@@ -189,6 +189,7 @@ function createFixtureRoot(_label: string, workspaceName = "workspace"): Fixture
 // compactor records, writing `<heldMarker>.<n>`, until `release` exists. On
 // old builds a second write took the same records during that hold, and its
 // clear of them panicked.
+const REASONING_FILLER = Array.from({ length: 10_000 }, (_, i) => `${i.toString(36).padStart(7, "w")} `).join("");
 function compactionRaceFixture(label: string) {
   const root = createFixtureRoot(label);
   writeFileSync(join(root.workspace, "notes.txt"), "RACE_READ_SENTINEL\n");
@@ -215,7 +216,8 @@ function compactionRaceFixture(label: string) {
     // turn, and each read becomes a compactor record.
     return fakeGatewaySse([
       { type: "reasoning-start", id: `race-reasoning-${counts.mainSteps}` },
-      { type: "reasoning-end", id: `race-reasoning-${counts.mainSteps}`, providerMetadata: { openai: { reasoningEncryptedContent: `RACE_REASONING_${counts.mainSteps}` + "a".repeat(80_000) } } },
+      { type: "reasoning-delta", id: `race-reasoning-${counts.mainSteps}`, delta: REASONING_FILLER },
+      { type: "reasoning-end", id: `race-reasoning-${counts.mainSteps}`, providerMetadata: { openai: { reasoningEncryptedContent: `RACE_REASONING_${counts.mainSteps}` } } },
       ...(counts.mainSteps === 1
         ? [{ type: "tool-call", toolCallId: "race-child", toolName: "subagent", input: { request: { action: "message", agent: "racer", message: "RACE_CHILD_TASK keep working" } } }]
         : []),
@@ -5908,7 +5910,7 @@ describe("gateway stream lifecycle", () => {
         session_id: string;
       };
       expect(firstJson.model).toBe(MODEL);
-      expect(firstJson.final_output).toBe("First saved turn completed.");
+      expect(firstJson.final_output).toBe("**First saved turn completed.**");
       expect(first.stdout).not.toContain("REPLAY_PRIVATE_REASONING");
       expect(first.stdout).not.toContain("REPLAY_TOOL_SIGNATURE");
       expect(gateway.requests[1].body).toContain("REPLAY_TOOL_SIGNATURE");
@@ -11749,7 +11751,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       }
       if (ordinary <= 6) return fakeGatewaySse([
         { type: "reasoning-start", id: `reasoning-${ordinary}` },
-        { type: "reasoning-end", id: `reasoning-${ordinary}`, providerMetadata: { openai: { reasoningEncryptedContent: `LARGE_REASONING_${ordinary}` + "a".repeat(80_000) } } },
+        { type: "reasoning-delta", id: `reasoning-${ordinary}`, delta: REASONING_FILLER },
+        { type: "reasoning-end", id: `reasoning-${ordinary}`, providerMetadata: { openai: { reasoningEncryptedContent: `LARGE_REASONING_${ordinary}` } } },
         { type: "tool-call", toolCallId: `read-${ordinary}`, toolName: "read_file", input: { path: "sentinel.txt" } },
         { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
       ]);
@@ -17678,8 +17681,11 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
   }, 60_000);
 
   // A model reply that stays open until `hold.release` ends it with no text
-  // and the finish reason `other`.
-  const heldEmptyOtherReply = (hold: { started: boolean; release?: () => void }) => {
+  // and `finishReason`.
+  const heldEmptyReply = (
+    hold: { started: boolean; release?: () => void },
+    finishReason: { unified: string; raw: string },
+  ) => {
     const encoder = new TextEncoder();
     let timer: ReturnType<typeof setInterval> | undefined;
     return new Response(new ReadableStream<Uint8Array>({
@@ -17690,7 +17696,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           clearInterval(timer);
           controller.enqueue(encoder.encode(`data: ${JSON.stringify({
             type: "finish",
-            finishReason: { unified: "other", raw: "UNEXPECTED_TOOL_CALL" },
+            finishReason,
             usage: { inputTokens: { total: 3 }, outputTokens: { total: 8 } },
           })}\n\ndata: [DONE]\n\n`));
           controller.close();
@@ -17702,12 +17708,20 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }), { headers: { "content-type": "text/event-stream" } });
   };
 
-  test.skipIf(!tmuxAvailable())("an empty reply that stops for another reason gives way to a subagent's report, with no Done.", async () => {
-    const root = createFixtureRoot("other-empty-report");
+  // A model reply that stays open until `hold.release` ends it with no text
+  // and the finish reason `other`.
+  const heldEmptyOtherReply = (hold: { started: boolean; release?: () => void }) =>
+    heldEmptyReply(hold, { unified: "other", raw: "UNEXPECTED_TOOL_CALL" });
+
+  const expectEmptyReplyGivesWayToReport = async (
+    fixturePrefix: string,
+    finishReason: { unified: string; raw: string },
+  ) => {
+    const root = createFixtureRoot(fixturePrefix);
     const child = heldFakeGatewayFinalText();
     const parentHold: { started: boolean; release?: () => void } = { started: false };
     // Holds the parent's reply open until the child's report is queued, then ends it empty.
-    const heldEmptyOther = () => heldEmptyOtherReply(parentHold);
+    const heldEmpty = () => heldEmptyReply(parentHold, finishReason);
     const parentBodies: string[] = [];
     let childRequests = 0;
     const gateway = startDynamicFakeGateway(raw => {
@@ -17721,7 +17735,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       if (parentBodies.length === 1) {
         return fakeGatewayToolCall("empty-report-delegation", "subagent", { request: { action: "message", agent: "reporter", message: "EMPTY_REPORT_TASK" } });
       }
-      if (parentBodies.length === 2) return heldEmptyOther();
+      if (parentBodies.length === 2) return heldEmpty();
       return fakeGatewayFinalText("EMPTY_REPORT_ALL_DONE");
     }, { models: [{ id: MODEL, type: "language", tags: ["tool-use"] }] });
     const tracePath = join(root.root, "trace.log");
@@ -17779,6 +17793,14 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
     }
+  };
+
+  test.skipIf(!tmuxAvailable())("an empty reply that stops for another reason gives way to a subagent's report, with no Done.", async () => {
+    await expectEmptyReplyGivesWayToReport("other-empty-report", { unified: "other", raw: "UNEXPECTED_TOOL_CALL" });
+  }, 60_000);
+
+  test.skipIf(!tmuxAvailable())("an empty reply that stops normally gives way to a subagent's report, with no Done. in the history", async () => {
+    await expectEmptyReplyGivesWayToReport("stop-empty-report", { unified: "stop", raw: "stop" });
   }, 60_000);
 
   // The empty-reply hand-off tests. Main starts the subagent "reporter" by
@@ -19425,7 +19447,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       expect(trace.split("event=content_filter_resend").length - 1).toBe(3);
       // fx ask cannot answer a question, so it never shows one.
-      expect(result.stderr).not.toContain("press Esc");
+      expect(result.stderr).not.toContain("press esc");
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("finish_reason=content-filter");
       expect(trace).not.toContain("event=route_recovery_decision");
@@ -19807,7 +19829,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "content_filter" });
       expect(gateway.requestCount()).toBe(3);
       expect(trace.split("event=content_filter_resend").length - 1).toBe(2);
-      expect(result.stderr).not.toContain("press Esc");
+      expect(result.stderr).not.toContain("press esc");
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -27238,6 +27260,131 @@ describe("streaming repetition breaker", () => {
       }
     }
   }, LONG_TEST_TIMEOUT_MS);
+
+  test("colliding 2-byte ASCII repeats abort early across seeded chunks and recover", async () => {
+    const PAIRS = ["/I", "I/", "O|", "|O"] as const;
+    const CHUNK_CHOICES = [1, 3, 7, 13, 31, 63, 127, 255, 256, 383, 512, 513] as const;
+    const TOTAL_CHUNKS = 10_000;
+    let seed = 0x20261230;
+    const nextU32 = (): number => {
+      seed = (seed + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+
+    type PairEntry = {
+      idx: number;
+      pair: string;
+      tag: string;
+      recovery: string;
+      frames: Uint8Array[];
+      requests: number;
+      bodies: RepetitionRequestBody[];
+      stream1?: PacedStreamState;
+    };
+    const entries = new Map<string, PairEntry>();
+    for (let idx = 0; idx < PAIRS.length; idx += 1) {
+      const pair = PAIRS[idx]!;
+      const tag = `COL_PAIR_${idx}`;
+      const id = `t_col_${idx}`;
+      const sizes: number[] = [];
+      let sum = 0;
+      for (let i = 0; i < 128; i += 1) {
+        const size = CHUNK_CHOICES[nextU32() % CHUNK_CHOICES.length]!;
+        sizes.push(size);
+        sum += size;
+      }
+      if ((sum & 1) === 1) {
+        sizes[sizes.length - 1] = sizes[sizes.length - 1]! + 1;
+        sum += 1;
+      }
+      const cycle = pair.repeat(sum / 2);
+      const frames: Uint8Array[] = [];
+      let off = 0;
+      for (const size of sizes) {
+        frames.push(sseFrame({ type: "text-delta", id, delta: cycle.slice(off, off + size) }));
+        off += size;
+      }
+      entries.set(tag, {
+        idx,
+        pair,
+        tag,
+        recovery: `RECOVERED_COLLISION_${idx}`,
+        frames,
+        requests: 0,
+        bodies: [],
+      });
+    }
+
+    const gateway = startRepetitionGateway((body) => {
+      const match = /COL_PAIR_\d/.exec(body);
+      if (!match) return new Response("missing collision tag", { status: 400 });
+      const entry = entries.get(match[0]);
+      if (!entry) return new Response(`unknown collision tag ${match[0]}`, { status: 404 });
+      entry.requests += 1;
+      entry.bodies.push(JSON.parse(body) as RepetitionRequestBody);
+      if (entry.requests === 1) {
+        const id = `t_col_${entry.idx}`;
+        const stream = createPacedSseStream({
+          opening: [{ type: "text-start", id }],
+          totalChunks: TOTAL_CHUNKS,
+          frameAt: (i) => entry.frames[i % entry.frames.length]!,
+          closing: [
+            { type: "text-end", id },
+            { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+          ],
+        });
+        entry.stream1 = stream.state;
+        return stream.response;
+      }
+      if (entry.requests === 2) return fakeGatewayFinalText(entry.recovery);
+      return new Response(`unexpected request ${entry.requests} for ${entry.tag}`, { status: 500 });
+    });
+
+    try {
+      await Promise.all(
+        Array.from(entries.values(), async (entry) => {
+          const root = createFixtureRoot(`rep-collide-${entry.idx}`);
+          const tracePath = join(root.root, "trace.log");
+          const prompt = `Reply for ${entry.tag}.`;
+          const result = await runFx(["ask", "--yolo", "--json", "--no-save", prompt], {
+            cwd: root.workspace,
+            env: repetitionEnv(root, gateway, tracePath),
+            timeoutMs: STEP_TIMEOUT_MS,
+          });
+          const diag = (): string => {
+            const traceTail = existsSync(tracePath) ? readFileSync(tracePath, "utf8").slice(-2_000) : "<missing>";
+            return (
+              `pair=${JSON.stringify(entry.pair)} tracePath=${tracePath} requests=${entry.requests} ` +
+              `chunksSent=${entry.stream1?.chunksSent}/${TOTAL_CHUNKS} cancelled=${entry.stream1?.cancelled} ` +
+              `closed=${entry.stream1?.closed}\nstderr:\n${result.stderr}\ntrace_tail:\n${traceTail}`
+            );
+          };
+          try {
+            expect(result.code).toBe(0);
+            expect(entry.stream1).toBeDefined();
+            await expectAbortedEarly(entry.stream1!);
+            expect(entry.requests).toBe(2);
+            expectRecoveryNote(entry.bodies[0]!, entry.bodies[1]!, prompt);
+            expect(JSON.stringify(entry.bodies[1]!.prompt)).not.toContain(entry.pair.repeat(16));
+            const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+            expect(trace).toContain("termination cause=repetition");
+            const json = parseAskJson(result.stdout);
+            expect(json.final_output).toBe(entry.recovery);
+            expect(json.output).toBe(entry.recovery);
+            expectNotTransportRetryOrCancel(trace, result.stderr);
+          } catch (err) {
+            throw new Error(`${err instanceof Error ? err.message : String(err)}\n${diag()}`);
+          } finally {
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        }),
+      );
+    } finally {
+      gateway.stop();
+    }
+  }, TEST_TIMEOUT_MS);
 });
 
 describe("parallel tool batch execution", () => {
@@ -29436,4 +29583,378 @@ describe("scoped rules execution gate", () => {
       expect(opCounts[kind]).toBeGreaterThan(0);
     }
   }, 40_000);
+});
+
+describe("ask reasoning summary omission", () => {
+  test("ask omits OpenAI reasoning summary across modes and keeps effort and other providers unchanged", async () => {
+    const root = createFixtureRoot("ask-reasoning-summary-matrix");
+    const hasOwn = (obj: unknown, key: string): boolean =>
+      obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
+    const models = ["openai/gpt-5.5", "anthropic/claude-opus-5.6", "google/gemini-4-neon"];
+    const gateway = startDynamicFakeGateway(
+      () => fakeGatewayFinalText("SUMMARY_MATRIX_OK"),
+      {
+        models: models.map((id) => ({
+          id,
+          type: "language",
+          ...(id.startsWith("openai/") ? { owned_by: "openai" } : {}),
+          tags: ["tool-use", "reasoning"],
+          reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+        })),
+      },
+    );
+    const cases: Array<{ label: string; model: string; args: string[]; effort: string | null; expectOmit: boolean }> = [
+      { label: "openai-raw", model: "openai/gpt-5.5", args: [], effort: null, expectOmit: true },
+      { label: "openai-json", model: "openai/gpt-5.5", args: ["--json"], effort: null, expectOmit: true },
+      { label: "openai-stream", model: "openai/gpt-5.5", args: ["--stream-events"], effort: null, expectOmit: true },
+      { label: "openai-effort-high", model: "openai/gpt-5.5", args: ["--json", "--effort", "high"], effort: "high", expectOmit: true },
+      { label: "anthropic-json", model: "anthropic/claude-opus-5.6", args: ["--json"], effort: null, expectOmit: false },
+      { label: "google-json", model: "google/gemini-4-neon", args: ["--json"], effort: null, expectOmit: false },
+    ];
+    try {
+      for (const c of cases) {
+        const tracePath = join(root.root, `trace-${c.label}.log`);
+        const before = gateway.requests.length;
+        const result = await runFx(
+          ["ask", "--auto", "--no-save", "--model", c.model, ...c.args, "Reply SUMMARY_MATRIX_OK."],
+          {
+            cwd: root.workspace,
+            env: {
+              ...fixtureEnv(root, gateway, tracePath),
+              FX_MODEL: undefined,
+              FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+            },
+            timeoutMs: 30_000,
+          },
+        );
+        expect(result.code, `${c.label}: stderr=${result.stderr}`).toBe(0);
+        if (c.args.includes("--json")) {
+          expect(parseAskJson(result.stdout).final_output, c.label).toContain("SUMMARY_MATRIX_OK");
+        } else {
+          expect(result.stdout, c.label).toContain("SUMMARY_MATRIX_OK");
+        }
+        const added = gateway.requests.slice(before);
+        expect(added, c.label).toHaveLength(1);
+        expect(added[0]!.headers.get("ai-language-model-id"), c.label).toBe(c.model);
+        const body = JSON.parse(added[0]!.body);
+        expect(hasOwn(body.providerOptions?.openai, "reasoningSummary"), c.label).toBe(c.expectOmit);
+        if (c.expectOmit) {
+          expect(body.providerOptions.openai.reasoningSummary, c.label).toBeNull();
+        } else {
+          expect(body.providerOptions?.openai, c.label).toBeUndefined();
+          expect(added[0]!.body, c.label).not.toContain("reasoningSummary");
+        }
+        if (c.effort !== null) {
+          expect(body.reasoning, c.label).toBe(c.effort);
+        }
+        const traceLines = readFileSync(tracePath, "utf8")
+          .split("\n")
+          .filter((line) => line.includes("[gateway] event=provider_options"));
+        expect(traceLines, c.label).toHaveLength(1);
+        expect(traceLines[0], c.label).toContain(`model=${c.model} `);
+        if (c.effort !== null) {
+          expect(traceLines[0], c.label).toContain(`effort=${c.effort} reasoning=selected`);
+        }
+      }
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("ask omits OpenAI reasoning summary while preserving encrypted reasoning replay", async () => {
+    const root = createFixtureRoot("ask-reasoning-summary-replay");
+    const tracePath = join(root.root, "trace.log");
+    writeFileSync(join(root.workspace, "replay.txt"), "REPLAY_STEP_CONTENT\n");
+    const responses = [
+      fakeGatewaySse([
+        { type: "reasoning-start", id: "r1" },
+        {
+          type: "reasoning-end",
+          id: "r1",
+          providerMetadata: { openai: { itemId: "rs_step1", reasoningEncryptedContent: "ENC_SIG_STEP1" } },
+        },
+        {
+          type: "tool-call",
+          toolCallId: "read_replay_1",
+          toolName: "read_file",
+          input: '{"path":"replay.txt"}',
+          providerMetadata: { openai: { itemId: "fc_step1" } },
+        },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" } },
+      ]),
+      fakeGatewayFinalText("REPLAY_FINAL_OK"),
+    ];
+    const gateway = startGateway(() => responses.shift() ?? new Response("unexpected", { status: 500 }));
+    try {
+      const result = await runFx(
+        ["ask", "--json", "--auto", "--no-save", "Read replay.txt and finish."],
+        {
+          cwd: root.workspace,
+          env: fixtureEnv(root, gateway, tracePath),
+          timeoutMs: 30_000,
+        },
+      );
+      expect(result.code, result.stderr).toBe(0);
+      expect(parseAskJson(result.stdout).final_output).toContain("REPLAY_FINAL_OK");
+      expect(result.stdout).not.toContain("ENC_SIG_STEP1");
+      expect(gateway.requests).toHaveLength(2);
+      for (const [idx, req] of gateway.requests.entries()) {
+        const parsed = JSON.parse(req.body);
+        expect(parsed.providerOptions?.openai?.reasoningSummary, `step ${idx + 1}`).toBeNull();
+      }
+      expect(gateway.requests[1]!.body).toContain("ENC_SIG_STEP1");
+      expect(gateway.requests[1]!.body).toContain("rs_step1");
+      expect(gateway.requests[1]!.body).toContain("fc_step1");
+      expect(gateway.requests[1]!.body).toContain("REPLAY_STEP_CONTENT");
+      const traceLines = readFileSync(tracePath, "utf8")
+        .split("\n")
+        .filter((line) => line.includes("[gateway] event=provider_options"));
+      expect(traceLines).toHaveLength(2);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  test("ask subagents omit OpenAI reasoning summary and leave other providers unchanged", async () => {
+    const root = createFixtureRoot("ask-reasoning-summary-subagents");
+    const tracePath = join(root.root, "trace.log");
+    const otherModel = "anthropic/claude-opus-5.6";
+    const gateway = startDynamicFakeGateway(
+      (body) => {
+        if (!body.includes('"name":"subagent"')) {
+          return fakeGatewayFinalText(body.includes("CHILD_OPENAI_DONE") ? "CHILD_OPENAI_DONE" : "CHILD_OTHER_DONE");
+        }
+        if (latestUserIsReport(body)) {
+          return fakeGatewayFinalText("PARENT_REPORT_DONE");
+        }
+        if (hasCurrentToolResult(body, "sub_openai") || hasCurrentToolResult(body, "sub_other")) {
+          return fakeGatewayFinalText("PARENT_WAITING");
+        }
+        return fakeGatewaySse([
+          {
+            type: "tool-call",
+            toolCallId: "sub_openai",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "worker_openai", model: MODEL, message: "Reply CHILD_OPENAI_DONE." } },
+          },
+          {
+            type: "tool-call",
+            toolCallId: "sub_other",
+            toolName: "subagent",
+            input: { request: { action: "message", agent: "worker_other", model: otherModel, message: "Reply CHILD_OTHER_DONE." } },
+          },
+          { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" } },
+        ]);
+      },
+      {
+        models: [
+          { id: MODEL, type: "language", owned_by: "openai", tags: ["tool-use"] },
+          { id: otherModel, type: "language", tags: ["tool-use"] },
+        ],
+      },
+    );
+    try {
+      const result = await runFx(
+        ["ask", "--yolo", "--json", "--", "Delegate both subagent checks."],
+        {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+          timeoutMs: 45_000,
+        },
+      );
+      expect(result.code, result.stderr).toBe(0);
+      const childRequests = gateway.requests.filter((req) => !req.body.includes('"name":"subagent"'));
+      const parentRequests = gateway.requests.filter((req) => req.body.includes('"name":"subagent"'));
+      expect(parentRequests.length).toBeGreaterThanOrEqual(2);
+      for (const req of parentRequests) {
+        expect(JSON.parse(req.body).providerOptions?.openai?.reasoningSummary).toBeNull();
+      }
+      const openaiChildren = childRequests.filter((req) => req.headers.get("ai-language-model-id") === MODEL);
+      const otherChildren = childRequests.filter((req) => req.headers.get("ai-language-model-id") === otherModel);
+      expect(openaiChildren.length).toBeGreaterThanOrEqual(1);
+      expect(otherChildren.length).toBeGreaterThanOrEqual(1);
+      for (const req of openaiChildren) {
+        expect(JSON.parse(req.body).providerOptions?.openai?.reasoningSummary).toBeNull();
+      }
+      for (const req of otherChildren) {
+        expect(JSON.parse(req.body).providerOptions?.openai).toBeUndefined();
+        expect(req.body).not.toContain("reasoningSummary");
+      }
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("subagent_id=");
+      const childTraces = trace
+        .split("\n")
+        .filter((line) => line.includes("[gateway] event=provider_options") && line.includes("subagent_id="));
+      expect(childTraces.some((line) => line.includes(`model=${MODEL} `))).toBe(true);
+      expect(childTraces.some((line) => line.includes(`model=${otherModel} `))).toBe(true);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fuzz ask reasoning summary across seeded model and flag combinations", async () => {
+    const root = createFixtureRoot("fuzz-ask-reasoning-summary");
+    writeFileSync(join(root.workspace, "probe.txt"), "FUZZ_PROBE_DATA\n");
+    const seed = 0x5a3c9e17;
+    let state = seed >>> 0;
+    const nextRand = (): number => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[Math.floor(nextRand() * items.length)]!;
+    const hasOwn = (obj: unknown, key: string): boolean =>
+      obj !== null && typeof obj === "object" && Object.prototype.hasOwnProperty.call(obj, key);
+
+    const models = [
+      "openai/gpt-5.5",
+      "openai/gpt-5.6-luna",
+      "openai/o3",
+      "openai/gpt-oss-120b",
+      "anthropic/claude-opus-5.6",
+      "google/gemini-4-neon",
+    ] as const;
+    const efforts = [null, "low", "high"] as const;
+    const modes = ["raw", "json", "stream-events"] as const;
+
+    let currentResponses: Response[] = [];
+    const gateway = startDynamicFakeGateway(
+      () => currentResponses.shift() ?? new Response("unexpected fuzz request", { status: 500 }),
+      {
+        models: models.map((id) => ({
+          id,
+          type: "language",
+          ...(id.startsWith("openai/") ? { owned_by: "openai" } : {}),
+          tags: ["tool-use", "reasoning"],
+          fast_options: [{ type: "toggle" }],
+          reasoning_options: [{ type: "effort", values: ["low", "high"] }],
+        })),
+      },
+    );
+
+    const failures: string[] = [];
+    let omitTrueCount = 0;
+    let omitFalseCount = 0;
+    let replayToolCount = 0;
+
+    try {
+      for (let trial = 0; trial < 16; trial++) {
+        const cfg = {
+          model: pick(models),
+          effort: pick(efforts),
+          fast: nextRand() < 0.5,
+          mode: pick(modes),
+          has_reasoning_replay: nextRand() < 0.5,
+          has_tool_step: nextRand() < 0.5,
+        };
+        const expectOmit = cfg.model.startsWith("openai/") && !cfg.model.startsWith("openai/gpt-oss-");
+        if (expectOmit) omitTrueCount += 1;
+        else omitFalseCount += 1;
+        if (cfg.has_tool_step && cfg.has_reasoning_replay) replayToolCount += 1;
+
+        const sig = `FUZZ_SIG_${trial}`;
+        const tag = `seed=0x${seed.toString(16)} trial=${trial} cfg=${JSON.stringify(cfg)}`;
+        if (cfg.has_tool_step) {
+          const step1: object[] = [];
+          if (cfg.has_reasoning_replay) {
+            step1.push(
+              { type: "reasoning-start", id: `r_${trial}` },
+              {
+                type: "reasoning-end",
+                id: `r_${trial}`,
+                providerMetadata: { openai: { reasoningEncryptedContent: sig } },
+              },
+            );
+          }
+          step1.push(
+            { type: "tool-call", toolCallId: `tc_${trial}`, toolName: "read_file", input: '{"path":"probe.txt"}' },
+            { type: "finish", finishReason: { unified: "tool-calls", raw: "tool_calls" } },
+          );
+          currentResponses = [fakeGatewaySse(step1), fakeGatewayFinalText(`FUZZ_OK_${trial}`)];
+        } else {
+          currentResponses = [fakeGatewayFinalText(`FUZZ_OK_${trial}`)];
+        }
+
+        const args = ["ask", "--auto", "--no-save", "--model", cfg.model];
+        if (cfg.effort !== null) args.push("--effort", cfg.effort);
+        if (cfg.fast) args.push("--fast");
+        if (cfg.mode === "json") args.push("--json");
+        else if (cfg.mode === "stream-events") args.push("--stream-events");
+        args.push(`Run fuzz trial ${trial}.`);
+
+        const tracePath = join(root.root, `fuzz-trace-${trial}.log`);
+        const before = gateway.requests.length;
+        const result = await runFx(args, {
+          cwd: root.workspace,
+          env: {
+            ...fixtureEnv(root, gateway, tracePath),
+            FX_MODEL: undefined,
+            FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          },
+          timeoutMs: 30_000,
+        });
+
+        const added = gateway.requests.slice(before);
+        const expectedSteps = cfg.has_tool_step ? 2 : 1;
+        if (result.code !== 0) {
+          failures.push(`${tag}: exit=${result.code} stderr=${result.stderr}`);
+          continue;
+        }
+        if (added.length !== expectedSteps) {
+          failures.push(`${tag}: requests=${added.length} expected=${expectedSteps}`);
+          continue;
+        }
+        for (let step = 0; step < added.length; step++) {
+          const raw = added[step]!.body;
+          const body = JSON.parse(raw);
+          const present = hasOwn(body.providerOptions?.openai, "reasoningSummary");
+          if (present !== expectOmit) {
+            failures.push(`${tag} step=${step}: reasoningSummary present=${present} expected=${expectOmit} po=${JSON.stringify(body.providerOptions)}`);
+          } else if (expectOmit && body.providerOptions.openai.reasoningSummary !== null) {
+            failures.push(`${tag} step=${step}: reasoningSummary=${JSON.stringify(body.providerOptions.openai.reasoningSummary)} expected=null`);
+          }
+          if (!expectOmit && body.providerOptions?.openai !== undefined) {
+            failures.push(`${tag} step=${step}: unexpected providerOptions.openai=${JSON.stringify(body.providerOptions.openai)}`);
+          }
+          if (cfg.effort !== null && body.reasoning !== cfg.effort) {
+            failures.push(`${tag} step=${step}: reasoning=${JSON.stringify(body.reasoning)} expected=${cfg.effort}`);
+          }
+          if (cfg.fast && body.providerOptions?.gateway?.speed !== "fast") {
+            failures.push(`${tag} step=${step}: speed=${JSON.stringify(body.providerOptions?.gateway?.speed)} expected=fast`);
+          }
+        }
+        if (cfg.has_tool_step && cfg.has_reasoning_replay && !added[1]!.body.includes(sig)) {
+          failures.push(`${tag}: step 2 missing reasoningEncryptedContent ${sig}`);
+        }
+        const traceLines = readFileSync(tracePath, "utf8")
+          .split("\n")
+          .filter((line) => line.includes("[gateway] event=provider_options"));
+        if (traceLines.length !== expectedSteps) {
+          failures.push(`${tag}: trace provider_options count=${traceLines.length} expected=${expectedSteps}`);
+        } else {
+          for (const line of traceLines) {
+            if (!line.includes(`model=${cfg.model} `)) failures.push(`${tag}: trace missing model=${cfg.model}: ${line}`);
+            if (!line.includes(`fast_mode=${cfg.fast} `)) failures.push(`${tag}: trace missing fast_mode=${cfg.fast}: ${line}`);
+            if (cfg.effort !== null && !line.includes(`effort=${cfg.effort} reasoning=selected`)) {
+              failures.push(`${tag}: trace missing effort=${cfg.effort} reasoning=selected: ${line}`);
+            }
+          }
+        }
+      }
+      expect(failures).toEqual([]);
+      expect(omitTrueCount).toBeGreaterThan(0);
+      expect(omitFalseCount).toBeGreaterThan(0);
+      expect(replayToolCount).toBeGreaterThan(0);
+    } finally {
+      gateway.stop();
+      rmSync(root.root, { recursive: true, force: true });
+    }
+  }, 120_000);
 });

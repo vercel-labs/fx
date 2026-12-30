@@ -18,7 +18,9 @@ pub const Context = struct {
     /// cancelled and ends `.cancelled`, as `cancel_flag` would end it. Only
     /// read-only waits pass it: cancelling one leaves the session running.
     yield_flag: ?*const std.atomic.Value(bool) = null,
+    mail_yield_since_ms: ?*const managed_execution.AtomicI64 = null,
     yield_grace_ms: i64 = 0,
+    yielded: ?*bool = null,
     partial_write: if (@hasField(PartialWrite, "total")) ?*PartialWrite else void = if (@hasField(PartialWrite, "total")) null else {},
 };
 
@@ -47,7 +49,7 @@ pub fn execute(
         } });
     };
     var cancellation_sent = false;
-    const started_ms = io_mod.milliTimestamp();
+    const started_ms = io_mod.awakeMilliTimestamp();
     while (true) {
         if (ctx.runtime.takeCompletionFor(correlation_id)) |completion_value| {
             var completion = completion_value;
@@ -82,14 +84,10 @@ pub fn execute(
                 }
             }
         }
-        if (!cancellation_sent and managed_execution.steerYieldDue(
-            ctx.yield_flag,
-            started_ms,
-            io_mod.milliTimestamp(),
-            ctx.yield_grace_ms,
-        )) {
+        if (!cancellation_sent and managed_execution.steerYieldDue(ctx.yield_flag, ctx.mail_yield_since_ms, started_ms, io_mod.awakeMilliTimestamp(), ctx.yield_grace_ms)) {
             _ = ctx.runtime.cancel(correlation_id);
             cancellation_sent = true;
+            if (ctx.yielded) |out| out.* = true;
         }
         io_mod.sleep(2 * std.time.ns_per_ms);
     }

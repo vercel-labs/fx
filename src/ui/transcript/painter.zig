@@ -4043,7 +4043,7 @@ fn testPaintPlan(layout: types.Layout, selection: ViewportSelection) paint_plan.
         .layout = layout,
         .viewport = selection,
         .footer = testFooterRows(layout),
-        .activity = .none,
+        .activity = null,
         .preserved_band = preserved_band,
         .transcript_band = .{ .top = selection.top_row, .bottom = selection.bottom_row, .owner = .transcript },
         .activity_band = paint_plan.FrameBand.empty(.activity),

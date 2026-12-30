@@ -8,7 +8,9 @@ import unittest
 from scripts.tests.test_ci_modules import CI, LIST, ci_runs_the_list, listed_modules
 from scripts.tests.workflow_text import (
     WorkflowYamlError,
+    called_and_dispatched,
     comment_out,
+    concurrency,
     first_code_line,
     has_line,
     key_value,
@@ -17,10 +19,12 @@ from scripts.tests.workflow_text import (
     run_script,
     step_index,
     top_level_block,
+    top_level_triggers,
     trigger_blocks,
     workflow_files,
     workflow_job,
     workflow_jobs,
+    workflow_name,
     workflow_step,
 )
 
@@ -525,6 +529,57 @@ class ReadWorkflowTests(unittest.TestCase):
             read_workflow(cases["a tab in an indent"])
         with self.assertRaisesRegex(WorkflowYamlError, "line 3: a tab in an indent"):
             read_workflow(good.replace("    runs-on", "  \t  runs-on"))
+
+
+class WorkflowHeaderAndConcurrencyTests(unittest.TestCase):
+    def test_trigger_reader_reads_past_a_comment_in_the_on_block(self) -> None:
+        workflow = "on:\n  workflow_dispatch:\n# extra trigger\n  pull_request:\n    paths: [x]\n\njobs:\n"
+        self.assertEqual({"workflow_dispatch", "pull_request"}, set(top_level_triggers(workflow)))
+
+    def test_trigger_reader_refuses_quoted_keys_and_reads_an_on_block_at_the_end(self) -> None:
+        quoted = 'on:\n  "pull_request":\n    paths: [x]\n  workflow_dispatch:\njobs:\n'
+        with self.assertRaisesRegex(AssertionError, "no trigger header"):
+            top_level_triggers(quoted)
+        for end_key in ('"jobs":', "'jobs':"):
+            with self.subTest(end_key), self.assertRaisesRegex(AssertionError, "no trigger header"):
+                top_level_triggers(f"on:\n  workflow_dispatch:\n{end_key}\n  build:\n    runs-on: x\n")
+        last = "name: x\non:\n  schedule:\n    - cron: \"1 2 * * *\"\n# the end\n"
+        self.assertEqual({"schedule": '    - cron: "1 2 * * *"\n'}, top_level_triggers(last))
+
+    def test_trigger_reader_reads_only_whole_header_lines(self) -> None:
+        commented = "on: # rare\n  schedule: # nightly\n    - cron: '1 2 * * *'\n\n  workflow_call:\njobs:\n"
+        self.assertEqual({"schedule": "    - cron: '1 2 * * *'\n", "workflow_call": ""}, top_level_triggers(commented))
+        with self.assertRaisesRegex(AssertionError, "no trigger header"):
+            top_level_triggers("on:\n  workflow_call:#note\n  workflow_dispatch:\njobs:\n")
+
+    def test_concurrency_reader_reads_only_the_whole_top_level_header(self) -> None:
+        commented = "on:\n  workflow_call:\nconcurrency: # one\n  group: g\n\n  cancel-in-progress: true\njobs:\n"
+        self.assertEqual(("g", "true"), concurrency(commented))
+        for bad in ("concurrency:#one\n  group: g\n  cancel-in-progress: true\n", "jobs:\n  concurrency:\n    group: g\n"):
+            with self.subTest(bad=bad), self.assertRaisesRegex(AssertionError, "no top-level 'concurrency'"):
+                concurrency(bad)
+
+    def test_concurrency_reader_reads_no_comment_as_a_key_or_a_value(self) -> None:
+        decoys = "# group: decoy\n  # cancel-in-progress: false\n"
+        workflow = f"concurrency: # one\n{decoys}  group: real # why\n  cancel-in-progress: true\t# why\njobs:\n"
+        self.assertEqual(("real", "true"), concurrency(workflow))
+        for missing in ("  group: g\n", "  cancel-in-progress: true\n"):
+            with self.subTest(missing=missing), self.assertRaisesRegex(AssertionError, "has no"):
+                concurrency(f"concurrency:\n{decoys}{missing}jobs:\n")
+
+    def test_concurrency_reader_stops_at_a_key_with_a_comment_after_a_tab(self) -> None:
+        workflow = "concurrency:\n  group: g\n  cancel-in-progress: true\nenv:\t# e\n  group: decoy\njobs:\n"
+        self.assertEqual(("g", "true"), concurrency(workflow))
+
+    def test_name_reader_reads_the_top_level_name_without_its_comment(self) -> None:
+        self.assertEqual("PGSO", workflow_name("name: PGSO # macOS\non:\n  workflow_call:\njobs:\n  a:\n    name: job\n"))
+        self.assertEqual("PGSO", workflow_name("on:\n  workflow_call:\nname:\tPGSO\t# tab\njobs:\n"))
+        with self.assertRaisesRegex(AssertionError, "has no name"):
+            workflow_name("name: # none\non:\n  workflow_call:\njobs:\n  a:\n    name: job\n")
+
+    def test_called_and_dispatched_ignores_comments_and_jobs(self) -> None:
+        self.assertTrue(called_and_dispatched("on:\n  workflow_call: # from release\n  workflow_dispatch:\njobs:\n"))
+        self.assertFalse(called_and_dispatched("on:\n  # workflow_call:\n  workflow_dispatch:\njobs:\n  a:\n    workflow_call:\n"))
 
 
 if __name__ == "__main__":

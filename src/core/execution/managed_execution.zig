@@ -24,6 +24,8 @@ const text_utils = @import("../shared/text_utils.zig");
 const yield_test_controls = @import("yield_test_controls.zig");
 
 const Allocator = std.mem.Allocator;
+pub const AtomicI64 = @import("../mcp/atomic_value.zig").Value(i64);
+pub const max_wait_ceiling_ms = contract.max_wait_ceiling_ms;
 const max_entries = contract.max_live_entries + contract.max_tombstones;
 const captured_stop_settle_timeout_ms: i64 = if (builtin.is_test)
     100
@@ -137,17 +139,15 @@ fn steerYieldGraceFromValue(value: ?[]const u8) i64 {
     return if (parsed < 0) default_steer_yield_grace_ms else parsed;
 }
 
-/// Whether a wait that began at `started_ms` stops now for steering: the
-/// flag is set and `grace_ms` has passed.
-pub fn steerYieldDue(
-    flag: ?*const std.atomic.Value(bool),
-    started_ms: i64,
-    now_ms: i64,
-    grace_ms: i64,
-) bool {
-    const yield_flag = flag orelse return false;
-    if (!yield_flag.load(.seq_cst)) return false;
-    return now_ms - started_ms >= grace_ms;
+fn shouldYieldNow(user_requested: bool, mail_since_ms: i64, started_ms: i64, now_ms: i64, grace_ms: i64) bool {
+    return now_ms -| started_ms >= grace_ms and (user_requested or (mail_since_ms > 0 and now_ms -| mail_since_ms >= grace_ms));
+}
+
+/// Whether a wait that began at `started_ms` stops now for steering or queued
+/// child mail: `grace_ms` has passed since `started_ms` and either `flag` is
+/// set or `mail_since` has been armed for at least `grace_ms`.
+pub fn steerYieldDue(flag: ?*const std.atomic.Value(bool), mail_since: ?*const AtomicI64, started_ms: i64, now_ms: i64, grace_ms: i64) bool {
+    return shouldYieldNow(flag != null and flag.?.load(.seq_cst), if (mail_since) |m| m.load(.seq_cst) else 0, started_ms, now_ms, grace_ms);
 }
 
 pub const StartCapturedInput = struct {
@@ -172,6 +172,7 @@ pub const StartCapturedInput = struct {
     /// When set, `startCaptured` stops waiting before `yield_time_ms` and
     /// returns the command running (`steerYieldDue`). It never stops it.
     tool_yield_flag: ?*const std.atomic.Value(bool) = null,
+    mail_yield_since_ms: ?*const AtomicI64 = null,
     steer_yield_immediate: bool = false,
     /// Where the agent that starts the command runs (`child_env`). Copied
     /// before `startCaptured` returns.
@@ -238,6 +239,7 @@ const TtyUpdate = struct {
     replay_output: ?[]const u8 = null,
     next_cursor: ?TtyCursor = null,
     output_incomplete: bool = false,
+    output_truncated: bool = false,
     error_name: ?[]const u8 = null,
     max_output_bytes: usize,
     published_running: bool,
@@ -769,6 +771,7 @@ const Entry = struct {
         };
         errdefer entry.output.deinit(runtime.alloc);
         try entry.appendBoundedOutput(input.output);
+        entry.output_truncated, entry.ever_output_truncated = .{ entry.output_truncated or input.output_truncated or input.output_incomplete, entry.ever_output_truncated or input.output_truncated or input.output_incomplete };
         if (entry.isTerminal()) entry.finalizeReplayLocked();
         return entry;
     }
@@ -1343,9 +1346,9 @@ pub const Runtime = struct {
 
     const CapturedStep = union(enum) { still_running, done: bool, cancelled };
 
-    noinline fn stepCapturedRun(entry: *Entry, pending: *PendingRun, cancel_flag: ?*std.atomic.Value(bool), tool_yield_flag: ?*const std.atomic.Value(bool)) CapturedStep {
+    noinline fn stepCapturedRun(entry: *Entry, pending: *PendingRun, cancel_flag: ?*std.atomic.Value(bool), tool_yield_flag: ?*const std.atomic.Value(bool), mail_yield_since_ms: ?*const AtomicI64) CapturedStep {
         const limit_ms = quietLimitMs();
-        const yield_grace_ms: i64 = if (tool_yield_flag != null and !pending.steer_yield_immediate) steerYieldGraceMs() else 0;
+        const yield_grace_ms: i64 = if ((tool_yield_flag != null or mail_yield_since_ms != null) and !pending.steer_yield_immediate) steerYieldGraceMs() else 0;
         const zio = io_mod.getIo();
         entry.mutex.lockUncancelable(zio);
         const terminal = entry.isTerminal();
@@ -1364,14 +1367,14 @@ pub const Runtime = struct {
             if (pending.waiter_id == 0) yield_test_controls.holdTimedYield();
             return .{ .done = step.crossed };
         }
-        if (steerYieldDue(tool_yield_flag, pending.started_ms, now_ms, yield_grace_ms)) {
+        if (steerYieldDue(tool_yield_flag, mail_yield_since_ms, pending.started_ms, now_ms, yield_grace_ms)) {
             debug_trace.logf("managed-execution", "{s} yielded for steering execution={s} elapsed_ms={d} grace_ms={d}", .{ if (pending.waiter_id != 0) "wait" else "run", entry.execution_id, now_ms - pending.started_ms, yield_grace_ms });
             return .{ .done = quiet_notice.crossedAt(pending.quiet_wait, now_ms, last_output_ms, limit_ms) };
         }
         return .still_running;
     }
 
-    pub noinline fn pollPendingRun(self: *Runtime, alloc: Allocator, pending: *PendingRun, cancel_flag: ?*std.atomic.Value(bool), tool_yield_flag: ?*const std.atomic.Value(bool)) !PollPending {
+    pub noinline fn pollPendingRun(self: *Runtime, alloc: Allocator, pending: *PendingRun, cancel_flag: ?*std.atomic.Value(bool), tool_yield_flag: ?*const std.atomic.Value(bool), mail_yield_since_ms: ?*const AtomicI64) !PollPending {
         const entry = self.acquireEntry(pending.execution_id) orelse return error.ExecutionNotFound;
         defer self.releaseEntry(entry);
         const zio = io_mod.getIo();
@@ -1386,7 +1389,7 @@ pub const Runtime = struct {
                 return error.WaitPreempted;
             }
         }
-        const quiet_crossed = switch (stepCapturedRun(entry, pending, cancel_flag, tool_yield_flag)) {
+        const quiet_crossed = switch (stepCapturedRun(entry, pending, cancel_flag, tool_yield_flag, mail_yield_since_ms)) {
             .still_running => return .still_running,
             .cancelled => {
                 if (pending.waiter_id != 0) self.clearActiveWaiter(entry, pending.waiter_id) else self.cancelUnpublished(pending.execution_id);
@@ -1417,7 +1420,7 @@ pub const Runtime = struct {
         errdefer if (!published) self.cancelUnpublished(pending.execution_id);
         const zio = io_mod.getIo();
         const quiet_crossed = while (true) {
-            switch (stepCapturedRun(entry, &pending, input.cancel_flag, input.tool_yield_flag)) {
+            switch (stepCapturedRun(entry, &pending, input.cancel_flag, input.tool_yield_flag, input.mail_yield_since_ms)) {
                 .still_running => entry.waitForWorkerOrPoll(zio, capturedWaitPollMs()),
                 .done => |crossed| break crossed,
                 .cancelled => {
@@ -1734,7 +1737,7 @@ pub const Runtime = struct {
     ) !PreparedSnapshot {
         // `waitOrYield` without steering, for callers no steering reaches,
         // such as tests.
-        return self.waitOrYield(alloc, execution_id, wait_ceiling_ms, cancel_flag, null, false);
+        return self.waitOrYield(alloc, execution_id, wait_ceiling_ms, cancel_flag, null, null, false);
     }
 
     /// `wait`, which also returns the command running once `tool_yield_flag`
@@ -1770,6 +1773,7 @@ pub const Runtime = struct {
         wait_ceiling_ms: u32,
         cancel_flag: ?*std.atomic.Value(bool),
         tool_yield_flag: ?*const std.atomic.Value(bool),
+        mail_yield_since_ms: ?*const AtomicI64,
         steer_yield_immediate: bool,
     ) !PreparedSnapshot {
         var pending = try self.beginWaitDeferred(execution_id, wait_ceiling_ms, steer_yield_immediate);
@@ -1781,7 +1785,7 @@ pub const Runtime = struct {
         const zio = io_mod.getIo();
         const poll_ms = capturedWaitPollMs();
         while (true) {
-            switch (try self.pollPendingRun(alloc, &pending, cancel_flag, tool_yield_flag)) {
+            switch (try self.pollPendingRun(alloc, &pending, cancel_flag, tool_yield_flag, mail_yield_since_ms)) {
                 .still_running => entry.waitForWorkerOrPoll(zio, poll_ms),
                 .cancelled => return error.Cancelled,
                 .ready => |prepared| return prepared,
@@ -2662,8 +2666,7 @@ fn applyTtyUpdateLocked(entry: *Entry, input: TtyUpdate) !void {
         }
     }
     try entry.appendBoundedOutput(input.output);
-    entry.output_truncated = entry.output_truncated or input.output_incomplete;
-    if (input.output_incomplete) entry.ever_output_truncated = true;
+    entry.output_truncated, entry.ever_output_truncated = .{ entry.output_truncated or input.output_truncated or input.output_incomplete, entry.ever_output_truncated or input.output_truncated or input.output_incomplete };
     entry.output_incomplete = entry.output_incomplete or input.output_incomplete;
     if (input.error_name) |error_name| {
         entry.error_name = try entry.arena.allocator().dupe(u8, error_name);
@@ -3373,7 +3376,7 @@ test "steering yield returns a captured command running and keeps it running" {
     // as many polls, and the command still runs.
     const wait_timeouts_before = test_wait_poll_timeouts.load(.monotonic);
     const wait_started_ms = io_mod.awakeMilliTimestamp();
-    var followed = try runtime.waitOrYield(alloc, input.execution_id, state_wait_ms, null, &yield_flag, false);
+    var followed = try runtime.waitOrYield(alloc, input.execution_id, state_wait_ms, null, &yield_flag, null, false);
     defer followed.deinit(alloc);
     try std.testing.expect(try Trace.has(alloc, trace_path, "wait yielded for steering execution=managed-steer-yield "));
     try std.testing.expect(io_mod.awakeMilliTimestamp() - wait_started_ms >= steerYieldGraceMs());
@@ -3748,7 +3751,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         defer wait_helper_stop.store(true, .seq_cst);
         try std.testing.expectError(
             error.Cancelled,
-            runtime.waitOrYield(alloc, wait_execution_id, state_wait_ms, &wait_cancel, null, false),
+            runtime.waitOrYield(alloc, wait_execution_id, state_wait_ms, &wait_cancel, null, null, false),
         );
     }
     try std.testing.expect(!wait_timed_out.load(.seq_cst));
@@ -3782,7 +3785,7 @@ test "cancelling or preempting a run or wait past the quiet limit traces the dro
         defer preempt_helper_stop.store(true, .seq_cst);
         try std.testing.expectError(
             error.WaitPreempted,
-            runtime.waitOrYield(alloc, preempt_execution_id, state_wait_ms, null, null, false),
+            runtime.waitOrYield(alloc, preempt_execution_id, state_wait_ms, null, null, null, false),
         );
     }
     try std.testing.expect(!preempt_timed_out.load(.seq_cst));
@@ -4245,11 +4248,79 @@ test "a close awaits background work to its end and process exit cancels it" {
 
 test "steering yield waits out its grace time" {
     var flag = std.atomic.Value(bool).init(false);
-    try std.testing.expect(!steerYieldDue(&flag, 0, 10_000, 1_000));
+    try std.testing.expect(!steerYieldDue(&flag, null, 0, 10_000, 1_000));
     flag.store(true, .seq_cst);
-    try std.testing.expect(!steerYieldDue(&flag, 0, 999, 1_000));
-    try std.testing.expect(steerYieldDue(&flag, 0, 1_000, 1_000));
-    try std.testing.expect(!steerYieldDue(null, 0, 10_000, 1_000));
+    try std.testing.expect(!steerYieldDue(&flag, null, 0, 999, 1_000));
+    try std.testing.expect(steerYieldDue(&flag, null, 0, 1_000, 1_000));
+    try std.testing.expect(!steerYieldDue(null, null, 0, 10_000, 1_000));
+}
+
+test "shouldYieldNow and steerYieldDue enforce started and mail grace without overflow" {
+    const min_i = std.math.minInt(i64);
+    const max_i = std.math.maxInt(i64);
+    // Neither user nor mail.
+    try std.testing.expect(!shouldYieldNow(false, 0, 0, 10_000, 1_000));
+    try std.testing.expect(!shouldYieldNow(false, -5, 0, 10_000, 1_000));
+    // User waits only for started_ms grace, never for fresh mail burst grace.
+    try std.testing.expect(!shouldYieldNow(true, 1, 1_000, 1_999, 1_000));
+    try std.testing.expect(shouldYieldNow(true, 2_000, 1_000, 2_000, 1_000));
+    // Mail requires both started_ms grace and mail_since_ms grace.
+    try std.testing.expect(!shouldYieldNow(false, 100, 1_500, 2_499, 1_000));
+    try std.testing.expect(!shouldYieldNow(false, 2_000, 1_000, 2_999, 1_000));
+    try std.testing.expect(shouldYieldNow(false, 2_000, 1_000, 3_000, 1_000));
+    // Zero grace yields once now_ms reaches started_ms (and mail_since_ms for mail).
+    try std.testing.expect(shouldYieldNow(true, 0, 500, 500, 0));
+    try std.testing.expect(shouldYieldNow(false, 500, 500, 500, 0));
+    try std.testing.expect(!shouldYieldNow(false, 501, 500, 500, 0));
+    // Extreme timestamps saturate without signed overflow.
+    try std.testing.expect(!shouldYieldNow(true, 1, 1, min_i, 1));
+    try std.testing.expect(shouldYieldNow(true, 0, min_i, 0, 1_000));
+    try std.testing.expect(shouldYieldNow(false, min_i + 1, min_i, 0, 1_000) == false);
+    try std.testing.expect(shouldYieldNow(false, 1, min_i, max_i, max_i - 1));
+    try std.testing.expect(!shouldYieldNow(false, max_i, min_i, 0, 1));
+
+    var flag = std.atomic.Value(bool).init(false);
+    var mail = std.atomic.Value(i64).init(2_000);
+    try std.testing.expect(!steerYieldDue(&flag, &mail, 1_000, 2_999, 1_000));
+    try std.testing.expect(steerYieldDue(&flag, &mail, 1_000, 3_000, 1_000));
+    try std.testing.expect(steerYieldDue(null, &mail, 1_000, 3_000, 1_000));
+    flag.store(true, .seq_cst);
+    try std.testing.expect(steerYieldDue(&flag, &mail, 1_000, 2_000, 1_000));
+    mail.store(0, .seq_cst);
+    try std.testing.expect(!steerYieldDue(null, &mail, 1_000, 10_000, 1_000));
+}
+
+test "shouldYieldNow fixed-seed fuzz matches saturating reference without overflow" {
+    const corners = [_]i64{ std.math.minInt(i64), std.math.minInt(i64) + 1, -1, 0, 1, 999, 1_000, std.math.maxInt(i64) - 1, std.math.maxInt(i64) };
+    var prng = std.Random.DefaultPrng.init(0x1a2b_3c4d_5e6f_0001);
+    const rng = prng.random();
+    const pick = struct {
+        fn val(r: std.Random) i64 {
+            return if (r.uintLessThan(u8, 4) == 0) corners[r.uintLessThan(usize, corners.len)] else r.int(i64);
+        }
+    }.val;
+    for (0..4096) |_| {
+        const user = rng.boolean();
+        const mail = pick(rng);
+        const started = pick(rng);
+        const now = pick(rng);
+        const grace = pick(rng);
+        const got = shouldYieldNow(user, mail, started, now, grace);
+        const expected = now -| started >= grace and (user or (mail > 0 and now -| mail >= grace));
+        try std.testing.expectEqual(expected, got);
+        if (got) {
+            try std.testing.expect(shouldYieldNow(true, mail, started, now, grace));
+            try std.testing.expect(shouldYieldNow(user, mail, started, now, grace -| 1));
+            try std.testing.expect(shouldYieldNow(user, mail, started, now +| 1, grace));
+            try std.testing.expect(shouldYieldNow(user, mail, started -| 1, now, grace));
+            if (mail > 1) try std.testing.expect(shouldYieldNow(user, mail - 1, started, now, grace));
+        } else {
+            try std.testing.expect(!shouldYieldNow(user, mail, started, now, grace +| 1));
+            try std.testing.expect(!shouldYieldNow(user, mail, started, now -| 1, grace));
+            try std.testing.expect(!shouldYieldNow(user, mail, started +| 1, now, grace));
+            if (mail > 0 and mail < std.math.maxInt(i64)) try std.testing.expect(!shouldYieldNow(user, mail + 1, started, now, grace));
+        }
+    }
 }
 
 test "the steering grace falls back to the default for a bad test value" {
@@ -5454,7 +5525,7 @@ test "captured waits, stop settle, and quiet durations ignore wall clock jumps" 
     JumpClock.watched.store(@intFromPtr(&entry.worker_done), .seq_cst);
     JumpClock.jump_delta_ms.store(1_000_000, .seq_cst);
 
-    var waited = try runtime.waitOrYield(alloc, gated_execution_id, 50, null, null, false);
+    var waited = try runtime.waitOrYield(alloc, gated_execution_id, 50, null, null, null, false);
     defer {
         // Cleanup-only retry; the happy path commits below before `stop_with_ceiling`.
         runtime.commitDelivery(waited.snapshot.execution_id, waited.reservation_id) catch {};
@@ -6001,7 +6072,7 @@ test "admitCaptured and startCapturedDeferred pin entries and borrow pending id"
     try commitSnap(&env.rt, def_stopped);
     try PinEnv.expectSeq(try env.read(), 0, &.{ev_prefix ++ "destroyed v=1 id=def-pin"});
     try std.testing.expectEqualStrings("def-pin", pending.execution_id);
-    try std.testing.expectError(error.ExecutionNotFound, env.rt.pollPendingRun(ta, &pending, null, null));
+    try std.testing.expectError(error.ExecutionNotFound, env.rt.pollPendingRun(ta, &pending, null, null, null));
 }
 
 test "startCaptured fixed seed random sequence preserves refcount invariants" {
@@ -6032,7 +6103,7 @@ test "startCaptured fixed seed random sequence preserves refcount invariants" {
                 if (hook.err) |err| try expectFuzzErr(err);
             },
             2 => try keepReservation(&reservations[idx], ta, env.rt.stop_with_ceiling(ta, ids[idx], rng.boolean(), 0)),
-            3 => try keepReservation(&reservations[idx], ta, env.rt.waitOrYield(ta, ids[idx], 0, null, null, false)),
+            3 => try keepReservation(&reservations[idx], ta, env.rt.waitOrYield(ta, ids[idx], 0, null, null, null, false)),
             4 => if (reservations[idx]) |rid| {
                 reservations[idx] = null;
                 const res = switch (rng.uintLessThan(u8, 3)) {
@@ -6116,7 +6187,7 @@ test "beginWaitDeferred overlaps waits, rejects busy, wakes on preempt, and canc
     var done_b = false;
     while (!done_a or !done_b) {
         const seq = rt.waitAnyChanged(0, 0);
-        if (!done_a) switch (try rt.pollPendingRun(ta, &pa, null, null)) {
+        if (!done_a) switch (try rt.pollPendingRun(ta, &pa, null, null, null)) {
             .still_running => {},
             .cancelled => return error.TestUnexpectedResult,
             .ready => |snap| {
@@ -6125,7 +6196,7 @@ test "beginWaitDeferred overlaps waits, rejects busy, wakes on preempt, and canc
                 done_a = true;
             },
         };
-        if (!done_b) switch (try rt.pollPendingRun(ta, &pb, null, null)) {
+        if (!done_b) switch (try rt.pollPendingRun(ta, &pb, null, null, null)) {
             .still_running => {},
             .cancelled => return error.TestUnexpectedResult,
             .ready => |snap| {
@@ -6143,7 +6214,7 @@ test "beginWaitDeferred overlaps waits, rejects busy, wakes on preempt, and canc
     const seq_before = rt.waitAnyChanged(0, 0);
     rt.preemptWait("dw-a");
     try std.testing.expect(rt.waitAnyChanged(seq_before, 0) != seq_before);
-    try std.testing.expectError(error.WaitPreempted, rt.pollPendingRun(ta, &pp, null, null));
+    try std.testing.expectError(error.WaitPreempted, rt.pollPendingRun(ta, &pp, null, null, null));
 
     // cancelPendingWait clears active_waiter without stopping dw-a.
     const pc = try rt.beginWaitDeferred("dw-a", 5_000, false);
@@ -6155,7 +6226,7 @@ test "beginWaitDeferred overlaps waits, rejects busy, wakes on preempt, and canc
     // cancel_flag yields .cancelled and clears active_waiter without stopping dw-b.
     var cancel = std.atomic.Value(bool).init(true);
     var pf = try rt.beginWaitDeferred("dw-b", 5_000, false);
-    try std.testing.expectEqual(.cancelled, std.meta.activeTag(try rt.pollPendingRun(ta, &pf, &cancel, null)));
+    try std.testing.expectEqual(.cancelled, std.meta.activeTag(try rt.pollPendingRun(ta, &pf, &cancel, null, null)));
     try std.testing.expectEqual(.running, rt.stateFor("dw-b").?);
 }
 
@@ -6201,7 +6272,7 @@ fn fuzzDeferredWaitPending(ctx: DeferredWaitFuzzCtx, smith: *std.testing.Smith) 
             },
             1 => {
                 if (active != null) {
-                    const res = rt.pollPendingRun(ta, &active.?, &cancel, &steer);
+                    const res = rt.pollPendingRun(ta, &active.?, &cancel, &steer, null);
                     if (preempted_active) {
                         try std.testing.expectError(error.WaitPreempted, res);
                         active = null;
@@ -6260,4 +6331,117 @@ test "deferred_wait_pending preserves active_waiter and ceiling invariants on fu
             &.{ 0, 6, 1, 0, 7, 3 },
         }) ++ @import("fuzz_corpus").deferred_wait_pending.*),
     });
+}
+
+test "registerTty and updateTty propagate output_truncated and output_incomplete" {
+    const alloc = std.testing.allocator;
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+
+    // initTty with output_truncated=true sets both flags and preserves prior_output_truncated after commitDelivery.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-init-trunc",
+            .command = "less",
+            .state = .running,
+            .output = "page1\n",
+            .replay_output = "\x1b[?1049hpage1\n",
+            .output_truncated = true,
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        try std.testing.expect(p1.snapshot.output_truncated);
+        try std.testing.expect(p1.snapshot.prior_output_truncated);
+        try runtime.commitDelivery(p1.snapshot.execution_id, p1.reservation_id);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-init-trunc",
+            .command = "",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(!p2.snapshot.output_truncated);
+        try std.testing.expect(p2.snapshot.prior_output_truncated);
+        try std.testing.expect(p2.snapshot.output_file != null);
+        try runtime.commitDelivery(p2.snapshot.execution_id, p2.reservation_id);
+    }
+
+    // initTty with output_incomplete=true sets output_truncated and prior_output_truncated.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-init-incomp",
+            .command = "cat",
+            .state = .running,
+            .output = "gap\n",
+            .output_incomplete = true,
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        try std.testing.expect(p1.snapshot.output_truncated);
+        try std.testing.expect(p1.snapshot.output_incomplete);
+        try std.testing.expect(p1.snapshot.prior_output_truncated);
+        try runtime.commitDelivery(p1.snapshot.execution_id, p1.reservation_id);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-init-incomp",
+            .command = "",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "done\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(p2.snapshot.prior_output_truncated);
+        try std.testing.expect(p2.snapshot.output_file != null);
+        try runtime.commitDelivery(p2.snapshot.execution_id, p2.reservation_id);
+    }
+
+    // applyTtyUpdateLocked with output_truncated=true persists across commitDelivery to terminal snapshot.
+    {
+        var p1 = try runtime.registerTty(alloc, .{
+            .execution_id = "tty-upd-trunc",
+            .command = "sh",
+            .state = .running,
+            .output = "hi\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p1.deinit(alloc);
+        try std.testing.expect(!p1.snapshot.output_truncated);
+        try std.testing.expect(!p1.snapshot.prior_output_truncated);
+        try runtime.commitDelivery(p1.snapshot.execution_id, p1.reservation_id);
+
+        var p2 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-upd-trunc",
+            .command = "",
+            .state = .running,
+            .output = "alt\n",
+            .output_truncated = true,
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p2.deinit(alloc);
+        try std.testing.expect(p2.snapshot.output_truncated);
+        try std.testing.expect(p2.snapshot.prior_output_truncated);
+        try runtime.commitDelivery(p2.snapshot.execution_id, p2.reservation_id);
+
+        var p3 = try runtime.updateTty(alloc, .{
+            .execution_id = "tty-upd-trunc",
+            .command = "",
+            .state = .{ .completed = .{ .exit_code = 0 } },
+            .output = "after\n",
+            .max_output_bytes = 4096,
+            .published_running = true,
+        });
+        defer p3.deinit(alloc);
+        try std.testing.expect(!p3.snapshot.output_truncated);
+        try std.testing.expect(p3.snapshot.prior_output_truncated);
+        try std.testing.expect(p3.snapshot.output_file != null);
+        try runtime.commitDelivery(p3.snapshot.execution_id, p3.reservation_id);
+    }
 }

@@ -970,11 +970,19 @@ pub fn SubmitRuntime(comptime App: type) type {
             if (!promoteHeldPrompt(app, agent)) agent.worker.releaseTurnStartHold();
         }
 
+        fn flushPendingSummaryForSubmit(app: *App, agent: *AppAgent) void {
+            if (comptime !@hasField(App, "shell") or !@hasDecl(@TypeOf(app.shell), "flushPendingTurnSummary")) return;
+            if (agent != agents.screenAgentOf(app) or agent.stream.active) return;
+            // Best-effort: `begin_*` retries the flush before writing the prompt on OOM.
+            _ = app.shell.flushPendingTurnSummary(app.alloc) catch {};
+        }
+
         /// Makes the first held prompt the pending one. It keeps the turn-start hold the cleared prompt had, so no
         /// turn starts between them. Returns false when no prompt is held.
         fn promoteHeldPrompt(app: *App, agent: *AppAgent) bool {
             const held = &agent.submission.held;
             if (held.items.len == 0) return false;
+            flushPendingSummaryForSubmit(app, agent);
             const draft = held.orderedRemove(0);
             agent.submission.pending = PendingSubmission.init(draft);
             // The held prompt's own clock starts now: it waited behind another prompt, not on its own setup.
@@ -1851,6 +1859,7 @@ pub fn SubmitRuntime(comptime App: type) type {
                 skill_tokens,
             );
             recordDraftAccepted(agent, &draft);
+            flushPendingSummaryForSubmit(app, agent);
             agent.submission.pending = PendingSubmission.init(draft);
             // The activity row counts from this Enter.
             agent.submission.pending.?.startClock(wallNowMs(app));
