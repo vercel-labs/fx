@@ -14244,7 +14244,8 @@ pub const TranscriptRuntime = struct {
                     ((scroll_facts.geometry_rebase and target.history_visual_offset >= target.visual_offset) or
                         (target.body_disposition == .paint and
                             (target.history_visual_offset >= target.visual_offset or
-                                (anchor.history_visual_offset >= anchor.visual_offset and scroll_facts.finality_hold)))))
+                                (anchor.history_visual_offset >= anchor.visual_offset and
+                                    (scroll_facts.finality_hold or scroll_facts.geometry_rebase))))))
                 {
                     target.normal_buffer_recovery_pending = false;
                 }
@@ -16216,12 +16217,15 @@ pub const TranscriptRuntime = struct {
             .stable => |anchor| anchor.history_visual_offset,
             .recovering => |receipt| receipt.accepted_history_visual_offset,
         };
+        const history_written = plan.reset_terminal or !document_append.isEmpty();
+        const defer_recovery = !history_written and target.history_visual_offset > source_history_visual_offset and
+            self.transcript_commit_state == .stable and self.transcript_commit_state.stable.normal_buffer_recovery_pending;
         const planned_history = resolvePlannedHistoryMaterialization(
             source_history_visual_offset,
             target.history_visual_offset,
             target.visual_offset,
-            plan.reset_terminal or !document_append.isEmpty(),
-            target.normal_buffer_recovery_pending,
+            history_written,
+            target.normal_buffer_recovery_pending or defer_recovery,
         );
         if (planned_history.visual_offset != target.history_visual_offset) {
             debug_trace.logf(
