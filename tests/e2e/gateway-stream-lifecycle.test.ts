@@ -27241,6 +27241,131 @@ describe("streaming repetition breaker", () => {
       }
     }
   }, LONG_TEST_TIMEOUT_MS);
+
+  test("colliding 2-byte ASCII repeats abort early across seeded chunks and recover", async () => {
+    const PAIRS = ["/I", "I/", "O|", "|O"] as const;
+    const CHUNK_CHOICES = [1, 3, 7, 13, 31, 63, 127, 255, 256, 383, 512, 513] as const;
+    const TOTAL_CHUNKS = 10_000;
+    let seed = 0x20261230;
+    const nextU32 = (): number => {
+      seed = (seed + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+
+    type PairEntry = {
+      idx: number;
+      pair: string;
+      tag: string;
+      recovery: string;
+      frames: Uint8Array[];
+      requests: number;
+      bodies: RepetitionRequestBody[];
+      stream1?: PacedStreamState;
+    };
+    const entries = new Map<string, PairEntry>();
+    for (let idx = 0; idx < PAIRS.length; idx += 1) {
+      const pair = PAIRS[idx]!;
+      const tag = `COL_PAIR_${idx}`;
+      const id = `t_col_${idx}`;
+      const sizes: number[] = [];
+      let sum = 0;
+      for (let i = 0; i < 128; i += 1) {
+        const size = CHUNK_CHOICES[nextU32() % CHUNK_CHOICES.length]!;
+        sizes.push(size);
+        sum += size;
+      }
+      if ((sum & 1) === 1) {
+        sizes[sizes.length - 1] = sizes[sizes.length - 1]! + 1;
+        sum += 1;
+      }
+      const cycle = pair.repeat(sum / 2);
+      const frames: Uint8Array[] = [];
+      let off = 0;
+      for (const size of sizes) {
+        frames.push(sseFrame({ type: "text-delta", id, delta: cycle.slice(off, off + size) }));
+        off += size;
+      }
+      entries.set(tag, {
+        idx,
+        pair,
+        tag,
+        recovery: `RECOVERED_COLLISION_${idx}`,
+        frames,
+        requests: 0,
+        bodies: [],
+      });
+    }
+
+    const gateway = startRepetitionGateway((body) => {
+      const match = /COL_PAIR_\d/.exec(body);
+      if (!match) return new Response("missing collision tag", { status: 400 });
+      const entry = entries.get(match[0]);
+      if (!entry) return new Response(`unknown collision tag ${match[0]}`, { status: 404 });
+      entry.requests += 1;
+      entry.bodies.push(JSON.parse(body) as RepetitionRequestBody);
+      if (entry.requests === 1) {
+        const id = `t_col_${entry.idx}`;
+        const stream = createPacedSseStream({
+          opening: [{ type: "text-start", id }],
+          totalChunks: TOTAL_CHUNKS,
+          frameAt: (i) => entry.frames[i % entry.frames.length]!,
+          closing: [
+            { type: "text-end", id },
+            { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+          ],
+        });
+        entry.stream1 = stream.state;
+        return stream.response;
+      }
+      if (entry.requests === 2) return fakeGatewayFinalText(entry.recovery);
+      return new Response(`unexpected request ${entry.requests} for ${entry.tag}`, { status: 500 });
+    });
+
+    try {
+      await Promise.all(
+        Array.from(entries.values(), async (entry) => {
+          const root = createFixtureRoot(`rep-collide-${entry.idx}`);
+          const tracePath = join(root.root, "trace.log");
+          const prompt = `Reply for ${entry.tag}.`;
+          const result = await runFx(["ask", "--yolo", "--json", "--no-save", prompt], {
+            cwd: root.workspace,
+            env: repetitionEnv(root, gateway, tracePath),
+            timeoutMs: STEP_TIMEOUT_MS,
+          });
+          const diag = (): string => {
+            const traceTail = existsSync(tracePath) ? readFileSync(tracePath, "utf8").slice(-2_000) : "<missing>";
+            return (
+              `pair=${JSON.stringify(entry.pair)} tracePath=${tracePath} requests=${entry.requests} ` +
+              `chunksSent=${entry.stream1?.chunksSent}/${TOTAL_CHUNKS} cancelled=${entry.stream1?.cancelled} ` +
+              `closed=${entry.stream1?.closed}\nstderr:\n${result.stderr}\ntrace_tail:\n${traceTail}`
+            );
+          };
+          try {
+            expect(result.code).toBe(0);
+            expect(entry.stream1).toBeDefined();
+            await expectAbortedEarly(entry.stream1!);
+            expect(entry.requests).toBe(2);
+            expectRecoveryNote(entry.bodies[0]!, entry.bodies[1]!, prompt);
+            expect(JSON.stringify(entry.bodies[1]!.prompt)).not.toContain(entry.pair.repeat(16));
+            const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+            expect(trace).toContain("termination cause=repetition");
+            const json = parseAskJson(result.stdout);
+            expect(json.final_output).toBe(entry.recovery);
+            expect(json.output).toBe(entry.recovery);
+            expectNotTransportRetryOrCancel(trace, result.stderr);
+          } catch (err) {
+            throw new Error(`${err instanceof Error ? err.message : String(err)}\n${diag()}`);
+          } finally {
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        }),
+      );
+    } finally {
+      gateway.stop();
+    }
+  }, TEST_TIMEOUT_MS);
 });
 
 describe("parallel tool batch execution", () => {
