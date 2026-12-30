@@ -220,7 +220,13 @@ async function resolveNativeBackend(nativeAddon) {
   if (nativeAddon !== undefined) {
     return loadAndValidateNativeCandidate(nativeAddon, await nativeArtifactMissing(nativeAddon));
   }
-  nativeBackendPromise ??= discoverNativeBackend();
+  if (!nativeBackendPromise) {
+    const pending = discoverNativeBackend().catch((error) => {
+      if (nativeBackendPromise === pending) nativeBackendPromise = null;
+      throw error;
+    });
+    nativeBackendPromise = pending;
+  }
   return nativeBackendPromise;
 }
 
@@ -658,6 +664,8 @@ async function createWithFallback(surface, nativeMethod, options) {
         nativeError = error;
         if (backend === "native" || error?.code === "LIBFX_MODEL_UNSUPPORTED_FAST" ||
           error?.code === "LIBFX_MODEL_UNSUPPORTED_EFFORT" ||
+          error?.code === "LIBFX_MODEL_UNSUPPORTED_ULTRAFAST" ||
+          error?.code === "LIBFX_INVALID_ARGUMENT" ||
           typeof error?.code === "string" && error.code.startsWith("LIBFX_MODEL_METADATA_")) throw error;
       }
     }

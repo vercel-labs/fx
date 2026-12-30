@@ -80,6 +80,9 @@ function boundedString(value, name, maxBytes, required) {
   if (typeof value !== "string" || value.length === 0) {
     throw new TypeError(`${name} ${required ? "is required and " : ""}must be a non-empty string`);
   }
+  if (value.includes("\0")) {
+    throw new TypeError(`${name} must not contain NUL bytes`);
+  }
   if (encoder.encode(value).length > maxBytes) {
     throw new RangeError(`${name} exceeds the ${maxBytes} byte libfx limit`);
   }
@@ -87,19 +90,19 @@ function boundedString(value, name, maxBytes, required) {
 }
 
 function validateGatewayChatUrl(value) {
-  if (value === undefined) return;
+  if (value === undefined) return undefined;
   boundedString(value, "gatewayChatUrl", maxUrlBytes, false);
   let url;
   try { url = new URL(value); } catch { throw new TypeError("gatewayChatUrl must be a valid URL"); }
-  if (url.username || url.password || url.hash) {
+  if (url.username || url.password || url.hash || url.href.includes("#")) {
     throw new TypeError("gatewayChatUrl must not contain credentials or a fragment");
   }
-  if (url.href === "https://ai-gateway.vercel.sh/v4/ai/language-model") return;
-  if (url.href === "https://ai-gateway.vercel.sh/v3/ai/language-model") return;
+  if (url.href === "https://ai-gateway.vercel.sh/v4/ai/language-model") return url.href;
   const loopback = url.hostname === "127.0.0.1" || url.hostname === "[::1]" || url.hostname === "localhost";
   if (url.protocol !== "http:" || !loopback || !url.port) {
     throw new TypeError("gatewayChatUrl must use the canonical Gateway or explicit loopback HTTP");
   }
+  return boundedString(url.href, "gatewayChatUrl", maxUrlBytes, true);
 }
 
 // Mirrors the kernel's ReasoningEffort.parse: "auto"/"adaptive"/"default" pick
@@ -243,7 +246,7 @@ export function normalizeAgentOptions(value) {
   if ((subscription || hostKeyProvider) && modelIdText(options.model) === undefined) {
     throw new TypeError(`provider "${options.provider}" needs a model; fx's default model is an AI Gateway id`);
   }
-  validateGatewayChatUrl(options.gatewayChatUrl);
+  options.gatewayChatUrl = validateGatewayChatUrl(options.gatewayChatUrl);
   if (options.resizeImage !== undefined && typeof options.resizeImage !== "function") {
     throw new TypeError("resizeImage must be a function");
   }
