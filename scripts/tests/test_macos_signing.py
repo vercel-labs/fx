@@ -1320,7 +1320,7 @@ class MacosSigningWorkflowTests(unittest.TestCase):
         expected_jobs = sorted((
             "_release-build.yml:build-macos-x86_64 _release-build.yml:build-split-opt cdn-backfill.yml:backfill dev.yml:build dev.yml:build-green dev.yml:deploy-web dev.yml:publish main-ci-rerun.yml:rerun-once maintenance.yml:macos-build maintenance.yml:prune nightly.yml:acp-live nightly.yml:binary-size-macos-build nightly.yml:fuzz-1 "
             "nightly.yml:fuzz-2 nightly.yml:fuzz-3 nightly.yml:macos-e2e-report pr-retrigger-hint.yml:hint pr.yml:binary-size publish-libfx.yml:publish "
-            "release-dry-run.yml:report release.yml:build release.yml:release release.yml:sign-macos-arm64 release.yml:sign-macos-x86_64 release.yml:sign-release sign-macos-arm64-from-run.yml:sign-macos-arm64"
+            "release-dry-run.yml:report release.yml:build release.yml:release release.yml:sign-macos-arm64 release.yml:sign-macos-x86_64 release.yml:sign-release release.yml:validate-release-key sign-macos-arm64-from-run.yml:sign-macos-arm64"
         ).split())
         checked, privileged, mutable, shas = self._audit_pinned_uses(full_files=full_files)
         self.assertLessEqual(set(full_files), checked)

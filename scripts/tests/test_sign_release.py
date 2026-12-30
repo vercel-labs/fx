@@ -1,7 +1,7 @@
 from __future__ import annotations
 import base64, hashlib, json, os, pathlib, random, re, shlex, shutil, stat, subprocess, tempfile, unittest
 from scripts import zig_text
-from scripts.tests.workflow_text import has_line, run_script, workflow_job, workflow_step
+from scripts.tests.workflow_text import has_line, permissions_entries, run_script, workflow_job, workflow_jobs, workflow_step
 ROOT = pathlib.Path(__file__).resolve().parents[2]; SCRIPT = ROOT / "scripts/sign-release.sh"
 PLATFORMS = ("linux-aarch64", "linux-x86_64", "macos-aarch64", "macos-x86_64"); OUT_FILES = ("SHA256SUMS", "SHA256SUMS.sig")
 OK_EVENTS = ["sign.start", "sign.input_verified", "sign.manifest_written", "sign.key_loaded", "sign.signed", "sign.self_verified"]
@@ -64,13 +64,13 @@ class TestSignRelease(unittest.TestCase):
         for nm, body in (("no_rawin", 'case "$*" in *pkeyutl*) exit 1;; esac'), ("bad_verify", 'case "$*" in *"pkeyutl "*"-verify"*) exit 1;; esac'), ("sig63", f'case "$*" in *"pkeyutl "*"-sign"*) {q} "$@" || exit $?; o=""; p=""; for a in "$@"; do [ "$p" = "-out" ] && o=$a; p=$a; done; dd if="$o" of="$o.t" bs=63 count=1 2>/dev/null && mv "$o.t" "$o"; exit $?;; esac')):
             wp = d / nm; wp.write_text(f'#!/bin/sh\n{body}\nexec {q} "$@"\n', "utf-8"); wp.chmod(0o755); setattr(cls, nm, wp)
     def _require(self) -> None: self.assertTrue(SCRIPT.is_file() and OPENSSL, "missing sign-release.sh or openssl with -rawin")
-    def _run(self, td: pathlib.Path, args: list[str], key: object = ..., trace: pathlib.Path | None = None, ssl: str | None = None, script: pathlib.Path | None = None) -> subprocess.CompletedProcess[str]:
+    def _run(self, td: pathlib.Path, args: list[str], key: object = ..., trace: pathlib.Path | None = None, ssl: str | None = None, script: pathlib.Path | None = None, cwd: pathlib.Path | None = None) -> subprocess.CompletedProcess[str]:
         sc = td / "scratch"; sc.mkdir(exist_ok=True)
         env = {k: v for k, v in os.environ.items() if k not in ("FX_SIGNING_KEY_BASE64", "FX_SIGN_TRACE_LOG")}
         env.update(FX_SIGNING_OPENSSL_BIN=ssl or OPENSSL, TMPDIR=str(sc), RUNNER_TEMP=str(sc))
         if isinstance(kv := self.keys["s1"][0] if key is ... else key, str): env["FX_SIGNING_KEY_BASE64"] = kv
         if trace is not None: env["FX_SIGN_TRACE_LOG"] = str(trace)
-        r = subprocess.run(["bash", str(script or self.patched), *args], cwd=td, env=env, capture_output=True, text=True)
+        r = subprocess.run(["bash", str(script or self.patched), *args], cwd=cwd or td, env=env, capture_output=True, text=True)
         blob = r.stdout + r.stderr + (trace.read_text("utf-8", "replace") if trace and trace.exists() else ""); self.assertFalse(any(s in blob for s in self.secrets), "secret leaked")
         return r
     def _trace(self, path: pathlib.Path) -> list[object]:
@@ -85,7 +85,7 @@ class TestSignRelease(unittest.TestCase):
         evs = self._trace(tr); self.assertTrue((evs[-1:] == ["sign.error"] if ends_err else "sign.error" in evs) and all(ev not in evs for ev in forbid_ev), (tag, evs, r.stderr))
     def test_key_allowed_inside(self) -> None:
         self._require(); text = SCRIPT.read_text("utf-8"); lines = text.splitlines(keepends=True)
-        cut = next(i for i, ln in enumerate(lines) if ln.lstrip().startswith('[ "$#" -eq 6 ]'))
+        cut = next(i for i, ln in enumerate(lines) if ln.lstrip().startswith('probe=0 '))
         s1, s2, d1, d2 = PINNED_HEX
         neg = [("stable", d1), ("stable", d2), ("dev", s1), ("dev", s2), ("stable", "0" * 64), ("dev", "0" * 64), ("stable", s1.upper()), ("stable", self.keys["s1"][2]), ("stable", "*"), ("stable", s1 + "0"), ("stable", ""), ("", s1), ("", ""), ("beta", s1), (f"stable:{s1}", ""), (f"stable:{s1[:8]}", s1[8:]), ("", f"stable:{s1}"), ("st", f"able:{s1}")]
         rng, valid, fuzz, hch = random.Random(20261228), set(PINNED_KEYS), [], "0123456789abcdefABCDEF*"
@@ -186,3 +186,76 @@ class TestSignRelease(unittest.TestCase):
         dp = workflow_job((ROOT / ".github/workflows/dev.yml").read_text("utf-8"), "publish")
         self.assertTrue("FX_DEV_SIGNING_KEY_BASE64" in dp and all((rs := re.findall(rf"uses:\s*{a}@(\S+)", dp)) and all(re.fullmatch(r"[0-9a-f]{40}", x) for x in rs) for a in ("actions/checkout", "actions/download-artifact")))
         self.assertRegex(dp.split("-X PUT", 1)[0], r"(?s)(?:curl.{0,160}(?:-[A-Za-z]*[If]|--head|HEAD|http_code)|-[fe]\s).{0,240}SHA256SUMS")
+    def test_verify_key_only(self) -> None:
+        self._require(); q = shlex.quote(OPENSSL)
+        probe_events = ["sign.start", "sign.key_loaded", "sign.signed", "sign.self_verified"]
+        for kn, wrap in (("s1", lambda k: f"  {k} \n"), ("s2", lambda k: k)):
+            kb, _, pub_hex = self.keys[kn]
+            with self.subTest(ok=kn), tempfile.TemporaryDirectory() as tmp:
+                td = pathlib.Path(tmp); run_cwd, tr, sc, cap = td / "cwd", td / "tr", td / "scratch", td / "signed.bin"
+                run_cwd.mkdir(); sc.mkdir()
+                cap_ssl = td / "cap_ssl"
+                cap_ssl.write_text(f'#!/bin/sh\ncase "$*" in *"pkeyutl "*"-sign"*) p=""; for a in "$@"; do [ "$p" = "-in" ] && cp "$a" {shlex.quote(str(cap))}; p=$a; done;; esac\nexec {q} "$@"\n', "utf-8")
+                cap_ssl.chmod(0o755)
+                env = {k: v for k, v in os.environ.items() if k not in ("FX_SIGNING_KEY_BASE64", "FX_SIGN_TRACE_LOG")}
+                env.update(FX_SIGNING_OPENSSL_BIN=str(cap_ssl), TMPDIR=str(sc), RUNNER_TEMP=str(sc), FX_SIGNING_KEY_BASE64=wrap(kb), FX_SIGN_TRACE_LOG=str(tr))
+                r = subprocess.run(["bash", str(self.patched), "--verify-key-only", "stable"], cwd=run_cwd, env=env, capture_output=True, text=True)
+                self.assertEqual((r.returncode, r.stdout, r.stderr, list(run_cwd.iterdir()), list(sc.iterdir())), (0, "", "", [], []), r.stderr)
+                blob = r.stdout + r.stderr + tr.read_text("utf-8", "replace")
+                self.assertFalse(any(s in blob for s in self.secrets + (pub_hex,)), "key material leaked")
+                self.assertEqual(self._trace(tr), probe_events)
+                signed = cap.read_bytes()
+                self.assertEqual(signed, b"fx-release-key-probe-v1\n")
+                self.assertFalse(signed.startswith(b"# fx-checksums-v1"))
+        bad_cases = [
+            ("dev_d1", ["--verify-key-only", "dev"], {"key": self.keys["d1"][0]}, "bad channel"),
+            ("dev_s1", ["--verify-key-only", "dev"], {"key": self.keys["s1"][0]}, "bad channel"),
+            ("empty_ch", ["--verify-key-only", ""], {}, "bad channel"),
+            ("missing_arg", ["--verify-key-only"], {}, "usage"),
+            ("extra_arg", ["--verify-key-only", "stable", "extra"], {}, "usage"),
+            ("six_args_flag", ["--verify-key-only", "out", "stable", "v0.0.22", "0.0.22", "0"], {}, "usage"),
+            ("unk", ["--verify-key-only", "stable"], {"key": self.keys["unk"][0]}, "wrong channel key"),
+            ("d1", ["--verify-key-only", "stable"], {"key": self.keys["d1"][0]}, "wrong channel key"),
+            ("d2", ["--verify-key-only", "stable"], {"key": self.keys["d2"][0]}, "wrong channel key"),
+            ("raw_s1", ["--verify-key-only", "stable"], {"script": self.raw, "key": self.keys["s1"][0]}, "wrong channel key"),
+            ("bad_b64", ["--verify-key-only", "stable"], {"key": "!!!not-b64!!!"}, "bad key"),
+            ("empty_key", ["--verify-key-only", "stable"], {"key": ""}, "missing key"),
+            ("ws_key", ["--verify-key-only", "stable"], {"key": " \n\t"}, "bad key"),
+            ("no_key", ["--verify-key-only", "stable"], {"key": None}, "missing key"),
+            ("rsa_key", ["--verify-key-only", "stable"], {"key": self.rsa_b64}, "bad key"),
+            ("no_rawin", ["--verify-key-only", "stable"], {"ssl": str(self.no_rawin)}, "openssl lacks -rawin"),
+            ("bad_verify", ["--verify-key-only", "stable"], {"ssl": str(self.bad_verify)}, "verify failed"),
+            ("sig63", ["--verify-key-only", "stable"], {"ssl": str(self.sig63)}, "sign failed"),
+        ]
+        for name, args, kw, err in bad_cases:
+            with self.subTest(bad=name), tempfile.TemporaryDirectory() as tmp:
+                td = pathlib.Path(tmp); run_cwd, tr, sc = td / "cwd", td / "tr", td / "scratch"
+                run_cwd.mkdir(); sc.mkdir()
+                if name == "six_args_flag": (run_cwd / "--verify-key-only").mkdir()
+                r = self._run(td, args, trace=tr, cwd=run_cwd, **kw)
+                self._assert_fail(r, td / "out", tr, sc, name, forbid_ev=("sign.input_verified", "sign.manifest_written", "sign.self_verified"), err=err)
+                self.assertEqual(r.stdout, "")
+                self.assertEqual(list(run_cwd.iterdir()), [run_cwd / "--verify-key-only"] if name == "six_args_flag" else [])
+    def test_validate_release_key_workflow_contract(self) -> None:
+        rel = (ROOT / ".github/workflows/release.yml").read_text("utf-8")
+        jobs = workflow_jobs(rel)
+        vj = jobs["validate-release-key"]
+        self.assertTrue(has_line(vj, "name: Validate stable release signing key", "    "))
+        self.assertTrue(has_line(vj, "needs: [check-version]", "    "))
+        self.assertTrue(has_line(vj, "if: needs.check-version.outputs.needed == 'true' && github.event_name == 'workflow_dispatch' && inputs.validate_only", "    "))
+        self.assertTrue(has_line(vj, "runs-on: ubuntu-latest", "    "))
+        self.assertTrue(has_line(vj, "timeout-minutes: 5", "    "))
+        self.assertTrue(has_line(vj, "environment: release-signing", "    "))
+        self.assertEqual(permissions_entries(vj, "    "), {"contents": "read"})
+        self.assertIsNone(re.search(r"(?m)^    env:", vj))
+        self.assertIsNone(re.search(r"(?m)^    outputs:", vj))
+        shas = re.findall(r"uses:\s*actions/checkout@(\S+)", vj)
+        self.assertTrue(len(shas) == 1 and re.fullmatch(r"[0-9a-f]{40}", shas[0]), shas)
+        self.assertNotIn("upload-artifact", vj)
+        self.assertNotIn("download-artifact", vj)
+        self.assertRegex(vj, r"(?m)^        run:\s*(?:\./)?scripts/sign-release\.sh --verify-key-only stable$")
+        self.assertIn("FX_RELEASE_SIGNING_KEY_BASE64", vj)
+        secret_jobs = sorted(k for k, body in jobs.items() if "FX_RELEASE_SIGNING_KEY_BASE64" in body)
+        self.assertEqual(secret_jobs, ["sign-release", "validate-release-key"])
+        for downstream in ("release", "verify-release"):
+            self.assertIsNone(re.search(r"(?m)^\s*needs:[^\n]*\bvalidate-release-key\b", jobs[downstream]), downstream)
