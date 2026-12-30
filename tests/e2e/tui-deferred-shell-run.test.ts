@@ -5,8 +5,8 @@ import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { expectCallDetails } from "./ask-tool-calls";
 import {
-  barrierCmd, cleanupFixture, createFixture, fastCmd, fxEnv, gatedCmd, gwToolResults, mtimeMs, parseTrace, readCount, readPid, readStderr,
-  releaseGates, runAsk, saveScreen, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, verifyTraceOverlap, isSubagentReq, type Fixture, type Gateway,
+  assertPendingCardFrameStability, barrierCmd, cleanupFixture, createFixture, fastCmd, fxEnv, gatedCmd, gwToolResults, mtimeMs, parseTrace, readCount, readPid, readStderr,
+  releaseGates, replayTapeStdoutFrames, runAsk, saveScreen, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, verifyTraceOverlap, isSubagentReq, type Fixture, type Gateway,
 } from "./deferred-shell-helpers";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { bunSpawnFx } from "./fx-spawn";
@@ -957,4 +957,81 @@ describe("deferred shell cancel outcomes", () => {
     expect(sawCompleted, "expected at least one completed shell outcome across fuzz trials").toBeGreaterThanOrEqual(1);
     expect(sawAborted, "expected at least one aborted shell outcome across fuzz trials").toBeGreaterThanOrEqual(1);
   }, 180_000);
+
+  tTui("T_pending_steer_frame: consumed 12-line steer during 12 running shells keeps Still running, blank gap, and Working phase", async () => {
+    const f = createFixture("pending-steer-frame");
+    const tapePath = join(f.home, "session.fxtape");
+    const assistantLine1 = "ASSISTANT_BATCH_INTRO_ALPHA";
+    const assistantLine2 = "ASSISTANT_BATCH_INTRO_BETA";
+    const calls = Array.from({ length: 12 }, (_, i) => {
+      const k = String(i + 1).padStart(2, "0");
+      return shellCall(
+        `ps_${k}`,
+        `seq 1 40; echo start_${k}; ${gatedCmd(f, `ps_${k}`, "rel_ps", `DONE_${k}`, 600)}`,
+      );
+    });
+    const gw = startFakeGateway([
+      fakeGatewayFinalText("WARMUP_REPLY_OK"),
+      sseCalls(calls, `${assistantLine1}\n${assistantLine2}`),
+      fakeGatewayFinalText("STEER_ACK_DONE"),
+    ]);
+    let s: TmuxSession | undefined;
+    try {
+      s = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: f.workspace,
+        width: 98,
+        height: 27,
+        isolated: true,
+        remainOnExit: true,
+        stderrPath: f.stderrPath,
+        env: fxEnv(f, gw, {
+          FX_PERMISSION_MODE: "full-access",
+          FX_RECORD: tapePath,
+          FX_DEBUG_RECORD_SILENT_BANNER: "1",
+          FX_TEST_STEER_YIELD_GRACE_MS: "0",
+          FX_TRACE_SCOPES: "scroll,render,frame_plan,frame_commit,tool,worker,mailbox,agent,input",
+        }),
+      });
+      await s.waitForComposer(TIMEOUT);
+      await s.sendText("Warmup turn.");
+      await s.waitForReplyAndTurnEnd("WARMUP_REPLY_OK", TIMEOUT);
+
+      await s.sendText("Run 12 shell commands.");
+      await waitForCondition(
+        () => calls.every((_, i) => existsSync(join(f.markers, `ps_${String(i + 1).padStart(2, "0")}.ready`))),
+        TIMEOUT,
+      );
+      await s.waitForPane((p) => p.includes("Running"), TIMEOUT);
+
+      const steerLines = Array.from({ length: 12 }, (_, i) => `STEER_LINE_${String(i + 1).padStart(2, "0")}`).join("\n") + "\n";
+      await s.pasteText(steerLines);
+      await s.sendKeys("Enter");
+
+      await s.waitForReplyAndTurnEnd("STEER_ACK_DONE", TIMEOUT);
+      releaseGates(f);
+      await s.sendKeys("C-d");
+      await waitForCondition(() => !s!.isPaneAlive(), 5_000);
+      expect(readStderr(f), `stderr not empty (trace=${f.tracePath})`).toBe("");
+
+      const frames = replayTapeStdoutFrames(f, tapePath, "T_pending_steer_frame");
+      expect(
+        frames.some((fr) => fr.rows.some((r) => r.includes("Still running"))),
+        `T_pending_steer_frame: never saw Still running in ${frames.length} frames (trace=${f.tracePath})`,
+      ).toBe(true);
+      // Deterministic entry into the undrained pending_feedback window is pinned by the Zig wire test in src/core/app/app_render_runtime.zig.
+      assertPendingCardFrameStability({
+        frames,
+        cardMarker: "STEER_LINE_01",
+        label: "T_pending_steer_frame",
+        tracePath: f.tracePath,
+        requireCardSeen: true,
+      });
+    } finally {
+      releaseGates(f);
+      gw.stop();
+      if (s) await s.kill();
+      cleanupFixture(f);
+    }
+  }, 60_000);
 });
