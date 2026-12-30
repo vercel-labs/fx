@@ -53,6 +53,7 @@ const scripts = [
   "test-native-core-session-replace.mjs",
   "test-native-core-replay-depth.mjs",
   "test-native-host-tool-late-settle.mjs",
+  "test-native-core-surrogates-and-abort.mjs",
   "test-default-import.mjs",
   "test-list-models.mjs",
   "test-libfx-loader.mjs",
