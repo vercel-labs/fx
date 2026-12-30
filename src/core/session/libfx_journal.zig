@@ -651,6 +651,9 @@ pub const Opened = struct {
     /// What the snapshot recorded about the agent that saved it, owned by the
     /// `alloc` passed to `open` (`Meta.free`); empty without one.
     checkpoint_meta: checkpoint_codec.Meta = .{},
+    /// Input ids already accepted in the open turn, owned by the `alloc`
+    /// passed to `open` (`types.freeRuntimeContext`); empty without one.
+    open_input_ids: [][]u8 = &.{},
 };
 
 fn dupePendingInputs(alloc: Allocator, inputs: []const journal.PendingInput) Allocator.Error![]journal.PendingInput {
@@ -938,6 +941,7 @@ pub fn open(
     state.pending_resume_yielded = folded.yielded;
     state.pending_resume_crashes = folded.open_crashes;
     state.pending_inputs = try dupePendingInputs(session_alloc, folded.pending_inputs);
+    defer folded.open_input_ids = &.{};
     return .{ state, .{
         .turns = folded.history.len,
         .resumable = true,
@@ -946,6 +950,7 @@ pub fn open(
         .yielded = folded.yielded,
         .cancelled = folded.open_cancelled,
         .checkpoint_meta = saved_meta,
+        .open_input_ids = folded.open_input_ids,
     } };
 }
 

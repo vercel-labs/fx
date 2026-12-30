@@ -1142,6 +1142,7 @@ pub const SessionSink = union(enum) {
         const journaled = session_alloc.create(Journaled) catch |err| {
             opened_journal.deinit(session_alloc);
             opened.checkpoint_meta.free(alloc);
+            types.freeRuntimeContext(alloc, opened.open_input_ids);
             return err;
         };
         journaled.* = .{ .log = opened_journal, .alloc = session_alloc, .session_id = session_id };

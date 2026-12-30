@@ -3244,6 +3244,7 @@ pub fn handlePromptWithInputId(
         // interrupted, and one its host cancelled as cancelled.
         try persistAcpHistoryTurn(alloc, session, turn, null, null);
         session.sink.dropLeftTurn();
+        session.steering.allowAccepting(state.alloc);
     }
 
     if (session.sink.keeps(.checkpoints)) {
