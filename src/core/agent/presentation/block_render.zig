@@ -114,7 +114,7 @@ pub fn writeListLine(
     mode: inline_render.Mode,
 ) !bool {
     if (bp.parseUnorderedList(line)) |parsed| {
-        try out.appendSlice(alloc, parsed.indent);
+        try writeListIndent(alloc, out, parsed.indent);
         if (bp.parseTaskListItem(parsed.content)) |task| {
             try writeTaskListMarker(alloc, out, task);
             try inline_render.writeInline(alloc, tu.withoutTerminalHardBreakMarker(task.content, line_has_lf), out, footnotes, link_id, mode);
@@ -125,7 +125,7 @@ pub fn writeListLine(
         return true;
     }
     if (bp.parseOrderedList(line)) |parsed| {
-        try out.appendSlice(alloc, parsed.indent);
+        try writeListIndent(alloc, out, parsed.indent);
         if (ordered_markers == .right_aligned) try out.appendNTimes(alloc, ' ', orderedMarkerPad(parsed.marker));
         try ansi.writeMarked(alloc, out, shared_theme.current().list_marker_open, parsed.marker, .dim);
         try out.append(alloc, ' ');
@@ -138,6 +138,25 @@ pub fn writeListLine(
         return true;
     }
     return false;
+}
+
+/// Writes `indent`, the spaces and tabs before a list item's marker, with
+/// each tab as the spaces up to the next stop of 4 columns from the indent's
+/// start, as Markdown counts a tab in a list's indent. A tab's own width
+/// hangs on the column where the terminal draws it, which the transcript's
+/// gutter moves, so the reply wrap reads a list marker after spaces only
+/// (`assistant_wrap.zig` `listContinuationIndentWidth`, FXC-4308).
+fn writeListIndent(alloc: Allocator, out: *std.ArrayList(u8), indent: []const u8) !void {
+    try out.appendNTimes(alloc, ' ', listIndentColumns(indent));
+}
+
+/// The columns that `indent`, spaces and tabs before a line's text, takes in
+/// a list: each tab to the next stop of 4 columns from the indent's start,
+/// as `writeListIndent` draws it.
+pub fn listIndentColumns(indent: []const u8) usize {
+    var column: usize = 0;
+    for (indent) |byte| column += if (byte == '\t') 4 - column % 4 else 1;
+    return column;
 }
 
 /// Ordered list numbers are right-aligned in this many columns, so the
