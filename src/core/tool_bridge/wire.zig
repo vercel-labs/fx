@@ -500,7 +500,7 @@ test "seeded fuzz writeRequest frames arbitrary whitespace around valid JSON obj
             const klen = rng.intRangeAtMost(usize, 1, 8);
             for (0..klen) |i| key_buf[i] = key_alphabet[rng.uintLessThan(usize, key_alphabet.len)];
             var key_with_idx: [20]u8 = undefined;
-            const key = std.fmt.bufPrint(&key_with_idx, "{s}{d}", .{ key_buf[0..klen], f }) catch unreachable;
+            const key = std.mem.print(&key_with_idx, "{s}{d}", .{ key_buf[0..klen], f }) catch unreachable;
             try compact.appendSlice(arena, "\"");
             try compact.appendSlice(arena, key);
             try compact.appendSlice(arena, "\":");
