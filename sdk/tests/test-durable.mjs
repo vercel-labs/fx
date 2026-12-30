@@ -1357,6 +1357,25 @@ test("a steer with an image ends the streaming turn, and runs as the next turn",
   await agent.close();
 });
 
+test("a text steer over 64 KiB ends the streaming turn, and runs as the next turn", async () => {
+  const agent = createFxAgent(agentOptions(await durabilityFor()));
+  const session = agent.session();
+  const large = "x".repeat(70_000);
+  const before = slow.length;
+  const turn = session.prompt("slow reply");
+  const { messageId } = await turn.accepted;
+  await until(() => slow.length > before && slow.at(-1).sent > 0, "the reply to stream");
+  await session.steer(large, { messageId: "m-large-text" });
+  const first = await turn.result;
+  assert.notEqual(first.stopReason, "end_turn", "the running turn did not finish its reply");
+  assert.ok(slow[before].sent < slowFrames, `the running reply sent ${slow[before].sent} of ${slowFrames} words, not cut short`);
+  const lines = await linesUntil(session, (line) => line.type === "turn_end" && line.messageId === "m-large-text", "the large steer's turn");
+  assert.deepEqual(lines.filter((line) => line.type === "turn_start").map((line) => line.messageId), [messageId, "m-large-text"]);
+  assert.equal(lines.find((line) => line.type === "turn_end" && line.messageId === "m-large-text").stopReason, "end_turn");
+  assert.ok(requests.some((prompt) => userTexts(prompt).some((text) => text === large)), "the large steer reached the model as its own turn");
+  await agent.close();
+});
+
 test("a cancel keeps the steer its turn never took, and it runs next", async () => {
   const agent = createFxAgent(agentOptions(await durabilityFor()));
   const held = gate("lookup");
@@ -2071,6 +2090,18 @@ test("a prompt the engine would refuse throws, stores nothing, and the session g
   const { text, result } = await collect(session.prompt("hello again", { messageId: "refused" }));
   assert.equal(result.stopReason, "end_turn");
   assert.equal(text, "echo: hello again");
+  await agent.close();
+});
+
+test("a steer the engine would refuse rejects before storing, and the session goes on", async () => {
+  const agent = createFxAgent(agentOptions(await durabilityFor(), { model: "durable/vision-model" }));
+  const session = agent.session();
+  await assert.rejects(session.steer([{ type: "text", text: 123 }], { messageId: "refused-steer" }), /text prompt block 0 requires text/);
+  await assert.rejects(session.steer([{ type: "text", text: "" }], { messageId: "refused-steer" }), /prompt is empty/);
+  // Nothing was stored under that id, so a steer with it runs as its own turn.
+  await session.steer("hello steer", { messageId: "refused-steer" });
+  const lines = await linesUntil(session, (line) => line.type === "turn_end" && line.messageId === "refused-steer", "the accepted steer");
+  assert.equal(lines.find((line) => line.type === "turn_end" && line.messageId === "refused-steer").stopReason, "end_turn");
   await agent.close();
 });
 

@@ -183,7 +183,7 @@ def keeps_every_waiting_publish(workflow: str) -> bool:
 def add_package(
     path: pathlib.Path, name: str, *, version: str = VERSION, payload: bytes | None = None, optional_deps: dict[str, str] | None = None,
 ) -> bytes:
-    data: dict[str, object] = {"name": name, "version": version}
+    data: dict[str, object] = {"name": name, "version": version, "publishConfig": {"access": "public", "registry": "https://registry.npmjs.org/"}}
     if optional_deps is not None:
         data["optionalDependencies"] = optional_deps
     entries = [("package/package.json", json.dumps(data).encode())]
@@ -621,6 +621,7 @@ class StableTagDispatchTests(unittest.TestCase):
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "release")
         git("add", ".")
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "version")
+        git("branch", "-M", "main")
         git("tag", f"v{VERSION}")
         # `git fetch origin refs/tags/...` must succeed against the repo itself.
         git("remote", "add", "origin", str(self.repo))
@@ -670,3 +671,403 @@ class StableTagBeforeVersionFileTests(StableTagDispatchTests):
     version in src/main.zig, and a manual stable publish from it still runs."""
 
     source_file = ("src", "main.zig")
+
+
+_REGISTRY = "https://registry.npmjs.org/"
+_PUBLISH_CONFIG = {"access": "public", "registry": _REGISTRY}
+_PROXY_VARS = (
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "ALL_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "all_proxy",
+    "no_proxy",
+    "NODE_TLS_REJECT_UNAUTHORIZED",
+    "NODE_EXTRA_CA_CERTS",
+)
+_PUBLISH_FLAGS = (
+    f"--registry={_REGISTRY}",
+    "--strict-ssl=true",
+    "--proxy=null",
+    "--https-proxy=null",
+    "--scope=",
+    f"--@libfx:registry={_REGISTRY}",
+)
+_NATIVE_PACKAGES = PACKAGES[1:]
+
+
+def _write_archive(path: pathlib.Path, entries: list[tuple[str, bytes]]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(path, "w:gz") as archive:
+        for arcname, content in entries:
+            info = tarfile.TarInfo(arcname)
+            info.size = len(content)
+            archive.addfile(info, io.BytesIO(content))
+
+
+def _valid_manifest(name: str, version: str = VERSION) -> dict[str, object]:
+    data: dict[str, object] = {"name": name, "version": version, "publishConfig": dict(_PUBLISH_CONFIG)}
+    if name == "libfx":
+        data["scripts"] = {"test:node-wasm": "node tests/test-node-wasm.mjs"}
+        data["optionalDependencies"] = {pkg: version for pkg in _NATIVE_PACKAGES}
+    return data
+
+
+def _write_valid_bundle(artifacts: pathlib.Path, version: str = VERSION) -> None:
+    if artifacts.exists():
+        shutil.rmtree(artifacts)
+    (artifacts / "libfx-native").mkdir(parents=True)
+    for name in PACKAGES:
+        rel = "libfx-package.tgz" if name == "libfx" else f"libfx-native/{name[len('@libfx/'):]}.tgz"
+        _write_archive(artifacts / rel, [("package/package.json", json.dumps(_valid_manifest(name, version)).encode())])
+
+
+class PublishTagAncestryTests(unittest.TestCase):
+    def _init_repo(self) -> tuple[pathlib.Path, object]:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        repo = pathlib.Path(temp.name)
+        git = lambda *args: run_git(repo, *args)
+        git("init", "-q")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "base")
+        git("branch", "-M", "main")
+        (repo / "src").mkdir()
+        git("remote", "add", "origin", str(repo))
+        return repo, git
+
+    def _run_resolve(self, repo: pathlib.Path, tag: str) -> subprocess.CompletedProcess[str]:
+        from scripts.clean_git import clean_git_environment
+
+        job = workflow_job(WORKFLOW_PATH.read_text(encoding="utf-8"), "metadata")
+        script = step_script(job, "Resolve channel and version")
+        env = clean_git_environment(
+            EVENT_NAME="workflow_dispatch",
+            REQUESTED_CHANNEL="stable",
+            REQUESTED_TAG=tag,
+            GITHUB_OUTPUT=str(repo / "out"),
+            GITHUB_RUN_NUMBER="7",
+        )
+        return subprocess.run(["bash", "-c", script], cwd=repo, env=env, capture_output=True, text=True, timeout=60)
+
+    def test_tag_off_main_is_refused(self) -> None:
+        repo, git = self._init_repo()
+        git("checkout", "-q", "-b", "side")
+        (repo / "src" / "version.zig").write_text(f'pub const version = "{VERSION}";\n')
+        git("add", ".")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "side release")
+        git("tag", f"v{VERSION}")
+        git("checkout", "-q", "main")
+        (repo / "src").mkdir(exist_ok=True)
+        (repo / "src" / "version.zig").write_text('pub const version = "9.9.9";\n')
+        git("add", ".")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "main")
+        git("checkout", "-q", f"refs/tags/v{VERSION}")
+        result = self._run_resolve(repo, f"v{VERSION}")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("origin/main", result.stdout + result.stderr)
+
+    def test_tag_on_older_main_commit_and_annotated_tag_pass(self) -> None:
+        for annotated in (False, True):
+            with self.subTest(annotated=annotated):
+                repo, git = self._init_repo()
+                (repo / "src" / "version.zig").write_text(f'pub const version = "{VERSION}";\n')
+                git("add", ".")
+                git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "release")
+                if annotated:
+                    git("-c", "user.name=t", "-c", "user.email=t@t", "tag", "-a", f"v{VERSION}", "-m", "release")
+                else:
+                    git("tag", f"v{VERSION}")
+                (repo / "src" / "version.zig").write_text('pub const version = "9.9.9";\n')
+                git("add", ".")
+                git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "later")
+                git("checkout", "-q", f"refs/tags/v{VERSION}")
+                result = self._run_resolve(repo, f"v{VERSION}")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn(f"version={VERSION}", (repo / "out").read_text())
+
+    def test_tag_fails_when_origin_main_is_missing(self) -> None:
+        repo, git = self._init_repo()
+        (repo / "src" / "version.zig").write_text(f'pub const version = "{VERSION}";\n')
+        git("add", ".")
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "release")
+        git("tag", f"v{VERSION}")
+        git("checkout", "-q", f"refs/tags/v{VERSION}")
+        git("branch", "-D", "main")
+        result = self._run_resolve(repo, f"v{VERSION}")
+        self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("origin/main", result.stdout + result.stderr)
+
+
+class PublishInstallAndPackageManifestTests(unittest.TestCase):
+    def test_every_npm_ci_call_uses_ignore_scripts(self) -> None:
+        import shlex
+
+        workflow = WORKFLOW_PATH.read_text(encoding="utf-8")
+        prefixes: set[str] = set()
+        for raw in workflow.splitlines():
+            line = raw.strip()
+            if not line or line.startswith("#") or "npm ci" not in line:
+                continue
+            if line.startswith("run:"):
+                line = line[len("run:") :].strip()
+            for segment in re.split(r"&&|\|\||[;|]", line):
+                tokens = shlex.split(segment, comments=True)
+                for idx in range(len(tokens) - 1):
+                    if tokens[idx] == "npm" and tokens[idx + 1] == "ci":
+                        call = tokens[idx + 2 :]
+                        self.assertIn("--ignore-scripts", call, f"missing --ignore-scripts: {segment.strip()}")
+                        self.assertIn("--prefix", call, f"missing --prefix: {segment.strip()}")
+                        prefixes.add(call[call.index("--prefix") + 1])
+        self.assertEqual(prefixes, {"sdk/tools", "sdk/node", "sdk/durable"})
+
+    def test_assemble_package_jq_rejects_altered_or_extra_publish_config(self) -> None:
+        self.assertIsNotNone(shutil.which("jq"), "jq is required")
+        job = workflow_job(WORKFLOW_PATH.read_text(encoding="utf-8"), "package")
+        script = step_script(job, "Assemble package")
+        match = re.search(r"jq -e '\n(.*?)\n' sdk/package\.json", script, re.S)
+        self.assertIsNotNone(match, "Assemble package must run jq -e on sdk/package.json")
+        jq_filter = match.group(1)
+        real_manifest = json.loads((REPO_ROOT / "sdk" / "package.json").read_text(encoding="utf-8"))
+        ok = subprocess.run(["jq", "-e", jq_filter], input=json.dumps(real_manifest), text=True, capture_output=True)
+        self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+        bad_configs = {
+            "missing": None,
+            "wrong_registry": {"access": "public", "registry": "https://example.invalid/"},
+            "wrong_access": {"access": "restricted", "registry": _REGISTRY},
+            "missing_registry": {"access": "public"},
+            "missing_access": {"registry": _REGISTRY},
+            "extra_scoped_registry": {**_PUBLISH_CONFIG, "@libfx:registry": "https://example.invalid/"},
+            "extra_proxy": {**_PUBLISH_CONFIG, "proxy": "http://127.0.0.1:8080"},
+            "extra_https_proxy": {**_PUBLISH_CONFIG, "https-proxy": "http://127.0.0.1:8080"},
+            "extra_strict_ssl": {**_PUBLISH_CONFIG, "strict-ssl": False},
+            "extra_tag": {**_PUBLISH_CONFIG, "tag": "latest"},
+        }
+        for label, cfg in bad_configs.items():
+            with self.subTest(case=label):
+                mutated = dict(real_manifest)
+                if cfg is None:
+                    mutated.pop("publishConfig", None)
+                else:
+                    mutated["publishConfig"] = cfg
+                res = subprocess.run(["jq", "-e", jq_filter], input=json.dumps(mutated), text=True, capture_output=True)
+                self.assertNotEqual(res.returncode, 0, f"expected failure for {label}")
+        for tag_val in ("latest", "dev", ""):
+            with self.subTest(case=f"top_level_tag_{tag_val!r}"):
+                mutated = {**real_manifest, "tag": tag_val}
+                res = subprocess.run(["jq", "-e", jq_filter], input=json.dumps(mutated), text=True, capture_output=True)
+                self.assertNotEqual(res.returncode, 0, f"expected failure for top-level tag={tag_val!r}")
+
+
+class PublishStepManifestCheckTests(unittest.TestCase):
+    PUBLISH_STEP = "Publish the verified archive with npm trusted publishing"
+    FAKE_NPM_PROBE = r'''#!/usr/bin/env python3
+import json, os, pathlib, sys
+args = sys.argv[1:]
+proxy = {k: os.environ[k] for k in json.loads(os.environ["PROXY_KEYS"]) if k in os.environ}
+with pathlib.Path(os.environ["NPM_LOG"]).open("a", encoding="utf-8") as out:
+    out.write(json.dumps({"args": args, "proxy": proxy}) + "\n")
+if args and args[0] == "view":
+    raise SystemExit(int(os.environ.get("FAKE_NPM_VIEW_EXIT", "0")))
+raise SystemExit(0)
+'''
+
+    def setUp(self) -> None:
+        self.assertIsNotNone(shutil.which("jq"), "jq is required")
+        job = workflow_job(WORKFLOW_PATH.read_text(encoding="utf-8"), "publish")
+        self.script = step_script(job, self.PUBLISH_STEP)
+        marker = "\ndeclare -A archives\n"
+        self.assertIn(marker, self.script)
+        # Everything before `declare -A archives` runs on bash 3.2 (macOS) too.
+        self.guard_script = self.script.split(marker, 1)[0] + "\n"
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = pathlib.Path(temp.name)
+        self.tools = self.root / "tools"
+        self.tools.mkdir()
+        npm = self.tools / "npm"
+        npm.write_text(self.FAKE_NPM_PROBE, encoding="utf-8")
+        npm.chmod(0o755)
+        self.artifacts = self.root / "runner-temp" / "artifacts"
+        self.log = self.root / "npm.jsonl"
+
+    def _run_guard(
+        self,
+        *,
+        version: str = VERSION,
+        extra_env: dict[str, str] | None = None,
+        script: str | None = None,
+        shell: str = "bash",
+        view_exit: str = "0",
+    ) -> tuple[subprocess.CompletedProcess[str], list[dict[str, object]]]:
+        self.log.unlink(missing_ok=True)
+        env = {
+            **os.environ,
+            "PATH": f"{self.tools}{os.pathsep}{os.environ['PATH']}",
+            "RUNNER_TEMP": str(self.root / "runner-temp"),
+            "LIBFX_VERSION": version,
+            "NPM_TAG": "latest",
+            "CHANNEL": "stable",
+            "NPM_LOG": str(self.log),
+            "PROXY_KEYS": json.dumps(_PROXY_VARS),
+            "FAKE_NPM_VIEW_EXIT": view_exit,
+        }
+        if extra_env:
+            env.update(extra_env)
+        res = subprocess.run([shell, "-c", self.guard_script if script is None else script], cwd=self.root, env=env, capture_output=True, text=True, timeout=60)
+        calls = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines()] if self.log.exists() else []
+        return res, calls
+
+    def test_valid_bundle_passes_and_unsets_proxy_env_vars(self) -> None:
+        for omit_scripts in (False, True):
+            with self.subTest(omit_scripts=omit_scripts):
+                _write_valid_bundle(self.artifacts)
+                if omit_scripts:
+                    m = _valid_manifest("libfx")
+                    del m["scripts"]
+                    _write_archive(self.artifacts / "libfx-package.tgz", [("package/package.json", json.dumps(m).encode())])
+                proxies = {k: "http://127.0.0.1:9999" for k in _PROXY_VARS}
+                res, calls = self._run_guard(extra_env=proxies)
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(len(calls), 1, calls)
+                self.assertEqual(calls[0]["proxy"], {}, f"proxy env vars leaked: {calls[0]['proxy']}")
+
+    def test_rejects_invalid_publish_config_and_manifest_fields(self) -> None:
+        def mutate_pkg(target: str, fn) -> None:
+            _write_valid_bundle(self.artifacts)
+            m = _valid_manifest(target)
+            fn(m)
+            rel = "libfx-package.tgz" if target == "libfx" else f"libfx-native/{target[len('@libfx/'):]}.tgz"
+            _write_archive(self.artifacts / rel, [("package/package.json", json.dumps(m).encode())])
+
+        cases: list[tuple[str, object]] = [
+            ("libfx_scoped_registry", lambda: mutate_pkg("libfx", lambda m: m["publishConfig"].update({"@libfx:registry": "https://example.invalid/"}))),
+            ("libfx_proxy", lambda: mutate_pkg("libfx", lambda m: m["publishConfig"].update({"proxy": "http://127.0.0.1:8080"}))),
+            ("libfx_https_proxy", lambda: mutate_pkg("libfx", lambda m: m["publishConfig"].update({"https-proxy": "http://127.0.0.1:8080"}))),
+            ("libfx_strict_ssl", lambda: mutate_pkg("libfx", lambda m: m["publishConfig"].update({"strict-ssl": False}))),
+            ("libfx_tag", lambda: mutate_pkg("libfx", lambda m: m["publishConfig"].update({"tag": "latest"}))),
+            ("libfx_registry", lambda: mutate_pkg("libfx", lambda m: m["publishConfig"].update({"registry": "https://example.invalid/"}))),
+            ("libfx_missing_publish_config", lambda: mutate_pkg("libfx", lambda m: m.pop("publishConfig"))),
+            ("native_https_proxy", lambda: mutate_pkg(_NATIVE_PACKAGES[0], lambda m: m["publishConfig"].update({"https-proxy": "http://127.0.0.1:8080"}))),
+            ("native_missing_publish_config", lambda: mutate_pkg(_NATIVE_PACKAGES[1], lambda m: m.pop("publishConfig"))),
+            ("libfx_wrong_version", lambda: mutate_pkg("libfx", lambda m: m.update({"version": "9.9.9"}))),
+            ("native_wrong_version", lambda: mutate_pkg(_NATIVE_PACKAGES[2], lambda m: m.update({"version": "9.9.9"}))),
+            ("libfx_top_level_tag", lambda: mutate_pkg("libfx", lambda m: m.update({"tag": "latest"}))),
+            ("native_top_level_tag", lambda: mutate_pkg(_NATIVE_PACKAGES[0], lambda m: m.update({"tag": "latest"}))),
+            ("libfx_dependencies", lambda: mutate_pkg("libfx", lambda m: m.update({"dependencies": {"a": "1.0.0"}}))),
+            ("libfx_dev_dependencies", lambda: mutate_pkg("libfx", lambda m: m.update({"devDependencies": {"a": "1.0.0"}}))),
+            ("libfx_peer_dependencies", lambda: mutate_pkg("libfx", lambda m: m.update({"peerDependencies": {"a": "1.0.0"}}))),
+            ("libfx_bin", lambda: mutate_pkg("libfx", lambda m: m.update({"bin": "cli.js"}))),
+            ("native_dependencies", lambda: mutate_pkg(_NATIVE_PACKAGES[3], lambda m: m.update({"dependencies": {"a": "1.0.0"}}))),
+            ("libfx_wrong_name", lambda: mutate_pkg("libfx", lambda m: m.update({"name": "@other/libfx"}))),
+            ("native_wrong_name", lambda: mutate_pkg(_NATIVE_PACKAGES[0], lambda m: m.update({"name": "@libfx/libfx-win32-x64"}))),
+            ("libfx_non_test_script", lambda: mutate_pkg("libfx", lambda m: m["scripts"].update({"postinstall": "true"}))),
+            ("libfx_scripts_array", lambda: mutate_pkg("libfx", lambda m: m.update({"scripts": []}))),
+            ("native_test_script", lambda: mutate_pkg(_NATIVE_PACKAGES[0], lambda m: m.update({"scripts": {"test:x": "true"}}))),
+            ("native_optional_deps", lambda: mutate_pkg(_NATIVE_PACKAGES[0], lambda m: m.update({"optionalDependencies": {}}))),
+            ("libfx_missing_opt_dep", lambda: mutate_pkg("libfx", lambda m: m["optionalDependencies"].pop(_NATIVE_PACKAGES[0]))),
+            ("libfx_extra_opt_dep", lambda: mutate_pkg("libfx", lambda m: m["optionalDependencies"].update({"@libfx/extra": VERSION}))),
+            ("libfx_wrong_opt_dep_ver", lambda: mutate_pkg("libfx", lambda m: m["optionalDependencies"].update({_NATIVE_PACKAGES[0]: "9.9.9"}))),
+            ("missing_native_tarball", lambda: (_write_valid_bundle(self.artifacts), (self.artifacts / "libfx-native" / "libfx-linux-x64-gnu.tgz").unlink())),
+            ("empty_native_dir", lambda: (_write_valid_bundle(self.artifacts), [p.unlink() for p in (self.artifacts / "libfx-native").glob("*.tgz")])),
+            ("extra_native_tarball", lambda: (_write_valid_bundle(self.artifacts), _write_archive(self.artifacts / "libfx-native" / "extra.tgz", [("package/package.json", json.dumps(_valid_manifest(_NATIVE_PACKAGES[0])).encode())]))),
+            ("duplicate_native_name", lambda: (_write_valid_bundle(self.artifacts), _write_archive(self.artifacts / "libfx-native" / "libfx-darwin-x64.tgz", [("package/package.json", json.dumps(_valid_manifest("@libfx/libfx-darwin-arm64")).encode())]))),
+            ("duplicate_pkg_json_entry", lambda: (_write_valid_bundle(self.artifacts), _write_archive(self.artifacts / "libfx-package.tgz", [("package/package.json", json.dumps({**_valid_manifest("libfx"), "publishConfig": {**_PUBLISH_CONFIG, "proxy": "http://127.0.0.1:8080"}}).encode()), ("package/package.json", json.dumps(_valid_manifest("libfx")).encode())]))),
+            ("dotslash_pkg_json_entry", lambda: (_write_valid_bundle(self.artifacts), _write_archive(self.artifacts / "libfx-package.tgz", [("package/package.json", json.dumps(_valid_manifest("libfx")).encode()), ("./package/package.json", json.dumps(_valid_manifest("libfx")).encode())]))),
+            ("mixed_case_pkg_json_entry", lambda: (_write_valid_bundle(self.artifacts), _write_archive(self.artifacts / "libfx-package.tgz", [("package/package.json", json.dumps(_valid_manifest("libfx")).encode()), ("package/Package.json", json.dumps(_valid_manifest("libfx")).encode())]))),
+            ("concatenated_json", lambda: (_write_valid_bundle(self.artifacts), _write_archive(self.artifacts / "libfx-package.tgz", [("package/package.json", b"{}\n" + json.dumps(_valid_manifest("libfx")).encode())]))),
+            ("missing_libfx_tarball", lambda: (_write_valid_bundle(self.artifacts), (self.artifacts / "libfx-package.tgz").unlink())),
+            ("npmrc_file", lambda: (_write_valid_bundle(self.artifacts), (self.artifacts / ".npmrc").write_text("registry=https://example.invalid/\n", encoding="utf-8"))),
+            ("npmrc_symlink", lambda: (_write_valid_bundle(self.artifacts), (self.artifacts / ".npmrc").symlink_to(self.root / "target-npmrc"))),
+        ]
+        for label, setup in cases:
+            with self.subTest(case=label):
+                setup()
+                res, calls = self._run_guard()
+                self.assertNotEqual(res.returncode, 0, f"{label} should fail; stdout={res.stdout!r} stderr={res.stderr!r}")
+                self.assertEqual(calls, [], f"{label} must fail before calling npm: {calls}")
+
+    def test_rejects_empty_version(self) -> None:
+        _write_valid_bundle(self.artifacts, version="")
+        res, calls = self._run_guard(version="")
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(calls, [], calls)
+
+    def test_fuzz_20_seeded_manifest_mutations_rejected(self) -> None:
+        rng = random.Random(20261230)
+        extra_keys = ("@libfx:registry", "proxy", "https-proxy", "strict-ssl", "tag", "cafile", "userconfig", "otp")
+        dep_fields = ("dependencies", "devDependencies", "peerDependencies")
+        for trial in range(20):
+            with self.subTest(trial=trial):
+                _write_valid_bundle(self.artifacts)
+                target = rng.choice(PACKAGES)
+                rel = "libfx-package.tgz" if target == "libfx" else f"libfx-native/{target[len('@libfx/'):]}.tgz"
+                m = _valid_manifest(target)
+                kind = rng.choice(("pc_add", "pc_del", "pc_val", "ver", "name", "dep", "bin", "script", "dup_entry"))
+                if kind == "pc_add":
+                    m["publishConfig"][rng.choice(extra_keys)] = rng.choice(("http://127.0.0.1:1", False, "next", 1))
+                elif kind == "pc_del":
+                    del m["publishConfig"][rng.choice(("access", "registry"))]
+                elif kind == "pc_val":
+                    k = rng.choice(("access", "registry"))
+                    m["publishConfig"][k] = f"other-{rng.randrange(1000)}"
+                elif kind == "ver":
+                    m["version"] = f"{VERSION}-{rng.randrange(1000)}"
+                elif kind == "name":
+                    m["name"] = f"@libfx/other-{rng.randrange(1000)}"
+                elif kind == "dep":
+                    m[rng.choice(dep_fields)] = {f"p{rng.randrange(100)}": "1.0.0"}
+                elif kind == "bin":
+                    m["bin"] = {f"b{rng.randrange(100)}": "index.js"}
+                elif kind == "script":
+                    m["scripts"] = {rng.choice(("preinstall", "install", "postinstall", "prepare", "prepublishOnly")): "true"}
+                entries = [("package/package.json", json.dumps(m).encode())]
+                if kind == "dup_entry":
+                    entries.append(("package/package.json", json.dumps(m).encode()))
+                _write_archive(self.artifacts / rel, entries)
+                res, calls = self._run_guard()
+                self.assertNotEqual(res.returncode, 0, f"trial {trial} ({target}, {kind}) unexpectedly passed")
+                self.assertEqual(calls, [], f"trial {trial} called npm before failing: {calls}")
+
+    def _assert_publish_flags(self, tokens: list[str]) -> None:
+        options = tokens[: tokens.index("--")] if "--" in tokens else tokens
+        for flag in _PUBLISH_FLAGS:
+            key = flag[2:].split("=", 1)[0]
+            matches = [
+                t
+                for t in options
+                if t.startswith("-") and re.sub(r"^(?:no-)+", "", t.lstrip("-").split("=", 1)[0]) == key
+            ]
+            self.assertEqual(matches, [flag], f"expected {flag} once in {options}, found {matches}")
+
+    def test_both_npm_publish_calls_pass_registry_and_strict_ssl(self) -> None:
+        import shlex
+
+        publish_lines = [
+            line.strip()
+            for line in self.script.splitlines()
+            if not line.strip().startswith("#") and "npm publish " in line
+        ]
+        self.assertEqual(len(publish_lines), 2, publish_lines)
+        for line in publish_lines:
+            with self.subTest(line=line):
+                cmd = line.split("npm publish ", 1)[1].split(";", 1)[0].strip()
+                self._assert_publish_flags(shlex.split(cmd))
+
+    def test_full_publish_step_checks_flags_and_proxy_env_on_bash4(self) -> None:
+        bash4 = _find_bash4()
+        if bash4 is None:
+            if sys.platform.startswith("linux") or os.environ.get("CI"):
+                self.fail("bash 4+ is required on Linux/CI to run the full publish step")
+            self.skipTest("bash 4+ not installed locally; prefix guard and publish-flag tests still ran")
+        _write_valid_bundle(self.artifacts)
+        proxies = {k: "http://127.0.0.1:9999" for k in _PROXY_VARS}
+        res, calls = self._run_guard(extra_env=proxies, script=self.script, shell=bash4, view_exit="1")
+        self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+        publishes = [c for c in calls if c["args"][:1] == ["publish"]]
+        self.assertEqual(len(publishes), len(PACKAGES), publishes)
+        for call in calls:
+            self.assertEqual(call["proxy"], {}, call)
+        for call in publishes:
+            self._assert_publish_flags(call["args"][1:])

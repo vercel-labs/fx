@@ -91,9 +91,17 @@ async function withoutCredentials(response, credentials) {
       body = "Provider error details could not be decoded";
     }
   }
+  const forms = new Set();
   for (const secret of [credentials.accessToken, credentials.refreshToken]) {
     if (!secret) continue;
-    for (const form of new Set([secret, JSON.stringify(secret).slice(1, -1)])) body = body.split(form).join("*".repeat(form.length));
+    for (const value of [secret, secret.trim()]) {
+      if (!value) continue;
+      forms.add(value);
+      forms.add(JSON.stringify(value).slice(1, -1));
+    }
+  }
+  for (const form of [...forms].sort((a, b) => b.length - a.length)) {
+    body = body.split(form).join("*".repeat(form.length));
   }
   const headers = new Headers(response.headers);
   headers.delete("content-length");
@@ -156,46 +164,72 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
   if (refreshLock !== undefined && typeof refreshLock !== "function") {
     throw new TypeError("refreshLock must be a function");
   }
-  // Each access token the host supplied maps to the newest credentials refreshed
-  // from it, so a host that has not saved a rotation yet never spends the old
-  // refresh token twice. Engines that share `memory` share this.
+  // Each (accessToken, refreshToken) pair the host supplied maps to the newest
+  // credentials refreshed from it, so a host that has not saved a rotation yet
+  // never spends the old refresh token twice. Engines that share `memory` share this.
   const { descendants, refreshing, saved } = memory;
   const keyOf = (spec, token) => `${spec.provider}\u0000${token}`;
+  const descendantKey = (spec, value) => keyOf(spec, `${value.accessToken}\u0000${value.refreshToken ?? ""}`);
 
   const remember = (spec, supplied, next) => {
-    const key = keyOf(spec, supplied.accessToken);
+    const key = descendantKey(spec, supplied);
+    if (key === descendantKey(spec, next)) return;
     descendants.delete(key);
     descendants.set(key, next);
     if (descendants.size > maxRememberedCredentials) descendants.delete(descendants.keys().next().value);
+  };
+
+  const follow = (spec, start) => {
+    let best = start;
+    let key = descendantKey(spec, best);
+    const seen = new Set([key]);
+    for (let next; (next = descendants.get(key)) && !seen.has((key = descendantKey(spec, next))); best = next) seen.add(key);
+    return best;
   };
 
   // A host that keeps credentials per session must also save a rotation that
   // another session's request made.
   const savedBy = (next) => {
     let sessions = saved.get(next);
-    if (!sessions) saved.set(next, (sessions = new Set()));
+    if (!sessions) saved.set(next, (sessions = new Map()));
     return sessions;
   };
   const save = async (spec, next, sessionId) => {
     if (!onCredentials) return;
     const sessions = savedBy(next);
-    if (sessions.has(sessionId)) return;
-    sessions.add(sessionId);
-    await onCredentials(next, { provider: spec.provider, sessionId });
+    const existing = sessions.get(sessionId);
+    if (existing || (sessionId === undefined && sessions.size > 0)) return existing ?? Promise.any(sessions.values()).catch(() => save(spec, next, sessionId));
+    const pending = (async () => onCredentials(next, { provider: spec.provider, sessionId }))();
+    pending.catch(() => sessions.delete(sessionId));
+    sessions.set(sessionId, pending);
+    return pending;
   };
 
   const redeem = async (spec, supplied, current, sessionId, signal) => {
     if (refreshLock) {
       // Another server may have refreshed and saved them while this one waited.
-      const latest = spec.normalize(await credentials({ provider: spec.provider, sessionId }));
+      const rawLatest = spec.normalize(await credentials({ provider: spec.provider, sessionId }));
+      const latest = follow(spec, rawLatest);
       if (latest.accessToken !== current.accessToken && latest.accessToken !== supplied.accessToken && !needsRefresh(latest, now())) {
         remember(spec, supplied, latest);
-        savedBy(latest).add(sessionId);
+        remember(spec, current, latest);
+        if (latest === rawLatest) savedBy(latest).set(sessionId, Promise.resolve());
         return latest;
       }
+      if (latest.accessToken === current.accessToken && latest.refreshToken !== undefined && latest.refreshToken !== current.refreshToken && latest.refreshToken !== supplied.refreshToken) {
+        remember(spec, current, latest);
+        current = latest;
+      }
     }
-    const next = await spec.refresh(current, { fetch, signal });
+    const onRotated = async (refreshToken) => {
+      const kept = { ...current, refreshToken };
+      remember(spec, supplied, kept);
+      remember(spec, current, kept);
+      await save(spec, kept, sessionId);
+    };
+    const next = await spec.refresh(current, { fetch, signal, onRotated });
     remember(spec, supplied, next);
+    remember(spec, current, next);
     await save(spec, next, sessionId);
     return next;
   };
@@ -211,23 +245,43 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
     return next;
   };
 
+  const abortReason = (signal) => signal.reason ?? new DOMException("Aborted", "AbortError");
+  const raceSignal = (entry, signal) => new Promise((resolve, reject) => {
+    entry.waiters += 1;
+    let active = true;
+    const done = (fn, value, aborted) => {
+      if (!active) return;
+      active = false;
+      signal?.removeEventListener("abort", onAbort);
+      fn(value);
+      if (--entry.waiters === 0 && aborted) entry.controller.abort(value);
+    };
+    const onAbort = () => done(reject, abortReason(signal), true);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    entry.task.then((value) => done(resolve, value), (error) => done(reject, error));
+  });
+
   const refresh = async (spec, supplied, current, sessionId, signal) => {
+    if (signal?.aborted) throw abortReason(signal);
     const key = keyOf(spec, current.refreshToken);
-    let task = refreshing.get(key);
-    if (!task) {
-      task = (refreshLock ? locked : redeem)(spec, supplied, current, sessionId, signal).finally(() => refreshing.delete(key));
-      refreshing.set(key, task);
+    let entry = refreshing.get(key);
+    if (!entry || entry.controller.signal.aborted) {
+      const created = { controller: new AbortController(), waiters: 0 };
+      created.task = (refreshLock ? locked : redeem)(spec, supplied, current, sessionId, created.controller.signal)
+        .finally(() => refreshing.get(key) === created && refreshing.delete(key));
+      created.task.catch(() => {});
+      refreshing.set(key, (entry = created));
     }
-    const next = await task;
-    if (sessionId !== undefined) await save(spec, next, sessionId);
+    const next = await raceSignal(entry, signal);
+    await save(spec, next, sessionId);
     return next;
   };
 
   const current = async (spec, sessionId, signal) => {
     const supplied = spec.normalize(await credentials({ provider: spec.provider, sessionId }));
-    const best = descendants.get(keyOf(spec, supplied.accessToken)) ?? supplied;
+    const best = follow(spec, supplied);
     const used = needsRefresh(best, now()) ? await refresh(spec, supplied, best, sessionId, signal) : best;
-    if (used !== supplied && sessionId !== undefined) await save(spec, used, sessionId);
+    if (used !== supplied) await save(spec, used, sessionId);
     return { supplied, used };
   };
 
@@ -260,7 +314,7 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
       const latest = await current(spec, sessionId, init.signal);
       const next = latest.used.accessToken !== used.accessToken
         ? latest.used
-        : await refresh(spec, latest.supplied, used, sessionId, init.signal);
+        : await refresh(spec, latest.supplied, latest.used.refreshToken === undefined ? used : latest.used, sessionId, init.signal);
       const resent = await hostFetch(input, withCredentials(spec, endpoint, init, next));
       if (redirectStatus(resent) === 0) return resent;
       return withoutCredentials(resent, next);

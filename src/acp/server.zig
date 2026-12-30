@@ -1247,6 +1247,7 @@ noinline fn makeCredentialForRoute(
         .token = try alloc.dupe(u8, state.cfg.credential_override.?),
         .source = .ai_gateway_api_key,
     };
+    if (state.cfg.minimalKernel()) return error.ProviderCredentialUnavailable;
     const matching = if (credentialMatchesProvider(in_use_source, provider)) in_use_source else null;
     const preferred: ?types.CredentialSource = if (provider == .gateway)
         state.gateway_source_preference orelse if (matching) |src| (if (credentials.sourceRefreshable(src)) src else null) else null
@@ -2306,7 +2307,9 @@ fn parsePermissionDecision(root: std.json.Value) ?types.ToolPermissionDecision {
 fn outboundRefusedLocked(state: *const ServerState) bool {
     if (state.outbound_closed) return true;
     const session = if (state.active_session) |*active| active else return false;
-    return session.cancel_flag.load(.seq_cst);
+    // A steering interrupt sets only `cancel_flag`; only a real turn cancel
+    // stops outbound requests such as journal barrier flushes.
+    return session.turn_cancel.load(.seq_cst);
 }
 
 fn closeOutboundOnEof(state: *ServerState) void {
@@ -4105,6 +4108,18 @@ fn promptWorkerMain(active: *ActivePrompt) void {
                     debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={t}", .{ ids.len, err });
                 };
             }
+        }
+        if (session.sink.keeps(.input_placement)) {
+            if (outcome == .stop_reason and outcome.stop_reason == .yielded) {
+                var items: [libfx_steering.max_messages]journal_events.PendingInput = undefined;
+                var count: usize = 0;
+                while (session.steering.takeUnplacedInput()) |pair| : (count += 1) items[count] = .{ .id = pair[0], .text = pair[1] };
+                session.sink.keepYieldedInputs(items[0..count]) catch |err| debug_trace.logf("session", "event=yielded_inputs_drop_failed surface=acp err={t}", .{err});
+                for (items[0..count]) |item| {
+                    active.state.alloc.free(item.id);
+                    active.state.alloc.free(item.text);
+                }
+            } else prompt_handler.handBackUnplacedSteersLocked(active.alloc, active.state.alloc, session) catch |err| debug_trace.logf("session", "event=input_withdrawn_failed surface=acp err={t}", .{err});
         }
         break :blk session.steering.finishTurn(active.state.alloc, active.alloc, "turn_finished") catch |err| {
             debug_trace.logf("acp", "failed to collect steering prompts at turn end err={t}", .{err});
@@ -6619,6 +6634,8 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .token = try alloc.dupe(u8, state.cfg.credential_override.?),
                     .source = .ai_gateway_api_key,
                 }
+            else if (state.cfg.minimalKernel() and target == .gateway)
+                return state.writer.writeError(alloc, msg.id, missingSignInError(alloc, target))
             else credential: {
                 const prepared = auth_runtime.prepareCredential(
                     alloc,
@@ -6696,7 +6713,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .message = "Provider returned no supported models",
                 });
             }
-            var settings = try loadMergedSettings(state, alloc, state.workspace_root);
+            var settings: config_runtime.Settings = if (state.cfg.minimalKernel()) .{} else try loadMergedSettings(state, alloc, state.workspace_root);
             defer settings.deinit(alloc);
             const saved_model = settings.models.get(target);
             var selected_model = if (target == .configured)
@@ -10066,6 +10083,7 @@ test "ACP session cancel_flag blocks new outbound requests until a new prompt cl
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, awaitPermissionDecision(&state, before_cancel));
 
     state.active_session.?.cancel_flag.store(false, .seq_cst);
+    state.active_session.?.turn_cancel.store(false, .seq_cst);
     try std.testing.expect(!outboundClosedOrCancelled(&state));
     const after_reset = (try beginOutboundRequest(&state, .permission)).?;
     handleClientResponse(&state, alloc, &.{
@@ -10074,6 +10092,47 @@ test "ACP session cancel_flag blocks new outbound requests until a new prompt cl
     });
     try std.testing.expectEqual(types.ToolPermissionDecision.once, awaitPermissionDecision(&state, after_reset));
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
+test "ACP steering-only interrupt does not block outbound journal requests" {
+    const alloc = std.testing.allocator;
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.init(),
+    };
+    state.cfg.minimal_kernel = true;
+    defer state.pending_outbound.deinit(alloc);
+    state.active_session = .{
+        .session_id = @constCast("session"),
+        .model = @constCast("model"),
+        .mode = "ask",
+        .workspace_root = "/tmp/workspace",
+        .api_key = "",
+        .agent_step_limit = 0,
+        .turn_settings = .{ .max_tool_result_bytes = 0 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = .{ .max_history_turns = 0 },
+        .cancel_flag = std.atomic.Value(bool).init(false),
+    };
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    defer session.steering.deinit(alloc);
+    _ = session.steering.noteToolsPhaseEnded(1, &session.cancel_flag);
+    try session.steering.enqueueInput(alloc, "keep going", "steer-1");
+    try std.testing.expect(session.steering.claimInterrupt(&session.cancel_flag));
+    try std.testing.expect(session.cancel_flag.load(.seq_cst));
+    try std.testing.expect(!session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(!outboundClosedOrCancelled(&state));
+
+    const journal_id = (try beginOutboundRequest(&state, .journal)).?;
+    handleCancel(&state, false);
+    try std.testing.expect(outboundClosedOrCancelled(&state));
+    try std.testing.expect((try beginOutboundRequest(&state, .journal)) == null);
+    var response = awaitOutboundResponse(&state, journal_id, .journal).?;
+    defer response.deinit(alloc);
+    try std.testing.expect(response.cancelled);
 }
 
 test "ACP legacy URL publication owns partial allocations" {
@@ -11013,6 +11072,94 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
     try std.testing.expect(std.mem.find(u8, capture.buf.items, "fx login google --api-key") != null);
     try std.testing.expect(std.mem.find(u8, capture.buf.items, "GEMINI_API_KEY") != null);
     try std.testing.expect(std.mem.find(u8, capture.buf.items, "Vercel AI Gateway") == null);
+}
+
+test "ACP setConfigOption provider=gateway in minimal kernel ignores ambient tokens without credential override" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    try env_map.put("VERCEL_OIDC_TOKEN", "ambient-oidc-placeholder");
+    try env_map.put("AI_GATEWAY_API_KEY", "ambient-gateway-placeholder");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    const Capture = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: Allocator,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.buf.appendSlice(self.alloc, frame);
+        }
+    };
+    const StubCatalog = struct {
+        called: bool = false,
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.called = true;
+            return .{ .failure = .{ .category = .transport } };
+        }
+    };
+    const StubChatUrl = struct {
+        fn resolve(_: ?*anyopaque, fallback: []const u8) []const u8 {
+            return fallback;
+        }
+    };
+    var capture = Capture{ .alloc = alloc };
+    defer capture.buf.deinit(alloc);
+    var catalog = StubCatalog{};
+
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+    };
+    state.cfg.auth_mode = .local;
+    state.cfg.provider_auth_mode = .host_managed;
+    state.cfg.credential_override = null;
+    state.cfg.minimal_kernel = true;
+    state.cfg.gateway_models_path = "/models";
+    state.cfg.gateway_provider = .{
+        .oauth_transport = @import("../core/auth/oauth_transport.zig").unavailable_provider,
+        .chat_url = .{ .resolve_fn = StubChatUrl.resolve },
+    };
+    state.cfg.provider_set = @import("../core/gateway/provider_set.zig").gateway_only(.{
+        .model_catalog = .{ .context = &catalog, .fetch_fn = StubCatalog.fetch },
+    });
+    state.cfg.secret_store = @import("../core/hosts/host.zig").unavailable_secret_store;
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, "s-minimal-gw"),
+        .provider = .codex,
+        .model = try alloc.dupe(u8, "gpt-6.1-sol"),
+        .mode = "default",
+        .workspace_root = home,
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+    };
+    defer destroyActiveSession(&state);
+
+    var msg = jsonrpc.Message{
+        .id = .{ .integer = 9 },
+        .method = "session/set_config_option",
+        .params_raw = "{\"sessionId\":\"s-minimal-gw\",\"configId\":\"provider\",\"value\":\"gateway\"}",
+    };
+    try handleSetConfigOption(&state, alloc, &msg);
+
+    try std.testing.expect(!catalog.called);
+    try std.testing.expect(std.mem.find(u8, capture.buf.items, "-32000") != null);
 }
 
 test "ACP setConfigOption model on a provider with its own catalog answers cancelled, and changes nothing, when EOF ends its catalog wait" {
@@ -11979,4 +12126,58 @@ test "cancelAndReapActivePrompt aborts host fetch only when a prompt is active" 
     try std.testing.expect(probe.cancelled_at_abort);
     try std.testing.expectEqual(@as(?*ActivePrompt, null), state.active_prompt);
     try std.testing.expect(worker.exited.load(.acquire));
+}
+
+test "makeCredentialForRoute uses only explicit override in minimal kernel" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    try env_map.put("VERCEL_OIDC_TOKEN", "ambient-oidc-placeholder");
+    try env_map.put("AI_GATEWAY_API_KEY", "ambient-gateway-placeholder");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.initCallback(null, discardReply),
+    };
+    state.cfg.auth_mode = .local;
+    state.cfg.provider_auth_mode = .host_managed;
+    const transport = state.cfg.gateway_provider.oauth_transport;
+
+    state.cfg.minimal_kernel = true;
+    state.cfg.credential_override = null;
+    try std.testing.expectError(error.ProviderCredentialUnavailable, makeCredentialForRoute(&state, alloc, transport, .gateway, null));
+    try std.testing.expectError(error.ProviderCredentialUnavailable, makeCredentialForRoute(&state, alloc, transport, .gateway, .ai_gateway_api_key));
+
+    state.cfg.credential_override = "explicit-gateway-placeholder";
+    var explicit = try makeCredentialForRoute(&state, alloc, transport, .gateway, null);
+    defer explicit.deinit(alloc);
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, explicit.source);
+    try std.testing.expectEqualStrings("explicit-gateway-placeholder", explicit.token);
+
+    state.cfg.minimal_kernel = false;
+    state.cfg.credential_override = null;
+    var oidc = try makeCredentialForRoute(&state, alloc, transport, .gateway, null);
+    defer oidc.deinit(alloc);
+    try std.testing.expectEqual(types.CredentialSource.vercel_oidc_token, oidc.source);
+    try std.testing.expectEqualStrings("ambient-oidc-placeholder", oidc.token);
+
+    _ = env_map.swapRemove("VERCEL_OIDC_TOKEN");
+    state.cfg.minimal_kernel = true;
+    try std.testing.expectError(error.ProviderCredentialUnavailable, makeCredentialForRoute(&state, alloc, transport, .gateway, null));
+
+    state.cfg.minimal_kernel = false;
+    var api_key = try makeCredentialForRoute(&state, alloc, transport, .gateway, null);
+    defer api_key.deinit(alloc);
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, api_key.source);
+    try std.testing.expectEqualStrings("ambient-gateway-placeholder", api_key.token);
 }
