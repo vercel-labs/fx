@@ -626,6 +626,33 @@ await check("periodic 64KB body vs 8 distinct ~32KB secrets stays fast", async (
   if (process.env.PRINT_TIMING === "1") console.log(`periodic=${elapsedMs.toFixed(1)}ms tinyJson=${tinyMs.toFixed(1)}ms`);
 });
 
+// 20. Unquoted JSON primitives matching a secret are masked; others keep their original JSON types.
+await check("matching JSON primitives masked while non-matching keep types", async () => {
+  const cases = [
+    ["12345", '{"n":12345}', '{"n":"*****"}'],
+    ["987654321012345", '{"key":987654321012345}', '{"key":"***************"}'],
+    ["12345.67", '{"n":12345.67}', '{"n":"********"}'],
+    ["true", '{"b":true}', '{"b":"****"}'],
+    ["null", '{"x":null}', '{"x":"****"}'],
+    ["123", '{"n":12345}', '{"n":"***45"}'],
+    ["12345", "[12345,true,null]", '["*****",true,null]'],
+  ];
+  for (const [secret, wire, expected] of cases) {
+    const auth = createSubscriptionAuthorizer([makeSpec(async () => ({ accessToken: secret }))], { credentials: () => ({ accessToken: secret }) });
+    const body = await (await runFetch(auth, async () => new Response(wire, { status: 400 }))).text();
+    assert.equal(body, expected, `primitive secret=${secret} wire=${wire}`);
+    assert.doesNotThrow(() => JSON.parse(body));
+  }
+  const auth = createSubscriptionAuthorizer([makeSpec(async () => ({ accessToken: "tok_opaque_999" }))], { credentials: () => ({ accessToken: "tok_opaque_999" }) });
+  const untouched = '{"status":401,"ok":false,"x":null}';
+  const out = await (await runFetch(auth, async () => new Response(untouched, { status: 401 }))).text();
+  assert.equal(out, untouched);
+  const parsed = JSON.parse(out);
+  assert.strictEqual(parsed.status, 401);
+  assert.strictEqual(parsed.ok, false);
+  assert.strictEqual(parsed.x, null);
+});
+
 if (failures.length > 0) {
   console.error(`${failures.length} check(s) failed:`);
   for (const { name, error } of failures) console.error(`  FAIL ${name}: ${error.message}`);

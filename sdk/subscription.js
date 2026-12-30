@@ -84,11 +84,19 @@ async function withoutCredentials(response, ...credentialList) {
   if (response.status === 200 || response.body == null) return response;
   const raw = await boundedText(response, maxErrorBodyBytes);
   let body = raw ?? "Provider error details exceeded the local limit";
-  const json = raw !== null && /^\s*[[{"]/.test(raw), forms = new Set(); let minLen = Infinity;
-  for (const c of credentialList) for (const s of [c?.accessToken, c?.refreshToken]) if (s) { forms.add(s); minLen = Math.min(minLen, s.length); if (!json) forms.add(JSON.stringify(s).slice(1, -1)); }
+  const json = raw !== null && /^\s*[[{"]/.test(raw), forms = new Set();
+  let minLen = Infinity;
+  for (const s of credentialList.flatMap((c) => [c?.accessToken, c?.refreshToken]).filter(Boolean)) {
+    forms.add(s);
+    minLen = Math.min(minLen, s.length);
+    if (!json) forms.add(JSON.stringify(s).slice(1, -1));
+  }
   const patterns = [...forms].map((f) => {
     const pi = new Int32Array(f.length);
-    for (let i = 1, k = 0; i < f.length; i++) { while (k > 0 && f.charCodeAt(i) !== f.charCodeAt(k)) k = pi[k - 1]; if (f.charCodeAt(i) === f.charCodeAt(k)) pi[i] = ++k; }
+    for (let i = 1, k = 0; i < f.length; i++) {
+      while (k > 0 && f.charCodeAt(i) !== f.charCodeAt(k)) k = pi[k - 1];
+      if (f.charCodeAt(i) === f.charCodeAt(k)) pi[i] = ++k;
+    }
     return [f, pi];
   });
   const mask = (text) => {
@@ -96,13 +104,16 @@ async function withoutCredentials(response, ...credentialList) {
     const masked = new Uint8Array(text.length), pos = [];
     const view = text.includes("\\u00") ? text.replace(/\\u00([2-6][0-9a-fA-F]|7[0-9a-eA-E])|[\s\S]/g, (m, h, i) => (pos.push(i), h ? String.fromCharCode(parseInt(h, 16)) : m)) : null;
     const views = view !== null ? (pos.push(text.length), [[text], [view, pos]]) : [[text]];
-    for (const [str, map] of views) for (const [f, pi] of patterns) for (let i = 0, k = 0, end = 0; f.length <= str.length && i < str.length; i++) {
-      while (k > 0 && str.charCodeAt(i) !== f.charCodeAt(k)) k = pi[k - 1];
-      if (str.charCodeAt(i) !== f.charCodeAt(k) || ++k !== f.length) continue;
-      const from = map ? map[i - f.length + 1] : i - f.length + 1, to = map ? map[i + 1] : i + 1;
-      if (to > end) { masked.fill(1, Math.max(from, end), to); end = to; }
-      k = pi[k - 1];
-    }
+    for (const [str, map] of views)
+      for (const [f, pi] of patterns)
+        for (let i = 0, k = 0, end = 0; f.length <= str.length && i < str.length; i++) {
+          while (k > 0 && str.charCodeAt(i) !== f.charCodeAt(k)) k = pi[k - 1];
+          if (str.charCodeAt(i) !== f.charCodeAt(k) || ++k !== f.length) continue;
+          const from = map ? map[i - f.length + 1] : i - f.length + 1, to = map ? map[i + 1] : i + 1;
+          masked.fill(1, Math.max(from, end), to);
+          end = Math.max(end, to);
+          k = pi[k - 1];
+        }
     return masked.includes(1) ? text.split("").map((ch, i) => (masked[i] ? "*" : ch)).join("") : text;
   };
   if (json) {
@@ -113,7 +124,10 @@ async function withoutCredentials(response, ...credentialList) {
         for (const k of arr ? src.keys() : Object.keys(src)) {
           const v = src[k], dk = arr ? k : mask(k);
           if (v && typeof v === "object") stack.push([v, (dst[dk] = Array.isArray(v) ? v : Object.create(null))]);
-          else dst[dk] = typeof v === "string" ? mask(v) : v;
+          else {
+            const s = typeof v === "string" ? v : String(v), m = mask(s);
+            dst[dk] = m === s ? v : m;
+          }
         }
       }
       body = JSON.stringify(out[0]);
