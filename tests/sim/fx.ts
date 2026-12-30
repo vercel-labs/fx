@@ -76,6 +76,7 @@ export class Fx {
   }
 
   async type(text: string) { await this.box.run(`tmux send-keys -t fx -l ${quote(text)}; sleep 0.3; tmux send-keys -t fx Enter`); }
+  async typeThen(text: string, keys: string) { await this.box.run(`tmux send-keys -t fx -l ${quote(text)}; sleep 0.3; tmux send-keys -t fx Enter ${keys}`); }
   async press(key: string) { await this.box.run(`tmux send-keys -t fx ${key}`); }
   async screen() { return (await this.box.run("tmux capture-pane -p -t fx")).out; }
   /// Every screen that fx drew until now, from the bytes that it wrote. fx's own

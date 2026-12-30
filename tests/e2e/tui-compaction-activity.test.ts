@@ -3308,10 +3308,7 @@ async function runSubagentPermissionTransition(mode: "unescalated" | "escalated_
     }
     if (body.includes("I wait for your approval") && !body.includes("app_helper")) {
       parentSawApprovalNote = true;
-      if (mode === "escalated_undrained") {
-        return new Promise<Response>((resolve) => { resolveApprove = resolve; });
-      }
-      return fakeGatewayFinalText("PARENT_NOTED_APPROVAL");
+      return new Promise<Response>((resolve) => { resolveApprove = resolve; });
     }
     if (body.includes("app_helper")) return fakeGatewayFinalText("PARENT_AFTER_APPROVE");
     if (body.includes("spawn_helper")) return fakeGatewayFinalText("PARENT_DISPATCHED");
@@ -3364,10 +3361,10 @@ async function runSubagentPermissionTransition(mode: "unescalated" | "escalated_
     const idsBefore = new Set(savedSessionIds(home));
     expect(idsBefore.size).toBeGreaterThanOrEqual(2);
 
+    expect(await waitForPredicate(() => resolveApprove !== null, 5_000, 5)).toBe(true);
     let appPersisted = false;
     let alreadyVisible = false;
     if (mode === "escalated_undrained") {
-      expect(await waitForPredicate(() => resolveApprove !== null, 5_000, 5)).toBe(true);
       const h0 = pty.output().length;
       pty.write("z");
       expect(await waitForPredicate(() => pty.plain(h0).includes("z") || !isAlive(), 5_000, 1)).toBe(true);
@@ -3381,12 +3378,21 @@ async function runSubagentPermissionTransition(mode: "unescalated" | "escalated_
       alreadyVisible = TRANSITION_PROMPT_VISIBLE_RE.test(pty.plain(burstOffset));
       expect(alreadyVisible, "escalated subagent approval card rendered before /new (not undrained)").toBe(false);
     } else {
+      // Keep the composer non-empty while the parent finishes without answering
+      // so the typing gate holds the unanswered approval off-screen instead of
+      // opening a lent approval card whose Enter would approve the command.
+      const draftOff = pty.output().length;
+      pty.write("/new");
+      expect(await waitForPredicate(() => pty.plain(draftOff).includes("/new") || !isAlive(), 5_000, 1)).toBe(true);
+      const done = resolveApprove!;
+      resolveApprove = null;
+      done(fakeGatewayFinalText("PARENT_NOTED_APPROVAL"));
       expect(await waitForPredicate(() => pty.plain().includes("PARENT_NOTED_APPROVAL"), 5_000, 5)).toBe(true);
     }
 
     const afterCmdOffset = pty.output().length;
     const cmdStart = performance.now();
-    pty.write("\x15/new\r");
+    pty.write(mode === "escalated_undrained" ? "\x15/new\r" : "\r");
 
     const responded = await waitForPredicate(
       () => pty.plain(afterCmdOffset).length > 0,
