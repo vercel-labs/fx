@@ -112,6 +112,24 @@ function fixedChecks(provider: "codex" | "grok"): Check[] {
     expect: { ...holdsAll, NoRefreshReuse: "VIOLATED" },
     why: "planted bug: the checks still catch a missing shared task",
   });
+  checks.push({
+    pr: "fixed", name: `${provider}-fixed-stale-host-multihop`,
+    setup: { ...fixed, requests: oneEngine, expiring: true, rejecting: true, staleHost: true },
+    expect: holdsAll,
+    why: "transitive Best and cur -> next edges keep a stale host from reusing a spent refresh token across two rotations",
+  });
+  checks.push({
+    pr: "fixed", name: `${provider}-fixed-planted-single-hop`,
+    setup: { ...fixed, requests: oneEngine, expiring: true, rejecting: true, staleHost: true, singleHop: true },
+    expect: { ...holdsAll, NoRefreshReuse: "VIOLATED" },
+    why: "planted bug: single-hop Best stops at an intermediate token when the host returns an older token",
+  });
+  checks.push({
+    pr: "fixed", name: `${provider}-fixed-planted-drop-cur-edge`,
+    setup: { ...fixed, requests: oneEngine, expiring: true, rejecting: true, staleHost: true, dropCurEdge: true },
+    expect: { ...holdsAll, NoRefreshReuse: "VIOLATED" },
+    why: "planted bug: omitting cur -> next loses the rotation when a stale-supplied refresh advances from an intermediate token",
+  });
   if (provider === "grok") {
     checks.push({
       pr: "fixed", name: "grok-fixed-refresh-for-another-account",
