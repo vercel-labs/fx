@@ -1547,3 +1547,642 @@ test "socketReadableOrClosed evicts plain readable bytes but preserves TLS bytes
     _ = try poll_once.pollOnce(&fds, 1_000);
     try std.testing.expect(HttpPool.socketReadableOrClosed(.tls, fd, 0));
 }
+
+const BodilessHttpTestReply = struct {
+    raw: []const u8,
+    close_after: bool = false,
+};
+
+const BodilessHttpTestServer = struct {
+    io_backend: std.Io.Threaded = .init_single_threaded,
+    server: std.Io.net.Server = undefined,
+    replies: []const BodilessHttpTestReply,
+    idle_timeout_ms: i64 = 3_000,
+    stopping: std.atomic.Value(bool) = .init(false),
+    accepted: std.atomic.Value(usize) = .init(0),
+    served: std.atomic.Value(usize) = .init(0),
+    timed_out: std.atomic.Value(bool) = .init(false),
+
+    const ServeFuture = std.Io.Future(anyerror!void);
+
+    fn start(self: *@This()) !ServeFuture {
+        errdefer self.io_backend.deinit();
+        var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
+        self.server = try address.listen(self.io_backend.io(), .{ .reuse_address = true });
+        errdefer self.server.deinit(self.io_backend.io());
+        return try std.testing.io.concurrent(serve, .{self});
+    }
+
+    fn stop(self: *@This(), fut: *ServeFuture) anyerror!void {
+        self.stopping.store(true, .seq_cst);
+        const res = fut.await(std.testing.io);
+        self.server.deinit(self.io_backend.io());
+        self.io_backend.deinit();
+        return res;
+    }
+
+    fn port(self: *const @This()) u16 {
+        return self.server.socket.address.getPort();
+    }
+
+    fn waitReadable(self: *@This(), zio: std.Io, fd: std.posix.fd_t) !enum { ready, stop, timeout } {
+        const start_ms = bootMilliTimestamp(zio);
+        var fds = [_]std.posix.pollfd{.{ .fd = fd, .events = std.posix.POLL.IN, .revents = 0 }};
+        while (!self.stopping.load(.seq_cst)) {
+            fds[0].revents = 0;
+            if ((try poll_once.pollOnce(&fds, 10)) == .ready) return .ready;
+            if (bootMilliTimestamp(zio) - start_ms >= self.idle_timeout_ms) return .timeout;
+        }
+        return .stop;
+    }
+
+    fn serve(self: *@This()) anyerror!void {
+        const testing_listener = @import("testing_listener.zig");
+        const zio = self.io_backend.io();
+        while (!self.stopping.load(.seq_cst)) {
+            var stream = (try testing_listener.acceptUnlessStopping(&self.server, zio, &self.stopping)) orelse return;
+            defer stream.close(zio);
+            _ = self.accepted.fetchAdd(1, .seq_cst);
+            var read_buf: [4096]u8 = undefined;
+            var reader = stream.reader(zio, &read_buf);
+            var write_buf: [512]u8 = undefined;
+            var writer = stream.writer(zio, &write_buf);
+            while (!self.stopping.load(.seq_cst)) {
+                if (reader.interface.bufferedLen() == 0) {
+                    switch (try self.waitReadable(zio, stream.socket.handle)) {
+                        .ready => {},
+                        .stop => return,
+                        .timeout => {
+                            self.timed_out.store(true, .seq_cst);
+                            return;
+                        },
+                    }
+                }
+                var head: [4096]u8 = undefined;
+                var len: usize = 0;
+                const got_head = while (len < head.len) {
+                    const byte = reader.interface.takeByte() catch break false;
+                    head[len] = byte;
+                    len += 1;
+                    if (std.mem.endsWith(u8, head[0..len], "\r\n\r\n")) break true;
+                } else return error.StreamTooLong;
+                if (!got_head) break;
+
+                const idx = self.served.fetchAdd(1, .seq_cst);
+                if (idx >= self.replies.len) return error.UnexpectedExtraRequest;
+                const reply = self.replies[idx];
+                try writer.interface.writeAll(reply.raw);
+                try writer.interface.flush();
+                if (reply.close_after) break;
+            }
+        }
+    }
+};
+
+fn testReadResponseBody(response: *std.http.Client.Response, out: []u8, decompress_body: bool) ![]const u8 {
+    var writer: std.Io.Writer = .fixed(out);
+    if (decompress_body) {
+        var transfer_buf: [128]u8 = undefined;
+        var decomp_buf: [std.compress.flate.max_window_len]u8 = undefined;
+        var decomp: std.http.Decompress = undefined;
+        _ = try response.readerDecompressing(&transfer_buf, &decomp, &decomp_buf).streamRemaining(&writer);
+    } else {
+        var transfer_buf: [128]u8 = undefined;
+        _ = try response.reader(&transfer_buf).streamRemaining(&writer);
+    }
+    return writer.buffered();
+}
+
+test "bodiless 204 and 304 responses without framing finish immediately and reuse keep-alive connections" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const ok_second = "HTTP/1.1 200 OK\r\nContent-Length: 6\r\n\r\nsecond";
+
+    // (a) Keep-alive 204 (explicit Connection: keep-alive and implicit HTTP/1.1) with DPoP-Nonce header.
+    const two_zero_four_cases = [_][]const u8{
+        "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nDPoP-Nonce: tok-1\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nDPoP-Nonce: tok-1\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nContent-Length: 5\r\n\r\n",
+        "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\nTransfer-Encoding: chunked\r\n\r\n",
+    };
+    for (two_zero_four_cases, 0..) |raw, idx| {
+        const replies = [_]BodilessHttpTestReply{ .{ .raw = raw }, .{ .raw = ok_second } };
+        var srv: BodilessHttpTestServer = .{ .replies = &replies };
+        var fut = try srv.start();
+        var stopped = false;
+        defer if (!stopped) srv.stop(&fut) catch {};
+        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/revoke", .{srv.port()});
+        defer alloc.free(url);
+        const uri = try std.Uri.parse(url);
+
+        var pool: HttpPool = undefined;
+        pool.init(alloc);
+        defer _ = pool.deinit();
+
+        {
+            var first = try pool.openRequest(.POST, uri, .{ .keep_alive = true });
+            defer endPooledRequest(&pool, &first.request);
+            try first.request.sendBodiless();
+            var res = try first.request.receiveHead(&.{});
+            try std.testing.expectEqual(std.http.Status.no_content, res.head.status);
+            if (idx < 2) {
+                var saw_nonce = false;
+                var it = res.head.iterateHeaders();
+                while (it.next()) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.name, "DPoP-Nonce") and std.mem.eql(u8, h.value, "tok-1")) saw_nonce = true;
+                }
+                try std.testing.expect(saw_nonce);
+            }
+            var body_buf: [64]u8 = undefined;
+            try std.testing.expectEqualStrings("", try testReadResponseBody(&res, &body_buf, false));
+        }
+        try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+
+        {
+            var second = try pool.openRequest(.GET, uri, .{ .keep_alive = true });
+            defer endPooledRequest(&pool, &second.request);
+            try std.testing.expect(second.reused);
+            try second.request.sendBodiless();
+            var res2 = try second.request.receiveHead(&.{});
+            try std.testing.expectEqual(std.http.Status.ok, res2.head.status);
+            var body_buf: [64]u8 = undefined;
+            try std.testing.expectEqualStrings("second", try testReadResponseBody(&res2, &body_buf, false));
+        }
+
+        try std.testing.expect(!srv.timed_out.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 1), srv.accepted.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 2), srv.served.load(.seq_cst));
+        stopped = true;
+        try srv.stop(&fut);
+    }
+
+    // (b) Keep-alive 304 variants: no CL, CL+gzip metadata (both reader and readerDecompressing), and TE: chunked.
+    const three_zero_four_cases = [_]struct { raw: []const u8, decompress: bool }{
+        .{ .raw = "HTTP/1.1 304 Not Modified\r\nConnection: keep-alive\r\n\r\n", .decompress = false },
+        .{ .raw = "HTTP/1.1 304 Not Modified\r\nContent-Length: 1234\r\nContent-Encoding: gzip\r\n\r\n", .decompress = false },
+        .{ .raw = "HTTP/1.1 304 Not Modified\r\nContent-Length: 1234\r\nContent-Encoding: gzip\r\n\r\n", .decompress = true },
+        .{ .raw = "HTTP/1.1 304 Not Modified\r\nTransfer-Encoding: chunked\r\n\r\n", .decompress = false },
+    };
+    for (three_zero_four_cases, 0..) |case, idx| {
+        const replies = [_]BodilessHttpTestReply{ .{ .raw = case.raw }, .{ .raw = ok_second } };
+        var srv: BodilessHttpTestServer = .{ .replies = &replies };
+        var fut = try srv.start();
+        var stopped = false;
+        defer if (!stopped) srv.stop(&fut) catch {};
+        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/item", .{srv.port()});
+        defer alloc.free(url);
+        const uri = try std.Uri.parse(url);
+
+        var pool: HttpPool = undefined;
+        pool.init(alloc);
+        defer _ = pool.deinit();
+
+        {
+            var first = try pool.openRequest(.GET, uri, .{ .keep_alive = true });
+            defer endPooledRequest(&pool, &first.request);
+            try first.request.sendBodiless();
+            var res = try first.request.receiveHead(&.{});
+            try std.testing.expectEqual(std.http.Status.not_modified, res.head.status);
+            if (idx == 1 or idx == 2) {
+                var saw_cl = false;
+                var it = res.head.iterateHeaders();
+                while (it.next()) |h| {
+                    if (std.ascii.eqlIgnoreCase(h.name, "Content-Length") and std.mem.eql(u8, h.value, "1234")) saw_cl = true;
+                }
+                try std.testing.expect(saw_cl);
+            }
+            var body_buf: [64]u8 = undefined;
+            try std.testing.expectEqualStrings("", try testReadResponseBody(&res, &body_buf, case.decompress));
+        }
+        try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+
+        {
+            var second = try pool.openRequest(.GET, uri, .{ .keep_alive = true });
+            defer endPooledRequest(&pool, &second.request);
+            try std.testing.expect(second.reused);
+            try second.request.sendBodiless();
+            var res2 = try second.request.receiveHead(&.{});
+            var body_buf: [64]u8 = undefined;
+            try std.testing.expectEqualStrings("second", try testReadResponseBody(&res2, &body_buf, false));
+        }
+
+        try std.testing.expect(!srv.timed_out.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 1), srv.accepted.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 2), srv.served.load(.seq_cst));
+        stopped = true;
+        try srv.stop(&fut);
+    }
+
+    // (c) 204 with Connection: close is not reused.
+    {
+        const replies = [_]BodilessHttpTestReply{
+            .{ .raw = "HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n", .close_after = true },
+            .{ .raw = ok_second },
+        };
+        var srv: BodilessHttpTestServer = .{ .replies = &replies };
+        var fut = try srv.start();
+        var stopped = false;
+        defer if (!stopped) srv.stop(&fut) catch {};
+        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/close", .{srv.port()});
+        defer alloc.free(url);
+        const uri = try std.Uri.parse(url);
+
+        var pool: HttpPool = undefined;
+        pool.init(alloc);
+        defer _ = pool.deinit();
+
+        {
+            var first = try pool.openRequest(.POST, uri, .{ .keep_alive = true });
+            defer endPooledRequest(&pool, &first.request);
+            try first.request.sendBodiless();
+            var res = try first.request.receiveHead(&.{});
+            try std.testing.expectEqual(std.http.Status.no_content, res.head.status);
+            try std.testing.expect(first.request.connection.?.closing);
+            var body_buf: [64]u8 = undefined;
+            try std.testing.expectEqualStrings("", try testReadResponseBody(&res, &body_buf, false));
+        }
+        try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+
+        {
+            var second = try pool.openRequest(.GET, uri, .{ .keep_alive = true });
+            defer endPooledRequest(&pool, &second.request);
+            try std.testing.expect(!second.reused);
+            try second.request.sendBodiless();
+            var res2 = try second.request.receiveHead(&.{});
+            var body_buf: [64]u8 = undefined;
+            try std.testing.expectEqualStrings("second", try testReadResponseBody(&res2, &body_buf, false));
+        }
+
+        try std.testing.expect(!srv.timed_out.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 2), srv.accepted.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 2), srv.served.load(.seq_cst));
+        stopped = true;
+        try srv.stop(&fut);
+    }
+
+    // (d) Skipping response.reader and calling deinit or endPooledRequest on keep-alive 204/304 reuses without hanging.
+    const skip_cases = [_]struct { raw: []const u8, use_deinit: bool }{
+        .{ .raw = "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n", .use_deinit = true },
+        .{ .raw = "HTTP/1.1 204 No Content\r\nConnection: keep-alive\r\n\r\n", .use_deinit = false },
+        .{ .raw = "HTTP/1.1 304 Not Modified\r\nContent-Length: 1234\r\n\r\n", .use_deinit = true },
+        .{ .raw = "HTTP/1.1 304 Not Modified\r\nContent-Length: 1234\r\n\r\n", .use_deinit = false },
+    };
+    for (skip_cases) |case| {
+        const replies = [_]BodilessHttpTestReply{ .{ .raw = case.raw }, .{ .raw = ok_second } };
+        var srv: BodilessHttpTestServer = .{ .replies = &replies };
+        var fut = try srv.start();
+        var stopped = false;
+        defer if (!stopped) srv.stop(&fut) catch {};
+        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/skip", .{srv.port()});
+        defer alloc.free(url);
+        const uri = try std.Uri.parse(url);
+
+        var pool: HttpPool = undefined;
+        pool.init(alloc);
+        defer _ = pool.deinit();
+
+        {
+            var first = try pool.openRequest(.GET, uri, .{ .keep_alive = true });
+            defer if (case.use_deinit) first.request.deinit() else endPooledRequest(&pool, &first.request);
+            try first.request.sendBodiless();
+            _ = try first.request.receiveHead(&.{});
+        }
+        try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
+
+        {
+            var second = try pool.openRequest(.GET, uri, .{ .keep_alive = true });
+            defer endPooledRequest(&pool, &second.request);
+            try std.testing.expect(second.reused);
+            try second.request.sendBodiless();
+            var res2 = try second.request.receiveHead(&.{});
+            var body_buf: [64]u8 = undefined;
+            try std.testing.expectEqualStrings("second", try testReadResponseBody(&res2, &body_buf, false));
+        }
+
+        try std.testing.expect(!srv.timed_out.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 1), srv.accepted.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 2), srv.served.load(.seq_cst));
+        stopped = true;
+        try srv.stop(&fut);
+    }
+}
+
+test "bodiless 1xx closes connection while 100 continue HEAD and 200 or 205 remain intact" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const ok_fresh = "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nfresh";
+
+    // (e) 102/103 on keep-alive with queued 200 stale closes connection (for GET and HEAD, reader and deinit).
+    const info_cases = [_]struct {
+        raw: []const u8,
+        status: std.http.Status,
+        method: std.http.Method,
+        read_body: bool,
+        use_deinit: bool,
+    }{
+        .{ .raw = "HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nstale", .status = .processing, .method = .GET, .read_body = true, .use_deinit = false },
+        .{ .raw = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nstale", .status = .early_hints, .method = .GET, .read_body = true, .use_deinit = true },
+        .{ .raw = "HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nstale", .status = .early_hints, .method = .GET, .read_body = false, .use_deinit = false },
+        .{ .raw = "HTTP/1.1 102 Processing\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nstale", .status = .processing, .method = .HEAD, .read_body = false, .use_deinit = false },
+    };
+    for (info_cases) |case| {
+        const replies = [_]BodilessHttpTestReply{ .{ .raw = case.raw }, .{ .raw = ok_fresh } };
+        var srv: BodilessHttpTestServer = .{ .replies = &replies };
+        var fut = try srv.start();
+        var stopped = false;
+        defer if (!stopped) srv.stop(&fut) catch {};
+        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/info", .{srv.port()});
+        defer alloc.free(url);
+        const uri = try std.Uri.parse(url);
+
+        var pool: HttpPool = undefined;
+        pool.init(alloc);
+        defer _ = pool.deinit();
+
+        {
+            var first = try pool.openRequest(case.method, uri, .{ .keep_alive = true });
+            defer if (case.use_deinit) first.request.deinit() else endPooledRequest(&pool, &first.request);
+            try first.request.sendBodiless();
+            var res = try first.request.receiveHead(&.{});
+            try std.testing.expectEqual(case.status, res.head.status);
+            try std.testing.expect(first.request.connection.?.closing);
+            var body_buf: [64]u8 = undefined;
+            if (case.read_body) {
+                try std.testing.expectEqualStrings("", try testReadResponseBody(&res, &body_buf, false));
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
+
+        {
+            var second = try pool.openRequest(.GET, uri, .{ .keep_alive = true });
+            defer endPooledRequest(&pool, &second.request);
+            try std.testing.expect(!second.reused);
+            try second.request.sendBodiless();
+            var res2 = try second.request.receiveHead(&.{});
+            try std.testing.expectEqual(std.http.Status.ok, res2.head.status);
+            var body_buf: [64]u8 = undefined;
+            try std.testing.expectEqualStrings("fresh", try testReadResponseBody(&res2, &body_buf, false));
+        }
+
+        try std.testing.expect(!srv.timed_out.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 2), srv.accepted.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 2), srv.served.load(.seq_cst));
+        stopped = true;
+        try srv.stop(&fut);
+    }
+
+    // (f) 100 Continue followed by 200 OK is skipped cleanly with default handle_continue = true.
+    {
+        const replies = [_]BodilessHttpTestReply{
+            .{ .raw = "HTTP/1.1 100 Continue\r\n\r\nHTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok" },
+            .{ .raw = ok_fresh },
+        };
+        var srv: BodilessHttpTestServer = .{ .replies = &replies };
+        var fut = try srv.start();
+        var stopped = false;
+        defer if (!stopped) srv.stop(&fut) catch {};
+        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/continue", .{srv.port()});
+        defer alloc.free(url);
+        const uri = try std.Uri.parse(url);
+
+        var pool: HttpPool = undefined;
+        pool.init(alloc);
+        defer _ = pool.deinit();
+
+        {
+            var first = try pool.openRequest(.POST, uri, .{ .keep_alive = true });
+            defer endPooledRequest(&pool, &first.request);
+            try first.request.sendBodiless();
+            var res = try first.request.receiveHead(&.{});
+            try std.testing.expectEqual(std.http.Status.ok, res.head.status);
+            var body_buf: [64]u8 = undefined;
+            try std.testing.expectEqualStrings("ok", try testReadResponseBody(&res, &body_buf, false));
+        }
+
+        {
+            var second = try pool.openRequest(.GET, uri, .{ .keep_alive = true });
+            defer endPooledRequest(&pool, &second.request);
+            try std.testing.expect(second.reused);
+            try second.request.sendBodiless();
+            var res2 = try second.request.receiveHead(&.{});
+            var body_buf: [64]u8 = undefined;
+            try std.testing.expectEqualStrings("fresh", try testReadResponseBody(&res2, &body_buf, false));
+        }
+
+        try std.testing.expect(!srv.timed_out.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 1), srv.accepted.load(.seq_cst));
+        stopped = true;
+        try srv.stop(&fut);
+    }
+
+    // (g) HEAD preserves Content-Length and Content-Encoding on 200 and 304; 205 and 200 chunked/CL:0 still parse.
+    {
+        const replies = [_]BodilessHttpTestReply{
+            .{ .raw = "HTTP/1.1 200 OK\r\nContent-Length: 42\r\nContent-Encoding: gzip\r\n\r\n" },
+            .{ .raw = "HTTP/1.1 304 Not Modified\r\nContent-Length: 42\r\nContent-Encoding: gzip\r\n\r\n" },
+            .{ .raw = "HTTP/1.1 205 Reset Content\r\nContent-Length: 0\r\n\r\n" },
+            .{ .raw = "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n0\r\n\r\n" },
+        };
+        var srv: BodilessHttpTestServer = .{ .replies = &replies };
+        var fut = try srv.start();
+        var stopped = false;
+        defer if (!stopped) srv.stop(&fut) catch {};
+        const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/meta", .{srv.port()});
+        defer alloc.free(url);
+        const uri = try std.Uri.parse(url);
+
+        var pool: HttpPool = undefined;
+        pool.init(alloc);
+        defer _ = pool.deinit();
+        var body_buf: [64]u8 = undefined;
+
+        for ([_]std.http.Status{ .ok, .not_modified }, 0..) |expected_status, idx| {
+            var opened = try pool.openRequest(.HEAD, uri, .{ .keep_alive = true });
+            defer endPooledRequest(&pool, &opened.request);
+            try std.testing.expectEqual(idx > 0, opened.reused);
+            try opened.request.sendBodiless();
+            var res = try opened.request.receiveHead(&.{});
+            try std.testing.expectEqual(expected_status, res.head.status);
+            try std.testing.expectEqual(@as(?u64, 42), res.head.content_length);
+            try std.testing.expectEqual(std.http.ContentEncoding.gzip, res.head.content_encoding);
+            try std.testing.expectEqual(@as(?u64, 42), opened.request.response_content_length);
+            try std.testing.expectEqualStrings("", try testReadResponseBody(&res, &body_buf, false));
+        }
+
+        {
+            var r205 = try pool.openRequest(.POST, uri, .{ .keep_alive = true });
+            defer endPooledRequest(&pool, &r205.request);
+            try std.testing.expect(r205.reused);
+            try r205.request.sendBodiless();
+            var res205 = try r205.request.receiveHead(&.{});
+            try std.testing.expectEqual(std.http.Status.reset_content, res205.head.status);
+            try std.testing.expectEqualStrings("", try testReadResponseBody(&res205, &body_buf, false));
+        }
+
+        {
+            var r200 = try pool.openRequest(.GET, uri, .{ .keep_alive = true });
+            defer endPooledRequest(&pool, &r200.request);
+            try std.testing.expect(r200.reused);
+            try r200.request.sendBodiless();
+            var res200 = try r200.request.receiveHead(&.{});
+            try std.testing.expectEqual(std.http.Status.ok, res200.head.status);
+            try std.testing.expectEqualStrings("hello", try testReadResponseBody(&res200, &body_buf, false));
+        }
+
+        try std.testing.expect(!srv.timed_out.load(.seq_cst));
+        try std.testing.expectEqual(@as(usize, 1), srv.accepted.load(.seq_cst));
+        stopped = true;
+        try srv.stop(&fut);
+    }
+}
+
+test "fuzz bodiless and framed http responses keep connection framing invariants" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x2040_3040_0103);
+    const rng = prng.random();
+
+    const step_count = 200;
+    const Step = struct {
+        status: std.http.Status,
+        read_body: bool,
+        decompress: bool,
+        use_deinit: bool,
+        expect_len: usize,
+        expect_reuse_next: bool,
+        raw: []u8,
+        close_after: bool,
+    };
+    const statuses = [_]std.http.Status{ .processing, .early_hints, .ok, .no_content, .reset_content, .not_modified };
+    const status_lines = [_][]const u8{
+        "102 Processing",
+        "103 Early Hints",
+        "200 OK",
+        "204 No Content",
+        "205 Reset Content",
+        "304 Not Modified",
+    };
+
+    var steps: [step_count + 1]Step = undefined;
+    var replies: [step_count + 1]BodilessHttpTestReply = undefined;
+    var built: usize = 0;
+    defer for (steps[0..built]) |s| alloc.free(s.raw);
+
+    var buf: [512]u8 = undefined;
+    const body99: [99]u8 = @splat('x');
+    for (0..step_count) |i| {
+        const s_idx = rng.uintLessThan(usize, statuses.len);
+        const status = statuses[s_idx];
+        const bodiless = status.class() == .informational or status == .no_content or status == .not_modified;
+        const cl_kind = rng.uintLessThan(u8, 3); // 0=none, 1=0, 2=99
+        const chunked = rng.boolean();
+        const gzip = bodiless and rng.boolean();
+        const conn_kind = rng.uintLessThan(u8, 3); // 0=keep-alive, 1=close, 2=omitted
+        const read_body = rng.boolean();
+        const decompress = read_body and gzip and rng.boolean();
+        const use_deinit = rng.boolean();
+        const queue_stale = status.class() == .informational and conn_kind != 1 and rng.boolean();
+
+        // For 200/205 with chunked, send a real zero-length chunk terminator and omit CL.
+        const send_cl = if (!bodiless and chunked) @as(u8, 0) else cl_kind;
+        const unbounded_framed = !bodiless and !chunked and send_cl == 0;
+        const close_after = conn_kind == 1 or unbounded_framed;
+
+        var w: std.Io.Writer = .fixed(&buf);
+        try w.print("HTTP/1.1 {s}\r\n", .{status_lines[s_idx]});
+        if (send_cl == 1) try w.writeAll("Content-Length: 0\r\n");
+        if (send_cl == 2) try w.writeAll("Content-Length: 99\r\n");
+        if (chunked) try w.writeAll("Transfer-Encoding: chunked\r\n");
+        if (gzip) try w.writeAll("Content-Encoding: gzip\r\n");
+        if (conn_kind == 0) try w.writeAll("Connection: keep-alive\r\n");
+        if (conn_kind == 1) try w.writeAll("Connection: close\r\n");
+        try w.writeAll("\r\n");
+        var expect_len: usize = 0;
+        if (!bodiless) {
+            if (chunked) {
+                try w.writeAll("0\r\n\r\n");
+            } else if (send_cl == 2) {
+                try w.writeAll(&body99);
+                expect_len = 99;
+            }
+        } else if (queue_stale) {
+            try w.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nstale");
+        }
+        const raw = try alloc.dupe(u8, w.buffered());
+        const expect_reuse_next = (status.class() != .informational) and !close_after;
+        steps[i] = .{
+            .status = status,
+            .read_body = read_body,
+            .decompress = decompress,
+            .use_deinit = use_deinit,
+            .expect_len = expect_len,
+            .expect_reuse_next = expect_reuse_next,
+            .raw = raw,
+            .close_after = close_after,
+        };
+        replies[i] = .{ .raw = raw, .close_after = close_after };
+        built += 1;
+    }
+    const tail_raw = try alloc.dupe(u8, "HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\ndone");
+    steps[step_count] = .{
+        .status = .ok,
+        .read_body = true,
+        .decompress = false,
+        .use_deinit = false,
+        .expect_len = 4,
+        .expect_reuse_next = true,
+        .raw = tail_raw,
+        .close_after = false,
+    };
+    replies[step_count] = .{ .raw = tail_raw, .close_after = false };
+    built += 1;
+
+    var srv: BodilessHttpTestServer = .{ .replies = &replies };
+    var fut = try srv.start();
+    var stopped = false;
+    defer if (!stopped) srv.stop(&fut) catch {};
+    const url = try std.fmt.allocPrint(alloc, "http://127.0.0.1:{d}/fuzz", .{srv.port()});
+    defer alloc.free(url);
+    const uri = try std.Uri.parse(url);
+
+    var pool: HttpPool = undefined;
+    pool.init(alloc);
+    defer _ = pool.deinit();
+
+    var body_buf: [256]u8 = undefined;
+    var expect_reused = false;
+    var expected_accepted: usize = 0;
+    for (steps, 0..) |step, i| {
+        {
+            var opened = try pool.openRequest(.GET, uri, .{ .keep_alive = true });
+            defer if (step.use_deinit) opened.request.deinit() else endPooledRequest(&pool, &opened.request);
+            if (expect_reused != opened.reused) {
+                std.debug.print("fuzz step {d}: expected reused={} got={}\n", .{ i, expect_reused, opened.reused });
+                return error.TestUnexpectedResult;
+            }
+            if (!opened.reused) expected_accepted += 1;
+            try opened.request.sendBodiless();
+            var res = try opened.request.receiveHead(&.{});
+            try std.testing.expectEqual(step.status, res.head.status);
+            if (step.status.class() == .informational) {
+                try std.testing.expect(opened.request.connection.?.closing);
+            }
+            if (step.read_body) {
+                const got = try testReadResponseBody(&res, &body_buf, step.decompress);
+                try std.testing.expectEqual(step.expect_len, got.len);
+                if (i == step_count) try std.testing.expectEqualStrings("done", got);
+            }
+        }
+        try std.testing.expectEqual(@as(usize, if (step.expect_reuse_next) 1 else 0), pool.freeConnectionCount());
+        expect_reused = step.expect_reuse_next;
+    }
+
+    try std.testing.expect(!srv.timed_out.load(.seq_cst));
+    try std.testing.expectEqual(expected_accepted, srv.accepted.load(.seq_cst));
+    try std.testing.expectEqual(@as(usize, step_count + 1), srv.served.load(.seq_cst));
+    stopped = true;
+    try srv.stop(&fut);
+}
