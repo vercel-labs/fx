@@ -3,14 +3,25 @@
 //   a workspace contains .mcp.json
 //   ├── a previously approved server's entry no longer matches its saved pin
 //   │   └── startup warns without starting the server or rewriting the pin  MCP-1
-//   └── servers are not yet approved
-//       └── /trust shows a names-only summary and saves name\t16hex pins    MCP-2
+//   ├── servers are not yet approved
+//   │   └── /trust shows a names-only summary and saves name\t16hex pins    MCP-2
+//   └── pending hooks require two-step /trust -> /trust yes
+//       ├── .mcp.json edited between /trust and /trust yes -> refused       MCP-3
+//       └── .mcp.json added between /trust and /trust yes -> refused        MCP-4
 import type { Story } from "../run";
 
 const TRUST_LINE = "This repo contains .mcp.json – it's ignored until you trust this folder. Run /trust.";
 const CHANGED_LINE = 'The MCP server "docs" has changed since you approved it.';
 const STALE_PIN = "docs\t0000000000000003";
 const SUMMARY_LINE = "Trusted this folder. Approved its MCP servers: s1, s2, s3 and 2 more";
+const TRUST_PROMPT_LINE = "Run /trust yes to trust this folder.";
+const TRUSTED_HOOKS_LINE = "Trusted this folder. Its hooks run from now on.";
+const MCP_CHANGED_LINE = "This folder's .mcp.json changed since /trust ran. Run /trust again.";
+const PENDING_HOOKS = JSON.stringify({
+  hooks: {
+    PreToolUse: [{ matcher: "shell", hooks: [{ type: "command", id: "guard", command: "./guard.sh" }] }],
+  },
+});
 
 export default [
   {
@@ -116,6 +127,98 @@ export default [
         trace.includes("operation=project_mcp_patch") && reloadCount === 1 && fx.count("model.request") === 0,
       );
       check.screens(drawn, [TRUST_LINE, SUMMARY_LINE]);
+    },
+  },
+  {
+    name: "MCP-3: /trust yes refuses .mcp.json edited between /trust and /trust yes",
+    setup: { settings: { experimental: { hooks: true } } },
+    async run(fx, check) {
+      await fx.box.run("mkdir -p /data/ws/.fx");
+      await fx.box.write("/data/ws/.fx/hooks.json", PENDING_HOOKS);
+      await fx.box.write(
+        "/data/ws/.mcp.json",
+        JSON.stringify({ mcpServers: { docs: { command: "/usr/bin/true", args: ["v1"] } } }),
+      );
+      await fx.open();
+      await fx.type("/trust");
+      const sawPrompt = await fx.shows("Run /trust yes to trust this folder\\.", 30);
+      await fx.box.write(
+        "/data/ws/.mcp.json",
+        JSON.stringify({ mcpServers: { docs: { command: "/usr/bin/true", args: ["v2"] } } }),
+      );
+      await fx.type("/trust yes");
+      const sawOutcome = await fx.shows(
+        "This folder's \\.mcp\\.json changed since /trust ran\\. Run /trust again\\.|Trusted this folder\\. Its hooks run from now on\\.",
+        30,
+      );
+      await fx.look();
+
+      const wsKey = (await fx.box.run("cd /data/ws && pwd -P")).out.trim();
+      const trustAbsent =
+        (await fx.box.run("test ! -e /data/fx/hooks-trust.json && test ! -e /data/home/.fx/hooks-trust.json")).code === 0;
+      const settings = JSON.parse(await fx.box.read("/data/fx/settings.json")) as {
+        workspaces?: Record<string, { enabledMcpjsonServers?: string[] }>;
+      };
+      const trace = await fx.box.read("/box/run/trace");
+      const drawn = await fx.screens();
+      const sawRefusal = drawn.some((s) => s.includes(MCP_CHANGED_LINE));
+      const sawTrusted = drawn.some((s) => s.includes(TRUSTED_HOOKS_LINE) || s.includes("Approved its MCP servers:"));
+
+      check.result("hooks-trust.json was not written", trustAbsent);
+      check.result(
+        `settings.json stayed without workspace approvals: ${JSON.stringify(settings.workspaces?.[wsKey])}`,
+        settings.workspaces?.[wsKey] === undefined,
+      );
+      check.result("the screen showed the .mcp.json changed refusal and no trust confirmation", sawPrompt && sawOutcome && sawRefusal && !sawTrusted);
+      check.way(
+        "no project_mcp_patch was committed and no model request was sent",
+        !trace.includes("operation=project_mcp_patch") && fx.count("model.request") === 0,
+      );
+      check.screens(drawn, [TRUST_PROMPT_LINE, MCP_CHANGED_LINE]);
+    },
+  },
+  {
+    name: "MCP-4: /trust yes refuses .mcp.json added between /trust and /trust yes",
+    setup: { settings: { experimental: { hooks: true } } },
+    async run(fx, check) {
+      await fx.box.run("mkdir -p /data/ws/.fx");
+      await fx.box.write("/data/ws/.fx/hooks.json", PENDING_HOOKS);
+      await fx.open();
+      await fx.type("/trust");
+      const sawPrompt = await fx.shows("Run /trust yes to trust this folder\\.", 30);
+      await fx.box.write(
+        "/data/ws/.mcp.json",
+        JSON.stringify({ mcpServers: { added: { command: "/usr/bin/true" } } }),
+      );
+      await fx.type("/trust yes");
+      const sawOutcome = await fx.shows(
+        "This folder's \\.mcp\\.json changed since /trust ran\\. Run /trust again\\.|Trusted this folder\\. Its hooks run from now on\\.",
+        30,
+      );
+      await fx.look();
+
+      const wsKey = (await fx.box.run("cd /data/ws && pwd -P")).out.trim();
+      const trustAbsent =
+        (await fx.box.run("test ! -e /data/fx/hooks-trust.json && test ! -e /data/home/.fx/hooks-trust.json")).code === 0;
+      const settings = JSON.parse(await fx.box.read("/data/fx/settings.json")) as {
+        workspaces?: Record<string, { enabledMcpjsonServers?: string[] }>;
+      };
+      const trace = await fx.box.read("/box/run/trace");
+      const drawn = await fx.screens();
+      const sawRefusal = drawn.some((s) => s.includes(MCP_CHANGED_LINE));
+      const sawTrusted = drawn.some((s) => s.includes(TRUSTED_HOOKS_LINE) || s.includes("Approved its MCP servers:"));
+
+      check.result("hooks-trust.json was not written", trustAbsent);
+      check.result(
+        `settings.json stayed without workspace approvals: ${JSON.stringify(settings.workspaces?.[wsKey])}`,
+        settings.workspaces?.[wsKey] === undefined,
+      );
+      check.result("the screen showed the .mcp.json changed refusal and no trust confirmation", sawPrompt && sawOutcome && sawRefusal && !sawTrusted);
+      check.way(
+        "no project_mcp_patch was committed and no model request was sent",
+        !trace.includes("operation=project_mcp_patch") && fx.count("model.request") === 0,
+      );
+      check.screens(drawn, [TRUST_PROMPT_LINE, MCP_CHANGED_LINE]);
     },
   },
 ] satisfies Story[];
