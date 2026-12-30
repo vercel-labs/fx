@@ -475,6 +475,10 @@
       "job": "test",
       "stability": "internal"
     },
+    "FX_TEST_STEP_WAIT_BUDGET_MS": {
+      "job": "test",
+      "stability": "internal"
+    },
     "FX_TEST_SUBAGENT_CLOSE_HELD": {
       "job": "test",
       "stability": "internal"
