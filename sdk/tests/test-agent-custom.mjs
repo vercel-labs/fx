@@ -706,6 +706,96 @@ const assertMasked = (label, text, raw) => {
   }
 }
 
+// 17. Seeded outside fuzz (20 cases) of padded custom-provider keys through
+// createFxEngine across non-retryable statuses and body shapes.
+{
+  let state = 0x80332026;
+  const next = () => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+    return state;
+  };
+  const pick = (items) => items[next() % items.length];
+  const alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  const randSuffix = () => {
+    const len = 8 + (next() % 13);
+    let out = "";
+    for (let i = 0; i < len; i += 1) out += alphabet[next() % alphabet.length];
+    return out;
+  };
+  // Headers.set rejects \r/\n inside `Bearer <key>` after the prefix, so
+  // leading padding is limited to horizontal whitespace.
+  const leads = ["", " ", "\t", " \t", "\t ", "  "];
+  const trails = [" ", "\t", "\n", "\r", "\r\n", " \t", " \t\r\n"];
+  const allTrails = ["", ...trails];
+  const statuses = [400, 403, 404, 422, 501];
+  const shapes = ["plain", "json", "json-escaped"];
+  const escapeFirst = (text) => `${escapeUnicode(text[0])}${text.slice(1)}`;
+  const runCase = async (label, status, shape, raw) => {
+    const trimmed = raw.trim();
+    const world = server({
+      answer: (_index, request) => {
+        const authHeader = request.headers.get("authorization");
+        let body;
+        let contentType;
+        if (shape === "plain") {
+          body = `hdr=[${authHeader}] trimmed=[${trimmed}] raw=[${raw}]`;
+          contentType = "text/plain";
+        } else if (shape === "json") {
+          body = JSON.stringify(`hdr=[${authHeader}] trimmed=[${trimmed}] raw=[${raw}]`);
+          contentType = "application/json";
+        } else {
+          body = `{"detail":"trimmed=[${escapeFirst(trimmed)}]","raw":${JSON.stringify(raw)}}`;
+          contentType = "application/json";
+        }
+        return new Response(body, { status, headers: { "content-type": contentType } });
+      },
+    });
+    const events = [];
+    const streamed = [];
+    let result;
+    const engine = await createFxEngine({
+      ...backendOptions,
+      provider,
+      model: "local-model",
+      fetch: world.fetch,
+      onEvent: (event) => events.push(event),
+      credentials: () => ({ apiKey: raw }),
+    });
+    try {
+      const turn = engine.prompt("say ok");
+      for await (const event of turn) streamed.push(event);
+      result = await turn.result;
+      assert.notEqual(result.stopReason, "end_turn", `${label} refuses`);
+    } finally {
+      await engine.close();
+    }
+    assert.equal(chatRequests(world.log).length, 1, `${label} sends once without retrying`);
+    const outputs = [
+      ["events", JSON.stringify(events)],
+      ["stream", JSON.stringify(streamed)],
+      ["result", JSON.stringify(result)],
+    ];
+    for (const [where, text] of outputs) assertMasked(`${label} ${where}`, text, raw);
+    const combined = outputs.map(([, text]) => text).join("\n");
+    assert.equal(combined.includes("[redacted]"), false, `${label} was masked before reaching the engine`);
+    return combined;
+  };
+  for (let i = 0; i < 20; i += 1) {
+    const trimmed = `cp-fuzz-${i}-${randSuffix()}`;
+    const lead = pick(leads);
+    const trail = lead === "" ? pick(trails) : pick(allTrails);
+    const raw = `${lead}${trimmed}${trail}`;
+    const status = pick(statuses);
+    const shape = pick(shapes);
+    const label = `outside fuzz#${i} HTTP ${status} ${shape}`;
+    const combined = await runCase(label, status, shape, raw);
+    assert.match(combined, new RegExp(`trimmed=\\[\\*{${trimmed.length}}\\]`), `${label} masks trimmed key`);
+  }
+  // 401 omits the provider body and does not refresh without a refreshToken.
+  const unauth = await runCase("outside fuzz 401", 401, "json-escaped", " \tcp-fuzz-unauth-401\r\n");
+  assert.ok(unauth.includes("HTTP 401"), "outside fuzz 401 reports auth failure");
+}
+
 // 10. Options are checked before anything starts.
 const base = { ...backendOptions, model: "local-model" };
 for (const name of ["gateway", "google", "codex", "grok", "Google"]) {
