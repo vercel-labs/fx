@@ -1322,6 +1322,83 @@ describe("web_fetch loopback compressed responses", () => {
   );
 
   test.skipIf(!SUPPORTS_NET_INTERPOSER)(
+    "web_fetch reports HTTP status for plain, corrupt gzip, unsupported br, and 20 fixed-seed compressed errors",
+    async () => {
+      const root = createIsolatedRoot({ webFetchPermission: "allow" });
+      const tracePath = join(root.root, "trace.jsonl");
+      type Case = { status: number; body: Uint8Array; encoding?: string; kind: "preview" | "bad_enc"; text?: string };
+      const cases: Case[] = [
+        { status: 404, body: new TextEncoder().encode("plain 404"), kind: "preview", text: "plain 404" },
+        { status: 403, body: new TextEncoder().encode("not gzip"), encoding: "gzip", kind: "bad_enc" },
+        { status: 502, body: new TextEncoder().encode("fake br"), encoding: "br", kind: "bad_enc" },
+      ];
+      let seed = 0x77560022;
+      const next = () => {
+        seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+        return seed;
+      };
+      const statuses = [400, 403, 404, 429, 500, 503];
+      for (let i = 0; i < 20; i++) {
+        const status = statuses[next() % statuses.length]!;
+        const text = `err_${i}_${next().toString(36)}`;
+        cases.push({ status, body: Bun.gzipSync(text), encoding: "gzip", kind: "preview", text });
+      }
+      let reqIdx = 0;
+      const tlsServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: tlsCert, key: tlsKey },
+        fetch() {
+          const c = cases[reqIdx++]!;
+          const headers: Record<string, string> = { "content-type": "text/plain" };
+          if (c.encoding) headers["content-encoding"] = c.encoding;
+          return new Response(c.body, { status: c.status, headers });
+        },
+      });
+      const responses = cases.map((_, i) => outerWebFetchCall({ url: `https://example.com/e/${i}` }, `wf_${i}`));
+      responses.push(outerText("ALL_ERRS_DONE"));
+      const gateway = startFakeGateway(responses);
+      try {
+        const result = await runFx(["ask", "--auto", "--json", "--no-save", "Fetch all error pages."], {
+          cwd: root.workspace,
+          timeoutMs: TIMEOUT * 2,
+          env: fakeGatewayEnv(root, gateway, {
+            FX_TRACE_LOG: tracePath,
+            SSL_CERT_FILE: caPath!,
+            FX_TEST_LOOPBACK_TLS_PORT: String(tlsServer.port),
+            [PRELOAD_KEY]: interposerLib!,
+          }),
+        });
+        expect(result.stderr, `trace: ${tracePath}`).not.toMatch(CRASH_STDERR_RE);
+        const parsed = parseFxJson(result);
+        expect(parsed.output).toBe("ALL_ERRS_DONE");
+        expect(gateway.requests, `trace: ${tracePath}`).toHaveLength(cases.length + 1);
+        for (let i = 0; i < cases.length; i++) {
+          const c = cases[i]!;
+          const { prompt } = JSON.parse(gateway.requests[i + 1]!.body);
+          const part = prompt.at(-1).content[0];
+          const err = JSON.parse(part.output.value).error;
+          if (c.kind === "preview") {
+            expect(err.message, `case ${i}`).toBe(`web_fetch received non-success HTTP status ${c.status}`);
+            expect(err.details.body_preview, `case ${i}`).toBe(c.text);
+          } else {
+            expect(err.message, `case ${i}`).toBe(
+              `web_fetch received non-success HTTP status ${c.status} with unsupported content encoding`,
+            );
+            expect(err.details.content_encoding, `case ${i}`).toBe(c.encoding);
+          }
+          expect(err.suggestion, `case ${i}`).toBe("Use web_fetch only for URLs expected to return a 2xx HTTP response.");
+        }
+      } finally {
+        gateway.stop();
+        tlsServer.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test.skipIf(!SUPPORTS_NET_INTERPOSER)(
     "web_fetch decodes a zstd response whose first three literal streams pass 64 KiB",
     async () => {
       const vecPath = resolve(dirname(import.meta.path), "../../src/core/shared/testdata/large_literals.zst");

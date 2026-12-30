@@ -1562,3 +1562,79 @@ test "web_fetch reports exact failures for valid and corrupt gzip responses" {
         }
     }
 }
+
+test "seeded fuzz web_fetch compressed and unsupported non-success responses" {
+    const alloc = std.testing.allocator;
+    const url = "https://example.com/fuzz";
+    var prng = std.Random.DefaultPrng.init(0x7756_f022);
+    const rng = prng.random();
+    const statuses = [_]std.http.Status{ .bad_request, .unauthorized, .forbidden, .not_found, .too_many_requests, .internal_server_error, .bad_gateway, .service_unavailable };
+    const encodings = [_][]const u8{ "gzip", "deflate", "br", "identity", "gzip, br" };
+
+    // Boundary: exact 4096 vs 4097 decoded preview truncation for gzip 404.
+    for ([_]usize{ 0, max_failure_body_preview_bytes, max_failure_body_preview_bytes + 1 }) |n| {
+        const plain = try alloc.alloc(u8, n);
+        defer alloc.free(plain);
+        @memset(plain, 'x');
+        const gz = try http_fetch.compressFlateForTest(alloc, plain, .gzip);
+        defer alloc.free(gz);
+        var transport = MockTransport{ .status = .not_found, .body = gz, .content_encoding = "gzip" };
+        defer transport.deinit(alloc);
+        var res = try callUrl(alloc, url, &transport);
+        defer res.deinit(alloc);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, res.failure, .{});
+        defer parsed.deinit();
+        const err_obj = parsed.value.object.get("error").?.object;
+        try std.testing.expectEqualStrings("web_fetch received non-success HTTP status 404", err_obj.get("message").?.string);
+        const details = err_obj.get("details").?.object;
+        try std.testing.expectEqual(n > max_failure_body_preview_bytes, details.get("body_truncated").?.bool);
+        try std.testing.expectEqual(@min(n, max_failure_body_preview_bytes), details.get("body_preview").?.string.len);
+    }
+
+    var raw_buf: [256]u8 = undefined;
+    for (0..300) |_| {
+        const status = statuses[rng.uintLessThan(usize, statuses.len)];
+        const enc = encodings[rng.uintLessThan(usize, encodings.len)];
+        const len = rng.intRangeAtMost(usize, 0, raw_buf.len);
+        const make_ascii = rng.boolean();
+        for (raw_buf[0..len]) |*b| {
+            b.* = if (make_ascii) rng.intRangeAtMost(u8, 0x20, 0x7e) else rng.int(u8);
+        }
+        const plain = raw_buf[0..len];
+        const valid_compress = rng.boolean() and (std.mem.eql(u8, enc, "gzip") or std.mem.eql(u8, enc, "deflate"));
+        const compressed: ?[]u8 = if (valid_compress)
+            try http_fetch.compressFlateForTest(alloc, plain, if (std.mem.eql(u8, enc, "gzip")) .gzip else .zlib)
+        else
+            null;
+        defer if (compressed) |c| alloc.free(c);
+
+        var transport = MockTransport{
+            .status = status,
+            .body = compressed orelse plain,
+            .content_encoding = if (std.mem.eql(u8, enc, "identity")) null else enc,
+        };
+        defer transport.deinit(alloc);
+        var res = try callUrl(alloc, url, &transport);
+        defer res.deinit(alloc);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, res.failure, .{});
+        defer parsed.deinit();
+        const err_obj = parsed.value.object.get("error").?.object;
+        const details = err_obj.get("details").?.object;
+        const code: i64 = @backingInt(status);
+        try std.testing.expectEqual(code, details.get("status").?.integer);
+        try std.testing.expectEqualStrings(non_success_status_suggestion, err_obj.get("suggestion").?.string);
+        const msg = err_obj.get("message").?.string;
+        var code_buf: [16]u8 = undefined;
+        const code_str = std.fmt.bufPrint(&code_buf, "{d}", .{code}) catch unreachable;
+        try std.testing.expect(std.mem.find(u8, msg, code_str) != null);
+        if (valid_compress or std.mem.eql(u8, enc, "identity")) {
+            try std.testing.expect(details.get("body_preview") != null);
+            try std.testing.expect(details.get("content_encoding") == null);
+            const expected_preview = if (text_utils.isModelSafeText(plain)) plain else "binary or non-utf8 response omitted";
+            try std.testing.expectEqualStrings(expected_preview, details.get("body_preview").?.string);
+        } else if (std.mem.eql(u8, enc, "br") or std.mem.eql(u8, enc, "gzip, br")) {
+            try std.testing.expect(std.mem.find(u8, msg, "with unsupported content encoding") != null);
+            try std.testing.expectEqualStrings(enc, details.get("content_encoding").?.string);
+        }
+    }
+}

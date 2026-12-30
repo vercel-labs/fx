@@ -4,6 +4,7 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const io_mod = @import("../../core/shared/io.zig");
+const mem_utils = @import("../../core/shared/mem_utils.zig");
 const close_latch = @import("../../core/shared/close_latch.zig");
 const open_job = @import("../../core/shared/open_job.zig");
 const tls_roots = @import("../../core/shared/tls_roots.zig");
@@ -3094,7 +3095,7 @@ const RawResponseConnector = struct {
 /// The caller frees the compressed test body with `alloc`.
 pub fn compressFlateForTest(alloc: Allocator, plain: []const u8, container: std.compress.flate.Container) ![]u8 {
     var output = try std.Io.Writer.Allocating.initCapacity(alloc, 64);
-    defer output.deinit();
+    defer mem_utils.deinit_writer_allocating(&output);
     var scratch: [std.compress.flate.max_window_len]u8 = undefined;
     var compressor = try std.compress.flate.Compress.init(&output.writer, &scratch, container, .fastest);
     try compressor.writer.writeAll(plain);
