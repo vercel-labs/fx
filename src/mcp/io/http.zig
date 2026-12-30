@@ -19,6 +19,7 @@ const Budget = @import("budget.zig").Budget;
 const Read = @import("budget.zig").Read;
 const Wiping = @import("wiping.zig").Wiping;
 const host_api = @import("../host.zig");
+const discovery = @import("../auth/discovery.zig");
 
 pub const Options = struct {
     url: []const u8,
@@ -89,7 +90,7 @@ pub const Incoming = union(enum) {
     /// The answer to `fetch` request `key`: status 0 when none came. `media`
     /// is its Content-Type, "" for none; `challenge` its `WWW-Authenticate`
     /// values, joined.
-    fetched: struct { key: u64, status: u16, body: []const u8, location: ?[]const u8, media: []const u8, challenge: ?[]const u8 },
+    fetched: struct { key: u64, status: u16, body: []const u8, location: ?[]const u8, media: []const u8, challenge: ?[]const u8, refused: ?[]const u8 = null },
     timeout,
 };
 
@@ -100,7 +101,7 @@ const Posted = union(enum) {
     session: struct { key: u64, id: []u8 },
     opened: u64,
     ended: struct { key: u64, status: u16, how: Ending, challenge: ?[]u8 = null, bytes: u32 = 0 },
-    fetched: struct { key: u64, status: u16 = 0, body: ?[]u8 = null, location: ?[]u8 = null, media: ?[]u8 = null, challenge: ?[]u8 = null },
+    fetched: struct { key: u64, status: u16 = 0, body: ?[]u8 = null, location: ?[]u8 = null, media: ?[]u8 = null, challenge: ?[]u8 = null, refused: ?[]u8 = null },
 
     fn key(p: Posted) u64 {
         return switch (p) {
@@ -135,6 +136,7 @@ const Posted = union(enum) {
                 if (f.location) |l| gpa.free(l);
                 if (f.media) |m| gpa.free(m);
                 if (f.challenge) |c| gpa.free(c);
+                if (f.refused) |r| gpa.free(r);
             },
             .opened => {},
         }
@@ -209,7 +211,7 @@ const Slot = struct {
     body: ?[]u8 = null,
     headers: []std.http.Header = &.{},
     /// A fetch's URL and content type; null for a request to the server.
-    fetch: ?struct { uri: std.Uri, content_type: []u8 } = null,
+    fetch: ?struct { uri: std.Uri, content_type: []u8, same_origin: bool } = null,
 };
 
 pub const Client = struct {
@@ -222,6 +224,8 @@ pub const Client = struct {
     options: Options,
     uri: std.Uri,
     http: std.http.Client,
+    fetch_http: std.http.Client,
+    server_peer: std.atomic.Value(PeerKind) = .init(.unknown),
     queue: PostedQueue = .{},
     slots: []Slot,
     running: usize = 0,
@@ -256,10 +260,14 @@ pub const Client = struct {
                 return error.InvalidUrl;
             },
             .http = .{ .allocator = undefined, .io = io, .http_proxy = options.proxy.http, .https_proxy = options.proxy.https },
+            .fetch_http = undefined,
             .slots = slots,
             .budget = .{ .max = options.max_message },
         };
         c.http.allocator = c.wiping.allocator();
+        c.http.io = wrapConnectIo(io, 0);
+        c.fetch_http = .{ .allocator = c.wiping.allocator(), .io = wrapConnectIo(io, 1), .http_proxy = options.proxy.http, .https_proxy = options.proxy.https };
+        c.server_peer.store(initialPeer(options.url), .release);
         for (slots) |*s| s.* = .{ .arena = .init(c.wiping.allocator()) };
         c.own.init(io);
     }
@@ -279,6 +287,7 @@ pub const Client = struct {
         // What nobody read.
         while (c.queue.pop(c.io)) |leftover| leftover.free(c.gpa);
         c.http.deinit();
+        c.fetch_http.deinit();
         c.gpa.free(c.slots);
         c.budget.deinit(c.gpa);
     }
@@ -313,7 +322,8 @@ pub const Client = struct {
         for (headers, all) |h, *o| o.* = .{ .name = try a.dupe(u8, h.name), .value = try a.dupe(u8, h.value) };
         slot.headers = all;
         slot.body = if (body) |b| try a.dupe(u8, b) else null;
-        slot.fetch = .{ .uri = uri, .content_type = try a.dupe(u8, content_type) };
+        const same = if (discovery.parseUrl(url)) |u| if (discovery.parseUrl(c.options.url)) |s| discovery.sameOrigin(u, s) else false else false;
+        slot.fetch = .{ .uri = uri, .content_type = try a.dupe(u8, content_type), .same_origin = same };
         if (c.running < c.options.max_in_flight) try c.start(slot);
     }
 
@@ -336,7 +346,7 @@ pub const Client = struct {
 
     fn task(c: *Client, slot: *const Slot) void {
         if (slot.fetch) |f|
-            c.fetchTask(slot.key, slot.method, f.uri, slot.body, f.content_type, slot.headers)
+            c.fetchTask(slot.key, slot.method, f.uri, slot.body, f.content_type, slot.headers, f.same_origin)
         else
             c.exchange(slot.key, slot.method, slot.body, slot.headers);
     }
@@ -456,7 +466,7 @@ pub const Client = struct {
                 }
                 c.settle(f.key);
                 c.held = posted;
-                return .{ .fetched = .{ .key = f.key, .status = f.status, .body = f.body orelse "", .location = f.location, .media = f.media orelse "", .challenge = f.challenge } };
+                return .{ .fetched = .{ .key = f.key, .status = f.status, .body = f.body orelse "", .location = f.location, .media = f.media orelse "", .challenge = f.challenge, .refused = f.refused } };
             },
         }
     }
@@ -543,11 +553,11 @@ pub const Client = struct {
         // One that can't go out as it is never does: nothing takes it.
         if (!http_headers.sendable(headers)) return .{ .how = .http_failure };
         defer _ = c.markUsed();
-        var req = (try c.openSent(method, c.uri, .{
+        var req = (try c.openSent(&c.http, method, c.uri, .{
             .headers = .{ .content_type = if (body != null) .{ .override = "application/json" } else .default, .accept_encoding = .{ .override = "identity" } },
             .extra_headers = headers,
             .redirect_behavior = .unhandled,
-        }, body)) orelse return .{ .how = .broken };
+        }, body, !c.isProxied(c.uri), null)) orelse return .{ .how = .broken };
         defer endRequest(&req);
         var response = req.receiveHead(&.{}) catch |err| {
             const read_err = if (req.connection) |conn| conn.stream_reader.err else null;
@@ -628,30 +638,35 @@ pub const Client = struct {
     /// the next request to fail on too. Null when it couldn't go out. A new
     /// connection opens only in the host's `proxy.request`, so fx's door
     /// (`net_proxy.open`) holds it once a close saved the turns.
-    fn openSent(c: *Client, method: Method, uri: std.Uri, options: std.http.Client.RequestOptions, body: ?[]u8) Io.Cancelable!?std.http.Client.Request {
+    fn openSent(c: *Client, hc: *std.http.Client, method: Method, uri: std.Uri, options: std.http.Client.RequestOptions, body: ?[]u8, observe: bool, refused: ?*?[]u8) Io.Cancelable!?std.http.Client.Request {
         // Before any kept connection is taken, so a failure leaves none to release.
         if (c.options.prepare_tls) |prepare| {
-            prepare(&c.http, uri) catch |err| {
+            prepare(hc, uri) catch |err| {
                 if (err == error.Canceled) return error.Canceled;
                 c.setRootsError(err);
                 return null;
             };
         }
         c.setRootsError(null);
+        const refused_before = if (refused != null) connect_hook.seq.load(.acquire) else 0;
         var fresh = false;
         while (true) {
             var with = options;
-            with.connection = try c.takeKept(uri, fresh);
-            var req = c.options.proxy.request(&c.http, switch (method) {
+            with.connection = try c.takeKept(hc, uri, fresh);
+            var req = c.options.proxy.request(hc, switch (method) {
                 .post => .POST,
                 .get => .GET,
                 .delete => .DELETE,
             }, uri, with) catch |err| {
-                if (with.connection) |kept| c.http.connection_pool.release(kept, c.io);
+                if (with.connection) |kept| hc.connection_pool.release(kept, c.io);
                 if (err == error.Canceled) return error.Canceled;
                 if (err == error.TlsCertificateKeyUsageNotAllowed) c.setRootsError(err);
+                if (err == error.AccessDenied) if (refused) |out| {
+                    out.* = refusedSince(c.io, c.gpa, refused_before);
+                };
                 return null;
             };
+            if (observe and with.connection == null) if (req.connection) |conn| c.commitPeer(conn.stream_reader.stream.socket.handle);
             req.accept_encoding = identity_only;
             const sending = if (body) |b| send: {
                 req.transfer_encoding = .{ .content_length = b.len };
@@ -682,11 +697,11 @@ pub const Client = struct {
     /// `http_proxy` is kept under the proxy's host, which this never asks
     /// for, so a request that must take the proxy never gets a direct
     /// connection here; `std.http` finds those itself.
-    fn takeKept(c: *Client, uri: std.Uri, fresh: bool) Io.Cancelable!?*std.http.Client.Connection {
+    fn takeKept(c: *Client, hc: *std.http.Client, uri: std.Uri, fresh: bool) Io.Cancelable!?*std.http.Client.Connection {
         var host: [Io.net.HostName.max_len]u8 = undefined;
         const criteria = criteriaOf(uri, &host) orelse return null;
         const stale = fresh or c.markUsed() > c.options.max_idle_ms;
-        const pool = &c.http.connection_pool;
+        const pool = &hc.connection_pool;
         while (try pool.findConnection(c.io, criteria)) |kept| {
             if (!stale and !closedByServer(kept)) return kept;
             kept.closing = true;
@@ -701,6 +716,28 @@ pub const Client = struct {
         c.used_lock.lockUncancelable(c.io);
         defer c.used_lock.unlock(c.io);
         return c.roots_error;
+    }
+
+    /// Why the last delivered `fetch` was refused before connecting, if it was.
+    pub fn refusedError(c: *const Client) ?[]const u8 {
+        return if (c.held) |h| if (h == .fetched) h.fetched.refused else null else null;
+    }
+
+    fn isProxied(c: *const Client, uri: std.Uri) bool {
+        if (c.options.proxy.routes) |routes| return routes(uri);
+        const p = std.http.Client.Protocol.fromUri(uri) orelse return false;
+        return (if (p == .plain) c.options.proxy.http else c.options.proxy.https) != null;
+    }
+
+    fn commitPeer(c: *Client, fd: Io.net.Socket.Handle) void {
+        if (c.server_peer.load(.acquire) != .unknown) return;
+        connect_hook.lock.lockUncancelable(c.io);
+        defer connect_hook.lock.unlock(c.io);
+        for (&connect_hook.peers) |*p| if (p.fd == fd) {
+            p.fd = null;
+            _ = c.server_peer.cmpxchgStrong(.unknown, if (p.pub_ip) .public else .private, .acq_rel, .acquire);
+            return;
+        };
     }
 
     fn setRootsError(c: *Client, err: ?anyerror) void {
@@ -752,22 +789,26 @@ pub const Client = struct {
         }
     }
 
-    fn fetchTask(c: *Client, key: u64, method: Method, uri: std.Uri, body: ?[]u8, content_type: []const u8, headers: []const std.http.Header) void {
-        const got = c.fetchRun(key, method, uri, body, content_type, headers) catch |err| switch (err) {
+    fn fetchTask(c: *Client, key: u64, method: Method, uri: std.Uri, body: ?[]u8, content_type: []const u8, headers: []const std.http.Header, same_origin: bool) void {
+        const got = c.fetchRun(key, method, uri, body, content_type, headers, same_origin) catch |err| switch (err) {
             error.Canceled => return,
         };
         c.put(.{ .fetched = got }) catch {};
     }
 
-    fn fetchRun(c: *Client, key: u64, method: Method, uri: std.Uri, body: ?[]u8, content_type: []const u8, headers: []const std.http.Header) Io.Cancelable!@FieldType(Posted, "fetched") {
+    fn fetchRun(c: *Client, key: u64, method: Method, uri: std.Uri, body: ?[]u8, content_type: []const u8, headers: []const std.http.Header, same_origin: bool) Io.Cancelable!@FieldType(Posted, "fetched") {
         const none: @FieldType(Posted, "fetched") = .{ .key = key };
         if (!http_headers.sendable(headers)) return none;
         defer _ = c.markUsed();
-        var req = (try c.openSent(method, uri, .{
+        const proxied = c.isProxied(uri);
+        const peer = c.server_peer.load(.acquire);
+        const restrict = !proxied and (peer == .public or (peer == .unknown and !same_origin));
+        var refused: ?[]u8 = null;
+        var req = (try c.openSent(if (restrict) &c.fetch_http else &c.http, method, uri, .{
             .headers = .{ .content_type = if (body != null) .{ .override = content_type } else .default, .accept_encoding = .{ .override = "identity" } },
             .extra_headers = headers,
             .redirect_behavior = .unhandled,
-        }, body)) orelse return none;
+        }, body, !proxied and peer == .unknown and same_origin, if (restrict) &refused else null)) orelse return .{ .key = key, .refused = refused };
         defer endRequest(&req);
         var response = req.receiveHead(&.{}) catch |err| {
             const read_err = if (req.connection) |conn| conn.stream_reader.err else null;
@@ -1047,6 +1088,64 @@ fn connectionCanceled(connection: *const std.http.Client.Connection) bool {
     if (connection.stream_writer.err) |err| if (err == error.Canceled) return true;
     return false;
 }
+
+const PeerKind = enum(u8) { unknown, public, private };
+var connect_hook: struct {
+    lock: Io.Mutex = .init,
+    inner: std.atomic.Value(?*const Io.VTable) = .init(null),
+    vt: [2]Io.VTable = undefined,
+    peers: [8]struct { fd: ?Io.net.Socket.Handle = null, pub_ip: bool = false } = @splat(.{}),
+    peer_i: u3 = 0,
+    seq: std.atomic.Value(u64) = .init(0),
+    addr: Io.net.IpAddress = .{ .ip4 = .unspecified(0) },
+} = .{};
+
+fn wrapConnectIo(io: Io, slot: u1) Io {
+    connect_hook.lock.lockUncancelable(io);
+    defer connect_hook.lock.unlock(io);
+    if (connect_hook.inner.load(.monotonic) != io.vtable) {
+        connect_hook.vt = .{ io.vtable.*, io.vtable.* };
+        connect_hook.vt[0].netConnectIp = observeConnect;
+        connect_hook.vt[1].netConnectIp = publicConnect;
+        connect_hook.inner.store(io.vtable, .release);
+    }
+    return .{ .userdata = io.userdata, .vtable = &connect_hook.vt[slot] };
+}
+
+fn observeConnect(u: ?*anyopaque, a: *const Io.net.IpAddress, o: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
+    const inner = connect_hook.inner.load(.acquire).?;
+    const sock = try inner.netConnectIp(u, a, o);
+    const base: Io = .{ .userdata = u, .vtable = inner };
+    connect_hook.lock.lockUncancelable(base);
+    connect_hook.peers[connect_hook.peer_i] = .{ .fd = sock.handle, .pub_ip = discovery.isPublicAddress(a.*) };
+    connect_hook.peer_i +%= 1;
+    connect_hook.lock.unlock(base);
+    return sock;
+}
+
+fn publicConnect(u: ?*anyopaque, a: *const Io.net.IpAddress, o: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
+    const inner = connect_hook.inner.load(.acquire).?;
+    if (discovery.isPublicAddress(a.*)) return inner.netConnectIp(u, a, o);
+    const base: Io = .{ .userdata = u, .vtable = inner };
+    connect_hook.lock.lockUncancelable(base);
+    connect_hook.addr = a.*;
+    _ = connect_hook.seq.fetchAdd(1, .release);
+    connect_hook.lock.unlock(base);
+    return error.AccessDenied;
+}
+
+fn refusedSince(io: Io, gpa: std.mem.Allocator, before: u64) ?[]u8 {
+    connect_hook.lock.lockUncancelable(io);
+    defer connect_hook.lock.unlock(io);
+    return if (connect_hook.seq.load(.monotonic) == before) null else gpa.print("refused private address {f}", .{connect_hook.addr}) catch null;
+}
+
+fn initialPeer(url: []const u8) PeerKind {
+    const u = discovery.parseUrl(url) orelse return .unknown;
+    if (Io.net.IpAddress.parse(u.host, 0)) |a| return if (discovery.isPublicAddress(a)) .public else .private else |_| {}
+    return if (std.ascii.eqlIgnoreCase(u.host, "localhost") or std.ascii.endsWithIgnoreCase(u.host, ".localhost")) .private else .unknown;
+}
+
 const testing = std.testing;
 /// The longest a test waits for a signal before it fails.
 const test_wait_seconds = 5;
@@ -2838,4 +2937,233 @@ test "a URL that std.Uri reads as [::1] but that names more, or that writes the 
     try testing.expectEqual(Ending.complete, try endingOf(&c));
     try testing.expectEqual(@as(u32, 1), kept.connections.load(.monotonic));
     try testing.expectEqual(@as(u32, 1), kept.requests.load(.monotonic));
+}
+
+const FakeConnectIo = struct {
+    var base: Io = undefined;
+    var vtable: Io.VTable = undefined;
+    var auth_ip: []const u8 = "93.184.216.35";
+    var mcp_ips: []const []const u8 = &.{"93.184.216.34"};
+    var connect_ip: ?[]const u8 = null;
+    var redirect: ?Io.net.IpAddress = null;
+    var calls: std.atomic.Value(u32) = .init(0);
+
+    fn init(auth: []const u8, mcp: []const []const u8, allow_ip: ?[]const u8, target: ?Io.net.IpAddress) Io {
+        base = testing.io;
+        vtable = base.vtable.*;
+        vtable.netLookup = lookup;
+        vtable.netConnectIp = connect;
+        auth_ip = auth;
+        mcp_ips = mcp;
+        connect_ip = allow_ip;
+        redirect = target;
+        calls.store(0, .release);
+        return .{ .userdata = base.userdata, .vtable = &vtable };
+    }
+
+    fn prepareTls(hc: *std.http.Client, _: std.Uri) anyerror!void {
+        hc.now = .zero;
+    }
+
+    fn lookup(u: ?*anyopaque, host: Io.net.HostName, queue: *Io.Queue(Io.net.HostName.LookupResult), options: Io.net.HostName.LookupOptions) Io.net.HostName.LookupError!void {
+        _ = u;
+        defer queue.close(base);
+        const list: []const []const u8 = if (std.mem.eql(u8, host.bytes, "auth.example"))
+            &.{auth_ip}
+        else if (std.mem.eql(u8, host.bytes, "mcp.example"))
+            mcp_ips
+        else
+            &.{host.bytes};
+        for (list) |text| {
+            const addr = Io.net.IpAddress.parse(text, options.port) catch return error.UnknownHostName;
+            queue.putOne(base, .{ .address = addr }) catch return;
+        }
+    }
+
+    fn connect(u: ?*anyopaque, address: *const Io.net.IpAddress, options: Io.net.IpAddress.ConnectOptions) Io.net.IpAddress.ConnectError!Io.net.Socket {
+        _ = calls.fetchAdd(1, .acq_rel);
+        if (connect_ip) |expected| if (redirect) |target| {
+            const parsed = Io.net.IpAddress.parse(expected, address.getPort()) catch return error.ConnectionRefused;
+            if (parsed.eql(address)) {
+                var t = target;
+                return base.vtable.netConnectIp(u, &t, options);
+            }
+        };
+        return error.ConnectionRefused;
+    }
+};
+
+test "sign-in fetch from a public MCP server refuses private resolved addresses without connecting" {
+    const cases = [_]struct { ip: []const u8, expected: []const u8 }{
+        .{ .ip = "10.0.0.5", .expected = "refused private address 10.0.0.5:80" },
+        .{ .ip = "192.168.1.1", .expected = "refused private address 192.168.1.1:80" },
+        .{ .ip = "127.0.0.1", .expected = "refused private address 127.0.0.1:80" },
+        .{ .ip = "169.254.169.254", .expected = "refused private address 169.254.169.254:80" },
+        .{ .ip = "::1", .expected = "refused private address [::1]:80" },
+        .{ .ip = "fc00::1", .expected = "refused private address [fc00::1]:80" },
+    };
+    for (cases) |case| {
+        const fake_io = FakeConnectIo.init(case.ip, &.{"93.184.216.34"}, null, null);
+        var c: Client = undefined;
+        try c.init(fake_io, testing.allocator, .{ .url = "http://93.184.216.34/mcp" });
+        defer c.deinit();
+        try c.fetch(1, .get, "http://auth.example/token", null, "", &.{});
+        const got = (try c.next(test_wait_ms)).fetched;
+        try testing.expectEqual(@as(u16, 0), got.status);
+        try testing.expectEqual(@as(u32, 0), FakeConnectIo.calls.load(.acquire));
+        try testing.expectEqualStrings(case.expected, got.refused.?);
+        try testing.expectEqualStrings(case.expected, c.refusedError().?);
+    }
+}
+
+test "sign-in fetch from a public MCP server allows a public resolved address" {
+    const fake_io = FakeConnectIo.init("93.184.216.35", &.{"93.184.216.34"}, null, null);
+    var c: Client = undefined;
+    try c.init(fake_io, testing.allocator, .{ .url = "http://93.184.216.34/mcp" });
+    defer c.deinit();
+    try c.fetch(1, .get, "http://auth.example/token", null, "", &.{});
+    const got = (try c.next(test_wait_ms)).fetched;
+    try testing.expectEqual(@as(u16, 0), got.status);
+    try testing.expectEqual(@as(?[]const u8, null), got.refused);
+    try testing.expectEqual(@as(u32, 1), FakeConnectIo.calls.load(.acquire));
+}
+
+test "sign-in fetch from a private MCP server allows private resolved addresses" {
+    for ([_][2][]const u8{
+        .{ "http://10.0.0.1/mcp", "10.0.0.2" },
+        .{ "http://192.168.1.10/mcp", "192.168.1.20" },
+        .{ "http://127.0.0.1/mcp", "127.0.0.1" },
+    }) |pair| {
+        const fake_io = FakeConnectIo.init(pair[1], &.{}, null, null);
+        var c: Client = undefined;
+        try c.init(fake_io, testing.allocator, .{ .url = pair[0] });
+        defer c.deinit();
+        try c.fetch(1, .get, "http://auth.example/token", null, "", &.{});
+        const got = (try c.next(test_wait_ms)).fetched;
+        try testing.expectEqual(@as(?[]const u8, null), got.refused);
+        try testing.expectEqual(@as(u32, 1), FakeConnectIo.calls.load(.acquire));
+    }
+    var kept: Kept = undefined;
+    try kept.start(.close);
+    defer kept.stop();
+    // Private hostname learned from c.send, then cross-origin private sign-in.
+    const send_io = FakeConnectIo.init("10.0.0.2", &.{"10.0.0.1"}, "10.0.0.1", kept.server.socket.address);
+    var c1: Client = undefined;
+    try c1.init(send_io, testing.allocator, .{ .url = "http://mcp.example/mcp" });
+    defer c1.deinit();
+    try c1.send(1, .post, "{}", &.{});
+    try testing.expectEqual(Ending.complete, try endingOf(&c1));
+    FakeConnectIo.calls.store(0, .release);
+    try c1.fetch(2, .get, "http://auth.example/token", null, "", &.{});
+    try testing.expectEqual(@as(?[]const u8, null), (try c1.next(test_wait_ms)).fetched.refused);
+    try testing.expectEqual(@as(u32, 1), FakeConnectIo.calls.load(.acquire));
+    // Private hostname learned from initial same-origin probe fetch before c.send.
+    const probe_io = FakeConnectIo.init("10.0.0.2", &.{"10.0.0.1"}, "10.0.0.1", kept.server.socket.address);
+    var c2: Client = undefined;
+    try c2.init(probe_io, testing.allocator, .{ .url = "http://mcp.example/mcp" });
+    defer c2.deinit();
+    try c2.fetch(1, .post, "http://mcp.example/mcp", "{}", "application/json", &.{});
+    try testing.expectEqual(@as(u16, 200), (try c2.next(test_wait_ms)).fetched.status);
+    FakeConnectIo.calls.store(0, .release);
+    try c2.fetch(2, .get, "http://auth.example/token", null, "", &.{});
+    try testing.expectEqual(@as(?[]const u8, null), (try c2.next(test_wait_ms)).fetched.refused);
+    try testing.expectEqual(@as(u32, 1), FakeConnectIo.calls.load(.acquire));
+}
+
+test "sign-in fetch respects proxy configuration and bypass routes" {
+    const Routes = struct {
+        fn allow(_: std.Uri) bool {
+            return true;
+        }
+        fn bypass(_: std.Uri) bool {
+            return false;
+        }
+    };
+    var local_proxy: std.http.Client.Proxy = .{
+        .protocol = .plain,
+        .host = .{ .bytes = "127.0.0.1" },
+        .port = 8080,
+        .authorization = null,
+        .supports_connect = false,
+    };
+    // Explicit HTTP proxy is not blocked even when the MCP server is public.
+    {
+        const fake_io = FakeConnectIo.init("10.0.0.5", &.{"93.184.216.34"}, null, null);
+        var c: Client = undefined;
+        try c.init(fake_io, testing.allocator, .{ .url = "http://93.184.216.34/mcp", .proxy = .{ .http = &local_proxy } });
+        defer c.deinit();
+        try c.fetch(1, .get, "http://auth.example/token", null, "", &.{});
+        try testing.expectEqual(@as(?[]const u8, null), (try c.next(test_wait_ms)).fetched.refused);
+        try testing.expectEqual(@as(u32, 1), FakeConnectIo.calls.load(.acquire));
+    }
+    // Explicit HTTPS proxy is not blocked.
+    {
+        const fake_io = FakeConnectIo.init("10.0.0.5", &.{"93.184.216.34"}, null, null);
+        var c: Client = undefined;
+        try c.init(fake_io, testing.allocator, .{ .url = "https://93.184.216.34/mcp", .proxy = .{ .https = &local_proxy }, .prepare_tls = FakeConnectIo.prepareTls });
+        defer c.deinit();
+        try c.fetch(1, .get, "https://auth.example/token", null, "", &.{});
+        try testing.expectEqual(@as(?[]const u8, null), (try c.next(test_wait_ms)).fetched.refused);
+        try testing.expectEqual(@as(u32, 1), FakeConnectIo.calls.load(.acquire));
+    }
+    // Host-reported tunnel route (proxy.https null, as net_proxy provides) allows the connect.
+    {
+        const fake_io = FakeConnectIo.init("10.0.0.5", &.{"93.184.216.34"}, null, null);
+        var c: Client = undefined;
+        try c.init(fake_io, testing.allocator, .{ .url = "https://93.184.216.34/mcp", .proxy = .{ .routes = Routes.allow }, .prepare_tls = FakeConnectIo.prepareTls });
+        defer c.deinit();
+        try c.fetch(1, .get, "https://auth.example/token", null, "", &.{});
+        try testing.expectEqual(@as(?[]const u8, null), (try c.next(test_wait_ms)).fetched.refused);
+        try testing.expectEqual(@as(u32, 1), FakeConnectIo.calls.load(.acquire));
+    }
+    // Host-reported NO_PROXY bypass still enforces the public-address check.
+    {
+        const fake_io = FakeConnectIo.init("10.0.0.5", &.{"93.184.216.34"}, null, null);
+        var c: Client = undefined;
+        try c.init(fake_io, testing.allocator, .{ .url = "https://93.184.216.34/mcp", .proxy = .{ .routes = Routes.bypass }, .prepare_tls = FakeConnectIo.prepareTls });
+        defer c.deinit();
+        try c.fetch(1, .get, "https://auth.example/token", null, "", &.{});
+        const got = (try c.next(test_wait_ms)).fetched;
+        try testing.expectEqualStrings("refused private address 10.0.0.5:443", got.refused.?);
+        try testing.expectEqual(@as(u32, 0), FakeConnectIo.calls.load(.acquire));
+    }
+}
+
+test "sign-in fetch from a public MCP server refuses same-origin address change to a private address" {
+    for ([_]Drop{ .keep, .close }) |drop| {
+        var kept: Kept = undefined;
+        try kept.start(drop);
+        defer kept.stop();
+        const fake_io = FakeConnectIo.init("10.0.0.5", &.{"93.184.216.34"}, "93.184.216.34", kept.server.socket.address);
+        var c: Client = undefined;
+        try c.init(fake_io, testing.allocator, .{ .url = "http://mcp.example/mcp" });
+        defer c.deinit();
+        try c.send(1, .post, "{}", &.{});
+        try testing.expectEqual(Ending.complete, try endingOf(&c));
+        FakeConnectIo.mcp_ips = &.{"10.0.0.5"};
+        FakeConnectIo.calls.store(0, .release);
+        try c.fetch(2, .get, "http://mcp.example/.well-known/oauth-protected-resource", null, "", &.{});
+        const got = (try c.next(test_wait_ms)).fetched;
+        try testing.expectEqual(@as(u16, 0), got.status);
+        try testing.expectEqual(@as(u32, 0), FakeConnectIo.calls.load(.acquire));
+        try testing.expectEqualStrings("refused private address 10.0.0.5:80", got.refused.?);
+    }
+}
+
+test "sign-in fetch keeps refusing private addresses when a public server also advertises a private record" {
+    var kept: Kept = undefined;
+    try kept.start(.close);
+    defer kept.stop();
+    const fake_io = FakeConnectIo.init("10.0.0.5", &.{ "10.0.0.1", "93.184.216.34" }, "93.184.216.34", kept.server.socket.address);
+    var c: Client = undefined;
+    try c.init(fake_io, testing.allocator, .{ .url = "http://mcp.example/mcp" });
+    defer c.deinit();
+    try c.send(1, .post, "{}", &.{});
+    try testing.expectEqual(Ending.complete, try endingOf(&c));
+    FakeConnectIo.calls.store(0, .release);
+    try c.fetch(2, .get, "http://auth.example/token", null, "", &.{});
+    const got = (try c.next(test_wait_ms)).fetched;
+    try testing.expectEqual(@as(u16, 0), got.status);
+    try testing.expectEqual(@as(u32, 0), FakeConnectIo.calls.load(.acquire));
+    try testing.expectEqualStrings("refused private address 10.0.0.5:80", got.refused.?);
 }
