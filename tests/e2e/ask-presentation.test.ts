@@ -4490,6 +4490,223 @@ describe("fx ask web_fetch URLs", () => {
   );
 });
 
+describe("fx ask benign secret-like words", () => {
+  test("benign_secret_words: fx ask --json keeps detokenizer.py and hides real secrets", async () => {
+    const root = createRoot();
+    const tracePath = join(root.root, "fx-trace.log");
+    mkdirSync(join(root.workspace, "src"), { recursive: true });
+
+    const benignFiles = [
+      { id: "b_detok_py", path: "src/detokenizer.py", content: "def decode(ids):\n    return \"ok\"\n", expectText: "src/detokenizer.py" },
+      { id: "b_file_eq", path: "case_file_eq.txt", content: "file=detokenizer.py\n", expectText: "file=detokenizer.py" },
+      { id: "b_line_ref", path: "case_line_ref.txt", content: "detokenizer.py:12: ok\n", expectText: "detokenizer.py:12: ok" },
+      { id: "b_tok_json", path: "case_tok_json.txt", content: "tokenizer.json\n", expectText: "tokenizer.json" },
+      { id: "b_tok_cfg", path: "case_tok_cfg.txt", content: "tokenizer_config\n", expectText: "tokenizer_config" },
+      { id: "b_tok_ion", path: "case_tok_ion.txt", content: "tokenization\n", expectText: "tokenization" },
+      { id: "b_sec_rep", path: "case_sec_rep.txt", content: "secretary_report.txt\n", expectText: "secretary_report.txt" },
+    ];
+    for (const file of benignFiles) writeFileSync(join(root.workspace, file.path), file.content);
+
+    writeFileSync(join(root.workspace, "case_mixed.txt"), "detokenizer.py\nGITHUB_TOKEN2=tok_test_RAW9\n");
+
+    const secretKeys = [
+      { id: "s_apitoken", path: "sec_1.txt", key: "apitoken", value: "tok_test_RAW1" },
+      { id: "s_authtoken", path: "sec_2.txt", key: "authtoken", value: "tok_test_RAW2" },
+      { id: "s_mytoken", path: "sec_3.txt", key: "mytoken", value: "tok_test_RAW3" },
+      { id: "s_bottoken", path: "sec_4.txt", key: "bottoken", value: "tok_test_RAW4" },
+      { id: "s_dbpassword", path: "sec_5.txt", key: "dbpassword", value: "tok_test_RAW5" },
+      { id: "s_clientsecret", path: "sec_6.txt", key: "clientsecret", value: "tok_test_RAW6" },
+      { id: "s_api_token", path: "sec_7.txt", key: "api_token", value: "tok_test_RAW7" },
+      { id: "s_tok_token", path: "sec_8.txt", key: "tokenizer_token", value: "tok_test_RAW8" },
+      { id: "s_tok_key", path: "sec_10.txt", key: "tokenizer_key", value: "tok_test_RAW10" },
+      { id: "s_sec_pw", path: "sec_11.txt", key: "secretary_password", value: "tok_test_RAW11" },
+    ];
+    for (const item of secretKeys) writeFileSync(join(root.workspace, item.path), `${item.key}=${item.value}\n`);
+
+    const toolCalls = [
+      ...benignFiles.map((file) => ({ type: "tool-call", toolCallId: file.id, toolName: "read_file", input: { path: file.path } })),
+      { type: "tool-call", toolCallId: "mixed_lines", toolName: "read_file", input: { path: "case_mixed.txt" } },
+      ...secretKeys.map((item) => ({ type: "tool-call", toolCallId: item.id, toolName: "read_file", input: { path: item.path } })),
+      {
+        type: "tool-call",
+        toolCallId: "shell_stderr",
+        toolName: "shell",
+        input: { request: { action: "run", command: "printf 'detokenizer.py\\n' >&2", yield_time_ms: 30_000 } },
+      },
+    ];
+
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        ...toolCalls,
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("BENIGN_SECRET_WORDS_DONE\n"),
+    ]);
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--no-save", "--no-color", "--full-access", "Inspect the files."], {
+      cwd: root.workspace,
+      env: { ...gatewayEnv(root.home, gateway), FX_TRACE_LOG: tracePath },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code, `trace=${tracePath}: ${result.stderr}`).toBe(0);
+    expect(result.stdout, `trace=${tracePath}`).toContain("BENIGN_SECRET_WORDS_DONE");
+
+    expect(result.stdout, `trace=${tracePath}`).not.toContain("tok_test_RAW");
+    expect(result.stderr, `trace=${tracePath}`).not.toContain("tok_test_RAW");
+
+    const records = JSON.parse(result.stdout).tool_calls as Array<{
+      call_id: string;
+      status: string;
+      arguments?: Record<string, unknown>;
+      result?: { text: string; bytes: number; truncated: boolean };
+    }>;
+    const byId = (id: string) => {
+      const found = records.find((entry) => entry.call_id === id);
+      expect(found, `missing call ${id} (trace=${tracePath})`).toBeDefined();
+      return found!;
+    };
+
+    for (const item of secretKeys) {
+      const rec = byId(item.id);
+      expect(rec.status, item.id).toBe("success");
+      expect(rec.result?.truncated, item.id).toBe(true);
+      expect(rec.result?.text, item.id).toContain(SECRET_CUT_MARKER);
+    }
+
+    for (const file of benignFiles) {
+      const rec = byId(file.id);
+      expect(rec.status, file.id).toBe("success");
+      expect(rec.arguments?.path, `${file.id} path (trace=${tracePath})`).toBe(file.path);
+      expect(rec.result?.truncated, `${file.id} truncated (trace=${tracePath})`).toBe(false);
+      expect(rec.result?.text, `${file.id} marker (trace=${tracePath})`).not.toContain(SECRET_CUT_MARKER);
+      expect(rec.result?.text, `${file.id} text (trace=${tracePath})`).toContain(file.expectText);
+    }
+
+    const mixed = byId("mixed_lines");
+    expect(mixed.status, "mixed_lines").toBe("success");
+    expect(mixed.result?.truncated, "mixed_lines").toBe(true);
+    expect(mixed.result?.text, "mixed_lines").toContain("detokenizer.py");
+    expect(mixed.result?.text, "mixed_lines").toContain(SECRET_CUT_MARKER);
+    expect(mixed.result?.text, "mixed_lines").not.toContain("tok_test_RAW9");
+
+    const shellRec = byId("shell_stderr");
+    expect(shellRec.status, "shell_stderr").toBe("success");
+    expect(shellRec.result?.truncated, "shell_stderr").toBe(false);
+    expect(shellRec.result?.text, "shell_stderr").not.toContain(SECRET_CUT_MARKER);
+    expect(shellRec.result?.text, "shell_stderr").toContain("detokenizer.py");
+  }, TIMEOUT);
+
+  test("benign_secret_words: outside seeded fuzz sends benign and secret keys to real fx", async () => {
+    let state = 0x20266019 >>> 0;
+    const nextU32 = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[nextU32() % items.length]!;
+
+    const benignRoots = ["detokenizer", "tokenizer", "tokenization", "secretary", "secretariat"] as const;
+    const benignPrefixes = ["", "bpe_", "fast_", "my_", "app_", "default_", "v2_"] as const;
+    const benignSuffixes = ["", "_config", "_path", "_name", "_file", "_mode", ".py", ".json", ".txt", "2", "Config", "Path", "File"] as const;
+    const secretPool = [
+      "api_token", "access_token", "refresh_token", "auth_token", "github_token",
+      "apitoken", "authtoken", "mytoken", "bottoken", "dbpassword",
+      "clientsecret", "secret_key", "api_key", "private_key", "access_key",
+      "password", "passwd", "database_url", "tokenizer_token", "tokenizer_key",
+      "secretary_password", "tokentokenizer", "secretArn", "tokenIssuer",
+    ] as const;
+    const secretPrefixes = ["", "my_", "app_", "prod_", "svc_"] as const;
+    const secretSuffixes = ["", "_1", "_v2", "_val", "_raw"] as const;
+
+    const root = createRoot();
+    const tracePath = join(root.root, "fx-trace.log");
+
+    const benignCases: Array<{ id: string; path: string; word: string }> = [];
+    for (let i = 0; i < 20; i += 1) {
+      const base = pick(benignRoots);
+      const prefix = pick(benignPrefixes);
+      const suffix = pick(benignSuffixes);
+      const upperOk = suffix.length === 0 || !/^[A-Za-z]/.test(suffix);
+      const mode = nextU32() % (upperOk ? 4 : 3);
+      let styled = base;
+      if (mode === 1) styled = base[0]!.toUpperCase() + base.slice(1);
+      else if (mode === 2 && base === "detokenizer") styled = "deTokenizer";
+      let word = `${prefix}${styled}${suffix}`;
+      if (mode === 3) word = word.toUpperCase();
+      const path = `fuzz_b_${i}.txt`;
+      writeFileSync(join(root.workspace, path), `item_${i}: ${word}\n`);
+      benignCases.push({ id: `fb_${i}`, path, word });
+    }
+
+    const secretCases: Array<{ id: string; path: string; sentinel: string }> = [];
+    for (let i = 0; i < 20; i += 1) {
+      const base = pick(secretPool);
+      const prefix = pick(secretPrefixes);
+      const suffix = pick(secretSuffixes);
+      let key = `${prefix}${base}${suffix}`;
+      const caseMode = nextU32() % 3;
+      if (caseMode === 1) key = key.toUpperCase();
+      else if (caseMode === 2) key = key.toLowerCase();
+      const sentinel = `tok_test_FUZZ_${i}`;
+      const path = `fuzz_s_${i}.txt`;
+      writeFileSync(join(root.workspace, path), `${key}=${sentinel}\n`);
+      secretCases.push({ id: `fs_${i}`, path, sentinel });
+    }
+
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        ...benignCases.map((item) => ({ type: "tool-call", toolCallId: item.id, toolName: "read_file", input: { path: item.path } })),
+        ...secretCases.map((item) => ({ type: "tool-call", toolCallId: item.id, toolName: "read_file", input: { path: item.path } })),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("BENIGN_FUZZ_DONE\n"),
+    ]);
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--no-save", "--no-color", "--full-access", "Read all fuzz files."], {
+      cwd: root.workspace,
+      env: { ...gatewayEnv(root.home, gateway), FX_TRACE_LOG: tracePath },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code, `trace=${tracePath}: ${result.stderr}`).toBe(0);
+    expect(result.stdout, `trace=${tracePath}`).toContain("BENIGN_FUZZ_DONE");
+
+    for (const item of secretCases) {
+      expect(result.stdout, `${item.id} stdout`).not.toContain(item.sentinel);
+      expect(result.stderr, `${item.id} stderr`).not.toContain(item.sentinel);
+    }
+
+    const records = JSON.parse(result.stdout).tool_calls as Array<{
+      call_id: string;
+      status: string;
+      result?: { text: string; bytes: number; truncated: boolean };
+    }>;
+    const byId = (id: string) => {
+      const found = records.find((entry) => entry.call_id === id);
+      expect(found, `missing call ${id} (trace=${tracePath})`).toBeDefined();
+      return found!;
+    };
+
+    for (const item of secretCases) {
+      const rec = byId(item.id);
+      expect(rec.status, item.id).toBe("success");
+      expect(rec.result?.truncated, item.id).toBe(true);
+      expect(rec.result?.text, item.id).toContain(SECRET_CUT_MARKER);
+    }
+
+    for (const item of benignCases) {
+      const rec = byId(item.id);
+      expect(rec.status, item.id).toBe("success");
+      expect(rec.result?.truncated, `${item.id} (${item.word}) truncated`).toBe(false);
+      expect(rec.result?.text, `${item.id} (${item.word}) marker`).not.toContain(SECRET_CUT_MARKER);
+      expect(rec.result?.text, `${item.id} (${item.word}) path`).toContain(item.path);
+      expect(rec.result?.text, `${item.id} (${item.word}) word`).toContain(item.word);
+    }
+  }, TIMEOUT);
+});
+
 // fx ask on a terminal that stops reading for a while, such as a stopped tmux
 // or a slow terminal, on a TTY whose writes do not wait (`O_NONBLOCK`, as a
 // program that shares the terminal can leave it). fx ask keeps what the
