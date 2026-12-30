@@ -58,7 +58,6 @@ export default [
 
       await fx.type("/exit");
       check.way("fx exited cleanly before editing the log", await fx.box.waitFor('test "$(cat /box/run/code 2>/dev/null)" = 0', 30));
-      await fx.box.run("tmux kill-session -t fx");
 
       const edited = await fx.box.run(`bun -e '${rewriteCommittedToolRunning}'`);
       if (edited.code !== 0) throw new Error(`could not rewrite tool_running: ${edited.out}`);

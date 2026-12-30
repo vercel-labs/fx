@@ -397,6 +397,10 @@ pub const TurnRecap = union(enum) {
     text: []const u8,
 };
 
+pub fn isTurnEndMark(raw: TranscriptEntry.RawBytesEntry) bool {
+    return raw.class == .turn_summary and raw.inline_hidden and std.mem.eql(u8, raw.bytes, "\n");
+}
+
 pub const TranscriptEntry = union(enum) {
     /// Banners, command-output summaries, system notices, spinners:
     /// content with a fixed byte shape that does not reshape across
