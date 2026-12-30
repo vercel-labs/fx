@@ -586,6 +586,9 @@ const Folded = struct {
     /// Steers the open turn accepted and has not placed or withdrawn, in the
     /// order they arrived.
     pending_inputs: []PendingInput = &.{},
+    /// Every input id still tracked for the open turn (pending, placed, or
+    /// withdrawn), matching `inputs` at the end of `foldFrom`.
+    open_input_ids: [][]u8 = &.{},
     /// Follow-ups no turn has run yet, in the order they arrived.
     pending_follow_ups: []PendingInput = &.{},
     /// The host's id for the open turn, when it gave one.
@@ -610,6 +613,7 @@ const Folded = struct {
         types.freeToolCallSlice(alloc, self.running_calls);
         freeFinished(alloc, self.finished);
         freePendingInputs(alloc, self.pending_inputs);
+        types.freeRuntimeContext(alloc, self.open_input_ids);
         freePendingInputs(alloc, self.pending_follow_ups);
         if (self.open_turn_id) |id| alloc.free(id);
         if (self.last_turn_id) |id| alloc.free(id);
@@ -979,6 +983,10 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
     errdefer freeFinished(alloc, finished);
     const pending = try pendingInputsOf(alloc, if (open_turn != null) inputs.items else &.{}, .steer);
     errdefer freePendingInputs(alloc, pending);
+    const open_ids = try arena_state.allocator().alloc([]const u8, if (open_turn != null) inputs.items.len else 0);
+    for (inputs.items[0..open_ids.len], open_ids) |input, *id| id.* = input.id;
+    const open_input_ids = try types.dupeRuntimeContext(alloc, open_ids);
+    errdefer types.freeRuntimeContext(alloc, open_input_ids);
     const follow_ups = try pendingInputsOf(alloc, inputs.items, .follow_up);
     errdefer freePendingInputs(alloc, follow_ups);
     const open_turn_id = if (open_id) |id| try alloc.dupe(u8, id) else null;
@@ -992,6 +1000,7 @@ pub fn foldFrom(alloc: Allocator, events_json: []const u8, base: Base) LoadError
         .running_calls = unanswered,
         .finished = finished,
         .pending_inputs = pending,
+        .open_input_ids = open_input_ids,
         .pending_follow_ups = follow_ups,
         .open_turn_id = open_turn_id,
         .last_turn_id = last_turn_id,
@@ -2152,6 +2161,10 @@ test "an accepted steer stays pending until a progress places it" {
     defer after.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), after.pending_inputs.len);
     try std.testing.expectEqualStrings("in_3", after.pending_inputs[0].id);
+    try std.testing.expectEqual(@as(usize, 3), after.open_input_ids.len);
+    try std.testing.expectEqualStrings("in_1", after.open_input_ids[0]);
+    try std.testing.expectEqualStrings("in_2", after.open_input_ids[1]);
+    try std.testing.expectEqualStrings("in_3", after.open_input_ids[2]);
 }
 
 test "a turn that ends drops the inputs it never placed" {
@@ -2168,6 +2181,20 @@ test "a turn that ends drops the inputs it never placed" {
         defer folded.deinit(alloc);
         try std.testing.expect(folded.open_turn == null);
         try std.testing.expectEqual(@as(usize, 0), folded.pending_inputs.len);
+        try std.testing.expectEqual(@as(usize, 0), folded.open_input_ids.len);
+
+        const next_bytes = try testJournal(alloc, &.{
+            .{ .turn_progress = .{ .checkpoint = progress } },
+            .{ .input_accepted = steer },
+            end,
+            .{ .turn_progress = .{ .checkpoint = progress } },
+            .{ .input_accepted = .{ .id = "in_2", .text = "be brief" } },
+        });
+        defer alloc.free(next_bytes);
+        var next_folded = try foldFrom(alloc, next_bytes, .{});
+        defer next_folded.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), next_folded.open_input_ids.len);
+        try std.testing.expectEqualStrings("in_2", next_folded.open_input_ids[0]);
     }
 }
 
