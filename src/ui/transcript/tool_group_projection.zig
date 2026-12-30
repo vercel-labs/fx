@@ -37,6 +37,11 @@ const TranscriptEntry = transcript_blocks.TranscriptEntry;
 const ToolDetailRecord = transcript_blocks.ToolDetailRecord;
 const cancellation_follow_up = " · What can fx do differently?";
 const cancelled_label = "Cancelled";
+const cancelling_label = "Cancelling\u{2026}";
+
+noinline fn isCancelling(scratch: std.mem.Allocator, entry: TranscriptEntry) !bool {
+    return std.mem.eql(u8, try entryStatus(scratch, entry) orelse "", cancelling_label);
+}
 
 // The small helpers marked `noinline` below are called from many places in
 // the rows and headers. LLVM would copy each into every caller, and those
@@ -1212,11 +1217,10 @@ fn formatGroupHeader(
     return applySummaryStyle(alloc, clipped, style);
 }
 
-/// Unstyled, unclipped "● N tool calls · ..." summary row. Caller owns it.
+/// Unstyled, unclipped "● N reads · ..." summary row (no "tool call" count). Caller owns it.
 fn formatGroupSummary(alloc: std.mem.Allocator, summary: Summary) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    try writeCount(&out.writer, "● ", summary.total, if (summary.total == 1) " tool call" else " tool calls");
     var emitted: [category_labels.len]bool = @splat(false);
     for (0..category_labels.len) |_| {
         var next_index: ?usize = null;
@@ -1229,13 +1233,8 @@ fn formatGroupSummary(alloc: std.mem.Allocator, summary: Summary) ![]u8 {
         const index = next_index orelse break;
         emitted[index] = true;
         const count = summary.categories[index];
-        const label = if (count == 1) category_labels[index] else switch (index) {
-            command_category_index => "commands",
-            subagent_category_index => "subagent calls",
-            mcp_category_index => "MCP calls",
-            else => category_labels[index],
-        };
-        try appendSegment(&out.writer, count, label);
+        try appendSegment(&out.writer, count, category_labels[index]);
+        if (count != 1) try out.writer.writeByte('s');
     }
     try appendSegment(&out.writer, summary.completion_unreported, "unreported");
     try appendSegment(&out.writer, summary.not_executed, "not executed");
@@ -1243,7 +1242,8 @@ fn formatGroupSummary(alloc: std.mem.Allocator, summary: Summary) ![]u8 {
     try appendSegment(&out.writer, summary.failed, "failed");
     try appendSegment(&out.writer, summary.denied, "denied");
     try appendSegment(&out.writer, summary.cancelled, "cancelled");
-    if (summary.pending > 0) try writeCount(&out.writer, " · preparing ", summary.pending, pluralWord(summary.pending, " call", " calls"));
+    if (out.written().len == 0) try writeCount(&out.writer, " · ", summary.total, pluralWord(summary.total, " call", " calls"));
+    @memcpy(out.written()[0..4], "● ");
     return out.toOwnedSlice();
 }
 
@@ -1916,11 +1916,6 @@ const StoryTally = struct {
         const record = detail orelse return;
         if (record.fallback_disposition != null) return;
         if (isPendingRequest(record)) {
-            if (try skillReadName(scratch, entry, record) != null) {
-                self.skill_opens += 1;
-                self.skill_opens_running += 1;
-                return;
-            }
             self.pending += 1;
             return;
         }
@@ -2163,15 +2158,19 @@ test "skill reads share one row while streaming, on completion and beside a tool
     defer alloc.free(waiting);
     try std.testing.expectEqualStrings("● Read skill ship-gate", firstLineForTest(waiting));
     try std.testing.expectEqualStrings("", childLinesForTest(waiting));
-    // Core names the skill with the call before the label that says it.
+    // Core names the skill while still pending: hidden until execution starts.
     details[1].toolbox_entry = .skill;
     details[1].live_target = @constCast("ci");
     entries[1].raw_bytes.bytes = "● Reading skill ci\n";
+    const pending_skill = try groupTextForTest(alloc, entries[0..2], details[0..2]);
+    defer alloc.free(pending_skill);
+    try std.testing.expectEqualStrings("● Read skill ship-gate", firstLineForTest(pending_skill));
+    try std.testing.expectEqualStrings("", childLinesForTest(pending_skill));
+    details[1].streaming = false;
     const reading = try groupTextForTest(alloc, entries[0..2], details[0..2]);
     defer alloc.free(reading);
     try std.testing.expectEqualStrings("● Reading skills ship-gate, ci", firstLineForTest(reading));
     try std.testing.expectEqualStrings("", childLinesForTest(reading));
-    details[1].streaming = false;
     details[1].arguments_json = @constCast("{\"open\":\"ci\"}");
     details[1].toolbox_entry = .skill;
     details[1].outcome = .completed;
@@ -3346,7 +3345,7 @@ fn sortedWorkKinds(scratch: std.mem.Allocator, tally: StoryTally) !std.ArrayList
     return kinds;
 }
 
-fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Summary, style: SummaryStyle, collapsed: bool, header_pending: usize) !?StoryHeader {
+fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Summary, rows: []const StoryRow, style: SummaryStyle, collapsed: bool, header_pending: usize) !?StoryHeader {
     const kinds = try sortedWorkKinds(scratch, tally);
 
     var lead: std.Io.Writer.Allocating = .init(scratch);
@@ -3380,11 +3379,23 @@ fn formatStoryHeader(scratch: std.mem.Allocator, tally: StoryTally, summary: Sum
             };
         }
     } else if (tally.failed_rows > 0 or tally.other_failures > 0) {
-        try lead.writer.writeAll(if (summary.total == 1) "Tool call" else "Tool calls");
+        var all_sub = rows.len > 0;
+        for (rows) |row| all_sub = all_sub and row.detail != null and row.detail.?.activity_kind == .subagent;
+        const n = if (rows.len > 0) rows.len else tally.other_failures;
+        try writeCount(&lead.writer, "", n, if (all_sub) pluralWord(n, " subagent call", " subagent calls") else pluralWord(n, " call", " calls"));
     } else if (tally.deferred > 0) {
         try lead.writer.writeAll(std.mem.trimEnd(u8, types.context_deferred_tool_status_label, ":"));
     } else if (tally.pending > 0) {
-        try writeCount(&lead.writer, "Preparing ", tally.pending, pluralWord(tally.pending, " tool call", " tool calls"));
+        var many = false;
+        var kind: u3 = 0;
+        for (rows) |row| if (row.detail) |d| if (isPendingRequest(d)) {
+            if (kind != 0) many = true;
+            const sub: u3 = if (d.activity_kind != .subagent) 3 else if (row.starts or row.identity.kind == .single) 2 else 1;
+            kind = @max(kind, if (try isCancelling(scratch, row.entry)) 4 else sub);
+        };
+        if (kind == 0) return null;
+        try lead.writer.writeAll(if (kind == 4) cancelling_label else if (kind == 3) "Writing" else if (kind == 2) "Setting up " else "Writing to ");
+        if (kind == 1 or kind == 2) try lead.writer.writeAll(if (many) "subagents" else "a subagent");
         lead_says_pending = true;
     } else {
         return null;
@@ -3419,7 +3430,7 @@ fn formatHeaderStates(scratch: std.mem.Allocator, failed: usize, timed_out: usiz
     try appendSegment(&out.writer, timed_out, "timed out");
     try appendSegment(&out.writer, summary.denied, "denied");
     try appendSegment(&out.writer, summary.cancelled, "cancelled");
-    if (pending > 0) try writeCount(&out.writer, " · preparing ", pending, pluralWord(pending, " call", " calls"));
+    _ = pending;
     return out.written();
 }
 
@@ -3725,7 +3736,9 @@ fn baseCommandLabel(label: []const u8) []const u8 {
 fn awaitsStatus(scratch: std.mem.Allocator, entry: TranscriptEntry, record: *const ToolDetailRecord) !bool {
     if (record.outcome != null or isPendingRequest(record)) return false;
     const phrase = try entryStatus(scratch, entry) orelse return false;
-    return std.mem.eql(u8, phrase, record.tool_name);
+    if (std.mem.eql(u8, phrase, record.tool_name)) return true;
+    if (!std.mem.startsWith(u8, phrase, "Preparing ")) return false;
+    return !(record.activity_kind == .subagent and !record.subagent_report and std.mem.eql(u8, knownSubagentAction(scratch, record) orelse "", "message"));
 }
 
 test "a started call that still reads as its tool's name has no row and leaves its row as it was" {
@@ -3970,23 +3983,23 @@ fn namedLeadParts(lead: []const u8, agent: ?[]const u8) SubagentRowParts {
 /// adds color.
 fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record: *const ToolDetailRecord, started: bool) !?SubagentRowParts {
     if (!std.mem.eql(u8, record.tool_name, "subagent")) return null;
+    const action = knownSubagentAction(scratch, record);
     if (isPendingRequest(record)) {
-        const prefix = tooling_presentation.pending_subagent_target_label ++ " ";
-        if (std.mem.startsWith(u8, phrase, prefix) and phrase.len > prefix.len) {
-            return .{ .before = prefix, .names = phrase[prefix.len..] };
-        }
-        return .{ .before = if (std.mem.eql(u8, phrase, record.tool_name)) tooling_presentation.pending_subagent_bare_label else phrase };
+        if (std.mem.eql(u8, phrase, cancelling_label)) return .{ .before = cancelling_label };
+        const name = record.live_target orelse storyArgString(scratch, record, "agent") orelse
+            return .{ .before = "Setting up a subagent" };
+        return .{ .before = if (started) "Writing task for " else "Writing message to ", .names = try terminalSafeText(scratch, name) };
     }
     const lead = if (std.mem.find(u8, phrase, " · ")) |at| phrase[0..at] else phrase;
     if (lead.len == 0) return null;
-    const action = storyArgString(scratch, record, "action");
     const agent = storyArgString(scratch, record, "agent");
     if (action) |name| if (std.mem.eql(u8, name, "message")) {
         if (started and std.mem.startsWith(u8, lead, sent_lead)) return .{ .before = "Started ", .names = lead[sent_lead.len..] };
         if (rewordSubagentLead(lead, &message_rewordings)) |ended| return ended;
         // Core says "Managing reviewer" while the message streams and
         // "reviewer working" while it runs.
-        if (record.outcome == null) return try runningSubagentParts(scratch, phrase, record, started) orelse namedLeadParts(lead, agent);
+        if (record.outcome == null) return try runningSubagentParts(scratch, phrase, record, started) orelse
+            if (std.mem.startsWith(u8, lead, "Preparing ")) .{ .before = "Setting up a subagent" } else namedLeadParts(lead, agent);
         return namedLeadParts(lead, agent);
     };
     // A call whose arguments still stream in, once it names its agent.
@@ -4155,11 +4168,7 @@ fn messageStarts(scratch: std.mem.Allocator, details: []const ToolDetailRecord, 
 fn subagentCallCanStart(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) bool {
     const record = detail orelse return false;
     if (!std.mem.eql(u8, record.tool_name, "subagent") or record.subagent_report) return false;
-    if (record.subagent_started) return true;
-    const json = record.arguments_json orelse return false;
-    const action = storyArgString(scratch, record, "action") orelse
-        tooling_presentation.subagentStreamedAction(json) orelse return false;
-    return std.mem.eql(u8, action, "message");
+    return record.subagent_started or std.mem.eql(u8, knownSubagentAction(scratch, record) orelse "", "message");
 }
 
 /// Whether the transcript shows a subagent named `agent` open before the
@@ -5232,10 +5241,7 @@ test "searches of saved output share a row before and during execution" {
     const pending_text = try groupTextForTest(alloc, &pending, &pending_details);
     defer alloc.free(pending_text);
     errdefer std.debug.print("pending:\n{s}\n", .{pending_text});
-    try std.testing.expectEqualStrings(
-        "● Preparing to search github.com output for \"npx\", \" fx\", \"terminal\"",
-        std.mem.trim(u8, pending_text, "\n"),
-    );
+    try std.testing.expectEqualStrings("", std.mem.trim(u8, pending_text, "\n"));
 
     // Once execution starts (`streaming = false`), core's rows share one
     // running row naming the source and each query.
@@ -5762,8 +5768,8 @@ test "a fetch row names the page and its host, the same live and after a resume,
         .{ .entries = &.{fetchEntryForTest(1, liveFetchStatusForTest(url))}, .detail = fetchDetailForTest(1, url, .completed), .row = "● Fetched prompt-turn · agentclientprotocol.com" },
         .{ .entries = &.{fetchEntryForTest(1, "● Fetched " ++ url ++ "\n")}, .detail = fetchDetailForTest(1, url, .completed), .row = "● Fetched prompt-turn · agentclientprotocol.com" },
         .{ .entries = &.{fetchEntryForTest(1, "● Fetching " ++ url ++ "\n")}, .detail = fetchDetailForTest(1, url, null), .row = "● Fetching prompt-turn · agentclientprotocol.com" },
-        // Before its arguments arrive, the row reads the URL core named.
-        .{ .entries = &.{fetchEntryForTest(1, "● Fetching " ++ url ++ "\n")}, .detail = streaming, .row = "● Fetching prompt-turn · agentclientprotocol.com" },
+        // While still pending (streaming), short web_fetch calls stay hidden until they run.
+        .{ .entries = &.{fetchEntryForTest(1, "● Fetching " ++ url ++ "\n")}, .detail = streaming, .row = "" },
         // A failure says why only when the turn ended on it.
         .{ .entries = &.{fetchEntryForTest(1, failed_status)}, .detail = fetchDetailForTest(1, url, .failed), .row = "● Couldn't fetch prompt-turn · agentclientprotocol.com" },
         .{ .entries = &.{ fetchEntryForTest(1, failed_status), turn_ended }, .detail = fetchDetailForTest(1, url, .failed), .row = "● Couldn't fetch prompt-turn · agentclientprotocol.com · web_fetch target returned HTTP 404" },
@@ -5917,7 +5923,7 @@ test "fetches from one host share a row that names each page once, and another h
         .{
             .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(prompt_turn)), fetchEntryForTest(2, "● Preparing to fetch " ++ slash ++ "\n") },
             .details = &.{ fetchDetailForTest(1, prompt_turn, .completed), streaming },
-            .rows = "● Preparing to fetch slash-commands · agentclientprotocol.com · 1 completed",
+            .rows = "● Fetched prompt-turn · agentclientprotocol.com",
         },
     };
     for (cases) |case| {
@@ -6042,6 +6048,7 @@ fn editRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, row: *const Sto
     const record = row.detail.?;
     const path = jsonArgString(scratch, change.arguments, "path") orelse
         statusFilePath(record, phrase) orelse
+        (if (record.outcome == null) record.live_target else null) orelse
         return try pendingPathPhrase(scratch, phrase, record);
     // Core writes the path terminal-safe, so a control byte in it shows
     // escaped.
@@ -6050,6 +6057,8 @@ fn editRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, row: *const Sto
     const merged = row.identity.kind == .edit and row.count > 1;
     const target: PhrasePath = if (phrasePath(named, path, shown)) |found|
         found
+    else if (record.outcome == null and std.mem.eql(u8, named, tooling_presentation.pending_edit_bare_label))
+        .{ .label = tooling_presentation.pending_edit_target_label ++ " ", .path = path }
     else if (merged)
         // The row's calls are completed or running changes, whose verb is
         // one word, such as "Edited".
@@ -7125,6 +7134,7 @@ fn collectStoryRows(
     var rows: std.ArrayList(StoryRow) = .empty;
     var deferred_rows: usize = 0;
     var failed_message_agents: std.StringHashMapUnmanaged(void) = .empty;
+    var sub_seen: enum { none, named, unnamed } = .none;
     calls: for (status_indices) |status_index| {
         const entry = entries[status_index];
         const entry_id = toolStatusEntryId(entry) orelse continue;
@@ -7141,6 +7151,11 @@ fn collectStoryRows(
         if (failed_message) {
             if (agent) |name| try failed_message_agents.put(scratch, name, {});
         }
+        const prev_sub = sub_seen;
+        if (subagent) |record| if (sub_seen == .none) {
+            const sub_id = try liveIdentity(scratch, entry, record, details, output_sources);
+            if (sub_id.kind != .subagent_wait) sub_seen = if (isPendingRequest(record) and sub_id.kind == .single and (action == null or is_message)) .unnamed else .named;
+        };
         if (statusNamesAsk(entry, detail) or focused_entry_id == entry_id) continue;
         // A failure the model fixed at once shows as the try that worked,
         // and a failed change of a file that a later change changed counts
@@ -7166,12 +7181,16 @@ fn collectStoryRows(
             }
         }
         if (detail) |record| {
-            // A call starts, joins, or waits on a row only once its facts say
-            // what it does and which row it ends on, and until then the group
-            // says nothing of it. It could end on a row that already shows,
-            // and a row that went away would leave a line the screen cannot
-            // take back (`tests/tla/tool_rows/ToolRows.tla` LinesNeverShrink).
-            if (!shown and !rowSettled(record, identity)) {
+            const pending = isPendingRequest(record);
+            const keep = if (shown or (pending and try isCancelling(scratch, entry)))
+                true
+            else if (!pending or file_mutation_contract.isToolName(record.tool_name))
+                rowSettled(record, identity)
+            else if (isCommandRequest(record))
+                storyHasArgs(record) and shellCallRuns(scratch, record)
+            else
+                is_message and (if (identity.kind == .single) prev_sub == .none else prev_sub != .unnamed);
+            if (!keep) {
                 try unshown.put(scratch, entry_id, {});
                 continue :calls;
             }
@@ -7195,7 +7214,7 @@ fn collectStoryRows(
         // (`preparingRow` above, `joinRepeatedRows`).
         const candidates: []StoryRow = switch (identity.kind) {
             .single => rows.items[0..0],
-            .command, .reopened => rows.items[rows.items.len -| 1..],
+            .command, .reopened => if (shown) rows.items[0..0] else rows.items[rows.items.len -| 1..],
             else => rows.items,
         };
         const target = for (candidates) |*row| {
@@ -7470,10 +7489,9 @@ noinline fn isSubagentMessage(scratch: std.mem.Allocator, record: *const ToolDet
 }
 
 fn knownSubagentAction(scratch: std.mem.Allocator, record: *const ToolDetailRecord) ?[]const u8 {
-    return storyArgString(scratch, record, "action") orelse if (record.outcome == null)
-        tooling_presentation.subagentStreamedAction(record.arguments_json orelse "")
-    else
-        null;
+    return storyArgString(scratch, record, "action") orelse
+        (if (record.outcome == null) tooling_presentation.subagentStreamedAction(record.arguments_json orelse "") else null) orelse
+        if (record.subagent_action) |k| (if (k == .message) "message" else if (k == .wait) "wait" else "other") else null;
 }
 
 noinline fn jsonNonEmptyString(field: ?JsonField) bool {
@@ -7647,6 +7665,7 @@ fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: Summary
 }
 
 fn preparingRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: SummaryStyle, cols: u16) !StoryRowText {
+    if (try isCancelling(scratch, row.entry)) return .{ .display = cancelling_label, .body = cancelling_label, .suffix = "" };
     if (rowListsNames(row) and row.preparing == row.count) return nameListRowText(scratch, row, cols);
     var current = row.*;
     current.count = 1;
@@ -7693,8 +7712,7 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
                 record.provider_executed,
                 null,
             )
-        else
-            raw_status_phrase
+        else if (std.mem.eql(u8, raw_status_phrase, "Cancelled tool call")) cancelled_label else raw_status_phrase
     else
         raw_status_phrase;
     // A shell call that never ran says so by its command's steps, like any
@@ -8761,8 +8779,6 @@ fn writeGroupBlock(
     var search_sites: SearchSites = .{};
     try readWebSearches(scratch, rows.items, &search_sites);
     const group_open = may_grow and groupStaysOpen(entries, status_indices, details, detail_indices);
-    // A group whose only calls name nothing yet shows nothing until they do.
-    if (rows.items.len == 0 and unshown.count() > 0) return;
     if (group_open and !collapse_tool_calls and rows.items.len > 0) {
         const earlier_running = for (rows.items[0 .. rows.items.len - 1]) |row| {
             if (isRunningCall(row.detail)) break true;
@@ -8785,10 +8801,13 @@ fn writeGroupBlock(
         if (collapse_tool_calls and isRunningCall(detail)) try active_indices.append(scratch, status_index);
         try tally.observe(scratch, entry, detail);
     }
+    if (rows.items.len == 0 and tally.deferred == 0) return;
     try tally.subagent_rows.note(scratch, rows.items);
     try countWaitMessages(scratch, entries, rows.items, wait_messages, counted_messages);
     // Single failure and timeout tally over all shown rows (any tool kind).
+    var last_pending: ?*const StoryRow = null;
     for (rows.items) |*row| {
+        if (row.detail != null and isPendingRequest(row.detail.?)) last_pending = row;
         if (callTimedOut(row.detail)) {
             tally.timed_out_rows += 1;
         } else if (row.message_refused or callFailed(row.detail)) {
@@ -8816,6 +8835,9 @@ fn writeGroupBlock(
     const lone = if (rows.items.len == 1) &rows.items[0] else null;
     const single_row: ?*const StoryRow = if (lone) |row|
         if (!focused_in_group and (if (collapse_tool_calls) !rowListsNames(row) else !row.starts_capable)) row else null
+    else if (collapse_tool_calls and !focused_in_group and active_indices.items.len == 0 and
+        tally.failed_rows == 0 and tally.timed_out_rows == 0 and summary.cancelled == 0 and summary.denied == 0)
+        last_pending
     else
         null;
     const single_text: ?StoryRowText = if (single_row) |row| try storyRowText(scratch, row, style, cols) else null;
@@ -8895,14 +8917,9 @@ fn writeGroupBlock(
         const base_mark = if (succeeded_command) " ✓" else if (unnamed_failure) try std.mem.concat(scratch, u8, &.{ " ", try inFailureStyle(scratch, "✗", style) }) else "";
         // When collapsed, a promoted single row is the visible header itself,
         // so leave out the waiting calls its own text already names (UI-4.1, UI-4.14).
-        const single_pending: usize = if (collapse_tool_calls) header_pending -| waitingCallsShown(row) else header_pending;
-        const pending_note = if (single_pending > 0)
-            try countNote(scratch, " · preparing ", single_pending, pluralWord(single_pending, " call", " calls"))
-        else
-            "";
-        const mark = if (runner_note.len > 0 or pending_note.len > 0) try std.mem.concat(scratch, u8, &.{ runner_note, base_mark, pending_note }) else base_mark;
+        const mark = if (runner_note.len > 0) try std.mem.concat(scratch, u8, &.{ runner_note, base_mark }) else base_mark;
         break :blk try applySummaryStyle(scratch, try clipStoryRow(scratch, "● ", row, &single_text_value, mark, cols, style), style);
-    } else if (try formatStoryHeader(scratch, tally, summary, style, collapse_tool_calls, header_pending)) |story| blk: {
+    } else if (try formatStoryHeader(scratch, tally, summary, rows.items, style, collapse_tool_calls, header_pending)) |story| blk: {
         var visible = story;
         if (skip_pending_rows > 0 and non_pending_rows == 0 and visible_row_count > 0 and !collapse_tool_calls) {
             const suffix = try countNote(scratch, " · showing last ", visible_row_count, "");
@@ -10901,7 +10918,7 @@ test "a command cancelled while still provisional restores its safe compact canc
         .activity_kind = .command,
         .outcome = .cancelled,
     };
-    try expectRowsAtEveryWidthForTest(alloc, &cancelled_entry, &.{no_args}, "● Cancelled tool call\n\n● Cancelled");
+    try expectRowsAtEveryWidthForTest(alloc, &cancelled_entry, &.{no_args}, "● Cancelled\n\n● Cancelled");
 
     // 4. Three-command group where the first started and the next two cancelled while provisional.
     var first = try spacedCommandDetailForTest(alloc, 1, "touch .ready-resumed && sleep 30");
@@ -11616,8 +11633,7 @@ fn rowWaitsFor(scratch: std.mem.Allocator, row: *const StoryRow, sender: []const
 fn isWaitAction(scratch: std.mem.Allocator, detail: ?*const ToolDetailRecord) bool {
     const record = detail orelse return false;
     if (!std.mem.eql(u8, record.tool_name, "subagent") or record.subagent_report) return false;
-    const action = storyArgString(scratch, record, "action") orelse return false;
-    return std.mem.eql(u8, action, "wait");
+    return std.mem.eql(u8, knownSubagentAction(scratch, record) orelse "", "wait");
 }
 
 /// Whether a call is main's `subagent` wait that has not failed.
@@ -12423,6 +12439,10 @@ test "collapsed pending single row does not duplicate preparing count" {
                 },
                 else => {},
             };
+            if (want.len == 0) {
+                try std.testing.expect(shown == null);
+                return;
+            }
             const painted = try std.mem.concat(a, u8, &.{ shown.?, "\n" });
             defer a.free(painted);
             const visible = try visibleLinesForTest(a, painted, 120);
@@ -12435,7 +12455,7 @@ test "collapsed pending single row does not duplicate preparing count" {
     {
         const entries = [_]TranscriptEntry{.{ .raw_bytes = .{ .id = 1, .bytes = "● Preparing to read main.ts\n", .class = .tool_status } }};
         const details = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"main.ts\"}"), .streaming = true }};
-        try expectCollapsed(alloc, &entries, &details, "● Preparing to read main.ts");
+        try expectCollapsed(alloc, &entries, &details, "");
     }
     // 2. Merged pending commands row.
     {
@@ -12463,9 +12483,9 @@ test "collapsed pending single row does not duplicate preparing count" {
             done,
             .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"b.txt\"}"), .streaming = true },
         };
-        try expectCollapsed(alloc, &entries, &details, "● Read 1 file · preparing 1 call");
+        try expectCollapsed(alloc, &entries, &details, "● Read a.txt");
     }
-    // 4. Failed command plus a pending repeat joined onto the same row still counts the queued retry once.
+    // 4. Failed command plus a pending repeat joined onto the same row stays clean without preparing tail.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Ran ls\n", .class = .tool_status } },
@@ -12475,7 +12495,7 @@ test "collapsed pending single row does not duplicate preparing count" {
             .{ .entry_id = 1, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"ls\"}"), .outcome = .completed, .command_process_presentation = .{ .exit_code = 1 } },
             .{ .entry_id = 2, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"run\",\"command\":\"ls\"}"), .streaming = true },
         };
-        try expectCollapsed(alloc, &entries, &details, "● Ran ls ✗ · preparing 1 call");
+        try expectCollapsed(alloc, &entries, &details, "● Ran ls ✗");
     }
 }
 
@@ -12694,14 +12714,14 @@ test "group summary uses singular and plural subagent labels" {
     summary.categories[subagent_category_index] = 1;
     const single = try formatGroupSummary(alloc, summary);
     defer alloc.free(single);
-    try std.testing.expectEqualStrings("● 2 tool calls · 1 command · 1 subagent call", single);
+    try std.testing.expectEqualStrings("● 1 command · 1 subagent call", single);
 
     summary = .{ .total = 5 };
     summary.categories[command_category_index] = 2;
     summary.categories[subagent_category_index] = 3;
     const plural = try formatGroupSummary(alloc, summary);
     defer alloc.free(plural);
-    try std.testing.expectEqualStrings("● 5 tool calls · 3 subagent calls · 2 commands", plural);
+    try std.testing.expectEqualStrings("● 3 subagent calls · 2 commands", plural);
 }
 
 test "small minimal tool groups surface canonical action targets" {
@@ -13418,7 +13438,7 @@ test "minimal tool group counts instruction refresh attempts without failure cou
     const header = try formatGroupHeader(alloc, summary, 120, .{});
     defer alloc.free(header);
 
-    try std.testing.expectEqualStrings("● 3 tool calls · 3 commands", header);
+    try std.testing.expectEqualStrings("● 3 commands", header);
 }
 
 test "focused tool remains counted but is omitted from stable child rows" {
@@ -14893,7 +14913,7 @@ test "one cancel shows one notice under the group of every call it stopped" {
     // Each call keeps its row, and the cancel that stopped them all asks
     // once, as a turn's own cancel does.
     try std.testing.expectEqualStrings(
-        "● 3 tool calls · 3 commands · 3 cancelled\n" ++
+        "● 3 commands · 3 cancelled\n" ++
             "├ Cancelled sleep 71\n" ++
             "├ Cancelled sleep 72\n" ++
             "└ Cancelled sleep 73\n" ++
@@ -16600,7 +16620,7 @@ test "a running toolbox run of an MCP tool joins that tool's row before its argu
     };
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
-    try std.testing.expectEqualStrings("● Using Fixture to echo · 2 completed", std.mem.trim(u8, text, "\n"));
+    try std.testing.expectEqualStrings("● Used Fixture to echo ×2", std.mem.trim(u8, text, "\n"));
 }
 
 test "a streaming toolbox search joins the same MCP action before arguments arrive" {
@@ -16614,7 +16634,7 @@ test "a streaming toolbox search joins the same MCP action before arguments arri
     };
     const text = try groupTextForTest(std.testing.allocator, &entries, &details);
     defer std.testing.allocator.free(text);
-    try std.testing.expectEqualStrings("● Searching Fixture · 1 completed", std.mem.trim(u8, text, "\n"));
+    try std.testing.expectEqualStrings("● Searched Fixture", std.mem.trim(u8, text, "\n"));
 }
 
 test "toolbox lookups and wrapped arguments name what the group did" {
@@ -17107,7 +17127,7 @@ test "a shell check before it names the session leaves the background status vis
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         try std.testing.expectEqualStrings("├ Still running sleep 3\n└ Read a.txt", childLinesForTest(text));
-        try std.testing.expectEqual(args != null, std.mem.find(u8, text, "preparing 1 call") != null);
+        try std.testing.expect(std.mem.find(u8, text, "preparing") == null);
     }
 }
 
@@ -19618,7 +19638,7 @@ fn checkSubagentStoryRows(input: []const u8) !void {
             return error.TestUnexpectedResult;
         }
     };
-    const prepare = try arena.print("Preparing a request for {s}", .{arrived_agent});
+    const prepare = try arena.print("Writing message to {s}", .{arrived_agent});
     const note = try arena.print("{d} completed", .{arrived_count});
     var saw_preparing = false;
     var all_lines = std.mem.splitScalar(u8, text, '\n');
@@ -19852,7 +19872,7 @@ test "a pending call shows once core names its target and updates in place" {
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         errdefer std.debug.print("named:\n{s}\n", .{text});
-        try std.testing.expect(std.mem.find(u8, text, "Preparing to read a.md") != null);
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, text, "\n"));
     }
     // A call that has started with its arguments keeps its row, even with a
     // bare status.
@@ -20063,7 +20083,7 @@ test "a subagent call whose agent has not come has no row, and one core named jo
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Preparing a subagent request · 1 completed", std.mem.trim(u8, text, "\n"));
+        try std.testing.expectEqualStrings("● Checked subagents", std.mem.trim(u8, text, "\n"));
         try std.testing.expect(std.mem.find(u8, text, "Checking subagents") == null);
     }
     // Once running (`streaming = false`), the call joins the status row while
@@ -20136,7 +20156,7 @@ test "a subagent call whose agent has not come has no row, and one core named jo
         const details = [_]ToolDetailRecord{
             .{ .entry_id = 1, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"review the change\"}"), .outcome = .completed },
             .{ .entry_id = 2, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"/w/a.zig\"}"), .outcome = .completed },
-            .{ .entry_id = 3, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .streaming = true, .live_target = @constCast(agent) },
+            .{ .entry_id = 3, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .streaming = true, .live_target = @constCast(agent), .subagent_action = .message },
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
@@ -20144,10 +20164,10 @@ test "a subagent call whose agent has not come has no row, and one core named jo
         if (std.mem.eql(u8, agent, "reviewer")) {
             // One row for the reviewer, which shows its latest call in place.
             try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, text, "reviewer"));
-            try std.testing.expect(std.mem.find(u8, text, "├ Managing reviewer") != null);
+            try std.testing.expect(std.mem.find(u8, text, "├ Writing message to reviewer") != null);
             try std.testing.expect(std.mem.find(u8, text, "└ Read a.zig") != null);
         } else {
-            try std.testing.expect(std.mem.find(u8, text, "└ Managing tester") != null);
+            try std.testing.expect(std.mem.find(u8, text, "└ Writing task for tester") != null);
         }
     }
 }
@@ -20983,7 +21003,7 @@ test "a turn with only a batch close tallies every agent name like single closes
     for (single_tally.subagent_names.items, batch_tally.subagent_names.items) |want_name, got_name| {
         try std.testing.expectEqualStrings(want_name, got_name);
     }
-    const header = (try formatStoryHeader(scratch, batch_tally, .{}, .{}, true, batch_tally.pending)).?;
+    const header = (try formatStoryHeader(scratch, batch_tally, .{}, &.{}, .{}, true, batch_tally.pending)).?;
     try std.testing.expectEqualStrings("● Used 2 subagents", header.lead);
 
     // Together with another tool in a group, the multi-row header says Used subagents.
@@ -21138,7 +21158,7 @@ test "B1879 U2: subagentTarget and story rows handle empty, invalid, null, dupli
     const dup_detail = subagentDetailForTest(1, "{\"action\":\"close\",\"agents\":[\"alpha\",\"alpha\"]}", .completed);
     var dup_tally: StoryTally = .{};
     try dup_tally.observe(scratch, dup_entry, &dup_detail);
-    const dup_header = (try formatStoryHeader(scratch, dup_tally, .{}, .{}, true, dup_tally.pending)).?;
+    const dup_header = (try formatStoryHeader(scratch, dup_tally, .{}, &.{}, .{}, true, dup_tally.pending)).?;
     try std.testing.expectEqualStrings("● Used 1 subagent", dup_header.lead);
 
     // Request-wrapped object and JSON-string batch closes give the same rows as unwrapped `agents`.
@@ -21281,13 +21301,9 @@ test "pending tool requests show distinct pending rows once their facts arrive, 
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         errdefer std.debug.print("two pending reads:\n{s}\n", .{text});
-        try std.testing.expectEqualStrings(
-            "● Preparing to read a.md, b.md",
-            std.mem.trim(u8, text, "\n"),
-        );
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, text, "\n"));
     }
-    // Three distinct pending calls (write, read, search) show pending header and rows without execution claims;
-    // the search, whose pattern has not come, has no row yet.
+    // Three distinct pending calls (write, read, search): only the long-body write shows.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Writing /w/out.txt\n", .class = .tool_status } },
@@ -21302,10 +21318,7 @@ test "pending tool requests show distinct pending rows once their facts arrive, 
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         errdefer std.debug.print("three pending:\n{s}\n", .{text});
-        try std.testing.expectEqualStrings(
-            "● Preparing 2 tool calls\n├ Writing out.txt\n└ Preparing to read README.md",
-            std.mem.trim(u8, text, "\n"),
-        );
+        try std.testing.expectEqualStrings("● Writing out.txt", std.mem.trim(u8, text, "\n"));
     }
     // A completed read followed by pending search and pending command preserves completed work and says nothing of them yet.
     {
@@ -21505,7 +21518,7 @@ test "an edit in progress uses its file row and keeps the completed counts" {
     const alloc = std.testing.allocator;
     var entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{ .id = 1, .bytes = "● Edited src/main.ts +4/-2\n", .class = .tool_status } },
-        .{ .raw_bytes = .{ .id = 2, .bytes = "● Writing an edit for ./src/main.ts\n", .class = .tool_status } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "● Writing edit for ./src/main.ts\n", .class = .tool_status } },
     };
     var details = [_]ToolDetailRecord{
         .{ .entry_id = 1, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast("{\"path\":\"src/main.ts\"}"), .outcome = .completed, .compact_row_shown = true },
@@ -21513,7 +21526,7 @@ test "an edit in progress uses its file row and keeps the completed counts" {
     };
     const writing = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(writing);
-    try std.testing.expectEqualStrings("● Writing an edit for main.ts +4/-2", std.mem.trim(u8, writing, "\n"));
+    try std.testing.expectEqualStrings("● Writing edit for main.ts +4/-2", std.mem.trim(u8, writing, "\n"));
     details[1].arguments_json = @constCast("{\"path\":\"./src/main.ts\"}");
     details[1].streaming = false;
     entries[1].raw_bytes.bytes = "● Editing ./src/main.ts\n";
@@ -21529,7 +21542,7 @@ test "an edit in progress uses its file row and keeps the completed counts" {
 
 test "a later part of a completed read updates the same row before execution" {
     const alloc = std.testing.allocator;
-    const entries = [_]TranscriptEntry{
+    var entries = [_]TranscriptEntry{
         .{ .raw_bytes = .{ .id = 1, .bytes = "● Read a.md\n", .class = .tool_status } },
         .{ .raw_bytes = .{ .id = 2, .bytes = "● Preparing to read a.md\n", .class = .tool_status } },
     };
@@ -21539,11 +21552,12 @@ test "a later part of a completed read updates the same row before execution" {
     };
     const joined = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(joined);
-    try std.testing.expectEqualStrings("● Preparing to read a.md L6+ · 1 completed", std.mem.trim(u8, joined, "\n"));
-    details[1].compact_row_shown = true;
-    const separate = try groupTextForTest(alloc, &entries, &details);
-    defer alloc.free(separate);
-    try std.testing.expectEqualStrings(joined, separate);
+    try std.testing.expectEqualStrings("● Read a.md L1-5", std.mem.trim(u8, joined, "\n"));
+    details[1].streaming = false;
+    entries[1].raw_bytes.bytes = "● Reading a.md\n";
+    const running = try groupTextForTest(alloc, &entries, &details);
+    defer alloc.free(running);
+    try std.testing.expectEqualStrings("● Read a.md · 2 parts", std.mem.trim(u8, running, "\n"));
 }
 
 test "a streaming toolbox open of a name no catalog holds shows once its arguments are whole" {
@@ -21561,7 +21575,7 @@ test "a streaming toolbox open of a name no catalog holds shows once its argumen
     }};
     const text = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(text);
-    try std.testing.expectEqualStrings("● Preparing to open nope-skill", std.mem.trim(u8, text, "\n"));
+    try std.testing.expectEqualStrings("", std.mem.trim(u8, text, "\n"));
 }
 
 test "a streaming command with no command yet leaves the command row before it as it was" {
@@ -21622,7 +21636,7 @@ test "a command uses the same row before and after paint" {
     const retry = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(retry);
     try std.testing.expect(std.mem.find(u8, retry, "└ Writing a command") == null);
-    try std.testing.expect(std.mem.find(u8, retry, "preparing 1 call") != null);
+    try std.testing.expect(std.mem.find(u8, retry, "preparing") == null);
 }
 
 test "pending session polls and stops stay in the session row without transient children" {
@@ -21700,7 +21714,7 @@ test "pending session polls and stops stay in the session row without transient 
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         try std.testing.expect(std.mem.find(u8, text, "Writing a command") == null);
-        try std.testing.expect(std.mem.find(u8, text, "preparing 1 call") != null);
+        try std.testing.expect(std.mem.find(u8, text, "preparing") == null);
     }
 }
 
@@ -21721,10 +21735,10 @@ test "pending retry of an already-completed search keeps row height stable witho
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Preparing to search needle · 1 completed", std.mem.trim(u8, text, "\n"));
+        try std.testing.expectEqualStrings("● Searched needle", std.mem.trim(u8, text, "\n"));
     }
 
-    // 2. After completed searches + a shown failure, a pending retry stays 3 rows (never grows to 4 and shrinks).
+    // 2. After completed searches + a shown failure, a pending retry stays hidden (3 rows).
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched needle\n", .class = .tool_status } },
@@ -21741,12 +21755,12 @@ test "pending retry of an already-completed search keeps row height stable witho
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         try std.testing.expectEqualStrings(
-            "● Searched ✗ · 1 failed\n├ Preparing to search needle · 2 completed\n└ Couldn't search needle",
+            "● Searched ✗ · 1 failed\n├ Searched needle ×2\n└ Couldn't search needle",
             std.mem.trim(u8, text, "\n"),
         );
     }
 
-    // 3. A different pattern updates the search row.
+    // 3. A different pending pattern stays hidden until execution.
     {
         const entries = [_]TranscriptEntry{
             .{ .raw_bytes = .{ .id = 1, .bytes = "● Searched needle\n", .class = .tool_status } },
@@ -21758,13 +21772,10 @@ test "pending retry of an already-completed search keeps row height stable witho
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
-        try std.testing.expectEqualStrings(
-            "● Preparing to search other · 1 completed",
-            std.mem.trim(u8, text, "\n"),
-        );
+        try std.testing.expectEqualStrings("● Searched needle", std.mem.trim(u8, text, "\n"));
     }
 
-    // A different folder also updates the search row.
+    // A different pending folder also stays hidden until execution.
     {
         const existing = ToolDetailRecord{ .entry_id = 1, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast(needle_args), .outcome = .completed };
         const entries = [_]TranscriptEntry{
@@ -21777,7 +21788,7 @@ test "pending retry of an already-completed search keeps row height stable witho
         };
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
-        try std.testing.expectEqualStrings("● Preparing to search needle · 1 completed", std.mem.trim(u8, text, "\n"));
+        try std.testing.expectEqualStrings("● Searched needle", std.mem.trim(u8, text, "\n"));
     }
 }
 
@@ -22096,18 +22107,18 @@ test "compact tool group spec: queued call is either a visible row or counted in
         const visible = try visibleLinesForTest(alloc, painted, 120);
         defer alloc.free(visible);
         try std.testing.expectEqualStrings(
-            "● Running ./tst110-stream.sh · preparing 1 call",
+            "● Running ./tst110-stream.sh",
             std.mem.trim(u8, visible, "\n"),
         );
     }
 
     // 3. Viewport-capped (live_rows = 3: header + 2 non-pending rows): queued row
-    // is hidden by budget and counted once in the header (UI-4.14).
+    // is hidden by budget without adding a preparing tail to the header.
     {
         var capped = try buildStyledFocusedInterruptible(alloc, &entries, &details, 120, null, false, false, .{ .live_rows = 3 }, .{}, null);
         defer capped.deinit(alloc);
         try std.testing.expectEqualStrings(
-            "● Ran commands · preparing 1 call\n├ Ran ./tst110-fast.sh\n└ Running ./tst110-stream.sh",
+            "● Ran commands\n├ Ran ./tst110-fast.sh\n└ Running ./tst110-stream.sh",
             std.mem.trim(u8, capped.entry_actions.items[0].override.bytes, "\n"),
         );
     }
@@ -22118,7 +22129,7 @@ test "a full screen keeps a finished row that a waiting call joined, and counts 
     const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
     const Call = struct { tool: []const u8, kind: types.ToolActivityKind, args: []const u8, done: []const u8, waiting: []const u8 };
     const read: Call = .{ .tool = "read_file", .kind = .read, .args = "{\"path\":\"a.zig\"}", .done = "● Read a.zig\n", .waiting = "● Preparing to read a.zig\n" };
-    const edit: Call = .{ .tool = "edit_file", .kind = .edit, .args = "{\"path\":\"a.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}", .done = "● Edited a.zig +1/-1\n", .waiting = "● Writing an edit for a.zig\n" };
+    const edit: Call = .{ .tool = "edit_file", .kind = .edit, .args = "{\"path\":\"a.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}", .done = "● Edited a.zig +1/-1\n", .waiting = "● Writing edit for a.zig\n" };
     const search: Call = .{ .tool = "grep_files", .kind = .read, .args = "{\"pattern\":\"todo\"}", .done = "● Searched todo\n", .waiting = "● Preparing to search todo\n" };
     const command: Call = .{ .tool = "shell", .kind = .command, .args = "{\"action\":\"run\",\"command\":\"make test\"}", .done = "● Ran make test\n", .waiting = "● Writing a command\n" };
     // The last row's call repeats while a call of another kind waits on a new
@@ -22140,8 +22151,7 @@ test "a full screen keeps a finished row that a waiting call joined, and counts 
         const after_text = std.mem.trim(u8, after.entry_actions.items[0].override.bytes, "\n");
         errdefer std.debug.print("before:\n{s}\nafter:\n{s}\n", .{ before_text, after_text });
         try std.testing.expectEqual(std.mem.count(u8, before_text, "\n"), std.mem.count(u8, after_text, "\n"));
-        try std.testing.expect(std.mem.find(u8, firstLineForTest(after_text), "preparing 1 call") != null);
-        try std.testing.expect(std.mem.find(u8, firstLineForTest(after_text), "preparing 1 calls") == null);
+        try std.testing.expect(std.mem.find(u8, firstLineForTest(after_text), "preparing") == null);
     }
 }
 
@@ -22162,9 +22172,7 @@ test "a waiting skill read on its own row does not take a hidden call out of the
     defer group.deinit(alloc);
     const text = std.mem.trim(u8, group.entry_actions.items[0].override.bytes, "\n");
     errdefer std.debug.print("{s}\n", .{text});
-    try std.testing.expect(std.mem.find(u8, firstLineForTest(text), "preparing 1 call") != null);
-    try std.testing.expect(std.mem.find(u8, text, "└ Reading skill alpha") != null);
-    try std.testing.expect(std.mem.find(u8, text, "a.zig") == null);
+    try std.testing.expectEqualStrings("● Searched todo", text);
 }
 
 test "compact tool group spec: named subagent row never shrinks from 2 lines to 1 across completion, failure, or follow-up" {
@@ -22203,6 +22211,7 @@ test "compact tool group spec: named subagent row never shrinks from 2 lines to 
         defer alloc.free(failed);
         try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, std.mem.trim(u8, failed, "\n"), "\n") + 1);
         try std.testing.expect(std.mem.find(u8, failed, "✗ · 1 failed") != null);
+        try std.testing.expect(std.mem.find(u8, failed, "Tool call") == null);
     }
 
     // 3. Starting a subagent then sending a second message to it in the same group: stays 2 lines.
@@ -22315,16 +22324,16 @@ test "compact tool group spec: streamed close, stop, and wait never draw a trans
             }};
             const f1 = try groupTextForTest(alloc, &pending_entry, &pending_detail);
             defer alloc.free(f1);
-            try std.testing.expectEqualStrings("● Preparing a request for reviewer", std.mem.trim(u8, f1, "\n"));
+            try std.testing.expectEqualStrings("", std.mem.trim(u8, f1, "\n"));
 
-            // Frame 2: partial JSON chunk still streaming (if arguments_json holds a prefix).
+            // Frame 2: partial JSON chunk still streaming stays hidden for non-message actions.
             for ([_]usize{ 10, 22 }) |cut| {
                 const prefix = full_args[0..@min(cut, full_args.len)];
                 var d2 = pending_detail;
                 d2[0].arguments_json = @constCast(prefix);
                 const f2 = try groupTextForTest(alloc, &pending_entry, &d2);
                 defer alloc.free(f2);
-                try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, std.mem.trim(u8, f2, "\n"), "\n") + 1);
+                try std.testing.expectEqualStrings("", std.mem.trim(u8, f2, "\n"));
             }
 
             // Frame 3: whole arguments arrived, running.
@@ -22366,7 +22375,7 @@ test "compact tool group spec: streamed close, stop, and wait never draw a trans
         }};
         const f1 = try groupTextForTest(alloc, &pending_entry, &d);
         defer alloc.free(f1);
-        try std.testing.expectEqualStrings("● Preparing a request for reviewer", std.mem.trim(u8, f1, "\n"));
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, f1, "\n"));
 
         d[0].arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"go\"}");
         const f2 = try groupTextForTest(alloc, &pending_entry, &d);
@@ -22432,7 +22441,7 @@ test "a painted lone subagent start keeps its header when it fails or completes 
     defer alloc.free(closed_bytes);
     const closed_text = try visibleLinesForTest(alloc, closed_bytes, 120);
     defer alloc.free(closed_text);
-    try std.testing.expectEqualStrings("● Tool call ✗ · 1 failed\n└ failed · not found", std.mem.trim(u8, closed_text, "\n"));
+    try std.testing.expectEqualStrings("● 1 subagent call ✗ · 1 failed\n└ failed · not found", std.mem.trim(u8, closed_text, "\n"));
 }
 
 test "lone normal calls stay headerless across frames while only a painted subagent start keeps its header" {
@@ -22592,11 +22601,11 @@ test "lone normal calls stay headerless across frames while only a painted subag
         details[0].outcome = .failed;
         const f3 = try Frame.paint(alloc, &entries, &details, false);
         defer alloc.free(f3);
-        try std.testing.expectEqualStrings("● Tool call ✗ · 1 failed\n└ failed · not found", std.mem.trim(u8, f3, "\n"));
+        try std.testing.expectEqualStrings("● 1 subagent call ✗ · 1 failed\n└ failed · not found", std.mem.trim(u8, f3, "\n"));
 
         const f4 = try Frame.paint(alloc, &entries, &details, true);
         defer alloc.free(f4);
-        try std.testing.expectEqualStrings("● Tool call ✗ · 1 failed\n└ failed · not found", std.mem.trim(u8, f4, "\n"));
+        try std.testing.expectEqualStrings("● 1 subagent call ✗ · 1 failed\n└ failed · not found", std.mem.trim(u8, f4, "\n"));
     }
 
     // 5. A streaming subagent call without arguments yet joining an already-
@@ -22868,7 +22877,7 @@ test "a refused subagent message is not completed while prepared and an arrived 
         const text = try groupTextForTest(alloc, &entries, &details);
         defer alloc.free(text);
         errdefer std.debug.print("refused+preparing:\n{s}\n", .{text});
-        try std.testing.expect(std.mem.find(u8, text, "Preparing a request for reviewer") != null);
+        try std.testing.expect(std.mem.find(u8, text, "Writing task for reviewer") != null);
         try std.testing.expect(std.mem.find(u8, text, "completed") == null);
         try std.testing.expect(std.mem.find(u8, text, "1 failed") != null);
     }
@@ -22922,7 +22931,7 @@ test "refused then close then prepared then arrived then prepared counts each st
     const after_prepare = try groupTextForTest(alloc, entries[0..3], details[0..3]);
     defer alloc.free(after_prepare);
     errdefer std.debug.print("after prepare:\n{s}\n", .{after_prepare});
-    try std.testing.expect(std.mem.find(u8, after_prepare, "Preparing a request for reviewer") != null);
+    try std.testing.expect(std.mem.find(u8, after_prepare, "Writing task for reviewer") != null);
     try std.testing.expect(std.mem.find(u8, after_prepare, "completed") == null);
     try std.testing.expect(std.mem.find(u8, after_prepare, "1 failed") != null);
 
@@ -22940,10 +22949,10 @@ test "refused then close then prepared then arrived then prepared counts each st
     const after_second_prepare = try groupTextForTest(alloc, &entries, &details);
     defer alloc.free(after_second_prepare);
     errdefer std.debug.print("after second prepare:\n{s}\n", .{after_second_prepare});
-    try std.testing.expect(std.mem.find(u8, after_second_prepare, "Preparing a request for reviewer") != null);
+    try std.testing.expect(std.mem.find(u8, after_second_prepare, "Writing message to reviewer") != null);
     try std.testing.expect(std.mem.find(u8, after_second_prepare, "1 completed") != null);
     try std.testing.expectEqualStrings(
-        "├ Preparing a request for reviewer · 1 completed\n└ Closed reviewer",
+        "├ Writing message to reviewer · 1 completed\n└ Closed reviewer",
         childLinesForTest(after_second_prepare),
     );
 }
@@ -23481,5 +23490,1014 @@ test "a failed subagent call without an action shows its result code or argument
         defer alloc.free(text);
         errdefer std.debug.print("read:\n{s}\n", .{text});
         try std.testing.expect(std.mem.find(u8, text, "invalid JSON arguments") == null);
+    }
+}
+
+test "pr1 hides pending short calls in both views" {
+    const alloc = std.testing.allocator;
+    const forbidden = [_][]const u8{
+        "Preparing",
+        "preparing",
+        "Queued",
+        "queued",
+        "Next:",
+        "Waiting to",
+        "tool call",
+        "toolbox",
+    };
+    const render = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, collapsed: bool) ![]u8 {
+            var p = try buildStyledFocusedInterruptible(a, e, d, 120, null, collapsed, false, .{}, .{}, null);
+            defer p.deinit(a);
+            var painted: std.ArrayList(u8) = .empty;
+            defer painted.deinit(a);
+            for (p.entry_actions.items, 0..) |action, i| switch (action) {
+                .override => |o| {
+                    try painted.appendSlice(a, o.bytes);
+                    try painted.append(a, '\n');
+                },
+                .keep => if (e[i] == .raw_bytes and e[i].raw_bytes.class == .tool_status) {
+                    try painted.appendSlice(a, e[i].raw_bytes.bytes);
+                },
+                .hide => {},
+            };
+            if (painted.items.len == 0) return a.dupe(u8, "");
+            return visibleLinesForTest(a, painted.items, 120);
+        }
+    }.run;
+
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const Case = struct {
+        name: []const u8,
+        status: []const u8,
+        detail: ToolDetailRecord,
+    };
+    const cases = [_]Case{
+        .{
+            .name = "read_file",
+            .status = "● Preparing to read src/a.zig\n",
+            .detail = .{ .entry_id = 1, .presentation_group_id = group_id, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"src/a.zig\"}"), .streaming = true },
+        },
+        .{
+            .name = "read_file skill",
+            .status = "● Preparing to read /w/.fx/skills/demo/SKILL.md\n",
+            .detail = .{ .entry_id = 2, .presentation_group_id = group_id, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"/w/.fx/skills/demo/SKILL.md\"}"), .live_target = @constCast("/w/.fx/skills/demo/SKILL.md"), .streaming = true },
+        },
+        .{
+            .name = "toolbox skill",
+            .status = "● Preparing to read skill demo\n",
+            .detail = .{ .entry_id = 3, .presentation_group_id = group_id, .tool_name = @constCast("toolbox"), .activity_kind = .read, .arguments_json = @constCast("{\"open\":\"demo\"}"), .toolbox_entry = .skill, .live_target = @constCast("demo"), .streaming = true },
+        },
+        .{
+            .name = "grep_files",
+            .status = "● Preparing to search foo\n",
+            .detail = .{ .entry_id = 4, .presentation_group_id = group_id, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast("{\"pattern\":\"foo\"}"), .streaming = true },
+        },
+        .{
+            .name = "glob_files",
+            .status = "● Preparing to match *.zig\n",
+            .detail = .{ .entry_id = 5, .presentation_group_id = group_id, .tool_name = @constCast("glob_files"), .activity_kind = .list, .arguments_json = @constCast("{\"pattern\":\"*.zig\"}"), .streaming = true },
+        },
+        .{
+            .name = "web_fetch",
+            .status = "● Preparing to fetch https://example.com/page\n",
+            .detail = .{ .entry_id = 6, .presentation_group_id = group_id, .tool_name = @constCast("web_fetch"), .activity_kind = .read, .arguments_json = @constCast("{\"url\":\"https://example.com/page\"}"), .streaming = true },
+        },
+        .{
+            .name = "web_search",
+            .status = "● Preparing a web search for zig\n",
+            .detail = .{ .entry_id = 7, .presentation_group_id = group_id, .tool_name = @constCast("web_search"), .activity_kind = .read, .arguments_json = @constCast("{\"query\":\"zig\"}"), .streaming = true },
+        },
+        .{
+            .name = "subagent wait",
+            .status = "● Preparing a request for scout\n",
+            .detail = .{ .entry_id = 8, .presentation_group_id = group_id, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"wait\",\"agent\":\"scout\"}"), .streaming = true },
+        },
+        .{
+            .name = "subagent close",
+            .status = "● Preparing a request for scout\n",
+            .detail = .{ .entry_id = 9, .presentation_group_id = group_id, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"close\",\"agent\":\"scout\"}"), .streaming = true },
+        },
+        .{
+            .name = "subagent stop",
+            .status = "● Preparing a request for scout\n",
+            .detail = .{ .entry_id = 10, .presentation_group_id = group_id, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"stop\",\"agent\":\"scout\"}"), .streaming = true },
+        },
+        .{
+            .name = "toolbox unresolved",
+            .status = "● Preparing a tool call\n",
+            .detail = .{ .entry_id = 11, .presentation_group_id = group_id, .tool_name = @constCast("toolbox"), .activity_kind = .open, .streaming = true },
+        },
+        .{
+            .name = "toolbox open",
+            .status = "● Preparing to open monitor\n",
+            .detail = .{ .entry_id = 12, .presentation_group_id = group_id, .tool_name = @constCast("toolbox"), .activity_kind = .open, .arguments_json = @constCast("{\"open\":\"monitor\"}"), .streaming = true },
+        },
+        .{
+            .name = "monitor",
+            .status = "● Preparing to monitor echo hi\n",
+            .detail = .{ .entry_id = 13, .presentation_group_id = group_id, .tool_name = @constCast("monitor"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"start\",\"command\":\"echo hi\",\"every\":\"1m\",\"prompt\":\"p\"}"), .streaming = true },
+        },
+    };
+
+    var all_entries: [cases.len]TranscriptEntry = undefined;
+    var all_details: [cases.len]ToolDetailRecord = undefined;
+    for (cases, 0..) |case, i| {
+        const entry = [_]TranscriptEntry{rowsEntryForTest(case.detail.entry_id, case.status)};
+        const detail = [_]ToolDetailRecord{case.detail};
+        all_entries[i] = entry[0];
+        all_details[i] = case.detail;
+        for ([_]bool{ false, true }) |collapsed| {
+            const raw = try render(alloc, &entry, &detail, collapsed);
+            defer alloc.free(raw);
+            const trimmed = std.mem.trim(u8, raw, "\n");
+            errdefer std.debug.print("case {s} collapsed={any}: {s}\n", .{ case.name, collapsed, trimmed });
+            try std.testing.expectEqualStrings("", trimmed);
+            for (forbidden) |word| try std.testing.expect(std.mem.find(u8, trimmed, word) == null);
+        }
+    }
+    for ([_]bool{ false, true }) |collapsed| {
+        const raw = try render(alloc, &all_entries, &all_details, collapsed);
+        defer alloc.free(raw);
+        const trimmed = std.mem.trim(u8, raw, "\n");
+        errdefer std.debug.print("all collapsed={any}: {s}\n", .{ collapsed, trimmed });
+        try std.testing.expectEqualStrings("", trimmed);
+        for (forbidden) |word| try std.testing.expect(std.mem.find(u8, trimmed, word) == null);
+    }
+}
+
+test "pr1 shows long pending calls and keeps Writing while waiting in both views" {
+    const alloc = std.testing.allocator;
+    const render = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, focused: ?u32, collapsed: bool) ![]u8 {
+            var p = try buildStyledFocusedInterruptible(a, e, d, 120, focused, collapsed, false, .{}, .{}, null);
+            defer p.deinit(a);
+            var painted: std.ArrayList(u8) = .empty;
+            defer painted.deinit(a);
+            for (p.entry_actions.items, 0..) |action, i| switch (action) {
+                .override => |o| {
+                    try painted.appendSlice(a, o.bytes);
+                    try painted.append(a, '\n');
+                },
+                .keep => if (e[i] == .raw_bytes and e[i].raw_bytes.class == .tool_status) {
+                    try painted.appendSlice(a, e[i].raw_bytes.bytes);
+                },
+                .hide => {},
+            };
+            if (painted.items.len == 0) return a.dupe(u8, "");
+            return visibleLinesForTest(a, painted.items, 120);
+        }
+    }.run;
+    const g = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+
+    // write_file -> Writing out.txt in both views.
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● Writing out.txt\n")};
+        const d = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("write_file"), .activity_kind = .write, .arguments_json = @constCast("{\"path\":\"out.txt\",\"content\":\"hi\"}"), .streaming = true }};
+        for ([_]bool{ false, true }) |collapsed| {
+            const raw = try render(alloc, &e, &d, null, collapsed);
+            defer alloc.free(raw);
+            try std.testing.expectEqualStrings("● Writing out.txt", std.mem.trim(u8, raw, "\n"));
+        }
+    }
+
+    // edit_file -> Writing edit for a.zig (NOT Writing an edit for) in both views.
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_edit_target_label ++ " a.zig\n")};
+        const d = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast("{\"path\":\"a.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}"), .streaming = true }};
+        for ([_]bool{ false, true }) |collapsed| {
+            const raw = try render(alloc, &e, &d, null, collapsed);
+            defer alloc.free(raw);
+            const text = std.mem.trim(u8, raw, "\n");
+            errdefer std.debug.print("edit collapsed={any}: {s}\n", .{ collapsed, text });
+            try std.testing.expect(std.mem.find(u8, text, "Writing edit for a.zig") != null);
+            try std.testing.expect(std.mem.find(u8, text, "Writing an edit for") == null);
+        }
+    }
+
+    // subagent message (new, named scout) -> Writing task for scout (full child & collapsed single).
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_subagent_target_label ++ " scout\n")};
+        const d = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"scout\",\"message\":\"check\"}"), .streaming = true }};
+        const full = try render(alloc, &e, &d, null, false);
+        defer alloc.free(full);
+        errdefer std.debug.print("scout full:\n{s}\n", .{full});
+        try std.testing.expect(std.mem.find(u8, childLinesForTest(full), "Writing task for scout") != null);
+        for ([_][]const u8{ "Preparing", "preparing", "tool call", "Waiting" }) |word| {
+            try std.testing.expect(std.mem.find(u8, full, word) == null);
+        }
+        const collapsed = try render(alloc, &e, &d, null, true);
+        defer alloc.free(collapsed);
+        errdefer std.debug.print("scout collapsed: {s}\n", .{collapsed});
+        try std.testing.expectEqualStrings("● Writing task for scout", std.mem.trim(u8, collapsed, "\n"));
+    }
+
+    // subagent message (existing, named fix-dataless) -> Writing message to fix-dataless.
+    {
+        const g2 = types.ToolPresentationGroupId{ .turn_id = 2, .anchor_step_id = 1 };
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● sent to fix-dataless · Earlier\n"),
+            .{ .user_turn = .{ .id = 2, .turn = .{ .text = @constCast("Follow up") } } },
+            rowsEntryForTest(3, "● " ++ tooling_presentation.pending_subagent_target_label ++ " fix-dataless\n"),
+        };
+        var earlier = subagentDetailForTest(1, "{\"action\":\"message\",\"agent\":\"fix-dataless\",\"message\":\"Earlier\"}", .completed);
+        earlier.presentation_group_id = g;
+        earlier.subagent_started = true;
+        const d = [_]ToolDetailRecord{
+            earlier,
+            .{ .entry_id = 3, .presentation_group_id = g2, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"fix-dataless\",\"message\":\"Review\"}"), .streaming = true },
+        };
+        for ([_]bool{ false, true }) |collapsed| {
+            var p = try buildStyledFocusedInterruptible(alloc, &e, &d, 120, null, collapsed, false, .{}, .{}, null);
+            defer p.deinit(alloc);
+            const raw = switch (p.entry_actions.items[2]) {
+                .override => |o| blk: {
+                    const with_nl = try std.mem.concat(alloc, u8, &.{ o.bytes, "\n" });
+                    defer alloc.free(with_nl);
+                    break :blk try visibleLinesForTest(alloc, with_nl, 120);
+                },
+                .keep => try alloc.dupe(u8, e[2].raw_bytes.bytes),
+                .hide => try alloc.dupe(u8, ""),
+            };
+            defer alloc.free(raw);
+            const text = std.mem.trim(u8, raw, "\n");
+            errdefer std.debug.print("existing collapsed={any}: {s} | raw_len={d}\n", .{ collapsed, text, raw.len });
+            try std.testing.expect(std.mem.find(u8, text, "Writing message to fix-dataless") != null);
+            try std.testing.expect(std.mem.find(u8, text, "Writing task for fix-dataless") == null);
+            for ([_][]const u8{ "Preparing", "preparing", "tool call", "Waiting" }) |word| {
+                try std.testing.expect(std.mem.find(u8, text, word) == null);
+            }
+        }
+    }
+
+    // subagent message (unnamed, first in group) -> Setting up a subagent.
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_subagent_bare_label ++ "\n")};
+        const d = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\"}"), .streaming = true }};
+        for ([_]bool{ false, true }) |collapsed| {
+            const raw = try render(alloc, &e, &d, null, collapsed);
+            defer alloc.free(raw);
+            const text = std.mem.trim(u8, raw, "\n");
+            errdefer std.debug.print("unnamed collapsed={any}: {s}\n", .{ collapsed, text });
+            try std.testing.expectEqualStrings("● Setting up a subagent", firstLineForTest(text));
+            for ([_][]const u8{ "Preparing", "tool call", "Waiting" }) |word| {
+                try std.testing.expect(std.mem.find(u8, text, word) == null);
+            }
+        }
+    }
+
+    // shell complete / incomplete / interact / stop while pending.
+    {
+        const e_run = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_command_label ++ "\n")};
+        const d_run = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"echo hi\"}"), .streaming = true }};
+        const d_inc = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("shell"), .activity_kind = .command, .streaming = true }};
+        const d_int = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"interact\",\"session_id\":\"s1\"}"), .streaming = true }};
+        const d_stop = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"stop\",\"session_id\":\"s1\"}"), .streaming = true }};
+        for ([_]bool{ false, true }) |collapsed| {
+            const run_raw = try render(alloc, &e_run, &d_run, null, collapsed);
+            defer alloc.free(run_raw);
+            try std.testing.expectEqualStrings("● Writing a command: echo", std.mem.trim(u8, run_raw, "\n"));
+            const inc_raw = try render(alloc, &e_run, &d_inc, null, collapsed);
+            defer alloc.free(inc_raw);
+            try std.testing.expectEqualStrings("", std.mem.trim(u8, inc_raw, "\n"));
+            const int_raw = try render(alloc, &e_run, &d_int, null, collapsed);
+            defer alloc.free(int_raw);
+            errdefer std.debug.print("interact collapsed={any}: {s}\n", .{ collapsed, int_raw });
+            try std.testing.expectEqualStrings("", std.mem.trim(u8, int_raw, "\n"));
+            const stop_raw = try render(alloc, &e_run, &d_stop, null, collapsed);
+            defer alloc.free(stop_raw);
+            errdefer std.debug.print("stop collapsed={any}: {s}\n", .{ collapsed, stop_raw });
+            try std.testing.expectEqualStrings("", std.mem.trim(u8, stop_raw, "\n"));
+        }
+    }
+
+    // Mixed batch: 2 completed reads + 1 running sh gate.sh + 4 long pending + 3 short pending.
+    {
+        var r1 = storyReadDetailForTest(1, "r1.zig");
+        r1.presentation_group_id = g;
+        var r2 = storyReadDetailForTest(2, "r2.zig");
+        r2.presentation_group_id = g;
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Read r1.zig\n"),
+            rowsEntryForTest(2, "● Read r2.zig\n"),
+            rowsEntryForTest(3, "● Running sh gate.sh\n"),
+            rowsEntryForTest(4, "● " ++ tooling_presentation.pending_subagent_target_label ++ " agent-2\n"),
+            rowsEntryForTest(5, "● Writing out.txt\n"),
+            rowsEntryForTest(6, "● " ++ tooling_presentation.pending_edit_target_label ++ " a.zig\n"),
+            rowsEntryForTest(7, "● " ++ tooling_presentation.pending_command_label ++ "\n"),
+            rowsEntryForTest(8, "● Preparing to read d.zig\n"),
+            rowsEntryForTest(9, "● Preparing to search x\n"),
+            rowsEntryForTest(10, "● Preparing to monitor echo tick\n"),
+        };
+        const d = [_]ToolDetailRecord{
+            r1,
+            r2,
+            .{ .entry_id = 3, .presentation_group_id = g, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"sh gate.sh\"}"), .command_display = @constCast("sh gate.sh") },
+            .{ .entry_id = 4, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"agent-2\",\"message\":\"go\"}"), .streaming = true },
+            .{ .entry_id = 5, .presentation_group_id = g, .tool_name = @constCast("write_file"), .activity_kind = .write, .arguments_json = @constCast("{\"path\":\"out.txt\",\"content\":\"hi\"}"), .streaming = true },
+            .{ .entry_id = 6, .presentation_group_id = g, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast("{\"path\":\"a.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}"), .streaming = true },
+            .{ .entry_id = 7, .presentation_group_id = g, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"echo hi\"}"), .streaming = true },
+            .{ .entry_id = 8, .presentation_group_id = g, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"d.zig\"}"), .streaming = true },
+            .{ .entry_id = 9, .presentation_group_id = g, .tool_name = @constCast("grep_files"), .activity_kind = .read, .arguments_json = @constCast("{\"pattern\":\"x\"}"), .streaming = true },
+            .{ .entry_id = 10, .presentation_group_id = g, .tool_name = @constCast("monitor"), .activity_kind = .command, .arguments_json = @constCast("{\"action\":\"start\",\"command\":\"echo tick\",\"every\":\"1m\",\"prompt\":\"watch\"}"), .streaming = true },
+        };
+        const full = try render(alloc, &e, &d, null, false);
+        defer alloc.free(full);
+        errdefer std.debug.print("mixed full:\n{s}\n", .{full});
+        for ([_][]const u8{
+            "r1.zig",
+            "r2.zig",
+            "Running sh gate.sh",
+            "Writing task for agent-2",
+            "Writing out.txt",
+            "Writing edit for a.zig",
+            "Writing a command: echo",
+        }) |want| try std.testing.expect(std.mem.find(u8, full, want) != null);
+        for ([_][]const u8{ "d.zig", "grep_files", "monitor", "· preparing", "Preparing", "preparing", "Writing an edit" }) |bad| {
+            try std.testing.expect(std.mem.find(u8, full, bad) == null);
+        }
+        const collapsed = try render(alloc, &e, &d, null, true);
+        defer alloc.free(collapsed);
+        errdefer std.debug.print("mixed collapsed: {s}\n", .{collapsed});
+        try std.testing.expectEqualStrings("● Running sh gate.sh", std.mem.trim(u8, collapsed, "\n"));
+    }
+
+    // 4 pending subagent message calls (new).
+    {
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● " ++ tooling_presentation.pending_subagent_target_label ++ " agent-1\n"),
+            rowsEntryForTest(2, "● " ++ tooling_presentation.pending_subagent_target_label ++ " agent-2\n"),
+            rowsEntryForTest(3, "● " ++ tooling_presentation.pending_subagent_target_label ++ " agent-3\n"),
+            rowsEntryForTest(4, "● " ++ tooling_presentation.pending_subagent_target_label ++ " agent-4\n"),
+        };
+        const d = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"agent-1\",\"message\":\"go\"}"), .streaming = true },
+            .{ .entry_id = 2, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"agent-2\",\"message\":\"go\"}"), .streaming = true },
+            .{ .entry_id = 3, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"agent-3\",\"message\":\"go\"}"), .streaming = true },
+            .{ .entry_id = 4, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"agent-4\",\"message\":\"go\"}"), .streaming = true },
+        };
+        const full = try render(alloc, &e, &d, null, false);
+        defer alloc.free(full);
+        errdefer std.debug.print("4 subagents full:\n{s}\n", .{full});
+        try std.testing.expectEqualStrings("● Setting up subagents", firstLineForTest(full));
+        for ([_][]const u8{ "Preparing", "preparing", "tool call", "Waiting" }) |bad| {
+            try std.testing.expect(std.mem.find(u8, full, bad) == null);
+        }
+        const collapsed = try render(alloc, &e, &d, null, true);
+        defer alloc.free(collapsed);
+        errdefer std.debug.print("4 subagents collapsed: {s}\n", .{collapsed});
+        try std.testing.expectEqualStrings("● Writing task for agent-4", std.mem.trim(u8, collapsed, "\n"));
+    }
+
+    // Approval open: focused pending call + hidden pending short call -> "".
+    {
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● " ++ tooling_presentation.pending_command_label ++ "\n"),
+            rowsEntryForTest(2, "● Preparing to read notes.txt\n"),
+        };
+        const d = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"rm -rf tmp\"}"), .streaming = true },
+            .{ .entry_id = 2, .presentation_group_id = g, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"notes.txt\"}"), .streaming = true },
+        };
+        for ([_]bool{ false, true }) |collapsed| {
+            const raw = try render(alloc, &e, &d, 1, collapsed);
+            defer alloc.free(raw);
+            errdefer std.debug.print("focused+short collapsed={any}: {s}\n", .{ collapsed, raw });
+            try std.testing.expectEqualStrings("", std.mem.trim(u8, raw, "\n"));
+        }
+    }
+
+    // Approval open: focused call + pending write_file other.txt -> ● Writing / Writing other.txt.
+    {
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● " ++ tooling_presentation.pending_command_label ++ "\n"),
+            rowsEntryForTest(2, "● Writing other.txt\n"),
+        };
+        const d = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("shell"), .activity_kind = .command, .arguments_json = @constCast("{\"command\":\"rm -rf tmp\"}"), .streaming = true },
+            .{ .entry_id = 2, .presentation_group_id = g, .tool_name = @constCast("write_file"), .activity_kind = .write, .arguments_json = @constCast("{\"path\":\"other.txt\",\"content\":\"hi\"}"), .streaming = true },
+        };
+        const full = try render(alloc, &e, &d, 1, false);
+        defer alloc.free(full);
+        errdefer std.debug.print("focused+write full:\n{s}\n", .{full});
+        try std.testing.expect(std.mem.find(u8, full, "● Writing") != null);
+        try std.testing.expect(std.mem.find(u8, full, "Writing other.txt") != null);
+        for ([_][]const u8{ "Waiting", "Preparing" }) |bad| try std.testing.expect(std.mem.find(u8, full, bad) == null);
+        const collapsed = try render(alloc, &e, &d, 1, true);
+        defer alloc.free(collapsed);
+        errdefer std.debug.print("focused+write collapsed: {s}\n", .{collapsed});
+        try std.testing.expect(std.mem.find(u8, collapsed, "● Writing") != null);
+        for ([_][]const u8{ "Waiting", "Preparing" }) |bad| try std.testing.expect(std.mem.find(u8, collapsed, bad) == null);
+    }
+}
+
+test "pr1 cancelled hidden reads show 3 reads · 3 cancelled in both views" {
+    const alloc = std.testing.allocator;
+    const render = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, collapsed: bool, reply_follows: bool) ![]u8 {
+            var p = try buildStyledFocusedInterruptible(a, e, d, 120, null, collapsed, reply_follows, .{}, .{}, null);
+            defer p.deinit(a);
+            var painted: std.ArrayList(u8) = .empty;
+            defer painted.deinit(a);
+            for (p.entry_actions.items, 0..) |action, i| switch (action) {
+                .override => |o| {
+                    try painted.appendSlice(a, o.bytes);
+                    try painted.append(a, '\n');
+                },
+                .keep => if (e[i] == .raw_bytes and e[i].raw_bytes.class == .tool_status) {
+                    try painted.appendSlice(a, e[i].raw_bytes.bytes);
+                },
+                .hide => {},
+            };
+            if (painted.items.len == 0) return a.dupe(u8, "");
+            return visibleLinesForTest(a, painted.items, 120);
+        }
+    }.run;
+    const g = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+
+    // 1. While entry text is "▪ Cancelling…" (outcome == null, streaming == true), shows Cancelling… in both views.
+    {
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "▪ Cancelling\u{2026}\n"),
+            rowsEntryForTest(2, "▪ Cancelling\u{2026}\n"),
+            rowsEntryForTest(3, "▪ Cancelling\u{2026}\n"),
+        };
+        const d = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"r1.zig\"}"), .streaming = true },
+            .{ .entry_id = 2, .presentation_group_id = g, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"r2.zig\"}"), .streaming = true },
+            .{ .entry_id = 3, .presentation_group_id = g, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"r3.zig\"}"), .streaming = true },
+        };
+        for ([_]bool{ false, true }) |collapsed| {
+            const raw = try render(alloc, &e, &d, collapsed, false);
+            defer alloc.free(raw);
+            errdefer std.debug.print("cancelling collapsed={any}:\n{s}\n", .{ collapsed, raw });
+            try std.testing.expect(std.mem.find(u8, raw, "Cancelling\u{2026}") != null);
+            try std.testing.expect(std.mem.find(u8, raw, "Preparing to read") == null);
+            try std.testing.expect(std.mem.find(u8, raw, "Preparing") == null);
+        }
+    }
+
+    // 2. Once all 3 reads are .cancelled, shows "● 3 reads · 3 cancelled" in both views (no "tool call").
+    {
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "▪ Cancelled\n"),
+            rowsEntryForTest(2, "▪ Cancelled\n"),
+            rowsEntryForTest(3, "▪ Cancelled\n"),
+        };
+        const d = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"r1.zig\"}"), .outcome = .cancelled },
+            .{ .entry_id = 2, .presentation_group_id = g, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"r2.zig\"}"), .outcome = .cancelled },
+            .{ .entry_id = 3, .presentation_group_id = g, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"r3.zig\"}"), .outcome = .cancelled },
+        };
+        for ([_]bool{ false, true }) |collapsed| {
+            const raw = try render(alloc, &e, &d, collapsed, false);
+            defer alloc.free(raw);
+            errdefer std.debug.print("cancelled reads collapsed={any}:\n{s}\n", .{ collapsed, raw });
+            try std.testing.expectEqualStrings("● 3 reads · 3 cancelled", firstLineForTest(raw));
+            try std.testing.expect(std.mem.find(u8, raw, "tool call") == null);
+        }
+    }
+
+    // 3. Failed-only single subagent call has NO "Tool call" / "tool call" in its header.
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● failed: not found\n")};
+        var sub = subagentDetailForTest(1, "{\"action\":\"message\",\"agent\":\"tester\",\"message\":\"go\"}", .failed);
+        sub.presentation_group_id = g;
+        sub.compact_row_shown = true;
+        for ([_]bool{ false, true }) |collapsed| {
+            for ([_]bool{ false, true }) |reply_follows| {
+                const raw = try render(alloc, &e, &.{sub}, collapsed, reply_follows);
+                defer alloc.free(raw);
+                const header = firstLineForTest(raw);
+                errdefer std.debug.print("failed subagent collapsed={any} closed={any}: {s}\n", .{ collapsed, reply_follows, header });
+                try std.testing.expect(std.mem.find(u8, header, "Tool call") == null);
+                try std.testing.expect(std.mem.find(u8, header, "tool call") == null);
+            }
+        }
+    }
+
+    // 4. Single cancelled call with "Cancelled tool call" summary does NOT contain "tool call".
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● Cancelled tool call\n")};
+        const d = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .presentation_group_id = g,
+            .tool_name = @constCast("shell"),
+            .activity_kind = .command,
+            .outcome = .cancelled,
+            .cancelled_summary = @constCast("Cancelled tool call"),
+        }};
+        for ([_]bool{ false, true }) |collapsed| {
+            const raw = try render(alloc, &e, &d, collapsed, false);
+            defer alloc.free(raw);
+            errdefer std.debug.print("cancelled summary collapsed={any}:\n{s}\n", .{ collapsed, raw });
+            try std.testing.expect(std.mem.find(u8, raw, "tool call") == null);
+            try std.testing.expect(std.mem.find(u8, raw, "Tool call") == null);
+        }
+    }
+}
+
+test "pr1 fuzz pending rows monotonicity and no forbidden words" {
+    const alloc = std.testing.allocator;
+    const forbidden = [_][]const u8{
+        "Preparing",
+        "preparing",
+        "Queued",
+        "queued",
+        "Waiting to",
+        "tool call",
+        "Tool call",
+        "toolbox",
+        "Toolbox",
+        "Writing an edit",
+    };
+    const Template = struct {
+        tool: []const u8,
+        kind: types.ToolActivityKind,
+        unnamed_sub: bool = false,
+        toolbox_entry: ?types.ToolboxEntryKind = null,
+        bare_status: []const u8,
+        pending_status: []const u8,
+        args: []const u8,
+        running_status: []const u8,
+        done_status: []const u8,
+        failed_status: []const u8,
+        cancelled_status: []const u8,
+        cmd_display: ?[]const u8 = null,
+        resolved_path: ?[]const u8 = null,
+    };
+    const templates = [_]Template{
+        .{
+            .tool = "subagent",
+            .kind = .subagent,
+            .bare_status = "● subagent\n",
+            .pending_status = "● " ++ tooling_presentation.pending_subagent_target_label ++ " alpha\n",
+            .args = "{\"action\":\"message\",\"agent\":\"alpha\",\"message\":\"go\"}",
+            .running_status = "● Messaging alpha\n",
+            .done_status = "● sent to alpha · go\n",
+            .failed_status = "● failed: not found\n",
+            .cancelled_status = "▪ Cancelled\n",
+        },
+        .{
+            .tool = "subagent",
+            .kind = .subagent,
+            .bare_status = "● subagent\n",
+            .pending_status = "● " ++ tooling_presentation.pending_subagent_target_label ++ " beta\n",
+            .args = "{\"action\":\"message\",\"agent\":\"beta\",\"message\":\"go\"}",
+            .running_status = "● Messaging beta\n",
+            .done_status = "● sent to beta · go\n",
+            .failed_status = "● failed: not found\n",
+            .cancelled_status = "▪ Cancelled\n",
+        },
+        .{
+            .tool = "subagent",
+            .kind = .subagent,
+            .unnamed_sub = true,
+            .bare_status = "● subagent\n",
+            .pending_status = "● " ++ tooling_presentation.pending_subagent_target_label ++ " alpha\n",
+            .args = "{\"action\":\"message\",\"agent\":\"alpha\",\"message\":\"late\"}",
+            .running_status = "● Messaging alpha\n",
+            .done_status = "● sent to alpha · late\n",
+            .failed_status = "● failed: not found\n",
+            .cancelled_status = "▪ Cancelled\n",
+        },
+        .{
+            .tool = "subagent",
+            .kind = .subagent,
+            .bare_status = "● subagent\n",
+            .pending_status = "● " ++ tooling_presentation.pending_subagent_target_label ++ " alpha\n",
+            .args = "{\"action\":\"wait\",\"agent\":\"alpha\"}",
+            .running_status = "● Waiting for alpha\n",
+            .done_status = "● waited for alpha\n",
+            .failed_status = "● couldn't wait for alpha\n",
+            .cancelled_status = "▪ Cancelled\n",
+        },
+        .{
+            .tool = "shell",
+            .kind = .command,
+            .bare_status = "● shell\n",
+            .pending_status = "● " ++ tooling_presentation.pending_command_label ++ "\n",
+            .args = "{\"action\":\"run\",\"command\":\"echo hi\"}",
+            .running_status = "● Running echo hi\n",
+            .done_status = "● Ran echo hi\n",
+            .failed_status = "● Failed echo hi\n",
+            .cancelled_status = "▪ Cancelled\n",
+            .cmd_display = "echo hi",
+        },
+        .{
+            .tool = "shell",
+            .kind = .command,
+            .bare_status = "● shell\n",
+            .pending_status = "● " ++ tooling_presentation.pending_command_label ++ "\n",
+            .args = "{\"action\":\"run\",\"command\":\"ls\"}",
+            .running_status = "● Running ls\n",
+            .done_status = "● Ran ls\n",
+            .failed_status = "● Failed ls\n",
+            .cancelled_status = "▪ Cancelled\n",
+            .cmd_display = "ls",
+        },
+        .{
+            .tool = "shell",
+            .kind = .command,
+            .bare_status = "● shell\n",
+            .pending_status = "● " ++ tooling_presentation.pending_command_label ++ "\n",
+            .args = "{\"action\":\"interact\",\"session_id\":\"s1\",\"chars\":\"y\\n\"}",
+            .running_status = "● Sending input\n",
+            .done_status = "● Sent input\n",
+            .failed_status = "● Failed shell\n",
+            .cancelled_status = "▪ Cancelled\n",
+        },
+        .{
+            .tool = "write_file",
+            .kind = .write,
+            .bare_status = "● write_file\n",
+            .pending_status = "● Writing out.txt\n",
+            .args = "{\"path\":\"out.txt\",\"content\":\"hi\"}",
+            .running_status = "● Writing out.txt\n",
+            .done_status = "● Wrote out.txt +1\n",
+            .failed_status = "● Failed out.txt\n",
+            .cancelled_status = "▪ Cancelled\n",
+        },
+        .{
+            .tool = "edit_file",
+            .kind = .edit,
+            .bare_status = "● edit_file\n",
+            .pending_status = "● " ++ tooling_presentation.pending_edit_target_label ++ " e.zig\n",
+            .args = "{\"path\":\"e.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}",
+            .running_status = "● Editing e.zig\n",
+            .done_status = "● Edited e.zig +1/-1\n",
+            .failed_status = "● Failed e.zig\n",
+            .cancelled_status = "▪ Cancelled\n",
+        },
+        .{
+            .tool = "read_file",
+            .kind = .read,
+            .bare_status = "● read_file\n",
+            .pending_status = "● Preparing to read a.zig\n",
+            .args = "{\"path\":\"a.zig\"}",
+            .running_status = "● Reading a.zig\n",
+            .done_status = "● Read a.zig\n",
+            .failed_status = "● Failed a.zig\n",
+            .cancelled_status = "▪ Cancelled\n",
+            .resolved_path = "a.zig",
+        },
+        .{
+            .tool = "grep_files",
+            .kind = .read,
+            .bare_status = "● grep_files\n",
+            .pending_status = "● Preparing to search needle\n",
+            .args = "{\"pattern\":\"needle\"}",
+            .running_status = "● Searching needle\n",
+            .done_status = "● Searched needle\n",
+            .failed_status = "● Failed needle\n",
+            .cancelled_status = "▪ Cancelled\n",
+        },
+        .{
+            .tool = "toolbox",
+            .kind = .open,
+            .toolbox_entry = .tool,
+            .bare_status = "● toolbox\n",
+            .pending_status = "● Preparing a tool call\n",
+            .args = "{\"open\":\"monitor\"}",
+            .running_status = "● Loading monitor\n",
+            .done_status = "● Loaded monitor tool\n",
+            .failed_status = "● Failed monitor\n",
+            .cancelled_status = "▪ Cancelled\n",
+        },
+    };
+    const outcomes = [_]types.ToolOutcomeKind{ .completed, .failed, .cancelled };
+    const max_calls = 12;
+    const g = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    var prng = std.Random.DefaultPrng.init(0x524f5753_00000001);
+    const rand = prng.random();
+
+    for (0..200) |seq| {
+        const n = rand.intRangeAtMost(usize, 1, max_calls);
+        const nonideal = (seq % 2) == 1;
+        var kind_idx: [max_calls]usize = undefined;
+        var final_outcome: [max_calls]types.ToolOutcomeKind = undefined;
+        // Stages: 0 unstarted, 1 pending(no args), 2 pending(unnamed subagent action),
+        // 3 pending(args), 4 started(stale pending status), 5 running, 6 ended.
+        var stage: [max_calls]u8 = @splat(0);
+        var full_shown: [max_calls]bool = @splat(false);
+        for (0..n) |i| {
+            kind_idx[i] = rand.uintLessThan(usize, templates.len);
+            final_outcome[i] = outcomes[rand.uintLessThan(usize, outcomes.len)];
+        }
+        var prev_full_lines: usize = 0;
+        var prev_collapsed_lines: usize = 0;
+        var started: usize = 0;
+        var step: usize = 0;
+        while (true) : (step += 1) {
+            var stream_done = true;
+            for (0..n) |i| if (stage[i] < 3) {
+                stream_done = false;
+                break;
+            };
+            var eligible: [max_calls]usize = undefined;
+            var eligible_len: usize = 0;
+            for (0..n) |i| {
+                const ok = switch (stage[i]) {
+                    0 => i == 0 or stage[i - 1] >= @as(u8, if (nonideal) 1 else 3),
+                    1, 2 => true,
+                    3 => stream_done,
+                    4, 5 => true,
+                    else => false,
+                };
+                if (ok) {
+                    eligible[eligible_len] = i;
+                    eligible_len += 1;
+                }
+            }
+            if (eligible_len == 0) break;
+            const pick = eligible[rand.uintLessThan(usize, eligible_len)];
+            switch (stage[pick]) {
+                0 => {
+                    stage[pick] = 1;
+                    started += 1;
+                },
+                1 => stage[pick] = if (templates[kind_idx[pick]].unnamed_sub) 2 else 3,
+                2 => stage[pick] = 3,
+                3 => stage[pick] = 4,
+                4 => stage[pick] = 5,
+                5 => stage[pick] = 6,
+                else => unreachable,
+            }
+
+            var entries: [max_calls]TranscriptEntry = undefined;
+            var details: [max_calls]ToolDetailRecord = undefined;
+            for (0..started) |i| {
+                const tmpl = templates[kind_idx[i]];
+                const id: u32 = @intCast(i + 1);
+                var det: ToolDetailRecord = .{
+                    .entry_id = id,
+                    .presentation_group_id = g,
+                    .tool_name = @constCast(tmpl.tool),
+                    .activity_kind = tmpl.kind,
+                };
+                const status = switch (stage[i]) {
+                    1 => blk: {
+                        det.streaming = true;
+                        break :blk tmpl.bare_status;
+                    },
+                    2 => blk: {
+                        det.streaming = true;
+                        det.arguments_json = @constCast("{\"action\":\"message\"}");
+                        break :blk "● " ++ tooling_presentation.pending_subagent_bare_label ++ "\n";
+                    },
+                    3 => blk: {
+                        det.streaming = true;
+                        det.arguments_json = @constCast(tmpl.args);
+                        det.toolbox_entry = tmpl.toolbox_entry;
+                        break :blk tmpl.pending_status;
+                    },
+                    4 => blk: {
+                        det.arguments_json = @constCast(tmpl.args);
+                        det.toolbox_entry = tmpl.toolbox_entry;
+                        break :blk tmpl.pending_status;
+                    },
+                    5 => blk: {
+                        det.arguments_json = @constCast(tmpl.args);
+                        det.toolbox_entry = tmpl.toolbox_entry;
+                        if (tmpl.cmd_display) |cd| det.command_display = @constCast(cd);
+                        break :blk tmpl.running_status;
+                    },
+                    6 => blk: {
+                        det.arguments_json = @constCast(tmpl.args);
+                        det.toolbox_entry = tmpl.toolbox_entry;
+                        det.outcome = final_outcome[i];
+                        if (tmpl.cmd_display) |cd| {
+                            det.command_display = @constCast(cd);
+                            if (final_outcome[i] == .completed) det.command_process_presentation = .{ .exit_code = 0 };
+                            if (final_outcome[i] == .failed) det.command_process_presentation = .{ .exit_code = 1 };
+                        }
+                        if (final_outcome[i] == .completed) {
+                            if (tmpl.resolved_path) |rp| det.resolved_path = @constCast(rp);
+                        }
+                        break :blk switch (final_outcome[i]) {
+                            .completed => tmpl.done_status,
+                            .failed => tmpl.failed_status,
+                            .cancelled => tmpl.cancelled_status,
+                            else => unreachable,
+                        };
+                    },
+                    else => unreachable,
+                };
+                entries[i] = rowsEntryForTest(id, status);
+                details[i] = det;
+            }
+
+            for ([_]bool{ false, true }) |collapsed| {
+                for (0..started) |i| details[i].compact_row_shown = if (collapsed) false else full_shown[i];
+                var proj = try buildStyledFocusedInterruptible(alloc, entries[0..started], details[0..started], 120, null, collapsed, false, .{}, .{}, null);
+                defer proj.deinit(alloc);
+                var painted: std.ArrayList(u8) = .empty;
+                defer painted.deinit(alloc);
+                for (proj.entry_actions.items, 0..) |action, i| switch (action) {
+                    .override => |o| {
+                        if (!collapsed) {
+                            for (o.line_provenance) |prov| {
+                                if (prov != .entry or prov.entry.projection_part != .group_child) continue;
+                                if (prov.entry.entry_id >= 1 and prov.entry.entry_id <= started) {
+                                    full_shown[prov.entry.entry_id - 1] = true;
+                                }
+                            }
+                        }
+                        try painted.appendSlice(alloc, o.bytes);
+                        try painted.append(alloc, '\n');
+                    },
+                    .keep => if (entries[i] == .raw_bytes and entries[i].raw_bytes.class == .tool_status) {
+                        try painted.appendSlice(alloc, entries[i].raw_bytes.bytes);
+                    },
+                    .hide => {},
+                };
+                const raw = if (painted.items.len == 0) try alloc.dupe(u8, "") else try visibleLinesForTest(alloc, painted.items, 120);
+                defer alloc.free(raw);
+                const trimmed = std.mem.trim(u8, raw, "\n");
+                const line_count: usize = if (trimmed.len == 0) 0 else std.mem.countScalar(u8, trimmed, '\n') + 1;
+                const prev = if (collapsed) &prev_collapsed_lines else &prev_full_lines;
+                errdefer std.debug.print("fuzz seq={d} step={d} nonideal={any} collapsed={any} prev={d} now={d}:\n{s}\n", .{ seq, step, nonideal, collapsed, prev.*, line_count, trimmed });
+                for (forbidden) |word| try std.testing.expect(std.mem.find(u8, trimmed, word) == null);
+                try std.testing.expect(line_count >= prev.*);
+                prev.* = line_count;
+            }
+        }
+    }
+}
+
+test "pr1 subagent_action enum without arguments_json" {
+    const alloc = std.testing.allocator;
+    const g = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const render = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, collapsed: bool) ![]u8 {
+            var p = try buildStyledFocusedInterruptible(a, e, d, 120, null, collapsed, false, .{}, .{}, null);
+            defer p.deinit(a);
+            var painted: std.ArrayList(u8) = .empty;
+            defer painted.deinit(a);
+            for (p.entry_actions.items, 0..) |action, i| switch (action) {
+                .override => |o| {
+                    try painted.appendSlice(a, o.bytes);
+                    try painted.append(a, '\n');
+                },
+                .keep => if (e[i] == .raw_bytes and e[i].raw_bytes.class == .tool_status) {
+                    try painted.appendSlice(a, e[i].raw_bytes.bytes);
+                },
+                .hide => {},
+            };
+            if (painted.items.len == 0) return a.dupe(u8, "");
+            return visibleLinesForTest(a, painted.items, 120);
+        }
+    }.run;
+
+    // .message unnamed -> Setting up a subagent
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_subagent_bare_label ++ "\n")};
+        const d = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .subagent_action = .message, .streaming = true }};
+        for ([_]bool{ false, true }) |collapsed| {
+            const raw = try render(alloc, &e, &d, collapsed);
+            defer alloc.free(raw);
+            try std.testing.expectEqualStrings("● Setting up a subagent", firstLineForTest(raw));
+        }
+    }
+    // .message with live_target = "scout" -> Writing task for scout
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_subagent_target_label ++ " scout\n")};
+        const d = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .subagent_action = .message, .live_target = @constCast("scout"), .streaming = true }};
+        const full = try render(alloc, &e, &d, false);
+        defer alloc.free(full);
+        try std.testing.expect(std.mem.find(u8, childLinesForTest(full), "Writing task for scout") != null);
+        const collapsed = try render(alloc, &e, &d, true);
+        defer alloc.free(collapsed);
+        try std.testing.expectEqualStrings("● Writing task for scout", std.mem.trim(u8, collapsed, "\n"));
+    }
+    // .wait -> hidden while pending, Stopped waiting for scout on cancel
+    {
+        const e_pend = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_subagent_target_label ++ " scout\n")};
+        const d_pend = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .subagent_action = .wait, .live_target = @constCast("scout"), .streaming = true }};
+        for ([_]bool{ false, true }) |collapsed| {
+            const raw = try render(alloc, &e_pend, &d_pend, collapsed);
+            defer alloc.free(raw);
+            try std.testing.expectEqualStrings("", std.mem.trim(u8, raw, "\n"));
+        }
+        const e_cancel = [_]TranscriptEntry{rowsEntryForTest(1, "▪ Cancelled scout\n")};
+        const d_cancel = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .subagent_action = .wait, .live_target = @constCast("scout"), .outcome = .cancelled }};
+        for ([_]bool{ false, true }) |collapsed| {
+            const raw = try render(alloc, &e_cancel, &d_cancel, collapsed);
+            defer alloc.free(raw);
+            try std.testing.expectEqualStrings("● Stopped waiting for scout", firstLineForTest(raw));
+        }
+    }
+    // .other -> hidden while pending
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_subagent_target_label ++ " scout\n")};
+        const d = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .subagent_action = .other, .live_target = @constCast("scout"), .streaming = true }};
+        for ([_]bool{ false, true }) |collapsed| {
+            const raw = try render(alloc, &e, &d, collapsed);
+            defer alloc.free(raw);
+            try std.testing.expectEqualStrings("", std.mem.trim(u8, raw, "\n"));
+        }
+    }
+}
+
+test "pr1 no preparing or bare edit flicker between lifecycle events" {
+    const alloc = std.testing.allocator;
+    // Running read_file still showing stale "Preparing to read" stays hidden until "Reading".
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● Preparing to read a.zig\n")};
+        const d = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"a.zig\"}") }};
+        const raw = try groupTextForTest(alloc, &e, &d);
+        defer alloc.free(raw);
+        try std.testing.expectEqualStrings("", std.mem.trim(u8, raw, "\n"));
+    }
+    // Pending edit_file with live_target and bare "Writing an edit" progress renders "Writing edit for a.zig".
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_edit_bare_label ++ "\n")};
+        const d = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .live_target = @constCast("src/a.zig"), .streaming = true }};
+        const raw = try groupTextForTest(alloc, &e, &d);
+        defer alloc.free(raw);
+        try std.testing.expectEqualStrings("● Writing edit for a.zig", std.mem.trim(u8, raw, "\n"));
+    }
+}
+
+test "pending tool row edge regressions: failed header, awaitsStatus, sub_seen, cancel, skill, whitespace" {
+    const alloc = std.testing.allocator;
+    const g = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const render = struct {
+        fn run(a: std.mem.Allocator, e: []const TranscriptEntry, d: []const ToolDetailRecord, focused: ?u32, collapsed: bool, style: SummaryStyle) ![]u8 {
+            var p = try buildStyledFocusedInterruptible(a, e, d, 120, focused, collapsed, false, style, .{}, null);
+            defer p.deinit(a);
+            var painted: std.ArrayList(u8) = .empty;
+            defer painted.deinit(a);
+            for (p.entry_actions.items, 0..) |action, i| switch (action) {
+                .override => |o| {
+                    try painted.appendSlice(a, o.bytes);
+                    try painted.append(a, '\n');
+                },
+                .keep => if (e[i] == .raw_bytes and e[i].raw_bytes.class == .tool_status) {
+                    try painted.appendSlice(a, e[i].raw_bytes.bytes);
+                },
+                .hide => {},
+            };
+            return painted.toOwnedSlice(a);
+        }
+    }.run;
+
+    // 1. Two refusals to one subagent -> deduplicated styled ✗ · 1 failed, no "Tool call".
+    {
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● reviewer failed: invalid report\n"),
+            rowsEntryForTest(2, "● reviewer failed: invalid instructions\n"),
+        };
+        const d = [_]ToolDetailRecord{
+            subagentDetailForTest(1, "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"a\"}", .failed),
+            subagentDetailForTest(2, "{\"action\":\"message\",\"agent\":\"reviewer\",\"message\":\"b\"}", .failed),
+        };
+        const style: SummaryStyle = .{ .failure_style = "\x1b[31m", .reset_style = "\x1b[0m" };
+        const raw = try render(alloc, &e, &d, null, false, style);
+        defer alloc.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "\x1b[31m✗\x1b[0m · 1 failed") != null);
+        try std.testing.expect(std.mem.find(u8, raw, "Tool call") == null);
+        try std.testing.expect(std.mem.find(u8, raw, "2 failed") == null);
+    }
+
+    // 3. awaitsStatus keeps subagent message visible in collapsed view.
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_subagent_target_label ++ " scout\n")};
+        var d = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .presentation_group_id = g,
+            .tool_name = @constCast("subagent"),
+            .activity_kind = .subagent,
+            .arguments_json = @constCast("{\"action\":\"message\",\"agent\":\"scout\",\"message\":\"go\"}"),
+            .streaming = true,
+        }};
+        const before = try render(alloc, &e, &d, null, true, .{});
+        defer alloc.free(before);
+        try std.testing.expectEqualStrings("● Writing task for scout", std.mem.trim(u8, before, "\n"));
+        d[0].streaming = false;
+        const mid = try render(alloc, &e, &d, null, true, .{});
+        defer alloc.free(mid);
+        try std.testing.expectEqualStrings("● Starting scout", std.mem.trim(u8, mid, "\n"));
+        try std.testing.expect(std.mem.find(u8, mid, "Preparing") == null);
+    }
+
+    // 4. sub_seen blocks unnamed pending subagent message after earlier named wait (no 3 -> 2 shrink).
+    {
+        var e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Waiting for scout\n"),
+            rowsEntryForTest(2, "● " ++ tooling_presentation.pending_subagent_bare_label ++ "\n"),
+        };
+        var d = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .arguments_json = @constCast("{\"action\":\"wait\",\"agent\":\"scout\"}") },
+            .{ .entry_id = 2, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .subagent_action = .message, .streaming = true },
+        };
+        const before = try render(alloc, &e, &d, null, false, .{});
+        defer alloc.free(before);
+        try std.testing.expectEqual(@as(usize, 1), std.mem.countScalar(u8, std.mem.trim(u8, before, "\n"), '\n') + 1);
+        d[1].live_target = @constCast("scout");
+        e[1] = rowsEntryForTest(2, "● " ++ tooling_presentation.pending_subagent_target_label ++ " scout\n");
+        const after = try render(alloc, &e, &d, null, false, .{});
+        defer alloc.free(after);
+        try std.testing.expect(std.mem.countScalar(u8, std.mem.trim(u8, after, "\n"), '\n') + 1 >= 1);
     }
 }

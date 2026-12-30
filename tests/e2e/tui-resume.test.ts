@@ -17107,7 +17107,7 @@ test.skipIf(!tmuxAvailable())(
       // Each command keeps its row, and the cancel shows one notice.
       const resumedRequest = live.slice(live.indexOf("Resuming the interrupted request"));
       expect(compactToolRows(resumedRequest)).toEqual([
-        "● 3 tool calls · 3 commands · 3 cancelled",
+        "● 3 commands · 3 cancelled",
         "├ Cancelled touch, sleep",
         "├ Cancelled sleep 30",
         "└ Cancelled sleep 30",

@@ -111,6 +111,7 @@ PR_CI_ONLY_E2E_TESTS = (
     "network-recovery-rsi.test.ts",
     "tui-network-recovery-rsi.test.ts",
     "tui-gateway-stream-lifecycle.test.ts",
+    "tui-tool-rows-pr1.test.ts",
     "tui-tool-story.test.ts",
     "slack-install.test.ts",
     "auto-mode-reliability.test.ts",

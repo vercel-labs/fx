@@ -22,6 +22,7 @@ import {
   fakeShellRun,
   heldFakeGatewayFinalText,
   killLiveTmuxSessions,
+  RUNNING_ROW,
   shellQuote,
   startDynamicFakeGateway,
   startUpgradeServer,
@@ -278,9 +279,13 @@ describe.skipIf(SKIP)("tui: network recovery", () => {
       );
 
       let approveStreamStarted = false;
+      let toolCallsBeforeApprove = 0;
       let denySent = false;
       let mainSentApprove = false;
       let mainSentDeny = false;
+      const tracePath = join(fixture.root, "trace.log");
+      const countToolCalls = () =>
+        existsSync(tracePath) ? readFileSync(tracePath, "utf8").split("[sse] event type=tool-call").length - 1 : 0;
       const heldApprove = createHeldSseStream();
       const gateway = trackGateway(
         startDynamicFakeGateway(
@@ -315,6 +320,7 @@ describe.skipIf(SKIP)("tui: network recovery", () => {
               });
             }
             if (body.includes("worker-approved.txt") && body.includes("I wait for your approval to run") && !approveStreamStarted) {
+              toolCallsBeforeApprove = countToolCalls();
               approveStreamStarted = true;
               heldApprove.sendRaw(
                 gatewayStreamedCall({
@@ -371,12 +377,24 @@ describe.skipIf(SKIP)("tui: network recovery", () => {
       );
 
       try {
-        const session = await launchSession(fixture, gateway, { width: 100, height: 28 });
+        const session = await launchSession(fixture, gateway, {
+          width: 100,
+          height: 28,
+          env: { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "sse" },
+        });
         await session.waitForComposer(TIMEOUT);
         await session.sendText("RSI_APPROVE_USER_PROMPT: delegate and approve worker.");
 
         expect(await waitForCondition(() => approveStreamStarted, 15_000)).toBe(true);
-        await session.waitForText("Preparing a request for worker", 10_000);
+        // Pending non-message subagent calls stay hidden until execution starts.
+        const heldPane = await session.waitForSteadyPane(
+          (pane) => RUNNING_ROW.test(pane) && countToolCalls() > toolCallsBeforeApprove,
+          10_000,
+          250,
+        );
+        expect(heldPane).not.toContain("Preparing");
+        expect(heldPane).not.toContain("Approving worker");
+        expect(heldPane).not.toContain("Approved worker");
 
         heldApprove.sendRaw(
           sseData({

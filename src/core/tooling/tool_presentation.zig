@@ -255,7 +255,7 @@ pub const pending_read_label = "Preparing to read";
 pub const pending_write_bare_label = "Writing a file";
 const pending_write_target_label = "Writing";
 pub const pending_edit_bare_label = "Writing an edit";
-pub const pending_edit_target_label = "Writing an edit for";
+pub const pending_edit_target_label = "Writing edit for";
 const pending_match_label = "Preparing to match";
 const pending_search_label = "Preparing to search";
 pub const pending_fetch_label = "Preparing to fetch";
@@ -4102,7 +4102,7 @@ test "tool requests use action labels with and without a target, without trailin
         bare: []const u8,
         with_target: []const u8,
     }{
-        .{ .tool = "edit_file", .bare = "Writing an edit", .with_target = "Writing an edit for" },
+        .{ .tool = "edit_file", .bare = "Writing an edit", .with_target = "Writing edit for" },
         .{ .tool = "write_file", .bare = "Writing a file", .with_target = "Writing" },
         .{ .tool = "shell", .bare = "Writing a command", .with_target = "Writing a command" },
         .{ .tool = "run_command", .bare = "Writing a command", .with_target = "Writing a command" },
@@ -4120,7 +4120,7 @@ test "tool requests use action labels with and without a target, without trailin
         .{ .tool = "read_tool_result", .bare = "Preparing to read output", .with_target = "Preparing to read" },
         .{ .tool = "custom_unknown", .kind = null, .bare = "Preparing a tool call", .with_target = "Preparing a tool call" },
         .{ .tool = "custom_mcp", .kind = .mcp, .bare = "Preparing to use", .with_target = "Preparing to use" },
-        .{ .tool = "custom_edit", .kind = .edit, .bare = "Writing an edit", .with_target = "Writing an edit for" },
+        .{ .tool = "custom_edit", .kind = .edit, .bare = "Writing an edit", .with_target = "Writing edit for" },
         .{ .tool = "custom_write", .kind = .write, .bare = "Writing a file", .with_target = "Writing" },
         .{ .tool = "custom_subagent", .kind = .subagent, .bare = "Preparing a subagent request", .with_target = "Preparing a request for" },
     };

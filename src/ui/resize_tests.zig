@@ -13915,7 +13915,7 @@ fn expectDroppedPrefixPreservesToolProjection(collapsed: bool) !void {
     defer alloc.free(grid);
     const full = try std.mem.concat(alloc, u8, &.{ probe.history.items, grid });
     defer alloc.free(full);
-    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, full, "3 tool calls"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, full, "3 calls"));
     for ([_][]const u8{ "CHILD_ONE", "CHILD_TWO", "CHILD_THREE" }) |marker| {
         try std.testing.expectEqual(@as(usize, if (collapsed) 0 else 1), std.mem.count(u8, full, marker));
         try std.testing.expectEqual(!collapsed, std.mem.find(u8, h.shell.transcript_commit_state.stable.flow, marker) != null);
@@ -14166,7 +14166,7 @@ test "compact tool rows survive the handoff from streamed input to execution" {
         .arguments_json = args,
     } });
     _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Searching needle" } });
-    _ = try paintCompactGroup(&h, 3);
+    _ = try paintCompactGroup(&h, 1);
     _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
         .id = id,
         .presentation_group_id = group,
@@ -14206,9 +14206,9 @@ test "a second read shares the first row through preparation, execution and redr
             } });
             if (!std.mem.eql(u8, call_id, "search")) _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = call.progress } });
         }
-        try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
-        const read = try findRowContaining(&h, "├ Preparing to read one.md, 界é.md");
-        for (calls, ids) |call, call_id| {
+        try std.testing.expectEqual(@as(usize, 0), try paintCompactGroup(&h, 0));
+        var read: ?usize = null;
+        for (calls, ids, 0..) |call, call_id, i| {
             const id = types.ToolLifecycleId{ .turn_id = 1, .call_id = call_id };
             _ = try h.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
                 .id = id,
@@ -14218,11 +14218,25 @@ test "a second read shares the first row through preparation, execution and redr
                 .activity_kind = call.kind,
                 .arguments_json = call.args,
             } });
-            try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
-            if (std.mem.eql(u8, call_id, "search")) try expectGridContains(&h, "└ Preparing to search");
+            if (std.mem.eql(u8, call_id, "search")) {
+                try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+                _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Searching needle" } });
+                try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
+                try expectGridContains(&h, "└ Searching needle");
+                read = try findRowContaining(&h, "├ Read one.md");
+            } else {
+                const want_rows: usize = if (i == 0) 0 else 3;
+                try std.testing.expectEqual(want_rows, try paintCompactGroup(&h, want_rows));
+                if (i == 0) {
+                    _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = "● Reading one.md" } });
+                    try std.testing.expectEqual(@as(usize, 1), try paintCompactGroup(&h, 1));
+                }
+            }
             _ = try h.shell.applyToolLifecycle(alloc, .{ .terminal = .{ .id = id, .outcome = .{ .kind = .completed, .summary = call.summary } } });
-            try std.testing.expectEqual(@as(usize, 3), try paintCompactGroup(&h, 3));
-            try std.testing.expectEqual(read, try findRowContaining(&h, "界é.md"));
+            const after_rows: usize = if (i == 0) 1 else 3;
+            try std.testing.expectEqual(after_rows, try paintCompactGroup(&h, after_rows));
+            if (i == 1) try std.testing.expectEqual(read.?, try findRowContaining(&h, "one.md"));
+            if (i == 2) try std.testing.expectEqual(read.?, try findRowContaining(&h, "界é.md"));
         }
         try h.driveResize(64, 24, 4, true);
         try h.driveResize(cols, 24, 4, true);
@@ -16342,14 +16356,14 @@ fn checkStreamingGroup(completed: usize) !void {
         _ = try h.shell.applyToolLifecycle(alloc, .{ .progress = .{ .id = id, .text = try std.mem.print(&text, "● Writing {s}", .{path}) } });
         try fillFrame(&h, &screen, &input, &approval);
         try expectGridContains(&h, path);
-        if (i > 0 and completed == 0) try expectGridContains(&h, "● Preparing");
+        if (i > 0 and completed == 0) try expectGridContains(&h, "● Writing");
         for (screen.rows.items) |line| {
             try std.testing.expect(std.mem.find(u8, line, "Writing") == null);
             try std.testing.expect(std.mem.find(u8, line, "Preparing") == null);
         }
     }
     if (completed == 0) {
-        try expectGridContains(&h, "Preparing 18 tool calls · showing last");
+        try expectGridContains(&h, "● Writing · showing last");
     } else {
         try expectGridContains(&h, "Writing file-17.txt");
     }
@@ -16619,9 +16633,9 @@ test "a tool group that grows past the screen reaches scrollback with its final 
     // person scrolls back to has the final count, once.
     var headers: usize = 0;
     for (screen.rows.items) |row| {
-        if (std.mem.find(u8, row, "tool calls") == null) continue;
+        if (std.mem.find(u8, row, "calls") == null) continue;
         headers += 1;
-        try std.testing.expectEqualStrings("● 31 tool calls", row);
+        try std.testing.expectEqualStrings("● 31 calls", row);
     }
     try std.testing.expectEqual(@as(usize, 1), headers);
     try expectFillScrollbackIsStore(&h, &screen, &.{});

@@ -10390,7 +10390,7 @@ fn checkCompactParallelFallbackAllocationFailuresImpl(alloc: Allocator) !void {
     try std.testing.expect(std.mem.find(
         u8,
         rendered.bytes,
-        "2 tool calls · 2 read · 2 not executed",
+        "2 reads · 2 not executed",
     ) != null);
     try std.testing.expect(std.mem.find(u8, rendered.bytes, "running") == null);
     for (entry_ids) |entry_id| {
@@ -12015,7 +12015,7 @@ test "one cancel over three running commands asks what fx can do differently onc
         const plain = try plainTextForTest(alloc, rendered.bytes);
         defer alloc.free(plain);
         try std.testing.expectEqualStrings(
-            "● 3 tool calls · 3 commands · 3 cancelled\n" ++
+            "● 3 commands · 3 cancelled\n" ++
                 "├ Cancelled sleep 71\n" ++
                 "├ Cancelled sleep 72\n" ++
                 "└ Cancelled sleep 73\n" ++

@@ -3366,7 +3366,7 @@ test "a streaming toolbox run of a built-in tool shows a pending row and settles
         expected_value: ?[]const u8,
     }{
         .{ .arguments_json = "{\"run\":\"write_file\",\"argu", .tool = "write_file", .expected_label = "Writing a file", .expected_value = null },
-        .{ .arguments_json = "{\"run\":\"edit_file\",\"arguments\":{\"path\":\"a.txt\"}}", .tool = "edit_file", .expected_label = "Writing an edit for", .expected_value = "a.txt" },
+        .{ .arguments_json = "{\"run\":\"edit_file\",\"arguments\":{\"path\":\"a.txt\"}}", .tool = "edit_file", .expected_label = "Writing edit for", .expected_value = "a.txt" },
         .{ .arguments_json = "{\"run\":\"ask_user_question\",\"argu", .tool = "ask_user_question", .expected_label = "Writing a question", .expected_value = null },
         .{ .arguments_json = "{\"run\":\"shell\",\"arguments\":{\"action\":\"run\",\"command\":\"ls\"}}", .tool = "shell", .expected_label = "Writing a command", .expected_value = null },
     };
@@ -5661,7 +5661,7 @@ test "provisional publish ignores arbitrary first-string hints when arguments JS
         true,
     );
     const edit_prog = capture.events.items[9].progress.text;
-    try std.testing.expectEqualStrings("● Writing an edit for\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "src/a.zig\x1b[0m", edit_prog);
+    try std.testing.expectEqualStrings("● Writing edit for\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "src/a.zig\x1b[0m", edit_prog);
     try std.testing.expect(std.mem.find(u8, edit_prog, "PLACEHOLDER_OLD_TEXT") == null);
     try std.testing.expect(std.mem.find(u8, edit_prog, "PLACEHOLDER_NEW_TEXT") == null);
     try std.testing.expectEqualStrings("src/a.zig", statuses.trackedLabel("edit_reordered").?);
@@ -5892,7 +5892,7 @@ test "provisional streaming transitions bare to named preparing labels for edit,
             .tool = "edit_file",
             .bare = "● Writing an edit\x1b[0m",
             .args = "{\"path\":\"main.ts\",\"old_string\":\"a",
-            .named = "● Writing an edit for\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "main.ts\x1b[0m",
+            .named = "● Writing edit for\x1b[0m " ++ shared_theme.fx_dark.tool_stdout_style ++ "main.ts\x1b[0m",
         },
         .{
             .id = "w1",
