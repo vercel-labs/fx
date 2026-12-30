@@ -2472,7 +2472,7 @@ class SessionWorker {
       try {
         // What the turn it runs first runs with: the open turn's context and
         // settings, or the next prompt's.
-        harnessRun = runOf(state.openTurn ?? state.pending[0]);
+        harnessRun = runOf(state.openTurn && !state.openFailed ? state.openTurn : state.pending[0]);
         const opening = agent.openHarness(this.sessionId, store, harnessRun, ready);
         // A failed backstop does not wait out a slow open: its sender fails
         // the prompt once this worker stops. The late engine closes in the
@@ -2508,6 +2508,23 @@ class SessionWorker {
         return broken();
       }
       const yieldAt = deadline === null ? undefined : Math.max(1, deadline - this.backend.reserveMs);
+      const ownsLease = (read) => read.lastLease?.holder === lease.holder && read.lastLease?.epoch === lease.epoch;
+      const owns = async () => {
+        if (!(await ready) || failed) return false;
+        state = this.fold(await log.read());
+        return !failed && ownsLease(state);
+      };
+      const endTurn = async (messageId, event, unstarted = true) => {
+        if (!(await owns())) return false;
+        if (unstarted && !state.taken(messageId)) {
+          await log.append({ k: "ended", messageId });
+          if (!(await owns())) return false;
+        }
+        ui.push(event);
+        await ui.settle();
+        tellEnded(state);
+        return !failed;
+      };
       for (;;) {
         if (failed) return broken();
         if (this.stopping || this.handingOff || yieldedOut) {
@@ -2524,7 +2541,7 @@ class SessionWorker {
         let messageId = null;
         let fresh = false;
         let spent = false;
-        if (open?.id) {
+        if (open?.id && !(state.openFailed && !state.cancelOpen && state.openTurn?.id === open.id)) {
           // A call left running reruns only when running it twice is safe.
           // Any other call is never run again: the model is told it may have
           // partly run, and the turn goes on.
@@ -2558,20 +2575,13 @@ class SessionWorker {
           if ((state.stops.get(messageId) ?? 0) >= maxHarnessStops) {
             // An engine that stops each time it starts this turn would hold
             // the session forever; the turn ends with an error instead.
-            await log.append({ k: "ended", messageId });
-            ui.push({ type: "turn_end", messageId, stopReason: "error", usage: {}, error: { name: "Error", message: `the engine stopped each of the ${maxHarnessStops} times it started this turn` } });
-            await ui.settle();
-            state = this.fold(await log.read());
-            tellEnded(state);
+            const event = { type: "turn_end", messageId, stopReason: "error", usage: {}, error: { name: "Error", message: `the engine stopped each of the ${maxHarnessStops} times it started this turn` } };
+            if (!(await endTurn(messageId, event))) return failed ? broken() : "fenced";
             continue;
           }
           if (next.cancelled) {
             // Its own cancel came before it started, so it never runs.
-            await log.append({ k: "ended", messageId });
-            ui.push({ type: "turn_end", messageId, stopReason: "cancelled", usage: {} });
-            await ui.settle();
-            state = this.fold(await log.read());
-            tellEnded(state);
+            if (!(await endTurn(messageId, { type: "turn_end", messageId, stopReason: "cancelled", usage: {} }))) return failed ? broken() : "fenced";
             continue;
           }
           // Each prompt runs with the context its caller gave and its session
@@ -2587,14 +2597,10 @@ class SessionWorker {
           const withImages = await resolvePromptImages(log.images, next.input);
           if (withImages.missing) {
             // A history without the image is not the one its caller sent.
-            await log.append({ k: "ended", messageId });
             const message = withImages.corrupt
               ? `the session's image store holds other bytes under image ${withImages.missing}`
               : `the session's image store does not hold image ${withImages.missing}`;
-            ui.push({ type: "turn_end", messageId, stopReason: "error", usage: {}, error: { name: "Error", message } });
-            await ui.settle();
-            state = this.fold(await log.read());
-            tellEnded(state);
+            if (!(await endTurn(messageId, { type: "turn_end", messageId, stopReason: "error", usage: {}, error: { name: "Error", message } }))) return failed ? broken() : "fenced";
             continue;
           }
           try {
@@ -2634,8 +2640,7 @@ class SessionWorker {
           await harness.close().catch(() => {});
           harness = null;
           await chain;
-          if (failed) return broken();
-          state = this.fold(await log.read());
+          if (!(await owns())) return failed ? broken() : "fenced";
           if (state.openTurn?.id !== messageId && state.taken(messageId)) {
             // Its end landed before its engine stopped, so it ended, though
             // how is unknown.
@@ -2647,27 +2652,14 @@ class SessionWorker {
           return unusable(outcome.stopped);
         }
         const { result } = outcome;
-        if (fresh && !failed && !started.has(messageId)) {
-          // A turn that ended before writing a record, such as a prompt the
-          // harness refused or one a cancel stopped first, is done too. The
-          // log says so before its viewers hear it ended, so a retry that
-          // reads the log finds it ended.
-          state = this.fold(await log.read());
-          if (!state.taken(messageId)) await log.append({ k: "ended", messageId });
-        }
-        // The turn's records have landed, so its viewers hear it ended now;
-        // the log is read after, for what comes next.
-        ui.push({ type: "turn_end", messageId, stopReason: result.stopReason, usage: result.usage ?? {}, ...(result.error ? { error: result.error } : {}) });
-        await ui.settle();
-        state = this.fold(await log.read());
-        tellEnded(state);
+        const event = { type: "turn_end", messageId, stopReason: result.stopReason, usage: result.usage ?? {}, ...(result.error ? { error: result.error } : {}) };
+        if (!(await endTurn(messageId, event, fresh && !started.has(messageId)))) return failed ? broken() : "fenced";
         if (!fresh && !failed && harness.openTurn?.id === messageId) {
           // A harness that leaves a turn open after it ended would run it
           // again forever; the worker stops instead.
           agent.emit("session.error", { sessionId: this.sessionId, error: { name: "Error", message: `turn ${messageId} ended but stayed open` } });
           break;
         }
-        if (state.lastLease?.holder !== this.holder && !failed) return "fenced";
       }
       if (failed) {
         await harness.close();
