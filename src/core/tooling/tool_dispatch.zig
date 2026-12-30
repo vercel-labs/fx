@@ -68,7 +68,7 @@ const default_ignored_list_entries = [_][]const u8{
 pub const default_max_list_entries: usize = 100;
 pub const default_read_file_lines: usize = 400;
 pub const default_max_read_file_lines: usize = 1000;
-pub const default_max_read_file_line_len: usize = 2000;
+const default_max_read_file_line_len: usize = 2000;
 
 pub const web_search_unavailable_message = "web_search is unavailable: no local runtime with a configured Gateway transport policy is installed";
 const terminal_unavailable_message =
@@ -307,6 +307,7 @@ pub const DispatchContext = struct {
     /// (`WorkerRuntime.tool_yield_requested`). The shell tool then stops
     /// waiting and returns its command running; it never stops the command.
     tool_yield_flag: ?*const std.atomic.Value(bool) = null,
+    mail_yield_since_ms: ?*const managed_execution.AtomicI64 = null,
     /// Set when a later ready call in the same assistant batch is still slated
     /// to execute, so a short captured `run` yield keeps its requested duration.
     has_trailing_ready_call: bool = false,

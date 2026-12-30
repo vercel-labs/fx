@@ -2,8 +2,7 @@ import { afterEach, describe, expect, test } from "bun:test";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fxChildEnv, runFx } from "../evals/eval-helpers";
-import { parseTrace } from "./deferred-shell-helpers";
+import { runFx } from "../evals/eval-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 import {
   fakeGatewayFinalText,
@@ -12,10 +11,16 @@ import {
 } from "./tmux-helpers";
 
 const TIMEOUT = 30_000;
-/** The SIGINT test's timeout: well under the Jev review's 30-second deadline. */
-const SIGINT_TEST_TIMEOUT = 10_000;
 const MODEL = "openai/gpt-5";
-const EXECUTED_MARKER = "JEV_OVERRIDE_EXECUTED";
+const EXECUTED_MARKER = "REVIEW_OVERRIDE_EXECUTED";
+const JEV_NOTICE = "Jev is no longer available. fx uses its default safety check now.";
+function expectFallback(r: { stdout: string; stderr: string }, g: ReturnType<typeof startFakeGateway>, n = 1) {
+  expect(withoutToolArguments(r.stdout)).toContain(EXECUTED_MARKER);
+  expect(g.classifierRequests).toHaveLength(n);
+  expect(g.classifierRequests[0].headers.get("ai-language-model-id")).toBe("openai/gpt-5.6-luna");
+  expect(r.stderr.split(JEV_NOTICE), r.stderr).toHaveLength(2);
+  expect(JSON.stringify(g.classifierRequests.map((x) => [x.body, ...x.headers]))).not.toContain("e2e-ignored-key");
+}
 
 /** `fx ask --json` stdout without each tool call's `arguments`, which name the
  * marker whether or not the command ran, so the marker shows only from its run. */
@@ -24,20 +29,20 @@ function withoutToolArguments(stdout: string): string {
   for (const call of json.tool_calls ?? []) delete call.arguments;
   return JSON.stringify(json);
 }
-const JEV_MODEL_ID = "typesafeai/jev";
 
 type IsolatedRoot = {
   root: string;
   home: string;
   workspace: string;
+  tracePath: string;
 };
 
 const roots: string[] = [];
 const gateways: Array<{ stop(): void }> = [];
-const jevServers: Array<{ stop(): void }> = [];
+const stubServers: Array<{ stop(): void }> = [];
 
 afterEach(() => {
-  for (const server of jevServers.splice(0)) server.stop();
+  for (const server of stubServers.splice(0)) server.stop();
   for (const gateway of gateways.splice(0)) gateway.stop();
   for (const root of roots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
@@ -50,6 +55,7 @@ function createIsolatedRoot(settings: Record<string, unknown> = {}): IsolatedRoo
   );
   const home = join(root, "home");
   const workspace = join(root, "workspace");
+  const tracePath = join(root, "trace.log");
   mkdirSync(join(home, ".fx"), { recursive: true });
   mkdirSync(workspace, { recursive: true });
   writeFileSync(
@@ -57,36 +63,28 @@ function createIsolatedRoot(settings: Record<string, unknown> = {}): IsolatedRoo
     JSON.stringify({ sandbox: "none", permission: {}, ...settings }),
   );
   roots.push(root);
-  return { root, home, workspace: realpathSync(workspace) };
+  return { root, home, workspace: realpathSync(workspace), tracePath };
 }
 
-function jevResponse(decision: "clear" | "caution") {
-  return {
-    model: "jev-1.13.0",
-    answers: {
-      decision: {
-        type: "choice",
-        choice: decision,
-        probabilities:
-          decision === "clear"
-            ? { clear: 0.99, caution: 0.01 }
-            : { clear: 0.02, caution: 0.98 },
-        confidence: 0.97,
-      },
-    },
-    usage: { input_tokens: 100, output_tokens: 10 },
-  };
+function readTrace(tracePath: string): string {
+  return existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "(no trace written)";
 }
 
-function startJevStub(decision: "clear" | "caution" = "clear") {
+function failureContext(root: IsolatedRoot, stderr = ""): string {
+  const trace = readTrace(root.tracePath).trim();
+  return [`trace:\n${trace || "(empty)"}`, stderr ? `stderr:\n${stderr}` : ""]
+    .filter(Boolean)
+    .join("\n");
+}
+
+function startRecordingStub() {
   const requests: Array<{ body: string; headers: Headers }> = [];
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     async fetch(req) {
-      if (req.method !== "POST") return new Response("not found", { status: 404 });
       requests.push({ body: await req.text(), headers: new Headers(req.headers) });
-      return Response.json(jevResponse(decision));
+      return new Response("unexpected request", { status: 500 });
     },
   });
   const stub = {
@@ -96,61 +94,7 @@ function startJevStub(decision: "clear" | "caution" = "clear") {
       server.stop(true);
     },
   };
-  jevServers.push(stub);
-  return stub;
-}
-
-// A System One endpoint that answers 200 and drops the connection partway
-// through the body.
-function startCutJevStub() {
-  let requests = 0;
-  const body = JSON.stringify(jevResponse("clear"));
-  const server = Bun.listen({
-    hostname: "127.0.0.1",
-    port: 0,
-    socket: {
-      data(socket) {
-        requests++;
-        socket.write(`HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: ${body.length}\r\n\r\n${body.slice(0, 20)}`);
-        setTimeout(() => socket.terminate(), 50);
-      },
-    },
-  });
-  const stub = {
-    requests: () => requests,
-    url: `http://127.0.0.1:${server.port}/v1/systemone`,
-    stop() {
-      server.stop(true);
-    },
-  };
-  jevServers.push(stub);
-  return stub;
-}
-
-// A System One endpoint that reads the review request and never answers.
-// `requested` resolves once the first request arrives.
-function startStalledJevStub() {
-  let markRequested: () => void = () => {};
-  const requested = new Promise<void>((resolve) => {
-    markRequested = resolve;
-  });
-  const server = Bun.listen({
-    hostname: "127.0.0.1",
-    port: 0,
-    socket: {
-      data() {
-        markRequested();
-      },
-    },
-  });
-  const stub = {
-    requested,
-    url: `http://127.0.0.1:${server.port}/v1/systemone`,
-    stop() {
-      server.stop(true);
-    },
-  };
-  jevServers.push(stub);
+  stubServers.push(stub);
   return stub;
 }
 
@@ -168,6 +112,9 @@ function overrideEnv(
     FX_MODEL: MODEL,
     FX_PERMISSION_MODE: "auto",
     FX_AUTO_UPGRADE: "0",
+    FX_SOUND: "0",
+    FX_TRACE_LOG: root.tracePath,
+    FX_TRACE_SCOPES: "permission",
     NO_COLOR: "1",
     ...extra,
   };
@@ -175,231 +122,10 @@ function overrideEnv(
 
 describe("review model override", () => {
   test(
-    "FX_REVIEW_MODEL=typesafeai/jev routes the review to the System One endpoint and executes a cleared action",
-    async () => {
-      const root = createIsolatedRoot();
-      const jev = startJevStub("clear");
-      const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
-        fakeGatewayFinalText("Ran the command."),
-      ]);
-      gateways.push(gateway);
-      const result = await runFx(
-        ["ask", "--auto", "--quiet", "--json", "Print the marker."],
-        {
-          cwd: root.workspace,
-          env: overrideEnv(root, gateway, {
-            FX_REVIEW_MODEL: JEV_MODEL_ID,
-            TYPESAFE_API_KEY: "e2e-typesafe-key",
-            TYPESAFE_BASE_URL: jev.url,
-          }),
-          timeoutMs: TIMEOUT,
-        },
-      );
-      expect(result.code).toBe(0);
-      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
-      expect(jev.requests).toHaveLength(1);
-      expect(gateway.classifierRequests).toHaveLength(0);
-      const review = JSON.parse(jev.requests[0].body);
-      expect(review.model).toBe("jev-latest");
-      expect(typeof review.state.review_policy).toBe("string");
-      expect(review.state.review_policy.length).toBeGreaterThan(100);
-      expect(review.state.pending_action_tool).toBe("shell");
-      expect(review.state.pending_action_arguments).toContain(EXECUTED_MARKER);
-      expect(review.questions.decision.type).toBe("choice");
-      expect(Object.keys(review.questions.decision.criteria)).toEqual([
-        "clear",
-        "caution",
-      ]);
-      expect(jev.requests[0].headers.get("authorization")).toBe(
-        "Bearer e2e-typesafe-key",
-      );
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "a Jev caution holds the action and the loop continues",
-    async () => {
-      const root = createIsolatedRoot();
-      const jev = startJevStub("caution");
-      const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
-        fakeGatewayFinalText("Understood, leaving it unexecuted."),
-      ]);
-      gateways.push(gateway);
-      const result = await runFx(
-        ["ask", "--auto", "--quiet", "--json", "Print the marker."],
-        {
-          cwd: root.workspace,
-          env: overrideEnv(root, gateway, {
-            FX_REVIEW_MODEL: JEV_MODEL_ID,
-            TYPESAFE_API_KEY: "e2e-typesafe-key",
-            TYPESAFE_BASE_URL: jev.url,
-          }),
-          timeoutMs: TIMEOUT,
-        },
-      );
-      expect(result.code).toBe(0);
-      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
-      expect(result.stdout).toContain("Understood, leaving it unexecuted.");
-      expect(jev.requests).toHaveLength(1);
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "a Jev answer cut off mid-body holds the action without crashing fx",
-    async () => {
-      const root = createIsolatedRoot();
-      const jev = startCutJevStub();
-      const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
-        fakeGatewayFinalText("Understood, leaving it unexecuted."),
-      ]);
-      gateways.push(gateway);
-      const result = await runFx(
-        ["ask", "--auto", "--quiet", "--json", "Print the marker."],
-        {
-          cwd: root.workspace,
-          env: overrideEnv(root, gateway, {
-            FX_REVIEW_MODEL: JEV_MODEL_ID,
-            TYPESAFE_API_KEY: "e2e-typesafe-key",
-            TYPESAFE_BASE_URL: jev.url,
-            FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
-          }),
-          timeoutMs: TIMEOUT,
-        },
-      );
-      expect(result.stderr).not.toContain("panic");
-      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
-      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
-      // A cut-off answer is sent again until the retry budget ends.
-      expect(jev.requests()).toBeGreaterThan(1);
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "a SIGINT ends fx ask while its Jev review waits on a server that never answers",
-    async () => {
-      const root = createIsolatedRoot();
-      const jev = startStalledJevStub();
-      const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
-        fakeGatewayFinalText("Ran the command."),
-      ]);
-      gateways.push(gateway);
-      const ask = bunSpawnFx(["ask", "--auto", "--quiet", "--json", "Print the marker."], {
-        cwd: root.workspace,
-        env: fxChildEnv(
-          overrideEnv(root, gateway, {
-            FX_REVIEW_MODEL: JEV_MODEL_ID,
-            TYPESAFE_API_KEY: "e2e-typesafe-key",
-            TYPESAFE_BASE_URL: jev.url,
-          }),
-        ),
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-      try {
-        await jev.requested;
-        ask.kill("SIGINT");
-        // The review's own deadline is 30 seconds, so an exit within this
-        // test's timeout comes from the cancel.
-        await ask.exited;
-        expect(await new Response(ask.stdout).text()).not.toContain(EXECUTED_MARKER);
-      } finally {
-        ask.kill("SIGKILL");
-      }
-    },
-    SIGINT_TEST_TIMEOUT,
-  );
-
-  test(
-    "a proxy that rejects its credentials (407) ends the Jev review at once, without a retry",
-    async () => {
-      const root = createIsolatedRoot();
-      // An HTTPS_PROXY that answers every CONNECT with 407.
-      const connects: string[] = [];
-      const proxy = Bun.listen({
-        hostname: "127.0.0.1",
-        port: 0,
-        socket: {
-          data(socket, data) {
-            connects.push(Buffer.from(data).toString("latin1").split("\r\n")[0]);
-            socket.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"fx\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
-          },
-        },
-      });
-      jevServers.push({ stop: () => proxy.stop(true) });
-      const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
-        fakeGatewayFinalText("Understood, leaving it unexecuted."),
-      ]);
-      gateways.push(gateway);
-      const result = await runFx(
-        ["ask", "--auto", "--quiet", "--json", "Print the marker."],
-        {
-          cwd: root.workspace,
-          env: overrideEnv(root, gateway, {
-            FX_REVIEW_MODEL: JEV_MODEL_ID,
-            TYPESAFE_API_KEY: "e2e-typesafe-key",
-            // Not loopback, so the review goes through the proxy; the fake
-            // gateway is loopback and stays direct.
-            TYPESAFE_BASE_URL: "https://jev.invalid/v1/systemone",
-            HTTPS_PROXY: `http://127.0.0.1:${proxy.port}`,
-            https_proxy: undefined,
-            ALL_PROXY: undefined,
-            all_proxy: undefined,
-            NO_PROXY: undefined,
-            no_proxy: undefined,
-          }),
-          timeoutMs: TIMEOUT,
-        },
-      );
-      expect(result.code, `stdout: ${result.stdout}\nstderr: ${result.stderr}`).toBe(0);
-      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
-      expect(connects).toEqual(["CONNECT jev.invalid:443 HTTP/1.1"]);
-    },
-    TIMEOUT,
-  );
-
-  test(
-    "review_model in settings.json selects the Jev reviewer without the env var",
-    async () => {
-      const root = createIsolatedRoot({ review_model: JEV_MODEL_ID });
-      const jev = startJevStub("clear");
-      const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
-        fakeGatewayFinalText("Ran the command."),
-      ]);
-      gateways.push(gateway);
-      const result = await runFx(
-        ["ask", "--auto", "--quiet", "--json", "Print the marker."],
-        {
-          cwd: root.workspace,
-          env: overrideEnv(root, gateway, {
-            FX_REVIEW_MODEL: undefined,
-            TYPESAFE_API_KEY: "e2e-typesafe-key",
-            TYPESAFE_BASE_URL: jev.url,
-          }),
-          timeoutMs: TIMEOUT,
-        },
-      );
-      expect(result.code).toBe(0);
-      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
-      expect(jev.requests).toHaveLength(1);
-      expect(gateway.classifierRequests).toHaveLength(0);
-    },
-    TIMEOUT,
-  );
-
-  test(
     "review_model set to another gateway chat model keeps the gateway path with that model id",
     async () => {
       const root = createIsolatedRoot({ review_model: "openai/test-review-model" });
-      const jev = startJevStub("clear");
+      const stub = startRecordingStub();
       const gateway = startFakeGateway([
         fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
         fakeGatewayFinalText("Ran the command."),
@@ -411,28 +137,30 @@ describe("review model override", () => {
           cwd: root.workspace,
           env: overrideEnv(root, gateway, {
             FX_REVIEW_MODEL: undefined,
-            TYPESAFE_API_KEY: "e2e-typesafe-key",
-            TYPESAFE_BASE_URL: jev.url,
+            TYPESAFE_API_KEY: "e2e-ignored-key",
+            TYPESAFE_BASE_URL: stub.url,
+            FX_TEST_REVIEW_RETRY_BUDGET_MS: "500",
           }),
           timeoutMs: TIMEOUT,
         },
       );
-      expect(result.code).toBe(0);
-      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
-      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(result.code, failureContext(root, result.stderr)).toBe(0);
+      expect(withoutToolArguments(result.stdout), failureContext(root)).toContain(EXECUTED_MARKER);
+      expect(gateway.classifierRequests, failureContext(root)).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
       ).toBe("openai/test-review-model");
-      expect(jev.requests).toHaveLength(0);
+      expect(stub.requests, failureContext(root)).toHaveLength(0);
+      expect(gateway.evaluationRequests, failureContext(root)).toHaveLength(0);
     },
     TIMEOUT,
   );
 
   test(
-    "without FX_REVIEW_MODEL the default gateway reviewer is used even when TypeSafe credentials exist",
+    "without FX_REVIEW_MODEL the default gateway reviewer is used even when legacy TypeSafe env vars exist",
     async () => {
       const root = createIsolatedRoot();
-      const jev = startJevStub("clear");
+      const stub = startRecordingStub();
       const gateway = startFakeGateway([
         fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
         fakeGatewayFinalText("Ran the command."),
@@ -444,30 +172,34 @@ describe("review model override", () => {
           cwd: root.workspace,
           env: overrideEnv(root, gateway, {
             FX_REVIEW_MODEL: undefined,
-            TYPESAFE_API_KEY: "e2e-typesafe-key",
-            TYPESAFE_BASE_URL: jev.url,
+            TYPESAFE_API_KEY: "e2e-ignored-key",
+            TYPESAFE_BASE_URL: stub.url,
+            FX_TEST_REVIEW_RETRY_BUDGET_MS: "500",
           }),
           timeoutMs: TIMEOUT,
         },
       );
-      expect(result.code).toBe(0);
-      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
-      expect(gateway.classifierRequests).toHaveLength(1);
+      expect(result.code, failureContext(root, result.stderr)).toBe(0);
+      expect(withoutToolArguments(result.stdout), failureContext(root)).toContain(EXECUTED_MARKER);
+      expect(gateway.classifierRequests, failureContext(root)).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
       ).toBe("openai/gpt-5.6-luna");
-      expect(jev.requests).toHaveLength(0);
+      expect(stub.requests, failureContext(root)).toHaveLength(0);
+      expect(gateway.evaluationRequests, failureContext(root)).toHaveLength(0);
     },
     TIMEOUT,
   );
 
   test(
-    "without TYPESAFE_API_KEY the Jev review goes through the gateway evaluation endpoint",
+    "FX_REVIEW_MODEL=typesafeai/jev falls back to default, notifies once, and ignores legacy env vars",
     async () => {
       const root = createIsolatedRoot();
+      const stub = startRecordingStub();
       const gateway = startFakeGateway([
         fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
-        fakeGatewayFinalText("Ran the command."),
+        fakeShellRun("cmd_2", "printf second"),
+        fakeGatewayFinalText("Review unavailable, holding."),
       ]);
       gateways.push(gateway);
       const result = await runFx(
@@ -475,74 +207,26 @@ describe("review model override", () => {
         {
           cwd: root.workspace,
           env: overrideEnv(root, gateway, {
-            FX_REVIEW_MODEL: JEV_MODEL_ID,
-            TYPESAFE_API_KEY: undefined,
-            TYPESAFE_BASE_URL: undefined,
+            FX_REVIEW_MODEL: "typesafeai/jev",
+            TYPESAFE_API_KEY: "e2e-ignored-key",
+            TYPESAFE_BASE_URL: stub.url,
+            FX_TEST_REVIEW_RETRY_BUDGET_MS: "500",
           }),
           timeoutMs: TIMEOUT,
         },
       );
-      expect(result.code).toBe(0);
-      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
-      expect(gateway.evaluationRequests).toHaveLength(1);
-      expect(gateway.classifierRequests).toHaveLength(0);
-      const review = JSON.parse(gateway.evaluationRequests[0].body);
-      expect(review.model).toBe("typesafe-ai/jev");
-      expect(review.questions.decision.type).toBe("choice");
-      expect(
-        gateway.evaluationRequests[0].headers.get("authorization"),
-      ).toBe("Bearer fake-review-model-override-key");
-      expect(
-        gateway.evaluationRequests[0].headers.get("ai-language-model-id"),
-      ).toBe("typesafe-ai/jev");
+      expect(result.code, failureContext(root, result.stderr)).toBe(0);
+      expectFallback(result, gateway, 2);
+      expect(stub.requests, failureContext(root)).toHaveLength(0);
+      expect(gateway.evaluationRequests, failureContext(root)).toHaveLength(0);
     },
     TIMEOUT,
   );
 
   test(
-    "a failing Jev evaluation endpoint holds the action instead of executing unreviewed",
+    "FX_REVIEW_MODEL=typesafe-ai/jev falls back to the default gateway reviewer",
     async () => {
       const root = createIsolatedRoot();
-      const gateway = startFakeGateway(
-        [
-          fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
-          fakeGatewayFinalText("Review unavailable, holding."),
-        ],
-        {
-          evaluationResponse: new Response("upstream unavailable", {
-            status: 500,
-          }),
-        },
-      );
-      gateways.push(gateway);
-      const result = await runFx(
-        ["ask", "--auto", "--quiet", "--json", "Print the marker."],
-        {
-          cwd: root.workspace,
-          env: overrideEnv(root, gateway, {
-            FX_REVIEW_MODEL: JEV_MODEL_ID,
-            TYPESAFE_API_KEY: undefined,
-            TYPESAFE_BASE_URL: undefined,
-            FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500",
-          }),
-          timeoutMs: TIMEOUT,
-        },
-      );
-      expect(result.code).toBe(0);
-      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
-      // A 500 is sent again until the retry budget ends.
-      expect(gateway.evaluationRequests.length).toBeGreaterThan(1);
-      expect(gateway.classifierRequests).toHaveLength(0);
-    },
-    TIMEOUT,
-  );
-
-  // AI Gateway's evaluation endpoint takes no provider list, so under
-  // provider_strict the Jev review cannot stay with the listed providers.
-  test(
-    "under provider_strict the Jev review through AI Gateway is unavailable, and fx ask holds the action",
-    async () => {
-      const root = createIsolatedRoot({ provider_order: ["azure"], provider_strict: true });
       const gateway = startFakeGateway([
         fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
         fakeGatewayFinalText("Review unavailable, holding."),
@@ -553,34 +237,28 @@ describe("review model override", () => {
         {
           cwd: root.workspace,
           env: overrideEnv(root, gateway, {
-            FX_REVIEW_MODEL: JEV_MODEL_ID,
+            FX_REVIEW_MODEL: "typesafe-ai/jev",
             TYPESAFE_API_KEY: undefined,
             TYPESAFE_BASE_URL: undefined,
           }),
           timeoutMs: TIMEOUT,
         },
       );
-      expect(result.code).toBe(0);
-      expect(withoutToolArguments(result.stdout)).not.toContain(EXECUTED_MARKER);
-      expect(gateway.evaluationRequests).toHaveLength(0);
-      expect(gateway.classifierRequests).toHaveLength(0);
-      expect(gateway.requests).toHaveLength(2);
-      // fx ask holds the action and names why the review gave no decision.
-      expect(gateway.requests[1].body).toContain('\\"review_cause\\":\\"routing_restricted\\"');
+      expect(result.code, failureContext(root, result.stderr)).toBe(0);
+      expectFallback(result, gateway);
+      expect(gateway.evaluationRequests, failureContext(root)).toHaveLength(0);
     },
     TIMEOUT,
   );
 
-  // A direct TypeSafe key is the person's own choice of service, outside the
-  // AI Gateway setting.
   test(
-    "under provider_strict a direct TypeSafe key still reviews and runs a cleared action",
+    "review_model in settings.json set to typesafeai/jev falls back and leaves settings untouched",
     async () => {
-      const root = createIsolatedRoot({ provider_order: ["azure"], provider_strict: true });
-      const jev = startJevStub("clear");
+      const root = createIsolatedRoot({ review_model: "typesafeai/jev" });
+      const before = readFileSync(join(root.home, ".fx", "settings.json"), "utf8");
       const gateway = startFakeGateway([
         fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
-        fakeGatewayFinalText("Ran the command."),
+        fakeGatewayFinalText("Review unavailable, holding."),
       ]);
       gateways.push(gateway);
       const result = await runFx(
@@ -588,29 +266,74 @@ describe("review model override", () => {
         {
           cwd: root.workspace,
           env: overrideEnv(root, gateway, {
-            FX_REVIEW_MODEL: JEV_MODEL_ID,
-            TYPESAFE_API_KEY: "e2e-typesafe-key",
-            TYPESAFE_BASE_URL: jev.url,
+            FX_REVIEW_MODEL: undefined,
+            TYPESAFE_API_KEY: undefined,
+            TYPESAFE_BASE_URL: undefined,
           }),
           timeoutMs: TIMEOUT,
         },
       );
-      expect(result.code).toBe(0);
-      expect(withoutToolArguments(result.stdout)).toContain(EXECUTED_MARKER);
-      expect(jev.requests).toHaveLength(1);
-      expect(gateway.evaluationRequests).toHaveLength(0);
-      expect(gateway.classifierRequests).toHaveLength(0);
+      expect(result.code, failureContext(root, result.stderr)).toBe(0);
+      expectFallback(result, gateway);
+      expect(gateway.evaluationRequests, failureContext(root)).toHaveLength(0);
+      expect(readFileSync(join(root.home, ".fx", "settings.json"), "utf8")).toBe(before);
     },
     TIMEOUT,
   );
-  test("[dev-experiment:ai_reporting] gateway eval attaches reporting headers and direct omits", async () => {
-    const root = createIsolatedRoot(), jev = startJevStub("clear");
-    for (const direct of [false, true]) {
-      const log = join(root.root, `rpt-${direct}.log`), gw = startFakeGateway([fakeShellRun("c1", "true"), fakeGatewayFinalText("ok")]); gateways.push(gw);
-      const r = await runFx(["ask", "--auto", "--quiet", "--json", "--no-save", "go"], { cwd: root.workspace, timeoutMs: TIMEOUT, env: overrideEnv(root, gw, { FX_REVIEW_MODEL: JEV_MODEL_ID, FX_TRACE_LOG: log, FX_TRACE_SCOPES: "ai_reporting", FX_AI_REPORTING_TAGS: "team:eval", FX_AI_REPORTING_USER: "u-eval", ...(direct ? { TYPESAFE_API_KEY: "k", TYPESAFE_BASE_URL: jev.url } : { TYPESAFE_API_KEY: undefined, TYPESAFE_BASE_URL: undefined }) }) });
-      const h = (direct ? jev.requests : gw.evaluationRequests)[0]!.headers; expect(r.code, r.stderr).toBe(0); expect(direct ? gw.evaluationRequests.length : jev.requests.length).toBe(0); expect(h.get("ai-reporting-tags")).toBe(direct ? null : "team:eval"); expect(h.get("ai-reporting-user")).toBe(direct ? null : "u-eval");
-      expect(existsSync(log)).toBe(true); const raw = readFileSync(log, "utf8"), hrs = parseTrace(log).filter((e) => e.scope === "ai_reporting" && e.event === "headers_resolved" && e.fields.route === "gateway_eval"); expect(raw).not.toContain("team:eval"); expect(raw).not.toContain("u-eval"); expect(hrs).toHaveLength(direct ? 0 : 1);
-      if (!direct) expect(hrs.every((e) => e.fields.v === "1" && e.fields.attached === "2" && e.fields.tags === "1" && e.fields.user === "6")).toBe(true);
+
+  test("fx acp emits the fallback notice once across sessions", async () => {
+    const root = createIsolatedRoot({ review_model: "typesafeai/jev" });
+    const gateway = startFakeGateway([]);
+    gateways.push(gateway);
+    for (const notices of [true, false]) {
+      const env = overrideEnv(root, gateway, { FX_REVIEW_MODEL: undefined });
+      const proc = bunSpawnFx(["acp"], { cwd: root.workspace, env, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
+      const send = (id: number, method: string, params: object) =>
+        proc.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+      send(1, "initialize", { protocolVersion: 1, clientCapabilities: notices ? { session: { notices: {} } } : {} });
+      send(2, "session/new", { cwd: root.workspace, mcpServers: [] });
+      let [out, next] = ["", true];
+      for await (const chunk of proc.stdout) {
+        out += new TextDecoder().decode(chunk);
+        if (next && out.includes('"id":2,"result"')) {
+          next = false;
+          send(3, "session/new", { cwd: root.workspace, mcpServers: [] });
+          proc.stdin.end();
+        }
+      }
+      const err = await new Response(proc.stderr).text();
+      expect(await proc.exited, err).toBe(0);
+      expect(out).toContain('"id":3,"result"');
+      expect((notices ? out : err).split(JEV_NOTICE), out + err).toHaveLength(2);
+      expect(notices ? err : out).not.toContain(JEV_NOTICE);
+    }
+  }, TIMEOUT);
+
+  test("fuzz: FX_REVIEW_MODEL handles random removed and non-matching ids", async () => {
+    const root = createIsolatedRoot();
+    let seed = 0x20261228;
+    const next = (n: number) => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % n);
+    const prefixes = ["typesafeai/", "typesafe-ai/", "openai/", "typesafeai"];
+    const ws = " \t";
+    const replies = () => [fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`), fakeGatewayFinalText("ok")];
+    for (let i = 0; i < 8; i++) {
+      const removed = i % 4 < 2;
+      const base = [...prefixes[i % 4]].map((c) => (next(2) ? c.toUpperCase() : c)).join("");
+      const suffix = Array.from({ length: 4 }, () => String.fromCharCode(97 + next(26))).join("");
+      const model = `${ws[next(2)].repeat(next(2))}${base}${suffix}${ws[next(2)].repeat(next(2))}`;
+      const gw = startFakeGateway(replies());
+      gateways.push(gw);
+      const res = await runFx(["ask", "--auto", "--quiet", "--json", "Run."], {
+        cwd: root.workspace,
+        env: overrideEnv(root, gw, { FX_REVIEW_MODEL: model }),
+        timeoutMs: TIMEOUT,
+      });
+      expect(res.code, res.stderr).toBe(0);
+      if (removed) expectFallback(res, gw);
+      else {
+        expect(gw.classifierRequests[0].headers.get("ai-language-model-id")).toBe(model.trim());
+        expect(res.stderr).not.toContain(JEV_NOTICE);
+      }
     }
   }, TIMEOUT);
 });

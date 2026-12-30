@@ -154,6 +154,15 @@ noinline fn completePreparedRun(ctx: *const tool_dispatch.DispatchContext, reque
     };
 }
 
+noinline fn stashPendingCall(ctx: *const tool_dispatch.DispatchContext, runtime: *managed_execution.Runtime, run: *managed_execution.PendingRun, reason_line: ?[]const u8, bridge: ?*anyopaque) Allocator.Error!void {
+    const owned_id = try ctx.allocator.dupe(u8, run.execution_id);
+    const owned_reason = if (reason_line) |line| try ctx.allocator.dupe(u8, line) else null;
+    run.execution_id = owned_id;
+    const slot = try ctx.allocator.create(tool_dispatch.PendingCall);
+    slot.* = .{ .handle_id = owned_id, .change_seq = runtime.waitAnyChanged(0, 0), .run = run.*, .reason_line = owned_reason, .bridge_registration = bridge };
+    ctx.pending_call_sink.?.* = slot;
+}
+
 pub noinline fn awaitDeferred(ctx: *const tool_dispatch.DispatchContext, await_call: *const tool_dispatch.AwaitCall) !tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx.*);
     const pending = await_call.call;
@@ -168,12 +177,16 @@ pub noinline fn awaitDeferred(ctx: *const tool_dispatch.DispatchContext, await_c
         pending.bridge_registration = null;
         mcp_call_bridge.unfollow(@ptrCast(@alignCast(p)));
     };
+    const is_wait = pending.run.waiter_id != 0;
     if (await_call.action == .cancel) {
-        runtime.cancelUnpublished(pending.run.execution_id);
+        if (is_wait) runtime.cancelPendingWait(pending.run.execution_id, pending.run.waiter_id) else runtime.cancelUnpublished(pending.run.execution_id);
         return .{ .failure = ctx.allocator.dupe(u8, "command cancelled\n") catch &.{} }; // Empty body on OOM after cancelling.
     }
     const seq_before = runtime.waitAnyChanged(0, 0);
-    const polled = try runtime.pollPendingRun(ctx.allocator, &pending.run, ctx.cancel_flag, ctx.tool_yield_flag);
+    const polled = runtime.pollPendingRun(ctx.allocator, &pending.run, ctx.cancel_flag, ctx.tool_yield_flag, ctx.mail_yield_since_ms) catch |err| {
+        if (is_wait) return runtimeFailure(ctx.*, err);
+        return err;
+    };
     if (polled == .still_running) {
         unfollow = false;
         pending.change_seq = seq_before;
@@ -183,6 +196,7 @@ pub noinline fn awaitDeferred(ctx: *const tool_dispatch.DispatchContext, await_c
     if (polled == .cancelled) return error.Cancelled;
     var prepared = polled.ready;
     defer prepared.deinit(ctx.allocator);
+    if (is_wait) return finishPrepared(withoutSteeringYield(ctx.*, pending.run.yield_time_ms), runtime, &prepared, .command);
     return completePreparedRun(ctx, ctx.allocator, runtime, pending.run.execution_id, pending.run.yield_time_ms, pending.reason_line, &prepared);
 }
 
@@ -1169,6 +1183,7 @@ fn callRun(
         .yield_time_ms = input.yield_time_ms,
         .cancel_flag = ctx.cancel_flag,
         .tool_yield_flag = ctx.tool_yield_flag,
+        .mail_yield_since_ms = ctx.mail_yield_since_ms,
         .steer_yield_immediate = ctx.steer_yield_immediate,
     };
     const start_res: anyerror!managed_execution.PreparedSnapshot = if (ctx.defer_wait and input.yield_time_ms > 0 and ctx.pending_call_sink != null) blk: {
@@ -1176,12 +1191,8 @@ fn callRun(
         if (deferred != .pending) break :blk deferred.existing;
         var run = deferred.pending;
         errdefer runtime.cancelUnpublished(run.execution_id);
-        const owned_id = try ctx.allocator.dupe(u8, run.execution_id);
-        const owned_reason = if (reason_line) |line| try ctx.allocator.dupe(u8, line) else null;
-        run.execution_id = owned_id;
-        const slot = try ctx.allocator.create(tool_dispatch.PendingCall);
-        slot.* = .{ .handle_id = owned_id, .change_seq = runtime.waitAnyChanged(0, 0), .run = run, .reason_line = owned_reason, .bridge_registration = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |reg| @ptrCast(reg) else null) else null };
-        ctx.pending_call_sink.?.* = slot;
+        const bridge: ?*anyopaque = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |reg| @ptrCast(reg) else null) else null;
+        try stashPendingCall(&ctx, runtime, &run, reason_line, bridge);
         bridge_handed_off = true;
         return .{ .success = &.{} };
     } else runtime.startCaptured(ctx.allocator, start_input);
@@ -1395,8 +1406,9 @@ const steering_notice = "New steering arrived, so this call returned while the c
     "Read the steering first. The session stays yours: use interact with this session_id to follow it, or stop to end it.";
 
 fn steerYieldRequested(ctx: tool_dispatch.DispatchContext) bool {
-    const flag = ctx.tool_yield_flag orelse return false;
-    return flag.load(.seq_cst);
+    const grace_ms = if (ctx.steer_yield_immediate) 0 else managed_execution.steerYieldGraceMs();
+    const now_ms = io_mod.awakeMilliTimestamp();
+    return managed_execution.steerYieldDue(ctx.tool_yield_flag, ctx.mail_yield_since_ms, now_ms -| grace_ms, now_ms, grace_ms);
 }
 
 const SteeringYield = struct {
@@ -1468,6 +1480,7 @@ fn noteTimeoutYield(
 fn withoutSteeringYield(ctx: tool_dispatch.DispatchContext, yield_time_ms: u32) tool_dispatch.DispatchContext {
     var result = ctx;
     if (yield_time_ms == 0) result.tool_yield_flag = null;
+    if (yield_time_ms == 0) result.mail_yield_since_ms = null;
     return result;
 }
 
@@ -2048,14 +2061,24 @@ fn callInteract(
     }
     // While this call waits, the rows of the command's `fx mcp call` requests
     // show in its group. They run whether or not it follows the command.
+    var follower_handed_off = false;
     const follower = followCommand(ctx, runtime.endNoticeId(session_id));
-    defer if (comptime mcp_call_bridge.supported) if (follower) |registration| mcp_call_bridge.unfollow(registration);
+    defer if (comptime mcp_call_bridge.supported) if (!follower_handed_off) if (follower) |registration| mcp_call_bridge.unfollow(registration);
+    if (ctx.defer_wait and yield_time_ms > 0 and ctx.pending_call_sink != null) {
+        var run = runtime.beginWaitDeferred(session_id, yield_time_ms, ctx.steer_yield_immediate) catch |err| return runtimeFailure(ctx, err);
+        errdefer runtime.cancelPendingWait(session_id, run.waiter_id);
+        const bridge: ?*anyopaque = if (comptime mcp_call_bridge.supported) (if (follower) |reg| @ptrCast(reg) else null) else null;
+        try stashPendingCall(&ctx, runtime, &run, null, bridge);
+        follower_handed_off = true;
+        return .{ .success = &.{} };
+    }
     var prepared = runtime.waitOrYield(
         ctx.allocator,
         session_id,
         yield_time_ms,
         ctx.cancel_flag,
         ctx.tool_yield_flag,
+        ctx.mail_yield_since_ms,
         ctx.steer_yield_immediate,
     ) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
@@ -2427,6 +2450,7 @@ fn callTtyRun(
         .replay_output = observed.replay_output,
         .next_cursor = observed.next_cursor,
         .output_incomplete = observed.output_incomplete,
+        .output_truncated = observed.output_truncated,
         .error_name = if (observed.timed_out) "TimeoutExpired" else null,
         .max_output_bytes = ctx.max_command_output_bytes,
         .published_running = observed.state == .running,
@@ -2570,6 +2594,7 @@ fn callTtyInteract(
         .replay_output = observed.replay_output,
         .next_cursor = observed.next_cursor,
         .output_incomplete = observed.output_incomplete,
+        .output_truncated = observed.output_truncated,
         .error_name = if (observed.timed_out) "TimeoutExpired" else null,
         .max_output_bytes = ctx.max_command_output_bytes,
         .published_running = true,
@@ -2649,6 +2674,7 @@ fn callTtyStop(
         .replay_output = observed.replay_output,
         .next_cursor = observed.next_cursor,
         .output_incomplete = observed.output_incomplete,
+        .output_truncated = observed.output_truncated,
         .error_name = if (observed.timed_out) "TimeoutExpired" else null,
         .max_output_bytes = ctx.max_command_output_bytes,
         .published_running = true,
@@ -2774,13 +2800,16 @@ fn waitTtyExitOrYield(
     var authority = reloadTerminalAuthority(ctx, session_id) catch |err|
         return .{ .failure = try runtimeFailure(ctx, err) };
     defer authority.deinit();
+    var yielded = false;
     var waited: ParsedTerminalExecution = .{ .result = terminal_action_executor.execute(.{
         .alloc = ctx.allocator,
         .lifecycle_allocator = ctx.lifecycle_allocator,
         .runtime = ctx.terminal_client orelse return .{ .failure = try unavailable(ctx) },
         .cancel_flag = ctx.cancel_flag,
         .yield_flag = ctx.tool_yield_flag,
+        .mail_yield_since_ms = ctx.mail_yield_since_ms,
         .yield_grace_ms = if (ctx.steer_yield_immediate) 0 else managed_execution.steerYieldGraceMs(),
+        .yielded = &yielded,
     }, .{ .wait = .{
         .session_id = session_id,
         .return_when = .exit,
@@ -2791,7 +2820,7 @@ fn waitTtyExitOrYield(
     switch (waited.result.view()) {
         .failure => |failure| {
             const user_cancelled = if (ctx.cancel_flag) |flag| flag.load(.seq_cst) else false;
-            if (failure.code == .cancelled and !user_cancelled and steerYieldRequested(ctx)) {
+            if (failure.code == .cancelled and !user_cancelled and yielded) {
                 debug_trace.logf("shell", "tty wait yielded for steering session={s} grace_ms={d}", .{ session_id, if (ctx.steer_yield_immediate) @as(i64, 0) else managed_execution.steerYieldGraceMs() });
                 return .{ .state = .running };
             }
@@ -5650,6 +5679,26 @@ test "a command returned for steering tells the model it still runs" {
     try std.testing.expect(!steerYieldRequested(.{ .allocator = alloc, .tool_yield_flag = &flag }));
     flag.store(true, .seq_cst);
     try std.testing.expect(steerYieldRequested(.{ .allocator = alloc, .tool_yield_flag = &flag }));
+
+    const grace = managed_execution.steerYieldGraceMs();
+    const now = io_mod.awakeMilliTimestamp();
+    var since = std.atomic.Value(i64).init(0);
+    try std.testing.expect(!steerYieldRequested(.{ .allocator = alloc, .mail_yield_since_ms = &since }));
+    try std.testing.expect(!steerYieldRequested(.{ .allocator = alloc, .mail_yield_since_ms = &since, .steer_yield_immediate = true }));
+    since.store(now +| 60_000, .seq_cst);
+    try std.testing.expect(!steerYieldRequested(.{ .allocator = alloc, .mail_yield_since_ms = &since }));
+    since.store(@max(@as(i64, 1), now), .seq_cst);
+    const fresh = steerYieldRequested(.{ .allocator = alloc, .mail_yield_since_ms = &since });
+    if (io_mod.awakeMilliTimestamp() -| now < grace) try std.testing.expect(!fresh);
+    try std.testing.expect(steerYieldRequested(.{ .allocator = alloc, .mail_yield_since_ms = &since, .steer_yield_immediate = true }));
+    if (now > grace +| 50) {
+        since.store(@max(@as(i64, 1), now -| grace -| 50), .seq_cst);
+        try std.testing.expect(steerYieldRequested(.{ .allocator = alloc, .mail_yield_since_ms = &since }));
+    }
+    const zero_ctx = withoutSteeringYield(.{ .allocator = alloc, .tool_yield_flag = &flag, .mail_yield_since_ms = &since }, 0);
+    try std.testing.expect(zero_ctx.tool_yield_flag == null and zero_ctx.mail_yield_since_ms == null);
+    const wait_ctx = withoutSteeringYield(.{ .allocator = alloc, .tool_yield_flag = &flag, .mail_yield_since_ms = &since }, 1);
+    try std.testing.expect(wait_ctx.tool_yield_flag == &flag and wait_ctx.mail_yield_since_ms == &since);
 }
 
 test "shell interaction wait bounds empty observations without delaying writes" {
@@ -5667,16 +5716,16 @@ test "shell interaction wait bounds empty observations without delaying writes" 
         .{ .backend = .tty, .has_input = false, .requested_ms = 30_000, .expected_ms = 30_000 },
         .{ .backend = .tty, .has_input = false, .requested_ms = 45_000, .expected_ms = 45_000 },
         .{ .backend = .tty, .has_input = false, .requested_ms = 60_000, .expected_ms = 60_000 },
-        .{ .backend = .tty, .has_input = false, .requested_ms = 300_000, .expected_ms = 300_000 },
-        .{ .backend = .tty, .has_input = false, .requested_ms = 999_999, .expected_ms = 300_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 300_000, .expected_ms = 120_000 },
+        .{ .backend = .tty, .has_input = false, .requested_ms = 999_999, .expected_ms = 120_000 },
         .{ .backend = .captured, .has_input = false, .requested_ms = 0, .expected_ms = 30_000 },
         .{ .backend = .captured, .has_input = false, .requested_ms = 200, .expected_ms = 30_000 },
         .{ .backend = .captured, .has_input = false, .requested_ms = 5_000, .expected_ms = 30_000 },
         .{ .backend = .captured, .has_input = false, .requested_ms = 29_999, .expected_ms = 30_000 },
         .{ .backend = .captured, .has_input = false, .requested_ms = 30_000, .expected_ms = 30_000 },
         .{ .backend = .captured, .has_input = false, .requested_ms = 60_000, .expected_ms = 60_000 },
-        .{ .backend = .captured, .has_input = false, .requested_ms = 300_000, .expected_ms = 300_000 },
-        .{ .backend = .captured, .has_input = false, .requested_ms = 999_999, .expected_ms = 300_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 300_000, .expected_ms = 120_000 },
+        .{ .backend = .captured, .has_input = false, .requested_ms = 999_999, .expected_ms = 120_000 },
         .{ .backend = .tty, .has_input = true, .requested_ms = 0, .expected_ms = 0 },
         .{ .backend = .tty, .has_input = true, .requested_ms = 200, .expected_ms = 200 },
         .{ .backend = .tty, .has_input = true, .requested_ms = 1_000, .expected_ms = 1_000 },
@@ -5722,8 +5771,10 @@ test "shell caps a wait over the action limit instead of refusing the call" {
     const ctx = tool_dispatch.DispatchContext{ .allocator = alloc };
     const cases = [_]struct { args: []const u8, expected_ms: u32 }{
         .{ .args = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":120000}", .expected_ms = 120_000 },
+        .{ .args = "{\"action\":\"run\",\"command\":\"true\",\"tty\":true,\"yield_time_ms\":120001}", .expected_ms = 120_000 },
         .{ .args = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":300001}", .expected_ms = managed_contract.max_wait_ceiling_ms },
         .{ .args = "{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":1000}", .expected_ms = 1_000 },
+        .{ .args = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":120001}", .expected_ms = 120_000 },
         .{ .args = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":300001}", .expected_ms = managed_contract.max_wait_ceiling_ms },
         .{ .args = "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":45000}", .expected_ms = 45_000 },
     };
@@ -5795,6 +5846,107 @@ test "runInputFor applies the 10 s floor only to solo waiting captured runs" {
             try std.testing.expect(withoutSteeringYield(ctx, out.yield_time_ms).tool_yield_flag == &flag);
         }
     }
+}
+
+test "shell wait cap bounds run and interact at 120000 ms with quiet crossing" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(u32, 30_000), defaultYieldTime(.run));
+    try std.testing.expectEqual(@as(u32, 120_000), boundedYieldTime(.run, 120_000));
+    try std.testing.expectEqual(@as(u32, 30_000), boundedYieldTime(.run, 30_000));
+    try std.testing.expectEqual(@as(u32, 0), boundedYieldTime(.run, 0));
+    try std.testing.expectEqual(@as(u32, 30_000), effective_interact_yield_time(.tty, true, 120_000));
+    const limit = quiet_notice.limitFromValue(null);
+    const t0: i64 = 1_000;
+    const before = quiet_notice.poll(quiet_notice.beginWait(t0, t0, 120_000, limit), t0 + 119_999, t0, limit);
+    try std.testing.expect(limit == 120_000 and before.end == null and !before.crossed and before.wait.armed);
+    const at_cap = quiet_notice.poll(before.wait, t0 + 120_000, t0, limit);
+    try std.testing.expect(at_cap.end == .ceiling and at_cap.crossed);
+    const times = quiet_notice.timesFor(true, t0 + 120_000, t0, t0, limit).?;
+    try std.testing.expect(times.running_ms == 120_000 and times.quiet_ms == 120_000 and times.notice);
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    const trace_path = try std.Io.Dir.path.join(alloc, &.{ dir, "wait-cap.log" });
+    defer alloc.free(trace_path);
+    debug_trace.resetForTest();
+    defer debug_trace.resetForTest();
+    try debug_trace.configureForTestWithScopes(alloc, trace_path, "shell,managed-execution,core");
+    var memory: ?types.ToolResultMemory = null;
+    try publishQuietCrossing(.{ .allocator = alloc, .tool_result_memory_sink = &memory }, .{ .execution_id = @constCast("shell-cap"), .command = @constCast("true"), .cwd = @constCast("/tmp"), .retained = true, .state = .running, .output_delta = @constCast(""), .output_truncated = false, .running_ms = times.running_ms, .quiet_ms = times.quiet_ms, .quiet_notice = times.notice, .quiet_crossed = at_cap.crossed });
+    defer if (memory) |m| types.freeToolResultMemory(alloc, m);
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    var cancel = std.atomic.Value(bool).init(true);
+    const auth: command_admission.CommandExecutionAuthority = .{ .shell_allowed = .{ .fingerprint = .init(.{ .command = "true", .resolved_cwd = "/tmp", .target_os = builtin.target.os.tag, .environment = .legacy }), .source = .yolo } };
+    const over: managed_execution.StartCapturedInput = .{ .execution_id = "cap-over", .command = "true", .cwd = "/tmp", .environment = .legacy, .authority = auth, .max_output_bytes = 4096, .timeout_ms = 600_000, .command_artifact_dir = null, .yield_time_ms = 120_001, .cancel_flag = &cancel };
+    const start_res = runtime.startCaptured(alloc, over);
+    const wait_res = runtime.waitOrYield(alloc, "cap-over", 120_001, null, null, null, false);
+    const trace = try readTraceForTest(alloc, trace_path);
+    defer alloc.free(trace);
+    _ = try traceLineWith(trace, "[shell] event=quiet_crossing", "quiet_ms=120000");
+    try std.testing.expect(std.mem.find(u8, trace, "yielded for steering") == null and std.mem.find(u8, trace, "source=timeout") == null and std.mem.find(u8, trace, "quiet_crossing_dropped") == null);
+    try std.testing.expectEqual(@as(u64, 120_000), memory.?.quiet_crossing.?.quiet_ms);
+    try std.testing.expectEqual(@as(u32, 120_000), boundedYieldTime(.run, 300_000));
+    try std.testing.expectEqual(@as(u32, 120_000), boundedYieldTime(.run, 120_001));
+    try std.testing.expectEqual(@as(u32, 120_000), boundedYieldTime(.interact, 300_000));
+    try std.testing.expectEqual(@as(u32, 120_000), effective_interact_yield_time(.captured, false, 300_000));
+    try std.testing.expectEqual(@as(u32, 120_000), effective_interact_yield_time(.tty, false, 300_000));
+    try std.testing.expectError(error.InvalidYieldTime, start_res);
+    try std.testing.expectError(error.InvalidWaitCeiling, wait_res);
+}
+
+test "shell wait cap fuzz covers random, broken, and quiet poll laws" {
+    const alloc = std.testing.allocator;
+    var jbuf: [128]u8 = undefined;
+    for ([_]struct { raw: []const u8, exp: ?u32 }{ .{ .raw = "-1", .exp = null }, .{ .raw = "1.5", .exp = null }, .{ .raw = "1e3", .exp = null }, .{ .raw = "\"abc\"", .exp = null }, .{ .raw = "4294967296", .exp = null }, .{ .raw = "\"120001\"", .exp = null }, .{ .raw = "-0", .exp = null }, .{ .raw = "true", .exp = null }, .{ .raw = "[]", .exp = null }, .{ .raw = "{}", .exp = null }, .{ .raw = "", .exp = null }, .{ .raw = "null", .exp = 30_000 } }) |c| {
+        const raw = try std.mem.print(&jbuf, "{{\"action\":\"run\",\"command\":\"true\",\"yield_time_ms\":{s}}}", .{c.raw});
+        if (try decodeInputFor(alloc, raw, false)) |in| {
+            defer in.deinit(alloc);
+            try std.testing.expectEqual(c.exp.?, in.as(OwnedInput).value.yield_time_ms);
+        } else try std.testing.expect(c.exp == null);
+    }
+    var prng = std.Random.DefaultPrng.init(0x5eed_120c_a901_0001);
+    const rng = prng.random();
+    const edges = [_]u32{ 0, 1, 5_000, 10_000, 30_000, 119_999, 120_000, 120_001, 300_000, std.math.maxInt(u32) };
+    const limit = quiet_notice.limitFromValue(null);
+    var seen_capped, var seen_floored, var seen_passthrough, var seen_acp_capped, var seen_zero = .{ false, false, false, false, false };
+    for (0..512) |i| {
+        const action = rng.enumValue(Action);
+        const backend = rng.enumValue(managed_contract.Backend);
+        const role = rng.enumValue(terminal_contracts.TransportRole);
+        const has_input, const tty, const trailing = .{ rng.boolean(), rng.boolean(), rng.boolean() };
+        const req = if (i % 4 == 0) edges[rng.uintLessThan(usize, edges.len)] else rng.intRangeAtMost(u32, 0, 1_000_000);
+        const timeout_ms: ?u64 = if (rng.boolean()) null else rng.intRangeAtMost(u64, 1, 3_600_000);
+        const bounded = boundedYieldTime(action, req);
+        if (action == .stop) {
+            try std.testing.expectEqual(req, bounded);
+            continue;
+        }
+        try std.testing.expectEqual(@min(req, @as(u32, 120_000)), bounded);
+        const dj = try std.mem.print(&jbuf, "{{\"action\":\"{s}\",{s},\"yield_time_ms\":{d}}}", .{ @tagName(action), if (action == .run) (if (tty) "\"command\":\"true\",\"tty\":true" else "\"command\":\"true\"") else "\"session_id\":\"s1\"", req });
+        const din = (try decodeInputFor(alloc, dj, false)) orelse return error.TestUnexpectedResult;
+        defer din.deinit(alloc);
+        try std.testing.expectEqual(bounded, din.as(OwnedInput).value.yield_time_ms);
+        seen_capped = seen_capped or (req > 120_000);
+        const step: struct { eff: u32, lo: u32, hi: u32 } = if (action == .run) blk: {
+            const out = runInputFor(.{ .allocator = std.testing.allocator, .terminal_transport_role = role, .has_trailing_ready_call = trailing }, .{ .action = .run, .command = "true", .tty = tty, .yield_time_ms = bounded, .timeout_ms = timeout_ms });
+            try std.testing.expectEqual(timeout_ms, out.timeout_ms);
+            seen_zero = seen_zero or (req == 0);
+            seen_acp_capped = seen_acp_capped or (role == .acp and bounded > 30_000);
+            break :blk .{ .eff = out.yield_time_ms, .lo = if (!tty and req > 0 and !trailing) 10_000 else 0, .hi = if (role == .acp) 30_000 else 120_000 };
+        } else .{ .eff = effective_interact_yield_time(backend, has_input, bounded), .lo = if (has_input) 0 else if (backend == .captured) 30_000 else 5_000, .hi = if (has_input) 30_000 else 120_000 };
+        try std.testing.expect(step.lo <= step.hi and step.eff == @min(@max(bounded, step.lo), step.hi));
+        const paths: u2 = @as(u2, @intFromBool(step.eff > req)) + @intFromBool(req > step.hi) + @intFromBool(step.eff == req);
+        try std.testing.expectEqual(@as(u2, 1), paths);
+        seen_floored = seen_floored or (step.eff > req);
+        seen_passthrough = seen_passthrough or (step.eff == req and req > 0);
+        const w = quiet_notice.beginWait(0, 0, step.eff, limit);
+        if (step.eff > 0) try std.testing.expect(quiet_notice.poll(w, @as(i64, step.eff) - 1, 0, limit).end == null);
+        const done = quiet_notice.poll(w, @as(i64, step.eff), 0, limit);
+        try std.testing.expect(done.end == .ceiling and done.crossed == (step.eff >= limit));
+    }
+    try std.testing.expect(seen_capped and seen_floored and seen_passthrough and seen_acp_capped and seen_zero);
 }
 
 test "shell decoder rejects removed handoff and legacy actions" {
@@ -9057,6 +9209,79 @@ test "a turn-end lease release runs again while the terminal client is full" {
     try std.testing.expectError(error.TerminalLeaseCleanupFailed, releaseAgentWriteLease(t.context(), steered));
 }
 
+test "waitTtyExitOrYield stays running when mail or tool yield flag clears between cancel and completion" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+
+    const session_id = try t.startSteeredTty("sleep 30", 5);
+    defer t.alloc.free(session_id);
+
+    const Hook = struct {
+        var vtable: std.Io.VTable = undefined;
+        var waiter_tid: ?std.Thread.Id = null;
+        var mail_ptr: ?*std.atomic.Value(i64) = null;
+        var flag_ptr: ?*std.atomic.Value(bool) = null;
+        var cleared: std.atomic.Value(bool) = .init(false);
+
+        fn onPoll(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            if (waiter_tid) |tid| if (std.Thread.getCurrentId() == tid and !cleared.swap(true, .seq_cst)) {
+                if (mail_ptr) |m| m.store(0, .seq_cst);
+                if (flag_ptr) |f| f.store(false, .seq_cst);
+            };
+            std.Thread.yield() catch {};
+        }
+    };
+
+    for ([_]bool{ true, false }) |use_mail| {
+        var cancel = std.atomic.Value(bool).init(false);
+        var mail_since = std.atomic.Value(i64).init(if (use_mail) 1 else 0);
+        var yield_flag = std.atomic.Value(bool).init(!use_mail);
+        var ctx = t.context();
+        ctx.cancel_flag = &cancel;
+        ctx.mail_yield_since_ms = &mail_since;
+        ctx.tool_yield_flag = &yield_flag;
+        ctx.steer_yield_immediate = true;
+
+        const base = io_mod.getIo();
+        Hook.vtable = base.vtable.*;
+        Hook.vtable.sleep = Hook.onPoll;
+        Hook.waiter_tid = std.Thread.getCurrentId();
+        Hook.mail_ptr = &mail_since;
+        Hook.flag_ptr = &yield_flag;
+        Hook.cleared.store(false, .seq_cst);
+        const prev = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &Hook.vtable });
+        const outcome = waitTtyExitOrYield(ctx, session_id, 30_000);
+        io_mod.restoreIoForTest(prev);
+
+        try std.testing.expect(Hook.cleared.load(.seq_cst));
+        try std.testing.expectEqual(@as(i64, 0), mail_since.load(.seq_cst));
+        try std.testing.expect(!yield_flag.load(.seq_cst));
+        switch (try outcome) {
+            .state => |state| try std.testing.expectEqual(managed_execution.SnapshotState.running, state),
+            .failure => |res| {
+                defer res.deinit(t.alloc);
+                std.debug.print("unexpected failure (use_mail={}): {s}\n", .{ use_mail, switch (res) {
+                    .failure, .success => |b| b,
+                    .rich => |r| r.text,
+                } });
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+
+    var authority = try reloadTerminalAuthority(t.context(), session_id);
+    defer authority.deinit();
+    var inspected = try terminal_action_executor.execute(.{
+        .alloc = t.alloc,
+        .lifecycle_allocator = t.alloc,
+        .runtime = &t.client,
+    }, .{ .inspect = .{ .session_id = session_id, .authority = authority.view() } });
+    defer inspected.deinit(t.alloc);
+    try std.testing.expect(inspected.view().success.inspect.session.lifecycle == .running);
+}
+
 test "an unpublished tty close runs again while the terminal client is full" {
     if (comptime builtin.target.os.tag == .wasi) return;
     var t: TtySteeringCancelTest = undefined;
@@ -9135,6 +9360,124 @@ test "process exit during a busy-client retry ends the steered stop at once and 
     _ = try traceLineWith(trace, "steering-detached command stop gave up session_id=", " reason=runtime_stopping");
     _ = try traceLineWith(trace, "steering-detached command stop failed session_id=", " err=runtime_stopping dropped=background_command_stop");
     try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, trace, "dropped=background_command_stop"));
+}
+
+test "capability parallel tty stops of one subagent turn do not leak file descriptors" {
+    const os_tag = builtin.target.os.tag;
+    if (comptime builtin.single_threaded or (os_tag != .linux and os_tag != .macos)) return error.SkipZigTest;
+
+    const Helper = struct {
+        fn countOpenFdsUnder(root_path: []const u8) !usize {
+            const fd_dir_path = comptime switch (os_tag) {
+                .linux => "/proc/self/fd",
+                .macos => "/dev/fd",
+                else => unreachable,
+            };
+            const io = io_mod.getIo();
+            var dir = try std.Io.Dir.openDirAbsolute(io, fd_dir_path, .{ .iterate = true });
+            defer dir.close(io);
+            var total: usize = 0;
+            var it = dir.iterate();
+            while (try it.next(io)) |entry| {
+                const fd = std.fmt.parseInt(std.posix.fd_t, entry.name, 10) catch continue;
+                if (fd == dir.handle) continue;
+                var path_buf: [std.Io.Dir.max_path_bytes:0]u8 = undefined;
+                const resolved: []const u8 = comptime_blk: switch (os_tag) {
+                    .macos => {
+                        if (std.c.fcntl(fd, @as(c_int, 50), @intFromPtr(&path_buf)) == -1) continue;
+                        break :comptime_blk std.mem.sliceTo(&path_buf, 0);
+                    },
+                    .linux => {
+                        const len = dir.readLink(io, entry.name, path_buf[0..]) catch continue;
+                        const raw = path_buf[0..len];
+                        const deleted = " (deleted)";
+                        break :comptime_blk if (std.mem.endsWith(u8, raw, deleted)) raw[0 .. raw.len - deleted.len] else raw;
+                    },
+                    else => unreachable,
+                };
+                if (std.mem.eql(u8, resolved, root_path) or
+                    (resolved.len > root_path.len and std.mem.startsWith(u8, resolved, root_path) and resolved[root_path.len] == '/'))
+                {
+                    total += 1;
+                }
+            }
+            return total;
+        }
+
+        fn stopSteeredBatch(alloc: Allocator, iter: usize, session_count: usize) !void {
+            var memory = session_child_store.MemoryBlobsForTesting.init(alloc);
+            defer memory.deinit();
+
+            var t: TtySteeringCancelTest = undefined;
+            try t.init();
+            var torn_down = false;
+            errdefer if (!torn_down) t.deinit();
+
+            // Use a v2 blob-backed capability so detached stops share a fresh
+            // duplicate with cold terminal directory slots.
+            const terminal_path = try std.Io.Dir.path.join(
+                alloc,
+                &.{ t.home, ".fx", "terminal", TtySteeringCancelTest.owner_session_id },
+            );
+            defer alloc.free(terminal_path);
+            const v2_cap = try session_child_store.SessionChildCapability.initBlobs(
+                alloc,
+                memory.blobs(),
+                terminal_path,
+                .writable,
+            );
+            t.capability.deinit();
+            t.capability = v2_cap;
+            try t.tmp.dir.deleteDir(io_mod.getIo(), ".fx/sessions/" ++ TtySteeringCancelTest.owner_session_id);
+            try std.testing.expectEqual(@as(usize, 0), try countOpenFdsUnder(terminal_path));
+
+            var ids: [2][]u8 = undefined;
+            var started: usize = 0;
+            defer for (ids[0..started]) |id| alloc.free(id);
+            while (started < session_count) : (started += 1) {
+                ids[started] = try t.startSteeredTty("sleep 30", 5);
+            }
+
+            try stopDetachedForTurn(t.context(), 5, true);
+            t.runtime.shutdown();
+            for (ids[0..started]) |id| {
+                if (t.runtime.stateFor(id)) |state| try std.testing.expect(state != .running);
+            }
+            // Confirm the path filter observes the owner capability's live fds.
+            try std.testing.expect((try countOpenFdsUnder(terminal_path)) > 0);
+
+            // Inspect backend_drained before client.deinit() resets it, and
+            // count remaining fds before tmp.cleanup() removes the directory.
+            t.client.closeOwnedTerminals();
+            t.client.joinExitDrainForTest(10_000);
+            const drained = t.client.backend_drained;
+            t.client.deinit();
+            t.runtime.deinit();
+            t.capability.deinit();
+            torn_down = true;
+            defer {
+                t.alloc.free(t.home);
+                t.tmp.cleanup();
+            }
+            try std.testing.expect(drained);
+            const leaked_fds = try countOpenFdsUnder(terminal_path);
+            if (leaked_fds != 0) {
+                std.debug.print(
+                    "capability parallel tty stop leaked fds at iter={d} sessions={d}: leaked={d}\n",
+                    .{ iter, session_count, leaked_fds },
+                );
+                try std.testing.expectEqual(@as(usize, 0), leaked_fds);
+            }
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    // Prime one-time runtime state with a single-session stop (no concurrency).
+    try Helper.stopSteeredBatch(alloc, 0, 1);
+
+    for (0..8) |iter| {
+        try Helper.stopSteeredBatch(alloc, iter, 2);
+    }
 }
 
 /// Fails unless the retry wait that process exit interrupted ended at its

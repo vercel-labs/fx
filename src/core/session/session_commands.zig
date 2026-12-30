@@ -202,6 +202,7 @@ fn postCommitResolutionError(
             .reserved_provider_id,
             .unsupported_proxy,
             .refused_gateway_base_url,
+            .removed_review_model,
             => {},
         }
     }
@@ -1779,7 +1780,7 @@ pub fn Commands(comptime App: type) type {
             const session_id = app_session_runtime.Runtime(App).activeSessionId(agent);
             const started = app.hook_gate.begin(lifecycle, .{ .model = change }, @intFromPtr(agent), session_id) catch |err| {
                 switch (err) {
-                    error.HookGateBusy => app_permission_runtime.Runtime(App).writeChangeNotice(app, "A hook check is still running. Press Esc twice to stop it."),
+                    error.HookGateBusy => app_permission_runtime.Runtime(App).writeChangeNotice(app, "A hook check is still running. Press esc twice to stop it."),
                     else => {
                         debug_trace.logf("hooks", "refused the model change: its hook check could not start: {t}", .{err});
                         app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was refused: its hook check could not start.");

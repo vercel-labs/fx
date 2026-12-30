@@ -15,7 +15,7 @@ strictly cold-only `std_neutral` functions via `cool_cold_only_std_neutral`
 with `llc -filetype=obj -O=3` (defaulting to the AArch64 cold machine outliner,
 `-aarch64-min-jump-table-entries=10`, and `--outliner-suffix` on `aarch64`; when
 `--outliner-suffix` is enabled, emits textual IR via `llvm-dis` and assembly via
-`llc -filetype=asm`, runs `scripts.pgso.outliner_suffix`, and assembles via
+`llc -filetype=asm`, runs `scripts.split_opt.outliner_suffix`, and assembles via
 `llvm-mc -filetype=obj`), and links/strips/signs the output.
 """
 
@@ -26,9 +26,11 @@ from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 import ctypes as C
 import dataclasses
+import hashlib
 import json
 import os
 import pathlib
+import platform
 import re
 import shlex
 import shutil
@@ -36,7 +38,6 @@ import subprocess
 import sys
 import tempfile
 import time
-import types
 from typing import Any, TypeVar
 
 SCRIPT_DIR = pathlib.Path(__file__).resolve().parent
@@ -44,17 +45,20 @@ REPO_ROOT = SCRIPT_DIR.parent
 if __package__ in (None, "") and str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from scripts import child_process, zig_verbose
+from scripts import check_split_opt_artifact, child_process, zig_text, zig_verbose
+from scripts.clean_git import clean_git_environment, git_command
 from scripts.zig_imports import show_error
-from scripts.pgso import outliner_suffix as pgso_outliner_suffix
-from scripts.pgso.ir_cold_pre_minsize import (
+from scripts.split_opt import outliner_suffix as split_opt_outliner_suffix
+from scripts.split_opt.ir_helpers import (
     ATTR_INDEX_FUNCTION,
+    PgsoError,
+    ZIG_CC_LINK_FLAGS,
     _load_libllvm,
     _load_module,
     _value_name,
+    parse_compiler_runtime,
+    unoptimized_bitcode_argv,
 )
-from scripts.pgso.model import PgsoError
-from scripts.pgso.pipeline import parse_compiler_runtime, unoptimized_bitcode_argv
 
 OPTIMIZE_MODE = "ReleaseSafe"
 ARTIFACTS: tuple[str, ...] = (
@@ -75,9 +79,8 @@ UPDATE_CHANNELS: tuple[str, ...] = ("stable", "dev")
 COLD_MODES: tuple[str, ...] = ("oz", "os")
 OPT_PASSES = "default<O3>,mergefunc,constmerge"
 OPT_CLEANUP_PASSES = "globaldce"
-# Matches scripts/pgso/pipeline.py FX_AARCH64_CODEGEN_FLAGS: leaves hot -O3/-O2
-# functions at 10 while raising minsize from 4 to 10 so small cold switches emit
-# compare/branch chains instead of 4-9 entry jump tables.
+# Leaves hot -O3/-O2 functions at 10 while raising minsize from 4 to 10 so small
+# cold switches emit compare/branch chains instead of 4-9 entry jump tables.
 AARCH64_CODEGEN_FLAGS: tuple[str, ...] = (
     "-aarch64-min-jump-table-entries=10",
 )
@@ -89,7 +92,11 @@ AARCH64_OUTLINER_FLAGS: tuple[str, ...] = (
 DEFAULT_TARGET = "aarch64-macos"
 DEFAULT_MIN_MACOS = "15.0.0"
 MACOS_STACK_SIZE_HEX = "1000000"  # 16 MiB, matching Zig's LC_MAIN stacksize
-MACOS_SIGN_PAGE_SIZE = "16384"
+MACOS_SIGN_PAGE_SIZE_ARM64 = "16384"
+MACOS_SIGN_PAGE_SIZE_X86_64 = "4096"
+MACOS_SIGN_PAGE_SIZE = MACOS_SIGN_PAGE_SIZE_ARM64
+PINNED_LLVM_VERSION = "22.1.8"
+BUILD_SECRET_ENV_VARS: tuple[str, ...] = ("FX_GOOGLE_OAUTH_CLIENT_SECRET",)
 HOMEBREW_LLVM_BIN = pathlib.Path("/opt/homebrew/opt/llvm@22/bin")
 DEFAULT_HOT_PREFIXES = SCRIPT_DIR / "split_opt_hot_prefixes.txt"
 DEFAULT_STD_NEUTRAL = SCRIPT_DIR / "split_opt_std_neutral.txt"
@@ -293,6 +300,12 @@ def resolve_triple_and_cpu(target: str, module_triple: str = "") -> tuple[str, s
     raise SplitOptError(f"unsupported target: {target}")
 
 
+def macos_sign_page_size(target: str) -> str:
+    return (
+        MACOS_SIGN_PAGE_SIZE_ARM64 if is_aarch64_target(target) else MACOS_SIGN_PAGE_SIZE_X86_64
+    )
+
+
 def min_macos_from_triple(triple: str) -> str:
     match = re.search(r"macosx(\d+\.\d+(?:\.\d+)?)", triple)
     return match.group(1) if match is not None else DEFAULT_MIN_MACOS
@@ -306,8 +319,9 @@ def build_pgso_ir_argv(
     update_channel: str,
     ir_prefix: pathlib.Path,
     ir_cache: pathlib.Path,
+    global_cache_dir: pathlib.Path | None = None,
 ) -> list[str]:
-    return [
+    argv = [
         str(zig),
         "build",
         "pgso-ir",
@@ -321,6 +335,9 @@ def build_pgso_ir_argv(
         str(ir_cache),
         "--verbose",
     ]
+    if global_cache_dir is not None:
+        argv.extend(("--global-cache-dir", str(global_cache_dir)))
+    return argv
 
 
 def build_opt_argv(
@@ -342,11 +359,11 @@ def build_ir_size_argv(
     options: Sequence[str] = (),
     python: str = sys.executable,
 ) -> list[str]:
-    """Build argv matching `scripts.pgso.pipeline.ir_size_argv` via `-m`."""
+    """Build argv for `scripts.split_opt.ir_size` via `-m`."""
     return [
         python,
         "-m",
-        "scripts.pgso.ir_size",
+        "scripts.split_opt.ir_size",
         "--libllvm",
         str(libllvm_path),
         *options,
@@ -363,11 +380,11 @@ def build_ir_merge_similar_argv(
     libllvm_path: pathlib.Path | str,
     python: str = sys.executable,
 ) -> list[str]:
-    """Build argv matching `scripts.pgso.pipeline.merge_similar_cold_argv` via `-m`."""
+    """Build argv for `scripts.split_opt.ir_merge_similar` via `-m`."""
     return [
         python,
         "-m",
-        "scripts.pgso.ir_merge_similar",
+        "scripts.split_opt.ir_merge_similar",
         "--libllvm",
         str(libllvm_path),
         str(in_bc),
@@ -390,9 +407,9 @@ def plan_data_size_passes(
 ) -> list[tuple[str, list[str], pathlib.Path]]:
     """Plan the ordered post-`opt` profile-free `ir_size` pipeline steps.
 
-    Order matches `scripts/pgso/pipeline.py` (`sparse-constants` through
-    `opt -passes=globaldce`, followed by `zeroext-i16`). Every intermediate
-    `.bc` file lives directly inside `work_dir`.
+    Runs `sparse-constants` through `opt -passes=globaldce`, followed by
+    `zeroext-i16`. Every intermediate `.bc` file lives directly inside
+    `work_dir`.
     """
     steps: list[tuple[str, list[str], pathlib.Path]] = []
     current = in_bc
@@ -1003,6 +1020,11 @@ def build_scratch_env(
     return env
 
 
+def strip_build_secrets(env: Mapping[str, str]) -> dict[str, str]:
+    """Return a copy of `env` with build-only secret variables removed."""
+    return {key: value for key, value in env.items() if key not in BUILD_SECRET_ENV_VARS}
+
+
 def _run_timed(
     label: str,
     cmd: Sequence[str],
@@ -1064,7 +1086,7 @@ def write_rodata_exclude_functions(
     """Expand `prefix_rules_path` against `in_bc`, merge explicit names, and write `out_path`.
 
     Writes sorted exact function names (one per line, no comments) matching
-    `scripts.pgso.ir_size._function_names`. Returns `(out_path, count)` when at
+    `scripts.split_opt.ir_size._function_names`. Returns `(out_path, count)` when at
     least one name is written, or `(None, 0)` when the merged set is empty.
     """
     names: set[str] = set()
@@ -1282,6 +1304,167 @@ def _resolve_tool(name: str) -> pathlib.Path:
     return pathlib.Path(found)
 
 
+_MINIMUM_ZIG_VERSION_RE = re.compile(r'\.minimum_zig_version\s*=\s*"([^"]+)"')
+_LLVM_VERSION_RE = re.compile(r"version\s+([0-9]+\.[0-9]+\.[0-9]+[^\s]*)")
+_VERSION_ZIG_RE = re.compile(r'^pub const version = "([^"]+)";', re.MULTILINE)
+
+
+def _strip_zon_line_comment(line: str) -> str:
+    in_string = False
+    escaped = False
+    for idx, ch in enumerate(line):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch == "/" and idx + 1 < len(line) and line[idx + 1] == "/":
+            return line[:idx]
+    return line
+
+
+def read_minimum_zig_version(repo_root: pathlib.Path) -> str:
+    """Read `.minimum_zig_version` from `repo_root/build.zig.zon`."""
+    zon_path = repo_root / "build.zig.zon"
+    try:
+        text = zig_text.read(zon_path)
+    except OSError as error:
+        raise SplitOptError(f"could not read {zon_path}: {error}") from error
+    for raw_line in zig_text.lines(text):
+        match = _MINIMUM_ZIG_VERSION_RE.search(_strip_zon_line_comment(raw_line))
+        if match is not None:
+            return match.group(1)
+    raise SplitOptError(f"could not parse .minimum_zig_version from {zon_path}")
+
+
+def _extract_llvm_version(text: str) -> str:
+    match = _LLVM_VERSION_RE.search(text)
+    if match is not None:
+        return match.group(1)
+    for line in text.splitlines():
+        stripped = line.strip()
+        if stripped:
+            return stripped
+    return "unknown"
+
+
+def query_and_verify_toolchain(
+    zig_path: pathlib.Path,
+    opt_path: pathlib.Path,
+    *,
+    needs_zig: bool,
+    repo_root: pathlib.Path,
+    allow_unpinned: bool,
+    env: dict[str, str] | None = None,
+) -> tuple[str | None, str]:
+    """Query `(zig_version, llvm_version)` and verify pinned versions unless `allow_unpinned`."""
+    try:
+        opt_out = _capture_stdout("opt --version", (opt_path, "--version"), env=env)
+    except SplitOptError:
+        if not allow_unpinned:
+            raise
+        opt_out = ""
+    llvm_version = _extract_llvm_version(opt_out)
+    if not allow_unpinned and PINNED_LLVM_VERSION not in opt_out:
+        raise SplitOptError(
+            f"expected pinned LLVM {PINNED_LLVM_VERSION} from {opt_path} --version, "
+            f"got {llvm_version!r}"
+        )
+
+    zig_version: str | None = None
+    if needs_zig:
+        try:
+            zig_out = _capture_stdout("zig version", (zig_path, "version"), env=env)
+        except SplitOptError:
+            if not allow_unpinned:
+                raise
+            zig_out = ""
+        zig_lines = [line.strip() for line in zig_out.splitlines() if line.strip()]
+        zig_version = zig_lines[0] if zig_lines else "unknown"
+        if not allow_unpinned:
+            expected_zig = read_minimum_zig_version(repo_root)
+            if zig_version != expected_zig:
+                raise SplitOptError(
+                    f"expected pinned Zig {expected_zig} from build.zig.zon "
+                    f"({zig_path} version returned {zig_version!r})"
+                )
+
+    return zig_version, llvm_version
+
+
+def _read_app_version(repo_root: pathlib.Path) -> str | None:
+    version_path = repo_root / "src" / "version.zig"
+    if not version_path.is_file():
+        return None
+    try:
+        text = zig_text.read(version_path)
+    except OSError:
+        return None
+    match = _VERSION_ZIG_RE.search(text)
+    return match.group(1) if match is not None else None
+
+
+def _run_git_query(
+    args: Sequence[str],
+    *,
+    repo_root: pathlib.Path,
+    env: dict[str, str] | None,
+) -> str | None:
+    try:
+        res = child_process.run(
+            git_command(repo_root, *args),
+            cwd=repo_root,
+            env=clean_git_environment(os.environ if env is None else env),
+            timeout_s=QUERY_TIMEOUT_SECONDS,
+            text=True,
+            errors="replace",
+        )
+    except (subprocess.TimeoutExpired, OSError):
+        return None
+    if res.returncode != 0:
+        return None
+    return (res.stdout or "").strip()
+
+
+def _read_git_identity(
+    repo_root: pathlib.Path,
+    *,
+    env: dict[str, str] | None,
+) -> tuple[str | None, int]:
+    """Return `(source_sha, build_number)` matching `build.zig:readBuildNumber`."""
+    head = _run_git_query(("rev-parse", "HEAD"), repo_root=repo_root, env=env)
+    source_sha = head if head else None
+    if source_sha is None:
+        return None, 0
+    shallow = _run_git_query(
+        ("rev-parse", "--is-shallow-repository"), repo_root=repo_root, env=env
+    )
+    if shallow != "false":
+        return source_sha, 0
+    count_raw = _run_git_query(
+        ("rev-list", "--count", "--first-parent", "HEAD"), repo_root=repo_root, env=env
+    )
+    if count_raw is None:
+        return source_sha, 0
+    try:
+        count = int(count_raw, 10)
+    except ValueError:
+        return source_sha, 0
+    return source_sha, count if count >= 0 else 0
+
+
+def _sha256_file(path: pathlib.Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _emit_unoptimized_bitcode(
     zig: pathlib.Path,
     *,
@@ -1291,6 +1474,7 @@ def _emit_unoptimized_bitcode(
     work_dir: pathlib.Path,
     out_bc: pathlib.Path,
     repo_root: pathlib.Path,
+    global_cache_dir: pathlib.Path | None = None,
     env: Mapping[str, str] | None = None,
 ) -> tuple[dict[str, float], dict[str, list[str]]]:
     ir_prefix = work_dir / "ir-prefix"
@@ -1304,6 +1488,7 @@ def _emit_unoptimized_bitcode(
         update_channel=update_channel,
         ir_prefix=ir_prefix,
         ir_cache=ir_cache,
+        global_cache_dir=global_cache_dir,
     )
     build_res, pgso_ir_s = _run_timed("pgso-ir", pgso_ir_cmd, cwd=repo_root, env=child_env)
     try:
@@ -1454,6 +1639,7 @@ def _link_macos(
     output_path: pathlib.Path,
     work_dir: pathlib.Path,
     env: dict[str, str] | None = None,
+    keep_pre_strip: pathlib.Path | None = None,
 ) -> tuple[dict[str, float], dict[str, list[str]], dict[str, int], pathlib.Path]:
     if sys.platform != "darwin":
         raise SplitOptError(
@@ -1487,6 +1673,9 @@ def _link_macos(
     )
     _, ld_s = _run_timed("ld", ld_cmd, cwd=work_dir, env=env)
     pre_strip_size = output_path.stat().st_size
+    if keep_pre_strip is not None:
+        keep_pre_strip.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(output_path, keep_pre_strip)
 
     strip_cmd = [str(strip), "-S", "-x", str(output_path)]
     _, strip_s = _run_timed("strip", strip_cmd, cwd=work_dir, env=env)
@@ -1499,7 +1688,7 @@ def _link_macos(
         "--options",
         "linker-signed",
         "--pagesize",
-        MACOS_SIGN_PAGE_SIZE,
+        macos_sign_page_size(target),
         str(output_path),
     ]
     _, codesign_s = _run_timed("codesign", codesign_cmd, cwd=work_dir, env=env)
@@ -1517,6 +1706,42 @@ def _link_macos(
     )
 
 
+def build_linux_zig_cc_argv(
+    zig: str | pathlib.Path,
+    *,
+    target: str,
+    obj_path: pathlib.Path,
+    output_path: pathlib.Path,
+    link_flags: Sequence[str],
+    strip: bool = True,
+) -> list[str]:
+    """Build Linux `zig cc` link argv with optional `-s`."""
+    argv = [
+        str(zig),
+        "cc",
+        "-target",
+        target,
+        "-O2",
+        *link_flags,
+    ]
+    if strip:
+        argv.append("-s")
+    argv.extend([str(obj_path), "-o", str(output_path), "-lc"])
+    return argv
+
+
+def _resolve_linux_strip_tool(llvm_bin: pathlib.Path | None = None) -> pathlib.Path:
+    if llvm_bin is not None:
+        candidate = llvm_bin / "llvm-strip"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    for candidate_name in ("llvm-strip", "strip"):
+        found = shutil.which(candidate_name)
+        if found is not None:
+            return pathlib.Path(found)
+    raise SplitOptError("missing executable under --llvm-bin or on PATH: llvm-strip or strip")
+
+
 def _link_linux(
     zig: pathlib.Path,
     *,
@@ -1524,33 +1749,54 @@ def _link_linux(
     obj_path: pathlib.Path,
     output_path: pathlib.Path,
     work_dir: pathlib.Path,
-) -> float:
+    llvm_bin: pathlib.Path | None = None,
+    env: dict[str, str] | None = None,
+    keep_pre_strip: pathlib.Path | None = None,
+) -> tuple[dict[str, float], dict[str, list[str]], dict[str, int]]:
     if not sys.platform.startswith("linux"):
         raise SplitOptError(
             f"linking {target} requires a Linux host (pass --skip-link to stop after llc)"
         )
-    from scripts.pgso import linux as pgso_linux
 
-    logs_dir = work_dir / "logs"
-    logs_dir.mkdir(parents=True, exist_ok=True)
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    # Use a non-"fx" selector so `link_candidate_binary` takes its profile-free
-    # `zig cc -O2 -Wl,--gc-sections -s` path rather than `_link_ordered_candidate`
-    # (which requires a merged PGO profile, startup order file, and control-link.json).
-    toolchain = types.SimpleNamespace(zig=zig, target=target)
-    paths = types.SimpleNamespace(
-        selector="split_opt",
-        profile_use_object=obj_path,
-        candidate_binary=output_path,
-        root=work_dir,
-        logs=logs_dir,
+    if keep_pre_strip is not None:
+        if output_path.resolve() == keep_pre_strip.resolve():
+            raise SplitOptError(f"--output must not collide with pre-strip path: {keep_pre_strip}")
+        keep_pre_strip.parent.mkdir(parents=True, exist_ok=True)
+        link_cmd = build_linux_zig_cc_argv(
+            zig,
+            target=target,
+            obj_path=obj_path,
+            output_path=keep_pre_strip,
+            link_flags=ZIG_CC_LINK_FLAGS,
+            strip=False,
+        )
+        _, link_s = _run_timed("link", link_cmd, cwd=work_dir, env=env, timeout_s=900.0)
+        pre_strip_size = _require_nonempty_file(keep_pre_strip, "pre-strip executable")
+        if output_path.exists():
+            output_path.unlink()
+        shutil.copy2(keep_pre_strip, output_path)
+        strip_tool = _resolve_linux_strip_tool(llvm_bin)
+        strip_cmd = [str(strip_tool), "--strip-all", str(output_path)]
+        _, strip_s = _run_timed("strip", strip_cmd, cwd=work_dir, env=env)
+        _require_nonempty_file(output_path, "stripped executable")
+        return (
+            {"link": link_s, "strip": strip_s},
+            {"link": link_cmd, "strip": strip_cmd},
+            {"pre_strip_binary": pre_strip_size},
+        )
+
+    link_cmd = build_linux_zig_cc_argv(
+        zig,
+        target=target,
+        obj_path=obj_path,
+        output_path=output_path,
+        link_flags=ZIG_CC_LINK_FLAGS,
+        strip=True,
     )
-    t0 = time.perf_counter()
-    try:
-        pgso_linux.link_candidate_binary(toolchain, paths)  # type: ignore[arg-type]
-    except PgsoError as error:
-        raise SplitOptError(str(error)) from error
-    return round(time.perf_counter() - t0, 4)
+    _, link_s = _run_timed("link", link_cmd, cwd=work_dir, env=env, timeout_s=900.0)
+    _require_nonempty_file(output_path, "stripped executable")
+    return ({"link": link_s}, {"link": link_cmd}, {})
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -1696,16 +1942,55 @@ def build_parser() -> argparse.ArgumentParser:
         help="Copy the compiled object file to this path (e.g. for check_forbidden_symbols.py).",
     )
     parser.add_argument(
+        "--keep-pre-strip",
+        action="store_true",
+        help="Keep the unstripped linked binary at <work-dir>/<artifact>.pre-strip "
+        "(e.g. for --check-startup-inflate, gdb, or check_split_opt_artifact --init --write).",
+    )
+    parser.add_argument(
         "--llvm-bin",
         default=None,
         help=f"Directory containing LLVM tools (default: {HOMEBREW_LLVM_BIN} if present, else PATH).",
+    )
+    parser.add_argument(
+        "--enforce-artifact",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Run check_split_opt_artifact after linking when --artifact=fx, --skip-link is "
+        "unset, and --target is in scripts/split_opt_artifact_baseline.json (default: auto).",
     )
     parser.add_argument(
         "--zig",
         default="zig",
         help="Path or name of the zig executable (default: zig).",
     )
+    parser.add_argument(
+        "--global-cache-dir",
+        type=pathlib.Path,
+        default=None,
+        help="Global Zig cache directory (passed to zig build pgso-ir and exported as ZIG_GLOBAL_CACHE_DIR).",
+    )
+    parser.add_argument(
+        "--require-oauth-secret",
+        action="store_true",
+        default=False,
+        help="Fail immediately unless FX_GOOGLE_OAUTH_CLIENT_SECRET is set and non-empty.",
+    )
+    parser.add_argument(
+        "--allow-unpinned-toolchain",
+        action="store_true",
+        default=False,
+        help="Skip Zig/LLVM pinned version verification (for unit tests only).",
+    )
     return parser
+
+
+def _default_enforce_artifact(artifact: str, skip_link: bool, target: str) -> bool:
+    return (
+        artifact == "fx"
+        and not skip_link
+        and check_split_opt_artifact.target_in_baseline(target)
+    )
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
@@ -1729,6 +2014,14 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         parser.error("--cold-frame-max-alloca must be >= 1")
     if args.cold_frame_max_insns < 1:
         parser.error("--cold-frame-max-insns must be >= 1")
+    if args.enforce_artifact is None:
+        args.enforce_artifact = _default_enforce_artifact(
+            args.artifact, args.skip_link, args.target
+        )
+    elif args.enforce_artifact and args.skip_link:
+        parser.error("--enforce-artifact cannot be used with --skip-link")
+    if args.keep_pre_strip and args.skip_link:
+        parser.error("--keep-pre-strip cannot be used with --skip-link")
     return args
 
 
@@ -1766,11 +2059,10 @@ def _compile_object_with_outliner_suffix(
 ]:
     """Emit `obj_path` via `llvm-dis`, `llc -filetype=asm`, `outliner_suffix`, and `llvm-mc`.
 
-    Calls `scripts.pgso.outliner_suffix.rewrite_assembly` and (on macOS)
-    `verify_macho_cold_symbols` directly in-process, matching
-    `scripts/pgso/pipeline.py:4383-4408` (`outliner_suffix.py` has no CLI).
-    Passes the same resolved `(triple, cpu)` used for `llc -filetype=asm` to
-    `llvm-mc -filetype=obj`.
+    Calls `scripts.split_opt.outliner_suffix.rewrite_assembly` and (on macOS)
+    `verify_macho_cold_symbols` directly in-process (`outliner_suffix.py` has
+    no CLI). Passes the same resolved `(triple, cpu)` used for `llc -filetype=asm`
+    to `llvm-mc -filetype=obj`.
     """
     is_macos = is_macos_target(target)
     ir_path = work_dir / f"{artifact}.ll"
@@ -1796,13 +2088,13 @@ def _compile_object_with_outliner_suffix(
 
     osfx_t0 = time.perf_counter()
     try:
-        raw_summary = pgso_outliner_suffix.rewrite_assembly(
+        raw_summary = split_opt_outliner_suffix.rewrite_assembly(
             asm_path,
             opt_asm_path,
             is_macos=is_macos,
             ir_path=ir_path,
         )
-    except (pgso_outliner_suffix.OutlinerSuffixError, PgsoError) as error:
+    except (split_opt_outliner_suffix.OutlinerSuffixError, PgsoError) as error:
         raise SplitOptError(f"outliner-suffix failed: {error}") from error
     osfx_s = round(time.perf_counter() - osfx_t0, 4)
     osfx_summary: dict[str, Any] = dict(raw_summary)
@@ -1832,8 +2124,8 @@ def _compile_object_with_outliner_suffix(
 
     if is_macos:
         try:
-            pgso_outliner_suffix.verify_macho_cold_symbols(obj_path, expected=expected_cold)
-        except (pgso_outliner_suffix.OutlinerSuffixError, PgsoError) as error:
+            split_opt_outliner_suffix.verify_macho_cold_symbols(obj_path, expected=expected_cold)
+        except (split_opt_outliner_suffix.OutlinerSuffixError, PgsoError) as error:
             obj_path.unlink(missing_ok=True)
             raise SplitOptError(
                 f"outliner-suffix Mach-O cold symbol verification failed: {error}"
@@ -1865,6 +2157,12 @@ def _compile_object_with_outliner_suffix(
 
 def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) -> dict[str, Any]:
     total_t0 = time.perf_counter()
+    if getattr(args, "require_oauth_secret", False) and not (
+        os.environ.get("FX_GOOGLE_OAUTH_CLIENT_SECRET") or ""
+    ).strip():
+        raise SplitOptError(
+            "--require-oauth-secret requires a non-empty FX_GOOGLE_OAUTH_CLIENT_SECRET environment variable"
+        )
     if args.outliner_suffix and not is_aarch64_target(args.target):
         raise SplitOptError(
             f"--outliner-suffix is only supported on aarch64 targets (got {args.target})"
@@ -1875,7 +2173,17 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
         else pathlib.Path(tempfile.mkdtemp(prefix=f"fx-split-opt-{args.artifact}-")).resolve()
     )
     work_dir.mkdir(parents=True, exist_ok=True)
-    scratch_env = build_scratch_env(work_dir)
+    raw_global_cache = getattr(args, "global_cache_dir", None)
+    global_cache_dir = (
+        raw_global_cache.expanduser().resolve() if raw_global_cache is not None else None
+    )
+    base_scratch_env = build_scratch_env(work_dir)
+    scratch_env = strip_build_secrets(base_scratch_env)
+    emit_env = dict(base_scratch_env) if args.artifact == "fx" else dict(scratch_env)
+    if global_cache_dir is not None:
+        global_cache_str = str(global_cache_dir)
+        emit_env["ZIG_GLOBAL_CACHE_DIR"] = global_cache_str
+        scratch_env["ZIG_GLOBAL_CACHE_DIR"] = global_cache_str
 
     rodata_exclude = (
         args.rodata_exclude_functions.expanduser().resolve()
@@ -1908,6 +2216,14 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
 
     needs_zig = args.reuse_bc is None or not args.skip_link
     zig_path = _resolve_tool(args.zig) if needs_zig else pathlib.Path(args.zig)
+    zig_version, llvm_version = query_and_verify_toolchain(
+        zig_path,
+        opt_path,
+        needs_zig=needs_zig,
+        repo_root=repo_root,
+        allow_unpinned=bool(getattr(args, "allow_unpinned_toolchain", False)),
+        env=scratch_env,
+    )
 
     timings: dict[str, float] = {}
     commands: dict[str, list[str]] = {}
@@ -1927,7 +2243,8 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
             work_dir=work_dir,
             out_bc=in_bc,
             repo_root=repo_root,
-            env=scratch_env,
+            global_cache_dir=global_cache_dir,
+            env=emit_env,
         )
         timings.update(emit_timings)
         commands.update(emit_commands)
@@ -2023,6 +2340,48 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
             if "rodata_exclude_count" in record:
                 rodata_exclude_count = int(record["rodata_exclude_count"])
         timings["data_size_total"] = round(data_size_total, 4)
+    if is_linux_target(args.target):
+        # Promote Zig `private` functions to `internal` linkage on ELF right before
+        # codegen so `.symtab` records `STT_FUNC` entries instead of unnamed `.L*` sections.
+        named_bc = work_dir / f"{args.artifact}.name-functions.bc"
+        name_cmd = build_ir_size_argv(
+            "name-functions",
+            codegen_bc,
+            named_bc,
+            libllvm_path=libllvm_path,
+        )
+        try:
+            name_res, name_wall_s = _run_timed(
+                "name-functions",
+                name_cmd,
+                cwd=repo_root,
+                env=scratch_env,
+                timeout_s=DATA_SIZE_PASS_TIMEOUT_SECONDS,
+            )
+            named_size = _require_nonempty_file(named_bc, "name-functions output bitcode")
+        except BaseException:
+            named_bc.unlink(missing_ok=True)
+            raise
+        name_summary: Any = None
+        name_stdout = (name_res.stdout or "").strip()
+        if name_stdout:
+            try:
+                name_summary = json.loads(name_stdout)
+            except json.JSONDecodeError:
+                name_summary = None
+        data_size_passes.append(
+            {
+                "name": "name-functions",
+                "wall_s": name_wall_s,
+                "bc_size_bytes": named_size,
+                "output_bc": str(named_bc),
+                "summary": name_summary,
+            }
+        )
+        commands["data_size.name-functions"] = name_cmd
+        timings["data_size.name-functions"] = name_wall_s
+        sizes["data_size.name-functions_bc"] = named_size
+        codegen_bc = named_bc
     sizes["codegen_bc"] = codegen_bc.stat().st_size
 
     ir_path: pathlib.Path | None = None
@@ -2081,95 +2440,181 @@ def run_build(args: argparse.Namespace, *, repo_root: pathlib.Path = REPO_ROOT) 
         if kept_obj != obj_path.resolve():
             shutil.copy2(obj_path, kept_obj)
 
+    enforce_artifact = getattr(args, "enforce_artifact", None)
+    if enforce_artifact is None:
+        enforce_artifact = _default_enforce_artifact(args.artifact, args.skip_link, args.target)
+    keep_pre_strip = bool(getattr(args, "keep_pre_strip", False))
+    pre_strip_path = (
+        work_dir / f"{args.artifact}.pre-strip"
+        if ((enforce_artifact or keep_pre_strip) and output_path is not None)
+        else None
+    )
+    if (
+        pre_strip_path is not None
+        and output_path is not None
+        and output_path.resolve() == pre_strip_path.resolve()
+    ):
+        raise SplitOptError(f"--output must not collide with pre-strip path: {pre_strip_path}")
+
     link_map: pathlib.Path | None = None
-    if output_path is not None:
-        if is_macos_target(args.target):
-            link_timings, link_cmds, link_sizes, link_map = _link_macos(
-                zig_path,
-                artifact=args.artifact,
-                target=args.target,
-                triple=triple,
-                obj_path=obj_path,
-                output_path=output_path,
-                work_dir=work_dir,
-                env=scratch_env,
-            )
-            timings.update(link_timings)
-            commands.update(link_cmds)
-            sizes.update(link_sizes)
-        else:
-            timings["link"] = _link_linux(
-                zig_path,
-                target=args.target,
-                obj_path=obj_path,
-                output_path=output_path,
-                work_dir=work_dir,
-            )
-        sizes["output_binary"] = output_path.stat().st_size
+    try:
+        if output_path is not None:
+            if is_macos_target(args.target):
+                link_kwargs: dict[str, Any] = {}
+                if pre_strip_path is not None:
+                    link_kwargs["keep_pre_strip"] = pre_strip_path
+                link_timings, link_cmds, link_sizes, link_map = _link_macos(
+                    zig_path,
+                    artifact=args.artifact,
+                    target=args.target,
+                    triple=triple,
+                    obj_path=obj_path,
+                    output_path=output_path,
+                    work_dir=work_dir,
+                    env=scratch_env,
+                    **link_kwargs,
+                )
+                timings.update(link_timings)
+                commands.update(link_cmds)
+                sizes.update(link_sizes)
+            else:
+                linux_link_timings, linux_link_cmds, linux_link_sizes = _link_linux(
+                    zig_path,
+                    target=args.target,
+                    obj_path=obj_path,
+                    output_path=output_path,
+                    work_dir=work_dir,
+                    llvm_bin=llvm_bin,
+                    env=scratch_env,
+                    keep_pre_strip=pre_strip_path,
+                )
+                timings.update(linux_link_timings)
+                commands.update(linux_link_cmds)
+                sizes.update(linux_link_sizes)
+            sizes["output_binary"] = output_path.stat().st_size
 
-    timings["total"] = round(time.perf_counter() - total_t0, 4)
+        timings["total"] = round(time.perf_counter() - total_t0, 4)
+        source_sha, build_number = _read_git_identity(repo_root, env=scratch_env)
+        output_sha256 = _sha256_file(output_path) if output_path is not None else None
 
-    summary: dict[str, Any] = {
-        "artifact": args.artifact,
-        "target": args.target,
-        "triple": triple,
-        "cpu": cpu,
-        "update_channel": args.update_channel,
-        "optimize": OPTIMIZE_MODE,
-        "cold_mode": args.cold_mode,
-        "cold_machine_outliner": args.cold_machine_outliner,
-        "outliner_suffix": bool(args.outliner_suffix),
-        "cold_frame_guard": args.cold_frame_guard,
-        "cold_frame_max_alloca": args.cold_frame_max_alloca,
-        "cold_frame_max_insns": args.cold_frame_max_insns,
-        "cold_frame_guarded": cold_frame_guarded,
-        "cool_cold_std": args.cool_cold_std,
-        "cooled_std_neutral": int(cool_stats.get("cooled_std_neutral", 0)),
-        "pinned_std_neutral": int(cool_stats.get("pinned_std_neutral", 0)),
-        "data_size_passes_enabled": args.data_size_passes,
-        "compact_error_names": bool(
-            args.data_size_passes and args.artifact == "fx" and not args.no_compact_error_names
-        ),
-        "compress_cold_rodata": bool(
-            args.data_size_passes and args.artifact == "fx" and args.compress_cold_rodata
-        ),
-        "rodata_exclude_count": rodata_exclude_count,
-        "skip_link": args.skip_link,
-        "work_dir": str(work_dir),
-        "inputs": {
-            "hot_prefixes": str(args.hot_prefixes),
-            "std_neutral": str(args.std_neutral),
-            "reuse_bc": str(args.reuse_bc) if args.reuse_bc is not None else None,
-            "input_bc": str(in_bc),
-            "rodata_exclude_functions": (
-                str(rodata_exclude) if rodata_exclude is not None else None
+        summary: dict[str, Any] = {
+            "artifact": args.artifact,
+            "target": args.target,
+            "triple": triple,
+            "cpu": cpu,
+            "update_channel": args.update_channel,
+            "optimize": OPTIMIZE_MODE,
+            "app_version": _read_app_version(repo_root),
+            "source_sha": source_sha,
+            "git_commit": source_sha,
+            "build_number": build_number,
+            "zig_version": zig_version,
+            "llvm_version": llvm_version,
+            "host_arch": platform.machine(),
+            "output_sha256": output_sha256,
+            "cold_mode": args.cold_mode,
+            "cold_machine_outliner": args.cold_machine_outliner,
+            "outliner_suffix": bool(args.outliner_suffix),
+            "cold_frame_guard": args.cold_frame_guard,
+            "cold_frame_max_alloca": args.cold_frame_max_alloca,
+            "cold_frame_max_insns": args.cold_frame_max_insns,
+            "cold_frame_guarded": cold_frame_guarded,
+            "cool_cold_std": args.cool_cold_std,
+            "cooled_std_neutral": int(cool_stats.get("cooled_std_neutral", 0)),
+            "pinned_std_neutral": int(cool_stats.get("pinned_std_neutral", 0)),
+            "data_size_passes_enabled": args.data_size_passes,
+            "compact_error_names": bool(
+                args.data_size_passes and args.artifact == "fx" and not args.no_compact_error_names
             ),
-            "rodata_exclude_prefixes": (
-                str(rodata_exclude_prefixes) if rodata_exclude_prefixes is not None else None
+            "compress_cold_rodata": bool(
+                args.data_size_passes and args.artifact == "fx" and args.compress_cold_rodata
             ),
-        },
-        "outputs": {
-            "annotated_bc": str(annotated_bc),
-            "opt_bc": str(opt_bc),
-            "cooled_bc": str(cooled_bc) if cooled_bc is not None else None,
-            "codegen_bc": str(codegen_bc),
-            "codegen_ll": str(ir_path) if ir_path is not None else None,
-            "asm": str(asm_path) if asm_path is not None else None,
-            "opt_asm": str(opt_asm_path) if opt_asm_path is not None else None,
-            "object": str(obj_path),
-            "kept_object": str(kept_obj) if kept_obj is not None else None,
-            "binary": str(output_path) if output_path is not None else None,
-            "link_map": str(link_map) if link_map is not None else None,
-        },
-        "sizes_bytes": sizes,
-        "timings_s": timings,
-        "data_size_passes": data_size_passes,
-        "outliner_suffix_summary": outliner_suffix_summary,
-        "annotation": annotation,
-        "commands": commands,
-    }
-    summary_path = work_dir / "summary.json"
-    summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+            "rodata_exclude_count": rodata_exclude_count,
+            "skip_link": args.skip_link,
+            "work_dir": str(work_dir),
+            "inputs": {
+                "hot_prefixes": str(args.hot_prefixes),
+                "std_neutral": str(args.std_neutral),
+                "reuse_bc": str(args.reuse_bc) if args.reuse_bc is not None else None,
+                "input_bc": str(in_bc),
+                "rodata_exclude_functions": (
+                    str(rodata_exclude) if rodata_exclude is not None else None
+                ),
+                "rodata_exclude_prefixes": (
+                    str(rodata_exclude_prefixes) if rodata_exclude_prefixes is not None else None
+                ),
+            },
+            "outputs": {
+                "annotated_bc": str(annotated_bc),
+                "opt_bc": str(opt_bc),
+                "cooled_bc": str(cooled_bc) if cooled_bc is not None else None,
+                "codegen_bc": str(codegen_bc),
+                "codegen_ll": str(ir_path) if ir_path is not None else None,
+                "asm": str(asm_path) if asm_path is not None else None,
+                "opt_asm": str(opt_asm_path) if opt_asm_path is not None else None,
+                "object": str(obj_path),
+                "kept_object": str(kept_obj) if kept_obj is not None else None,
+                "binary": str(output_path) if output_path is not None else None,
+                "pre_strip_binary": (
+                    str(pre_strip_path)
+                    if (pre_strip_path is not None and keep_pre_strip and pre_strip_path.is_file())
+                    else None
+                ),
+                "link_map": str(link_map) if link_map is not None else None,
+            },
+            "sizes_bytes": sizes,
+            "timings_s": timings,
+            "data_size_passes": data_size_passes,
+            "outliner_suffix_summary": outliner_suffix_summary,
+            "annotation": annotation,
+            "commands": commands,
+        }
+        summary_path = work_dir / "summary.json"
+        summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+
+        if enforce_artifact and output_path is not None:
+            enforce_t0 = time.perf_counter()
+            unstripped = (
+                pre_strip_path
+                if (pre_strip_path is not None and pre_strip_path.is_file())
+                else None
+            )
+            check_object = (
+                None if (is_linux_target(args.target) and unstripped is not None) else obj_path
+            )
+            saved_secrets = {
+                key: os.environ.pop(key) for key in BUILD_SECRET_ENV_VARS if key in os.environ
+            }
+            try:
+                try:
+                    report = check_split_opt_artifact.check(
+                        target=args.target,
+                        binary=output_path,
+                        object_path=check_object,
+                        summary_path=summary_path,
+                        link_map=link_map,
+                        unstripped_binary=unstripped,
+                        mode="split-opt",
+                        llvm_bin=llvm_bin,
+                    )
+                except check_split_opt_artifact.ArtifactError as error:
+                    raise SplitOptError(f"artifact enforcement failed: {error}") from error
+            finally:
+                for key, value in saved_secrets.items():
+                    os.environ[key] = value
+            enforce_s = round(time.perf_counter() - enforce_t0, 4)
+            if not report.ok:
+                raise SplitOptError(
+                    "artifact enforcement failed:\n"
+                    + check_split_opt_artifact.format_violations(report.violations)
+                )
+            print(f"[enforce-artifact] ok wall={enforce_s:.3f}s", flush=True)
+    finally:
+        if pre_strip_path is not None and not keep_pre_strip:
+            try:
+                pre_strip_path.unlink()
+            except FileNotFoundError:
+                pass
     return summary
 
 
