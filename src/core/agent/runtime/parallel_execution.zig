@@ -491,12 +491,12 @@ fn assertExhaustiveFieldGroups(comptime T: type, comptime groups: []const []cons
 }
 
 comptime {
-    // ToolExecutionRequest (31 fields): shared, per_call, worker_alloc, omitted_by_contract (parallel excludes MCP/shell/file mutations).
+    // ToolExecutionRequest (32 fields): shared, per_call, worker_alloc, omitted_by_contract (parallel excludes MCP/shell/file mutations).
     assertExhaustiveFieldGroups(ToolExecutionRequest, &.{
         &.{ "skill_locations", "credential", "root_user_intent_context", "root_user_evidence_complete", "authorized_image_catalog", "current_turn_messages", "advertised_dynamic_tool_names", "agent_settings", "toolbox_behind", "toolbox_mcp_servers", "presentation_group_id", "trace_turn_id", "trace_step_id" },
         &.{ "call", "authority", "permission_mode", "session_grants", "live_authority", "classification_complete", "lifecycle_id", "expected_read_identity" },
         &.{ "call_allocator", "result_allocator" },
-        &.{ "observer", "handoff_allocator", "expected_mcp_runtime_generation", "expected_mcp_binding", "has_trailing_ready_call", "defer_wait", "steer_yield_immediate", "await_call" },
+        &.{ "observer", "handoff_allocator", "expected_mcp_runtime_generation", "expected_mcp_binding", "has_trailing_ready_call", "defer_wait", "steer_yield_immediate", "max_wait_ms", "await_call" },
     });
     // ToolExecutionResult (25 fields): copy_value, dupe_owned, reject, reject_and_release.
     assertExhaustiveFieldGroups(ToolExecutionResult, &.{
