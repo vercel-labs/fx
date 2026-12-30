@@ -2514,14 +2514,17 @@ class SessionWorker {
         state = this.fold(await log.read());
         return !failed && ownsLease(state);
       };
-      const endTurn = async (messageId, event, unstarted = true) => {
-        if (!(await owns())) return false;
-        if (unstarted && !state.taken(messageId)) {
-          await log.append({ k: "ended", messageId });
+      const endTurn = async (messageId, event, unstarted = true, recorded = false) => {
+        if (!recorded) {
           if (!(await owns())) return false;
-        }
+          if (unstarted && !state.taken(messageId)) {
+            await log.append({ k: "ended", messageId });
+            if (!(await owns())) return false;
+          }
+        } else if (failed) return false;
         ui.push(event);
         await ui.settle();
+        if (recorded && !(await owns())) return false;
         tellEnded(state);
         return !failed;
       };
@@ -2653,7 +2656,8 @@ class SessionWorker {
         }
         const { result } = outcome;
         const event = { type: "turn_end", messageId, stopReason: result.stopReason, usage: result.usage ?? {}, ...(result.error ? { error: result.error } : {}) };
-        if (!(await endTurn(messageId, event, fresh && !started.has(messageId)))) return failed ? broken() : "fenced";
+        const unstarted = fresh && !started.has(messageId);
+        if (!(await endTurn(messageId, event, unstarted, !unstarted && endsStored > endsBefore))) return failed ? broken() : "fenced";
         if (!fresh && !failed && harness.openTurn?.id === messageId) {
           // A harness that leaves a turn open after it ended would run it
           // again forever; the worker stops instead.
