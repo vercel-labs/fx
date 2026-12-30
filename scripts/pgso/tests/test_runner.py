@@ -153,7 +153,7 @@ class PgsoRunnerTests(unittest.TestCase):
             mock.patch("scripts.pgso.runner.signal.getsignal", return_value="original"),
             mock.patch("scripts.pgso.runner.signal.signal", side_effect=install),
         ):
-            with self.assertRaisesRegex(PgsoError, "cancelled by SIGTERM"):
+            with self.assertRaisesRegex(runner.PipelineCancelled, "cancelled by SIGTERM"):
                 with cancellation_guard():
                     handler = installed[signal.SIGTERM]
                     assert callable(handler)
@@ -207,7 +207,7 @@ class PgsoRunnerTests(unittest.TestCase):
             fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
             self.addCleanup(os.close, fd)
             with contextlib.redirect_stdout(io.StringIO()):
-                with self.assertRaisesRegex(PgsoError, "pipeline cancelled by SIGTERM"), cancellation_guard():
+                with self.assertRaisesRegex(runner.PipelineCancelled, "pipeline cancelled by SIGTERM"), cancellation_guard():
                     worker.start()
                     ready, _, _ = select.select([fd], [], [], 10)
                     self.assertTrue(ready, "the command never started")
@@ -742,7 +742,7 @@ class PgsoRunnerTests(unittest.TestCase):
             with (
                 mock.patch("scripts.pgso.runner.child_process.started", return_value=contextlib.nullcontext(child)),
                 contextlib.redirect_stdout(io.StringIO()),
-                self.assertRaisesRegex(PgsoError, "command cancelled by SIGINT"),
+                self.assertRaisesRegex(runner.PipelineCancelled, "command cancelled by SIGINT"),
             ):
                 run_checked(["fixture"], cwd=root, env={}, timeout_s=5, log_path=log_path)
             self.assertEqual(1, child.finished)
@@ -764,7 +764,7 @@ class PgsoRunnerTests(unittest.TestCase):
             with (
                 mock.patch.object(child_process, "_step_hook", at_wait),
                 contextlib.redirect_stdout(io.StringIO()),
-                self.assertRaisesRegex(PgsoError, "pipeline cancelled by SIGTERM"),
+                self.assertRaisesRegex(runner.PipelineCancelled, "pipeline cancelled by SIGTERM"),
                 cancellation_guard(),
             ):
                 run_checked(["sh", "-c", "echo before; exec sleep 20"], cwd=root, env=os.environ.copy(), timeout_s=60, log_path=log_path)
@@ -877,7 +877,7 @@ class PgsoRunnerTests(unittest.TestCase):
             with (
                 mock.patch.object(runner, "_writable", noted),
                 contextlib.redirect_stdout(sink),
-                self.assertRaisesRegex(PgsoError, "pipeline cancelled by SIGTERM"),
+                self.assertRaisesRegex(runner.PipelineCancelled, "pipeline cancelled by SIGTERM"),
                 cancellation_guard(),
             ):
                 sender.start()
@@ -1335,6 +1335,76 @@ class BuildWorkerConcurrencyTests(unittest.TestCase):
             self.assertFalse(queued_ran)
             self.assertEqual("cancelled", json.loads((root / "a.json").read_text())["status"])
             self.assertEqual("cancelled", json.loads((root / "b.json").read_text())["status"])
+
+    def test_run_build_steps_sigterm_to_worker_thread_stops_promptly_without_starting_queued_step(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-runner-") as tmp:
+            root = pathlib.Path(tmp)
+            fifo_a = root / "a.pid"
+            fifo_b = root / "b.pid"
+            os.mkfifo(fifo_a)
+            os.mkfifo(fifo_b)
+            fd_a = os.open(fifo_a, os.O_RDWR | os.O_NONBLOCK)
+            fd_b = os.open(fifo_b, os.O_RDWR | os.O_NONBLOCK)
+            self.addCleanup(os.close, fd_a)
+            self.addCleanup(os.close, fd_b)
+            queued_ran = False
+            worker_tids: list[int] = []
+            lock = threading.Lock()
+            tids_ready = threading.Event()
+            signalled_at: list[float] = []
+
+            def make_worker(fifo: pathlib.Path, log_name: str):
+                def worker() -> None:
+                    with lock:
+                        worker_tids.append(threading.get_ident())
+                        if len(worker_tids) >= 2:
+                            tids_ready.set()
+                    run_checked(
+                        ["sh", "-c", 'echo $$ > "$1"; exec sleep 6', "sh", str(fifo)],
+                        cwd=root,
+                        env=os.environ.copy(),
+                        timeout_s=30,
+                        log_path=root / log_name,
+                    )
+
+                return worker
+
+            def queued_step() -> None:
+                nonlocal queued_ran
+                queued_ran = True
+
+            def trigger_worker_sigterm() -> None:
+                self.assertTrue(tids_ready.wait(timeout=10.0))
+                for fd in (fd_a, fd_b):
+                    ready, _, _ = select.select([fd], [], [], 10.0)
+                    if ready:
+                        os.read(fd, 64)
+                with lock:
+                    target_tid = worker_tids[0]
+                signalled_at.append(time.monotonic())
+                signal.pthread_kill(target_tid, signal.SIGTERM)
+
+            killer = threading.Thread(target=trigger_worker_sigterm, daemon=True)
+            self.addCleanup(killer.join, 5)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(runner.PipelineCancelled, "SIGTERM"), cancellation_guard():
+                    killer.start()
+                    runner.run_build_steps(
+                        [make_worker(fifo_a, "a.json"), make_worker(fifo_b, "b.json"), queued_step],
+                        workers=2,
+                    )
+            finished_at = time.monotonic()
+            killer.join(timeout=5)
+            self.assertEqual(len(signalled_at), 1)
+            self.assertLess(finished_at - signalled_at[0], 2.0)
+            self.assertFalse(queued_ran)
+            self.assertEqual("cancelled", json.loads((root / "a.json").read_text())["status"])
+            self.assertEqual("cancelled", json.loads((root / "b.json").read_text())["status"])
+
+    def test_pipeline_cancelled_is_base_exception_not_exception(self) -> None:
+        self.assertTrue(issubclass(runner.PipelineCancelled, BaseException))
+        self.assertFalse(issubclass(runner.PipelineCancelled, Exception))
+        self.assertFalse(issubclass(runner.PipelineCancelled, PgsoError))
 
 
 if __name__ == "__main__":

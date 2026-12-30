@@ -82,9 +82,15 @@ pub const Store = struct {
             else => return err,
         }
 
+        errdefer if (durable_home) |*dir| dir.close();
+
+        const owned_home_path = try alloc.dupe(u8, home_path);
+        errdefer alloc.free(owned_home_path);
+        const display_path = try profile_paths.promptHistoryPath(alloc, home_path);
+
         return .{
-            .home_path = try alloc.dupe(u8, home_path),
-            .display_path = try profile_paths.promptHistoryPath(alloc, home_path),
+            .home_path = owned_home_path,
+            .display_path = display_path,
             .durable_home = durable_home,
         };
     }
@@ -674,8 +680,8 @@ fn processCompleteLine(
     var record = parseRecord(alloc, line) catch |err| {
         debug_trace.logf(
             "prompt_history",
-            "skipped malformed record bytes={d} err={s}",
-            .{ line.len + 1, @errorName(err) },
+            "skipped malformed record bytes={d} err={t}",
+            .{ line.len + 1, err },
         );
         return;
     };

@@ -51,15 +51,12 @@ const Input = struct {
     limit: usize = capability_retrieval.default_limit,
     /// An earlier search's next_cursor, for its next page.
     cursor: ?[]u8 = null,
-    /// The run's arguments as a JSON object.
-    arguments_json: []u8,
 
     fn deinit(self: *Input, alloc: Allocator) void {
         alloc.free(self.target);
         if (self.resource) |value| alloc.free(value);
         if (self.server) |value| alloc.free(value);
         if (self.cursor) |value| alloc.free(value);
-        alloc.free(self.arguments_json);
         self.* = undefined;
     }
 };
@@ -119,11 +116,10 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         if (chosen != .open) return failure(ctx.allocator, "toolbox offset goes with open");
         if (value != .integer or value.integer < 0) return failure(ctx.allocator, "toolbox offset must be a non-negative integer");
     }
-    var arguments_value = args.get("arguments");
-    if (arguments_value) |value| {
+    if (args.get("arguments")) |value| {
         if (chosen != .run) return failure(ctx.allocator, "toolbox arguments go with run");
         // The same reading as toolbox_core.carriedCall, which carries the run.
-        arguments_value = (try toolbox_core.runArguments(parsed.arena.allocator(), value)) orelse
+        _ = (try toolbox_core.runArguments(parsed.arena.allocator(), value)) orelse
             return failure(ctx.allocator, "toolbox arguments must be an object");
     }
     var kind: ?toolbox_core.Kind = null;
@@ -164,13 +160,6 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
     errdefer if (server) |value| ctx.allocator.free(value);
     const cursor = if (cursor_value) |value| try ctx.allocator.dupe(u8, value.string) else null;
     errdefer if (cursor) |value| ctx.allocator.free(value);
-    const arguments_json = if (arguments_value) |value| arguments: {
-        var out: std.Io.Writer.Allocating = .init(ctx.allocator);
-        defer out.deinit();
-        text_utils.writeJsonCompact(value, &out.writer) catch return error.OutOfMemory;
-        break :arguments try out.toOwnedSlice();
-    } else try ctx.allocator.dupe(u8, "{}");
-    errdefer ctx.allocator.free(arguments_json);
 
     const input = try ctx.allocator.create(Input);
     input.* = .{
@@ -182,7 +171,6 @@ pub fn decode(ctx: tool_dispatch.DispatchContext, args_json: []const u8) tool_di
         .kind = kind,
         .limit = limit,
         .cursor = cursor,
-        .arguments_json = arguments_json,
     };
     return .{ .input = .{ .ptr = input, .deinit_fn = inputDeinit } };
 }
@@ -323,8 +311,12 @@ const SmallServerPage = union(enum) {
     failure: tool_dispatch.ToolResult,
     /// Server is absent or did not match the requested name; skip `lookup`.
     not_found,
-    /// Fall back to `capability.lookup(.{ .list = ... })`.
+    /// Fall back to `capability.lookup(.{ .list = ... })` when `search_tools`
+    /// did not run or did not return a tool page.
     list_instead,
+    /// Fall back to `capability.lookup(.{ .list_cached = ... })` after
+    /// `search_tools` already succeeded and returned tools that did not fit.
+    list_cached,
 };
 
 /// An MCP server's tools, or null when no server has `name`. A small server
@@ -336,7 +328,7 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
     var cancel = std.atomic.Value(bool).init(false);
     const flag = ctx.cancel_flag orelse &cancel;
     if (flag.load(.acquire)) return error.Cancelled;
-    switch (try smallServerTools(ctx, input.target)) {
+    const use_cached = switch (try smallServerTools(ctx, input.target)) {
         .whole => |page| {
             defer ctx.allocator.free(page);
             return .{ .success = try fmt_rt.allocPrint(
@@ -348,13 +340,15 @@ fn openServer(ctx: tool_dispatch.DispatchContext, input: *const Input) tool_disp
         },
         .failure => |result| return result,
         .not_found => return null,
-        .list_instead => {},
-    }
+        .list_instead => false,
+        .list_cached => true,
+    };
     if (flag.load(.acquire)) return error.Cancelled;
     var arena_state = std.heap.ArenaAllocator.init(ctx.scratch_allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    const listed = capability.lookup(arena, .{ .list = input.target }, flag) catch |err| return try lookupError(ctx, input.target, err);
+    const question: mcp_call_capability.Lookup = if (use_cached) .{ .list_cached = input.target } else .{ .list = input.target };
+    const listed = capability.lookup(arena, question, flag) catch |err| return try lookupError(ctx, input.target, err);
     if (listed.status != .ok) {
         if (flag.load(.acquire)) return error.Cancelled;
         return null;
@@ -416,7 +410,7 @@ fn unavailableServerPage(
     page: std.json.ObjectMap,
     server: []const u8,
 ) Allocator.Error!SmallServerPage {
-    if (page.get("tools")) |tools| if (tools == .array and tools.array.items.len > 0) return .list_instead;
+    if (page.get("tools")) |tools| if (tools == .array and tools.array.items.len > 0) return .list_cached;
     if (tool_args.optionalStringArg(page, "state")) |state| {
         if (std.mem.eql(u8, state, "servers_changed")) {
             return .{ .failure = try serverChangedFailure(ctx, server) };
@@ -462,15 +456,6 @@ fn unavailableServerPage(
 
 /// Whether search page `page` holds every tool it found, no more than
 /// `small_server_tools`, each with its arguments.
-fn wholeWithArguments(arena: Allocator, page: []const u8) Allocator.Error!bool {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, page, .{}) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return false,
-    };
-    if (parsed != .object) return false;
-    return wholeWithArgumentsObject(parsed.object);
-}
-
 fn wholeWithArgumentsObject(page: std.json.ObjectMap) bool {
     if (page.get("state") != null or page.get("context_limit") != null) return false;
     const tools = page.get("tools") orelse return false;
@@ -711,10 +696,6 @@ pub fn readsOnly(erased: tool_dispatch.ToolInput) bool {
     return erased.as(Input).action != .run;
 }
 
-pub fn isIrreversible(erased: tool_dispatch.ToolInput) bool {
-    return erased.as(Input).action == .run;
-}
-
 fn decodeForTest(args_json: []const u8) !tool_dispatch.DecodeResult {
     return decode(.{ .allocator = std.testing.allocator }, args_json);
 }
@@ -821,7 +802,6 @@ test "toolbox decode reads a run exactly when carriedCall carries it, at the str
     };
     defer input.deinit(std.testing.allocator);
     try std.testing.expectEqualStrings(carried.name, input.as(Input).target);
-    try std.testing.expectEqualStrings(carried.arguments_json, input.as(Input).arguments_json);
 
     var past_limit: std.Io.Writer.Allocating = .init(std.testing.allocator);
     defer past_limit.deinit();
@@ -855,7 +835,7 @@ test "toolbox decode refuses a run whose object arguments nest past the stringif
     }
 }
 
-test "toolbox keeps a run's arguments as JSON and defaults them to an empty object" {
+test "toolbox accepts a run's arguments as an object or JSON text and bare open" {
     const decoded = try decodeForTest("{\"run\":\"mcp_fixture_echo\",\"arguments\":{\"text\":\"hello\"}}");
     const input = switch (decoded) {
         .input => |value| value,
@@ -868,9 +848,8 @@ test "toolbox keeps a run's arguments as JSON and defaults them to an empty obje
     const typed = input.as(Input);
     try std.testing.expectEqual(Action.run, typed.action);
     try std.testing.expectEqualStrings("mcp_fixture_echo", typed.target);
-    try std.testing.expectEqualStrings("{\"text\":\"hello\"}", typed.arguments_json);
 
-    // Some models write the arguments as JSON text; the run gets the object.
+    // Some models write the arguments as JSON text; decode accepts the object.
     const text = try decodeForTest("{\"run\":\"mcp_fixture_echo\",\"arguments\":\"{\\\"text\\\":\\\"hello\\\"}\"}");
     const text_input = switch (text) {
         .input => |value| value,
@@ -880,7 +859,7 @@ test "toolbox keeps a run's arguments as JSON and defaults them to an empty obje
         },
     };
     defer text_input.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("{\"text\":\"hello\"}", text_input.as(Input).arguments_json);
+    try std.testing.expectEqual(Action.run, text_input.as(Input).action);
 
     const bare = try decodeForTest("{\"open\":\"fixture\"}");
     const open_input = switch (bare) {
@@ -891,7 +870,7 @@ test "toolbox keeps a run's arguments as JSON and defaults them to an empty obje
         },
     };
     defer open_input.deinit(std.testing.allocator);
-    try std.testing.expectEqualStrings("{}", open_input.as(Input).arguments_json);
+    try std.testing.expectEqual(Action.open, open_input.as(Input).action);
 }
 
 const fuzz_keys = [_][]const u8{ "open", "run", "search", "resource", "server", "offset", "kind", "limit", "cursor", "arguments", "note" };
@@ -938,10 +917,9 @@ fn fuzzRunShape(_: void, smith: *std.testing.Smith) anyerror!void {
             const typed = input.as(Input);
             if (typed.action != .run) return std.testing.expect(carried == null);
             // The agent loop runs what carriedCall gives as that tool, so it
-            // must be decode's run, target and arguments alike.
+            // must be decode's run and target.
             const run_call = carried orelse return error.TestExpectedEqual;
             try std.testing.expectEqualStrings(typed.target, run_call.name);
-            try std.testing.expectEqualStrings(typed.arguments_json, run_call.arguments_json);
         },
     }
 }
@@ -1283,20 +1261,25 @@ test "a server opens whole only when every tool it has came back with its argume
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
+    const check = struct {
+        fn whole(a: Allocator, page: []const u8) !bool {
+            const parsed = try std.json.parseFromSliceLeaky(std.json.Value, a, page, .{});
+            return wholeWithArgumentsObject(parsed.object);
+        }
+    }.whole;
     const with = "{\"name\":\"mcp_s_a\",\"arguments\":{\"type\":\"object\"}}";
     const without = "{\"name\":\"mcp_s_b\",\"open_for_arguments\":true}";
-    try std.testing.expect(try wholeWithArguments(arena, "{\"tools\":[" ++ with ++ "," ++ with ++ "],\"count\":2,\"total_matches\":2}"));
+    try std.testing.expect(try check(arena, "{\"tools\":[" ++ with ++ "," ++ with ++ "],\"count\":2,\"total_matches\":2}"));
     // A row with no room for its arguments, a server with tools past the
     // page, one with more than the small limit, a page a limit cut, a state,
     // or no tools all open as a list instead.
-    try std.testing.expect(!try wholeWithArguments(arena, "{\"tools\":[" ++ with ++ "," ++ without ++ "],\"count\":2,\"total_matches\":2}"));
-    try std.testing.expect(!try wholeWithArguments(arena, "{\"tools\":[" ++ with ++ "],\"count\":1,\"total_matches\":11}"));
+    try std.testing.expect(!try check(arena, "{\"tools\":[" ++ with ++ "," ++ without ++ "],\"count\":2,\"total_matches\":2}"));
+    try std.testing.expect(!try check(arena, "{\"tools\":[" ++ with ++ "],\"count\":1,\"total_matches\":11}"));
     const eleven = "{\"tools\":[" ++ @import("../../core/shared/text_utils.zig").repeat(with ++ ",", 10) ++ with ++ "],\"count\":11,\"total_matches\":11}";
-    try std.testing.expect(!try wholeWithArguments(arena, eleven));
-    try std.testing.expect(!try wholeWithArguments(arena, "{\"tools\":[" ++ with ++ "],\"count\":1,\"total_matches\":1,\"context_limit\":{}}"));
-    try std.testing.expect(!try wholeWithArguments(arena, "{\"tools\":[],\"count\":0,\"total_matches\":0,\"state\":\"server_not_found\"}"));
-    try std.testing.expect(!try wholeWithArguments(arena, "{\"tools\":[],\"count\":0,\"total_matches\":0}"));
-    try std.testing.expect(!try wholeWithArguments(arena, "not json"));
+    try std.testing.expect(!try check(arena, eleven));
+    try std.testing.expect(!try check(arena, "{\"tools\":[" ++ with ++ "],\"count\":1,\"total_matches\":1,\"context_limit\":{}}"));
+    try std.testing.expect(!try check(arena, "{\"tools\":[],\"count\":0,\"total_matches\":0,\"state\":\"server_not_found\"}"));
+    try std.testing.expect(!try check(arena, "{\"tools\":[],\"count\":0,\"total_matches\":0}"));
 }
 
 test "toolbox decode parses its arguments in the scratch allocator and leaves only the input in the turn" {
@@ -1319,7 +1302,9 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
         search_calls: usize = 0,
         saw_login_sentence: bool = false,
         lookup_calls: usize = 0,
+        last_lookup_tag: ?std.meta.Tag(mcp_call_capability.Lookup) = null,
         lookup_outcome: mcp_call_capability.CallOutcome = .{ .status = .failed, .bytes = "stale bridge failure" },
+        search_error: ?anyerror = null,
         cancel_on_lookup: bool = false,
 
         fn search(
@@ -1334,17 +1319,19 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.search_calls += 1;
             self.saw_login_sentence = request.login_sentence;
+            if (self.search_error) |err| return err;
             return .{ .model_output = try alloc.dupe(u8, self.page) };
         }
 
         fn lookup(
             raw: *anyopaque,
             _: Allocator,
-            _: mcp_call_capability.Lookup,
+            question: mcp_call_capability.Lookup,
             cancel: *std.atomic.Value(bool),
         ) anyerror!mcp_call_capability.CallOutcome {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.lookup_calls += 1;
+            self.last_lookup_tag = std.meta.activeTag(question);
             if (self.cancel_on_lookup) {
                 cancel.store(true, .release);
                 return .{ .status = .failed, .bytes = "The lookup was cancelled." };
@@ -1578,7 +1565,21 @@ test "opening a listed MCP server surfaces auth and startup failures without a s
         defer res.deinit(alloc);
         try std.testing.expect(res.ok);
         try std.testing.expectEqual(@as(usize, 1), fake.lookup_calls);
+        try std.testing.expectEqual(@as(?std.meta.Tag(mcp_call_capability.Lookup), .list_cached), fake.last_lookup_tag);
         try std.testing.expect(std.mem.find(u8, res.text, "mcp_big_a\tDoes A") != null);
+    }
+    // 10b. When smallServerTools fails with a non-cancel error, fallback stays `.list` (fresh).
+    {
+        var fake: FakeMcp = .{
+            .search_error = error.TransientFailure,
+            .lookup_outcome = .{ .status = .ok, .bytes = "mcp_big_a\tDoes A\n" },
+        };
+        var cancel = std.atomic.Value(bool).init(false);
+        const res = try openCase(alloc, &fake, &.{"big"}, "{\"open\":\"big\"}", null, &cancel);
+        defer res.deinit(alloc);
+        try std.testing.expect(res.ok);
+        try std.testing.expectEqual(@as(usize, 1), fake.lookup_calls);
+        try std.testing.expectEqual(@as(?std.meta.Tag(mcp_call_capability.Lookup), .list), fake.last_lookup_tag);
     }
 
     // 11. Missing server in authentication_required and blank error in server_failed fall through without lookup.

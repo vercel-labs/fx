@@ -19,6 +19,7 @@ const checkpoint = @import("checkpoint.zig");
 const trace = @import("trace.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
+const fmt_rt = @import("../shared/fmt_rt.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -44,7 +45,7 @@ pub const Heading = struct {
 };
 
 /// What one request asks notes for.
-pub const Asked = struct {
+const Asked = struct {
     /// The complete turns to note, in order.
     turns: []const Heading = &.{},
     /// A turn still in progress follows them; its number is not used.
@@ -101,7 +102,7 @@ pub fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), asked: Asked) Al
         try text.appendSlice(alloc, "\n\n");
     }
     try text.appendSlice(alloc, "Then only the new entries of these sections, each starting with its ID and the turn or tool call it comes from, like `F<number> (T<number>):`:\n\n");
-    try text.print(alloc, "Rules:\nR1, R2, ...: each new instruction, rule or preference from the user, quoted word for word in double quotes, with {s}{s}.\n\n", .{
+    try fmt_rt.appendPrint(text, alloc, "Rules:\nR1, R2, ...: each new instruction, rule or preference from the user, quoted word for word in double quotes, with {s}{s}.\n\n", .{
         if (asked.saved) "the ID of its turn, like M<number>" else "its turn, like `(turn <number>)`",
         if (asked.open != null) ", or `(turn in progress)` for the turn still in progress" else "",
     });
@@ -120,7 +121,7 @@ pub fn writeRequest(alloc: Allocator, text: *std.ArrayList(u8), asked: Asked) Al
 /// entries leave with it (`summarize.zig` foldPrevious), so the model writes
 /// again those still in force.
 fn writeEarlierSection(alloc: Allocator, text: *std.ArrayList(u8), fold: usize, after_conversation: bool) Allocator.Error!void {
-    try text.print(alloc, "Earlier:\nthree to five sentences that stand in for the earlier compacted conversation {s}, which is saved whole as L{d} and leaves what the next assistant sees: what the user wanted, what was done and found, the decisions still in force, and where the work stood when it ended. Cover only that conversation; the turns after it and any turn in progress stay in view with the user's messages word for word, so leave them out. Its rules stay as they are, so do not repeat them. Its status and open entries leave with it: write again, as new Status and Open entries, each one still in force after the turns that follow it, and leave out those they answered or finished.\n\n", .{
+    try fmt_rt.appendPrint(text, alloc, "Earlier:\nthree to five sentences that stand in for the earlier compacted conversation {s}, which is saved whole as L{d} and leaves what the next assistant sees: what the user wanted, what was done and found, the decisions still in force, and where the work stood when it ended. Cover only that conversation; the turns after it and any turn in progress stay in view with the user's messages word for word, so leave them out. Its rules stay as they are, so do not repeat them. Its status and open entries leave with it: write again, as new Status and Open entries, each one still in force after the turns that follow it, and leave out those they answered or finished.\n\n", .{
         if (after_conversation) "at the start of the conversation above" else "shown above",
         fold,
     });
@@ -160,7 +161,7 @@ pub fn writeFollowUp(alloc: Allocator, text: *std.ArrayList(u8), missing: []cons
 /// each with how it begins and its tool calls when it has them.
 fn writeHeadings(alloc: Allocator, text: *std.ArrayList(u8), turns: []const Heading, open: ?Heading) Allocator.Error!void {
     for (turns) |turn| {
-        try text.print(alloc, turn_label ++ " {d}", .{turn.number});
+        try fmt_rt.appendPrint(text, alloc, turn_label ++ " {d}", .{turn.number});
         try writeHeadingRest(alloc, text, turn);
     }
     if (open) |turn| {
@@ -173,14 +174,14 @@ fn writeHeadingRest(alloc: Allocator, text: *std.ArrayList(u8), turn: Heading) A
     if (turn.first_tool == 0) {
         try text.appendSlice(alloc, " (no tool calls)");
     } else if (turn.first_tool == turn.last_tool) {
-        try text.print(alloc, " (T{d})", .{turn.first_tool});
+        try fmt_rt.appendPrint(text, alloc, " (T{d})", .{turn.first_tool});
     } else {
-        try text.print(alloc, " (T{d}\u{2013}T{d})", .{ turn.first_tool, turn.last_tool });
+        try fmt_rt.appendPrint(text, alloc, " (T{d}\u{2013}T{d})", .{ turn.first_tool, turn.last_tool });
     }
-    if (turn.begins.len > 0) try text.print(alloc, ", which begins \u{201c}{s}\u{201d}", .{turn.begins});
+    if (turn.begins.len > 0) try fmt_rt.appendPrint(text, alloc, ", which begins \u{201c}{s}\u{201d}", .{turn.begins});
     if (turn.from_agent) try text.appendSlice(alloc, "; another agent's report or message opened it: its In between says what that reported");
     try text.append(alloc, '\n');
-    for (turn.tools) |line| try text.print(alloc, "  {s}\n", .{line});
+    for (turn.tools) |line| try fmt_rt.appendPrint(text, alloc, "  {s}\n", .{line});
 }
 
 /// Asks for new entries numbered after the highest of each kind, so no ID
@@ -189,7 +190,7 @@ fn writeHighestIds(alloc: Allocator, text: *std.ArrayList(u8), highest: [entry_k
     var written: usize = 0;
     for (entry_kinds, highest) |kind, number| {
         if (number == 0) continue;
-        try text.print(alloc, "{s}{c}{d}", .{ if (written == 0) " The highest IDs so far: " else ", ", kind, number });
+        try fmt_rt.appendPrint(text, alloc, "{s}{c}{d}", .{ if (written == 0) " The highest IDs so far: " else ", ", kind, number });
         written += 1;
     }
     try text.appendSlice(alloc, if (written > 0) ". Number new entries after them." else " Number each kind from 1.");
@@ -271,11 +272,11 @@ pub fn writeCandidates(alloc: Allocator, text: *std.ArrayList(u8), found: []cons
         } else if (candidate.turn == 0) {
             try text.appendSlice(alloc, "- earlier message: ");
         } else if (saved) {
-            try text.print(alloc, "- M{d}: ", .{candidate.turn});
+            try fmt_rt.appendPrint(text, alloc, "- M{d}: ", .{candidate.turn});
         } else {
-            try text.print(alloc, "- turn {d}: ", .{candidate.turn});
+            try fmt_rt.appendPrint(text, alloc, "- turn {d}: ", .{candidate.turn});
         }
-        try text.print(alloc, "\"{s}\"\n", .{candidate.text});
+        try fmt_rt.appendPrint(text, alloc, "\"{s}\"\n", .{candidate.text});
     }
 }
 
@@ -469,7 +470,7 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
             in_sections = false;
             turn = null;
             current = null;
-            if (rest.len > 0) try earlier_summary.print(arena, "{s}\n", .{rest});
+            if (rest.len > 0) try fmt_rt.appendPrint(&earlier_summary, arena, "{s}\n", .{rest});
             continue;
         }
         if (sectionHeading(plain)) |heading| {
@@ -477,15 +478,15 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
             in_earlier = false;
             turn = null;
             current = null;
-            try sections.print(arena, "{s}\n", .{heading.rest});
+            try fmt_rt.appendPrint(&sections, arena, "{s}\n", .{heading.rest});
             continue;
         }
         if (in_earlier) {
-            try earlier_summary.print(arena, "{s}\n", .{line});
+            try fmt_rt.appendPrint(&earlier_summary, arena, "{s}\n", .{line});
             continue;
         }
         if (in_sections) {
-            try sections.print(arena, "{s}\n", .{raw});
+            try fmt_rt.appendPrint(&sections, arena, "{s}\n", .{raw});
             continue;
         }
         const number = turn orelse continue;
@@ -510,14 +511,14 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
             // A run of calls shares one note, kept on its first call.
             try tool_notes.append(arena, .{ .number = found.number, .limit = max_tool_note_bytes });
             current = &tool_notes.items[tool_notes.items.len - 1];
-            if (found.last > 0) try current.?.text.print(arena, "T{d}\u{2013}T{d}: ", .{ found.number, found.last });
+            if (found.last > 0) try fmt_rt.appendPrint(&current.?.text, arena, "T{d}\u{2013}T{d}: ", .{ found.number, found.last });
             try current.?.text.appendSlice(arena, found.text);
         } else if (isToolsLabel(plain)) {
             current = null;
         } else if (line.len == 0) {
             current = null;
         } else if (current) |note| {
-            try note.text.print(arena, " {s}", .{line});
+            try fmt_rt.appendPrint(&note.text, arena, " {s}", .{line});
         }
     }
 
@@ -576,8 +577,8 @@ pub fn read(arena: Allocator, reply: []const u8, known: Known, earlier: []const 
         // model that files an entry again gives it a new ID: the same words
         // in the same section repeat it, whatever the ID.
         const repeated: ?[]const u8 = for (earlier) |entry| {
-            if (std.mem.eql(u8, entry.id, item.id) and std.mem.eql(u8, entry.text[entry.id.len..], rest)) break entry.id;
             if (entry.id.len == 0 or entry.id[0] != item.id[0] or !std.mem.startsWith(u8, entry.text, entry.id)) continue;
+            if (std.mem.eql(u8, entry.id, item.id) and std.mem.eql(u8, entry.text[entry.id.len..], rest)) break entry.id;
             if (sameWords(entry.text[entry.id.len..], rest) and !isReplaced(replaced.items, entry.id)) break entry.id;
         } else null;
         if (repeated) |id| try reasserted.append(arena, id);
@@ -914,7 +915,7 @@ pub const Call = struct {
 
 /// What fx's toolbox tool is in this build, as the list of skills and MCP
 /// tools reads its calls.
-pub const Toolbox = struct {
+const Toolbox = struct {
     /// The name its calls have (`compactor.Request.toolbox_name`).
     name: []const u8,
     /// What an open's result shows it opened, or null when it can't tell
@@ -980,7 +981,7 @@ fn usedBy(arena: Allocator, call: Call, toolbox: ?Toolbox) Allocator.Error!?Foun
     }
     // The v1 client's `mcp_features` tool is gone, but sessions saved
     // before it was removed still hold its calls, and a compaction of one must
-    // keep counting them as MCP use (R3.5).
+    // keep counting them as MCP use (RULES H2).
     if (std.mem.eql(u8, call.name, "mcp_features")) {
         const server = try stringArgument(arena, call.arguments, "server") orelse "";
         const action = try stringArgument(arena, call.arguments, "action") orelse "";
@@ -1368,4 +1369,84 @@ test "a heading counts with its tool calls or a title after it, but not inside a
     for ([_][]const u8{ "Turn 12 was slow", "Turn 12a", "Turn in progressive", "Turn 0", "Turns 1 to 3" }) |line| {
         try testing.expectEqual(@as(?usize, null), turnNumber(line));
     }
+}
+
+test "read ignores earlier entries whose text does not start with their ID" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const zero_highest: [entry_kinds.len]usize = @splat(0);
+
+    const empty_known: Known = .{ .turns = &.{}, .tools = &.{} };
+    const shorter = [_]checkpoint.Entry{.{ .id = "D10", .text = "x" }};
+    const r1 = try read(arena, "Decisions:\n- D10: keep", empty_known, &shorter, zero_highest);
+    try testing.expectEqual(@as(usize, 0), r1.repeated);
+    try testing.expectEqual(@as(usize, 1), r1.entries.len);
+    try testing.expectEqualStrings("D11", r1.entries[0].id);
+
+    const empty_text = [_]checkpoint.Entry{.{ .id = "D1", .text = "" }};
+    const r2 = try read(arena, "Decisions:\n- D1: keep", empty_known, &empty_text, zero_highest);
+    try testing.expectEqual(@as(usize, 0), r2.repeated);
+    try testing.expectEqual(@as(usize, 1), r2.entries.len);
+
+    const wrong_prefix = [_]checkpoint.Entry{.{ .id = "D1", .text = "XX: keep" }};
+    const r3 = try read(arena, "Decisions:\n- D1: keep", empty_known, &wrong_prefix, zero_highest);
+    try testing.expectEqual(@as(usize, 0), r3.repeated);
+    try testing.expectEqual(@as(usize, 1), r3.entries.len);
+
+    const exact = [_]checkpoint.Entry{.{ .id = "D1", .text = "D1: keep" }};
+    const r4 = try read(arena, "Decisions:\n- D1: keep", empty_known, &exact, zero_highest);
+    try testing.expectEqual(@as(usize, 1), r4.repeated);
+    try testing.expectEqual(@as(usize, 0), r4.entries.len);
+}
+
+const compactor_ledger_read_buffer_bytes = 2048;
+
+fn fuzzCompactorLedgerRead(_: void, smith: *std.testing.Smith) !void {
+    var input: [compactor_ledger_read_buffer_bytes]u8 = undefined;
+    const len: usize = smith.slice(&input);
+    const bytes = input[0..len];
+
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // Split bytes on 0x00 into (earlier id, earlier text) pairs, ending with reply.
+    var parts: [17][]const u8 = undefined;
+    var count: usize = 0;
+    var it = std.mem.splitScalar(u8, bytes, 0);
+    while (it.next()) |part| {
+        if (count == parts.len) break;
+        parts[count] = part;
+        count += 1;
+    }
+    var earlier: [8]checkpoint.Entry = undefined;
+    const pair_count = if (count >= 3) @min((count - 1) / 2, earlier.len) else 0;
+    for (0..pair_count) |i| {
+        earlier[i] = .{ .id = parts[i * 2], .text = parts[i * 2 + 1] };
+    }
+    const reply = if (count > 0) parts[count - 1] else "";
+    const zero_highest: [entry_kinds.len]usize = @splat(0);
+    const written = try read(arena, reply, .{ .turns = &.{ 1, 2 }, .tools = &.{ 1, 2 }, .open = true }, earlier[0..pair_count], zero_highest);
+    for (written.entries) |entry| {
+        try testing.expect(std.mem.startsWith(u8, entry.text, entry.id));
+    }
+}
+
+test "compactor ledger read handles malformed earlier entries and fuzzed replies without panicking" {
+    try std.testing.fuzz({}, fuzzCompactorLedgerRead, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "D10\x00x\x00Decisions:\n- D10: keep",
+            "D1\x00\x00Decisions:\n- D1: keep",
+            "D1\x00XX: keep\x00Decisions:\n- D1: keep",
+            "D1\x00D1: keep\x00Decisions:\n- D1: keep",
+            "\x00abc\x00Rules:\n- R1: rule",
+            "R99\x00short\x00F2\x00F2: ok\x00Rules:\n- R99: one\nFacts:\n- F2: ok",
+        }) ++ @import("fuzz_corpus").compactor_ledger_read.*),
+    });
+}
+
+test "every saved input of the compactor_ledger_read fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").compactor_ledger_read, compactor_ledger_read_buffer_bytes);
 }

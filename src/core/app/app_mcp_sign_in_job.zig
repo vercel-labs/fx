@@ -1,8 +1,8 @@
-//! The sign-in that `/mcp add` starts for the server it added, off the terminal's thread (`RULES.md` R2.1). Starting a
+//! The sign-in that `/mcp add` starts for the server it added, off the terminal's thread (`RULES.md` H3). Starting a
 //! login hands a request to the MCP host's owner thread and waits until the owner has run it, which checks the
 //! credential store and opens the browser's listener, so the terminal's thread would wait on another thread. The
 //! start runs as one `std.Io` task. `app_mcp_runtime.State` owns it: it starts it from a pass of the loop, takes its
-//! result on a later pass, and cancels and awaits it at exit (R3.9). What the login then does, signed in, a browser to
+//! result on a later pass, and cancels and awaits it at exit (RULES D7). What the login then does, signed in, a browser to
 //! open, or failed, still reaches the transcript through the host's notices.
 
 const std = @import("std");

@@ -109,12 +109,7 @@ pub fn Runtime(comptime App: type) type {
                 requestActiveSurfaceFrame(app);
             } else {
                 std.debug.assert(to == .inline_mode);
-                try app_lifecycle.closeFullTranscript(
-                    app.alloc,
-                    &app.terminal,
-                    &app.shell,
-                    &app.metrics,
-                );
+                try closeFullTranscriptWithNativeClearCheck(app);
             }
             logDepthTransition(
                 from,
@@ -122,6 +117,35 @@ pub fn Runtime(comptime App: type) type {
                 .root,
                 triggerForEvent(event),
             );
+        }
+
+        fn closeFullTranscriptWithNativeClearCheck(app: *App) !void {
+            const has_native_clear = comptime @hasField(App, "terminal_input_runtime") and
+                @hasField(@FieldType(App, "terminal_input_runtime"), "native_clear_probe");
+            var cleared_on_alt = false;
+            if (comptime has_native_clear) {
+                if (app.terminal.fullTranscriptScreenActive()) {
+                    cleared_on_alt = app.terminal_input_runtime.native_clear_probe.takeClearedOnAlt();
+                    if (!cleared_on_alt) {
+                        if (comptime @hasDecl(App, "maybeProbeNativeClearBeforeAltExit")) {
+                            app.maybeProbeNativeClearBeforeAltExit();
+                        }
+                    }
+                }
+            }
+            try app_lifecycle.closeFullTranscript(
+                app.alloc,
+                &app.terminal,
+                &app.shell,
+                &app.metrics,
+            );
+            if (comptime has_native_clear) {
+                if (cleared_on_alt) {
+                    _ = try app_render_runtime.Runtime(App).resetVisualEpoch(app, .native_clear_probe);
+                } else {
+                    app.terminal_input_runtime.native_clear_probe.noteEventOwed();
+                }
+            }
         }
 
         fn closeScreen(app: *App, trigger: TransitionTrigger) !void {
@@ -133,12 +157,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !@hasField(App, "terminal")) return;
             const from = app.shell.transcriptPresentationDepth();
             if (!from.active()) return;
-            try app_lifecycle.closeFullTranscript(
-                app.alloc,
-                &app.terminal,
-                &app.shell,
-                &app.metrics,
-            );
+            try closeFullTranscriptWithNativeClearCheck(app);
             logDepthTransition(from, .inline_mode, .root, trigger);
         }
 

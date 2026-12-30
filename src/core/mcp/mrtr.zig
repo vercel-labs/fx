@@ -29,8 +29,6 @@ pub const Limits = struct {
 
 pub const Error = error{
     InvalidInputRequired,
-    InvalidInputResponses,
-    UnsupportedInputRequest,
     /// A question whose mode fx cannot take, such as the URL question of a 2025-03-26 or 2025-06-18 server. It stays its
     /// own error, so the user hears `elicitation_interaction.declinedText`'s words for it, and not a form's.
     UnsupportedMode,
@@ -40,11 +38,10 @@ pub const Error = error{
     InsecureUrl,
 } || Allocator.Error || std.Io.Writer.Error;
 
-const UnsupportedMethod = enum { sampling, roots };
 const ElicitationRequest = elicitation.Request;
 
 const RequestPayload = union(enum) {
-    unsupported: UnsupportedMethod,
+    unsupported,
     elicitation_create: ElicitationRequest,
 
     fn deinit(self: *RequestPayload, alloc: Allocator) void {
@@ -53,16 +50,6 @@ const RequestPayload = union(enum) {
             .elicitation_create => |*value| value.deinit(alloc),
         }
         self.* = undefined;
-    }
-
-    pub fn method(self: RequestPayload) []const u8 {
-        return switch (self) {
-            .unsupported => |method_name| switch (method_name) {
-                .sampling => "sampling/createMessage",
-                .roots => "roots/list",
-            },
-            .elicitation_create => "elicitation/create",
-        };
     }
 };
 
@@ -135,8 +122,7 @@ fn readRawRequests(
         const key = try alloc.dupe(u8, request.key);
         errdefer alloc.free(key);
         const payload: RequestPayload = switch (request.kind) {
-            .sampling => .{ .unsupported = .sampling },
-            .roots => .{ .unsupported = .roots },
+            .sampling, .roots => .unsupported,
             .elicitation => try parseElicitationParams(alloc, request.params orelse return error.InvalidInputRequired, wire, limits),
         };
         requests[parsed_count] = .{ .key = key, .payload = payload };
@@ -308,10 +294,9 @@ fn parseRequestMap(
 
         const key = try std.json.Stringify.valueAlloc(alloc, entry.key_ptr.*, .{});
         errdefer alloc.free(key);
-        const payload: RequestPayload = if (std.mem.eql(u8, method.string, "sampling/createMessage"))
-            .{ .unsupported = .sampling }
-        else if (std.mem.eql(u8, method.string, "roots/list"))
-            .{ .unsupported = .roots }
+        const payload: RequestPayload = if (std.mem.eql(u8, method.string, "sampling/createMessage") or
+            std.mem.eql(u8, method.string, "roots/list"))
+            .unsupported
         else if (std.mem.eql(u8, method.string, "elicitation/create"))
             try parseElicitationRequest(alloc, request, limits, wire)
         else
@@ -430,7 +415,6 @@ test "the keys of a round the engine read stay the tokens the server wrote, in o
     try std.testing.expectEqual(keys.len, requests.len);
     for (keys, requests) |key, request| {
         try std.testing.expectEqualStrings(key, request.key);
-        try std.testing.expectEqualStrings("elicitation/create", request.payload.method());
         try std.testing.expectEqualStrings(form_params, request.payload.elicitation_create.raw_params_json);
     }
 }
@@ -444,8 +428,8 @@ test "a request that is no form is kept as the kind the engine read, with its ke
     const requests = try readRequests(alloc, &raw, "", .modern_mcp, .{});
     defer freeRequests(alloc, requests);
     try std.testing.expectEqualStrings("\"s\\u0061mple\"", requests[0].key);
-    try std.testing.expectEqualStrings("sampling/createMessage", requests[0].payload.method());
-    try std.testing.expectEqualStrings("roots/list", requests[1].payload.method());
+    try std.testing.expect(requests[0].payload == .unsupported);
+    try std.testing.expect(requests[1].payload == .unsupported);
 }
 
 test "a round the engine read is refused when a key or a form is not one fx can show" {

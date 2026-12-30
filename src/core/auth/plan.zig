@@ -1,5 +1,5 @@
 //! Decisions about a saved login, as plain data in and a plan out: no I/O, no
-//! clock, no allocation (`RULES.md` R1.5). The provider that refreshes a login
+//! clock, no allocation (`RULES.md` A2). The provider that refreshes a login
 //! carries out the plan.
 const std = @import("std");
 

@@ -2570,6 +2570,7 @@ class UnreadablePathTests(unittest.TestCase):
             "training": {},
         }
         candidate = (mock.Mock(candidate_binary=source), evidence, object(), "h" * 64)
+        interactive_dir = self.root / "interactive"
         arguments = argparse.Namespace(
             output_dir=output,
             corpus=self.root / "corpus.json",
@@ -2577,11 +2578,23 @@ class UnreadablePathTests(unittest.TestCase):
             behavior_dir=self.root / "behavior",
             startup_dir=self.root / "startup",
             heavy_dir=self.root / "heavy",
+            interactive_dir=interactive_dir,
         )
+        interactive_docs = tuple(
+            {
+                "shard_id": name,
+                "aa_noise": {"samples": distributed.interactive_workload_samples(name), "p50_change": 0.0, "p95_change": 0.0},
+            }
+            for name in distributed.INTERACTIVE_WORKLOADS
+        )
+
+        def load_docs(folder: pathlib.Path, *_args: object, **_kwargs: object) -> tuple[dict[str, object], ...]:
+            return interactive_docs if folder == interactive_dir else ()
+
         with contextlib.ExitStack() as patches:
             patches.enter_context(mock.patch.object(distributed, "load_corpus", return_value=mock.Mock(candidate_scenarios=())))
             patches.enter_context(mock.patch.object(distributed, "_load_candidate", return_value=candidate))
-            patches.enter_context(mock.patch.object(distributed, "_load_documents", return_value=()))
+            patches.enter_context(mock.patch.object(distributed, "_load_documents", side_effect=load_docs))
             patches.enter_context(mock.patch.object(distributed, "aggregate_scenario_shards", return_value={}))
             patches.enter_context(mock.patch.object(distributed, "aggregate_measurement_shards", return_value={}))
             return distributed.run_aggregate(arguments)
@@ -3308,7 +3321,8 @@ class UnreadablePathTests(unittest.TestCase):
         made: list[pathlib.Path] = []
 
         def merge_then_lock(argv, **_kwargs):
-            temporary = pathlib.Path(argv[3])
+            temporary = pathlib.Path(argv[argv.index("-o") + 1])
+            self.assertEqual(output.parent, temporary.parent)
             temporary.write_bytes(b"profile")
             made.append(temporary)
             if lock:
@@ -3421,9 +3435,10 @@ class UnreadablePathTests(unittest.TestCase):
         log = self.root / "logs" / "tool.json"
         log.parent.mkdir()
         with self.subTest(case="a refused write"):
-            with denied("write_text", log), self.assertRaises(PgsoError) as raised:
+            with denied("open", log), self.assertRaises(PgsoError) as raised:
                 write(log)
             self.assertEqual(f"could not write command log: {log}: Permission denied", str(raised.exception))
+            self.assertFalse(log.exists())
         log.parent.chmod(0o555)
         try:
             if mode_holds(lambda: (log.parent / "probe").write_text("x")):
@@ -3702,7 +3717,9 @@ class UnreadablePathTests(unittest.TestCase):
 
         def merge_then(failure):
             def run_checked(argv, **_kwargs):
-                pathlib.Path(argv[3]).write_bytes(b"profile")
+                temporary = pathlib.Path(argv[argv.index("-o") + 1])
+                self.assertEqual(output.parent, temporary.parent)
+                temporary.write_bytes(b"profile")
                 if failure is not None:
                     raise failure
             return run_checked
@@ -4063,7 +4080,7 @@ class CommandSafetyNetTests(unittest.TestCase):
         )
         for label, patch, run in cases:
             with self.subTest(label=label):
-                # The error is a diagnostic, so it goes to stderr (RULES.md R5.2).
+                # The error is a diagnostic, so it goes to stderr (RULES.md H2).
                 shown, stdout = self.run_streams(patch, run)
                 self.assertEqual("", stdout)
                 self.assert_one_entry(label, shown)

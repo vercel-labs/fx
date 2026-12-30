@@ -26,7 +26,7 @@ const credential_renewal = @import("credential_renewal.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Request = struct {
+const Request = struct {
     observer: ?*observation.Observer = null,
     purpose: observation.ModelPurpose = .auxiliary,
     /// Sent for the first step of a main turn the person started
@@ -81,7 +81,7 @@ fn requestTextBytes(request: Request) usize {
     return bytes;
 }
 
-pub const Reason = enum {
+const Reason = enum {
     /// The request did not complete.
     transport,
     /// The provider answered with an error.
@@ -94,7 +94,7 @@ pub const Reason = enum {
     truncated,
 };
 
-pub const Outcome = union(enum) {
+const Outcome = union(enum) {
     /// Allocated with the caller's allocator.
     text: []u8,
     /// No usable text. `detail` names the cause in `key=value` form, safe to
@@ -113,18 +113,12 @@ pub const Outcome = union(enum) {
     },
 };
 
-pub const Error = error{ Cancelled, OutOfMemory };
-
-/// What a request was for, as its call record names it. Only the
-/// compactor reports its requests (`CompactorCaller`).
-fn callPurpose(purpose: observation.ModelPurpose) types.ModelCallPurpose {
-    return if (purpose == .compaction) .compaction else .turn;
-}
+const Error = error{ Cancelled, OutOfMemory };
 
 /// Sends `request` and waits for the whole reply. A reply that came back
 /// whole stands even when a cancel came while it ended, since the compactor
 /// keeps a finished summary; anything less under a cancel is cancelled.
-pub fn complete(alloc: Allocator, request: Request) Error!Outcome {
+fn complete(alloc: Allocator, request: Request) Error!Outcome {
     const outcome = try sendAndRead(alloc, request);
     if (outcome == .text or !request.cancel_flag.load(.seq_cst)) return outcome;
     alloc.free(outcome.failed.detail);
@@ -190,7 +184,7 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
         if (request.model_calls) |sink| sink.record(model_call_record.ofError(
             sink.provider,
             request.model,
-            callPurpose(request.purpose),
+            .compaction,
             started_ms,
             io_mod.milliTimestamp(),
             err == error.Cancelled,
@@ -210,7 +204,7 @@ fn sendAndRead(alloc: Allocator, request: Request) Error!Outcome {
     if (request.model_calls) |sink| sink.record(model_call_record.ofSinkResult(
         sink,
         request.model,
-        callPurpose(request.purpose),
+        .compaction,
         started_ms,
         io_mod.milliTimestamp(),
         &streamed,
@@ -455,8 +449,6 @@ pub const CompactorCaller = struct {
     /// The size of the last turn request the conversation's model took
     /// (`runtime_agent.Agent.lastTakenRequestBytes`), if known.
     last_taken_bytes: ?usize = null,
-    /// Accumulates reported token usage across compaction model calls when set.
-    usage_total: ?*types.Usage = null,
     /// Takes each completed compaction request's receipt as it arrives.
     usage_sink: ?UsageSink = null,
     /// Renews the credential once after the provider rejects it with 401, as
@@ -475,7 +467,6 @@ pub const CompactorCaller = struct {
     };
 
     fn noteReceipt(self: *const CompactorCaller, receipt: *const session_usage.Receipt) void {
-        if (self.usage_total) |total| total.add(receipt.usage);
         if (self.usage_sink) |sink| sink.record(receipt);
     }
 
@@ -510,7 +501,11 @@ pub const CompactorCaller = struct {
             // A Token Pass conversation of a team with Token Pass retries its
             // summary on Token Pass.
             .fallback_model = if (self.provider == .gateway) token_pass_team.compactionFallback(self.model) else null,
-            .provider_compaction = if (self.provider == .gateway) self.stream_provider.providerCompaction(self.model) else null,
+            // The route's own policy is the one answer: only a route whose
+            // provider writes compaction blocks has one
+            // (`agent_stream_provider.Provider.providerCompaction`).
+            .provider_compaction = self.stream_provider.providerCompaction(self.model),
+            .keeps_turns_after_block = self.stream_provider.keepsTurnsAfterBlock(self.model),
         };
     }
 
@@ -529,7 +524,7 @@ pub const CompactorCaller = struct {
     fn compactWithProvider(context: *anyopaque, alloc: Allocator, call: compactor.ProviderCall) compactor.CallError!compactor.ProviderReply {
         const self: *CompactorCaller = @ptrCast(@alignCast(context));
         const sent = self.conversation orelse return providerFailed(alloc, .provider, "kind=no_conversation", .{});
-        const kind = (if (self.provider == .gateway) self.stream_provider.providerCompaction(self.model) else null) orelse
+        const kind = self.stream_provider.providerCompaction(self.model) orelse
             return providerFailed(alloc, .provider, "kind=unsupported model={s}", .{self.model});
         var conversation = sent;
         if (call.older) |older| {
@@ -701,8 +696,23 @@ pub const CompactorCaller = struct {
             return .{ .reply = try providerFailed(alloc, .provider, "kind=no_block expected={s} parts_bytes={d} text_bytes={d}", .{ @tagName(expected), parts.len, text.len }) };
         }
         if (!std.unicode.utf8ValidateSlice(text)) return .{ .reply = try providerFailed(alloc, .truncated, "bytes={d}", .{text.len}) };
-        compactor.traceLog(false, "provider compaction block model={s} text_bytes={d} parts_bytes={d} input_tokens={any} cache_read_tokens={any}", .{ self.model, text.len, parts.len, completion.usage.input_tokens, completion.usage.cache_read_tokens });
-        return .{ .reply = .{ .block = .{ .provider = try alloc.dupe(u8, self.provider.label()), .text = try alloc.dupe(u8, text), .parts_json = try alloc.dupe(u8, parts) } } };
+        {
+            var input_buf: [20]u8 = undefined;
+            var cache_read_buf: [20]u8 = undefined;
+            compactor.traceLog(false, "provider compaction block model={s} text_bytes={d} parts_bytes={d} input_tokens={s} cache_read_tokens={s}", .{
+                self.model,
+                text.len,
+                parts.len,
+                compactor.traceOptU64(&input_buf, completion.usage.input_tokens),
+                compactor.traceOptU64(&cache_read_buf, completion.usage.cache_read_tokens),
+            });
+        }
+        const provider = try alloc.dupe(u8, self.provider.label());
+        errdefer alloc.free(provider);
+        const owned_text = try alloc.dupe(u8, text);
+        errdefer alloc.free(owned_text);
+        const parts_json = try alloc.dupe(u8, parts);
+        return .{ .reply = .{ .block = .{ .provider = provider, .text = owned_text, .parts_json = parts_json } } };
     }
 
     fn capabilities(context: *anyopaque, model: []const u8) model_capabilities.Capabilities {
@@ -801,6 +811,7 @@ pub const CompactorCaller = struct {
             .prompt_caching = self.provider_options.prompt_caching,
             .provider_order = self.provider_options.provider_order,
             .provider_strict = self.provider_options.provider_strict,
+            .omit_reasoning_summary = self.provider_options.omit_reasoning_summary,
         };
         if (conversation == null) options.reasoning = call.reasoning;
         options.ultrafast = false;
@@ -817,10 +828,20 @@ pub const CompactorCaller = struct {
             outcome = try self.completeCall(alloc, call, conversation, options, &receipt, &stopped_receipt);
         }
         const usage: types.Usage = if (receipt) |settled| settled.usage else .{};
-        compactor.traceLog(false, "compaction model call model={s} after_conversation={} input_tokens={any} cache_read_tokens={any} cache_write_tokens={any} output_tokens={any}", .{
-            call.model,               call.after_conversation, usage.input_tokens, usage.cache_read_tokens,
-            usage.cache_write_tokens, usage.output_tokens,
-        });
+        {
+            var input_buf: [20]u8 = undefined;
+            var cache_read_buf: [20]u8 = undefined;
+            var cache_write_buf: [20]u8 = undefined;
+            var output_buf: [20]u8 = undefined;
+            compactor.traceLog(false, "compaction model call model={s} after_conversation={s} input_tokens={s} cache_read_tokens={s} cache_write_tokens={s} output_tokens={s}", .{
+                call.model,
+                if (call.after_conversation) "true" else "false",
+                compactor.traceOptU64(&input_buf, usage.input_tokens),
+                compactor.traceOptU64(&cache_read_buf, usage.cache_read_tokens),
+                compactor.traceOptU64(&cache_write_buf, usage.cache_write_tokens),
+                compactor.traceOptU64(&output_buf, usage.output_tokens),
+            });
+        }
         return switch (outcome) {
             .text => |text| .{ .text = text },
             .failed => |failure| .{ .failed = .{
@@ -920,6 +941,91 @@ test "a compactor request after the conversation sends it unchanged, then the re
     const other = try caller.vtable.send(caller.context, testing.allocator, call);
     defer testing.allocator.free(other.failed.detail);
     try testing.expect(other.failed.reason == .provider);
+}
+
+test "compactor preserves omit reasoning summary across all branches" {
+    const testing = std.testing;
+    const Fake = struct {
+        omit: ?bool = null,
+        fn stream(raw: ?*anyopaque, alloc: Allocator, request: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try request.admission.admit();
+            self.omit = request.provider_options.omit_reasoning_summary;
+            return .{ .completed = .{
+                .completion = .{ .content = try alloc.dupe(u8, "notes"), .finish_reason = .stop },
+                .ownership = .owned,
+            } };
+        }
+        fn capabilities(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+    };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "instructions" }};
+    const history = [_]types.ChatMessage{.{ .role = .user, .content = "hi" }};
+    for ([_]bool{ false, true }) |omit| {
+        var fake: Fake = .{};
+        var summary_model: CompactorCaller = .{
+            .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
+            .provider = .gateway,
+            .model = "m",
+            .api_key = "fixture-key",
+            .retry_count = 1,
+            .capabilities_context = &fake,
+            .capabilities_fn = Fake.capabilities,
+            .provider_options = .{ .omit_reasoning_summary = omit },
+            .conversation = .{
+                .model = "m",
+                .instructions = &instructions,
+                .messages = &history,
+                .tools = .{},
+                .tool_choice = .none,
+                .provider_options = .{ .omit_reasoning_summary = omit },
+            },
+        };
+        const caller = summary_model.caller();
+        var cancel = std.atomic.Value(bool).init(false);
+
+        const after = try caller.vtable.send(caller.context, testing.allocator, .{
+            .model = "m",
+            .reasoning = .auto,
+            .system = "sys",
+            .user = "summarize",
+            .after_conversation = true,
+            .max_bytes = 1024,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        });
+        defer testing.allocator.free(after.text);
+        try testing.expectEqual(@as(?bool, omit), fake.omit);
+
+        fake.omit = null;
+        const own = try caller.vtable.send(caller.context, testing.allocator, .{
+            .model = "m",
+            .reasoning = .auto,
+            .system = "sys",
+            .user = "summarize",
+            .after_conversation = false,
+            .max_bytes = 1024,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        });
+        defer testing.allocator.free(own.text);
+        try testing.expectEqual(@as(?bool, omit), fake.omit);
+
+        fake.omit = null;
+        const other = try caller.vtable.send(caller.context, testing.allocator, .{
+            .model = "other",
+            .reasoning = .auto,
+            .system = "sys",
+            .user = "summarize",
+            .after_conversation = false,
+            .max_bytes = 1024,
+            .cancel_flag = &cancel,
+            .trace_ctx = .{},
+        });
+        defer testing.allocator.free(other.text);
+        try testing.expectEqual(@as(?bool, omit), fake.omit);
+    }
 }
 
 test "a compaction for the first step of the person's turn is sent as that turn's request, and any other is not" {
@@ -1895,6 +2001,7 @@ test "CompactorCaller records completed usage once even when rejected or cancell
     };
     const SinkCapture = struct {
         count: usize = 0,
+        total: types.Usage = .{},
         last: session_usage.Receipt = .{},
 
         fn sink(self: *@This()) UsageSink {
@@ -1904,6 +2011,7 @@ test "CompactorCaller records completed usage once even when rejected or cancell
         fn record(raw: *anyopaque, receipt: *const session_usage.Receipt) void {
             const self: *@This() = @ptrCast(@alignCast(raw));
             self.count += 1;
+            self.total.add(receipt.usage);
             self.last = receipt.*;
         }
     };
@@ -1913,7 +2021,6 @@ test "CompactorCaller records completed usage once even when rejected or cancell
     {
         var fake: Fake = .{ .mode = .send_retry_then_ok };
         var cancel: std.atomic.Value(bool) = .init(false);
-        var total: types.Usage = .{};
         var captured: SinkCapture = .{};
         var summary_model: CompactorCaller = .{
             .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
@@ -1923,7 +2030,6 @@ test "CompactorCaller records completed usage once even when rejected or cancell
             .retry_count = 0,
             .capabilities_context = &fake,
             .capabilities_fn = Fake.capabilities,
-            .usage_total = &total,
             .usage_sink = captured.sink(),
         };
         const caller = summary_model.caller();
@@ -1938,7 +2044,7 @@ test "CompactorCaller records completed usage once even when rejected or cancell
         });
         defer testing.allocator.free(reply.text);
         try testing.expectEqual(@as(usize, 2), fake.sends);
-        try testing.expectEqual(types.Usage{ .input_tokens = 500, .output_tokens = 40 }, total);
+        try testing.expectEqual(types.Usage{ .input_tokens = 500, .output_tokens = 40 }, captured.total);
         try testing.expectEqual(@as(usize, 1), captured.count);
         try testing.expectEqualStrings("gen_s1", captured.last.reply("gateway", .metered).source.?.request_id.?);
     }
@@ -1946,7 +2052,6 @@ test "CompactorCaller records completed usage once even when rejected or cancell
     {
         var fake: Fake = .{ .mode = .send_cancel_after_incomplete };
         var cancel: std.atomic.Value(bool) = .init(false);
-        var total: types.Usage = .{};
         var captured: SinkCapture = .{};
         var summary_model: CompactorCaller = .{
             .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
@@ -1956,7 +2061,6 @@ test "CompactorCaller records completed usage once even when rejected or cancell
             .retry_count = 0,
             .capabilities_context = &fake,
             .capabilities_fn = Fake.capabilities,
-            .usage_total = &total,
             .usage_sink = captured.sink(),
         };
         const caller = summary_model.caller();
@@ -1969,7 +2073,7 @@ test "CompactorCaller records completed usage once even when rejected or cancell
             .cancel_flag = &cancel,
             .trace_ctx = .{},
         }));
-        try testing.expectEqual(types.Usage{ .input_tokens = 200, .output_tokens = 10 }, total);
+        try testing.expectEqual(types.Usage{ .input_tokens = 200, .output_tokens = 10 }, captured.total);
         try testing.expectEqual(@as(usize, 1), captured.count);
         try testing.expectEqualStrings("gen_s2", captured.last.reply("gateway", .metered).source.?.request_id.?);
     }
@@ -1977,7 +2081,6 @@ test "CompactorCaller records completed usage once even when rejected or cancell
     {
         var fake: Fake = .{ .mode = .provider_retry_then_no_block };
         var cancel: std.atomic.Value(bool) = .init(false);
-        var total: types.Usage = .{};
         var captured: SinkCapture = .{};
         var summary_model: CompactorCaller = .{
             .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream, .provider_compaction_fn = Fake.providerCompaction },
@@ -1988,7 +2091,6 @@ test "CompactorCaller records completed usage once even when rejected or cancell
             .capabilities_context = &fake,
             .capabilities_fn = Fake.capabilities,
             .conversation = .{ .model = "m", .instructions = &instructions, .messages = &history, .tools = .{}, .tool_choice = .none, .provider_options = .{} },
-            .usage_total = &total,
             .usage_sink = captured.sink(),
         };
         const caller = summary_model.caller();
@@ -1999,7 +2101,7 @@ test "CompactorCaller records completed usage once even when rejected or cancell
         });
         defer testing.allocator.free(reply.failed.detail);
         try testing.expectEqual(@as(usize, 2), fake.sends);
-        try testing.expectEqual(types.Usage{ .input_tokens = 700, .output_tokens = 20 }, total);
+        try testing.expectEqual(types.Usage{ .input_tokens = 700, .output_tokens = 20 }, captured.total);
         try testing.expectEqual(@as(usize, 1), captured.count);
         try testing.expectEqualStrings("gen_p1", captured.last.reply("gateway", .metered).source.?.request_id.?);
     }
@@ -2082,7 +2184,6 @@ test "CompactorCaller forwards stopped confirmed price through record_stopped_fn
                 .receipt = session_usage.Receipt.init(stopped_usage, .{ .reported = .{ .unit = .usd, .value = debit } }, "gen_stop_s1"),
             };
             var cancel: std.atomic.Value(bool) = .init(false);
-            var total: types.Usage = .{};
             var captured: SinkCapture = .{};
             var summary_model: CompactorCaller = .{
                 .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream },
@@ -2092,7 +2193,6 @@ test "CompactorCaller forwards stopped confirmed price through record_stopped_fn
                 .retry_count = 0,
                 .capabilities_context = &fake,
                 .capabilities_fn = Fake.capabilities,
-                .usage_total = &total,
                 .usage_sink = captured.sink(),
             };
             const caller = summary_model.caller();
@@ -2112,7 +2212,6 @@ test "CompactorCaller forwards stopped confirmed price through record_stopped_fn
                 defer testing.allocator.free(reply.failed.detail);
                 try testing.expectEqual(compactor.FailureReason.transport, reply.failed.reason);
             }
-            try testing.expectEqual(types.Usage{}, total);
             try testing.expectEqual(@as(usize, 0), captured.record_count);
             try testing.expectEqual(expected_count, captured.stopped_count);
             if (tc.expect_stopped) {
@@ -2131,7 +2230,6 @@ test "CompactorCaller forwards stopped confirmed price through record_stopped_fn
                 .receipt = session_usage.Receipt.init(stopped_usage, .{ .reported = .{ .unit = .usd, .value = debit } }, "gen_stop_p1"),
             };
             var cancel: std.atomic.Value(bool) = .init(false);
-            var total: types.Usage = .{};
             var captured: SinkCapture = .{};
             var summary_model: CompactorCaller = .{
                 .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream, .provider_compaction_fn = Fake.providerCompaction },
@@ -2142,7 +2240,6 @@ test "CompactorCaller forwards stopped confirmed price through record_stopped_fn
                 .capabilities_context = &fake,
                 .capabilities_fn = Fake.capabilities,
                 .conversation = .{ .model = "m", .instructions = &instructions, .messages = &history, .tools = .{}, .tool_choice = .none, .provider_options = .{} },
-                .usage_total = &total,
                 .usage_sink = captured.sink(),
             };
             const caller = summary_model.caller();
@@ -2158,7 +2255,6 @@ test "CompactorCaller forwards stopped confirmed price through record_stopped_fn
                 defer testing.allocator.free(reply.failed.detail);
                 try testing.expectEqual(compactor.FailureReason.transport, reply.failed.reason);
             }
-            try testing.expectEqual(types.Usage{}, total);
             try testing.expectEqual(@as(usize, 0), captured.record_count);
             try testing.expectEqual(expected_count, captured.stopped_count);
             if (tc.expect_stopped) {

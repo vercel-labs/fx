@@ -105,7 +105,7 @@ The native kernel installs host-stream and host model-catalog providers. It does
 
 This ABI is internal. Consumers should use `createFxAgent()` from `sdk/node.js`; exposing the primitive functions keeps the native boundary small and testable.
 
-The addon ABI version is independent of the public JavaScript API version, which remains `2`. Only low-level core addons must declare version `4`.
+The addon ABI version is independent of the public JavaScript API version, which remains `3`. Only low-level core addons must declare version `4`.
 
 Response operations return numeric outcomes: `0` means the operation was stale and ignored, `1` means it was applied, and `2` means a response push encountered bounded backpressure. Stale callbacks never mutate a newer fetch. The addon does not write ambient diagnostics for these outcomes; the JavaScript adapter observes the numeric result and owns any explicit host reporting.
 

@@ -29,10 +29,15 @@ export async function startFakeHerdr() {
       socket.end(`${JSON.stringify({ id: request.id, result: {} })}\n`);
     });
   });
-  await new Promise<void>((resolve, reject) => {
-    server.once("error", reject);
-    server.listen(socketPath, resolve);
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(socketPath, resolve);
+    });
+  } catch (err) {
+    rmSync(socketRoot, { recursive: true, force: true });
+    throw err;
+  }
   return {
     reports,
     env: { FX_HERDR: "1", HERDR_SOCKET_PATH: socketPath, HERDR_PANE_ID: "w1:p1" },

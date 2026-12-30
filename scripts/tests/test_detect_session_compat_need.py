@@ -172,18 +172,16 @@ class DetectSessionCompatNeedTests(unittest.TestCase):
         self.assert_needed(True, "no-such-revision", "HEAD", SESSION_COMPAT_REQUESTED="workflow_dispatch")
 
     def test_every_file_a_job_of_the_workflow_runs_starts_the_check(self) -> None:
-        runs = files_each_job_runs()
-        self.assertIn("scripts/ci-diff-base.sh", runs["detect"])
+        job = workflow_jobs((REPO_ROOT / ".github" / "workflows" / "pr.yml").read_text(encoding="utf-8"))["session-compat"]
+        runs = files_job_runs(REPO_ROOT, job)
         # run.sh moves to tests/e2e/, then runs bun test ./session-compat/.
-        self.assertIn("tests/e2e/session-compat/session-compat.test.ts", runs["corpus"])
-        self.assertIn("tests/e2e/saved-sessions.ts", runs["corpus"])
-        for job, paths in sorted(runs.items()):
-            for path in sorted(paths):
-                with self.subTest(job=job, path=path):
-                    # Each job changes the file anew, so no commit is empty.
-                    self.write(path, f"// {job} {path}\n")
-                    self.commit(path)
-                    self.assert_needed(True, "HEAD~1", "HEAD")
+        self.assertIn("tests/e2e/session-compat/session-compat.test.ts", runs)
+        self.assertIn("tests/e2e/saved-sessions.ts", runs)
+        for path in sorted(runs):
+            with self.subTest(path=path):
+                self.write(path, f"// session-compat {path}\n")
+                self.commit(path)
+                self.assert_needed(True, "HEAD~1", "HEAD")
 
 
 if __name__ == "__main__":

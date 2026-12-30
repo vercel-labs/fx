@@ -31,7 +31,7 @@ const chunk_name = "push.chunk.tmp";
 const max_run_id_bytes: usize = 64;
 pub const busy_detail = "another remote run in this repository did not finish its file sync within 60 s";
 
-pub const Options = struct {
+const Options = struct {
     /// Names the deletion list, `.git/fx-delete-{run_id}`. Letters, digits, `-` and `_` only.
     run_id: []const u8,
     /// Repository paths sent even when git ignores them (V5). Isolated runs pass none.
@@ -45,15 +45,11 @@ pub const Options = struct {
     include_budget_ms: i64 = include_budget_ms,
 };
 
-pub const Result = struct {
-    sent_files: usize,
-    deleted_files: usize,
+const Result = struct {
     /// False when a listing was cut short. A short listing deletes nothing remotely (V5).
     scan_complete: bool,
     /// `include` paths that were missing or unsafe (N17).
     missing_include: []const []const u8,
-    /// Whether the sandbox was set up again during this call.
-    generation_reset: bool,
     /// The session the push ran in, after any recovery (V3). The exec that follows uses it (V6, V12).
     session: sandbox.Session,
     /// The size change this call made or failed to make (V3, N18). Printed once per run.
@@ -156,7 +152,7 @@ fn pushAttempt(ctx: *sandbox.Context, options: Options, session: *sandbox.Sessio
     const pending = if (mode == .remote) try pendingFor(ctx.alloc, &manifest, session.generation == .reset) else PendingNames{ .write = null, .hex = null };
     const pending_range = mode == .remote and (manifest.pending_back.len > 0 or mayHavePending(ctx));
     const sent: ?[]const u8 = if (pending_range and candidates.items.len > 0) try sentNames(ctx.alloc, candidates.items) else null;
-    if (candidates.items.len == 0 and deletions.len == 0 and excludes.write == null and roots.write == null and pending.write == null) return .{ .done = resultOf(0, 0, &listing, session) };
+    if (candidates.items.len == 0 and deletions.len == 0 and excludes.write == null and roots.write == null and pending.write == null) return .{ .done = resultOf(&listing, session) };
 
     var total: u64 = 0;
     for (candidates.items) |candidate| total += candidate.node.size;
@@ -193,7 +189,7 @@ fn pushAttempt(ctx: *sandbox.Context, options: Options, session: *sandbox.Sessio
         start = end;
     }
 
-    if (mode == .isolated) return .{ .done = resultOf(candidates.items.len, deletions.len, &listing, session) };
+    if (mode == .isolated) return .{ .done = resultOf(&listing, session) };
     const committed = generation orelse manifest.generation orelse return sandbox.refuse(ctx, "manifest", 0, "the manifest has no generation");
     const committed_manifest: sandbox.Manifest = .{
         .generation = committed,
@@ -206,7 +202,7 @@ fn pushAttempt(ctx: *sandbox.Context, options: Options, session: *sandbox.Sessio
         .pending_sha = pending.hex,
     };
     try sandbox.commitManifest(ctx, &committed_manifest);
-    return .{ .done = resultOf(candidates.items.len, deletions.len, &listing, session) };
+    return .{ .done = resultOf(&listing, session) };
 }
 
 /// V5: a sync record the reader would not accept is refused before anything is sent (N2), so
@@ -225,13 +221,10 @@ fn refuseUnreadableRecord(ctx: *sandbox.Context, manifest: *const sandbox.Manife
     return sandbox.refuse(ctx, "push", 0, detail);
 }
 
-fn resultOf(sent: usize, deleted: usize, listing: *const Listing, session: *const sandbox.Session) Result {
+fn resultOf(listing: *const Listing, session: *const sandbox.Session) Result {
     return .{
-        .sent_files = sent,
-        .deleted_files = deleted,
         .scan_complete = listing.complete,
         .missing_include = listing.missing,
-        .generation_reset = session.generation == .reset,
         .session = session.*,
         .size_note = session.size_note,
     };
@@ -532,6 +525,7 @@ fn sentNames(alloc: Allocator, candidates: []const Candidate) Allocator.Error![]
 }
 
 fn metadataFor(ctx: *sandbox.Context, run_id: []const u8, deletions: []const []const u8, next: *const sandbox.FileMap, list_changed: bool, generation: ?[]const u8, excludes: ?[]const u8, roots: ?[]const u8) Allocator.Error!Metadata {
+    // check_alloc_literals: `ctx.alloc` is a caller-owned arena (`sandbox.Context.alloc`).
     return .{
         .delete_name = try fmt_rt.allocPrint(ctx.alloc, ".git/fx-delete-{s}", .{run_id}),
         .deletions = if (deletions.len > 0) try nulTerminated(ctx.alloc, deletions) else "",
@@ -1026,7 +1020,6 @@ test "a new file is sent in a tar.gz, and the manifest records it only after the
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir, repo_root);
 
     const result = try expectPushed(push(&ctx, .{ .run_id = "run1" }));
-    try testing.expectEqual(@as(usize, 1), result.sent_files);
     try testing.expect(result.scan_complete);
     server.close();
     try testing.expectEqual(@as(usize, 1), server.servedCount());
@@ -1068,8 +1061,7 @@ test "a changed file is sent, and a file whose mtime changed but whose SHA-256 d
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir, repo_root);
 
-    const result = try expectPushed(push(&ctx, .{ .run_id = "run1" }));
-    try testing.expectEqual(@as(usize, 1), result.sent_files);
+    _ = try expectPushed(push(&ctx, .{ .run_id = "run1" }));
     server.close();
     const entries = try archiveEntries(arena, server.kept[0..server.kept_len]);
     try testing.expectEqualStrings("new!", findEntry(entries, "a.txt").?.content);
@@ -1101,8 +1093,7 @@ test "a deleted file travels in a NUL-separated delete list, and leaves the mani
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir, repo_root);
 
-    const result = try expectPushed(push(&ctx, .{ .run_id = "run1" }));
-    try testing.expectEqual(@as(usize, 1), result.deleted_files);
+    _ = try expectPushed(push(&ctx, .{ .run_id = "run1" }));
     server.close();
     const entries = try archiveEntries(arena, server.kept[0..server.kept_len]);
     try testing.expectEqualStrings("gone.txt\x00", findEntry(entries, ".git/fx-delete-run1").?.content);
@@ -1135,9 +1126,7 @@ test "a deletion alone is sent in one request, and the generation marker does no
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir, repo_root);
 
-    const result = try expectPushed(push(&ctx, .{ .run_id = "run1" }));
-    try testing.expectEqual(@as(usize, 0), result.sent_files);
-    try testing.expectEqual(@as(usize, 1), result.deleted_files);
+    _ = try expectPushed(push(&ctx, .{ .run_id = "run1" }));
     server.close();
     try testing.expectEqual(@as(usize, 1), server.servedCount());
     const entries = try archiveEntries(arena, server.kept[0..server.kept_len]);
@@ -1244,8 +1233,7 @@ test "a symbolic link is sent as a link with its own target text, and nothing re
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir, repo_root);
 
-    const result = try expectPushed(push(&ctx, .{ .run_id = "run1" }));
-    try testing.expectEqual(@as(usize, 2), result.sent_files);
+    _ = try expectPushed(push(&ctx, .{ .run_id = "run1" }));
     server.close();
     const gz = server.kept[0..server.kept_len];
     const entries = try archiveEntries(arena, gz);
@@ -1315,8 +1303,7 @@ test "a path and a link target over the ustar limit use GNU long-name headers, n
     var capture: credentials.CaptureTrace = .{};
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir, repo_root);
 
-    const result = try expectPushed(push(&ctx, .{ .run_id = "run1" }));
-    try testing.expectEqual(@as(usize, 2), result.sent_files);
+    _ = try expectPushed(push(&ctx, .{ .run_id = "run1" }));
     server.close();
     const gz = server.kept[0..server.kept_len];
     const entries = try archiveEntries(arena, gz);
@@ -1391,7 +1378,6 @@ test "an include walk cut at its entry limit pushes what it found, deletes nothi
     const include = [_][]const u8{"conf"};
     const result = try expectPushed(push(&ctx, .{ .run_id = "run1", .include = &include, .include_entries = 2 }));
     try testing.expect(!result.scan_complete);
-    try testing.expectEqual(@as(usize, 0), result.deleted_files);
     server.close();
     const entries = try archiveEntries(arena, server.kept[0..server.kept_len]);
     try testing.expect(findEntry(entries, ".git/fx-delete-run1") == null);
@@ -1490,15 +1476,14 @@ test "a fs/write answer of Cannot open repairs the root once and sends the push 
     var ctx = contextFor(arena, &cancel, base, &capture, &state_dir, repo_root);
 
     const result = try expectPushed(push(&ctx, .{ .run_id = "run1" }));
-    try testing.expectEqual(@as(usize, 1), result.sent_files);
-    try testing.expect(result.generation_reset);
+    try testing.expect(result.session.generation == .reset);
     server.close();
     try testing.expectEqual(@as(usize, 5), server.servedCount());
     const entries = try archiveEntries(arena, server.kept[0..server.kept_len]);
     try testing.expectEqualStrings("hello", findEntry(entries, "a.txt").?.content);
 }
 
-test "a 400 Cannot open answer and a refused push that quote the token plain leave no copy in the arena (V5, R4.8)" {
+test "a 400 Cannot open answer and a refused push that quote the token plain leave no copy in the arena (V5, RULES S3)" {
     const testing_allocator = @import("../../shared/testing_allocator.zig");
     var seed_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer seed_state.deinit();
@@ -1672,7 +1657,7 @@ test "a chunk left by a crash is removed at the next push, before any request (V
     try expectNoChunk(&state_dir);
 }
 
-test "a cancel during the push ends it as Cancelled, and the upload does not hang (R2.4)" {
+test "a cancel during the push ends it as Cancelled, and the upload does not hang (RULES D6)" {
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();

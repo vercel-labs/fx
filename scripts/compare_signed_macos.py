@@ -18,6 +18,7 @@ from scripts import child_process
 from scripts.clean_git import clean_git_environment, git_command
 from scripts.pgso.model import PgsoError
 from scripts.pgso.qualify import MeasurementResult, measure_startup
+from scripts.pgso.runner import PipelineCancelled
 from scripts.zig_imports import show_error
 
 # How long `codesign --verify` may take, and how long each other query may
@@ -181,11 +182,17 @@ def main() -> None:
             print(f"cohort {cohort} {result.name}: p50 {result.comparison.p50_change:+.3%}, p95 {result.comparison.p95_change:+.3%}", flush=True)
 
 
-if __name__ == "__main__":
+def _run_cli() -> int:
     try:
         main()
-    except (ValueError, PgsoError) as error:
-        # A refused binary, a tool that failed, or a binary that the startup
-        # measurement could not run: its reason, not a traceback.
+    except (ValueError, PgsoError, PipelineCancelled) as error:
+        # A refused binary, a tool that failed, a cancelled run, or a binary
+        # that the startup measurement could not run: its reason, not a traceback.
         show_error("compare_signed_macos", error)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    if _run_cli() != 0:
         sys.exit(1)

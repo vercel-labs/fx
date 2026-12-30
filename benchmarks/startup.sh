@@ -17,13 +17,12 @@ set -euo pipefail
 REPO_ROOT="$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)"
 FX_BIN="${REPO_ROOT}/zig-out/bin/fx"
 RESULTS_DIR="${REPO_ROOT}/benchmarks/results"
-SESSION_FIXTURE_ROOT="${TMPDIR:-/tmp}/fx-session-list-benchmark-$$"
-SESSION_FIXTURE_HOME="${SESSION_FIXTURE_ROOT}/home"
-SESSION_FIXTURE_WORKSPACE="${SESSION_FIXTURE_ROOT}/workspace"
-GENERAL_FIXTURE_HOME="${SESSION_FIXTURE_ROOT}/general-home"
+SESSION_FIXTURE_ROOT=""
 
 cleanup() {
-  rm -rf "$SESSION_FIXTURE_ROOT"
+  if [ -n "$SESSION_FIXTURE_ROOT" ]; then
+    rm -rf "$SESSION_FIXTURE_ROOT"
+  fi
 }
 trap cleanup EXIT
 
@@ -56,6 +55,11 @@ fi
 
 mkdir -p "$RESULTS_DIR"
 rm -f "${RESULTS_DIR}/tasks.json"
+SESSION_FIXTURE_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/fx-session-list-benchmark.XXXXXX")" || exit 1
+chmod 700 "$SESSION_FIXTURE_ROOT"
+SESSION_FIXTURE_HOME="${SESSION_FIXTURE_ROOT}/home"
+SESSION_FIXTURE_WORKSPACE="${SESSION_FIXTURE_ROOT}/workspace"
+GENERAL_FIXTURE_HOME="${SESSION_FIXTURE_ROOT}/general-home"
 mkdir -p "$SESSION_FIXTURE_HOME" "$SESSION_FIXTURE_WORKSPACE" "$GENERAL_FIXTURE_HOME"
 mkdir -p "$GENERAL_FIXTURE_HOME/.fx"
 chmod 700 "$GENERAL_FIXTURE_HOME/.fx"
@@ -141,7 +145,18 @@ HOME="$SESSION_FIXTURE_HOME" hyperfine \
 
 echo ""
 
-# Combine results into a single summary for CI
+# Enforce budgets (re-measuring any over-budget command once with the exact
+# same runs, warmup, and fixture homes) and write summary.
 echo "--- summary ---"
-python3 "${REPO_ROOT}/benchmarks/summarize.py"
-python3 "${REPO_ROOT}/benchmarks/check_budgets.py"
+if python3 "${REPO_ROOT}/benchmarks/check_budgets.py" \
+  --runs "$RUNS" \
+  --warmup "$WARMUP" \
+  --fx-bin "$FX_BIN" \
+  --general-home "$GENERAL_FIXTURE_HOME" \
+  --session-home "$SESSION_FIXTURE_HOME"; then
+  python3 "${REPO_ROOT}/benchmarks/summarize.py"
+else
+  status=$?
+  python3 "${REPO_ROOT}/benchmarks/summarize.py" || true
+  exit "$status"
+fi

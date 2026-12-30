@@ -4,8 +4,7 @@
 // While the file named by FX_STDIN_EIO_ARM exists:
 //   poll on stdin   reports POLLIN only, never POLLHUP or POLLNVAL
 //   read on stdin   fails with EIO
-//   isatty on stdin answers 0, unless FX_STDIN_KEEP_ISATTY is set, so a test
-//   can pass a terminal check that runs before the revoke
+//   isatty on stdin answers 0
 // With FX_STDIN_HANGUP_EOF also set, read on stdin ends the input (0 bytes)
 // instead, and poll reports POLLHUP, as a hung-up terminal does.
 // Each rewritten answer appends a line to FX_STDIN_EIO_RECORD. Before the file
@@ -29,12 +28,6 @@ static int hangs_up_at_eof(void) {
     return getenv("FX_STDIN_HANGUP_EOF") != NULL;
 }
 
-static int revoked_read = 0;
-
-static int keeps_isatty(void) {
-    return getenv("FX_STDIN_KEEP_ISATTY") != NULL && !revoked_read;
-}
-
 static void record(const char *what) {
     const char *file = getenv("FX_STDIN_EIO_RECORD");
     if (file == NULL) return;
@@ -53,7 +46,6 @@ ssize_t read(int fd, void *buf, size_t count) {
             return 0;
         }
         record("read-eio");
-        revoked_read = 1;
         errno = EIO;
         return -1;
     }
@@ -82,7 +74,6 @@ ssize_t readv(int fd, const struct iovec *iov, int count) {
             return 0;
         }
         record("readv-eio");
-        revoked_read = 1;
         errno = EIO;
         return -1;
     }
@@ -92,7 +83,7 @@ ssize_t readv(int fd, const struct iovec *iov, int count) {
 int isatty(int fd) {
     static int (*real_isatty)(int);
     if (real_isatty == NULL) real_isatty = (int (*)(int))dlsym(RTLD_NEXT, "isatty");
-    if (fd == STDIN_FILENO && armed() && !keeps_isatty()) {
+    if (fd == STDIN_FILENO && armed()) {
         record("isatty-0");
         errno = ENOTTY;
         return 0;

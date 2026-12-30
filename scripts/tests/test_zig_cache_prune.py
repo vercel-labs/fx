@@ -1,4 +1,4 @@
-"""Checks zig-cache-prune.yml, which deletes main's Zig cache entries of old
+"""Checks maintenance.yml, which deletes main's Zig cache entries of old
 build files, and the rule it gives scripts/delete_stale_caches.py.
 
 The rule is tested as a pure function and through the script with the fake
@@ -9,8 +9,10 @@ No test uses the network.
 from __future__ import annotations
 
 import datetime
+import hashlib
 import os
 import pathlib
+import random
 import re
 import stat
 import subprocess
@@ -18,12 +20,12 @@ import sys
 import tempfile
 import unittest
 
-from scripts import delete_stale_caches as stale
+from scripts import delete_stale_caches as stale, zig_text
 from scripts.tests.test_delete_stale_caches import FAKE_GH, api_line
 from scripts.tests.workflow_text import WORKFLOWS, has_line, permissions_entries, step_index, top_level_block, workflow_job, workflow_jobs
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
-WORKFLOW = WORKFLOWS / "zig-cache-prune.yml"
+WORKFLOW = WORKFLOWS / "maintenance.yml"
 SETUP_ZIG = REPO_ROOT / ".github" / "actions" / "setup-zig" / "action.yml"
 NOW = datetime.datetime(2026, 12, 12, 21, 0, tzinfo=datetime.timezone.utc)
 CURRENT = "c" * 64
@@ -147,8 +149,31 @@ def build_hash_line(text: str) -> str:
     return lines[0]
 
 
-CHECKOUT_STEP = "      - uses: actions/checkout@v4\n"
+CHECKOUT_STEP = "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n"
 BUILD_HASH_ENV = "          BUILD_HASH: "
+_HASH_FILES_RE = re.compile(r"BUILD_HASH: \$\{\{ hashFiles\(('[^']+'(?:, '[^']+')*)\) \}\}")
+
+
+def hash_files_args(line: str) -> tuple[str, ...]:
+    """Return the quoted path arguments inside a BUILD_HASH hashFiles() line."""
+    match = _HASH_FILES_RE.fullmatch(line)
+    if match is None:
+        raise AssertionError(f"unexpected BUILD_HASH line: {line!r}")
+    return tuple(re.findall(r"'([^']+)'", match.group(1)))
+
+
+def std_tls_overlay_inputs() -> tuple[str, ...]:
+    """Return unique b.path(...) inputs declared in build_std_tls.zig."""
+    text = zig_text.read(REPO_ROOT / "build_std_tls.zig")
+    return tuple(dict.fromkeys(re.findall(r'b\.path\("([^"]+)"\)', text)))
+
+
+def hash_files_digest(paths: tuple[str, ...], contents: dict[str, bytes]) -> str:
+    """Mirror GitHub Actions hashFiles(): SHA-256 over sorted per-file SHA-256 digests."""
+    outer = hashlib.sha256()
+    for path in sorted(set(paths)):
+        outer.update(hashlib.sha256(contents[path]).digest())
+    return outer.hexdigest()
 
 
 def checkout_comes_first(job: str) -> bool:
@@ -168,8 +193,11 @@ class WorkflowTests(unittest.TestCase):
 
     def test_the_kept_hash_is_computed_exactly_as_setup_zig_s_key(self) -> None:
         # setup-zig's key is its prefix, which ends in "-", then the hash of
-        # build.zig and build.zig.zon.
-        self.assertEqual("BUILD_HASH: ${{ hashFiles('build.zig', 'build.zig.zon') }}", build_hash_line(self.setup_zig))
+        # the build files and stdlib TLS overlay inputs.
+        self.assertEqual(
+            "BUILD_HASH: ${{ hashFiles('build.zig', 'build.zig.zon', 'build_std_tls.zig', 'src/core/shared/cert_chain_check.zig') }}",
+            build_hash_line(self.setup_zig),
+        )
         self.assertIn("printf 'key=%s%s\\n' \"$PREFIX\" \"$BUILD_HASH\" >> \"$GITHUB_OUTPUT\"", self.setup_zig)
         prefix = re.search(r"^\s*PREFIX: (.+)$", self.setup_zig, re.MULTILINE)
         self.assertIsNotNone(prefix)
@@ -187,20 +215,43 @@ class WorkflowTests(unittest.TestCase):
     def test_a_comment_left_where_checkout_was_is_not_checkout(self) -> None:
         # Checkout moved after the hash, with a comment of its line left in
         # its place.
-        moved = self.job.replace(CHECKOUT_STEP, "      # - uses: actions/checkout@v4\n", 1) + CHECKOUT_STEP
+        moved = self.job.replace(CHECKOUT_STEP, f"      # {CHECKOUT_STEP.lstrip()}", 1) + CHECKOUT_STEP
         self.assertNotEqual(self.job + CHECKOUT_STEP, moved)
         self.assertFalse(checkout_comes_first(moved))
 
     def test_it_runs_on_a_schedule_or_on_request_and_only_on_main(self) -> None:
         on = re.sub(r"(?m)^\s*(#.*)?\n", "", top_level_block(self.workflow, "on"))
-        self.assertEqual('  schedule:\n    - cron: "41 * * * *"\n  workflow_dispatch:\n', on)
-        self.assertEqual(["prune"], list(self.jobs))
-        self.assertTrue(has_line(self.job, "if: github.ref == 'refs/heads/main'", indent="    "))
+        self.assertIn('cron: "41 * * * *"', on)
+        self.assertIn("workflow_dispatch:", on)
+        self.assertIn("prune", self.jobs)
+        self.assertIn("github.ref == 'refs/heads/main'", self.job)
 
-    def test_only_its_one_job_may_write_actions(self) -> None:
+    def test_only_maintenance_jobs_may_write_actions(self) -> None:
         self.assertEqual({"contents": "read"}, permissions_entries(self.workflow, ""))
         self.assertTrue(has_line(self.job, "actions: write", indent="      "))
-        self.assertEqual(1, self.workflow.count("actions: write"))
+
+    def test_build_hash_covers_std_tls_overlay_inputs(self) -> None:
+        setup_args = hash_files_args(build_hash_line(self.setup_zig))
+        maint_args = hash_files_args(build_hash_line(self.workflow))
+        overlay = std_tls_overlay_inputs()
+        self.assertEqual(setup_args, maint_args)
+        self.assertIn("build_std_tls.zig", overlay)
+        self.assertTrue(set(overlay).issubset(setup_args), f"missing {set(overlay) - set(setup_args)}")
+        for rel in setup_args:
+            self.assertTrue((REPO_ROOT / rel).is_file(), rel)
+
+    def test_build_hash_changes_when_overlay_bytes_mutate(self) -> None:
+        args = hash_files_args(build_hash_line(self.setup_zig))
+        overlay = std_tls_overlay_inputs()
+        contents = {rel: (REPO_ROOT / rel).read_bytes() for rel in set(args) | set(overlay)}
+        base = hash_files_digest(args, contents)
+        rng = random.Random(20261228)
+        for target in overlay:
+            for _ in range(16):
+                mutated = bytearray(contents[target])
+                mutated[rng.randrange(len(mutated))] ^= rng.randrange(1, 256)
+                updated = {**contents, target: bytes(mutated)}
+                self.assertNotEqual(base, hash_files_digest(args, updated), target)
 
 
 if __name__ == "__main__":

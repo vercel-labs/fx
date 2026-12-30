@@ -8,9 +8,12 @@ import io
 import json
 import os
 import pathlib
+import select
+import signal
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from unittest import mock
@@ -18,6 +21,7 @@ from unittest import mock
 from scripts import child_process
 from scripts.pgso import distributed, parallel, parallel_native
 from scripts.pgso.model import PgsoError
+from scripts.pgso.runner import PipelineCancelled, cancellation_guard
 
 FAKE_SHA = "a" * 40
 OTHER_SHA = "b" * 40
@@ -243,6 +247,7 @@ class PlanAndIsolationTests(unittest.TestCase):
 
         corpus = distributed.load_corpus(distributed.DEFAULT_CORPUS, repo_root=parallel.REPO_ROOT)
         training = [scenario.name for scenario in corpus.scenarios]
+        behavior = [scenario.name for scenario in corpus.candidate_scenarios]
         for count in (1, 7, 8, 9, 12, 16, 24, 32):
             with self.subTest(workers=count):
                 plan = parallel.build_plans(
@@ -255,21 +260,57 @@ class PlanAndIsolationTests(unittest.TestCase):
                 self.assertEqual(min(count, len(training)), len(plan["training"]))
                 assigned = [name for row in plan["training"] for name in row["scenarios"].split(",")]
                 self.assertCountEqual(training, assigned)
-                self.assertEqual(count, len(plan["behavior"]))
+                self.assertEqual(min(count, len(behavior)), len(plan["behavior"]))
+                assigned_behavior = [name for row in plan["behavior"] for name in row["scenarios"].split(",")]
+                self.assertCountEqual(behavior, assigned_behavior)
                 self.assertEqual(2, len(plan["measure"]))
                 self.assertEqual(count, plan["workers"])
 
     def test_long_verification_files_have_exactly_one_partitioned_plan_row(self) -> None:
+        expected = distributed.load_corpus(distributed.DEFAULT_CORPUS, repo_root=parallel.REPO_ROOT)
         plan = parallel.build_plans(
             target="aarch64-macos", workers=32, source_sha=FAKE_SHA,
             corpus_path=distributed.DEFAULT_CORPUS, weights_path=distributed.DEFAULT_WEIGHTS,
         )
+        # pr_ci_only_scenarios (including split-only files) are excluded from behavior scheduling
+        # so the plan matches distributed.py aggregate.
         split = {r["scenarios"]: r["parts"] for r in plan["behavior"] if "parts" in r}
-        self.assertEqual({"verify-tui-resume": 3, "verify-tui-auth-source-selection": 2}, split)
+        self.assertEqual({}, split)
         assigned = [name for row in plan["behavior"] for name in row["scenarios"].split(",")]
-        expected = distributed.load_corpus(distributed.DEFAULT_CORPUS, repo_root=parallel.REPO_ROOT)
         self.assertCountEqual([s.name for s in expected.candidate_scenarios], assigned)
         self.assertFalse(any("parts" in row for row in plan["training"]))
+
+        # A split scenario inside candidate_scenarios gets its own partitioned row while a
+        # split pr_ci_only scenario stays excluded.
+        candidate_verify = expected.verification_scenarios[0].name
+        pr_ci_only_name = expected.pr_ci_only_scenarios[0].name
+        with mock.patch.object(
+            parallel.behavior_parts,
+            "split_counts",
+            return_value={candidate_verify: 2, pr_ci_only_name: 3},
+        ):
+            split_plan = parallel.build_plans(
+                target="aarch64-macos", workers=32, source_sha=FAKE_SHA,
+                corpus_path=distributed.DEFAULT_CORPUS, weights_path=distributed.DEFAULT_WEIGHTS,
+            )
+        self.assertEqual(
+            {candidate_verify: 2},
+            {r["scenarios"]: r["parts"] for r in split_plan["behavior"] if "parts" in r},
+        )
+        split_assigned = [name for row in split_plan["behavior"] for name in row["scenarios"].split(",")]
+        self.assertCountEqual([s.name for s in expected.candidate_scenarios], split_assigned)
+
+        # Weight validation still requires pr_ci_only_scenarios in shard-weights.json.
+        with tempfile.TemporaryDirectory() as tmp:
+            weights_doc = json.loads(distributed.DEFAULT_WEIGHTS.read_text(encoding="utf-8"))
+            del weights_doc["scenarios"][pr_ci_only_name]
+            weights_path = pathlib.Path(tmp) / "weights.json"
+            weights_path.write_text(json.dumps(weights_doc), encoding="utf-8")
+            with self.assertRaisesRegex(PgsoError, pr_ci_only_name):
+                parallel.build_plans(
+                    target="aarch64-macos", workers=4, source_sha=FAKE_SHA,
+                    corpus_path=distributed.DEFAULT_CORPUS, weights_path=weights_path,
+                )
 
     def test_parts_share_the_pool_and_do_not_publish_an_incomplete_scenario(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -675,6 +716,7 @@ class PlanAndIsolationTests(unittest.TestCase):
 
                     assert seen_tmp is not None
                     self.assertFalse(seen_tmp.exists())
+                    self.assertFalse((workers_root / name).exists())
 
             # _git_head_and_clean rejects shallow checkouts.
             shallow = root / "shallow"
@@ -686,6 +728,89 @@ class PlanAndIsolationTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(PgsoError, "non-shallow"):
                 parallel._git_head_and_clean(shallow, root / "logs")
+
+    def test_worker_and_stage_env_cleanup_preserves_prepare_log_and_primary_error(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-parallel-test-") as tmp:
+            root = pathlib.Path(tmp)
+            workers_root = root / "workers"
+            workers_root.mkdir()
+            worker_dir = workers_root / "setup-fail"
+
+            def fake_fetch(*, src: pathlib.Path, prepare_log: pathlib.Path, **_kwargs) -> None:
+                (src / "tests" / "e2e").mkdir(parents=True, exist_ok=True)
+                prepare_log.write_text("fetch ok\n", encoding="utf-8")
+
+            seen_tmp: list[pathlib.Path] = []
+            real_mktemp = parallel.create_worker_temp_dir
+
+            def track_tmp(target: str) -> pathlib.Path:
+                created = real_mktemp(target)
+                seen_tmp.append(created)
+                return created
+
+            with (
+                mock.patch.object(parallel, "create_worker_temp_dir", side_effect=track_tmp),
+                mock.patch.object(parallel, "_fetch_worker_checkout", side_effect=fake_fetch),
+                mock.patch.object(parallel, "_run_to_log", return_value=1),
+                self.assertRaisesRegex(PgsoError, "bun install failed"),
+            ):
+                with parallel.prepared_isolated_worker(
+                    workers_root=workers_root,
+                    worker_name="setup-fail",
+                    repo_root=root,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    base_env={},
+                    bun=pathlib.Path("bun"),
+                    install_e2e=True,
+                ):
+                    pass
+
+            self.assertEqual(1, len(seen_tmp))
+            self.assertFalse(seen_tmp[0].exists())
+            self.assertEqual("fetch ok\n", (worker_dir / "prepare.log").read_text(encoding="utf-8"))
+            for subdir in ("src", "home", "zig-local", "zig-global"):
+                self.assertFalse((worker_dir / subdir).exists(), subdir)
+
+            # Cleanup failure during an active exception attaches a note without masking it.
+            real_remove = parallel.parallel_native.remove_owned_dir
+
+            def fail_on_exit(path: pathlib.Path, owned_root: pathlib.Path) -> None:
+                if path == workers_root / "boom" and path.exists():
+                    raise PgsoError("busy dir")
+                real_remove(path, owned_root)
+
+            with (
+                mock.patch.object(parallel, "_fetch_worker_checkout"),
+                mock.patch.object(parallel.parallel_native, "remove_owned_dir", side_effect=fail_on_exit),
+                self.assertRaisesRegex(RuntimeError, "primary") as caught,
+            ):
+                with parallel.prepared_isolated_worker(
+                    workers_root=workers_root,
+                    worker_name="boom",
+                    repo_root=root,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    base_env={},
+                    bun=None,
+                    install_e2e=False,
+                ):
+                    raise RuntimeError("primary")
+            self.assertTrue(any("busy dir" in note for note in caught.exception.__notes__))
+
+            # _isolated_stage_env removes env_dir on exit as well as tmp_dir.
+            stage_env_dir = root / "seed-env"
+            with parallel._isolated_stage_env(
+                env_dir=stage_env_dir,
+                env_root=root,
+                target="x86_64-linux",
+                base_env={},
+            ) as env:
+                stage_tmp = pathlib.Path(env["TEMP"])
+                self.assertTrue(stage_env_dir.is_dir())
+                self.assertTrue(stage_tmp.is_dir())
+            self.assertFalse(stage_env_dir.exists())
+            self.assertFalse(stage_tmp.exists())
 
 
 def _write_unit_summary(command, passed):
@@ -1030,8 +1155,8 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
                     {"id": "behavior-03", "scenarios": "direct-version"},
                 ],
                 "measure": [
-                    {"id": "measure-01", "startup": "help", "heavy": ""},
-                    {"id": "measure-02", "startup": "", "heavy": "file-index-100k"},
+                    {"id": "measure-01", "startup": "help", "heavy": "", "interactive": "ff-bare"},
+                    {"id": "measure-02", "startup": "", "heavy": "file-index-100k", "interactive": ""},
                 ],
             }
 
@@ -1194,7 +1319,8 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
                             return 1
                         startup = argv_list[argv_list.index("--startup") + 1]
                         heavy = argv_list[argv_list.index("--heavy") + 1]
-                        for kind, items in (("startup", startup), ("heavy", heavy)):
+                        interactive = argv_list[argv_list.index("--interactive") + 1] if "--interactive" in argv_list else ""
+                        for kind, items in (("startup", startup), ("heavy", heavy), ("interactive", interactive)):
                             if not items:
                                 continue
                             for item in items.split(","):
@@ -1221,7 +1347,10 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
                     record("aggregate", env)
                     agg_out = pathlib.Path(argv_list[argv_list.index("--output-dir") + 1])
                     cand_dir = pathlib.Path(argv_list[argv_list.index("--candidate-dir") + 1])
-                    proofs = [pathlib.Path(argv_list[argv_list.index(flag) + 1]) for flag in ("--startup-dir", "--heavy-dir")]
+                    proofs = [
+                        pathlib.Path(argv_list[argv_list.index(flag) + 1])
+                        for flag in ("--startup-dir", "--heavy-dir", "--interactive-dir")
+                    ]
                     eligible = all(distributed.measurements_eligible(distributed._load_documents(folder)) for folder in proofs)
                     cand_bytes = (cand_dir / "candidate" / "fx").read_bytes()
                     cand_sha = make_binary(agg_out / "candidate" / "fx", cand_bytes)
@@ -1394,7 +1523,11 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp).resolve()
             incoming = root / "incoming"
-            for group, kind, item in (("measure-01", "startup", "help"), ("measure-02", "heavy", "file-index-100k")):
+            for group, kind, item in (
+                ("measure-01", "startup", "help"),
+                ("measure-01", "interactive", "ff-bare"),
+                ("measure-02", "heavy", "file-index-100k"),
+            ):
                 name = "startup-help" if kind == "startup" else item
                 identity = {"source_sha": FAKE_SHA, "target": "x86_64-linux", "update_channel": "stable"}
                 digest = hashlib.sha256(b"cand-v1").hexdigest()
@@ -1413,7 +1546,7 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
             self.assertEqual(1, counts["aggregate"])
             self.assertNotIn("measure-01", order)
             self.assertNotIn("measure-02", order)
-            self.assertEqual(2, len(list((root / "run/proof").glob("*/*/*/manifest.json"))))
+            self.assertEqual(3, len(list((root / "run/proof").glob("*/*/*/manifest.json"))))
             with mock.patch.object(distributed, "measurements_eligible", return_value=True):
                 with self.assertRaisesRegex(PgsoError, "imported measurements must produce an ineligible diagnostic manifest"):
                     self._run_mocked_qualification(root, retry=True, measurements_dir=incoming)
@@ -1742,6 +1875,458 @@ class OrchestrationAndCheckpointTests(unittest.TestCase):
             self.assertEqual(1, fail.returncode)
             self.assertNotIn("Traceback", fail.stderr)
             self.assertIn("Parallel PGSO failed:", fail.stderr)
+
+    def test_cancelled_checkpoint_verification_on_retry_preserves_cached_stage_dirs(self) -> None:
+        from scripts.pgso.runner import PipelineCancelled
+
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-parallel-cancel-") as tmp:
+            root = pathlib.Path(tmp)
+            output_dir = root / "out"
+            logs_dir = output_dir / "logs"
+            logs_dir.mkdir(parents=True)
+            checkpoints = parallel.CheckpointStore(output_dir / "checkpoints.json")
+
+            seed_dir = output_dir / "seed"
+            (seed_dir / "keep.txt").parent.mkdir(parents=True, exist_ok=True)
+            (seed_dir / "keep.txt").write_text("seed-ok", encoding="utf-8")
+            checkpoints.save(
+                "seed",
+                {
+                    "source_sha": FAKE_SHA,
+                    "target": "x86_64-linux",
+                    "update_channel": parallel.FIXED_UPDATE_CHANNEL,
+                    "release_build": False,
+                },
+            )
+            with (
+                mock.patch.object(parallel, "_verify_seed_output", side_effect=PipelineCancelled("SIGTERM")),
+                mock.patch.object(parallel_native, "remove_owned_dir", wraps=parallel_native.remove_owned_dir) as rm,
+                self.assertRaises(PipelineCancelled),
+            ):
+                parallel._run_seed(
+                    output_dir=output_dir,
+                    logs_dir=logs_dir,
+                    checkpoints=checkpoints,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    llvm_bin=root / "llvm",
+                    hyperfine=root / "hyperfine",
+                    bun=root / "bun",
+                    zig="zig",
+                    base_env={},
+                    release_env={},
+                    release_build=False,
+                    retry=True,
+                    python_exe=sys.executable,
+                )
+            rm.assert_not_called()
+            self.assertTrue((seed_dir / "keep.txt").is_file())
+
+            phase_dir = output_dir / "training"
+            shard_dir = phase_dir / "train-1"
+            shard_dir.mkdir(parents=True)
+            (shard_dir / "keep.txt").write_text("shard-ok", encoding="utf-8")
+            checkpoints.save(
+                "training-train-1",
+                {
+                    "source_sha": FAKE_SHA,
+                    "target": "x86_64-linux",
+                    "update_channel": parallel.FIXED_UPDATE_CHANNEL,
+                    "instrumented_sha256": "1" * 64,
+                },
+            )
+            with (
+                mock.patch.object(parallel, "_verify_shard_manifest", side_effect=PipelineCancelled("SIGTERM")),
+                mock.patch.object(parallel_native, "remove_owned_dir", wraps=parallel_native.remove_owned_dir) as rm,
+                self.assertRaises(PipelineCancelled),
+            ):
+                parallel._run_parallel_shards(
+                    phase="training",
+                    plan=[{"id": "train-1", "scenarios": "direct-help"}],
+                    phase_dir=phase_dir,
+                    output_dir=output_dir,
+                    logs_dir=logs_dir,
+                    checkpoints=checkpoints,
+                    configured_workers=1,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    artifact_key="instrumented_sha256",
+                    expected_artifact_sha256="1" * 64,
+                    retry=True,
+                    peak_tracker=parallel.PeakTracker(),
+                    worker_runner=mock.Mock(),
+                    command_for_row=mock.Mock(),
+                )
+            rm.assert_not_called()
+            self.assertTrue((shard_dir / "keep.txt").is_file())
+
+            candidate_dir = output_dir / "candidate"
+            candidate_dir.mkdir(parents=True)
+            (candidate_dir / "keep.txt").write_text("cand-ok", encoding="utf-8")
+            checkpoints.save(
+                "candidate",
+                {
+                    "source_sha": FAKE_SHA,
+                    "target": "x86_64-linux",
+                    "update_channel": parallel.FIXED_UPDATE_CHANNEL,
+                    "release_build": False,
+                    "instrumented_sha256": "1" * 64,
+                    "training_inputs_sha256": "2" * 64,
+                },
+            )
+            with (
+                mock.patch.object(parallel, "_training_inputs_digest", return_value="2" * 64),
+                mock.patch.object(parallel, "_verify_candidate_output", side_effect=PipelineCancelled("SIGTERM")),
+                mock.patch.object(parallel_native, "remove_owned_dir", wraps=parallel_native.remove_owned_dir) as rm,
+                self.assertRaises(PipelineCancelled),
+            ):
+                parallel._run_candidate(
+                    output_dir=output_dir,
+                    seed_dir=seed_dir,
+                    training_dir=phase_dir,
+                    training_plan=[],
+                    logs_dir=logs_dir,
+                    checkpoints=checkpoints,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    inst_sha="1" * 64,
+                    llvm_bin=root / "llvm",
+                    zig="zig",
+                    base_env={},
+                    release_env={},
+                    release_build=False,
+                    retry=True,
+                    python_exe=sys.executable,
+                )
+            rm.assert_not_called()
+            self.assertTrue((candidate_dir / "keep.txt").is_file())
+
+            measure_dir = output_dir / "measure" / "measure-1"
+            measure_dir.mkdir(parents=True)
+            (measure_dir / "keep.txt").write_text("measure-ok", encoding="utf-8")
+            checkpoints.save(
+                "measure-measure-1",
+                {
+                    "source_sha": FAKE_SHA,
+                    "target": "x86_64-linux",
+                    "update_channel": parallel.FIXED_UPDATE_CHANNEL,
+                    "candidate_sha256": "3" * 64,
+                },
+            )
+            with (
+                mock.patch.object(parallel, "_verify_measure_output", side_effect=PipelineCancelled("SIGTERM")),
+                mock.patch.object(parallel_native, "remove_owned_dir", wraps=parallel_native.remove_owned_dir) as rm,
+                self.assertRaises(PipelineCancelled),
+            ):
+                parallel._run_measure(
+                    output_dir=output_dir,
+                    candidate_dir=candidate_dir,
+                    measure_plan=[{"id": "measure-1", "startup": "help", "heavy": ""}],
+                    logs_dir=logs_dir,
+                    checkpoints=checkpoints,
+                    source_sha=FAKE_SHA,
+                    target="x86_64-linux",
+                    cand_sha="3" * 64,
+                    hyperfine=root / "hyperfine",
+                    base_env={},
+                    retry=True,
+                    python_exe=sys.executable,
+                )
+            rm.assert_not_called()
+            self.assertTrue((measure_dir / "keep.txt").is_file())
+
+    def test_cli_entrypoints_report_pipeline_cancelled_without_traceback(self) -> None:
+        from scripts.pgso import __main__ as pgso_main, addon
+        from scripts.pgso.runner import PipelineCancelled
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(parallel, "parse_args", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, parallel.main([]))
+        self.assertIn("Parallel PGSO failed: pipeline cancelled by SIGTERM", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(pgso_main, "parse_args", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, pgso_main.main([]))
+        self.assertIn("PGSO failed: pipeline cancelled by SIGTERM", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(distributed, "run_plan", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, distributed.main(["plan", "--phase", "training", "--target", "x86_64-linux"]))
+        self.assertIn("Distributed PGSO failed: pipeline cancelled by SIGTERM", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(addon, "_run_command", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, addon.main(["build", "--llvm-bin", "/tmp/llvm", "--output-dir", "/tmp/out"]))
+        self.assertIn("pipeline cancelled by SIGTERM", err.getvalue())
+
+        from scripts import compare_signed_macos
+        from scripts.pgso import corpus as pgso_corpus, ir_cold_pre_minsize, ir_merge_similar
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(pgso_corpus, "load_corpus", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, pgso_corpus.main(["--manifest", "scripts/pgso/corpus.json", "--list"]))
+        self.assertIn("PGSO corpus failed: pipeline cancelled by SIGTERM", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(ir_merge_similar, "merge_similar_cold", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(
+                1,
+                ir_merge_similar.main(["--libllvm", "/tmp/libLLVM.so", "/tmp/in.bc", "/tmp/out.bc"]),
+            )
+        self.assertIn("ir_merge_similar: pipeline cancelled by SIGTERM", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(ir_cold_pre_minsize, "_cmd_inspect", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(
+                1,
+                ir_cold_pre_minsize.main(["--libllvm", "/tmp/libLLVM.so", "inspect", "/tmp/in.bc"]),
+            )
+        self.assertIn("ir_cold_pre_minsize: pipeline cancelled by SIGTERM", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+        err = io.StringIO()
+        with (
+            mock.patch.object(compare_signed_macos, "main", side_effect=PipelineCancelled("pipeline cancelled by SIGTERM")),
+            contextlib.redirect_stderr(err),
+        ):
+            self.assertEqual(1, compare_signed_macos._run_cli())
+        self.assertIn("compare_signed_macos: pipeline cancelled by SIGTERM", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_linux_native_cancellation_cancels_queued_unit_shards(self) -> None:
+        from scripts.pgso.runner import PipelineCancelled
+
+        with tempfile.TemporaryDirectory(prefix="fx-pgso-parallel-cancel-") as tmp:
+            root = pathlib.Path(tmp)
+            ctx = parallel_native.NativeContext(
+                repo_root=root,
+                output_dir=root / "native-tests",
+                target="x86_64-linux",
+                source_sha=FAKE_SHA,
+                toolchain=_fake_toolchain("x86_64-linux"),
+                zig="zig",
+                llvm_bin=root / "llvm",
+            )
+            shard1_started = threading.Event()
+            release_shard1 = threading.Event()
+            started_units: list[str] = []
+            lock = threading.Lock()
+
+            def fake_worker(
+                *,
+                worker_name: str,
+                commands: list[tuple[str, ...] | parallel_native.UnitTestCommand],
+                log_path: pathlib.Path,
+                install_e2e: bool,
+            ) -> int:
+                if worker_name == "native-driver":
+                    shard1_started.wait(timeout=5.0)
+                    raise PipelineCancelled("pipeline cancelled by SIGTERM")
+                with lock:
+                    started_units.append(worker_name)
+                if worker_name == "unit-tests-1of5":
+                    shard1_started.set()
+                    release_shard1.wait(timeout=0.3)
+                _write_unit_summary(commands[-1], 10)
+                return 0
+
+            with self.assertRaisesRegex(PipelineCancelled, "SIGTERM"):
+                parallel_native.run_native_tests(
+                    ctx,
+                    workers=2,
+                    only="all",
+                    worker_runner=fake_worker,
+                    python_exe=sys.executable,
+                    logs_dir=root / "logs",
+                )
+            release_shard1.set()
+            self.assertEqual(["unit-tests-1of5"], started_units)
+
+    def test_run_native_tests_sigterm_to_worker_thread_cancels_promptly_without_starting_queued_shards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            ctx = parallel_native.NativeContext(
+                repo_root=root,
+                output_dir=root / "native-tests",
+                target="x86_64-linux",
+                source_sha=FAKE_SHA,
+                toolchain=_fake_toolchain("x86_64-linux"),
+                zig="zig",
+                llvm_bin=root / "llvm",
+            )
+            fifo_driver = root / "driver.pid"
+            fifo_shard1 = root / "shard1.pid"
+            os.mkfifo(fifo_driver)
+            os.mkfifo(fifo_shard1)
+            fd_driver = os.open(fifo_driver, os.O_RDWR | os.O_NONBLOCK)
+            fd_shard1 = os.open(fifo_shard1, os.O_RDWR | os.O_NONBLOCK)
+            self.addCleanup(os.close, fd_driver)
+            self.addCleanup(os.close, fd_shard1)
+
+            started_units: list[str] = []
+            worker_tids: list[int] = []
+            lock = threading.Lock()
+            tids_ready = threading.Event()
+            signalled_at: list[float] = []
+
+            def real_child_worker(
+                *,
+                worker_name: str,
+                commands: list[tuple[str, ...] | parallel_native.UnitTestCommand],
+                log_path: pathlib.Path,
+                install_e2e: bool,
+            ) -> int:
+                tid = threading.get_ident()
+                with lock:
+                    worker_tids.append(tid)
+                    if worker_name != "native-driver":
+                        started_units.append(worker_name)
+                    if len(worker_tids) >= 2:
+                        tids_ready.set()
+                fifo = fifo_driver if worker_name == "native-driver" else fifo_shard1
+                if worker_name in ("native-driver", "unit-tests-1of5"):
+                    return parallel._run_to_log(
+                        ("sh", "-c", 'echo $$ > "$1"; exec sleep 6', "sh", str(fifo)),
+                        cwd=root,
+                        env=os.environ.copy(),
+                        log_path=log_path,
+                        timeout_s=30,
+                    )
+                _write_unit_summary(commands[-1], 10)
+                return 0
+
+            def trigger_worker_sigterm() -> None:
+                self.assertTrue(tids_ready.wait(timeout=10.0))
+                for fd in (fd_driver, fd_shard1):
+                    ready, _, _ = select.select([fd], [], [], 10.0)
+                    if ready:
+                        os.read(fd, 64)
+                with lock:
+                    target_tid = worker_tids[0]
+                signalled_at.append(time.monotonic())
+                signal.pthread_kill(target_tid, signal.SIGTERM)
+
+            killer = threading.Thread(target=trigger_worker_sigterm, daemon=True)
+            self.addCleanup(killer.join, 5)
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(PipelineCancelled, "SIGTERM"), cancellation_guard():
+                    killer.start()
+                    parallel_native.run_native_tests(
+                        ctx,
+                        workers=2,
+                        only="all",
+                        worker_runner=real_child_worker,
+                        python_exe=sys.executable,
+                        logs_dir=root / "logs",
+                    )
+            finished_at = time.monotonic()
+            killer.join(timeout=5)
+            self.assertEqual(len(signalled_at), 1)
+            self.assertLess(finished_at - signalled_at[0], 2.0)
+            self.assertEqual(["unit-tests-1of5"], started_units)
+
+    def test_run_parallel_shards_sigterm_to_worker_thread_cancels_promptly(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            fifos = [root / f"shard-{index}.pid" for index in range(2)]
+            fds = []
+            for fifo in fifos:
+                os.mkfifo(fifo)
+                fd = os.open(fifo, os.O_RDWR | os.O_NONBLOCK)
+                fds.append(fd)
+                self.addCleanup(os.close, fd)
+
+            started: list[str] = []
+            worker_tids: list[int] = []
+            lock = threading.Lock()
+            two_started = threading.Event()
+            signalled_at: list[float] = []
+
+            def worker_runner(
+                *,
+                worker_name: str,
+                commands: Sequence[tuple[str, ...]],
+                log_path: pathlib.Path,
+                install_e2e: bool,
+            ) -> int:
+                with lock:
+                    slot = len(started)
+                    started.append(worker_name)
+                    worker_tids.append(threading.get_ident())
+                    if len(started) >= 2:
+                        two_started.set()
+                if slot < 2:
+                    return parallel._run_to_log(
+                        ("sh", "-c", 'echo $$ > "$1"; exec sleep 6', "sh", str(fifos[slot])),
+                        cwd=root,
+                        env=os.environ.copy(),
+                        log_path=log_path,
+                        timeout_s=30,
+                    )
+                return 0
+
+            def trigger_worker_sigterm() -> None:
+                self.assertTrue(two_started.wait(timeout=10.0))
+                for fd in fds:
+                    ready, _, _ = select.select([fd], [], [], 10.0)
+                    if ready:
+                        os.read(fd, 64)
+                with lock:
+                    target_tid = worker_tids[0]
+                signalled_at.append(time.monotonic())
+                signal.pthread_kill(target_tid, signal.SIGTERM)
+
+            killer = threading.Thread(target=trigger_worker_sigterm, daemon=True)
+            self.addCleanup(killer.join, 5)
+            plan = [{"id": f"train-{index}", "scenarios": "direct-help"} for index in range(1, 5)]
+            with contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaisesRegex(PipelineCancelled, "SIGTERM"), cancellation_guard():
+                    killer.start()
+                    parallel._run_parallel_shards(
+                        phase="training",
+                        plan=plan,
+                        phase_dir=root / "training",
+                        output_dir=root,
+                        logs_dir=root / "logs",
+                        checkpoints=parallel.CheckpointStore(root / "checkpoints"),
+                        configured_workers=2,
+                        source_sha=FAKE_SHA,
+                        target="x86_64-linux",
+                        artifact_key="instrumented_sha256",
+                        expected_artifact_sha256="1" * 64,
+                        retry=False,
+                        peak_tracker=parallel.PeakTracker(),
+                        worker_runner=worker_runner,
+                        command_for_row=lambda row, _out: (str(row["id"]),),
+                    )
+            finished_at = time.monotonic()
+            killer.join(timeout=5)
+            self.assertEqual(len(signalled_at), 1)
+            self.assertLess(finished_at - signalled_at[0], 2.0)
+            self.assertEqual(len(started), 2)
 
 
 if __name__ == "__main__":

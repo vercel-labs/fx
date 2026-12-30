@@ -8,7 +8,7 @@ const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const setup = @import("setup.zig");
 
-/// How often a waiter checks its cancel flag while another setup runs (R2.4).
+/// How often a waiter checks its cancel flag while another setup runs (RULES D6).
 pub const wait_poll_ms: i64 = 50;
 
 /// The remote destination that launch uses.
@@ -104,10 +104,6 @@ pub const Slot = struct {
 
     /// Keeps the login that passed the user check (R5): its token's hash and its user id. The copy is
     /// made before the mutex is taken, and the copy it replaces is freed under the mutex.
-    pub fn storeChecked(self: *Slot, token_hash: TokenHash, user_id: []const u8) std.mem.Allocator.Error!void {
-        return self.storeCheckedUser(token_hash, user_id, null);
-    }
-
     pub fn storeCheckedUser(
         self: *Slot,
         token_hash: TokenHash,
@@ -511,7 +507,7 @@ const Reader = struct {
     }
 };
 
-test "R1.5: the mutex is free while a setup's own work runs" {
+test "RULES A2: the mutex is free while a setup's own work runs" {
     const io = io_mod.getIo();
     const slot = try Slot.create(testing.allocator);
     defer slot.destroy();

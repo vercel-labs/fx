@@ -21,11 +21,15 @@
 \*                   its own entry and detail, so the code keeps the memo's
 \*                   overrides below the floor even when it projects the
 \*                   step again from its first row; `Out` folds both in
-\*   Begin..Commit   one store mutation (`store.zig`): today a shadow copy of
-\*                   the notebook (`cloneMutationState`) that is swapped in,
-\*                   but a command output write applies in place and puts
-\*                   back what it changed when an allocation fails
-\*                   (`command_output_runtime.zig`), as design a's does
+\*   Begin..Commit   one store mutation (`store.zig`): edits, pruning, and
+\*                   rewrites use a shadow copy of the notebook
+\*                   (`cloneMutationState`) that is swapped in, command
+\*                   output writes apply in place (`command_output_runtime.zig`),
+\*                   and a plain clean recorded append with a valid committed
+\*                   flow applies in place after reserving and rolls back
+\*                   what it changed when an allocation fails
+\*                   (`writeRecordedTranscriptAppendInPlace`), as design a's
+\*                   does
 \*   work            what the last event cost: rows rebuilt (projected,
 \*                   formatted, rendered), rows scanned (hashed or compared),
 \*                   and rows copied
@@ -43,6 +47,11 @@
 \*              place as design a's do. A shadow notes into its own floor and
 \*              reads its source's memo without writing it; its commit hands
 \*              over its notes. A write that changes nothing notes nothing.
+\*   "ashadow-append" design ashadow whose plain appends apply in place and
+\*              reserve before applying; edits still use the shadow copy.
+\*              Mutant "append-writes-before-reserve" applies the entry
+\*              before its reservation, which a failed allocation leaves
+\*              visible and Atomic catches.
 \*   "b"        each preparation keys every row by its content and reuses a
 \*              row whose key did not change. Mutations reserve, then apply
 \*              in place.
@@ -171,8 +180,8 @@ ReprintAfter == IF reprint = "due" THEN "due" ELSE "none"
 \* Store mutations. Each writes an entry's value and its tool detail; a
 \* failed allocation in between must leave both as they were (`Atomic`).
 
-InPlace == Design \in {"a", "b"}
-Floored == Design \in {"a", "ashadow", "c"}
+InPlaceKind(kind) == Design \in {"a", "b"} \/ (Design = "ashadow-append" /\ kind = "append")
+Floored == Design \in {"a", "ashadow", "ashadow-append", "c"}
 
 CanEdit(s, i, live) ==
     /\ i \in DOMAIN notes[s]
@@ -188,9 +197,9 @@ Begin(s, kind, i, v) ==
          [] kind = "live" -> CanEdit(s, i, TRUE)
          [] kind = "old" -> CanEdit(s, i, FALSE)
     /\ pending' = [kind |-> kind, slot |-> s, index |-> i, val |-> v,
-                   phase |-> IF InPlace THEN "reserve" ELSE "shadow"]
+                   phase |-> IF InPlaceKind(kind) THEN "reserve" ELSE "shadow"]
     \* Today's shadow copies the whole notebook before it changes anything.
-    /\ work' = [NoWork EXCEPT !.copy = IF InPlace THEN 0 ELSE Len(notes[s])]
+    /\ work' = [NoWork EXCEPT !.copy = IF InPlaceKind(kind) THEN 0 ELSE Len(notes[s])]
     /\ exempt' = ExemptAfter(kind = "old")
     /\ prepared' = FALSE
     /\ reprint' = ReprintAfter
@@ -261,7 +270,7 @@ Commit ==
 Reserve ==
     /\ pending # NoMutation
     /\ pending.phase = "reserve"
-    /\ IF Mutant = "apply-before-reserve"
+    /\ IF (Mutant = "apply-before-reserve" \/ (Mutant = "append-writes-before-reserve" /\ pending.kind = "append"))
        THEN /\ notes' = [notes EXCEPT ![pending.slot] = Written(pending.slot, pending.index, pending.val, TRUE)]
             /\ floor' = FloorAfter(pending)
             /\ touched' = TouchedAfter(pending)
@@ -292,8 +301,8 @@ Fail ==
     /\ Class = "nonideal"
     /\ pending # NoMutation
     /\ \/ pending.phase = "shadow"
-       \/ pending.phase = "reserve" /\ Mutant # "apply-before-reserve"
-       \/ pending.phase = "apply" /\ Mutant = "apply-before-reserve"
+       \/ pending.phase = "reserve" /\ Mutant # "apply-before-reserve" /\ Mutant # "append-writes-before-reserve"
+       \/ pending.phase = "apply" /\ (Mutant = "apply-before-reserve" \/ Mutant = "append-writes-before-reserve")
     /\ pending' = NoMutation
     /\ prepared' = FALSE
     /\ UNCHANGED <<notes, ended, steps, onScreen, cols, screen, memo, floor,
@@ -454,7 +463,7 @@ PrepareA(s, n, c, e, t) ==
        /\ floor' = [floor EXCEPT ![s] = Clean]
        \* Design ashadow's frozen prefix key still hashes every row.
        /\ work' = [rebuild |-> Len(n) + 1 - start,
-                   scan |-> IF Design = "ashadow" THEN Len(n) ELSE 0,
+                   scan |-> IF Design \in {"ashadow", "ashadow-append"} THEN Len(n) ELSE 0,
                    copy |-> 0, bound |-> Bound(s, n)]
        /\ UNCHANGED rowFloor
 

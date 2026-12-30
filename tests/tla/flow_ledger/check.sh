@@ -77,6 +77,7 @@ FlowLedger mutant-rebase-keeps-top ScrollbackOrdered
 FlowLedger launch-design -
 FlowLedger launch-main NoInventedRows
 FlowLedger mutant-launch-silent NoInventedRows
+FlowLedger mutant-launch-no-reanchor NoInventedRows
 FlowLedger launch-before-fence WaitEndsAtFence
 FlowLedger mutant-fence-drops-answer NoInventedRows
 OwedQueue owed-design -

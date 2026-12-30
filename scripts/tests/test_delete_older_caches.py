@@ -1,4 +1,4 @@
-"""Checks scripts/delete-older-caches.sh, which macos-zig-cache.yml runs after
+"""Checks scripts/delete-older-caches.sh, which maintenance.yml runs after
 it saves a Zig cache entry on main.
 
 A fake `gh` first on PATH answers the list call from a file of entries, one

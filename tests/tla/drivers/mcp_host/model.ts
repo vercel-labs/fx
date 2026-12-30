@@ -15,6 +15,7 @@ import { configWith, runTlc, sha256, sha256Text, tlaDir, tools, type TlcRun } fr
 interface Mutant { description: string; old: string; new: string; invariant?: string; property?: string; config?: string }
 interface Entry {
   module: string; smoke: string; stress?: string;
+  stressParts?: Record<string, string>;
   findings: { config: string; invariant?: string; property?: string; only?: boolean }[];
   repair: string[];
 }
@@ -38,20 +39,46 @@ function verdictOf(run: TlcRun, expect?: { invariant?: string; property?: string
   return run.exit === 13 && run.temporal && run.violated === undefined ? "CAUGHT" : "FAIL";
 }
 
-// `only` is one module's name, or `-NAME` for every module but that one. A name that is not in the catalog
-// fails: it would run nothing, or, after the `-`, everything.
+// `only` is one module's name, `-NAME` for every module but that one, or
+// `NAME:PART` to run one stress partition from `stressParts` (the first key
+// also runs that module's smoke, mutants, findings, and repair so every config
+// runs once across the partitions). A name or part not in the catalog fails.
 export async function runModels(outDir: string, only?: string): Promise<GateResult[]> {
+  let targetName: string | undefined;
+  let exclude = false;
+  let stressPart: string | undefined;
   if (only !== undefined) {
-    const name = only.startsWith("-") ? only.slice(1) : only;
-    const names = catalog().map((entry) => entry.module);
-    if (!names.includes(name)) throw new Error(`No model named '${name}' in catalog.json. Models: ${names.join(", ")}`);
+    if (only.startsWith("-")) {
+      exclude = true;
+      targetName = only.slice(1);
+    } else if (only.includes(":")) {
+      const [name, part, ...rest] = only.split(":");
+      if (!name || !part || rest.length > 0) throw new Error(`Invalid model filter '${only}'`);
+      targetName = name;
+      stressPart = part;
+    } else {
+      targetName = only;
+    }
+    const entries = catalog();
+    const matched = entries.find((entry) => entry.module === targetName);
+    if (!matched) {
+      throw new Error(`No model named '${targetName}' in catalog.json. Models: ${entries.map((entry) => entry.module).join(", ")}`);
+    }
+    if (stressPart !== undefined) {
+      const parts = matched.stressParts ?? {};
+      if (!(stressPart in parts)) {
+        throw new Error(`No stress part '${stressPart}' for ${targetName} in catalog.json. Parts: ${Object.keys(parts).join(", ") || "(none)"}`);
+      }
+    }
   }
   mkdirSync(outDir, { recursive: true, mode: 0o700 });
   const { java, jar, jarSha256 } = tools();
   const results: GateResult[] = [];
   const save = () => writeFileSync(join(outDir, "gate.json"), JSON.stringify({ java, jar, jarSha256, results }, null, 2));
   for (const entry of catalog()) {
-    if (only && (only.startsWith("-") ? entry.module === only.slice(1) : entry.module !== only)) continue;
+    if (targetName !== undefined && (exclude ? entry.module === targetName : entry.module !== targetName)) continue;
+    const partKeys = Object.keys(entry.stressParts ?? {});
+    const stressOnly = stressPart !== undefined && partKeys[0] !== stressPart;
     const model = join(tlaDir, `${entry.module}.tla`);
     const record = (kind: GateResult["kind"], run: TlcRun, verdict: GateResult["verdict"], cfgText: string, extra: Partial<GateResult> = {}) => {
       const r: GateResult = {
@@ -64,12 +91,18 @@ export async function runModels(outDir: string, only?: string): Promise<GateResu
       console.log(`${r.verdict.padEnd(8)} ${entry.module.padEnd(19)} ${r.label.padEnd(44)} exit=${r.exit} distinct=${r.distinct ?? "-"} ${r.expected ?? ""}`);
       return r;
     };
-    for (const [kind, cfg] of [["smoke", entry.smoke], ["stress", entry.stress]] as const) {
+    const stressCfg = stressPart !== undefined ? entry.stressParts![stressPart] : entry.stress;
+    const stressLabel = stressPart !== undefined ? `${entry.module}-stress-${stressPart}` : `${entry.module}-stress`;
+    const baseConfigs: readonly [kind: "smoke" | "stress", cfg: string | undefined, label: string][] = stressOnly
+      ? [["stress", stressCfg, stressLabel]]
+      : [["smoke", entry.smoke, `${entry.module}-smoke`], ["stress", stressCfg, stressLabel]];
+    for (const [kind, cfg, label] of baseConfigs) {
       if (!cfg) continue;
       const cfgText = readFileSync(join(tlaDir, cfg), "utf8");
-      const run = await runTlc({ outDir, label: `${entry.module}-${kind}`, module: entry.module, cfgText, timeoutMs: TLC_CONFIG_TIMEOUT_MS });
+      const run = await runTlc({ outDir, label, module: entry.module, cfgText, timeoutMs: TLC_CONFIG_TIMEOUT_MS });
       record(kind, run, verdictOf(run), cfgText);
     }
+    if (stressOnly) continue;
     const mutants = JSON.parse(readFileSync(join(tlaDir, `${entry.module}.mutants.json`), "utf8")) as Mutant[];
     const source = readFileSync(model, "utf8");
     for (const [index, m] of mutants.entries()) {

@@ -18,6 +18,7 @@ import {
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN } from "../evals/eval-helpers";
+import { stripCarriedContextNotes } from "./tool-result-json";
 import { spawnFxSync } from "./fx-spawn";
 import { savedSession, savedText, savedToolResults, sessionDir } from "./saved-sessions";
 import {
@@ -40,7 +41,7 @@ interface ControlWait {
   schema: number;
   session_id: string;
   wait_id: string;
-  kind: "question" | "approval" | "route_recovery" | "mcp_elicitation";
+  kind: "question" | "approval" | "route_recovery" | "mcp_elicitation" | "compaction";
   source: string;
   request_id?: number;
   questions?: Array<{
@@ -1092,7 +1093,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
           .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
           .filter((part: any) => part.type === "tool-result" && part.toolCallId === callId)
           .map((part: any) => (typeof part.output?.value === "string" ? part.output.value : JSON.stringify(part.output)))
-          .map((output: string) => output.split("\n\n<fx-context-update>")[0]!);
+          .map((output: string) => stripCarriedContextNotes(output));
 
       gateway = startDynamicFakeGateway(async (body) => {
         if (resultsFor(body).length > 0) {
@@ -1509,7 +1510,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
   );
 
   describe("upgrade relaunch", () => {
-    const UPDATE_READY_TEXT = "update ready: ctrl+g to reload";
+    const UPDATE_READY_TEXT = "Update ready: ctrl+g to reload";
     const UPGRADE_TIMEOUT = TIMEOUT * 2;
     const UPGRADE_TEST_TIMEOUT = 180_000;
     let release: ReturnType<typeof startUpgradeServer> | null = null;

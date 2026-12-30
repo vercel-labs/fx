@@ -5,10 +5,10 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
-const command_lex = @import("../shell_command/command_lex.zig");
 const credentials = @import("credentials.zig");
 const mcp = @import("../../mcp/mcp.zig");
 const mcp_contract = @import("../mcp/mcp_contract.zig");
+const project_config = @import("../mcp/project_config.zig");
 const slack = @import("slack.zig");
 const saved_tool_names = @import("saved_tool_names.zig");
 const share_key = @import("share_key.zig");
@@ -44,7 +44,6 @@ pub const Server = struct {
     name: []const u8,
     source: mcp_contract.ConfigSource,
     scope: mcp_contract.ConfigScope,
-    mod_name: ?[]const u8 = null,
     transport: mcp_contract.McpTransport,
     /// An HTTP server's URL, which also keys its credential; null for stdio.
     url: ?[]const u8,
@@ -69,10 +68,13 @@ pub const Server = struct {
     /// Which file keeps the names of its tools from the last list fx got
     /// (`saved_tool_names.zig`): null for a server held back.
     list_key: ?saved_tool_names.Key = null,
+    fingerprint: u64 = 0,
+    approval_changed: bool = false,
+    meta: ?[]const u8 = null,
 
     /// What an HTTP server's login is saved under.
     pub fn credentialKey(s: Server) credentials.Key {
-        return .{ .name = s.name, .url = s.url.?, .workspace = s.workspace, .mod_name = s.mod_name };
+        return .{ .name = s.name, .url = s.url.?, .workspace = s.workspace };
     }
 };
 
@@ -123,13 +125,15 @@ pub const Resolved = struct {
     engine_server: []usize,
 };
 
-/// The command and its arguments as one line, quoting what a shell would split.
-fn commandLine(arena: Allocator, command: []const u8, args: []const []const u8) Allocator.Error![]const u8 {
+/// The command and its arguments as one line, quoting any word a shell could split or expand.
+pub noinline fn commandLine(arena: Allocator, command: []const u8, args: []const []const u8) Allocator.Error![]const u8 {
     var out: std.ArrayList(u8) = .empty;
     for (0..args.len + 1) |k| {
         const word = if (k == 0) command else args[k - 1];
         if (k > 0) try out.append(arena, ' ');
-        const plain = word.len > 0 and std.mem.findAny(u8, word, command_lex.whitespace ++ "'\"$`\\") == null;
+        const plain = word.len > 0 and word[0] != '=' and for (word) |b| {
+            if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, "_./:-=@+", b) == null) break false;
+        } else true;
         if (plain) {
             try out.appendSlice(arena, word);
             continue;
@@ -163,13 +167,15 @@ pub fn resolve(
             .name = try arena.dupe(u8, c.name),
             .source = c.source,
             .scope = c.scope,
-            .mod_name = if (c.mod_name) |m| try arena.dupe(u8, m) else null,
             .transport = c.transport,
             .url = if (c.url) |u| try arena.dupe(u8, u) else null,
             .command = if (c.command) |command| try commandLine(arena, command, c.args) else null,
             .callback_port = if (c.auth) |a| a.callback_port else null,
             .always_loaded = c.always_loaded,
             .workspace = if (c.source == .workspace) try arena.dupe(u8, workspace_root) else null,
+            .fingerprint = c.fingerprint,
+            .approval_changed = c.approval_changed,
+            .meta = if (c.source == .workspace) try project_config.formatMetaNames(arena, c) else null,
         };
         s.held = heldFor(c);
         is_shared.* = isShared(c, s.held);
@@ -234,7 +240,7 @@ pub fn resolve(
             .stdio => |p| p.cwd orelse workspace_root,
             .http => s.workspace,
         };
-        s.list_key = saved_tool_names.keyOf(share_key.ofMod(engine_config, s.mod_name), scope);
+        s.list_key = saved_tool_names.keyOf(share_key.of(engine_config), scope);
         try engine.append(arena, engine_config);
         try engine_server.append(arena, i);
     }
@@ -244,7 +250,7 @@ pub fn resolve(
 /// `servers` copied into `arena`, which outlives them: a server's strings
 /// that equal the ones its namesake in `prior` has are shared, so taking a
 /// config that changed little again costs little more than the list.
-pub fn keepServers(arena: Allocator, servers: []const Server, prior: []const Server) Allocator.Error![]Server {
+pub noinline fn keepServers(arena: Allocator, servers: []const Server, prior: []const Server) Allocator.Error![]Server {
     const out = try arena.alloc(Server, servers.len);
     for (servers, out) |s, *o| {
         const old: ?Server = for (prior) |p| {
@@ -252,14 +258,14 @@ pub fn keepServers(arena: Allocator, servers: []const Server, prior: []const Ser
         } else null;
         o.* = s;
         o.name = if (old) |p| p.name else try arena.dupe(u8, s.name);
-        inline for (.{ "url", "command", "missing", "workspace", "mod_name" }) |field| {
+        inline for (.{ "url", "command", "missing", "workspace", "meta" }) |field| {
             @field(o, field) = try reuse(arena, @field(s, field), if (old) |p| @field(p, field) else null);
         }
     }
     return out;
 }
 
-fn reuse(arena: Allocator, value: ?[]const u8, old: ?[]const u8) Allocator.Error!?[]const u8 {
+noinline fn reuse(arena: Allocator, value: ?[]const u8, old: ?[]const u8) Allocator.Error!?[]const u8 {
     const v = value orelse return null;
     if (old) |o| if (std.mem.eql(u8, o, v)) return o;
     return try arena.dupe(u8, v);
@@ -275,6 +281,7 @@ fn origin(url: []const u8) []const u8 {
 }
 
 fn heldFor(c: *const McpServerConfig) ?Held {
+    if (c.source == .workspace and c.workspace_admission == .rejected) return .rejected;
     if (!c.enabled) return .disabled;
     if (c.source == .workspace) if (c.workspace_admission) |admission| switch (admission) {
         .pending => return .waiting_for_approval,
@@ -289,7 +296,7 @@ fn heldFor(c: *const McpServerConfig) ?Held {
 /// and it does not opt out: one copy for every session whose launch config
 /// matches (`src/core/mcp_host/share_key.zig`).
 fn isShared(c: *const McpServerConfig, held: ?Held) bool {
-    return c.transport == .stdio and c.enabled and held == null and c.acp_server_id == null and c.shared and c.source != .mod;
+    return c.transport == .stdio and c.enabled and held == null and c.acp_server_id == null and c.shared;
 }
 
 /// What a stdio server gets of fx's environment, as the MCP SDKs give it:
@@ -679,22 +686,82 @@ test "a stdio server's command line quotes what a shell would split" {
     try std.testing.expectEqualStrings("npx '' 'a b' 'it'\\''s' '$HOME'", try commandLine(arena.allocator(), "npx", &.{ "", "a b", "it's", "$HOME" }));
 }
 
-test "a mod server is never shared, carries mod_name on Server and credentialKey, and uses its cwd" {
+test "commandLine quotes glob, expansion, and control bytes while keeping plain words bare" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
-    var inherited: std.process.Environ.Map = .init(testing.allocator);
-    defer inherited.deinit();
-    const configs = [_]McpServerConfig{
-        .{ .name = "fs", .source = .mod, .scope = .profile, .mod_name = "alpha", .command = "/m/alpha/bin/fs", .cwd = "/m/alpha", .shared = true },
-        .{ .name = "web", .source = .mod, .scope = .profile, .mod_name = "alpha", .transport = .http, .url = "https://a.example/mcp", .allow_stored_credentials = true },
+    const a = arena_state.allocator();
+
+    const plain_words = [_][]const u8{
+        "fx",    "mcp",          "approve",          "docs",
+        "--all", "./docs-v2.py", "/private/tmp/foo", "https://web.example/mcp",
+        "a=b",   "docs@1234",    "@scope/pkg",       "a+b",
     };
-    const r = try resolve(arena_state.allocator(), &configs, &inherited, "/Users/example/repo", "/Users/example");
-    try testing.expectEqual(@as(usize, 2), r.engine.len);
-    try testing.expect(!r.shared[0]);
-    try testing.expect(!r.servers[0].shared);
-    try testing.expectEqual(@as(?Held, null), r.servers[0].held);
-    try testing.expectEqualStrings("alpha", r.servers[0].mod_name.?);
-    try testing.expectEqualStrings("/m/alpha", r.engine[0].transport.stdio.cwd.?);
-    try testing.expectEqualStrings("alpha", r.servers[1].credentialKey().mod_name.?);
-    try testing.expectEqual(@as(?[]const u8, null), r.servers[1].credentialKey().workspace);
+    for (plain_words) |word| {
+        const line = try commandLine(a, "fx", &.{word});
+        try testing.expectEqualStrings(word, line[3..]);
+    }
+
+    const quoted_cases = [_][2][]const u8{
+        .{ "docs*", "'docs*'" },
+        .{ "*", "'*'" },
+        .{ "a?b", "'a?b'" },
+        .{ "[ab]", "'[ab]'" },
+        .{ "{a,b}", "'{a,b}'" },
+        .{ "~docs", "'~docs'" },
+        .{ "#docs", "'#docs'" },
+        .{ "!docs", "'!docs'" },
+        .{ "^docs", "'^docs'" },
+        .{ "=sh", "'=sh'" },
+        .{ "a,b", "'a,b'" },
+        .{ "a%1", "'a%1'" },
+        .{ "my server", "'my server'" },
+        .{ "it's", "'it'\\''s'" },
+        .{ "a 'b' *", "'a '\\''b'\\'' *'" },
+        .{ "", "''" },
+        .{ "a\rb", "'a\rb'" },
+        .{ "a\x1bb", "'a\x1bb'" },
+        .{ "caf\xc3\xa9", "'caf\xc3\xa9'" },
+    };
+    for (quoted_cases) |case| {
+        const line = try commandLine(a, "fx", &.{case[0]});
+        try testing.expectEqualStrings(case[1], line[3..]);
+    }
+    try testing.expectEqualStrings("'=sh' 'docs*'", try commandLine(a, "=sh", &.{"docs*"}));
+
+    // Fixed-seed fuzz over metacharacter-heavy and arbitrary bytes.
+    const alphabet = "aZ09_./:-=@+'\" \t\n\r*?[]{}~#!^%,$`\\;|&()<>\x00\x1b\x7f\xc3\xa9";
+    var prng = std.Random.DefaultPrng.init(0x2026_1229_51e7);
+    const rand = prng.random();
+    var buf: [32]u8 = undefined;
+    for (0..256) |iter| {
+        const len = rand.uintLessThan(usize, buf.len + 1);
+        for (buf[0..len]) |*slot| {
+            slot.* = if (iter < 192) alphabet[rand.uintLessThan(usize, alphabet.len)] else rand.int(u8);
+        }
+        const word = buf[0..len];
+        const line = try commandLine(a, "fx", &.{word});
+        try testing.expect(std.mem.startsWith(u8, line, "fx "));
+        const tok = line[3..];
+        const is_plain = word.len > 0 and word[0] != '=' and for (word) |b| {
+            if (!std.ascii.isAlphanumeric(b) and std.mem.findScalar(u8, "_./:-=@+", b) == null) break false;
+        } else true;
+        if (is_plain) {
+            try testing.expectEqualStrings(word, tok);
+            continue;
+        }
+        try testing.expect(tok.len >= 2 and tok[0] == '\'' and tok[tok.len - 1] == '\'');
+        var decoded: std.ArrayList(u8) = .empty;
+        var i: usize = 1;
+        while (i < tok.len - 1) {
+            if (tok[i] == '\'') {
+                try testing.expect(i + 4 <= tok.len - 1 and std.mem.eql(u8, tok[i .. i + 4], "'\\''"));
+                try decoded.append(a, '\'');
+                i += 4;
+            } else {
+                try decoded.append(a, tok[i]);
+                i += 1;
+            }
+        }
+        try testing.expectEqualStrings(word, decoded.items);
+    }
 }

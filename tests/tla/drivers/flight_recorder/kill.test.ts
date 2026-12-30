@@ -41,7 +41,7 @@ const labBinary =
   process.env.FX_FLIGHT_RECORDER_LAB ?? join(worktree, "zig-out", "bin", "flight-recorder-lab");
 
 const READY_LINE = '{"ready":true}';
-// R2.3: a deadline, so a lab that never reports ready fails the test instead of hanging it.
+// RULES D10: a deadline, so a lab that never reports ready fails the test instead of hanging it.
 const READY_DEADLINE_MS = 5_000;
 
 // Resolves when the lab prints its ready line, which it does once the progress file is mapped.

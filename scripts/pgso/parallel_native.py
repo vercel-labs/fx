@@ -8,6 +8,7 @@ import dataclasses
 import json
 import pathlib
 import shutil
+import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
@@ -25,7 +26,7 @@ from scripts.pgso.model import (
     resolved,
     write_text_replacing,
 )
-from scripts.pgso.runner import PipelineCancelled, emit_progress, error_with_notes
+from scripts.pgso.runner import PipelineCancelled, await_future, cancellation_epoch, emit_progress, error_with_notes
 from scripts.pgso.toolchain import Toolchain
 
 LINUX_TARGET = "x86_64-linux"
@@ -624,42 +625,67 @@ def run_native_tests(
         def tracked() -> contextlib.AbstractContextManager[None]:
             return peak_tracker.track() if peak_tracker is not None else contextlib.nullcontext()
 
+        cancel_event = threading.Event()
+        start_epoch = cancellation_epoch()
+
+        def is_cancelled() -> bool:
+            return cancel_event.is_set() or cancellation_epoch() != start_epoch
+
         def run_driver_task() -> pathlib.Path:
-            with tracked():
-                return driver_result()
+            if is_cancelled():
+                raise PipelineCancelled("native driver cancelled")
+            try:
+                with tracked():
+                    return driver_result()
+            except PipelineCancelled:
+                cancel_event.set()
+                raise
 
         def run_shard_task(index: int) -> pathlib.Path:
-            with tracked():
-                return run_unit_test_shard(
-                    ctx,
-                    index,
-                    shard_count=LINUX_UNIT_SHARD_COUNT,
-                    worker_runner=worker_runner,
-                    python_exe=python_exe,
-                    logs_dir=logs_dir,
-                )
+            if is_cancelled():
+                raise PipelineCancelled(f"native unit-shard {index}/{LINUX_UNIT_SHARD_COUNT} cancelled")
+            try:
+                with tracked():
+                    return run_unit_test_shard(
+                        ctx,
+                        index,
+                        shard_count=LINUX_UNIT_SHARD_COUNT,
+                        worker_runner=worker_runner,
+                        python_exe=python_exe,
+                        logs_dir=logs_dir,
+                    )
+            except PipelineCancelled:
+                cancel_event.set()
+                raise
 
         # Share one bounded pool for driver + unit shards so total concurrent jobs
         # never exceed `min(workers, LINUX_UNIT_MAX_CONCURRENT)`.
-        with concurrent.futures.ThreadPoolExecutor(max_workers=max_native_workers) as native_pool:
+        native_pool = concurrent.futures.ThreadPoolExecutor(max_workers=max_native_workers)
+        try:
             driver_future = native_pool.submit(run_driver_task)
             unit_futures = {
                 index: native_pool.submit(run_shard_task, index)
                 for index in unit_indices
             }
             try:
-                driver_manifest = driver_future.result()
+                driver_manifest = await_future(driver_future)
             except PipelineCancelled:
                 raise
             except (OSError, PgsoError) as error:
                 errors.append(f"driver: {error_with_notes(error)}")
             for index, future in unit_futures.items():
                 try:
-                    unit_manifests[index] = future.result()
+                    unit_manifests[index] = await_future(future)
                 except PipelineCancelled:
                     raise
                 except (OSError, PgsoError) as error:
                     errors.append(f"unit-shard {index}/{LINUX_UNIT_SHARD_COUNT}: {error_with_notes(error)}")
+        except BaseException:
+            cancel_event.set()
+            native_pool.shutdown(wait=True, cancel_futures=True)
+            raise
+        else:
+            native_pool.shutdown(wait=True)
 
         if errors or driver_manifest is None:
             raise PgsoError("native tests failed: " + "; ".join(errors))

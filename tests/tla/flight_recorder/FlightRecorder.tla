@@ -1275,7 +1275,7 @@ DeleteRemovesAll ==
         /\ recoveredGap = 0
         /\ tornFound = {}
 
-\* R3.7 EvictOnlySealed: eviction never removes the open (not sealed) segment,
+\* RULES D8 EvictOnlySealed: eviction never removes the open (not sealed) segment,
 \* and never removes a segment that a thread has a reserved frame in.
 EvictOnlySealed ==
     /\ ~evictedOpenSeg
@@ -1286,7 +1286,7 @@ EvictOnlySealed ==
 OneSwitchPerSegment ==
     ~switchViolation
 
-\* R3.7 CapNeverWedged: whenever the folder (segments + gap metadata) is over cap,
+\* RULES D8 CapNeverWedged: whenever the folder (segments + gap metadata) is over cap,
 \* an evictable sealed segment exists.
 CapNeverWedged ==
     (~deleted /\ Design \in {"mmap", "queue"} /\ OverCap) =>

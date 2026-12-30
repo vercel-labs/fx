@@ -331,7 +331,7 @@ class SelectPartTests(unittest.TestCase):
         return distributed.select_corpus(self.corpus, "behavior", names)
 
     def test_selects_one_split_scenario_and_binds_its_part_to_its_environment(self) -> None:
-        original = next(item for item in self.corpus.verification_scenarios if item.name == SCENARIO)
+        original = next(item for item in self.corpus.weekly_backstop_scenarios if item.name == SCENARIO)
 
         run = behavior_parts.select_part(self.corpus, self.selected(SCENARIO), (SCENARIO,), "2/3")
 

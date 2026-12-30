@@ -72,7 +72,7 @@ pub fn Runtime(comptime App: type) type {
             state.answer = saved;
             app.model_cache.adoptSavedTokenPass(saved);
             applyStartModel(app) catch |err| {
-                debug_trace.logf("token_pass", "start model not applied source=saved err={s}", .{@errorName(err)});
+                debug_trace.logf("token_pass", "start model not applied source=saved err={t}", .{err});
             };
 
             const input: gateway_provider.CreditsLookupInput = .{
@@ -81,7 +81,7 @@ pub fn Runtime(comptime App: type) type {
                 .tenant = credential.gateway_team,
             };
             _ = state.lookup.start(gatewayCredits(app), input, null, 0) catch |err| {
-                debug_trace.logf("token_pass", "check start failed err={s}", .{@errorName(err)});
+                debug_trace.logf("token_pass", "check start failed err={t}", .{err});
                 settleStart(app);
                 return;
             };
@@ -260,10 +260,10 @@ pub fn Runtime(comptime App: type) type {
             if (app.model_cache.tokenPassStatus() == .active or !token_pass_team.catalogAnswers()) return;
             record(app, .has_pass, token_pass_team.catalog_source);
             applyStartModel(app) catch |err| {
-                debug_trace.logf("token_pass", "start model not applied source=catalog err={s}", .{@errorName(err)});
+                debug_trace.logf("token_pass", "start model not applied source=catalog err={t}", .{err});
             };
             noteStartModel(app) catch |err| {
-                debug_trace.logf("token_pass", "start model notice not written source=catalog err={s}", .{@errorName(err)});
+                debug_trace.logf("token_pass", "start model notice not written source=catalog err={t}", .{err});
             };
         }
 
@@ -569,36 +569,22 @@ test "token pass check: a Token Pass notice that could not be written counts as 
 
 /// Traces the token_pass scope into a temporary file while a test runs, and reads back what it wrote.
 const TokenPassTrace = struct {
-    tmp: std.testing.TmpDir,
-    path: []u8,
+    file: debug_trace.TestTraceFile,
 
     fn start(alloc: std.mem.Allocator) !TokenPassTrace {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        const dir_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-        defer alloc.free(dir_path);
-        const path = try std.Io.Dir.path.join(alloc, &.{ dir_path, "trace.log" });
-        errdefer alloc.free(path);
-        debug_trace.resetForTest();
-        try debug_trace.configureForTestWithScopes(alloc, path, "token_pass");
-        return .{ .tmp = tmp, .path = path };
+        return .{ .file = try debug_trace.TestTraceFile.start(alloc, "trace.log", "token_pass") };
     }
 
     /// Stops the trace and returns what it wrote, or empty text when it wrote nothing. The caller frees it.
     fn finish(self: *const TokenPassTrace, alloc: std.mem.Allocator) ![]u8 {
-        debug_trace.shutdown();
-        var file = std.Io.Dir.openFileAbsolute(io_mod.getIo(), self.path, .{}) catch |err| switch (err) {
-            error.FileNotFound => return alloc.dupe(u8, ""),
-            else => return err,
+        return self.file.finish(alloc, 4096) catch |err| switch (err) {
+            error.FileNotFound => alloc.dupe(u8, ""),
+            else => err,
         };
-        defer file.close(io_mod.getIo());
-        return io_mod.readFileToEnd(alloc, &file, 4096);
     }
 
     fn deinit(self: *TokenPassTrace, alloc: std.mem.Allocator) void {
-        debug_trace.resetForTest();
-        alloc.free(self.path);
-        self.tmp.cleanup();
+        self.file.deinit(alloc);
     }
 };
 

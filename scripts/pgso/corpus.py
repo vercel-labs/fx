@@ -12,6 +12,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections.abc import Callable, Iterator, Mapping, Sequence
@@ -37,7 +38,7 @@ from scripts.pgso.model import (
 )
 from scripts.pgso.pipeline import keep_startup_profile, merge_profile_batch
 from scripts.zig_imports import display
-from scripts.pgso.runner import CommandFailed, CommandResult, PipelineCancelled, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_checked, show, show_result
+from scripts.pgso.runner import CommandFailed, CommandResult, PipelineCancelled, display_line, emit_progress, entry_text, error_with_notes, hermetic_environment, run_build_steps, run_checked, show, show_result
 
 
 REQUIRED_DIRECT_COMMANDS = (
@@ -48,6 +49,7 @@ REQUIRED_DIRECT_COMMANDS = (
     ("sessions", "--json"),
 )
 MAX_PROFILE_RUNS = 100
+DEFAULT_TRAINING_WORKERS = 4
 
 REQUIRED_EXCLUSIONS = (
     "notifications.test.ts",
@@ -105,6 +107,7 @@ class Corpus:
     scenarios: tuple[Scenario, ...]
     intentional_exclusions: tuple[tuple[str, str], ...]
     verification_scenarios: tuple[Scenario, ...] = ()
+    pr_ci_only_scenarios: tuple[Scenario, ...] = ()
 
     @property
     def training_test_files(self) -> tuple[str, ...]:
@@ -131,12 +134,24 @@ class Corpus:
         )
 
     @property
+    def pr_ci_only_test_files(self) -> tuple[str, ...]:
+        return tuple(
+            scenario.test_file
+            for scenario in self.pr_ci_only_scenarios
+            if scenario.test_file is not None
+        )
+
+    @property
     def test_files(self) -> tuple[str, ...]:
         return (*self.training_test_files, *self.verification_test_files)
 
     @property
     def candidate_scenarios(self) -> tuple[Scenario, ...]:
         return (*self.scenarios, *self.verification_scenarios)
+
+    @property
+    def weekly_backstop_scenarios(self) -> tuple[Scenario, ...]:
+        return (*self.verification_scenarios, *self.pr_ci_only_scenarios)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -346,9 +361,9 @@ def _parse_scenario(
         if not found:
             raise PgsoError(f"test file does not exist: {test_file}")
     if workload_file is not None:
-        if phase != "training":
+        if phase not in ("training", "verification"):
             raise PgsoError(
-                f"workload scenario {name} is only supported in training scenarios"
+                f"workload scenario {name} is only supported in training and verification scenarios"
             )
         if (
             not isinstance(workload_file, str)
@@ -382,14 +397,16 @@ def _parse_scenario(
             raise PgsoError(f"workload file does not exist: {workload_file}")
 
     direct_profile_runs_ok = (
-        argv[0] == "{binary}"
+        phase == "training"
+        and argv[0] == "{binary}"
         and test_file is None
         and workload_file is None
         and not requires_tmux
         and not allow_keychain
     )
     workload_profile_runs_ok = (
-        workload_file is not None
+        phase == "training"
+        and workload_file is not None
         and not allow_keychain
     )
     if profile_runs != 1 and not (direct_profile_runs_ok or workload_profile_runs_ok):
@@ -479,21 +496,28 @@ def load_corpus(
         _parse_scenario(raw, defaults=defaults, repo_root=root, phase="verification")
         for raw in raw_verification_scenarios
     )
-    candidate_scenarios = (*scenarios, *verification_scenarios)
-    names = [scenario.name for scenario in candidate_scenarios]
+    raw_pr_ci_only = document.get("pr_ci_only_scenarios", [])
+    if not isinstance(raw_pr_ci_only, list):
+        raise PgsoError("pr_ci_only_scenarios must be a list")
+    pr_ci_only_scenarios = tuple(
+        _parse_scenario(raw, defaults=defaults, repo_root=root, phase="pr_ci_only")
+        for raw in raw_pr_ci_only
+    )
+    all_scenarios = (*scenarios, *verification_scenarios, *pr_ci_only_scenarios)
+    names = [scenario.name for scenario in all_scenarios]
     if len(set(names)) != len(names):
         raise PgsoError("duplicate scenario name in corpus manifest")
 
     test_files = [
         scenario.test_file
-        for scenario in candidate_scenarios
+        for scenario in all_scenarios
         if scenario.test_file is not None
     ]
     if len(set(test_files)) != len(test_files):
         raise PgsoError("duplicate corpus test file")
     workload_files = [
         scenario.workload_file
-        for scenario in scenarios
+        for scenario in (*scenarios, *verification_scenarios)
         if scenario.workload_file is not None
     ]
     if len(set(workload_files)) != len(workload_files):
@@ -559,6 +583,7 @@ def load_corpus(
         scenarios=scenarios,
         intentional_exclusions=tuple(sorted(exclusions.items())),
         verification_scenarios=verification_scenarios,
+        pr_ci_only_scenarios=pr_ci_only_scenarios,
     )
 
 
@@ -1066,6 +1091,93 @@ def _note_first_attempt(error: BaseException, first_failure: BaseException) -> N
     copy_notes(first_failure, error)
 
 
+def _run_one_scenario(
+    corpus: Corpus,
+    scenario: Scenario,
+    canonical: pathlib.Path,
+    *,
+    bun: pathlib.Path | str,
+    runtime_home: pathlib.Path,
+    log_dir: pathlib.Path,
+    prepare: Callable[[Scenario, dict[str, str]], object],
+    finish: Callable[[Scenario, CommandResult, object], int],
+    command_runner: Callable[..., CommandResult],
+    repeat_profile_runs: bool = False,
+    retry_failed_tmux: bool = True,
+    elapsed_out: list[float] | None = None,
+) -> ScenarioResult:
+    command_result: CommandResult | None = None
+    elapsed_seconds = 0.0
+    environment: dict[str, str] = {}
+    state = prepare(scenario, environment)
+    run_count = scenario.profile_runs if repeat_profile_runs else 1
+    for run_index in range(run_count):
+        attempts = 2 if (
+            retry_failed_tmux and
+            scenario.test_file is not None and
+            scenario.requires_tmux and
+            run_count == 1
+        ) else 1
+        first_failure: Exception | None = None
+        for attempt_index in range(attempts):
+            try:
+                command_result = _execute_scenario(
+                    corpus,
+                    scenario,
+                    canonical,
+                    bun,
+                    runtime_home,
+                    log_dir,
+                    environment,
+                    command_runner,
+                    run_index,
+                    run_count,
+                    attempt_index,
+                )
+                break
+            except Exception as error:
+                # An interrupt is not an Exception: it is never
+                # retried. The first attempt's error, with its
+                # notes such as a tmux cleanup that failed, is
+                # shown when the retry starts, and kept on the
+                # error of a retry or a reset that fails. A
+                # failed reset runs no retry, so it prints no
+                # retry line.
+                if first_failure is not None:
+                    _note_first_attempt(error, first_failure)
+                if attempt_index + 1 >= attempts:
+                    raise
+                first_failure = error
+                # A retry line that cannot be written, such as
+                # to a closed stderr, keeps the first attempt's
+                # error as a failed reset does.
+                try:
+                    _reset_failed_tmux_e2e_attempt(
+                        runtime_home,
+                        scenario,
+                        environment,
+                        state,
+                    )
+                    emit_progress(
+                        f"retrying failed tmux E2E scenario after isolated state reset: {scenario.name}: {error_with_notes(error)}",
+                        sink=sys.stderr,
+                    )
+                except Exception as retry_error:
+                    _note_first_attempt(retry_error, error)
+                    raise
+        elapsed_seconds += command_result.elapsed_seconds
+        if elapsed_out is not None:
+            elapsed_out[0] = elapsed_seconds
+    assert command_result is not None
+    raw_profile_count = finish(scenario, command_result, state)
+    return ScenarioResult(
+        name=scenario.name,
+        status="passed",
+        elapsed_seconds=elapsed_seconds,
+        raw_profiles=raw_profile_count,
+    )
+
+
 def _run_scenarios(
     corpus: Corpus,
     binary: pathlib.Path,
@@ -1080,83 +1192,101 @@ def _run_scenarios(
     command_runner: Callable[..., CommandResult],
     repeat_profile_runs: bool = False,
     retry_failed_tmux: bool = True,
+    workers: int = 1,
 ) -> CorpusResult:
     results: list[ScenarioResult] = []
     merged_raw_profiles = 0
     with _installed_training_binary(corpus, binary) as canonical:
-        for scenario in scenarios:
-            command_result: CommandResult | None = None
-            elapsed_seconds = 0.0
+        if workers > 1 and len(scenarios) > 1:
+            completed_lock = threading.Lock()
+            completed_by_name: dict[str, ScenarioResult] = {}
+
+            def run_parallel_scenario(scenario: Scenario) -> ScenarioResult:
+                elapsed_box = [0.0]
+                try:
+                    scenario_result = _run_one_scenario(
+                        corpus,
+                        scenario,
+                        canonical,
+                        bun=bun,
+                        runtime_home=runtime_home,
+                        log_dir=log_dir,
+                        prepare=prepare,
+                        finish=finish,
+                        command_runner=command_runner,
+                        repeat_profile_runs=repeat_profile_runs,
+                        retry_failed_tmux=retry_failed_tmux,
+                        elapsed_out=elapsed_box,
+                    )
+                except Exception as error:
+                    failed = ScenarioResult(
+                        name=scenario.name,
+                        status="failed",
+                        elapsed_seconds=elapsed_box[0],
+                        raw_profiles=0,
+                        error=error_with_notes(error),
+                    )
+                    corpus_error = CorpusRunError(
+                        f"{failure_label} scenario failed: {scenario.name}: {error}",
+                        _result((failed,), 0),
+                    )
+                    raise copy_notes(error, corpus_error) from error
+                with completed_lock:
+                    completed_by_name[scenario.name] = scenario_result
+                return scenario_result
+
             try:
-                environment: dict[str, str] = {}
-                state = prepare(scenario, environment)
-                run_count = scenario.profile_runs if repeat_profile_runs else 1
-                for run_index in range(run_count):
-                    attempts = 2 if (
-                        retry_failed_tmux and
-                        scenario.test_file is not None and
-                        scenario.requires_tmux and
-                        run_count == 1
-                    ) else 1
-                    first_failure: Exception | None = None
-                    for attempt_index in range(attempts):
-                        try:
-                            command_result = _execute_scenario(
-                                corpus,
-                                scenario,
-                                canonical,
-                                bun,
-                                runtime_home,
-                                log_dir,
-                                environment,
-                                command_runner,
-                                run_index,
-                                run_count,
-                                attempt_index,
-                            )
-                            break
-                        except Exception as error:
-                            # An interrupt is not an Exception: it is never
-                            # retried. The first attempt's error, with its
-                            # notes such as a tmux cleanup that failed, is
-                            # shown when the retry starts, and kept on the
-                            # error of a retry or a reset that fails. A
-                            # failed reset runs no retry, so it prints no
-                            # retry line.
-                            if first_failure is not None:
-                                _note_first_attempt(error, first_failure)
-                            if attempt_index + 1 >= attempts:
-                                raise
-                            first_failure = error
-                            # A retry line that cannot be written, such as
-                            # to a closed stderr, keeps the first attempt's
-                            # error as a failed reset does.
-                            try:
-                                _reset_failed_tmux_e2e_attempt(
-                                    runtime_home,
-                                    scenario,
-                                    environment,
-                                    state,
-                                )
-                                emit_progress(
-                                    f"retrying failed tmux E2E scenario after isolated state reset: {scenario.name}: {error_with_notes(error)}",
-                                    sink=sys.stderr,
-                                )
-                            except Exception as retry_error:
-                                _note_first_attempt(retry_error, error)
-                                raise
-                    elapsed_seconds += command_result.elapsed_seconds
-                assert command_result is not None
-                raw_profiles = finish(scenario, command_result, state)
-                merged_raw_profiles += raw_profiles
+                parallel_results = run_build_steps(
+                    tuple(
+                        (lambda scenario=scenario: run_parallel_scenario(scenario))
+                        for scenario in scenarios
+                    ),
+                    workers=min(workers, len(scenarios)),
+                )
+            except CorpusRunError as corpus_error:
+                failed_result = corpus_error.result.results[-1]
+                passed_siblings = [
+                    completed_by_name[item.name]
+                    for item in scenarios
+                    if item.name in completed_by_name and item.name != failed_result.name
+                ]
+                partial_results = [*passed_siblings, failed_result]
+                enriched = CorpusRunError(
+                    str(corpus_error),
+                    _result(
+                        partial_results,
+                        sum(item.raw_profiles for item in passed_siblings),
+                    ),
+                )
+                raise copy_notes(corpus_error, enriched) from corpus_error.__cause__
+            return _result(
+                parallel_results,
+                sum(item.raw_profiles for item in parallel_results),
+            )
+
+        for scenario in scenarios:
+            elapsed_box = [0.0]
+            try:
+                scenario_result = _run_one_scenario(
+                    corpus,
+                    scenario,
+                    canonical,
+                    bun=bun,
+                    runtime_home=runtime_home,
+                    log_dir=log_dir,
+                    prepare=prepare,
+                    finish=finish,
+                    command_runner=command_runner,
+                    repeat_profile_runs=repeat_profile_runs,
+                    retry_failed_tmux=retry_failed_tmux,
+                    elapsed_out=elapsed_box,
+                )
             except Exception as error:
                 results.append(
                     ScenarioResult(
                         name=scenario.name,
                         status="failed",
-                        elapsed_seconds=(
-                            elapsed_seconds
-                        ),
+                        elapsed_seconds=elapsed_box[0],
                         raw_profiles=0,
                         error=error_with_notes(error),
                     )
@@ -1171,14 +1301,8 @@ def _run_scenarios(
                 # error's own notes.
                 raise copy_notes(error, corpus_error) from error
 
-            results.append(
-                ScenarioResult(
-                    name=scenario.name,
-                    status="passed",
-                    elapsed_seconds=elapsed_seconds,
-                    raw_profiles=raw_profiles,
-                )
-            )
+            merged_raw_profiles += scenario_result.raw_profiles
+            results.append(scenario_result)
     return _result(results, merged_raw_profiles)
 
 
@@ -1195,12 +1319,16 @@ def run_corpus(
     startup_scenarios: Sequence[str] = (),
     startup_profile_dir: pathlib.Path | None = None,
     startup_profile_keeper: Callable[..., None] = keep_startup_profile,
+    workers: int = DEFAULT_TRAINING_WORKERS,
 ) -> CorpusResult:
-    """Train on every scenario and merge its raw profiles into `merged_profile`.
+    """Train on every scenario across bounded worker threads and merge all raw
+    profiles once in manifest order into `merged_profile`.
 
     Each of `startup_scenarios` also keeps its own merged profile in
     `startup_profile_dir`, which the startup exemption reads.
     """
+    if isinstance(workers, bool) or not isinstance(workers, int) or workers < 1:
+        raise PgsoError("training corpus workers must be at least 1")
     missing = set(startup_scenarios) - {scenario.name for scenario in corpus.scenarios}
     if missing:
         raise PgsoError(f"startup scenarios are missing from the corpus: {sorted(missing)}")
@@ -1211,11 +1339,16 @@ def run_corpus(
     make_folder(log_dir, "corpus log folder")
     runtime_home = profile_dir.parent / "home"
     make_folder(runtime_home, "corpus runtime home")
+
+    generated_by_scenario: dict[str, tuple[pathlib.Path, ...]] = {}
+
     def prepare(scenario: Scenario, environment: dict[str, str]) -> object:
+        scenario_profile_dir = profile_dir / scenario.name
+        make_folder(scenario_profile_dir, "raw profile folder")
         environment["LLVM_PROFILE_FILE"] = str(
-            profile_dir / f"{scenario.name}-%m-%p-%c.profraw"
+            scenario_profile_dir / f"{scenario.name}-%m-%p-%c.profraw"
         )
-        return raw_profiles(profile_dir)
+        return raw_profiles(scenario_profile_dir)
 
     def finish(
         scenario: Scenario,
@@ -1225,28 +1358,14 @@ def run_corpus(
         before = state
         if not isinstance(before, set):
             raise PgsoError("invalid training profile snapshot")
-        generated = tuple(sorted(raw_profiles(profile_dir) - before))
+        scenario_profile_dir = profile_dir / scenario.name
+        generated = tuple(sorted(raw_profiles(scenario_profile_dir) - before))
         if not generated or any(missing_or_empty(profile, "raw profile") for profile in generated):
             raise PgsoError("produced no raw profile")
-        if scenario.name in startup_scenarios:
-            assert startup_profile_dir is not None
-            startup_profile_keeper(
-                toolchain,
-                generated,
-                startup_profile_dir / f"{scenario.name}.profdata",
-                log_dir / f"{scenario.name}-startup-merge.json",
-            )
-        try:
-            return profile_merger(
-                toolchain,
-                generated,
-                merged_profile,
-                log_dir / f"{scenario.name}-merge.json",
-            )
-        except Exception as error:
-            raise copy_notes(error, PgsoError(f"profile merge failed: {error}")) from error
+        generated_by_scenario[scenario.name] = generated
+        return len(generated)
 
-    return _run_scenarios(
+    scenario_run = _run_scenarios(
         corpus,
         binary,
         corpus.scenarios,
@@ -1258,7 +1377,41 @@ def run_corpus(
         failure_label="training corpus",
         command_runner=command_runner,
         repeat_profile_runs=True,
+        workers=workers,
     )
+
+    if not corpus.scenarios:
+        return _result((), 0)
+
+    ordered_profiles: list[pathlib.Path] = []
+    for scenario in corpus.scenarios:
+        generated = generated_by_scenario[scenario.name]
+        if scenario.name in startup_scenarios:
+            assert startup_profile_dir is not None
+            startup_profile_keeper(
+                toolchain,
+                generated,
+                startup_profile_dir / f"{scenario.name}.profdata",
+                log_dir / f"{scenario.name}-startup-merge.json",
+            )
+        ordered_profiles.extend(generated)
+
+    try:
+        merged_count = profile_merger(
+            toolchain,
+            tuple(ordered_profiles),
+            merged_profile,
+            log_dir / "merge-corpus.json",
+        )
+    except Exception as error:
+        merge_error = copy_notes(error, PgsoError(f"profile merge failed: {error}"))
+        corpus_error = CorpusRunError(
+            f"training corpus {merge_error}",
+            _result(scenario_run.results, 0),
+        )
+        raise copy_notes(merge_error, corpus_error) from error
+
+    return _result(scenario_run.results, merged_count)
 
 
 def _run_behavior_scenarios(
@@ -1366,10 +1519,10 @@ def _check_on_control(
             command_runner=command_runner,
             retry_failed_tmux=False,
         )
-    except (PgsoError, OSError) as control_error:
-        # _run_scenarios wraps each scenario's error, whatever its type, a
-        # cancel's too, in a CorpusRunError raised from it.
-        if _caused_by(control_error, PipelineCancelled):
+    except (PgsoError, PipelineCancelled, OSError) as control_error:
+        # _run_scenarios wraps ordinary scenario errors in a CorpusRunError
+        # raised from them, while PipelineCancelled propagates directly.
+        if isinstance(control_error, PipelineCancelled) or _caused_by(control_error, PipelineCancelled):
             return _cancelled(scenario, control_error, started)
         scenario_error = control_error.__cause__ if isinstance(control_error, CorpusRunError) else control_error
         if isinstance(scenario_error, CommandFailed):
@@ -1418,12 +1571,12 @@ def run_behavior_corpus(
                 bun=bun,
                 command_runner=command_runner,
             )
-        except Exception as unexpected:
+        except (Exception, PipelineCancelled) as unexpected:
             # The control run only explains the failure, so an error of its
             # own, such as a bug in its setup or a cancel before its run,
             # must not replace the candidate's error and the shard's failure
             # records with it.
-            if _caused_by(unexpected, PipelineCancelled):
+            if isinstance(unexpected, PipelineCancelled) or _caused_by(unexpected, PipelineCancelled):
                 check = _cancelled(scenario, unexpected, started)
             else:
                 check = _not_run(scenario, unexpected, started)
@@ -1474,10 +1627,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         corpus = load_corpus(arguments.manifest)
         lines = [_list_line("training", scenario.name, _scenario_owner(scenario)) for scenario in corpus.scenarios]
         lines += [_list_line("verification", scenario.name, _scenario_owner(scenario)) for scenario in corpus.verification_scenarios]
+        lines += [_list_line("pr-ci-only", scenario.name, _scenario_owner(scenario)) for scenario in corpus.pr_ci_only_scenarios]
         lines.append("intentional exclusions:")
         lines += [_list_line(test_file, reason) for test_file, reason in corpus.intentional_exclusions]
         show_result("".join(f"{line}\n" for line in lines))
-    except (PgsoError, OSError) as error:
+    except (PgsoError, PipelineCancelled, OSError) as error:
         # An OSError that no step turned into a PgsoError, such as a path a
         # caller gave in a folder fx cannot search, ends the run the same
         # way: one escaped entry, not a traceback.

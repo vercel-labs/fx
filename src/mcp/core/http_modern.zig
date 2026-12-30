@@ -50,7 +50,7 @@ pub const Effect = union(enum) {
     deliver: struct { outcome: Outcome, maybe_ran: bool },
 };
 
-pub const max_effects = 2;
+const max_effects = 2;
 
 pub const Output = struct {
     effect_buffer: [max_effects]Effect = undefined,
@@ -92,13 +92,6 @@ pub const Exchange = struct {
     pub fn init(config: Config, kind: Kind) Exchange {
         std.debug.assert(config.max_attempts > 0);
         return .{ .config = config, .kind = kind };
-    }
-
-    pub fn done(x: *const Exchange) bool {
-        return switch (x.phase) {
-            .done, .lost, .failed, .cancelled => true,
-            else => false,
-        };
     }
 
     /// Applies one event. Resets `out` first. An event the model can't take
@@ -331,7 +324,10 @@ test "every request ends once the server answers or breaks (EveryRequestEnds)" {
         // The environment keeps answering what is pending: an attempt breaks,
         // gets -32020, or gets its result; a re-list ends.
         for (0..16) |_| {
-            if (x.done()) break;
+            switch (x.phase) {
+                .done, .lost, .failed, .cancelled => break,
+                else => {},
+            }
             const posted = [_]Event{ .stream_broken, .{ .answer = .mismatch }, .{ .answer = .result } };
             const event: Event = switch (x.phase) {
                 .idle => .send,
@@ -340,7 +336,10 @@ test "every request ends once the server answers or breaks (EveryRequestEnds)" {
             };
             try apply(&x, &w, event);
         }
-        try testing.expect(x.done());
+        try testing.expect(switch (x.phase) {
+            .done, .lost, .failed, .cancelled => true,
+            else => false,
+        });
     }
 }
 

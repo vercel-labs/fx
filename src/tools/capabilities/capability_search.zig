@@ -61,6 +61,7 @@ pub fn search(
     defer if (mcp_result) |*result| result.deinit(scratch);
     var skills_stale = searches_skills;
     var mcp_stale = searches_mcp;
+    var first_mcp_search = true;
     var smaller_searches_left = max_smaller_searches;
 
     while (true) {
@@ -76,7 +77,10 @@ pub fn search(
         if (mcp_stale) {
             if (mcp_result) |*result| result.deinit(scratch);
             mcp_result = null;
-            mcp_result = switch (try searchMcp(scratch_ctx, request, mcp_cap)) {
+            var mcp_request = request;
+            mcp_request.refresh = request.refresh and first_mcp_search;
+            first_mcp_search = false;
+            mcp_result = switch (try searchMcp(scratch_ctx, mcp_request, mcp_cap)) {
                 .page => |page| page,
                 .refused => |why| return .{ .failure = try ctx.allocator.dupe(u8, why) },
             };
@@ -775,6 +779,55 @@ test "capability search reads a skill with a 62 KiB description in the scratch a
         else => return error.TestUnexpectedResult,
     }
     try std.testing.expect(turn.requested_bytes < 4096);
+}
+
+test "shrink-loop MCP retries set refresh = false after the first call" {
+    const Recorder = struct {
+        calls: usize = 0,
+        refreshes: [8]bool = @splat(false),
+
+        fn searchTools(
+            raw: *anyopaque,
+            alloc: Allocator,
+            request: capability_retrieval.Request,
+            _: types.PermissionRuleSet,
+            _: context_limits.Values,
+            _: tool_mcp_runtime.Access,
+            _: ?*std.atomic.Value(bool),
+        ) anyerror!tool_mcp_runtime.SearchResult {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            std.debug.assert(self.calls < self.refreshes.len);
+            self.refreshes[self.calls] = request.refresh;
+            self.calls += 1;
+            const body = if (self.calls == 1)
+                "{\"tools\":[{\"name\":\"mcp_srv_t\",\"description\":\"" ++ text_utils.repeat("d", 400) ++ "\"}],\"count\":1,\"total_matches\":1,\"more_available\":false,\"next_cursor\":null}"
+            else
+                "{\"tools\":[{\"name\":\"mcp_srv_t\"}],\"count\":1,\"total_matches\":1,\"more_available\":false,\"next_cursor\":null}";
+            return .{ .model_output = try alloc.dupe(u8, body) };
+        }
+    };
+    const query = try lexical_relevance.prepare("tool");
+    var limits: context_limits.Values = .{};
+    limits.mcp_search_result_bytes = .{ .value = .{ .bytes = 400 }, .source = .command_line };
+
+    for ([_]bool{ true, false }) |initial_refresh| {
+        var rec: Recorder = .{};
+        const ctx: tool_dispatch.DispatchContext = .{
+            .allocator = std.testing.allocator,
+            .scratch_allocator = std.testing.allocator,
+            .context_limits = limits,
+            .mcp_ctx = &rec,
+            .mcp_search_tools = Recorder.searchTools,
+        };
+        const result = try search(ctx, .{ .query = &query, .kind = .mcp, .refresh = initial_refresh }, &.{});
+        switch (result) {
+            .success => |output| std.testing.allocator.free(output),
+            else => return error.TestUnexpectedResult,
+        }
+        try std.testing.expectEqual(@as(usize, 2), rec.calls);
+        try std.testing.expectEqual(initial_refresh, rec.refreshes[0]);
+        try std.testing.expect(!rec.refreshes[1]);
+    }
 }
 
 fn testSkillResult(output: []const u8, count: usize, total_matches: usize) skill_search.SearchResult {

@@ -3,6 +3,7 @@ const fmt_rt = @import("../shared/fmt_rt.zig");
 const collections = @import("../shared/collections.zig");
 const builtin = @import("builtin");
 const command_output_content = @import("../tooling/command_output_content.zig");
+const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
@@ -17,6 +18,26 @@ const frame_header_bytes: usize = 9;
 const max_frame_payload_bytes: usize = 1024 * 1024;
 const max_agent_line_bytes: usize = max_frame_payload_bytes;
 const max_public_handle_bytes: usize = 128;
+const max_query_matches: usize = 50;
+const query_header_prefix_head = "<command_output_query handle=\"";
+const query_header_prefix_tail = "\">\nquery: ";
+const query_closing_tag = "</command_output_query>";
+const page_prefix_head = "<command_output handle=\"";
+const page_prefix_start = "\" start_byte=\"";
+const page_prefix_end = "\" end_byte=\"";
+const page_prefix_total = "\" total_bytes=\"";
+const page_prefix_tail = "\">\n";
+const page_footer = "</command_output>";
+const stream_open_bytes = "[stdout]\n".len;
+const stream_close_bytes = "\n[/stdout]\n".len;
+const query_count_notice = std.fmt.comptimePrint(
+    "... (stopped at {d} matches; more matches may be omitted - narrow query or use start_byte/byte_count)\n",
+    .{max_query_matches},
+);
+const query_byte_notice_prefix = "... (stopped at ";
+const query_byte_notice_mid = "-byte limit after ";
+const query_byte_notice_suffix = " matches; more output omitted - narrow query or use start_byte/byte_count)\n";
+const query_byte_notice_fmt = query_byte_notice_prefix ++ "{d}" ++ query_byte_notice_mid ++ "{d}" ++ query_byte_notice_suffix;
 pub const CapturePolicy = enum {
     best_effort,
     required,
@@ -86,7 +107,8 @@ const ReplayFile = union(enum) {
     fn sync(self: *ReplayFile) !void {
         switch (self.*) {
             .saved => |*file| try file.sync(),
-            .ephemeral => |file| try file.sync(io_mod.getIo()),
+            // Already unlinked fd; syncing buys zero crash durability.
+            .ephemeral => {},
             .blob => return error.ReplayReadOnly,
         }
     }
@@ -138,18 +160,33 @@ fn readFileRangeInto(file: std.Io.File, start: u64, out: []u8) !usize {
     return file.readPositionalAll(io_mod.getIo(), out, start);
 }
 
+fn resolveSpoolTempDir() []const u8 {
+    return io_mod.getenvAbsolutePath("TMPDIR") orelse "/tmp";
+}
+
 pub const EphemeralStore = struct {
     alloc: Allocator,
-    temp_dir: []const u8,
+    /// `null` resolves `TMPDIR` (falling back to `"/tmp"`) at spool creation time
+    /// so `init` stays usable in comptime struct field defaults.
+    temp_dir: ?[]const u8 = null,
+    fallback_to_tmp: bool = true,
     files: collections.StringArrayMap(std.Io.File) = .empty,
     mutex: std.Io.Mutex = .init,
 
     pub fn init(alloc: Allocator) EphemeralStore {
-        return .{ .alloc = alloc, .temp_dir = "/tmp" };
+        return .{
+            .alloc = alloc,
+            .temp_dir = null,
+            .fallback_to_tmp = true,
+        };
     }
 
     pub fn initForTesting(alloc: Allocator, temp_dir: []const u8) EphemeralStore {
-        return .{ .alloc = alloc, .temp_dir = temp_dir };
+        return .{
+            .alloc = alloc,
+            .temp_dir = temp_dir,
+            .fallback_to_tmp = false,
+        };
     }
 
     pub fn deinit(self: *EphemeralStore) void {
@@ -172,7 +209,8 @@ pub const EphemeralStore = struct {
         }
         const handle = try fmt_rt.allocPrint(alloc, "{s}.bin", .{stem});
         errdefer alloc.free(handle);
-        var writer_file = try createUnlinkedFile(alloc, self.temp_dir, stem);
+        const temp_dir = self.temp_dir orelse resolveSpoolTempDir();
+        var writer_file = try createUnlinkedFileWithFallback(alloc, temp_dir, stem, self.fallback_to_tmp);
         errdefer writer_file.close(io_mod.getIo());
         const stored_file = try duplicateFile(writer_file);
         errdefer stored_file.close(io_mod.getIo());
@@ -238,9 +276,19 @@ fn createUnlinkedFile(alloc: Allocator, temp_dir: []const u8, stem: []const u8) 
     return file;
 }
 
-/// Where a v2 session's capture spools while its command runs: outside the
-/// session, as the ephemeral store's spools are (D44).
-const blob_spool_dir = "/tmp";
+fn createUnlinkedFileWithFallback(
+    alloc: Allocator,
+    temp_dir: []const u8,
+    stem: []const u8,
+    allow_fallback: bool,
+) !std.Io.File {
+    return createUnlinkedFile(alloc, temp_dir, stem) catch |err| {
+        if (!allow_fallback or err != error.EphemeralReplayUnavailable or std.mem.eql(u8, std.mem.trimEnd(u8, temp_dir, "/"), "/tmp")) {
+            return err;
+        }
+        return createUnlinkedFile(alloc, "/tmp", stem);
+    };
+}
 
 fn duplicateFile(file: std.Io.File) !std.Io.File {
     if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) {
@@ -903,7 +951,7 @@ fn createSpoolWithStem(
             const handle = try fmt_rt.allocPrint(alloc, "{s}.bin", .{stem});
             errdefer alloc.free(handle);
             break :blk .{
-                .file = .{ .ephemeral = try createUnlinkedFile(alloc, blob_spool_dir, stem) },
+                .file = .{ .ephemeral = try createUnlinkedFileWithFallback(alloc, resolveSpoolTempDir(), stem, true) },
                 .handle = handle,
                 .framed_bytes = 0,
             };
@@ -949,19 +997,7 @@ pub fn isReplayHandle(handle: []const u8) bool {
         std.mem.endsWith(u8, handle, ".bin");
 }
 
-pub fn handleMatchesContentDigest(
-    handle: []const u8,
-    digest: [Sha256.digest_length]u8,
-) bool {
-    return isReplayHandle(handle) and
-        artifact_digest.handleMatchesContentDigest(
-            handle,
-            ".bin",
-            digest,
-        );
-}
-
-pub fn hasContentDigest(handle: []const u8) bool {
+fn hasContentDigest(handle: []const u8) bool {
     return artifact_digest.hasContentDigest(handle, ".bin");
 }
 
@@ -972,7 +1008,7 @@ pub const Frame = struct {
 
 /// How many times `Reader.peekRun` looked for the next run in tests, so a
 /// test can pin that a caller takes the replay in runs, not a byte at a time,
-/// without reading a clock (`RULES.md` R7.3).
+/// without reading a clock (`RULES.md` V6).
 threadlocal var test_run_peeks: usize = 0;
 
 /// Bytes of one frame, in the reader's page, until the reader moves on.
@@ -1234,6 +1270,12 @@ pub const Reader = struct {
         std.debug.assert(count <= self.byte_buffer_len - self.byte_buffer_index);
         self.byte_buffer_index += count;
     }
+
+    fn hasRemainingBytes(self: *const Reader) bool {
+        return self.byte_buffer_index < self.byte_buffer_len or
+            self.frame_remaining > 0 or
+            self.offset < self.size;
+    }
 };
 
 fn projectedOutput(
@@ -1243,7 +1285,7 @@ fn projectedOutput(
 ) ![]u8 {
     const max_encoded_bytes = std.math.mul(usize, payload.len, 12) catch
         return error.OutOfMemory;
-    var encoded = try text_utils.encodeTerminalSafe(
+    var encoded = try text_utils.encodeTerminalSafePreservingWhitespace(
         alloc,
         payload,
         max_encoded_bytes,
@@ -1267,29 +1309,37 @@ const AgentProjectionReader = struct {
         self.* = undefined;
     }
 
+    fn hasMore(self: *const AgentProjectionReader) bool {
+        return self.stream != null or self.reader.hasRemainingBytes();
+    }
+
     /// Projects logical lines while keeping memory bounded. Oversized lines
     /// stream in independent chunks without changing their content. Each step
     /// takes a run up to the line's end or its limit and leaves the rest of
     /// the run for the next line.
     fn next(self: *AgentProjectionReader, alloc: Allocator) !?[]u8 {
+        return self.nextInto(alloc, alloc);
+    }
+
+    fn nextInto(self: *AgentProjectionReader, line_alloc: Allocator, out_alloc: Allocator) !?[]u8 {
         while (true) {
             const run = (try self.reader.peekRun()) orelse {
                 if (self.stream == null) return null;
-                return try self.finishLine(alloc);
+                return try self.finishLine(out_alloc);
             };
 
             if (self.stream) |stream| {
-                if (stream != run.stream) return try self.finishLine(alloc);
+                if (stream != run.stream) return try self.finishLine(out_alloc);
             } else {
                 self.stream = run.stream;
             }
 
-            if (self.line.items.len == max_agent_line_bytes) return try self.finishChunk(alloc);
+            if (self.line.items.len == max_agent_line_bytes) return try self.finishChunk(out_alloc);
             const room = @min(run.bytes.len, max_agent_line_bytes - self.line.items.len);
             const taken = if (std.mem.findScalar(u8, run.bytes[0..room], '\n')) |newline| newline + 1 else room;
-            try self.line.appendSlice(alloc, run.bytes[0..taken]);
+            try self.line.appendSlice(line_alloc, run.bytes[0..taken]);
             self.reader.takeRun(taken);
-            if (run.bytes[taken - 1] == '\n') return try self.finishLine(alloc);
+            if (run.bytes[taken - 1] == '\n') return try self.finishLine(out_alloc);
         }
     }
 
@@ -1314,28 +1364,114 @@ const AgentProjectionReader = struct {
     }
 };
 
-pub fn readAgentPageManaged(
+fn streamOpenTag(stream: Stream) []const u8 {
+    return switch (stream) {
+        .stdout => "[stdout]\n",
+        .stderr => "[stderr]\n",
+    };
+}
+
+fn streamCloseTag(stream: Stream) []const u8 {
+    return switch (stream) {
+        .stdout => "\n[/stdout]\n",
+        .stderr => "\n[/stderr]\n",
+    };
+}
+
+fn pageWrapperBytes(handle_len: usize, start_1based: usize, end_byte: usize, total_bytes: usize) usize {
+    return page_prefix_head.len + handle_len +
+        page_prefix_start.len + tool_result_limits.decimalDigitCount(start_1based) +
+        page_prefix_end.len + tool_result_limits.decimalDigitCount(end_byte) +
+        page_prefix_total.len + tool_result_limits.decimalDigitCount(total_bytes) +
+        page_prefix_tail.len + page_footer.len;
+}
+
+/// Returns the number of trailing bytes (0..3) forming an incomplete valid-lead
+/// UTF-8 sequence so a multi-byte codepoint split across replay frame runs is
+/// buffered and encoded whole.
+fn trailingIncompleteUtf8Len(bytes: []const u8) usize {
+    if (bytes.len == 0 or bytes[bytes.len - 1] < 0x80) return 0;
+    const max_back = @min(bytes.len, 3);
+    var back: usize = 1;
+    while (back <= max_back) : (back += 1) {
+        const b = bytes[bytes.len - back];
+        if ((b & 0b1100_0000) == 0b1000_0000) continue;
+        const expected = std.unicode.utf8ByteSequenceLength(b) catch return 0;
+        return if (expected > back) back else 0;
+    }
+    return 0;
+}
+
+const PageCollector = struct {
+    requested_start: usize,
+    limit: usize,
+    projected_offset: usize = 0,
+    page_start: ?usize = null,
+    page_closed: bool = false,
+    page: std.ArrayList(u8) = .empty,
+
+    fn deinit(self: *PageCollector, alloc: Allocator) void {
+        self.page.deinit(alloc);
+        self.* = undefined;
+    }
+
+    fn push(self: *PageCollector, alloc: Allocator, chunk: []const u8) !void {
+        if (chunk.len == 0) return;
+        const chunk_end = try std.math.add(usize, self.projected_offset, chunk.len);
+        if (!self.page_closed and chunk_end > self.requested_start and self.page.items.len < self.limit) {
+            const local_start = if (self.requested_start > self.projected_offset)
+                self.requested_start - self.projected_offset
+            else
+                0;
+            const safe_start = text_utils.terminalSafeBoundary(chunk, local_start, .forward);
+            if (self.page_start == null) self.page_start = self.projected_offset + safe_start;
+            const available = chunk.len - safe_start;
+            const remaining = self.limit - self.page.items.len;
+            const raw_end = safe_start + @min(available, remaining);
+            const safe_end = text_utils.terminalSafeBoundary(chunk, raw_end, .backward);
+            if (safe_end > safe_start) {
+                try self.page.appendSlice(alloc, chunk[safe_start..safe_end]);
+            }
+            if (safe_end < raw_end or self.page.items.len == self.limit) {
+                self.page_closed = true;
+            }
+        }
+        self.projected_offset = chunk_end;
+    }
+
+    fn pushEncoded(self: *PageCollector, page_alloc: Allocator, scratch_alloc: Allocator, raw: []const u8) !void {
+        if (raw.len == 0) return;
+        const max_encoded_bytes = std.math.mul(usize, raw.len, 12) catch return error.OutOfMemory;
+        var encoded = try text_utils.encodeTerminalSafePreservingWhitespace(scratch_alloc, raw, max_encoded_bytes);
+        defer encoded.deinit(scratch_alloc);
+        try self.push(page_alloc, encoded.bytes);
+    }
+};
+
+pub fn readAgentPageManagedWithCap(
     alloc: Allocator,
     capability: *session_child_store.SessionChildCapability,
     handle: []const u8,
     start_byte: usize,
     byte_count: usize,
+    max_response_bytes: usize,
 ) ![]u8 {
     var reader = try Reader.openHandle(alloc, capability, handle);
     defer reader.deinit();
-    return readAgentPage(alloc, &reader, handle, start_byte, byte_count);
+    return readAgentPage(alloc, &reader, handle, start_byte, byte_count, max_response_bytes);
 }
 
-pub fn readAgentPageEphemeral(
+pub fn readAgentPageEphemeralWithCap(
     alloc: Allocator,
     store: *EphemeralStore,
     handle: []const u8,
     start_byte: usize,
     byte_count: usize,
+    max_response_bytes: usize,
 ) ![]u8 {
     var reader = try Reader.openEphemeralHandle(alloc, store, handle);
     defer reader.deinit();
-    return readAgentPage(alloc, &reader, handle, start_byte, byte_count);
+    return readAgentPage(alloc, &reader, handle, start_byte, byte_count, max_response_bytes);
 }
 
 fn readAgentPage(
@@ -1344,46 +1480,69 @@ fn readAgentPage(
     handle: []const u8,
     start_byte: usize,
     byte_count: usize,
+    max_response_bytes: usize,
 ) ![]u8 {
     const requested_start = if (start_byte == 0) 0 else start_byte - 1;
-    var projected_offset: usize = 0;
-    var page_start: ?usize = null;
-    var page_closed = false;
-    var page: std.ArrayList(u8) = .empty;
-    defer page.deinit(alloc);
-    var projector: AgentProjectionReader = .{ .reader = reader };
-    defer projector.deinit(alloc);
+    const response_cap = @min(max_response_bytes, tool_result_limits.default_max_tool_result_bytes);
+    const requested_count = @min(byte_count, response_cap -| pageWrapperBytes(handle.len, 1, 1, 1));
+    var collector: PageCollector = .{ .requested_start = requested_start, .limit = requested_count };
+    defer collector.deinit(alloc);
+    var chunk_arena = std.heap.ArenaAllocator.init(alloc);
+    defer chunk_arena.deinit();
+    const chunk_alloc = chunk_arena.allocator();
 
-    while (try projector.next(alloc)) |block| {
-        defer alloc.free(block);
-        const block_end = try std.math.add(usize, projected_offset, block.len);
-        if (!page_closed and block_end > requested_start and page.items.len < byte_count) {
-            const local_start = if (requested_start > projected_offset)
-                requested_start - projected_offset
-            else
-                0;
-            const safe_start = text_utils.utf8ForwardBoundary(block, local_start);
-            if (page_start == null) page_start = projected_offset + safe_start;
-            const available = block.len - safe_start;
-            const remaining = byte_count - page.items.len;
-            const raw_end = safe_start + @min(available, remaining);
-            const safe_end = text_utils.utf8BackwardBoundary(block, raw_end);
-            if (safe_end > safe_start) {
-                try page.appendSlice(alloc, block[safe_start..safe_end]);
-            }
-            if (safe_end < raw_end or page.items.len == byte_count) {
-                page_closed = true;
+    var open_stream: ?Stream = null;
+    var pending_utf8: [3]u8 = undefined;
+    var pending_len: usize = 0;
+
+    while (try reader.peekRun()) |run| {
+        defer _ = chunk_arena.reset(.retain_capacity);
+        if (open_stream) |current| {
+            if (current != run.stream) {
+                try collector.pushEncoded(alloc, chunk_alloc, pending_utf8[0..pending_len]);
+                pending_len = 0;
+                try collector.push(alloc, streamCloseTag(current));
+                open_stream = null;
             }
         }
-        projected_offset = block_end;
+        if (open_stream == null) {
+            try collector.push(alloc, streamOpenTag(run.stream));
+            open_stream = run.stream;
+        }
+
+        const data: []const u8 = if (pending_len == 0) run.bytes else blk: {
+            const combined = try chunk_alloc.alloc(u8, pending_len + run.bytes.len);
+            @memcpy(combined[0..pending_len], pending_utf8[0..pending_len]);
+            @memcpy(combined[pending_len..], run.bytes);
+            break :blk combined;
+        };
+        const tail_len = trailingIncompleteUtf8Len(data);
+        const emit_len = data.len - tail_len;
+        try collector.pushEncoded(alloc, chunk_alloc, data[0..emit_len]);
+        @memcpy(pending_utf8[0..tail_len], data[emit_len..]);
+        pending_len = tail_len;
+        reader.takeRun(run.bytes.len);
     }
 
-    const response_start = page_start orelse @min(requested_start, projected_offset);
-    const response_end = try std.math.add(usize, response_start, page.items.len);
+    if (open_stream) |current| {
+        try collector.pushEncoded(alloc, chunk_alloc, pending_utf8[0..pending_len]);
+        try collector.push(alloc, streamCloseTag(current));
+    }
+
+    const response_start = collector.page_start orelse @min(requested_start, collector.projected_offset);
+    while (collector.page.items.len > 0) {
+        const current_end = response_start + collector.page.items.len;
+        const wrapper_bytes = pageWrapperBytes(handle.len, response_start + 1, current_end, collector.projected_offset);
+        const payload_budget = response_cap -| wrapper_bytes;
+        if (collector.page.items.len <= payload_budget) break;
+        collector.page.items.len = text_utils.terminalSafeBoundary(collector.page.items, payload_budget, .backward);
+    }
+    const response_end = try std.math.add(usize, response_start, collector.page.items.len);
     return fmt_rt.allocPrint(
         alloc,
-        "<command_output handle=\"{s}\" start_byte=\"{d}\" end_byte=\"{d}\" total_bytes=\"{d}\">\n{s}</command_output>",
-        .{ handle, response_start + 1, response_end, projected_offset, page.items },
+        page_prefix_head ++ "{s}" ++ page_prefix_start ++ "{d}" ++ page_prefix_end ++ "{d}" ++
+            page_prefix_total ++ "{d}" ++ page_prefix_tail ++ "{s}" ++ page_footer,
+        .{ handle, response_start + 1, response_end, collector.projected_offset, collector.page.items },
     );
 }
 
@@ -1422,27 +1581,93 @@ fn searchAgentQuery(
     trimmed_query: []const u8,
     max_response_bytes: usize,
 ) ![]u8 {
-    var matches: std.ArrayList(u8) = .empty;
-    defer matches.deinit(alloc);
+    const max_byte_notice_bytes = 1 +
+        query_byte_notice_prefix.len + tool_result_limits.decimalDigitCount(max_response_bytes) +
+        query_byte_notice_mid.len + tool_result_limits.decimalDigitCount(max_query_matches) +
+        query_byte_notice_suffix.len;
+    const reserved_tail_bytes = @max(query_count_notice.len, max_byte_notice_bytes) + query_closing_tag.len;
+    const header_prefix_len = query_header_prefix_head.len + handle.len + query_header_prefix_tail.len;
+
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    try fmt_rt.print(&out.writer, query_header_prefix_head ++ "{s}" ++ query_header_prefix_tail, .{handle});
+    if (max_response_bytes >= header_prefix_len + 1 + reserved_tail_bytes + 2) {
+        try tool_result_limits.writeBoundedQueryJson(&out.writer, trimmed_query, max_response_bytes - header_prefix_len - 1 - reserved_tail_bytes);
+    } else {
+        try text_utils.writeJsonCompact(trimmed_query, &out.writer);
+    }
+    try out.writer.writeAll("\n");
+    const header_len = out.written().len;
+    const match_limit = max_response_bytes -| reserved_tail_bytes;
+
     var match_count: usize = 0;
+    var truncated_by_count = false;
+    var truncated_by_bytes = false;
     var projector: AgentProjectionReader = .{ .reader = reader };
     defer projector.deinit(alloc);
-
-    while (try projector.next(alloc)) |block| {
-        defer alloc.free(block);
-        if (std.mem.find(u8, block, trimmed_query) == null) continue;
-        const remaining = max_response_bytes -| matches.items.len;
-        if (remaining == 0) break;
-        const end = text_utils.utf8BackwardBoundary(block, @min(block.len, remaining));
-        if (end > 0) try matches.appendSlice(alloc, block[0..end]);
-        match_count += 1;
-        if (match_count >= 50 or matches.items.len >= max_response_bytes) break;
+    var block_arena = std.heap.ArenaAllocator.init(alloc);
+    defer block_arena.deinit();
+    const block_alloc = block_arena.allocator();
+    comptime {
+        std.debug.assert("[stdout]\n".len == "[stderr]\n".len);
+        std.debug.assert("\n[/stdout]\n".len == "\n[/stderr]\n".len);
     }
-    if (match_count == 0) try matches.appendSlice(alloc, "(no matches)\n");
-    return alloc.print(
-        "<command_output_query handle=\"{s}\">\nquery: {f}\n{s}</command_output_query>",
-        .{ handle, std.json.fmt(trimmed_query, .{}), matches.items },
-    );
+
+    while (try projector.nextInto(alloc, block_alloc)) |block| {
+        defer _ = block_arena.reset(.retain_capacity);
+        const body = block[stream_open_bytes .. block.len - stream_close_bytes];
+        const match_idx = std.mem.find(u8, body, trimmed_query) orelse continue;
+        const line_cap = tool_result_limits.default_max_query_line_bytes;
+        const remaining = match_limit -| out.written().len;
+        const min_framed = stream_open_bytes +| stream_close_bytes +| trimmed_query.len +| 2 * tool_result_limits.line_clip_ellipsis.len;
+        const body_budget = if (remaining >= min_framed)
+            @min(line_cap, remaining - stream_open_bytes - stream_close_bytes)
+        else
+            line_cap;
+        const clipped = tool_result_limits.clipLineAroundMatch(body, match_idx, trimmed_query.len, body_budget);
+        const framed: []const u8 = if (clipped.start == 0 and clipped.end == body.len and !clipped.clipped_head and !clipped.clipped_tail)
+            block
+        else
+            try std.mem.concat(block_alloc, u8, &.{
+                block[0..stream_open_bytes],
+                if (clipped.clipped_head) tool_result_limits.line_clip_ellipsis else "",
+                clipped.slice(body),
+                if (clipped.clipped_tail) tool_result_limits.line_clip_ellipsis else "",
+                block[block.len - stream_close_bytes ..],
+            });
+        const end = tool_result_limits.utf8ValidBackwardBoundary(framed, @min(framed.len, remaining));
+        if (end == 0 and framed.len > 0) {
+            truncated_by_bytes = true;
+            break;
+        }
+        try out.writer.writeAll(framed[0..end]);
+        match_count += 1;
+        if (end < framed.len or (body_budget < line_cap and body_budget < body.len)) {
+            truncated_by_bytes = true;
+            break;
+        }
+        if (out.written().len >= match_limit) {
+            truncated_by_bytes = projector.hasMore();
+            break;
+        }
+        if (match_count >= max_query_matches) {
+            truncated_by_count = projector.hasMore();
+            break;
+        }
+    }
+    if (match_count == 0 and !truncated_by_bytes) {
+        try out.writer.writeAll("(no matches)\n");
+    } else if (truncated_by_count) {
+        try out.writer.writeAll(query_count_notice);
+    } else if (truncated_by_bytes) {
+        const written_matches = out.written()[header_len..];
+        if (written_matches.len > 0 and written_matches[written_matches.len - 1] != '\n') {
+            try out.writer.writeByte('\n');
+        }
+        try fmt_rt.print(&out.writer, query_byte_notice_fmt, .{ max_response_bytes, match_count });
+    }
+    try out.writer.writeAll(query_closing_tag);
+    return try out.toOwnedSlice();
 }
 
 fn readExactInto(
@@ -1599,7 +1824,7 @@ test "a v2 session keeps a replay as one blob named by its hash, spooled or inli
         try std.testing.expectEqualStrings(expected.payload, frame.payload);
     }
     try std.testing.expect((try reader.next(alloc)) == null);
-    const page = try readAgentPageManaged(alloc, &capability, replay.handle, 1, 4096);
+    const page = try readAgentPageManagedWithCap(alloc, &capability, replay.handle, 1, 4096, tool_result_limits.default_max_tool_result_bytes);
     defer alloc.free(page);
     try std.testing.expect(std.mem.find(u8, page, "long enough") != null);
     // Undoing a publication keeps the blob, which the session owns.
@@ -1745,12 +1970,13 @@ test "ephemeral command replay unlinks backing before publication and remains re
         frame.payload,
     );
 
-    const page = try readAgentPageEphemeral(
+    const page = try readAgentPageEphemeralWithCap(
         alloc,
         &store,
         descriptor.handle,
         1,
         4096,
+        tool_result_limits.default_max_tool_result_bytes,
     );
     defer alloc.free(page);
     try std.testing.expect(std.mem.find(u8, page, "TOKEN=private-value") != null);
@@ -1777,12 +2003,13 @@ test "agent command replay preserves secrets split across callback frames" {
         return error.TestExpectedReplay;
     defer capture.releaseRetained(arena);
 
-    const page = try readAgentPageEphemeral(
+    const page = try readAgentPageEphemeralWithCap(
         alloc,
         &store,
         descriptor.handle,
         1,
         4096,
+        tool_result_limits.default_max_tool_result_bytes,
     );
     defer alloc.free(page);
     try std.testing.expect(std.mem.find(u8, page, "TOKEN=private-value") != null);
@@ -1817,12 +2044,13 @@ test "agent command replay pages stay contiguous across utf8 boundaries" {
         return error.TestExpectedReplay;
     defer capture.releaseRetained(arena);
 
-    const first = try readAgentPageEphemeral(
+    const first = try readAgentPageEphemeralWithCap(
         alloc,
         &store,
         descriptor.handle,
         1,
         12,
+        tool_result_limits.default_max_tool_result_bytes,
     );
     defer alloc.free(first);
     try std.testing.expect(std.mem.find(u8, first, "start_byte=\"1\"") != null);
@@ -1839,12 +2067,13 @@ test "agent command replay pages stay contiguous across utf8 boundaries" {
     try std.testing.expect(std.mem.find(u8, first_body, "ab") != null);
     try std.testing.expect(std.mem.find(u8, first_body, "cd") == null);
 
-    const second = try readAgentPageEphemeral(
+    const second = try readAgentPageEphemeralWithCap(
         alloc,
         &store,
         descriptor.handle,
         12,
         4096,
+        tool_result_limits.default_max_tool_result_bytes,
     );
     defer alloc.free(second);
     try std.testing.expect(std.mem.find(u8, second, "start_byte=\"12\"") != null);
@@ -1875,12 +2104,13 @@ test "agent command replay keeps split utf8 valid and streams oversized secret-b
         return error.TestExpectedReplay;
     defer capture.releaseRetained(arena);
 
-    const page = try readAgentPageEphemeral(
+    const page = try readAgentPageEphemeralWithCap(
         alloc,
         &store,
         descriptor.handle,
         1,
         4096,
+        tool_result_limits.default_max_tool_result_bytes,
     );
     defer alloc.free(page);
     try std.testing.expect(std.unicode.utf8ValidateSlice(page));
@@ -2234,12 +2464,13 @@ test "saved command replay pages and searches beyond eight mebibytes with bounde
         return error.TestExpectedReplay;
     defer capture.releaseRetained(arena);
 
-    const page = try readAgentPageManaged(
+    const page = try readAgentPageManagedWithCap(
         alloc,
         &capability,
         descriptor.handle,
         4 * 1024 * 1024,
         4096,
+        tool_result_limits.default_max_tool_result_bytes,
     );
     defer alloc.free(page);
     try std.testing.expect(page.len < 5000);
@@ -2530,4 +2761,900 @@ test "command replay cleanup removes tentative and retained spools exactly once"
     var discarded = try capability.iterate(alloc, .command_artifacts);
     defer discarded.deinit();
     try std.testing.expectEqual(@as(usize, 0), discarded.names.len);
+}
+
+test "agent command replay query discloses match-count and byte-limit caps" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // (1) Exactly 50 matching lines: no truncation notice.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..51) |i| try fmt_rt.print(&buf.writer, "hit-{d}\n", .{i});
+        try capture.appendAcceptedRequired(arena, .stdout, buf.written());
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "hit-", 64 * 1024);
+        defer alloc.free(query);
+        try std.testing.expect(std.mem.find(u8, query, "hit-1") != null);
+        try std.testing.expect(std.mem.find(u8, query, "hit-50") != null);
+        try std.testing.expect(std.mem.find(u8, query, "stopped at") == null);
+    }
+
+    // (2) 51 matching lines: 50 emitted plus explicit match-count notice.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..52) |i| try fmt_rt.print(&buf.writer, "hit-{d}\n", .{i});
+        try capture.appendAcceptedRequired(arena, .stdout, buf.written());
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "hit-", 64 * 1024);
+        defer alloc.free(query);
+        try std.testing.expect(std.mem.find(u8, query, "hit-50") != null);
+        try std.testing.expect(std.mem.find(u8, query, "hit-51") == null);
+        try std.testing.expect(query.len <= 64 * 1024);
+        try std.testing.expect(std.mem.find(u8, query, "stopped at 50 matches; more matches may be omitted") != null);
+        try std.testing.expect(std.mem.find(u8, query, "\xe2\x80\x94") == null);
+    }
+
+    // (3) 10 matching lines exceeding max_response_bytes: explicit byte-limit notice.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        const pad = text_utils.repeat("x", 100);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..11) |i| try fmt_rt.print(&buf.writer, "wide-{d}-{s}\n", .{ i, pad });
+        try capture.appendAcceptedRequired(arena, .stdout, buf.written());
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "wide-", 256);
+        defer alloc.free(query);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(query));
+        try std.testing.expect(query.len <= 256);
+        try std.testing.expect(std.mem.find(u8, query, "wide-1-") != null);
+        try std.testing.expect(std.mem.find(u8, query, "stopped at 256-byte limit after ") != null);
+        try std.testing.expect(std.mem.find(u8, query, "(no matches)") == null);
+        try std.testing.expect(std.mem.find(u8, query, "\xe2\x80\x94") == null);
+        try std.testing.expect(std.mem.endsWith(u8, query, "</command_output_query>"));
+    }
+
+    // (4) max_response_bytes = 0 with a match: byte-limit notice, never "(no matches)".
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        try capture.appendAcceptedRequired(arena, .stdout, "present-needle\n");
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "present-needle", 0);
+        defer alloc.free(query);
+        try std.testing.expect(std.mem.find(u8, query, "(no matches)") == null);
+        try std.testing.expect(std.mem.find(u8, query, "stopped at 0-byte limit after 0 matches; more output omitted") != null);
+        try std.testing.expect(std.mem.find(u8, query, "\n\n... (stopped at") == null);
+        try std.testing.expect(std.mem.find(u8, query, "\xe2\x80\x94") == null);
+
+        const miss = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "absent-needle", 0);
+        defer alloc.free(miss);
+        try std.testing.expect(std.mem.find(u8, miss, "(no matches)") != null);
+        try std.testing.expect(std.mem.find(u8, miss, "stopped at") == null);
+    }
+}
+
+test "agent command replay query bounds total bytes, tail scan, arena scratch, and notice newlines" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // (1) 64 KiB byte-capped response across 40 ~1.8 KiB matching lines fits <= 65536 bytes,
+    // has no em dash or stray blank line, and passes prepareModelOutputWithTruncation without clipping.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        const pad = text_utils.repeat("x", 1800);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..41) |i| try fmt_rt.print(&buf.writer, "wide-{d}-{s}\n", .{ i, pad });
+        try capture.appendAcceptedRequired(arena, .stdout, buf.written());
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const cap: usize = 64 * 1024;
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "wide-", cap);
+        defer alloc.free(query);
+        try std.testing.expect(query.len <= cap);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(query));
+        try std.testing.expect(std.mem.find(u8, query, "\n... (stopped at 65536-byte limit after ") != null);
+        try std.testing.expect(std.mem.find(u8, query, "\n\n... (stopped at") == null);
+        try std.testing.expect(std.mem.find(u8, query, "\xe2\x80\x94") == null);
+        try std.testing.expect(std.mem.endsWith(u8, query, "</command_output_query>"));
+
+        const prepared = try tool_result_limits.prepareModelOutputWithTruncation(
+            alloc,
+            "read_tool_result",
+            query,
+            cap,
+        );
+        defer alloc.free(prepared.model_output);
+        try std.testing.expect(!prepared.truncated);
+        try std.testing.expect(std.mem.find(u8, prepared.model_output, "... (stopped at 65536-byte limit") != null);
+        try std.testing.expect(std.mem.endsWith(u8, prepared.model_output, "</command_output_query>"));
+    }
+
+    // (2) Tiny max_response_bytes smaller than header+notice+closing tag never underflows
+    // and emits no stray blank line before the notice.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        try capture.appendAcceptedRequired(arena, .stdout, "present-needle\n");
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        for ([_]usize{ 0, 100, 180 }) |tiny_cap| {
+            const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "present-needle", tiny_cap);
+            defer alloc.free(query);
+            try std.testing.expect(std.mem.find(u8, query, "(no matches)") == null);
+            try std.testing.expect(std.mem.find(u8, query, "query: \"present-needle\"\n... (stopped at ") != null);
+            try std.testing.expect(std.mem.find(u8, query, "\n\n... (stopped at") == null);
+            try std.testing.expect(std.mem.find(u8, query, "\xe2\x80\x94") == null);
+            try std.testing.expect(std.mem.endsWith(u8, query, "</command_output_query>"));
+        }
+    }
+
+    // (3) 50 matches followed by a large non-matching tail stops immediately without
+    // scanning the tail and reports "more matches may be omitted".
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        defer buf.deinit();
+        for (1..51) |i| try fmt_rt.print(&buf.writer, "hit-{d}\n", .{i});
+        try capture.appendAcceptedRequired(arena, .stdout, buf.written());
+        const noise = text_utils.repeat("nonmatching-tail-line-0123456789\n", 256);
+        for (0..128) |_| try capture.appendAcceptedRequired(arena, .stdout, noise);
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const before = test_run_peeks;
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "hit-", 64 * 1024);
+        defer alloc.free(query);
+        const peeks = test_run_peeks - before;
+        try std.testing.expect(peeks <= 60);
+        try std.testing.expect(std.mem.find(u8, query, "hit-50") != null);
+        try std.testing.expect(std.mem.find(u8, query, "stopped at 50 matches; more matches may be omitted - narrow query or use start_byte/byte_count)") != null);
+        try std.testing.expect(std.mem.find(u8, query, "\xe2\x80\x94") == null);
+        try std.testing.expect(std.mem.endsWith(u8, query, "</command_output_query>"));
+    }
+
+    // (4) Exact byte-cap match ending in '\n' stops before scanning a large tail
+    // and emits no stray blank line before the byte-limit notice.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        const line = "exact-hit-" ++ text_utils.repeat("a", 500) ++ "\n";
+        try capture.appendAcceptedRequired(arena, .stdout, line);
+        const noise = text_utils.repeat("nonmatching-tail-line-0123456789\n", 256);
+        for (0..128) |_| try capture.appendAcceptedRequired(arena, .stdout, noise);
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        const header_len = "<command_output_query handle=\"\">\nquery: \"exact-hit-\"\n".len + descriptor.handle.len;
+        const expected_block = try projectedOutput(alloc, .stdout, line);
+        defer alloc.free(expected_block);
+        const block_len = expected_block.len;
+        const reserved_tail = "\n... (stopped at 999-byte limit after 50 matches; more output omitted - narrow query or use start_byte/byte_count)\n</command_output_query>".len;
+        const exact_cap = header_len + block_len + reserved_tail;
+        try std.testing.expect(exact_cap >= 100 and exact_cap < 1000);
+
+        const before = test_run_peeks;
+        const query = try searchAgentQueryEphemeral(alloc, &store, descriptor.handle, "exact-hit-", exact_cap);
+        defer alloc.free(query);
+        const peeks = test_run_peeks - before;
+        try std.testing.expect(peeks <= 10);
+        try std.testing.expect(query.len <= exact_cap);
+        try std.testing.expect(std.mem.find(u8, query, "[/stdout]\n... (stopped at ") != null);
+        try std.testing.expect(std.mem.find(u8, query, "\n\n... (stopped at") == null);
+        try std.testing.expect(std.mem.endsWith(u8, query, "</command_output_query>"));
+
+        const eof_capture = try Capture.createEphemeral(arena, 0, &store);
+        try eof_capture.appendAcceptedRequired(arena, .stdout, line);
+        const eof_desc = (try eof_capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer eof_capture.releaseRetained(arena);
+        const eof_query = try searchAgentQueryEphemeral(alloc, &store, eof_desc.handle, "exact-hit-", exact_cap);
+        defer alloc.free(eof_query);
+        try std.testing.expect(eof_query.len <= exact_cap);
+        try std.testing.expect(std.mem.find(u8, eof_query, "stopped at") == null);
+    }
+
+    // (5) Parent arena allocator does not retain per-block scratch across many
+    // non-matching lines that require terminal-safe encoding.
+    {
+        const capture = try Capture.createEphemeral(arena, 0, &store);
+        const ansi_line = "\x1b[31m" ++ text_utils.repeat("z", 16 * 1024) ++ "\n";
+        for (0..200) |_| try capture.appendAcceptedRequired(arena, .stdout, ansi_line);
+        try capture.appendAcceptedRequired(arena, .stdout, "late-needle\n");
+        const descriptor = (try capture.retainRequired(arena)) orelse
+            return error.TestExpectedReplay;
+        defer capture.releaseRetained(arena);
+
+        var parent_arena = std.heap.ArenaAllocator.init(alloc);
+        defer parent_arena.deinit();
+        const query = try searchAgentQueryEphemeral(
+            parent_arena.allocator(),
+            &store,
+            descriptor.handle,
+            "late-needle",
+            64 * 1024,
+        );
+        try std.testing.expect(std.mem.find(u8, query, "late-needle") != null);
+        try std.testing.expect(parent_arena.queryCapacity() < 1024 * 1024);
+    }
+}
+
+test "ephemeral replay sync is a no-op" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    // An invalid descriptor would fail fsync if `.ephemeral` still called it.
+    var file: ReplayFile = .{ .ephemeral = .{ .handle = -1, .flags = .{ .nonblocking = false } } };
+    try file.sync();
+}
+
+test "ephemeral replay spool resolves absolute TMPDIR and falls back to /tmp only when allowed" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return;
+    const alloc = std.testing.allocator;
+    const previous_env = io_mod.environMap();
+    defer if (previous_env) |prev| io_mod.setEnvironMap(prev) else io_mod.resetEnvironForTest();
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    try std.testing.expectEqualStrings("/tmp", resolveSpoolTempDir());
+
+    try env.put("TMPDIR", "");
+    try std.testing.expectEqualStrings("/tmp", resolveSpoolTempDir());
+
+    try env.put("TMPDIR", "relative-tmp");
+    try std.testing.expectEqualStrings("/tmp", resolveSpoolTempDir());
+
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const abs_tmp = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(abs_tmp);
+    try env.put("TMPDIR", abs_tmp);
+    try std.testing.expectEqualStrings(abs_tmp, resolveSpoolTempDir());
+
+    var configured = EphemeralStore.init(alloc);
+    defer configured.deinit();
+    try std.testing.expect(configured.temp_dir == null);
+    try std.testing.expect(configured.fallback_to_tmp);
+
+    // Pre-creating the target temp name proves `TMPDIR` itself is resolved at runtime.
+    const stem = "fx-replay-tmpdir-probe";
+    try tmp.dir.writeFile(io_mod.getIo(), .{ .sub_path = "." ++ stem ++ ".tmp", .data = "" });
+    try std.testing.expectError(
+        error.ReplayNameCollision,
+        createSpoolWithStem(alloc, .{ .ephemeral = &configured }, stem),
+    );
+
+    const missing_dir = try std.Io.Dir.path.join(alloc, &.{ abs_tmp, "missing-spool-dir" });
+    defer alloc.free(missing_dir);
+    try env.put("TMPDIR", missing_dir);
+
+    var fallback_store = EphemeralStore.init(alloc);
+    defer fallback_store.deinit();
+    const fallback_stem = try randomReplayStem(alloc);
+    defer alloc.free(fallback_stem);
+    var spool = try createSpoolWithStem(alloc, .{ .ephemeral = &fallback_store }, fallback_stem);
+    defer {
+        spool.file.deinit();
+        alloc.free(spool.handle);
+    }
+
+    var strict_store = EphemeralStore.initForTesting(alloc, missing_dir);
+    defer strict_store.deinit();
+    try std.testing.expect(!strict_store.fallback_to_tmp);
+    try std.testing.expectError(
+        error.EphemeralReplayUnavailable,
+        createSpoolWithStem(alloc, .{ .ephemeral = &strict_store }, "fx-replay-strict-fail"),
+    );
+}
+
+test "w11 command_replay page clamps wrapper, coalesces same stream, and separates stderr" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // (1) Coalescing adjacent stdout chunks/lines while keeping stderr separate.
+    const mix = try Capture.createEphemeral(arena, 0, &store);
+    try mix.appendAcceptedRequired(arena, .stdout, "line1\n");
+    try mix.appendAcceptedRequired(arena, .stdout, "line2\nline3\n");
+    try mix.appendAcceptedRequired(arena, .stderr, "err1\nerr2\n");
+    try mix.appendAcceptedRequired(arena, .stdout, "line4\n");
+    const mix_desc = (try mix.retainRequired(arena)) orelse return error.TestExpectedReplay;
+    defer mix.releaseRetained(arena);
+
+    const mix_page = try readAgentPageEphemeralWithCap(alloc, &store, mix_desc.handle, 1, 4096, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(mix_page);
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mix_page, "[stdout]"));
+    try std.testing.expectEqual(@as(usize, 2), std.mem.count(u8, mix_page, "[/stdout]"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, mix_page, "[stderr]"));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, mix_page, "[/stderr]"));
+    try std.testing.expect(std.mem.find(u8, mix_page, "[stdout]\nline1\nline2\nline3\n\n[/stdout]\n") != null);
+    try std.testing.expect(std.mem.find(u8, mix_page, "[stderr]\nerr1\nerr2\n\n[/stderr]\n") != null);
+
+    // (2) Wrapper-aware clamp at 64 KiB + huge query echo bound.
+    const big = try Capture.createEphemeral(arena, 0, &store);
+    const body = try arena.alloc(u8, tool_result_limits.default_max_tool_result_bytes + 4096);
+    @memset(body, 'b');
+    try big.appendAcceptedRequired(arena, .stdout, body);
+    const big_desc = (try big.retainRequired(arena)) orelse return error.TestExpectedReplay;
+    defer big.releaseRetained(arena);
+
+    const big_page = try readAgentPageEphemeralWithCap(alloc, &store, big_desc.handle, 1, tool_result_limits.default_max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(big_page);
+    try std.testing.expect(big_page.len <= tool_result_limits.default_max_tool_result_bytes);
+    try std.testing.expect(big_page.len > tool_result_limits.default_max_tool_result_bytes - 512);
+    try std.testing.expect(std.mem.endsWith(u8, big_page, "</command_output>"));
+
+    const huge_query = try arena.alloc(u8, tool_result_limits.default_max_tool_result_bytes);
+    @memset(huge_query, 'b');
+    const huge_out = try searchAgentQueryEphemeral(alloc, &store, big_desc.handle, huge_query, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(huge_out);
+    try std.testing.expect(huge_out.len <= tool_result_limits.default_max_tool_result_bytes);
+    try std.testing.expect(std.mem.endsWith(u8, huge_out, "</command_output_query>"));
+}
+
+test "w11 command_replay query caps single long line around match" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const needle = "REPLAY_DEEP_NEEDLE";
+    const line = text_utils.repeat("p", 30_000) ++ needle ++ text_utils.repeat("q", 30_000) ++ "\n";
+    const capture = try Capture.createEphemeral(arena, 0, &store);
+    try capture.appendAcceptedRequired(arena, .stdout, line);
+    const desc = (try capture.retainRequired(arena)) orelse return error.TestExpectedReplay;
+    defer capture.releaseRetained(arena);
+
+    const queried = try searchAgentQueryEphemeral(alloc, &store, desc.handle, needle, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(queried);
+    try std.testing.expect(std.unicode.utf8ValidateSlice(queried));
+    try std.testing.expect(queried.len <= 2500);
+    try std.testing.expect(std.mem.find(u8, queried, "[stdout]\n...") != null);
+    try std.testing.expect(std.mem.find(u8, queried, "...\n[/stdout]\n") != null);
+    try std.testing.expect(std.mem.find(u8, queried, text_utils.repeat("p", 100) ++ needle ++ text_utils.repeat("q", 100)) != null);
+    try std.testing.expect(std.mem.find(u8, queried, "stopped at") == null);
+}
+
+const ParsedReplayPageForTest = struct {
+    start_byte: usize,
+    end_byte: usize,
+    total_bytes: usize,
+    body: []const u8,
+};
+
+fn parseReplayPageForTest(page: []const u8) !ParsedReplayPageForTest {
+    const start_tag = " start_byte=\"";
+    const end_tag = "\" end_byte=\"";
+    const total_tag = "\" total_bytes=\"";
+    const header_end_tag = "\">\n";
+    const s_pos = (std.mem.find(u8, page, start_tag) orelse return error.TestExpectedReplay) + start_tag.len;
+    const e_tag_pos = std.mem.findPos(u8, page, s_pos, end_tag) orelse return error.TestExpectedReplay;
+    const e_pos = e_tag_pos + end_tag.len;
+    const t_tag_pos = std.mem.findPos(u8, page, e_pos, total_tag) orelse return error.TestExpectedReplay;
+    const t_pos = t_tag_pos + total_tag.len;
+    const h_end = std.mem.findPos(u8, page, t_pos, header_end_tag) orelse return error.TestExpectedReplay;
+    const body_start = h_end + header_end_tag.len;
+    if (!std.mem.endsWith(u8, page, page_footer)) return error.TestExpectedReplay;
+    return .{
+        .start_byte = try std.fmt.parseInt(usize, page[s_pos..e_tag_pos], 10),
+        .end_byte = try std.fmt.parseInt(usize, page[e_pos..t_tag_pos], 10),
+        .total_bytes = try std.fmt.parseInt(usize, page[t_pos..h_end], 10),
+        .body = page[body_start .. page.len - page_footer.len],
+    };
+}
+
+const EscapeSpanForTest = struct { start: usize, end: usize };
+
+fn expectTerminalSafePreservingWhitespaceForTest(alloc: Allocator, text: []const u8) !void {
+    try std.testing.expect(std.unicode.utf8ValidateSlice(text));
+    for (text) |b| {
+        if (b == '\n' or b == '\r' or b == '\t') continue;
+        try std.testing.expect(b >= 0x20 and b != 0x7f);
+    }
+    const max_len = std.math.mul(usize, text.len, 12) catch return error.OutOfMemory;
+    var reencoded = try text_utils.encodeTerminalSafePreservingWhitespace(alloc, text, max_len);
+    defer reencoded.deinit(alloc);
+    try std.testing.expect(!reencoded.truncated);
+    try std.testing.expectEqualStrings(text, reencoded.bytes);
+}
+
+fn expectOutsideEscapeSpansForTest(spans: []const EscapeSpanForTest, pos: usize) !void {
+    for (spans) |span| {
+        try std.testing.expect(!(span.start < pos and pos < span.end));
+    }
+}
+
+fn appendOracleEncodedForTest(
+    alloc: Allocator,
+    scratch: Allocator,
+    raw: []const u8,
+    projected: *std.ArrayList(u8),
+    spans: *std.ArrayList(EscapeSpanForTest),
+) !void {
+    var i: usize = 0;
+    while (i < raw.len) {
+        const b = raw[i];
+        if (b == '\n' or b == '\r' or b == '\t') {
+            try projected.append(alloc, b);
+            i += 1;
+            continue;
+        }
+        if (b < 0x80) {
+            var enc = try text_utils.encodeTerminalSafePreservingWhitespace(scratch, raw[i .. i + 1], 12);
+            defer enc.deinit(scratch);
+            const start = projected.items.len;
+            try projected.appendSlice(alloc, enc.bytes);
+            if (enc.bytes.len > 1) try spans.append(alloc, .{ .start = start, .end = projected.items.len });
+            i += 1;
+            continue;
+        }
+        const seq_len = std.unicode.utf8ByteSequenceLength(b) catch 1;
+        const valid_seq = i + seq_len <= raw.len and std.unicode.utf8ValidateSlice(raw[i .. i + seq_len]);
+        const step: usize = if (valid_seq) seq_len else 1;
+        var enc = try text_utils.encodeTerminalSafePreservingWhitespace(scratch, raw[i .. i + step], 12);
+        defer enc.deinit(scratch);
+        const start = projected.items.len;
+        try projected.appendSlice(alloc, enc.bytes);
+        if (!std.mem.eql(u8, enc.bytes, raw[i .. i + step])) {
+            try spans.append(alloc, .{ .start = start, .end = projected.items.len });
+        }
+        i += step;
+    }
+}
+
+test "command replay whitespace: preserves CR LF TAB, escapes controls, and snaps page cuts outside escapes" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const raw = "a\nb\rc\td\x00\x07\x1b[31m\x7f\xc2\x9b\u{202e}\u{e0041}\xff\u{2603}\u{1f600}\n";
+    const expected_body = "a\nb\rc\td\\x00\\x07\\x1b[31m\\x7f\\u{009b}\\u{202e}\\u{e0041}\\xff\u{2603}\u{1f600}\n";
+    const expected_full = "[stdout]\n" ++ expected_body ++ "\n[/stdout]\n";
+
+    const capture = try Capture.createEphemeral(arena, 0, &store);
+    try capture.appendAcceptedRequired(arena, .stdout, raw);
+    const desc = (try capture.retainRequired(arena)) orelse return error.TestExpectedReplay;
+    defer capture.releaseRetained(arena);
+
+    const full_page = try readAgentPageEphemeralWithCap(alloc, &store, desc.handle, 1, 4096, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(full_page);
+    const full = try parseReplayPageForTest(full_page);
+    try std.testing.expectEqualStrings(expected_full, full.body);
+    try std.testing.expect(std.mem.find(u8, full_page, "\\x0a") == null);
+    try std.testing.expect(std.mem.find(u8, full_page, "\\x09") == null);
+    try std.testing.expect(std.mem.find(u8, full_page, "\\x0d") == null);
+
+    const queried = try searchAgentQueryEphemeral(alloc, &store, desc.handle, "[31m", 4096);
+    defer alloc.free(queried);
+    try std.testing.expect(std.mem.find(
+        u8,
+        queried,
+        "[stdout]\nb\rc\td\\x00\\x07\\x1b[31m\\x7f\\u{009b}\\u{202e}\\u{e0041}\\xff\u{2603}\u{1f600}\n\n[/stdout]\n",
+    ) != null);
+    try std.testing.expect(std.mem.find(u8, queried, "\\x0a") == null);
+    try std.testing.expect(std.mem.find(u8, queried, "\\x09") == null);
+    try std.testing.expect(std.mem.find(u8, queried, "\\x0d") == null);
+
+    for ([_][]const u8{ "\\x1b", "\\u{202e}", "\\u{e0041}" }) |needle| {
+        const pos = std.mem.find(u8, expected_full, needle) orelse return error.TestExpectedReplay;
+        for (1..needle.len) |offset| {
+            const start_mid = try readAgentPageEphemeralWithCap(alloc, &store, desc.handle, pos + offset + 1, 128, tool_result_limits.default_max_tool_result_bytes);
+            defer alloc.free(start_mid);
+            const parsed_start = try parseReplayPageForTest(start_mid);
+            try std.testing.expectEqual(pos + needle.len + 1, parsed_start.start_byte);
+            try std.testing.expectEqualStrings(expected_full[pos + needle.len ..], parsed_start.body);
+
+            const end_mid = try readAgentPageEphemeralWithCap(alloc, &store, desc.handle, 1, pos + offset, tool_result_limits.default_max_tool_result_bytes);
+            defer alloc.free(end_mid);
+            const parsed_end = try parseReplayPageForTest(end_mid);
+            try std.testing.expectEqual(@as(usize, 1), parsed_end.start_byte);
+            try std.testing.expectEqual(pos, parsed_end.end_byte);
+            try std.testing.expectEqualStrings(expected_full[0..pos], parsed_end.body);
+
+            const tiny = try readAgentPageEphemeralWithCap(alloc, &store, desc.handle, pos + 1, offset, tool_result_limits.default_max_tool_result_bytes);
+            defer alloc.free(tiny);
+            const parsed_tiny = try parseReplayPageForTest(tiny);
+            try std.testing.expectEqual(pos + 1, parsed_tiny.start_byte);
+            try std.testing.expectEqual(pos, parsed_tiny.end_byte);
+            try std.testing.expectEqual(@as(usize, 0), parsed_tiny.body.len);
+        }
+    }
+
+    // Exercise the wrapper-budget clamp loop in readAgentPage with 4-digit start/end/total
+    // offsets so PageCollector collects the entire escape and the post-loop clamp cuts inside it.
+    const cap_raw = text_utils.repeat("p", 1100) ++ "\x1b" ++ text_utils.repeat("q", 20) ++ "\u{202e}" ++ text_utils.repeat("r", 200);
+    const cap_expected = "[stdout]\n" ++ text_utils.repeat("p", 1100) ++ "\\x1b" ++ text_utils.repeat("q", 20) ++ "\\u{202e}" ++ text_utils.repeat("r", 200) ++ "\n[/stdout]\n";
+    const cap_capture = try Capture.createEphemeral(arena, 0, &store);
+    try cap_capture.appendAcceptedRequired(arena, .stdout, cap_raw);
+    const cap_desc = (try cap_capture.retainRequired(arena)) orelse return error.TestExpectedReplay;
+    defer cap_capture.releaseRetained(arena);
+
+    const req_start_0: usize = 1000;
+    const req_start_1: usize = req_start_0 + 1;
+    for ([_][]const u8{ "\\x1b", "\\u{202e}" }) |needle| {
+        const esc_pos = std.mem.find(u8, cap_expected, needle) orelse return error.TestExpectedReplay;
+        const esc_rel = esc_pos - req_start_0;
+        for (1..needle.len) |offset| {
+            const target_len = esc_rel + offset;
+            const exact_wrapper = pageWrapperBytes(cap_desc.handle.len, req_start_1, req_start_0 + target_len, cap_expected.len);
+            const max_bytes = exact_wrapper + target_len;
+            const loose_budget = max_bytes - pageWrapperBytes(cap_desc.handle.len, 1, 1, 1);
+            try std.testing.expect(loose_budget >= esc_rel + needle.len);
+
+            const clamped = try readAgentPageEphemeralWithCap(alloc, &store, cap_desc.handle, req_start_1, 4096, max_bytes);
+            defer alloc.free(clamped);
+            try std.testing.expect(clamped.len <= max_bytes);
+            const parsed = try parseReplayPageForTest(clamped);
+            try std.testing.expectEqual(req_start_1, parsed.start_byte);
+            try std.testing.expectEqual(esc_pos, parsed.end_byte);
+            try std.testing.expectEqualStrings(cap_expected[req_start_0..esc_pos], parsed.body);
+        }
+    }
+}
+
+test "command replay whitespace: reads raw FXRPLY01 file contiguously and clamps stale offsets" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io_mod.getIo(), "session", std.Io.File.Permissions.fromMode(0o700));
+    var session_dir = try tmp.dir.openDir(io_mod.getIo(), "session", .{
+        .iterate = true,
+        .follow_symlinks = false,
+    });
+    defer session_dir.close(io_mod.getIo());
+    const display_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "session");
+    defer alloc.free(display_path);
+    var capability = try session_child_store.SessionChildCapability.initForTesting(
+        alloc,
+        session_dir,
+        display_path,
+        .writable,
+        .{},
+    );
+    defer capability.deinit();
+
+    const out_payload = "row1\n\tcol2\r\n\x1b[32mok\x1b[0m\u{202e}\u{2603}\n";
+    const err_payload = "err\t\x07line\n";
+    var raw_file: std.ArrayList(u8) = .empty;
+    defer raw_file.deinit(alloc);
+    try raw_file.appendSlice(alloc, replay_magic);
+    for ([_]struct { stream: u8, data: []const u8 }{
+        .{ .stream = 0, .data = out_payload },
+        .{ .stream = 1, .data = err_payload },
+    }) |frame| {
+        try raw_file.append(alloc, frame.stream);
+        var len_buf: [8]u8 = undefined;
+        std.mem.writeInt(u64, &len_buf, frame.data.len, .little);
+        try raw_file.appendSlice(alloc, &len_buf);
+        try raw_file.appendSlice(alloc, frame.data);
+    }
+
+    var digest: [Sha256.digest_length]u8 = undefined;
+    Sha256.hash(raw_file.items, &digest, .{});
+    const hex = std.fmt.bytesToHex(digest, .lower);
+    const handle = try fmt_rt.allocPrint(alloc, "fx-command-replay-0-{s}.bin", .{hex});
+    defer alloc.free(handle);
+
+    var file = try capability.createExclusiveFile(alloc, .command_artifacts, handle);
+    defer file.deinit();
+    try file.writeAll(raw_file.items);
+    try file.sync();
+
+    const expected = "[stdout]\nrow1\n\tcol2\r\n\\x1b[32mok\\x1b[0m\\u{202e}\u{2603}\n\n[/stdout]\n[stderr]\nerr\t\\x07line\n\n[/stderr]\n";
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(alloc);
+    var cursor: usize = 1;
+    var steps: usize = 0;
+    while (cursor <= expected.len) : (steps += 1) {
+        try std.testing.expect(steps < 64);
+        const page = try readAgentPageManagedWithCap(alloc, &capability, handle, cursor, 13, tool_result_limits.default_max_tool_result_bytes);
+        defer alloc.free(page);
+        const parsed = try parseReplayPageForTest(page);
+        try std.testing.expectEqual(expected.len, parsed.total_bytes);
+        try std.testing.expectEqual(cursor, parsed.start_byte);
+        try std.testing.expect(parsed.end_byte >= cursor);
+        try joined.appendSlice(alloc, parsed.body);
+        cursor = parsed.end_byte + 1;
+    }
+    try std.testing.expectEqualStrings(expected, joined.items);
+
+    const bidi_pos = std.mem.find(u8, expected, "\\u{202e}") orelse return error.TestExpectedReplay;
+    const mid = try readAgentPageManagedWithCap(alloc, &capability, handle, bidi_pos + 4, 128, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(mid);
+    const parsed_mid = try parseReplayPageForTest(mid);
+    try std.testing.expectEqual(bidi_pos + 9, parsed_mid.start_byte);
+    try std.testing.expectEqualStrings(expected[bidi_pos + 8 ..], parsed_mid.body);
+
+    const stale = try readAgentPageManagedWithCap(alloc, &capability, handle, expected.len + 50, 64, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(stale);
+    const parsed_stale = try parseReplayPageForTest(stale);
+    try std.testing.expectEqual(expected.len + 1, parsed_stale.start_byte);
+    try std.testing.expectEqual(expected.len, parsed_stale.end_byte);
+    try std.testing.expectEqual(@as(usize, 0), parsed_stale.body.len);
+}
+
+test "command replay whitespace: fixed-seed fuzz paging keeps UTF-8, terminal safety, contiguity, and escape boundaries" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x4c29a7d3);
+    const rng = prng.random();
+    const pool = [_][]const u8{
+        "a",         "b",         "0",        "[",        "]",
+        "x",         "u",         "{",        "}",        "\\",
+        "\n",        "\r",        "\t",       "\x00",     "\x01",
+        "\x07",      "\x08",      "\x0b",     "\x0c",     "\x1b",
+        "\x1f",      "\x7f",      "\xc2\x80", "\xc2\x9b", "\xc2\x9d",
+        "\u{061c}",  "\u{200b}",  "\u{202e}", "\u{2066}", "\u{feff}",
+        "\u{e0041}", "\u{e0100}", "\u{00e9}", "\u{2603}", "\u{1f600}",
+        "\x80",      "\xc3",      "\xe2\x98", "\xf0\x9f", "\xfe",
+        "\xff",
+    };
+
+    var scratch_arena = std.heap.ArenaAllocator.init(alloc);
+    defer scratch_arena.deinit();
+
+    // (1) Fast in-memory PageCollector sweeps across randomized payloads and frame splits.
+    var raw_buf: std.ArrayList(u8) = .empty;
+    defer raw_buf.deinit(alloc);
+    var projected: std.ArrayList(u8) = .empty;
+    defer projected.deinit(alloc);
+    var spans: std.ArrayList(EscapeSpanForTest) = .empty;
+    defer spans.deinit(alloc);
+    var joined: std.ArrayList(u8) = .empty;
+    defer joined.deinit(alloc);
+    var splits: [8]usize = undefined;
+
+    for (0..400) |_| {
+        _ = scratch_arena.reset(.retain_capacity);
+        const scratch = scratch_arena.allocator();
+        raw_buf.clearRetainingCapacity();
+        projected.clearRetainingCapacity();
+        spans.clearRetainingCapacity();
+
+        const token_count = rng.intRangeAtMost(usize, 1, 96);
+        for (0..token_count) |_| {
+            try raw_buf.appendSlice(alloc, pool[rng.uintLessThan(usize, pool.len)]);
+        }
+        const chunk_count = rng.intRangeAtMost(usize, 1, 6);
+        splits[0] = 0;
+        for (1..chunk_count) |k| splits[k] = rng.intRangeAtMost(usize, splits[k - 1], raw_buf.items.len);
+        splits[chunk_count] = raw_buf.items.len;
+
+        var pending: [3]u8 = undefined;
+        var pending_len: usize = 0;
+        for (0..chunk_count) |k| {
+            const slice = raw_buf.items[splits[k]..splits[k + 1]];
+            if (slice.len == 0) continue;
+            const combined = try scratch.alloc(u8, pending_len + slice.len);
+            @memcpy(combined[0..pending_len], pending[0..pending_len]);
+            @memcpy(combined[pending_len..], slice);
+            const tail = trailingIncompleteUtf8Len(combined);
+            try appendOracleEncodedForTest(alloc, scratch, combined[0 .. combined.len - tail], &projected, &spans);
+            @memcpy(pending[0..tail], combined[combined.len - tail ..]);
+            pending_len = tail;
+        }
+        if (pending_len > 0) {
+            try appendOracleEncodedForTest(alloc, scratch, pending[0..pending_len], &projected, &spans);
+        }
+        try expectTerminalSafePreservingWhitespaceForTest(scratch, projected.items);
+
+        const runCollector = struct {
+            fn call(
+                a: Allocator,
+                s: Allocator,
+                data: []const u8,
+                cuts: []const usize,
+                req_start: usize,
+                lim: usize,
+            ) !struct { start: usize, bytes: []u8 } {
+                var c: PageCollector = .{ .requested_start = req_start, .limit = lim };
+                defer c.deinit(a);
+                var pend: [3]u8 = undefined;
+                var plen: usize = 0;
+                for (0..cuts.len - 1) |k| {
+                    const part = data[cuts[k]..cuts[k + 1]];
+                    if (part.len == 0) continue;
+                    const comb = try s.alloc(u8, plen + part.len);
+                    @memcpy(comb[0..plen], pend[0..plen]);
+                    @memcpy(comb[plen..], part);
+                    const tail = trailingIncompleteUtf8Len(comb);
+                    try c.pushEncoded(a, s, comb[0 .. comb.len - tail]);
+                    @memcpy(pend[0..tail], comb[comb.len - tail ..]);
+                    plen = tail;
+                }
+                if (plen > 0) try c.pushEncoded(a, s, pend[0..plen]);
+                return .{
+                    .start = c.page_start orelse @min(req_start, c.projected_offset),
+                    .bytes = try c.page.toOwnedSlice(a),
+                };
+            }
+        }.call;
+
+        joined.clearRetainingCapacity();
+        var cursor: usize = 0;
+        var steps: usize = 0;
+        while (cursor < projected.items.len) : (steps += 1) {
+            try std.testing.expect(steps <= projected.items.len + 1);
+            const lim = rng.intRangeAtMost(usize, 12, 96);
+            const res = try runCollector(alloc, scratch, raw_buf.items, splits[0 .. chunk_count + 1], cursor, lim);
+            defer alloc.free(res.bytes);
+            try std.testing.expect(res.bytes.len <= lim);
+            try std.testing.expect(res.bytes.len > 0);
+            try std.testing.expectEqual(cursor, res.start);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(res.bytes));
+            try expectOutsideEscapeSpansForTest(spans.items, res.start);
+            try expectOutsideEscapeSpansForTest(spans.items, res.start + res.bytes.len);
+            try joined.appendSlice(alloc, res.bytes);
+            cursor = res.start + res.bytes.len;
+        }
+        try std.testing.expectEqualStrings(projected.items, joined.items);
+
+        for (0..24) |q| {
+            const req_start = rng.intRangeAtMost(usize, 0, projected.items.len + 16);
+            const lim: usize = if (q < 12) rng.intRangeAtMost(usize, 1, 15) else rng.intRangeAtMost(usize, 16, 128);
+            const res = try runCollector(alloc, scratch, raw_buf.items, splits[0 .. chunk_count + 1], req_start, lim);
+            defer alloc.free(res.bytes);
+            try std.testing.expect(res.bytes.len <= lim);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(res.bytes));
+            try expectOutsideEscapeSpansForTest(spans.items, res.start);
+            try expectOutsideEscapeSpansForTest(spans.items, res.start + res.bytes.len);
+            try std.testing.expectEqualStrings(projected.items[res.start .. res.start + res.bytes.len], res.bytes);
+        }
+    }
+
+    // (2) Full EphemeralStore + readAgentPageEphemeralWithCap runs covering multi-stream frames and wrapper caps.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const temp_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(temp_path);
+    var store = EphemeralStore.initForTesting(alloc, temp_path);
+    defer store.deinit();
+    var cap_arena = std.heap.ArenaAllocator.init(alloc);
+    defer cap_arena.deinit();
+
+    for (0..12) |_| {
+        _ = scratch_arena.reset(.retain_capacity);
+        const scratch = scratch_arena.allocator();
+        const carena = cap_arena.allocator();
+        projected.clearRetainingCapacity();
+        spans.clearRetainingCapacity();
+
+        const capture = try Capture.createEphemeral(carena, 0, &store);
+        const frame_count = rng.intRangeAtMost(usize, 2, 8);
+        var open_stream: ?Stream = null;
+        var pending: [3]u8 = undefined;
+        var pending_len: usize = 0;
+        for (0..frame_count) |_| {
+            const stream: Stream = if (rng.boolean()) .stdout else .stderr;
+            raw_buf.clearRetainingCapacity();
+            const n = rng.intRangeAtMost(usize, 20, 120);
+            for (0..n) |_| try raw_buf.appendSlice(alloc, pool[rng.uintLessThan(usize, pool.len)]);
+            try capture.appendAcceptedRequired(carena, stream, raw_buf.items);
+
+            if (open_stream) |cur| {
+                if (cur != stream) {
+                    if (pending_len > 0) {
+                        try appendOracleEncodedForTest(alloc, scratch, pending[0..pending_len], &projected, &spans);
+                        pending_len = 0;
+                    }
+                    try projected.appendSlice(alloc, streamCloseTag(cur));
+                    open_stream = null;
+                }
+            }
+            if (open_stream == null) {
+                try projected.appendSlice(alloc, streamOpenTag(stream));
+                open_stream = stream;
+            }
+            const comb = try scratch.alloc(u8, pending_len + raw_buf.items.len);
+            @memcpy(comb[0..pending_len], pending[0..pending_len]);
+            @memcpy(comb[pending_len..], raw_buf.items);
+            const tail = trailingIncompleteUtf8Len(comb);
+            try appendOracleEncodedForTest(alloc, scratch, comb[0 .. comb.len - tail], &projected, &spans);
+            @memcpy(pending[0..tail], comb[comb.len - tail ..]);
+            pending_len = tail;
+        }
+        if (open_stream) |cur| {
+            if (pending_len > 0) try appendOracleEncodedForTest(alloc, scratch, pending[0..pending_len], &projected, &spans);
+            try projected.appendSlice(alloc, streamCloseTag(cur));
+        }
+
+        const desc = (try capture.retainRequired(carena)) orelse return error.TestExpectedReplay;
+        defer capture.releaseRetained(carena);
+
+        const single = try readAgentPageEphemeralWithCap(alloc, &store, desc.handle, 1, tool_result_limits.default_max_tool_result_bytes, tool_result_limits.default_max_tool_result_bytes);
+        defer alloc.free(single);
+        const parsed_single = try parseReplayPageForTest(single);
+        try std.testing.expectEqualStrings(projected.items, parsed_single.body);
+        try expectTerminalSafePreservingWhitespaceForTest(scratch, parsed_single.body);
+
+        joined.clearRetainingCapacity();
+        var cursor: usize = 1;
+        while (cursor <= projected.items.len) {
+            const count = rng.intRangeAtMost(usize, 12, 256);
+            const page = try readAgentPageEphemeralWithCap(alloc, &store, desc.handle, cursor, count, tool_result_limits.default_max_tool_result_bytes);
+            defer alloc.free(page);
+            const parsed = try parseReplayPageForTest(page);
+            try std.testing.expectEqual(cursor, parsed.start_byte);
+            try std.testing.expect(parsed.end_byte >= cursor);
+            try expectOutsideEscapeSpansForTest(spans.items, parsed.start_byte - 1);
+            try expectOutsideEscapeSpansForTest(spans.items, parsed.end_byte);
+            try joined.appendSlice(alloc, parsed.body);
+            cursor = parsed.end_byte + 1;
+        }
+        try std.testing.expectEqualStrings(projected.items, joined.items);
+
+        for (0..20) |q| {
+            const req_start_1 = if (q < 8 and spans.items.len > 0) blk: {
+                const sp = spans.items[rng.uintLessThan(usize, spans.items.len)];
+                break :blk sp.start + rng.intRangeAtMost(usize, 1, sp.end - sp.start);
+            } else rng.intRangeAtMost(usize, 1, projected.items.len + 16);
+            const count = if (q < 8) rng.intRangeAtMost(usize, 1, 15) else rng.intRangeAtMost(usize, 16, 4096);
+            const base_wrapper = pageWrapperBytes(desc.handle.len, req_start_1, @min(req_start_1, projected.items.len), projected.items.len);
+            const max_bytes = base_wrapper + rng.intRangeAtMost(usize, 0, 96);
+            const page = try readAgentPageEphemeralWithCap(alloc, &store, desc.handle, req_start_1, count, max_bytes);
+            defer alloc.free(page);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(page));
+            const parsed = try parseReplayPageForTest(page);
+            const min_empty_wrapper = pageWrapperBytes(desc.handle.len, parsed.start_byte, parsed.start_byte - 1, parsed.total_bytes);
+            if (max_bytes >= min_empty_wrapper) try std.testing.expect(page.len <= max_bytes);
+            try expectOutsideEscapeSpansForTest(spans.items, parsed.start_byte - 1);
+            try expectOutsideEscapeSpansForTest(spans.items, parsed.end_byte);
+            try std.testing.expectEqualStrings(projected.items[parsed.start_byte - 1 .. parsed.end_byte], parsed.body);
+        }
+    }
 }

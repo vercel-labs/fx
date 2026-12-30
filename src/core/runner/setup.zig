@@ -1,4 +1,4 @@
-//! The in-chat setup of a remote runner, as a pure step (RULES R1.5): no I/O,
+//! The in-chat setup of a remote runner, as a pure step (RULES A2): no I/O,
 //! no clock, no allocation. The host reports what happened as an `Event`, and
 //! carries out the `Decision` that `step` returns. A state keeps only what the
 //! next step needs. Slices in states and decisions point into memory the host
@@ -11,7 +11,6 @@ const vercel = @import("vercel/vercel.zig");
 pub const question_limit_ms: i64 = 15 * 60 * 1000;
 
 const step_copy = "copy";
-const step_create_project = "create project";
 const step_write = "write";
 
 pub const Caller = enum { main, sub_agent };
@@ -74,12 +73,12 @@ const CopyPrompt = struct {
     asked_at_ms: i64,
 };
 
-pub const Creating = struct {
+const Creating = struct {
     owner: Owner,
     team: vercel.Team,
 };
 
-pub const Chosen = struct {
+const Chosen = struct {
     owner: Owner,
     team: vercel.Team,
     project: vercel.Project,
@@ -199,15 +198,12 @@ pub const Event = union(enum) {
     write_done: WriteResult,
     /// The user canceled the call that owns the setup.
     owner_canceled,
-    /// The user canceled a call that waits for the setup.
-    waiter_canceled,
     /// The open prompt could not be shown or answered (E9). Nothing is written,
     /// and no mark is set, as with a failed REST step.
     prompt_failed,
     /// The terminal hung up while the open prompt waited for its answer. Nothing is written,
     /// and no mark is set, as the user never answered.
     terminal_hung_up,
-    new_turn,
 };
 
 pub const Decision = union(enum) {
@@ -232,7 +228,7 @@ pub const Decision = union(enum) {
     refuse: Refusal,
     /// The call ends canceled (U7). Nothing is written, and no mark is set.
     canceled,
-    /// The call ends because the terminal hung up at its prompt (R2.5). Nothing is written, and no mark is set.
+    /// The call ends because the terminal hung up at its prompt (RULES P2). Nothing is written, and no mark is set.
     hung_up,
 };
 
@@ -241,14 +237,10 @@ pub const Transition = struct {
     decision: Decision,
 };
 
-pub const initial: State = .{ .idle = .none };
-
 /// The next state and decision for one event.
 pub fn step(state: State, event: Event) Transition {
     switch (event) {
         .arrival => |arrival| return arrive(state, arrival),
-        .waiter_canceled => return stay(state, .canceled),
-        .new_turn => return newTurn(state),
         else => {},
     }
     return switch (state) {
@@ -301,13 +293,6 @@ fn startSetup(mark: Mark, owner: ?[]const u8) Transition {
         } else needUser(.{ .idle = .none }),
         .declined => refuse(.{ .idle = .declined }, .declined),
         .no_answer => refuse(.{ .idle = .no_answer }, .no_answer),
-    };
-}
-
-fn newTurn(state: State) Transition {
-    return switch (state) {
-        .idle => stay(.{ .idle = .none }, .none),
-        else => stay(state, .none),
     };
 }
 
@@ -441,30 +426,30 @@ fn cancelSetup() Transition {
 }
 
 test "RunnerSetup.tla Check: a call without a login is refused E5 and no prompt opens" {
-    const t = step(initial, arrivalOf(.none, .absent));
+    const t = step(.{ .idle = .none }, arrivalOf(.none, .absent));
     try expectRefusal(t, .no_login);
     try expectIdle(t.state, .none);
 }
 
 test "RunnerSetup.tla Check: an expired or rejected login is refused E6 and no prompt opens" {
-    const expired = step(initial, arrivalOf(.expired, .absent));
+    const expired = step(.{ .idle = .none }, arrivalOf(.expired, .absent));
     try expectRefusal(expired, .login_expired);
     try expectIdle(expired.state, .none);
 
-    const rejected = step(initial, arrivalOf(.rejected, .absent));
+    const rejected = step(.{ .idle = .none }, arrivalOf(.rejected, .absent));
     try expectRefusal(rejected, .login_expired);
 }
 
 test "R4 before R5: with no remote, a sub-agent or no-channel call is refused before reading the user" {
-    const sub = step(initial, .{ .arrival = .{ .caller = .sub_agent, .channel = .form, .login = .present, .config = .absent } });
+    const sub = step(.{ .idle = .none }, .{ .arrival = .{ .caller = .sub_agent, .channel = .form, .login = .present, .config = .absent } });
     try expectRefusal(sub, .sub_agent);
 
-    const headless = step(initial, .{ .arrival = .{ .caller = .main, .channel = .none, .login = .present, .config = .absent } });
+    const headless = step(.{ .idle = .none }, .{ .arrival = .{ .caller = .main, .channel = .none, .login = .present, .config = .absent } });
     try expectRefusal(headless, .no_channel);
 }
 
 test "R5: a remote needs the login user, so present asks for it" {
-    const t = step(initial, .{ .arrival = .{
+    const t = step(.{ .idle = .none }, .{ .arrival = .{
         .caller = .main,
         .channel = .form,
         .login = .present,
@@ -472,7 +457,7 @@ test "R5: a remote needs the login user, so present asks for it" {
     } });
     try expectTag(Decision, .need_user, t.decision);
 
-    const asked = step(initial, .{ .arrival = .{ .caller = .main, .channel = .form, .login = .present, .config = .absent } });
+    const asked = step(.{ .idle = .none }, .{ .arrival = .{ .caller = .main, .channel = .form, .login = .present, .config = .absent } });
     try expectTag(Decision, .need_user, asked.decision);
 
     const started = step(asked.state, .{ .arrival = .{ .caller = .main, .channel = .form, .login = .{ .user = user_alice }, .config = .absent } });
@@ -486,25 +471,25 @@ test "R5: a declined mark is refused without asking for the user" {
 }
 
 test "RunnerSetup.tla RemoteNeedsReady and NoCopyWithoutConsent: ready requires matching user, intent, and consent" {
-    const ready = step(initial, arrivalOf(.{ .user = user_alice }, remoteMatching(user_alice, .matches)));
+    const ready = step(.{ .idle = .none }, arrivalOf(.{ .user = user_alice }, remoteMatching(user_alice, .matches)));
     try expectTag(Decision, .ready, ready.decision);
 
-    const missing_consent = step(initial, arrivalOf(.{ .user = user_alice }, remoteMatching(user_alice, .missing)));
+    const missing_consent = step(.{ .idle = .none }, arrivalOf(.{ .user = user_alice }, remoteMatching(user_alice, .missing)));
     try expectTag(Decision, .discover, missing_consent.decision);
 
-    const intent_mismatch = step(initial, arrivalOf(.{ .user = user_alice }, .{ .remote = .{
+    const intent_mismatch = step(.{ .idle = .none }, arrivalOf(.{ .user = user_alice }, .{ .remote = .{
         .user_id = user_alice,
         .matches_intent = false,
         .consent = .matches,
     } }));
     try expectTag(Decision, .discover, intent_mismatch.decision);
 
-    const other_user = step(initial, arrivalOf(.{ .user = user_bob }, remoteMatching(user_alice, .matches)));
+    const other_user = step(.{ .idle = .none }, arrivalOf(.{ .user = user_bob }, remoteMatching(user_alice, .matches)));
     try expectTag(Decision, .discover, other_user.decision);
 }
 
 test "RunnerSetup.tla NoPromptWithoutChannel: sub-agent and headless run with consent, refuse without it, and never wait" {
-    const sub_ready = step(initial, .{ .arrival = .{
+    const sub_ready = step(.{ .idle = .none }, .{ .arrival = .{
         .caller = .sub_agent,
         .channel = .none,
         .login = .{ .user = user_alice },
@@ -512,7 +497,7 @@ test "RunnerSetup.tla NoPromptWithoutChannel: sub-agent and headless run with co
     } });
     try expectTag(Decision, .ready, sub_ready.decision);
 
-    const busy = step(initial, arrivalOf(.{ .user = user_alice }, .absent));
+    const busy = step(.{ .idle = .none }, arrivalOf(.{ .user = user_alice }, .absent));
     const sub_refused = step(busy.state, .{ .arrival = .{
         .caller = .sub_agent,
         .channel = .form,
@@ -533,7 +518,7 @@ test "RunnerSetup.tla NoPromptWithoutChannel: sub-agent and headless run with co
 }
 
 test "RunnerSetup.tla DiscoverDone and DiscoverFail: discovery opens copy prompt or refuses without mark" {
-    const started = step(initial, arrivalOf(.{ .user = user_alice }, .absent));
+    const started = step(.{ .idle = .none }, arrivalOf(.{ .user = user_alice }, .absent));
     const prompt_existing = step(started.state, .{ .discovered = .{ .team = team_one, .project = web, .now_ms = 10 } });
     try expectTag(State, .copy_prompt, prompt_existing.state);
     try expectTag(Decision, .ask_copy, prompt_existing.decision);
@@ -558,7 +543,7 @@ test "RunnerSetup.tla DiscoverDone and DiscoverFail: discovery opens copy prompt
 }
 
 test "RunnerSetup.tla SinglePrompt: a second call waits during discovery, copy prompt, create, and write" {
-    const disc_t = step(initial, arrivalOf(.{ .user = user_alice }, .absent));
+    const disc_t = step(.{ .idle = .none }, arrivalOf(.{ .user = user_alice }, .absent));
     try expectTag(Decision, .wait, step(disc_t.state, arrivalOf(.{ .user = user_bob }, .absent)).decision);
 
     const asking = step(disc_t.state, .{ .discovered = .{ .team = team_one, .project = null, .now_ms = 0 } });
@@ -590,7 +575,7 @@ test "RunnerSetup.tla NoVercelWriteBeforeYes: yes creates missing fx-sandbox or 
     try expectTag(Decision, .write, created.decision);
     try std.testing.expectEqualStrings(sandbox.id, created.decision.write.project.id);
 
-    const create_failed = step(create_missing.state, .{ .rest_failed = .{ .step = step_create_project, .reason = .{ .status = 500 } } });
+    const create_failed = step(create_missing.state, .{ .rest_failed = .{ .step = "create project", .reason = .{ .status = 500 } } });
     try expectRefusal(create_failed, .project_create_failed);
     try expectIdle(create_failed.state, .none);
 
@@ -608,11 +593,6 @@ test "RunnerSetup.tla NoPromptAfterDecline and ConsentOnlyByPerson: no and dismi
         const repeat = step(declined_t.state, arrivalOf(.{ .user = user_alice }, .absent));
         try expectRefusal(repeat, .declined);
         try expectIdle(repeat.state, .declined);
-
-        const next_turn = step(repeat.state, .new_turn);
-        try expectIdle(next_turn.state, .none);
-        const again = step(next_turn.state, arrivalOf(.{ .user = user_alice }, .absent));
-        try expectTag(State, .discovering, again.state);
     }
 }
 
@@ -628,13 +608,10 @@ test "RunnerSetup.tla EventuallyEnds: copy prompt timeout sets no_answer mark an
 
     const repeat = step(at_limit.state, arrivalOf(.{ .user = user_alice }, .absent));
     try expectRefusal(repeat, .no_answer);
-
-    const next_turn = step(repeat.state, .new_turn);
-    try expectIdle(next_turn.state, .none);
 }
 
 test "RunnerSetup.tla NoWriteAfterEarlyCancel and NoPromptAfterCancel: cancel ends canceled without writing" {
-    const disc_t = step(initial, arrivalOf(.{ .user = user_alice }, .absent));
+    const disc_t = step(.{ .idle = .none }, arrivalOf(.{ .user = user_alice }, .absent));
     const canceled_discover = step(disc_t.state, .owner_canceled);
     try expectTag(Decision, .canceled, canceled_discover.decision);
     try expectIdle(canceled_discover.state, .none);
@@ -661,9 +638,6 @@ test "RunnerSetup.tla NoWriteAfterEarlyCancel and NoPromptAfterCancel: cancel en
 
     const waiter = step(disc_t.state, arrivalOf(.{ .user = user_bob }, .absent));
     try expectTag(Decision, .wait, waiter.decision);
-    const waiter_canceled = step(waiter.state, .waiter_canceled);
-    try expectTag(Decision, .canceled, waiter_canceled.decision);
-    try expectTag(State, .discovering, waiter_canceled.state);
 }
 
 test "U1/U9: prompt failure and write outcomes map cleanly" {
@@ -701,7 +675,7 @@ fn arrivalOf(login: Login, config: Config) Event {
 }
 
 fn copyPromptWith(project: ?vercel.Project, now_ms: i64) Transition {
-    const started = step(initial, arrivalOf(.{ .user = user_alice }, .absent));
+    const started = step(.{ .idle = .none }, arrivalOf(.{ .user = user_alice }, .absent));
     return step(started.state, .{ .discovered = .{ .team = team_one, .project = project, .now_ms = now_ms } });
 }
 

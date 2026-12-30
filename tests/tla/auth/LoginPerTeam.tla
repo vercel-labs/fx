@@ -452,11 +452,14 @@ Init ==
 \* the old fx and a migration take; in "current" and "A" it is also the
 \* store's lock. In "B" an op takes its credential's lock; entries and the
 \* index change in one step at Commit, under the index lock.
-OpLocks(op) ==
-    CASE op.kind \in {"oldsignin", "oldrefresh", "oldteam"} -> {"auth"}
-      [] op.kind = "migrate" -> IF Design = "B" THEN {"auth", op.c} ELSE {"auth", LockOf(legacy.k)}
-      [] Design = "B" -> IF op.kind = "limit" THEN {} ELSE {CredLock(op.c)}
-      [] OTHER -> {LockOf(op.k)}
+\* Scalar arguments keep any constant RecordValue out of TLC's shared
+\* Action.con, avoiding TLC v1.7.4's unsynchronized RecordValue.normalize()
+\* data race across workers.
+OpLocks(kind, k, c) ==
+    CASE kind \in {"oldsignin", "oldrefresh", "oldteam"} -> {"auth"}
+      [] kind = "migrate" -> IF Design = "B" THEN {"auth", c} ELSE {"auth", LockOf(legacy.k)}
+      [] Design = "B" -> IF kind = "limit" THEN {} ELSE {CredLock(c)}
+      [] OTHER -> {LockOf(k)}
 
 \* The credential a sign-in for k writes in "B": its account's, or one of its
 \* own when fx knows no account.
@@ -478,29 +481,29 @@ Answers(k) ==
     /\ ~\E w \in Writers : wop[w].kind # "none" /\ wop[w].kind = "signin" /\ wop[w].k = k
 
 \* Writer w takes op's locks and reads the store.
-Take(w, op) ==
+Take(w, kind, k, by, c) ==
     /\ wop[w].kind = "none"
-    /\ \A l \in OpLocks(op) : lock[l] = None
-    /\ lock' = [l \in Locks |-> IF l \in OpLocks(op) THEN w ELSE lock[l]]
-    /\ wop' = [wop EXCEPT ![w] = op]
+    /\ \A l \in OpLocks(kind, k, c) : lock[l] = None
+    /\ lock' = [l \in Locks |-> IF l \in OpLocks(kind, k, c) THEN w ELSE lock[l]]
+    /\ wop' = [wop EXCEPT ![w] = [kind |-> kind, k |-> k, by |-> by, c |-> c]]
     /\ snap' = [snap EXCEPT ![w] = store]
     /\ snapIndex' = [snapIndex EXCEPT ![w] = index]
 
-Begin(w, op) ==
-    /\ Take(w, op)
-    /\ acts' = IF op.kind = "signin" /\ Answers(op.k)
-                 THEN [acts EXCEPT ![op.k] = @ + 1] ELSE acts
+Begin(w, kind, k, by, c) ==
+    /\ Take(w, kind, k, by, c)
+    /\ acts' = IF kind = "signin" /\ Answers(k)
+                 THEN [acts EXCEPT ![k] = @ + 1] ELSE acts
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, ckey, chosen, cst, lines, busy,
                    nextFam, spent, wanted, needs, reused, falseEnded, envUsed, pkey, last, held, endKey,
                    checkVars>>
 
 \* An environment or person event: Begin, counted.
-BeginEnv(w, op) ==
+BeginEnv(w, kind, k, by, c) ==
     /\ EnvOk
-    /\ Take(w, op)
+    /\ Take(w, kind, k, by, c)
     /\ envUsed' = envUsed + 1
-    /\ acts' = IF op.kind = "signin" /\ Answers(op.k)
-                 THEN [acts EXCEPT ![op.k] = @ + 1] ELSE acts
+    /\ acts' = IF kind = "signin" /\ Answers(k)
+                 THEN [acts EXCEPT ![k] = @ + 1] ELSE acts
     /\ UNCHANGED <<store, entry, cred, famAcct, index, legacy, ckey, chosen, cst, lines, busy,
                    nextFam, spent, wanted, needs, reused, falseEnded, pkey, last, held, endKey,
                    checkVars>>
@@ -508,7 +511,7 @@ BeginEnv(w, op) ==
 \* Person: sign in for key k, in a chat or in a shell.
 PersonSignInAction(k, by) ==
     LET w == IF by = Shell THEN Shell ELSE ProcOf[by]
-    IN \E c \in SignInCreds(k) : BeginEnv(w, [kind |-> "signin", k |-> k, by |-> by, c |-> c])
+    IN \E c \in SignInCreds(k) : BeginEnv(w, "signin", k, by, c)
 
 \* Background renewal by a process that has a chat on a live key: one for
 \* the key's chats in that process.
@@ -517,7 +520,7 @@ StartRenew(p, k) ==
     /\ View(k).st = "live"
     /\ View(k).gen < MaxGen
     /\ \E c \in ChatsOf(p) : ckey[c] = k /\ Admitted(c)
-    /\ Begin(p, [kind |-> "renew", k |-> k, by |-> None, c |-> CredOf(k)])
+    /\ Begin(p, "renew", k, None, CredOf(k))
 
 \* RenewScope "chat": chat c renews its own copy of its key's tokens.
 StartRenewChat(c) ==
@@ -526,13 +529,13 @@ StartRenewChat(c) ==
     /\ Admitted(c)
     /\ View(ckey[c]).st = "live"
     /\ View(ckey[c]).gen < MaxGen
-    /\ Begin(ProcOf[c], [kind |-> "renew", k |-> ckey[c], by |-> c, c |-> CredOf(ckey[c])])
+    /\ Begin(ProcOf[c], "renew", ckey[c], c, CredOf(ckey[c]))
 
 \* The issuer refuses a renewal (an environment event).
 StartRefusedRenewAction(p, k) ==
     /\ View(k).st = "live"
     /\ \E c \in ChatsOf(p) : ckey[c] = k /\ Admitted(c)
-    /\ BeginEnv(p, [kind |-> "fail", k |-> k, by |-> None, c |-> CredOf(k)])
+    /\ BeginEnv(p, "fail", k, None, CredOf(k))
 
 \* Person: `fx logout` or `/logout` removes one key's login. In "B" a key
 \* whose login is the old record, read in place or named by its entry
@@ -540,18 +543,18 @@ StartRefusedRenewAction(p, k) ==
 PersonLogout(w, k) ==
     /\ w \in Procs \cup {Shell}
     /\ \/ /\ Visible(k)
-          /\ BeginEnv(w, [kind |-> "logout", k |-> k, by |-> None, c |-> CredOf(k)])
+          /\ BeginEnv(w, "logout", k, None, CredOf(k))
        \/ /\ Design = "B"
           /\ legacy.k = k
           /\ ~Visible(k)
-          /\ BeginEnv(w, [kind |-> "logout", k |-> k, by |-> None, c |-> LegacyCred])
+          /\ BeginEnv(w, "logout", k, None, LegacyCred)
 
 \* A team reaches its limit: the process that saw it records it.
 StartLimit(p, k) ==
     /\ WithLimit
     /\ LiveFor(k)
     /\ \E c \in ChatsOf(p) : ckey[c] = k /\ Admitted(c)
-    /\ BeginEnv(p, [kind |-> "limit", k |-> k, by |-> None, c |-> None])
+    /\ BeginEnv(p, "limit", k, None, None)
 
 \* A new fx finds a login in the old record and moves it, in "B" into a
 \* credential of its own. Only design "A" and the planted bugs move it: fx
@@ -563,7 +566,7 @@ StartMigrate(p) ==
     /\ ~KeyedInOldItem
     /\ legacy.k # None
     /\ \E c \in (IF Design = "B" THEN OwnFree ELSE {None}) :
-         Begin(p, [kind |-> "migrate", k |-> legacy.k, by |-> None, c |-> c])
+         Begin(p, "migrate", legacy.k, None, c)
 
 \* "B": a new fx with a chat on the old record's key, which the store holds
 \* no login of, renews the record in place under auth.lock, as old fx does.
@@ -575,7 +578,7 @@ StartLegacyRenew(p) ==
     /\ legacy.gen < MaxGen
     /\ ~Visible(legacy.k)
     /\ \E c \in ChatsOf(p) : ckey[c] = legacy.k /\ Admitted(c)
-    /\ Begin(p, [kind |-> "oldrefresh", k |-> None, by |-> None, c |-> None])
+    /\ Begin(p, "oldrefresh", None, None, None)
 
 \* The old fx signs in, or renews the login in its record (the issuer
 \* refuses an ended one: nothing changes). With WithAccountCheck its sign-in
@@ -587,7 +590,7 @@ StartOld(kind, k) ==
     /\ WithLegacy
     /\ Design # "current"
     /\ kind = "oldrefresh" => legacy.k # None /\ ~legacy.ended
-    /\ \E a \in OldSignInAccts(kind) : BeginEnv(Old, [kind |-> kind, k |-> k, by |-> None, c |-> a])
+    /\ \E a \in OldSignInAccts(kind) : BeginEnv(Old, kind, k, None, a)
 
 \* WithAccountCheck: the old fx switches its record to another team of the
 \* same login (same tokens), under auth.lock.
@@ -597,7 +600,7 @@ StartOldTeam(k) ==
     /\ WithAccountCheck
     /\ legacy.k \notin {None, k}
     /\ ~legacy.ended
-    /\ BeginEnv(Old, [kind |-> "oldteam", k |-> k, by |-> None, c |-> None])
+    /\ BeginEnv(Old, "oldteam", k, None, None)
 
 \* The store after writing `entry` for key k, from what writer w read ("A",
 \* "current").

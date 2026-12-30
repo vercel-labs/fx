@@ -11,6 +11,7 @@ const model_capabilities = @import("../../config/model_capabilities.zig");
 const model_provider = @import("../../config/model_provider.zig");
 const model_catalog = @import("../../gateway/model_catalog.zig");
 const types = @import("../../shared/types.zig");
+const language_script = @import("../../shared/language_script.zig");
 const session_usage = @import("../../session_usage/session_usage.zig");
 const worker_runtime = @import("../worker_runtime.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
@@ -33,7 +34,6 @@ const ToolCall = types.ToolCall;
 const WorkerEvent = worker_runtime.WorkerEvent;
 
 const DeferredToolCompletion = tool_contracts.DeferredToolCompletion;
-const DiffEntryPayload = tool_contracts.DiffEntryPayload;
 const ToolCallValidationTexts = tool_contracts.ToolCallValidationTexts;
 const ToolExecutionRequest = tool_contracts.ToolExecutionRequest;
 const ToolExecutionResult = tool_contracts.ToolExecutionResult;
@@ -56,6 +56,11 @@ pub const TurnProgress = struct {
     /// The text of the message that issued `running_calls`, so a crash also
     /// leaves what fx already showed (D51).
     running_assistant: ?[]const u8 = null,
+    /// Discards earlier `running_calls` and `running_assistant` entries recorded
+    /// in the open v2 turn (for example when a stream-guard abort drops an
+    /// attempt before retry) before saving any new `running_calls`. Ignored by
+    /// hosts whose `session_log_turns` is false.
+    discard_running: bool = false,
     /// The recovery module's record for the send this write goes before,
     /// saved in the same write (`tests/tla/recovery/Resume.tla`).
     recovery_record: types.RecoveryRecordWrite = .keep,
@@ -256,6 +261,14 @@ pub const RefreshedGatewayCredential = struct {
     gateway_team_label: ?[]u8 = null,
 };
 
+/// Outcome of proving a turn's live fx login token against an unlearned old
+/// login that another process rewrote during a model pick.
+pub const ChangedFxLoginProof = union(enum) {
+    same: RefreshedGatewayCredential,
+    turn_bound,
+    unproven,
+};
+
 /// The tone a hook's notice shows with. A failure or a dropped answer is a warning; the rest are neutral.
 pub const HookNoticeTone = enum { neutral, warning };
 
@@ -379,6 +392,12 @@ pub const AgentRuntimeDeps = struct {
     /// Told when a response byte of one of the turn's model requests comes back
     /// (`WorkerRuntime.confirmModelRequest`).
     confirm_model_request: ?*const fn (ctx: *anyopaque, turn_id: u64) void = null,
+    /// Mirrors raw assistant bytes while held by the response-language gate so
+    /// the single exit-flush owner can decide and print eligible text on exit.
+    note_held_language_chunk: ?*const fn (ctx: *anyopaque, expected: ?language_script.Script, chunk: []const u8) void = null,
+    /// Clears the mirrored response-language-held buffer once accepted, dropped,
+    /// retried, or finalized.
+    clear_held_language_text: ?*const fn (ctx: *anyopaque) void = null,
     /// Set only by a host whose subagents' reports and messages reach this
     /// agent's worker through a hand-off that the worker cannot see, as the
     /// TUI's main loop is. Called as an empty reply's step ends, with no lock
@@ -454,7 +473,7 @@ pub const AgentRuntimeDeps = struct {
     /// Returns once every line the session wrote is on disk. The turn calls
     /// it right before each request leaves fx, so the prompt the request
     /// carries is never only in memory when the model has it (`RULES.md`
-    /// R3.4). Null on hosts that keep no session log.
+    /// H1). Null on hosts that keep no session log.
     sync_session_log: ?*const fn (ctx: *anyopaque) anyerror!void = null,
     /// This turn, in the host's record of the turns whose cancel their log
     /// keeps (D108). A close writes no clean record for the request of a
@@ -486,6 +505,9 @@ pub const AgentRuntimeDeps = struct {
     /// Owned by the conversation's `SessionRuntime`; null where no one waits
     /// on the conversation, as in `fx ask` and subagents.
     cache_warmer: ?*cache_warmer.Warmer = null,
+    /// `SessionRuntime.warmingEpoch` captured when the turn was queued; a
+    /// completion whose epoch no longer matches is ignored by `Warmer.arm`.
+    cache_warmer_epoch: u64 = 0,
     /// Saves the turn's prompt images in the session before its first
     /// request is built, so the note naming each saved file is true when
     /// that request is sent (D89). It sets `blob_path`, allocated with
@@ -511,16 +533,11 @@ pub const AgentRuntimeDeps = struct {
     /// turn had not reached yet before the action runs (D98). Never fails
     /// the call.
     reach_workspace: ?*const fn (ctx: *anyopaque, dir: []const u8, tool_name: []const u8) void = null,
-    /// Confirms, without writing, that this process still owns the saved
-    /// session after a main-model completion and before its tool calls run.
-    /// Another process may have taken the session over.
-    confirm_session_writer: ?*const fn (ctx: *anyopaque) anyerror!void = null,
     propagate_grant: *const fn (ctx: *anyopaque, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) anyerror!void,
     push_event: *const fn (ctx: *anyopaque, event: WorkerEvent) anyerror!void,
     push_text: *const fn (ctx: *anyopaque, emission: TextEmission) anyerror!void,
     push_reasoning_delta: ?*const fn (ctx: *anyopaque, delta: []const u8) anyerror!void = null,
     push_tool_lifecycle: *const fn (ctx: *anyopaque, event: types.ToolLifecycleEvent) anyerror!void = discardToolLifecycle,
-    push_diff_block: *const fn (ctx: *anyopaque, payload: DiffEntryPayload) anyerror!void,
     push_system_notice: *const fn (ctx: *anyopaque, text: []const u8) anyerror!void,
     /// The text that ends a turn on an error, such as a provider's error
     /// event. A host that sets no hook shows it as a system notice. ACP sets
@@ -580,6 +597,10 @@ pub const AgentRuntimeDeps = struct {
     /// (`credentials.sameFxLoginAccount`). Only the TUI, which continues a
     /// turn after a model pick, sets it.
     same_fx_login_account: ?*const fn (ctx: *anyopaque, alloc: Allocator, turn_token: []const u8, new_token: []const u8) anyerror!credentials.TurnAccountProof = null,
+    /// Compares `turn_token` against an unlearned old login refused with
+    /// `error.OldFxLoginChanged` during a model pick (`credentials.proveChangedFxLogin`).
+    /// Only the TUI sets it.
+    prove_changed_fx_login: ?*const fn (ctx: *anyopaque, alloc: Allocator, turn_token: []const u8) anyerror!?ChangedFxLoginProof = null,
     /// Asks the user what to do when the account is out of credits, and
     /// blocks until they answer. Only the TUI sets it.
     ask_out_of_credits: ?*const fn (ctx: *anyopaque) anyerror!OutOfCreditsChoice = null,
@@ -678,25 +699,31 @@ pub const AgentRuntimeDeps = struct {
         if (self.turn_failure_told) |told| told.* = true;
     }
 
-    pub fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {
-        // No tool starts once a close has saved the turn
-        // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
-        close_latch.holdWhileClosing("tool_start");
-        // No tool acts before the turn's start capture is saved (D98).
-        if (self.start_workspace_capture) |capture| capture(self.ctx, false, .settle);
-        if (self.reach_workspace) |reach| if (reachedDirectory(request.authority)) |dir| reach(self.ctx, dir, request.call.name);
-        if (self.observer) |observer| observer.emit(.{ .tool_start = .{ .call = request.call } });
+    pub noinline fn executeToolCall(self: *const AgentRuntimeDeps, request: ToolExecutionRequest) !ToolExecutionResult {
+        const is_await = request.await_call != null;
+        if (!is_await) {
+            // No tool starts once a close has saved the turn
+            // (`tests/tla/recovery/HeadlessClose.tla` NoStepAfterClose).
+            close_latch.holdWhileClosing("tool_start");
+            // No tool acts before the turn's start capture is saved (D98).
+            if (self.start_workspace_capture) |capture| capture(self.ctx, false, .settle);
+            if (self.reach_workspace) |reach| if (reachedDirectory(request.authority)) |dir| reach(self.ctx, dir, request.call.name);
+            if (self.observer) |observer| observer.emit(.{ .tool_start = .{ .call = request.call } });
+        }
         var observed_request = request;
         observed_request.observer = self.observer orelse request.observer;
         const result = self.execute_tool_call(self.ctx, observed_request) catch |err| {
-            close_latch.holdToolEnd();
-            if (self.observer) |observer| observer.emit(.{ .tool_end = .{
-                .call = request.call,
-                .status = if (err == error.Cancelled) "cancelled" else "failure",
-                .error_name = @errorName(err),
-            } });
+            if (!(is_await and request.await_call.?.action == .wait)) {
+                close_latch.holdToolEnd();
+                if (self.observer) |observer| observer.emit(.{ .tool_end = .{
+                    .call = request.call,
+                    .status = if (err == error.Cancelled) "cancelled" else "failure",
+                    .error_name = @errorName(err),
+                } });
+            }
             return err;
         };
+        if (result.pending_call != null) return result;
         // Nor is its end saved once the close stopped the process it may
         // have waited on (`tests/tla/recovery/HeadlessClose.tla`
         // StoppedToolUnsaved).
@@ -732,7 +759,7 @@ fn terminalLeaseCleanupUnavailable(_: *anyopaque, _: []const u8) !void {
 test "a reached directory comes only from a command's or a mutation's typed authority" {
     const fingerprint: command_admission.AdmissionFingerprint = .{ .command = "make", .resolved_cwd = "/repo/sub", .target_os = .linux };
     try std.testing.expectEqualStrings("/repo/sub", reachedDirectory(.{ .run_command = .{ .direct_only = fingerprint } }).?);
-    try std.testing.expectEqualStrings("/repo/sub", reachedDirectory(.{ .run_command = .{ .shell_allowed = .{ .fingerprint = fingerprint, .source = .auto_mode } } }).?);
+    try std.testing.expectEqualStrings("/repo/sub", reachedDirectory(.{ .run_command = .{ .shell_allowed = .{ .fingerprint = fingerprint, .source = .auto_classifier } } }).?);
     try std.testing.expect(reachedDirectory(.ordinary) == null);
     try std.testing.expect(reachedDirectory(.{ .vision_paths = .{ .targets = &.{} } }) == null);
 }

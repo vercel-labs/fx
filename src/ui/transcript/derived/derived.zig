@@ -27,8 +27,7 @@ const floors = @import("floors.zig");
 const memo = @import("memo.zig");
 
 pub const clean = floors.clean;
-pub const Reuse = floors.Reuse;
-pub const Plan = floors.Plan;
+pub const Queued = floors.Queued;
 pub const plan = floors.plan;
 pub const Memo = memo.Memo;
 pub const Key = memo.Key;
@@ -51,11 +50,6 @@ pub const Derived = struct {
     /// The preparation that read the memo kept a new one.
     pub fn settle(self: *Derived) void {
         self.floors = .{};
-    }
-
-    /// The first entry any write changed since the last kept projection.
-    pub fn floor(self: *const Derived) usize {
-        return self.floors.lowest();
     }
 
     pub fn currentFloors(self: *const Derived) floors.Floors {
@@ -98,12 +92,6 @@ pub fn noteRowsAt(notebook: anytype, index: usize) void {
 /// Notes the entry with `entry_id`, when `notebook` holds it.
 pub fn noteEntryId(notebook: anytype, entry_id: u32) void {
     _ = noteEntryIdAs(notebook, entry_id, .actions);
-}
-
-/// Notes the entry with `entry_id` as `noteRowsAt` does, when `notebook`
-/// holds it.
-fn noteRowsEntryId(notebook: anytype, entry_id: u32) void {
-    _ = noteEntryIdAs(notebook, entry_id, .rows);
 }
 
 /// Notes as `noteRowsAt` does a group of entries whose ids are all at least
@@ -159,6 +147,47 @@ pub fn noteMoved(notebook: anytype, index: usize) void {
     noteAt(notebook, index -| 1);
 }
 
+/// The visible turn start holding `index` after an id prefix change. A visible
+/// turn end or user message bounds it; a visible turn summary in the suffix
+/// moves it after the last visible turn end, since its recap counts the turn.
+/// Hidden marks do not count: compact grouping skips hidden entries.
+pub fn turnStart(entries: []const transcript_blocks.TranscriptEntry, index: usize) usize {
+    if (entries.len == 0) return 0;
+    const x = @min(index, entries.len - 1);
+    const starts_user = entries[x] == .user_turn and visibleEntry(entries[x]);
+    var base: usize = if (starts_user) x else 0;
+    if (!starts_user) {
+        var i = x;
+        while (i > 0) {
+            i -= 1;
+            const entry = entries[i];
+            if (!visibleEntry(entry)) continue;
+            if (entry == .user_turn) {
+                base = i;
+                break;
+            }
+            if (endsTurn(rawClass(entry))) {
+                base = i + 1;
+                break;
+            }
+        }
+    }
+    for (entries[@min(base, entries.len)..]) |entry| {
+        if (rawClass(entry) != .turn_summary or !visibleEntry(entry)) continue;
+        var i = x;
+        while (i > 0) {
+            i -= 1;
+            if (visibleEntry(entries[i]) and endsTurn(rawClass(entries[i]))) return i + 1;
+        }
+        return 0;
+    }
+    return base;
+}
+
+fn visibleEntry(entry: transcript_blocks.TranscriptEntry) bool {
+    return transcript_blocks.isEntryVisibleInCompactPresentation(entry);
+}
+
 /// Notes the entry about to go in at the end of `notebook`, with `class`
 /// when it is a raw entry. A command output entry changes no action, so it
 /// notes only the row floor. A turn's summary or cancellation notice can
@@ -200,11 +229,11 @@ test "an appended turn end notes its turn's first entry" {
         try notebook.entries.append(alloc, .{ .raw_bytes = .{ .id = @intCast(id), .bytes = "", .class = class } });
     }
     noteAppend(&notebook, .tool_status);
-    try std.testing.expectEqual(@as(usize, 4), notebook.derived.floor());
+    try std.testing.expectEqual(@as(usize, 4), notebook.derived.floors.lowest());
     noteAppend(&notebook, .turn_cancellation);
-    try std.testing.expectEqual(@as(usize, 2), notebook.derived.floor());
+    try std.testing.expectEqual(@as(usize, 2), notebook.derived.floors.lowest());
     noteEntryId(&notebook, 1);
-    try std.testing.expectEqual(@as(usize, 0), notebook.derived.floor());
+    try std.testing.expectEqual(@as(usize, 0), notebook.derived.floors.lowest());
 }
 
 test "an appended command output entry notes only the row floor" {
@@ -220,10 +249,10 @@ test "an appended command output entry notes only the row floor" {
     }
     noteAppend(&notebook, .command_output);
     try std.testing.expectEqual(@as(usize, 3), notebook.derived.floors.rows);
-    try std.testing.expectEqual(clean, notebook.derived.floors.actions);
-    noteRowsEntryId(&notebook, 2);
+    try std.testing.expectEqual(floors.clean, notebook.derived.floors.actions);
+    _ = noteEntryIdAs(&notebook, 2, .rows);
     try std.testing.expectEqual(@as(usize, 1), notebook.derived.floors.rows);
-    try std.testing.expectEqual(clean, notebook.derived.floors.actions);
+    try std.testing.expectEqual(floors.clean, notebook.derived.floors.actions);
     noteEntryId(&notebook, 3);
     try std.testing.expectEqual(@as(usize, 2), notebook.derived.floors.actions);
 }

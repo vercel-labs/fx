@@ -13,9 +13,10 @@
 (* rebuilt right after a compaction is always sent as it is. The provider  *)
 (* refuses a request over the usable size, and may refuse one from the     *)
 (* compaction point on, since it can count more tokens than fx's estimate; *)
-(* a refusal leaves an overflow recovery pending. A person may ask for     *)
-(* /compact and a resumed session may need a refold of kept reasoning at   *)
-(* any request; both stay pending until a compaction runs.                 *)
+(* a refusal leaves an overflow recovery pending. A resumed session may    *)
+(* need a refold of kept reasoning at any request; it stays pending until  *)
+(* a compaction runs. A typed /compact runs outside any turn, and nothing  *)
+(* waits for one, so the turn has none.                                    *)
 (*                                                                         *)
 (* An automatic compaction made no progress when the request after it is   *)
 (* at 90% or more of the last request sent before it (after * 10 >=       *)
@@ -33,14 +34,13 @@
 (*                      the request cannot be sent                         *)
 (*   BoundedNoProgress  a turn runs at most MaxNoProgress automatic        *)
 (*                      compactions that make no progress                  *)
-(*   ForcedRuns         an overflow recovery, a manual /compact and a      *)
-(*                      refold are never held or stopped: the compaction   *)
-(*                      runs at that request                               *)
+(*   ForcedRuns         an overflow recovery and a refold are never held   *)
+(*                      or stopped: the compaction runs at that request    *)
 (*   StopOnlyAtCap      the turn stops only after MaxNoProgress automatic  *)
 (*                      compactions that made no progress                  *)
 (*                                                                         *)
 (* Mode selects fx's decision. "guard" is the design. "today" is fx before *)
-(* it: compaction whenever due. The rest are planted bugs: "holds_manual", *)
+(* it: compaction whenever due. The rest are planted bugs:                 *)
 (* "holds_overflow" and "holds_refold" let the hold or the stop apply to   *)
 (* that forced compaction, "no_cap" never stops, "counts_every" counts    *)
 (* every automatic compaction, whether it made progress or not, and        *)
@@ -57,14 +57,14 @@ CONSTANTS
     MaxRequest,     \* bound on the request size, for the checker
     Mode
 
-Modes == {"guard", "today", "holds_manual", "holds_overflow", "holds_refold", "no_cap", "counts_every", "before_compacted"}
+Modes == {"guard", "today", "holds_overflow", "holds_refold", "no_cap", "counts_every", "before_compacted"}
 ASSUME Mode \in Modes
 ASSUME CompactAt <= Usable /\ Usable < MaxRequest /\ Regrowth >= 1 /\ MaxNoProgress >= 1
 
 VARIABLES
     req,            \* size of the next request
     turn,           \* "running", "done", "stopped" (no room), "failed"
-    pending,        \* forced compaction waiting: "none", "manual", "overflow", "refold"
+    pending,        \* forced compaction waiting: "none", "overflow", "refold"
     rebuilt,        \* the next request is the one rebuilt after a compaction
     lastSent,       \* size of the last request sent; 0 for none
     \* fx's state (`window.Headway`)
@@ -80,7 +80,7 @@ VARIABLES
 
 vars == <<req, turn, pending, rebuilt, lastSent, before, noProgress, holdUntil, ghostBefore, stuck, mark, loop, forcedHeld>>
 
-Kinds == {"none", "manual", "overflow", "refold"}
+Kinds == {"none", "overflow", "refold"}
 
 TypeOK ==
     /\ req \in 0..MaxRequest
@@ -119,7 +119,6 @@ NoProgress(b, a) == a * 10 >= b * 9
 \* A forced compaction the decision may not hold or stop. The planted bugs
 \* treat one kind like an automatic compaction.
 Bypasses ==
-    \/ pending = "manual" /\ Mode # "holds_manual"
     \/ pending = "overflow" /\ Mode # "holds_overflow"
     \/ pending = "refold" /\ Mode # "holds_refold"
 
@@ -199,11 +198,10 @@ Request ==
                  /\ Sent
                  /\ UNCHANGED <<turn, rebuilt, before, noProgress, holdUntil, ghostBefore, stuck, mark, loop>>
 
-\* A person asks for /compact, or a resumed session needs a refold, before
-\* the next request.
+\* A resumed session needs a refold before the next request.
 Ask ==
     /\ turn = "running" /\ ~rebuilt /\ pending = "none"
-    /\ \E kind \in {"manual", "refold"} : pending' = kind
+    /\ pending' = "refold"
     /\ UNCHANGED <<req, turn, rebuilt, lastSent, before, noProgress, holdUntil, ghostBefore, stuck, mark, loop, forcedHeld>>
 
 \* The model ends the turn with its answer.

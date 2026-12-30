@@ -14,7 +14,7 @@ const apiKey = process.env.AI_GATEWAY_API_KEY || process.env.FX_API_KEY;
 const model = process.env.FX_MODEL || "google/gemini-2.5-flash-lite";
 
 if (!supportsJspi()) {
-  console.error("Node JSPI is disabled. Run with: node --experimental-wasm-jspi sdk/scripts/test-core-live.mjs");
+  console.error("Node JSPI is disabled. Run with: node --experimental-wasm-jspi sdk/tests/test-core-live.mjs");
   process.exit(2);
 }
 if (!apiKey) {

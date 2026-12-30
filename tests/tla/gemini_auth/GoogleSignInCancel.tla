@@ -26,15 +26,15 @@
 \* Rules:
 \*   CancelStaysCancel      a cancel made before the save began to write saves
 \*                          no login and is reported as a cancel, so only a
-\*                          cancel after the gate is too late (RULES.md R2.4)
+\*                          cancel after the gate is too late (RULES.md D6)
 \*   ToldMatchesSaved       "cancelled" (exit 130) means no login was saved,
 \*                          and "signed in" means it was
 \*   RevokeWhatIsDropped    a cancel that drops granted tokens keeps them to revoke
 \*   InputNeverWaitsOnStore the CLI's thread never waits for the runtime's mutex
 \*                          while the worker waits for another fx's lock
-\*                          (RULES.md R2.1)
+\*                          (RULES.md H3)
 \*   CancelStopsLockWait    once a cancel is recorded, the worker's lock wait
-\*                          can end without the other fx (RULES.md R2.3, R2.4)
+\*                          can end without the other fx (RULES.md D10, RULES D6)
 \*   Settles                every run that is not killed tells the person an end
 \*
 \* Left out: the account fields, the browser page, the TUI (whose frame reads

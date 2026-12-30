@@ -7,7 +7,7 @@ const std = @import("std");
 pub const sessions_checked_max: usize = 64;
 
 /// The shared deadline for `fx doctor`'s network, server, and session checks,
-/// except `--deep`, which has no limit (RULES.md R1.8, R2.3).
+/// except `--deep`, which has no limit (RULES.md A4, RULES D10).
 pub const default_deadline_ms: i64 = 5_000;
 pub const default_deadline_s: i64 = @divExact(default_deadline_ms, std.time.ms_per_s);
 

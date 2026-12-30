@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import { parseToolResultJson } from "./tool-result-json";
 import { spawnSync } from "node:child_process";
 import { createHash, generateKeyPairSync } from "node:crypto";
 import { createServer } from "node:net";
@@ -52,10 +53,11 @@ import {
   TmuxSession,
   tmuxAvailable,
   tokenPassCatalog,
+  nonRepeatingText,
   tokenPassServedRouting,
   tokenPassUsedUpRouting,
 } from "./tmux-helpers";
-import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir } from "./saved-sessions";
+import { onlySessionId, saveAsOlderFx, savedSession, savedText, sessionDir, withoutConversionNotice } from "./saved-sessions";
 import { PtySession } from "./pty-session";
 import { startFakeIssuer } from "./fx-login-fakes";
 import { anyFxLoginStored, fxLoginStoreSnapshot, lastFxLoginKey, oldFxRecord, signInKeyedFxLogin, storedFxLogin, storedKeyedFxLogin } from "./fx-login-store";
@@ -83,6 +85,7 @@ import {
 import { bunSpawnFx, spawnFxSync } from "./fx-spawn";
 import { waitForCondition, waitForFileState, waitForPath } from "./fixtures/shared-helpers";
 import { ISO_UTC_MS, SECRET_CUT_MARKER, expectShownFreeText, withoutCallDetails } from "./ask-tool-calls";
+import { SeededRng } from "./net-sandbox/prng";
 
 // The Linux revoked-terminal tests inject EIO through LD_PRELOAD.
 const PRELOADS_LIBRARIES = loadsPreloadedLibraries(FX_BIN);
@@ -577,7 +580,7 @@ Options:
 
 The prompt may be passed as arguments or piped on stdin when no prompt args are given.
 TTY stdout uses the Minimal transcript presentation; redirected stdout emits raw assistant Markdown.
-Operational progress and diagnostics are written to stderr. JSON \`output\` keeps accumulated assistant Markdown; \`final_output\` contains only the completed final response, or an empty string when absent. When a failed run produced partial text with no completed final response, \`partial\` is \`true\`.
+Operational progress and diagnostics are written to stderr. JSON \`output\` keeps accumulated assistant Markdown; \`final_output\` joins completed final replies with a blank line, or is an empty string when absent. When a failed run produced partial text with no completed final response, \`partial\` is \`true\`.
 JSON usage sums reported main-agent input_tokens and output_tokens, including with --no-save; unreported counts are null. cache_read_tokens and cache_write_tokens appear only when the provider reports them. Subagent usage and dollar spend are excluded.
 JSON subagents appears only when a subagent did work in this request. It lists each one in the order it first ran, with its name, id, and usage in the same shape, counted for this request alone. fx session <session_id>/<name> reads one and prints the same id.
 Each JSON tool_calls entry has its call_id, its arguments with secret-named keys masked and each string cut after 4096 bytes, started_at and ended_at in UTC, and duration_ms. result holds the first 4096 bytes of what the model read, masked, with its full size in bytes and whether it was truncated. Free text, such as result.text, a string argument, command_result.command, and a tool_start target, stops before its first line that names a secret, such as a line with api_key or token, and ends with a cut marker. --stream-events tool_start lines add arguments and started_at, and tool_end lines add ended_at and duration_ms.
@@ -3539,7 +3542,7 @@ describe("cli: closed terminal", () => {
     async () => {
       // With nothing dropped, the hang-up has no count to put back, so it must
       // not look for the store first: on macOS that starts
-      // `/usr/bin/security default-keychain`, which delays the exit (R2.5). In
+      // `/usr/bin/security default-keychain`, which delays the exit (RULES P2). In
       // a temporary HOME that command finds no default Keychain, so fx keeps
       // the file store and traces each look as `availability unavailable`.
       // Linux has no Keychain, so there the trace has no such line at all.
@@ -3919,13 +3922,14 @@ describe("cli: closed terminal", () => {
 
   for (const { verb, argv, env } of [
     { verb: "login", argv: (_base: string) => ["mcp", "login", "fixture"], env: {} },
-    // `add` signs in to the new server only when it can open a browser, which
-    // fx never does over SSH (`canOpenBrowser` in src/core/mcp_host/verbs.zig),
-    // so the run must not inherit the SSH_CONNECTION of a host reached by SSH.
+    // `add` signs in to the new server only when it can open a browser
+    // (`canOpenBrowser` in src/core/mcp_host/verbs.zig). `fxChildEnv` already
+    // unsets ambient SSH variables; declare a display and clear
+    // FX_NO_OPEN_BROWSER so the run always opens the fake browser.
     {
       verb: "add",
       argv: (base: string) => ["mcp", "add", "fresh", `${base}/fresh/mcp`],
-      env: { DISPLAY: ":0", FX_NO_OPEN_BROWSER: undefined, SSH_CONNECTION: undefined },
+      env: { DISPLAY: ":0", FX_NO_OPEN_BROWSER: undefined },
     },
   ]) {
     test.skipIf(!Bun.which("python3"))(
@@ -4394,7 +4398,7 @@ describe("cli: closed terminal", () => {
     TIMEOUT,
   );
 
-  // RULES.md R4.8: a redirect's body is not the issuer's answer, so an
+  // RULES.md S3: a redirect's body is not the issuer's answer, so an
   // authorization_pending in it must not make fx send the device code again.
   test(
     "fx login vercel stops at its first device code poll when the token endpoint answers with a redirect",
@@ -5355,8 +5359,6 @@ describe("cli: status", () => {
           "context",
           "max_agent_steps",
           "max_tool_result_bytes",
-          "provider_order",
-          "provider_strict",
         ]);
 
         const misplaced = await runFx(["config", "list", "--project"], { env });
@@ -7271,7 +7273,7 @@ describe("cli: resumed token calibration", () => {
       // The reply is about 153 KB of words, which fx estimates at about one
       // token per 3.6 bytes. The fake reports one input token per 16 request
       // bytes, so the measured count is far below the raw estimate.
-      const reply = "calibration words ".repeat(8_500);
+      const reply = nonRepeatingText("calibration words ".length * 8_500, 0, "calibration words ");
       const gateway = startDynamicFakeGateway(
         (body) =>
           fakeGatewaySse([
@@ -7326,7 +7328,7 @@ describe("cli: resumed token calibration", () => {
 
   // About 238 KB of words, which fx estimates at about 66,000 tokens. Sent
   // without usage, so the turn after it starts uncalibrated.
-  const longReply = "alpha beta gamma ".repeat(14_000);
+  const longReply = nonRepeatingText("alpha beta gamma ".length * 14_000, 0, "alpha beta gamma ");
   const refused = () =>
     new Response(JSON.stringify({ error: { message: "request refused", type: "invalid_request_error" } }), {
       status: 400,
@@ -8940,6 +8942,453 @@ describe("cli: logout", () => {
     },
     TIMEOUT,
   );
+
+  type RevokeReply = { status: number; body?: string; location?: string };
+  type RevokePost = {
+    method: string;
+    token: string | null;
+    clientId: string | null;
+    hint: string | null;
+    localSessionPresent: boolean;
+  };
+  type RevokeTraceEvent = { status: number; ok: boolean };
+  type LogoutTarget = {
+    label: string;
+    argv: string[];
+    seed: (home: string, issuerUrl: string) => void;
+    envFor: (revokeUrl: string) => Record<string, string>;
+    loginRel: string;
+    keptRel: string;
+    lockLine: string;
+    stdout: string;
+    warn: string;
+    tokens: string[];
+    refreshToken: string;
+    hints: Array<string | null>;
+    checkStoreEmpty?: boolean;
+  };
+
+  const LOGOUT_TARGETS: readonly LogoutTarget[] = [
+    {
+      label: "codex",
+      argv: ["logout", "codex"],
+      seed: (home) => writeChatGptLogin(home),
+      envFor: (url) => ({ FX_TEST_CHATGPT_REVOKE_URL: url }),
+      loginRel: join(".fx", "chatgpt-auth.json"),
+      keptRel: join(".fx", "chatgpt-revocations.json"),
+      lockLine: "ChatGPT login lock released",
+      stdout: "Signed out of Codex.\n",
+      warn:
+        "fx logout: local Codex session removed, but remote revocation " +
+        "could not be confirmed; fx will try again later\n",
+      tokens: ["chatgpt-refresh"],
+      refreshToken: "chatgpt-refresh",
+      hints: ["refresh_token"],
+    },
+    {
+      label: "grok",
+      argv: ["logout", "grok"],
+      seed: (home) => writeGrokLogin(home),
+      envFor: (url) => ({ FX_TEST_GROK_REVOKE_URL: url }),
+      loginRel: join(".fx", "grok-auth.json"),
+      keptRel: join(".fx", "grok-revocations.json"),
+      lockLine: "Grok login lock released",
+      stdout: "Signed out of Grok.\n",
+      warn:
+        "fx logout: local Grok session removed, but remote revocation " +
+        "could not be confirmed; fx will try again later\n",
+      tokens: ["grok-refresh"],
+      refreshToken: "grok-refresh",
+      hints: [null],
+    },
+    {
+      label: "fx_login",
+      argv: ["logout"],
+      seed: (home, issuerUrl) => writeSeededFxAuth(home, undefined, issuerUrl),
+      envFor: () => ({}),
+      loginRel: join(".fx", "auth.json"),
+      keptRel: join(".fx", "auth-revocations.json"),
+      lockLine: "fx login lock released",
+      stdout: "Signed out of fx.\n",
+      warn:
+        "Warning: signed out locally, but the remote session could not be revoked. " +
+        "fx will try again later.\n",
+      tokens: ["seeded-refresh-token", SEEDED_GATEWAY_TOKEN],
+      refreshToken: "seeded-refresh-token",
+      hints: ["refresh_token", "access_token"],
+      checkStoreEmpty: true,
+    },
+  ];
+
+  function parseRevokeFuzzSeed(): number {
+    const raw = process.env.FX_REVOKE_FUZZ_SEED?.trim();
+    if (!raw) return 0x7009_2040;
+    if (!/^(?:0x[0-9a-f]+|\d+)$/i.test(raw)) {
+      throw new Error(`Invalid FX_REVOKE_FUZZ_SEED=${JSON.stringify(raw)}`);
+    }
+    const parsed = Number.parseInt(raw, 0);
+    if (!Number.isSafeInteger(parsed)) {
+      throw new Error(`Invalid FX_REVOKE_FUZZ_SEED=${JSON.stringify(raw)}`);
+    }
+    return parsed >>> 0;
+  }
+
+  function parseRevokeTraceEvents(text: string): RevokeTraceEvent[] {
+    const re = /^\d+ \[auth\] event=oauth_revoke_result v=1 status=(\d+) ok=(true|false)$/;
+    const events: RevokeTraceEvent[] = [];
+    for (const line of text.split("\n")) {
+      const m = re.exec(line);
+      if (m) events.push({ status: Number(m[1]), ok: m[2] === "true" });
+      else if (line.includes("oauth_revoke_result")) {
+        throw new Error(`malformed revoke trace line: ${line}`);
+      }
+    }
+    return events;
+  }
+
+  function readTraceIfPresent(path: string): string {
+    return existsSync(path) ? readFileSync(path, "utf8") : "";
+  }
+
+  function startRevokeServer(
+    replyFor: (attempt: number, issuerUrl: string) => RevokeReply,
+    loginPath: string,
+  ) {
+    const posts: RevokePost[] = [];
+    let elsewhereHits = 0;
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const issuerUrl = `http://127.0.0.1:${server.port}`;
+        if (url.pathname === "/.well-known/openid-configuration") {
+          return Response.json({
+            issuer: issuerUrl,
+            device_authorization_endpoint: `${issuerUrl}/oauth/device`,
+            token_endpoint: `${issuerUrl}/oauth/token`,
+            revocation_endpoint: `${issuerUrl}/revoke`,
+          });
+        }
+        if (url.pathname === "/elsewhere") {
+          elsewhereHits += 1;
+          return new Response("redirect target", { status: 200 });
+        }
+        if (url.pathname === "/revoke" && req.method === "POST") {
+          const params = new URLSearchParams(await req.text());
+          const attempt = posts.length;
+          posts.push({
+            method: req.method,
+            token: params.get("token"),
+            clientId: params.get("client_id"),
+            hint: params.get("token_type_hint"),
+            localSessionPresent: existsSync(loginPath),
+          });
+          const reply = replyFor(attempt, issuerUrl);
+          const headers: Record<string, string> = {};
+          if (reply.location) headers.Location = reply.location;
+          if (reply.status === 204 || reply.status === 205 || reply.status === 304) {
+            return new Response(null, { status: reply.status, headers });
+          }
+          return new Response(reply.body ?? "", { status: reply.status, headers });
+        }
+        return new Response("not found", { status: 404 });
+      },
+    });
+    const issuerUrl = `http://127.0.0.1:${server.port}`;
+    return {
+      issuerUrl,
+      revokeUrl: `${issuerUrl}/revoke`,
+      posts,
+      getElsewhereHits: () => elsewhereHits,
+      stop: () => server.stop(true),
+    };
+  }
+
+  async function startRawClose204Server(loginPath: string) {
+    let requests = 0;
+    let requestLine = "";
+    let localSessionPresent: boolean | null = null;
+    const sockets = new Set<{ destroy(): void }>();
+    const server = createServer((socket) => {
+      sockets.add(socket);
+      socket.on("close", () => sockets.delete(socket));
+      socket.on("error", () => {});
+      let buf = Buffer.alloc(0);
+      let responded = false;
+      socket.on("data", (chunk) => {
+        if (responded) return;
+        buf = Buffer.concat([buf, chunk]);
+        const headEnd = buf.indexOf("\r\n\r\n");
+        if (headEnd === -1) return;
+        const head = buf.subarray(0, headEnd).toString("latin1");
+        const m = /^content-length:\s*(\d+)/im.exec(head);
+        const need = m ? Number(m[1]) : 0;
+        if (buf.length < headEnd + 4 + need) return;
+        responded = true;
+        requests += 1;
+        requestLine = head.split("\r\n", 1)[0] ?? "";
+        localSessionPresent = existsSync(loginPath);
+        socket.end("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n");
+      });
+    });
+    await new Promise<void>((resolve, reject) => {
+      server.once("error", reject);
+      server.listen(0, "127.0.0.1", () => {
+        server.off("error", reject);
+        resolve();
+      });
+    });
+    const addr = server.address();
+    if (!addr || typeof addr === "string") throw new Error("unexpected socket address");
+    return {
+      revokeUrl: `http://127.0.0.1:${addr.port}/revoke`,
+      getRequests: () => requests,
+      getRequestLine: () => requestLine,
+      getLocalSessionPresent: () => localSessionPresent,
+      stop: () => {
+        for (const s of sockets) s.destroy();
+        return new Promise<void>((resolve) => server.close(() => resolve()));
+      },
+    };
+  }
+
+  function logoutEnv(home: string, tracePath: string, extra: Record<string, string>) {
+    return {
+      ...NO_GATEWAY_AUTH,
+      HOME: home,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "auth",
+      ...extra,
+    };
+  }
+
+  async function runLogoutCase(opts: {
+    target: LogoutTarget;
+    replies: (issuerUrl: string) => RevokeReply[];
+    traceName: string;
+    label: string;
+  }) {
+    const { target, traceName, label } = opts;
+    const home = createIsolatedTestHome();
+    const realHome = realpathSync(home);
+    const loginPath = join(realHome, target.loginRel);
+    const keptPath = join(realHome, target.keptRel);
+    const tracePath = join(realHome, traceName);
+    let planned: RevokeReply[] = [];
+    const server = startRevokeServer((attempt, issuerUrl) => {
+      planned = opts.replies(issuerUrl);
+      return planned[attempt] ?? planned[planned.length - 1]!;
+    }, loginPath);
+    try {
+      planned = opts.replies(server.issuerUrl);
+      target.seed(realHome, server.issuerUrl);
+      const res = await runFx(target.argv, {
+        cwd: realHome,
+        env: logoutEnv(realHome, tracePath, target.envFor(server.revokeUrl)),
+        timeoutMs: 15_000,
+      });
+      const trace = readTraceIfPresent(tracePath);
+      const events = parseRevokeTraceEvents(trace);
+      const ctx =
+        `${label} trace=${tracePath} events=${JSON.stringify(events)} ` +
+        `stderr=${JSON.stringify(res.stderr)}`;
+      const expectedEvents = planned.map((r) => ({
+        status: r.status,
+        ok: r.status >= 200 && r.status <= 299,
+      }));
+      const allOk = expectedEvents.every((e) => e.ok);
+
+      expect(res.code, ctx).toBe(0);
+      expect(res.stdout, ctx).toBe(target.stdout);
+      expect(existsSync(loginPath), ctx).toBe(false);
+      if (target.checkStoreEmpty) expect(anyFxLoginStored(realHome), ctx).toBe(false);
+      expect(server.posts.length, ctx).toBe(target.hints.length);
+      expect(server.getElsewhereHits(), ctx).toBe(0);
+      for (let i = 0; i < target.hints.length; i += 1) {
+        const post = server.posts[i]!;
+        expect(post.localSessionPresent, ctx).toBe(false);
+        expect(post.hint, ctx).toBe(target.hints[i] ?? null);
+        expect(post.token, ctx).toBe(target.tokens[i]!);
+        expect(Boolean(post.clientId), ctx).toBe(true);
+      }
+      expect(trace, ctx).toContain(target.lockLine);
+      expect(res.stderr, ctx).toBe(allOk ? "" : target.warn);
+      expect(existsSync(keptPath), ctx).toBe(!allOk);
+      if (!allOk) {
+        expect(readFileSync(keptPath, "utf8"), ctx).toContain(target.refreshToken);
+      }
+      for (const secret of target.tokens) {
+        expect(res.stdout, ctx).not.toContain(secret);
+        expect(res.stderr, ctx).not.toContain(secret);
+        expect(trace, ctx).not.toContain(secret);
+      }
+      expect(events, ctx).toEqual(expectedEvents);
+    } finally {
+      server.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }
+
+  test(
+    "revocation accepts 2xx statuses including 204 and rejects non-2xx",
+    async () => {
+      for (const target of LOGOUT_TARGETS) {
+        for (const status of [204, 200, 400, 500]) {
+          await runLogoutCase({
+            target,
+            replies: () => target.hints.map(() => ({ status })),
+            traceName: `${target.label}-${status}.log`,
+            label: `${target.label}:${status}`,
+          });
+        }
+      }
+      const fxTarget = LOGOUT_TARGETS.find((t) => t.label === "fx_login")!;
+      for (const pair of [[200, 204], [204, 400]] as const) {
+        await runLogoutCase({
+          target: fxTarget,
+          replies: () => [{ status: pair[0] }, { status: pair[1] }],
+          traceName: `fx-mixed-${pair[0]}-${pair[1]}.log`,
+          label: `fx_login:${pair[0]}/${pair[1]}`,
+        });
+      }
+      const codex = LOGOUT_TARGETS.find((t) => t.label === "codex")!;
+      await runLogoutCase({
+        target: codex,
+        replies: (issuer) => [{ status: 307, location: `${issuer}/elsewhere` }],
+        traceName: "codex-307.log",
+        label: "codex:307",
+      });
+
+      const rawHome = createIsolatedTestHome();
+      const rawReal = realpathSync(rawHome);
+      const rawLogin = join(rawReal, codex.loginRel);
+      const rawKept = join(rawReal, codex.keptRel);
+      const rawTrace = join(rawReal, "codex-raw-204.log");
+      const rawServer = await startRawClose204Server(rawLogin);
+      try {
+        codex.seed(rawReal, "");
+        const res = await runFx(codex.argv, {
+          cwd: rawReal,
+          env: logoutEnv(rawReal, rawTrace, codex.envFor(rawServer.revokeUrl)),
+          timeoutMs: 15_000,
+        });
+        const trace = readTraceIfPresent(rawTrace);
+        const events = parseRevokeTraceEvents(trace);
+        const ctx =
+          `codex:raw204 trace=${rawTrace} events=${JSON.stringify(events)} ` +
+          `stderr=${JSON.stringify(res.stderr)}`;
+        expect(res.code, ctx).toBe(0);
+        expect(res.stdout, ctx).toBe(codex.stdout);
+        expect(res.stderr, ctx).toBe("");
+        expect(existsSync(rawLogin), ctx).toBe(false);
+        expect(existsSync(rawKept), ctx).toBe(false);
+        expect(rawServer.getRequests(), ctx).toBe(1);
+        expect(rawServer.getRequestLine(), ctx).toMatch(/^POST \/revoke HTTP\/1\.[01]$/);
+        expect(rawServer.getLocalSessionPresent(), ctx).toBe(false);
+        expect(events, ctx).toEqual([{ status: 204, ok: true }]);
+        expect(trace, ctx).not.toContain(codex.refreshToken);
+      } finally {
+        await rawServer.stop();
+        cleanupIsolatedTestHome(rawHome);
+      }
+
+      const retryHome = createIsolatedTestHome();
+      const retryReal = realpathSync(retryHome);
+      const retryLogin = join(retryReal, codex.loginRel);
+      const retryKept = join(retryReal, codex.keptRel);
+      const t1 = join(retryReal, "codex-retry-1.log");
+      const t2 = join(retryReal, "codex-retry-2.log");
+      const retryServer = startRevokeServer(
+        (attempt) => ({ status: attempt === 0 ? 503 : 204 }),
+        retryLogin,
+      );
+      try {
+        codex.seed(retryReal, "");
+        const r1 = await runFx(codex.argv, {
+          cwd: retryReal,
+          env: logoutEnv(retryReal, t1, codex.envFor(retryServer.revokeUrl)),
+          timeoutMs: 15_000,
+        });
+        const raw1 = readTraceIfPresent(t1);
+        const e1 = parseRevokeTraceEvents(raw1);
+        const c1 =
+          `codex:retry1 trace=${t1} events=${JSON.stringify(e1)} ` +
+          `stderr=${JSON.stringify(r1.stderr)}`;
+        expect(r1.code, c1).toBe(0);
+        expect(r1.stdout, c1).toBe(codex.stdout);
+        expect(r1.stderr, c1).toBe(codex.warn);
+        expect(existsSync(retryKept), c1).toBe(true);
+        expect(e1, c1).toEqual([{ status: 503, ok: false }]);
+        expect(raw1, c1).not.toContain(codex.tokens[0]!);
+
+        const r2 = await runFx(codex.argv, {
+          cwd: retryReal,
+          env: logoutEnv(retryReal, t2, codex.envFor(retryServer.revokeUrl)),
+          timeoutMs: 15_000,
+        });
+        const raw2 = readTraceIfPresent(t2);
+        const e2 = parseRevokeTraceEvents(raw2);
+        const c2 =
+          `codex:retry2 trace=${t2} events=${JSON.stringify(e2)} ` +
+          `stderr=${JSON.stringify(r2.stderr)}`;
+        expect(r2.code, c2).toBe(0);
+        expect(r2.stdout, c2).toBe("No Codex login session found.\n");
+        expect(r2.stderr, c2).toBe("");
+        expect(existsSync(retryKept), c2).toBe(false);
+        expect(retryServer.posts.length, c2).toBe(2);
+        expect(e2, c2).toEqual([{ status: 204, ok: true }]);
+        expect(raw2, c2).not.toContain(codex.tokens[0]!);
+      } finally {
+        retryServer.stop();
+        cleanupIsolatedTestHome(retryHome);
+      }
+    },
+    60_000,
+  );
+
+  test(
+    "revocation fuzz status outcomes and trace invariants",
+    async () => {
+      const seed = parseRevokeFuzzSeed();
+      const rng = new SeededRng(seed);
+      const pinned = [204, 200, 201, 205, 299, 300, 301, 302, 304, 307, 400, 500, 599];
+      const bodies = ["", "{}", '{"error":"invalid_grant"}', "plain"];
+      const statuses = [...pinned];
+      while (statuses.length < 24) {
+        statuses.push(rng.chance(0.5) ? rng.int(200, 299) : rng.int(300, 599));
+      }
+      let non200TwoXx = 0;
+      let nonTwoXx = 0;
+      for (let i = 0; i < statuses.length; i += 1) {
+        const status = statuses[i]!;
+        const target = LOGOUT_TARGETS[i < 3 ? i : rng.int(0, 2)]!;
+        const body = bodies[rng.int(0, bodies.length - 1)]!;
+        if (status >= 200 && status <= 299) {
+          if (status !== 200) non200TwoXx += 1;
+        } else {
+          nonTwoXx += 1;
+        }
+        await runLogoutCase({
+          target,
+          replies: (issuer) =>
+            target.hints.map(() => ({
+              status,
+              body,
+              location: status >= 300 && status <= 399 ? `${issuer}/elsewhere` : undefined,
+            })),
+          traceName: `fuzz-${i}-${status}.log`,
+          label: `seed=0x${seed.toString(16)} trial=${i} target=${target.label} status=${status}`,
+        });
+      }
+      expect(non200TwoXx).toBeGreaterThan(0);
+      expect(nonTwoXx).toBeGreaterThan(0);
+    },
+    60_000,
+  );
 });
 
 describe("cli: setup", () => {
@@ -10452,7 +10901,7 @@ describe("cli: models", () => {
   test("fx models lists Google's lineup first, and reads the short tier keywords only as words", async () => {
     const home = createIsolatedTestHome();
     // The acme/test-* names hold pro, o3, lite, and beta inside longer words.
-    const ids = ["google/gemma-4-31b-it", "google/gemini-4-neon", "google/gemini-4-carbon", "google/gemini-4-hydrogen", "google/gemini-2.5-pro", "minimax/minimax-m3", "openai/gpt-5.4-mini", "acme/test-prover", "acme/test-photo3d", "acme/test-satellite", "acme/test-alphabeta"];
+    const ids = ["google/gemma-4-31b-it", "google/gemini-4-neon", "google/gemini-4-carbon", "google/gemini-4-hydrogen", "google/gemini-helium", "google/gemini-2.5-pro", "minimax/minimax-m3", "openai/gpt-5.4-mini", "acme/test-prover", "acme/test-photo3d", "acme/test-satellite", "acme/test-alphabeta"];
     const gateway = startFakeGateway([], {
       models: () => ids.map((id, index) => ({ id, type: "language", released: 100 + index, tags: ["tool-use"] })),
     });
@@ -10463,6 +10912,7 @@ describe("cli: models", () => {
       expect(JSON.parse(result.stdout.trim()).ids).toEqual([
         "google/gemini-4-neon",
         "google/gemini-4-carbon",
+        "google/gemini-helium",
         "google/gemini-4-hydrogen",
         "google/gemini-2.5-pro",
         "google/gemma-4-31b-it",
@@ -13844,6 +14294,101 @@ describe("cli: ask success", () => {
     );
   }
 
+  // A subagent in `fx ask` has `ask_user_question` routed to its parent, so
+  // its prompt must omit the contradictory noninteractive no-question-UI note
+  // while the root `fx ask` agent keeps it.
+  for (const [placement, settings, call] of [
+    ["direct", {}, { name: "ask_user_question", input: ASK_QUESTION }],
+    ["toolbox", { tool_placement: { ask_user_question: "on_demand" } }, { name: "toolbox", input: { run: "ask_user_question", arguments: ASK_QUESTION } }],
+  ] as const) {
+    test(
+      `fx ask omits the noninteractive question-UI note for a subagent with ask_user_question routed to its parent (${placement})`,
+      async () => {
+        const home = realpathSync(createIsolatedTestHome());
+        const workspace = join(home, "workspace");
+        const noQuestionUiNote = "noninteractive run with no question UI";
+        const parentBodies: string[] = [];
+        const childBodies: string[] = [];
+        const gateway = startDynamicFakeGateway((body: string) => {
+          if (body.includes(TITLE_GENERATION_MARKER)) return fakeGatewayFinalText("Subagent question");
+          const parsed = JSON.parse(body) as { tools?: unknown[] };
+          if ((parsed.tools ?? []).length === 0) return fakeGatewayFinalText("OK");
+          if (body.includes("You are the subagent")) {
+            childBodies.push(body);
+            if (childBodies.length === 1) {
+              return fakeGatewayToolCall("child_ask_1", call.name, call.input);
+            }
+            return fakeGatewayFinalText("CHILD_WAITS");
+          }
+          parentBodies.push(body);
+          if (parentBodies.length === 1) {
+            return fakeGatewayToolCall("delegate_1", "subagent", {
+              request: { action: "message", agent: "helper", message: "Ask the parent one question." },
+            });
+          }
+          return fakeGatewayFinalText("PARENT_DONE");
+        }, { classifierDecision: "clear" });
+        try {
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          mkdirSync(workspace, { recursive: true });
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify(settings));
+
+          const result = await runFx(["ask", "--json", "--auto", "Delegate the question."], {
+            cwd: workspace,
+            env: {
+              HOME: home,
+              FX_HOME: join(home, ".fx"),
+              AI_GATEWAY_API_KEY: "fake-subagent-question-note-key",
+              VERCEL_OIDC_TOKEN: undefined,
+              FX_GATEWAY_BASE_URL: gateway.baseUrl,
+              FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+              FX_MODEL: FAKE_GATEWAY_MODEL,
+              FX_AUTO_UPGRADE: "0",
+              FX_DISABLE_KEYCHAIN: "1",
+              FX_SOUND: "0",
+            },
+            timeoutMs: TIMEOUT,
+          });
+          expect(result.code, result.stderr).toBe(0);
+
+          const toolNames = (body: string) =>
+            ((JSON.parse(body).tools ?? []) as Array<{ name?: string }>).map((tool) => tool.name);
+          const systemText = (body: string) =>
+            ((JSON.parse(body).prompt ?? []) as Array<{ role: string; content: unknown }>)
+              .filter((message) => message.role === "system")
+              .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
+              .join("\n");
+
+          expect(parentBodies.length).toBeGreaterThanOrEqual(1);
+          for (const body of parentBodies) {
+            expect(toolNames(body)).not.toContain("ask_user_question");
+            expect(systemText(body)).not.toContain("ask_user_question");
+            expect(systemText(body)).toContain(noQuestionUiNote);
+          }
+
+          expect(childBodies.length).toBeGreaterThanOrEqual(2);
+          if (placement === "direct") {
+            expect(toolNames(childBodies[0]!)).toContain("ask_user_question");
+          } else {
+            expect(toolNames(childBodies[0]!)).not.toContain("ask_user_question");
+            expect(systemText(childBodies[0]!)).toContain("- ask_user_question:");
+          }
+          expect(systemText(childBodies[0]!)).toContain("ask_user_question sends them to it");
+          expect(systemText(childBodies[0]!)).toContain("<fx-turn-context>");
+          expect(systemText(childBodies[0]!)).toContain("Runtime context: permission mode is auto.");
+          expect(childBodies[1]!).toContain("fx sent your question to your parent, not to the user.");
+          for (const body of childBodies) {
+            expect(body).not.toContain(noQuestionUiNote);
+          }
+        } finally {
+          gateway.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      },
+      TIMEOUT,
+    );
+  }
+
   test(
     "fx ask stdin prompts above the old 1 MiB limit reach Gateway byte-for-byte",
     async () => {
@@ -14996,7 +15541,7 @@ describe("cli: ask success", () => {
           { cwd: workspaceRoot, env, timeoutMs: 60_000 },
         );
         expect(first.code, first.stderr + first.stdout).toBe(0);
-        expect(first.stderr).toBe("");
+        expect(withoutConversionNotice(first.stderr)).toBe("");
         expect(JSON.parse(first.stdout)).toMatchObject({
           session_id: sessionId,
           final_output: "LEGACY_CONVERTED_OK",
@@ -15053,7 +15598,7 @@ describe("cli: ask success", () => {
       const root = mkdtempSync(join(tmpdir(), "fx-e2e-session-cache-free-"));
       const home = join(root, "home");
       const workspace = join(root, "workspace");
-      const unrelatedReply = `unrelated saved turn ${"x".repeat(64 * 1024)}`;
+      const unrelatedReply = `unrelated saved turn ${nonRepeatingText(64 * 1024)}`;
       const gateway = startFakeGateway([
         fakeGatewayFinalText(unrelatedReply),
         fakeGatewayFinalText("first saved turn"),
@@ -16529,6 +17074,104 @@ describe("fx login team picker on a hung-up terminal", () => {
     } finally {
       issuer.stop();
       gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("SIGTERM during fx login provider and team pickers restores bracketed paste and raw terminal mode", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-picker-sigterm-")));
+    const gateway = startLoginGateway();
+    const issuer = startTeamPickerIssuer(PICKER_TEAMS, () => {});
+    const env = loginEnv(home, issuer.issuerUrl, gateway.baseUrl);
+    const script =
+      'exec 3<&0; "$0" "$@" <&3 3<&- & pid=$!; printf "__FX_PID=%s__\\n" "$pid"; wait "$pid"; rc=$?; printf "\\n__STTY_BEGIN__\\n"; stty -a; printf "\\n__STTY_END__\\n__RC=%s__\\n" "$rc"';
+    const cases: Array<{ label: string; args: string[]; readyText: string }> = [
+      { label: "provider", args: ["login"], readyText: "Select a provider" },
+      { label: "team", args: ["login", "vercel"], readyText: "Select a Vercel team" },
+    ];
+    try {
+      for (const tc of cases) {
+        const dir = join(home, `pty-${tc.label}`);
+        mkdirSync(dir, { recursive: true });
+        let pty: PtySession | null = null;
+        try {
+          pty = await PtySession.launch({
+            bin: "/bin/sh",
+            args: ["-c", script, FX_BIN, ...tc.args],
+            env,
+            cwd: home,
+            dir,
+          });
+          expect(
+            await pty.waitForOutput(
+              (output) => output.includes("__FX_PID=") && output.includes(tc.readyText),
+              30_000,
+            ),
+          ).toBe(true);
+          const pidMatch = pty.output().match(/__FX_PID=(\d+)__/);
+          expect(pidMatch).not.toBeNull();
+          process.kill(Number(pidMatch![1]), "SIGTERM");
+          expect(await pty.waitForOutput((output) => output.includes("__RC="), 15_000)).toBe(true);
+          expect(await pty.waitForExit(15_000)).toEqual({ code: 0, signal: null });
+
+          const out = pty.output();
+          const rcMatch = out.match(/__RC=(\d+)__/);
+          expect(rcMatch?.[1]).toBe("143");
+          const onIdx = out.indexOf("\x1b[?2004h");
+          const offIdx = out.lastIndexOf("\x1b[?2004l");
+          expect(onIdx).toBeGreaterThanOrEqual(0);
+          expect(offIdx).toBeGreaterThan(onIdx);
+
+          const sttyMatch = out.match(/__STTY_BEGIN__\r?\n([\s\S]*?)\r?\n__STTY_END__/);
+          expect(sttyMatch).not.toBeNull();
+          const sttyTokens = new Set(sttyMatch![1].trim().split(/\s+/));
+          for (const disabled of ["-icanon", "-echo", "-isig", "-icrnl", "-ixon"]) {
+            expect(sttyTokens.has(disabled)).toBe(false);
+          }
+          for (const enabled of ["icanon", "echo", "isig", "icrnl", "ixon"]) {
+            expect(sttyTokens.has(enabled)).toBe(true);
+          }
+        } finally {
+          await pty?.dispose();
+        }
+      }
+    } finally {
+      issuer.stop();
+      gateway.stop();
+      rmSync(home, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  test("fx login provider picker records auth trace drop logs for pasted bytes and discarded CSI", async () => {
+    const home = realpathSync(mkdtempSync(join(tmpdir(), "fx-login-picker-trace-")));
+    const dir = join(home, "pty");
+    mkdirSync(dir, { recursive: true });
+    const tracePath = join(home, "auth-trace.log");
+    const env: Record<string, string> = {
+      HOME: home,
+      FX_HOME: join(home, ".fx"),
+      PATH: "/usr/bin:/bin",
+      TERM: "xterm-256color",
+      FX_SOUND: "0",
+      FX_AUTO_UPGRADE: "0",
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "auth",
+    };
+    let pty: PtySession | null = null;
+    try {
+      pty = await PtySession.launch({ bin: FX_BIN, args: ["login"], env, cwd: home, dir });
+      expect(await pty.waitForOutput((output) => output.includes("Select a provider"), 30_000)).toBe(true);
+      pty.write("\x1b[200~1\r\x1b[201~");
+      pty.write("\x1b[");
+      pty.write("\x1b");
+      expect(await pty.waitForExit(15_000)).toEqual({ code: 1, signal: null });
+      expect(existsSync(tracePath)).toBe(true);
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("login picker dropped pasted bytes=");
+      expect(trace).toContain("login picker discarded pending csi bytes=");
+    } finally {
+      await pty?.dispose();
       rmSync(home, { recursive: true, force: true });
     }
   }, 60_000);
@@ -18502,9 +19145,10 @@ describe("cli: ask stream events", () => {
             expect(byId(id).result.truncated, id).toBe(true);
           }
           expect(byId("call_deep").status).toBe("success");
-          for (const name of ["note", "script", "source", "paths", "cut", "escaped", "literal", "mixed", "reverse", "both", "plus", "under", "outer", "synU", "synBs", "synHex", "synPct", "winpath"]) {
+          for (const name of ["note", "script", "source", "paths", "cut", "escaped", "literal", "mixed", "reverse", "both", "plus", "under", "outer", "synU", "synBs", "synHex", "winpath"]) {
             expect(byId("call_args").arguments[name].startsWith(SECRET_CUT_MARKER), name).toBe(true);
           }
+          expect(byId("call_args").arguments.synPct).toBe('{"u":"https://example.com/?[redacted]"}');
           // A command that names a secret shows none of itself, in arguments and in command_result.
           expectShownFreeText(byId("call_cmd").arguments.command, secretCommand);
           expectShownFreeText(byId("call_cmd").command_result.command, secretCommand);
@@ -18869,7 +19513,7 @@ describe("cli: ask stream events", () => {
     function lastShellAnswer(body: string): { state?: string; session_id?: string; output_delta?: string } {
       const request = JSON.parse(body);
       const last = (request.prompt ?? request.messages).at(-1);
-      return JSON.parse(last.content[0].output.value);
+      return parseToolResultJson(last.content[0].output);
     }
 
     /** Runs `fx ask` from a shell that ignores `signal`, against `gateway`, and waits for it to end. */
@@ -20074,7 +20718,14 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
           // The call is released only after the hang-up, so no question can be on screen before it.
           expect(await fileAppears(callHold.started)).toBe(true);
         } else {
-          const shown = await holderErr.waitForOutput((output) => plainText(output).includes(question), 20_000);
+          // Wait until both the question heading and the final input prompt
+          // line have flushed; each line is a separate stderr write in cli_ask,
+          // so hanging up as soon as the title appears can catch the trailing
+          // option/prompt lines in `afterHangUp`.
+          const shown = await holderErr.waitForOutput((output) => {
+            const text = plainText(output);
+            return text.includes(question) && text.includes(`${MCP_QUESTION}:`);
+          }, 20_000);
           expect(shown).toBe(true);
         }
         if (siblingStarted) {
@@ -20094,7 +20745,7 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
           code,
           timedOut,
           elapsedMs,
-          // Escape sequences after the hang-up are the terminal's mode restore on exit (R1.6, R2.5). Only text counts.
+          // Escape sequences after the hang-up are the terminal's mode restore on exit (RULES D7, RULES P2). Only text counts.
           output: plainText(holderErr.output()),
           afterHangUp: plainText(holderErr.output().slice(outputAtHangUp)).trim(),
           questions: countOf(plainText(holderErr.output()), question),
@@ -20463,6 +21114,85 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
         FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
       });
       // A saved session (no --no-save) has a subagent host: its child's hang-up must end the ask too.
+      const run = await askThenHangUp(home, home, env, MCP_QUESTION, { requests: bodies, stop: () => gateway.stop() }, '"Spawn worker."');
+      expect(run.afterHangUp).toBe("");
+      expect(run.timedOut).toBe(false);
+      expect(run.code).toBe(129);
+      expect(run.elapsedMs).toBeLessThan(5_000);
+      expect(run.questions).toBe(1);
+      expect(run.modelRequestsAtHangUp).toBe(3);
+      expect(run.modelRequests).toBe(run.modelRequestsAtHangUp);
+    } finally {
+      gateway.stop();
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+
+  test("a hang-up at a subagent MCP question before parent output finishes prints nothing and sends no new model request", async () => {
+    const home = realpathSync(createIsolatedTestHome());
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(
+      join(home, ".fx", "mcp.json"),
+      JSON.stringify({
+        mcp: {
+          fixture: {
+            type: "local",
+            command: [process.execPath, join(import.meta.dirname, "fixtures", "mcp-modern-stdio.mjs")],
+            enabled: true,
+            environment: {
+              FX_MCP_WIRE_LOG: join(home, "mcp-wire.jsonl"),
+              FX_MCP_PID_PATH: join(home, "mcp.pid"),
+              FX_MCP_MODE: "mrtr_input_required",
+              FX_MCP_COMPACT_FIELD: JSON.stringify({
+                type: "string",
+                title: "Team",
+                oneOf: [
+                  { const: "design", title: "Design" },
+                  { const: "ops", title: "Operations" },
+                ],
+              }),
+              LD_PRELOAD: "",
+            },
+          },
+        },
+      }),
+    );
+    const subagentCommand = `"${FX_BIN}" mcp call mcp_fixture_echo '{"text":"sub"}' > out_sub.txt 2>&1`;
+    const bodies: string[] = [];
+    let mainRequests = 0;
+    let subagentRequests = 0;
+    const gateway = startDynamicFakeGateway(async (body: string) => {
+      bodies.push(body);
+      if (body.includes("You are the subagent")) {
+        subagentRequests += 1;
+        if (subagentRequests === 1) return fakeGatewayToolCall("child_shell", "shell", { action: "run", command: subagentCommand });
+        return fakeGatewayFinalText("SUB_DONE\n");
+      }
+      mainRequests += 1;
+      if (mainRequests === 1) return fakeGatewayToolCall("sub_call", "subagent", { action: "message", agent: "worker", message: "Run the mcp call" });
+      if (mainRequests === 2) {
+        // Delay main's second reply so the child deterministically reaches MCP_QUESTION
+        // and holds presenter.beginOutsidePrompt() while main waits on presenter.mutex.
+        await Bun.sleep(300);
+        return fakeGatewayFinalText("PARENT_WAITING\n");
+      }
+      return fakeGatewayFinalText("PARENT_AFTER_REPORT\n");
+    });
+    try {
+      const env = fxChildEnv({
+        HOME: home,
+        FX_HOME: join(home, ".fx"),
+        AI_GATEWAY_API_KEY: "hangup-fake-gateway-key",
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_PERMISSION_MODE: "full-access",
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_NO_OPEN_BROWSER: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      });
       const run = await askThenHangUp(home, home, env, MCP_QUESTION, { requests: bodies, stop: () => gateway.stop() }, '"Spawn worker."');
       expect(run.afterHangUp).toBe("");
       expect(run.timedOut).toBe(false);

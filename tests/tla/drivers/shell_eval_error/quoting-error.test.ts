@@ -21,7 +21,7 @@ import { test } from "bun:test";
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
-import { artifacts, binary, targetHelpers, targetModule, testEnvironment } from "../lib/context";
+import { artifacts, binary, parseToolResultJson, targetHelpers, targetModule, testEnvironment } from "../lib/context";
 import { runTlc, TLA_ROOT } from "../lib/tlc";
 
 const helpers = await targetHelpers();
@@ -95,7 +95,7 @@ function shellToolResult(body: string): { output_delta?: string; retry_guidance?
   const message = prompt.filter((entry) => entry.role === "tool").at(-1);
   const part = message?.content.find((entry) => entry.type === "tool-result");
   assert.ok(part?.output, "the second request holds no shell tool result");
-  return JSON.parse(part.output.value);
+  return parseToolResultJson(part.output) as { output_delta?: string; retry_guidance?: string; exit_code?: number };
 }
 
 // The class of the first line a shell printed, by what the line looks like, and
