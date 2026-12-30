@@ -3005,6 +3005,279 @@ if (durabilityKind === "memory") {
       await agent.close();
     }
   });
+
+  test("a steer over 64 KiB ends the running turn and runs as its own turn, while 64 KiB still joins", async () => {
+    const steers = [];
+    let endedForSteer = 0;
+    let steerErrors = 0;
+    const held = holdStep("steer-limit-0");
+    const create = createDurableAgentFactory({
+      harness: () => ({
+        async open(args) {
+          const engine = await scriptedHarness()().open(args);
+          return {
+            ...engine,
+            prompt(input, options) {
+              const turn = engine.prompt(typeof input === "string" && input.length > 64 * 1024 ? "large-turn" : input, options);
+              return {
+                ...turn,
+                steer(text, id) {
+                  const bytes = encoder.encode(typeof text === "string" ? text : text.map((b) => b.text).join("\n")).byteLength;
+                  if (bytes > 64 * 1024) {
+                    steerErrors += 1;
+                    throw new RangeError("steering text exceeds limit");
+                  }
+                  steers.push({ id, bytes });
+                  return args.store.append({ idempotencyKey: `steer:${id}`, data: encoder.encode("{}"), marks: [{ accepted: id }, { placed: id }] });
+                },
+                endForSteer() {
+                  endedForSteer += 1;
+                  held.release();
+                },
+              };
+            },
+            get openTurn() { return engine.openTurn; },
+          };
+        },
+      }),
+      defaultDurability: async () => memory(),
+    });
+    const agent = create({ durability: memory() });
+    const mark = prompted.length;
+    try {
+      const session = agent.session();
+      const turn = session.prompt("steer-limit", { messageId: "t-base" });
+      await held.holding;
+      await session.steer("a".repeat(64 * 1024), { messageId: "s-exact" });
+      assert.deepEqual(steers, [{ id: "s-exact", bytes: 64 * 1024 }], "an exact 64 KiB steer joins inline");
+      assert.equal(endedForSteer, 0);
+      await session.steer("x".repeat(70_000), { messageId: "s-large" });
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(steerErrors, 0, "the oversized steer never reached turn.steer()");
+      assert.equal(endedForSteer, 1, "the oversized steer requested endForSteer()");
+      assert.equal((await turn.result).stopReason, "end_turn");
+      await untilIdle(agent);
+      assert.deepEqual(prompted.slice(mark), ["t-base", "s-large"], "the oversized steer ran as its own turn");
+      // Multi-byte UTF-8 and multi-block text exceeding 64 KiB UTF-8 bytes are also non-joinable.
+      const folded = foldSessionLog([
+        { cursor: "1", entry: { k: "input", key: "prompt:p1", type: "prompt", messageId: "p1", input: "hi" } },
+        { cursor: "2", entry: { k: "record", data: "e30=", marks: [{ start: "p1" }] } },
+        { cursor: "3", entry: { k: "input", key: "steer:s-mb", type: "steer", messageId: "s-mb", input: "é".repeat(32 * 1024 + 1) } },
+        { cursor: "4", entry: { k: "input", key: "steer:s-blk", type: "steer", messageId: "s-blk", input: [{ type: "text", text: "a".repeat(40_000) }, { type: "text", text: "b".repeat(40_000) }] } },
+      ]);
+      assert.equal(folded.endOpen, true);
+      assert.deepEqual(folded.steers, []);
+      assert.deepEqual(folded.pending.map((item) => item.messageId), ["s-mb", "s-blk"]);
+    } finally {
+      held.release();
+      await agent.close();
+    }
+  });
+
+  test("queued oversized and empty-text steers on resume do not retry-loop", async () => {
+    const durability = memory();
+    let steerCalls = 0;
+    let resumeCalls = 0;
+    let endedForSteer = 0;
+    const held = holdStep("resume-steer-0");
+    const makeHarness = () => ({
+      async open(args) {
+        const engine = await scriptedHarness()().open(args);
+        const wrap = (turn) => ({
+          ...turn,
+          steer(input, id) {
+            steerCalls += 1;
+            const text = typeof input === "string" ? input : Array.isArray(input) ? input.map((b) => b.text).join("\n") : "";
+            if (text.length === 0 || encoder.encode(text).byteLength > 64 * 1024) throw new TypeError("non-joinable steer");
+            return args.store.append({ idempotencyKey: `steer:${id}`, data: encoder.encode("{}"), marks: [{ accepted: id }, { placed: id }] });
+          },
+          endForSteer() { endedForSteer += 1; },
+        });
+        return {
+          ...engine,
+          prompt(input, options) {
+            if (Array.isArray(input) && input.every((b) => b?.type === "text" && b.text === "")) {
+              return scriptedTurn(async () => ({ stopReason: "error", error: { name: "TypeError", message: "prompt is empty" } }), () => {});
+            }
+            return wrap(engine.prompt(typeof input === "string" && input.length > 64 * 1024 ? "large-resumed" : input, options));
+          },
+          resume(options) {
+            resumeCalls += 1;
+            return wrap(engine.resume(options));
+          },
+          get openTurn() { return engine.openTurn; },
+        };
+      },
+    });
+    const first = createDurableAgentFactory({ harness: makeHarness, defaultDurability: async () => memory() })({ durability });
+    const second = createDurableAgentFactory({ harness: makeHarness, defaultDurability: async () => memory() })({ durability });
+    const session = first.session();
+    try {
+      const firstTurn = session.prompt("resume-steer", { messageId: "t-open" });
+      void firstTurn.result.catch(() => {});
+      await held.holding;
+      const log = await first[Symbol.for("libfx.durableInternals")].openLog(session.id);
+      await first.handOff({ within: 10 });
+      await first.close();
+      await log.append({ k: "input", key: "steer:pre-large", type: "steer", messageId: "pre-large", input: "x".repeat(70_000) });
+      await log.append({ k: "input", key: "steer:pre-empty", type: "steer", messageId: "pre-empty", input: [{ type: "text", text: "" }] });
+      held.release();
+      const after = await second.session(session.id).prompt("after", { messageId: "t-after" }).result;
+      assert.equal(after.stopReason, "end_turn");
+      await untilIdle(second);
+      assert.equal(steerCalls, 0, "neither oversized nor empty-text steer was handed to turn.steer()");
+      assert.ok(endedForSteer >= 1, "endForSteer() was signalled for the queued non-joinable steer");
+      assert.equal(resumeCalls, 1, "the open turn resumed once without retry-looping");
+    } finally {
+      held.release();
+      await first.close().catch(() => {});
+      await second.close().catch(() => {});
+    }
+  });
+
+  test("a synchronous throw from turn.steer() does not escape drive() or skip a cancel in the same readOnce() batch", async () => {
+    const base = memory();
+    let wrapped = null;
+    let gateRead = null;
+    let releaseRead = null;
+    let readAfterBatch = 0;
+    let batchDelivered = false;
+    let cancelledBeforeNextRead = false;
+    const durability = {
+      ...base,
+      create() {
+        const backend = base.create();
+        return wrapped ??= {
+          ...backend,
+          async session(id) {
+            const log = await backend.session(id);
+            return {
+              ...log,
+              async readSince(cursor) {
+                if (gateRead !== null) await gateRead;
+                if (batchDelivered) readAfterBatch += 1;
+                const entries = await log.readSince(cursor);
+                if (entries.some(({ entry }) => entry?.type === "steer") && entries.some(({ entry }) => entry?.type === "cancel")) {
+                  batchDelivered = true;
+                }
+                return entries;
+              },
+            };
+          },
+        };
+      },
+    };
+    let steerCalls = 0;
+    const held = holdStep("sync-throw-0");
+    const create = createDurableAgentFactory({
+      harness: () => ({
+        async open(args) {
+          const engine = await scriptedHarness()().open(args);
+          const wrap = (turn) => ({
+            ...turn,
+            steer() {
+              steerCalls += 1;
+              throw new Error("sync steer boom");
+            },
+            cancel(options) {
+              if (batchDelivered && readAfterBatch === 0) cancelledBeforeNextRead = true;
+              return turn.cancel(options);
+            },
+          });
+          return {
+            ...engine,
+            prompt: (input, options) => wrap(engine.prompt(input, options)),
+            resume: (options) => wrap(engine.resume(options)),
+            get openTurn() { return engine.openTurn; },
+          };
+        },
+      }),
+      defaultDurability: async () => memory(),
+    });
+    const agent = create({ durability });
+    try {
+      const session = agent.session();
+      const turn = session.prompt("sync-throw", { messageId: "t-sync" });
+      await held.holding;
+      const log = await agent[Symbol.for("libfx.durableInternals")].openLog(session.id);
+      const [turnReader] = runningSteerReaders(durability.create(), session);
+      await turnReader();
+      gateRead = new Promise((resolve) => { releaseRead = resolve; });
+      await log.append({ k: "input", key: "steer:s-boom", type: "steer", messageId: "s-boom", input: "boom" });
+      await log.append({ k: "input", key: "cancel:c-same", type: "cancel", messageId: "c-same" });
+      const read = turnReader();
+      releaseRead();
+      gateRead = null;
+      await read;
+      await new Promise((resolve) => setImmediate(resolve));
+      assert.equal(steerCalls, 1, "turn.steer() was invoked for the steer");
+      assert.equal(batchDelivered, true, "steer and cancel landed in one readOnce() batch");
+      assert.equal(cancelledBeforeNextRead, true, "cancel ran during the same readOnce() batch despite turn.steer() throwing");
+      assert.equal((await turn.result).stopReason, "cancelled");
+
+      // Also verify the state.steers startup path on resume does not escape drive().
+      const s2 = agent.session();
+      const held2 = holdStep("sync-resume-0");
+      try {
+        const first2 = s2.prompt("sync-resume", { messageId: "t-sync-2" });
+        void first2.result.catch(() => {});
+        await held2.holding;
+        const log2 = await agent[Symbol.for("libfx.durableInternals")].openLog(s2.id);
+        await agent.handOff({ within: 10 });
+        await agent.close();
+        await log2.append({ k: "input", key: "steer:s-resume-boom", type: "steer", messageId: "s-resume-boom", input: "boom" });
+        held2.release();
+        const agent2 = create({ durability });
+        try {
+          assert.equal((await agent2.session(s2.id).prompt("done", { messageId: "t-done-2" }).result).stopReason, "end_turn");
+        } finally {
+          await agent2.close();
+        }
+      } finally {
+        held2.release();
+      }
+    } finally {
+      releaseRead?.();
+      held.release();
+      await agent.close().catch(() => {});
+    }
+  });
+
+  test("session.steer() calls checkPrompt() and rejects invalid or empty blocks before storing", async () => {
+    const checked = [];
+    const create = createDurableAgentFactory({
+      harness: () => ({
+        checkPrompt(input) {
+          checked.push(input);
+          if (Array.isArray(input)) {
+            for (const block of input) {
+              if (block?.type === "text" && typeof block.text !== "string") throw new TypeError("text block requires string");
+            }
+            if (!input.some((block) => block?.type === "image" || (block?.type === "text" && block.text.length > 0))) {
+              throw new TypeError("prompt is empty");
+            }
+          }
+        },
+        open: (args) => scriptedHarness()().open(args),
+      }),
+      defaultDurability: async () => memory(),
+    });
+    const agent = create({ durability: memory() });
+    try {
+      const session = agent.session(await agent.newSessionId());
+      const log = await agent[Symbol.for("libfx.durableInternals")].openLog(session.id);
+      const countInputs = async () => (await log.read()).filter(({ entry }) => entry?.k === "input").length;
+      await assert.rejects(session.steer([{ type: "text", text: "" }], { messageId: "bad-empty" }), /prompt is empty/);
+      await assert.rejects(session.steer([{ type: "text", text: 123 }], { messageId: "bad-num" }), /text block requires string/);
+      assert.equal(await countInputs(), 0, "rejected steers were not stored");
+      assert.deepEqual(checked, [[{ type: "text", text: "" }], [{ type: "text", text: 123 }]]);
+      await session.steer("valid steer", { messageId: "good-steer" });
+      assert.equal(await countInputs(), 1, "accepted steer was stored");
+      assert.equal(checked.at(-1), "valid steer");
+    } finally {
+      await agent.close();
+    }
+  });
 }
 
 test("a retried image prompt the log already holds is answered without writing its images again", async () => {

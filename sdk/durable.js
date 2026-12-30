@@ -1944,9 +1944,19 @@ export function messageEntries(state, message) {
   return entries;
 }
 
-// Whether a steer's input can join a turn: text. One with images or
-// resources runs as its own turn, after the running one hands off to it.
-const joinable = (input) => typeof input === "string" || (Array.isArray(input) && input.every((block) => block?.type === "text"));
+// Matches maxSteeringMessageBytes in sdk/engine.js and max_message_bytes in
+// src/acp/libfx_steering.zig (durable.js cannot import from sdk/engine.js).
+const maxJoinableSteerBytes = 64 * 1024;
+
+// Whether a steer's input can join a turn: non-empty text within the limit.
+// Larger text steers, images, and resources end the running turn at its next
+// safe point and run as their own turn.
+function joinable(input) {
+  if (typeof input === "string") return input.length > 0 && encoder.encode(input).byteLength <= maxJoinableSteerBytes;
+  if (!Array.isArray(input) || !input.every((block) => block?.type === "text" && typeof block.text === "string")) return false;
+  const text = input.map((block) => block.text).join("\n");
+  return text.length > 0 && encoder.encode(text).byteLength <= maxJoinableSteerBytes;
+}
 
 // Whether `message` reuses the id of the session's other kind of input: one
 // id names one input, prompt or steer.
@@ -2818,7 +2828,7 @@ class SessionWorker {
       // opener or one that reused the id, which the log never runs.
       if (steer.messageId === messageId) return;
       if (!joinable(steer.input)) endTurn();
-      else if (!ending) void turn.steer(steer.input, steer.messageId).catch(() => {});
+      else if (!ending) void Promise.resolve().then(() => turn.steer(steer.input, steer.messageId)).catch(() => {});
     };
     const readOnce = async () => {
       const entries = await log.readSince(since);
@@ -3810,9 +3820,9 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         /**
          * Guidance for the running turn, or the next turn when none runs: it
          * cuts a streaming reply short, waits for a running tool, and joins a
-         * turn waiting to start. A steer with images or resources cannot
-         * join a turn: the running one ends at its next safe point and the
-         * steer runs next. With `messageId`, a retried call adds nothing;
+         * turn waiting to start. A steer with images, resources, or more than
+         * 64 KiB of text cannot join a turn: the running one ends at its next
+         * safe point and the steer runs next. With `messageId`, a retried call adds nothing;
          * one id names one input of the session, prompt or steer: reusing a
          * prompt's id throws `FX_MESSAGE_ID_IN_USE`, or, where the queue
          * outlives the process and the sender reads no log, the worker drops
@@ -3832,6 +3842,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           const messageId = steerOptions.messageId ?? newId("str");
           if (!validId(messageId)) throw new TypeError(`messageId must be ${idRule}`);
           admit(sent.input);
+          plugged.checkPrompt?.(sent.input);
           // A steer's images go in the session's image store before the steer
           // that names them, as a prompt's do; storing one again under its
           // name is harmless, so a retry needs no check.
