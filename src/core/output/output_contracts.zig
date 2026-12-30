@@ -4705,7 +4705,7 @@ fn writeOlderAliasWarning(writer: *std.Io.Writer, article: []const u8, rule: typ
 /// an allow must use: the rows name the tool in words, and `fx mcp show` and
 /// `/mcp` give its own name, so only the agent's search results, which Ctrl+O
 /// shows, and `fx mcp call list` in a command fx's shell tool runs, give it.
-const where_agent_name = "Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.";
+const where_agent_name = "Press ctrl+o to see that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.";
 
 /// What `/permissions` and `fx permissions` say of an exact allow of a
 /// permission name more than one MCP tool could have. Terminal-safe.
@@ -5740,8 +5740,8 @@ test "a rule that names an MCP tool the way an older fx did, or an exact allow o
     try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule ask mcp_a_b_c_3" ++ older ++ "fx still asks before it runs each tool an older fx could have given that name. To ask only for the tool you mean," ++ in_full) != null);
     // A short numbered name holds only the tool whose permission name is what it kept, so no word claims more.
     try std.testing.expect(std.mem.find(u8, text, "starts the same way") == null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_* has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name the agent calls it by keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. Press ctrl+o to see that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_* has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name the agent calls it by keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name the agent calls it by. Press ctrl+o to see that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
     try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, text, "[permissions] warning:"));
     const rows = try snapshot.panelRows(arena);
     var warned: usize = 0;

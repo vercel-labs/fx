@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { FX_BIN, cleanupIsolatedTestHome, createIsolatedTestHome, fxChildEnv, runFx } from "../evals/eval-helpers";
 import { waitForCondition } from "./fixtures/shared-helpers";
-import { spawnFx } from "./fx-spawn";
+import { bunSpawnFxSync, spawnFx } from "./fx-spawn";
 import { LineQueue } from "./line-queue";
 import { processAlive } from "./process-alive";
 import { endedLogLines, onlySessionId, rootSessionIds, savedSession, savedToolCallIds, savedToolResults } from "./saved-sessions";
@@ -322,5 +322,161 @@ export async function runSubagentCancelScenario(opts: SubagentCancelOptions): Pr
     gw.stop();
     for (const pid of livePids) if (processAlive(pid)) try { process.kill(pid, "SIGKILL"); } catch {}
     cleanupFixture(f);
+  }
+}
+
+export type ReplayedFrame = { index: number; rows: string[] };
+
+export function replayTapeStdoutFrames(f: Fixture, tapePath: string, label: string): ReplayedFrame[] {
+  const res = bunSpawnFxSync(["replay", tapePath, "--frames"], {
+    cwd: f.workspace,
+    env: { HOME: f.home, FX_DISABLE_KEYCHAIN: "1", FX_SOUND: "0" },
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  expect(res.exitCode, `${label}: fx replay failed: ${res.stderr.toString()}`).toBe(0);
+  const out = res.stdout.toString();
+  const re = /^--- frame (\d+) \((\w+), [^)]+\) ---$/gm;
+  const matches = Array.from(out.matchAll(re));
+  const frames: ReplayedFrame[] = [];
+  let prevKey = "";
+  for (let i = 0; i < matches.length; i += 1) {
+    const m = matches[i]!;
+    const kind = m[2]!;
+    if (kind !== "stdout") continue;
+    const start = (m.index ?? 0) + m[0].length;
+    const end = i + 1 < matches.length ? (matches[i + 1]!.index ?? out.length) : out.length;
+    const body = out.slice(start, end);
+    const rows = body
+      .split("\n")
+      .filter((line) => line.startsWith("|") && line.endsWith("|"))
+      .map((line) => line.slice(1, -1).trimEnd());
+    if (rows.length === 0) continue;
+    const key = rows.join("\n");
+    if (key === prevKey) continue;
+    prevKey = key;
+    frames.push({ index: Number.parseInt(m[1]!, 10), rows });
+  }
+  return frames;
+}
+
+const STATUSLINE_RE = /\b(?:full access|auto|ask)\b|gpt-|claude-|gemini-|run \/login|esc esc/i;
+
+type FooterBounds = { compTop: number; permModalOpen: boolean; composerExpanded: boolean };
+
+function footerBounds(rows: readonly string[]): FooterBounds {
+  let lastNonEmpty = rows.length - 1;
+  while (lastNonEmpty >= 0 && rows[lastNonEmpty]!.trim() === "") lastNonEmpty -= 1;
+  let statusRow = -1;
+  for (let i = lastNonEmpty; i >= 0 && i >= lastNonEmpty - 3; i -= 1) {
+    const r = rows[i]!.trim();
+    if (r === "") break;
+    if (STATUSLINE_RE.test(r)) statusRow = i;
+  }
+  if (statusRow < 0) return { compTop: rows.length, permModalOpen: false, composerExpanded: false };
+
+  let permIdx = -1;
+  for (let i = statusRow - 1; i >= 0 && i >= statusRow - 14; i -= 1) {
+    if (rows[i]!.includes("Permission needed")) {
+      permIdx = i;
+      break;
+    }
+  }
+  // Composer is a contiguous ┃ block sitting directly above statusRow (with a blank separator, bottom >= statusRow - 3).
+  let bottom = statusRow - 1;
+  while (bottom >= 0 && rows[bottom]!.trim() === "") bottom -= 1;
+  if (bottom >= 0 && bottom >= statusRow - 3 && bottom < statusRow && rows[bottom]!.trimStart().startsWith("┃")) {
+    let top = bottom;
+    while (top > 0 && rows[top - 1]!.trimStart().startsWith("┃")) top -= 1;
+    const composerExpanded = bottom - top + 1 > 1;
+    if (permIdx >= 0 && permIdx < top) return { compTop: permIdx, permModalOpen: true, composerExpanded };
+    return { compTop: top, permModalOpen: permIdx >= 0, composerExpanded };
+  }
+  if (permIdx >= 0) return { compTop: permIdx, permModalOpen: true, composerExpanded: false };
+  return { compTop: statusRow, permModalOpen: false, composerExpanded: false };
+}
+
+export function composerTopRow(rows: readonly string[]): number {
+  return footerBounds(rows).compTop;
+}
+
+function normalizeStableLine(line: string): string {
+  return line.trim().replace(/^[●•○⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]\s+/, "• ");
+}
+
+function isTransientTranscriptLine(trimmed: string, raw: string): boolean {
+  if (trimmed === "" || trimmed === "┃") return true;
+  if (trimmed.startsWith("┋")) return true;
+  if (/^[• ]\s*(?:Running|Working|Thinking|Generating|Writing|Compacting|Waiting|Stopping|Retrying)\b/.test(raw)) return true;
+  if (/^[•●○⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏]$/.test(trimmed)) return true;
+  if (/^\d+[smh]\s*(?:\(|$)/.test(trimmed)) return true;
+  if (/^(?:esc again|esc esc|ctrl\+|shift\+|enter to|tab to|↑|↓|queued|editing)/i.test(trimmed)) return true;
+  if (/^[─━═]+$/.test(trimmed)) return true;
+  return false;
+}
+
+function formatFrame(frame: ReplayedFrame): string {
+  return `frame #${frame.index}:\n${frame.rows.map((r, i) => `${String(i).padStart(2, "0")}|${r}|`).join("\n")}`;
+}
+
+export function assertPendingCardFrameStability(opts: {
+  frames: readonly ReplayedFrame[];
+  cardMarker: string;
+  label: string;
+  tracePath: string;
+  requireCardSeen?: boolean;
+}): void {
+  const { frames, cardMarker, label, tracePath, requireCardSeen = false } = opts;
+  expect(frames.length, `${label}: expected replayed stdout frames\n${traceTail(tracePath)}`).toBeGreaterThan(0);
+  const fullCardNeedle = `┃ ${cardMarker}`;
+  let sawCard = false;
+
+  const bounds = frames.map((frame) => footerBounds(frame.rows));
+  const trackedPerFrame: Map<string, { raw: string; row: number }>[] = [];
+  const firstSeen = new Map<string, number>();
+  const lastSeen = new Map<string, number>();
+
+  for (let fi = 0; fi < frames.length; fi += 1) {
+    const frame = frames[fi]!;
+    const { compTop } = bounds[fi]!;
+    const map = new Map<string, { raw: string; row: number }>();
+    for (let i = 0; i < compTop; i += 1) {
+      const row = frame.rows[i]!;
+      const trimmed = row.trim();
+      if (row.includes(fullCardNeedle) && !row.trimStart().startsWith("┋")) {
+        sawCard = true;
+        if (i > 0) {
+          const above = frame.rows[i - 1]!.trim();
+          expect(above, `${label}: missing blank row above ${fullCardNeedle} at row ${i} (trace=${tracePath})\n${formatFrame(frame)}`).toBe("");
+        }
+        const liveRunning = frame.rows.slice(i + 1, compTop).find((r) => /^[• ]\s+Running\b/.test(r));
+        expect(liveRunning, `${label}: stale Running live row alongside ${fullCardNeedle} (trace=${tracePath})\n${formatFrame(frame)}`).toBeUndefined();
+      }
+      if (isTransientTranscriptLine(trimmed, row)) continue;
+      const norm = normalizeStableLine(trimmed);
+      if (!map.has(norm)) map.set(norm, { raw: trimmed, row: i });
+      if (!firstSeen.has(norm)) firstSeen.set(norm, fi);
+      lastSeen.set(norm, fi);
+    }
+    trackedPerFrame.push(map);
+  }
+  if (requireCardSeen) {
+    expect(sawCard, `${label}: never saw consumed card ${fullCardNeedle} in ${frames.length} frames (trace=${tracePath})`).toBe(true);
+  }
+
+  for (const [norm, first] of firstSeen) {
+    const last = lastSeen.get(norm)!;
+    if (last - first < 2) continue;
+    for (let fi = first + 1; fi < last; fi += 1) {
+      if (trackedPerFrame[fi]!.has(norm)) continue;
+      // Allow temporary occlusion only while a permission modal is open or an expanded composer shrinks compTop below first/last.
+      if (bounds[fi]!.permModalOpen) continue;
+      if (bounds[fi]!.composerExpanded && bounds[fi]!.compTop < Math.max(bounds[first]!.compTop, bounds[last]!.compTop)) continue;
+      const raw = trackedPerFrame[first]!.get(norm)!.raw;
+      throw new Error(
+        `${label}: line disappeared between frames #${frames[first]!.index} and #${frames[last]!.index} at frame #${frames[fi]!.index} (trace=${tracePath}): ${JSON.stringify(raw)}\n` +
+        `FIRST ${formatFrame(frames[first]!)}\nMISSING ${formatFrame(frames[fi]!)}\nLAST ${formatFrame(frames[last]!)}`,
+      );
+    }
   }
 }
