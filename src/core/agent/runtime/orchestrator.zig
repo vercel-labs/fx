@@ -14448,6 +14448,23 @@ test "compaction stays below a learned context window only where the catalog giv
     try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "other/model").compact_at_tokens);
 }
 
+test "compactionSize applies text correction only when opaque_bytes is explicitly zero" {
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    for ([_]?usize{ null, 400, 0 }) |opaque_bytes| {
+        agent.storeRequestTokenCalibration("gateway\x00m", .{
+            .request = .{ .serialized_bytes = 400_000, .text_tokens = 100_000, .estimated_input_tokens = 100_000, .opaque_bytes = opaque_bytes },
+            .exact_input_tokens = 5_000,
+        });
+        const correction = compactionSize(&agent, .{}, 80, .gateway, "m").correction;
+        if (opaque_bytes == 0) {
+            try std.testing.expectEqual(@as(usize, 5_000), correction.?.measured);
+        } else {
+            try std.testing.expect(correction == null);
+        }
+    }
+}
+
 /// The sizes compaction works with for `provider`'s `model`, including what
 /// `agent` measured of its recent requests to them: their fixed part, how
 /// far fx's token estimate ran from the provider's count, and the context
@@ -14465,7 +14482,7 @@ fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabil
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
-        if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null) {
+        if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null and cost.request.opaque_bytes == 0) {
             size.correction = .{ .estimated = cost.request.text_tokens, .measured = cost.exact_input_tokens };
         }
     }
