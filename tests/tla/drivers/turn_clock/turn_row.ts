@@ -53,8 +53,8 @@ const MS = 1000;
 // way fails here instead of leaving an action unwalked.
 const ACTIONS = [
   "StartupRead", "StartupDone", "Enter", "GraceEnds", "NextWait", "WaitDone", "Limited", "SignInNeeded", "SignedIn",
-  "HookStart", "HookDone", "Queue", "Take", "Begin", "Settle", "ApprovalOpen", "ApprovalClose", "End", "Tick",
-  "SwitchStart", "SwitchEnd",
+  "HookStart", "HookDone", "RefreshRetryStart", "RefreshRetryDone", "Queue", "Take", "Begin", "Settle",
+  "ApprovalOpen", "ApprovalClose", "End", "Tick", "SwitchStart", "SwitchEnd",
 ];
 
 function option(name: string, fallback: number): number {
@@ -165,13 +165,13 @@ async function loadGraph(out: string): Promise<Graph> {
 // setup limit, or the turn's settling, which only fx before showed.
 const codeView = (s: Model) => JSON.stringify([s.now, s.stage, s.pend, s.stream, s.approval, s.swAt]);
 
-const SETUP = ["pending", "auth", "hook", "queued", "taken"];
+const SETUP = ["pending", "auth", "hook", "refresh_retry", "queued", "taken"];
 
 // TurnRow.tla's Row for design "a", in seconds, or null with no row.
 function modelRow(s: Model): number | null {
   const at = (m: number[]) => (m[0] === 0 ? null : (m[1]! > 0 ? m[1]! : s.now) - m[0]!);
   if (s.stage === "idle") return s.swAt > 0 ? s.now - s.swAt : null;
-  if (s.stage === "auth" || s.stage === "hook" || s.approval) return null;
+  if (s.stage === "auth" || s.stage === "hook" || s.stage === "refresh_retry" || s.approval) return null;
   if (["pending", "queued", "taken"].includes(s.stage)) return at(s.pend);
   return at(s.stream);
 }
@@ -185,6 +185,8 @@ function opsFor(label: string, t: Model): Op[] {
     case "SignedIn": return [{ op: "signed_in", now }];
     case "HookStart": return [{ op: "hook_start", now }];
     case "HookDone": return [{ op: "hook_done", now }];
+    case "RefreshRetryStart": return [{ op: "retry_start", now }];
+    case "RefreshRetryDone": return [{ op: "retry_done", now }];
     case "Begin": return [{ op: "begin", now }];
     case "ApprovalOpen": return [{ op: "approval_open", now }];
     case "ApprovalClose": return [{ op: "approval_close", now }];

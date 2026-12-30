@@ -34,6 +34,7 @@ const Lab = struct {
     prompt: ?turn_clock.PromptClock = null,
     signing_in: bool = false,
     hook_check: bool = false,
+    refresh_retry: bool = false,
     turn: bool = false,
     approval: bool = false,
     stream: turn_clock.Marks = .{},
@@ -54,12 +55,17 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         lab.prompt = .start(lab.turn_id, lab.now);
     } else if (is(op.op, "sign_in")) {
         lab.signing_in = true;
+        lab.refresh_retry = false;
     } else if (is(op.op, "signed_in")) {
         lab.signing_in = false;
     } else if (is(op.op, "hook_start")) {
         lab.hook_check = true;
     } else if (is(op.op, "hook_done")) {
         lab.hook_check = false;
+    } else if (is(op.op, "retry_start")) {
+        lab.refresh_retry = true;
+    } else if (is(op.op, "retry_done")) {
+        lab.refresh_retry = false;
     } else if (is(op.op, "begin")) {
         // begin_presented_prompt: the turn takes its start, and the waiting prompt leaves.
         lab.turn = true;
@@ -74,6 +80,7 @@ fn run(lab: *Lab, op: Op, result: *Result) void {
         lab.approval = false;
         lab.signing_in = false;
         lab.hook_check = false;
+        lab.refresh_retry = false;
         lab.stream = .{};
         lab.prompt = null;
     } else if (is(op.op, "switch_start")) {
@@ -99,7 +106,7 @@ fn report(lab: *const Lab, result: *Result) void {
     result.row_seconds = if (lab.turn)
         (if (lab.approval) null else turn_clock.seconds(lab.stream, lab.now))
     else if (lab.prompt) |clock|
-        (if (lab.signing_in or lab.hook_check) null else turn_clock.seconds(clock.marks, lab.now))
+        (if (lab.signing_in or lab.hook_check or lab.refresh_retry) null else turn_clock.seconds(clock.marks, lab.now))
     else if (lab.switch_started_ms) |started|
         turn_clock.seconds(.{ .started_ms = started }, lab.now)
     else

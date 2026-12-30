@@ -1038,7 +1038,7 @@ pub const LiveRow = struct {
 pub fn buildLiveRow(buf: []u8, shell: *const TranscriptRuntime, ctx: RenderContext, approval: ?approval_prompt.Projection) ?LiveRow {
     if (approval != null or ctx.question != null or ctx.transcript_depth.active()) return null;
     const compaction_op = if (ctx.compaction.operation) |op| (if (op.visible(ctx.now_ms)) op else null) else null;
-    if (!ctx.stream.active and compaction_op == null) if (ctx.waiting_clock) |clock| if (clock.started_ms > 0) {
+    if (!ctx.stream.active and compaction_op == null and (ctx.activity != .turn_thinking or (ctx.activity.turn_thinking.tone != .warning and ctx.activity.turn_thinking.tone != .live))) if (ctx.waiting_clock) |clock| if (clock.started_ms > 0) {
         var shown = clock;
         shown.started_ms = @min(clock.started_ms, ctx.now_ms);
         const stream = activity_status.waitingStream(shown);
@@ -1554,6 +1554,13 @@ test "a running turn's own status keeps the row, and a waiting prompt's row repl
     ctx.stream = .{};
     ctx.activity = .{ .turn_thinking = .{ .label = "⚠ Blocked by the content filter", .tone = .danger } };
     try std.testing.expectEqualStrings("• Working (2s)", buildLiveRow(&buf, &shell, ctx, null).?.label);
+
+    for ([_]ActivityProjection.Tone{ .warning, .live }) |tone| {
+        ctx.activity = .{ .turn_thinking = .{ .label = "⚠ Waiting for the sign-in server · in 2s (try 2)", .tone = tone } };
+        const retry_row = buildLiveRow(&buf, &shell, ctx, null).?;
+        try std.testing.expectEqual(LiveRow.Kind.status, retry_row.kind);
+        try std.testing.expectEqualStrings(ctx.activity.turn_thinking.label, retry_row.label);
+    }
 }
 
 test "frame-owned activity renders the thinking elapsed counter from the frame clock" {

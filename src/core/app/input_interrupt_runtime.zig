@@ -49,12 +49,21 @@ test "cancellation target distinguishes agent turns and manual compaction" {
 pub fn InterruptRuntime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
+        fn ownsPromptRefresh(app: *App, agent: *AppAgent) bool {
+            if (comptime !@hasField(App, "auth") or !@hasDecl(@TypeOf(app.auth), "promptRefreshPending")) return false;
+            if (!app.auth.promptRefreshPending()) return false;
+            if (comptime !agents.hasAgentField(App, "submission")) return false;
+            if (agent.submission.compaction_pending) return true;
+            return if (agent.submission.pending) |p| p.phase == .adopted and !p.credential_admitted else false;
+        }
+
         pub fn hasActiveOperation(app: *App, agent: *AppAgent) bool {
             if (comptime @hasField(App, "auth")) {
                 if (comptime @hasDecl(@TypeOf(app.auth), "providerPreparationPending")) {
                     if (app.auth.providerPreparationPending()) return true;
                 }
             }
+            if (ownsPromptRefresh(app, agent)) return true;
             // A setting change that waits for its hooks is active work too (RULES D6).
             // A finished check waits only for the tick, so Esc and Ctrl-C keep their normal meaning then.
             if (comptime @hasField(App, "hook_gate")) {
@@ -106,6 +115,14 @@ pub fn InterruptRuntime(comptime App: type) type {
                         app.shell.render_requests.request(.footer);
                         return;
                     }
+                }
+            }
+            if (ownsPromptRefresh(app, agent)) {
+                const restored = stop.key != .ctrl_c and (if (comptime @hasDecl(App, "cancelPendingRefreshToComposer")) App.cancelPendingRefreshToComposer(app, agent) else false);
+                if (restored or (if (comptime @hasDecl(App, "cancelPendingSubmission")) App.cancelPendingSubmission(app, agent) else false)) {
+                    stop.stopped = .provider_preparation;
+                    app.shell.render_requests.request(.footer);
+                    return;
                 }
             }
             if (comptime @hasField(App, "hook_gate")) {
@@ -1100,4 +1117,87 @@ test "cancel clears route recovery immediately after reading cancelQuestion with
     app.shell.status.set_route_recovery(.{ .kind = .waiting, .attempt = 1 });
     try InterruptRuntime(App).cancelActiveOperation(&app, agent, .{ .key = .esc_esc });
     try std.testing.expect(app.shell.status == .route_recovery);
+}
+
+test "prompt refresh cancel stays owned by the waiting agent and restores only on Esc" {
+    const types = @import("../shared/types.zig");
+    const submission_state = @import("../session/submission_state.zig");
+    const alloc = std.testing.allocator;
+    const Prompt = struct {
+        fn isActive(_: *const @This()) bool {
+            return false;
+        }
+    };
+    const AgentStub = struct {
+        worker: worker_runtime.WorkerRuntime = .{},
+        stream: struct { active: bool = false, chunks: usize = 0, last_activity_kind: ?enum { text } = null } = .{},
+        submission: submission_state.State = .{},
+        approval_prompt: Prompt = .{},
+        question_prompt: Prompt = .{},
+    };
+    const App = struct {
+        alloc: std.mem.Allocator,
+        metrics: types.Metrics = .{},
+        main_agent: AgentStub = .{},
+        auth: struct {
+            pending: bool = true,
+            pub fn promptRefreshPending(self: *const @This()) bool {
+                return self.pending;
+            }
+        } = .{},
+        pacer: @import("../../ui/assistant/pacer.zig").AssistantPacer = .{},
+        restores: usize = 0,
+        cancels: usize = 0,
+        shell: struct {
+            render_requests: struct {
+                fn request(_: *@This(), _: anytype) void {}
+            } = .{},
+            fn freezeAssistantTail(_: *@This(), _: std.mem.Allocator, _: []const u8) !void {}
+            pub fn writeTurnCancellation(_: *@This(), _: std.mem.Allocator, _: anytype, _: bool, _: shell_runtime.CancelQuestion) !void {}
+            pub fn presentActiveToolCancellation(_: *@This(), _: std.mem.Allocator) !bool {
+                return true;
+            }
+        } = .{},
+        pub fn cancelPendingRefreshToComposer(self: *@This(), a: *AgentStub) bool {
+            if (a.submission.pending == null) return false;
+            self.restores += 1;
+            return true;
+        }
+        pub fn cancelPendingSubmission(self: *@This(), a: *AgentStub) bool {
+            if (a.submission.pending == null and !a.submission.compaction_pending) return false;
+            self.cancels += 1;
+            return true;
+        }
+    };
+    const Rt = InterruptRuntime(App);
+    var app: App = .{ .alloc = alloc };
+    defer app.pacer.deinit(alloc);
+    defer app.main_agent.worker.deinit(alloc);
+    var sub: AgentStub = .{};
+    defer sub.worker.deinit(alloc);
+
+    app.main_agent.submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} }, .phase = .adopted };
+    try std.testing.expect(Rt.hasActiveOperation(&app, &app.main_agent));
+    try std.testing.expect(!Rt.hasActiveOperation(&app, &sub));
+
+    try std.testing.expect(sub.worker.beginDirectProcessing(60));
+    sub.stream.active = true;
+    try Rt.cancelActiveOperation(&app, &sub, .{ .key = .ctrl_c });
+    try std.testing.expect(!sub.stream.active);
+    try std.testing.expectEqual(@as(usize, 0), app.restores + app.cancels);
+    sub.worker.finishProcessing();
+
+    try Rt.cancelActiveOperation(&app, &app.main_agent, .{ .key = .esc });
+    try std.testing.expectEqual(@as(usize, 1), app.restores);
+    try std.testing.expectEqual(@as(usize, 0), app.cancels);
+
+    try Rt.cancelActiveOperation(&app, &app.main_agent, .{ .key = .ctrl_c });
+    try std.testing.expectEqual(@as(usize, 1), app.restores);
+    try std.testing.expectEqual(@as(usize, 1), app.cancels);
+
+    app.main_agent.submission.pending = null;
+    app.main_agent.submission.compaction_pending = true;
+    try Rt.cancelActiveOperation(&app, &app.main_agent, .{ .key = .esc });
+    try std.testing.expectEqual(@as(usize, 1), app.restores);
+    try std.testing.expectEqual(@as(usize, 2), app.cancels);
 }

@@ -5437,17 +5437,16 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
   );
 
   test(
-    "an instance launched after another closed still says its sign-in refresh failed",
+    "an instance launched after another closed still shows the sign-in retry wait",
     async () => {
-      // A failure's notice shows once on each screen. An instance launched in
-      // place of a closed one is a new screen, even when it takes the same
-      // memory, so its prompt says why it waits instead of only "Working".
+      // Each instance shows the retry wait row on its own screen while the
+      // issuer fails temporarily. An instance launched in place of a closed one
+      // is a new screen, even when it takes the same memory.
       const issuer = startFakeIssuer({ refresh: () => new Response("unavailable", { status: 500 }) });
       const home = createIsolatedTestHome();
       const workspace = realpathSync(mkdtempSync(join(tmpdir(), "fx-host-instances-")));
       const trace = join(home, "fx-trace.log");
-      const awaiting = () => (existsSync(trace) ? readFileSync(trace, "utf8") : "").split("pending_prompt_awaiting_auth").length - 1;
-      const notices = (pane: string) => pane.split("credential refresh failed").length - 1;
+      const retryRow = (pane: string) => pane.includes("Waiting for the sign-in server · in ");
       writeFxLogin(home, issuer.issuerUrl, "seeded-token");
       try {
         await withHost(answerByLetter, {
@@ -5475,19 +5474,17 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           // The saved login is past its refresh deadline, and the issuer
           // cannot refresh it: fx 1 and then fx 2 each show the failure.
           writeFxLogin(home, issuer.issuerUrl, "seeded-token", { expiresAtMs: Date.now() - 120_000 });
-          let before = awaiting();
           await session.sendText("NOTICE_ON_FX1");
-          await until("fx 1's prompt waits", () => awaiting() > before);
-          expect(notices(await session.waitForPane((pane) => notices(pane) > 0, 15_000))).toBe(1);
+          await session.waitForPane(retryRow, 15_000);
           await session.sendKeys("C-c");
+          await session.waitForPane((pane) => !pane.includes("Waiting for the sign-in server"), 15_000);
 
           await switchAgent(session, 2);
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
-          before = awaiting();
           await session.sendText("NOTICE_ON_FX2");
-          await until("fx 2's prompt waits", () => awaiting() > before);
-          expect(notices(await session.waitForPane((pane) => notices(pane) > 0, 15_000))).toBe(1);
+          await session.waitForPane(retryRow, 15_000);
           await session.sendKeys("C-c");
+          await session.waitForPane((pane) => !pane.includes("Waiting for the sign-in server"), 15_000);
           await session.waitForComposer(15_000);
 
           // Close fx 2 from the agent list, then launch a new one while the
@@ -5504,12 +5501,9 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
           await session.waitForPane((pane) => pane.includes("fx 2/2"), 15_000);
           await session.waitForComposer(15_000);
 
-          before = awaiting();
           await session.sendText("NOTICE_ON_NEW_FX2");
-          await until("the new fx 2's prompt waits", () => awaiting() > before);
-          const shown = await session.waitForPane((pane) => pane.includes("NOTICE_ON_NEW_FX2") && notices(pane) > 0, 15_000);
-          expect(notices(shown)).toBe(1);
-          expect(shown).toContain("press enter to retry. Your prompt is saved.");
+          const shown = await session.waitForPane((pane) => pane.includes("NOTICE_ON_NEW_FX2") && retryRow(pane), 15_000);
+          expect(shown).not.toContain("press enter to retry");
         });
       } finally {
         issuer.stop();
