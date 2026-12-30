@@ -13303,6 +13303,152 @@ test "a turn with no user hooks never looks up a child's live permission mode" {
     try std.testing.expectEqual(@as(usize, 0), child.mode_lookups);
 }
 
+test "auto child under yolo root loads review instructions once without live mode lookup" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        var load_calls: usize = 0;
+        mode_lookups: usize = 0,
+        resolves: usize = 0,
+        permission_calls: usize = 0,
+        initial_mode: types.PermissionMode = .auto,
+        revalidate_mode: ?types.PermissionMode = null,
+        saw_global: [4]bool = .{ false, false, false, false },
+        saw_project: [4]bool = .{ false, false, false, false },
+        saw_mode: [4]types.PermissionMode = .{ .ask, .ask, .ask, .ask },
+
+        fn load(_: std.mem.Allocator, _: []const u8, _: bool, _: usize, _: ?context_contract.InstructionReadPolicy, _: ?context_contract.InstructionFilter) context_contract.ProviderError!context_contract.ReviewInstructions {
+            load_calls += 1;
+            return .{ .global = "global rule", .project = "project rule" };
+        }
+
+        fn resolve(raw: *anyopaque, _: std.mem.Allocator, _: ToolCall, _: []const u8, _: []const u8, _: tool_dispatch.PermissionTargetKind) !runtime_deps.ResolvedLiveToolAuthority {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.resolves += 1;
+            const bumped = self.revalidate_mode != null and self.resolves >= 2;
+            return .{
+                .authority = .{
+                    .generation = if (bumped) 2 else 1,
+                    .root_id = "root",
+                    .tools = &.{ "read_file", "shell" },
+                    .integrations = &.{},
+                    .rules = .{ .rules = &.{} },
+                    .grants = &.{},
+                    .permission_mode = if (bumped) self.revalidate_mode.? else self.initial_mode,
+                },
+                .decision = .allow,
+            };
+        }
+
+        fn mode(raw: *anyopaque, _: std.mem.Allocator) anyerror!types.PermissionMode {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.mode_lookups += 1;
+            return .auto;
+        }
+
+        fn request(
+            raw: *anyopaque,
+            _: std.mem.Allocator,
+            call: ToolCall,
+            review_turn: permission_auto_classifier.ReviewTurnContext,
+            permission_mode: types.PermissionMode,
+            _: []const PermissionGrant,
+            _: ?runtime_tool_contracts.LiveToolAuthority,
+            _: ?runtime_tool_contracts.LivePermissionRevalidation,
+            _: []const []const u8,
+        ) !command_admission.PermissionOutcome {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            const i = self.permission_calls;
+            self.permission_calls += 1;
+            self.saw_mode[i] = permission_mode;
+            self.saw_global[i] = review_turn.global_agents_md != null and std.mem.eql(u8, review_turn.global_agents_md.?, "global rule");
+            self.saw_project[i] = review_turn.project_agents_md != null and std.mem.eql(u8, review_turn.project_agents_md.?, "project rule");
+            return .{
+                .decision = .once,
+                .execution_authority = if (std.mem.eql(u8, call.name, "shell")) .{ .run_command = .{ .shell_allowed = .{
+                    .fingerprint = .{ .command = call.arguments_json, .resolved_cwd = "", .target_os = builtin.target.os.tag },
+                    .source = .interactive_once,
+                } } } else .ordinary,
+            };
+        }
+    };
+    var provider = context_contract.empty_provider;
+    provider.load_review_instructions_fn = Probe.load;
+
+    // Auto child under yolo root with two serial calls: loads once, zero live-mode lookups.
+    {
+        Probe.load_calls = 0;
+        const calls = [_]ToolCall{
+            toolCall("s1", "shell", "{\"action\":\"run\",\"command\":\"pwd\"}"),
+            toolCall("s2", "shell", "{\"action\":\"run\",\"command\":\"pwd\"}"),
+        };
+        var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "done" } });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.context_registry = .{ .default_provider = provider };
+        hooks.exec_plans = &.{ .{ .result = .{ .model_output = "ok" } }, .{ .result = .{ .model_output = "ok" } } };
+        var probe = Probe{ .initial_mode = .auto };
+        hooks.live_tool_authority = .{ .context = &probe, .resolve_fn = Probe.resolve, .permission_mode_fn = Probe.mode };
+        hooks.permission_request_override = .{ .context = &probe, .request_fn = Probe.request };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .yolo;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 0), probe.mode_lookups);
+        try std.testing.expectEqual(@as(usize, 1), Probe.load_calls);
+        try std.testing.expectEqual(@as(usize, 2), probe.permission_calls);
+        try std.testing.expect(probe.saw_mode[0] == .auto and probe.saw_global[0] and probe.saw_project[0]);
+        try std.testing.expect(probe.saw_mode[1] == .auto and probe.saw_global[1] and probe.saw_project[1]);
+    }
+
+    // Yolo child under yolo root: neither loads review instructions nor looks up live mode.
+    {
+        Probe.load_calls = 0;
+        const calls = [_]ToolCall{toolCall("y1", "read_file", "{\"path\":\"first\"}")};
+        var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "done" } });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.context_registry = .{ .default_provider = provider };
+        hooks.exec_plans = &.{.{ .result = .{ .model_output = "ok" } }};
+        var probe = Probe{ .initial_mode = .yolo };
+        hooks.live_tool_authority = .{ .context = &probe, .resolve_fn = Probe.resolve, .permission_mode_fn = Probe.mode };
+        hooks.permission_request_override = .{ .context = &probe, .request_fn = Probe.request };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .yolo;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 0), probe.mode_lookups);
+        try std.testing.expectEqual(@as(usize, 0), Probe.load_calls);
+        try std.testing.expectEqual(@as(usize, 1), probe.permission_calls);
+        try std.testing.expect(probe.saw_mode[0] == .yolo and !probe.saw_global[0] and !probe.saw_project[0]);
+    }
+
+    // Ask child transitioning to auto on revalidation loads review instructions lazily.
+    {
+        Probe.load_calls = 0;
+        const calls = [_]ToolCall{toolCall("r1", "read_file", "{\"path\":\"first\"}")};
+        var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, .{ .content = "done" } });
+        defer gateway.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.context_registry = .{ .default_provider = provider };
+        hooks.exec_plans = &.{.{ .result = .{ .model_output = "ok" } }};
+        var probe = Probe{ .initial_mode = .ask, .revalidate_mode = .auto };
+        hooks.live_tool_authority = .{ .context = &probe, .resolve_fn = Probe.resolve, .permission_mode_fn = Probe.mode };
+        hooks.permission_request_override = .{ .context = &probe, .request_fn = Probe.request };
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.permission_mode = .yolo;
+        try runFakePrompt(&gateway, &hooks, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 0), probe.mode_lookups);
+        try std.testing.expectEqual(@as(usize, 1), Probe.load_calls);
+        try std.testing.expectEqual(@as(usize, 2), probe.permission_calls);
+        try std.testing.expect(probe.saw_mode[0] == .ask and !probe.saw_global[0] and !probe.saw_project[0]);
+        try std.testing.expect(probe.saw_mode[1] == .auto and probe.saw_global[1] and probe.saw_project[1]);
+    }
+}
+
 test "committed file handoff stays off the turn arena across repeated edit_file calls" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});

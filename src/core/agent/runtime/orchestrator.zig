@@ -4662,6 +4662,7 @@ noinline fn revalidateLiveToolAuthority(
     execution_call: ToolCall,
     live_authority_target: ?[]const u8,
     review_context: *permission_auto_classifier.ReviewTurnContext,
+    review_agents: *StepReviewInstructions,
     active_api_key: *const []const u8,
     job: *const QueuedPrompt,
     live_authority: *?runtime_deps.ResolvedLiveToolAuthority,
@@ -4697,6 +4698,12 @@ noinline fn revalidateLiveToolAuthority(
         validated_permission_generation = refreshed.authority.generation;
         const prepared_authority = permission_result.execution_authority orelse return error.MissingToolExecutionAuthority;
         review_context.credential = activeCredentialLease(active_api_key.*, job);
+        if (refreshed.authority.permission_mode == .auto) {
+            const loaded = try review_agents.get(.auto);
+            review_context.global_agents_md = loaded.global;
+            review_context.project_agents_md = loaded.project;
+            review_context.agents_md_incomplete = loaded.incomplete;
+        }
         const maybe_revalidated: ?command_admission.PermissionOutcome = runtime_tool_admission.requestToolPermissionTraced(
             deps,
             call_allocator,
@@ -13821,6 +13828,30 @@ const PrefetchCtx = struct {
         c.slot.done = true;
     }
 };
+const StepReviewInstructions = struct {
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    workspace_root: []const u8,
+    captured_permission_mode: types.PermissionMode,
+    local_grants: *const std.ArrayList(PermissionGrant),
+    instruction_filter_state: *runtime_user_hooks.InstructionFilterState,
+    cached: ?context_contract.ReviewInstructions = null,
+
+    noinline fn get(self: *@This(), mode: types.PermissionMode) context_contract.ProviderError!context_contract.ReviewInstructions {
+        if (comptime host_target.is_wasm or build_options.libfx) return .{};
+        if (mode != .auto) return .{};
+        if (self.cached) |loaded| return loaded;
+        const loaded: context_contract.ReviewInstructions = blk: {
+            const registry = self.deps.context_registry orelse break :blk .{};
+            if (registry.instruction_files != .filesystem) break :blk .{};
+            var review_read_check: InstructionReadCheck = .{ .deps = self.deps, .workspace_root = self.workspace_root, .captured_permission_mode = self.captured_permission_mode, .local_grants = self.local_grants, .force_auto = true };
+            const trusted = try tooling_tool_admission.isWorkspaceTrusted(self.arena, io_mod.homeDir() orelse "", self.workspace_root);
+            break :blk try registry.defaultProvider().load_review_instructions_fn(self.arena, self.workspace_root, trusted, 32 * 1024, review_read_check.policy(), self.instruction_filter_state.filter());
+        };
+        self.cached = loaded;
+        return loaded;
+    }
+};
 noinline fn buildReviewTurnContext(
     config: *const Config,
     model: []const u8,
@@ -20612,15 +20643,7 @@ fn processQueuedPromptLoop(
         var pf: PrefetchState = if (comptime PrefetchState != void) .{} else {};
         defer if (comptime PrefetchState != void) pf.deinit();
         if (comptime PrefetchState == void) _ = &pf;
-        const review_agents: context_contract.ReviewInstructions = if (comptime !host_target.is_wasm and !build_options.libfx) blk: {
-            const child_live = if (live_tool_authority_built) (if (deps.live_tool_authority) |p| p.livePermissionMode(arena) else null) else null;
-            if (prepared_tool_calls.len == 0 or permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), child_live) != .auto) break :blk .{};
-            const registry = deps.context_registry orelse break :blk .{};
-            if (registry.instruction_files != .filesystem) break :blk .{};
-            var review_read_check: InstructionReadCheck = .{ .deps = deps, .workspace_root = config.workspace_root, .captured_permission_mode = job.permission_mode, .local_grants = &local_grants, .force_auto = true };
-            const trusted = try tooling_tool_admission.isWorkspaceTrusted(arena, io_mod.homeDir() orelse "", config.workspace_root);
-            break :blk try registry.defaultProvider().load_review_instructions_fn(arena, config.workspace_root, trusted, 32 * 1024, review_read_check.policy(), instruction_filter_state.filter());
-        } else .{};
+        var review_agents: StepReviewInstructions = .{ .deps = deps, .arena = arena, .workspace_root = config.workspace_root, .captured_permission_mode = job.permission_mode, .local_grants = &local_grants, .instruction_filter_state = &instruction_filter_state };
         if (comptime PrefetchState != void) if (permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null) == .auto and prepared_tool_calls.len > 1 and deps.live_tool_authority == null) {
             var pf_refresher: ReviewCredentialRefresher = .{ .deps = deps, .job = &job, .job_arena = arena, .active_api_key = &active_api_key, .owned_api_key = &owned_refreshed_api_key, .trace_ctx = step_ctx };
             for (prepared_tool_calls, 0..) |pc, pi| {
@@ -20629,7 +20652,7 @@ fn processQueuedPromptLoop(
                 for (0..pi) |pj| dup = dup or (std.mem.eql(u8, (toolbox_subjects[pj] orelse prepared_tool_calls[pj].call()).name, (toolbox_subjects[pi] orelse pc.call()).name) and std.mem.eql(u8, (toolbox_subjects[pj] orelse prepared_tool_calls[pj].call()).arguments_json, (toolbox_subjects[pi] orelse pc.call()).arguments_json));
                 if (!context_deferred_calls[pi] and !dup and pc != .blocked and (toolbox_subjects[pi] orelse pc.call()).provenance != .provider_executed and hook_permissions[pi] != .ask and (toolbox_subjects[pi] orelse pc.call()).mcp_permission == null and turn_review_cache.cached(toolbox_subjects[pi] orelse pc.call()) == null) {
                     pf.slots[pf.count] = .{ .call_index = pi };
-                    var rc = buildReviewTurnContext(&config, successful_gateway_model, root_user_intent_context, within_turn_suffix.items, &pending_assistant, active_api_key, &job, (toolbox_subjects[pi] orelse pc.call()).id, true, hook_permissions[pi], &user_hooks, &review_wait_line, &pf_refresher, review_agents);
+                    var rc = buildReviewTurnContext(&config, successful_gateway_model, root_user_intent_context, within_turn_suffix.items, &pending_assistant, active_api_key, &job, (toolbox_subjects[pi] orelse pc.call()).id, true, hook_permissions[pi], &user_hooks, &review_wait_line, &pf_refresher, try review_agents.get(.auto));
                     rc.prefetch_capture = &pf.slots[pf.count].capture;
                     _ = deps.request_tool_permission(deps.ctx, pf.slots[pf.count].arena.allocator(), toolbox_subjects[pi] orelse pc.call(), rc, .auto, local_grants.items, null, null, advertised_dynamic_tool_names, null) catch {};
                     if (pf.slots[pf.count].capture.captured) pf.count += 1 else mem_utils.deinit_arena_ref(&pf.slots[pf.count].arena);
@@ -20933,7 +20956,7 @@ fn processQueuedPromptLoop(
                         &user_hooks,
                         &review_wait_line,
                         &parallel_review_refresher,
-                        review_agents,
+                        try review_agents.get(action_permission_mode),
                     );
                     if (comptime PrefetchState != void) parallel_review_context.prefetched_review = pf.find(tool_call_index + group_index);
                     if (parallel_preserved_review_hold) |hold| {
@@ -20957,7 +20980,7 @@ fn processQueuedPromptLoop(
                         const initial_outcome = maybe_parallel_permission orelse break :checked null;
                         if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
                         if (comptime live_tool_authority_built) {
-                            break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(parallel_call), parallel_call, target_override, &parallel_review_context, &active_api_key, &job, &call_live_authority, &initial_outcome, if (call_live_authority) |resolved| resolved.authority.generation else 0, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
+                            break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(parallel_call), parallel_call, target_override, &parallel_review_context, &review_agents, &active_api_key, &job, &call_live_authority, &initial_outcome, if (call_live_authority) |resolved| resolved.authority.generation else 0, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
                         }
                         break :checked initial_outcome;
                     };
@@ -21063,9 +21086,9 @@ fn processQueuedPromptLoop(
                                 &user_hooks,
                                 &review_wait_line,
                                 &parallel_review_refresher,
-                                review_agents,
+                                try review_agents.get(slot.permission_mode),
                             );
-                            const revalidated = (try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(slot.call), slot.call, slot.target_override, &barrier_review_context, &active_api_key, &job, &slot.live_authority, &slot.permission_outcome, current_live.authority.generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx)) orelse {
+                            const revalidated = (try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(slot.call), slot.call, slot.target_override, &barrier_review_context, &review_agents, &active_api_key, &job, &slot.live_authority, &slot.permission_outcome, current_live.authority.generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx)) orelse {
                                 try parallel_cancel.finish(admitted_len, slot.call);
                                 return;
                             };
@@ -22015,7 +22038,7 @@ fn processQueuedPromptLoop(
                 &user_hooks,
                 &review_wait_line,
                 &review_refresher,
-                review_agents,
+                try review_agents.get(action_permission_mode),
             );
             if (comptime PrefetchState != void) review_context.prefetched_review = pf.find(tool_call_index);
             const tool_execution_root_user_context = try buildToolExecutionRootUserContext(
@@ -22099,7 +22122,7 @@ fn processQueuedPromptLoop(
                 const permission_result = maybe_permission orelse break :checked null;
                 if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
                 if (comptime live_tool_authority_built) {
-                    break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, call_allocator, &config, tool_call, execution_call, live_authority_target, &review_context, &active_api_key, &job, &live_authority, &permission_result, permission_authority_generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
+                    break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, call_allocator, &config, tool_call, execution_call, live_authority_target, &review_context, &review_agents, &active_api_key, &job, &live_authority, &permission_result, permission_authority_generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
                 }
                 break :checked permission_result;
             };
