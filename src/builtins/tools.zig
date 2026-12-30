@@ -111,7 +111,7 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "timeout_ms", .json_type = .integer, .description = "For run: kill the command after this long. Only when asked for a deadline." },
     .{ .name = "reload", .json_type = .boolean, .description = "For run: reload the user's startup files first, such as after installing a tool." },
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
-    .{ .name = "chars", .json_type = .string, .description = "For interact: text to type into a tty session. End with a real newline to press Enter, not a backslash and n." },
+    .{ .name = "chars", .json_type = .string, .description = "For interact: text to type into a tty session. End with a real newline to press enter, not a backslash and n." },
     .{ .name = "force", .json_type = .boolean, .description = "For stop: kill immediately." },
 } ++ run_in_background_properties;
 
@@ -957,9 +957,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "ff8a4ac310f9db25e75a71db5fe7f33899386e89acbd3f353f04431f6bb8e27a"
+            "e43033cf574d225ca5389f7d0b3d403f1df2fd8c4e07edadecc1fa3ce4b23268"
         else
-            "effd711547a1b7ceb07f5b657dce006545243b982edb87308335773f4ffcb53f",
+            "e1470bc02d893b0bb90d38a07ffa45465dbce8912eb8917e53e3b696ceea7b51",
         &actual_hex,
     );
 }

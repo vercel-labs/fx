@@ -289,9 +289,9 @@ fn teamSignInStartText(alloc: std.mem.Allocator, team: login_flow.Team) std.mem.
     const name = text_utils.terminalSafe(team.name);
     const slug = text_utils.terminalSafe(team.slug);
     if (saml) {
-        return alloc.print("{f} ({f}) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", .{ name, slug });
+        return alloc.print("{f} ({f}) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; esc cancels.", .{ name, slug });
     }
-    return alloc.print("{f} ({f}) needs you to sign in to it again. Sign in on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", .{ name, slug });
+    return alloc.print("{f} ({f}) needs you to sign in to it again. Sign in on the Vercel page, then approve fx. The current team stays until then; esc cancels.", .{ name, slug });
 }
 
 /// Why a finished team sign-in kept the old login. `with_new_login` is the
@@ -389,10 +389,10 @@ test "a team sign-in says what to do in the browser, and that the current team s
     const alloc = std.testing.allocator;
     const saml = try teamSignInStartText(alloc, testTeam("team_p", "internal-playground", "Internal Playground", test_sso));
     defer alloc.free(saml);
-    try std.testing.expectEqualStrings("Internal Playground (internal-playground) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", saml);
+    try std.testing.expectEqualStrings("Internal Playground (internal-playground) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; esc cancels.", saml);
     const other = try teamSignInStartText(alloc, testTeam("team_m", "mfa", "MFA", .{ .needs_team_sign_in = .{ .saml = false } }));
     defer alloc.free(other);
-    try std.testing.expectEqualStrings("MFA (mfa) needs you to sign in to it again. Sign in on the Vercel page, then approve fx. The current team stays until then; Esc cancels.", other);
+    try std.testing.expectEqualStrings("MFA (mfa) needs you to sign in to it again. Sign in on the Vercel page, then approve fx. The current team stays until then; esc cancels.", other);
 }
 
 test "team notices draw escapes in a team's name and slug as text" {
@@ -2609,9 +2609,9 @@ pub fn Runtime(comptime App: type) type {
                 .topic = if (switches_provider) "provider" else "auth",
                 .tone = .neutral,
                 .body = if (switches_provider)
-                    "Provider preparation is still in progress. ctrl+c cancels."
+                    "Provider preparation is still in progress. Press ctrl+c to cancel."
                 else
-                    "A team change is still in progress. ctrl+c cancels.",
+                    "A team change is still in progress. Press ctrl+c to cancel.",
             });
             return true;
         }
@@ -4291,19 +4291,19 @@ pub fn Runtime(comptime App: type) type {
         fn expiredWhileWaitingNotice(source: credentials.Source, err: anyerror) ?[]const u8 {
             return switch (source) {
                 .chatgpt_subscription => switch (err) {
-                    error.ChatGptLoginTimedOut, error.LoginTimedOut => "Codex sign-in expired. Your current login is unchanged, and fx keeps trying it every few minutes. Press Enter to retry with your current login, or run /login to sign in again.",
+                    error.ChatGptLoginTimedOut, error.LoginTimedOut => "Codex sign-in expired. Your current login is unchanged, and fx keeps trying it every few minutes. Press enter to retry with your current login, or run /login to sign in again.",
                     else => null,
                 },
                 .grok_subscription => switch (err) {
-                    error.GrokLoginTimedOut, error.LoginTimedOut => "Grok sign-in expired. Your current login is unchanged, and fx keeps trying it every few minutes. Press Enter to retry with your current login, or run /login to sign in again.",
+                    error.GrokLoginTimedOut, error.LoginTimedOut => "Grok sign-in expired. Your current login is unchanged, and fx keeps trying it every few minutes. Press enter to retry with your current login, or run /login to sign in again.",
                     else => null,
                 },
                 .google_subscription => switch (err) {
-                    error.LoginTimedOut => "Google sign-in timed out. Your current login is unchanged. Press Enter to retry with your current login, or run /login to sign in again.",
+                    error.LoginTimedOut => "Google sign-in timed out. Your current login is unchanged. Press enter to retry with your current login, or run /login to sign in again.",
                     else => null,
                 },
                 else => switch (err) {
-                    error.ExpiredToken, error.LoginTimedOut => "The Vercel sign-in code expired. Your current login is unchanged, and fx keeps trying it every few minutes. Press Enter to retry with your current login, or run /login to sign in again.",
+                    error.ExpiredToken, error.LoginTimedOut => "The Vercel sign-in code expired. Your current login is unchanged, and fx keeps trying it every few minutes. Press enter to retry with your current login, or run /login to sign in again.",
                     else => null,
                 },
             };
@@ -8005,10 +8005,10 @@ test "a cancelled team change says the team is unchanged, and a team pick that t
 
 test "an action refused for a team change still preparing names the team change, and one for a provider switch names the provider" {
     const cases = [_]struct { kind: auth_runtime.ProviderPreparationKind, activates_gateway: bool = false, topic: []const u8, notice: []const u8 }{
-        .{ .kind = .provider, .topic = "provider", .notice = "Provider preparation is still in progress. ctrl+c cancels.\n" },
+        .{ .kind = .provider, .topic = "provider", .notice = "Provider preparation is still in progress. Press ctrl+c to cancel.\n" },
         // A team pick that turns AI Gateway on switches the provider.
-        .{ .kind = .team, .activates_gateway = true, .topic = "provider", .notice = "Provider preparation is still in progress. ctrl+c cancels.\n" },
-        .{ .kind = .team, .topic = "auth", .notice = "A team change is still in progress. ctrl+c cancels.\n" },
+        .{ .kind = .team, .activates_gateway = true, .topic = "provider", .notice = "Provider preparation is still in progress. Press ctrl+c to cancel.\n" },
+        .{ .kind = .team, .topic = "auth", .notice = "A team change is still in progress. Press ctrl+c to cancel.\n" },
     };
     for (cases) |case| {
         var app: TestApp = .{};
@@ -8979,7 +8979,7 @@ test "a configured switch while a provider preparation is pending is refused and
     const local = try bindConfiguredTest(&app, "local");
     try Runtime(ConfiguredSwitchApp).applyPickerChoice(&app, app.agent(), .{ .provider = local });
 
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Provider preparation is still in progress. ctrl+c cancels.") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "Provider preparation is still in progress. Press ctrl+c to cancel.") != null);
     try std.testing.expect(app.provider_selection.selection().provider.eql(.gateway));
     const settings_after = try tmp.dir.readFileAlloc(std.testing.io, ".fx/settings.json", alloc, .limited(1 << 16));
     defer alloc.free(settings_after);

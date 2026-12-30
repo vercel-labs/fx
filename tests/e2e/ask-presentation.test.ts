@@ -5526,7 +5526,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(ask.pty.output().split("\x1b[6n").length - 1).toBe(2);
   });
 
-  const OPEN_LINE_NOTICE = "Waiting for the end of a line before fx exits. Press Enter to go on.";
+  const OPEN_LINE_NOTICE = "Waiting for the end of a line before fx exits. Press enter to go on.";
 
   /// A paste's end marker may be forged, so fx ask reads the line after the
   /// last one it read to its end before it exits: waits
@@ -5893,7 +5893,7 @@ describe("fx ask's late probe answers and pasted text", () => {
   /// A paste of about 24 KB of shell lines: more than one bounded read of
   /// the late answers takes (16 KiB).
   const SHELL_LINES = Array.from({ length: 1_000 }, (_, index) => `echo PWNED-${String(index).padStart(4, "0")}-padding\r`).join("");
-  const OPEN_PASTE_NOTICE = "Waiting for the end of a paste before fx exits. Press Ctrl+C to drop it.";
+  const OPEN_PASTE_NOTICE = "Waiting for the end of a paste before fx exits. Press ctrl+c to drop it.";
 
   test("a paste that overlaps fx ask's end, past the late-answer read's bound, never reaches the shell", async () => {
     const ask = await startOnTestTerminal({ replyOnly: true });

@@ -189,6 +189,7 @@ function createFixtureRoot(_label: string, workspaceName = "workspace"): Fixture
 // compactor records, writing `<heldMarker>.<n>`, until `release` exists. On
 // old builds a second write took the same records during that hold, and its
 // clear of them panicked.
+const REASONING_FILLER = Array.from({ length: 10_000 }, (_, i) => `${i.toString(36).padStart(7, "w")} `).join("");
 function compactionRaceFixture(label: string) {
   const root = createFixtureRoot(label);
   writeFileSync(join(root.workspace, "notes.txt"), "RACE_READ_SENTINEL\n");
@@ -215,7 +216,8 @@ function compactionRaceFixture(label: string) {
     // turn, and each read becomes a compactor record.
     return fakeGatewaySse([
       { type: "reasoning-start", id: `race-reasoning-${counts.mainSteps}` },
-      { type: "reasoning-end", id: `race-reasoning-${counts.mainSteps}`, providerMetadata: { openai: { reasoningEncryptedContent: `RACE_REASONING_${counts.mainSteps}` + "a".repeat(80_000) } } },
+      { type: "reasoning-delta", id: `race-reasoning-${counts.mainSteps}`, delta: REASONING_FILLER },
+      { type: "reasoning-end", id: `race-reasoning-${counts.mainSteps}`, providerMetadata: { openai: { reasoningEncryptedContent: `RACE_REASONING_${counts.mainSteps}` } } },
       ...(counts.mainSteps === 1
         ? [{ type: "tool-call", toolCallId: "race-child", toolName: "subagent", input: { request: { action: "message", agent: "racer", message: "RACE_CHILD_TASK keep working" } } }]
         : []),
@@ -11749,7 +11751,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
       }
       if (ordinary <= 6) return fakeGatewaySse([
         { type: "reasoning-start", id: `reasoning-${ordinary}` },
-        { type: "reasoning-end", id: `reasoning-${ordinary}`, providerMetadata: { openai: { reasoningEncryptedContent: `LARGE_REASONING_${ordinary}` + "a".repeat(80_000) } } },
+        { type: "reasoning-delta", id: `reasoning-${ordinary}`, delta: REASONING_FILLER },
+        { type: "reasoning-end", id: `reasoning-${ordinary}`, providerMetadata: { openai: { reasoningEncryptedContent: `LARGE_REASONING_${ordinary}` } } },
         { type: "tool-call", toolCallId: `read-${ordinary}`, toolName: "read_file", input: { path: "sentinel.txt" } },
         { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
       ]);
@@ -19425,7 +19428,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       expect(trace.split("event=content_filter_resend").length - 1).toBe(3);
       // fx ask cannot answer a question, so it never shows one.
-      expect(result.stderr).not.toContain("press Esc");
+      expect(result.stderr).not.toContain("press esc");
       expect(trace).toContain("event=route_failure");
       expect(trace).toContain("finish_reason=content-filter");
       expect(trace).not.toContain("event=route_recovery_decision");
@@ -19807,7 +19810,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       expect(json.recovery).toEqual({ state: "recovered", attempt: 3, cause: "content_filter" });
       expect(gateway.requestCount()).toBe(3);
       expect(trace.split("event=content_filter_resend").length - 1).toBe(2);
-      expect(result.stderr).not.toContain("press Esc");
+      expect(result.stderr).not.toContain("press esc");
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
