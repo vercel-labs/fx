@@ -4,14 +4,19 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import pathlib
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
 
+from scripts.clean_git import clean_git_environment
 from scripts.pgso import weekly_backstop
 from scripts.pgso.model import PgsoError
-from scripts.tests.workflow_text import workflow_jobs
+from scripts.tests.git_env import run_git
+from scripts.tests.workflow_text import has_line, run_script, workflow_jobs, workflow_step
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "pgso-weekly-e2e.yml"
@@ -97,7 +102,18 @@ class WeeklyBackstopResolveTests(unittest.TestCase):
             path = args[1]
             if path.endswith("/runs/500"):
                 return json.dumps(
-                    {"id": 500, "conclusion": "success", "head_sha": head_sha, "html_url": "https://example/runs/500"}
+                    {
+                        "id": 500,
+                        "path": ".github/workflows/release-dry-run.yml",
+                        "event": "schedule",
+                        "head_branch": "main",
+                        "head_repository": {"full_name": "vercel-labs/fx"},
+                        "repository": {"full_name": "vercel-labs/fx"},
+                        "status": "completed",
+                        "conclusion": "success",
+                        "head_sha": head_sha,
+                        "html_url": "https://example/runs/500",
+                    }
                 )
             if "/runs/500/artifacts" in path:
                 return json.dumps({"artifacts": artifacts})
@@ -123,6 +139,103 @@ class WeeklyBackstopResolveTests(unittest.TestCase):
                 gh=fake_gh,
                 gh_bytes=lambda args: other_zip if "/22/" in args[1] else manifest_zip,
             )
+
+    def test_resolve_dry_run_rejects_non_main_or_unexpected_runs(self) -> None:
+        head_sha = "a" * 40
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as archive:
+            archive.writestr("manifest.json", json.dumps({"evidence": {"identity": {"source_sha": head_sha}}}))
+        manifest_zip = buf.getvalue()
+        artifacts = [
+            {"id": 21, "name": f"pgso-linux-arm64-candidate-{head_sha}-attempt-1", "expired": False},
+            {"id": 22, "name": f"pgso-linux-x86_64-candidate-{head_sha}-attempt-1", "expired": False},
+            {"id": 23, "name": f"pgso-candidate-{head_sha}-attempt-1", "expired": False},
+        ]
+        valid = {
+            "id": 600,
+            "path": ".github/workflows/release-dry-run.yml",
+            "event": "workflow_dispatch",
+            "head_branch": "main",
+            "head_repository": {"full_name": "vercel-labs/fx"},
+            "repository": {"full_name": "vercel-labs/fx"},
+            "status": "completed",
+            "conclusion": "success",
+            "head_sha": head_sha,
+            "html_url": "https://example/runs/600",
+        }
+        for invalid_id in (0, -1, True):
+            with self.subTest(invalid_id=invalid_id), self.assertRaises(PgsoError):
+                weekly_backstop.resolve_dry_run(
+                    "vercel-labs/fx",
+                    run_id=invalid_id,
+                    gh=lambda *_a: self.fail("gh should not be called"),
+                    gh_bytes=lambda *_a: self.fail("gh_bytes should not be called"),
+                )
+        for bad_payload in ("[]", '{"workflow_runs": null}', '{"workflow_runs": "bad"}'):
+            with self.subTest(bad_payload=bad_payload), self.assertRaises(PgsoError):
+                weekly_backstop.resolve_dry_run(
+                    "vercel-labs/fx",
+                    gh=lambda *_a, raw=bad_payload: raw,
+                    gh_bytes=lambda *_a: self.fail("gh_bytes should not be called"),
+                )
+        bad_cases = (
+            {"head_branch": "feature"},
+            {"path": ".github/workflows/pr.yml"},
+            {"event": "pull_request"},
+            {"event": "push"},
+            {"head_repository": {"full_name": "other/fx"}},
+            {"head_repository": None},
+            {"repository": {"full_name": "other/fx"}},
+            {"repository": None},
+            {"status": "in_progress"},
+            {"conclusion": "failure"},
+        )
+        for override in bad_cases:
+            bad = {**valid, **override}
+            artifact_calls = 0
+
+            def fake_gh(args: list[str] | tuple[str, ...], _stdin: str | None, *, run_obj: dict[str, object] = bad) -> str:
+                nonlocal artifact_calls
+                path = args[1]
+                if path.endswith("/runs/600"):
+                    return json.dumps(run_obj)
+                if "workflows/release-dry-run.yml/runs" in path:
+                    return json.dumps({"workflow_runs": [run_obj]})
+                if "/artifacts" in path:
+                    artifact_calls += 1
+                    return json.dumps({"artifacts": artifacts})
+                raise AssertionError(f"unexpected gh call: {args!r}")
+
+            def fail_bytes(_args: list[str] | tuple[str, ...]) -> bytes:
+                raise AssertionError("gh_bytes must not be called for rejected runs")
+
+            with self.subTest(mode="run_id", override=override), self.assertRaises(PgsoError):
+                weekly_backstop.resolve_dry_run("vercel-labs/fx", run_id=600, gh=fake_gh, gh_bytes=fail_bytes)
+            with self.subTest(mode="list", override=override), self.assertRaises(PgsoError):
+                weekly_backstop.resolve_dry_run("vercel-labs/fx", gh=fake_gh, gh_bytes=fail_bytes)
+            self.assertEqual(artifact_calls, 0, f"fetched artifacts for rejected run {override}")
+
+        # Mismatched id in single-run response fails closed without fetching artifacts.
+        with self.assertRaises(PgsoError):
+            weekly_backstop.resolve_dry_run(
+                "vercel-labs/fx",
+                run_id=600,
+                gh=lambda args, _stdin: json.dumps({**valid, "id": 601}) if args[1].endswith("/runs/600") else self.fail(str(args)),
+                gh_bytes=lambda _a: self.fail("gh_bytes must not be called"),
+            )
+
+        # List mode skips untrusted runs and selects the first valid main run.
+        skipped = {**valid, "id": 601, "head_branch": "feature"}
+        chosen = weekly_backstop.resolve_dry_run(
+            "vercel-labs/fx",
+            gh=lambda args, _stdin: (
+                json.dumps({"workflow_runs": [skipped, valid]})
+                if "workflows/release-dry-run.yml/runs" in args[1]
+                else json.dumps({"artifacts": artifacts})
+            ),
+            gh_bytes=lambda _a: manifest_zip,
+        )
+        self.assertEqual(chosen["run_id"], 600)
 
 
 class WeeklyBackstopVerdictTests(unittest.TestCase):
@@ -359,6 +472,123 @@ class WeeklyBackstopWorkflowTests(unittest.TestCase):
         self.assertLess(checkout_pos, plan_pos)
         for name, job in jobs.items():
             self.assertIn("timeout-minutes:", job, f"{name} missing timeout-minutes")
+
+    def test_resolve_step_accepts_only_main_first_parent_commits(self) -> None:
+        text = WORKFLOW_PATH.read_text(encoding="utf-8")
+        resolve_job = workflow_jobs(text)["resolve"]
+        step = workflow_step(
+            resolve_job,
+            "      - name: Resolve latest passing release-dry-run candidate artifacts\n",
+        )
+        script = run_script(step, "        ")
+        self.assertNotIn("${{", script, "resolve step should pass workflow values via env")
+        first_checkout = workflow_step(
+            resolve_job,
+            "      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4\n",
+        )
+        self.assertTrue(has_line(first_checkout, "fetch-depth: 0"))
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = pathlib.Path(temp)
+            remote = root / "remote.git"
+            repo = root / "repo"
+            tools = root / "tools"
+            tools.mkdir()
+            run_git(root, "init", "--bare", str(remote))
+            run_git(root, "init", "-b", "main", str(repo))
+            for key, value in (
+                ("user.name", "Test"),
+                ("user.email", "test@example.com"),
+                ("commit.gpgsign", "false"),
+            ):
+                run_git(repo, "config", key, value)
+            (repo / "f").write_text("1\n", encoding="utf-8")
+            run_git(repo, "add", "f")
+            run_git(repo, "commit", "-m", "m1")
+            m1 = run_git(repo, "rev-parse", "HEAD").strip()
+
+            run_git(repo, "checkout", "-b", "side")
+            (repo / "s").write_text("s\n", encoding="utf-8")
+            run_git(repo, "add", "s")
+            run_git(repo, "commit", "-m", "side")
+            side = run_git(repo, "rev-parse", "HEAD").strip()
+
+            run_git(repo, "checkout", "main")
+            run_git(repo, "merge", "--no-ff", "side", "-m", "merge side")
+            m2 = run_git(repo, "rev-parse", "HEAD").strip()
+
+            run_git(repo, "checkout", "-b", "topic")
+            (repo / "t").write_text("t\n", encoding="utf-8")
+            run_git(repo, "add", "t")
+            run_git(repo, "commit", "-m", "topic")
+            topic = run_git(repo, "rev-parse", "HEAD").strip()
+
+            run_git(repo, "checkout", "main")
+            run_git(repo, "remote", "add", "origin", str(remote))
+            run_git(repo, "push", "origin", "main", "topic")
+            # Rewind the local tracking ref to m1 to verify fetch refreshes it,
+            # and add same-named tag/branch refs to verify the remote-tracking ref is used.
+            run_git(repo, "update-ref", "refs/remotes/origin/main", m1)
+            run_git(repo, "update-ref", "refs/tags/origin/main", topic)
+            run_git(repo, "update-ref", "refs/heads/origin/main", topic)
+
+            (tools / "timeout").write_text("#!/bin/sh\nshift\nexec \"$@\"\n", encoding="utf-8")
+            (tools / "timeout").chmod(0o755)
+            (tools / "python3").write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "if sys.argv[1:4] == ['-m', 'scripts.pgso.weekly_backstop', 'resolve']:\n"
+                "    print(os.environ['FAKE_RESOLVE_JSON'])\n"
+                "    raise SystemExit(0)\n"
+                f"os.execv({sys.executable!r}, [{sys.executable!r}, *sys.argv[1:]])\n",
+                encoding="utf-8",
+            )
+            (tools / "python3").chmod(0o755)
+
+            def invoke(head_sha: str, source_sha: str) -> tuple[subprocess.CompletedProcess[str], str]:
+                output = root / "github_output"
+                output.write_text("", encoding="utf-8")
+                payload = json.dumps(
+                    {
+                        "run_id": 700,
+                        "head_sha": head_sha,
+                        "source_sha": source_sha,
+                        "html_url": "https://example/runs/700",
+                        "artifacts": {"aarch64-linux": 1, "x86_64-linux": 2, "aarch64-macos": 3},
+                    }
+                )
+                env = clean_git_environment(
+                    PATH=f"{tools}{os.pathsep}{os.environ['PATH']}",
+                    REPO="vercel-labs/fx",
+                    DRY_RUN_ID="",
+                    GITHUB_OUTPUT=str(output),
+                    FAKE_RESOLVE_JSON=payload,
+                )
+                res = subprocess.run(
+                    ["bash", "-e", "-c", script],
+                    cwd=repo,
+                    env=env,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                return res, output.read_text(encoding="utf-8")
+
+            ok, out = invoke(m2, m1)
+            self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+            self.assertIn(f"source_sha={m1}\n", out)
+
+            for label, bad_head, bad_source in (
+                ("unmerged topic", m2, topic),
+                ("merged side parent", m2, side),
+                ("non-main head", topic, m2),
+                ("not a sha", m2, "main"),
+            ):
+                with self.subTest(label=label):
+                    res, out = invoke(bad_head, bad_source)
+                    self.assertNotEqual(res.returncode, 0, f"accepted {label}")
+                    self.assertEqual(out, "")
 
 
 if __name__ == "__main__":

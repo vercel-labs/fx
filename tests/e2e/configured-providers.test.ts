@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
+import { constants as cryptoConstants, createHash, createPrivateKey, createSign, privateEncrypt, sign as cryptoSign } from "node:crypto";
 import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, connect as netConnect, type AddressInfo, type Socket } from "node:net";
 import { createServer as createTlsServer, type TLSSocket } from "node:tls";
@@ -11,7 +12,7 @@ import * as messagesFake from "./fixtures/anthropic-messages";
 import * as responsesFake from "./fixtures/responses";
 import { makePrivateCa } from "./fixtures/private-ca";
 import { endedLogLines, holdChildAnswerInOrder, rebuildLog, rootSessionIds, savedText } from "./saved-sessions";
-import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote } from "./tmux-helpers";
+import { TmuxSession, processRuns, reviewedActionEvidence, tmuxAvailable, shellQuote, signUpgradeManifest } from "./tmux-helpers";
 import { collectFiles, installCommandHelper, ipv6LoopbackAvailable, waitForCondition } from "./fixtures/shared-helpers";
 import { waitForNewTraceReport } from "./trace-report";
 import { paddedPng, solidPng } from "./fixtures/image-encoding";
@@ -1938,6 +1939,63 @@ describe("custom connection on openai-responses: encrypted reasoning", () => {
       expect(sent[0].body.include).toEqual(include ? ["reasoning.encrypted_content"] : undefined);
     } finally { f.close(); }
   }, 25000);
+
+  test("replays plaintext reasoning_text items across tool calls and saved-session resume without forwarding summary-only items or crossing connections", async () => {
+    let calls = 0;
+    const f = fixture(undefined, {
+      [responsesFake.path]: body => {
+        calls++;
+        if (calls === 1) return responsesFake.reasoningTextToolCompletion(body.model, "Inspect note first.", "read_file", { path: "note.txt" }, "call-1", "rs-1");
+        if (calls === 2) return responsesFake.reasoningTextCompletion(body.model, "Finish answer.", "read complete", "rs-2");
+        if (calls === 3) return responsesFake.summaryOnlyReasoningCompletion(body.model, "Summary only.", "resumed reply");
+        return responsesFake.completion(body.model, "final reply");
+      },
+    });
+    const tracePath = join(f.home, "responses-plaintext-reasoning.trace.log");
+    const env = { ...f.env, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,session" };
+    try {
+      for (const name of ["local", "remote"] as const) connection(f, name).protocol = "openai-responses";
+      f.save();
+      writeFileSync(join(f.workspace, "note.txt"), "fixture contents");
+      const first = await runFx(["ask", "--json", "Read note.txt"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      if (first.code !== 0) throw new Error(`trace=${tracePath}\n${first.stdout}${first.stderr}`);
+      const saved = JSON.parse(first.stdout);
+      expect(saved.output).toBe("read complete");
+      const sent = () => f.requests.filter(request => request.path === responsesFake.path);
+      expect(sent()).toHaveLength(2);
+      const afterTool = sent()[1].body.input as any[];
+      const toolReasoningIndex = afterTool.findIndex(item => item.type === "reasoning");
+      const toolCallIndex = afterTool.findIndex(item => item.type === "function_call" && item.call_id === "call-1");
+      expect({ tracePath, toolReasoningIndex, toolCallIndex, item: afterTool[toolReasoningIndex] }).toMatchObject({
+        tracePath,
+        item: { id: "rs-1", type: "reasoning", content: [{ type: "reasoning_text", text: "Inspect note first." }] },
+      });
+      expect(toolReasoningIndex).toBeGreaterThanOrEqual(0);
+      expect(toolReasoningIndex).toBeLessThan(toolCallIndex);
+
+      const resumed = await runFx(["ask", "--json", "--resume", saved.session_id, "Continue the saved task"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      if (resumed.code !== 0) throw new Error(`trace=${tracePath}\n${resumed.stdout}${resumed.stderr}`);
+      expect(JSON.parse(resumed.stdout).output).toBe("resumed reply");
+      expect(sent()).toHaveLength(3);
+      const afterResume = (sent()[2].body.input as any[]).filter(item => item.type === "reasoning");
+      expect(afterResume.map(item => item.content?.[0]?.text)).toEqual(["Inspect note first.", "Finish answer."]);
+
+      // Summary-only reasoning without encrypted_content or reasoning_text stays omitted (OpenAI rejects it under store: false).
+      const afterSummaryOnly = await runFx(["ask", "--json", "--resume", saved.session_id, "One more"], { cwd: f.workspace, env, timeoutMs: 20000 });
+      if (afterSummaryOnly.code !== 0) throw new Error(`trace=${tracePath}\n${afterSummaryOnly.stdout}${afterSummaryOnly.stderr}`);
+      expect(sent()).toHaveLength(4);
+      expect((sent()[3].body.input as any[]).filter(item => item.type === "reasoning").map(item => item.content?.[0]?.text)).toEqual([
+        "Inspect note first.",
+        "Finish answer.",
+      ]);
+
+      // Switching connections strips plaintext reasoning recorded for `local`.
+      const switched = await runFx(["ask", "--json", "--resume", saved.session_id, "Switch"], { cwd: f.workspace, env: { ...env, FX_PROVIDER: "remote" }, timeoutMs: 20000 });
+      if (switched.code !== 0) throw new Error(`trace=${tracePath}\n${switched.stdout}${switched.stderr}`);
+      expect(sent()).toHaveLength(5);
+      expect((sent()[4].body.input as any[]).some(item => item.type === "reasoning")).toBe(false);
+    } finally { f.close(); }
+  }, 60000);
 });
 
 describe("automatic permission review on a custom connection", () => {
@@ -2027,7 +2085,7 @@ describe("automatic permission review on a custom connection", () => {
   }, 45000);
 
   // The trace's error message is the provider's words with the held key masked
-  // over the whole body before it is decoded and cut (RULES.md R4.8). The key's
+  // over the whole body before it is decoded and cut (RULES.md S3). The key's
   // first byte is a JSON escape, so only the decoded message spells it: once
   // across the 200 bytes a trace keeps of the message, once across the 600 the
   // message is clipped to.
@@ -2237,6 +2295,15 @@ describe("custom connection errors name the setting", () => {
 });
 
 
+/**
+ * An openssl config for a CA made with `req -x509`. Without `-config`,
+ * OpenSSL 1.1.1 adds its default CA extensions next to each `-addext`, so the
+ * CA gets two basicConstraints, and fx rightly refuses it.
+ */
+function caReqConfig(keyUsage: string) {
+  return `[req]\ndistinguished_name=dn\nx509_extensions=v3_ca\n[dn]\n[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,${keyUsage}\n`;
+}
+
 /** Like makePrivateCa, but the CA key is RSA, so the root's public key is RSA. */
 function makeRsaPrivateCa(dir: string) {
   const run = (args: string[]) => {
@@ -2244,7 +2311,8 @@ function makeRsaPrivateCa(dir: string) {
     if (result.exitCode !== 0) throw new Error(`openssl ${args[0]} failed: ${result.stderr.toString()}`);
   };
   writeFileSync(join(dir, "san.cnf"), `subjectAltName=IP:127.0.0.1\nbasicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\n`);
-  run(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e RSA private CA", "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign,cRLSign", "-out", "ca.pem"]);
+  writeFileSync(join(dir, "ca.cnf"), caReqConfig("keyCertSign,cRLSign"));
+  run(["req", "-x509", "-sha256", "-newkey", "rsa:2048", "-nodes", "-config", "ca.cnf", "-keyout", "ca.key", "-days", "2", "-subj", "/CN=fx e2e RSA private CA", "-out", "ca.pem"]);
   run(["req", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-keyout", "server.key", "-subj", "/CN=127.0.0.1", "-out", "server.csr"]);
   run(["x509", "-req", "-in", "server.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-CAcreateserial", "-days", "2", "-extfile", "san.cnf", "-out", "server.pem"]);
   return { caPath: join(dir, "ca.pem"), cert: readFileSync(join(dir, "server.pem"), "utf8"), key: readFileSync(join(dir, "server.key"), "utf8") };
@@ -2500,6 +2568,1059 @@ describe("custom connection behind a private CA", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   }, 60000);
+
+  test("certificate chain checks accept valid chains and refuse non-conforming issuers, usage, path length, and SHA-1", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-cert-chain-"));
+    const ossl = (args: string[]) => {
+      const res = spawnSync("openssl", args, { cwd: dir, encoding: "utf8" });
+      if (res.status !== 0) throw new Error(`openssl ${args.join(" ")} failed: ${res.stderr}`);
+    };
+    let seq = 0;
+    const makeKey = (name: string, kind: "rsa" | "ec" = "rsa") => {
+      const key = `${name}.key`;
+      if (kind === "rsa") ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", key]);
+      else ossl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key]);
+      return key;
+    };
+    const makeSelf = (name: string, exts: string[], opts: { digest?: "sha256" | "sha1"; kind?: "rsa" | "ec"; v1?: boolean; subj?: string } = {}) => {
+      const key = makeKey(name, opts.kind ?? "rsa");
+      const pem = `${name}.pem`;
+      const subj = opts.subj ?? `/CN=fx test ${name}`;
+      if (opts.v1) {
+        ossl(["req", "-new", "-key", key, "-subj", subj, "-out", `${name}.csr`]);
+        ossl(["x509", "-req", "-in", `${name}.csr`, "-signkey", key, "-days", "2", `-${opts.digest ?? "sha256"}`, "-out", pem]);
+      } else {
+        const cnf = `${name}.cnf`;
+        writeFileSync(join(dir, cnf), `[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=fx test ${name}\n[ext]\n${exts.join("\n")}\n`);
+        ossl(["req", "-x509", "-new", "-key", key, "-days", "2", `-${opts.digest ?? "sha256"}`, "-config", cnf, "-out", pem]);
+      }
+      return { keyPath: join(dir, key), pemPath: join(dir, pem), pem: readFileSync(join(dir, pem), "utf8"), key: readFileSync(join(dir, key), "utf8") };
+    };
+    const makeIssued = (name: string, issuerPem: string, issuerKey: string, exts: string[], opts: { digest?: "sha256" | "sha1"; kind?: "rsa" | "ec" } = {}) => {
+      const key = makeKey(name, opts.kind ?? "rsa");
+      const csr = `${name}.csr`;
+      const cnf = `${name}.cnf`;
+      const pem = `${name}.pem`;
+      ossl(["req", "-new", "-key", key, "-subj", `/CN=fx test ${name}`, "-out", csr]);
+      writeFileSync(join(dir, cnf), exts.join("\n") + "\n");
+      const args = ["x509", "-req", "-in", csr, "-CA", issuerPem, "-CAkey", issuerKey, "-set_serial", `${++seq}`, "-days", "2", `-${opts.digest ?? "sha256"}`, "-out", pem];
+      if (exts.length > 0) args.push("-extfile", cnf);
+      ossl(args);
+      return { keyPath: join(dir, key), pemPath: join(dir, pem), pem: readFileSync(join(dir, pem), "utf8"), key: readFileSync(join(dir, key), "utf8") };
+    };
+
+    const leafExts = ["basicConstraints=CA:FALSE", "keyUsage=digitalSignature", "extendedKeyUsage=serverAuth", "subjectAltName=IP:127.0.0.1"];
+    const root = makeSelf("root", ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign,cRLSign"]);
+    const rootV1 = makeSelf("root-v1", [], { v1: true });
+    const rootSha1 = makeSelf("root-sha1", ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign"], { digest: "sha1" });
+    const rootCaFalse = makeSelf("root-cafalse", ["basicConstraints=critical,CA:FALSE", "keyUsage=critical,keyCertSign"]);
+    const rootNoKcs = makeSelf("root-nokcs", ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,digitalSignature"]);
+    const rootPath0 = makeSelf("root-path0", ["basicConstraints=critical,CA:TRUE,pathlen:0", "keyUsage=critical,keyCertSign"]);
+    const pinnedLeaf = makeSelf("pinned-leaf", ["basicConstraints=CA:FALSE", "keyUsage=digitalSignature", "extendedKeyUsage=serverAuth", "subjectAltName=IP:127.0.0.1"]);
+
+    const inter0 = makeIssued("inter0", root.pemPath, root.keyPath, ["basicConstraints=critical,CA:TRUE,pathlen:0", "keyUsage=critical,keyCertSign"]);
+    const inter1 = makeIssued("inter1", root.pemPath, root.keyPath, ["basicConstraints=critical,CA:TRUE,pathlen:1", "keyUsage=critical,keyCertSign"]);
+    const interUnder1 = makeIssued("inter-u1", inter1.pemPath, inter1.keyPath, ["basicConstraints=critical,CA:TRUE,pathlen:0", "keyUsage=critical,keyCertSign"]);
+    const interNoKu = makeIssued("inter-noku", root.pemPath, root.keyPath, ["basicConstraints=critical,CA:TRUE"]);
+    const interCaFalse = makeIssued("inter-cafalse", root.pemPath, root.keyPath, ["basicConstraints=critical,CA:FALSE", "keyUsage=critical,keyCertSign"]);
+    const interNoBc = makeIssued("inter-nobc", root.pemPath, root.keyPath, ["keyUsage=critical,keyCertSign"]);
+    const interNoKcs = makeIssued("inter-nokcs", root.pemPath, root.keyPath, ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,digitalSignature"]);
+    const interUnder0 = makeIssued("inter-u0", inter0.pemPath, inter0.keyPath, ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign"]);
+    const interUnderRoot0 = makeIssued("inter-ur0", rootPath0.pemPath, rootPath0.keyPath, ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign"]);
+    const interSha1 = makeIssued("inter-sha1", root.pemPath, root.keyPath, ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign"], { digest: "sha1" });
+    const interCodeSign = makeIssued("inter-cs", root.pemPath, root.keyPath, ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign", "extendedKeyUsage=codeSigning"]);
+
+    const lDirect = makeIssued("l-direct", root.pemPath, root.keyPath, leafExts);
+    const lInter0 = makeIssued("l-inter0", inter0.pemPath, inter0.keyPath, leafExts);
+    const lInter2 = makeIssued("l-inter2", interUnder1.pemPath, interUnder1.keyPath, leafExts);
+    const lInterNoKu = makeIssued("l-internoku", interNoKu.pemPath, interNoKu.keyPath, leafExts);
+    const lRootV1 = makeIssued("l-rootv1", rootV1.pemPath, rootV1.keyPath, leafExts);
+    const lRootSha1 = makeIssued("l-rootsha1", rootSha1.pemPath, rootSha1.keyPath, leafExts);
+    const lNoEkuKu = makeIssued("l-noekuku", root.pemPath, root.keyPath, ["basicConstraints=CA:FALSE", "subjectAltName=IP:127.0.0.1"]);
+    const lAnyEku = makeIssued("l-anyeku", root.pemPath, root.keyPath, ["basicConstraints=CA:FALSE", "keyUsage=digitalSignature", "extendedKeyUsage=anyExtendedKeyUsage", "subjectAltName=IP:127.0.0.1"]);
+    const lRsaKe = makeIssued("l-rsake", root.pemPath, root.keyPath, ["basicConstraints=CA:FALSE", "keyUsage=keyEncipherment", "extendedKeyUsage=serverAuth", "subjectAltName=IP:127.0.0.1"]);
+    const lUnkCrit = makeIssued("l-unkcrit", root.pemPath, root.keyPath, [...leafExts, "1.2.840.113549.1.9.16.99=critical,ASN1:UTF8String:ok"]);
+
+    const lCaFalse = makeIssued("l-cafalse", interCaFalse.pemPath, interCaFalse.keyPath, leafExts);
+    const lNoBc = makeIssued("l-nobc", interNoBc.pemPath, interNoBc.keyPath, leafExts);
+    const lNoKcs = makeIssued("l-nokcs", interNoKcs.pemPath, interNoKcs.keyPath, leafExts);
+    const lRootCaFalse = makeIssued("l-rcafalse", rootCaFalse.pemPath, rootCaFalse.keyPath, leafExts);
+    const lRootNoKcs = makeIssued("l-rnokcs", rootNoKcs.pemPath, rootNoKcs.keyPath, leafExts);
+    const lPathOver = makeIssued("l-pathover", interUnder0.pemPath, interUnder0.keyPath, leafExts);
+    const lRootPathOver = makeIssued("l-rpathover", interUnderRoot0.pemPath, interUnderRoot0.keyPath, leafExts);
+    const lSha1 = makeIssued("l-sha1", root.pemPath, root.keyPath, leafExts, { digest: "sha1" });
+    const lInterSha1 = makeIssued("l-intersha1", interSha1.pemPath, interSha1.keyPath, leafExts);
+    const lClientEku = makeIssued("l-clienteku", root.pemPath, root.keyPath, ["basicConstraints=CA:FALSE", "keyUsage=digitalSignature", "extendedKeyUsage=clientAuth", "subjectAltName=IP:127.0.0.1"]);
+    const lInterCs = makeIssued("l-intercs", interCodeSign.pemPath, interCodeSign.keyPath, leafExts);
+    const lKcsOnly = makeIssued("l-kcsonly", root.pemPath, root.keyPath, ["basicConstraints=CA:FALSE", "keyUsage=keyCertSign", "extendedKeyUsage=serverAuth", "subjectAltName=IP:127.0.0.1"]);
+    const lCrlOnly = makeIssued("l-crlonly", root.pemPath, root.keyPath, ["basicConstraints=CA:FALSE", "keyUsage=cRLSign", "extendedKeyUsage=serverAuth", "subjectAltName=IP:127.0.0.1"]);
+    const lEcValid = makeIssued("l-ecvalid", root.pemPath, root.keyPath, ["basicConstraints=CA:FALSE", "keyUsage=digitalSignature", "extendedKeyUsage=serverAuth", "subjectAltName=IP:127.0.0.1"], { kind: "ec" });
+    const lEcClientEku = makeIssued("l-ecclient", root.pemPath, root.keyPath, ["basicConstraints=CA:FALSE", "keyUsage=digitalSignature", "extendedKeyUsage=clientAuth", "subjectAltName=IP:127.0.0.1"], { kind: "ec" });
+
+    type Case = { name: string; cert: string; key: string; caPath: string; accept: boolean; errCode?: string };
+    const cases: Case[] = [
+      { name: "direct-leaf", cert: lDirect.pem, key: lDirect.key, caPath: root.pemPath, accept: true },
+      { name: "intermediate-pathlen-0", cert: lInter0.pem + inter0.pem, key: lInter0.key, caPath: root.pemPath, accept: true },
+      { name: "two-intermediates-pathlen-1", cert: lInter2.pem + interUnder1.pem + inter1.pem, key: lInter2.key, caPath: root.pemPath, accept: true },
+      { name: "intermediate-without-key-usage", cert: lInterNoKu.pem + interNoKu.pem, key: lInterNoKu.key, caPath: root.pemPath, accept: true },
+      { name: "extensionless-root", cert: lRootV1.pem, key: lRootV1.key, caPath: rootV1.pemPath, accept: true },
+      { name: "sha1-self-signed-root", cert: lRootSha1.pem, key: lRootSha1.key, caPath: rootSha1.pemPath, accept: true },
+      { name: "pinned-self-signed-leaf", cert: pinnedLeaf.pem, key: pinnedLeaf.key, caPath: pinnedLeaf.pemPath, accept: true },
+      { name: "leaf-without-eku-or-ku", cert: lNoEkuKu.pem, key: lNoEkuKu.key, caPath: root.pemPath, accept: true },
+      { name: "leaf-any-eku", cert: lAnyEku.pem, key: lAnyEku.key, caPath: root.pemPath, accept: true },
+      { name: "rsa-leaf-key-encipherment", cert: lRsaKe.pem, key: lRsaKe.key, caPath: root.pemPath, accept: false, errCode: "TlsCertificateKeyUsageNotAllowed" },
+      { name: "ec-leaf-valid", cert: lEcValid.pem, key: lEcValid.key, caPath: root.pemPath, accept: true },
+      { name: "unknown-critical-rejected", cert: lUnkCrit.pem, key: lUnkCrit.key, caPath: root.pemPath, accept: false },
+      { name: "issuer-ca-false", cert: lCaFalse.pem + interCaFalse.pem, key: lCaFalse.key, caPath: root.pemPath, accept: false },
+      { name: "issuer-missing-basic-constraints", cert: lNoBc.pem + interNoBc.pem, key: lNoBc.key, caPath: root.pemPath, accept: false },
+      { name: "issuer-missing-key-cert-sign", cert: lNoKcs.pem + interNoKcs.pem, key: lNoKcs.key, caPath: root.pemPath, accept: false },
+      { name: "anchor-ca-false-signing-other", cert: lRootCaFalse.pem, key: lRootCaFalse.key, caPath: rootCaFalse.pemPath, accept: false },
+      { name: "anchor-missing-key-cert-sign", cert: lRootNoKcs.pem, key: lRootNoKcs.key, caPath: rootNoKcs.pemPath, accept: false },
+      { name: "intermediate-pathlen-0-exceeded", cert: lPathOver.pem + interUnder0.pem + inter0.pem, key: lPathOver.key, caPath: root.pemPath, accept: false },
+      { name: "root-pathlen-0-exceeded", cert: lRootPathOver.pem + interUnderRoot0.pem, key: lRootPathOver.key, caPath: rootPath0.pemPath, accept: false },
+      { name: "leaf-sha1-signature", cert: lSha1.pem, key: lSha1.key, caPath: root.pemPath, accept: false },
+      { name: "intermediate-sha1-signature", cert: lInterSha1.pem + interSha1.pem, key: lInterSha1.key, caPath: root.pemPath, accept: false },
+      { name: "leaf-client-auth-eku", cert: lClientEku.pem, key: lClientEku.key, caPath: root.pemPath, accept: false },
+      { name: "intermediate-code-signing-eku", cert: lInterCs.pem + interCodeSign.pem, key: lInterCs.key, caPath: root.pemPath, accept: false },
+      { name: "leaf-key-cert-sign-only", cert: lKcsOnly.pem, key: lKcsOnly.key, caPath: root.pemPath, accept: false, errCode: "TlsCertificateKeyUsageNotAllowed" },
+      { name: "leaf-crl-sign-only", cert: lCrlOnly.pem, key: lCrlOnly.key, caPath: root.pemPath, accept: false, errCode: "TlsCertificateKeyUsageNotAllowed" },
+      { name: "ec-leaf-client-auth-eku", cert: lEcClientEku.pem, key: lEcClientEku.key, caPath: root.pemPath, accept: false },
+    ];
+
+    const f = fixture();
+    try {
+      const failures: string[] = [];
+      for (const c of cases) {
+        let hits = 0;
+        let tls: ReturnType<typeof Bun.serve>;
+        try {
+          tls = Bun.serve({
+            hostname: "127.0.0.1",
+            port: 0,
+            tls: { cert: c.cert, key: c.key },
+            async fetch(request) {
+              hits += 1;
+              const body = await request.json();
+              return completion(body.model, "ok");
+            },
+          });
+        } catch (err) {
+          failures.push(`${c.name}: server failed to load cert: ${err}`);
+          continue;
+        }
+        const tracePath = join(dir, `trace-${c.name}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+        f.save();
+        try {
+          if (c.accept) {
+            const run = await runFx(["ask", "--json", "--no-save", "hi"], {
+              cwd: f.workspace,
+              env: { ...f.env, SSL_CERT_FILE: c.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" },
+              timeoutMs: 15000,
+            });
+            if (run.code !== 0 || hits !== 1 || JSON.parse(run.stdout).output !== "ok") {
+              failures.push(`${c.name}: expected accept, got code=${run.code} hits=${hits} stderr=${run.stderr.trim()}`);
+            }
+          } else if (c.errCode === "TlsCertificateKeyUsageNotAllowed") {
+            const run = await runFx(["ask", "--no-save", "hi"], {
+              cwd: f.workspace,
+              env: { ...f.env, SSL_CERT_FILE: c.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" },
+              timeoutMs: 4000,
+            });
+            const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+            const wantText = "fx: the server's certificate does not allow digital signatures";
+            if (run.code === 0 || run.code === null || hits !== 0 || !run.stderr.includes(wantText) || !trace.includes("err=TlsCertificateKeyUsageNotAllowed")) {
+              failures.push(`${c.name} (${tracePath}): code=${run.code} hits=${hits} stderr=${run.stderr.trim()}`);
+            }
+          } else {
+            let exited = false;
+            const child = bunSpawnFx(["ask", "--json", "--no-save", "hi"], {
+              cwd: f.workspace,
+              env: fxChildEnv({ ...f.env, SSL_CERT_FILE: c.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" }),
+              stdout: "pipe",
+              stderr: "pipe",
+            });
+            child.exited.then(() => { exited = true; });
+            const sawTlsErr = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("err=TlsInitializationFailed");
+            await waitForCondition(() => hits > 0 || exited || sawTlsErr(), 10000);
+            if (!exited) child.kill("SIGTERM");
+            await child.exited;
+            const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+            if (hits !== 0 || !trace.includes("err=TlsInitializationFailed")) {
+              failures.push(`${c.name}: expected reject, got hits=${hits} sawTlsErr=${trace.includes("err=TlsInitializationFailed")}`);
+            }
+          }
+        } finally {
+          tls.stop(true);
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 180000);
+
+  test("fixed-seed randomized certificate chains follow expected accept and refuse verdicts", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-cert-seed-"));
+    const ossl = (args: string[]) => {
+      const res = spawnSync("openssl", args, { cwd: dir, encoding: "utf8" });
+      if (res.status !== 0) throw new Error(`openssl ${args.join(" ")} failed: ${res.stderr}`);
+    };
+    let state = 0x20261226 >>> 0;
+    const nextU32 = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0);
+    };
+    const pick = <T,>(items: readonly T[]): T => items[nextU32() % items.length]!;
+    let seq = 0;
+    // Reuse a few pre-generated RSA keys so the randomized chain matrix stays fast.
+    const keys = ["k0", "k1", "k2", "k3"].map((k) => {
+      ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", `${k}.key`]);
+      return { path: join(dir, `${k}.key`), pem: readFileSync(join(dir, `${k}.key`), "utf8") };
+    });
+    const signCert = (name: string, keyPath: string, issuerPem: string | null, issuerKey: string, exts: string[], digest: "sha256" | "sha1") => {
+      const csr = `${name}.csr`;
+      const cnf = `${name}.cnf`;
+      const pem = `${name}.pem`;
+      ossl(["req", "-new", "-key", keyPath, "-subj", `/CN=fx seed ${name}`, "-out", csr]);
+      writeFileSync(join(dir, cnf), exts.join("\n") + "\n");
+      const args = issuerPem
+        ? ["x509", "-req", "-in", csr, "-CA", issuerPem, "-CAkey", issuerKey, "-set_serial", `${++seq}`, "-days", "2", `-${digest}`, "-out", pem]
+        : ["x509", "-req", "-in", csr, "-signkey", issuerKey, "-set_serial", `${++seq}`, "-days", "2", `-${digest}`, "-out", pem];
+      if (exts.length > 0) args.push("-extfile", cnf);
+      ossl(args);
+      return { path: join(dir, pem), pem: readFileSync(join(dir, pem), "utf8") };
+    };
+
+    const f = fixture();
+    try {
+      const failures: string[] = [];
+      for (let i = 0; i < 12; i++) {
+        const rootDigest = pick(["sha256", "sha1"] as const);
+        const rootHasBc = pick([true, true, false] as const);
+        const rootIsCa = pick([true, true, true, false] as const);
+        const rootPathLen = pick([null, 0, 1] as const);
+        const rootExts: string[] = [];
+        if (rootHasBc) rootExts.push(rootIsCa && rootPathLen !== null ? `basicConstraints=critical,CA:TRUE,pathlen:${rootPathLen}` : `basicConstraints=critical,CA:${rootIsCa ? "TRUE" : "FALSE"}`);
+        const rootCert = signCert(`r-${i}`, keys[0]!.path, null, keys[0]!.path, rootExts, rootDigest);
+
+        const interHasBc = pick([true, true, false] as const);
+        const interIsCa = pick([true, true, false] as const);
+        const interKu = pick(["keyCertSign", "digitalSignature", "none"] as const);
+        const interEku = pick(["none", "serverAuth", "clientAuth"] as const);
+        const interDigest = pick(["sha256", "sha256", "sha1"] as const);
+        const interExts: string[] = [];
+        if (interHasBc) interExts.push(`basicConstraints=critical,CA:${interIsCa ? "TRUE" : "FALSE"}`);
+        if (interKu !== "none") interExts.push(`keyUsage=critical,${interKu}`);
+        if (interEku !== "none") interExts.push(`extendedKeyUsage=${interEku}`);
+        const interCert = signCert(`i-${i}`, keys[1]!.path, rootCert.path, keys[0]!.path, interExts, interDigest);
+
+        const leafKu = pick(["digitalSignature", "keyCertSign", "none"] as const);
+        const leafEku = pick(["serverAuth", "clientAuth", "none"] as const);
+        const leafDigest = pick(["sha256", "sha256", "sha1"] as const);
+        const leafExts: string[] = ["basicConstraints=CA:FALSE", "subjectAltName=IP:127.0.0.1"];
+        if (leafKu !== "none") leafExts.push(`keyUsage=${leafKu}`);
+        if (leafEku !== "none") leafExts.push(`extendedKeyUsage=${leafEku}`);
+        const leafCert = signCert(`l-${i}`, keys[2]!.path, interCert.path, keys[1]!.path, leafExts, leafDigest);
+
+        const expectedAccept =
+          (!rootHasBc || (rootIsCa && (rootPathLen === null || rootPathLen >= 1))) &&
+          interHasBc &&
+          interIsCa &&
+          (interKu === "none" || interKu === "keyCertSign") &&
+          (interEku === "none" || interEku === "serverAuth") &&
+          interDigest === "sha256" &&
+          (leafKu === "none" || leafKu === "digitalSignature") &&
+          (leafEku === "none" || leafEku === "serverAuth") &&
+          leafDigest === "sha256";
+
+        let hits = 0;
+        const tls = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          tls: { cert: leafCert.pem + interCert.pem, key: keys[2]!.pem },
+          async fetch(request) {
+            hits += 1;
+            const body = await request.json();
+            return completion(body.model, "ok");
+          },
+        });
+        const tracePath = join(dir, `seed-${i}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+        f.save();
+        try {
+          if (expectedAccept) {
+            const run = await runFx(["ask", "--json", "--no-save", "hi"], {
+              cwd: f.workspace,
+              env: { ...f.env, SSL_CERT_FILE: rootCert.path, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" },
+              timeoutMs: 15000,
+            });
+            if (run.code !== 0 || hits !== 1) failures.push(`seed ${i}: expected accept, got code=${run.code} hits=${hits}`);
+          } else {
+            let exited = false;
+            const child = bunSpawnFx(["ask", "--json", "--no-save", "hi"], {
+              cwd: f.workspace,
+              env: fxChildEnv({ ...f.env, SSL_CERT_FILE: rootCert.path, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" }),
+              stdout: "pipe",
+              stderr: "pipe",
+            });
+            child.exited.then(() => { exited = true; });
+            const sawTlsErr = () => existsSync(tracePath) && /err=Tls(InitializationFailed|CertificateKeyUsageNotAllowed)/.test(readFileSync(tracePath, "utf8"));
+            await waitForCondition(() => hits > 0 || exited || sawTlsErr(), 10000);
+            if (!exited) child.kill("SIGTERM");
+            await child.exited;
+            if (hits !== 0 || !sawTlsErr()) failures.push(`seed ${i}: expected reject, got hits=${hits}`);
+          }
+        } finally {
+          tls.stop(true);
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 180000);
+
+  test("malformed TLS peer certificates and mismatched RSA handshake signature lengths fail cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-tls-der-"));
+    const ossl = (args: string[]) => {
+      const res = spawnSync("openssl", args, { cwd: dir, encoding: "utf8" });
+      if (res.status !== 0) throw new Error(`openssl ${args.join(" ")} failed: ${res.stderr}`);
+    };
+    const u16 = (n: number) => Buffer.from([(n >> 8) & 0xff, n & 0xff]);
+    const u24 = (n: number) => Buffer.from([(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]);
+    const hs = (type: number, body: Buffer) => Buffer.concat([Buffer.from([type]), u24(body.length), body]);
+    const rec = (ct: number, body: Buffer) => Buffer.concat([Buffer.from([ct, 0x03, 0x03]), u16(body.length), body]);
+    const tlv = (tag: number, body: Buffer) => {
+      const len = body.length < 0x80
+        ? Buffer.from([body.length])
+        : body.length <= 0xff
+          ? Buffer.from([0x81, body.length])
+          : Buffer.from([0x82, (body.length >> 8) & 0xff, body.length & 0xff]);
+      return Buffer.concat([Buffer.from([tag]), len, body]);
+    };
+
+    const serverHello = hs(0x02, Buffer.concat([
+      Buffer.from([0x03, 0x03]),
+      Buffer.alloc(32, 0x11),
+      Buffer.from([0x00, 0xc0, 0x2f, 0x00]),
+    ]));
+    const certMsg = (der: Buffer) => {
+      const entry = Buffer.concat([u24(der.length), der]);
+      return hs(0x0b, Buffer.concat([u24(entry.length), entry]));
+    };
+    const skeMsg = (sigLen: number) => hs(0x0c, Buffer.concat([
+      Buffer.from([0x03, 0x00, 0x1d, 32]),
+      Buffer.alloc(32, 0x22),
+      Buffer.from([0x04, 0x01]),
+      u16(sigLen),
+      Buffer.alloc(sigLen, 0x41),
+    ]));
+    const serverHelloDone = hs(0x0e, Buffer.alloc(0));
+
+    // Trusted RSA-2048 cert for IP:127.0.0.1 so ServerKeyExchange verification is reached.
+    ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "ca.key"]);
+    writeFileSync(join(dir, "ca.cnf"), caReqConfig("keyCertSign"));
+    ossl(["req", "-x509", "-new", "-key", "ca.key", "-days", "2", "-sha256", "-config", "ca.cnf", "-subj", "/CN=fx der test ca", "-out", "ca.pem"]);
+    ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", "leaf.key"]);
+    ossl(["req", "-new", "-key", "leaf.key", "-subj", "/CN=127.0.0.1", "-out", "leaf.csr"]);
+    writeFileSync(join(dir, "ext.cnf"), "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n");
+    ossl(["x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-set_serial", "1", "-days", "2", "-sha256", "-extfile", "ext.cnf", "-outform", "DER", "-out", "leaf.der"]);
+    const leafDer = readFileSync(join(dir, "leaf.der"));
+    const caPath = join(dir, "ca.pem");
+
+    // Minimal v3 cert with empty subjectPublicKey bit string.
+    const emptySpkiCert = (() => {
+      const alg = tlv(0x30, tlv(0x06, Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b])));
+      const spki = tlv(0x30, Buffer.concat([tlv(0x30, tlv(0x06, Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]))), Buffer.from([0x03, 0x00])]));
+      const validity = tlv(0x30, Buffer.concat([tlv(0x17, Buffer.from("260101000000Z")), tlv(0x17, Buffer.from("360101000000Z"))]));
+      const tbs = tlv(0x30, Buffer.concat([tlv(0xa0, Buffer.from([0x02, 0x01, 0x02])), tlv(0x02, Buffer.from([0x01])), alg, tlv(0x30, Buffer.alloc(0)), validity, tlv(0x30, Buffer.alloc(0)), spki]));
+      return tlv(0x30, Buffer.concat([tbs, alg, Buffer.from([0x03, 0x02, 0x00, 0x01])]));
+    })();
+
+    // Minimal v3 cert whose subjectAltName OCTET STRING holds a truncated DER sequence.
+    const truncatedSanCert = (() => {
+      const alg = tlv(0x30, tlv(0x06, Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b])));
+      const spki = tlv(0x30, Buffer.concat([tlv(0x30, tlv(0x06, Buffer.from([0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01]))), Buffer.from([0x03, 0x02, 0x00, 0x01])]));
+      const validity = tlv(0x30, Buffer.concat([tlv(0x17, Buffer.from("260101000000Z")), tlv(0x17, Buffer.from("360101000000Z"))]));
+      const sanExt = tlv(0x30, Buffer.concat([tlv(0x06, Buffer.from([0x55, 0x1d, 0x11])), tlv(0x04, Buffer.from([0x30, 0x82, 0x00, 0x20]))]));
+      const exts = tlv(0xa3, tlv(0x30, sanExt));
+      const tbs = tlv(0x30, Buffer.concat([tlv(0xa0, Buffer.from([0x02, 0x01, 0x02])), tlv(0x02, Buffer.from([0x01])), alg, tlv(0x30, Buffer.alloc(0)), validity, tlv(0x30, Buffer.alloc(0)), spki, exts]));
+      return tlv(0x30, Buffer.concat([tbs, alg, Buffer.from([0x03, 0x02, 0x00, 0x01])]));
+    })();
+
+    const cases: Array<{ name: string; msgs: Buffer[] }> = [
+      { name: "truncated-cert-der", msgs: [serverHello, certMsg(Buffer.from([0x30, 0x82, 0x01, 0x00]))] },
+      { name: "empty-cert-der", msgs: [serverHello, certMsg(Buffer.alloc(0))] },
+      { name: "empty-pubkey-bitstring", msgs: [serverHello, certMsg(emptySpkiCert)] },
+      { name: "truncated-san-der", msgs: [serverHello, certMsg(truncatedSanCert)] },
+      { name: "oversized-rsa-signature", msgs: [serverHello, certMsg(leafDer), skeMsg(500), serverHelloDone] },
+      { name: "undersized-rsa-signature", msgs: [serverHello, certMsg(leafDer), skeMsg(100), serverHelloDone] },
+    ];
+
+    const f = fixture();
+    try {
+      const failures: string[] = [];
+      for (const c of cases) {
+        const server = createServer((sock) => {
+          sock.once("data", () => {
+            for (const m of c.msgs) sock.write(rec(0x16, m));
+          });
+          sock.on("error", () => {});
+        });
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const port = (server.address() as AddressInfo).port;
+        const tracePath = join(dir, `trace-${c.name}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${port}/v1`;
+        f.save();
+        try {
+          let exited = false;
+          let stoppedByTest = false;
+          const child = bunSpawnFx(["ask", "--json", "--no-save", "hi"], {
+            cwd: f.workspace,
+            env: fxChildEnv({ ...f.env, SSL_CERT_FILE: caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" }),
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          child.exited.then(() => { exited = true; });
+          const sawTlsErr = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("err=TlsInitializationFailed");
+          await waitForCondition(() => exited || sawTlsErr(), 10000);
+          if (!exited) {
+            stoppedByTest = true;
+            child.kill("SIGTERM");
+          }
+          const code = await child.exited;
+          const stderr = await new Response(child.stderr).text();
+          if (!sawTlsErr() || (!stoppedByTest && code !== 0) || stderr.includes("panic")) {
+            failures.push(`${c.name}: stoppedByTest=${stoppedByTest} code=${code} signal=${child.signalCode} sawTlsErr=${sawTlsErr()} stderr=${stderr.trim()}`);
+          }
+        } finally {
+          server.close();
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120000);
+
+  async function runPssTls12Cases(
+    cases: Array<{ name: string; valid: boolean; mode: "crypto" | "raw"; pos?: number; delta?: number }>,
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "fx-tls-pss-"));
+    const ossl = (args: string[]) => {
+      const res = spawnSync("openssl", args, { cwd: dir, encoding: "utf8" });
+      if (res.status !== 0) throw new Error(`openssl ${args[0]} failed: ${res.stderr}`);
+    };
+    const u16 = (n: number) => Buffer.from([(n >> 8) & 0xff, n & 0xff]);
+    const u24 = (n: number) => Buffer.from([(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]);
+    const rec = (ct: number, t: number, b: Buffer) =>
+      Buffer.concat([Buffer.from([ct, 0x03, 0x03]), u16(b.length + 4), Buffer.from([t]), u24(b.length), b]);
+    const emsaPssSha256 = (msg: Buffer, pos: number | null, delta = 1) => {
+      const salt = Buffer.alloc(32, 0x5a);
+      const mHash = createHash("sha256").update(msg).digest();
+      const h = createHash("sha256").update(Buffer.alloc(8)).update(mHash).update(salt).digest();
+      const parts: Buffer[] = [];
+      for (let c = 0; c < 7; c++) {
+        parts.push(createHash("sha256").update(h).update(Buffer.from([0, 0, 0, c])).digest());
+      }
+      const db = Buffer.concat(parts).subarray(0, 223);
+      db[190] = db[190]! ^ 0x01;
+      for (let i = 0; i < 32; i++) db[191 + i] = db[191 + i]! ^ salt[i]!;
+      if (pos !== null) db[pos] = db[pos]! ^ delta;
+      db[0] = db[0]! & 0x7f;
+      return Buffer.concat([db, h, Buffer.from([0xbc])]);
+    };
+
+    writeFileSync(join(dir, "ca.cnf"), caReqConfig("keyCertSign"));
+    ossl(["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-days", "2", "-sha256", "-config", "ca.cnf", "-subj", "/CN=fx pss test ca", "-out", "ca.pem"]);
+    ossl(["req", "-newkey", "rsa:2048", "-nodes", "-keyout", "leaf.key", "-subj", "/CN=127.0.0.1", "-out", "leaf.csr"]);
+    writeFileSync(join(dir, "ext.cnf"), "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n");
+    ossl(["x509", "-req", "-in", "leaf.csr", "-CA", "ca.pem", "-CAkey", "ca.key", "-set_serial", "1", "-days", "2", "-sha256", "-extfile", "ext.cnf", "-outform", "DER", "-out", "leaf.der"]);
+
+    const leafKey = createPrivateKey(readFileSync(join(dir, "leaf.key"), "utf8"));
+    const leafDer = readFileSync(join(dir, "leaf.der"));
+    const caPath = join(dir, "ca.pem");
+    const serverRand = Buffer.alloc(32, 0x11);
+    const sh = rec(0x16, 0x02, Buffer.concat([Buffer.from([0x03, 0x03]), serverRand, Buffer.from([0x00, 0xc0, 0x2f, 0x00])]));
+    const cert = rec(0x16, 0x0b, Buffer.concat([u24(3 + leafDer.length), u24(leafDer.length), leafDer]));
+    const params = Buffer.concat([Buffer.from([0x03, 0x00, 0x1d, 0x20]), Buffer.alloc(32, 0x22)]);
+    const shd = rec(0x16, 0x0e, Buffer.alloc(0));
+    const f = fixture();
+    try {
+      const failures: string[] = [];
+      for (const c of cases) {
+        let sawCke = false;
+        let sawCcs = false;
+        let clientClosed = false;
+        const sockets = new Set<Socket>();
+        const server = createServer((sock) => {
+          sockets.add(sock);
+          let buf = Buffer.alloc(0);
+          let replied = false;
+          sock.on("data", (chunk) => {
+            buf = Buffer.concat([buf, chunk]);
+            while (buf.length >= 5) {
+              const len = buf.readUInt16BE(3);
+              if (buf.length < 5 + len) break;
+              const frame = buf.subarray(0, 5 + len);
+              const ct = frame[0]!;
+              const body = frame.subarray(5);
+              buf = buf.subarray(5 + len);
+              if (!replied && ct === 0x16 && body[0] === 0x01 && frame.length >= 43) {
+                replied = true;
+                const toSign = Buffer.concat([frame.subarray(11, 43), serverRand, params]);
+                const sig = c.mode === "crypto"
+                  ? cryptoSign("sha256", toSign, { key: leafKey, padding: cryptoConstants.RSA_PKCS1_PSS_PADDING, saltLength: cryptoConstants.RSA_PSS_SALTLEN_DIGEST })
+                  : privateEncrypt({ key: leafKey, padding: cryptoConstants.RSA_NO_PADDING }, emsaPssSha256(toSign, c.pos ?? null, c.delta ?? 1));
+                const ske = rec(0x16, 0x0c, Buffer.concat([params, Buffer.from([0x08, 0x04]), u16(sig.length), sig]));
+                sock.write(Buffer.concat([sh, cert, ske, shd]));
+              } else if (replied) {
+                sawCke ||= ct === 0x16 && body[0] === 0x10;
+                sawCcs ||= ct === 0x14 && body.length === 1 && body[0] === 0x01;
+              }
+            }
+          });
+          const markClosed = () => {
+            clientClosed = true;
+            sockets.delete(sock);
+          };
+          sock.on("end", markClosed);
+          sock.on("close", markClosed);
+          sock.on("error", markClosed);
+        });
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const tracePath = join(dir, `trace-${c.name}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+        f.save();
+        try {
+          let exited = false;
+          const child = bunSpawnFx(["ask", "--json", "--no-save", "hi"], {
+            cwd: f.workspace,
+            env: fxChildEnv({ ...f.env, SSL_CERT_FILE: caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" }),
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          child.exited.then(() => { exited = true; });
+          const readTrace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+          const sawTlsErr = () => readTrace().includes("err=TlsInitializationFailed");
+          await waitForCondition(() => (c.valid ? (sawCke && sawCcs) || sawTlsErr() || exited : (sawTlsErr() && clientClosed) || sawCke || exited), 10000);
+          const trace = readTrace();
+          const tlsErr = trace.includes("err=TlsInitializationFailed");
+          if (!exited) child.kill("SIGTERM");
+          await child.exited;
+          const stderr = await new Response(child.stderr).text();
+          const ok = c.valid
+            ? sawCke && sawCcs && !tlsErr && !stderr.includes("panic")
+            : !sawCke && !sawCcs && tlsErr && clientClosed && trace.includes("event=stream_error") && !stderr.includes("panic");
+          if (!ok) {
+            failures.push(`${c.name}: valid=${c.valid} sawCke=${sawCke} sawCcs=${sawCcs} closed=${clientClosed} tlsErr=${tlsErr} trace=${tracePath}`);
+          }
+        } finally {
+          for (const s of sockets) s.destroy();
+          server.close();
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("TLS 1.2 rsa_pss_rsae_sha256 accepts valid signatures and rejects non-zero padding", async () => {
+    await runPssTls12Cases([
+      { name: "valid-crypto-sign", valid: true, mode: "crypto" },
+      { name: "valid-raw", valid: true, mode: "raw" },
+      ...[0, 1, 95, 188, 189].map((pos) => ({ name: `tamper-pos-${pos}`, valid: false, mode: "raw" as const, pos })),
+    ]);
+  }, 120000);
+
+  test("TLS 1.2 rsa_pss_rsae_sha256 rejects fixed-seed randomized non-zero padding", async () => {
+    let seed = 0x20261228 >>> 0;
+    const nextU32 = () => {
+      seed = (seed + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const cases = Array.from({ length: 8 }, (_, i) => {
+      const pos = nextU32() % 190;
+      const delta = (nextU32() % (pos === 0 ? 0x7f : 0xff)) + 1;
+      return { name: `rand-${i}-p${pos}-d${delta}`, valid: false, mode: "raw" as const, pos, delta };
+    });
+    await runPssTls12Cases(cases);
+  }, 120000);
+
+  async function runRsaChainCases(
+    specs: Array<{ name: string; root: 1024 | 2048; inter?: 1024 | 2048; leaf: 1024 | 2048; extraRoot?: 1024 | 2048; accept: boolean }>,
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "fx-rsa-min-"));
+    const ossl = (args: string[]) => {
+      const res = spawnSync("openssl", args, { cwd: dir, encoding: "utf8" });
+      if (res.status !== 0) throw new Error(`openssl ${args[0]} failed: ${res.stderr}`);
+    };
+    const read = (name: string) => readFileSync(join(dir, name), "utf8");
+    const keys = new Map<string, { path: string; pem: string }>();
+    const certs = new Map<string, { path: string; pem: string }>();
+    const getKey = (role: string, bits: 1024 | 2048) => {
+      const k = `${role}-${bits}`;
+      let v = keys.get(k);
+      if (!v) {
+        ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", `rsa_keygen_bits:${bits}`, "-out", `${k}.key`]);
+        v = { path: join(dir, `${k}.key`), pem: read(`${k}.key`) };
+        keys.set(k, v);
+      }
+      return v;
+    };
+    writeFileSync(join(dir, "leaf.cnf"), "basicConstraints=CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=IP:127.0.0.1\n");
+    writeFileSync(join(dir, "ca.cnf"), "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n");
+    writeFileSync(join(dir, "root.cnf"), caReqConfig("keyCertSign"));
+    let serial = 0;
+    const issue = (name: string, keyPath: string, isCa: boolean, ca?: { path: string; key: string }) => {
+      let v = certs.get(name);
+      if (!v) {
+        const subj = isCa ? `/CN=fx rsa ${name}` : "/CN=127.0.0.1";
+        if (!ca) {
+          ossl(["req", "-x509", "-new", "-key", keyPath, "-days", "2", "-sha256", "-config", "root.cnf", "-subj", subj, "-out", `${name}.pem`]);
+        } else {
+          ossl(["req", "-new", "-key", keyPath, "-subj", subj, "-out", `${name}.csr`]);
+          ossl(["x509", "-req", "-in", `${name}.csr`, "-CA", ca.path, "-CAkey", ca.key, "-set_serial", `${++serial}`, "-days", "2", "-sha256", "-extfile", isCa ? "ca.cnf" : "leaf.cnf", "-out", `${name}.pem`]);
+        }
+        v = { path: join(dir, `${name}.pem`), pem: read(`${name}.pem`) };
+        certs.set(name, v);
+      }
+      return v;
+    };
+    const f = fixture();
+    try {
+      const failures: string[] = [];
+      for (const s of specs) {
+        const rk = getKey("r", s.root);
+        const root = issue(`r-${s.root}`, rk.path, true);
+        let issuer = { path: root.path, key: rk.path, pem: "" };
+        if (s.inter) {
+          const ik = getKey("i", s.inter);
+          const inter = issue(`i-${s.inter}-r-${s.root}`, ik.path, true, { path: root.path, key: rk.path });
+          issuer = { path: inter.path, key: ik.path, pem: inter.pem };
+        }
+        const lk = getKey("l", s.leaf);
+        const leaf = issue(`l-${s.leaf}-${s.inter ?? 0}-${s.root}`, lk.path, false, { path: issuer.path, key: issuer.key });
+        let caPath = root.path;
+        if (s.extraRoot) {
+          const extra = issue(`r-${s.extraRoot}`, getKey("r", s.extraRoot).path, true);
+          caPath = join(dir, `roots-${s.name}.pem`);
+          writeFileSync(caPath, `${extra.pem}\n${root.pem}`);
+        }
+        let hits = 0;
+        const srv = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          tls: { cert: leaf.pem + issuer.pem, key: lk.pem },
+          async fetch(req) {
+            if (new URL(req.url).pathname === "/probe") return new Response("ok");
+            hits += 1;
+            const body = await req.json();
+            return completion(body.model, "ok");
+          },
+        });
+        const tracePath = join(dir, `trace-${s.name}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${srv.port}/v1`;
+        f.save();
+        try {
+          const baseEnv = { ...f.env, SSL_CERT_FILE: caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" };
+          const readTrace = () => (existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "");
+          if (s.accept) {
+            const run = await runFx(["ask", "--json", "--no-save", "hi"], { cwd: f.workspace, env: baseEnv, timeoutMs: 15000 });
+            const trace = readTrace();
+            const ok = run.code === 0 && hits === 1 && run.stdout.includes('"output":"ok"') && !trace.includes("err=TlsInitializationFailed");
+            if (!ok) failures.push(`${s.name}: expected accept code=${run.code} hits=${hits} trace=${tracePath}`);
+          } else {
+            expect((await fetch(`https://127.0.0.1:${srv.port}/probe`, { tls: { rejectUnauthorized: false } })).status).toBe(200);
+            let exited = false;
+            const child = bunSpawnFx(["ask", "--json", "--no-save", "hi"], { cwd: f.workspace, env: fxChildEnv(baseEnv), stdout: "pipe", stderr: "pipe" });
+            child.exited.then(() => { exited = true; });
+            await waitForCondition(() => hits > 0 || exited || readTrace().includes("err=TlsInitializationFailed"), 10000);
+            if (!exited) child.kill("SIGTERM");
+            const code = await child.exited;
+            const stderr = await new Response(child.stderr).text();
+            const trace = readTrace();
+            const ok = hits === 0 && trace.includes("err=TlsInitializationFailed") && trace.includes("event=stream_error") && !stderr.includes("panic");
+            if (!ok) failures.push(`${s.name}: expected reject code=${code} hits=${hits} stderr=${stderr.trim()} trace=${tracePath}`);
+          }
+        } finally {
+          srv.stop(true);
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("TLS handshakes reject RSA-1024 leaf, intermediate, and root certificates while accepting RSA-2048", async () => {
+    await runRsaChainCases([
+      { name: "rsa2048-control", root: 2048, leaf: 2048, accept: true },
+      { name: "rsa2048-with-unused-rsa1024-root", root: 2048, extraRoot: 1024, leaf: 2048, accept: true },
+      { name: "rsa1024-leaf", root: 2048, leaf: 1024, accept: false },
+      { name: "rsa1024-intermediate", root: 2048, inter: 1024, leaf: 2048, accept: false },
+      { name: "rsa1024-root", root: 1024, leaf: 2048, accept: false },
+    ]);
+  }, 120000);
+
+  test("TLS handshakes obey fixed-seed randomized RSA-1024/2048 chain bit lengths", async () => {
+    let seed = 0x20261228 >>> 0;
+    const pickBits = (): 1024 | 2048 => {
+      seed = (seed + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) & 1 ? 2048 : 1024;
+    };
+    const specs = Array.from({ length: 8 }, (_, i) => {
+      const root = pickBits();
+      const inter = pickBits();
+      const leaf = pickBits();
+      return { name: `rand-${i}-${root}-${inter}-${leaf}`, root, inter, leaf, accept: root === 2048 && inter === 2048 && leaf === 2048 };
+    });
+    await runRsaChainCases(specs);
+  }, 120000);
+
+  async function runNameConstraintCases(
+    cases: Array<{ name: string; rootNc?: string; interNc?: string; rootExt?: string[]; interExt?: string[]; leafExt?: string[]; leafSan: string; accept: boolean }>,
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "fx-cert-nc-"));
+    const ossl = (args: string[]) => {
+      const res = spawnSync("openssl", args, { cwd: dir, encoding: "utf8" });
+      if (res.status !== 0) throw new Error(`openssl ${args.join(" ")} failed: ${res.stderr}`);
+    };
+    const key = join(dir, "ec.key");
+    ossl(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", key]);
+    let seq = 0;
+    const makeCert = (name: string, exts: string[], ca?: string) => {
+      const cnf = join(dir, `${name}.cnf`);
+      const pem = join(dir, `${name}.pem`);
+      if (!ca) {
+        writeFileSync(cnf, `[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=${name}\n[ext]\n${exts.join("\n")}\n`);
+        ossl(["req", "-x509", "-new", "-key", key, "-days", "2", "-sha256", "-config", cnf, "-out", pem]);
+      } else {
+        const csr = join(dir, `${name}.csr`);
+        writeFileSync(cnf, exts.join("\n") + "\n");
+        ossl(["req", "-new", "-key", key, "-subj", `/CN=${name}`, "-out", csr]);
+        ossl(["x509", "-req", "-in", csr, "-CA", ca, "-CAkey", key, "-set_serial", `${++seq}`, "-days", "2", "-sha256", "-extfile", cnf, "-out", pem]);
+      }
+      return { path: pem, pem: readFileSync(pem, "utf8") };
+    };
+    const keyPem = readFileSync(key, "utf8");
+    const f = fixture();
+    const failures: string[] = [];
+    try {
+      for (const c of cases) {
+        const caBase = ["basicConstraints=critical,CA:TRUE", "keyUsage=critical,keyCertSign"];
+        const root = makeCert(`${c.name}-r`, [...caBase, ...(c.rootNc ? [`nameConstraints=${c.rootNc}`] : []), ...(c.rootExt ?? [])]);
+        const inter = (c.interNc || c.interExt) ? makeCert(`${c.name}-i`, [...caBase, ...(c.interNc ? [`nameConstraints=${c.interNc}`] : []), ...(c.interExt ?? [])], root.path) : null;
+        const leaf = makeCert(`${c.name}-l`, ["basicConstraints=CA:FALSE", "keyUsage=digitalSignature", "extendedKeyUsage=serverAuth", `subjectAltName=${c.leafSan}`, ...(c.leafExt ?? [])], (inter ?? root).path);
+        let hits = 0;
+        const tls = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          tls: { cert: inter ? leaf.pem + inter.pem : leaf.pem, key: keyPem },
+          async fetch(req) { hits += 1; return completion((await req.json()).model, "ok"); },
+        });
+        const tracePath = join(dir, `trace-${c.name}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+        f.save();
+        try {
+          if (c.accept) {
+            const run = await runFx(["ask", "--json", "--no-save", "hi"], {
+              cwd: f.workspace,
+              env: { ...f.env, SSL_CERT_FILE: root.path, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" },
+              timeoutMs: 15000,
+            });
+            if (run.code !== 0 || hits !== 1 || JSON.parse(run.stdout).output !== "ok") {
+              failures.push(`${c.name}: expected accept, got code=${run.code} hits=${hits} stderr=${run.stderr.trim()}`);
+            }
+          } else {
+            let exited = false;
+            const child = bunSpawnFx(["ask", "--json", "--no-save", "hi"], {
+              cwd: f.workspace,
+              env: fxChildEnv({ ...f.env, SSL_CERT_FILE: root.path, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" }),
+              stdout: "pipe",
+              stderr: "pipe",
+            });
+            child.exited.then(() => { exited = true; });
+            const sawTlsErr = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("err=TlsInitializationFailed");
+            await waitForCondition(() => hits > 0 || exited || sawTlsErr(), 10000);
+            if (!exited) child.kill("SIGTERM");
+            await child.exited;
+            if (hits !== 0 || !sawTlsErr()) failures.push(`${c.name} (${tracePath}): expected reject, got hits=${hits} saw=${sawTlsErr()}`);
+          }
+        } finally {
+          tls.stop(true);
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("certificate nameConstraints enforce DNS and IP limits across intermediates and anchors", async () => {
+    const lo = "127.0.0.1/255.255.255.255";
+    const lo8 = "127.0.0.0/255.0.0.0";
+    const v6 = "::1/ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
+    await runNameConstraintCases([
+      { name: "inter-perm-ip-ok", interNc: `critical,permitted;IP:${lo8}`, leafSan: "IP:127.0.0.1", accept: true },
+      { name: "inter-excl-ip-deny", interNc: `critical,excluded;IP:${lo8}`, leafSan: "IP:127.0.0.1", accept: false },
+      { name: "anchor-perm-ip-deny", rootNc: "critical,permitted;IP:10.0.0.0/255.0.0.0", leafSan: "IP:127.0.0.1", accept: false },
+      { name: "anchor-noncrit-deny", rootNc: `excluded;IP:${lo}`, leafSan: "IP:127.0.0.1", accept: false },
+      { name: "dns-leading-dot-ok", interNc: "critical,permitted;DNS:.example.test", leafSan: "IP:127.0.0.1,DNS:api.example.test", accept: true },
+      { name: "dns-leading-dot-apex-deny", interNc: "critical,permitted;DNS:.example.test", leafSan: "IP:127.0.0.1,DNS:example.test", accept: false },
+      { name: "dns-wildcard-excl-sub-deny", interNc: "critical,excluded;DNS:sub.example.test", leafSan: "IP:127.0.0.1,DNS:*.example.test", accept: false },
+      { name: "dns-partial-label-deny", interNc: "critical,permitted;DNS:example.test", leafSan: "IP:127.0.0.1,DNS:notexample.test", accept: false },
+      { name: "ipv4-perm-blocks-ipv6", interNc: `critical,permitted;IP:${lo}`, leafSan: "IP:127.0.0.1,IP:::1", accept: false },
+      { name: "ipv4-and-ipv6-perm-ok", interNc: `critical,permitted;IP:${lo},permitted;IP:${v6}`, leafSan: "IP:127.0.0.1,IP:::1", accept: true },
+    ]);
+  }, 120000);
+
+  test("fixed-seed randomized nameConstraints chains match expected verdicts", async () => {
+    let s = 0x20261229;
+    const next = (n: number) => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s % n; };
+    const doms = ["a.test", "sub.a.test", "b.test", "not-a.test"];
+    const cases = Array.from({ length: 8 }, (_, i) => {
+      const onRoot = next(2) === 1;
+      const crit = next(2) === 1;
+      const excl = next(2) === 1;
+      const strict = next(2) === 1;
+      const dom = doms[next(doms.length)];
+      const constraint = strict ? ".a.test" : "a.test";
+      const matched = strict ? dom.endsWith(".a.test") : dom === "a.test" || dom.endsWith(".a.test");
+      const nc = `${crit ? "critical," : ""}${excl ? "excluded" : "permitted"};DNS:${constraint}`;
+      return { name: `seed-${i}`, ...(onRoot ? { rootNc: nc } : { interNc: nc }), leafSan: `IP:127.0.0.1,DNS:${dom}`, accept: excl ? !matched : matched };
+    });
+    await runNameConstraintCases(cases);
+  }, 120000);
+
+  test("unknown critical extensions are rejected on leaf and intermediate certs and allowed on anchors", async () => {
+    await runNameConstraintCases([
+      { name: "leaf-unk-crit", leafExt: ["1.2.3.4.5=critical,ASN1:NULL"], leafSan: "IP:127.0.0.1", accept: false },
+      { name: "leaf-unk-noncrit", leafExt: ["1.2.3.4.5=ASN1:NULL"], leafSan: "IP:127.0.0.1", accept: true },
+      { name: "inter-unk-crit", interExt: ["1.2.3.4.5=critical,ASN1:NULL"], leafSan: "IP:127.0.0.1", accept: false },
+      { name: "anchor-unk-crit", rootExt: ["1.2.3.4.5=critical,ASN1:NULL"], leafSan: "IP:127.0.0.1", accept: true },
+      { name: "leaf-crit-san", leafSan: "critical,IP:127.0.0.1", accept: true },
+    ]);
+  }, 120000);
+
+  test("fixed-seed randomized unknown extensions match expected critical verdicts", async () => {
+    let s = 0x2026122a;
+    const next = (n: number) => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s % n; };
+    const oids = ["1.2.3.4.1", "1.2.3.4.2", "1.3.6.1.4.1.11129.2.4.3", "1.3.6.1.5.5.7.1.24"];
+    const cases = Array.from({ length: 8 }, (_, i) => {
+      const crit = next(2) === 1;
+      const pos = next(3); // 0=leaf, 1=inter, 2=anchor
+      const ext = `${oids[next(oids.length)]}=${crit ? "critical," : ""}ASN1:NULL`;
+      return {
+        name: `unk-${i}`,
+        ...(pos === 0 ? { leafExt: [ext] } : pos === 1 ? { interExt: [ext] } : { rootExt: [ext] }),
+        leafSan: "IP:127.0.0.1",
+        accept: !(crit && pos !== 2),
+      };
+    });
+    await runNameConstraintCases(cases);
+  }, 120000);
+
+  test("fixed-seed randomized RSA leaf keyUsage sets require digitalSignature or omitted", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "fx-rsa-ku-"));
+    const ossl = (args: string[]) => {
+      const res = spawnSync("openssl", args, { cwd: dir, encoding: "utf8" });
+      if (res.status !== 0) throw new Error(`openssl ${args.join(" ")} failed: ${res.stderr}`);
+    };
+    const keyPath = join(dir, "rsa.key");
+    ossl(["genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", keyPath]);
+    const caPath = join(dir, "ca.pem");
+    writeFileSync(join(dir, "ca.cnf"), "[req]\ndistinguished_name=dn\nx509_extensions=ext\nprompt=no\n[dn]\nCN=ku-ca\n[ext]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n");
+    ossl(["req", "-x509", "-new", "-key", keyPath, "-days", "2", "-sha256", "-config", "ca.cnf", "-out", caPath]);
+    const keyPem = readFileSync(keyPath, "utf8");
+    const bits = ["digitalSignature", "nonRepudiation", "keyEncipherment", "dataEncipherment", "keyAgreement"];
+    let s = 0x2026122b;
+    const next = (n: number) => { s = (Math.imul(s, 1664525) + 1013904223) >>> 0; return s % n; };
+    const f = fixture();
+    const failures: string[] = [];
+    const wantText = "fx: the server's certificate does not allow digital signatures";
+    try {
+      for (let i = 0; i < 8; i++) {
+        const omit = i === 0;
+        const chosen = omit ? [] : i === 1 ? ["keyEncipherment"] : bits.filter(() => next(2) === 1);
+        if (!omit && chosen.length === 0) chosen.push("dataEncipherment");
+        const exts = ["basicConstraints=CA:FALSE", "extendedKeyUsage=serverAuth", "subjectAltName=IP:127.0.0.1"];
+        if (!omit) exts.push(`keyUsage=${chosen.join(",")}`);
+        writeFileSync(join(dir, `l${i}.cnf`), exts.join("\n") + "\n");
+        ossl(["req", "-new", "-key", keyPath, "-subj", `/CN=l-${i}`, "-out", `l${i}.csr`]);
+        ossl(["x509", "-req", "-in", `l${i}.csr`, "-CA", caPath, "-CAkey", keyPath, "-set_serial", `${i + 1}`, "-days", "2", "-sha256", "-extfile", `l${i}.cnf`, "-out", `l${i}.pem`]);
+        const accept = omit || chosen.includes("digitalSignature");
+        let hits = 0;
+        const tls = Bun.serve({
+          hostname: "127.0.0.1",
+          port: 0,
+          tls: { cert: readFileSync(join(dir, `l${i}.pem`), "utf8"), key: keyPem },
+          async fetch(req) { hits += 1; return completion((await req.json()).model, "ok"); },
+        });
+        const tracePath = join(dir, `ku-${i}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${tls.port}/v1`;
+        f.save();
+        try {
+          const run = await runFx(["ask", "--no-save", "hi"], {
+            cwd: f.workspace,
+            env: { ...f.env, SSL_CERT_FILE: caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" },
+            timeoutMs: 4000,
+          });
+          if (accept ? (run.code !== 0 || hits !== 1) : (run.code === 0 || run.code === null || hits !== 0 || !run.stderr.includes(wantText))) {
+            failures.push(`ku-${i} (${chosen.join(",") || "none"}): accept=${accept} code=${run.code} hits=${hits} stderr=${run.stderr.trim()}`);
+          }
+        } finally {
+          tls.stop(true);
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }, 120000);
+
+  async function runPssModBitsCases(
+    cases: Array<{ name: string; mod: Buffer; scheme: [number, number]; sig: Buffer }>,
+  ) {
+    const dir = mkdtempSync(join(tmpdir(), "fx-tls-pss-"));
+    const u16 = (n: number) => Buffer.from([(n >> 8) & 0xff, n & 0xff]);
+    const u24 = (n: number) => Buffer.from([(n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff]);
+    const hs = (type: number, body: Buffer) => Buffer.concat([Buffer.from([type]), u24(body.length), body]);
+    const rec = (body: Buffer) => Buffer.concat([Buffer.from([0x16, 0x03, 0x03]), u16(body.length), body]);
+    const tlv = (tag: number, body: Buffer) => {
+      const len = body.length < 0x80
+        ? Buffer.from([body.length])
+        : body.length <= 0xff
+          ? Buffer.from([0x81, body.length])
+          : Buffer.from([0x82, (body.length >> 8) & 0xff, body.length & 0xff]);
+      return Buffer.concat([Buffer.from([tag]), len, body]);
+    };
+    const readTlv = (buf: Buffer, off: number) => {
+      const b = buf[off + 1];
+      const n = b < 0x80 ? 0 : b & 0x7f;
+      let len = b < 0x80 ? b : 0;
+      for (let i = 0; i < n; i++) len = (len << 8) | buf[off + 2 + i];
+      return { start: off + 2 + n, end: off + 2 + n + len };
+    };
+    const { caPath } = makeRsaPrivateCa(dir);
+    const caKey = readFileSync(join(dir, "ca.key"), "utf8");
+    const caDer = Buffer.from(readFileSync(caPath, "utf8").replace(/-----[^-]+-----/g, "").replace(/\s+/g, ""), "base64");
+    let pos = readTlv(caDer, readTlv(caDer, 0).start).start;
+    for (let i = 0; i < 5; i++) pos = readTlv(caDer, pos).end;
+    const issuer = caDer.subarray(pos, readTlv(caDer, pos).end);
+    const sha256Rsa = tlv(0x30, Buffer.from([0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00]));
+    const rsaAlg = tlv(0x30, Buffer.from([0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]));
+    const validity = tlv(0x30, Buffer.concat([tlv(0x17, Buffer.from("260101000000Z")), tlv(0x17, Buffer.from("360101000000Z"))]));
+    const subject = tlv(0x30, tlv(0x31, tlv(0x30, Buffer.concat([Buffer.from([0x06, 0x03, 0x55, 0x04, 0x03]), tlv(0x0c, Buffer.from("127.0.0.1"))]))));
+    const exts = tlv(0xa3, tlv(0x30, Buffer.concat([
+      Buffer.from([0x30, 0x09, 0x06, 0x03, 0x55, 0x1d, 0x13, 0x04, 0x02, 0x30, 0x00]),
+      Buffer.from([0x30, 0x0b, 0x06, 0x03, 0x55, 0x1d, 0x0f, 0x04, 0x04, 0x03, 0x02, 0x07, 0x80]),
+      Buffer.from([0x30, 0x13, 0x06, 0x03, 0x55, 0x1d, 0x25, 0x04, 0x0c, 0x30, 0x0a, 0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01]),
+      Buffer.from([0x30, 0x0f, 0x06, 0x03, 0x55, 0x1d, 0x11, 0x04, 0x08, 0x30, 0x06, 0x87, 0x04, 127, 0, 0, 1]),
+    ])));
+    const serverHello = hs(0x02, Buffer.concat([Buffer.from([0x03, 0x03]), Buffer.alloc(32, 0x11), Buffer.from([0x00, 0xc0, 0x2f, 0x00])]));
+    const serverHelloDone = hs(0x0e, Buffer.alloc(0));
+    const f = fixture();
+    const failures: string[] = [];
+    try {
+      for (const [idx, c] of cases.entries()) {
+        const rsaPub = tlv(0x30, Buffer.concat([tlv(0x02, c.mod), tlv(0x02, Buffer.from([0x01, 0x00, 0x01]))]));
+        const spki = tlv(0x30, Buffer.concat([rsaAlg, tlv(0x03, Buffer.concat([Buffer.from([0x00]), rsaPub]))]));
+        const tbs = tlv(0x30, Buffer.concat([Buffer.from([0xa0, 0x03, 0x02, 0x01, 0x02, 0x02, 0x01, idx + 1]), sha256Rsa, issuer, validity, subject, spki, exts]));
+        const leaf = tlv(0x30, Buffer.concat([tbs, sha256Rsa, tlv(0x03, Buffer.concat([Buffer.from([0x00]), createSign("SHA256").update(tbs).sign(caKey)]))]));
+        const entry = Buffer.concat([u24(leaf.length), leaf]);
+        const msgs = [
+          serverHello,
+          hs(0x0b, Buffer.concat([u24(entry.length), entry])),
+          hs(0x0c, Buffer.concat([Buffer.from([0x03, 0x00, 0x1d, 32]), Buffer.alloc(32, 0x22), Buffer.from(c.scheme), u16(c.sig.length), c.sig])),
+          serverHelloDone,
+        ];
+        const server = createServer((sock) => {
+          sock.once("data", () => { for (const m of msgs) sock.write(rec(m)); });
+          sock.on("error", () => {});
+        });
+        await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+        const tracePath = join(dir, `trace-${c.name}.log`);
+        f.settings.providers.local.base_url = `https://127.0.0.1:${(server.address() as AddressInfo).port}/v1`;
+        f.save();
+        try {
+          let exited = false;
+          const child = bunSpawnFx(["ask", "--json", "--no-save", "hi"], {
+            cwd: f.workspace,
+            env: fxChildEnv({ ...f.env, SSL_CERT_FILE: caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "gateway,net" }),
+            stdout: "pipe",
+            stderr: "pipe",
+          });
+          child.exited.then(() => { exited = true; });
+          const sawTlsErr = () => existsSync(tracePath) && readFileSync(tracePath, "utf8").includes("err=TlsInitializationFailed");
+          await waitForCondition(() => exited || sawTlsErr(), 10000);
+          const stoppedByTest = !exited;
+          if (stoppedByTest) child.kill("SIGTERM");
+          const code = await child.exited;
+          const stderr = await new Response(child.stderr).text();
+          if (!sawTlsErr() || (!stoppedByTest && (code !== 0 || child.signalCode !== null)) || stderr.includes("panic")) {
+            failures.push(`${c.name} (${tracePath}): stopped=${stoppedByTest} code=${code} sig=${child.signalCode} saw=${sawTlsErr()} stderr=${stderr.trim()}`);
+          }
+        } finally {
+          server.close();
+        }
+      }
+      expect(failures).toEqual([]);
+    } finally {
+      f.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("RSA-PSS leaf with 3065-bit modulus fails TLS cleanly instead of panicking", async () => {
+    const mod = Buffer.alloc(384, 0x00);
+    mod[0] = 0x01;
+    mod[383] = 0x01;
+    const sigOne = Buffer.alloc(384, 0x00);
+    sigOne[383] = 0x01;
+    const sigNegOne = Buffer.from(mod);
+    sigNegOne[383] = 0x00;
+    await runPssModBitsCases([
+      { name: "rsa-3065-sig-one", mod, scheme: [0x08, 0x04], sig: sigOne },
+      { name: "rsa-3065-sig-neg-one", mod, scheme: [0x08, 0x04], sig: sigNegOne },
+    ]);
+  }, 60000);
+
+  test("fixed-seed RSA-PSS handshakes with mod_bits % 8 == 1 fail cleanly without panicking", async () => {
+    let state = 0x20261229;
+    const nextByte = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return (state >>> 24) & 0xff;
+    };
+    const sizes = [256, 384, 512];
+    const schemes: Array<[number, number]> = [[0x08, 0x04], [0x08, 0x05], [0x08, 0x06]];
+    const cases = Array.from({ length: 8 }, (_, i) => {
+      const len = sizes[i % sizes.length];
+      const mod = Buffer.from({ length: len }, () => nextByte());
+      mod[0] = 0x01;
+      mod[len - 1] |= 1;
+      const sig = i % 3 === 0 ? Buffer.from(mod) : Buffer.from({ length: len }, () => nextByte());
+      if (i % 3 === 0) sig[len - 1] -= 1;
+      else sig[0] = 0x00;
+      return { name: `seed-${i}-${len}`, mod, scheme: schemes[i % schemes.length], sig };
+    });
+    await runPssModBitsCases(cases);
+  }, 120000);
 });
 
 describe("custom connection command auth", () => {
@@ -2984,6 +4105,221 @@ describe("custom connection command auth", () => {
       }
     }, 40000);
   }
+
+  const OWN_CREDS = ["AI_GATEWAY_API_KEY", "GEMINI_API_KEY"] as const;
+  const OWN_SET = new Set<string>(OWN_CREDS);
+  const OWN_SENTINELS = [
+    "fxsentinel-gw-alpha01-unique-pad-0001",
+    "fxsentinel-gem-gamma3-unique-pad-0003",
+  ] as const;
+  const OIDC_VAR = "VERCEL_OIDC_TOKEN";
+  const OIDC_SENTINEL = "fxsentinel-oidc-beta2-unique-pad-0002";
+  const BRIDGE_VARS = ["FX_SOCKET", "FX_MCP_CALL_SOCKET", "FX_TOKEN", "FX_MCP_CALL_TOKEN"] as const;
+  const BRIDGE_SET = new Set<string>(BRIDGE_VARS);
+  const BRIDGE_VALS = [
+    "/tmp/fx-outer-bridge-sock", "/tmp/fx-outer-bridge-sock", "fxsentinel-bridge-tok", "fxsentinel-bridge-tok",
+  ] as const;
+  const NEAR_MISSES = [
+    "ai_gateway_api_key", "Ai_Gateway_Api_Key", "AI_GATEWAY_API_KEY_EXTRA", "MY_AI_GATEWAY_API_KEY",
+    "gemini_api_key", "GEMINI_API_KEY_EXTRA", "vercel_oidc_token", "VERCEL_OIDC_TOKEN_EXTRA",
+  ] as const;
+  const FUZZ_USERS = ["CMD_HELPER_TEST_FZ_U0", "CMD_HELPER_TEST_FZ_U1", "CMD_HELPER_TEST_FZ_U2"] as const;
+  const CLEARED_ENV: Record<string, undefined> = Object.fromEntries(
+    [...OWN_CREDS, OIDC_VAR, ...BRIDGE_VARS, ...NEAR_MISSES, ...FUZZ_USERS, "CMD_HELPER_TEST_KEEP", "CMD_HELPER_TEST_KEEP_EMPTY"]
+      .map((k) => [k, undefined]),
+  );
+  const STDERR_SENTINEL = "fxsentinel-e2e-stderr";
+  const UNSET = "__UNSET__";
+
+  const modelsFixture = () =>
+    fixture(undefined, { "/v1/models": () => Response.json({ object: "list", data: [{ id: "served-cmd-env-1" }] }) });
+
+  const envProbeHelperBody = () => [
+    'probe_file="$1"; seen_file="$2"; trace_file="$3"; nonce="$4"; mode="$5"; keys_file="$6"',
+    "seen=$(grep -c 'event=env_prepared' \"$trace_file\" 2>/dev/null || true)",
+    'printf \'%s\' "${seen:-0}" > "$seen_file"',
+    'printf \'__NONCE__=%s\\n\' "$nonce" > "$probe_file"',
+    'while IFS= read -r k; do [ -n "$k" ] || continue; eval "val=\\${$k-__UNSET__}"',
+    '  printf \'%s=%s\\n\' "$k" "$val" >> "$probe_file"; done < "$keys_file"',
+    `if [ "$mode" = "fail" ]; then printf '${STDERR_SENTINEL}' >&2; exit 3; fi`,
+    'printf \'{"token":"tok-%s"}\\n\' "$nonce"',
+  ].join("\n");
+
+  const parseProbe = (text: string) => new Map(
+    text.split("\n").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)] as const)
+      .filter(([k]) => k.length > 0),
+  );
+
+  type EnvCaseSpec = { nonce: string; cmd: "ask" | "models"; env: Record<string, string | undefined>; fail?: boolean };
+
+  async function runEnvProbeCase(f: ReturnType<typeof fixture>, helper: string, spec: EnvCaseSpec): Promise<string[]> {
+    const expects: Record<string, string> = Object.fromEntries([
+      ...OWN_CREDS.map((k) => [k, UNSET]),
+      [OIDC_VAR, UNSET],
+    ]);
+    const sentinels: string[] = [];
+    let stripped = 0;
+    for (const [k, v] of Object.entries(spec.env)) {
+      if (OWN_SET.has(k) && v !== undefined) { stripped += 1; if (v.length > 0) sentinels.push(v); }
+      else if (BRIDGE_SET.has(k)) expects[k] = UNSET;
+      else if (!OWN_SET.has(k)) {
+        expects[k] = v ?? UNSET;
+        if (k === OIDC_VAR && v && v.length > 0) sentinels.push(v);
+      }
+    }
+    const [probeFile, seenFile, keysFile, traceLog] = ["probe", "seen", "keys", "trace.log"].map((s) =>
+      join(f.home, `${spec.nonce}-${s}`),
+    );
+    writeFileSync(keysFile!, `${[...Object.keys(expects), "PATH"].join("\n")}\n`);
+    const conn = connection(f);
+    const mode = spec.fail ? "fail" : "ok";
+    conn.auth = { type: "command", command: [helper, probeFile!, seenFile!, traceLog!, spec.nonce, mode, keysFile!] };
+    conn.fetch_models = spec.cmd === "models";
+    f.save();
+
+    const env = {
+      ...f.env, ...CLEARED_ENV, FX_DISABLE_KEYCHAIN: "1",
+      FX_TRACE_LOG: traceLog, FX_TRACE_SCOPES: "command_helper,command_auth", ...spec.env,
+    };
+    const reqBefore = f.requests.length;
+    const args = spec.cmd === "ask" ? ["ask", "--json", "--no-save", "hello"] : ["models", "--json"];
+    const res = await runFx(args, { cwd: f.workspace, env, timeoutMs: 20_000 });
+    const probeText = existsSync(probeFile!) ? readFileSync(probeFile!, "utf8") : "";
+    const probe = parseProbe(probeText);
+    const seen = existsSync(seenFile!) ? Number.parseInt(readFileSync(seenFile!, "utf8").trim(), 10) : -1;
+    const trace = existsSync(traceLog!) ? readFileSync(traceLog!, "utf8") : "";
+    const output = res.stdout + res.stderr;
+    const newReqs = f.requests.slice(reqBefore);
+    const errs: string[] = [];
+
+    if (spec.fail) {
+      if (res.code === 0) errs.push("expected non-zero exit code");
+      if (newReqs.length !== 0) errs.push(`expected 0 new requests, got ${newReqs.length}`);
+      if (output.includes(STDERR_SENTINEL)) errs.push("stderr sentinel leaked to output");
+      if (trace.includes(STDERR_SENTINEL)) errs.push("stderr sentinel leaked to trace");
+    } else {
+      if (res.code !== 0) errs.push(`exit=${res.code} stdout=${res.stdout.trim()} stderr=${res.stderr.trim()}`);
+      const wantPath = spec.cmd === "ask" ? "/v1/chat/completions" : "/v1/models";
+      if (newReqs.length !== 1) errs.push(`expected 1 new request, got ${newReqs.length}`);
+      else if (newReqs[0]!.path !== wantPath) errs.push(`req path=${newReqs[0]!.path} want=${wantPath}`);
+      else if (newReqs[0]!.authorization !== `Bearer tok-${spec.nonce}`) errs.push(`auth=${newReqs[0]!.authorization}`);
+      if (spec.cmd === "models") {
+        if (res.stderr.includes("could not get the model list")) errs.push("models fallback stderr shown");
+        try {
+          const ids: string[] = JSON.parse(res.stdout).ids;
+          if (!Array.isArray(ids) || !ids.includes("served-cmd-env-1")) errs.push("missing served-cmd-env-1 in ids");
+        } catch { errs.push(`invalid models JSON: ${res.stdout.trim()}`); }
+      }
+    }
+    if (probe.get("__NONCE__") !== spec.nonce) errs.push(`nonce=${probe.get("__NONCE__")} want=${spec.nonce}`);
+    if (seen !== 1) errs.push(`pre-spawn seen=${seen} want=1`);
+    for (const [k, want] of Object.entries(expects)) {
+      const got = probe.get(k) ?? "<MISSING>";
+      if (got !== want) errs.push(`env ${k} got=${JSON.stringify(got)} want=${JSON.stringify(want)}`);
+    }
+    const gotPath = probe.get("PATH") ?? "";
+    if (gotPath === UNSET || gotPath.length === 0) errs.push(`env PATH missing (got=${JSON.stringify(gotPath)})`);
+    for (const s of sentinels) {
+      if (output.includes(s) || trace.includes(s)) errs.push(`sentinel ${s} leaked`);
+    }
+    const prepCount = trace.split("event=env_prepared").length - 1;
+    if (prepCount !== 1) errs.push(`env_prepared count=${prepCount} want=1`);
+    const wantPrep = `event=env_prepared v=1 source=cloned outcome=ok stripped=${stripped}\n`;
+    const prepIdx = trace.indexOf(wantPrep);
+    const compIdx = trace.indexOf("event=run_completed v=1 outcome=ok\n");
+    if (prepIdx === -1) errs.push(`trace missing ${JSON.stringify(wantPrep)}`);
+    if (spec.fail) {
+      if (compIdx !== -1) errs.push("unexpected run_completed on exit failure");
+      const exitIdx = trace.indexOf(`helper exited status=3 stderr_bytes=${STDERR_SENTINEL.length}\n`);
+      const rfIdx = trace.indexOf("run failed kind=exited\n");
+      if (exitIdx === -1 || rfIdx === -1) errs.push("missing exit/run_failed trace lines");
+      else if (prepIdx !== -1 && !(prepIdx < exitIdx && exitIdx < rfIdx)) errs.push("bad failure trace order");
+    } else {
+      const delivIdx = trace.indexOf("event=token_delivered");
+      if (compIdx === -1 || delivIdx === -1) errs.push("missing run_completed/token_delivered trace line");
+      else if (prepIdx !== -1 && !(prepIdx < compIdx && compIdx < delivIdx)) errs.push("bad trace order");
+    }
+    if (errs.length > 0) errs.push(`trace:\n${trace.trim() || "<empty>"}\nprobe:\n${probeText.trim() || "<empty>"}`);
+    return errs;
+  }
+
+  test("16. command helper strips built-in API keys and keeps VERCEL_OIDC_TOKEN", async () => {
+    const f = modelsFixture();
+    try {
+      const helper = installCommandHelper(f.home, "env-probe.sh", envProbeHelperBody());
+      const allCreds = {
+        ...Object.fromEntries(OWN_CREDS.map((k, i) => [k, OWN_SENTINELS[i]])),
+        [OIDC_VAR]: OIDC_SENTINEL,
+      };
+      const allEnv = {
+        ...allCreds, ...Object.fromEntries(BRIDGE_VARS.map((k, i) => [k, BRIDGE_VALS[i]])),
+        ...Object.fromEntries(NEAR_MISSES.map((k) => [k, "near-keep"])),
+        CMD_HELPER_TEST_KEEP: "keep-val", CMD_HELPER_TEST_KEEP_EMPTY: "",
+      };
+      const emptyCreds = {
+        ...Object.fromEntries(OWN_CREDS.map((k) => [k, ""])),
+        [OIDC_VAR]: "",
+      };
+      const cases: EnvCaseSpec[] = [
+        { nonce: "all3", cmd: "ask", env: allEnv },
+        { nonce: "empty3", cmd: "ask", env: { ...emptyCreds, CMD_HELPER_TEST_KEEP_EMPTY: "" } },
+        { nonce: "none-models", cmd: "models", env: { CMD_HELPER_TEST_KEEP: "keep-val" } },
+        { nonce: "all3-models", cmd: "models", env: { ...allCreds, CMD_HELPER_TEST_KEEP: "keep-val" } },
+        { nonce: "oidc-only", cmd: "ask", env: { [OIDC_VAR]: OIDC_SENTINEL } },
+        { nonce: "oidc-empty", cmd: "ask", env: { [OIDC_VAR]: "" } },
+        { nonce: "fail-stderr", cmd: "ask", env: allCreds, fail: true },
+      ];
+      const failures: string[] = [];
+      for (const c of cases) {
+        const errs = await runEnvProbeCase(f, helper, c);
+        if (errs.length > 0) failures.push(`[case=${c.nonce}]\n${errs.join("\n")}`);
+      }
+      if (failures.length > 0) throw new Error(failures.join("\n\n"));
+    } finally { f.close(); }
+  }, 30_000);
+
+  test("17. command helper fuzz strips built-in API keys and keeps VERCEL_OIDC_TOKEN", async () => {
+    const SEED = 0x20261229;
+    let a = SEED >>> 0;
+    const rng = () => {
+      a = (a + 0x6d2b_79f5) >>> 0;
+      let t = Math.imul(a ^ (a >>> 15), 1 | a);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+    };
+    const f = modelsFixture();
+    try {
+      const helper = installCommandHelper(f.home, "env-fuzz.sh", envProbeHelperBody());
+      const failures: string[] = [];
+      for (let i = 0; i < 12; i += 1) {
+        const env: Record<string, string | undefined> = {};
+        for (let j = 0; j < OWN_CREDS.length; j += 1) {
+          if (i === 0 || (i > 2 && rng() >= 0.5)) continue;
+          const empty = i === 1 ? false : i === 2 ? true : rng() < 0.25;
+          env[OWN_CREDS[j]!] = empty ? "" : OWN_SENTINELS[j]!;
+        }
+        if (i === 1 || i === 2 || (i > 2 && rng() < 0.5)) {
+          const empty = i === 1 ? false : i === 2 ? true : rng() < 0.25;
+          env[OIDC_VAR] = empty ? "" : OIDC_SENTINEL;
+        }
+        for (const b of [0, 2]) {
+          if (rng() < 0.5) { env[BRIDGE_VARS[b]!] = BRIDGE_VALS[b]; env[BRIDGE_VARS[b + 1]!] = BRIDGE_VALS[b + 1]; }
+        }
+        for (const k of NEAR_MISSES) if (rng() < 0.35) env[k] = "near-ok";
+        const nUsers = 1 + Math.floor(rng() * FUZZ_USERS.length);
+        for (let u = 0; u < FUZZ_USERS.length; u += 1) {
+          env[FUZZ_USERS[u]!] = u < nUsers ? `val-${Math.floor(rng() * 0xffff).toString(16)}` : undefined;
+        }
+        const cmd = i === 0 ? "ask" : rng() < 0.5 ? "ask" : "models";
+        const errs = await runEnvProbeCase(f, helper, { nonce: `fz${i}`, cmd, env });
+        if (errs.length > 0) {
+          failures.push(`[seed=0x${SEED.toString(16)} trial=${i} cmd=${cmd}]\n${errs.join("\n")}`);
+          if (failures.length >= 2) break;
+        }
+      }
+      if (failures.length > 0) throw new Error(failures.join("\n\n"));
+    } finally { f.close(); }
+  }, 60_000);
 });
 
 type HelperPids = { helperFile: string; childFile: string; helper: number | null; child: number | null };
@@ -3251,7 +4587,7 @@ describe("outbound proxy", () => {
   // A CONNECT proxy: it answers 407 unless the request carries `auth` (when
   // set), then 200, and pipes the tunnel to `target` or records what fx sends
   // into it. `extra` goes right after the 200 head, as if part of the tunnel.
-  async function connectProxy(opts: { auth?: string; target?: number; extra?: string }) {
+  async function connectProxy(opts: { auth?: string; target?: number; extra?: string; onlyHead?: string }) {
     const seen = { heads: [] as string[], auth: [] as (string | null)[], tunnelBytes: [] as Buffer[] };
     const sockets = new Set<Socket>();
     const server = createServer(sock => {
@@ -3266,8 +4602,9 @@ describe("outbound proxy", () => {
         sock.off("data", onHead);
         const head = buf.subarray(0, end + 4).toString("latin1");
         const rest = buf.subarray(end + 4);
-        seen.heads.push(head.split("\r\n")[0]);
-        if (!head.startsWith("CONNECT ")) {
+        const headLine = head.split("\r\n")[0];
+        seen.heads.push(headLine);
+        if (!head.startsWith("CONNECT ") || (opts.onlyHead !== undefined && headLine !== opts.onlyHead)) {
           sock.end("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
           return;
         }
@@ -3277,14 +4614,24 @@ describe("outbound proxy", () => {
           sock.end("HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic realm=\"fx\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
           return;
         }
-        sock.write("HTTP/1.1 200 Connection established\r\n\r\n" + (opts.extra ?? ""));
+        const reply = "HTTP/1.1 200 Connection established\r\n\r\n" + (opts.extra ?? "");
         if (opts.target === undefined) {
+          sock.write(reply);
           const record = (d: Buffer) => { seen.tunnelBytes.push(d); sock.destroy(); };
           if (rest.length > 0) record(rest); else sock.once("data", record);
           return;
         }
+        // Buffer bytes arriving before upstream connects and emit 200 only once
+        // connected, avoiding pause/resume races in Bun.
+        const pending: Buffer[] = rest.length > 0 ? [rest] : [];
+        const onPending = (d: Buffer) => { pending.push(d); };
+        sock.on("data", onPending);
         const up = netConnect(opts.target, "127.0.0.1", () => {
-          if (rest.length > 0) up.write(rest);
+          sock.off("data", onPending);
+          if (sock.destroyed) { up.destroy(); return; }
+          sock.write(reply);
+          for (const d of pending) up.write(d);
+          pending.length = 0;
           sock.pipe(up);
           up.pipe(sock);
         });
@@ -3427,6 +4774,274 @@ describe("outbound proxy", () => {
       expect(proxy.seen.heads.length > 0).toBe(true);
     } finally { proxy.close(); model.close(); f.close(); }
   }, 60000);
+
+  describe("upgrade HTTPS redirect policy", () => {
+    const refusedMessage = "update redirect must stay on the same HTTPS host and port";
+    const allowedHead = "CONNECT releases.fx.sh:443 HTTP/1.1";
+
+    async function startHarness(handler: (pathname: string, trap: { httpPort: number; tlsPort: number }) => Response) {
+      const dir = mkdtempSync(join(tmpdir(), "fx-upgrade-redirect-"));
+      const pki = makePrivateCa(dir, "DNS:releases.fx.sh,DNS:other.invalid,DNS:localhost,IP:127.0.0.1");
+      const served: string[] = [];
+      const trapHttpHits: string[] = [];
+      const trapTlsHits: string[] = [];
+      const trapHttp = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch(req) {
+          trapHttpHits.push(new URL(req.url).pathname);
+          return new Response("99.9.9\n");
+        },
+      });
+      const trapTls = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: pki.cert, key: pki.key },
+        fetch(req) {
+          trapTlsHits.push(new URL(req.url).pathname);
+          return new Response("99.9.9\n");
+        },
+      });
+      const trap = { httpPort: trapHttp.port!, tlsPort: trapTls.port! };
+      const releases = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        tls: { cert: pki.cert, key: pki.key },
+        fetch(req) {
+          const pathname = new URL(req.url).pathname;
+          served.push(pathname);
+          return handler(pathname, trap);
+        },
+      });
+      const proxy = await connectProxy({ target: releases.port!, onlyHead: allowedHead });
+      const proxyUrl = `http://127.0.0.1:${proxy.port}`;
+      return {
+        served,
+        trapHttpHits,
+        trapTlsHits,
+        proxy,
+        caPath: pki.caPath,
+        proxyUrl,
+        trap,
+        reset() {
+          served.length = 0;
+          trapHttpHits.length = 0;
+          trapTlsHits.length = 0;
+          proxy.seen.heads.length = 0;
+        },
+        close() {
+          proxy.close();
+          releases.stop(true);
+          trapTls.stop(true);
+          trapHttp.stop(true);
+          rmSync(dir, { recursive: true, force: true });
+        },
+      };
+    }
+
+    function redirect(location: string) {
+      return new Response("", { status: 302, headers: { location } });
+    }
+
+    function expectOnlyReleaseOrigin(h: Awaited<ReturnType<typeof startHarness>>, tracePath: string) {
+      expect(h.trapHttpHits, `unexpected plain HTTP hit (trace: ${tracePath})`).toEqual([]);
+      expect(h.trapTlsHits, `unexpected loopback TLS hit (trace: ${tracePath})`).toEqual([]);
+      expect(h.proxy.seen.heads.length, `expected initial CONNECT (trace: ${tracePath})`).toBeGreaterThan(0);
+      for (const head of h.proxy.seen.heads) {
+        expect(head, `unexpected proxy request (trace: ${tracePath})`).toBe(allowedHead);
+      }
+    }
+
+    test.each([
+      ["https to http (same host)", () => "http://releases.fx.sh/v2/latest.txt"],
+      ["https to http (explicit 443)", () => "http://releases.fx.sh:443/v2/latest.txt"],
+      ["https to http (loopback)", (t: { httpPort: number; tlsPort: number }) => `http://127.0.0.1:${t.httpPort}/v2/latest.txt`],
+      ["another host", () => "https://other.invalid/v2/latest.txt"],
+      ["another host (scheme-relative)", () => "//other.invalid/v2/latest.txt"],
+      ["another port", () => "https://releases.fx.sh:8443/v2/latest.txt"],
+      ["localhost", (t: { httpPort: number; tlsPort: number }) => `https://localhost:${t.tlsPort}/v2/latest.txt`],
+      ["localhost IPv4", (t: { httpPort: number; tlsPort: number }) => `https://127.0.0.1:${t.tlsPort}/v2/latest.txt`],
+      ["localhost default port", () => "https://localhost/v2/latest.txt"],
+    ])("refuses HTTPS upgrade redirect: %s", async (_label, makeLocation) => {
+      const h = await startHarness((_path, trap) => redirect(makeLocation(trap)));
+      const f = fixture();
+      const tracePath = join(f.home, "trace.log");
+      try {
+        const result = await runFx(["upgrade", "--channel", "stable", "--json"], {
+          cwd: f.workspace,
+          env: { ...f.env, ...noProxy, HTTPS_PROXY: h.proxyUrl, HTTP_PROXY: h.proxyUrl, SSL_CERT_FILE: h.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy,upgrade" },
+          timeoutMs: 30000,
+        });
+        expect(result.timedOut, `trace: ${tracePath}`).toBe(false);
+        expect(result.signal, `trace: ${tracePath}`).toBeNull();
+        expect(result.code, `stdout=${result.stdout} stderr=${result.stderr} trace=${tracePath}`).toBe(1);
+        expectOnlyReleaseOrigin(h, tracePath);
+        expect(JSON.parse(result.stdout).error, `trace: ${tracePath}`).toBe(refusedMessage);
+      } finally { h.close(); f.close(); }
+    }, 60000);
+
+    test("allows relative, same-host, explicit :443, and same-origin chains", async () => {
+      const routes: Record<string, Response> = {
+        "/latest.txt": redirect("/hop1"),
+        "/hop1": redirect("https://releases.fx.sh/hop2"),
+        "/hop2": redirect("https://releases.fx.sh:443/final"),
+        "/final": new Response("not a version\n"),
+      };
+      const h = await startHarness(path => routes[path] ?? new Response("missing", { status: 404 }));
+      const f = fixture();
+      const tracePath = join(f.home, "trace.log");
+      try {
+        const result = await runFx(["upgrade", "--channel", "stable", "--json"], {
+          cwd: f.workspace,
+          env: { ...f.env, ...noProxy, HTTPS_PROXY: h.proxyUrl, HTTP_PROXY: h.proxyUrl, SSL_CERT_FILE: h.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy,upgrade" },
+          timeoutMs: 30000,
+        });
+        expect(result.timedOut).toBe(false);
+        expect(result.signal).toBeNull();
+        expect(h.served, `trace: ${tracePath}`).toEqual(["/latest.txt", "/hop1", "/hop2", "/final"]);
+        expect(JSON.parse(result.stdout).error).toBe("failed to fetch latest version from CDN");
+        expectOnlyReleaseOrigin(h, tracePath);
+      } finally { h.close(); f.close(); }
+    }, 60000);
+
+    test("refuses a redirect chain whose later hop leaves the HTTPS origin", async () => {
+      const h = await startHarness(path => {
+        if (path === "/latest.txt") return redirect("/hop1");
+        if (path === "/hop1") return redirect("https://other.invalid/final");
+        return new Response("unexpected", { status: 500 });
+      });
+      const f = fixture();
+      const tracePath = join(f.home, "trace.log");
+      try {
+        const result = await runFx(["upgrade", "--channel", "stable", "--json"], {
+          cwd: f.workspace,
+          env: { ...f.env, ...noProxy, HTTPS_PROXY: h.proxyUrl, HTTP_PROXY: h.proxyUrl, SSL_CERT_FILE: h.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy,upgrade" },
+          timeoutMs: 30000,
+        });
+        expect(result.code).toBe(1);
+        expect(result.signal).toBeNull();
+        expect(h.served).toEqual(["/latest.txt", "/hop1"]);
+        expect(JSON.parse(result.stdout).error).toBe(refusedMessage);
+        expectOnlyReleaseOrigin(h, tracePath);
+      } finally { h.close(); f.close(); }
+    }, 60000);
+
+    test("refuses cross-origin redirects on archive, checksum, text output, and __upgrade-check", async () => {
+      let mode: "archive" | "checksum" | "sig" | "check" = "archive";
+      const signed = signUpgradeManifest("stable", "v99.0.0", "99.0.0", 0, {});
+      const h = await startHarness((path, trap) => {
+        if (mode === "check") return redirect(`http://127.0.0.1:${trap.httpPort}/latest.txt`);
+        if (path === "/latest.txt") return new Response("v99.0.0\n");
+        if (path.endsWith(".tar.gz")) {
+          return mode === "archive" ? redirect("https://other.invalid/fx.tar.gz") : new Response("not-a-tar");
+        }
+        if (path === "/v99.0.0/SHA256SUMS") return mode === "checksum" ? redirect(`http://127.0.0.1:${trap.httpPort}/SHA256SUMS`) : new Response(signed.sums);
+        if (path === "/v99.0.0/SHA256SUMS.sig") return mode === "sig" ? redirect(`http://127.0.0.1:${trap.httpPort}/SHA256SUMS.sig`) : new Response(signed.sig);
+        return new Response("missing", { status: 404 });
+      });
+      const f = fixture();
+      const tracePath = join(f.home, "trace.log");
+      const env = { ...f.env, ...noProxy, HTTPS_PROXY: h.proxyUrl, HTTP_PROXY: h.proxyUrl, SSL_CERT_FILE: h.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy,upgrade" };
+      try {
+        const archiveRes = await runFx(["upgrade", "--channel", "stable", "--json"], { cwd: f.workspace, env, timeoutMs: 30000 });
+        expect(archiveRes.code).toBe(1);
+        expect(archiveRes.signal).toBeNull();
+        expect(JSON.parse(archiveRes.stdout).error).toBe(refusedMessage);
+        expectOnlyReleaseOrigin(h, tracePath);
+
+        h.reset();
+        mode = "checksum";
+        const textRes = await runFx(["upgrade", "--channel", "stable"], { cwd: f.workspace, env, timeoutMs: 30000 });
+        expect(textRes.code).toBe(1);
+        expect(textRes.signal).toBeNull();
+        expect(textRes.stdout).toContain(`error: ${refusedMessage}`);
+        expectOnlyReleaseOrigin(h, tracePath);
+
+        h.reset();
+        mode = "sig";
+        const sigRes = await runFx(["upgrade", "--channel", "stable", "--json"], { cwd: f.workspace, env, timeoutMs: 30000 });
+        expect(sigRes.code).toBe(1);
+        expect(sigRes.signal).toBeNull();
+        expect(JSON.parse(sigRes.stdout).error).toBe(refusedMessage);
+        expectOnlyReleaseOrigin(h, tracePath);
+
+        h.reset();
+        mode = "check";
+        const checkRes = await runFx(["__upgrade-check", "stable"], { cwd: f.workspace, env, timeoutMs: 30000 });
+        expect(checkRes.code).toBe(1);
+        expect(checkRes.signal).toBeNull();
+        expectOnlyReleaseOrigin(h, tracePath);
+      } finally { h.close(); f.close(); }
+    }, 60000);
+
+    test("fixed-seed outside fuzz: real fx never leaves the HTTPS origin across random redirect chains", async () => {
+      let state = 0x5eed0443;
+      const nextU32 = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return (t ^ (t >>> 14)) >>> 0;
+      };
+      const pick = <T>(items: readonly T[]): T => items[nextU32() % items.length];
+
+      let currentHops: string[] = [];
+      const h = await startHarness(() => {
+        const idx = h.served.length - 1;
+        if (idx < currentHops.length) return redirect(currentHops[idx]);
+        return new Response("not a version\n");
+      });
+      const f = fixture();
+      const tracePath = join(f.home, "trace.log");
+      const env = { ...f.env, ...noProxy, HTTPS_PROXY: h.proxyUrl, HTTP_PROXY: h.proxyUrl, SSL_CERT_FILE: h.caPath, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "proxy,upgrade" };
+      const good = [
+        "/step/next",
+        "sub/next",
+        "https://releases.fx.sh/step/next",
+        "https://releases.fx.sh:443/step/next",
+        "//releases.fx.sh/step/next",
+      ];
+      const bad = [
+        "http://releases.fx.sh/step/bad",
+        "http://releases.fx.sh:443/step/bad",
+        `http://127.0.0.1:${h.trap.httpPort}/step/bad`,
+        "https://other.invalid/step/bad",
+        "//other.invalid/step/bad",
+        "https://releases.fx.sh:8443/step/bad",
+        `https://localhost:${h.trap.tlsPort}/step/bad`,
+        `https://127.0.0.1:${h.trap.tlsPort}/step/bad`,
+        "https://user:pass@releases.fx.sh/step/bad",
+        "https://releases.fx.sh@other.invalid/step/bad",
+        "ftp://releases.fx.sh/step/bad",
+        "https://[::1]/step/bad",
+      ];
+      try {
+        // Seeded 24 chains covering 1-3 hops, both allowed and rejected.
+        for (let i = 0; i < 24; i++) {
+          const len = 1 + (nextU32() % 3);
+          const injectBad = i % 3 !== 0;
+          const badAt = injectBad ? nextU32() % len : -1;
+          currentHops = [];
+          for (let hop = 0; hop < len; hop++) {
+            currentHops.push(hop === badAt ? pick(bad) : pick(good));
+          }
+          h.reset();
+          const res = await runFx(["upgrade", "--channel", "stable", "--json"], { cwd: f.workspace, env, timeoutMs: 30000 });
+          expect(res.timedOut, `case ${i} hops=${JSON.stringify(currentHops)}`).toBe(false);
+          expect(res.signal, `case ${i} hops=${JSON.stringify(currentHops)}`).toBeNull();
+          expect(res.code, `case ${i} hops=${JSON.stringify(currentHops)} stdout=${res.stdout}`).toBe(1);
+          const err = JSON.parse(res.stdout).error;
+          if (injectBad) {
+            expect(err, `case ${i} hops=${JSON.stringify(currentHops)}`).toBe(refusedMessage);
+            expect(h.served.length, `case ${i} hops=${JSON.stringify(currentHops)}`).toBe(badAt + 1);
+          } else {
+            expect(err, `case ${i} hops=${JSON.stringify(currentHops)}`).toBe("failed to fetch latest version from CDN");
+            expect(h.served.length, `case ${i} hops=${JSON.stringify(currentHops)}`).toBe(len + 1);
+          }
+          expectOnlyReleaseOrigin(h, tracePath);
+        }
+      } finally { h.close(); f.close(); }
+    }, 120000);
+  });
 });
 
 // A custom connection's reply can name a model other than the one requested.
@@ -4025,7 +5640,7 @@ describe("a custom connection as a run's choice", () => {
 
   // `--provider local` wins over an inherited FX_PROVIDER, and a `/model`
   // choice since then is the person's own: FX_PROVIDER never moves a session
-  // this launch resumes to its provider (R4.7).
+  // this launch resumes to its provider (RULES H7).
   test.skipIf(!tmuxAvailable())("under FX_PROVIDER=remote, after --provider local and /model, or /provider local, an in-app /resume of a local session sends nothing to remote", async () => {
     const f = fixture();
     let tui: TmuxSession | null = null;
@@ -4165,7 +5780,7 @@ describe("a custom connection as a run's choice", () => {
 
   // A new session keeps the settings' provider with no model when the
   // settings name no model for it: never this run's FX_MODEL, and never AI
-  // Gateway (R4.7). A resume then acts as a new run with the same settings.
+  // Gateway (RULES H7). A resume then acts as a new run with the same settings.
   test("FX_MODEL under a settings provider with no saved model leaves a new session on that provider with no model, and a resume takes the model a new run takes for that provider", async () => {
     const f = fixture();
     try {

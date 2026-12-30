@@ -397,7 +397,7 @@ for (const sc of SCENARIOS) {
         // 2. Start monitor and observe settled active mon-1.
         await first.session.sendText(sc.prompt);
         await first.session.waitForReplyAndTurnEnd(sc.startedReply, STEP_TIMEOUT);
-        const indicator = sc.kind === "reminder" ? "1 reminder" : "waiting on 1 monitor";
+        const indicator = sc.kind === "reminder" ? "1 reminder" : "Waiting on 1 monitor";
         await first.session.waitForText(indicator, STEP_TIMEOUT);
         const sessionId = first.current()!;
         if (sc.kind === "sched") {

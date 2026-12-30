@@ -43,7 +43,7 @@ Google AI Ultra plan sign-in needs the secret of fx's Google OAuth client, which
 
 Start each change from the latest `main`, and keep each pull request to one change. Put unrelated formatting, renames, and cleanup in their own pull requests, so each one can be reviewed and reverted on its own.
 
-Before you build a feature, answer the questions in the [Adding a Feature](AGENTS.md#adding-a-feature) section of AGENTS.md. They ask which module owns the behavior, what its typed contract is, whether it needs persistence or JSON output, which docs and tests land with it, and how its end-to-end tests are classified for PGSO. If you can't answer them yet, settle the design before you write code. Outside contributors can propose a design in an issue first.
+Before you build a feature, read [RULES.md](RULES.md), [src/AGENTS.md](src/AGENTS.md), and the [Ownership map](docs/reference.md#ownership-map) to settle which module owns the behavior, what its typed contract is, whether it needs persistence or JSON output, which docs and tests land with it, and how its end-to-end tests are classified for PGSO. If you can't answer those questions yet, settle the design before you write code. Outside contributors can propose a design in an issue first.
 
 These rules apply to every change:
 
@@ -361,7 +361,7 @@ For example:
 
 ## Releases
 
-Maintainers prepare each release in a pull request that bumps `pub const version` in `src/version.zig` and adds the new entry to `CHANGELOG.md`. When that pull request merges, the release workflow finds no tag for the new version, builds the binaries for every platform, creates the tag, and publishes the GitHub Release along with the binaries that the install script and `fx upgrade` download. Later pushes to `main` under the same version don't start a release. If a release fails and needs a fix, merge the fix, then run **Actions > Release** on `main` with `validate_only` off. Never create a version tag by hand. The [Releasing](AGENTS.md#releasing) section of AGENTS.md describes the changelog format and release markers.
+Maintainers prepare each release in a pull request that bumps `pub const version` in `src/version.zig` and adds the new entry to `CHANGELOG.md`. When that pull request merges, the release workflow finds no tag for the new version, builds the binaries for every platform, creates the tag, and publishes the GitHub Release along with the binaries that the install script and `fx upgrade` download. Later pushes to `main` under the same version don't start a release. If a release fails and needs a fix, merge the fix, then run **Actions > Release** on `main` with `validate_only` off. Never create a version tag by hand. The [Releasing](docs/reference.md#releasing) section of `docs/reference.md` describes the changelog format and release markers.
 
 Releases always build all four targets on GitHub-hosted runners.
 

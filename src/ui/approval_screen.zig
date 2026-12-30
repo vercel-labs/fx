@@ -36,7 +36,7 @@ const transcript_layout_checkpoint_lines: usize = 64;
 const solid_divider_glyph = "\xe2\x94\x80";
 const dotted_divider_glyph = "\xe2\x94\x84";
 
-pub const Paint = struct {
+const Paint = struct {
     bytes: []u8,
     file_identity_visible: bool,
     /// The first row of the command itself, below its environment line.
@@ -668,17 +668,9 @@ fn writeCommandReviewHint(
     try writer.writeAll("\x1b[K");
 }
 
-/// Whether a yes may answer `approval` now: a committed frame showed it
+/// Whether a yes may answer `approval` now, for a key that came while the
+/// prompt held `shown_choice`: a committed frame showed it
 /// (`approval_readiness.screenCommitSupportsAffirmative`), for every request.
-pub fn approvalAffirmativeReady(
-    shell: anytype,
-    approval: approval_prompt.Projection,
-    screen_state: *const interaction_state.ApprovalScreenState,
-) bool {
-    return approvalAffirmativeReadyFrom(shell, approval, approval.choice_index, screen_state);
-}
-
-/// The same, for a key that came while the prompt held `shown_choice`.
 pub fn approvalAffirmativeReadyFrom(
     shell: anytype,
     approval: approval_prompt.Projection,
@@ -1718,8 +1710,6 @@ fn testLayout(rows: u16, cols: u16) Layout {
         .content_bottom = 1,
         .divider_top_row = 1,
         .input_row = 1,
-        .divider_bottom_row = 1,
-        .hint_row = 1,
     };
 }
 
@@ -2198,7 +2188,7 @@ test "file approval screen anchors transcript and review at the document tail" {
         .choice_index = 0,
         .choice_labels_whole = @splat(tail.all_decision_controls_visible),
     });
-    try std.testing.expect(approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(approvalAffirmativeReadyFrom(&shell, approval.projection().?, approval.decision.choice_index, &screen_state));
 
     screen_state.scrollDocument(10_000);
     var head = try paintTest(alloc, approval.projection().?, &screen_state, entries.items, .{}, testLayout(14, 100), false);
@@ -2220,7 +2210,7 @@ test "file approval screen anchors transcript and review at the document tail" {
         .choice_index = 0,
         .choice_labels_whole = @splat(head.all_decision_controls_visible),
     });
-    try std.testing.expect(!approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(!approvalAffirmativeReadyFrom(&shell, approval.projection().?, approval.decision.choice_index, &screen_state));
 
     screen_state.scrollDocument(-10_000);
     var returned = try paintTest(alloc, approval.projection().?, &screen_state, entries.items, .{}, testLayout(14, 100), false);
@@ -2236,7 +2226,7 @@ test "file approval screen anchors transcript and review at the document tail" {
         .choice_index = 0,
         .choice_labels_whole = @splat(returned.all_decision_controls_visible),
     });
-    try std.testing.expect(approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(approvalAffirmativeReadyFrom(&shell, approval.projection().?, approval.decision.choice_index, &screen_state));
 }
 
 test "large file approval paints a bounded tail before hydrating the full document" {
@@ -2694,7 +2684,7 @@ test "file approval readiness retains an observed change for the same request" {
         .choice_index = 0,
         .choice_labels_whole = @splat(false),
     });
-    try std.testing.expect(!approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(!approvalAffirmativeReadyFrom(&shell, approval.projection().?, approval.decision.choice_index, &screen_state));
 
     screen_state.recordScreenCommit(approval.request.?.id, .{
         .request_id = request.id,
@@ -2707,7 +2697,7 @@ test "file approval readiness retains an observed change for the same request" {
         .choice_index = 0,
         .choice_labels_whole = @splat(true),
     });
-    try std.testing.expect(approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(approvalAffirmativeReadyFrom(&shell, approval.projection().?, approval.decision.choice_index, &screen_state));
 
     var replacement = testFileRequest();
     replacement.id += 1;
@@ -2725,7 +2715,7 @@ test "file approval readiness retains an observed change for the same request" {
         .choice_index = 0,
         .choice_labels_whole = @splat(true),
     });
-    try std.testing.expect(!approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(!approvalAffirmativeReadyFrom(&shell, approval.projection().?, approval.decision.choice_index, &screen_state));
 }
 
 test "file approval renders controls ready after inspecting a changed row" {
@@ -2798,7 +2788,7 @@ test "file approval readiness requires a committed matching screen" {
         terminal_dimensions_invalid: bool = false,
         pending_resize_observation: ?u8 = null,
     }{};
-    try std.testing.expect(!approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(!approvalAffirmativeReadyFrom(&shell, approval.projection().?, approval.decision.choice_index, &screen_state));
 
     screen_state.recordScreenCommit(approval.request.?.id, .{
         .request_id = request.id,
@@ -2811,10 +2801,10 @@ test "file approval readiness requires a committed matching screen" {
         .choice_index = 0,
         .choice_labels_whole = @splat(true),
     });
-    try std.testing.expect(approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(approvalAffirmativeReadyFrom(&shell, approval.projection().?, approval.decision.choice_index, &screen_state));
 
     shell.render_requests.request(.resize);
-    try std.testing.expect(!approvalAffirmativeReady(&shell, approval.projection().?, &screen_state));
+    try std.testing.expect(!approvalAffirmativeReadyFrom(&shell, approval.projection().?, approval.decision.choice_index, &screen_state));
 }
 
 test "command review hint keeps enter and esc guidance at narrow widths" {

@@ -1,4 +1,4 @@
-//! A change that waits for its hooks (R2.1, R4.2): a permission-mode change, a setting change, a model change, or the
+//! A change that waits for its hooks (RULES H3, RULES S1): a permission-mode change, a setting change, a model change, or the
 //! observe-only check after a model change. The change is held here while a `HookGate` (user_hooks.zig) runs the check on
 //! its thread, and the tick applies the answer or shows it (`app_commands.collectHookGateFacts`). One check runs at a time,
 //! and Esc twice stops it. The App owns this runtime: it starts a change, takes its answer, and cancels and joins the check on
@@ -66,7 +66,7 @@ pub const Change = union(enum) {
     /// Whose change this is when its check ends.
     pub const Owner = enum {
         /// The screen and the session it was made on: a typed command, a setting, or a permission mode. It is dropped when
-        /// either changed (R2.1).
+        /// either changed (RULES H3).
         screen,
         /// A pick the person submitted in a model picker. It belongs to the agent it was made for, wherever the screen is.
         pick,
@@ -241,7 +241,7 @@ pub const State = struct {
     }
 
     /// The agent at `agent_key` left. A change it started can no longer reach it, so its hooks are asked to stop, and
-    /// the change keeps no owner: its answer is dropped as one whose agent is gone (R2.1), and an agent that takes the
+    /// the change keeps no owner: its answer is dropped as one whose agent is gone (RULES H3), and an agent that takes the
     /// same address later is never taken for it.
     pub fn forgetAgent(self: *State, agent_key: usize) void {
         if (comptime !experiment_build.included) return;
@@ -290,7 +290,7 @@ pub const State = struct {
     }
 };
 
-/// Why a finished change did not reach the agent it was made for (R2.1). A change that reaches it is
+/// Why a finished change did not reach the agent it was made for (RULES H3). A change that reaches it is
 /// `GatedTarget.agent` (`app_agent_runtime.gatedTarget`), so it has no reason here.
 pub const Reach = enum {
     /// The agent or the instance that started the change closed while its hooks ran.

@@ -475,7 +475,7 @@ pub const Session = struct {
                 .listing_changed = live and changesListing(events),
                 .turn_started = live and starts,
                 // A turn's end in the batch, or a count the batch moved, even
-                // when the counts sit at the top of the range (R3.1).
+                // when the counts sit at the top of the range (RULES S6).
                 .turn_ended = live and (endsTurn(events) or session.state.committed != committed_before or session.state.interrupted != interrupted_before),
                 .first_message = first_message,
             };
@@ -864,7 +864,7 @@ pub const Session = struct {
         };
         if (known == null) if (s.stat(dir, &hash)) |_| {
             // The temp copy is discarded unpublished; close without counting it
-            // as an unsynced durable write, then the defer deletes it (R3.1).
+            // as an unsynced durable write, then the defer deletes it (RULES S6).
             s.closeDerived(file);
             file_open = false;
             return hash;
@@ -908,7 +908,7 @@ pub const Session = struct {
         const first_seq = live.log.next_seq;
         // Every line written must read back, so the batch's last seq stays
         // at most `max_seq`; a log with no room left takes no more lines
-        // (R3.1).
+        // (RULES S6).
         if (first_seq > schema.max_seq or bodies.len > schema.max_seq - first_seq + 1) return error.TooLarge;
         const base = live.log.end;
         session.batch.clearRetainingCapacity();
@@ -1106,7 +1106,7 @@ pub const Session = struct {
 
     /// Returns once every line written so far is synced, so a request fx
     /// sends next never gets ahead of the log that holds its prompt
-    /// (`RULES.md` R3.4). A held session has nothing on disk, and its publish
+    /// (`RULES.md` H1). A held session has nothing on disk, and its publish
     /// syncs every line it writes (D2).
     pub fn syncWritten(session: *Session) AppendError!void {
         const io = session.env.s.io;
@@ -1895,7 +1895,7 @@ fn loadFolded(env: *const Env, arena_state: *std.heap.ArenaAllocator, file: stor
                 // The snapshot's own counts are what fx writes back, so a
                 // count from lines that disagree with it stays within them:
                 // past them, the next snapshot would be one
-                // `decodeSnapshotState` refuses (R3.1).
+                // `decodeSnapshotState` refuses (RULES S6).
                 state.continued = @min(recount.continued, state.committed +| state.interrupted);
                 state.open_turn_continues = state.open_turn != null and recount.open_turn_continues;
             }
@@ -2246,7 +2246,7 @@ pub const Page = struct {
     /// Reading stopped at a damaged line: nothing past it can be trusted.
     damaged: bool,
 
-    pub fn deinit(page: *Page) void {
+    pub noinline fn deinit(page: *Page) void {
         page.arena.deinit();
     }
 };
@@ -2938,7 +2938,7 @@ const ForkPointFound = struct {
 
 /// A fork refuses a source line of a newer format than fx reads, as a
 /// resume does: copying it with the version fx writes would rewrite a
-/// format fx does not know (R3.5). Each pass 1 checks every line of the
+/// format fx does not know (RULES H2). Each pass 1 checks every line of the
 /// source's good part, past its point too (`forkReadsRest`), so a fork
 /// refuses every source a resume refuses, and holds every line pass 2
 /// copies.
@@ -3118,9 +3118,10 @@ fn copyFolded(
 
 const DeleteError = error{ NotFound, Busy, OutOfMemory } || storage.IoFault;
 
-/// The child ids a session owns, from its `child_spawned` lines. The
+/// Test-only: the child ids a session owns, from its `child_spawned` lines. The
 /// caller frees each id and the list.
 pub fn childrenOf(env: *const Env, id_: []const u8) DeleteError![][]u8 {
+    if (comptime !builtin.is_test) @compileError("childrenOf is test-only");
     const s = env.s;
     const gpa = env.gpa;
     if (!schema.validId(id_)) return error.NotFound;
@@ -3224,6 +3225,7 @@ pub fn isBusy(env: *const Env, id_: []const u8) DeleteError!bool {
 /// `forked_from.seq` are copies of its source's, and so are the children they name (`Identity.forkSeq`).
 /// A log whose first line is not a readable `session_created` owns none.
 fn collectChildren(env: *const Env, dir: storage.Dir, out: *std.ArrayList([]u8)) DeleteError!void {
+    if (comptime !builtin.is_test) @compileError("collectChildren is test-only");
     const s = env.s;
     const gpa = env.gpa;
     const file = s.openFile(dir, "log.jsonl", .read_only) catch |err| return switch (err) {
@@ -3479,7 +3481,7 @@ pub const Summary = struct {
 
 /// A log's identity for a cached summary: its length and modification time.
 /// Equal stamps mean the log cannot have changed, because a session log is
-/// only ever appended to, never rewritten or renamed (D2, R3.4).
+/// only ever appended to, never rewritten or renamed (D2, RULES H1).
 pub const LogStamp = struct {
     len: u64 = 0,
     /// Milliseconds since the epoch; 0 when the system gave none.
@@ -3681,7 +3683,7 @@ const session_tests = struct {
         return id;
     }
 
-    test "a session whose last lines have version 2 resumes, and every line written after them has the first version (R3.5)" {
+    test "a session whose last lines have version 2 resumes, and every line written after them has the first version (RULES H2)" {
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
@@ -3710,7 +3712,7 @@ const session_tests = struct {
         try testing.expectEqual(schema.Kind.compacted, read[3]);
     }
 
-    test "a fork of a session with lines of version 2 writes every line with the first version (R3.5)" {
+    test "a fork of a session with lines of version 2 writes every line with the first version (RULES H2)" {
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
@@ -3729,7 +3731,7 @@ const session_tests = struct {
         _ = try verifySession(&t.env, fork_id, .{});
     }
 
-    test "a fork of a session with lines of a newer version than fx reads fails and leaves the source as it was (R3.5)" {
+    test "a fork of a session with lines of a newer version than fx reads fails and leaves the source as it was (RULES H2)" {
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
@@ -3752,7 +3754,7 @@ const session_tests = struct {
         try testing.expectEqualSlices(u32, before, after);
     }
 
-    test "a copy of a child with lines of a newer version than fx reads fails and leaves the child as it was (R3.5)" {
+    test "a copy of a child with lines of a newer version than fx reads fails and leaves the child as it was (RULES H2)" {
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
@@ -3773,7 +3775,7 @@ const session_tests = struct {
         try closeAndDestroy(s);
     }
 
-    test "a fork of a session with lines of a newer version than fx reads only after its fork point fails and leaves the source as it was (R3.5)" {
+    test "a fork of a session with lines of a newer version than fx reads only after its fork point fails and leaves the source as it was (RULES H2)" {
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
@@ -3800,7 +3802,7 @@ const session_tests = struct {
         try testing.expectEqualSlices(u32, before, after);
     }
 
-    test "a fork of a session whose line 1 alone has a newer version than fx reads fails (R3.5)" {
+    test "a fork of a session whose line 1 alone has a newer version than fx reads fails (RULES H2)" {
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
@@ -3824,7 +3826,7 @@ const session_tests = struct {
         try testing.expectEqualSlices(u32, before, after);
     }
 
-    test "a copy of a child with a line of a newer version than fx reads past the cut fails, whatever lines come between (R3.5)" {
+    test "a copy of a child with a line of a newer version than fx reads past the cut fails, whatever lines come between (RULES H2)" {
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
@@ -3848,7 +3850,7 @@ const session_tests = struct {
         try closeAndDestroy(s);
     }
 
-    test "pass 2 of a fork refuses a snapshot line of a newer version than fx reads, which pass 1 did not see (R3.5)" {
+    test "pass 2 of a fork refuses a snapshot line of a newer version than fx reads, which pass 1 did not see (RULES H2)" {
         var t: TestEnv = undefined;
         t.init(.{ .snapshot_every_bytes = 1 });
         defer t.deinit();
@@ -4022,7 +4024,7 @@ const session_tests = struct {
     }
 
     test "a cancel on a disk that filled after the turn's first write lands in the log's reserve, synced, and survives a power loss (D117)" {
-        if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
+        if (!hooks or !storage.reserve_supported_for_test) return error.SkipZigTest;
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
@@ -4064,7 +4066,7 @@ const session_tests = struct {
     }
 
     test "a snapshot the full disk has no room for touches nothing and fails nothing, and the mark still lands after the next refused write (D117, D114)" {
-        if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
+        if (!hooks or !storage.reserve_supported_for_test) return error.SkipZigTest;
         var t: TestEnv = undefined;
         t.init(.{ .snapshot_every_bytes = 1 });
         defer t.deinit();
@@ -4100,7 +4102,7 @@ const session_tests = struct {
     }
 
     test "a sync that failed after the full disk's clean refusal leaves the log's bytes unknown, so the reserve takes no mark (D40, D117)" {
-        if (!hooks or !storage.reserve_supported) return error.SkipZigTest;
+        if (!hooks or !storage.reserve_supported_for_test) return error.SkipZigTest;
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
@@ -5197,7 +5199,7 @@ const session_tests = struct {
         }
     }
 
-    test "a resume of a snapshot whose last turn has no next number is damage, not a crash (R3.1)" {
+    test "a resume of a snapshot whose last turn has no next number is damage, not a crash (RULES S6)" {
         var t: TestEnv = undefined;
         // A snapshot after every batch, so the last line is one.
         t.init(.{ .snapshot_every_bytes = 1 });
@@ -5227,7 +5229,7 @@ const session_tests = struct {
         try testing.expectError(error.Corrupt, resumeRoot(&t, id));
     }
 
-    test "a batch that ends a turn says so even when the counts sit at the top of the range (D104, R3.1)" {
+    test "a batch that ends a turn says so even when the counts sit at the top of the range (D104, RULES S6)" {
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
@@ -5260,7 +5262,7 @@ const session_tests = struct {
         try t.tmp.dir.writeFile(io, .{ .sub_path = path, .data = rewritten.items });
     }
 
-    test "a session at the largest turn number refuses the next turn and stays readable (R3.1)" {
+    test "a session at the largest turn number refuses the next turn and stays readable (RULES S6)" {
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
@@ -5284,7 +5286,7 @@ const session_tests = struct {
         try testing.expectEqual(schema.max_turn, listed.state.last_turn);
     }
 
-    test "a log near the largest seq takes the lines that fit and refuses a batch that does not, staying readable (R3.1)" {
+    test "a log near the largest seq takes the lines that fit and refuses a batch that does not, staying readable (RULES S6)" {
         var t: TestEnv = undefined;
         t.init(.{});
         defer t.deinit();
@@ -5311,7 +5313,7 @@ const session_tests = struct {
         try testing.expectEqualStrings("\"last\"", listed.state.title.?);
     }
 
-    test "a session whose ended turns sum to the top takes a turn and its next snapshot still reads (R3.1)" {
+    test "a session whose ended turns sum to the top takes a turn and its next snapshot still reads (RULES S6)" {
         var t: TestEnv = undefined;
         // A snapshot after every batch.
         t.init(.{ .snapshot_every_bytes = 1 });
@@ -5337,7 +5339,7 @@ const session_tests = struct {
         try testing.expectEqual(@as(u64, 1), listed.state.interrupted);
     }
 
-    test "an older snapshot that disagrees with its lines on the continued count still writes snapshots that read (D111, R3.1)" {
+    test "an older snapshot that disagrees with its lines on the continued count still writes snapshots that read (D111, RULES S6)" {
         var t: TestEnv = undefined;
         // A snapshot after every batch.
         t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });
@@ -5382,7 +5384,7 @@ const session_tests = struct {
         try testing.expect(listed.state.continued <= listed.state.committed + listed.state.interrupted);
     }
 
-    test "an older snapshot with no open turn reads no open continued turn, whatever the lines before it say (D111, R3.1)" {
+    test "an older snapshot with no open turn reads no open continued turn, whatever the lines before it say (D111, RULES S6)" {
         var t: TestEnv = undefined;
         // A snapshot after every batch.
         t.init(.{ .snapshot_every_bytes = 1, .message_types = &.{ "user", "assistant", "steering" }, .continuation_types = &.{"turn_continued"} });

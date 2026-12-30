@@ -13,7 +13,7 @@ pub const runBuiltin = runner_main.runBuiltin;
 /// The exit code of a run that did not start (spec L6).
 pub const exit_did_not_run = runner_main.exit_did_not_run;
 
-pub const LastRemote = policy.LastRemote;
+const LastRemote = policy.LastRemote;
 pub const readLastRemote = policy.readLastRemote;
 
 const SetupPromptContext = struct {
@@ -81,15 +81,12 @@ pub const load = policy.load;
 pub const loadForProcess = policy.loadForProcess;
 
 pub const Launch = launch.Launch;
-pub const Profile = launch.Profile;
 pub const invocation = launch.invocation;
 pub const duplicateLaunch = launch.duplicate;
 
 const decide_module = @import("decide.zig");
 
-pub const decide = decide_module.decide;
 pub const Request = decide_module.Request;
-pub const Decision = decide_module.Decision;
 pub const Reason = decide_module.Reason;
 pub const reasonLine = decide_module.reasonLine;
 pub const timeoutLine = decide_module.timeoutLine;
@@ -98,8 +95,8 @@ pub const forceStopLine = decide_module.forceStopLine;
 const setup_host = @import("setup_host.zig");
 
 pub const SetupIntent = setup_host.SetupIntent;
-pub const team_setting_key = setup_host.team_setting_key;
-pub const project_setting_key = setup_host.project_setting_key;
+const team_setting_key = setup_host.team_setting_key;
+const project_setting_key = setup_host.project_setting_key;
 /// The refusal text for a missing login (E5): the same text remote setup gives,
 /// so placement and setup say the same thing.
 pub const login_missing_text = setup_host.e5_text;

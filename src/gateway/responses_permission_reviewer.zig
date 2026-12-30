@@ -44,7 +44,7 @@ pub fn review(
     adapter: Adapter,
 ) !permission_auto_classifier.ParseOutcome {
     // The send below labels the credential with `adapter.source`, so a
-    // sign-in for another provider is refused here, before any request (R4.8).
+    // sign-in for another provider is refused here, before any request (RULES S3).
     if (permission_auto_classifier.refusedSignIn(adapter.provider, input.credential_source)) |refused| return refused;
     if (reviewInputFailure(input, adapter.require_account)) |reason| {
         return .{ .invalid = reason };
@@ -334,8 +334,8 @@ fn sendReview(
         };
         debug_trace.logf(
             "permission",
-            "event=auto_review_transport result=failed kind={s} reason=transport_error error={s}",
-            .{ @tagName(failure.kind), @errorName(err) },
+            "event=auto_review_transport result=failed kind={s} reason=transport_error error={t}",
+            .{ @tagName(failure.kind), err },
         );
         return .{ .failed = failure };
     };
@@ -344,8 +344,8 @@ fn sendReview(
     if (!admission.admitted) {
         debug_trace.logf(
             "permission",
-            "event=auto_review_transport result=failed kind=rejected reason={s}",
-            .{@errorName(error.ProviderAdmissionMissing)},
+            "event=auto_review_transport result=failed kind=rejected reason={t}",
+            .{error.ProviderAdmissionMissing},
         );
         return .{ .failed = .{ .kind = .rejected, .error_name = @errorName(error.ProviderAdmissionMissing) } };
     }

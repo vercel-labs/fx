@@ -485,7 +485,7 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
         await session.waitForComposer(TIMEOUT);
 
         const combined = pages.join("\n");
-        expect(combined).not.toContain("full output unavailable");
+        expect(combined).not.toContain("Full output unavailable");
         for (let i = 0; i < 40; i += 1) {
           expect(combined).toContain(`BLOCKED_L${String(i).padStart(3, "0")}`);
         }
@@ -625,17 +625,17 @@ describe.skipIf(!tmuxAvailable())("tui: transcript window", () => {
           await session.sendHexBytes(["0f"]);
           await session.waitForText(NAVIGATION, TIMEOUT);
           const pane = await session.waitForPane(
-            (p) => p.includes(`${tag}_ONCE_07`) && p.includes("exit code 7"),
+            (p) => p.includes(`${tag}_ONCE_07`) && p.includes("Exit code 7"),
             TIMEOUT,
           );
           await session.sendHexBytes(["0f"]);
           await session.waitForComposer(TIMEOUT);
 
-          expect(pane).not.toContain("full output unavailable");
+          expect(pane).not.toContain("Full output unavailable");
           for (let i = 0; i < 8; i += 1) {
             expect(countOccurrences(pane, `${tag}_ONCE_${String(i).padStart(2, "0")}`)).toBe(1);
           }
-          expect(countOccurrences(pane, "exit code 7")).toBe(1);
+          expect(countOccurrences(pane, "Exit code 7")).toBe(1);
         } finally {
           await session.kill();
           gateway.stop();

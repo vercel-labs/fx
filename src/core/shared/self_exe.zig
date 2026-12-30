@@ -42,7 +42,7 @@ pub fn programPath() ?[]const u8 {
         if (pathForPeerReexec(fixed.allocator())) |path| {
             program_path.path = path;
         } else |err| {
-            debug_trace.logf("self_exe", "no path for programs reason={s}", .{@errorName(err)});
+            debug_trace.logf("self_exe", "no path for programs reason={t}", .{err});
         }
     }
     return program_path.path;
@@ -71,8 +71,8 @@ fn productionPathForPeerReexec(alloc: Allocator) ![]u8 {
         } else |err| {
             debug_trace.logf(
                 "self_exe",
-                "peer re-exec falling back to /proc/{d}/exe reason={s}",
-                .{ pid, @errorName(err) },
+                "peer re-exec falling back to /proc/{d}/exe reason={t}",
+                .{ pid, err },
             );
         }
         return alloc.print("/proc/{d}/exe", .{pid});
@@ -364,7 +364,7 @@ test "naming the installed fx never opens a named pipe at the marked path, and d
     try makePipeForTest(pipe);
 
     var watch: PipeWriterWatch = .{ .path = pipe };
-    // An owned task, awaited below (RULES.md R3.9).
+    // An owned task, awaited below (RULES.md D7).
     var task = try std.testing.io.concurrent(PipeWriterWatch.run, .{&watch});
     const named = withoutDeletedSuffix(pipe);
     watch.done.store(true, .release);
@@ -385,7 +385,7 @@ test "the peer path check never opens a named pipe at the marked path" {
     try makePipeForTest(pipe);
 
     var watch: PipeWriterWatch = .{ .path = pipe };
-    // An owned task, awaited below (RULES.md R3.9).
+    // An owned task, awaited below (RULES.md D7).
     var task = try std.testing.io.concurrent(PipeWriterWatch.run, .{&watch});
     const taken = onDiskPathIsThisFx(pipe);
     watch.done.store(true, .release);

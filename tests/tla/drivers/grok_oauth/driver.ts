@@ -392,8 +392,6 @@ function startIssuer(c: Case, helpers: any) {
       FX_TEST_GROK_USERINFO_URL: `${base}/oauth2/userinfo`,
       FX_TEST_GROK_REVOKE_URL: `${base}/oauth2/revoke`,
       FX_TEST_GROK_ORIGIN: base,
-      FX_TEST_GROK_VERSION_URL: `${base}/version`,
-      FX_TEST_GROK_CLIENT_VERSION: "1.0.6",
       FX_TEST_XAI_GROK_MODELS_URL: `${base}/v1/models`,
       FX_TEST_XAI_GROK_MODALITIES_URL: `${base}/v1/language-models`,
       FX_TEST_XAI_GROK_RESPONSES_URL: `${base}/v1/responses`,

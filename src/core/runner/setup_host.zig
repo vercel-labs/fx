@@ -61,7 +61,7 @@ pub const Clock = struct {
         return self.awake_ms(self.context);
     }
 
-    pub fn unixS(self: Clock) i64 {
+    fn unixS(self: Clock) i64 {
         return self.unix_s(self.context);
     }
 };
@@ -83,26 +83,6 @@ fn debugLine(context: ?*anyopaque, text: []const u8) void {
     debug_trace.logf("remote setup", "{s}", .{text});
 }
 
-const UserCheck = struct {
-    slot: *remote_slot.Slot,
-
-    pub fn store(self: *UserCheck, alloc: std.mem.Allocator, hash: TokenHash, user_id: []const u8) std.mem.Allocator.Error!void {
-        _ = alloc;
-        return self.slot.storeChecked(hash, user_id);
-    }
-
-    pub fn storeWithTeam(
-        self: *UserCheck,
-        alloc: std.mem.Allocator,
-        hash: TokenHash,
-        user_id: []const u8,
-        default_team_id: ?[]const u8,
-    ) std.mem.Allocator.Error!void {
-        _ = alloc;
-        return self.slot.storeCheckedUser(hash, user_id, default_team_id);
-    }
-};
-
 pub const Host = struct {
     alloc: std.mem.Allocator,
     slot: *remote_slot.Slot,
@@ -111,13 +91,12 @@ pub const Host = struct {
     loaded: config.Fingerprint,
     base: vercel.BaseUrl,
     /// A test sets `env.vercel_token` to give a fixed token. Null reads
-    /// VERCEL_TOKEN at each check (`loginEnv`), so the host holds no copy (R4.8).
+    /// VERCEL_TOKEN at each check (`loginEnv`), so the host holds no copy (RULES S3).
     env: vercel.Env,
     os: std.Target.Os.Tag,
     files: vercel.Files,
     trace: vercel.Trace,
     clock: Clock = .{},
-    user_check: UserCheck,
     /// Optional running binary path override for tests; null resolves `runningBinaryPath`.
     fx_bin: ?[]const u8 = null,
 };
@@ -223,7 +202,7 @@ pub fn ensureReady(host: *Host, call: Call) std.mem.Allocator.Error!Result {
     while (true) {
         var login = try localLogin(host, call);
         // The token is a copy on the call's arena, which gives its blocks back
-        // unwiped, and no result holds it (R4.8).
+        // unwiped, and no result holds it (RULES S3).
         defer login.token.wipe(call.arena);
         const first = switch (try arriveResolved(host, call, &login)) {
             .transition => |found| found,
@@ -337,7 +316,7 @@ const EffectiveDestination = struct {
     project_name: []const u8,
 };
 
-/// Resolves the effective destination inputs in one place (R1.8) with no REST calls:
+/// Resolves the effective destination inputs in one place (RULES A4) with no REST calls:
 /// team = `sandbox_team`, else Vercel CLI `currentTeam`, else cached `defaultTeamId`;
 /// project = `sandbox_project`, else `fx-sandbox`.
 fn effectiveDestination(
@@ -1093,7 +1072,6 @@ const TestEnv = struct {
             .files = vercel.disk,
             .trace = self.capture.trace(),
             .clock = fake_clock,
-            .user_check = .{ .slot = self.slot },
         };
         return self;
     }
@@ -1603,7 +1581,7 @@ fn refusedWith(result: Result, text: []const u8) bool {
 }
 
 // These run in ReleaseFast too, where a free does not overwrite a block, so a copy of the
-// token that the call's arena gives back unwiped stays in the scanned block (R4.8).
+// token that the call's arena gives back unwiped stays in the scanned block (RULES S3).
 test "a login read from auth.json leaves no copy of its token in the call's freed arena, plain or escaped" {
     inline for (.{ wipe_probe, wipe_probe_escaped }) |written| {
         const steps = [_]Step{.{ .answer = .{ .json = accept_yes } }};

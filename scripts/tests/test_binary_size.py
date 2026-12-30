@@ -28,7 +28,6 @@ from scripts.binary_size import (
     CEILINGS_FILE,
     ENFORCE_BUDGET,
     FAIL_GROWTH_BYTES,
-    GROWTH_LABEL,
     KIB,
     MIB,
     NEAR_CEILING_HEADROOM_BYTES,
@@ -116,6 +115,7 @@ class BinarySizeCliTests(unittest.TestCase):
                     "aarch64-macos",
                     "--warning-bytes",
                     "52429",
+                    "--no-enforce",
                     "--output-json",
                     str(json_path),
                     "--output-markdown",
@@ -242,8 +242,8 @@ class BinarySizeCliTests(unittest.TestCase):
             head_binary.write_bytes(b"h" * 90)
             base_sections = root / "base-sections.txt"
             head_sections = root / "head-sections.txt"
-            base_sections.write_text("Segment __TEXT: 100\n", encoding="utf-8")
-            head_sections.write_text("Segment __TEXT: 90\n", encoding="utf-8")
+            base_sections.write_text("Segment __TEXT: 100\n\tSection __text: 100\n", encoding="utf-8")
+            head_sections.write_text("Segment __TEXT: 90\n\tSection __text: 90\n", encoding="utf-8")
 
             report = build_report(
                 base_binary=base_binary,
@@ -424,7 +424,7 @@ def checkout_fetches_full_history(workflow: str) -> bool:
 BASE_STEP = "      - name: Name the base commit\n"
 SAVE_STEP = "      - name: Save head binary\n"
 KEEP_STEP = "      - name: Keep head binary for later pull requests\n"
-SAVE_USES = "        uses: actions/cache/save@v4\n"
+SAVE_USES = "        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4\n"
 
 
 def keep_before_save(workflow: str) -> str:
@@ -432,7 +432,7 @@ def keep_before_save(workflow: str) -> str:
     save. The save step must be there as its whole `uses:` line at its step
     key indent, so a save that is gone raises instead of ending the text at a
     comment of it. The text ends at the first other line that names a cache
-    save, in any form, so a second save before the copy cuts it short (R7.4);
+    save, in any form, so a second save before the copy cuts it short (RULES M2);
     a comment line is not a save."""
     keep = step_index(workflow, KEEP_STEP)
     step_index(workflow, SAVE_USES)
@@ -493,7 +493,7 @@ def bash_shells() -> list[str]:
     return list(shells.values())
 
 
-def run_compare_step(shell: str, tmp: pathlib.Path, event: str, label: str, changed_files: str) -> list[str]:
+def run_compare_step(shell: str, tmp: pathlib.Path, event: str, changed_files: str) -> list[str]:
     """Runs the action's comparison script with `shell` and a fake python3,
     and returns the arguments the script passed to it."""
     script = run_script(action_step(REPORT_ACTION_PATH.read_text(encoding="utf-8"), COMPARE_STEP), "      ")
@@ -513,7 +513,6 @@ def run_compare_step(shell: str, tmp: pathlib.Path, event: str, label: str, chan
         "HEAD_SHA": "head",
         "TARGET": "x86_64-macos",
         "EVENT_NAME": event,
-        "GROWTH_LABEL": label,
         "CHANGED_FILES": changed_files,
         "CEILINGS_PATH": "scripts/binary-size-ceilings.json",
     }
@@ -557,19 +556,29 @@ class CompareStepShellTests(unittest.TestCase):
     def test_push_without_extra_arguments_runs_in_every_bash(self) -> None:
         for shell in self.shells():
             with self.subTest(shell=shell), tempfile.TemporaryDirectory(prefix="fx-binary-size-") as tmp:
-                args = run_compare_step(shell, pathlib.Path(tmp), "push", "false", "")
+                args = run_compare_step(shell, pathlib.Path(tmp), "push", "")
                 self.assertEqual(["-m", "scripts.binary_size"], args[:2])
                 self.assertNotIn("--growth-label", args)
                 self.assertNotIn("--changed-files", args)
                 self.assertEqual("--output-json", args[args.index("push") + 1])
 
-    def test_pull_request_passes_the_label_and_the_changed_files(self) -> None:
+    def test_pull_request_passes_the_changed_files(self) -> None:
         for shell in self.shells():
             with self.subTest(shell=shell), tempfile.TemporaryDirectory(prefix="fx-binary-size-") as tmp:
                 changed = str(pathlib.Path(tmp) / "changed files.txt")
-                args = run_compare_step(shell, pathlib.Path(tmp), "pull_request", "true", changed)
+                args = run_compare_step(shell, pathlib.Path(tmp), "pull_request", changed)
                 at = args.index("pull_request") + 1
-                self.assertEqual(["--growth-label", "--changed-files", changed, "--output-json"], args[at : at + 4])
+                self.assertNotIn("--growth-label", args)
+                self.assertEqual(["--changed-files", changed, "--output-json"], args[at : at + 3])
+
+    def test_merge_group_omits_changed_files_and_growth_label(self) -> None:
+        for shell in self.shells():
+            with self.subTest(shell=shell), tempfile.TemporaryDirectory(prefix="fx-binary-size-") as tmp:
+                changed = str(pathlib.Path(tmp) / "changed files.txt")
+                args = run_compare_step(shell, pathlib.Path(tmp), "merge_group", changed)
+                self.assertNotIn("--growth-label", args)
+                self.assertNotIn("--changed-files", args)
+                self.assertEqual("--output-json", args[args.index("merge_group") + 1])
 
 
 class NoShellTests(unittest.TestCase):
@@ -578,7 +587,8 @@ class NoShellTests(unittest.TestCase):
         with unittest.mock.patch(f"{__name__}.bash_shells", return_value=[]):
             for name in (
                 "test_push_without_extra_arguments_runs_in_every_bash",
-                "test_pull_request_passes_the_label_and_the_changed_files",
+                "test_pull_request_passes_the_changed_files",
+                "test_merge_group_omits_changed_files_and_growth_label",
             ):
                 with self.subTest(name=name):
                     result = unittest.TestResult()
@@ -736,9 +746,11 @@ class BinarySizeWorkflowTests(unittest.TestCase):
         # actions/cache folds the path list into the cache version, so a save
         # and a restore with different paths never meet.
         cache_steps = re.findall(
-            r"uses: actions/cache/(save|restore)@v4\n\s+with:\n\s+path: (.+)\n",
+            r"(?m)^(?:      - |        )uses: actions/cache/(save|restore)@([^\s#]+)(?:[ \t]+(?:#.*)?)?\n\s+with:\n\s+path: (.+)\n",
             self.compare,
         )
+        self.assertEqual({"0057852bfaa89a56745cba8c7296529d2fc39830"}, {ref for _, ref, _ in cache_steps})
+        cache_steps = [(kind, path) for kind, _, path in cache_steps]
         self.assertEqual(
             [
                 ("restore", "${{ runner.temp }}/fx-binary-size-base-bin"),
@@ -757,7 +769,7 @@ class BinarySizeWorkflowTests(unittest.TestCase):
             keep_before_save(broken)
         decoy = self.compare.replace(
             "          set -euo pipefail\n          mkdir -p",
-            "          set -euo pipefail\n          # uses: actions/cache/save@v4\n          mkdir -p",
+            f"          set -euo pipefail\n          # {SAVE_USES.strip()}\n          mkdir -p",
             1,
         )
         self.assertNotEqual(self.compare, decoy)
@@ -879,13 +891,13 @@ def make_minimal_elf64(func_symbols: list[tuple[str, int, int, int]]) -> bytes:
 
 
 class BinarySizeBudgetTests(unittest.TestCase):
-    def test_default_constants_and_warn_only_switch(self) -> None:
+    def test_default_constants_and_enforcement_switch(self) -> None:
         self.assertEqual(16 * KIB, WARN_GROWTH_BYTES)
         self.assertEqual(32 * KIB, FAIL_GROWTH_BYTES)
         self.assertEqual(64 * KIB, NEAR_CEILING_HEADROOM_BYTES)
-        self.assertEqual("ci:size-growth", GROWTH_LABEL)
+        self.assertFalse(hasattr(binary_size, "GROWTH_LABEL"))
         self.assertEqual("scripts/binary-size-ceilings.json", CEILINGS_FILE)
-        self.assertFalse(ENFORCE_BUDGET)
+        self.assertTrue(ENFORCE_BUDGET)
 
     def test_checked_in_ceilings_cover_all_four_targets(self) -> None:
         ceilings = load_ceilings(REPO_ROOT / CEILINGS_FILE)
@@ -897,7 +909,7 @@ class BinarySizeBudgetTests(unittest.TestCase):
             self.assertGreater(limit, 10 * MIB, target)
             self.assertLess(limit, 30 * MIB, target)
 
-    def test_per_pr_growth_thresholds_and_label(self) -> None:
+    def test_growth_thresholds_by_event(self) -> None:
         ceiling = 20 * MIB
         base = 16 * MIB
         # Under +16 KiB: ok
@@ -905,9 +917,10 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=base + 16 * KIB - 1,
             base_bytes=base,
+            head_sections={".text": base + 16 * KIB - 1},
+            base_sections={".text": base},
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
         )
         self.assertEqual([], ok["warnings"])
         self.assertEqual([], ok["failures"])
@@ -918,52 +931,62 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=base + 16 * KIB,
             base_bytes=base,
+            head_sections={".text": base + 16 * KIB},
+            base_sections={".text": base},
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
         )
         self.assertEqual(1, len(warn["warnings"]))
         self.assertEqual([], warn["failures"])
         self.assertTrue(warn["needs_attribution"])
 
-        # >= +32 KiB without label on PR: failure
-        fail = judge_budget(
-            target="aarch64-linux",
-            head_bytes=base + 32 * KIB,
-            base_bytes=base,
-            ceiling_bytes=ceiling,
-            event="pull_request",
-            growth_label=False,
-        )
-        self.assertEqual(1, len(fail["failures"]))
-        self.assertIn(GROWTH_LABEL, fail["failures"][0])
-        self.assertTrue(fail["needs_attribution"])
+        # >= +32 KiB on pull_request and merge_group: hard failure (no label bypass)
+        for event in ("pull_request", "merge_group"):
+            with self.subTest(event=event):
+                fail = judge_budget(
+                    target="aarch64-linux",
+                    head_bytes=base + 32 * KIB,
+                    base_bytes=base,
+                    head_sections={".text": base + 32 * KIB},
+                    base_sections={".text": base},
+                    ceiling_bytes=ceiling,
+                    event=event,
+                )
+                self.assertEqual([], fail["warnings"])
+                self.assertEqual(1, len(fail["failures"]))
+                self.assertIn("+32.00 KiB limit", fail["failures"][0])
+                self.assertNotIn("ci:size-growth", fail["failures"][0])
+                self.assertNotIn("growth_label", fail)
+                self.assertTrue(fail["needs_attribution"])
 
-        # >= +32 KiB WITH ci:size-growth label on PR: warning only
-        labeled = judge_budget(
-            target="aarch64-linux",
-            head_bytes=base + 64 * KIB,
-            base_bytes=base,
-            ceiling_bytes=ceiling,
-            event="pull_request",
-            growth_label=True,
-        )
-        self.assertEqual([], labeled["failures"])
-        self.assertEqual(1, len(labeled["warnings"]))
-        self.assertIn(GROWTH_LABEL, labeled["warnings"][0])
-        self.assertTrue(labeled["needs_attribution"])
+        # The old growth_label bypass argument is gone
+        with self.assertRaises(TypeError):
+            judge_budget(  # type: ignore[call-arg]
+                target="aarch64-linux",
+                head_bytes=base + 64 * KIB,
+                base_bytes=base,
+                head_sections={".text": base + 64 * KIB},
+                base_sections={".text": base},
+                ceiling_bytes=ceiling,
+                event="pull_request",
+                growth_label=True,
+            )
 
-        # >= +32 KiB on push to main: warning only
-        pushed = judge_budget(
-            target="aarch64-linux",
-            head_bytes=base + 64 * KIB,
-            base_bytes=base,
-            ceiling_bytes=ceiling,
-            event="push",
-            growth_label=False,
-        )
-        self.assertEqual([], pushed["failures"])
-        self.assertEqual(1, len(pushed["warnings"]))
+        # >= +32 KiB on push, schedule, and workflow_dispatch: warning only
+        for event in ("push", "schedule", "workflow_dispatch"):
+            with self.subTest(event=event):
+                non_pr = judge_budget(
+                    target="aarch64-linux",
+                    head_bytes=base + 64 * KIB,
+                    base_bytes=base,
+                    head_sections={".text": base + 64 * KIB},
+                    base_sections={".text": base},
+                    ceiling_bytes=ceiling,
+                    event=event,
+                )
+                self.assertEqual([], non_pr["failures"])
+                self.assertEqual(1, len(non_pr["warnings"]))
+                self.assertIn(f"warn-only on {event}", non_pr["warnings"][0])
 
     def test_ceiling_breach_and_near_ceiling_warning(self) -> None:
         # At today's main (~256 KiB below the checked-in ceilings), a PR adding
@@ -977,9 +1000,10 @@ class BinarySizeBudgetTests(unittest.TestCase):
                 target=target,
                 head_bytes=main_bytes + 4 * KIB,
                 base_bytes=main_bytes,
+                head_sections={".text": main_bytes + 4 * KIB},
+                base_sections={".text": main_bytes},
                 ceiling_bytes=ceilings[target],
                 event="pull_request",
-                growth_label=False,
             )
             self.assertEqual([], small_pr["failures"], target)
             self.assertEqual([], small_pr["warnings"], target)
@@ -991,9 +1015,10 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=ceiling - 64 * KIB,
             base_bytes=ceiling - 68 * KIB,
+            head_sections={".text": ceiling - 64 * KIB},
+            base_sections={".text": ceiling - 68 * KIB},
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
         )
         self.assertEqual([], at_margin["failures"])
         self.assertEqual([], at_margin["warnings"])
@@ -1006,9 +1031,10 @@ class BinarySizeBudgetTests(unittest.TestCase):
                 target="aarch64-linux",
                 head_bytes=ceiling - 64 * KIB + 1,
                 base_bytes=base_b,
+                head_sections={".text": ceiling - 64 * KIB + 1},
+                base_sections={".text": base_b},
                 ceiling_bytes=ceiling,
                 event=event,
-                growth_label=False,
             )
             self.assertEqual([], near["failures"], event)
             self.assertEqual(1, len(near["warnings"]), event)
@@ -1016,17 +1042,18 @@ class BinarySizeBudgetTests(unittest.TestCase):
             self.assertIn("MiB", near["warnings"][0])
             self.assertFalse(near["needs_attribution"])
 
-        # Over ceiling: fails on PR even with ci:size-growth label, and fails on push
-        for event, label in (("pull_request", True), ("push", False)):
+        # Over ceiling: fails on pull_request, merge_group, and push
+        for event in ("pull_request", "merge_group", "push"):
             over = judge_budget(
                 target="aarch64-linux",
                 head_bytes=ceiling + 1,
                 base_bytes=ceiling,
+                head_sections={".text": ceiling + 1},
+                base_sections={".text": ceiling},
                 ceiling_bytes=ceiling,
                 event=event,
-                growth_label=label,
             )
-            self.assertEqual(1, len(over["failures"]), (event, label))
+            self.assertEqual(1, len(over["failures"]), event)
             self.assertIn("ceiling", over["failures"][0])
             self.assertTrue(over["needs_attribution"])
 
@@ -1038,9 +1065,10 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=base,
             base_bytes=base,
+            head_sections={".text": base},
+            base_sections={".text": base},
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
             changed_files=(("M", CEILINGS_FILE),),
         )
         self.assertEqual([], alone["failures"])
@@ -1050,9 +1078,10 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=base,
             base_bytes=base,
+            head_sections={".text": base},
+            base_sections={".text": base},
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
             changed_files=(("A", CEILINGS_FILE), ("M", "scripts/binary_size.py")),
         )
         self.assertEqual([], added["failures"])
@@ -1062,13 +1091,28 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=base,
             base_bytes=base,
+            head_sections={".text": base},
+            base_sections={".text": base},
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
             changed_files=(("M", CEILINGS_FILE), ("M", "src/main.zig")),
         )
         self.assertEqual(1, len(mixed["failures"]))
         self.assertIn("pull request of its own", mixed["failures"][0])
+
+        # Stacked merge_group commits may combine a standalone ceiling PR with
+        # other PRs, so the standalone-ceiling check stays scoped to pull_request.
+        queued_mixed = judge_budget(
+            target="aarch64-linux",
+            head_bytes=base,
+            base_bytes=base,
+            head_sections={".text": base},
+            base_sections={".text": base},
+            ceiling_bytes=ceiling,
+            event="merge_group",
+            changed_files=(("M", CEILINGS_FILE), ("M", "src/main.zig")),
+        )
+        self.assertEqual([], queued_mixed["failures"])
 
         # Rename / delete parsed from git diff --name-status also caught
         parsed = parse_changed_files("R100\tscripts/binary-size-ceilings.json\tother.json\nM\tsrc/main.zig\n")
@@ -1076,9 +1120,10 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=base,
             base_bytes=base,
+            head_sections={".text": base},
+            base_sections={".text": base},
             ceiling_bytes=ceiling,
             event="pull_request",
-            growth_label=False,
             changed_files=parsed,
         )
         self.assertEqual(1, len(renamed["failures"]))
@@ -1112,15 +1157,42 @@ class BinarySizeBudgetTests(unittest.TestCase):
                 "--output-markdown", str(root / "report.md"),
                 "--github-output", str(root / "out.txt"),
             ]
-            warn_only = subprocess.run(common, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+            default_enforced = subprocess.run(common, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(1, default_enforced.returncode, default_enforced.stdout + default_enforced.stderr)
+            self.assertIn("::error title=Binary size budget::", default_enforced.stdout)
+            out_text = (root / "out.txt").read_text(encoding="utf-8")
+            self.assertIn("would_fail=true\n", out_text)
+            self.assertIn("needs_attribution=true\n", out_text)
+            self.assertIn("status=fail\n", out_text)
+            self.assertTrue(json.loads((root / "report.json").read_text(encoding="utf-8"))["budget"]["enforced"])
+
+            warn_only = subprocess.run([*common, "--no-enforce"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
             self.assertEqual(0, warn_only.returncode, warn_only.stdout + warn_only.stderr)
             self.assertIn("::warning title=Binary size budget (warn-only)::", warn_only.stdout)
-            self.assertIn("would_fail=true\n", (root / "out.txt").read_text(encoding="utf-8"))
-            self.assertIn("needs_attribution=true\n", (root / "out.txt").read_text(encoding="utf-8"))
+            warn_out = (root / "out.txt").read_text(encoding="utf-8")
+            self.assertIn("would_fail=true\n", warn_out)
+            self.assertIn("needs_attribution=true\n", warn_out)
+            self.assertIn("status=warning\n", warn_out)
+            self.assertFalse(json.loads((root / "report.json").read_text(encoding="utf-8"))["budget"]["enforced"])
 
             enforced = subprocess.run([*common, "--enforce"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
             self.assertEqual(1, enforced.returncode, enforced.stdout + enforced.stderr)
             self.assertIn("::error title=Binary size budget::", enforced.stdout)
+
+            merge_group_cmd = [arg if arg != "pull_request" else "merge_group" for arg in common]
+            queued = subprocess.run(merge_group_cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(1, queued.returncode, queued.stdout + queued.stderr)
+            self.assertIn("::error title=Binary size budget::", queued.stdout)
+            self.assertIn("status=fail\n", (root / "out.txt").read_text(encoding="utf-8"))
+
+            push_cmd = [arg if arg != "pull_request" else "push" for arg in common]
+            pushed = subprocess.run(push_cmd, cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(0, pushed.returncode, pushed.stdout + pushed.stderr)
+            self.assertIn("would_fail=false\n", (root / "out.txt").read_text(encoding="utf-8"))
+            self.assertIn("status=warning\n", (root / "out.txt").read_text(encoding="utf-8"))
+
+            removed_flag = subprocess.run([*common, "--growth-label"], cwd=REPO_ROOT, capture_output=True, text=True, check=False)
+            self.assertEqual(2, removed_flag.returncode, removed_flag.stdout + removed_flag.stderr)
 
     def test_elf64_and_nm_attribution_parsers_and_markdown(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-binary-size-elf-") as tmp:
@@ -1219,6 +1291,8 @@ class BinarySizeBudgetTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=16 * MIB,
             base_bytes=16 * MIB,
+            head_sections={".text": 16 * MIB},
+            base_sections={".text": 16 * MIB},
             ceiling_bytes=20 * MIB,
             event="pull_request",
             changed_files=spaced,
@@ -1366,7 +1440,7 @@ class CompareInputTests(unittest.TestCase):
                 compare_command(root, "--changed-files", str(changed)),
                 cwd=REPO_ROOT, capture_output=True, text=True, check=False,
             )
-            self.assertEqual(0, result.returncode, result.stdout + result.stderr)
+            self.assertEqual(1, result.returncode, result.stdout + result.stderr)
             self.assertNotIn("Traceback", result.stderr)
             self.assertIn("caf\\xe9.txt", result.stdout)
             self.assertIn("caf\\xe9.txt", (root / "report.md").read_text(encoding="utf-8"))
@@ -1400,6 +1474,8 @@ class CompareInputTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=16 * MIB + 60_000,
             base_bytes=16 * MIB,
+            head_sections={".text": 16 * MIB + 60_000},
+            base_sections={".text": 16 * MIB},
             ceiling_bytes=20 * MIB,
             warn_growth_bytes=1_000,
             fail_growth_bytes=52_429,
@@ -1409,6 +1485,8 @@ class CompareInputTests(unittest.TestCase):
             target="aarch64-linux",
             head_bytes=16 * MIB + 2_000,
             base_bytes=16 * MIB,
+            head_sections={".text": 16 * MIB + 2_000},
+            base_sections={".text": 16 * MIB},
             ceiling_bytes=20 * MIB,
             warn_growth_bytes=1_000,
             fail_growth_bytes=52_429,
@@ -1638,40 +1716,16 @@ class WorkflowFollowUpTests(unittest.TestCase):
         self.action = REPORT_ACTION_PATH.read_text(encoding="utf-8")
         self.compare = workflow_job(self.workflow, "binary-size")
 
-    def label_present(self, labels: str) -> str:
-        step = workflow_step(self.compare, "      - name: Read the size growth label\n")
-        with tempfile.TemporaryDirectory(prefix="fx-binary-size-label-") as tmp:
-            root = pathlib.Path(tmp)
-            (root / "gh").write_text(
-                "#!/bin/sh\n"
-                f"[ \"$*\" = \"api repos/vercel-labs/fx/issues/7/labels --jq .[].name\" ] || exit 9\n"
-                f"printf '%s' '{labels}'\n",
-                encoding="utf-8",
-            )
-            (root / "gh").chmod(0o755)
-            output = root / "output"
-            result = run_bash(
-                run_script(step, "        "),
-                {"PATH": f"{root}{os.pathsep}{os.environ['PATH']}", "GITHUB_OUTPUT": str(output),
-                 "GITHUB_REPOSITORY": "vercel-labs/fx", "PR_NUMBER": "7"},
-            )
-            self.assertEqual(0, result.returncode, result.stderr)
-            return output.read_text(encoding="utf-8")
+    def test_report_action_has_no_growth_label_bypass(self) -> None:
+        self.assertNotIn("ci:size-growth", self.action)
+        self.assertNotIn("growth-label", self.action)
+        self.assertNotIn("GROWTH_LABEL", self.action)
 
-    def test_the_growth_label_is_read_live_so_a_rerun_sees_it(self) -> None:
-        self.assertEqual("present=true\n", self.label_present("bug\nci:size-growth\n"))
-        self.assertEqual("present=false\n", self.label_present("bug\nci:size-growth-old\n"))
-        self.assertEqual("present=false\n", self.label_present(""))
-        step = workflow_step(self.compare, "      - name: Read the size growth label\n")
-        self.assertTrue(has_line(step, "GH_TOKEN: ${{ github.token }}"))
-        self.assertTrue(has_line(step, "PR_NUMBER: ${{ github.event.pull_request.number }}"))
-        self.assertTrue(has_line(step, "if: github.event_name == 'pull_request'"))
+    def test_binary_size_job_has_no_growth_label_bypass(self) -> None:
+        self.assertNotIn("Read the size growth label", self.compare)
+        self.assertNotIn("ci:size-growth", self.compare)
+        self.assertNotIn("growth-label", self.compare)
         self.assertNotIn("github.event.pull_request.labels", self.compare)
-        self.assertIn(
-            "growth-label: ${{ steps.growth-label.outputs.present == 'true' }}",
-            workflow_step(self.compare, "      - name: Report Linux binary size\n"),
-        )
-        self.assertEqual("read", permissions_entries(self.compare, "    ")["pull-requests"])
 
     def test_attribution_builds_each_commit_with_its_own_zig(self) -> None:
         self.assertLess(
@@ -1738,6 +1792,195 @@ class WorkflowFollowUpTests(unittest.TestCase):
         shrunk = self.annotation("-100", "elf")
         self.assertTrue(shrunk.startswith("::warning title=Binary size budget::"), shrunk)
         self.assertNotIn("increase", shrunk)
+
+
+class SectionSumBudgetTests(unittest.TestCase):
+    """Growth budget gates real file-backed loaded section sizes, not page-padded file size."""
+
+    def test_page_padding_file_growth_with_small_real_section_delta_passes(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="fx-binary-size-section-pass-") as tmp:
+            root = pathlib.Path(tmp)
+            # Case 1: +65,544 file delta with +0 real section sum (and large NOBITS/padding/.comment changes).
+            base_bin = root / "base-zero"
+            head_bin = root / "head-zero"
+            base_bin.write_bytes(b"b" * 100_000)
+            head_bin.write_bytes(b"h" * (100_000 + 65_544))
+            base_sec = root / "base-zero-sections.txt"
+            head_sec = root / "head-zero-sections.txt"
+            base_sec.write_text(
+                "section size addr\n"
+                ".rodata 20000 16777728\n"
+                ".text 70000 18205056\n"
+                ".tbss 65956 32198112\n"
+                ".got 64 32263648\n"
+                ".relro_padding 480 32263712\n"
+                ".data 3784 32329248\n"
+                ".bss 2251407 32333056\n"
+                ".comment 40 0\n"
+                "Total 2411731\n",
+                encoding="utf-8",
+            )
+            head_sec.write_text(
+                "section size addr\n"
+                ".rodata 20000 16777728\n"
+                ".text 70000 18205056\n"
+                ".tbss 131492 32198128\n"
+                ".got 64 32263656\n"
+                ".relro_padding 472 32263720\n"
+                ".data 3784 32329256\n"
+                ".bss 2351407 32333056\n"
+                ".comment 1064 0\n"
+                "Total 2578283\n",
+                encoding="utf-8",
+            )
+            report = build_report(
+                base_binary=base_bin,
+                head_binary=head_bin,
+                base_sections=base_sec,
+                head_sections=head_sec,
+                base_sha="a" * 40,
+                head_sha="b" * 40,
+                target="aarch64-linux",
+                ceiling_bytes=500_000,
+                event="pull_request",
+            )
+            self.assertEqual("ok", report["status"])
+            self.assertEqual([], report["budget"]["failures"])
+            self.assertEqual([], report["budget"]["warnings"])
+            self.assertFalse(report["budget"]["needs_attribution"])
+            self.assertEqual(65_544, report["delta"]["size_bytes"])
+            self.assertEqual(0, report["delta"]["section_bytes"])
+            md = markdown_report(report)
+            self.assertIn("+65,544 bytes", md)
+            self.assertIn("+0 bytes", md)
+
+            # Case 2: aarch64 64 KiB page-step growth (+65,544 file, +8 .rodata, -8 .relro_padding).
+            v7850 = judge_budget(
+                target="aarch64-linux",
+                head_bytes=15_425_504,
+                base_bytes=15_359_960,
+                head_sections={
+                    ".rodata": 1_361_800,
+                    ".text": 13_993_056,
+                    ".tbss": 65_956,
+                    ".got": 64,
+                    ".relro_padding": 472,
+                    ".data": 3_784,
+                    ".bss": 2_251_407,
+                    ".comment": 40,
+                },
+                base_sections={
+                    ".rodata": 1_361_792,
+                    ".text": 13_993_056,
+                    ".tbss": 65_956,
+                    ".got": 64,
+                    ".relro_padding": 480,
+                    ".data": 3_784,
+                    ".bss": 2_251_407,
+                    ".comment": 40,
+                },
+                ceiling_bytes=16_279_552,
+                event="pull_request",
+            )
+            self.assertEqual([], v7850["failures"])
+            self.assertEqual([], v7850["warnings"])
+            self.assertFalse(v7850["needs_attribution"])
+            self.assertEqual(8, v7850["section_delta_bytes"])
+            self.assertEqual(65_544, v7850["file_delta_bytes"])
+
+            # Case 3: small real .text growth crossing a 64 KiB page boundary (+70,392 file, +4,720 .text).
+            v7809 = judge_budget(
+                target="aarch64-linux",
+                head_bytes=15_430_352,
+                base_bytes=15_359_960,
+                head_sections={".rodata": 1_361_792, ".text": 13_997_776, ".got": 64, ".data": 3_784},
+                base_sections={".rodata": 1_361_792, ".text": 13_993_056, ".got": 64, ".data": 3_784},
+                ceiling_bytes=16_279_552,
+                event="pull_request",
+            )
+            self.assertEqual([], v7809["failures"])
+            self.assertEqual([], v7809["warnings"])
+            self.assertFalse(v7809["needs_attribution"])
+            self.assertEqual(4_720, v7809["section_delta_bytes"])
+            self.assertEqual(70_392, v7809["file_delta_bytes"])
+
+    def test_real_section_growth_over_32_kib_fails_even_when_file_size_is_unchanged(self) -> None:
+        for grown_section in (".text", ".rodata"):
+            with self.subTest(section=grown_section), tempfile.TemporaryDirectory(prefix="fx-binary-size-hidden-") as tmp:
+                root = pathlib.Path(tmp)
+                base_bin = root / "base-fx"
+                head_bin = root / "head-fx"
+                # Identical file size (padding hides the real +33 KiB section growth).
+                base_bin.write_bytes(b"b" * 200_000)
+                head_bin.write_bytes(b"h" * 200_000)
+                base_sec = root / "base-sections.txt"
+                head_sec = root / "head-sections.txt"
+                base_text, base_rodata = 70_000, 20_000
+                head_text = base_text + (33 * KIB if grown_section == ".text" else 0)
+                head_rodata = base_rodata + (33 * KIB if grown_section == ".rodata" else 0)
+                base_sec.write_text(
+                    f".text {base_text} 16384\n.rodata {base_rodata} 86016\n.data 1000 106496\n",
+                    encoding="utf-8",
+                )
+                head_sec.write_text(
+                    f".text {head_text} 16384\n.rodata {head_rodata} 86016\n.data 1000 106496\n",
+                    encoding="utf-8",
+                )
+                report = build_report(
+                    base_binary=base_bin,
+                    head_binary=head_bin,
+                    base_sections=base_sec,
+                    head_sections=head_sec,
+                    base_sha="a" * 40,
+                    head_sha="b" * 40,
+                    target="aarch64-linux",
+                    ceiling_bytes=500_000,
+                    event="pull_request",
+                )
+                self.assertEqual("fail", report["status"])
+                self.assertEqual(1, len(report["budget"]["failures"]))
+                failure = report["budget"]["failures"][0]
+                self.assertIn("+33,792 bytes", failure)
+                self.assertIn("+33.00 KiB", failure)
+                self.assertIn("+0 bytes", failure)
+                self.assertIn("+32.00 KiB limit", failure)
+                self.assertTrue(report["budget"]["needs_attribution"])
+
+    def test_missing_or_malformed_section_list_fails_closed(self) -> None:
+        # Missing section dicts in judge_budget fail closed when base_bytes is given.
+        for kwargs in (
+            {"base_sections": None, "head_sections": {".text": 1000}},
+            {"base_sections": {".text": 1000}, "head_sections": None},
+            {"base_sections": {}, "head_sections": {".text": 1000}},
+            {"base_sections": {".bss": 1000}, "head_sections": {".text": 1000}},
+            {"base_sections": {".text": -1}, "head_sections": {".text": 1000}},
+        ):
+            with self.subTest(kwargs=kwargs), self.assertRaises(BinarySizeError):
+                judge_budget(
+                    target="aarch64-linux",
+                    head_bytes=200_000,
+                    base_bytes=200_000,
+                    ceiling_bytes=500_000,
+                    **kwargs,
+                )
+
+        # Malformed ELF section line and sectionless Mach-O report fail closed.
+        with tempfile.TemporaryDirectory(prefix="fx-binary-size-bad-sec-") as tmp:
+            root = pathlib.Path(tmp)
+            bad_elf = root / "bad-elf.txt"
+            bad_elf.write_text(".text 70000 16384\n.rodata not-a-size 86016\n", encoding="utf-8")
+            with self.assertRaises(BinarySizeError):
+                binary_size.parse_elf_sections(bad_elf)
+
+            empty_elf = root / "empty-elf.txt"
+            empty_elf.write_text("section size addr\nTotal 0\n", encoding="utf-8")
+            with self.assertRaises(BinarySizeError):
+                binary_size.parse_elf_sections(empty_elf)
+
+            sectionless_macho = root / "bad-macho.txt"
+            sectionless_macho.write_text("Segment __TEXT: 65536\n", encoding="utf-8")
+            with self.assertRaises(BinarySizeError):
+                parse_macho_sections(sectionless_macho)
 
 
 if __name__ == "__main__":

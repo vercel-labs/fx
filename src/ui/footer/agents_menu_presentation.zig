@@ -36,7 +36,7 @@ pub const max_inline_rows: u16 = heading_rows + max_agent_rows;
 /// for all of them.
 const agents_beside_heading: usize = 3;
 
-const untitled = "new session";
+const untitled = "New session";
 
 /// The columns a subagent's row gives its branch.
 fn branchWidth(row: AgentsMenuRow) usize {
@@ -108,7 +108,7 @@ pub fn windowStartForCount(current_start: usize, row_count: usize, selected: usi
 
 /// The first agent shown: `projection.window_start`, moved only as far as it
 /// takes to show the selected one, so the list scrolls at its edges.
-pub fn windowStart(projection: AgentsMenuProjection, row_budget: u16) usize {
+fn windowStart(projection: AgentsMenuProjection, row_budget: u16) usize {
     return windowStartForCount(projection.window_start, projection.rows.len, projection.selected, row_budget);
 }
 
@@ -446,7 +446,7 @@ test "the agent list counts the agents, then shows each one's name, title, state
         "",
         "  main      Fix the login bug   working         opus 4-7 high",
         "  ├ tester  Run the auth tests  needs approval  gpt-5.4-mini   tester",
-        "  └ docs    new session         idle",
+        "  └ docs    New session         idle",
     });
     for ([_]u16{ 2, 3, 4 }) |row_index| {
         const row = try testRow(projection, row_index, 80, max_inline_rows);
@@ -508,7 +508,7 @@ test "the agent list draws an unselected row dim, with its name plain and a stat
     var last = try composeAgentsMenuRow(alloc, chosen, 4, 80, max_inline_rows);
     defer last.deinit(alloc);
     const expected_last = try alloc.print(
-        "  {[dim]s}└ {[reset]s}{[bold]s}docs{[reset]s}    {[bold]s}new session{[reset]s}" ++
+        "  {[dim]s}└ {[reset]s}{[bold]s}docs{[reset]s}    {[bold]s}New session{[reset]s}" ++
             "         {[bold]s}idle{[reset]s}",
         .{ .dim = dim, .reset = reset, .bold = ui_render.selected_completion_style },
     );
@@ -571,7 +571,7 @@ test "the agent list puts each fx's subagents under it on a branch that ends at 
         "  └ tester    Run the auth tests      idle            tester",
         "  fx 2        Trace the resize flake  has a question",
         "  └ scout     Map the session store   working",
-        "  fx 3        new session             idle",
+        "  fx 3        New session             idle",
     });
 }
 
@@ -624,7 +624,7 @@ test "a failed or stopped subagent's state fits the state column, wide and narro
         "  main       Fix the login bug   working",
         "  ├ builder  Build the parser    failed   opus 4-7",
         "  ├ tester   Run the auth tests  stopped  gpt-5.4-mini",
-        "  └ docs     new session         idle",
+        "  └ docs     New session         idle",
     });
     // Narrower, the model goes first, and the state always fits.
     try expectRows(projection, 48, max_inline_rows, &.{
@@ -633,7 +633,7 @@ test "a failed or stopped subagent's state fits the state column, wide and narro
         "  main       Fix the login bug   working",
         "  ├ builder  Build the parser    failed",
         "  ├ tester   Run the auth tests  stopped",
-        "  └ docs     new session         idle",
+        "  └ docs     New session         idle",
     });
     try expectRows(projection, 40, max_inline_rows, &.{
         "  Agents 4",
@@ -641,7 +641,7 @@ test "a failed or stopped subagent's state fits the state column, wide and narro
         "  main       Fix the login bug  working",
         "  ├ builder  Build the parser   failed",
         "  ├ tester   Run the auth tes…  stopped",
-        "  └ docs     new session        idle",
+        "  └ docs     New session        idle",
     });
 }
 
@@ -688,21 +688,21 @@ test "a narrow agent list leaves out the profile, then the model, and cuts a lon
         "",
         "  main      Fix the login bug   working         opus 4-7 high",
         "  ├ tester  Run the auth tests  needs approval  gpt-5.4-mini",
-        "  └ docs    new session         idle",
+        "  └ docs    New session         idle",
     });
     try expectRows(projection, 48, max_inline_rows, &.{
         "  Agents 3",
         "",
         "  main      Fix the login bug   working",
         "  ├ tester  Run the auth tests  needs approval",
-        "  └ docs    new session         idle",
+        "  └ docs    New session         idle",
     });
     try expectRows(projection, 40, max_inline_rows, &.{
         "  Agents 3",
         "",
         "  main      Fix the lo…  working",
         "  ├ tester  Run the au…  needs approval",
-        "  └ docs    new session  idle",
+        "  └ docs    New session  idle",
     });
 }
 
@@ -724,10 +724,10 @@ test "a subagent with no title shows what it is for in the title's place, and a 
     try expectRows(.{ .rows = &rows }, 80, max_inline_rows, &.{
         "  Agents 4",
         "",
-        "  main       new session            idle",
+        "  main       New session            idle",
         "  ├ auditor  You audit the parser.  working",
         "  ├ writer   Write the docs         idle",
-        "  └ scout    new session            idle",
+        "  └ scout    New session            idle",
     });
 }
 
@@ -890,14 +890,14 @@ test "agent colors keep the agent list's columns at every width" {
         "",
         "  main      Fix the login bug   working         opus 4-7 high",
         "  ├ tester  Run the auth tests  needs approval  gpt-5.4-mini   tester",
-        "  └ docs    new session         idle",
+        "  └ docs    New session         idle",
     });
     try expectRows(projection, 40, max_inline_rows, &.{
         "  Agents 3",
         "",
         "  main      Fix the lo…  working",
         "  ├ tester  Run the au…  needs approval",
-        "  └ docs    new session  idle",
+        "  └ docs    New session  idle",
     });
     // A row too narrow even for its name and state is cut at the edge, and
     // its color ends there.

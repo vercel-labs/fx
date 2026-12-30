@@ -170,7 +170,7 @@ pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
 
         /// `sync_session_log`: what the turn wrote, its prompt first, is on
         /// disk before its request leaves fx, so a hard stop after the model
-        /// has the prompt loses nothing (`RULES.md` R3.4). Held under the
+        /// has the prompt loses nothing (`RULES.md` H1). Held under the
         /// write lock, as a commit's sync is.
         pub fn syncWritten(raw: *anyopaque) !void {
             const host = hostOf(raw);
@@ -212,7 +212,7 @@ pub fn SessionCallbacks(comptime Host: type, comptime Access: type) type {
             const sink = Access.sink(host);
             const stored_id = sink.id() orelse return;
             sink.promptImages(alloc, images) catch |err| {
-                debug_trace.logf("session", "event=sessions_v2_prompt_images_inline session={s} err={s}", .{ stored_id, @errorName(err) });
+                debug_trace.logf("session", "event=sessions_v2_prompt_images_inline session={s} err={t}", .{ stored_id, err });
             };
         }
     };

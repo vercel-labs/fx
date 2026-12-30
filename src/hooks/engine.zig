@@ -26,7 +26,7 @@ pub const Engine = struct {
 
     /// Whether any builtin or any of `hooks` would run for this event, so a caller can skip
     /// building event data when nothing listens.
-    pub fn wants(self: *const Engine, hooks: []const *const config.Hook, name: event.EventName, match_value: ?[]const u8) bool {
+    fn wants(self: *const Engine, hooks: []const *const config.Hook, name: event.EventName, match_value: ?[]const u8) bool {
         for (self.builtins) |builtin| {
             if (builtin.events.contains(name)) return true;
         }
@@ -75,13 +75,10 @@ pub const Engine = struct {
 
         for (self.builtins) |builtin| {
             if (!builtin.events.contains(ev.name)) continue;
-            const started = self.host.now_ms(self.host.ctx);
             const given = builtin.run(builtin.ctx, &ev);
-            const finished = self.host.now_ms(self.host.ctx);
             try results.append(arena, .{
                 .hook_id = builtin.name,
                 .result = .{ .answer = given },
-                .duration_ms = finished -| started,
             });
         }
 
@@ -187,7 +184,6 @@ pub const Engine = struct {
                 .hook_id = hook.id,
                 .on_failure = hook.on_failure,
                 .result = result,
-                .duration_ms = elapsed,
             });
 
             self.host.trace(self.host.ctx, switch (result) {

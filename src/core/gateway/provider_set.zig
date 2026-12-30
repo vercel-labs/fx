@@ -12,11 +12,6 @@ const http_pool = @import("../shared/http_pool.zig");
 const Allocator = std.mem.Allocator;
 
 pub const Bundle = struct {
-    pub const AuthStrategy = enum {
-        vercel,
-        chatgpt,
-        grok,
-    };
     pub const Capabilities = struct {
         gateway_prompt_caching: bool = false,
         fx_search: bool = false,
@@ -35,7 +30,6 @@ pub const Bundle = struct {
 
     capabilities: Capabilities = .{},
     presentation: ?*const provider_catalog.Entry = null,
-    auth_strategy: ?AuthStrategy = null,
     /// Fixed low-cost model used for session title generation side calls.
     /// Null disables generated titles for the provider.
     title_model: ?[]const u8 = null,
@@ -92,7 +86,7 @@ pub const Set = struct {
     /// a process-long pair of keep-alive pools (`foreground` for agent streams,
     /// `side_call` for titles and safety reviews). Leaves any existing non-null
     /// reviewer context untouched so test fixtures keep their own context
-    /// without `core/` importing `builtins/` (RULES.md R1.1). `pools` must
+    /// without `core/` importing `builtins/` (RULES.md A3). `pools` must
     /// outlive every request made with this set.
     pub fn useGatewayHttpPools(self: *Set, pools: *http_pool.PoolPair) void {
         if (self.gateway.agent_stream) |*stream| stream.context = pools;
@@ -157,7 +151,6 @@ test "provider set selects each provider's complete route" {
     const gateway = Bundle{
         .capabilities = .{ .fx_search = true, .vision_fallback = true },
         .presentation = provider_catalog.find(.gateway),
-        .auth_strategy = .vercel,
         .agent_stream = stream_provider.Provider{
             .context = &gateway_tag,
             .stream_fn = stream_provider.unavailable_provider.stream_fn,
@@ -200,7 +193,6 @@ test "provider set selects each provider's complete route" {
     try std.testing.expect(providers.select(.gateway).capabilities.fx_search);
     try std.testing.expect(providers.select(.gateway).capabilities.vision_fallback);
     try std.testing.expectEqualStrings("vercel", providers.select(.gateway).presentation.?.slug);
-    try std.testing.expectEqual(Bundle.AuthStrategy.vercel, providers.select(.gateway).auth_strategy.?);
     try std.testing.expect(!providers.select(.codex).capabilities.fx_search);
     try std.testing.expect(providers.select(.gateway).cli_model_catalog.?.context.? == @as(*anyopaque, @ptrCast(&gateway_tag)));
     try std.testing.expect(providers.select(.codex).model_catalog.?.context.? == @as(*anyopaque, @ptrCast(&codex_tag)));

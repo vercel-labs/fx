@@ -53,7 +53,7 @@ pub const Outcome = enum {
     ended,
 
     /// The outcome's name in the trace.
-    pub fn modelName(outcome: Outcome) []const u8 {
+    fn modelName(outcome: Outcome) []const u8 {
         return switch (outcome) {
             .peer_error => "error",
             else => @tagName(outcome),
@@ -65,7 +65,7 @@ const PeerResponse = enum {
     result,
     peer_error,
 
-    pub fn modelName(response: PeerResponse) []const u8 {
+    fn modelName(response: PeerResponse) []const u8 {
         return switch (response) {
             .result => "result",
             .peer_error => "error",
@@ -217,7 +217,7 @@ pub const Table = struct {
         return .{ .slots = slots, .timeouts = timeouts };
     }
 
-    pub fn status(table: *const Table, id: Id) Status {
+    fn status(table: *const Table, id: Id) Status {
         if (id == 0 or id >= table.next_id) return .unused;
         return if (table.indexOf(id) != null) .inflight else .done;
     }

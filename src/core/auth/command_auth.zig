@@ -119,13 +119,6 @@ const Entry = struct {
         if (self.failure_message) |old| alloc.free(old);
         self.failure_message = message;
     }
-
-    fn clear(self: *Entry) void {
-        self.clearHeld();
-        self.freeTaskInputs();
-        self.setFailureMessage(null);
-        self.* = .{};
-    }
 };
 
 var mutex: std.Io.Mutex = .init;
@@ -193,7 +186,7 @@ pub fn lastFailure(alloc: std.mem.Allocator, identity: [32]u8) std.mem.Allocator
 }
 
 /// Signals every running helper to stop and awaits every stored task so no
-/// helper process outlives fx (`RULES.md` R3.9). It returns only after every
+/// helper process outlives fx (`RULES.md` D7). It returns only after every
 /// start that was awaiting an earlier task has left that await, and no start
 /// after this one spawns a helper.
 pub fn shutdown() void {
@@ -547,7 +540,12 @@ pub fn resetForTest() void {
     const io = io_mod.getIo();
     mutex.lockUncancelable(io);
     defer mutex.unlock(io);
-    for (&entries) |*entry| entry.clear();
+    for (&entries) |*entry| {
+        entry.clearHeld();
+        entry.freeTaskInputs();
+        entry.setFailureMessage(null);
+        entry.* = .{};
+    }
     closing = false;
 }
 

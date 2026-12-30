@@ -2682,12 +2682,16 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Ask a subagent to look at the images.");
     const card = await session.waitForPane(
-      (pane) => childCalls.length === 3 && pane.includes("sizer: The provider rejected this request") && pane.includes("Change model"),
+      (pane) =>
+        childCalls.length === 3 &&
+        pane.includes("The provider rejected this request. What should fx do?") &&
+        pane.includes("Stop sizer") &&
+        pane.includes("Change model"),
       TIMEOUT,
     );
     // Each size refusal left out one more image, down to none.
     expect(childCalls).toEqual([{ model: MODEL, pngs: 2 }, { model: MODEL, pngs: 1 }, { model: MODEL, pngs: 0 }]);
-    const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+    const option = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
       .find((match) => match?.[2].includes("Change model"));
     if (!option) throw new Error(`no Change model option in:\n${card}`);
     await session.sendKeys(option[1]);
@@ -2696,7 +2700,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.sendKeys("Enter");
     // The child either answers on the picked model, or waits on the card again.
     await session.waitForPane(
-      (pane) => childCalls.length >= 5 || (childCalls.length === 4 && pane.includes("sizer: The provider rejected this request")),
+      (pane) =>
+        childCalls.length >= 5 ||
+        (childCalls.length === 4 &&
+          pane.includes("The provider rejected this request. What should fx do?") &&
+          pane.includes("Stop sizer")),
       TIMEOUT,
     );
     // The picked model starts with both images, and its own size refusal
@@ -2779,11 +2787,14 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Ask a subagent to look at the image.");
     const card = await session.waitForPane(
-      (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+      (pane) =>
+        pane.includes("The provider rejected this request. What should fx do?") &&
+        pane.includes("Stop refuser") &&
+        pane.includes("Change model"),
       TIMEOUT,
     );
     expect(childCalls).toEqual([{ model: MODEL, pngs: 1 }, { model: MODEL, pngs: 0 }]);
-    const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+    const option = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
       .find((match) => match?.[2].includes("Change model"));
     if (!option) throw new Error(`no Change model option in:\n${card}`);
     await session.sendKeys(option[1]);
@@ -2792,7 +2803,11 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.sendKeys("Enter");
     // The child either answers on the picked model, or waits on the card again.
     await session.waitForPane(
-      (pane) => childCalls.length >= 4 || (childCalls.length === 3 && pane.includes("refuser: The provider rejected this request")),
+      (pane) =>
+        childCalls.length >= 4 ||
+        (childCalls.length === 3 &&
+          pane.includes("The provider rejected this request. What should fx do?") &&
+          pane.includes("Stop refuser")),
       TIMEOUT,
     );
     // The picked model refused the image too, and got its own resend without it.
@@ -2945,12 +2960,15 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Ask a subagent to say hello.");
     const card = await session.waitForPane(
-      (pane) => childModels.length === 4 && pane.includes("filtered: Blocked by the content filter") && pane.includes("Open filtered's screen"),
+      (pane) =>
+        childModels.length === 4 &&
+        pane.includes("Blocked by the content filter. What should fx do?") &&
+        pane.includes("Open filtered's screen"),
       TIMEOUT,
     );
     // The card offers no model change for a block, so the person opens the
     // subagent's screen and types the model there.
-    const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+    const option = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
       .find((match) => match?.[2].includes("Open filtered's screen"));
     if (!option) throw new Error(`no Open screen option in:\n${card}`);
     await session.sendKeys(option[1]);
@@ -3036,9 +3054,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Ask a subagent to look at the image.");
     const onCard = (calls: number) => (pane: string) =>
-      childCalls.length === calls && pane.includes("refuser: The provider rejected this request") && pane.includes("Change model");
+      childCalls.length === calls &&
+      pane.includes("The provider rejected this request. What should fx do?") &&
+      pane.includes("Stop refuser") &&
+      pane.includes("Change model");
     const pick = async (card: string, model: string) => {
-      const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      const option = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
         .find((match) => match?.[2].includes("Change model"));
       if (!option) throw new Error(`no Change model option in:\n${card}`);
       await session!.sendKeys(option[1]);
@@ -5824,6 +5845,86 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     },
     TIMEOUT,
+  );
+
+  test("the terminal shows the provider's explanation while waiting on a refused turn", async () => {
+    const explanation = "This example was declined by the provider.";
+    const { queuedGateway } = await launchRouteRecoveryTui(
+      "fx-tui-refusal-explanation-",
+      Array.from({ length: 4 }, () => () => fakeGatewaySse([{
+        type: "finish",
+        finishReason: { unified: "content-filter", raw: "refusal" },
+        providerMetadata: { anthropic: { stopDetails: { type: "refusal", explanation } } },
+      }])),
+    );
+    await session!.sendText("Test the refusal message.");
+    await session!.waitForPane((pane) => pane.includes("rephrase") && pane.includes(explanation), TIMEOUT);
+    expect(queuedGateway.requests).toHaveLength(4);
+    await session!.sendKeys("Escape");
+    await session!.waitForComposer(TIMEOUT);
+  }, TIMEOUT);
+
+  test.skipIf(!tmuxAvailable()).each([
+    [true, 100, 24],
+    [true, 48, 24],
+    [false, 100, 24],
+    [false, 48, 24],
+  ] as const)(
+    "Opus refusal cascade shows notice only when answered and keeps waiting line above input box (succeeds=%s %dx%d)",
+    async (succeeds, width, height) => {
+      const o56 = "anthropic/claude-opus-5.6";
+      const o55 = "anthropic/claude-opus-5.5";
+      const o5 = "anthropic/claude-opus-5";
+      const o48 = "anthropic/claude-opus-4.8";
+      const notice = "» Opus 5.6 refused this. fx uses Opus 4.8 for this turn.";
+      const expl = "All fallback models declined this request.";
+      const ref = (explanation?: string) => () => fakeGatewaySse([{
+        type: "finish",
+        finishReason: { unified: "content-filter", raw: "refusal" },
+        providerMetadata: { anthropic: { stopDetails: { type: "refusal", category: "cyber", ...(explanation ? { explanation } : {}) } } },
+      }]);
+      const { queuedGateway, tracePath } = await launchRouteRecoveryTui(
+        "fx-tui-opus-refusal-",
+        [ref(), ref(), ref(), ref(), ...(succeeds ? [fakeGatewayFinalText("TUI_48_OK"), fakeGatewayFinalText("TUI_56_NEXT")] : [ref(expl)])],
+        { model: o56, models: [o56, o55, o5, o48].map((id) => ({ id, type: "language", tags: ["tool-use"] })), width, height, traceScopes: "agent,recovery,gateway,stream" },
+      );
+      await session!.sendText("Trigger Opus refusal.");
+      const norm = (s: string) => s.replace(/\s+/g, " ");
+      if (succeeds) {
+        await session!.waitForReplyAndTurnEnd("TUI_48_OK", TIMEOUT);
+        await session!.sendText("Second turn.");
+        await session!.waitForReplyAndTurnEnd("TUI_56_NEXT", TIMEOUT);
+        expect(queuedGateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([o56, o56, o55, o5, o48, o56]);
+        const scroll = await session!.captureFullScrollback();
+        expect(norm(scroll).split(notice).length - 1).toBe(1);
+        if (width >= 100) expect(scroll.split("\n").filter((l) => l.trimEnd() === notice)).toHaveLength(1);
+        expect(scroll).not.toContain("· trying Opus");
+      } else {
+        await session!.waitForPane((p) => norm(p).includes("rephrase") && norm(p).includes(expl), TIMEOUT);
+        const pane = await session!.capturePane();
+        const scroll = await session!.captureFullScrollback();
+        expect(norm(pane)).not.toContain("» Opus");
+        expect(norm(scroll)).not.toContain("» Opus");
+        expect(norm(scroll)).not.toContain("refused this. fx uses Opus");
+        const lines = pane.split("\n").map((l) => l.trimEnd());
+        const waitIdx = lines.findIndex((l) => l.startsWith("⚠ "));
+        const borderIdx = lines.findIndex((l, i) => i > waitIdx && (isComposerLine(l) || /^[╭┌─┃]/.test(l)));
+        expect(waitIdx).toBeGreaterThanOrEqual(0);
+        expect(waitIdx).toBeLessThan(borderIdx);
+        expect(lines.some((l) => l.startsWith("! "))).toBe(true);
+        const afterWait = lines.slice(waitIdx + 1, borderIdx).filter((l) => l.trim() !== "");
+        expect(afterWait.every((l) => !/^[!⚠»✗]/.test(l.trimStart()))).toBe(true);
+        if (width >= 100) expect(afterWait).toHaveLength(0);
+        expect(pane.toLowerCase()).toContain("opus 5.6");
+        expect(queuedGateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([o56, o56, o55, o5, o48]);
+        await session!.sendKeys("Escape");
+        await session!.waitForComposer(TIMEOUT);
+      }
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace.split("event=refusal_fallback ").length - 1).toBe(3);
+      expect(trace.split("event=content_filter_resend ").length - 1).toBe(1);
+    },
+    TIMEOUT * 2,
   );
 
   test(
@@ -12751,7 +12852,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         FX_PERMISSION_MODE: "auto",
         FX_GATEWAY_BASE_URL: joinedGateway.baseUrl,
         FX_GATEWAY_CHAT_URL: joinedGateway.chatUrl,
-        FX_E2E_GATEWAY_CHAT_URL: joinedGateway.chatUrl,
         FX_MODEL: MODEL,
       };
       const row = "helper finished";
@@ -12885,7 +12985,6 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         FX_PERMISSION_MODE: "auto",
         FX_GATEWAY_BASE_URL: steerGateway.baseUrl,
         FX_GATEWAY_CHAT_URL: steerGateway.chatUrl,
-        FX_E2E_GATEWAY_CHAT_URL: steerGateway.chatUrl,
         FX_MODEL: MODEL,
       };
       session = await TmuxSession.create({ cwd: workspace, env, width: 110, height: 35, stderrPath });
@@ -13338,7 +13437,7 @@ async function startWarmingSession(
     env: {
       HOME: home, AI_GATEWAY_API_KEY: "fake-cache-warming", FX_DISABLE_KEYCHAIN: "1",
       FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: WARM_MODEL, FX_PERMISSION_MODE: "full-access",
-      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_E2E_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl,
       FX_TEST_CACHE_WARMING_TTL_MS: String(ttlMs),
       FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "cache_warming,agent,session",
     },
@@ -13435,7 +13534,7 @@ test.skipIf(!tmuxAvailable())("a manual /compact stops the pings before its summ
       env: {
         HOME: home, AI_GATEWAY_API_KEY: "fake-cache-warming", FX_DISABLE_KEYCHAIN: "1",
         FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: model, FX_PERMISSION_MODE: "full-access",
-        FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_E2E_GATEWAY_CHAT_URL: host.chatUrl,
+        FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl,
         FX_TEST_CACHE_WARMING_TTL_MS: String(WARM_TTL_MS),
       },
     });
@@ -13854,7 +13953,7 @@ async function startFxLoginWarmingSession(
     env: {
       HOME: home, TMPDIR: root, FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
       FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_MODEL: WARM_MODEL, FX_PERMISSION_MODE: "full-access",
-      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl, FX_E2E_GATEWAY_CHAT_URL: host.chatUrl,
+      FX_GATEWAY_BASE_URL: host.baseUrl, FX_GATEWAY_CHAT_URL: host.chatUrl,
       FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl, FX_OAUTH_CLIENT_ID: "test-client", FX_NO_OPEN_BROWSER: "1",
       FX_TEST_CACHE_WARMING_TTL_MS: String(WARM_TTL_MS),
       FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "cache_warming,agent,auth,gateway",
@@ -15567,7 +15666,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         await run.tmuxSession.sendText("/model");
         const pickerPane = await run.tmuxSession.waitForAllText(["esc close", BETA, GAMMA], TIMEOUT);
         expect(run.catalogResponsesWithoutAlpha()).toBeGreaterThanOrEqual(1);
-        const pickerSection = pickerPane.slice(pickerPane.lastIndexOf("models"));
+        const pickerSection = pickerPane.slice(pickerPane.lastIndexOf("Models"));
         expect(pickerSection).toContain(BETA);
         expect(pickerSection).toContain(GAMMA);
         expect(pickerSection).not.toContain(ALPHA);
@@ -16117,7 +16216,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         await run.tmuxSession.waitForAllText(["esc close", GAMMA], TIMEOUT);
         await run.tmuxSession.sendLiteral("model-gamma");
         await run.tmuxSession.waitForPane((pane) => {
-          const menuAt = pane.lastIndexOf("models");
+          const menuAt = pane.lastIndexOf("Models");
           if (menuAt === -1) return false;
           const menu = pane.slice(menuAt);
           return (lastComposerLine(pane)?.includes("model-gamma") ?? false) && menu.includes(GAMMA) && !menu.includes(BETA);
@@ -19185,3 +19284,30 @@ describe("interrupted provider search history parity", () => {
     TIMEOUT * 3,
   );
 });
+
+test.skipIf(!tmuxAvailable())(
+  "tui does not emit reasoning summary option for OpenAI",
+  async () => {
+    const { queuedGateway, stderrPath, tracePath } = await launchRouteRecoveryTui(
+      "fx-tui-reasoning-summary-",
+      [fakeGatewayFinalText("TUI_NO_OMIT_OK")],
+      { traceScopes: "gateway" },
+    );
+
+    await session!.sendText("Say hello.");
+    await session!.waitForReplyAndTurnEnd("TUI_NO_OMIT_OK", TIMEOUT);
+
+    expect(queuedGateway.requests.length).toBeGreaterThanOrEqual(1);
+    const raw = queuedGateway.requests[0]!.body;
+    const body = JSON.parse(raw);
+    expect(body.providerOptions?.openai).toBeUndefined();
+    expect(raw).not.toContain("reasoningSummary");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    const traceLines = readFileSync(tracePath, "utf8")
+      .split("\n")
+      .filter((line) => line.includes("[gateway] event=provider_options"));
+    expect(traceLines.length).toBeGreaterThanOrEqual(1);
+    expect(traceLines[0]).toContain(`model=${MODEL} `);
+  },
+  TIMEOUT,
+);

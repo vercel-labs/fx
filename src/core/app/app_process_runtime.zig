@@ -10,6 +10,7 @@ const worker_runtime = @import("../agent/worker_runtime.zig");
 const compaction_activity = @import("../output/compaction_activity.zig");
 const compactor = @import("../compactor/compactor.zig");
 const runtime_profile = @import("../hosts/runtime_profile.zig");
+const auth_runtime = @import("../auth/auth_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 
 /// Errors whose notice the turn already showed, so the worker adds no error
@@ -240,7 +241,7 @@ pub fn Runtime(comptime App: type) type {
         /// The notice for an error, in plain words. The raw error name goes
         /// only to the trace.
         fn formatErrorBody(alloc: std.mem.Allocator, context: []const u8, err: anyerror) ![]u8 {
-            debug_trace.logf("worker", "error notice context={s} err={s}", .{ context, @errorName(err) });
+            debug_trace.logf("worker", "error notice context={s} err={t}", .{ context, err });
             switch (err) {
                 error.ConnectionSetupTimedOut => return alloc.dupe(u8, "Connection setup timed out after 30 seconds."),
                 error.TlsInitializationFailed => return alloc.dupe(u8, "Couldn't make a secure connection."),
@@ -248,6 +249,7 @@ pub fn Runtime(comptime App: type) type {
                 error.SubscriptionNativeImageUnavailable => return alloc.dupe(u8, image_attachments.model_image_unsupported_notice),
                 // The turn's Google account signed out and no account is active.
                 error.GoogleNoActiveAccount => return alloc.dupe(u8, credentials.no_active_google_account_interactive_message),
+                error.CredentialAuthorityChanged => return alloc.dupe(u8, auth_runtime.preparationFailureNotice(err).?),
                 else => {},
             }
             // Only a host that upgrades itself holds a turn for the restart.

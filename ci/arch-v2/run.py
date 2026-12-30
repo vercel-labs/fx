@@ -203,7 +203,7 @@ def show(lines: list[str], failures: list[str]) -> None:
     if failures:
         text += "\n\nFailures:\n" + "\n".join(f"- {failure}" for failure in failures)
     # A check's output keeps its line breaks; every other character that
-    # drives a terminal or changes the layout is escaped (RULES.md R4.6).
+    # drives a terminal or changes the layout is escaped (RULES.md S8).
     text = "\n".join(display(line) for line in text.split("\n"))
     # display shows a byte that is not UTF-8 as \xNN. A lone surrogate from
     # the event JSON stands for no byte, and no UTF-8 writer takes it.

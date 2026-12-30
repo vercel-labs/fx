@@ -3,7 +3,7 @@
 \* handoff to terminal history.
 \*
 \* Isolated from StreamTail.tla's pacing state machine so pacing changes and
-\* oversized-block changes remain independent. RULES.md R7.2 asks for this model.
+\* oversized-block changes remain independent. RULES.md V1 asks for this model.
 \*
 \* Variants:
 \*   "design"                   Pause only the overflowing block at its last

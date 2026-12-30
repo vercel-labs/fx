@@ -12,6 +12,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 
 from scripts import child_process
+from scripts.benchmark_schedule import balanced_schedule
 
 from scripts.pgso.model import (
     PgsoError,
@@ -62,10 +63,11 @@ INTERACTIVE_WORKLOADS = (
     "ask-streaming-tools",
     "ask-file-search-edits",
 )
-INTERACTIVE_FIRST_FRAME_RUNS = 20
+# 30 runs = 10 whole 3-arm Eulerian cycles (exact 10:10:10 predecessor balance)
+# and ensures percentile(samples, 0.95) interpolates ranks 28-29 instead of
+# degenerating toward max() on a single outlier.
+INTERACTIVE_FIRST_FRAME_RUNS = 30
 INTERACTIVE_FIRST_FRAME_WARMUP = 2
-# 30 rounds ensures percentile(samples, 0.95) interpolates ranks 28-29 instead
-# of degenerating toward max() on a single outlier.
 INTERACTIVE_ASK_ROUNDS = 30
 INTERACTIVE_ASK_WARMUP = 1
 INTERACTIVE_ASK_SCRIPTS: Mapping[str, str] = {
@@ -1976,16 +1978,16 @@ def _measure_ask_case(
     def run_ask(attempt_logs: pathlib.Path) -> MeasurementResult:
         make_folder(attempt_logs, f"{name} attempt logs folder")
         arms = (("control", control_binary), ("aa", aa_control_binary), ("candidate", candidate_binary))
-        for _ in range(warmup):
-            for _lbl, b in arms:
-                _time_interactive_command([str(bun), "run", script, str(b)], cwd=workloads_dir, env=wl_env, timeout_s=90.0)
+        schedule = balanced_schedule(len(arms), rounds, warmup_per_arm=warmup)
+        for arm_index in schedule.warmup:
+            _lbl, b = arms[arm_index]
+            _time_interactive_command([str(bun), "run", script, str(b)], cwd=workloads_dir, env=wl_env, timeout_s=90.0)
         bucket: dict[str, list[float]] = {lbl: [] for lbl, _ in arms}
-        for r in range(rounds):
-            shift = r % len(arms)
-            for lbl, b in arms[shift:] + arms[:shift]:
-                bucket[lbl].append(
-                    _time_interactive_command([str(bun), "run", script, str(b)], cwd=workloads_dir, env=wl_env, timeout_s=90.0)
-                )
+        for arm_index in schedule.measured:
+            lbl, b = arms[arm_index]
+            bucket[lbl].append(
+                _time_interactive_command([str(bun), "run", script, str(b)], cwd=workloads_dir, env=wl_env, timeout_s=90.0)
+            )
         comp = compare_samples(
             bucket["control"],
             bucket["candidate"],

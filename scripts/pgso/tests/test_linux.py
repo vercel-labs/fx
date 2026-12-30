@@ -277,7 +277,8 @@ class LinuxPlatformTests(unittest.TestCase):
 
         for stderr, message in (
             ("ld.lld -r /cache/partial.o -o /cache/partial\n", "one final ld.lld link, found 0"),
-            ("ld.lld /cache/fx_zcu.o -o a\nld.lld /cache/fx_zcu.o -o b\n", "found 2"),
+            ("ld.lld /cache/fx_zcu.o -o a\nld.lld /cache/fx_zcu.o -o b\n", "found 0"),
+            ("ld.lld /cache/fx_zcu.o -o /cache/a/fx\nld.lld /cache/fx_zcu.o -o /cache/b/fx\n", "found 2"),
             ("ld.lld /cache/x.o -o /cache/fx\n", "one Zig object"),
         ):
             with self.subTest(message=message), self.assertRaisesRegex(PgsoError, message):
@@ -314,6 +315,65 @@ class LinuxPlatformTests(unittest.TestCase):
         for separator in ("\n", "\r", "\r\n", "\u2028"):
             with self.subTest(separator=separator), self.assertRaisesRegex(PgsoError, "found 2"):
                 linux._final_link(text + separator + command)
+
+    def test_control_build_selects_target_link_and_ignores_host_helpers(self) -> None:
+        crt1, libc = self.root / "rcrt1.o", self.root / "libc.a"
+        crt1.write_bytes(b"crt")
+        libc.write_bytes(b"libc")
+        helper = (
+            "error: ld.lld --entry _start -static -no-pie "
+            "-o /cache/control/o/aaa/std-tls-overlay /cache/control/o/aaa/std-tls-overlay_zcu.o "
+            f"{libc}"
+        )
+        partial = f"       ld.lld -r -static -o {crt1} /cache/global/o/bbb/rcrt1.o"
+
+        unit_paths = PipelinePaths.create(self.root / "unit-tests", selector="unit_tests")
+        test_argv = [
+            "ld.lld", "--entry", "_start", "-static", "-pie",
+            "-o", "/cache/control/o/ccc/test", str(crt1), "/cache/control/o/ccc/test_zcu.o", str(libc),
+        ]
+        stderr = "\n".join((helper, partial, "       " + " ".join(test_argv))) + "\n"
+        linux.record_control_build(
+            self.toolchain(),
+            CommandResult(("zig", "build", "install-test"), 0, "", stderr, 1.0),
+            unit_paths,
+        )
+        record = json.loads((unit_paths.logs / "control-link.json").read_text())
+        self.assertEqual(test_argv, record["argv"])
+        self.assertEqual("/cache/control/o/ccc/test_zcu.o", record["zig_object"])
+
+        fx_argv = ["ld.lld", "-static", "-no-pie", "-o", "/cache/control/o/ddd/fx", "/cache/control/o/ddd/fx_zcu.o", str(libc)]
+        fx_stderr = f"{helper}\n       {' '.join(fx_argv)}\n"
+        linux.record_control_build(
+            self.toolchain(),
+            CommandResult(("zig", "build"), 0, "", fx_stderr, 1.0),
+            self.paths,
+        )
+        fx_record = json.loads((self.paths.logs / "control-link.json").read_text())
+        self.assertEqual(fx_argv, fx_record["argv"])
+
+        for label, target_paths, bad_stderr, expected in (
+            ("helper_only_unit_tests", unit_paths, f"{helper}\n{partial}\n", "found 0"),
+            ("helper_only_fx", self.paths, f"{helper}\n", "found 0"),
+            (
+                "two_unit_test_links",
+                unit_paths,
+                f"{helper}\n{' '.join(test_argv)}\nld.lld -static -pie -o /cache/other/fx-test /cache/other/test_zcu.o {libc}\n",
+                "found 2",
+            ),
+            (
+                "two_fx_links",
+                self.paths,
+                f"{helper}\n{' '.join(fx_argv)}\nld.lld -static -o /cache/other/fx /cache/other/fx_zcu.o {libc}\n",
+                "found 2",
+            ),
+        ):
+            with self.subTest(label=label), self.assertRaisesRegex(PgsoError, expected):
+                linux.record_control_build(
+                    self.toolchain(),
+                    CommandResult(("zig", "build"), 0, "", bad_stderr, 1.0),
+                    target_paths,
+                )
 
     def test_relink_swaps_only_the_zig_object_and_output(self) -> None:
         crt1, libc = self.root / "crt1.o", self.root / "libc.a"

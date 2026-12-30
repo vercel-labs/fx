@@ -1,20 +1,18 @@
 const std = @import("std");
 
-const Allocator = std.mem.Allocator;
-
 /// Minimum inter-frame output gap (ms) before an autonomous non-streaming paint
-/// frame triggers an external-clear probe (`RULES.md` R1.8, R2.1).
+/// frame triggers an external-clear probe (`RULES.md` A4, RULES H3).
 const min_paint_probe_gap_ms: i64 = 200;
 
 /// Maximum measured CPR round-trip time (ms) that qualifies a terminal as local
 /// for autonomous per-frame probes while streaming. Higher-RTT links (e.g. SSH)
 /// automatically stop autonomous streaming probes while keeping event and
-/// >=200 ms gap probes active (`RULES.md` R1.8, R2.1).
+/// >=200 ms gap probes active (`RULES.md` A4, RULES H3).
 const local_streaming_rtt_cap_ms: i64 = 25;
 
 /// Exponential backoff bounds (ms) for autonomous probes after a probe timeout.
 /// A transient or stop-spanning timeout backs off instead of disabling probing
-/// permanently (`RULES.md` R1.8, R2.1).
+/// permanently (`RULES.md` A4, RULES H3).
 const timeout_backoff_base_ms: i64 = 2_000;
 const timeout_backoff_cap_ms: i64 = 30_000;
 
@@ -43,14 +41,13 @@ const PendingProbe = struct {
 };
 
 /// Single-slot (FIFO 0 — no probe queue) non-blocking external-clear probe
-/// policy and state owner (`RULES.md` R1.8, R2.1, R3.7).
+/// policy and state owner (`RULES.md` A4, RULES H3, RULES D8).
 pub const Runtime = struct {
     pending: ?PendingProbe = null,
     probed_before_frame: bool = false,
     event_probe_owed: bool = false,
     cleared_while_on_alt: bool = false,
     last_frame_commit_ms: ?i64 = null,
-    last_probe_sent_ms: ?i64 = null,
     last_rtt_ms: ?i64 = null,
     backoff_until_ms: ?i64 = null,
     consecutive_timeouts: u8 = 0,
@@ -60,18 +57,8 @@ pub const Runtime = struct {
     job_control_suspended: bool = false,
     suspend_drain_timed_out: bool = false,
 
-    pub fn deinit(_: *Runtime, _: Allocator) void {}
-
     pub fn active(self: Runtime) bool {
         return self.pending != null;
-    }
-
-    pub fn disabled(self: Runtime) bool {
-        return self.is_disabled;
-    }
-
-    pub fn pendingCount(self: Runtime) usize {
-        return if (self.pending != null) 1 else 0;
     }
 
     pub fn lastRttMs(self: Runtime) ?i64 {
@@ -82,7 +69,7 @@ pub const Runtime = struct {
     /// no new probe overlaps a late-response discard window, disabled terminals
     /// stop asking, and multiple triggers before one frame coalesce into one
     /// pre-frame probe.
-    pub fn canQueue(self: Runtime) bool {
+    fn canQueue(self: Runtime) bool {
         return !self.is_disabled and
             !self.job_control_suspended and
             !self.late_response_pending and
@@ -134,7 +121,6 @@ pub const Runtime = struct {
         self.pending = probe;
         self.probed_before_frame = true;
         self.event_probe_owed = false;
-        self.last_probe_sent_ms = probe.sent_at_ms;
         self.late_response_pending = false;
     }
 
@@ -218,7 +204,7 @@ pub const Runtime = struct {
 
     /// Records that draining an in-flight probe during job-control suspend
     /// timed out without a reply, so post-`fg` resume keeps exponential backoff
-    /// active instead of re-blocking every subsequent `Ctrl+Z` (`RULES.md` R2.1).
+    /// active instead of re-blocking every subsequent `Ctrl+Z` (`RULES.md` H3).
     pub fn noteSuspendDrainTimeout(self: *Runtime, now_ms: i64) void {
         self.noteTimeout(now_ms);
         if (self.consecutive_timeouts < 2) self.consecutive_timeouts = 2;
@@ -245,7 +231,7 @@ pub const Runtime = struct {
 
     /// Records a probe timeout by entering the late-response discard window and
     /// backing off autonomous probes exponentially instead of permanently
-    /// disabling native-clear detection (`RULES.md` R1.8, R2.1).
+    /// disabling native-clear detection (`RULES.md` A4, RULES H3).
     pub fn noteTimeout(self: *Runtime, now_ms: i64) void {
         self.pending = null;
         self.probed_before_frame = false;
@@ -275,7 +261,7 @@ pub const Runtime = struct {
 
     /// Single predicate for whether a native-clear probe CPR reply is still
     /// expected — either actively pending or inside the post-timeout /
-    /// post-suspend late-response discard window (`RULES.md` R1.8, R2.1).
+    /// post-suspend late-response discard window (`RULES.md` A4, RULES H3).
     pub fn expectsReply(self: Runtime) bool {
         return self.pending != null or self.late_response_pending;
     }
@@ -287,13 +273,11 @@ pub const Runtime = struct {
 
 test "native clear probe enforces FIFO 0 single-slot policy and measures RTT" {
     var runtime = Runtime{};
-    defer runtime.deinit(std.testing.allocator);
 
     try std.testing.expect(runtime.canQueue());
     try std.testing.expect(runtime.shouldProbe(.input, false, 1000));
     runtime.begin(.{ .expected_row = 17, .target = .primary, .entry_floor_id = 4, .sent_at_ms = 1000 });
     try std.testing.expect(runtime.active());
-    try std.testing.expectEqual(@as(usize, 1), runtime.pendingCount());
 
     // FIFO 0: even after a frame commits, a second probe cannot queue while one is in flight.
     runtime.noteFrameCommitted(1005);
@@ -313,7 +297,6 @@ test "native clear probe enforces FIFO 0 single-slot policy and measures RTT" {
 
 test "native clear probe Variant 3 enforces 200 ms paint gap and 25 ms local streaming RTT gate" {
     var runtime = Runtime{};
-    defer runtime.deinit(std.testing.allocator);
 
     // Local terminal (RTT = 4 ms < 25 ms): autonomous streaming frames probe even with 15 ms gap.
     runtime.begin(.{ .expected_row = 22, .sent_at_ms = 1000 });
@@ -338,7 +321,6 @@ test "native clear probe Variant 3 enforces 200 ms paint gap and 25 ms local str
 
 test "native clear probe detects DEC focus-in and alt-screen clear handoff" {
     var runtime = Runtime{};
-    defer runtime.deinit(std.testing.allocator);
 
     runtime.noteFrameCommitted(1000);
     try std.testing.expect(!runtime.shouldProbe(.paint, false, 1010));
@@ -358,14 +340,14 @@ test "native clear probe detects DEC focus-in and alt-screen clear handoff" {
 test "native clear probe records disabled late-response window" {
     var runtime = Runtime{};
 
-    try std.testing.expect(!runtime.disabled());
+    try std.testing.expect(!runtime.is_disabled);
     try std.testing.expect(!runtime.awaitingLateResponse());
 
     runtime.begin(.{ .expected_row = 17, .sent_at_ms = 500 });
     runtime.disable(true);
     try std.testing.expect(!runtime.active());
     try std.testing.expect(!runtime.canQueue());
-    try std.testing.expect(runtime.disabled());
+    try std.testing.expect(runtime.is_disabled);
     try std.testing.expect(runtime.awaitingLateResponse());
 
     runtime.finishLateResponse();
@@ -374,18 +356,17 @@ test "native clear probe records disabled late-response window" {
 
 test "native clear probe backs off exponentially on timeouts and settles across job control" {
     var runtime = Runtime{};
-    defer runtime.deinit(std.testing.allocator);
 
     // 1. Job-control suspend settles an in-flight probe without counting a timeout or backoff.
     runtime.begin(.{ .expected_row = 19, .sent_at_ms = 1000 });
     try std.testing.expect(runtime.suspendForJobControl());
     try std.testing.expect(!runtime.active());
-    try std.testing.expect(!runtime.disabled());
+    try std.testing.expect(!runtime.is_disabled);
     try std.testing.expect(runtime.awaitingLateResponse());
     try std.testing.expect(!runtime.canQueue());
 
     runtime.resumeAfterJobControl();
-    try std.testing.expect(!runtime.disabled());
+    try std.testing.expect(!runtime.is_disabled);
     // Still holds off new probes while awaiting any late pre-suspend reply.
     try std.testing.expect(!runtime.canQueue());
     runtime.finishLateResponse();
@@ -399,7 +380,7 @@ test "native clear probe backs off exponentially on timeouts and settles across 
     runtime.begin(.{ .expected_row = 19, .sent_at_ms = 2000 });
     runtime.noteTimeout(2400);
     try std.testing.expect(!runtime.active());
-    try std.testing.expect(!runtime.disabled());
+    try std.testing.expect(!runtime.is_disabled);
     try std.testing.expect(runtime.awaitingLateResponse());
     try std.testing.expect(!runtime.canQueue());
 

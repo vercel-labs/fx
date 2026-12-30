@@ -39,7 +39,6 @@ const info_panel = @import("../input/info_panel.zig");
 const status_note = @import("../output/status_note.zig");
 
 const freeStringList = collections.freeStringList;
-const containsIgnoreCase = text_utils.containsIgnoreCase;
 const permissions_usage = "usage: /permissions [ask|auto|full-access|reset]\n       /permissions remember <allow|deny> <tool-name> <arguments-json>\n       /permissions revoke <rule-id>";
 
 /// The Gateway endpoint's address for `/status` while the setting is on.
@@ -59,8 +58,8 @@ pub fn reportUserSettingsCommit(
     var detailed = loadDetailedSettingsForNotice(app) catch |err| {
         debug_trace.logf(
             "config",
-            "{s} post-commit source resolution failed err={s}",
-            .{ label, @errorName(err) },
+            "{s} post-commit source resolution failed err={t}",
+            .{ label, err },
         );
         try writeUserSettingsCommitUnknownSource(
             app,
@@ -75,8 +74,8 @@ pub fn reportUserSettingsCommit(
     if (postCommitResolutionError(detailed)) |err| {
         debug_trace.logf(
             "config",
-            "{s} post-commit source resolution diagnostic err={s}",
-            .{ label, @errorName(err) },
+            "{s} post-commit source resolution diagnostic err={t}",
+            .{ label, err },
         );
         try writeUserSettingsCommitUnknownSource(
             app,
@@ -202,6 +201,7 @@ fn postCommitResolutionError(
             .reserved_provider_id,
             .unsupported_proxy,
             .refused_gateway_base_url,
+            .removed_review_model,
             => {},
         }
     }
@@ -476,7 +476,7 @@ pub fn Commands(comptime App: type) type {
 
         pub fn handleModel(app: *App, agent: *AppAgent, query: []const u8) !void {
             if (query.len == 0) {
-                // A catalog's model id is outside text (R4.6).
+                // A catalog's model id is outside text (RULES S8).
                 const body = try app.alloc.print("{f}", .{text_utils.terminalSafe(provider_runtime.modelOf(app, agent))});
                 defer app.alloc.free(body);
                 try app.writeDomainNotice(.{ .topic = "model", .tone = .neutral, .body = body }, true);
@@ -700,17 +700,20 @@ pub fn Commands(comptime App: type) type {
                 target.pattern,
                 .allow,
             ) catch |err| {
-                const notice_rule_write_fail = try fmt_rt.allocPrint(
-                    app.alloc,
-                    "failed to add rule to settings (scope={s}, error={s})",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
-                );
+                const notice_rule_write_fail = if (err == error.PermissionRuleNotAllow)
+                    try fmt_rt.allocPrint(app.alloc, "cannot overwrite an existing deny or ask rule (scope={s}); edit settings.json directly", .{allowlistScopeWord(permission_scope)})
+                else
+                    try fmt_rt.allocPrint(
+                        app.alloc,
+                        "failed to add rule to settings (scope={s}, error={s})",
+                        .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                    );
                 defer app.alloc.free(notice_rule_write_fail);
                 try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice_rule_write_fail }, true);
                 debug_trace.logf(
                     "config",
-                    "allowlist add failed scope={s} err={s}",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                    "allowlist add failed scope={s} err={t}",
+                    .{ allowlistScopeWord(permission_scope), err },
                 );
                 return;
             };
@@ -757,8 +760,8 @@ pub fn Commands(comptime App: type) type {
                 try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice }, true);
                 debug_trace.logf(
                     "config",
-                    "allowlist remove failed scope={s} err={s}",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                    "allowlist remove failed scope={s} err={t}",
+                    .{ allowlistScopeWord(permission_scope), err },
                 );
                 return;
             };
@@ -802,8 +805,8 @@ pub fn Commands(comptime App: type) type {
                 try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .@"error", .body = notice_reset_fail }, true);
                 debug_trace.logf(
                     "config",
-                    "allowlist reset failed scope={s} err={s}",
-                    .{ allowlistScopeWord(permission_scope), @errorName(err) },
+                    "allowlist reset failed scope={s} err={t}",
+                    .{ allowlistScopeWord(permission_scope), err },
                 );
                 return;
             };
@@ -862,7 +865,7 @@ pub fn Commands(comptime App: type) type {
                     removed,
                     if (removed == 1) "" else "s",
                     allowlistScopeWord(permission_scope),
-                    if (shadow.len > 0) "; global rules shadowed by " else "",
+                    if (shadow.len > 0) "; global allow rules shadowed by " else "",
                     shadow,
                 },
             );
@@ -870,7 +873,7 @@ pub fn Commands(comptime App: type) type {
             try app.writeDomainNotice(.{ .topic = "allowlist", .tone = .neutral, .body = msg }, true);
         }
 
-        pub fn toggleFast(app: *App, agent: *AppAgent) !void {
+        fn toggleFast(app: *App, agent: *AppAgent) !void {
             try setFastMode(app, agent, !fastModeOf(app, agent));
         }
 
@@ -955,7 +958,7 @@ pub fn Commands(comptime App: type) type {
             };
         }
 
-        /// Sets fast mode as `/fast` does. A change asks ConfigChange first (R2.1), and turning fast mode on needs a model
+        /// Sets fast mode as `/fast` does. A change asks ConfigChange first (RULES H3), and turning fast mode on needs a model
         /// that supports it. A value that already matches applies at once, as before.
         pub fn setFastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
             if (enabled == fastModeOf(app, agent)) return applyFastMode(app, agent, enabled, true, true);
@@ -998,7 +1001,7 @@ pub fn Commands(comptime App: type) type {
             return false;
         }
 
-        /// Sets ultrafast mode as `/ultrafast on|off` does. A change asks ConfigChange first (R2.1). A model without
+        /// Sets ultrafast mode as `/ultrafast on|off` does. A change asks ConfigChange first (RULES H3). A model without
         /// ultrafast mode gets the refusal notice and no check, because nothing changes. One availability read
         /// decides both, so a catalog that lands between them cannot turn Ultrafast on unchecked.
         pub fn setUltrafastMode(app: *App, agent: *AppAgent, enabled: bool) !void {
@@ -1192,7 +1195,7 @@ pub fn Commands(comptime App: type) type {
             none,
         };
 
-        /// Holds an effort change for its ConfigChange hooks (R2.1). True when it must not apply now: a hook refused it or
+        /// Holds an effort change for its ConfigChange hooks (RULES H3). True when it must not apply now: a hook refused it or
         /// its check waits, or the check could not start. Compares labels, since a ReasoningEffort holds a name. `pick` is a
         /// model pick whose model changes once the effort is allowed.
         fn holdEffortChange(
@@ -1424,13 +1427,13 @@ pub fn Commands(comptime App: type) type {
             // never drops it and its end never touches a newer picker.
             endPickerOnSubmit(app);
             // A refused effort refuses the whole pick, so the model stays as it was too. The effort is checked first, and the
-            // model changes with it: from the effort's finish when a hook asks, or here when none does (R2.1).
+            // model changes with it: from the effort's finish when a hook asks, or here when none does (RULES H3).
             const sets_effort = picked.reasoning_efforts.len > 0 or stamped_pick.effort_stands;
             if (sets_effort and try holdEffortChange(app, target, effort, .none, stamped_pick)) return;
             try continuePickedModel(app, target, stamped_pick, effort, picked);
         }
 
-        /// The speed a picker pick sets, as `finishPickerChoice` applies it: ultrafast wins over fast, and only a model that
+        /// The speed a picker pick sets, as `finishPickerChoiceFrom` applies it: ultrafast wins over fast, and only a model that
         /// offers a speed gets it.
         /// `capabilities` is `model`'s, read once by the caller.
         fn pickedSpeed(app: *App, agent: *AppAgent, model: []const u8, capabilities: model_capabilities.Capabilities, fast_mode: bool, ultrafast_mode: bool) struct { fast: bool, ultrafast: bool } {
@@ -1453,7 +1456,7 @@ pub fn Commands(comptime App: type) type {
             return null;
         }
 
-        /// Holds a picker pick's speed change for its ConfigChange check (R2.1). True when the pick must wait.
+        /// Holds a picker pick's speed change for its ConfigChange check (RULES H3). True when the pick must wait.
         /// `capabilities` is the picked model's, read once by `continuePickedModel`.
         fn holdPickedSpeed(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, capabilities: model_capabilities.Capabilities) !bool {
             const change = pickedSpeedChange(app, agent, pick, capabilities) orelse return false;
@@ -1464,7 +1467,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// The steps of a picker pick after its effort, once the effort's check allows it or none asks: the speed's check,
-        /// then the model (R2.1). A half-applied pick never shows: the speed and the effort apply with the model.
+        /// then the model (RULES H3). A half-applied pick never shows: the speed and the effort apply with the model.
         pub fn continuePickedModel(app: *App, agent: *AppAgent, pick: setting_change.PickedModel, effort: types.ReasoningEffort, picked: ?model_capabilities.Capabilities) !void {
             const capabilities = picked orelse model_capabilities.resolveForApp(App, app, pick.model);
             if (try holdPickedSpeed(app, agent, pick, effort, capabilities)) return;
@@ -1567,7 +1570,7 @@ pub fn Commands(comptime App: type) type {
 
             const shadow = permissionShadowLabel(detailed.permission_sources, permission_scope);
             const detail = if (shadow.len > 0)
-                try fmt_rt.allocPrint(app.alloc, "global rules shadowed by {s}", .{shadow})
+                try fmt_rt.allocPrint(app.alloc, "global allow rules shadowed by {s}", .{shadow})
             else
                 try app.alloc.dupe(u8, "");
             defer app.alloc.free(detail);
@@ -1642,7 +1645,7 @@ pub fn Commands(comptime App: type) type {
 
         /// The model `query` names, or null when it must wait for the catalog
         /// to load. An app that can hold the query never fetches the list here,
-        /// on the input loop (RULES.md R2.1). Caller owns the returned text.
+        /// on the input loop (RULES.md H3). Caller owns the returned text.
         fn resolveModelQuery(app: *App, query: []const u8) !?[]u8 {
             if (comptime @hasDecl(App, "holdModelQueryForCatalog")) return resolveModelQueryFromCache(app, query);
             if (try app.snapshotCachedModelIds(app.alloc)) |snapshot| {
@@ -1719,8 +1722,8 @@ pub fn Commands(comptime App: type) type {
             if (result.settings_error) |err| {
                 debug_trace.logf(
                     "session",
-                    "{s} settings persistence failed err={s}",
-                    .{ label, @errorName(err) },
+                    "{s} settings persistence failed err={t}",
+                    .{ label, err },
                 );
                 try reportUserSettingsFailure(
                     app,
@@ -1742,8 +1745,8 @@ pub fn Commands(comptime App: type) type {
             if (result.session_error) |err| {
                 debug_trace.logf(
                     "session",
-                    "{s} session persistence failed err={s}",
-                    .{ label, @errorName(err) },
+                    "{s} session persistence failed err={t}",
+                    .{ label, err },
                 );
                 if (result.settings_outcome == null) {
                     try app.writeDomainNotice(.{
@@ -1766,7 +1769,7 @@ pub fn Commands(comptime App: type) type {
         }
 
         /// Changes the model: at once when no trusted PreModelSwitch hook would run, and otherwise on the hook gate, which
-        /// the tick finishes (R2.1). A busy gate, or a gate that cannot start, refuses the change with a notice (R4.2).
+        /// the tick finishes (RULES H3). A busy gate, or a gate that cannot start, refuses the change with a notice (RULES S1).
         /// `picked` is the capabilities of a picker pick's model, read once by the pick. It is used only when the change applies
         /// now; a change that a hook holds reads them again when it finishes.
         fn startModelChange(app: *App, agent: *AppAgent, change: app_hook_gate_runtime.ModelChange, picked: ?model_capabilities.Capabilities) !void {
@@ -1778,7 +1781,7 @@ pub fn Commands(comptime App: type) type {
                 switch (err) {
                     error.HookGateBusy => app_permission_runtime.Runtime(App).writeChangeNotice(app, "A hook check is still running. Press Esc twice to stop it."),
                     else => {
-                        debug_trace.logf("hooks", "refused the model change: its hook check could not start: {s}", .{@errorName(err)});
+                        debug_trace.logf("hooks", "refused the model change: its hook check could not start: {t}", .{err});
                         app_permission_runtime.Runtime(App).writeChangeNotice(app, "The model change was refused: its hook check could not start.");
                     },
                 }
@@ -1881,11 +1884,6 @@ pub fn Commands(comptime App: type) type {
             );
         }
 
-        /// The model picker's steps once its model applies, reading `model`'s capabilities once for them.
-        fn finishPickerChoice(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice) !void {
-            return finishPickerChoiceFrom(app, agent, model, choice, model_capabilities.resolveForApp(App, app, model), 0);
-        }
-
         /// The model picker's steps once its model applies: the effort it chose, the speed, the announcement, and the saved
         /// choice. `capabilities` is `model`'s, read once by the caller and decides all three.
         fn finishPickerChoiceFrom(app: *App, agent: *AppAgent, model: []const u8, choice: app_hook_gate_runtime.PickerChoice, capabilities: model_capabilities.Capabilities, expected_wait_gen: u64) !void {
@@ -1924,7 +1922,7 @@ pub fn Commands(comptime App: type) type {
             agent.worker.requestRecoveryModelPick();
         }
 
-        /// Applies or shows a finished PreModelSwitch check (R2.1). The model changes only when the change still reaches
+        /// Applies or shows a finished PreModelSwitch check (RULES H3). The model changes only when the change still reaches
         /// the agent it was made for (`gatedTarget`), and no hook refused it; a drop names its cause.
         pub fn finishGatedModelChange(app: *App, taken: *app_hook_gate_runtime.Taken) !void {
             const target = switch (app_agent_runtime.gatedTarget(app, taken)) {
@@ -1950,7 +1948,7 @@ pub fn Commands(comptime App: type) type {
             }
         }
 
-        /// Shows a finished PostModelSwitch check (R2.1): its notices, and its context for the next turn of the session
+        /// Shows a finished PostModelSwitch check (RULES H3): its notices, and its context for the next turn of the session
         /// that switched, wherever the screen is. An agent that closed or changed session meanwhile drops it, with a
         /// trace that names the cause. A cancelled check keeps no context.
         pub fn finishObservedSwitch(app: *App, taken: *app_hook_gate_runtime.Taken) void {
@@ -2033,7 +2031,7 @@ pub fn Commands(comptime App: type) type {
             const runs_at = if (effort_stands) agent.effort else model_capabilities.effectiveEffort(capabilities, agent.effort);
             const active_response = if (comptime agents.hasAgentField(App, "stream")) agent.stream.active else false;
             // A catalog's model id and a subagent's name are outside text, so
-            // their escapes show as text (R4.6).
+            // their escapes show as text (RULES S8).
             if (agent != agents.screenAgentOf(app)) {
                 var name_buf: [32]u8 = undefined;
                 const subagent = if (comptime agents.hasAgentField(App, "role")) agent.role == .subagent else true;
@@ -2135,12 +2133,6 @@ const ModelIdMatches = struct {
         return model_cache_runtime.modelIdMatch(self.query, self.ids[position]);
     }
 };
-
-fn startsWithWord(text: []const u8, word: []const u8) bool {
-    if (!std.ascii.startsWithIgnoreCase(text, word)) return false;
-    if (text.len == word.len) return true;
-    return text[word.len] == ' ' or text[word.len] == '\t';
-}
 
 const AllowlistKind = enum {
     command,
@@ -2301,8 +2293,8 @@ fn renderAllowlistStatus(alloc: std.mem.Allocator, view: AllowlistView, loaded: 
                 try fmt_rt.print(&out.writer, "{s} persistent allow rules: (none)\n", .{allowlistViewWord(view)});
             }
             const shadow = permissionShadowLabel(snap.sources, .user);
-            if ((view == .effective or view == .user) and snap.sources.user.rules.len > 0 and shadow.len > 0) {
-                try fmt_rt.print(&out.writer, "global rules are shadowed by {s}\n", .{shadow});
+            if ((view == .effective or view == .user) and shadow.len > 0) {
+                try fmt_rt.print(&out.writer, "global allow rules are shadowed by {s}\n", .{shadow});
             }
             const web_fetch_warning_count = permissions.webFetchRuleWarningCount(rules);
             if (web_fetch_warning_count > 0) {
@@ -2359,7 +2351,7 @@ fn permissionShadowLabel(
     views: config_runtime.PermissionSourceViews,
     permission_scope: config_runtime.PermissionScope,
 ) []const u8 {
-    if (permission_scope != .user or views.user.rules.len == 0) return "";
+    if (permission_scope != .user or !hasAllowlistRules(views.user.rules)) return "";
     if (views.user_shadowed_by_local) return "workspace settings";
     return "";
 }
@@ -3531,7 +3523,7 @@ test "session_commands allowlist scopes expose and mutate hidden user rules inde
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view global");
     try expectTranscriptContains(&app, "» allowlist: global persistent allow rules:");
     try expectTranscriptContains(&app, "user *");
-    try expectTranscriptContains(&app, "global rules are shadowed by workspace settings");
+    try expectTranscriptContains(&app, "global allow rules are shadowed by workspace settings");
 
     app.clearTranscript();
     try Commands(FakeApp).handleAllowlist(&app, (&app).agent(), "view workspace");
@@ -4078,7 +4070,7 @@ test "session_commands picker choice for a hidden subagent warns about Token Pas
     app.hidden_fast_mode = true;
     var hidden: @FieldType(FakeApp, "main_agent") = .{};
 
-    try Commands(FakeApp).finishPickerChoice(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false });
+    try Commands(FakeApp).finishPickerChoiceFrom(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false }, model_capabilities.resolveForApp(FakeApp, &app, "zai/glm-5.3"), 0);
 
     try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
 }
@@ -4100,7 +4092,7 @@ test "session_commands picker choice for a hidden subagent does not warn from th
     app.hidden_fast_mode = false;
     var hidden: @FieldType(FakeApp, "main_agent") = .{};
 
-    try Commands(FakeApp).finishPickerChoice(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = false });
+    try Commands(FakeApp).finishPickerChoiceFrom(&app, &hidden, "zai/glm-5.3", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = false }, model_capabilities.resolveForApp(FakeApp, &app, "zai/glm-5.3"), 0);
 
     try std.testing.expect(std.mem.find(u8, app.text(), "Fast mode bills AI Gateway credits, not Token Pass.") == null);
 }
@@ -4242,7 +4234,7 @@ test "session_commands picker choice for fast mode and a Token Pass model reads 
     defer app.deinit();
     app.setGatewayControls("zai/glm-5.3", &.{}, true);
 
-    try Commands(FakeApp).finishPickerChoice(&app, (&app).agent(), "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false });
+    try Commands(FakeApp).finishPickerChoiceFrom(&app, (&app).agent(), "zai/glm-5.3", .{ .effort = .auto, .fast_mode = true, .ultrafast_mode = false }, model_capabilities.resolveForApp(FakeApp, &app, "zai/glm-5.3"), 0);
 
     try std.testing.expect(app.fast_mode);
     try expectTranscriptContains(&app, "Fast mode bills AI Gateway credits, not Token Pass.");
@@ -4256,7 +4248,7 @@ test "session_commands picker choice for Ultrafast reads capabilities once" {
     app.setGatewayControls("openai/gpt-6-astra", &.{}, false);
     app.gateway_metadata.supports_ultrafast_mode = true;
 
-    try Commands(FakeApp).finishPickerChoice(&app, (&app).agent(), "openai/gpt-6-astra", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = true });
+    try Commands(FakeApp).finishPickerChoiceFrom(&app, (&app).agent(), "openai/gpt-6-astra", .{ .effort = .auto, .fast_mode = false, .ultrafast_mode = true }, model_capabilities.resolveForApp(FakeApp, &app, "openai/gpt-6-astra"), 0);
 
     try std.testing.expect(app.agent().worker.ultrafast_mode);
     try std.testing.expectEqual(@as(usize, 1), app.capability_reads);
@@ -5033,16 +5025,6 @@ test "session_commands model controls remain catalog validated and clear unsuppo
     try std.testing.expect(supported_options.fast);
 }
 
-test "session_commands startsWithWord matches word boundary" {
-    try std.testing.expect(startsWithWord("add bash gh", "add"));
-    try std.testing.expect(startsWithWord("remove bash gh", "remove"));
-    try std.testing.expect(startsWithWord("add\tbash", "add"));
-    try std.testing.expect(!startsWithWord("addition", "add"));
-    try std.testing.expect(!startsWithWord("ad", "add"));
-    try std.testing.expect(startsWithWord("add", "add"));
-    try std.testing.expect(startsWithWord("Add bash", "add"));
-}
-
 /// Just what dropping a waiting `/model <name>` reads: the agent on screen.
 const HeldQueryFakeApp = struct {
     main_agent: agents.Agent = .{},
@@ -5815,4 +5797,174 @@ test "fuzz allowlist view settings" {
 
 test "every saved input of the allowlist_view fuzz target fits its buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").allowlist_view, allowlist_view_fuzz_max_bytes);
+}
+
+test "allowlist keeps global deny and ask rules active and refuses non-allow changes" {
+    const alloc = std.testing.allocator;
+    var fx = try AllowlistTestFixture.init(alloc);
+    defer fx.deinit(alloc);
+
+    try fx.writeSettings(
+        "{\"permission\":{\"bash\":{\"git push *\":\"deny\",\"curl *\":\"ask\"},\"edit\":{\".env\":\"deny\"}}}\n",
+    );
+
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "add command \"git *\"");
+    try expectTranscriptContains(&fx.app, "(scope=workspace)");
+    try std.testing.expectEqual(
+        types.RuleDecision.allow,
+        permissions.ruleDecisionForPermissionPattern(fx.app.permission_engine.rules, "bash", "git status", .none),
+    );
+    try std.testing.expectEqual(
+        types.RuleDecision.deny,
+        permissions.ruleDecisionForPermissionPattern(fx.app.permission_engine.rules, "bash", "git push origin main", .none),
+    );
+    try std.testing.expectEqual(
+        types.RuleDecision.ask,
+        permissions.ruleDecisionForPermissionPattern(fx.app.permission_engine.rules, "bash", "curl https://example.com", .none),
+    );
+
+    // No global allow rules exist, so view does not claim global rules are shadowed.
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "view global");
+    try std.testing.expect(std.mem.find(u8, fx.app.text(), "shadowed") == null);
+
+    // Removing or overwriting global deny/ask rules leaves them unchanged.
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "global remove command \"git push *\"");
+    try expectTranscriptContains(&fx.app, "no matching rule");
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "global remove command \"curl *\"");
+    try expectTranscriptContains(&fx.app, "no matching rule");
+    fx.app.clearTranscript();
+    try Commands(FakeApp).handleAllowlist(&fx.app, fx.app.agent(), "global add command \"git push *\"");
+    try std.testing.expectEqual(@as(?types.NoticeTone, .@"error"), fx.app.last_tone);
+
+    // Workspace deny is not weakened by a broader global ask rule.
+    const ws_deny_raw = try alloc.print(
+        "{{\"permission\":{{\"*\":\"ask\"}},\"workspaces\":{{\"{s}\":{{\"permission\":{{\"bash\":{{\"rm *\":\"deny\"}}}}}}}}}}\n",
+        .{fx.workspace_root},
+    );
+    defer alloc.free(ws_deny_raw);
+    var loaded = try config_runtime.parseProfilePermissions(alloc, ws_deny_raw, fx.workspace_root, .resolve, null);
+    defer loaded.deinit(alloc);
+    try std.testing.expectEqual(
+        types.RuleDecision.deny,
+        permissions.ruleDecisionForPermissionPattern(loaded.ok.effective, "bash", "rm file", .none),
+    );
+    try std.testing.expectEqual(
+        types.RuleDecision.ask,
+        permissions.ruleDecisionForPermissionPattern(loaded.ok.effective, "bash", "ls", .none),
+    );
+}
+
+test "fixed-seed permission evaluation matches stricter of workspace and global restrictions" {
+    const alloc = std.testing.allocator;
+    const tools = [_][]const u8{ "*", "bash", "edit", "web_fetch", "mcp_files_read" };
+    const patterns = [_][]const u8{ "*", "git *", "git push *", "docs/*", "domain:a.example" };
+    const actions = [_][]const u8{ "allow", "ask", "deny" };
+    const probes = [_]struct { []const u8, []const u8 }{
+        .{ "bash", "git status" },
+        .{ "bash", "git push main" },
+        .{ "edit", "docs/a" },
+        .{ "edit", "src/a" },
+        .{ "web_fetch", "domain:a.example" },
+    };
+    const rank = struct {
+        fn of(d: types.RuleDecision) u2 {
+            return switch (d) {
+                .none => 0,
+                .allow => 1,
+                .ask => 2,
+                .deny => 3,
+            };
+        }
+    }.of;
+    const writePermJson = struct {
+        fn write(w: *std.Io.Writer, only_non_allow: bool, entries: []const [3]usize) !void {
+            try w.writeByte('{');
+            var first = true;
+            for (entries) |e| {
+                if (only_non_allow and e[2] == 0) continue;
+                if (!first) try w.writeByte(',');
+                first = false;
+                try w.print("\"{s}\":{{\"{s}\":\"{s}\"}}", .{ tools[e[0]], patterns[e[1]], actions[e[2]] });
+            }
+            try w.writeByte('}');
+        }
+    }.write;
+
+    var prng: std.Random.DefaultPrng = .init(0x7A14_0703);
+    const rng = prng.random();
+    const mcp_names: permissions.McpNames = .{ .alias = "mcp_files_read", .permission = "mcp_files_read" };
+
+    for (0..400) |_| {
+        var g_buf: [5][3]usize = undefined;
+        var w_buf: [5][3]usize = undefined;
+        const g_len = rng.uintLessThan(usize, 6);
+        const w_len = rng.uintLessThan(usize, 6);
+        var g_used: [5]bool = @splat(false);
+        var g_n: usize = 0;
+        for (0..g_len) |_| {
+            const t = rng.uintLessThan(usize, tools.len);
+            if (g_used[t]) continue;
+            g_used[t] = true;
+            g_buf[g_n] = .{ t, rng.uintLessThan(usize, patterns.len), rng.uintLessThan(usize, actions.len) };
+            g_n += 1;
+        }
+        var w_used: [5]bool = @splat(false);
+        var w_n: usize = 0;
+        for (0..w_len) |_| {
+            const t = rng.uintLessThan(usize, tools.len);
+            if (w_used[t]) continue;
+            w_used[t] = true;
+            w_buf[w_n] = .{ t, rng.uintLessThan(usize, patterns.len), rng.uintLessThan(usize, actions.len) };
+            w_n += 1;
+        }
+        var combined_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer combined_buf.deinit();
+        try combined_buf.writer.writeAll("{\"permission\":");
+        try writePermJson(&combined_buf.writer, false, g_buf[0..g_n]);
+        try combined_buf.writer.writeAll(",\"workspaces\":{\"/w\":{\"permission\":");
+        try writePermJson(&combined_buf.writer, false, w_buf[0..w_n]);
+        try combined_buf.writer.writeAll("}}}");
+
+        var g_only_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer g_only_buf.deinit();
+        try g_only_buf.writer.writeAll("{\"permission\":");
+        try writePermJson(&g_only_buf.writer, true, g_buf[0..g_n]);
+        try g_only_buf.writer.writeByte('}');
+
+        var w_only_buf: std.Io.Writer.Allocating = .init(alloc);
+        defer w_only_buf.deinit();
+        try w_only_buf.writer.writeAll("{\"permission\":");
+        try writePermJson(&w_only_buf.writer, false, w_buf[0..w_n]);
+        try w_only_buf.writer.writeByte('}');
+
+        var c_res = try config_runtime.parseProfilePermissions(alloc, combined_buf.written(), "/w", .resolve, null);
+        defer c_res.deinit(alloc);
+        var g_res = try config_runtime.parseProfilePermissions(alloc, g_only_buf.written(), "/w", .resolve, null);
+        defer g_res.deinit(alloc);
+        var w_res = try config_runtime.parseProfilePermissions(alloc, w_only_buf.written(), "/w", .resolve, null);
+        defer w_res.deinit(alloc);
+
+        for (probes) |p| {
+            const gd = permissions.ruleDecisionForPermissionPattern(g_res.ok.effective, p[0], p[1], .none);
+            const wd = permissions.ruleDecisionForPermissionPattern(w_res.ok.effective, p[0], p[1], .none);
+            const expected = if (rank(gd) > rank(wd)) gd else wd;
+            try std.testing.expectEqual(expected, permissions.ruleDecisionForPermissionPattern(c_res.ok.effective, p[0], p[1], .none));
+        }
+        const gm = permissions.mcpRuleDecision(g_res.ok.effective, null, mcp_names);
+        const wm = permissions.mcpRuleDecision(w_res.ok.effective, null, mcp_names);
+        const expected_m = if (rank(gm) > rank(wm)) gm else wm;
+        try std.testing.expectEqual(expected_m, permissions.mcpRuleDecision(c_res.ok.effective, null, mcp_names));
+        try std.testing.expectEqual(
+            permissions.mcpRulesHide(g_res.ok.effective, mcp_names) or permissions.mcpRulesHide(w_res.ok.effective, mcp_names),
+            permissions.mcpRulesHide(c_res.ok.effective, mcp_names),
+        );
+        try std.testing.expectEqual(
+            permissions.rulesHideTool(g_res.ok.effective, "edit_file") or permissions.rulesHideTool(w_res.ok.effective, "edit_file"),
+            permissions.rulesHideTool(c_res.ok.effective, "edit_file"),
+        );
+    }
 }

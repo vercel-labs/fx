@@ -5,7 +5,6 @@ const builtin = @import("builtin");
 const build_options = @import("build_options");
 const diff_mod = @import("../output/diff.zig");
 const display_width = @import("../shared/display_width.zig");
-const edit_range = @import("edit_range.zig");
 const file_mutation_contract = @import("file_mutation_contract.zig");
 const io_mod = @import("../shared/io.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
@@ -45,20 +44,17 @@ const ParentCleanupResidueReason = enum {
 };
 
 const CreatedParentResidue = struct {
-    component_index: usize,
     path_end: usize,
-    permission_target_index: usize,
-    observed_identity: ?file_mutation_contract.FileIdentity,
     reason: ParentCleanupResidueReason,
 };
 
-const ApplyRejectionReason = enum {
+const ApplyRejectionReason = union(enum) {
     binding_mismatch,
     stale_preimage,
     cancelled,
     traversal_changed,
     staged_source_changed,
-    io_failure,
+    io_failure: anyerror,
 };
 
 pub const ApplyRejection = struct {
@@ -129,7 +125,7 @@ pub const CommittedFileHandoff = struct {
     }
 };
 
-pub const ApplyResult = union(enum) {
+const ApplyResult = union(enum) {
     rejected: ApplyRejection,
     committed: CommittedFileHandoff,
 };
@@ -234,6 +230,8 @@ fn prepareInternal(
     verify_target_resolution: bool,
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) FileMutationPrepareError!file_mutation_contract.PrepareResult {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     if (policyIdentityBindingMismatch(policy_targets)) {
         return .{ .semantic_failure = identity_changed_message };
     }
@@ -253,7 +251,6 @@ fn prepareInternal(
     const postimage_result = try derivePostimage(
         call_alloc,
         input,
-        policy_targets.canonical_target_path,
         preimage,
         failure_detail,
     );
@@ -342,37 +339,37 @@ const ApplyTestControls = struct {
 const CreatedParentRecord = struct {
     component_index: usize,
     path_end: usize,
-    permission_target_index: usize,
     identity: file_mutation_contract.FileIdentity,
 };
 
 const PreimageValidation = union(enum) {
     valid: ?std.Io.File.Permissions,
     stale,
-    io_failure,
+    io_failure: anyerror,
 };
 
 const TraversalValidation = union(enum) {
     parent: std.Io.Dir,
     changed,
-    io_failure,
+    io_failure: anyerror,
 };
 
-const StagedSourceValidation = enum {
+const StagedSourceValidation = union(enum) {
     valid,
     changed,
-    io_failure,
+    io_failure: anyerror,
 };
 
-const TargetEntryValidation = enum {
+const TargetEntryValidation = union(enum) {
     valid,
     changed,
-    io_failure,
+    io_failure: anyerror,
 };
 
-const StagedWriteError = error{
-    Canceled,
-    IoFailure,
+const StagedWriteOutcome = union(enum) {
+    ok,
+    cancelled,
+    io_failure: anyerror,
 };
 
 const ApplyResources = struct {
@@ -390,7 +387,7 @@ const ApplyResources = struct {
         self.parent = null;
     }
 
-    fn reject(
+    noinline fn reject(
         self: *ApplyResources,
         reason: ApplyRejectionReason,
     ) ApplyResult {
@@ -435,6 +432,8 @@ pub fn verifyFreshness(
     call: types.ToolCall,
     authorization: file_mutation_contract.FileExecutionAuthorization,
 ) ?ApplyRejection {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     const prepared = authorization.prepared orelse {
         return .{ .reason = .binding_mismatch, .created_parent_residue = &.{} };
     };
@@ -465,7 +464,7 @@ pub fn verifyFreshness(
     )) {
         .valid => null,
         .stale => .{ .reason = .stale_preimage, .created_parent_residue = &.{} },
-        .io_failure => .{ .reason = .io_failure, .created_parent_residue = &.{} },
+        .io_failure => |err| .{ .reason = .{ .io_failure = err }, .created_parent_residue = &.{} },
     };
 }
 
@@ -494,6 +493,8 @@ fn applyWithTestControls(
     cancel_flag: *std.atomic.Value(bool),
     test_controls: ApplyTestControls,
 ) FileMutationApplyError!ApplyResult {
+    const policy = io_mod.dataless_policy.off();
+    defer policy.restore();
     const prepared = authorization.prepared orelse {
         return rejectedWithoutResidue(.binding_mismatch);
     };
@@ -557,7 +558,7 @@ fn applyWithTestControls(
     const destination_permissions = switch (initial_preimage) {
         .valid => |permissions| permissions,
         .stale => return resources.reject(.stale_preimage),
-        .io_failure => return resources.reject(.io_failure),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
     };
 
     var random_bytes: [16]u8 = undefined;
@@ -574,40 +575,36 @@ fn applyWithTestControls(
         .exclusive = true,
         .permissions = destination_permissions orelse .default_file,
         .resolve_beneath = true,
-    }) catch return resources.reject(.io_failure);
+    }) catch |err| return resources.reject(.{ .io_failure = err });
     resources.temp_name = temp_name;
     defer stage.close(io_mod.getIo());
 
-    const initial_stage_stat = stage.stat(io_mod.getIo()) catch
-        return resources.reject(.io_failure);
+    const initial_stage_stat = stage.stat(io_mod.getIo()) catch |err| return resources.reject(.{ .io_failure = err });
     if (initial_stage_stat.kind != .file or initial_stage_stat.nlink != 1) {
         return resources.reject(.staged_source_changed);
     }
     resources.temp_identity = pathing.fileIdentity(
-        pathing.descriptorDevice(stage.handle) catch return resources.reject(.io_failure),
+        pathing.descriptorDevice(stage.handle) catch |err| return resources.reject(.{ .io_failure = err }),
         initial_stage_stat,
     );
     if (destination_permissions) |permissions| {
-        stage.setPermissions(io_mod.getIo(), permissions) catch
-            return resources.reject(.io_failure);
+        stage.setPermissions(io_mod.getIo(), permissions) catch |err| return resources.reject(.{ .io_failure = err });
     }
-    writeStagedContent(
+    switch (writeStagedContent(
         &stage,
         prepared.after_content,
         cancel_flag,
         test_controls,
-    ) catch |err| {
-        return resources.reject(switch (err) {
-            error.Canceled => .cancelled,
-            error.IoFailure => .io_failure,
-        });
-    };
-    stage.sync(io_mod.getIo()) catch return resources.reject(.io_failure);
+    )) {
+        .ok => {},
+        .cancelled => return resources.reject(.cancelled),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
+    }
+    stage.sync(io_mod.getIo()) catch |err| return resources.reject(.{ .io_failure = err });
     if (cancel_flag.load(.seq_cst)) return resources.reject(.cancelled);
 
     if (test_controls.after_stage) |after_stage| {
-        after_stage(test_controls.ctx, parent, temp_name) catch
-            return resources.reject(.io_failure);
+        after_stage(test_controls.ctx, parent, temp_name) catch |err| return resources.reject(.{ .io_failure = err });
     }
     if (!applyBindingValid(call, authorization.policy_targets, prepared)) {
         return resources.reject(.binding_mismatch);
@@ -625,7 +622,7 @@ fn applyWithTestControls(
     )) {
         .valid => {},
         .stale => return resources.reject(.stale_preimage),
-        .io_failure => return resources.reject(.io_failure),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
     }
     switch (validateStagedSource(
         parent,
@@ -636,7 +633,7 @@ fn applyWithTestControls(
     )) {
         .valid => {},
         .changed => return resources.reject(.staged_source_changed),
-        .io_failure => return resources.reject(.io_failure),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
     }
     if (cancel_flag.load(.seq_cst)) return resources.reject(.cancelled);
 
@@ -644,7 +641,7 @@ fn applyWithTestControls(
     var commit_parent = switch (revalidated) {
         .parent => |revalidated_parent| revalidated_parent,
         .changed => return resources.reject(.traversal_changed),
-        .io_failure => return resources.reject(.io_failure),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
     };
     defer commit_parent.close(io_mod.getIo());
 
@@ -655,7 +652,7 @@ fn applyWithTestControls(
     )) {
         .valid => {},
         .changed => return resources.reject(.stale_preimage),
-        .io_failure => return resources.reject(.io_failure),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
     }
     switch (validateStagedSourceIdentity(
         commit_parent,
@@ -666,12 +663,11 @@ fn applyWithTestControls(
     )) {
         .valid => {},
         .changed => return resources.reject(.staged_source_changed),
-        .io_failure => return resources.reject(.io_failure),
+        .io_failure => |err| return resources.reject(.{ .io_failure = err }),
     }
     if (cancel_flag.load(.seq_cst)) return resources.reject(.cancelled);
     if (test_controls.after_final_validation) |after_final_validation| {
-        after_final_validation(test_controls.ctx) catch
-            return resources.reject(.io_failure);
+        after_final_validation(test_controls.ctx) catch |err| return resources.reject(.{ .io_failure = err });
     }
     if (commit_claim.claimed.cmpxchgStrong(
         false,
@@ -693,7 +689,7 @@ fn applyWithTestControls(
         commit_parent,
         target_name,
         io_mod.getIo(),
-    ) catch return resources.reject(.io_failure);
+    ) catch |err| return resources.reject(.{ .io_failure = err });
     resources.temp_name = null;
     resources.temp_identity = null;
     resources.closeParent();
@@ -762,20 +758,20 @@ fn writeStagedContent(
     content: []const u8,
     cancel_flag: *std.atomic.Value(bool),
     test_controls: ApplyTestControls,
-) StagedWriteError!void {
+) StagedWriteOutcome {
     const chunk_bytes: usize = 64 * 1024;
     var offset: usize = 0;
     while (offset < content.len) {
-        if (cancel_flag.load(.seq_cst)) return error.Canceled;
+        if (cancel_flag.load(.seq_cst)) return .cancelled;
         const end = @min(offset + chunk_bytes, content.len);
-        stage.writeStreamingAll(io_mod.getIo(), content[offset..end]) catch
-            return error.IoFailure;
+        stage.writeStreamingAll(io_mod.getIo(), content[offset..end]) catch |err| return .{ .io_failure = err };
         offset = end;
         if (test_controls.after_write_chunk) |after_write_chunk| {
-            after_write_chunk(test_controls.ctx, offset) catch return error.IoFailure;
+            after_write_chunk(test_controls.ctx, offset) catch |err| return .{ .io_failure = err };
         }
     }
-    if (cancel_flag.load(.seq_cst)) return error.Canceled;
+    if (cancel_flag.load(.seq_cst)) return .cancelled;
+    return .ok;
 }
 
 fn rejectedWithoutResidue(
@@ -803,17 +799,16 @@ fn validateStagedSource(
     )) {
         .valid => {},
         .changed => return .changed,
-        .io_failure => return .io_failure,
+        .io_failure => |err| return .{ .io_failure = err },
     }
 
     var hasher = std.crypto.hash.sha2.Sha256.init(.{});
     var reader_buffer: [8192]u8 = undefined;
     var reader = stage.reader(io_mod.getIo(), &reader_buffer);
-    reader.seekTo(0) catch return .io_failure;
+    reader.seekTo(0) catch |err| return .{ .io_failure = err };
     var chunk: [8192]u8 = undefined;
     while (true) {
-        const bytes_read = reader.interface.readSliceShort(&chunk) catch
-            return .io_failure;
+        const bytes_read = reader.interface.readSliceShort(&chunk) catch |err| return .{ .io_failure = reader.err orelse err };
         hasher.update(chunk[0..bytes_read]);
         if (bytes_read < chunk.len) break;
     }
@@ -836,7 +831,7 @@ fn validateStagedSourceIdentity(
     expected_size: usize,
 ) StagedSourceValidation {
     const zio = io_mod.getIo();
-    const stat = stage.stat(zio) catch return .io_failure;
+    const stat = stage.stat(zio) catch |err| return .{ .io_failure = err };
     if (stat.kind != .file or
         stat.nlink != 1 or
         stat.size != expected_size)
@@ -844,7 +839,7 @@ fn validateStagedSourceIdentity(
         return .changed;
     }
     const handle_identity = pathing.fileIdentity(
-        pathing.descriptorDevice(stage.handle) catch return .io_failure,
+        pathing.descriptorDevice(stage.handle) catch |err| return .{ .io_failure = err },
         stat,
     );
     if (!identityEql(handle_identity, expected_identity)) return .changed;
@@ -910,11 +905,11 @@ fn realizeTraversal(
         zio,
         resources.policy.anchorPath(),
         .{ .follow_symlinks = false },
-    ) catch |err| return if (pathStateChanged(err)) .traversal_changed else .io_failure;
+    ) catch |err| return if (pathStateChanged(err)) .traversal_changed else .{ .io_failure = err };
 
-    const anchor_identity = pathing.directoryIdentity(current) catch {
+    const anchor_identity = pathing.directoryIdentity(current) catch |err| {
         current.close(zio);
-        return .io_failure;
+        return .{ .io_failure = err };
     };
     if (!identityEql(anchor_identity, resources.policy.anchor.identity)) {
         current.close(zio);
@@ -933,12 +928,12 @@ fn realizeTraversal(
                     .{ .follow_symlinks = false },
                 ) catch |err| {
                     current.close(zio);
-                    return if (pathStateChanged(err)) .traversal_changed else .io_failure;
+                    return if (pathStateChanged(err)) .traversal_changed else .{ .io_failure = err };
                 };
-                const actual_identity = pathing.directoryIdentity(next) catch {
+                const actual_identity = pathing.directoryIdentity(next) catch |err| {
                     next.close(zio);
                     current.close(zio);
-                    return .io_failure;
+                    return .{ .io_failure = err };
                 };
                 if (!identityEql(actual_identity, expected_identity)) {
                     next.close(zio);
@@ -949,34 +944,33 @@ fn realizeTraversal(
                 current.close(zio);
                 current = next;
             },
-            .create => |create| {
+            .create => {
                 current.createDir(zio, component, .default_dir) catch |err| {
                     current.close(zio);
                     return if (pathStateChanged(err) or err == error.PathAlreadyExists)
                         .traversal_changed
                     else
-                        .io_failure;
+                        .{ .io_failure = err };
                 };
                 const next = current.openDir(
                     zio,
                     component,
                     .{ .follow_symlinks = false },
-                ) catch {
+                ) catch |err| {
                     current.deleteDir(zio, component) catch {};
                     current.close(zio);
-                    return .io_failure;
+                    return .{ .io_failure = err };
                 };
-                const actual_identity = pathing.directoryIdentity(next) catch {
+                const actual_identity = pathing.directoryIdentity(next) catch |err| {
                     next.close(zio);
                     current.deleteDir(zio, component) catch {};
                     current.close(zio);
-                    return .io_failure;
+                    return .{ .io_failure = err };
                 };
                 resources.realized[index] = actual_identity;
                 resources.created[resources.created_count] = .{
                     .component_index = entry.component_index,
                     .path_end = entry.path_end,
-                    .permission_target_index = create.permission_target_index,
                     .identity = actual_identity,
                 };
                 resources.created_count += 1;
@@ -995,11 +989,11 @@ fn revalidateTraversal(resources: *ApplyResources) TraversalValidation {
         zio,
         resources.policy.anchorPath(),
         .{ .follow_symlinks = false },
-    ) catch |err| return if (pathStateChanged(err)) .changed else .io_failure;
+    ) catch |err| return if (pathStateChanged(err)) .changed else .{ .io_failure = err };
 
-    const anchor_identity = pathing.directoryIdentity(current) catch {
+    const anchor_identity = pathing.directoryIdentity(current) catch |err| {
         current.close(zio);
-        return .io_failure;
+        return .{ .io_failure = err };
     };
     if (!identityEql(anchor_identity, resources.policy.anchor.identity)) {
         current.close(zio);
@@ -1016,12 +1010,12 @@ fn revalidateTraversal(resources: *ApplyResources) TraversalValidation {
             .{ .follow_symlinks = false },
         ) catch |err| {
             current.close(zio);
-            return if (pathStateChanged(err)) .changed else .io_failure;
+            return if (pathStateChanged(err)) .changed else .{ .io_failure = err };
         };
-        const actual_identity = pathing.directoryIdentity(next) catch {
+        const actual_identity = pathing.directoryIdentity(next) catch |err| {
             next.close(zio);
             current.close(zio);
-            return .io_failure;
+            return .{ .io_failure = err };
         };
         if (!identityEql(actual_identity, resources.realized[index])) {
             next.close(zio);
@@ -1046,12 +1040,12 @@ fn verifyExistingTraversal(
         policy.anchorPath(),
         .{ .follow_symlinks = false },
     ) catch |err| return .{
-        .rejected = if (pathStateChanged(err)) .traversal_changed else .io_failure,
+        .rejected = if (pathStateChanged(err)) .traversal_changed else .{ .io_failure = err },
     };
 
-    const anchor_identity = pathing.directoryIdentity(current) catch {
+    const anchor_identity = pathing.directoryIdentity(current) catch |err| {
         current.close(zio);
-        return .{ .rejected = .io_failure };
+        return .{ .rejected = .{ .io_failure = err } };
     };
     if (!identityEql(anchor_identity, policy.anchor.identity)) {
         current.close(zio);
@@ -1076,13 +1070,13 @@ fn verifyExistingTraversal(
         ) catch |err| {
             current.close(zio);
             return .{
-                .rejected = if (pathStateChanged(err)) .traversal_changed else .io_failure,
+                .rejected = if (pathStateChanged(err)) .traversal_changed else .{ .io_failure = err },
             };
         };
-        const actual_identity = pathing.directoryIdentity(next) catch {
+        const actual_identity = pathing.directoryIdentity(next) catch |err| {
             next.close(zio);
             current.close(zio);
-            return .{ .rejected = .io_failure };
+            return .{ .rejected = .{ .io_failure = err } };
         };
         if (!identityEql(actual_identity, expected_identity)) {
             next.close(zio);
@@ -1095,7 +1089,7 @@ fn verifyExistingTraversal(
     return .{ .parent = current };
 }
 
-fn validatePreimage(
+noinline fn validatePreimage(
     parent: std.Io.Dir,
     target_name: []const u8,
     prepared: PreparedFileMutation,
@@ -1113,7 +1107,7 @@ fn validatePreimage(
                 .{ .follow_symlinks = false },
             ) catch |err| switch (err) {
                 error.FileNotFound => break :blk .{ .valid = null },
-                else => break :blk if (pathStateChanged(err)) .stale else .io_failure,
+                else => break :blk if (pathStateChanged(err)) .stale else .{ .io_failure = err },
             };
             break :blk .stale;
         },
@@ -1122,7 +1116,7 @@ fn validatePreimage(
                 zio,
                 target_name,
                 .{ .follow_symlinks = false },
-            ) catch |err| break :blk if (pathStateChanged(err)) .stale else .io_failure;
+            ) catch |err| break :blk if (pathStateChanged(err)) .stale else .{ .io_failure = err };
             if (path_stat.kind != .file) break :blk .stale;
 
             var file = io_mod.openExistingReadOnlyRegularFile(
@@ -1132,21 +1126,21 @@ fn validatePreimage(
             ) catch |err| break :blk if (err == error.DurablePathUnsafe or pathStateChanged(err))
                 .stale
             else
-                .io_failure;
+                .{ .io_failure = err };
             defer file.close(zio);
 
-            const stat = file.stat(zio) catch break :blk .io_failure;
+            const stat = file.stat(zio) catch |err| break :blk .{ .io_failure = err };
             if (stat.kind != .file or stat.size != expected.content.len) {
                 break :blk .stale;
             }
             const actual_identity = pathing.fileIdentity(
-                pathing.descriptorDevice(file.handle) catch break :blk .io_failure,
+                pathing.descriptorDevice(file.handle) catch |err| break :blk .{ .io_failure = err },
                 stat,
             );
             const expected_identity = prepared.policy_targets.items[0].expected_identity orelse
                 break :blk .stale;
             if (!identityEql(actual_identity, expected_identity)) break :blk .stale;
-            if (require_writable and stat.permissions.toMode() & 0o222 == 0) break :blk .io_failure;
+            if (require_writable and stat.permissions.toMode() & 0o222 == 0) break :blk .{ .io_failure = error.AccessDenied };
             if (expected_permissions) |permissions| {
                 if (stat.permissions.toMode() != permissions.toMode()) break :blk .stale;
             }
@@ -1156,8 +1150,7 @@ fn validatePreimage(
             var reader = file.reader(zio, &read_buffer);
             var chunk: [8192]u8 = undefined;
             while (true) {
-                const bytes_read = reader.interface.readSliceShort(&chunk) catch
-                    break :blk .io_failure;
+                const bytes_read = reader.interface.readSliceShort(&chunk) catch |err| break :blk .{ .io_failure = reader.err orelse err };
                 hasher.update(chunk[0..bytes_read]);
                 if (bytes_read < chunk.len) break;
             }
@@ -1165,13 +1158,12 @@ fn validatePreimage(
                 break :blk .stale;
             }
             if (after_present_read) |after_read| {
-                after_read(test_control_ctx, parent, target_name) catch
-                    break :blk .io_failure;
+                after_read(test_control_ctx, parent, target_name) catch |err| break :blk .{ .io_failure = err };
             }
             switch (validateTargetEntry(parent, target_name, actual_identity)) {
                 .valid => {},
                 .changed => break :blk .stale,
-                .io_failure => break :blk .io_failure,
+                .io_failure => |err| break :blk .{ .io_failure = err },
             }
             break :blk .{ .valid = stat.permissions };
         },
@@ -1191,7 +1183,7 @@ fn validateTargetEntry(
             .{ .follow_symlinks = false },
         ) catch |err| return switch (err) {
             error.FileNotFound => .valid,
-            else => if (pathStateChanged(err)) .changed else .io_failure,
+            else => if (pathStateChanged(err)) .changed else .{ .io_failure = err },
         };
         return .changed;
     }
@@ -1200,13 +1192,13 @@ fn validateTargetEntry(
     // DurablePathUnsafe, which is a change here, as before.
     var file = io_mod.openExistingReadOnlyRegularFile(parent, name, .no_follow) catch |err| return switch (err) {
         error.DurablePathUnsafe => .changed,
-        else => if (pathStateChanged(err)) .changed else .io_failure,
+        else => if (pathStateChanged(err)) .changed else .{ .io_failure = err },
     };
     defer file.close(zio);
-    const stat = file.stat(zio) catch return .io_failure;
+    const stat = file.stat(zio) catch |err| return .{ .io_failure = err };
     if (stat.kind != .file) return .changed;
     const actual_identity = pathing.fileIdentity(
-        pathing.descriptorDevice(file.handle) catch return .io_failure,
+        pathing.descriptorDevice(file.handle) catch |err| return .{ .io_failure = err },
         stat,
     );
     return if (identityEql(actual_identity, expected_identity.?))
@@ -1239,15 +1231,15 @@ fn cleanupCreatedParent(
         zio,
         policy.anchorPath(),
         .{ .follow_symlinks = false },
-    ) catch return createdParentResidue(created, null, .identity_changed);
+    ) catch return createdParentResidue(created, .identity_changed);
 
     const anchor_identity = pathing.directoryIdentity(current) catch {
         current.close(zio);
-        return createdParentResidue(created, null, .identity_changed);
+        return createdParentResidue(created, .identity_changed);
     };
     if (!identityEql(anchor_identity, policy.anchor.identity)) {
         current.close(zio);
-        return createdParentResidue(created, null, .identity_changed);
+        return createdParentResidue(created, .identity_changed);
     }
 
     for (policy.traversal_directories[0..created.component_index], 0..) |entry, index| {
@@ -1260,17 +1252,17 @@ fn cleanupCreatedParent(
             .{ .follow_symlinks = false },
         ) catch {
             current.close(zio);
-            return createdParentResidue(created, null, .identity_changed);
+            return createdParentResidue(created, .identity_changed);
         };
         const actual_identity = pathing.directoryIdentity(next) catch {
             next.close(zio);
             current.close(zio);
-            return createdParentResidue(created, null, .identity_changed);
+            return createdParentResidue(created, .identity_changed);
         };
         if (!identityEql(actual_identity, realized[index])) {
             next.close(zio);
             current.close(zio);
-            return createdParentResidue(created, null, .identity_changed);
+            return createdParentResidue(created, .identity_changed);
         }
         current.close(zio);
         current = next;
@@ -1286,20 +1278,19 @@ fn cleanupCreatedParent(
         .{ .follow_symlinks = false },
     ) catch |err| switch (err) {
         error.FileNotFound => return null,
-        else => return createdParentResidue(created, null, .identity_changed),
+        else => return createdParentResidue(created, .identity_changed),
     };
     const observed = pathing.directoryIdentity(child) catch {
         child.close(zio);
-        return createdParentResidue(created, null, .identity_changed);
+        return createdParentResidue(created, .identity_changed);
     };
     child.close(zio);
     if (!identityEql(observed, created.identity)) {
-        return createdParentResidue(created, observed, .identity_changed);
+        return createdParentResidue(created, .identity_changed);
     }
 
     current.deleteDir(zio, component) catch |err| return createdParentResidue(
         created,
-        observed,
         if (err == error.DirNotEmpty) .not_empty else .remove_failed,
     );
     return null;
@@ -1307,14 +1298,10 @@ fn cleanupCreatedParent(
 
 fn createdParentResidue(
     created: CreatedParentRecord,
-    observed_identity: ?file_mutation_contract.FileIdentity,
     reason: ParentCleanupResidueReason,
 ) CreatedParentResidue {
     return .{
-        .component_index = created.component_index,
         .path_end = created.path_end,
-        .permission_target_index = created.permission_target_index,
-        .observed_identity = observed_identity,
         .reason = reason,
     };
 }
@@ -1571,7 +1558,6 @@ fn verifyAndReadPreimage(
 fn derivePostimage(
     alloc: Allocator,
     input: file_mutation_contract.FileMutationInput,
-    canonical_target_path: []const u8,
     preimage: file_mutation_contract.Preimage,
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) error{OutOfMemory}!PostimageResult {
@@ -1579,31 +1565,20 @@ fn derivePostimage(
         .write => |write| .{
             .content = try alloc.dupe(u8, write.content),
         },
-        .edit => |edit| deriveEditPostimage(alloc, edit, canonical_target_path, preimage, failure_detail),
+        .edit => |edit| deriveEditPostimage(alloc, edit, preimage, failure_detail),
     };
 }
 
 fn deriveEditPostimage(
     alloc: Allocator,
     edit: file_mutation_contract.EditInput,
-    canonical_target_path: []const u8,
     preimage: file_mutation_contract.Preimage,
     failure_detail: file_mutation_contract.EditFailureDetail,
 ) error{OutOfMemory}!PostimageResult {
-    const present = switch (preimage) {
+    const before = switch (preimage) {
         .absent => return .{ .semantic_failure = identity_changed_message },
-        .present => |value| value,
+        .present => |value| value.content,
     };
-    const before = present.content;
-    // A range proves freshness, not intent. It may narrow an exact edit, never select its text.
-    const guard = if (edit.edit_range) |raw| blk: {
-        const token = edit_range.parse(raw) orelse return .{ .semantic_failure = edit_range.malformed_message };
-        if (!edit_range.verify(token, canonical_target_path, present.content_hash)) {
-            return .{ .semantic_failure = edit_range_mismatch_message };
-        }
-        break :blk edit_range.locateLineSpan(before, token.start_line, token.line_count) orelse
-            return .{ .semantic_failure = edit_range_bounds_message };
-    } else null;
     if (std.mem.eql(u8, edit.old_string, edit.new_string)) {
         return .{ .semantic_failure = edit_failed_label ++ identical_words };
     }
@@ -1640,16 +1615,6 @@ fn deriveEditPostimage(
     ).?;
     const prefix_len = match_start;
     const suffix_start = match_start + old_string.len;
-    if (guard) |span| {
-        // countOccurrences skips overlapping matches, such as both copies of "aba" in "ababa".
-        const overlap_end = @min(before.len, suffix_start + old_string.len - 1);
-        if (std.mem.find(u8, before[match_start + 1 .. overlap_end], old_string) != null) {
-            return .{ .semantic_failure = edit_failed_label ++ "old_string is not unique, provide more context" };
-        }
-        if (match_start < span.start_byte or suffix_start > span.end_byte) {
-            return .{ .semantic_failure = edit_failed_label ++ "old_string is outside edit_range. Re-read the intended location and include unique surrounding text." };
-        }
-    }
     var after_len = std.math.add(
         usize,
         prefix_len,
@@ -1687,11 +1652,7 @@ const edit_failed_label = "edit_file failed: ";
 const not_found_words = "old_string not found";
 const not_unique_words = "old_string is not unique (found ";
 const identical_words = "old_string and new_string are identical";
-const edit_range_mismatch_words = "edit_range does not match";
-const edit_range_bounds_words = "edit_range is out of bounds";
 const not_found_message = edit_failed_label ++ not_found_words ++ " in file. Re-read the file to see its current contents; if the change is already applied, do not retry this edit.";
-const edit_range_mismatch_message = edit_failed_label ++ edit_range_mismatch_words ++ " the current file version or path. Re-read the file with for_edit=true and retry with the new edit_range.";
-const edit_range_bounds_message = edit_failed_label ++ edit_range_bounds_words ++ " for the current file. Re-read the file with for_edit=true and retry with the new edit_range.";
 
 /// A failed edit in the few words a person reads, such as "text not found"
 /// for "edit_file failed: old_string not found in file; ...": the messages
@@ -1702,9 +1663,6 @@ pub fn plainEditFailure(alloc: Allocator, failure: []const u8) error{OutOfMemory
     const words = withoutFailureLabel(failure);
     if (std.mem.startsWith(u8, words, not_found_words)) return "text not found";
     if (std.mem.startsWith(u8, words, identical_words)) return "no change";
-    if (std.mem.startsWith(u8, words, edit_range.malformed_words)) return "invalid line range";
-    if (std.mem.startsWith(u8, words, edit_range_mismatch_words)) return "stale line range";
-    if (std.mem.startsWith(u8, words, edit_range_bounds_words)) return "line range out of bounds";
     if (std.mem.startsWith(u8, words, not_unique_words)) {
         const count = words[not_unique_words.len..];
         const digits = for (count, 0..) |byte, index| {
@@ -1753,9 +1711,6 @@ test "a failed edit reads in a few plain words" {
         .{ .failure = total_content_too_large_message[0..157] ++ "…", .words = "file too large" },
         .{ .failure = withoutFailureLabel(file_too_large_message)[0..90] ++ "…", .words = "file too large" },
         .{ .failure = identity_changed_message, .words = null },
-        .{ .failure = edit_range.malformed_message, .words = "invalid line range" },
-        .{ .failure = edit_range_mismatch_message, .words = "stale line range" },
-        .{ .failure = edit_range_bounds_message, .words = "line range out of bounds" },
         .{ .failure = "edit_file failed: old_string is not unique (found many)", .words = null },
     };
     for (cases) |case| {
@@ -1783,7 +1738,7 @@ const max_shown_occurrences = 3;
 /// Lines shown before and after each occurrence of a not-unique old_string.
 const context_lines_before = 2;
 const context_lines_after = 2;
-/// Maximum distinct differing replacement/control codepoints noted on a near-match (`RULES.md` R3.7).
+/// Maximum distinct differing replacement/control codepoints noted on a near-match (`RULES.md` D8).
 const max_noted_codepoints = 4;
 /// Bounds the line comparison on large files; a longer old_string still
 /// places its window by its first lines.
@@ -1826,9 +1781,9 @@ fn notFoundMessage(alloc: Allocator, content: []const u8, old_string: []const u8
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     if (span.first == span.last) {
-        try out.print(alloc, edit_failed_label ++ not_found_words ++ " in file; the closest match is line {d}.\nIt currently reads:\n", .{span.first + 1});
+        try fmt_rt.appendPrint(&out, alloc, edit_failed_label ++ not_found_words ++ " in file; the closest match is line {d}.\nIt currently reads:\n", .{span.first + 1});
     } else {
-        try out.print(alloc, edit_failed_label ++ not_found_words ++ " in file; the closest match is lines {d}-{d}.\nThey currently read:\n", .{ span.first + 1, span.last + 1 });
+        try fmt_rt.appendPrint(&out, alloc, edit_failed_label ++ not_found_words ++ " in file; the closest match is lines {d}-{d}.\nThey currently read:\n", .{ span.first + 1, span.last + 1 });
     }
     const snippet = content[span.start..span.end];
     try out.appendSlice(alloc, snippet);
@@ -1943,8 +1898,8 @@ fn appendHiddenCodepointNote(
     for (noted.items[0..noted.count], 0..) |item, i| {
         if (i > 0) try out.appendSlice(alloc, ", ");
         switch (item) {
-            .codepoint => |cp| try out.print(alloc, "U+{X:0>4}", .{cp}),
-            .invalid_byte => |byte| try out.print(alloc, "0x{X:0>2}", .{byte}),
+            .codepoint => |cp| try fmt_rt.appendPrint(out, alloc, "U+{X:0>4}", .{cp}),
+            .invalid_byte => |byte| try fmt_rt.appendPrint(out, alloc, "0x{X:0>2}", .{byte}),
         }
     }
     if (noted.more) try out.appendSlice(alloc, ", ...");
@@ -1957,9 +1912,9 @@ fn notUniqueMessage(alloc: Allocator, content: []const u8, old_string: []const u
     const found = occurrenceLines(content, old_string);
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
-    try out.print(alloc, edit_failed_label ++ not_unique_words ++ "{d} occurrences, on line{s} ", .{ occurrence_count, if (found.count == 1) "" else "s" });
+    try fmt_rt.appendPrint(&out, alloc, edit_failed_label ++ not_unique_words ++ "{d} occurrences, on line{s} ", .{ occurrence_count, if (found.count == 1) "" else "s" });
     for (found.numbers[0..found.count], 0..) |number, i| {
-        try out.print(alloc, "{s}{d}", .{ if (i == 0) "" else ", ", number });
+        try fmt_rt.appendPrint(&out, alloc, "{s}{d}", .{ if (i == 0) "" else ", ", number });
     }
     if (found.more) try out.appendSlice(alloc, ", ...");
     try out.appendSlice(alloc, "), provide more context");
@@ -2023,9 +1978,9 @@ fn appendOccurrenceSnippets(alloc: Allocator, out: *std.ArrayList(u8), content: 
         const first_line = 1 + std.mem.count(u8, content[0..begin], "\n");
         const last_line = first_line + std.mem.count(u8, content[begin..end], "\n");
         if (first_line == last_line) {
-            try out.print(alloc, "\nLine {d} reads:\n", .{first_line});
+            try fmt_rt.appendPrint(out, alloc, "\nLine {d} reads:\n", .{first_line});
         } else {
-            try out.print(alloc, "\nLines {d}-{d} read:\n", .{ first_line, last_line });
+            try fmt_rt.appendPrint(out, alloc, "\nLines {d}-{d} read:\n", .{ first_line, last_line });
         }
         try out.appendSlice(alloc, content[begin..end]);
         shown += 1;
@@ -2585,8 +2540,6 @@ test "prepare derives a missing write without creating the target" {
 }
 
 test "prepare shows the canonical external target when a symlink redirects outside the workspace" {
-    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
-
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
@@ -3401,15 +3354,6 @@ test "prepare enforces independent preimage and postimage caps" {
         edited_file_too_large_message,
         try expectSemanticFailure(arena, postimage_call, postimage_policy),
     );
-    var buf: [edit_range.max_token_bytes]u8 = undefined;
-    const canonical = try io_mod.dirRealpathAlloc(arena, tmp.dir, "maximum.txt");
-    const token = testRangeToken(canonical, maximum_preimage, 1, 1, &buf);
-    const guarded: types.ToolCall = .{
-        .id = "oversized-guarded-postimage",
-        .name = "edit_file",
-        .arguments_json = try editRangeArgumentsJson(arena, "maximum.txt", token, "a", "aa"),
-    };
-    try std.testing.expectEqualStrings(edited_file_too_large_message, try expectSemanticFailure(arena, guarded, try evaluatePolicy(arena, root, guarded)));
 }
 
 test "prepare hashes exact raw JSON bytes" {
@@ -3485,8 +3429,6 @@ test "prepare rejects call target and authority identity mismatches" {
 }
 
 test "prepare rejects an intermediate-directory retarget" {
-    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
-
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDir(std.testing.io, "approved", .default_dir);
@@ -4612,8 +4554,8 @@ test "apply rejects replacement of transaction-created parent directories" {
 
         try std.testing.expectEqual(@as(usize, 2), rejected.created_parent_residue.len);
         try std.testing.expect(
-            rejected.created_parent_residue[0].component_index >
-                rejected.created_parent_residue[1].component_index,
+            rejected.created_parent_residue[0].path_end >
+                rejected.created_parent_residue[1].path_end,
         );
         try std.testing.expectError(
             error.FileNotFound,
@@ -4708,23 +4650,20 @@ test "apply returns deepest-first bounded residue when created parents are not e
     );
     try std.testing.expectEqual(@as(usize, 2), rejected.created_parent_residue.len);
     try std.testing.expect(
-        rejected.created_parent_residue[0].component_index >
-            rejected.created_parent_residue[1].component_index,
+        rejected.created_parent_residue[0].path_end >
+            rejected.created_parent_residue[1].path_end,
     );
     for (rejected.created_parent_residue) |residue| {
         try std.testing.expectEqual(
             ParentCleanupResidueReason.not_empty,
             residue.reason,
         );
-        try std.testing.expect(residue.observed_identity != null);
     }
     const blocker = try readTestFile(call_alloc, &tmp, "one/two/blocker");
     try std.testing.expectEqualStrings("", blocker);
 }
 
 test "apply preserves the existing destination mode" {
-    if (builtin.target.os.tag == .windows) return error.SkipZigTest;
-
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try createFile(&tmp, "mode.txt", "old");
@@ -4875,243 +4814,243 @@ test "2090_U4: verifyFreshness on absent target creates no parent directories an
     try std.testing.expectError(error.FileNotFound, tmp.dir.openDir(std.testing.io, "missing", .{}));
 }
 
-fn editRangeArgumentsJson(
-    alloc: Allocator,
-    path: []const u8,
-    range_token: []const u8,
-    old_string: []const u8,
-    new_string: []const u8,
-) ![]u8 {
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
-
-    try out.writer.writeAll("{\"path\":");
-    try text_utils.writeJsonCompact(path, &out.writer);
-    try out.writer.writeAll(",\"edit_range\":");
-    try text_utils.writeJsonCompact(range_token, &out.writer);
-    try out.writer.writeAll(",\"old_string\":");
-    try text_utils.writeJsonCompact(old_string, &out.writer);
-    try out.writer.writeAll(",\"new_string\":");
-    try text_utils.writeJsonCompact(new_string, &out.writer);
-    try out.writer.writeByte('}');
-    return out.toOwnedSlice();
+fn prepareUnreadableWrite(alloc: Allocator, tmp: *std.testing.TmpDir) !void {
+    try createFile(tmp, "cloud.txt", "old\n");
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call: types.ToolCall = .{ .id = "unreadable", .name = "write_file", .arguments_json = try writeArgumentsJson(arena, "cloud.txt", "new\n") };
+    const policy = try evaluatePolicy(arena, try workspaceRoot(arena, tmp.*), call);
+    const input = try decodeTestMutationInput(arena, call);
+    io_mod.stat_check_for_test = &@import("../shared/dataless_policy_probe.zig").failCloudStat;
+    defer io_mod.stat_check_for_test = null;
+    if (prepare(arena, call, input, policy, .plain)) |result| switch (result) {
+        .prepared => return error.TestUnexpectedResult,
+        .semantic_failure => {},
+    } else |_| {}
+}
+test "a write never replaces a target whose preimage could not be read" {
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try prepareUnreadableWrite(std.testing.allocator, &tmp);
+    const old = try readTestFile(std.testing.allocator, &tmp, "cloud.txt");
+    defer std.testing.allocator.free(old);
+    try std.testing.expectEqualStrings("old\n", old);
 }
 
-fn testRangeToken(
-    canonical_path: []const u8,
-    content: []const u8,
-    start_line: usize,
-    line_count: usize,
-    buf: *[edit_range.max_token_bytes]u8,
-) []const u8 {
-    var hash: edit_range.Digest = undefined;
-    std.crypto.hash.sha2.Sha256.hash(content, &hash, .{});
-    const token = edit_range.create(canonical_path, hash, start_line, line_count).?;
-    return edit_range.format(token, buf);
-}
-
-test "edit_range guards the exact text only, including line endings and deletion" {
-    const path = "/workspace/note";
-    const Case = struct { content: []const u8, old: []const u8, new: []const u8, want: []const u8 };
-    const lf = "one\ntwo\nthree\n";
-    const crlf = "one\r\ntwo\r\nthree\r\n";
-    for ([_]Case{
-        .{ .content = lf, .old = "two", .new = "TWO", .want = "one\nTWO\nthree\n" },
-        .{ .content = lf, .old = "two\n", .new = "TWO\n", .want = "one\nTWO\nthree\n" },
-        .{ .content = lf, .old = "two\n", .new = "\n", .want = "one\n\nthree\n" },
-        .{ .content = lf, .old = "two\n", .new = "", .want = "one\nthree\n" },
-        .{ .content = crlf, .old = "two", .new = "TWO", .want = "one\r\nTWO\r\nthree\r\n" },
-        .{ .content = crlf, .old = "two\r\n", .new = "TWO\n", .want = "one\r\nTWO\nthree\r\n" },
-        .{ .content = crlf, .old = "two\r\n", .new = "TWO\r\n", .want = "one\r\nTWO\r\nthree\r\n" },
-        .{ .content = crlf, .old = "two\r\n", .new = "", .want = "one\r\nthree\r\n" },
-        .{ .content = "one\ntwo", .old = "two", .new = "TWO", .want = "one\nTWO" },
-        .{ .content = "one\ntwo", .old = "two", .new = "", .want = "one\n" },
-    }) |case| {
-        var hash: types.ContentHash = undefined;
-        std.crypto.hash.sha2.Sha256.hash(case.content, &hash, .{});
-        var buf: [edit_range.max_token_bytes]u8 = undefined;
-        const result = try deriveEditPostimage(std.testing.allocator, .{
-            .path = @constCast(path),
-            .old_string = @constCast(case.old),
-            .new_string = @constCast(case.new),
-            .edit_range = @constCast(testRangeToken(path, case.content, 2, 1, &buf)),
-        }, path, .{ .present = .{ .content = case.content, .content_hash = hash } }, .plain);
-        const after = switch (result) {
-            .content => |bytes| bytes,
-            .semantic_failure => return error.UnexpectedSemanticFailure,
-        };
-        defer std.testing.allocator.free(after);
-        try std.testing.expectEqualStrings(case.want, after);
-    }
-}
-
-test "edit_range rejects overlapping matches even within one verified line" {
-    const content = "ababa";
-    const path = "/workspace/note";
-    var hash: types.ContentHash = undefined;
-    std.crypto.hash.sha2.Sha256.hash(content, &hash, .{});
-    var buf: [edit_range.max_token_bytes]u8 = undefined;
-    const result = try deriveEditPostimage(std.testing.allocator, .{
-        .path = @constCast(path),
-        .old_string = @constCast("aba"),
-        .new_string = @constCast("x"),
-        .edit_range = @constCast(testRangeToken(path, content, 1, 1, &buf)),
-    }, path, .{ .present = .{ .content = content, .content_hash = hash } }, .plain);
-    switch (result) {
-        .content => |after| {
-            std.testing.allocator.free(after);
-            return error.AmbiguousEditApplied;
-        },
-        .semantic_failure => |reason| try std.testing.expect(std.mem.find(u8, reason, "not unique") != null),
-    }
-}
-
-test "edit_range prepare and apply guard unique text, preserve separators, delete on empty, and reject stale or wrong-path tokens without disclosure" {
+test "apply surfaces AccessDenied for read-only 0444 file and 0555 parent directory" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+
+    inline for (.{ "edit_file", "write_file" }) |tool_name| {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try createFile(&tmp, "readonly.txt", "before\n");
+        try tmp.dir.setFilePermissions(zio, "readonly.txt", .fromMode(0o444), .{});
+        defer tmp.dir.setFilePermissions(zio, "readonly.txt", .fromMode(0o644), .{}) catch {};
+
+        var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer call_arena_state.deinit();
+        var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer result_arena_state.deinit();
+        const call_alloc = call_arena_state.allocator();
+        const result_alloc = result_arena_state.allocator();
+        const root = try workspaceRoot(call_alloc, tmp);
+        const args = if (comptime std.mem.eql(u8, tool_name, "edit_file"))
+            try editArgumentsJson(call_alloc, "readonly.txt", "before", "after")
+        else
+            try writeArgumentsJson(call_alloc, "readonly.txt", "after\n");
+        const call: types.ToolCall = .{
+            .id = "ro-file-" ++ tool_name,
+            .name = tool_name,
+            .arguments_json = args,
+        };
+        const prepared = try prepareForApply(call_alloc, root, call);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+
+        const rejected = try expectApplyRejected(
+            try apply(call_alloc, result_alloc, call, executionAuthorization(prepared), &cancel_flag),
+            .{ .io_failure = error.AccessDenied },
+        );
+        try std.testing.expectEqual(@as(usize, 0), rejected.created_parent_residue.len);
+        try expectNoStageFiles(root);
+        const disk = try readTestFile(alloc, &tmp, "readonly.txt");
+        defer alloc.free(disk);
+        try std.testing.expectEqualStrings("before\n", disk);
+    }
+
+    const euid = std.c.geteuid();
+    if (euid != 0) {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try tmp.dir.createDirPath(zio, "locked");
+        try createFile(&tmp, "locked/target.txt", "before\n");
+        try tmp.dir.setFilePermissions(zio, "locked", .fromMode(0o555), .{});
+        defer tmp.dir.setFilePermissions(zio, "locked", .fromMode(0o755), .{}) catch {};
+
+        var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer call_arena_state.deinit();
+        var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer result_arena_state.deinit();
+        const call_alloc = call_arena_state.allocator();
+        const result_alloc = result_arena_state.allocator();
+        const root = try workspaceRoot(call_alloc, tmp);
+        const call: types.ToolCall = .{
+            .id = "ro-dir-write",
+            .name = "write_file",
+            .arguments_json = try writeArgumentsJson(call_alloc, "locked/target.txt", "after\n"),
+        };
+        const prepared = try prepareForApply(call_alloc, root, call);
+        var cancel_flag = std.atomic.Value(bool).init(false);
+
+        const rejected = try expectApplyRejected(
+            try apply(call_alloc, result_alloc, call, executionAuthorization(prepared), &cancel_flag),
+            .{ .io_failure = error.AccessDenied },
+        );
+        try std.testing.expectEqual(@as(usize, 0), rejected.created_parent_residue.len);
+        try expectNoStageFiles(root);
+        const disk = try readTestFile(alloc, &tmp, "locked/target.txt");
+        defer alloc.free(disk);
+        try std.testing.expectEqualStrings("before\n", disk);
+    }
+}
+
+test "applyWithTestControls threads exact injected error across hooks and keeps error.Canceled distinct from cancel_flag" {
+    const alloc = std.testing.allocator;
+    const Hook = enum {
+        after_write_chunk,
+        after_stage,
+        after_final_preimage_read,
+        after_final_validation,
+    };
+    const Injected = struct {
+        err: anyerror,
+
+        fn failChunk(ctx: ?*anyopaque, _: usize) anyerror!void {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return self.err;
+        }
+
+        fn failDir(ctx: ?*anyopaque, _: std.Io.Dir, _: []const u8) anyerror!void {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return self.err;
+        }
+
+        fn failFinal(ctx: ?*anyopaque) anyerror!void {
+            const self: *const @This() = @ptrCast(@alignCast(ctx.?));
+            return self.err;
+        }
+    };
+    const errors = [_]anyerror{
+        error.NoSpaceLeft,
+        error.ReadOnlyFileSystem,
+        error.InputOutput,
+    };
+    inline for (@typeInfo(Hook).@"enum".field_names) |hook_name| {
+        const hook: Hook = @field(Hook, hook_name);
+        for (errors) |injected_err| {
+            var tmp = std.testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            try createFile(&tmp, "target.txt", "initial\n");
+
+            var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer call_arena_state.deinit();
+            var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+            defer result_arena_state.deinit();
+            const call_alloc = call_arena_state.allocator();
+            const result_alloc = result_arena_state.allocator();
+            const root = try workspaceRoot(call_alloc, tmp);
+            const call: types.ToolCall = .{
+                .id = "inject-" ++ hook_name,
+                .name = "write_file",
+                .arguments_json = try writeArgumentsJson(call_alloc, "target.txt", "updated\n"),
+            };
+            const prepared = try prepareForApply(call_alloc, root, call);
+            var cancel_flag = std.atomic.Value(bool).init(false);
+            var injected: Injected = .{ .err = injected_err };
+            var controls: ApplyTestControls = .{ .ctx = &injected };
+            switch (hook) {
+                .after_write_chunk => controls.after_write_chunk = Injected.failChunk,
+                .after_stage => controls.after_stage = Injected.failDir,
+                .after_final_preimage_read => controls.after_final_preimage_read = Injected.failDir,
+                .after_final_validation => controls.after_final_validation = Injected.failFinal,
+            }
+
+            const rejected = try expectApplyRejected(
+                try applyWithTestControls(
+                    call_alloc,
+                    result_alloc,
+                    call,
+                    executionAuthorization(prepared),
+                    &cancel_flag,
+                    controls,
+                ),
+                .{ .io_failure = injected_err },
+            );
+            try std.testing.expectEqual(@as(usize, 0), rejected.created_parent_residue.len);
+            try expectNoStageFiles(root);
+            const disk = try readTestFile(alloc, &tmp, "target.txt");
+            defer alloc.free(disk);
+            try std.testing.expectEqualStrings("initial\n", disk);
+        }
+    }
+
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try createFile(&tmp, "target.txt", "initial\n");
+
+    var call_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer call_arena_state.deinit();
+    var result_arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer result_arena_state.deinit();
+    const call_alloc = call_arena_state.allocator();
+    const result_alloc = result_arena_state.allocator();
+    const root = try workspaceRoot(call_alloc, tmp);
+    const call: types.ToolCall = .{
+        .id = "inject-io-canceled",
+        .name = "write_file",
+        .arguments_json = try writeArgumentsJson(call_alloc, "target.txt", "updated\n"),
+    };
+    const prepared = try prepareForApply(call_alloc, root, call);
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var injected: Injected = .{ .err = error.Canceled };
+
+    const rejected = try expectApplyRejected(
+        try applyWithTestControls(
+            call_alloc,
+            result_alloc,
+            call,
+            executionAuthorization(prepared),
+            &cancel_flag,
+            .{ .ctx = &injected, .after_write_chunk = Injected.failChunk },
+        ),
+        .{ .io_failure = error.Canceled },
+    );
+    try std.testing.expect(std.meta.activeTag(rejected.reason) != .cancelled);
+    try expectNoStageFiles(root);
+}
+
+test "verifyFreshness allows unchanged no-op write on 0444 read-only file" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
-    const root = try workspaceRoot(alloc, tmp);
-    defer alloc.free(root);
-
-    const dup_lf = "dup();\nsecond: dup();\ndup();\n";
-    const crlf_content = "first\r\nsecond\r\nthird\r\n";
-    const no_eof_content = "head\ntail";
-    const secret_content = "api_key = TOP_SECRET_RANGE_TOKEN\n";
-    try createFile(&tmp, "dup.txt", dup_lf);
-    try createFile(&tmp, "copy.txt", dup_lf);
-    try createFile(&tmp, "crlf.txt", crlf_content);
-    try createFile(&tmp, "noeof.txt", no_eof_content);
-    try createFile(&tmp, "secret.txt", secret_content);
+    try createFile(&tmp, "readonly.txt", "same\n");
+    try tmp.dir.setFilePermissions(zio, "readonly.txt", .fromMode(0o444), .{});
+    defer tmp.dir.setFilePermissions(zio, "readonly.txt", .fromMode(0o644), .{}) catch {};
 
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-
-    const dup_canonical = try io_mod.dirRealpathAlloc(arena, tmp.dir, "dup.txt");
-    const crlf_canonical = try io_mod.dirRealpathAlloc(arena, tmp.dir, "crlf.txt");
-    const noeof_canonical = try io_mod.dirRealpathAlloc(arena, tmp.dir, "noeof.txt");
-
-    // The token cannot make repeated text unique or move a match into its span.
-    var dup_buf: [edit_range.max_token_bytes]u8 = undefined;
-    const dup_token = testRangeToken(dup_canonical, dup_lf, 2, 1, &dup_buf);
-    for ([_][]const u8{ "dup();", "second: dup();\ndup();", "dup();\nsecond:" }) |old| {
-        const rejected: types.ToolCall = .{
-            .id = "range-ambiguous-or-crossing",
-            .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "dup.txt", dup_token, old, "changed();"),
-        };
-        const policy = try evaluatePolicy(arena, root, rejected);
-        const failure = try expectSemanticFailure(arena, rejected, policy);
-        const reason = if (std.mem.eql(u8, old, "dup();")) "not unique" else "outside edit_range";
-        try std.testing.expect(std.mem.find(u8, failure, reason) != null);
-    }
-    {
-        const call: types.ToolCall = .{
-            .id = "range-dup",
-            .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "dup.txt", dup_token, "second: dup();", "changed();"),
-        };
-        const prepared = try prepareForApply(arena, root, call);
-        try std.testing.expectEqualStrings("dup();\nchanged();\ndup();\n", prepared.prepared.after_content);
-        var cancel_flag = std.atomic.Value(bool).init(false);
-        const applied = try apply(arena, arena, call, executionAuthorization(prepared), &cancel_flag);
-        try std.testing.expect(applied == .committed);
-        const disk = try readTestFile(alloc, &tmp, "dup.txt");
-        defer alloc.free(disk);
-        try std.testing.expectEqualStrings("dup();\nchanged();\ndup();\n", disk);
-    }
-
-    // 2. Stale token (same file after commit) is refused without writing.
-    {
-        const call: types.ToolCall = .{
-            .id = "range-stale",
-            .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "dup.txt", dup_token, "changed();", "stale();"),
-        };
-        const policy = try evaluatePolicy(arena, root, call);
-        const failure = try expectSemanticFailureWithDetail(arena, call, policy, .file_lines);
-        try std.testing.expectEqualStrings(edit_range_mismatch_message, failure);
-        try std.testing.expect(std.mem.find(u8, failure, "changed();") == null);
-    }
-
-    // 3. Wrong-path token (even when copy.txt has identical content) is refused.
-    {
-        const call: types.ToolCall = .{
-            .id = "range-wrong-path",
-            .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "copy.txt", dup_token, "second: dup();", "hijack();"),
-        };
-        const policy = try evaluatePolicy(arena, root, call);
-        const failure = try expectSemanticFailureWithDetail(arena, call, policy, .file_lines);
-        try std.testing.expectEqualStrings(edit_range_mismatch_message, failure);
-    }
-
-    // 4. Failed range edit never discloses target contents even with .file_lines detail.
-    {
-        const call: types.ToolCall = .{
-            .id = "range-no-leak",
-            .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "secret.txt", dup_token, "second: dup();", "x"),
-        };
-        const policy = try evaluatePolicy(arena, root, call);
-        const failure = try expectSemanticFailureWithDetail(arena, call, policy, .file_lines);
-        try std.testing.expectEqualStrings(edit_range_mismatch_message, failure);
-        try std.testing.expect(std.mem.find(u8, failure, "TOP_SECRET_RANGE_TOKEN") == null);
-    }
-
-    // 5. CRLF preservation and empty-string deletion.
-    var crlf_buf: [edit_range.max_token_bytes]u8 = undefined;
-    const crlf_token = testRangeToken(crlf_canonical, crlf_content, 2, 1, &crlf_buf);
-    {
-        const call: types.ToolCall = .{
-            .id = "range-crlf",
-            .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "crlf.txt", crlf_token, "second", "SECOND"),
-        };
-        const policy = try evaluatePolicy(arena, root, call);
-        const prepared = try expectPrepared(arena, call, policy);
-        try std.testing.expectEqualStrings("first\r\nSECOND\r\nthird\r\n", prepared.after_content);
-    }
-    {
-        const call: types.ToolCall = .{
-            .id = "range-delete",
-            .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "crlf.txt", crlf_token, "second\r\n", ""),
-        };
-        const policy = try evaluatePolicy(arena, root, call);
-        const prepared = try expectPrepared(arena, call, policy);
-        try std.testing.expectEqualStrings("first\r\nthird\r\n", prepared.after_content);
-    }
-
-    // 6. EOF without trailing newline is preserved.
-    var noeof_buf: [edit_range.max_token_bytes]u8 = undefined;
-    const noeof_token = testRangeToken(noeof_canonical, no_eof_content, 2, 1, &noeof_buf);
-    {
-        const call: types.ToolCall = .{
-            .id = "range-noeof",
-            .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "noeof.txt", noeof_token, "tail", "TAIL"),
-        };
-        const policy = try evaluatePolicy(arena, root, call);
-        const prepared = try expectPrepared(arena, call, policy);
-        try std.testing.expectEqualStrings("head\nTAIL", prepared.after_content);
-    }
-
-    // 7. Mid-flight disk modification between prepare and apply is caught by preimage revalidation.
-    {
-        const call: types.ToolCall = .{
-            .id = "range-racy-apply",
-            .name = "edit_file",
-            .arguments_json = try editRangeArgumentsJson(arena, "noeof.txt", noeof_token, "tail", "TAIL"),
-        };
-        const prepared = try prepareForApply(arena, root, call);
-        try createFile(&tmp, "noeof.txt", "head\nconcurrent_change");
-        var cancel_flag = std.atomic.Value(bool).init(false);
-        const applied = try apply(arena, arena, call, executionAuthorization(prepared), &cancel_flag);
-        try std.testing.expect(applied == .rejected);
-        try std.testing.expectEqual(ApplyRejectionReason.stale_preimage, applied.rejected.reason);
-        const disk = try readTestFile(alloc, &tmp, "noeof.txt");
-        defer alloc.free(disk);
-        try std.testing.expectEqualStrings("head\nconcurrent_change", disk);
-    }
+    const root = try workspaceRoot(arena, tmp);
+    const call: types.ToolCall = .{
+        .id = "ro-noop-freshness",
+        .name = "write_file",
+        .arguments_json = try writeArgumentsJson(arena, "readonly.txt", "same\n"),
+    };
+    const prepared = try prepareForApply(arena, root, call);
+    try std.testing.expect(file_mutation_contract.preparedMutationIsNoop(prepared.prepared));
+    try std.testing.expect(verifyFreshness(call, executionAuthorization(prepared)) == null);
 }

@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
@@ -33,12 +34,6 @@ const corrupt_keep_count: usize = 3;
 pub const OpenMode = enum {
     read_only,
     writable,
-};
-
-pub const Availability = union(enum) {
-    read_only_absent,
-    writable,
-    unavailable,
 };
 
 pub const StatuslineItem = enum {
@@ -274,7 +269,6 @@ const CommittedSettings = struct {
     scope: SettingsScope,
     cleanup: LegacyCleanup = .{},
     permission_rules_removed: usize = 0,
-    authority_reduced: bool = false,
 };
 
 pub const CommitOutcome = union(enum) {
@@ -315,7 +309,6 @@ const RawPrimary = union(enum) {
 
 const PatchApplication = struct {
     changed: bool = false,
-    authority_reduced: bool = false,
     permission_rules_removed: usize = 0,
     legacy_fields_removed: usize = 0,
     legacy_workspaces_changed: usize = 0,
@@ -440,16 +433,15 @@ pub const SavePath = enum { folder, lock, file };
 pub const Store = struct {
     durable_home: ?io_mod.VerifiedDir,
     display_root: []u8,
-    availability: Availability,
     mode: OpenMode,
     /// A read-only open removes group and other write access instead of
     /// refusing it. Only `initFromHomeTighteningReadOnly` sets it.
     tighten_loose_modes: bool = false,
     tightened: Tightened = .{},
-    commit_count: usize = 0,
-    forced_fingerprint_conflicts: usize = 0,
-    fail_parent_sync_after_rename: bool = false,
-    fail_migration_snapshot: bool = false,
+    commit_count: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+    forced_fingerprint_conflicts: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
+    fail_parent_sync_after_rename: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+    fail_migration_snapshot: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
     last_failure_cleanup: LegacyCleanup = .{},
     /// The path the last failed mutation could not use. A failed open is always the folder's, so the caller names it.
     last_failed_path: SavePath = .file,
@@ -458,7 +450,6 @@ pub const Store = struct {
         return .{
             .durable_home = null,
             .display_root = try profile_paths.rootDir(alloc, home_path),
-            .availability = .read_only_absent,
             .mode = .read_only,
         };
     }
@@ -532,7 +523,6 @@ pub const Store = struct {
         return .{
             .durable_home = .{ .dir = durable_home },
             .display_root = try io_mod.dirRealpathAlloc(alloc, durable_home, "."),
-            .availability = .writable,
             .mode = mode,
             .tighten_loose_modes = tighten,
             .tightened = .{ .home = tightened_home },
@@ -613,8 +603,8 @@ pub const Store = struct {
         return self.applyMutationImpl(alloc, mutation, operation, mutation_mode) catch |err| {
             debug_trace.logf(
                 "config",
-                "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=failed error={s}",
-                .{ operation, @tagName(mutation.scope()), mutation_mode, @errorName(err) },
+                "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=failed error={t}",
+                .{ operation, @tagName(mutation.scope()), mutation_mode, err },
             );
             return err;
         };
@@ -661,7 +651,7 @@ pub const Store = struct {
 
             const original_fingerprint = fingerprintOptional(existing);
             var arena_state = std.heap.ArenaAllocator.init(alloc);
-            defer mem_utils.deinit_arena(arena_state);
+            defer mem_utils.deinit_arena_ref(&arena_state);
             const arena = arena_state.allocator();
 
             var root = if (existing) |bytes|
@@ -702,9 +692,11 @@ pub const Store = struct {
             var recovery_paths_owned = recovery_paths.len > 0;
             defer if (recovery_paths_owned) freeRecoveryPaths(alloc, recovery_paths);
 
-            if (self.forced_fingerprint_conflicts > 0) {
-                self.forced_fingerprint_conflicts -= 1;
-                continue;
+            if (builtin.is_test) {
+                if (self.forced_fingerprint_conflicts > 0) {
+                    self.forced_fingerprint_conflicts -= 1;
+                    continue;
+                }
             }
 
             var latest = try self.loadRawPrimary(alloc);
@@ -729,10 +721,13 @@ pub const Store = struct {
             const precommit_fingerprint = fingerprintOptional(precommit_bytes);
             if (!std.mem.eql(u8, &original_fingerprint, &precommit_fingerprint)) continue;
 
-            const durable_ops = if (self.fail_parent_sync_after_rename)
-                io_mod.DurableOps{ .ctx = self, .sync_dir = failStoreParentSync }
+            const durable_ops: io_mod.DurableOps = if (builtin.is_test)
+                if (self.fail_parent_sync_after_rename)
+                    .{ .ctx = self, .sync_dir = failStoreParentSync }
+                else
+                    .{}
             else
-                io_mod.DurableOps{};
+                .{};
             io_mod.durableReplaceVerifiedWithOps(
                 alloc,
                 &self.durable_home.?,
@@ -752,7 +747,7 @@ pub const Store = struct {
                 error.DurableReplacePreRenameFailed => return error.SettingsCommitFailed,
                 else => return err,
             };
-            self.commit_count += 1;
+            if (builtin.is_test) self.commit_count += 1;
             debug_trace.logf(
                 "config",
                 "settings operation={s} path_category=user_settings scope={s} mutation_mode={s} outcome=committed legacy_fields_removed={d} legacy_workspaces_changed={d} migration_snapshots_written={d} permission_rules_removed={d} error=none",
@@ -775,7 +770,6 @@ pub const Store = struct {
                     .recovery_paths = recovery_paths,
                 },
                 .permission_rules_removed = application.permission_rules_removed,
-                .authority_reduced = application.authority_reduced,
             } };
         }
         return error.SettingsConcurrentModification;
@@ -916,13 +910,13 @@ pub const Store = struct {
 
     fn createBackupBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {
         self.createSequencedCopy(alloc, "backup", bytes, backup_keep_count) catch |err| {
-            debug_trace.logf("config", "settings backup skipped err={s}", .{@errorName(err)});
+            debug_trace.logf("config", "settings backup skipped err={t}", .{err});
         };
     }
 
     fn copyCorruptBestEffort(self: *Store, alloc: Allocator, bytes: []const u8) void {
         self.createSequencedCopy(alloc, "corrupt", bytes, corrupt_keep_count) catch |err| {
-            debug_trace.logf("config", "settings corrupt copy skipped err={s}", .{@errorName(err)});
+            debug_trace.logf("config", "settings corrupt copy skipped err={t}", .{err});
         };
     }
 
@@ -959,7 +953,7 @@ pub const Store = struct {
     ) ![]const []const u8 {
         if (migration_fields == 0) return &.{};
         const bytes = existing orelse return error.InvalidSettingsFormat;
-        if (self.fail_migration_snapshot) return error.InjectedMigrationSnapshotFailure;
+        if (builtin.is_test) if (self.fail_migration_snapshot) return error.InjectedMigrationSnapshotFailure;
         var paths: std.ArrayList([]const u8) = .empty;
         errdefer {
             for (paths.items) |path| alloc.free(path);
@@ -1040,17 +1034,18 @@ fn validateMutation(mutation: SettingsMutation) !void {
         .project_mcp => |project_mcp| {
             try validateWorkspaceRoot(project_mcp.workspace_root);
             switch (project_mcp.action) {
-                .approve, .reject => |name| {
-                    if (name.len == 0 or name.len > 1024 or
-                        !std.unicode.utf8ValidateSlice(name) or
-                        std.mem.findScalar(u8, name, 0) != null)
-                    {
-                        return error.InvalidDurableField;
-                    }
-                },
-                .approve_all, .revoke_all, .reset => {},
+                .approve, .reject => |entry| try validateProjectMcpEntry(entry),
+                .approve_all, .pin => |entries| for (entries) |entry| try validateProjectMcpEntry(entry),
+                .revoke_all, .reset => {},
             }
         },
+    }
+}
+
+noinline fn validateProjectMcpEntry(entry: []const u8) !void {
+    const name = project_config.splitEntry(entry).name;
+    if (name.len == 0 or name.len > 1024 or !std.unicode.utf8ValidateSlice(entry) or std.mem.findScalar(u8, entry, 0) != null) {
+        return error.InvalidDurableField;
     }
 }
 
@@ -2143,10 +2138,7 @@ fn applyProjectMcpMutationToRoot(
         changed = workspace.orderedRemove(project_config.enable_all_key) or changed;
     }
     removeWorkspaceIfEmpty(root, mutation.workspace_root);
-    return .{
-        .changed = changed,
-        .authority_reduced = transition.authority_reduced,
-    };
+    return .{ .changed = changed };
 }
 
 fn workspaceObject(
@@ -2296,32 +2288,39 @@ fn applyPermissionPatch(
             var permission = try permissionObject(arena, workspace, true) orelse {
                 return error.InvalidSettingsFormat;
             };
+            if (add.action == .allow and hasNonAllowRule(&permission.object, add.category, add.pattern)) {
+                return error.PermissionRuleNotAllow;
+            }
             var category = if (permission.object.getPtr(add.category)) |value| category_blk: {
                 if (value.* == .object) break :category_blk value;
+                if (add.action == .allow and samePermissionKey(add.pattern, "*")) break :blk .{};
                 var replacement = std.json.Value{ .object = .empty };
                 try replacement.object.put(arena, "*", value.*);
-                try permission.object.put(arena, try arena.dupe(u8, add.category), replacement);
-                break :category_blk permission.object.getPtr(add.category).?;
+                value.* = replacement;
+                break :category_blk value;
             } else category_blk: {
                 try permission.object.put(arena, try arena.dupe(u8, add.category), .{ .object = .empty });
                 break :category_blk permission.object.getPtr(add.category).?;
             };
             const action = @tagName(add.action);
-            if (category.object.get(add.pattern)) |existing| {
-                if (existing == .string and std.mem.eql(u8, existing.string, action)) break :blk .{};
+            const existing_val = if (add.action == .allow) blk_ex: {
+                const existing_key = canonicalPermissionKey(&category.object, add.pattern, false) orelse break :blk_ex null;
+                break :blk_ex category.object.get(existing_key);
+            } else category.object.get(add.pattern);
+            if (existing_val) |existing| {
+                if (existing == .string and std.ascii.eqlIgnoreCase(existing.string, action)) break :blk .{};
             }
             try category.object.put(arena, try arena.dupe(u8, add.pattern), .{ .string = action });
             break :blk .{ .changed = true };
         },
         .remove => |remove| blk: {
             const permission = try permissionObject(arena, workspace, false) orelse break :blk .{};
-            const category_key = canonicalPermissionKey(&permission.object, remove.category) orelse break :blk .{};
-            const category = permission.object.getPtr(category_key) orelse break :blk .{};
-            if (category.* != .object) break :blk .{};
-            const pattern_key = canonicalPermissionKey(&category.object, remove.pattern) orelse break :blk .{};
-            _ = category.object.orderedRemove(pattern_key);
-            if (category.object.count() == 0) _ = permission.object.orderedRemove(category_key);
-            break :blk .{ .changed = true, .permission_rules_removed = 1 };
+            var removed: usize = 0;
+            while (removeOneAllowRule(&permission.object, remove.category, remove.pattern)) removed += 1;
+            // Keep an empty "permission": {} block so removing the last workspace allow
+            // cannot silently re-enable shadowed global allow rules; mergePermissionRules
+            // still keeps global deny and ask rules active under an empty block.
+            break :blk .{ .changed = removed > 0, .permission_rules_removed = removed };
         },
         .reset => |scope| blk: {
             const permission = try permissionObject(arena, workspace, false) orelse break :blk .{};
@@ -2355,19 +2354,15 @@ fn removeOneAllowlistRule(permission: *std.json.ObjectMap, scope: AllowlistReset
     while (it.next()) |entry| {
         if (!scopeMatchesCategory(scope, entry.key_ptr.*)) continue;
         switch (entry.value_ptr.*) {
-            .string => |action| {
-                if (!std.ascii.eqlIgnoreCase(action, "allow")) continue;
+            .string => {
+                if (!isAllowActionValue(entry.value_ptr.*)) continue;
                 _ = permission.orderedRemove(entry.key_ptr.*);
                 return true;
             },
             .object => |*category| {
                 var category_it = category.iterator();
                 while (category_it.next()) |rule| {
-                    if (rule.value_ptr.* != .string or
-                        !std.ascii.eqlIgnoreCase(rule.value_ptr.string, "allow"))
-                    {
-                        continue;
-                    }
+                    if (!isAllowActionValue(rule.value_ptr.*)) continue;
                     _ = category.orderedRemove(rule.key_ptr.*);
                     if (category.count() == 0) _ = permission.orderedRemove(entry.key_ptr.*);
                     return true;
@@ -2395,16 +2390,49 @@ fn scopeMatchesCategory(scope: AllowlistResetScope, category: []const u8) bool {
     };
 }
 
-fn canonicalPermissionKey(object: *const std.json.ObjectMap, expected: []const u8) ?[]const u8 {
+fn isAllowActionValue(value: std.json.Value) bool {
+    return value == .string and std.ascii.eqlIgnoreCase(value.string, "allow");
+}
+
+fn samePermissionKey(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, std.mem.trim(u8, a, " \t\r\n"), std.mem.trim(u8, b, " \t\r\n"));
+}
+
+fn hasNonAllowRule(permission: *const std.json.ObjectMap, category: []const u8, pattern: []const u8) bool {
+    var it = permission.iterator();
+    while (it.next()) |entry| {
+        if (!samePermissionKey(entry.key_ptr.*, category)) continue;
+        switch (entry.value_ptr.*) {
+            .object => |rules| {
+                var rule_it = rules.iterator();
+                while (rule_it.next()) |rule| {
+                    if (samePermissionKey(rule.key_ptr.*, pattern) and !isAllowActionValue(rule.value_ptr.*)) return true;
+                }
+            },
+            else => |value| if (samePermissionKey(pattern, "*") and !isAllowActionValue(value)) return true,
+        }
+    }
+    return false;
+}
+
+fn removeOneAllowRule(permission: *std.json.ObjectMap, category: []const u8, pattern: []const u8) bool {
+    var it = permission.iterator();
+    while (it.next()) |entry| {
+        if (!samePermissionKey(entry.key_ptr.*, category) or entry.value_ptr.* != .object) continue;
+        const pattern_key = canonicalPermissionKey(&entry.value_ptr.object, pattern, true) orelse continue;
+        _ = entry.value_ptr.object.orderedRemove(pattern_key);
+        if (entry.value_ptr.object.count() == 0) _ = permission.orderedRemove(entry.key_ptr.*);
+        return true;
+    }
+    return false;
+}
+
+fn canonicalPermissionKey(object: *const std.json.ObjectMap, expected: []const u8, allow_only: bool) ?[]const u8 {
     var iterator = object.iterator();
     while (iterator.next()) |entry| {
-        if (std.mem.eql(
-            u8,
-            std.mem.trim(u8, entry.key_ptr.*, " \t\r\n"),
-            expected,
-        )) {
-            return entry.key_ptr.*;
-        }
+        if (!samePermissionKey(entry.key_ptr.*, expected)) continue;
+        if (allow_only and !isAllowActionValue(entry.value_ptr.*)) continue;
+        return entry.key_ptr.*;
     }
     return null;
 }
@@ -2484,8 +2512,8 @@ fn validateCandidate(
         // An action that only takes choices away can leave the workspace entry empty, and an empty entry is removed
         // (removeWorkspaceIfEmpty), so its absence is the valid result.
         .project_mcp => |project_mcp| switch (project_mcp.action) {
-            .reset, .revoke_all => true,
-            .approve, .reject, .approve_all => false,
+            .reset, .revoke_all, .approve_all, .pin => true,
+            .approve, .reject => false,
         },
         else => false,
     };
@@ -2762,7 +2790,7 @@ fn pruneSequencedCopies(
         const stat = dir.statFile(io_mod.getIo(), name, .{ .follow_symlinks = false }) catch continue;
         if (stat.kind != .file or stat.nlink != 1) continue;
         dir.deleteFile(io_mod.getIo(), name) catch |err| {
-            debug_trace.logf("config", "settings backup prune skipped err={s}", .{@errorName(err)});
+            debug_trace.logf("config", "settings backup prune skipped err={t}", .{err});
             continue;
         };
         deleted = true;
@@ -4419,7 +4447,6 @@ test "project MCP mutation writes exact workspace keys and classifies reduction"
     });
     defer approved.deinit(alloc);
     try std.testing.expect(approved == .committed);
-    try std.testing.expect(!approved.committed.authority_reduced);
 
     var rejected = try store.applyProjectMcpMutation(alloc, .{
         .workspace_root = workspace,
@@ -4427,7 +4454,6 @@ test "project MCP mutation writes exact workspace keys and classifies reduction"
     });
     defer rejected.deinit(alloc);
     try std.testing.expect(rejected == .committed);
-    try std.testing.expect(rejected.committed.authority_reduced);
     const bytes = try store.readPrimaryForTest(alloc);
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, project_config.disabled_servers_key) != null);
@@ -4440,7 +4466,6 @@ test "project MCP mutation writes exact workspace keys and classifies reduction"
     });
     defer reset.deinit(alloc);
     try std.testing.expect(reset == .committed);
-    try std.testing.expect(!reset.committed.authority_reduced);
     const reset_bytes = try store.readPrimaryForTest(alloc);
     defer alloc.free(reset_bytes);
     try std.testing.expect(std.mem.find(u8, reset_bytes, project_config.enabled_servers_key) == null);
@@ -4538,7 +4563,6 @@ test "read-only settings load under missing home is absent without creating stat
 
     var store = try Store.initFromHome(alloc, home, .read_only);
     defer store.deinit(alloc);
-    try std.testing.expect(store.availability == .read_only_absent);
 
     var loaded = try store.loadPrimary(alloc);
     defer loaded.deinit(alloc);
@@ -5209,7 +5233,7 @@ test "workspace directory add compacts saved aliases before applying effective c
         .get(primary).?.object
         .get("additional_directories").?.array.items;
     try std.testing.expectEqual(@as(usize, 2), directories.len);
-    const retained_identity = try workspace_access.storedDirectoryIdentityAlloc(
+    const retained_identity = try workspace_access.addDirectoryIdentityAlloc(
         alloc,
         primary,
         directories[0].string,
@@ -5465,8 +5489,8 @@ test "an unset removes a reserved entry under another spelling" {
     var store = try Store.initFromHome(alloc, home, .writable);
     defer store.deinit(alloc);
 
-    // The first reserved table entry is Ctrl+C; the file holds it in another case.
-    var outcome = try store.applyUserPatch(alloc, .{ .shortcut = .{ .chord = shortcut_rules.reserved[0].chord, .action_json = null, .check = acceptShortcuts } });
+    // Ctrl+C is reserved; the file holds it in another case.
+    var outcome = try store.applyUserPatch(alloc, .{ .shortcut = .{ .chord = shortcut_rules.reservedEntry("ctrl+c").?.chord, .action_json = null, .check = acceptShortcuts } });
     defer outcome.deinit(alloc);
     try std.testing.expect(outcome == .committed);
     const bytes = try store.readPrimaryForTest(alloc);
@@ -5542,4 +5566,174 @@ test "stable patches refuse experimental writes and preserve existing dev profil
     try std.testing.expectEqualStrings("GH_TOKEN", root.object.get("env_allow").?.array.items[0].string);
     try std.testing.expectEqualStrings("acme", root.object.get("sandbox_team").?.string);
     try std.testing.expectEqualStrings("web", root.object.get("sandbox_project").?.string);
+}
+
+test "permission allowlist mutations leave deny and ask rules untouched and keep empty permission block" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const fixture = try alloc.print(
+        "{{\"permission\":{{\"bash\":{{\"rm *\":\"deny\",\"curl *\":\"Ask\",\" rm2 * \":\"DENY\",\"git *\":\"ALLOW\"}},\"edit\":\"deny\",\"read\":\"allow\"}},\"workspaces\":{{\"{s}\":{{\"permission\":{{\"bash\":{{\"echo ok\":\"allow\",\" echo ok \":\"allow\"}}}}}}}}}}\n",
+        .{workspace},
+    );
+    defer alloc.free(fixture);
+    try writeStoreFixture(tmp.dir, "home/.fx/settings.json", fixture);
+
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    const before = try store.readPrimaryForTest(alloc);
+    defer alloc.free(before);
+
+    // Removing deny or ask (including mixed case and padded keys) is a no-op.
+    for ([_][]const u8{ "rm *", "curl *", "rm2 *" }) |pat| {
+        var out = try store.applyPermissionPatch(alloc, .{
+            .scope = .user,
+            .workspace_root = null,
+            .patch = .{ .remove = .{ .category = "bash", .pattern = pat } },
+        });
+        defer out.deinit(alloc);
+        try std.testing.expect(out == .unchanged);
+    }
+
+    // Adding allow on existing deny or ask (including shorthand and padded keys) is refused.
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "bash", "rm *" },
+        .{ "bash", "curl *" },
+        .{ "bash", "rm2 *" },
+        .{ "edit", "*" },
+    }) |pair| {
+        try std.testing.expectError(error.PermissionRuleNotAllow, store.applyPermissionPatch(alloc, .{
+            .scope = .user,
+            .workspace_root = null,
+            .patch = .{ .add = .{ .category = pair[0], .pattern = pair[1], .action = .allow } },
+        }));
+    }
+
+    // Adding allow when already allowed (uppercase or shorthand) is unchanged.
+    for ([_]struct { []const u8, []const u8 }{ .{ "bash", "git *" }, .{ "read", "*" } }) |pair| {
+        var out = try store.applyPermissionPatch(alloc, .{
+            .scope = .user,
+            .workspace_root = null,
+            .patch = .{ .add = .{ .category = pair[0], .pattern = pair[1], .action = .allow } },
+        });
+        defer out.deinit(alloc);
+        try std.testing.expect(out == .unchanged);
+    }
+
+    const after_noop = try store.readPrimaryForTest(alloc);
+    defer alloc.free(after_noop);
+    try std.testing.expectEqualStrings(before, after_noop);
+
+    // Removing the last workspace allow rule (including padded duplicate) removes the category and keeps an empty permission block so global allows stay shadowed.
+    var rem = try store.applyPermissionPatch(alloc, .{
+        .scope = .local,
+        .workspace_root = workspace,
+        .patch = .{ .remove = .{ .category = "bash", .pattern = "echo ok" } },
+    });
+    defer rem.deinit(alloc);
+    try std.testing.expect(rem == .committed);
+    try std.testing.expectEqual(@as(usize, 2), rem.committed.permission_rules_removed);
+    const after_rem = try store.readPrimaryForTest(alloc);
+    defer alloc.free(after_rem);
+    var parsed = try std.json.parseFromSlice(std.json.Value, alloc, after_rem, .{});
+    defer parsed.deinit();
+    const ws_obj = parsed.value.object.get("workspaces").?.object.get(workspace).?.object;
+    const perm_after = ws_obj.get("permission") orelse return error.TestExpectedEqual;
+    try std.testing.expectEqual(@as(usize, 0), perm_after.object.count());
+}
+
+test "fixed-seed permission patch sequences preserve deny and ask rules verbatim" {
+    const alloc = std.testing.allocator;
+    const cats = [_][]const u8{ "bash", " bash ", "edit", "read" };
+    const raw_cats = [_][]const u8{ "bash", "edit", "read" };
+    const pats = [_][]const u8{ "p1", " p1 ", "p2", "*" };
+    const raw_pats = [_][]const u8{ "p1", "p2", "*" };
+    const actions = [_][]const u8{ "allow", "ALLOW", "ask", "Ask", "deny", "DENY" };
+    var prng: std.Random.DefaultPrng = .init(0x7A14_0702);
+    const rng = prng.random();
+
+    for (0..500) |_| {
+        var arena_state: std.heap.ArenaAllocator = .init(alloc);
+        defer arena_state.deinit();
+        const a = arena_state.allocator();
+        var perm_obj: std.json.ObjectMap = .empty;
+        const n = rng.uintLessThan(usize, 6);
+        for (0..n) |_| {
+            const cat = cats[rng.uintLessThan(usize, cats.len)];
+            const act = actions[rng.uintLessThan(usize, actions.len)];
+            if (rng.boolean()) {
+                try perm_obj.put(a, cat, .{ .string = act });
+            } else {
+                const entry = try perm_obj.getOrPut(a, cat);
+                if (!entry.found_existing or entry.value_ptr.* != .object) entry.value_ptr.* = .{ .object = .empty };
+                try entry.value_ptr.object.put(a, pats[rng.uintLessThan(usize, pats.len)], .{ .string = act });
+            }
+        }
+        var ws: std.json.ObjectMap = .empty;
+        try ws.put(a, "permission", .{ .object = perm_obj });
+
+        const restrictedDigest = struct {
+            fn fold(acc: *u64, cat: []const u8, pat: []const u8, act: []const u8) void {
+                var h = std.hash.Wyhash.init(0);
+                h.update(cat);
+                h.update("\x00");
+                h.update(pat);
+                h.update("\x00");
+                h.update(act);
+                acc.* +%= h.final();
+            }
+            fn of(map: *const std.json.ObjectMap) struct { usize, u64 } {
+                const p = map.get("permission") orelse return .{ 0, 0 };
+                if (p != .object) return .{ 0, 0 };
+                var total: usize = 0;
+                var acc: u64 = 0;
+                var it = p.object.iterator();
+                while (it.next()) |e| switch (e.value_ptr.*) {
+                    .string => |s| if (!std.ascii.eqlIgnoreCase(s, "allow")) {
+                        total += 1;
+                        fold(&acc, e.key_ptr.*, "*", s);
+                    },
+                    .object => |obj| {
+                        var pit = obj.iterator();
+                        while (pit.next()) |pe| {
+                            if (pe.value_ptr.* == .string and !std.ascii.eqlIgnoreCase(pe.value_ptr.string, "allow")) {
+                                total += 1;
+                                fold(&acc, e.key_ptr.*, pe.key_ptr.*, pe.value_ptr.string);
+                            }
+                        }
+                    },
+                    else => {},
+                };
+                return .{ total, acc };
+            }
+        }.of;
+        const before_restricted = restrictedDigest(&ws);
+
+        for (0..8) |_| {
+            const cat = raw_cats[rng.uintLessThan(usize, raw_cats.len)];
+            const pat = raw_pats[rng.uintLessThan(usize, raw_pats.len)];
+            const op = rng.uintLessThan(u8, 3);
+            const applied: ?PatchApplication = switch (op) {
+                0 => applyPermissionPatch(a, &ws, .{ .add = .{ .category = cat, .pattern = pat, .action = .allow } }) catch |err| switch (err) {
+                    error.PermissionRuleNotAllow => null,
+                    else => return err,
+                },
+                1 => try applyPermissionPatch(a, &ws, .{ .remove = .{ .category = cat, .pattern = pat } }),
+                else => try applyPermissionPatch(a, &ws, .{ .reset = .all }),
+            };
+            try std.testing.expectEqual(before_restricted, restrictedDigest(&ws));
+            if (applied) |app| {
+                if (app.changed and op == 2) {
+                    if (ws.get("permission")) |p| try std.testing.expect(p.object.count() > 0);
+                }
+            }
+        }
+    }
 }

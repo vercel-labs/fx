@@ -1,6 +1,7 @@
 const std = @import("std");
 const agents = @import("../agents/agents.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
+const io_mod = @import("../shared/io.zig");
 const edit_contract = @import("../input/editor_state.zig");
 const input_action = @import("../input/input_action.zig");
 const input_limit_rejection = @import("../input/input_limit_rejection.zig");
@@ -30,18 +31,6 @@ pub fn ApprovalRuntime(comptime App: type) type {
             app_render_runtime.Runtime(App).requestActiveSurfaceFrame(app, .modal);
         }
 
-        pub fn handlePermissionAction(
-            app: *App,
-            agent: *AppAgent,
-            action: approval_decision.Action,
-        ) !bool {
-            return switch (try handlePermissionActionWithLimit(app, agent, action, null)) {
-                .consumed => true,
-                .ignored => false,
-                .limit_exceeded => unreachable,
-            };
-        }
-
         pub fn handlePermissionActionBounded(
             app: *App,
             agent: *AppAgent,
@@ -66,7 +55,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
                     return .consumed;
                 },
                 .decision => |decision| {
-                    // Safety invariant (`RULES.md` R4.1): if an earlier byte or
+                    // Safety invariant (`RULES.md` S1): if an earlier byte or
                     // action on this decision surface was dropped by the replay
                     // guard, CPR fence, or orphan discard (for example, `'3'` in
                     // `3\r`, a mangled arrow, or a timed-out CPR `ESC`), never
@@ -90,12 +79,23 @@ pub fn ApprovalRuntime(comptime App: type) type {
                             return .consumed;
                         }
                     }
+                    const request_id = if (agent.approval_prompt.request) |r| r.id else 0;
+                    const now_ms = io_mod.awakeMilliTimestamp();
+                    if (action == .submit and decision != .deny and agent.approval_prompt.rule_management == null and agent.approval_prompt.isTrailingEnterAfterDigit(request_id, now_ms)) {
+                        agent.approval_prompt.decision.choice_index = shown_choice;
+                        traceBlockedAnswer(request_id, decision, "trailing_enter_after_digit");
+                        return .consumed;
+                    }
                     // A digit that picks and answers at once moves the choice
                     // first; a yes the gate drops leaves the choice the
                     // person saw.
                     const picked = agent.approval_prompt.decision.choice_index;
-                    if (try submitPermissionChoice(app, agent, decision, shown_choice, picked, .keys) == .blocked) {
+                    const submit_result = try submitPermissionChoice(app, agent, decision, shown_choice, picked, .keys);
+                    if (submit_result == .blocked) {
                         agent.approval_prompt.decision.choice_index = shown_choice;
+                    } else if (submit_result == .submitted and action == .number) {
+                        agent.approval_prompt.last_digit_submit_ms = now_ms;
+                        agent.approval_prompt.last_digit_request_id = request_id;
                     }
                     return .consumed;
                 },
@@ -341,6 +341,9 @@ pub fn ApprovalRuntime(comptime App: type) type {
                         if (asker) |id| debug_trace.eventf("host", "approval_answered", .{}, "agent={s} screen={s}", .{ id, app.screenAgentId() });
                     }
                     clearApprovalPromptAfterSubmission(app, agent);
+                    if (lent != null) {
+                        if (comptime @hasField(App, "wait_card_enter_guard")) app.wait_card_enter_guard.arm(io_mod.milliTimestamp());
+                    }
                     app.input_runtime.input_limit_rejection = input_limit_rejection.clear();
                     requestActiveSurfaceFrame(app);
                 },
@@ -449,7 +452,7 @@ pub fn ApprovalRuntime(comptime App: type) type {
 
             if (!already_cancelled and agent.stream.active) {
                 try app.shell.freezeAssistantTail(app.alloc, "cancel_approval");
-                app_worker_runtime.Runtime(App).clearPacer(app, agent, "cancel_approval");
+                app_worker_runtime.Runtime(App).clearPacer(app, "cancel_approval");
                 app.stopStream(agent);
             }
             requestActiveSurfaceFrame(app);
@@ -496,8 +499,6 @@ test "approval wheel keeps scrolling a committed command review after review syn
                 .content_bottom = 20,
                 .divider_top_row = 21,
                 .input_row = 22,
-                .divider_bottom_row = 23,
-                .hint_row = 24,
             },
             render_requests: render_request.RenderRequestState = .{},
         } = .{},

@@ -76,10 +76,12 @@ jobs:
           SCENARIO: ${{ inputs.scenario }}
           WIDTH: ${{ inputs.width }}
         run: |
+          set -euo pipefail
           if [ "$MODE" = single-scenario ] && [ -z "$SCENARIO" ]; then
             echo "::error::single-scenario needs a scenario name"
             exit 1
           fi
+          timeout 60 git fetch --no-tags origin "+refs/heads/main:refs/remotes/origin/main"
           mkdir -p "$RUNNER_TEMP/bisect"
           python3 -m scripts.pgso.nightly_bisect commits --good "$GOOD" --bad "$BAD" --width "$WIDTH" --output "$RUNNER_TEMP/bisect/commits.json"
 

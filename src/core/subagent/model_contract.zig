@@ -131,7 +131,7 @@ const CloseInput = struct {
     agents: ?[]const []const u8 = null,
 };
 
-pub const CloseRequest = union(enum) {
+const CloseRequest = union(enum) {
     one: []u8,
     many: [][]u8,
 };
@@ -409,8 +409,8 @@ fn validateText(
     }
 }
 
-pub const Kind = enum { one_off, persistent };
-pub const Phase = @import("child_state.zig").Phase;
+pub const Kind = enum { persistent };
+const Phase = @import("child_state.zig").Phase;
 pub const Snapshot = struct {
     kind: Kind,
     phase: Phase,
@@ -419,7 +419,6 @@ pub const Snapshot = struct {
 pub const RejectCode = enum {
     child_unavailable,
     child_busy,
-    child_not_persistent,
 };
 
 pub const Plan = union(enum) {
@@ -437,7 +436,6 @@ pub fn plan(request: Request, snapshot: ?Snapshot) Plan {
     std.debug.assert(request == .message);
     const child = snapshot orelse return .create_persistent;
     return switch (child.kind) {
-        .one_off => .{ .reject = .child_not_persistent },
         .persistent => switch (child.phase) {
             .idle, .interrupted => .continue_persistent,
             .running, .awaiting_approval => if (request.message.instructions != null)
@@ -507,7 +505,6 @@ pub fn requestFingerprint(request: Request) [32]u8 {
 
 pub const Result = struct {
     ok: bool,
-    pending: bool = false,
     result: ?[]const u8 = null,
     error_code: ?[]const u8 = null,
     delivery: ?types.SteeringDelivery = null,
@@ -558,7 +555,6 @@ fn encodeResultWriter(writer: *std.Io.Writer, result: Result) std.Io.Writer.Erro
         writer,
         if (result.error_code) |code| code[0..@min(code.len, max_error_code_bytes)] else null,
     );
-    if (result.pending) try writer.writeAll(",\"pending\":true");
     if (result.delivery) |delivery| try fmt_rt.print(writer, ",\"delivery\":\"{s}\"", .{@tagName(delivery)});
     if (result.subagents) |names| if (names.len > 0) {
         try writer.writeAll(",\"subagents\":[");
@@ -948,7 +944,6 @@ test "encodeResultAlloc returns OutOfMemory instead of WriteFailed on writer OOM
             .ok = true,
             .result = "done",
             .error_code = "none",
-            .pending = true,
             .delivery = .queued,
             .subagents = &.{ "alpha", "beta" },
         })) |encoded| {

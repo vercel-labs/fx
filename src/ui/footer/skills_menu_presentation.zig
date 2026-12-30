@@ -26,14 +26,6 @@ const PreparedSkillsMenu = struct {
     pub fn rowCount(self: PreparedSkillsMenu) u16 {
         return self.layout.row_count;
     }
-
-    pub fn skillAtVisibleOffset(
-        self: PreparedSkillsMenu,
-        visible_offset: usize,
-    ) ?*const skill_runtime.Skill {
-        if (visible_offset >= self.layout.visible_items) return null;
-        return self.projection.itemAt(self.layout.window_start + visible_offset);
-    }
 };
 
 /// Lays out the skills menu without allocating; rows are drawn later by
@@ -95,7 +87,7 @@ fn frameSpec(projection: *const SkillsMenuProjection, row_budget: u16, empty_buf
     const count = projection.itemCount();
     const empty = emptyText(projection.*, empty_buf);
     return .{
-        .title = "skills",
+        .title = "Skills",
         .active_tab = skill_runtime.skillMenuFilterLabel(projection.source_filter),
         .ctx = projection,
         .item_count = count,
@@ -121,13 +113,13 @@ const EmptyText = struct {
 };
 
 fn emptyText(projection: SkillsMenuProjection, buf: []u8) EmptyText {
-    if (projection.items.len == 0) return .{ .message = "no skills.", .hint = "add one to ~/.fx/skills." };
-    if (projection.query.len > 0) return .{ .message = "no matching skills." };
-    if (projection.source_filter == .all) return .{ .message = "no skills." };
-    const message = std.mem.print(buf, "no {s} skills.", .{
+    if (projection.items.len == 0) return .{ .message = "No skills.", .hint = "Add one to ~/.fx/skills." };
+    if (projection.query.len > 0) return .{ .message = "No matching skills." };
+    if (projection.source_filter == .all) return .{ .message = "No skills." };
+    const message = std.mem.print(buf, "No {s} skills.", .{
         skill_runtime.skillMenuFilterLabel(projection.source_filter),
-    }) catch "no skills.";
-    return .{ .message = message, .hint = "press tab to change the source." };
+    }) catch "No skills.";
+    return .{ .message = message, .hint = "Press tab to change the source." };
 }
 
 fn skillSourceScopeLabel(source: skill_runtime.SkillSource) []const u8 {
@@ -161,10 +153,10 @@ test "skills menu shows a plain title, only the active source, and single-line r
 
     var title = try composeSkillsMenuRow(alloc, prepared, 0, 120);
     defer title.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, title.items, "skills") != null);
+    try std.testing.expect(std.mem.find(u8, title.items, "Skills") != null);
     try std.testing.expect(std.mem.find(u8, title.items, "< All >") != null);
-    try std.testing.expect(std.mem.find(u8, title.items, "skills 2") == null);
-    try std.testing.expect(std.mem.find(u8, title.items, "Skills") == null);
+    try std.testing.expect(std.mem.find(u8, title.items, "Skills 2") == null);
+    try std.testing.expect(std.mem.find(u8, title.items, "skills") == null);
     try std.testing.expect(std.mem.find(u8, title.items, "Agents") == null);
 
     var gap = try composeSkillsMenuRow(alloc, prepared, 1, 120);
@@ -215,7 +207,7 @@ test "inline skills menu reserves a more row and prioritizes selection when tiny
     var tiny_row = try composeSkillsMenuRow(alloc, tiny, 0, 20);
     defer tiny_row.deinit(alloc);
     try std.testing.expect(std.mem.find(u8, tiny_row.items, "seven") != null);
-    try std.testing.expect(std.mem.find(u8, tiny_row.items, "skills") == null);
+    try std.testing.expect(std.mem.find(u8, tiny_row.items, "Skills") == null);
 }
 
 test "prepared skills menu borrows one indexed query without allocating" {
@@ -239,7 +231,8 @@ test "prepared skills menu borrows one indexed query without allocating" {
     var prepared = try prepareInlineSkillsMenu(failing.allocator(), projection, 4);
     defer prepared.deinit(failing.allocator());
     try std.testing.expectEqual(@as(u16, 4), prepared.rowCount());
-    try std.testing.expectEqualStrings("selected", prepared.skillAtVisibleOffset(0).?.name);
+    try std.testing.expect(prepared.layout.visible_items > 0);
+    try std.testing.expectEqualStrings("selected", prepared.projection.itemAt(prepared.layout.window_start).?.name);
 }
 
 test "skills menu empty states name the reason and the next step" {
@@ -247,9 +240,9 @@ test "skills menu empty states name the reason and the next step" {
     const skills = [_]skill_runtime.Skill{testSkill("managed", .global_fx)};
 
     const cases = [_]struct { projection: SkillsMenuProjection, message: []const u8, hint: []const u8 }{
-        .{ .projection = .{ .active = true, .items = &.{} }, .message = "no skills.", .hint = "add one to ~/.fx/skills." },
-        .{ .projection = .{ .active = true, .items = &skills, .query = "missing" }, .message = "no matching skills.", .hint = "" },
-        .{ .projection = .{ .active = true, .items = &skills, .source_filter = .agents }, .message = "no Agents skills.", .hint = "press tab to change the source." },
+        .{ .projection = .{ .active = true, .items = &.{} }, .message = "No skills.", .hint = "Add one to ~/.fx/skills." },
+        .{ .projection = .{ .active = true, .items = &skills, .query = "missing" }, .message = "No matching skills.", .hint = "" },
+        .{ .projection = .{ .active = true, .items = &skills, .source_filter = .agents }, .message = "No Agents skills.", .hint = "Press tab to change the source." },
     };
     for (cases) |case| {
         var prepared = try prepareInlineSkillsMenu(alloc, case.projection, 6);
@@ -269,7 +262,7 @@ test "skills menu empty states name the reason and the next step" {
     defer one_row.deinit(alloc);
     var row = try composeSkillsMenuRow(alloc, one_row, 0, 24);
     defer row.deinit(alloc);
-    try std.testing.expect(std.mem.find(u8, row.items, "no matching skills.") != null);
+    try std.testing.expect(std.mem.find(u8, row.items, "No matching skills.") != null);
 }
 
 test "skills menu clips long names with a Unicode ellipsis" {

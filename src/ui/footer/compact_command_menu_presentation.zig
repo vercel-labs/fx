@@ -26,7 +26,7 @@ const ChoiceView = struct {
 
 /// Rows the menu asks for. A menu with no columns draws nothing
 /// (`composeCompactCommandMenuRow`), so it needs no rows.
-pub fn desiredRowCount(projection: CompactCommandMenuProjection, width: u16) u16 {
+fn desiredRowCount(projection: CompactCommandMenuProjection, width: u16) u16 {
     if (width == 0) return 0;
     const count: usize = switch (projection) {
         .statusline => settings_row_offset + settings_catalog.statuslineChoiceCount(),
@@ -436,20 +436,6 @@ fn statuslineValueColumn(width: u16) usize {
         widest_label = @max(widest_label, display_width.visibleWidth(choice.label));
     }
     return @min(indent + widest_label + column_gap, width);
-}
-
-fn formatDuration(buf: anytype, duration_ms: u64) []const u8 {
-    const total_seconds = duration_ms / 1000;
-    const hours = total_seconds / 3600;
-    const minutes = (total_seconds % 3600) / 60;
-    const seconds = total_seconds % 60;
-    if (hours > 0) {
-        return std.mem.print(buf, "{d}h {d}m {d}s", .{ hours, minutes, seconds }) catch "Unavailable";
-    }
-    if (minutes > 0) {
-        return std.mem.print(buf, "{d}m {d}s", .{ minutes, seconds }) catch "Unavailable";
-    }
-    return std.mem.print(buf, "{d}s", .{seconds}) catch "Unavailable";
 }
 
 test "compact status line menu renders toggled items without choose copy" {

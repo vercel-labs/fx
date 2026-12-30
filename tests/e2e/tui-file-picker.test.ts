@@ -576,7 +576,7 @@ describe("@ file picker", () => {
         // A folder that lists within one 8 ms tick paints together with its
         // keystroke. A loading frame is allowed only once that wait has run
         // out; 7 allows for millisecond rounding between the tape and the wait.
-        if (grid.some((line) => line.includes("indexing files..."))) {
+        if (grid.some((line) => line.includes("Indexing files..."))) {
           expect(frame.elapsed_ms - lastInputMs).toBeGreaterThanOrEqual(7);
         }
       }
@@ -657,7 +657,7 @@ describe("@ file picker", () => {
         expect(grid.some((line) => line.includes("Directory unavailable"))).toBe(false);
         // As for a folder listing, a loading frame is allowed only once the
         // 8 ms wait has run out; 7 allows for millisecond rounding.
-        if (grid.some((line) => line.includes("indexing files..."))) {
+        if (grid.some((line) => line.includes("Indexing files..."))) {
           expect(frame.elapsed_ms - lastInputMs).toBeGreaterThanOrEqual(7);
         }
       }
@@ -1223,7 +1223,7 @@ describe("@ file picker", () => {
         expect(snapshot.pane).toContain(LIFECYCLE_RESULT);
       }
       for (const snapshot of activeQueryFrames) {
-        expect(snapshot.pane).not.toContain("indexing files...");
+        expect(snapshot.pane).not.toContain("Indexing files...");
       }
       // A replacement finishes in tens of milliseconds, close to one frame
       // capture, so a frame inside it is luck. What must hold is that
@@ -1576,7 +1576,7 @@ describe("@ file picker", () => {
       ]);
 
       await active.sendLiteral("review @definitely-not-present");
-      await active.waitForText("no matching files", TIMEOUT);
+      await active.waitForText("No matching files", TIMEOUT);
       await active.sendKeys("Enter");
       await active.waitForText("UNMATCHED_FILE_PROMPT_OK", TIMEOUT);
 
@@ -1782,12 +1782,12 @@ describe("@ file picker", () => {
 
       await clearComposer(active);
       await active.sendLiteral("@not_present_anywhere");
-      await active.waitForText("no matching files", TIMEOUT);
+      await active.waitForText("No matching files", TIMEOUT);
       await active.sendKeys("Escape");
       await active.waitForPane(
         (pane) =>
           pane.includes("@not_present_anywhere") &&
-          !pane.includes("no matching files"),
+          !pane.includes("No matching files"),
         TIMEOUT,
       );
       // The next edit shows the list again, and Esc hides it again.
@@ -1795,14 +1795,14 @@ describe("@ file picker", () => {
       await active.waitForPane(
         (pane) =>
           pane.includes("@not_present_anywherex") &&
-          pane.includes("no matching files"),
+          pane.includes("No matching files"),
         TIMEOUT,
       );
       await active.sendKeys("Escape");
       await active.waitForPane(
         (pane) =>
           pane.includes("@not_present_anywherex") &&
-          !pane.includes("no matching files"),
+          !pane.includes("No matching files"),
         TIMEOUT,
       );
       await active.sendKeys("Enter");
@@ -1839,7 +1839,7 @@ describe("@ file picker", () => {
         current.tracePath,
         "file index generation ready generation=2",
       );
-      await active.waitForText("no matching files", TIMEOUT);
+      await active.waitForText("No matching files", TIMEOUT);
       expect(gateway?.requests).toHaveLength(0);
 
       await clearComposer(active);
@@ -1870,7 +1870,7 @@ describe("@ file picker", () => {
       await waitForFileSlice(current.tracePath, staleRefreshOffset, [
         "file index generation adopted",
       ]);
-      await active.waitForText("no matching files", TIMEOUT);
+      await active.waitForText("No matching files", TIMEOUT);
       expect(gateway?.requests).toHaveLength(0);
       expectCleanRuntime(current, active);
     },
@@ -1960,12 +1960,12 @@ describe("@ file picker", () => {
 
       await clearComposer(active);
       await active.sendLiteral("@ignored");
-      await active.waitForText("no matching files", TIMEOUT);
+      await active.waitForText("No matching files", TIMEOUT);
       expect(await active.capturePane()).not.toContain("ignored.txt");
 
       await clearComposer(active);
       await active.sendLiteral("@internal-secret-picker");
-      await active.waitForText("no matching files", TIMEOUT);
+      await active.waitForText("No matching files", TIMEOUT);
 
       await clearComposer(active);
       await active.sendLiteral("Review @nstdp");
@@ -2336,7 +2336,7 @@ describe("@ file picker", () => {
       expect(gateway!.requests[0]!.body).not.toContain("DO_NOT_ATTACH_HOME_CONTENT");
       const scrollback = await active.captureFullScrollbackEscapes();
       expect(scrollback).toContain("SHORTCUT_FLOW_OK");
-      expect(scrollback).not.toContain("no matching files");
+      expect(scrollback).not.toContain("No matching files");
       expectCleanRuntime(current, active);
       await active.sendText("/quit");
       await active.waitForSessionEnd(TIMEOUT);
@@ -2395,9 +2395,9 @@ describe("@ file picker", () => {
       // An opened empty folder still lists itself, so it can be selected.
       await active.waitForPane((pane) => pickerRows(pane.split("\n")).join("|") === "empty-workspace/", TIMEOUT);
       await active.sendLiteral("zzz");
-      await active.waitForText("no matching files", TIMEOUT);
+      await active.waitForText("No matching files", TIMEOUT);
       await active.sendKeys("Escape");
-      await active.waitForPane((pane) => !pane.includes("no matching files"), TIMEOUT);
+      await active.waitForPane((pane) => !pane.includes("No matching files"), TIMEOUT);
 
       await clearComposer(active);
       await active.sendLiteral("@build");

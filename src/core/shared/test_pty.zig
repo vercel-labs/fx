@@ -7,12 +7,7 @@ const std = @import("std");
 const io_mod = @import("io.zig");
 
 pub const supports_test_pty = switch (builtin.target.os.tag) {
-    .linux,
-    .macos,
-    .freebsd,
-    .netbsd,
-    .openbsd,
-    => true,
+    .linux, .macos => true,
     else => false,
 };
 

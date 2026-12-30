@@ -25,8 +25,8 @@ const oauth = mcp.auth.oauth;
 const discovery = mcp.auth.discovery;
 const wire = mcp.wire;
 
-pub const Tokens = pending_revocation.Tokens;
-pub const RetryOutcome = pending_revocation.RetryOutcome;
+const Tokens = pending_revocation.Tokens;
+const RetryOutcome = pending_revocation.RetryOutcome;
 pub const Lease = pending_revocation.Lease;
 
 /// Room for `oauth.basicAuthorization`'s work on a kept client id and
@@ -47,7 +47,16 @@ pub fn tokensOf(arena: Allocator, saved: []const u8, server_url: []const u8) All
     var text: [names.len]?[]const u8 = undefined;
     for (raw, &text) |r, *t| t.* = if (r) |v| try wire.decodeString(arena, v) else null;
     const endpoint = text[2] orelse return null;
-    if (!discovery.fetchable(endpoint, server_url)) return null;
+    if (discovery.refusal(endpoint, server_url)) |why| {
+        debug_trace.eventf(
+            "mcp",
+            "mcp_revocation_endpoint_refused",
+            .{},
+            "v=1 stage=keep refusal={s}",
+            .{@tagName(why)},
+        );
+        return null;
+    }
     const client_id = text[3] orelse return null;
     const method = text[5] orelse return null;
     _ = std.meta.stringToEnum(oauth.Method, method) orelse return null;
@@ -137,7 +146,7 @@ pub fn retry(alloc: Allocator, home: []const u8, transport: oauth_transport.Prov
 /// Ends `outcome`'s hold on the dropped MCP sign-outs it reported, told or
 /// not (`pending_revocation.endDroppedIn`). With none held, it reads
 /// nothing, not even which store is in use: on macOS that look starts
-/// `/usr/bin/security`, which would delay a hang-up's exit (R2.5).
+/// `/usr/bin/security`, which would delay a hang-up's exit (RULES P2).
 pub fn endDropped(alloc: Allocator, home: []const u8, outcome: RetryOutcome, end: pending_revocation.DroppedEnd) void {
     if (outcome.dropped_lease == null) return;
     const store = credentials.Store.detect(alloc, home);
@@ -155,7 +164,16 @@ fn revoke(alloc: Allocator, transport: oauth_transport.Provider, tokens: Tokens)
     const method = std.meta.stringToEnum(oauth.Method, tokens.client_auth) orelse return error.KeptSignOutUnusable;
     const hint_known = std.mem.eql(u8, tokens.token_type_hint, "refresh_token") or std.mem.eql(u8, tokens.token_type_hint, "access_token");
     if (!hint_known or tokens.client_id.len == 0) return error.KeptSignOutUnusable;
-    if (!discovery.fetchable(tokens.revocation_endpoint, tokens.server_url)) return error.KeptSignOutUnusable;
+    if (discovery.refusal(tokens.revocation_endpoint, tokens.server_url)) |why| {
+        debug_trace.eventf(
+            "mcp",
+            "mcp_revocation_endpoint_refused",
+            .{},
+            "v=1 stage=revoke refusal={s}",
+            .{@tagName(why)},
+        );
+        return error.KeptSignOutUnusable;
+    }
     const client: oauth.Client = .{
         .id = tokens.client_id,
         .secret = if (tokens.client_secret.len != 0) tokens.client_secret else null,
@@ -163,7 +181,7 @@ fn revoke(alloc: Allocator, transport: oauth_transport.Provider, tokens: Tokens)
     };
     // The body holds the token, and a `client_secret_post` client's secret,
     // and the writer gives back each block it grows out of, so every block
-    // is wiped (R4.8).
+    // is wiped (RULES S3).
     var wiping: secret.Wiping = .init(alloc);
     var body: std.Io.Writer.Allocating = .init(wiping.allocator());
     defer body.deinit();
@@ -182,18 +200,10 @@ fn revoke(alloc: Allocator, transport: oauth_transport.Provider, tokens: Tokens)
         .authorization = authorization,
     });
     defer response.deinit(alloc);
-    if (!confirmed(response)) {
+    if (!response.isSuccess()) {
         debug_trace.logf("mcp", "MCP kept sign-out refused by its server status={d}", .{response.status});
         return error.RevocationRefused;
     }
-}
-
-/// Whether the server confirmed the revocation: any 2xx, as the logout itself
-/// takes it (RFC 7009 section 2.2), or `accepted` from a transport that
-/// gives no status.
-fn confirmed(response: oauth_transport.Response) bool {
-    if (response.status == 0) return response.disposition == .accepted;
-    return response.status >= 200 and response.status < 300;
 }
 
 // ---------------------------------------------------------------------------
@@ -352,6 +362,49 @@ test "a kept sign-out's revocation gives back no block that still holds its toke
     try post_scan.expectWiped();
 }
 
+fn expectedKeptOk(status: u16, accept: bool) bool {
+    if (status == 0) return accept;
+    return status >= 200 and status <= 299;
+}
+
+fn parseKeptRefusalTrace(alloc: Allocator, bytes: []const u8) ![]u16 {
+    const marker = " [mcp] MCP kept sign-out refused by its server status=";
+    var list: std.ArrayList(u16) = .empty;
+    errdefer list.deinit(alloc);
+    var lines = std.mem.tokenizeScalar(u8, bytes, '\n');
+    while (lines.next()) |line| {
+        const idx = std.mem.find(u8, line, marker) orelse
+            return error.TestUnexpectedTraceLine;
+        _ = std.fmt.parseInt(i64, line[0..idx], 10) catch
+            return error.TestUnexpectedTraceLine;
+        const status = std.fmt.parseInt(u16, line[idx + marker.len ..], 10) catch
+            return error.TestUnexpectedTraceLine;
+        try list.append(alloc, status);
+    }
+    return list.toOwnedSlice(alloc);
+}
+
+fn checkKeptStatus(
+    tokens: Tokens,
+    status: u16,
+    accept: bool,
+    refused: *std.ArrayList(u16),
+) !void {
+    var fake: FakeTransport = .{ .accept = accept, .status = status };
+    defer fake.deinit();
+    const ok = expectedKeptOk(status, accept);
+    if (ok) {
+        try revoke(testing.allocator, fake.provider(), tokens);
+    } else {
+        try testing.expectError(
+            error.RevocationRefused,
+            revoke(testing.allocator, fake.provider(), tokens),
+        );
+        try refused.append(testing.allocator, status);
+    }
+    try testing.expect(fake.url != null);
+}
+
 test "any 2xx confirms a kept revocation, as it confirms the logout's own" {
     const tokens: Tokens = .{
         .refresh_token = "rt",
@@ -361,21 +414,75 @@ test "any 2xx confirms a kept revocation, as it confirms the logout's own" {
         .client_auth = "none",
         .server_url = "https://mcp.example.com/mcp",
     };
-    // The transport calls only a 200 accepted, but the status says 204.
-    for ([_]u16{ 200, 204, 299 }) |status| {
-        var fake: FakeTransport = .{ .accept = status == 200, .status = status };
-        defer fake.deinit();
-        try revoke(testing.allocator, fake.provider(), tokens);
+    const Case = struct { status: u16, accept: bool };
+    // The transport calls only a 200 accepted, but the status decides when non-zero.
+    const cases = [_]Case{
+        .{ .status = 204, .accept = false },
+        .{ .status = 200, .accept = true },
+        .{ .status = 200, .accept = false },
+        .{ .status = 201, .accept = false },
+        .{ .status = 204, .accept = true },
+        .{ .status = 299, .accept = false },
+        .{ .status = 0, .accept = true },
+        .{ .status = 0, .accept = false },
+        .{ .status = 199, .accept = false },
+        .{ .status = 199, .accept = true },
+        .{ .status = 300, .accept = false },
+        .{ .status = 300, .accept = true },
+        .{ .status = 401, .accept = true },
+        .{ .status = 503, .accept = false },
+        .{ .status = 600, .accept = true },
+        .{ .status = 65535, .accept = true },
+    };
+    var trace = try debug_trace.TestTraceFile.start(
+        testing.allocator,
+        "kept-revoke-table.log",
+        "mcp",
+    );
+    defer trace.deinit(testing.allocator);
+    var refused: std.ArrayList(u16) = .empty;
+    defer refused.deinit(testing.allocator);
+    for (cases) |case| try checkKeptStatus(tokens, case.status, case.accept, &refused);
+    const raw = try trace.finish(testing.allocator, 256 * 1024);
+    defer testing.allocator.free(raw);
+    const got = try parseKeptRefusalTrace(testing.allocator, raw);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u16, refused.items, got);
+}
+
+test "kept revocation fuzz status matrix matches oracle and trace" {
+    const tokens: Tokens = .{
+        .refresh_token = "rt",
+        .token_type_hint = "refresh_token",
+        .revocation_endpoint = "https://auth.example.com/revoke",
+        .client_id = "cid",
+        .client_auth = "none",
+        .server_url = "https://mcp.example.com/mcp",
+    };
+    const pinned = [_]u16{ 0, 199, 200, 204, 299, 300, 400, 500, 599, 600, 65535 };
+    var prng: std.Random.DefaultPrng = .init(0x7009_2042);
+    const rand = prng.random();
+    var trace = try debug_trace.TestTraceFile.start(
+        testing.allocator,
+        "kept-revoke-fuzz.log",
+        "mcp",
+    );
+    defer trace.deinit(testing.allocator);
+    var refused: std.ArrayList(u16) = .empty;
+    defer refused.deinit(testing.allocator);
+    for ([_]bool{ false, true }) |accept| {
+        for (pinned) |status| try checkKeptStatus(tokens, status, accept, &refused);
     }
-    for ([_]u16{ 199, 300, 401, 503 }) |status| {
-        var fake: FakeTransport = .{ .accept = false, .status = status };
-        defer fake.deinit();
-        try testing.expectError(error.RevocationRefused, revoke(testing.allocator, fake.provider(), tokens));
+    for (0..200) |_| {
+        const status = rand.intRangeAtMost(u16, 0, 599);
+        const accept = rand.boolean();
+        try checkKeptStatus(tokens, status, accept, &refused);
     }
-    // A transport without a status is taken at its word.
-    var bare: FakeTransport = .{ .accept = true };
-    defer bare.deinit();
-    try revoke(testing.allocator, bare.provider(), tokens);
+    const raw = try trace.finish(testing.allocator, 256 * 1024);
+    defer testing.allocator.free(raw);
+    const got = try parseKeptRefusalTrace(testing.allocator, raw);
+    defer testing.allocator.free(got);
+    try testing.expectEqualSlices(u16, refused.items, got);
 }
 
 test "a refused revocation is retried later, and an unusable record is never sent" {

@@ -19,6 +19,8 @@
 #   rearm-after-reset   arms a send that started before Reset or Cancel NoStaleArm
 #   no-cancel-inflight  Cancel leaves an in-flight ping uncanceled      NoUncanceledInflight
 #   free-while-sending  Cancel frees the warmer while a send is active  NoUseAfterFree
+#   keep-every-copy     Complete leaks a body copy on each arm          BoundedWarmerBodies
+#   free-sending-body   detaching armed frees a body being sent         NoBodyUAF
 #
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
@@ -47,4 +49,6 @@ CacheWarming cache-warming-mutation-resend-late NoWritingPing
 CacheWarming cache-warming-mutation-rearm-after-reset NoStaleArm
 CacheWarming cache-warming-mutation-no-cancel-inflight NoUncanceledInflight
 CacheWarming cache-warming-mutation-free-while-sending NoUseAfterFree
+CacheWarming cache-warming-mutation-keep-every-copy BoundedWarmerBodies
+CacheWarming cache-warming-mutation-free-sending-body NoBodyUAF
 VERDICTS

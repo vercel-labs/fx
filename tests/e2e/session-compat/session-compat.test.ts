@@ -1,6 +1,6 @@
 // Every session this build writes must open in the last stable release, and
 // every session that release writes must open in this build, also after the
-// other one wrote to it (RULES.md R3.5). Each scenario writes a session with
+// other one wrote to it (RULES.md H2). Each scenario writes a session with
 // one fx, then the other fx shows it with `fx session <id>` and resumes it
 // with `fx ask --resume`, and the first fx resumes it once more.
 //

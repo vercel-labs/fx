@@ -4,6 +4,7 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const child_state = @import("child_state.zig");
+const recovery_rules = @import("../recovery/recovery.zig");
 const session_adapter = @import("../session/session_adapter.zig");
 const tool_result_limits = @import("../tooling/tool_result_limits.zig");
 const types = @import("../shared/types.zig");
@@ -262,6 +263,7 @@ pub fn message(alloc: Allocator, report: Report, max_output_bytes: usize) error{
     errdefer out.deinit();
     // An allocating writer fails only when it cannot grow.
     out.writer.writeAll(header) catch return error.OutOfMemory;
+    var fb_buf: [64]u8 = undefined;
     std.json.Stringify.value(.{
         .agent = report.agent,
         .child_id = report.child_id,
@@ -273,6 +275,7 @@ pub fn message(alloc: Allocator, report: Report, max_output_bytes: usize) error{
         // the parent sent would, so only the user's turns are named.
         .started_by = if (report.end.started_by == .user) @as(?[]const u8, "user") else null,
         .cause = if (report.end.cause) |cause| @as(?[]const u8, @tagName(cause)) else null,
+        .model_fallback = recovery_rules.refusalFallbackNotice(&fb_buf, report.end.refusal_fallback),
         // A parent tends to start a new subagent for each task and leave
         // the finished ones idle; this keeps the one it has in view, and
         // asks for its judgment on it.
@@ -323,6 +326,16 @@ test "a report says its subagent is idle only when it is" {
     defer without_note.deinit(alloc);
     try std.testing.expectEqualStrings(without_note.status, with_note.status);
     try std.testing.expectEqualStrings(without_note.text, with_note.text);
+    try std.testing.expect(std.mem.find(u8, idle, "\"model_fallback\"") == null);
+    for ([_]child_state.Outcome{ .completed, .failed }) |outcome| {
+        const inactive = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = outcome, .output = "done", .end = .{ .refusal_fallback = .{ .from = 0, .to = 3, .active = false } }, .idle = true }, 4096);
+        defer alloc.free(inactive);
+        try std.testing.expect(std.mem.find(u8, inactive, "\"model_fallback\"") == null);
+        const msg = try message(alloc, .{ .agent = "reviewer", .child_id = "c1", .work_id = "w1", .outcome = outcome, .output = "done", .end = .{ .refusal_fallback = .{ .from = 0, .to = 3, .active = true } }, .idle = true }, 4096);
+        defer alloc.free(msg);
+        const fb_at = std.mem.find(u8, msg, "\"model_fallback\":\"Opus 5.6 refused this. fx uses Opus 4.8 for this turn.\"").?;
+        try std.testing.expect(fb_at < std.mem.find(u8, msg, "\"next\":").?);
+    }
 }
 
 /// Traces a report when the agent it was sent to takes it into its history:
@@ -655,7 +668,7 @@ test "a subagent row keeps control characters out of what it shows" {
 }
 
 /// Fails unless `status` is text that a terminal shows as it is: whole
-/// characters, none of them a control character (R4.6).
+/// characters, none of them a control character (RULES S8).
 fn expectShowable(status: []const u8) !void {
     const view = try std.unicode.Utf8View.init(status);
     var characters = view.iterator();

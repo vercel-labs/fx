@@ -3,6 +3,8 @@ import { processAlive } from "./process-alive";
 import { parseToolResultJson, stripCarriedContextNotes } from "./tool-result-json";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { createServer as createNetServer, type AddressInfo, type Socket } from "node:net";
+import { gzipSync } from "node:zlib";
 import {
   chmodSync,
   closeSync,
@@ -48,6 +50,7 @@ import {
   lastComposerLine,
   paneExitMatches,
   shellQuote,
+  signUpgradeManifest,
   startDynamicFakeGateway,
   startFakeGateway,
   startUpgradeServer,
@@ -3002,7 +3005,7 @@ test.skipIf(!tmuxAvailable())(
     const continuedMarker = "ACTIVE_OVERFLOW_LIVE_CONTINUATION";
     const tailMarker = "ACTIVE_OVERFLOW_TAIL";
     const doneMarker = "ACTIVE_OVERFLOW_DONE";
-    const futureMarker = "    … full output available when command finishes";
+    const futureMarker = "    … Full output available when command finishes";
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace);
     writeFileSync(
@@ -5002,6 +5005,10 @@ test.skipIf(!tmuxAvailable())(
             },
           },
         },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      // Emit write_file in the next step so Ctrl-O can open while the deferred shell runs.
+      fakeGatewaySse([
         {
           type: "tool-call",
           toolCallId: "ctrl-o-handoff-write",
@@ -5045,8 +5052,8 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendText("Run the prepared command and then write the file.");
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      // Pressing `1` submits immediately; write_file runs in the next step so Ctrl-O can open first.
       await active.sendKeys("1");
-      await active.sendKeys("Enter");
       await active.waitForText("Running", TIMEOUT);
       await active.sendKeys("C-o");
       await writtenBytesHolding(tapePath, "Ctrl-O's alternate screen", (bytes) =>
@@ -5430,6 +5437,10 @@ test.skipIf(!tmuxAvailable())(
             },
           },
         },
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      // Emit write_file in the next step so Ctrl-O can open while the deferred shell runs.
+      fakeGatewaySse([
         {
           type: "tool-call",
           toolCallId: "ctrl-o-pressure-write",
@@ -5499,8 +5510,8 @@ test.skipIf(!tmuxAvailable())(
 
       await active.sendText("Run the prepared streaming command and file review.");
       await active.waitForText("Would you like to run the following command?", TIMEOUT);
+      // Pressing `1` submits immediately; write_file runs in the next step so Ctrl-O can open first.
       await active.sendKeys("1");
-      await active.sendKeys("Enter");
       await active.waitForPane(
         (pane) =>
           pane.includes("Running printf, sleep, printf") &&
@@ -5654,7 +5665,7 @@ test.skipIf(!tmuxAvailable())(
       expect(finalPane).not.toContain("Apply this change?");
       expect(finalPane).not.toContain(questionAnswerInstruction);
       expect(finalPane).not.toContain(questionCancelInstruction);
-      expect(gateway.requests).toHaveLength(5);
+      expect(gateway.requests).toHaveLength(6);
 
       await active.sendLiteralText(composerProbe);
       await active.waitForText(composerProbe, TIMEOUT);
@@ -6157,7 +6168,7 @@ test.skipIf(!tmuxAvailable())(
       expect(scrollback).toContain(`Ran ${command}`);
       // The failure control's steps show in short form; `exit` drops out.
       expect(scrollback).toContain("Exited 7 printf");
-      expect(scrollback).not.toContain("│ exit code 7");
+      expect(scrollback).not.toContain("│ Exit code 7");
     }
 
     try {
@@ -7388,7 +7399,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("FIRST_PROMPT run the command");
       await firstAsked.fired;
@@ -7398,7 +7409,7 @@ test.skipIf(!tmuxAvailable())(
 
       // The queue does not hold the restart: the turn stops at its next step.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending", TIMEOUT);
+      await active.waitForText("Restart pending", TIMEOUT);
       expect(await active.capturePane()).not.toContain("restarts when idle");
 
       // The command ends, the turn stops before its next request, and fx
@@ -7505,7 +7516,7 @@ for (const blocker of ["queued", "draft", "image"] as const) {
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
         if (blocker !== "draft") {
           await active.sendText("FIRST_PROMPT run the command");
@@ -7532,7 +7543,7 @@ for (const blocker of ["queued", "draft", "image"] as const) {
         await active.sendHexBytes(["07"]);
         const pressed = await active.waitForPane(
           (pane) =>
-            pane.includes(blocker === "queued" ? "restart pending" : "restarts when idle") ||
+            pane.includes(blocker === "queued" ? "Restart pending" : "restarts when idle") ||
             pane.includes("unavailable") ||
             pane.includes("before updating"),
           TIMEOUT,
@@ -7647,7 +7658,7 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
         // Main's turn ends while its subagent still works, so Ctrl+G waits.
         await active.sendText("UPGRADE_MAIN start solo");
@@ -7655,7 +7666,7 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
         await soloAskedModel;
         await active.waitForComposer(TIMEOUT);
         await active.sendHexBytes(["07"]);
-        await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+        await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
         if (sent !== "/new") {
           // A prompt sent now goes out at once: the pending restart never holds it.
@@ -7670,7 +7681,7 @@ for (const sent of ["prompt", "/new", "/launch"] as const) {
 
           // The footer shows the pending restart, and the subagent still
           // works, so fx does not restart yet.
-          await active.waitForText("update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
+          await active.waitForText("Update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
           expect(relaunched()).toBe(false);
 
           if (sent === "/launch") {
@@ -7780,14 +7791,14 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main waits on the subagent while its shell loop runs.
       await active.sendText("UPGRADE_MAIN start app");
       await waitForPath(loopStarted, TIMEOUT, 50);
       await active.waitForText("Waiting for app", TIMEOUT);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // Each prompt goes out at once while the loop still runs.
       for (const [prompt, answer] of [["LOOP_PROMPT_ONE", "ANSWER_ONE"], ["LOOP_PROMPT_TWO", "ANSWER_TWO"]] as const) {
@@ -7796,7 +7807,7 @@ test.skipIf(!tmuxAvailable())(
         expect(heldPromptNotices(pane)).toEqual([]);
         await active.waitForPane((text) => text.includes(answer) && hasEmptyComposer(text) && turnSettled(text), TIMEOUT);
       }
-      await active.waitForText("update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
       expect(existsSync(loopDone)).toBe(false);
       expect(relaunched()).toBe(false);
 
@@ -7855,6 +7866,8 @@ test.skipIf(!tmuxAvailable())(
     const counterAskedModel = new Promise<void>((resolve) => { counterAsked = resolve; });
     let releaseCounter = () => {};
     const counterReleased = new Promise<void>((resolve) => { releaseCounter = resolve; });
+    let releaseMain = () => {};
+    const mainReleased = new Promise<void>((resolve) => { releaseMain = resolve; });
     const gateway = startDynamicFakeGateway(async (body) => {
       // The subagent's own request carries its task but not main's call.
       if (body.includes("COUNTER_TASK") && !body.includes('"main_counter"')) {
@@ -7866,13 +7879,14 @@ test.skipIf(!tmuxAvailable())(
       if (!body.includes('"main_counter"')) {
         return fakeGatewayToolCall("main_counter", "subagent", { request: { action: "message", agent: "counter", message: "COUNTER_TASK" } });
       }
+      await mainReleased;
       return fakeGatewayFinalText("MAIN_COUNTER_STARTED");
     });
     const release = startUpgradeServer(root, argvLogPath);
-    const footerRow = (pane: string) => pane.split("\n").find((line) => line.includes("update ready: ctrl+g to reload")) ?? "";
-    const both = "update ready: ctrl+g to reload · 1 subagent working · main ↓";
-    const shortCount = "update ready: ctrl+g to reload · 1 subagent · main ↓";
-    const noticeOnly = "update ready: ctrl+g to reload · main ↓";
+    const footerRow = (pane: string) => pane.split("\n").find((line) => line.includes("Update ready: ctrl+g to reload")) ?? "";
+    const both = "Update ready: ctrl+g to reload · 1 subagent working · main ↓";
+    const shortCount = "Update ready: ctrl+g to reload · 1 subagent · main ↓";
+    const noticeOnly = "Update ready: ctrl+g to reload · main ↓";
 
     try {
       writeFileSync(stderrPath, "");
@@ -7885,11 +7899,10 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
-      // Main's turn ends while its subagent still works.
+      // Main's turn stays active while its subagent works so the footer hosts the count.
       await active.sendText("UPGRADE_MAIN start counter");
-      await active.waitForPane((pane) => pane.includes("MAIN_COUNTER_STARTED") && turnSettled(pane), TIMEOUT);
       await counterAskedModel;
       const wide = await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
       expect(footerRow(wide)).toContain("gpt-5");
@@ -7910,12 +7923,14 @@ test.skipIf(!tmuxAvailable())(
       await active.resizeWindow(140, 32);
       await active.waitForPane((pane) => footerRow(pane).endsWith(both), TIMEOUT);
 
-      // When the subagent is done, the notice shows alone.
+      // When the subagent and main are done, the notice shows alone.
       releaseCounter();
-      await active.waitForPane((pane) => pane.includes("MAIN_SAW_COUNTER") && footerRow(pane).endsWith(noticeOnly), TIMEOUT);
+      releaseMain();
+      await active.waitForPane((pane) => (pane.includes("MAIN_SAW_COUNTER") || pane.includes("MAIN_COUNTER_STARTED")) && footerRow(pane).endsWith(noticeOnly) && turnSettled(pane), TIMEOUT);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
     } finally {
       releaseCounter();
+      releaseMain();
       if (active) await active.kill();
       release.stop();
       gateway.stop();
@@ -7978,7 +7993,7 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
           height: 32,
         });
         await active.waitForComposer(TIMEOUT);
-        await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
         if (closed !== "pristine /close") {
           await active.sendText("FIRST_INSTANCE_TURN");
@@ -8006,7 +8021,7 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
         await active.sendKeys("Enter");
         await active.waitForPane((pane) => !pane.includes("enter switch") && !pane.includes("SECOND_INSTANCE_WORK"), TIMEOUT);
         await active.sendHexBytes(["07"]);
-        await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+        await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
         if (closed.endsWith("delete")) {
           await active.sendKeys("C-x");
@@ -8022,7 +8037,7 @@ for (const closed of ["saved /close", "pristine /close", "saved delete", "three 
           );
           await active.sendKeys("Escape");
           await active.waitForPane((pane) => !pane.includes("esc back"), TIMEOUT);
-          await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+          await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
         } else {
           await active.sendText("/close");
           await active.waitForText("restarts when idle", TIMEOUT);
@@ -8110,7 +8125,7 @@ test.skipIf(!tmuxAvailable())(
         remainOnExit: true,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // fx 2 saves a turn that keeps working; fx 3 stays empty.
       await active.sendText("/launch");
@@ -8122,7 +8137,7 @@ test.skipIf(!tmuxAvailable())(
 
       // Ctrl+G on fx 3 waits for fx 2's turn.
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // Back on fx 2, /quit skips the update.
       await active.sendKeys("C-x");
@@ -8224,7 +8239,7 @@ test("manual upgrade output links stable notes and dev changes", async () => {
     expect(devStdout).toContain(
       `changes: https://github.com/vercel-labs/fx/compare/${buildRevision}...${revision}`,
     );
-    expect(devStdout.startsWith("Release channel set to dev in ~/.fx/settings.json.\n")).toBe(true);
+    expect(devStdout.startsWith("release channel set to dev in ~/.fx/settings.json.\n")).toBe(true);
     expect(JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")).update_channel).toBe("dev");
   } finally {
     release.stop();
@@ -8260,6 +8275,342 @@ test("update runs the manual upgrade", async () => {
     rmSync(root, { recursive: true, force: true });
   }
 }, UPGRADE_TIMEOUT);
+
+describe("signed updates", () => {
+  const SIG_ERR = "update signature could not be verified; nothing was installed";
+  const FETCH_ERR = "failed to fetch checksum from CDN";
+  const DL_ERR = "failed to download release archive";
+  const REV = "abcdef0123456789abcdef0123456789abcdef01";
+  const PLAT = `${process.platform === "darwin" ? "macos" : "linux"}-${process.arch === "arm64" ? "aarch64" : "x86_64"}`;
+  const OTHER_PLAT = PLAT === "linux-x86_64" ? "linux-aarch64" : "linux-x86_64";
+  const evOf = (p: string) => existsSync(p) ? [...readFileSync(p, "utf8").matchAll(/schema=upgrade\.verify\.v1 event=(\S+) detail=(\S+)/g)].map((m) => `${m[1]}:${m[2]}`) : [];
+  const resetBin = (bin: string) => { copyFileSync(FX_BIN, bin); chmodSync(bin, 0o755); return readFileSync(bin); };
+  const mkBox = (tag: string) => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-signed-${tag}-`))), home = join(root, "home"), bin = join(root, "fx");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    return { root, home, bin, before: resetBin(bin) };
+  };
+  const runUp = (bin: string, home: string, baseUrl: string, trace: string, ch: "stable" | "dev", json = true) =>
+    runFx(json ? ["upgrade", "--channel", ch, "--json"] : ["upgrade", "--channel", ch], {
+      bin, env: { HOME: home, FX_TEST_UPGRADE_BASE_URL: baseUrl, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "upgrade" }, timeoutMs: UPGRADE_TIMEOUT,
+    });
+  const send200 = (s: Socket, b: Buffer | string) => {
+    const d = Buffer.isBuffer(b) ? b : Buffer.from(b);
+    s.end(Buffer.concat([Buffer.from(`HTTP/1.1 200 OK\r\nContent-Length: ${d.length}\r\nConnection: close\r\n\r\n`), d]));
+  };
+  const withRaw = async (onReq: (p: string, s: Socket) => void, fn: (url: string, reqs: string[]) => Promise<void>) => {
+    const reqs: string[] = [], socks = new Set<Socket>();
+    const srv = createNetServer((s) => {
+      socks.add(s); s.on("close", () => socks.delete(s));
+      let buf = "", done = false;
+      s.on("data", (c) => {
+        buf += c.toString("latin1");
+        if (done || !buf.includes("\r\n\r\n")) return;
+        done = true; const p = buf.split(" ")[1] ?? "/"; reqs.push(p); onReq(p, s);
+      });
+    });
+    await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+    try { await fn(`http://127.0.0.1:${(srv.address() as AddressInfo).port}`, reqs); }
+    finally { for (const s of socks) s.destroy(); await new Promise<void>((r) => srv.close(() => r())); }
+  };
+
+  test("verifies signature before downloading for stable and dev", async () => {
+    const { root, home, bin } = mkBox("ok");
+    const rel = startUpgradeServer(root, join(root, "argv.log"), { revision: REV });
+    try {
+      for (const ch of ["stable", "dev"] as const) {
+        resetBin(bin); rel.requests.length = 0;
+        const trace = join(root, `${ch}.trace`), ref = ch === "stable" ? "v9.9.9" : `dev/${REV}`;
+        const res = await runUp(bin, home, rel.baseUrl, trace, ch);
+        expect(res.code, `${ch} out=${res.stdout} trace=${trace}`).toBe(0);
+        expect(evOf(trace), `${ch} reqs=${rel.requests.join(",")} trace=${trace}`).toEqual([
+          `upgrade.sig.start:${ch}`, "upgrade.sig.ok:slot0", "upgrade.download.start:archive",
+          "upgrade.checksum.ok:sha256", "upgrade.extract.start:tar", "upgrade.install.start:replace", "upgrade.install.ok:replace",
+        ]);
+        expect(rel.requests.filter((r) => r.endsWith(".sha256"))).toEqual([]);
+        expect(rel.requests.slice(1)).toEqual([`/${ref}/SHA256SUMS`, `/${ref}/SHA256SUMS.sig`, `/${ref}/fx-${PLAT}.tar.gz`]);
+        expect(readFileSync(bin, "utf8")).toContain("# fake fx release");
+      }
+    } finally { rel.stop(); rmSync(root, { recursive: true, force: true }); }
+  }, UPGRADE_TIMEOUT * 2);
+
+  test("rejects unsigned, forged, downgraded, swapped, mismatched, and network-broken updates", async () => {
+    const { root, home, bin, before } = mkBox("neg");
+    const good = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {});
+    const flip = Buffer.from(good.sig); flip[63] ^= 1;
+    const sm = (m: { sums: Buffer | string; sig: Buffer | string }) => (p: string) =>
+      p.endsWith("/SHA256SUMS") ? new Response(m.sums) : p.endsWith("/SHA256SUMS.sig") ? new Response(m.sig) : null;
+    const st = (sfx: string, status: number, body: BodyInit = "", headers?: HeadersInit) => (p: string) =>
+      p.endsWith(sfx) ? new Response(body, { status, headers }) : null;
+    const sA = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, { [PLAT]: "a".repeat(64) });
+    const sB = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, { [PLAT]: "b".repeat(64) });
+    const cases: Array<[string, "stable" | "dev", (p: string) => Response | null, string[], string, number]> = [
+      ["unsigned-dev", "dev", st(".sig", 404), ["upgrade.sig.fail:missing_sig"], SIG_ERR, 0],
+      ["missing-manifest", "stable", st("/SHA256SUMS", 404), ["upgrade.sig.fail:missing_manifest"], SIG_ERR, 0],
+      ["410-sig", "stable", st(".sig", 410), ["upgrade.sig.fail:missing_sig"], SIG_ERR, 0],
+      ["gzip-404-sig", "stable", st(".sig", 404, gzipSync("nope"), { "content-encoding": "gzip" }), ["upgrade.sig.fail:missing_sig"], SIG_ERR, 0],
+      ["wrong-key", "stable", sm(signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {}, 4)), ["upgrade.sig.fail:bad_sig"], SIG_ERR, 0],
+      ["dev-key-on-stable", "stable", sm(signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {}, 2)), ["upgrade.sig.fail:bad_sig"], SIG_ERR, 0],
+      ["stable-key-on-dev", "dev", sm(signUpgradeManifest("dev", `dev/${REV}`, "9.9.9", 10_000_000, {}, 1)), ["upgrade.sig.fail:bad_sig"], SIG_ERR, 0],
+      ["flipped-bit", "stable", sm({ sums: good.sums, sig: flip }), ["upgrade.sig.fail:bad_sig"], SIG_ERR, 0],
+      ["sig-63", "stable", sm({ sums: good.sums, sig: good.sig.subarray(0, 63) }), ["upgrade.sig.fail:bad_len"], SIG_ERR, 0],
+      ["sig-65", "stable", sm({ sums: good.sums, sig: Buffer.concat([good.sig, Buffer.alloc(1)]) }), ["upgrade.sig.fail:oversize"], SIG_ERR, 0],
+      ["corrupt-hdr-bad-sig", "stable", sm({ sums: "# bad\n", sig: Buffer.alloc(64) }), ["upgrade.sig.fail:bad_sig"], SIG_ERR, 0],
+      ["lying-dev-build", "dev", (p) => p === "/dev.json" ? Response.json({ version: "9.9.9", commit: REV, build: 10_000_006 }) : sm(signUpgradeManifest("dev", `dev/${REV}`, "9.9.9", 50, {}))(p), ["upgrade.sig.fail:bad_header"], SIG_ERR, 0],
+      ["replay-old-stable", "stable", sm(signUpgradeManifest("stable", "v1.0.0", "1.0.0", 0, {})), ["upgrade.sig.fail:bad_header"], SIG_ERR, 0],
+      ["server-swap", "stable", sm({ sums: sA.sums, sig: sB.sig }), ["upgrade.sig.fail:bad_sig"], SIG_ERR, 0],
+      ["wrong-platform", "stable", sm(signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, { [OTHER_PLAT]: "a".repeat(64) })), ["upgrade.sig.ok:slot0", "upgrade.download.start:archive", "upgrade.checksum.fail:mismatch"], "downloaded archive failed integrity check", 1],
+      ["net-503", "stable", st("/SHA256SUMS", 503), ["upgrade.verify.net_err:manifest"], FETCH_ERR, 0],
+      ["net-429", "stable", st(".sig", 429), ["upgrade.verify.net_err:sig"], FETCH_ERR, 0],
+    ];
+    let hook: (p: string) => Response | null = () => null;
+    const rel = startUpgradeServer(root, join(root, "argv.log"), { revision: REV, override: (_, p) => hook(p) });
+    const checkFail = (name: string, res: Awaited<ReturnType<typeof runUp>>, trace: string, reqs: string[], wantEv: string[], wantErr: string, wantTar: number, noSigFail: boolean) => {
+      const ev = evOf(trace), ctx = `${name} code=${res.code} out=${res.stdout} ev=${ev.join(",")} trace=${trace}`;
+      expect(res.code, ctx).toBe(1);
+      expect(JSON.parse(res.stdout), ctx).toEqual({ kind: "upgrade", error: wantErr });
+      for (const w of wantEv) expect(ev, ctx).toContain(w);
+      if (noSigFail) expect(ev.some((e) => e.startsWith("upgrade.sig.fail:") || e === "upgrade.install.start:replace"), ctx).toBe(false);
+      expect(reqs.filter((r) => r.endsWith(".tar.gz")).length, ctx).toBe(wantTar);
+      expect(reqs.filter((r) => r.endsWith(".sha256")), ctx).toEqual([]);
+      expect(readFileSync(bin).equals(before), ctx).toBe(true);
+    };
+    try {
+      for (const [name, ch, fn, wantEv, wantErr, wantTar] of cases) {
+        hook = fn; rel.requests.length = 0; const trace = join(root, `${name}.trace`);
+        checkFail(name, await runUp(bin, home, rel.baseUrl, trace, ch), trace, rel.requests, wantEv, wantErr, wantTar, name.startsWith("net-"));
+      }
+      hook = st(".sig", 404);
+      const txt = await runUp(bin, home, rel.baseUrl, join(root, "txt.trace"), "stable", false);
+      expect(txt.code).toBe(1); expect(txt.stdout).toContain(`error: ${SIG_ERR}`);
+      for (const [name, wantEv, wantErr, wantTar] of [
+        ["cut-sig", ["upgrade.verify.net_err:sig"], FETCH_ERR, 0],
+        ["cut-tar", ["upgrade.download.start:archive", "upgrade.download.fail:transfer"], DL_ERR, 1],
+        ["huge-tar", ["upgrade.download.start:archive", "upgrade.download.fail:too_large"], DL_ERR, 1],
+      ] as const) {
+        await withRaw((p, s) => {
+          if (p === "/latest.txt") return send200(s, "v9.9.9\n");
+          if (p === "/v9.9.9/SHA256SUMS") return send200(s, good.sums);
+          if (p === "/v9.9.9/SHA256SUMS.sig") return name === "cut-sig" ? void s.end("HTTP/1.1 200 OK\r\nContent-Length: 64\r\nConnection: close\r\n\r\n0123456789") : send200(s, good.sig);
+          if (name === "cut-tar") return void s.end("HTTP/1.1 200 OK\r\nContent-Length: 4096\r\nConnection: close\r\n\r\nabcd");
+          s.write("HTTP/1.1 200 OK\r\nContent-Length: 70000000\r\nConnection: close\r\n\r\n"); setTimeout(() => s.destroy(), 2000).unref();
+        }, async (url, reqs) => {
+          const trace = join(root, `${name}.trace`);
+          checkFail(name, await runUp(bin, home, url, trace, "stable"), trace, reqs, [...wantEv], wantErr, wantTar, true);
+        });
+      }
+    } finally { rel.stop(); rmSync(root, { recursive: true, force: true }); }
+  }, UPGRADE_TIMEOUT * 3);
+
+  test.skipIf(!tmuxAvailable())("TUI auto-upgrade distinguishes 503 vs bad signature and keeps ready on build 0 or tamper", async () => {
+    const { root, home, bin } = mkBox("tui"), ws = join(root, "ws"); mkdirSync(ws);
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ update_channel: "dev" }));
+    const [r1, r2, r3] = ["1", "2", "3"].map((c) => c.repeat(40));
+    let mode: "503" | "bad" | "ok" = "503", active: TmuxSession | null = null;
+    const gw = startFakeGateway([]), rel = startUpgradeServer(root, join(root, "argv.log"), {
+      revision: r1, build: 10_000_001,
+      override: (_, p) => mode === "503" && p.endsWith("/SHA256SUMS") ? new Response("", { status: 503 }) : mode === "bad" && p.endsWith(".sig") ? new Response(Buffer.alloc(64)) : null,
+    });
+    try {
+      active = await TmuxSession.create({
+        cmd: shellQuote(bin), cwd: ws, stderrPath: join(root, "stderr.log"), width: 110, height: 32,
+        env: { ...manualUpgradeEnv(home, gw, rel), FX_TEST_UPGRADE_CHECK_INTERVAL_MS: "200" },
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.waitForText("Update failed", UPGRADE_TIMEOUT);
+      expect(await active.capturePane()).not.toContain("Update signature check failed");
+      mode = "bad"; await active.waitForText("Update signature check failed", UPGRADE_TIMEOUT);
+      mode = "ok"; await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      expect(readFileSync(bin, "utf8")).toContain(`# fake fx release ${r1}`);
+      rel.setRevision(r2, 0); const c0 = rel.devChecks() + 2;
+      await waitForCondition(() => rel.devChecks() >= c0, "dev build 0 poll", UPGRADE_TIMEOUT);
+      expect(rel.requests).not.toContain(`/dev/${r2}/SHA256SUMS`);
+      mode = "bad"; rel.setRevision(r3, 10_000_005);
+      await waitForCondition(() => rel.requests.includes(`/dev/${r3}/SHA256SUMS.sig`), "tampered poll", UPGRADE_TIMEOUT);
+      const c1 = rel.devChecks() + 2;
+      await waitForCondition(() => rel.devChecks() >= c1, "post-tamper poll", UPGRADE_TIMEOUT);
+      expect(readFileSync(bin, "utf8")).toContain(`# fake fx release ${r1}`);
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
+    } finally { if (active) await active.kill(); gw.stop(); rel.stop(); rmSync(root, { recursive: true, force: true }); }
+  }, UPGRADE_TIMEOUT * 3);
+
+  const mkMulberry = (seed: number) => {
+    let s = seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+  };
+
+  test("fixed-seed outside fuzz: mutated manifests and signatures never install or download", async () => {
+    const { root, home, bin } = mkBox("fuzz"), good = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {});
+    const statuses = [200, 403, 404, 410, 429, 500, 503] as const;
+    let hook: (p: string) => Response | null = () => null;
+    const u32 = mkMulberry(20261228);
+    const rel = startUpgradeServer(root, join(root, "argv.log"), { override: (_, p) => hook(p) });
+    try {
+      const okTrace = join(root, "ok.trace");
+      expect((await runUp(bin, home, rel.baseUrl, okTrace, "stable")).code).toBe(0);
+      expect(evOf(okTrace)).toContain("upgrade.sig.ok:slot0");
+      const before = resetBin(bin);
+      for (let i = 0; i < 20; i++) {
+        const onSig = (u32() & 1) === 1, status = statuses[u32() % statuses.length], kind = u32() % 4;
+        const mut = Buffer.from(onSig ? good.sig : good.sums);
+        let body: Buffer = mut;
+        if (kind === 0) mut[u32() % mut.length] ^= 1 + (u32() % 255);
+        else if (kind === 1) body = mut.subarray(0, u32() % mut.length);
+        else if (kind === 2) body = Buffer.concat([mut, Buffer.from([u32() & 0xff])]);
+        else body = Buffer.from("garbage\n");
+        hook = (p) => p === "/v9.9.9/SHA256SUMS" ? new Response(onSig ? good.sums : body, { status: onSig ? 200 : status })
+          : p === "/v9.9.9/SHA256SUMS.sig" ? new Response(onSig ? body : good.sig, { status: onSig ? status : 200 }) : null;
+        rel.requests.length = 0; const trace = join(root, `f${i}.trace`);
+        const res = await runUp(bin, home, rel.baseUrl, trace, "stable"), ev = evOf(trace);
+        const ctx = `i=${i} onSig=${onSig} status=${status} kind=${kind} out=${res.stdout} ev=${ev.join(",")} trace=${trace}`;
+        expect(res.code, ctx).toBe(1); expect(res.signal, ctx).toBeNull();
+        expect(typeof JSON.parse(res.stdout).error, ctx).toBe("string");
+        expect(readFileSync(bin).equals(before), ctx).toBe(true);
+        expect(rel.requests.filter((r) => r.endsWith(".tar.gz")), ctx).toEqual([]);
+        expect(ev.some((e) => e === "upgrade.download.start:archive" || e.startsWith("upgrade.sig.ok:")), ctx).toBe(false);
+        if (status === 403 || status === 429 || status === 500 || status === 503) expect(ev.some((e) => e.startsWith("upgrade.sig.fail:")), ctx).toBe(false);
+      }
+    } finally { rel.stop(); rmSync(root, { recursive: true, force: true }); }
+  }, UPGRADE_TIMEOUT * 3);
+
+  const mkPaddedArchive = (root: string, tag: string) => {
+    const dir = join(root, `pad-${tag}`), tarPath = join(root, `pad-${tag}.tar`);
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "fx"), "#!/bin/sh\n# fake fx release padded\nprintf 'PADDED_OK\\n'\n");
+    chmodSync(join(dir, "fx"), 0o755);
+    execFileSync("tar", ["-cf", tarPath, "-C", dir, "fx"]);
+    const base = gzipSync(readFileSync(tarPath), { level: 9 });
+    expect(base[0]).toBe(0x1f);
+    expect(base[1]).toBe(0x8b);
+    expect(base[3]).toBe(0);
+    return {
+      baseLen: base.length,
+      atSize: (targetLen: number, padSeed: number): Buffer => {
+        const xlen = targetLen - base.length - 2;
+        if (xlen < 4 || xlen > 0xffff) throw new Error(`targetLen ${targetLen} out of FEXTRA range`);
+        const pad = mkMulberry(padSeed >>> 0);
+        const hdr = Buffer.from(base.subarray(0, 10));
+        hdr[3] = 0x04;
+        const extra = Buffer.alloc(2 + xlen);
+        extra.writeUInt16LE(xlen, 0);
+        extra[2] = 0x46;
+        extra[3] = 0x58;
+        extra.writeUInt16LE(xlen - 4, 4);
+        for (let i = 6; i < extra.length; i++) extra[i] = pad() & 0xff;
+        const out = Buffer.concat([hdr, extra, base.subarray(10)]);
+        expect(out.length).toBe(targetLen);
+        return out;
+      },
+    };
+  };
+  const serveArchive = (m: { sums: Buffer; sig: Buffer }, body: Buffer) => (p: string) =>
+    p === "/v9.9.9/SHA256SUMS" ? new Response(m.sums)
+      : p === "/v9.9.9/SHA256SUMS.sig" ? new Response(m.sig)
+      : p === `/v9.9.9/fx-${PLAT}.tar.gz` ? new Response(body)
+      : null;
+
+  test("verifies multi-chunk archives past 16 KiB and rejects flipped bytes across boundaries", async () => {
+    const { root, home, bin } = mkBox("chunk16");
+    let before = Buffer.alloc(0);
+    const nextU32 = mkMulberry(0x7c4e2a91);
+    const { baseLen, atSize } = mkPaddedArchive(root, "det");
+    let hook: (p: string) => Response | null = () => null;
+    const rel = startUpgradeServer(root, join(root, "argv.log"), { override: (_, p) => hook(p) });
+    try {
+      for (const size of [20_480, 40_960] as const) {
+        const archive = atSize(size, nextU32());
+        const manifest = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {
+          [PLAT]: createHash("sha256").update(archive).digest("hex"),
+        });
+        hook = serveArchive(manifest, archive);
+        const trace = join(root, `ok-${size}.trace`);
+        const res = await runUp(bin, home, rel.baseUrl, trace, "stable");
+        const ev = evOf(trace), ctx = `ok size=${size} baseLen=${baseLen} code=${res.code} out=${res.stdout} ev=${ev.join(",")} trace=${trace}`;
+        expect(res.code, ctx).toBe(0);
+        expect(ev, ctx).toContain("upgrade.checksum.ok:sha256");
+        expect(ev, ctx).toContain("upgrade.install.ok:replace");
+        expect(execFileSync(bin, [], { encoding: "utf8", env: { PATH: "/usr/bin:/bin", FX_SOUND: "0" } }), ctx).toContain("PADDED_OK");
+        before = resetBin(bin);
+      }
+
+      const valid40 = atSize(40_960, nextU32());
+      const manifest40 = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {
+        [PLAT]: createHash("sha256").update(valid40).digest("hex"),
+      });
+      for (const off of [0, 16_383, 16_384, 40_959] as const) {
+        const tampered = Buffer.from(valid40);
+        tampered[off] ^= 0x01;
+        hook = serveArchive(manifest40, tampered);
+        const trace = join(root, `flip-${off}.trace`);
+        const res = await runUp(bin, home, rel.baseUrl, trace, "stable");
+        const ev = evOf(trace), ctx = `flip off=${off} baseLen=${baseLen} code=${res.code} out=${res.stdout} ev=${ev.join(",")} trace=${trace}`;
+        expect(res.code, ctx).toBe(1);
+        expect(JSON.parse(res.stdout), ctx).toEqual({ kind: "upgrade", error: "downloaded archive failed integrity check" });
+        expect(ev, ctx).toContain("upgrade.checksum.fail:mismatch");
+        expect(ev, ctx).not.toContain("upgrade.extract.start:tar");
+        expect(ev, ctx).not.toContain("upgrade.install.start:replace");
+        expect(readFileSync(bin).equals(before), ctx).toBe(true);
+      }
+    } finally { rel.stop(); rmSync(root, { recursive: true, force: true }); }
+  }, UPGRADE_TIMEOUT * 2);
+
+  test("fixed-seed outside fuzz: archives around 16 KiB and 32 KiB accept exact match and reject tamper or truncation", async () => {
+    const { root, home, bin } = mkBox("fuzz16");
+    let before = Buffer.alloc(0);
+    const seed = 0x7c4e2a91 >>> 0;
+    const nextU32 = mkMulberry(seed);
+    const { baseLen, atSize } = mkPaddedArchive(root, "fuzz");
+    const edges = [16_383, 16_384, 16_385, 32_767, 32_768, 32_769] as const;
+    const centers = [16_384, 32_768] as const;
+    let hook: (p: string) => Response | null = () => null;
+    const rel = startUpgradeServer(root, join(root, "argv.log"), { override: (_, p) => hook(p) });
+    try {
+      for (let i = 0; i < 12; i++) {
+        const size = i < edges.length ? edges[i] : centers[nextU32() & 1] + (nextU32() % 1025) - 512;
+        const mode = i === 0 || i === 3 ? 0 : i === 1 ? 2 : i === 2 ? 1 : nextU32() % 3;
+        const archive = atSize(size, nextU32());
+        const manifest = signUpgradeManifest("stable", "v9.9.9", "9.9.9", 0, {
+          [PLAT]: createHash("sha256").update(archive).digest("hex"),
+        });
+        let body = archive;
+        let flipOff = -1;
+        let bit = -1;
+        if (mode === 1) {
+          body = Buffer.from(archive);
+          const pickHigh = size > 16_384 && (i === 2 || (nextU32() & 3) !== 0);
+          flipOff = pickHigh ? 16_384 + (nextU32() % (size - 16_384)) : nextU32() % size;
+          bit = nextU32() & 7;
+          body[flipOff] ^= 1 << bit;
+        } else if (mode === 2) {
+          body = archive.subarray(0, size - 1);
+        }
+        hook = serveArchive(manifest, body);
+        const trace = join(root, `fz-${i}.trace`);
+        const res = await runUp(bin, home, rel.baseUrl, trace, "stable");
+        const ev = evOf(trace), ctx = `seed=0x${seed.toString(16)} i=${i} size=${size} baseLen=${baseLen} mode=${mode} flipOff=${flipOff} bit=${bit} code=${res.code} out=${res.stdout} ev=${ev.join(",")} trace=${trace}`;
+        expect(res.signal, ctx).toBeNull();
+        if (mode === 0) {
+          expect(res.code, ctx).toBe(0);
+          expect(ev, ctx).toContain("upgrade.checksum.ok:sha256");
+          expect(execFileSync(bin, [], { encoding: "utf8", env: { PATH: "/usr/bin:/bin", FX_SOUND: "0" } }), ctx).toContain("PADDED_OK");
+          before = resetBin(bin);
+        } else {
+          expect(res.code, ctx).toBe(1);
+          expect(JSON.parse(res.stdout), ctx).toEqual({ kind: "upgrade", error: "downloaded archive failed integrity check" });
+          expect(ev, ctx).toContain("upgrade.checksum.fail:mismatch");
+          expect(ev, ctx).not.toContain("upgrade.extract.start:tar");
+          expect(ev, ctx).not.toContain("upgrade.install.start:replace");
+          expect(readFileSync(bin).equals(before), ctx).toBe(true);
+        }
+      }
+    } finally { rel.stop(); rmSync(root, { recursive: true, force: true }); }
+  }, UPGRADE_TIMEOUT * 3);
+});
 
 test.skipIf(!tmuxAvailable())(
   "a newer dev release replaces the update that waits for ctrl+g",
@@ -8298,7 +8649,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       expect(readFileSync(installedFx, "utf8")).toContain(`# fake fx release ${firstRevision}`);
 
       // A second dev release comes out while the first waits for Ctrl+G. The
@@ -8312,7 +8663,7 @@ test.skipIf(!tmuxAvailable())(
         }
         await Bun.sleep(100);
       }
-      expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
 
       await active.sendHexBytes(["07"]);
       await active.waitForText("fx has been updated to", UPGRADE_TIMEOUT);
@@ -8376,7 +8727,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       expect(installed()).toContain(`# fake fx release ${firstRevision}`);
 
       // A stale manifest names an older build with another commit. Three more
@@ -8396,7 +8747,7 @@ test.skipIf(!tmuxAvailable())(
         if (Date.now() > deadline) throw new Error(`the newer dev release was never installed:\n${installed().slice(0, 200)}`);
         await Bun.sleep(100);
       }
-      expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
       await active.sendText("/quit");
       expect(await active.waitForSessionEnd()).toBe(true);
       await active.kill();
@@ -8523,7 +8874,7 @@ test.skipIf(!tmuxAvailable())(
       }
 
       await active.waitForText(
-        "update ready: ctrl+g to reload",
+        "Update ready: ctrl+g to reload",
         UPGRADE_TIMEOUT,
       );
       expect(readFileSync(installedFx, "utf8")).toContain(argvLogPath);
@@ -8541,7 +8892,7 @@ test.skipIf(!tmuxAvailable())(
       expect(readFileSync(argvLogPath, "utf8").trim().split("\n")).toEqual([
         installedFx,
       ]);
-      expect(await fresh.capturePane()).not.toContain("update ready: ctrl+g to reload");
+      expect(await fresh.capturePane()).not.toContain("Update ready: ctrl+g to reload");
       await fresh.sendText("/quit");
       expect(await fresh.waitForSessionEnd()).toBe(true);
       await fresh.kill();
@@ -8681,7 +9032,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Save a turn before the open-files check.");
       await active.waitForText("UPGRADE_FDS_DONE", TIMEOUT);
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // The relaunch execs in place, so the fx process keeps its PID.
       const pid = active.processPid();
@@ -8789,7 +9140,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText(prompt);
       await firstAsked.fired;
@@ -8947,7 +9298,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.sendText("Answer at once.");
       await asked.fired;
       await active.sendHexBytes(["07"]);
@@ -9039,7 +9390,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText(prompt);
       await firstAsked.fired;
@@ -9050,7 +9401,7 @@ test.skipIf(!tmuxAvailable())(
         "fx restarts for the update when the turn pauses; Ctrl+G cancels",
         TIMEOUT,
       );
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
       await active.sendLiteralText("HOLD");
       await active.waitForPane((pane) => composerContains(pane, "HOLD"), TIMEOUT);
       releaseFirst();
@@ -9064,7 +9415,7 @@ test.skipIf(!tmuxAvailable())(
       await secondAsked.fired;
       expect(gateway.requests.length).toBe(2);
       expect(relaunched()).toBe(false);
-      await active.waitForText("update ready: ctrl+g to reload", TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", TIMEOUT);
 
       releaseSecond();
       await active.waitForText("CANCEL_CONTINUED_DONE", TIMEOUT);
@@ -9177,7 +9528,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText(prompt);
       await firstAsked.fired;
@@ -9341,7 +9692,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText(prompt);
       await firstAsked.fired;
@@ -9373,7 +9724,7 @@ test.skipIf(!tmuxAvailable())(
       expect(second.filter((message) => message.role === "system").length).toBe(first.filter((message) => message.role === "system").length);
       // The resume starts once the resumed session's first frame is on
       // screen, so nothing reads the project instructions before the first
-      // paint (RULES.md R2.2).
+      // paint (RULES.md P1).
       const trace = readFileSync(tracePath, "utf8");
       const painted = trace.indexOf("unwritten flow owed rows=");
       const started = trace.indexOf("event=resume_start");
@@ -9482,7 +9833,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.sendText("Read notes.txt through four steps.");
       await killedAsked.fired;
       expect(gateway.requests.length).toBe(3);
@@ -9589,7 +9940,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       expect(countOccurrences(await active.captureFullScrollback(), welcome)).toBe(1);
 
       const updatedNotice = `✓ fx has been updated to ${expectedBuild().upgrade}`;
@@ -9755,7 +10106,7 @@ async function captureCtrlGRelaunch(options: {
       await active.sendText(prompt);
       await active.waitForPane((pane) => pane.includes(options.reply.split("\n").at(-1)!) && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
     }
-    await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+    await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
     await active.waitForStableComposer(TIMEOUT, 250);
     const beforeLength = await settledCaptureLength(capturePath);
 
@@ -10382,7 +10733,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main's turn ends while its subagent still works.
       await active.sendText("UPGRADE_MAIN start solo");
@@ -10544,7 +10895,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main's turn ends while its subagent still works.
       await active.sendText("UPGRADE_MAIN start solo");
@@ -10655,7 +11006,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main's turn ends while its subagent still works.
       await active.sendText("UPGRADE_MAIN start solo");
@@ -10744,7 +11095,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // A second instance, shown once it starts.
       await active.sendText("/launch");
@@ -10881,7 +11232,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main starts the subagent, which answers its task.
       await active.sendText("UPGRADE_MAIN start solo");
@@ -11012,7 +11363,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main starts the subagent before Ctrl+G: fx takes no message for a
       // subagent while it waits to restart.
@@ -11126,7 +11477,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await mainAsked.fired;
@@ -11234,7 +11585,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await waitForCondition(() => existsSync(`${startHeld}.1`), "solo's held start");
@@ -11349,7 +11700,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await waitForCondition(() => existsSync(`${startHeld}.1`), "solo's held start");
@@ -11467,7 +11818,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -11577,7 +11928,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -11674,7 +12025,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -11794,7 +12145,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -11898,7 +12249,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("Read notes.txt and report.");
       await firstAsked.fired;
@@ -12006,19 +12357,19 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Main waits on the subagent, whose model request is still out.
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAskedModel;
       await active.waitForText("Waiting for solo", TIMEOUT);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // The prompt puts the restart off, and main's turn goes on.
       await active.sendText("PUT_OFF_PROMPT");
       await active.waitForPane((pane) => pane.includes("PUT_OFF_ANSWER") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
-      await active.waitForText("update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Update ready · restarts when idle · ctrl+g to cancel", TIMEOUT);
       expect(afterWait().length).toBeGreaterThan(0);
       for (const request of afterWait()) {
         expect(request.body).not.toContain("fx is restarting for an upgrade");
@@ -12138,13 +12489,13 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Every turn has a model request out when Ctrl+G asks them to stop.
       await active.sendText("UPGRADE_MAIN start anchor and solo");
       await Promise.all([anchorAsked.fired, soloAsked.fired, mainAsked.fired]);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // Main messages solo and solo messages main: both are refused, and
       // both turns then hold at their next step.
@@ -12261,13 +12612,13 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       // Solo's message waits in the hand-off while main's request is out.
       await active.sendText("UPGRADE_MAIN start solo");
       await Promise.all([mainAsked.fired, soloPosted.fired, waitForPath(`${deliveryHeld}.1`, TIMEOUT, 50)]);
       await active.sendHexBytes(["07"]);
-      await active.waitForText("restart pending · ctrl+g to cancel", TIMEOUT);
+      await active.waitForText("Restart pending · ctrl+g to cancel", TIMEOUT);
 
       // The message reaches main, which is asked to stop: it is dropped. The
       // release without a number lets solo's later report through too.
@@ -12373,7 +12724,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendText("UPGRADE_MAIN start solo");
       await soloAsked.fired;
@@ -12503,9 +12854,9 @@ for (const mode of ["idle", "ctrl+g", "missing executable"] as const) {
         await session.sendText("BEFORE_RESTART");
         if (mode === "ctrl+g") {
           await waitForPath(ran, TIMEOUT, 50);
-          await session.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+          await session.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
           await session.sendHexBytes(["07"]);
-          await session.waitForText("restart pending", TIMEOUT);
+          await session.waitForText("Restart pending", TIMEOUT);
           writeFileSync(done, "");
         } else {
           await session.waitForReplyAndTurnEnd("SAVED_BEFORE_UPDATE", TIMEOUT);
@@ -12715,14 +13066,14 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText("HOLD_DRAFT");
       await active.waitForPane((pane) => composerContains(pane, "HOLD_DRAFT"), TIMEOUT);
 
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload") && composerContains(scrollback, "HOLD_DRAFT"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload") && composerContains(scrollback, "HOLD_DRAFT"),
         TIMEOUT,
         250,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
 
       await active.sendKeys(Array.from({ length: "HOLD_DRAFT".length }, () => "BSpace").join(" "));
       await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
@@ -12811,9 +13162,9 @@ test.skipIf(!tmuxAvailable())(
       await soloAsked.fired;
       await active.waitForComposer(TIMEOUT);
 
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
         250,
       );
@@ -12893,14 +13244,14 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Start a background shell.");
       await active.waitForPane((pane) => pane.includes("BG_SHELL_STARTED") && hasEmptyComposer(pane) && turnSettled(pane), TIMEOUT);
 
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload") && scrollback.includes("BG_SHELL_STARTED"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload") && scrollback.includes("BG_SHELL_STARTED"),
         TIMEOUT,
         250,
       );
       expect(relaunched()).toBe(false);
-      expect(await active.capturePane()).toContain("update ready: ctrl+g to reload");
+      expect(await active.capturePane()).toContain("Update ready: ctrl+g to reload");
 
       writeFileSync(releaseFifo, "done\n");
       await active.waitForText(`✓ fx has been updated to ${expectedBuild().upgrade}`, UPGRADE_TIMEOUT);
@@ -12980,9 +13331,9 @@ test.skipIf(!tmuxAvailable())(
       await active.sendText("Hold this running turn until the update is ready.");
       await turnAsked.fired;
 
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
         250,
       );
@@ -13057,7 +13408,7 @@ test.skipIf(!tmuxAvailable())(
       await active.sendLiteralText("PICKER_DRAFT");
       await active.waitForPane((pane) => composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
       await active.sendKeys("C-p");
-      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null && !composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
+      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "Models") !== null && !composerContains(pane, "PICKER_DRAFT"), TIMEOUT);
 
       // Wait until auto-upgrade replaces the installed binary with the release wrapper while the picker stays open.
       await waitForCondition(
@@ -13072,21 +13423,21 @@ test.skipIf(!tmuxAvailable())(
         UPGRADE_TIMEOUT,
       );
       await active.waitForStableScrollback(
-        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "models") !== null && !composerContains(scrollback, "PICKER_DRAFT"),
+        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "Models") !== null && !composerContains(scrollback, "PICKER_DRAFT"),
         TIMEOUT,
         300,
       );
       expect(relaunched()).toBe(false);
-      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "models")).not.toBeNull();
+      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "Models")).not.toBeNull();
 
       // Closing the picker restores the draft to the composer, which keeps holding the restart.
       await active.sendKeys("Escape");
       await active.waitForPane(
-        (pane) => composerContains(pane, "PICKER_DRAFT") && pane.includes("update ready: ctrl+g to reload"),
+        (pane) => composerContains(pane, "PICKER_DRAFT") && pane.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
       );
       await active.waitForStableScrollback(
-        (scrollback) => composerContains(scrollback, "PICKER_DRAFT") && scrollback.includes("update ready: ctrl+g to reload"),
+        (scrollback) => composerContains(scrollback, "PICKER_DRAFT") && scrollback.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
         300,
       );
@@ -13156,7 +13507,7 @@ test.skipIf(!tmuxAvailable())(
       });
       await active.waitForComposer(TIMEOUT);
       await active.sendKeys("C-p");
-      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "models") !== null, TIMEOUT);
+      await active.waitForPane((pane) => catalogMenuItemCount(pane.split("\n"), "Models") !== null, TIMEOUT);
 
       // Wait until auto-upgrade replaces the installed binary while the picker stays open.
       await waitForCondition(
@@ -13171,12 +13522,12 @@ test.skipIf(!tmuxAvailable())(
         UPGRADE_TIMEOUT,
       );
       await active.waitForStableScrollback(
-        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "models") !== null,
+        (scrollback) => catalogMenuItemCount(scrollback.split("\n"), "Models") !== null,
         TIMEOUT,
         1_500,
       );
       expect(relaunched()).toBe(false);
-      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "models")).not.toBeNull();
+      expect(catalogMenuItemCount((await active.capturePane()).split("\n"), "Models")).not.toBeNull();
 
       // Closing the picker leaves an empty idle composer, so auto-restart happens right away.
       await active.sendKeys("Escape");
@@ -13257,9 +13608,9 @@ test.skipIf(!tmuxAvailable())(
 
       // Update becomes ready and quiet time elapses; off-screen instance 1's pending image must hold auto-restart,
       // and manual Ctrl+G on instance 2 must refuse instead of dropping instance 1's image.
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.waitForStableScrollback(
-        (scrollback) => scrollback.includes("update ready: ctrl+g to reload"),
+        (scrollback) => scrollback.includes("Update ready: ctrl+g to reload"),
         TIMEOUT,
         300,
       );
@@ -13334,7 +13685,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
 
       await active.sendLiteralText("keep this draft");
       await active.waitForText("keep this draft", TIMEOUT);
@@ -13421,7 +13772,7 @@ test.skipIf(!tmuxAvailable())(
         height: 32,
       });
       await active.waitForComposer(TIMEOUT);
-      await active.waitForText("update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
       await active.sendText("BROWSED_PRIOR_PROMPT");
       await active.waitForText("BROWSED_PRIOR_DONE", TIMEOUT);
       await active.waitForPane((pane) => isEmptyComposerLine(liveComposerLine(pane)), TIMEOUT);
@@ -13453,6 +13804,441 @@ test.skipIf(!tmuxAvailable())(
     }
   },
   UPGRADE_TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "update restart preserves launch flags and permission mode",
+  async () => {
+    const runUpgradeCase = async (opts: {
+      name: string;
+      cliArgs: string[];
+      sendBefore?: string;
+      switchToAsk?: boolean;
+      expectedFlags: (workspaceRoot: string) => string[];
+      targetFile: string;
+    }) => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-upd-flags-${opts.name}-`)));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const extraDir = join(workspace, "rel-extra");
+      const installDir = join(root, "install");
+      const argvLogPath = join(root, "upgrade-argv.log");
+      const stderrPath = join(root, "stderr.log");
+      const tracePath = join(root, "trace.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(extraDir, { recursive: true });
+      mkdirSync(installDir, { recursive: true });
+      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ permission_mode: "full-access" }));
+      writeFileSync(stderrPath, "");
+      writeFileSync(tracePath, "");
+      const workspaceRoot = realpathSync(workspace);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+
+      const gateway = startDynamicFakeGateway(async (body) => {
+        if (body.includes("WRITE_AFTER_UPDATE")) {
+          if (body.includes(`"write_${opts.name}"`)) return fakeGatewayFinalText("AFTER_WRITE_DONE");
+          return fakeGatewayToolCall(`write_${opts.name}`, "write_file", {
+            path: opts.targetFile,
+            content: "should-wait-for-approval\n",
+          });
+        }
+        return fakeGatewayFinalText("BEFORE_UPDATE_DONE");
+      });
+      const release = startUpgradeServer(root, argvLogPath);
+      let active: TmuxSession | null = null;
+      let passed = false;
+      try {
+        active = await TmuxSession.create({
+          cmd: [installedFx, ...opts.cliArgs].map(shellQuote).join(" "),
+          cwd: workspaceRoot,
+          env: {
+            ...manualUpgradeEnv(home, gateway, release),
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "core,session,upgrade",
+          },
+          stderrPath,
+          width: 110,
+          height: 32,
+        });
+        await active.waitForComposer(TIMEOUT);
+        if (opts.sendBefore) {
+          await active.sendText(opts.sendBefore);
+          await active.waitForReplyAndTurnEnd("BEFORE_UPDATE_DONE", TIMEOUT);
+        }
+        if (opts.switchToAsk) {
+          await active.sendText("/permissions ask");
+          await active.waitForPane((pane) => stripAnsi(pane).includes("ask · "), TIMEOUT);
+        }
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.sendHexBytes(["07"]);
+        await waitForCondition(
+          () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch"),
+          `${opts.name} relaunch argv`,
+          UPGRADE_TIMEOUT,
+        );
+        await active.waitForComposer(TIMEOUT);
+
+        const relaunchLine = readFileSync(argvLogPath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => line.split("\t"))
+          .find((parts) => parts[0] === installedFx && parts.includes("--upgrade-relaunch"));
+        expect(relaunchLine).toBeDefined();
+        const resumeIndex = relaunchLine!.indexOf("resume");
+        expect(resumeIndex).toBeGreaterThan(0);
+        expect(relaunchLine![resumeIndex + 2]).toBe("--upgrade-relaunch");
+        const passedFlags = relaunchLine!.slice(1, resumeIndex);
+        expect([opts.name, passedFlags]).toEqual([opts.name, opts.expectedFlags(workspaceRoot)]);
+
+        await active.sendText("WRITE_AFTER_UPDATE");
+        await active.waitForText("Apply this change?", TIMEOUT);
+        expect(existsSync(join(workspaceRoot, opts.targetFile))).toBe(false);
+        await active.sendKeys("3");
+        await active.waitForReplyAndTurnEnd("AFTER_WRITE_DONE", TIMEOUT);
+        expect(existsSync(join(workspaceRoot, opts.targetFile))).toBe(false);
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        passed = true;
+      } finally {
+        await active?.kill();
+        release.stop();
+        gateway.stop();
+        if (passed) rmSync(root, { recursive: true, force: true });
+        else console.error(`retained ${opts.name} trace at ${tracePath}`);
+      }
+    };
+
+    await runUpgradeCase({
+      name: "flags",
+      cliArgs: [
+        "--ask",
+        "--no-additional-dirs",
+        "--context-limit",
+        "skill_file_bytes=123",
+        "--tool-placement",
+        "shell=on_demand",
+        "--provider-strict",
+        "--model",
+        FAKE_GATEWAY_MODEL,
+        "--effort",
+        "low",
+        "--add-dir",
+        "rel-extra",
+      ],
+      sendBefore: "Initial turn before update",
+      expectedFlags: (ws) => [
+        "--ask",
+        "--no-additional-dirs",
+        "--context-limit=skill_file_bytes=123",
+        "--tool-placement=shell=on_demand",
+        "--provider-strict",
+        `--model=${FAKE_GATEWAY_MODEL}`,
+        "--effort=low",
+        `--add-dir=${join(ws, "rel-extra")}`,
+      ],
+      targetFile: "after-flags.txt",
+    });
+
+    await runUpgradeCase({
+      name: "chosen-mode",
+      cliArgs: ["--full-access", "--model", FAKE_GATEWAY_MODEL],
+      sendBefore: "Turn before mode switch",
+      switchToAsk: true,
+      expectedFlags: () => ["--full-access", `--model=${FAKE_GATEWAY_MODEL}`, "--permission-mode=ask"],
+      targetFile: "after-chosen.txt",
+    });
+
+    await runUpgradeCase({
+      name: "pristine",
+      cliArgs: ["--ask"],
+      expectedFlags: () => ["--ask"],
+      targetFile: "after-pristine.txt",
+    });
+  },
+  UPGRADE_TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "update restart preserves random launch flag combinations (fixed seed)",
+  async () => {
+    // Deterministic Mulberry32 PRNG (fixed seed 0x2b8e54f1).
+    let state = 0x2b8e54f1;
+    const next = () => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 0x100000000;
+    };
+    const pick = <T>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+    type FlagSpec = { cli: string[]; canonical: (ws: string) => string };
+    const perms: readonly FlagSpec[] = [
+      { cli: ["--ask"], canonical: () => "--ask" },
+      { cli: ["--permission-mode", "ask"], canonical: () => "--permission-mode=ask" },
+      { cli: ["--permission-mode=auto"], canonical: () => "--permission-mode=auto" },
+      { cli: ["--full-access"], canonical: () => "--full-access" },
+    ];
+    const extras: readonly FlagSpec[] = [
+      { cli: ["--no-additional-dirs"], canonical: () => "--no-additional-dirs" },
+      { cli: ["--context-limit", "skill_file_bytes=256"], canonical: () => "--context-limit=skill_file_bytes=256" },
+      { cli: ["--tool-placement", "shell=on_demand"], canonical: () => "--tool-placement=shell=on_demand" },
+      { cli: ["--provider-strict"], canonical: () => "--provider-strict" },
+      { cli: ["--no-provider-strict"], canonical: () => "--no-provider-strict" },
+      { cli: ["--effort", "low"], canonical: () => "--effort=low" },
+      { cli: ["--add-dir", "rel-extra"], canonical: (ws) => `--add-dir=${join(ws, "rel-extra")}` },
+    ];
+
+    for (let i = 0; i < 3; i++) {
+      const chosen: FlagSpec[] = [pick(perms)];
+      const count = 1 + Math.floor(next() * 3);
+      for (let j = 0; j < count; j++) chosen.push(pick(extras));
+      for (let j = chosen.length - 1; j > 0; j--) {
+        const k = Math.floor(next() * (j + 1));
+        [chosen[j], chosen[k]] = [chosen[k]!, chosen[j]!];
+      }
+      const root = realpathSync(mkdtempSync(join(tmpdir(), `fx-upd-fuzz-${i}-`)));
+      const home = join(root, "home");
+      const workspace = join(root, "ws");
+      const installDir = join(root, "install");
+      const argvLogPath = join(root, "upgrade-argv.log");
+      const tracePath = join(root, "trace.log");
+      mkdirSync(join(home, ".fx"), { recursive: true });
+      mkdirSync(join(workspace, "rel-extra"), { recursive: true });
+      mkdirSync(installDir, { recursive: true });
+      writeFileSync(tracePath, "");
+      const workspaceRoot = realpathSync(workspace);
+      const installedFx = join(installDir, "fx");
+      copyFileSync(FX_BIN, installedFx);
+      chmodSync(installedFx, 0o755);
+      const gateway = startFakeGateway([]);
+      const release = startUpgradeServer(root, argvLogPath);
+      let active: TmuxSession | null = null;
+      let passed = false;
+      try {
+        active = await TmuxSession.create({
+          cmd: [installedFx, ...chosen.flatMap((f) => f.cli)].map(shellQuote).join(" "),
+          cwd: workspaceRoot,
+          env: { ...manualUpgradeEnv(home, gateway, release), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "core,session,upgrade" },
+          width: 110,
+          height: 32,
+        });
+        await active.waitForComposer(TIMEOUT);
+        await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+        await active.sendHexBytes(["07"]);
+        await waitForCondition(
+          () => existsSync(argvLogPath) && readFileSync(argvLogPath, "utf8").includes("\t--upgrade-relaunch"),
+          `fuzz-${i} relaunch argv`,
+          UPGRADE_TIMEOUT,
+        );
+        const relaunchLine = readFileSync(argvLogPath, "utf8")
+          .trim()
+          .split("\n")
+          .map((line) => line.split("\t"))
+          .find((parts) => parts[0] === installedFx && parts.includes("--upgrade-relaunch"));
+        expect(relaunchLine).toBeDefined();
+        const resumeIndex = relaunchLine!.indexOf("resume");
+        expect([i, relaunchLine!.slice(1, resumeIndex)]).toEqual([
+          i,
+          chosen.map((f) => f.canonical(workspaceRoot)),
+        ]);
+        passed = true;
+      } finally {
+        await active?.kill();
+        release.stop();
+        gateway.stop();
+        if (passed) rmSync(root, { recursive: true, force: true });
+        else console.error(`retained fuzz-${i} trace at ${tracePath}`);
+      }
+    }
+  },
+  UPGRADE_TIMEOUT * 4,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "update restart skips relaunch when an open sibling instance uses a stricter permission mode",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upd-mixed-mode-")));
+    const home = join(root, "home");
+    const workspace = join(root, "ws");
+    const installDir = join(root, "install");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    const stderrPath = join(root, "stderr.log");
+    const tracePath = join(root, "trace.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(installDir, { recursive: true });
+    writeFileSync(stderrPath, "");
+    writeFileSync(tracePath, "");
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+    const gateway = startFakeGateway([fakeGatewayFinalText("MAIN_SAVED_OK")]);
+    const release = startUpgradeServer(root, argvLogPath);
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await TmuxSession.create({
+        cmd: [installedFx, "--full-access"].map(shellQuote).join(" "),
+        cwd: workspace,
+        remainOnExit: true,
+        env: { ...manualUpgradeEnv(home, gateway, release), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "core,session,upgrade,host" },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("Save main turn");
+      await active.waitForReplyAndTurnEnd("MAIN_SAVED_OK", TIMEOUT);
+      // Open a second unsaved instance and switch it to ask mode, then trigger
+      // Ctrl+G from fx 2: liftResumeIntent targets saved main (full-access),
+      // which is looser than fx 2 (ask), so fx quits instead of restarting.
+      await active.sendText("/launch");
+      await active.waitForPane((pane) => pane.includes("fx 2/2"), TIMEOUT);
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText("/permissions ask");
+      await active.waitForPane((pane) => stripAnsi(pane).includes("ask · "), TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.sendHexBytes(["07"]);
+      await waitForCondition(() => active!.paneStatus().dead, "fx exits instead of relaunching", UPGRADE_TIMEOUT);
+      expect(existsSync(argvLogPath)).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).toContain("permission modes, profile, or workspace folders changed from the restart flags");
+      passed = true;
+    } finally {
+      await active?.kill();
+      release.stop();
+      gateway.stop();
+      if (passed) rmSync(root, { recursive: true, force: true });
+      else console.error(`retained mixed-mode trace at ${tracePath}`);
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "update restart skips relaunch when a launch --add-dir folder was removed",
+  async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-upd-add-dir-rm-")));
+    const home = join(root, "home");
+    const workspace = join(root, "ws");
+    const shared = join(root, "shared");
+    const installDir = join(root, "install");
+    const argvLogPath = join(root, "upgrade-argv.log");
+    const stderrPath = join(root, "stderr.log");
+    const tracePath = join(root, "trace.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(shared, { recursive: true });
+    mkdirSync(installDir, { recursive: true });
+    writeFileSync(stderrPath, "");
+    writeFileSync(tracePath, "");
+    const installedFx = join(installDir, "fx");
+    copyFileSync(FX_BIN, installedFx);
+    chmodSync(installedFx, 0o755);
+    const gateway = startFakeGateway([]);
+    const release = startUpgradeServer(root, argvLogPath);
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      active = await TmuxSession.create({
+        cmd: [installedFx, "--add-dir", shared].map(shellQuote).join(" "),
+        cwd: workspace,
+        remainOnExit: true,
+        env: { ...manualUpgradeEnv(home, gateway, release), FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "core,session,upgrade" },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await active.waitForComposer(TIMEOUT);
+      await active.sendText(`/workspace remove ${shared}`);
+      await active.waitForText("additional directories: (none)", TIMEOUT);
+      await active.waitForText("Update ready: ctrl+g to reload", UPGRADE_TIMEOUT);
+      await active.sendHexBytes(["07"]);
+      await waitForCondition(() => active!.paneStatus().dead, "fx exits instead of relaunching", UPGRADE_TIMEOUT);
+      expect(existsSync(argvLogPath)).toBe(false);
+      expect(readFileSync(stderrPath, "utf8")).toContain("permission modes, profile, or workspace folders changed from the restart flags");
+      passed = true;
+    } finally {
+      await active?.kill();
+      release.stop();
+      gateway.stop();
+      if (passed) rmSync(root, { recursive: true, force: true });
+      else console.error(`retained add-dir-rm trace at ${tracePath}`);
+    }
+  },
+  UPGRADE_TIMEOUT * 2,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "upgrade relaunch refuses to start when an inherited --add-dir folder was retargeted to a symlink",
+  async () => {
+    const fixture = resumeFixture("fx-upd-add-dir-retarget-");
+    const shared = join(fixture.root, "shared");
+    const victim = join(fixture.root, "victim");
+    const tracePath = join(fixture.root, "relaunch-trace.log");
+    const stderrPath = join(fixture.root, "relaunch-stderr.log");
+    mkdirSync(shared, { recursive: true });
+    mkdirSync(victim, { recursive: true });
+    writeFileSync(tracePath, "");
+    writeFileSync(stderrPath, "");
+    const gateway = startFakeGateway([fakeGatewayFinalText("RETARGET_SEED_OK")]);
+    let active: TmuxSession | null = null;
+    let passed = false;
+    try {
+      const first = await launchFx(fixture, gateway, `--add-dir ${shellQuote(shared)}`, "seed");
+      active = first.session;
+      await active.sendText("Seed session for retargeted add-dir check");
+      await active.waitForReplyAndTurnEnd("RETARGET_SEED_OK", TIMEOUT);
+      const sessionId = onlySessionId(fixture.home);
+      await active.sendText("/exit");
+      expect(await active.waitForSessionEnd(TIMEOUT)).toBe(true);
+      await active.kill();
+      active = null;
+
+      // Simulate a local swap between pre-shutdown validation and restart exec:
+      // replace the approved canonical --add-dir folder with a symlink to an
+      // unapproved directory.
+      rmSync(shared, { recursive: true, force: true });
+      symlinkSync(victim, shared);
+
+      active = await TmuxSession.create({
+        cmd: [
+          FX_BIN,
+          `--add-dir=${shared}`,
+          "resume",
+          sessionId,
+          "--upgrade-relaunch",
+        ].map(shellQuote).join(" "),
+        cwd: fixture.workspace,
+        remainOnExit: true,
+        env: {
+          HOME: fixture.home,
+          AI_GATEWAY_API_KEY: "test-key",
+          FX_GATEWAY_BASE_URL: gateway.baseUrl,
+          FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "core,session,upgrade",
+        },
+        stderrPath,
+        width: 110,
+        height: 32,
+      });
+      await waitForCondition(() => active!.paneStatus().dead, "retargeted upgrade relaunch exits immediately", TIMEOUT);
+      expect(active.paneStatus().status).toBe(1);
+      expect(readFileSync(stderrPath, "utf8")).toContain("inherited --add-dir folder changed during update restart");
+      expect(gateway.requests).toHaveLength(1);
+      passed = true;
+    } finally {
+      await active?.kill();
+      gateway.stop();
+      if (passed) rmSync(fixture.root, { recursive: true, force: true });
+      else console.error(`retained add-dir-retarget trace at ${tracePath}`);
+    }
+  },
+  TIMEOUT * 2,
 );
 
 test.skipIf(!tmuxAvailable())(
@@ -14907,7 +15693,7 @@ test.skipIf(!tmuxAvailable())(
       await active.waitForText("Generating", TIMEOUT);
 
       await active.sendText("/resume");
-      await active.waitForText("resume is unavailable until the response finishes", TIMEOUT);
+      await active.waitForText("Resume is unavailable until the response finishes", TIMEOUT);
       const duringStream = await active.capturePane();
       expect(duringStream).not.toContain("updated");
 
@@ -16488,7 +17274,7 @@ test.skipIf(!tmuxAvailable())(
       const review = gateway.classifierRequests.find((request) => request.body.includes("probe_8c"));
       expect(review).toBeTruthy();
       // The user's own request stands as the turn's request; the report,
-      // which a subagent wrote, never does (R4.4).
+      // which a subagent wrote, never does (RULES S2).
       expect(review!.body).toContain(userTask);
       expect(review!.body).not.toContain("REPORT_8C");
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
@@ -16558,7 +17344,7 @@ test.skipIf(!tmuxAvailable())(
       const review = gateway.classifierRequests.find((request) => request.body.includes("probe_9q"));
       expect(review).toBeTruthy();
       // The user's request stands as the turn's request; the report, which a
-      // subagent wrote, never does (R4.4).
+      // subagent wrote, never does (RULES S2).
       expect(review!.body).toContain(userTask);
       expect(review!.body).not.toContain("REPORT_9Q");
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -16705,7 +17491,7 @@ test.skipIf(!tmuxAvailable())(
       expect(readFileSync(second.stderrPath, "utf8")).toBe("");
       // The resume starts once the resumed session's first frame is on
       // screen, so nothing reads the project instructions before the first
-      // paint (RULES.md R2.2).
+      // paint (RULES.md P1).
       const trace = readFileSync(tracePath, "utf8");
       const painted = trace.indexOf("unwritten flow owed rows=");
       const started = trace.indexOf("event=resume_start");
@@ -18878,7 +19664,7 @@ test.skipIf(!tmuxAvailable())(
   "a prompt queued behind an MCP call comes back after /quit, so the exit does not say it was lost",
   async () => {
     // The session log keeps the queued prompt, so the exit's last words leave it out, and the next launch gives it
-    // back (R3.8).
+    // back (RULES D9).
     const fixture = resumeFixture("fx-eb03-mcp-quit-");
     const mcpFixture = startModernMcpHttpFixture("stall_call");
     writeStalledMcpConfig(fixture.home, mcpFixture.url);
@@ -20187,7 +20973,7 @@ test.skipIf(!tmuxAvailable())(
 // sent again leaves the turn for the next launch, so its start capture runs on
 // (D98). Once the request ended, as when the person cancels the
 // out-of-credits card, the turn will not resume, so an exit during its end
-// capture stops the turn's captures at once (R2.5).
+// capture stops the turn's captures at once (RULES P2).
 test.skipIf(!tmuxAvailable())(
   "[dev-experiment:workspace_capture] /quit after the out-of-credits card is cancelled stops the turn's captures, with experimental.workspace_capture",
   async () => {
