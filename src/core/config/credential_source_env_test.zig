@@ -80,7 +80,6 @@ fn check(h: *slt.StoredLoginHome, ws: []const u8, key: []const u8, val: []const 
         slog = try str.finish(T.allocator, 32768);
     }
     const exp_ov: usize = if (std.mem.trim(u8, val, " \t\r\n").len == 0) 0 else 1;
-    errdefer std.debug.print("val_len={d} pref={any} err={s} diag={s}\ndlog:\n{s}\nlog:\n{s}\n", .{ val.len, got_pref, ge_name, out.written(), dlog, slog orelse dlog });
     try T.expectEqualStrings(w.err, ge_name);
     for (w.yes) |n| try T.expect(has(slog orelse dlog, n));
     try T.expect(std.mem.count(u8, dlog, "credential_source_override") == exp_ov and (slog == null or (std.mem.count(u8, slog.?, "credential_source_override") == exp_ov and std.mem.count(u8, slog.?, "credential_source_selected") == (if (w.err.len == 0) @as(usize, 1) else 0))) and (w.mode == .none or w.err.len > 0 or (got_pref == w.pref and tok_ok)) and (if (w.diag.len == 0) !has(out.written(), key) else has(out.written(), w.diag)) and (w.sec.len == 0 or (!has(out.written(), w.sec) and !has(ge_name, w.sec) and !has(dlog, w.sec) and !has(slog orelse dlog, w.sec))));
