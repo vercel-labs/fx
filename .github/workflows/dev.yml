@@ -740,6 +740,7 @@ jobs:
           path: |
             fx-${{ matrix.name }}.tar.gz
             fx-${{ matrix.name }}.tar.gz.sha256
+          retention-days: 7
 
   # Web artifacts for main's head.
   build-web:
@@ -761,7 +762,7 @@ jobs:
           cache-key: dev-release-web
 
       - name: Build terminal WASM
-        run: zig build -Doptimize=ReleaseSafe -Dwasm-surface=term
+        run: zig build fx-term-wasm -Doptimize=ReleaseSafe -Dwasm-surface=term
 
       - name: Save Zig cache
         if: vars.FX_NEW_CI == 'true'
@@ -798,6 +799,7 @@ jobs:
             wasm-module.js.sha256
             fx-term.wasm
             fx-term.wasm.sha256
+          retention-days: 7
 
   # When the gate failed or passed on a superseding commit: build the commit select picked.
   build-green:
@@ -859,6 +861,7 @@ jobs:
           path: |
             fx-${{ matrix.name }}.tar.gz
             fx-${{ matrix.name }}.tar.gz.sha256
+          retention-days: 7
 
   # When the gate failed or passed on a superseding commit: web artifacts for the commit select picked.
   build-green-web:
@@ -880,7 +883,7 @@ jobs:
           cache-key: dev-release-web
 
       - name: Build terminal WASM
-        run: zig build -Doptimize=ReleaseSafe -Dwasm-surface=term
+        run: zig build fx-term-wasm -Doptimize=ReleaseSafe -Dwasm-surface=term
 
       - name: Save Zig cache
         if: vars.FX_NEW_CI == 'true'
@@ -917,6 +920,7 @@ jobs:
             wasm-module.js.sha256
             fx-term.wasm
             fx-term.wasm.sha256
+          retention-days: 7
 
   publish:
     needs: [gate, build, build-web, select, build-green, build-green-web]

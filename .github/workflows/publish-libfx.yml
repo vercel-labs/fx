@@ -246,6 +246,7 @@ jobs:
         with:
           name: libfx-native-${{ matrix.package_platform }}
           path: native-addons/libfx.${{ matrix.package_platform }}.node
+          retention-days: 7
           if-no-files-found: error
 
       - name: Keep the build and speed evidence
@@ -257,6 +258,7 @@ jobs:
             ${{ runner.temp }}/addon/manifest.json
             ${{ runner.temp }}/addon/logs
             ${{ runner.temp }}/addon-speed/manifest.json
+          retention-days: 7
           if-no-files-found: ignore
 
   wasm:
@@ -284,8 +286,8 @@ jobs:
 
       - name: Build ReleaseSmall WebAssembly surfaces
         run: |
-          zig build -Dwasm-surface=core -Doptimize=ReleaseSmall -Dupdate-channel=${{ needs.metadata.outputs.channel }}
-          zig build -Dwasm-surface=term -Doptimize=ReleaseSmall -Dupdate-channel=${{ needs.metadata.outputs.channel }}
+          zig build fx-core-wasm -Dwasm-surface=core -Doptimize=ReleaseSmall -Dupdate-channel=${{ needs.metadata.outputs.channel }}
+          zig build fx-term-wasm -Dwasm-surface=term -Doptimize=ReleaseSmall -Dupdate-channel=${{ needs.metadata.outputs.channel }}
 
       - name: Save Zig cache
         uses: ./.github/actions/save-zig-cache
@@ -311,6 +313,7 @@ jobs:
           path: |
             zig-out/bin/fx-core.wasm
             zig-out/bin/fx-term.wasm
+          retention-days: 7
           if-no-files-found: error
 
   package:
@@ -429,6 +432,7 @@ jobs:
             libfx-package.tgz
             libfx-native/*.tgz
             libfx-packages.sha256
+          retention-days: 7
           if-no-files-found: error
 
   publish:

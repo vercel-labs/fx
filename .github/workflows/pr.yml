@@ -290,83 +290,15 @@ jobs:
       - name: Test the public surface audit
         run: python3 -m unittest scripts.tests.test_check_public_surface
 
-      - name: Check compactor boundary
-        run: ./scripts/check-compactor-boundary.sh
-
-      - name: Check indexer boundary
-        run: ./scripts/check-indexer-boundary.sh
-
-      - name: Check agents boundary
-        run: ./scripts/check-agents-boundary.sh
-
-      - name: Check image fit boundary
-        run: ./scripts/check-image-fit-boundary.sh
-
-      - name: Check recovery boundary
-        run: ./scripts/check-recovery-boundary.sh
-
-      - name: Check continuation boundary
-        run: ./scripts/check-continuation-boundary.sh
-
-      - name: Check live steering boundary
-        run: ./scripts/check-live-steering-boundary.sh
-
-      - name: Check session usage boundary
-        run: ./scripts/check-session-usage-boundary.sh
-
-      - name: Check task snapshot boundary
-        run: ./scripts/check-task-snapshot-boundary.sh
-
-      - name: Check child environment boundary
-        run: ./scripts/check-child-env-boundary.sh
-
-      - name: Check team readiness boundary
-        run: ./scripts/check-team-readiness-boundary.sh
-
-      - name: Check toolbox name boundary
-        run: ./scripts/check-toolbox-boundary.sh
-
-      - name: Check tool bridge boundary
-        run: ./scripts/check-tool-bridge-boundary.sh
-
-      - name: Check hooks boundary
-        run: ./scripts/check-hooks-boundary.sh
-
-      - name: Check request door boundary
-        run: ./scripts/check-request-door-boundary.sh
-
-      - name: Check session log writer boundary
-        run: ./scripts/check-session-log-writer-boundary.sh
-
-      - name: Check session store boundary
-        run: ./scripts/check-session-store-boundary.sh
-
-      - name: Check gateway routing boundary
-        run: ./scripts/check-gateway-routing-boundary.sh
-
-      - name: Check process door boundary
-        run: ./scripts/check-process-door-boundary.sh
-
-      - name: Check thread start boundary
-        run: ./scripts/check-thread-start-boundary.sh
-
-      - name: Check tmux door boundary
-        run: ./scripts/check-tmux-door-boundary.sh
-
-      - name: Check transcript write boundary
-        run: ./scripts/check-transcript-write-boundary.sh
-
-      - name: Check transcript derived state boundary
-        run: ./scripts/check-transcript-derived-boundary.sh
-
-      - name: Check turn settings boundary
-        run: ./scripts/check-turn-settings-boundary.sh
-
-      - name: Check worker wait boundary
-        run: ./scripts/check-worker-wait-boundary.sh
-
-      - name: Check capability resolver boundary
-        run: ./scripts/check-capability-resolver-boundary.sh
+      - name: Check module boundaries
+        run: |
+          python3 -B -m scripts.check_boundaries \
+            compactor indexer agents image-fit recovery continuation \
+            live-steering session-usage task-snapshot child-env team-readiness \
+            toolbox tool-bridge hooks request-door session-log-writer \
+            session-store gateway-routing process-door thread-start tmux-door \
+            transcript-write transcript-derived turn-settings worker-wait \
+            capability-resolver
 
       - name: Check libfx boundary
         run: ./scripts/check-libfx-boundary.sh
@@ -694,7 +626,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: pr-unit-ReleaseSafe-${{ matrix.shard }}
+          cache-key: pr-unit-ReleaseSafe-${{ matrix.shard == 'other' && 'other' || '0' }}
 
       # The zsh user profile tests in src/core/execution/command_runner.zig
       # skip without /bin/zsh. They start interactive zsh with no terminal,
@@ -743,6 +675,7 @@ jobs:
           timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 300s
 
       - name: Save Zig cache
+        if: matrix.shard == 0 || matrix.shard == 'other'
         uses: ./.github/actions/save-zig-cache
         with:
           cache-key: ${{ steps.zig.outputs.cache-key }}
@@ -3055,6 +2988,7 @@ jobs:
             ${{ runner.temp }}/libfx-package-evidence/libfx-next-*/results.json
             ${{ runner.temp }}/libfx-package-evidence/libfx-trace-*/*.log
             ${{ runner.temp }}/libfx-package-evidence/libfx-trace-*/results.json
+          retention-days: 7
           if-no-files-found: ignore
 
   # Model-checks tests/tla/sdk/ once in parallel with the SDK builds and shares
@@ -3453,6 +3387,7 @@ jobs:
         with:
           name: tui-performance
           path: ${{ runner.temp }}/tui-performance.json
+          retention-days: 14
           if-no-files-found: warn
 
   bench-ui-activity:
@@ -3514,6 +3449,7 @@ jobs:
             ${{ runner.temp }}/shell-command-overhead/stderr.log
             ${{ runner.temp }}/shell-command-overhead/stdout.json
             ${{ runner.temp }}/shell-command-overhead/home/rc-loads.log
+          retention-days: 14
           if-no-files-found: warn
 
       - name: Run shell command overhead benchmark (with MCP)
@@ -3533,6 +3469,7 @@ jobs:
             ${{ runner.temp }}/shell-command-overhead-with-mcp/stdout.json
             ${{ runner.temp }}/shell-command-overhead-with-mcp/fx-trace.log
             ${{ runner.temp }}/shell-command-overhead-with-mcp/home/rc-loads.log
+          retention-days: 14
           if-no-files-found: warn
 
   binary-size:
@@ -4158,7 +4095,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: pr-unit-linux-arm64-ReleaseSafe-${{ matrix.shard }}
+          cache-key: pr-unit-linux-arm64-ReleaseSafe-${{ matrix.shard == 'other' && 'other' || '0' }}
 
       - name: Install zsh
         run: |
@@ -4187,6 +4124,7 @@ jobs:
           timeout "${TEST_TIMEOUT_SECONDS}s" zig build "$step" -Doptimize=ReleaseSafe "${filters[@]}" --summary all --test-timeout 300s
 
       - name: Save Zig cache
+        if: matrix.shard == 0 || matrix.shard == 'other'
         uses: ./.github/actions/save-zig-cache
         with:
           cache-key: ${{ steps.zig.outputs.cache-key }}
@@ -4225,7 +4163,7 @@ jobs:
         uses: ./.github/actions/setup-zig
         with:
           version: "0.17.1"
-          cache-key: pr-macos-unit-build-ReleaseSafe-${{ matrix.shard }}
+          cache-key: pr-macos-unit-build-ReleaseSafe-0
 
       - name: Cross-compile macOS arm64 unit test shard
         run: |
@@ -4243,6 +4181,7 @@ jobs:
           mv zig-out/test-bundle/fx-test "zig-out/test-bundle/shards/fx-test-${UNIT_SHARD}"
 
       - name: Save Zig cache
+        if: matrix.shard == 0
         uses: ./.github/actions/save-zig-cache
         with:
           cache-key: ${{ steps.zig.outputs.cache-key }}
@@ -4379,8 +4318,6 @@ jobs:
       SHARD_INDEX: ${{ matrix.shard.index }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Download the shared binary
         uses: actions/download-artifact@v4
@@ -4616,6 +4553,7 @@ jobs:
         with:
           name: tsan-log-${{ matrix.shard }}-attempt-${{ github.run_attempt }}
           path: tsan.log
+          retention-days: 7
           if-no-files-found: ignore
 
   # Verifies that a Debug fuzz search on Linux x86_64 builds with LLVM and

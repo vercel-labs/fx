@@ -193,6 +193,7 @@ jobs:
           path: |
             ${{ runner.temp }}/${{ env.ARCHIVE }}
             ${{ runner.temp }}/${{ env.ARCHIVE }}.sha256
+          retention-days: 30
           if-no-files-found: error
 
   # Signs and notarizes the Intel binary in parallel with sign-macos-arm64 and
@@ -264,6 +265,7 @@ jobs:
           path: |
             fx-macos-x86_64.tar.gz
             fx-macos-x86_64.tar.gz.sha256
+          retention-days: 30
           if-no-files-found: error
 
       - name: Record Intel signing proof
@@ -283,6 +285,7 @@ jobs:
         with:
           name: release-proof-macos-x86_64
           path: ${{ runner.temp }}/fx-macos-x86_64.release-proof.json
+          retention-days: 30
           if-no-files-found: error
 
   # Signs and notarizes the qualified arm64 split-opt candidate independently
@@ -378,6 +381,7 @@ jobs:
         with:
           name: signing-control-macos-arm64
           path: ${{ runner.temp }}/fx-signing-control.tar.gz
+          retention-days: 14
           if-no-files-found: error
 
       - name: Package stable release candidate
@@ -397,6 +401,7 @@ jobs:
           path: |
             ${{ runner.temp }}/fx-macos-aarch64.tar.gz
             ${{ runner.temp }}/fx-macos-aarch64.tar.gz.sha256
+          retention-days: 30
           if-no-files-found: error
 
       - name: Record arm64 signing proof
@@ -417,6 +422,7 @@ jobs:
         with:
           name: release-proof-macos-aarch64
           path: ${{ runner.temp }}/fx-macos-aarch64.release-proof.json
+          retention-days: 30
           if-no-files-found: error
 
   # The signed Intel archive runs on an Intel Mac before release: the same
@@ -550,6 +556,7 @@ jobs:
         with:
           name: release-signatures
           path: ${{ runner.temp }}/sigs
+          retention-days: 30
           if-no-files-found: error
 
   release:
