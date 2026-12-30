@@ -266,6 +266,7 @@ fn maskSecretText(alloc: Allocator, scratch: *std.heap.ArenaAllocator, text: []c
     const work = scratch.allocator();
     const copy = try work.dupe(u8, text);
     try maskHeldForms(work, copy, forms);
+    if (try maskPatternUnicode(work, copy)) |masked| return alloc.dupe(u8, masked);
     return alloc.dupe(u8, try text_utils.maskSecretsCutShort(work, copy));
 }
 
@@ -321,7 +322,7 @@ fn maskHeldSecrets(alloc: Allocator, text: []u8, secrets: []const []const u8) Al
 /// asterisks. Every form is found in an unmasked copy of `text`, so a secret
 /// that holds a shorter one, or overlaps another, is masked whole in any
 /// order.
-fn maskHeldForms(alloc: Allocator, text: []u8, forms: []const []const u8) Allocator.Error!void {
+noinline fn maskHeldForms(alloc: Allocator, text: []u8, forms: []const []const u8) Allocator.Error!void {
     if (text.len == 0 or forms.len == 0) return;
     const unmasked = try alloc.dupe(u8, text);
     defer secret_wipe.zeroAndFree(alloc, unmasked);
@@ -332,6 +333,77 @@ fn maskHeldForms(alloc: Allocator, text: []u8, forms: []const []const u8) Alloca
             @memset(text[at..][0..form.len], '*');
         }
     }
+    const view = (try decodeAsciiUnicode(alloc, unmasked, .decoded)) orelse return;
+    defer secret_wipe.zeroAndFree(alloc, view.buf);
+    defer alloc.free(view.raw_pos);
+    if (view.len != unmasked.len) for (forms) |form| {
+        if (form.len == 0) continue;
+        var start: usize = 0;
+        while (std.mem.findPos(u8, view.buf[0..view.len], start, form)) |at| : (start = at + 1) @memset(text[view.raw_pos[at]..view.raw_pos[at + form.len]], '*');
+    };
+}
+
+const EscapeMode = enum { decoded, no_space, non_quote };
+const UnicodeView = struct { buf: []u8, raw_pos: []usize, len: usize };
+
+/// Decodes printable-ASCII `\u00XX` escapes (`0x20..0x7e`) permitted by `mode`
+/// into `buf[0..len]`, recording each decoded byte's source offset in `raw_pos`
+/// (with `raw_pos[len] == text.len`). Returns `null` when `text` has no `\u00`
+/// sequence. Caller frees `buf` with `zeroAndFree` and `raw_pos` with `free`.
+noinline fn decodeAsciiUnicode(alloc: Allocator, text: []const u8, mode: EscapeMode) Allocator.Error!?UnicodeView {
+    @branchHint(.cold);
+    if (std.mem.find(u8, text, "\\u00") == null) return null;
+    const buf = try alloc.alloc(u8, text.len);
+    errdefer secret_wipe.zeroAndFree(alloc, buf);
+    const raw_pos = try alloc.alloc(usize, text.len + 1);
+    var i: usize = 0;
+    var out: usize = 0;
+    while (i < text.len) : (out += 1) {
+        raw_pos[out] = i;
+        if (i + 6 <= text.len and std.mem.startsWith(u8, text[i..], "\\u00") and text[i + 4] >= '2' and text[i + 4] <= '7') {
+            const ch = ((text[i + 4] - '0') << 4) | (std.fmt.charToDigit(text[i + 5], 16) catch 0x80);
+            if (ch < 0x7f and (mode != .no_space or ch != ' ') and (mode != .non_quote or (ch != '\'' and ch != '"'))) {
+                buf[out] = ch;
+                i += 6;
+                continue;
+            }
+        }
+        buf[out] = text[i];
+        i += 1;
+    }
+    raw_pos[out] = text.len;
+    return .{ .buf = buf, .raw_pos = raw_pos, .len = out };
+}
+
+/// Unions `text_utils.markSecretsCutShort` across raw `copy` and its
+/// printable-ASCII `\u00XX`-decoded views, replacing each contiguous masked
+/// span in the original bytes with `text_utils.redaction_marker`. Returns
+/// `null` when `copy` has no printable-ASCII `\u00XX` escape. All scratch
+/// allocations live in `work`, the caller's wiping arena.
+noinline fn maskPatternUnicode(work: Allocator, copy: []const u8) Allocator.Error!?[]const u8 {
+    @branchHint(.cold);
+    const decoded = (try decodeAsciiUnicode(work, copy, .decoded)) orelse return null;
+    if (decoded.len == copy.len) return null;
+    const masks = try work.alloc(bool, copy.len * 2);
+    const pat_mask = masks[0..copy.len];
+    const view_mask = masks[copy.len..];
+    try text_utils.markSecretsCutShort(work, copy, pat_mask);
+    for ([_]EscapeMode{ .decoded, .no_space, .non_quote }) |mode| {
+        const view = if (mode == .decoded) decoded else (try decodeAsciiUnicode(work, copy, mode)).?;
+        if (mode != .decoded and (view.len == copy.len or view.len == decoded.len)) continue;
+        try text_utils.markSecretsCutShort(work, view.buf[0..view.len], view_mask[0..view.len]);
+        for (0..view.len) |j| if (view_mask[j]) @memset(pat_mask[view.raw_pos[j]..view.raw_pos[j + 1]], true);
+    }
+    var out: std.ArrayList(u8) = .empty;
+    var i: usize = 0;
+    while (i < copy.len) {
+        const masked = pat_mask[i];
+        const start = i;
+        while (i < copy.len and pat_mask[i] == masked) : (i += 1) {}
+        if (!masked and start == 0 and i == copy.len) return copy;
+        try out.appendSlice(work, if (masked) text_utils.redaction_marker else copy[start..i]);
+    }
+    return out.items;
 }
 
 /// A copy of `text` with each of `secrets` masked in the whole of it, as
@@ -566,6 +638,257 @@ test "chat completions error masking releases partial allocations" {
         }
     };
     try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
+}
+
+test "unicode-escaped held credentials are masked in redact_error_detail and maskedForCut" {
+    const alloc = std.testing.allocator;
+    const held_cases = [_]struct { raw: []const u8, key: []const u8, want: []const u8 }{
+        .{ .raw = "refused tok\\u005fa ok", .key = "tok_a", .want = "refused ********** ok" },
+        .{ .raw = "refused tok\\u005Fa ok", .key = "tok_a", .want = "refused ********** ok" },
+        .{
+            .raw = "refused vcp_12345678901234567890\\u002ftailCanary33 ok",
+            .key = "vcp_12345678901234567890/tailCanary33",
+            .want = "refused ****************************************** ok",
+        },
+        .{
+            .raw = "refused a\\u005cb and a\\u0022b",
+            .key = "a\\b",
+            .want = "refused ******** and a\\u0022b",
+        },
+        .{
+            .raw = "refused a\\u0022b",
+            .key = "a\"b",
+            .want = "refused ********",
+        },
+        .{
+            .raw = "refused tok\\u005fa keep \\u0041",
+            .key = "tok_a",
+            .want = "refused ********** keep \\u0041",
+        },
+    };
+    for (held_cases) |case| {
+        errdefer std.debug.print("held case failed: {s}\n", .{case.raw});
+        const detail = try redact_error_detail(alloc, case.raw, &.{case.key});
+        defer alloc.free(detail);
+        try std.testing.expectEqualStrings(case.want, detail);
+        const cut = try maskedForCut(alloc, case.raw, &.{case.key});
+        defer secret_wipe.zeroAndFree(alloc, cut);
+        try std.testing.expectEqualStrings(case.want, cut);
+    }
+
+    // Held secret with \u00XX straddling the 600-byte cut boundary.
+    const prefix: [580]u8 = @splat('x');
+    const escaped_key = "vcp_12345678901234567890\\u002ftailCanary33";
+    const key = "vcp_12345678901234567890/tailCanary33";
+    const long_raw = &prefix ++ " " ++ escaped_key ++ " trailing";
+    const masked = try maskedForCut(alloc, long_raw, &.{key});
+    defer secret_wipe.zeroAndFree(alloc, masked);
+    try std.testing.expect(std.mem.find(u8, masked[0..600], "vcp_") == null);
+    try std.testing.expect(std.mem.find(u8, masked[0..600], "123456") == null);
+    try std.testing.expect(std.mem.find(u8, masked, "tailCanary33") == null);
+    try std.testing.expectEqualStrings(&prefix ++ " ", masked[0..581]);
+}
+
+test "unicode-escaped secret shapes, JSON forms, assignments, and cut markers are redacted" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { raw: []const u8, forbidden: []const []const u8, required: []const u8 }{
+        .{
+            .raw = "refused \\u0076\\u0063\\u0072_CanaryEsc1234567890 keep \\u0041",
+            .forbidden = &.{ "CanaryEsc1234567890", "\\u0076", "\\u0063", "\\u0072" },
+            .required = "refused [redacted] keep \\u0041",
+        },
+        .{
+            .raw = "Bearer eyJhbGciOiJIUzI1NiJ9\\u002eeyJzdWIiOiIxMjM0NTY3ODkwIn0\\u002esigDotCanary66abcdef done",
+            .forbidden = &.{ "eyJhbGci", "sigDotCanary66", "\\u002e" },
+            .required = "[redacted] done",
+        },
+        .{
+            .raw = "Bearer\\u0020sk-proj-CanarySpace1234567890 end",
+            .forbidden = &.{ "CanarySpace1234567890", "sk-proj" },
+            .required = "[redacted] end",
+        },
+        .{
+            .raw = "{\"error\":{\"message\":\"refused \\\\u0076ck_CanaryEsc1234567890\"}}",
+            .forbidden = &.{ "CanaryEsc1234567890", "u0076" },
+            .required = "refused [redacted]",
+        },
+        .{
+            .raw = "HTTP 400: {\"error\":{\"message\":\"refused \\u0076ck_CanaryEsc1234567890\"}}",
+            .forbidden = &.{ "CanaryEsc1234567890", "u0076" },
+            .required = "refused [redacted]",
+        },
+        .{
+            .raw = "password: 'secret\\u0027suffix'",
+            .forbidden = &.{ "secret", "suffix", "u0027" },
+            .required = "[redacted]",
+        },
+        .{
+            .raw = "\\u0070assword: 'secret\\u0027suffix'",
+            .forbidden = &.{ "secret", "suffix", "u0027" },
+            .required = "[redacted]",
+        },
+        .{
+            .raw = "\\u0070assword: alphaCanary77\\u0020omegaCanary66",
+            .forbidden = &.{ "alphaCanary77", "omegaCanary66", "u0020" },
+            .required = "[redacted]",
+        },
+        .{
+            .raw = "refused \\u0076ck_12345678901234567890...",
+            .forbidden = &.{ "12345678901234567890", "u0076" },
+            .required = "refused [redacted]",
+        },
+        .{
+            .raw = "refused \\u0076ck_CutShortCanary12\\u002e\\u002e\\u002e end",
+            .forbidden = &.{ "CutShortCanary12", "u0076" },
+            .required = "refused [redacted]",
+        },
+        .{
+            .raw = "Bearer eyJabcde1234567\\u002eeyJdefgh1234567... tail",
+            .forbidden = &.{ "eyJabcde1234567", "eyJdefgh1234567" },
+            .required = "[redacted]",
+        },
+    };
+    for (cases) |case| {
+        errdefer std.debug.print("shape case failed: {s}\n", .{case.raw});
+        const detail = try redact_error_detail(alloc, case.raw, &.{});
+        defer alloc.free(detail);
+        for (case.forbidden) |needle| {
+            errdefer std.debug.print("leaked {s} in {s}\n", .{ needle, detail });
+            try std.testing.expect(std.mem.find(u8, detail, needle) == null);
+        }
+        try std.testing.expect(std.mem.find(u8, detail, case.required) != null);
+    }
+
+    // Benign, non-printable, invalid, and truncated escapes are preserved verbatim.
+    // Note: `HeldForms` already adds lowercase JSON escapes for `< 0x20`, so check
+    // uppercase `\u001F` and DEL `\u007f` against raw control-byte secrets.
+    const unchanged = [_][]const u8{
+        "benign \\u0041 text",
+        "ctrl \\u001f del \\u007f bad \\u00_5 hex \\u00zz short \\u00",
+        "tok\\u001Fa and tok\\u007fa stay when escape is non-printable",
+    };
+    for (unchanged) |raw| {
+        const detail = try redact_error_detail(alloc, raw, &.{ "tok\x1fa", "tok\x7fa" });
+        defer alloc.free(detail);
+        try std.testing.expectEqualStrings(raw, detail);
+    }
+    const non_print_held = try maskedForCut(alloc, "ctrl \\u001F del \\u007f \\u00", &.{ "\x1f", "\x7f" });
+    defer secret_wipe.zeroAndFree(alloc, non_print_held);
+    try std.testing.expectEqualStrings("ctrl \\u001F del \\u007f \\u00", non_print_held);
+}
+
+test "unicode-escaped held credentials wipe decoded buffers and handle OOM without leaks" {
+    var scan: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    var text = "refused \\u0053ECRET\\u005fMARK here".*;
+    try maskHeldSecrets(scan.allocator(), &text, &.{"SECRET_MARK"});
+    try std.testing.expectEqualStrings("refused ********************* here", &text);
+    try scan.expectWiped();
+
+    var scan_detail: testing_allocator.ReleaseScan = .{ .needle = "SECRET_MARK" };
+    const detail_wiped = try redact_error_detail(scan_detail.allocator(), "refused \\u0053ECRET\\u005fMARK", &.{"SECRET_MARK"});
+    scan_detail.allocator().free(detail_wiped);
+    try scan_detail.expectWiped();
+
+    const Probe = struct {
+        fn run(alloc: Allocator) !void {
+            const d1 = try redact_error_detail(alloc, "refused tok\\u005fa and \\u0070assword: a\\u0020b and 'c\\u0027d' \\u0076ck_CutShort12...", &.{"tok_a"});
+            defer alloc.free(d1);
+            const d2 = try redact_error_detail(alloc, "{\"error\":{\"message\":\"\\\\u0076ck_CanaryOom1234567890\"}}", &.{"tok_a"});
+            defer alloc.free(d2);
+            const m1 = try maskedForCut(alloc, "refused tok\\u005fa", &.{"tok_a"});
+            defer secret_wipe.zeroAndFree(alloc, m1);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Probe.run, .{});
+}
+
+test "fuzz unicode-escaped secrets never survive redact_error_detail or maskedForCut" {
+    const H = struct {
+        fn appendEscaped(alloc: Allocator, out: *std.ArrayList(u8), rng: std.Random, src: []const u8) !void {
+            for (src) |b| {
+                if (b >= 0x20 and b <= 0x7e and rng.uintLessThan(u8, 3) == 0) {
+                    var tmp: [6]u8 = undefined;
+                    const s = if (rng.boolean())
+                        std.fmt.bufPrint(&tmp, "\\u00{X:0>2}", .{b}) catch unreachable
+                    else
+                        std.fmt.bufPrint(&tmp, "\\u00{x:0>2}", .{b}) catch unreachable;
+                    try out.appendSlice(alloc, s);
+                } else {
+                    try out.append(alloc, b);
+                }
+            }
+        }
+
+        fn decodePlain(alloc: Allocator, src: []const u8) ![]u8 {
+            var out: std.ArrayList(u8) = .empty;
+            var i: usize = 0;
+            while (i < src.len) {
+                if (i + 6 <= src.len and std.mem.startsWith(u8, src[i..], "\\u00") and
+                    std.ascii.isHex(src[i + 4]) and std.ascii.isHex(src[i + 5]))
+                {
+                    const ch = std.fmt.parseInt(u8, src[i + 4 ..][0..2], 16) catch unreachable;
+                    if (ch >= 0x20 and ch <= 0x7e) {
+                        try out.append(alloc, ch);
+                        i += 6;
+                        continue;
+                    }
+                }
+                try out.append(alloc, src[i]);
+                i += 1;
+            }
+            return out.toOwnedSlice(alloc);
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5eed_cafe_1234_9876);
+    const rng = prng.random();
+    const prefixes = [_][]const u8{ "vck_", "vcr_", "ghp_", "sk-proj-" };
+    const held_canary = "HeldFuzzMark88";
+    const shape_canary = "ShapeFuzzMark77";
+    const held_key = "vcp_0123456789/HeldFuzzMark88";
+    const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789 ,:;-_()[]\\u00_5\\u001f";
+
+    for (0..800) |_| {
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(alloc);
+        try raw.appendSlice(alloc, "err ");
+        const pad_a = rng.uintLessThan(usize, 12);
+        for (0..pad_a) |_| try raw.append(alloc, alphabet[rng.uintLessThan(usize, alphabet.len)]);
+        try raw.append(alloc, ' ');
+        try H.appendEscaped(alloc, &raw, rng, held_key);
+        try raw.appendSlice(alloc, " mid ");
+        const pfx = prefixes[rng.uintLessThan(usize, prefixes.len)];
+        const cut_it = rng.boolean();
+        var tok_buf: [96]u8 = undefined;
+        const tok = std.fmt.bufPrint(&tok_buf, "{s}{s}0123456789abcdefghij0123456789abcdefghij", .{ pfx, shape_canary }) catch unreachable;
+        try H.appendEscaped(alloc, &raw, rng, if (cut_it) tok[0 .. pfx.len + shape_canary.len] else tok);
+        if (cut_it) {
+            if (rng.boolean()) {
+                try raw.appendSlice(alloc, "...");
+            } else {
+                try raw.appendSlice(alloc, "\\u002e\\u002e\\u002e");
+            }
+        }
+        try raw.appendSlice(alloc, " tail");
+
+        const detail = try redact_error_detail(alloc, raw.items, &.{held_key});
+        defer alloc.free(detail);
+        const detail_dec = try H.decodePlain(alloc, detail);
+        defer alloc.free(detail_dec);
+        errdefer std.debug.print("fuzz fail raw={s}\ndetail={s}\ndetail_dec={s}\n", .{ raw.items, detail, detail_dec });
+        try std.testing.expect(std.mem.find(u8, detail, held_canary) == null);
+        try std.testing.expect(std.mem.find(u8, detail_dec, held_canary) == null);
+        try std.testing.expect(std.mem.find(u8, detail, shape_canary) == null);
+        try std.testing.expect(std.mem.find(u8, detail_dec, shape_canary) == null);
+
+        const cut = try maskedForCut(alloc, raw.items, &.{held_key});
+        defer secret_wipe.zeroAndFree(alloc, cut);
+        const cut_dec = try H.decodePlain(alloc, cut);
+        defer alloc.free(cut_dec);
+        try std.testing.expect(std.mem.find(u8, cut, held_canary) == null);
+        try std.testing.expect(std.mem.find(u8, cut_dec, held_canary) == null);
+    }
 }
 
 fn validate_arguments(alloc: Allocator, text: []const u8) error{ OutOfMemory, JsonTooDeep, InvalidToolArguments }!void {
