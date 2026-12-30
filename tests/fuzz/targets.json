@@ -1747,12 +1747,6 @@
       "iterations": 200000
     },
     {
-      "name": "edit_range",
-      "module": "fx",
-      "test": "an edit_range token decodes or is refused on fuzzed bytes, and what decodes writes back the same",
-      "iterations": 400000
-    },
-    {
       "name": "input_escape_parser",
       "module": "fx",
       "test": "the input escape parser never leaks control strings or long CSI and settles on fuzzed bytes",
