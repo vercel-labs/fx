@@ -3594,14 +3594,12 @@ pub noinline fn markSecretsCutShort(arena: std.mem.Allocator, text: []const u8, 
     @memset(mask, false);
     var spans: SecretSpans = .{ .text = text };
     var span_count: usize = 0;
-    var masked_len: usize = text.len;
     while (spans.next()) |span| : (span_count += 1) {
         @memset(mask[span.prefix_end..][0..span.value_len], true);
-        masked_len = masked_len - span.value_len + redaction_marker.len;
     }
     if (findCutMarkerPos(text, 0) == null) return;
     const gaps = try arena.alloc(MaskedGap, span_count + 1);
-    const scan = maskSecretsIntoScanWithGaps(try arena.alloc(u8, masked_len), text, gaps);
+    const scan = maskSecretsIntoScanWithGaps(try arena.alloc(u8, text.len + span_count * redaction_marker.len), text, gaps);
     var cut: CutShortSpans = .{ .text = scan.masked, .orig = text, .orig_map = .{ .gaps = .{ .items = gaps[0..scan.gaps_len] } } };
     while (cut.next()) |span| @memset(mask[cut.orig_map.origIndex(span.start).?..cut.orig_map.origIndex(span.end).?], true);
 }
@@ -3639,6 +3637,10 @@ test "markSecretsCutShort matches maskSecretsCutShort across cut-short and mixed
         "Bearer eyJabcde1234567.eyJdefgh1234567... tail",
         "no secrets and no markers",
         "sk-0123456789abcdef",
+        // A JSON-looking input whose shrinking assignment only appears after a
+        // late invalid byte triggers plain-text fallback must still scan the
+        // full input during the cut-short replay.
+        "{\"TOKEN=\":" ++ repeat(" ", 80) ++ "\x1b[\"&Vsk_live_H...",
     };
     for (mixed) |input| try H.expectMatches(arena, input);
 }
