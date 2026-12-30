@@ -1612,7 +1612,8 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       emit("transport.start", { attempt, method, endpoint, model: options.model });
       try {
         if (activeTurn?.cancelled) {
-          runtime.abortHostEffects();
+          if (!closing && runtime.cancelHostFetch) runtime.cancelHostFetch();
+          else runtime.abortHostEffects();
           throw new DOMException("Aborted", "AbortError");
         }
         if (!hostFetch) throw new TypeError("fetch is unavailable");

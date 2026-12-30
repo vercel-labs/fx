@@ -469,12 +469,12 @@ function createNativeCoreRuntime(addon, options) {
     void aborted.catch(() => {});
     const wait = task => Promise.race([task, aborted]);
     try {
-      const responseTask = Promise.resolve().then(() => (options.fetch ?? globalThis.fetch)(request.url, {
-        method: request.method,
-        headers: new Headers(JSON.parse(request.headers).map(({ name, value }) => [name, value])),
-        body: body.length ? body : undefined,
-        signal: controller.signal,
-      })).then(response => {
+      const responseTask = Promise.resolve().then(() => {
+        if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+        const headers = new Headers(JSON.parse(request.headers).map(({ name, value }) => [name, value]));
+        const init = { method: request.method, headers, body: body.length ? body : undefined, signal: controller.signal };
+        return (options.fetch ?? globalThis.fetch)(request.url, init);
+      }).then(response => {
         if (controller.signal.aborted) {
           void response.body?.cancel().catch(() => {});
           throw new DOMException("Aborted", "AbortError");
