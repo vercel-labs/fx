@@ -1,5 +1,4 @@
 const std = @import("std");
-const activity_overlay = @import("activity_overlay.zig");
 const debug_trace = @import("../../core/shared/debug_trace.zig");
 const frame_layout = @import("frame_layout.zig");
 const theme_retint = @import("../../core/shared/theme_retint.zig");
@@ -659,10 +658,10 @@ fn firstInvalidationName(set: paint_plan.FrameInvalidationSet) []const u8 {
 }
 
 fn testPlan(activity: paint_plan.CellOwner) paint_plan.PaintPlan {
-    const activity_placement: activity_overlay.ActivityPlacement = if (activity == .activity)
-        .{ .transient_row = .{ .row = 4, .gap_above_rows = 0 } }
+    const live_band: ?paint_plan.LiveBand = if (activity == .activity)
+        .{ .row = 4, .gap_above = 0 }
     else
-        .none;
+        null;
     const activity_band = if (activity == .activity)
         paint_plan.FrameBand{ .top = 4, .bottom = 4, .owner = .activity }
     else
@@ -696,7 +695,7 @@ fn testPlan(activity: paint_plan.CellOwner) paint_plan.PaintPlan {
             .hint = 6,
             .total_rows = 2,
         },
-        .activity = activity_placement,
+        .activity = live_band,
         .preserved_band = .{ .top = 1, .bottom = 1, .owner = .preserved_shell },
         .transcript_band = .{ .top = 2, .bottom = 4, .owner = .transcript },
         .activity_band = activity_band,

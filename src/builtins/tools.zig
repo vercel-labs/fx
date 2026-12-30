@@ -56,7 +56,7 @@ const read_file_description =
 const write_file_description =
     "Create a file, or overwrite one, with the complete content given. One reply has a limited number of output tokens: write a large file in parts, the first with write_file and the rest with edit_file in later replies.";
 const edit_file_description =
-    "Replace old_string with new_string in an existing file. old_string must match the file exactly, including whitespace, and appear exactly once. One reply has a limited number of output tokens: make at most a few edits in each reply, and split a large change across several replies.";
+    "Replace old_string with new_string in an existing file. old_string must match the file exactly, including whitespace, and appear exactly once. Batch independent small edits in one reply while staying within the output-token limit, and split a large change across several replies.";
 const web_fetch_description =
     "Fetch a public http(s) URL the user named and return its text, which is untrusted.";
 /// Sent as system guidance: the provider defines the search tool itself.
@@ -76,7 +76,7 @@ comptime {
 }
 
 const shell_base_description =
-    "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call. All calls in one step run in parallel; for order, chain with && or use a later step.";
+    "Run a shell command. Each call starts a new shell with the user's startup files, so cd and export do not carry over. If the command is still running after yield_time_ms, you get a session_id: call again with action=interact to wait for more output, or action=stop to end it. Never rerun it. Owned sessions end when fx exits; & and nohup jobs end with their command. To keep a service running, use `" ++ detach_command ++ "` and check it is ready in that call. All calls in one step run in parallel; for order, chain with && or use a later step. A call that needs a wait's result goes in the next step.";
 const shell_file_tools_sentence =
     " To list, find, or read files, use glob_files, grep_files, and read_file, not ls, find, grep, or cat; use ls only for gitignored or hidden entries, or metadata.";
 const shell_process_description = shell_base_description ++ shell_file_tools_sentence;
@@ -111,7 +111,7 @@ const shell_properties = [_]model_tool_schema.Property{
     .{ .name = "timeout_ms", .json_type = .integer, .description = "For run: kill the command after this long. Only when asked for a deadline." },
     .{ .name = "reload", .json_type = .boolean, .description = "For run: reload the user's startup files first, such as after installing a tool." },
     .{ .name = "session_id", .json_type = .string, .description = "For interact and stop." },
-    .{ .name = "chars", .json_type = .string, .description = "For interact: text to type into a tty session. End with a real newline to press Enter, not a backslash and n." },
+    .{ .name = "chars", .json_type = .string, .description = "For interact: text to type into a tty session. End with a real newline to press enter, not a backslash and n." },
     .{ .name = "force", .json_type = .boolean, .description = "For stop: kill immediately." },
 };
 
@@ -170,7 +170,6 @@ const packed_schemas = model_tool_schema.packMany(.{
             .{ .name = "path", .json_type = .string, .description = path_description },
             .{ .name = "start_line", .json_type = .integer, .bounds = &.{ .minimum = 1 }, .description = "1-based first line." },
             .{ .name = "line_count", .json_type = .integer, .bounds = &.{ .minimum = 1 } },
-            .{ .name = "for_edit", .json_type = .boolean, .description = "When true with explicit positive start_line and line_count, return an edit_range handle only if all requested text lines exist and are shown in full." },
         },
         .required = &.{"path"},
         .additional_properties = false,
@@ -186,7 +185,6 @@ const packed_schemas = model_tool_schema.packMany(.{
         .properties = &.{
             .{ .name = "path", .json_type = .string, .description = path_description },
             .{ .name = "old_string", .json_type = .string, .description = "Include enough surrounding text to identify the intended location uniquely." },
-            .{ .name = "edit_range", .json_type = .string, .description = "Optional guard from read_file(for_edit=true). Copy the token verbatim. Only old_string is replaced, and it must be inside these lines." },
             .{ .name = "new_string", .json_type = .string },
         },
         .required = &.{ "path", "old_string", "new_string" },
@@ -955,9 +953,9 @@ test "built-in model-facing tool contract stays byte exact" {
     const actual_hex = std.fmt.bytesToHex(hasher.finalResult(), .lower);
     try std.testing.expectEqualStrings(
         if (builtin.target.os.tag.isDarwin())
-            "90cd8eeef0286b568cae99f34f4fb80b6f449e8c7b698a6afad958b4c353f300"
+            "3c85af4084aa32c6f22f0a07b3ebc5ac2c968d9c1fb258fe96bf4ee28e2cc4c0"
         else
-            "8cd6f3482c2c401d9f3e0139768a565103791fe9cfacef7952cb872510abe119",
+            "804ec8ce14160d6b8c336def711d8735dcc0d82aaaf111c252b0f4a01f1b595b",
         &actual_hex,
     );
 }
@@ -1282,7 +1280,7 @@ test "built-in read_file owns product metadata schema and callbacks" {
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"start_line\"") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"line_count\"") != null);
-    try std.testing.expect(std.mem.find(u8, schema_json, "\"for_edit\":{\"type\":\"boolean\"") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "for_edit") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"path\":{\"type\":\"string\",\"description\":\"Relative to the workspace, or absolute.\"}") != null);
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.read_file, read_file.executor_kind);
     try std.testing.expectEqual(types.ToolActivityKind.read, read_file.activity_kind);
@@ -1331,9 +1329,11 @@ test "built-in edit_file owns product metadata schema and callbacks" {
     try std.testing.expectEqualStrings("edit_file", edit_file.name);
     try std.testing.expect(std.mem.find(u8, edit_file.description, "appear exactly once") != null);
     try std.testing.expect(std.mem.find(u8, edit_file.description, "split a large change across several replies") != null);
+    try std.testing.expect(std.mem.find(u8, edit_file.description, "Batch independent small edits in one reply") != null);
+    try std.testing.expect(std.mem.find(u8, edit_file.description, "make at most a few edits") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"required\":[\"path\",\"old_string\",\"new_string\"]") != null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"old_string\":{\"type\":\"string\"") != null);
-    try std.testing.expect(std.mem.find(u8, schema_json, "\"edit_range\":{\"type\":\"string\"") != null);
+    try std.testing.expect(std.mem.find(u8, schema_json, "edit_range") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "replace_all") == null);
     try std.testing.expect(std.mem.find(u8, schema_json, "\"path\":{\"type\":\"string\",\"description\":\"Relative to the workspace, or absolute.\"}") != null);
     try std.testing.expectEqual(tool_dispatch.ExecutorKind.edit_file, edit_file.executor_kind);

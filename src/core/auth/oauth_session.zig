@@ -2163,17 +2163,20 @@ const StoreMutation = union(enum) {
     }
 
     pub fn load(self: *StoreMutation, alloc: Allocator) !?Session {
-        switch (self.*) {
-            .key => |*mutation| return mutation.load(alloc),
-            .old_record => |*mutation| return mutation.load(alloc),
-        }
+        const before = session_presence.authStamp(true, true);
+        const loaded = switch (self.*) {
+            inline else => |*m| try m.load(alloc),
+        };
+        if (loaded != null) session_presence.noteFxLoginVerified(before);
+        return loaded;
     }
 
     pub fn save(self: *StoreMutation, alloc: Allocator, session: Session) !void {
         switch (self.*) {
-            .key => |*mutation| return mutation.save(alloc, session),
-            .old_record => |*mutation| return saveOldRecordLogin(alloc, mutation, session),
+            .key => |*mutation| try mutation.save(alloc, session),
+            .old_record => |*mutation| try saveOldRecordLogin(alloc, mutation, session),
         }
+        session_presence.bumpAuthStamp(false);
     }
 
     /// How this process's chats may use `session`, the login this mutation
@@ -2278,10 +2281,11 @@ const StoreMutation = union(enum) {
     }
 
     pub fn delete(self: *StoreMutation, alloc: Allocator) !DeleteResult {
-        switch (self.*) {
-            .key => |*mutation| return mutation.delete(alloc),
-            .old_record => |*mutation| return mutation.delete(alloc),
-        }
+        const result = switch (self.*) {
+            inline else => |*m| try m.delete(alloc),
+        };
+        if (result.session_deleted or result.local_cleanup_failed) session_presence.bumpAuthStamp(false);
+        return result;
     }
 
     pub fn keepTeam(self: *StoreMutation, alloc: Allocator, team_id: ?[]const u8, team_slug: ?[]const u8) !void {
@@ -2683,6 +2687,13 @@ pub fn load(alloc: Allocator) !?Session {
 /// may do with it. A prompt, which may call the issuer, checks a login that
 /// is not `.use` before it sends (`credentials.loadFxLoginCredential`).
 pub fn loadChecked(alloc: Allocator) !CheckedLogin {
+    const before = session_presence.authStamp(true, true);
+    const checked = try loadCheckedImpl(alloc);
+    if (checked == .use or checked == .learn) session_presence.noteFxLoginVerified(before);
+    return checked;
+}
+
+fn loadCheckedImpl(alloc: Allocator) !CheckedLogin {
     if (comptime host_target.is_wasm) {
         const session = (try loadFromHost(alloc, js_host_auth.oauth_session_store)) orelse return .none;
         return .{ .use = session };
@@ -2807,6 +2818,8 @@ fn saveNewLogin(alloc: Allocator, session: Session, gate: save_gate.SaveGate) !v
     const key = try fileNewLogin(alloc, &store, session, gate);
     try bindKey(key.slice());
     forgetProcessOldLogin();
+    session_presence.bumpAuthStamp(false);
+    session_presence.noteFxLoginVerified(session_presence.authStamp(true, true));
     // The login read back from the store (`writeCredential`).
     dropEmptyOldRecord(alloc);
 }

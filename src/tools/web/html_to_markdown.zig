@@ -21,7 +21,7 @@ const Parser = struct {
     link_text: std.ArrayList(u8) = .empty,
     max_output_bytes: usize,
     suppress_depth: usize = 0,
-    title_active: bool = false,
+    raw_text_tag: ?[]const u8 = null,
     pre_depth: usize = 0,
     active_link_href: ?[]u8 = null,
     table_cell_open: bool = false,
@@ -63,6 +63,12 @@ const Parser = struct {
             };
             try self.handleTag(html[index + 1 .. index + tag_end]);
             index += tag_end + 1;
+            if (self.raw_text_tag) |tag| {
+                self.raw_text_tag = null;
+                const end, const next = findRawTextEnd(html, index, tag);
+                if (std.mem.eql(u8, tag, "title") and self.suppress_depth == 0 and self.title.items.len == 0) try self.appendTitleText(html[index..end]);
+                index = next;
+            }
         }
         self.trimTrailingWhitespace();
         try self.prependTitle();
@@ -87,12 +93,8 @@ const Parser = struct {
         var name_buf: [32]u8 = undefined;
         const name = lowerTagName(&name_buf, raw_name);
 
-        if (std.mem.eql(u8, name, "title")) {
-            if (closing) {
-                self.title_active = false;
-            } else if (!self_closing and self.title.items.len == 0) {
-                self.title_active = true;
-            }
+        if (rawTextTag(name)) |end_tag| {
+            if (!closing and !self_closing) self.raw_text_tag = end_tag;
             return;
         }
 
@@ -207,7 +209,6 @@ const Parser = struct {
     }
 
     fn appendText(self: *Parser, raw: []const u8) !void {
-        if (self.title_active) return self.appendTitleText(raw);
         if (self.suppress_depth > 0) return;
 
         var index: usize = 0;
@@ -417,12 +418,30 @@ fn lowerTagName(buf: []u8, raw: []const u8) []const u8 {
     return buf[0..len];
 }
 
+fn rawTextTag(name: []const u8) ?[]const u8 {
+    inline for (.{ "script", "style", "noscript", "title" }) |tag| {
+        if (std.mem.eql(u8, name, tag)) return tag;
+    }
+    return null;
+}
+
+noinline fn findRawTextEnd(html: []const u8, start: usize, name: []const u8) [2]usize {
+    var pos = start;
+    while (std.mem.findScalarPos(u8, html, pos, '<')) |lt| {
+        if (html.len - lt > name.len + 2 and html[lt + 1] == '/') {
+            const end = lt + 2 + name.len;
+            if (std.ascii.eqlIgnoreCase(html[lt + 2 .. end], name) and std.mem.findScalar(u8, ">/ \t\n\r\x0c", html[end]) != null) {
+                const gt = std.mem.findScalarPos(u8, html, end, '>') orelse return .{ lt, html.len };
+                return .{ lt, gt + 1 };
+            }
+        }
+        pos = lt + 1;
+    }
+    return .{ html.len, html.len };
+}
+
 fn suppressedTag(name: []const u8) bool {
-    return std.mem.eql(u8, name, "script") or
-        std.mem.eql(u8, name, "style") or
-        std.mem.eql(u8, name, "head") or
-        std.mem.eql(u8, name, "noscript") or
-        std.mem.eql(u8, name, "template") or
+    return std.mem.eql(u8, name, "template") or
         std.mem.eql(u8, name, "svg") or
         std.mem.eql(u8, name, "canvas");
 }
@@ -584,4 +603,321 @@ test "web_fetch malformed html conversion remains bounded" {
 
     try std.testing.expect(markdown.len <= 1024);
     try std.testing.expect(std.mem.find(u8, markdown, "unclosed & text") != null);
+}
+
+test "web_fetch html_to_markdown skips raw text inside script style noscript and title" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct {
+        html: []const u8,
+        must_contain: []const []const u8,
+        must_omit: []const []const u8,
+    }{
+        .{
+            .html = "<script>for (let i = 0; i < n; i++) {}</script><p>Body</p>",
+            .must_contain = &.{"Body"},
+            .must_omit = &.{ "for", "let i" },
+        },
+        .{
+            .html = "<style>a:before{content: \"<\";}</style><p>Body</p>",
+            .must_contain = &.{"Body"},
+            .must_omit = &.{ "content:", "before" },
+        },
+        .{
+            .html = "<noscript>a < b and c</noscript><p>Body</p>",
+            .must_contain = &.{"Body"},
+            .must_omit = &.{"a < b"},
+        },
+        .{
+            .html = "<script>const s = \"<script><svg><template></svg><!--<title>Fake</title>\";</script><p>Body</p>",
+            .must_contain = &.{"Body"},
+            .must_omit = &.{ "Fake", "const s", "template" },
+        },
+        .{
+            .html = "<style>/* <script><svg><template></svg><!--<title>Fake</title> */</style><p>Body</p>",
+            .must_contain = &.{"Body"},
+            .must_omit = &.{ "Fake", "template" },
+        },
+        .{
+            .html = "<noscript><script><svg><template></svg><!--<title>Fake</title></noscript><p>Body</p>",
+            .must_contain = &.{"Body"},
+            .must_omit = &.{ "Fake", "template" },
+        },
+        .{
+            .html = "<script>const x = a < script ? 1 : 0; const y = a < /script>; const z = 1;</script><p>Body</p>",
+            .must_contain = &.{"Body"},
+            .must_omit = &.{ "const x", "const y", "const z" },
+        },
+        .{
+            .html = "<script>const c = \"<!--\";</script><p>Body</p>",
+            .must_contain = &.{"Body"},
+            .must_omit = &.{ "const c", "<!--" },
+        },
+        .{
+            .html = "<script>const c = \"<!--\";</script><p>Body</p><!-- later -->",
+            .must_contain = &.{"Body"},
+            .must_omit = &.{ "const c", "later" },
+        },
+        .{
+            .html = "<svg><title>SvgTitle</title></svg><template><title>TplTitle</title></template><canvas><title>CvsTitle</title></canvas><p>Body</p>",
+            .must_contain = &.{"Body"},
+            .must_omit = &.{ "SvgTitle", "TplTitle", "CvsTitle", "# " },
+        },
+        .{
+            .html = "<head><title>a < b</title></head><p>Body</p>",
+            .must_contain = &.{ "# a < b", "Body" },
+            .must_omit = &.{},
+        },
+        .{
+            .html = "<head><title><!--</title></head><p>Body</p>",
+            .must_contain = &.{ "# <!--", "Body" },
+            .must_omit = &.{},
+        },
+        .{
+            .html = "<head><title>First</title></head><body><title>Second</title><p>Body</p></body>",
+            .must_contain = &.{ "# First", "Body" },
+            .must_omit = &.{"Second"},
+        },
+        .{
+            .html = "<head><title>Unclosed",
+            .must_contain = &.{"# Unclosed"},
+            .must_omit = &.{},
+        },
+        .{
+            .html = "<p>Before</p><script>unclosed_js()",
+            .must_contain = &.{"Before"},
+            .must_omit = &.{"unclosed_js"},
+        },
+        .{
+            .html = "<html><head><title>Hi</title><meta charset=\"utf-8\"><body><p>Body</p></body></html>",
+            .must_contain = &.{ "# Hi", "Body" },
+            .must_omit = &.{},
+        },
+        .{
+            .html = "<html><head><title>Hi</title><p>Body</p></html>",
+            .must_contain = &.{ "# Hi", "Body" },
+            .must_omit = &.{},
+        },
+        .{
+            .html = "<html><head><title>Hi</title>Hello",
+            .must_contain = &.{ "# Hi", "Hello" },
+            .must_omit = &.{},
+        },
+        .{
+            .html = "<svg></script></style></noscript></head><p>Hidden</p></svg><p>After</p>",
+            .must_contain = &.{"After"},
+            .must_omit = &.{"Hidden"},
+        },
+        .{
+            .html = "<script src=\"x.js\"/><style/><noscript/><title/><p>After</p>",
+            .must_contain = &.{"After"},
+            .must_omit = &.{},
+        },
+        .{
+            .html = "<script>leak_crlf()</SCRIPT\r\n><style>leak_sp{}</STYLE ><noscript>leak_sl</NOSCRIPT/><p>After</p>",
+            .must_contain = &.{"After"},
+            .must_omit = &.{ "leak_crlf", "leak_sp", "leak_sl" },
+        },
+        .{
+            .html = "<script>const s = \"</scriptx>\"; leak_after_x();</script><p>After</p>",
+            .must_contain = &.{"After"},
+            .must_omit = &.{ "scriptx", "leak_after_x" },
+        },
+        .{
+            .html = "<svg><script>for (let i = 0; i < n; i++) {}</script></svg><p>After</p>",
+            .must_contain = &.{"After"},
+            .must_omit = &.{"let i"},
+        },
+        .{
+            .html = "<!-- <script> --><p>After</p>",
+            .must_contain = &.{"After"},
+            .must_omit = &.{"script"},
+        },
+        .{
+            .html = "<head><template><p>InTemplate</p></template><title>Real</title></head><p>After</p>",
+            .must_contain = &.{ "# Real", "After" },
+            .must_omit = &.{"InTemplate"},
+        },
+        .{
+            .html = "<head><script>const s = \"<title>Fake</title>\";</script><title>Real</title><p>After</p>",
+            .must_contain = &.{ "# Real", "After" },
+            .must_omit = &.{"Fake"},
+        },
+        .{
+            .html = "<script>const s = \"<\\/script>\"; leak_esc();</script><p>After</p>",
+            .must_contain = &.{"After"},
+            .must_omit = &.{"leak_esc"},
+        },
+        .{
+            .html = "<title>a &amp; b < c</title><p>After</p>",
+            .must_contain = &.{ "# a & b < c", "After" },
+            .must_omit = &.{},
+        },
+    };
+
+    for (cases) |case| {
+        const markdown = try convert(alloc, case.html, .{ .max_output_bytes = 4096 });
+        defer alloc.free(markdown);
+        for (case.must_contain) |needle| {
+            std.testing.expect(std.mem.find(u8, markdown, needle) != null) catch |err| {
+                std.debug.print("missing {s} for html={s}\ngot={s}\n", .{ needle, case.html, markdown });
+                return err;
+            };
+        }
+        for (case.must_omit) |needle| {
+            std.testing.expect(std.mem.find(u8, markdown, needle) == null) catch |err| {
+                std.debug.print("unexpected {s} for html={s}\ngot={s}\n", .{ needle, case.html, markdown });
+                return err;
+            };
+        }
+    }
+}
+
+test "web_fetch html_to_markdown handles suppressed title rcdata and stray head whitespace" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { html: []const u8, expected: []const u8 }{
+        .{ .html = "<template><title><script>x</title></template><p>After</p>", .expected = "After\n" },
+        .{ .html = "<template><title></template>LEAK</title></template><p>After</p>", .expected = "After\n" },
+        .{ .html = "<p>a<head>   </head>b</p>", .expected = "a b\n" },
+        .{ .html = "<pre>a<head>   </head>b</pre>", .expected = "```\na   b\n```\n" },
+    };
+    for (cases) |case| {
+        const markdown = try convert(alloc, case.html, .{ .max_output_bytes = 4096 });
+        defer alloc.free(markdown);
+        try std.testing.expectEqualStrings(case.expected, markdown);
+    }
+}
+
+test "web_fetch html_to_markdown fixed-seed fuzz preserves body and bounds output" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x2026_1229);
+    const rand = prng.random();
+
+    const raw_kinds = [_]struct { open: []const u8, closes: []const []const u8 }{
+        .{ .open = "<script>", .closes = &.{ "</script>", "</SCRIPT >", "</script\r\n>", "</ScRiPt/>" } },
+        .{ .open = "<style type=\"text/css\">", .closes = &.{ "</style>", "</STYLE >", "</style\x0c>" } },
+        .{ .open = "<noscript>", .closes = &.{ "</noscript>", "</NOSCRIPT\n>" } },
+    };
+    const tricks = [_][]const u8{
+        "for (let i = 0; i < n; i++) {}",
+        "a < b",
+        "a < script ? 1 : 0",
+        "a < /script>",
+        "a < /style>",
+        "\"<script>\"",
+        "\"<style>\"",
+        "\"<svg>\"",
+        "\"<template>\"",
+        "\"</svg>\"",
+        "\"</head>\"",
+        "\"<!--\"",
+        "\"<title>Bad</title>\"",
+        "\"</scriptx>\"",
+        "\"</stylex>\"",
+        "\"</noscriptx>\"",
+        "content: \"<\";",
+        "/* <!-- */",
+        "<\\/script>",
+        "x < y && y > z && z < w",
+    };
+
+    var doc: std.ArrayList(u8) = .empty;
+    defer doc.deinit(alloc);
+    var sentinel_buf: [32]u8 = undefined;
+    var leak_buf: [32]u8 = undefined;
+
+    for (0..500) |iter| {
+        doc.clearRetainingCapacity();
+        const sentinel = std.mem.print(&sentinel_buf, "BODY_SENTINEL_{x}", .{iter}) catch unreachable;
+        const leak = std.mem.print(&leak_buf, "RAW_LEAK_{x}", .{iter}) catch unreachable;
+
+        const with_head = rand.boolean();
+        const close_head = rand.boolean();
+        if (with_head) try doc.appendSlice(alloc, "<head>");
+
+        if (rand.boolean()) {
+            const kind = raw_kinds[rand.uintLessThan(usize, raw_kinds.len)];
+            try doc.appendSlice(alloc, kind.open);
+            try doc.appendSlice(alloc, tricks[rand.uintLessThan(usize, tricks.len)]);
+            try doc.appendSlice(alloc, leak);
+            try doc.appendSlice(alloc, kind.closes[rand.uintLessThan(usize, kind.closes.len)]);
+        }
+
+        if (rand.boolean()) {
+            try doc.appendSlice(alloc, "<title>GoodTitle &amp; 1 < 2</title>");
+        }
+        if (rand.boolean()) {
+            try doc.appendSlice(alloc, "<svg><title>BadSvg</title>");
+            try doc.appendSlice(alloc, "<script>i < n; ");
+            try doc.appendSlice(alloc, leak);
+            try doc.appendSlice(alloc, "</script></svg>");
+        }
+        if (rand.boolean()) {
+            try doc.appendSlice(alloc, "<template><title>BadTpl</title><p>");
+            try doc.appendSlice(alloc, leak);
+            try doc.appendSlice(alloc, "</p></template>");
+        }
+        if (rand.boolean()) {
+            try doc.appendSlice(alloc, "<!-- <script>");
+            try doc.appendSlice(alloc, leak);
+            try doc.appendSlice(alloc, " -->");
+        }
+
+        if (with_head and close_head) try doc.appendSlice(alloc, "</head>");
+        if (rand.boolean()) try doc.appendSlice(alloc, "<body>");
+
+        const extra_blocks = rand.intRangeAtMost(usize, 1, 3);
+        for (0..extra_blocks) |_| {
+            const kind = raw_kinds[rand.uintLessThan(usize, raw_kinds.len)];
+            try doc.appendSlice(alloc, kind.open);
+            for (0..rand.intRangeAtMost(usize, 1, 3)) |_| {
+                try doc.appendSlice(alloc, tricks[rand.uintLessThan(usize, tricks.len)]);
+                try doc.append(alloc, ' ');
+            }
+            try doc.appendSlice(alloc, leak);
+            try doc.appendSlice(alloc, kind.closes[rand.uintLessThan(usize, kind.closes.len)]);
+        }
+
+        if (rand.boolean()) {
+            try doc.appendSlice(alloc, "<p>");
+            try doc.appendSlice(alloc, sentinel);
+            try doc.appendSlice(alloc, "</p>");
+        } else {
+            try doc.appendSlice(alloc, sentinel);
+        }
+        if (rand.boolean()) try doc.appendSlice(alloc, "<!-- tail -->");
+
+        const full = try convert(alloc, doc.items, .{ .max_output_bytes = 8192 });
+        defer alloc.free(full);
+        try std.testing.expect(full.len <= 8192);
+        std.testing.expect(std.mem.find(u8, full, sentinel) != null) catch |err| {
+            std.debug.print("iter={d} missing sentinel\ndoc={s}\ngot={s}\n", .{ iter, doc.items, full });
+            return err;
+        };
+        std.testing.expect(std.mem.find(u8, full, leak) == null) catch |err| {
+            std.debug.print("iter={d} leaked raw text\ndoc={s}\ngot={s}\n", .{ iter, doc.items, full });
+            return err;
+        };
+        std.testing.expect(std.mem.find(u8, full, "Bad") == null) catch |err| {
+            std.debug.print("iter={d} leaked bad title\ndoc={s}\ngot={s}\n", .{ iter, doc.items, full });
+            return err;
+        };
+
+        const tight_limit = rand.intRangeAtMost(usize, 0, 256);
+        const bounded = try convert(alloc, doc.items, .{ .max_output_bytes = tight_limit });
+        defer alloc.free(bounded);
+        try std.testing.expect(bounded.len <= tight_limit + 1);
+    }
+
+    const alphabet = "<>/!-scriptylead0\"'\r\n\x0c n";
+    var noise_buf: [256]u8 = undefined;
+    for (0..500) |_| {
+        const len = rand.intRangeAtMost(usize, 0, noise_buf.len);
+        for (noise_buf[0..len]) |*byte| {
+            byte.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        }
+        const limit = rand.intRangeAtMost(usize, 0, 256);
+        const out = try convert(alloc, noise_buf[0..len], .{ .max_output_bytes = limit });
+        defer alloc.free(out);
+        try std.testing.expect(out.len <= limit + 1);
+    }
 }
