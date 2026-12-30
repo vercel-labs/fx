@@ -5,14 +5,14 @@ import { join } from "node:path";
 import { FX_BIN, fxChildEnv } from "../evals/eval-helpers";
 import { expectCallDetails } from "./ask-tool-calls";
 import {
-  barrierCmd, cleanupFixture, createFixture, fastCmd, fxEnv, gatedCmd, gwToolResults, mtimeMs, parseTrace, readCount, readPid, readStderr,
-  releaseGates, runAsk, saveScreen, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, verifyTraceOverlap, isSubagentReq, type Fixture, type Gateway,
+  assertPendingCardFrameStability, barrierCmd, cleanupFixture, createFixture, fastCmd, fxEnv, gatedCmd, gwToolResults, mtimeMs, parseTrace, readCount, readPid, readStderr,
+  releaseGates, replayTapeStdoutFrames, runAsk, saveScreen, sseCalls, startTui, TIMEOUT, traceTail, verifyBindings, verifyTraceOverlap, isSubagentReq, type Fixture, type Gateway,
 } from "./deferred-shell-helpers";
 import { waitForCondition, waitForPath } from "./fixtures/shared-helpers";
 import { bunSpawnFx } from "./fx-spawn";
 import { processAlive } from "./process-alive";
 import { waitForRootTurnCommitted } from "./saved-sessions";
-import { fakeGatewayFinalText, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, startFakeGateway, tmuxAvailable, TmuxSession } from "./tmux-helpers";
+import { FAKE_GATEWAY_MODEL, fakeGatewayFinalText, fakeGatewayPermissionDecision, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, startFakeGateway, tmuxAvailable, TmuxSession } from "./tmux-helpers";
 import { contentText, parseToolResultJson } from "./tool-result-json";
 
 const tTui = test.skipIf(!tmuxAvailable());
@@ -956,5 +956,713 @@ describe("deferred shell cancel outcomes", () => {
     expect(sawCancelledTrial, "expected most fuzz trials to cancel mid-step").toBeGreaterThanOrEqual(10);
     expect(sawCompleted, "expected at least one completed shell outcome across fuzz trials").toBeGreaterThanOrEqual(1);
     expect(sawAborted, "expected at least one aborted shell outcome across fuzz trials").toBeGreaterThanOrEqual(1);
+  }, 180_000);
+
+  tTui("T_pending_steer_frame: consumed 12-line steer during 12 running shells keeps Still running, blank gap, and Working phase", async () => {
+    const f = createFixture("pending-steer-frame");
+    const tapePath = join(f.home, "session.fxtape");
+    const assistantLine1 = "ASSISTANT_BATCH_INTRO_ALPHA";
+    const assistantLine2 = "ASSISTANT_BATCH_INTRO_BETA";
+    const calls = Array.from({ length: 12 }, (_, i) => {
+      const k = String(i + 1).padStart(2, "0");
+      return shellCall(
+        `ps_${k}`,
+        `seq 1 40; echo start_${k}; ${gatedCmd(f, `ps_${k}`, "rel_ps", `DONE_${k}`, 600)}`,
+      );
+    });
+    const gw = startFakeGateway([
+      fakeGatewayFinalText("WARMUP_REPLY_OK"),
+      sseCalls(calls, `${assistantLine1}\n${assistantLine2}`),
+      fakeGatewayFinalText("STEER_ACK_DONE"),
+    ]);
+    let s: TmuxSession | undefined;
+    try {
+      s = await TmuxSession.create({
+        cmd: shellQuote(FX_BIN),
+        cwd: f.workspace,
+        width: 98,
+        height: 27,
+        isolated: true,
+        remainOnExit: true,
+        stderrPath: f.stderrPath,
+        env: fxEnv(f, gw, {
+          FX_PERMISSION_MODE: "full-access",
+          FX_RECORD: tapePath,
+          FX_DEBUG_RECORD_SILENT_BANNER: "1",
+          FX_TEST_STEER_YIELD_GRACE_MS: "0",
+          FX_TRACE_SCOPES: "scroll,render,frame_plan,frame_commit,tool,worker,mailbox,agent,input",
+        }),
+      });
+      await s.waitForComposer(TIMEOUT);
+      await s.sendText("Warmup turn.");
+      await s.waitForReplyAndTurnEnd("WARMUP_REPLY_OK", TIMEOUT);
+
+      await s.sendText("Run 12 shell commands.");
+      await waitForCondition(
+        () => calls.every((_, i) => existsSync(join(f.markers, `ps_${String(i + 1).padStart(2, "0")}.ready`))),
+        TIMEOUT,
+      );
+      await s.waitForPane((p) => p.includes("Running"), TIMEOUT);
+
+      const steerLines = Array.from({ length: 12 }, (_, i) => `STEER_LINE_${String(i + 1).padStart(2, "0")}`).join("\n") + "\n";
+      await s.pasteText(steerLines);
+      await s.sendKeys("Enter");
+
+      await s.waitForReplyAndTurnEnd("STEER_ACK_DONE", TIMEOUT);
+      releaseGates(f);
+      await s.sendKeys("C-d");
+      await waitForCondition(() => !s!.isPaneAlive(), 5_000);
+      expect(readStderr(f), `stderr not empty (trace=${f.tracePath})`).toBe("");
+
+      const frames = replayTapeStdoutFrames(f, tapePath, "T_pending_steer_frame");
+      expect(
+        frames.some((fr) => fr.rows.some((r) => r.includes("Still running"))),
+        `T_pending_steer_frame: never saw Still running in ${frames.length} frames (trace=${f.tracePath})`,
+      ).toBe(true);
+      // Deterministic entry into the undrained pending_feedback window is pinned by the Zig wire test in src/core/app/app_render_runtime.zig.
+      assertPendingCardFrameStability({
+        frames,
+        cardMarker: "STEER_LINE_01",
+        label: "T_pending_steer_frame",
+        tracePath: f.tracePath,
+        requireCardSeen: true,
+      });
+    } finally {
+      releaseGates(f);
+      gw.stop();
+      if (s) await s.kill();
+      cleanupFixture(f);
+    }
+  }, 60_000);
+});
+
+describe("step wait budget and mail yield interaction", () => {
+  type BudgetCall = { id: string; name: string; input: Record<string, unknown> };
+  const BUDGET_MODELS = [{ id: FAKE_GATEWAY_MODEL, type: "language", tags: ["tool-use"] }];
+
+  function budgetPrng(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function createBudgetFixture(tag: string): Fixture {
+    const f = createFixture(`swb-${tag}`);
+    writeFileSync(join(f.home, ".fx", "settings.json"), '{"session_titles":false}\n');
+    writeFileSync(join(f.workspace, "note.txt"), "NOTE_OK\n");
+
+    const holdScript = join(f.markers, "hold.sh");
+    writeFileSync(
+      holdScript,
+      [
+        "#!/bin/sh",
+        'name="$1"',
+        'printf \'%s\\n\' "$$" > ".m/$name.pid.tmp" && mv ".m/$name.pid.tmp" ".m/$name.pid"',
+        ': > ".m/$name.ready"',
+        "exec sleep 60",
+      ].join("\n") + "\n",
+    );
+    chmodSync(holdScript, 0o755);
+
+    const shortScript = join(f.markers, "short.sh");
+    writeFileSync(
+      shortScript,
+      [
+        "#!/bin/sh",
+        'idx="$1"',
+        'dur="$2"',
+        'printf \'%s\\n\' "$$" > ".m/short_$idx.pid.tmp" && mv ".m/short_$idx.pid.tmp" ".m/short_$idx.pid"',
+        'sleep "$dur"',
+        'printf \'DONE_%s\\n\' "$idx"',
+        'printf \'DONE\\n\' > ".m/done_$idx"',
+      ].join("\n") + "\n",
+    );
+    chmodSync(shortScript, 0o755);
+
+    return f;
+  }
+
+  function budgetEnv(
+    f: Fixture,
+    budgetMs: number,
+    overrides: Record<string, string | undefined> = {},
+  ): Record<string, string | undefined> {
+    return {
+      FX_HOME: join(f.home, ".fx"),
+      FX_SOUND: "0",
+      FX_PERMISSION_MODE: "full-access",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_TEST_STEP_WAIT_BUDGET_MS: String(budgetMs),
+      FX_TRACE: "1",
+      FX_TRACE_LOG: f.tracePath,
+      ...overrides,
+    };
+  }
+
+  const runShell = (id: string, command: string, yieldMs: number): BudgetCall => ({
+    id,
+    name: "shell",
+    input: { action: "run", command, yield_time_ms: yieldMs, profile: "clean" },
+  });
+
+  const interactShell = (id: string, sessionId: string, yieldMs: number): BudgetCall => ({
+    id,
+    name: "shell",
+    input: { action: "interact", session_id: sessionId, yield_time_ms: yieldMs },
+  });
+
+  const stopShell = (id: string, sessionId: string): BudgetCall => ({
+    id,
+    name: "shell",
+    input: { action: "stop", session_id: sessionId, force: true },
+  });
+
+  const readNote = (id: string): BudgetCall => ({
+    id,
+    name: "read_file",
+    input: { path: "note.txt" },
+  });
+
+  function isAuxRequest(rawBody: string): boolean {
+    return isSubagentReq(rawBody) || rawBody.includes("Generate a short title");
+  }
+
+  function assistantToolCallIds(rawBody: string): string[] {
+    const ids: string[] = [];
+    for (const msg of JSON.parse(rawBody).prompt ?? []) {
+      if (msg?.role !== "assistant" || !Array.isArray(msg.content)) continue;
+      for (const part of msg.content) {
+        if (part?.type === "tool-call") ids.push(String(part.toolCallId ?? ""));
+      }
+    }
+    return ids;
+  }
+
+  function parseShellJson(rawOutput: unknown, label: string): Record<string, unknown> {
+    try {
+      return parseToolResultJson<Record<string, unknown>>(rawOutput);
+    } catch (err) {
+      throw new Error(`${label}: expected JSON shell result, got ${JSON.stringify(contentText(rawOutput))} (${String(err)})`);
+    }
+  }
+
+  function traceTimestampMs(raw: string): number {
+    const space = raw.indexOf(" ");
+    expect(space, `missing timestamp in trace line: ${raw}`).toBeGreaterThan(0);
+    return Number(raw.slice(0, space));
+  }
+
+  function recordedMarkerPids(f: Fixture): Array<{ file: string; pid: number }> {
+    if (!existsSync(f.markers)) return [];
+    const out: Array<{ file: string; pid: number }> = [];
+    for (const entry of readdirSync(f.markers)) {
+      if (!entry.endsWith(".pid")) continue;
+      const pid = readPid(join(f.markers, entry));
+      if (pid !== null) out.push({ file: entry, pid });
+    }
+    return out;
+  }
+
+  function killAndCleanupBudgetFixture(f: Fixture): void {
+    releaseGates(f);
+    for (const { pid } of recordedMarkerPids(f)) {
+      if (processAlive(pid)) {
+        try { process.kill(pid, "SIGKILL"); } catch {}
+      }
+    }
+    cleanupFixture(f);
+  }
+
+  function readTraceText(f: Fixture): string {
+    return existsSync(f.tracePath) ? readFileSync(f.tracePath, "utf8") : "";
+  }
+
+  test("fx ask step wait budget clamps repeated interact, preserves completed at zero budget, excludes reviewer delay, and resets next step", async () => {
+    // Subcase A: repeated same-session interact calls are clamped to the step budget.
+    {
+      const f = createBudgetFixture("a-clamp");
+      f.pids.push(join(f.markers, "a1.pid"));
+      const reqs: string[] = [];
+      let step1SentAt = 0;
+      let step1WallMs = 0;
+      const gw = startDynamicFakeGateway((raw) => {
+        if (isAuxRequest(raw)) return fakeGatewayFinalText("title");
+        reqs.push(raw);
+        if (reqs.length === 1) {
+          step1SentAt = Date.now();
+          return sseCalls([
+            runShell("a_run", "sh .m/hold.sh a1", 100),
+            interactShell("a_int1", "shell-1", 30_000),
+            interactShell("a_int2", "shell-1", 30_000),
+            interactShell("a_int3", "shell-1", 30_000),
+          ]);
+        }
+        if (reqs.length === 2) {
+          step1WallMs = Date.now() - step1SentAt;
+          return sseCalls([stopShell("a_stop", "shell-1")]);
+        }
+        return fakeGatewayFinalText("DONE");
+      });
+      try {
+        const res = await runAsk(["--json", "--full-access", "Run and wait."], f, gw, budgetEnv(f, 2_000));
+        expect(res.code, `subcase A exit=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath)}`).toBe(0);
+        expect(reqs.length, "subcase A expected 3 requests").toBe(3);
+        expect(step1WallMs, `subcase A step 1 wall=${step1WallMs}ms`).toBeLessThan(3_500);
+        const results = gwToolResults(reqs[1]!);
+        expect(results.map((r) => r.toolCallId)).toEqual(["a_run", "a_int1", "a_int2", "a_int3"]);
+        for (const r of results) {
+          expect(r.outputText, `subcase A busy on ${r.toolCallId}`).not.toContain("ExecutionBusy");
+        }
+        expect(readTraceText(f), "subcase A trace ExecutionBusy").not.toContain("ExecutionBusy");
+        for (const id of ["a_int1", "a_int2", "a_int3"]) {
+          const r = results.find((x) => x.toolCallId === id)!;
+          const parsed = parseShellJson(r.rawOutput, `subcase A ${id}`);
+          expect(parsed.state, `subcase A ${id}`).toBe("running");
+        }
+      } finally {
+        gw.stop();
+        killAndCleanupBudgetFixture(f);
+      }
+    }
+
+    // Subcase B: a finished command interacted with at zero remaining budget returns completed, never running.
+    {
+      const f = createBudgetFixture("b-zero");
+      f.pids.push(join(f.markers, "b1.pid"));
+      const reqs: string[] = [];
+      let sid1 = "";
+      let sid2 = "";
+      let step2SentAt = 0;
+      let step2WallMs = 0;
+      let gwError: unknown;
+      const gw = startDynamicFakeGateway(async (raw) => {
+        if (isAuxRequest(raw)) return fakeGatewayFinalText("title");
+        reqs.push(raw);
+        if (reqs.length === 1) {
+          return sseCalls([
+            runShell("b_hold", "sh .m/hold.sh b1", 100),
+            runShell("b_zero", gatedCmd(f, "bz", "bz.go", "DONE_ZERO", 400), 0),
+          ]);
+        }
+        if (reqs.length === 2) {
+          try {
+            const byId = new Map(gwToolResults(raw).map((r) => [r.toolCallId, r]));
+            const hold = parseShellJson(byId.get("b_hold")!.rawOutput, "subcase B b_hold");
+            const zero = parseShellJson(byId.get("b_zero")!.rawOutput, "subcase B b_zero");
+            expect(hold.state, "subcase B b_hold state").toBe("running");
+            expect(zero.state, "subcase B b_zero state").toBe("running");
+            sid1 = String(hold.session_id);
+            sid2 = String(zero.session_id);
+            releaseGates(f);
+            await waitForPath(join(f.markers, "bz.end"), TIMEOUT);
+            expect(
+              await waitForCondition(() => {
+                const pid = readPid(join(f.markers, "bz.pid"));
+                return pid !== null && !processAlive(pid);
+              }, TIMEOUT, 15),
+              "subcase B bz process did not exit",
+            ).toBe(true);
+          } catch (err) {
+            gwError ??= err;
+            return fakeGatewayFinalText("ABORT");
+          }
+          step2SentAt = Date.now();
+          // Two interacts on sid1 force a conflict flush that exhausts the 250 ms step budget before b_check runs.
+          return sseCalls([
+            interactShell("b_burn1", sid1, 30_000),
+            interactShell("b_burn2", sid1, 30_000),
+            interactShell("b_check", sid2, 30_000),
+          ]);
+        }
+        if (reqs.length === 3) {
+          step2WallMs = Date.now() - step2SentAt;
+          return sseCalls([stopShell("b_stop", sid1)]);
+        }
+        return fakeGatewayFinalText("DONE");
+      });
+      try {
+        const res = await runAsk(["--json", "--full-access", "Run gated zero budget."], f, gw, budgetEnv(f, 250));
+        if (gwError !== undefined) throw gwError;
+        expect(res.code, `subcase B exit=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath)}`).toBe(0);
+        expect(reqs.length, "subcase B expected 4 requests").toBe(4);
+        expect(step2WallMs, `subcase B step 2 wall=${step2WallMs}ms`).toBeLessThan(4_000);
+        const byId = new Map(gwToolResults(reqs[2]!).map((r) => [r.toolCallId, r]));
+        expect(parseShellJson(byId.get("b_burn1")!.rawOutput, "subcase B b_burn1").state).toBe("running");
+        expect(parseShellJson(byId.get("b_burn2")!.rawOutput, "subcase B b_burn2").state).toBe("running");
+        const check = parseShellJson(byId.get("b_check")!.rawOutput, "subcase B b_check");
+        expect(check.state, `subcase B b_check=${JSON.stringify(check)}`).toBe("completed");
+        expect(check.exit_code, "subcase B b_check exit_code").toBe(0);
+        expect(String(check.output_delta ?? ""), "subcase B b_check output").toContain("DONE_ZERO");
+        expect(check.steering_notice, "subcase B b_check steering_notice").toBeUndefined();
+      } finally {
+        gw.stop();
+        killAndCleanupBudgetFixture(f);
+      }
+    }
+
+    // Subcase C: auto-classifier reviewer delay does not count toward the step wait budget.
+    {
+      const f = createBudgetFixture("c-reviewer");
+      const reqs: string[] = [];
+      let classifierStartedAt: number | undefined;
+      let classifierEndedAt = 0;
+      const gw = startDynamicFakeGateway(
+        (raw) => {
+          if (isAuxRequest(raw)) return fakeGatewayFinalText("title");
+          reqs.push(raw);
+          if (reqs.length === 1) {
+            return sseCalls([
+              runShell("c_rev", 'sh -c \'sleep 0.25; printf "AFTER_REV\\n"; : > .m/rev.ok\'', 30_000),
+            ]);
+          }
+          return fakeGatewayFinalText("DONE");
+        },
+        {
+          models: BUDGET_MODELS,
+          classifierResponses: Array.from({ length: 4 }, (_, idx) => async () => {
+            classifierStartedAt ??= Date.now();
+            await Bun.sleep(500);
+            classifierEndedAt = Date.now();
+            return fakeGatewayPermissionDecision("clear", `budget_rev_${idx + 1}`);
+          }),
+        },
+      );
+      try {
+        const res = await runAsk(
+          ["--json", "--auto", "Run reviewed command."],
+          f,
+          gw,
+          budgetEnv(f, 700, { FX_PERMISSION_MODE: "auto", VERCEL_OIDC_TOKEN: undefined }),
+        );
+        expect(res.code, `subcase C exit=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath)}`).toBe(0);
+        expect(gw.classifierRequests.length, "subcase C must invoke auto classifier").toBeGreaterThanOrEqual(1);
+        expect(classifierStartedAt, "subcase C classifier did not run").toBeDefined();
+        expect(classifierEndedAt - classifierStartedAt!, "subcase C classifier delay").toBeGreaterThanOrEqual(450);
+        const byId = new Map(gwToolResults(reqs[1]!).map((r) => [r.toolCallId, r]));
+        const rev = parseShellJson(byId.get("c_rev")!.rawOutput, "subcase C c_rev");
+        expect(rev.state, `subcase C c_rev=${JSON.stringify(rev)}`).toBe("completed");
+        expect(rev.exit_code, "subcase C c_rev exit_code").toBe(0);
+        expect(String(rev.output_delta ?? ""), "subcase C c_rev output").toContain("AFTER_REV");
+        const events = parseTrace(f.tracePath);
+        const startEv = events.find((e) => e.event === "execution_start" && e.fields.call_id === "c_rev");
+        const endEv = events.find((e) => e.event === "execution_result" && e.fields.call_id === "c_rev");
+        expect(startEv, `subcase C missing execution_start\n${traceTail(f.tracePath)}`).toBeDefined();
+        expect(endEv, `subcase C missing execution_result\n${traceTail(f.tracePath)}`).toBeDefined();
+        const execMs = traceTimestampMs(endEv!.raw) - traceTimestampMs(startEv!.raw);
+        expect(execMs, `subcase C execMs=${execMs}`).toBeGreaterThanOrEqual(200);
+        expect(execMs, `subcase C execMs=${execMs}`).toBeLessThan(1_000);
+      } finally {
+        gw.stop();
+        killAndCleanupBudgetFixture(f);
+      }
+    }
+
+    // Subcase D: budget resets on the next step and non-command read_file is excluded.
+    {
+      const f = createBudgetFixture("d-reset");
+      f.pids.push(join(f.markers, "d1.pid"));
+      const reqs: string[] = [];
+      let step1SentAt = 0;
+      let step1WallMs = 0;
+      const gw = startDynamicFakeGateway((raw) => {
+        if (isAuxRequest(raw)) return fakeGatewayFinalText("title");
+        reqs.push(raw);
+        if (reqs.length === 1) {
+          step1SentAt = Date.now();
+          return sseCalls([
+            runShell("d_hold", "sh .m/hold.sh d1", 30_000),
+            readNote("d_read"),
+          ]);
+        }
+        if (reqs.length === 2) {
+          step1WallMs = Date.now() - step1SentAt;
+          return sseCalls([
+            runShell("d_step2", 'sleep 0.2; printf "STEP2_OK\\n"', 30_000),
+            stopShell("d_stop", "shell-1"),
+          ]);
+        }
+        return fakeGatewayFinalText("DONE");
+      });
+      try {
+        const res = await runAsk(["--json", "--full-access", "Exhaust then reset."], f, gw, budgetEnv(f, 400));
+        expect(res.code, `subcase D exit=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath)}`).toBe(0);
+        expect(reqs.length, "subcase D expected 3 requests").toBe(3);
+        expect(step1WallMs, `subcase D step 1 wall=${step1WallMs}ms`).toBeLessThan(4_000);
+        const step1ById = new Map(gwToolResults(reqs[1]!).map((r) => [r.toolCallId, r]));
+        expect(parseShellJson(step1ById.get("d_hold")!.rawOutput, "subcase D d_hold").state).toBe("running");
+        expect(step1ById.get("d_read")!.outputText, "subcase D d_read").toContain("NOTE_OK");
+        const step2ById = new Map(gwToolResults(reqs[2]!).map((r) => [r.toolCallId, r]));
+        const step2 = parseShellJson(step2ById.get("d_step2")!.rawOutput, "subcase D d_step2");
+        expect(step2.state, `subcase D d_step2=${JSON.stringify(step2)}`).toBe("completed");
+        expect(step2.exit_code, "subcase D d_step2 exit_code").toBe(0);
+        expect(String(step2.output_delta ?? ""), "subcase D d_step2 output").toContain("STEP2_OK");
+      } finally {
+        gw.stop();
+        killAndCleanupBudgetFixture(f);
+      }
+    }
+
+    // Subcase E: early mail yield during a long wait + same-step interact re-wait stays bounded with no ExecutionBusy.
+    {
+      const f = createBudgetFixture("e-mail-yield");
+      f.pids.push(join(f.markers, "e1.pid"));
+      const parentReqs: Array<{ raw: string; at: number }> = [];
+      const workerHold = heldFakeGatewayFinalText();
+      let workerStarted = false;
+      let askDone = false;
+      let step2SentAt = 0;
+      let step2WallMs = 0;
+      const gw = startDynamicFakeGateway(
+        (raw) => {
+          if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+          if (isSubagentReq(raw)) {
+            workerStarted = true;
+            return workerHold.response;
+          }
+          parentReqs.push({ raw, at: Date.now() });
+          if (parentReqs.length === 1) {
+            return sseCalls([
+              { id: "e_spawn", name: "subagent", input: { action: "message", agent: "w1", message: "Report when ready." } },
+            ]);
+          }
+          if (parentReqs.length === 2) {
+            step2SentAt = Date.now();
+            return sseCalls([
+              runShell("e_run", "sh .m/hold.sh e1", 30_000),
+              interactShell("e_int", "shell-1", 30_000),
+            ]);
+          }
+          if (parentReqs.length === 3) {
+            step2WallMs = Date.now() - step2SentAt;
+            return sseCalls([stopShell("e_stop", "shell-1")]);
+          }
+          return fakeGatewayFinalText("DONE");
+        },
+        { classifierDecision: "clear", models: BUDGET_MODELS },
+      );
+
+      const askPromise = runAsk(
+        ["--json", "--full-access", "Start worker and wait on shell."],
+        f,
+        gw,
+        budgetEnv(f, 1_200, { FX_TEST_STEER_YIELD_GRACE_MS: "100" }),
+      ).finally(() => {
+        askDone = true;
+      });
+
+      try {
+        expect(
+          await waitForCondition(() => (existsSync(join(f.markers, "e1.ready")) && workerStarted) || askDone, TIMEOUT, 15),
+          `subcase E shell/worker never started\n${traceTail(f.tracePath)}`,
+        ).toBe(true);
+        if (!askDone) {
+          await Bun.sleep(100);
+          workerHold.release("MAIL_YIELD_TOKEN");
+        }
+        const res = await askPromise;
+        expect(res.code, `subcase E exit=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath)}`).toBe(0);
+        expect(parentReqs.length, "subcase E expected 4 parent requests").toBe(4);
+        expect(step2WallMs, `subcase E step 2 wall=${step2WallMs}ms`).toBeLessThan(5_000);
+        expect(parentReqs[2]!.raw, "subcase E missing worker report").toContain("MAIL_YIELD_TOKEN");
+        const step2Results = gwToolResults(parentReqs[2]!.raw);
+        for (const r of step2Results) {
+          expect(r.outputText, `subcase E busy on ${r.toolCallId}`).not.toContain("ExecutionBusy");
+        }
+        const byId = new Map(step2Results.map((r) => [r.toolCallId, r]));
+        expect(parseShellJson(byId.get("e_run")!.rawOutput, "subcase E e_run").state).toBe("running");
+        expect(parseShellJson(byId.get("e_int")!.rawOutput, "subcase E e_int").state).toBe("running");
+        const trace = readTraceText(f);
+        expect(trace, "subcase E trace ExecutionBusy").not.toContain("ExecutionBusy");
+        expect(trace, `subcase E expected mail yield trace\n${traceTail(f.tracePath)}`).toContain("yielded for steering");
+      } finally {
+        workerHold.dispose();
+        await askPromise.catch(() => {});
+        gw.stop();
+        killAndCleanupBudgetFixture(f);
+      }
+    }
+  }, 60_000);
+
+  test("fx ask step wait budget outside fuzz: 20 fixed-seed randomized steps stay within budget and never mark finished commands running", async () => {
+    const rng = budgetPrng(0x5c3a91e7);
+    let sawZeroBudgetCompleted = 0;
+
+    for (let trial = 0; trial < 20; trial += 1) {
+      const f = createBudgetFixture(`fuzz-t${trial}`);
+      const pinned = trial < 5;
+      const budgetMs = 1_300 + Math.floor(rng() * 501);
+      const calls: BudgetCall[] = [];
+      const expectedShortTokenByCallId = new Map<string, string>();
+      const targetSidByCallId = new Map<string, string>();
+
+      const addHold = (id: string, yieldMs: number, holdName: string) => {
+        f.pids.push(join(f.markers, `${holdName}.pid`));
+        calls.push(runShell(id, `sh .m/hold.sh ${holdName}`, yieldMs));
+      };
+      const addShort = (id: string, idx: number, yieldMs: number) => {
+        f.pids.push(join(f.markers, `short_${idx}.pid`));
+        expectedShortTokenByCallId.set(id, `DONE_${idx}`);
+        calls.push(runShell(id, `sh .m/short.sh ${idx} 0.05`, yieldMs));
+      };
+      const addInteract = (id: string, sid: string) => {
+        targetSidByCallId.set(id, sid);
+        calls.push(interactShell(id, sid, 30_000));
+      };
+
+      if (pinned) {
+        addHold(`t${trial}_h1`, 30_000, "h1");
+        // yield_time_ms=0 publishes shell-2 running so its terminal snapshot remains available for interact after exit.
+        addShort(`t${trial}_s2`, 2, 0);
+        addInteract(`t${trial}_i1`, "shell-1");
+        addInteract(`t${trial}_i2`, "shell-2");
+        expectedShortTokenByCallId.set(`t${trial}_i2`, "DONE_2");
+      } else {
+        const totalCalls = 2 + Math.floor(rng() * 4);
+        const restCount = totalCalls - 1;
+        const interactCount = 1 + Math.floor(rng() * Math.min(3, restCount));
+        addHold(`t${trial}_h1`, 30_000, "h1");
+
+        const rest: BudgetCall[] = [];
+        for (let k = 0; k < interactCount; k += 1) {
+          const id = `t${trial}_i${k + 1}`;
+          targetSidByCallId.set(id, "shell-1");
+          rest.push(interactShell(id, "shell-1", 30_000));
+        }
+        let nextShell = 2;
+        for (let k = interactCount; k < restCount; k += 1) {
+          const pick = rng();
+          if (pick < 0.4) {
+            rest.push(readNote(`t${trial}_r${k}`));
+          } else if (pick < 0.75) {
+            const idx = nextShell;
+            nextShell += 1;
+            const id = `t${trial}_s${idx}`;
+            f.pids.push(join(f.markers, `short_${idx}.pid`));
+            expectedShortTokenByCallId.set(id, `DONE_${idx}`);
+            rest.push(runShell(id, `sh .m/short.sh ${idx} 0.05`, 30_000));
+          } else {
+            const idx = nextShell;
+            nextShell += 1;
+            f.pids.push(join(f.markers, `h${idx}.pid`));
+            rest.push(runShell(`t${trial}_h${idx}`, `sh .m/hold.sh h${idx}`, 30_000));
+          }
+        }
+        for (let i = rest.length - 1; i > 0; i -= 1) {
+          const j = Math.floor(rng() * (i + 1));
+          const tmp = rest[i]!;
+          rest[i] = rest[j]!;
+          rest[j] = tmp;
+        }
+        calls.push(...rest);
+      }
+
+      const longHoldWaits = calls.filter(
+        (c) =>
+          c.name === "shell" &&
+          c.input.yield_time_ms === 30_000 &&
+          ((c.input.action === "run" && c.input.command === "sh .m/hold.sh h1") ||
+            (c.input.action === "interact" && c.input.session_id === "shell-1")),
+      ).length;
+      expect(longHoldWaits, `trial=${trial} expected >= 2 long-yield waits on shell-1`).toBeGreaterThanOrEqual(2);
+
+      const reqs: string[] = [];
+      let step1SentAt = 0;
+      let step1WallMs = 0;
+      const gw = startDynamicFakeGateway((raw) => {
+        if (isAuxRequest(raw)) return fakeGatewayFinalText("title");
+        reqs.push(raw);
+        if (reqs.length === 1) {
+          step1SentAt = Date.now();
+          return sseCalls(calls);
+        }
+        if (reqs.length === 2) {
+          step1WallMs = Date.now() - step1SentAt;
+          const latestStateBySid = new Map<string, string>();
+          for (const r of gwToolResults(raw)) {
+            if (r.toolName !== "shell" || r.outputType === "error-text" || r.outputType === "execution-denied") continue;
+            try {
+              const parsed = parseToolResultJson<Record<string, unknown>>(r.rawOutput);
+              const sid = typeof parsed.session_id === "string" ? parsed.session_id : targetSidByCallId.get(r.toolCallId);
+              if (sid && typeof parsed.state === "string") latestStateBySid.set(sid, parsed.state);
+            } catch {}
+          }
+          const toStop = [...latestStateBySid.entries()].filter(([, state]) => state === "running").map(([sid]) => sid);
+          if (toStop.length > 0) {
+            return sseCalls(toStop.map((sid, idx) => stopShell(`t${trial}_stop${idx}`, sid)));
+          }
+        }
+        return fakeGatewayFinalText("DONE");
+      });
+
+      try {
+        const res = await runAsk(["--json", "--full-access", "Run fuzz step."], f, gw, budgetEnv(f, budgetMs));
+        const diag = `trial=${trial} pinned=${pinned} budget=${budgetMs}ms calls=${calls.map((c) => c.id).join(",")} wall=${step1WallMs}ms`;
+        expect(res.code, `${diag} exit=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 25)}`).toBe(0);
+        expect(reqs.length, `${diag} missing follow-up request`).toBeGreaterThanOrEqual(2);
+        expect(step1WallMs, `${diag} exceeded step wait budget bound`).toBeLessThan(budgetMs + 1_000);
+
+        const req2 = reqs[1]!;
+        const callIds = assistantToolCallIds(req2);
+        const results = gwToolResults(req2);
+        const expectedIds = calls.map((c) => c.id);
+        expect(callIds, `${diag} 1:1 tool-call/tool-result pairing`).toEqual(results.map((r) => r.toolCallId));
+        expect(callIds, `${diag} emitted call IDs mismatch`).toEqual(expectedIds);
+        expect(readTraceText(f), `${diag} trace ExecutionBusy`).not.toContain("ExecutionBusy");
+
+        const byId = new Map(results.map((r) => [r.toolCallId, r]));
+        const pinnedRun2 = pinned ? parseShellJson(byId.get(`t${trial}_s2`)!.rawOutput, `${diag} shell-2 run`) : null;
+        for (const r of results) {
+          expect(r.outputText, `${diag} busy on ${r.toolCallId}`).not.toContain("ExecutionBusy");
+          if (r.toolName !== "shell") continue;
+          if (pinned && r.toolCallId === `t${trial}_i2` && pinnedRun2?.state === "completed") continue;
+          const parsed = parseShellJson(r.rawOutput, `${diag} ${r.toolCallId}`);
+          if (parsed.state === "completed") {
+            expect(parsed.exit_code, `${diag} ${r.toolCallId} exit_code`).toBe(0);
+            const token = expectedShortTokenByCallId.get(r.toolCallId);
+            expect(token, `${diag} unexpected completed shell ${r.toolCallId}`).toBeDefined();
+            const output =
+              pinned && r.toolCallId === `t${trial}_i2`
+                ? `${String(pinnedRun2?.output_delta ?? "")}${String(parsed.output_delta ?? "")}`
+                : String(parsed.output_delta ?? "");
+            expect(output, `${diag} ${r.toolCallId} output`).toContain(token!);
+          }
+        }
+
+        if (pinned && pinnedRun2) {
+          const int2Res = byId.get(`t${trial}_i2`)!;
+          if (pinnedRun2.state === "running") {
+            expect(existsSync(join(f.markers, "done_2")), `${diag} shell-2 did not finish before step end`).toBe(true);
+            const int2 = parseShellJson(int2Res.rawOutput, `${diag} shell-2 interact`);
+            expect(int2.state, `${diag} finished shell-2 interact must be completed`).toBe("completed");
+            expect(int2.exit_code, `${diag} shell-2 interact exit_code`).toBe(0);
+            const combined = `${String(pinnedRun2.output_delta ?? "")}${String(int2.output_delta ?? "")}`;
+            expect(combined, `${diag} shell-2 interact output`).toContain("DONE_2");
+            sawZeroBudgetCompleted += 1;
+          } else {
+            expect(pinnedRun2.state, `${diag} shell-2 run state`).toBe("completed");
+            expect(String(pinnedRun2.output_delta ?? ""), `${diag} shell-2 run output`).toContain("DONE_2");
+          }
+        }
+
+        const allDead = await waitForCondition(
+          () => recordedMarkerPids(f).every(({ pid }) => !processAlive(pid)),
+          3_000,
+          20,
+        );
+        expect(
+          allDead,
+          `${diag} stray PIDs alive after stop: ${JSON.stringify(recordedMarkerPids(f).filter(({ pid }) => processAlive(pid)))}`,
+        ).toBe(true);
+      } finally {
+        gw.stop();
+        killAndCleanupBudgetFixture(f);
+      }
+    }
+
+    expect(sawZeroBudgetCompleted, "expected at least 4 pinned trials to observe completed shell-2 at zero budget").toBeGreaterThanOrEqual(4);
   }, 180_000);
 });

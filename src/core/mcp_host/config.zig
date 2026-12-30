@@ -281,6 +281,7 @@ fn origin(url: []const u8) []const u8 {
 }
 
 fn heldFor(c: *const McpServerConfig) ?Held {
+    if (c.source == .workspace and c.workspace_admission == .rejected) return .rejected;
     if (!c.enabled) return .disabled;
     if (c.source == .workspace) if (c.workspace_admission) |admission| switch (admission) {
         .pending => return .waiting_for_approval,
