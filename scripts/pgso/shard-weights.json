@@ -95,7 +95,7 @@
     "verify-tui-imitated-turn": 14,
     "verify-tui-input-line-delete": 31,
     "verify-tui-input-navigation": 116,
-    "verify-tui-interrupt-recovery": 43,
+    "verify-tui-interrupt-recovery": 250,
     "verify-tui-mcp-deny-rules": 8,
     "verify-tui-mcp-http-many-servers": 4,
     "verify-tui-native-clear-recovery": 40,

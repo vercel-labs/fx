@@ -2095,6 +2095,21 @@ pub const Runtime = struct {
         self.stopAllAndJoin(.cooperative);
     }
 
+    /// Atomically flags every entry for force cancellation without blocking or
+    /// setting `shutting_down`, so a subsequent `terminateForProcessExit` still
+    /// sets `start_gate`, joins every live entry, and awaits `background`.
+    pub fn requestForceStop(self: *Runtime) void {
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        self.background_cancel.store(true, .release);
+        for (self.entries) |candidate| {
+            const entry = candidate orelse continue;
+            entry.force_cancel.store(true, .seq_cst);
+            entry.cancel.store(true, .seq_cst);
+        }
+    }
+
     /// Process exit: force-kill every live command's process group instead of
     /// granting the cooperative termination grace, then wait only for each
     /// worker thread to observe the kill so no command outlives fx. It also
@@ -6374,4 +6389,77 @@ test "registerTty and updateTty propagate output_truncated and output_incomplete
         try std.testing.expect(p3.snapshot.output_file != null);
         try runtime.commitDelivery(p3.snapshot.execution_id, p3.reservation_id);
     }
+}
+
+test "requestForceStop marks live entries and background_cancel without blocking or shutting down" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.target.os.tag == .windows) return;
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var runtime = Runtime.init(alloc);
+    defer runtime.deinit();
+    const grace_ms: i64 = 60_000;
+    test_termination_grace_ms = grace_ms;
+    defer test_termination_grace_ms = null;
+
+    const Ready = struct {
+        event: std.Io.Event = .unset,
+        fn append(raw: *anyopaque, _: ?types.ToolLifecycleId, _: command_contract.CommandOutputStream, _: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.event.set(io_mod.getIo());
+        }
+    };
+    var ready: Ready = .{};
+    var input = StartCapturedInput{
+        .execution_id = "request-force-stop",
+        .command = "trap '' TERM; printf 'ready\\n'; while :; do sleep 1; done",
+        .cwd = "/tmp",
+        .environment = .legacy,
+        .authority = undefined,
+        .max_output_bytes = 4096,
+        .timeout_ms = 2 * grace_ms,
+        .command_artifact_dir = null,
+        .yield_time_ms = 0,
+        .output_chunk_ctx = &ready,
+        .on_output_chunk = Ready.append,
+    };
+    input.authority = testAuthority(input);
+    var started = try runtime.startCaptured(alloc, input);
+    defer started.deinit(alloc);
+    try runtime.commitDelivery(started.snapshot.execution_id, started.reservation_id);
+    try ready.event.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(first_output_wait_ms), .clock = .awake } });
+
+    try std.testing.expect(!runtime.backgroundCancelled());
+    try std.testing.expect(!runtime.shutting_down);
+    runtime.requestForceStop();
+    try std.testing.expect(runtime.backgroundCancelled());
+    try std.testing.expect(!runtime.shutting_down);
+    runtime.mutex.lockUncancelable(zio);
+    var saw_entry = false;
+    for (runtime.entries) |candidate| {
+        const entry = candidate orelse continue;
+        entry.mutex.lockUncancelable(zio);
+        defer entry.mutex.unlock(zio);
+        saw_entry = true;
+        try std.testing.expect(entry.force_cancel.load(.seq_cst));
+        try std.testing.expect(entry.cancel.load(.seq_cst));
+    }
+    runtime.mutex.unlock(zio);
+    try std.testing.expect(saw_entry);
+
+    const Hook = struct {
+        called: bool = false,
+        fn run(raw: *anyopaque) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.called = true;
+        }
+    };
+    var hook: Hook = .{};
+    test_stop_window_hook = .{ .context = &hook, .run = Hook.run };
+    defer test_stop_window_hook = null;
+    const t0 = io_mod.milliTimestamp();
+    runtime.terminateForProcessExit();
+    try std.testing.expect(hook.called);
+    try std.testing.expect(runtime.shutting_down);
+    try std.testing.expect(!runtime.hasRunningExecution());
+    try std.testing.expect(io_mod.milliTimestamp() - t0 < 5_000);
 }

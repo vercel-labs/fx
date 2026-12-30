@@ -941,15 +941,13 @@ fn waitForForegroundTargetDescendants(
     termination_grace_ms: i64,
 ) !void {
     var empty_scans: u8 = 0;
+    var started_ms: ?i64 = termination_started_ms;
     while (true) {
+        const request = foregroundRequestAtDeadline(foregroundSessionTerminationRequest(), foregroundSessionOwnerAlive(), 0, 0, .graceful);
+        if (request == .force) @as(*volatile std.c.sig_atomic_t, &foreground_session_termination_request).* = @backingInt(ForegroundSessionTerminationRequest.force);
         try refreshForegroundTargetTree(descendants, target_pid);
         const now_ms = io_mod.milliTimestamp();
-        if (!forced.* and
-            now_ms - termination_started_ms >= termination_grace_ms)
-        {
-            forced.* = true;
-            forceKillForegroundTargetDescendants(descendants);
-        }
+        advanceForegroundTargetTermination(descendants, request, now_ms, &started_ms, forced, termination_grace_ms);
         if (forced.*) {
             _ = descendants.signalAll(std.posix.SIG.KILL);
         }
@@ -8857,4 +8855,316 @@ test "embedded NUL: executeCommandInEnvironment rejects NUL without running" {
         }
     }
     try std.testing.expectError(error.FileNotFound, tmp.dir.access(io, "before.txt", .{}));
+}
+
+test "fuzz: foreground descendant termination decision invariants across 10000 seeded inputs" {
+    var prng = std.Random.DefaultPrng.init(0x9e37_79b9_7f4a_7c15);
+    const rand = prng.random();
+    const requests = [_]ForegroundSessionTerminationRequest{ .none, .graceful, .force };
+    for (0..10_000) |_| {
+        const observed = requests[rand.uintLessThan(usize, requests.len)];
+        const owner_alive = rand.boolean();
+        const forced = rand.boolean();
+        const started_ms = rand.intRangeAtMost(i64, -1_000_000_000, 1_000_000_000);
+        const grace_ms = rand.intRangeAtMost(i64, 0, 100_000);
+        const now_ms = switch (rand.uintLessThan(u8, 4)) {
+            0 => started_ms - rand.intRangeAtMost(i64, 1, 100_000),
+            1 => started_ms + grace_ms - 1,
+            2 => started_ms + grace_ms,
+            else => rand.intRangeAtMost(i64, -1_000_000_000, 1_000_000_000),
+        };
+        const req = foregroundRequestAtDeadline(observed, owner_alive, 0, 0, .graceful);
+        const must_force_now = observed == .force or !owner_alive;
+        try std.testing.expectEqual(if (must_force_now) ForegroundSessionTerminationRequest.force else .graceful, req);
+        const action = decideForegroundTerminationAction(req, started_ms, forced, now_ms, grace_ms);
+        try std.testing.expect(action != .begin_graceful);
+        const expected: ForegroundTerminationAction = if (forced)
+            .none
+        else if (must_force_now)
+            .force
+        else if (now_ms >= started_ms and now_ms - started_ms >= grace_ms)
+            .force
+        else
+            .none;
+        try std.testing.expectEqual(expected, action);
+    }
+}
+
+fn testWaitPidGone(pid: std.posix.pid_t, timeout_ms: i64) !void {
+    const deadline = io_mod.milliTimestamp() + timeout_ms;
+    while (true) {
+        std.posix.kill(pid, @fromBackingInt(@intCast(0))) catch |err| switch (err) {
+            error.ProcessNotFound => return,
+            else => return err,
+        };
+        if (io_mod.milliTimestamp() >= deadline) return error.Timeout;
+        std.Thread.yield() catch {};
+    }
+}
+
+test "foreground descendant wait escalates on force cancel and keeps grace on cooperative cancel" {
+    if (comptime !supports_foreground_session) return;
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+
+    // 1. Cooperative cancel followed by force cancel while wrapper has exited
+    //    leaving a grandchild that ignores TERM must escalate before 60 s grace.
+    {
+        const cpid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "force.cpid" });
+        defer alloc.free(cpid_path);
+        const script = try alloc.print(
+            \\exec python3 -c '
+            \\import os, signal, subprocess, sys, time
+            \\cp = sys.argv[1]
+            \\child = f"import os,signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\nopen({{cp!r}}+\".t\",\"w\").write(str(os.getpid()))\nos.replace({{cp!r}}+\".t\",{{cp!r}})\ntime.sleep(60)\n"
+            \\p = subprocess.Popen([sys.executable, "-c", child], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            \\while not os.path.exists(cp): time.sleep(0.005)
+            \\def on_term(*a):
+            \\ os.write(1, b"WRAPPER_EXIT\n")
+            \\ os._exit(0)
+            \\signal.signal(signal.SIGTERM, on_term)
+            \\os.write(1, f"READY {{os.getpid()}} {{p.pid}}\n".encode())
+            \\time.sleep(60)
+            \\' {s}
+        , .{cpid_path});
+        defer alloc.free(script);
+
+        const Probe = struct {
+            ready: std.Io.Event = .unset,
+            exited: std.Io.Event = .unset,
+            buf: [128]u8 = undefined,
+            len: usize = 0,
+            wpid: std.atomic.Value(std.posix.pid_t) = .init(0),
+            cpid: std.atomic.Value(std.posix.pid_t) = .init(0),
+            fn onChunk(raw: *anyopaque, _: ?types.ToolLifecycleId, _: CommandOutputStream, chunk: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                const copy_len = @min(chunk.len, self.buf.len - self.len);
+                @memcpy(self.buf[self.len..][0..copy_len], chunk[0..copy_len]);
+                self.len += copy_len;
+                const data = self.buf[0..self.len];
+                if (!self.ready.isSet()) if (std.mem.find(u8, data, "READY ")) |idx| {
+                    const rest = data[idx + "READY ".len ..];
+                    if (std.mem.findScalar(u8, rest, '\n')) |nl| {
+                        var it = std.mem.splitScalar(u8, rest[0..nl], ' ');
+                        if (it.next()) |ws| if (std.fmt.parseInt(std.posix.pid_t, ws, 10)) |pid| self.wpid.store(pid, .seq_cst) else |_| {};
+                        if (it.next()) |cs| if (std.fmt.parseInt(std.posix.pid_t, cs, 10)) |pid| self.cpid.store(pid, .seq_cst) else |_| {};
+                        self.ready.set(io_mod.getIo());
+                    }
+                };
+                if (std.mem.find(u8, data, "WRAPPER_EXIT") != null) {
+                    self.exited.set(io_mod.getIo());
+                }
+            }
+        };
+        var probe: Probe = .{};
+        var cancel = std.atomic.Value(bool).init(false);
+        var force = std.atomic.Value(bool).init(false);
+        const Runner = struct {
+            cancelled: bool = false,
+            err: ?anyerror = null,
+            fn run(self: *@This(), a: Allocator, cmd: []const u8, ws: []const u8, c: *std.atomic.Value(bool), f: *std.atomic.Value(bool), p: *Probe) void {
+                var arena = std.heap.ArenaAllocator.init(a);
+                defer mem_utils.deinit_arena_ref(&arena);
+                const res = executeCommand(.{
+                    .max_command_output_bytes = 4096,
+                    .cancel_flag = c,
+                    .force_cancel_flag = f,
+                    .termination_grace_ms = 60_000,
+                    .timeout_ms = 120_000,
+                    .output_chunk_ctx = p,
+                    .on_output_chunk = Probe.onChunk,
+                }, arena.allocator(), cmd, ws) catch |e| {
+                    self.err = e;
+                    return;
+                };
+                self.cancelled = res.cancelled;
+            }
+        };
+        var runner: Runner = .{};
+        const thread = try std.Thread.spawn(.{}, Runner.run, .{ &runner, alloc, script, workspace, &cancel, &force, &probe });
+        var joined = false;
+        defer {
+            force.store(true, .seq_cst);
+            cancel.store(true, .seq_cst);
+            if (!joined) thread.join();
+            const wpid_cleanup = probe.wpid.load(.seq_cst);
+            if (wpid_cleanup > 0) std.posix.kill(wpid_cleanup, std.posix.SIG.KILL) catch {};
+            const cpid_cleanup = probe.cpid.load(.seq_cst);
+            if (cpid_cleanup > 0) std.posix.kill(cpid_cleanup, std.posix.SIG.KILL) catch {};
+        }
+
+        try probe.ready.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(15_000), .clock = .awake } });
+        const wpid = probe.wpid.load(.seq_cst);
+        try std.testing.expect(wpid > 0);
+        cancel.store(true, .seq_cst);
+        try probe.exited.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(15_000), .clock = .awake } });
+        try testWaitPidGone(wpid, 5_000);
+        const started_ms = io_mod.milliTimestamp();
+        force.store(true, .seq_cst);
+        thread.join();
+        joined = true;
+        const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+        try std.testing.expectEqual(@as(?anyerror, null), runner.err);
+        try std.testing.expect(runner.cancelled);
+        try std.testing.expect(elapsed_ms < 5_000);
+        const pid = probe.cpid.load(.seq_cst);
+        try std.testing.expect(pid > 0);
+        try std.testing.expectError(error.ProcessNotFound, std.posix.kill(pid, @fromBackingInt(@intCast(0))));
+    }
+
+    // 2. Cooperative cancel (force stays false, owner stays alive) keeps grace
+    //    so a descendant can finish a 200 ms TERM handler and write a marker.
+    {
+        const marker_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "grace.marker" });
+        defer alloc.free(marker_path);
+        const script = try alloc.print(
+            \\python3 -c '
+            \\import os, signal, subprocess, sys, time
+            \\mk = sys.argv[1]
+            \\cp = mk + ".cpid"
+            \\child = f"import os,signal,time\ndef h(*a):\n time.sleep(0.2)\n f=open({{mk!r}},\"w\"); f.write(\"SAVED\"); f.close()\n os._exit(0)\nsignal.signal(signal.SIGTERM,h)\nopen({{cp!r}}+\".t\",\"w\").write(str(os.getpid()))\nos.replace({{cp!r}}+\".t\",{{cp!r}})\ntime.sleep(60)\n"
+            \\p = subprocess.Popen([sys.executable, "-c", child], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            \\while not os.path.exists(cp): time.sleep(0.005)
+            \\signal.signal(signal.SIGTERM, lambda *a: os._exit(0))
+            \\os.write(1, b"READY\n")
+            \\time.sleep(60)
+            \\' {s}
+        , .{marker_path});
+        defer alloc.free(script);
+
+        var cancel = std.atomic.Value(bool).init(false);
+        var force = std.atomic.Value(bool).init(false);
+        const OnReady = struct {
+            cancel_flag: *std.atomic.Value(bool),
+            fn onChunk(raw: *anyopaque, _: ?types.ToolLifecycleId, _: CommandOutputStream, chunk: []const u8) !void {
+                const self: *@This() = @ptrCast(@alignCast(raw));
+                if (std.mem.find(u8, chunk, "READY") != null) self.cancel_flag.store(true, .seq_cst);
+            }
+        };
+        var on_ready: OnReady = .{ .cancel_flag = &cancel };
+        var coop_arena = std.heap.ArenaAllocator.init(alloc);
+        defer mem_utils.deinit_arena_ref(&coop_arena);
+        const coop_res = try executeCommand(.{
+            .max_command_output_bytes = 4096,
+            .cancel_flag = &cancel,
+            .force_cancel_flag = &force,
+            .termination_grace_ms = 2_000,
+            .timeout_ms = 15_000,
+            .output_chunk_ctx = &on_ready,
+            .on_output_chunk = OnReady.onChunk,
+        }, coop_arena.allocator(), script, workspace);
+        try std.testing.expect(coop_res.cancelled);
+        var mf = try std.Io.Dir.openFileAbsolute(zio, marker_path, .{});
+        defer mf.close(zio);
+        const contents = try io_mod.readFileToEnd(alloc, &mf, 64);
+        defer alloc.free(contents);
+        try std.testing.expectEqualStrings("SAVED", contents);
+    }
+}
+
+test "foreground descendant wait escalates immediately when owner liveness pipe closes" {
+    if (comptime !supports_foreground_session) return;
+    const alloc = std.testing.allocator;
+    const zio = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    const cpid_path = try std.Io.Dir.path.join(alloc, &.{ workspace, "owner.cpid" });
+    defer alloc.free(cpid_path);
+    const script = try alloc.print(
+        \\exec python3 -c '
+        \\import os, signal, subprocess, sys, time
+        \\cp = sys.argv[1]
+        \\child = f"import os,signal,time\nsignal.signal(signal.SIGTERM,signal.SIG_IGN)\nopen({{cp!r}}+\".t\",\"w\").write(str(os.getpid()))\nos.replace({{cp!r}}+\".t\",{{cp!r}})\ntime.sleep(60)\n"
+        \\subprocess.Popen([sys.executable, "-c", child], start_new_session=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        \\while not os.path.exists(cp): time.sleep(0.005)
+        \\def on_term(*a):
+        \\ os.write(1, b"WRAPPER_EXIT\n")
+        \\ os._exit(0)
+        \\signal.signal(signal.SIGTERM, on_term)
+        \\os.write(1, f"READY {{os.getpid()}}\n".encode())
+        \\time.sleep(60)
+        \\' {s}
+    , .{cpid_path});
+    defer alloc.free(script);
+
+    const executable = try foregroundSessionExecutable(alloc);
+    defer alloc.free(executable);
+    const helper_argv = [_][]const u8{ executable, foreground_session_token, "none:60000", "/bin/sh", "-c", script_from_stdin_launcher };
+    const spawned = try process_group.spawn(zio, .{
+        .argv = &helper_argv,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .pipe,
+        .cwd = .{ .path = workspace },
+    }, .{ .supervisor = true });
+    defer process_group.release(spawned.slot);
+    var child = spawned.child;
+    var stdin_open = true;
+    var waiter_started = false;
+    errdefer if (!waiter_started) {
+        if (child.id) |pid| std.posix.kill(-pid, std.posix.SIG.KILL) catch {};
+        _ = child.wait(zio) catch {};
+    };
+    try waitForForegroundSessionReady(&child, .{ .max_command_output_bytes = 4096 });
+    const stdin_file = child.stdin.?;
+    child.stdin = null;
+    defer if (stdin_open) stdin_file.close(zio);
+    var nonce: [foreground_session_failure_nonce_hex_bytes]u8 = @splat('a');
+    var script_len: [foreground_session_script_length_bytes]u8 = undefined;
+    std.mem.writeInt(u64, &script_len, @intCast(script.len), .little);
+    try stdin_file.writeStreamingAll(zio, &nonce);
+    try stdin_file.writeStreamingAll(zio, &.{foreground_session_release_byte});
+    try stdin_file.writeStreamingAll(zio, &script_len);
+    try stdin_file.writeStreamingAll(zio, script);
+
+    const stdout_file = child.stdout.?;
+    var buf: [256]u8 = undefined;
+    var total: usize = 0;
+    while (std.mem.findScalar(u8, buf[0..total], '\n') == null) {
+        const n = try stdout_file.readStreaming(zio, &.{buf[total..]});
+        try std.testing.expect(n > 0);
+        total += n;
+    }
+    const ready_idx = std.mem.find(u8, buf[0..total], "READY ") orelse return error.TestUnexpectedResult;
+    const ready_rest = buf[ready_idx + "READY ".len .. total];
+    const ready_end = std.mem.findScalar(u8, ready_rest, '\n') orelse ready_rest.len;
+    const wpid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, ready_rest[0..ready_end], " \r\n"), 10);
+    errdefer std.posix.kill(wpid, std.posix.SIG.KILL) catch {};
+    var cf = try std.Io.Dir.openFileAbsolute(zio, cpid_path, .{});
+    defer cf.close(zio);
+    const cpid_raw = try io_mod.readFileToEnd(alloc, &cf, 64);
+    defer alloc.free(cpid_raw);
+    const cpid = try std.fmt.parseInt(std.posix.pid_t, std.mem.trim(u8, cpid_raw, " \r\n"), 10);
+    errdefer std.posix.kill(cpid, std.posix.SIG.KILL) catch {};
+
+    try std.posix.kill(-child.id.?, std.posix.SIG.TERM);
+    // Wait until wrapper prints WRAPPER_EXIT and is reaped by ChildWaiter.
+    total = 0;
+    while (std.mem.find(u8, buf[0..total], "WRAPPER_EXIT") == null) {
+        const n = try stdout_file.readStreaming(zio, &.{buf[total..]});
+        try std.testing.expect(n > 0);
+        total += n;
+    }
+    try testWaitPidGone(wpid, 5_000);
+
+    var waiter = ChildWaiter.init(&child);
+    try waiter.start();
+    waiter_started = true;
+    var wait_pending = true;
+    defer if (wait_pending) waiter.abort(child.id.?);
+    const started_ms = io_mod.milliTimestamp();
+    stdin_file.close(zio);
+    stdin_open = false;
+    try waiter.done.waitTimeout(zio, .{ .duration = .{ .raw = .fromMilliseconds(5_000), .clock = .awake } });
+    wait_pending = false;
+    _ = try waiter.awaitReady();
+    const elapsed_ms = io_mod.milliTimestamp() - started_ms;
+    try std.testing.expect(elapsed_ms < 5_000);
+    try std.testing.expectError(error.ProcessNotFound, std.posix.kill(cpid, @fromBackingInt(@intCast(0))));
 }

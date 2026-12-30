@@ -42,7 +42,7 @@ export class Fx {
   readonly model = {
     says: (say: string, seconds = 0) => void this.answers.push({ say, seconds }),
     subagentSays: (say: string) => void this.answers.push({ say, chat: "subagent" }),
-    calls: (tool: string, input: object, providerMetadata?: Record<string, unknown>) => void this.answers.push({ tool, input, ...(providerMetadata ? { providerMetadata } : {}) }),
+    calls: (tool: string, input: object, providerMetadata?: Record<string, unknown>, chat?: "main" | "subagent") => void this.answers.push({ tool, input, ...(providerMetadata ? { providerMetadata } : {}), ...(chat ? { chat } : {}) }),
     callsBatch: (list: { tool: string; input: object; id?: string }[]) => void this.answers.push({ calls: list }),
     runs: (command: string) => void this.answers.push({ tool: "shell", input: { request: { action: "run", command } } }),
     /// Answers the next request from `chat` with an HTTP error instead of a
@@ -75,6 +75,7 @@ export class Fx {
 
   async type(text: string) { await this.box.run(`tmux send-keys -t fx -l ${quote(text)}; sleep 0.3; tmux send-keys -t fx Enter`); }
   async press(key: string) { await this.box.run(`tmux send-keys -t fx ${key}`); }
+  async pressTwice(key: string, gapSeconds = 0.08) { await this.box.run(`tmux send-keys -t fx ${key} && sleep ${gapSeconds} && tmux send-keys -t fx ${key}`); }
   async screen() { return (await this.box.run("tmux capture-pane -p -t fx")).out; }
   /// Every screen that fx drew until now, from the bytes that it wrote. fx's own
   /// terminal emulator makes them, so no screen is missed, however short.
