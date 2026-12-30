@@ -1386,7 +1386,7 @@ pub fn encodeLegacyFixtureFrame(alloc: Allocator, envelope: Envelope) ![]u8 {
     return try out.toOwnedSlice();
 }
 
-inline fn failEnvelope(err: anytype) @TypeOf(err)!Envelope {
+pub inline fn failEnvelope(err: anytype) @TypeOf(err)!Envelope {
     return @errorCast(failEnvelopeDynamic(err));
 }
 
@@ -1544,6 +1544,14 @@ const ReplacementOutcome = struct {
     through: ?ReductionBoundary = null,
 };
 
+inline fn failReplacementOutcome(err: anytype) @TypeOf(err)!ReplacementOutcome {
+    return @errorCast(failReplacementOutcomeDynamic(err));
+}
+
+noinline fn failReplacementOutcomeDynamic(err: anyerror) anyerror!ReplacementOutcome {
+    return err;
+}
+
 fn reduceReplacement(
     alloc: Allocator,
     source: *std.Io.Reader,
@@ -1584,14 +1592,16 @@ fn reduceReplacement(
     var commit_envelope = try decodeFrame(alloc, commit_line);
     defer commit_envelope.deinit(alloc);
     try validator.validate(commit_envelope);
-    if (commit_envelope.kind() != .state_replacement_committed) return error.InvalidReplacement;
+    if (commit_envelope.kind() != .state_replacement_committed) {
+        return failReplacementOutcome(error.InvalidReplacement);
+    }
     const commit = commit_envelope.event.state_replacement_committed;
     if (!std.mem.eql(u8, &commit.replacement_id, &start.replacement_id) or
         commit.encoded_bytes != start.encoded_bytes or
         commit.chunk_count != start.chunk_count or
         !std.mem.eql(u8, &commit.sha256, &start.sha256))
     {
-        return error.InvalidReplacement;
+        return failReplacementOutcome(error.InvalidReplacement);
     }
 
     if (!std.mem.eql(u8, decoded.id, prior.id) or
@@ -1600,12 +1610,12 @@ fn reduceReplacement(
         !std.mem.eql(u8, decoded.workspace_root, prior.workspace_root) or
         decoded.updated_at_ms != commit_envelope.timestamp_ms)
     {
-        return error.ImmutableSessionIdentity;
+        return failReplacementOutcome(error.ImmutableSessionIdentity);
     }
     if (start.reason == .log_compaction and
         commit_envelope.timestamp_ms != prior.updated_at_ms)
     {
-        return error.InvalidReplacement;
+        return failReplacementOutcome(error.InvalidReplacement);
     }
     return .{
         .state = decoded,
@@ -2125,12 +2135,20 @@ fn writePayload(writer: *std.Io.Writer, event: Event) !void {
     }
 }
 
+inline fn failEvent(err: anytype) @TypeOf(err)!Event {
+    return @errorCast(failEventDynamic(err));
+}
+
+noinline fn failEventDynamic(err: anyerror) anyerror!Event {
+    return err;
+}
+
 fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
     return switch (kind) {
         .session_started => blk: {
             const source = try requireObject(value);
             if (source.count() < 6 or source.count() > 8) {
-                return error.InvalidEventFrame;
+                return failEvent(error.InvalidEventFrame);
             }
             try rejectUnknownKeys(source, &.{
                 "id",
@@ -2151,7 +2169,7 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
             errdefer alloc.free(current);
             const preferences = try parsePreferences(
                 alloc,
-                object.get("preferences") orelse return error.InvalidEventFrame,
+                object.get("preferences") orelse return failEvent(error.InvalidEventFrame),
             );
             errdefer {
                 var owned = preferences;
@@ -2162,7 +2180,7 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
                 if (raw == .bool and raw.bool)
                     true
                 else
-                    return error.InvalidEventFrame
+                    return failEvent(error.InvalidEventFrame)
             else
                 false;
             break :blk .{ .session_started = .{
@@ -2172,23 +2190,23 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
                 .workspace_root = current,
                 .conversation_language = parseLanguage(
                     try requireString(object, "conversation_language"),
-                ) catch return error.InvalidEventFrame,
+                ) catch return failEvent(error.InvalidEventFrame),
                 .preferences = preferences,
                 .subagent_child = subagent_child,
             } };
         },
         .preferences_changed => blk: {
             const object = try requireObject(value);
-            if (object.count() == 0 or object.count() > 5) return error.InvalidEventFrame;
+            if (object.count() == 0 or object.count() > 5) return failEvent(error.InvalidEventFrame);
             try rejectUnknownKeys(object, &.{ "provider", "model", "effort", "fast_mode", "ultrafast_mode" });
             const provider = if (object.get("provider")) |provider_value| provider_blk: {
-                break :provider_blk model_provider.parse_saved(provider_value) catch return error.InvalidEventFrame;
+                break :provider_blk model_provider.parse_saved(provider_value) catch return failEvent(error.InvalidEventFrame);
             } else null;
             const model = if (object.get("model")) |_| try dupeString(alloc, object, "model") else null;
             errdefer if (model) |owned| alloc.free(owned);
             const effort = if (object.get("effort")) |_|
                 types.ReasoningEffort.parse(try requireString(object, "effort")) orelse
-                    return error.InvalidEventFrame
+                    return failEvent(error.InvalidEventFrame)
             else
                 null;
             const fast_mode = if (object.get("fast_mode")) |_| try requireBool(object, "fast_mode") else null;
@@ -2229,7 +2247,7 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
                 });
             const turn = try session_codec.parseHistoryTurn(
                 alloc,
-                object.get("turn") orelse return error.InvalidEventFrame,
+                object.get("turn") orelse return failEvent(error.InvalidEventFrame),
             );
             errdefer session.freeHistoryTurn(alloc, turn);
             const work_id = if (object.get("work_id")) |_| try dupeString(alloc, object, "work_id") else null;
@@ -2237,7 +2255,7 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
             break :blk .{ .history_turn_committed = .{
                 .conversation_language = parseLanguage(
                     try requireString(object, "conversation_language"),
-                ) catch return error.InvalidEventFrame,
+                ) catch return failEvent(error.InvalidEventFrame),
                 .total_input_tokens = try requireU64(object, "total_input_tokens"),
                 .total_output_tokens = try requireU64(object, "total_output_tokens"),
                 .work_id = work_id,
@@ -2252,10 +2270,10 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
             const object = try exactObject(value, &.{"checkpoint"});
             const checkpoint = session_codec.parseRecoveryCheckpoint(
                 alloc,
-                object.get("checkpoint") orelse return error.InvalidEventFrame,
+                object.get("checkpoint") orelse return failEvent(error.InvalidEventFrame),
             ) catch |err| switch (err) {
-                error.OutOfMemory => return error.OutOfMemory,
-                else => return error.InvalidEventFrame,
+                error.OutOfMemory => return failEvent(error.OutOfMemory),
+                else => return failEvent(error.InvalidEventFrame),
             };
             break :blk .{ .recovery_checkpoint_set = .{ .checkpoint = checkpoint } };
         },
@@ -2276,7 +2294,7 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
                 .reason = std.meta.stringToEnum(
                     ReplacementReason,
                     try requireString(object, "reason"),
-                ) orelse return error.InvalidEventFrame,
+                ) orelse return failEvent(error.InvalidEventFrame),
                 .encoded_bytes = try requireU64(object, "encoded_bytes"),
                 .sha256 = try parseDigest(try requireString(object, "sha256")),
                 .chunk_count = try requireU64(object, "chunk_count"),
@@ -2293,10 +2311,10 @@ fn parsePayload(alloc: Allocator, kind: Kind, value: std.json.Value) !Event {
             const encoded = try requireString(object, "base64");
             const decoder = @import("../shared/base64_decode.zig").standard;
             const decoded_len = decoder.calcSizeForSlice(encoded) catch
-                return error.InvalidEventFrame;
+                return failEvent(error.InvalidEventFrame);
             const bytes = try alloc.alloc(u8, decoded_len);
             errdefer alloc.free(bytes);
-            decoder.decode(bytes, encoded) catch return error.InvalidEventFrame;
+            decoder.decode(bytes, encoded) catch return failEvent(error.InvalidEventFrame);
             break :blk .{ .state_replacement_chunk = .{
                 .replacement_id = try parseIdentifier(try requireString(object, "replacement_id")),
                 .chunk_index = try requireU64(object, "chunk_index"),

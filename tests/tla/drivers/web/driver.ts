@@ -223,12 +223,12 @@ const LAB_ROOT = [
   "",
 ].join("\n");
 
-/// Copies src/ into `dir`, applies `edit` to url_policy.zig, and builds lab.zig
+/// Copies src/ into `dir`, applies `edit` to src/mcp/auth/discovery.zig, and builds lab.zig
 /// against the copy. Returns the binary.
 function buildLab(dir: string, edit: (source: string) => string = (source) => source): string {
   const src = join(dir, "src");
   cpSync(join(REPO_ROOT, "src"), src, { recursive: true });
-  const policy = join(src, "tools", "web", "url_policy.zig");
+  const policy = join(src, "mcp", "auth", "discovery.zig");
   writeFileSync(policy, edit(readFileSync(policy, "utf8")));
   writeFileSync(join(src, "fx_web_lab_root.zig"), LAB_ROOT);
   const bin = join(dir, "web-lab");
@@ -434,7 +434,7 @@ async function firstMismatch(observations: Observation[], rule: string, parent: 
   return observations[low - 1] ?? null;
 }
 
-// Planted bugs in isPublicIpv6 (src/tools/web/url_policy.zig), each one
+// Planted bugs in isPublicIpv6 (src/mcp/auth/discovery.zig), each one
 // expression of the fix.
 const PLANTED: Array<{ name: string; target: string; planted: string }> = [
   {
@@ -488,9 +488,11 @@ async function main(): Promise<number> {
     const today = await runTrace(observations, "today", out, "today");
     console.log(`self-check, the model of fx before the change: ${today.verdict} (must be REJECTED)`);
     if (today.verdict !== "REJECTED") return today.verdict === "TOOL_ERROR" ? 2 : 1;
-    const policy = readFileSync(join(REPO_ROOT, "src", "tools", "web", "url_policy.zig"), "utf8");
+    const policy = readFileSync(join(REPO_ROOT, "src", "mcp", "auth", "discovery.zig"), "utf8");
     for (const bug of PLANTED) {
-      if (!policy.includes(bug.target)) fail(2, `self-check: the target for "${bug.name}" is gone from url_policy.zig`);
+      if (!policy.includes(bug.target)) {
+        fail(2, `self-check: the target for "${bug.name}" is gone from src/mcp/auth/discovery.zig`);
+      }
       const dir = join(out, `planted-${bug.name}`);
       mkdirSync(dir, { recursive: true });
       const bin = buildLab(dir, (source) => source.replace(bug.target, bug.planted));

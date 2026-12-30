@@ -736,7 +736,7 @@ fn reloadRex(rex: Rex, why: []const u8) bool {
 }
 
 fn traceStep(step: []const u8, err: anyerror) void {
-    debug_trace.logf(trace_scope, "step failed step={s} error={s}", .{ step, @errorName(err) });
+    debug_trace.logf(trace_scope, "step failed step={s} error={t}", .{ step, err });
 }
 
 /// Traces the outcome and its reason. Never pass file contents or Rex's answer as a reason.

@@ -635,7 +635,7 @@ const Owner = struct {
             o.gpa.free(frame);
             // What this frame carried (a call's end, a status, a tool page) is
             // gone with it; the session hears nothing more for it.
-            debug_trace.logf("mcp-owner", "owner frame dropped reason=queue append err={s} client={d} frame={s} bytes={d}", .{ @errorName(err), @backingInt(conn.id), what, frame.len });
+            debug_trace.logf("mcp-owner", "owner frame dropped reason=queue append err={t} client={d} frame={s} bytes={d}", .{ err, @backingInt(conn.id), what, frame.len });
             return;
         };
         conn.queued_bytes += frame.len;
@@ -847,7 +847,7 @@ fn reloadEngine(owner: *Owner, engine_value: *engine.Engine, a: Allocator) void 
     };
     for (owner.engine_configs.items, configs) |entry, *config| config.* = entry.config;
     engine_value.reload(configs) catch |err| {
-        debug_trace.logf("mcp-owner", "owner engine not reloaded reason={s} configs={d}", .{ @errorName(err), configs.len });
+        debug_trace.logf("mcp-owner", "owner engine not reloaded reason={t} configs={d}", .{ err, configs.len });
     };
 }
 
@@ -865,7 +865,7 @@ fn removeEngineConfig(owner: *Owner, engine_value: *engine.Engine, a: Allocator,
         at += 1;
     }
     engine_value.reload(configs) catch |err| {
-        debug_trace.logf("mcp-owner", "owner engine slot not dropped reason={s} key={s}", .{ @errorName(err), key[0..] });
+        debug_trace.logf("mcp-owner", "owner engine slot not dropped reason={t} key={s}", .{ err, key[0..] });
         return false;
     };
     var removed = owner.engine_configs.orderedRemove(index);
@@ -922,7 +922,7 @@ const ready_byte = [_]u8{1};
 fn signalReadyOnFd(io: std.Io, fd: std.posix.fd_t) void {
     const file: std.Io.File = .{ .handle = fd, .flags = .{ .nonblocking = false } };
     const stat = file.stat(io) catch |err| {
-        debug_trace.logf("mcp-owner", "event=owner_ready_skipped reason=stat err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-owner", "event=owner_ready_skipped reason=stat err={t}", .{err});
         return;
     };
     if (stat.kind != .named_pipe) return;
@@ -1025,7 +1025,7 @@ fn serveInternal(
     // made 0700 still keeps them out when this mode can't be set, so the
     // failure is logged rather than ignored or fatal.
     std.Io.Dir.cwd().setFilePermissions(io, socket_path, .fromMode(0o600), .{ .follow_symlinks = false }) catch |err| {
-        debug_trace.logf("mcp-owner", "owner socket not private reason=set mode err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-owner", "owner socket not private reason=set mode err={t}", .{err});
     };
     if (comptime builtin.is_test) {
         if (owner_test_controls.on_listening_hook) |hook| hook(io);
@@ -1080,13 +1080,13 @@ fn serveInternal(
         }
         const stream = listener.accept(io) catch |err| {
             if (owner.stopping()) break;
-            debug_trace.logf("mcp-owner", "owner accept failed err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner accept failed err={t}", .{err});
             continue;
         };
         // The connection owns the stream once it is taken, and closes it on
         // any failure of its own.
         owner.addConnection(stream) catch |err| {
-            debug_trace.logf("mcp-owner", "owner connection refused err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner connection refused err={t}", .{err});
         };
     }
 
@@ -1261,7 +1261,7 @@ fn ownerLoop(owner: *Owner) void {
         .gate = mcp.core.engine.limitsFor(idle_control.idleMs()),
         .judge = dropped_tools.judge(&owner.gpa),
     }, &.{}) catch |err| {
-        debug_trace.logf("mcp-owner", "owner engine did not start err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-owner", "owner engine did not start err={t}", .{err});
         owner.requestStop();
         return;
     };
@@ -1277,7 +1277,7 @@ fn ownerLoop(owner: *Owner) void {
         owner.mutex.unlock(io);
     }
     const state = gpa.create(core.State) catch |err| {
-        debug_trace.logf("mcp-owner", "owner route table did not allocate err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-owner", "owner route table did not allocate err={t}", .{err});
         owner.requestStop();
         return;
     };
@@ -1348,7 +1348,7 @@ fn ownerLoop(owner: *Owner) void {
                 stepEngineEvent(owner, state, &engine_value, &scratch, event);
             }
         } else |err| {
-            debug_trace.logf("mcp-owner", "owner engine step failed err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner engine step failed err={t}", .{err});
         }
         owner.reapConnections();
         owner.mutex.lockUncancelable(io);
@@ -1403,7 +1403,7 @@ fn frameThatEndsTheCall(message: wire.OwnerMessage) ?wire.OwnerMessage {
 fn sendFrame(owner: *Owner, conn: *Connection, message: wire.OwnerMessage, a: Allocator) void {
     const what = @tagName(std.meta.activeTag(message));
     const frame = wire.encode(owner.gpa, message) catch |err| {
-        debug_trace.logf("mcp-owner", "owner frame dropped kind={s} {s} err={s}", .{ what, frameAbout(a, message) catch "?", @errorName(err) });
+        debug_trace.logf("mcp-owner", "owner frame dropped kind={s} {s} err={t}", .{ what, frameAbout(a, message) catch "?", err });
         const end = frameThatEndsTheCall(message) orelse return;
         const small = wire.encode(owner.gpa, end) catch return;
         owner.enqueue(conn, small, "called");
@@ -1457,7 +1457,7 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
         },
         .need => |need| {
             engine_value.needTools(&need.key) catch |err| {
-                debug_trace.logf("mcp-owner", "owner tool list not started err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp-owner", "owner tool list not started err={t}", .{err});
                 continue;
             };
             // A ready server that lists its first tools again (its first list
@@ -1474,7 +1474,7 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
         },
         .call => |call| {
             const handle = engine_value.call(&call.key, call.tool, call.arguments) catch |err| {
-                debug_trace.logf("mcp-owner", "owner call not issued err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp-owner", "owner call not issued err={t}", .{err});
                 owner.push(.{ .core = .{ .issue_failed = .{ .call = call.call } } });
                 continue;
             };
@@ -1484,7 +1484,7 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
             // A session asked to end its call: say when the engine didn't take
             // the cancel, since the call then runs on for its deadline.
             engine_value.cancel(cancel.handle) catch |err| {
-                debug_trace.logf("mcp-owner", "owner cancel not sent err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp-owner", "owner cancel not sent err={t}", .{err});
             };
         },
         .respond => |respond| {
@@ -1492,20 +1492,20 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
                 // The session's answer to a 2026 input request can't be read:
                 // end the call instead of leaving it waiting for input it will
                 // never get.
-                debug_trace.logf("mcp-owner", "owner respond dropped reason=malformed values handle={d} err={s}", .{ respond.handle, @errorName(err) });
+                debug_trace.logf("mcp-owner", "owner respond dropped reason=malformed values handle={d} err={t}", .{ respond.handle, err });
                 engine_value.cancel(respond.handle) catch |cancel_err| {
-                    debug_trace.logf("mcp-owner", "owner cancel not sent handle={d} err={s}", .{ respond.handle, @errorName(cancel_err) });
+                    debug_trace.logf("mcp-owner", "owner cancel not sent handle={d} err={t}", .{ respond.handle, cancel_err });
                 };
                 continue;
             };
             // A session's answer to a 2026 input request, dropped when the
             // engine doesn't take it: the call then ends as unsupported input.
             engine_value.respond(respond.handle, values) catch |err| {
-                debug_trace.logf("mcp-owner", "owner respond not sent err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp-owner", "owner respond not sent err={t}", .{err});
             };
         },
         .answer => |answer| engine_value.answerElicitation(&answer.key, .{ .slot = answer.slot, .n = answer.n }, .{ .action = answer.action, .content = answer.content }) catch |err| {
-            debug_trace.logf("mcp-owner", "owner answer not sent err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner answer not sent err={t}", .{err});
         },
         .disconnect => |disconnect| {
             // No session is left on the key: its config and its engine slot go
@@ -1515,7 +1515,7 @@ fn apply(owner: *Owner, state: *core.State, engine_value: *engine.Engine, scratc
             forgetConfig(owner, disconnect.key);
             if (removeEngineConfig(owner, engine_value, a, disconnect.key)) continue;
             engine_value.disconnect(&disconnect.key) catch |err| {
-                debug_trace.logf("mcp-owner", "owner server not disconnected err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp-owner", "owner server not disconnected err={t}", .{err});
             };
         },
         .refuse => |refuse| {
@@ -1656,7 +1656,7 @@ fn stepEngineEvent(owner: *Owner, state: *core.State, engine_value: *engine.Engi
                 // Only out of memory fails here. The call still ends, without
                 // its answer's detail, and this line says why none came.
                 answer = std.json.Stringify.valueAlloc(a, call, .{}) catch |err| blk: {
-                    debug_trace.logf("mcp-owner", "owner call answer dropped reason=out of memory err={s}", .{@errorName(err)});
+                    debug_trace.logf("mcp-owner", "owner call answer dropped reason=out of memory err={t}", .{err});
                     break :blk null;
                 };
             }
@@ -1695,7 +1695,7 @@ fn stepEngineEvent(owner: *Owner, state: *core.State, engine_value: *engine.Engi
                     // it, so the server does not wait for an answer.
                     debug_trace.logf("mcp-owner", "owner question declined reason=unreadable params key={s} slot={d} n={d}", .{ key[0..], elicit.id.slot, elicit.id.n });
                     engine_value.answerElicitation(&key, .{ .slot = elicit.id.slot, .n = elicit.id.n }, .{ .action = .cancel, .content = null }) catch |err| {
-                        debug_trace.logf("mcp-owner", "owner question not declined reason={s} key={s}", .{ @errorName(err), key[0..] });
+                        debug_trace.logf("mcp-owner", "owner question not declined reason={t} key={s}", .{ err, key[0..] });
                     };
                     return;
                 };
@@ -1847,14 +1847,14 @@ fn writerTask(conn: *Connection) std.Io.Cancelable!void {
         writer.interface.writeAll(frame) catch {
             const cause = writer.err orelse error.WriteFailed;
             if (cause == error.Canceled) return error.Canceled;
-            debug_trace.logf("mcp-owner", "owner write failed client={d} err={s}", .{ @backingInt(conn.id), @errorName(cause) });
+            debug_trace.logf("mcp-owner", "owner write failed client={d} err={t}", .{ @backingInt(conn.id), cause });
             owner.disconnect(conn);
             return;
         };
         writer.interface.flush() catch {
             const cause = writer.err orelse error.WriteFailed;
             if (cause == error.Canceled) return error.Canceled;
-            debug_trace.logf("mcp-owner", "owner write failed client={d} err={s}", .{ @backingInt(conn.id), @errorName(cause) });
+            debug_trace.logf("mcp-owner", "owner write failed client={d} err={t}", .{ @backingInt(conn.id), cause });
             owner.disconnect(conn);
             return;
         };
@@ -1936,7 +1936,7 @@ test "the names fit 25 bytes, so an fx home of up to 73 bytes keeps the socket p
 
 fn serveThread(io: std.Io, gpa: Allocator, home: []const u8, stop: *std.atomic.Value(bool)) void {
     serve(io, gpa, home, stop, test_client_version) catch |err| {
-        debug_trace.logf("mcp-owner", "test owner ended err={s}", .{@errorName(err)});
+        debug_trace.logf("mcp-owner", "test owner ended err={t}", .{err});
     };
 }
 

@@ -1301,6 +1301,10 @@ pub const WorkerRuntime = struct {
     /// a provider switch never reads an old wait on the status row while the
     /// answer's resend is on the wire (`recoveryAnswerUnread`).
     recovery_answer_unread: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+    /// Set by the person's answer to a request's question, and cleared once
+    /// the picker it opens reaches the main loop, the request goes on, or
+    /// its next status shows (`recoveryAnswerUnsettled`).
+    recovery_answer_unsettled: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     /// Set while the request waits for a follow-up the parent may give
     /// (`noteChildWaiting`); the parent's next message takes it.
     parent_may_continue: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
@@ -1493,6 +1497,24 @@ pub const WorkerRuntime = struct {
 
     /// Presentation metadata only; all access is protected by worker_mutex.
     compaction_presentation: compaction_activity.State = .{},
+
+    /// Initializes every field to its declared default in place so callers do
+    /// not materialize a full `WorkerRuntime` aggregate with the large
+    /// `continue_selection` and `missing_model_wait` optional payloads.
+    pub fn initInto(self: *WorkerRuntime) void {
+        const runtime_info = @typeInfo(WorkerRuntime).@"struct";
+        inline for (runtime_info.field_names, runtime_info.field_types, runtime_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "continue_selection") or
+                std.mem.eql(u8, field_name, "missing_model_wait")) continue;
+            if (comptime field_type == void) {
+                @field(self.*, field_name) = {};
+            } else {
+                @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+            }
+        }
+        self.continue_selection = null;
+        self.missing_model_wait = null;
+    }
 
     pub fn beginCompactionActivity(self: *WorkerRuntime, origin: compaction_activity.Origin, turn_id: ?u64) compaction_activity.OperationId {
         self.worker_mutex.lockUncancelable(io_mod.getIo());
@@ -2071,6 +2093,7 @@ pub const WorkerRuntime = struct {
         self.began_work = true;
         self.recovery_sign_in_waiting.store(false, .seq_cst);
         self.recovery_answer_unread.store(true, .seq_cst);
+        self.recovery_answer_unsettled.store(false, .seq_cst);
     }
 
     pub fn setRecoverySignInWaiting(self: *WorkerRuntime, waiting: bool) void {
@@ -2091,6 +2114,7 @@ pub const WorkerRuntime = struct {
     /// person's answer, so the status row is current again.
     pub fn noteRecoveryStatusShown(self: *WorkerRuntime) void {
         self.recovery_answer_unread.store(false, .seq_cst);
+        self.recovery_answer_unsettled.store(false, .seq_cst);
     }
 
     pub fn cancellationStopsTurn(self: *WorkerRuntime) bool {
@@ -2268,19 +2292,11 @@ pub const WorkerRuntime = struct {
         return self.worker_events.pending().len > 0;
     }
 
-    /// True when the picker this agent's wait opened still waits for the main
-    /// loop to open it. Safe from any thread. A view does not lend a card in
-    /// the pass before that picker, so the card never flashes under it.
-    pub fn hasPendingModelPicker(self: *WorkerRuntime) bool {
-        self.worker_mutex.lockUncancelable(io_mod.getIo());
-        defer self.worker_mutex.unlock(io_mod.getIo());
-        for (self.worker_events.pending()) |event| {
-            switch (event) {
-                .open_model_picker => return true,
-                else => {},
-            }
-        }
-        return false;
+    /// True from the person's answer to the running turn's request until the
+    /// main loop sees what the answer did, such as the picker it opens.
+    /// (`tests/tla/subagent/ViewWaits.tla` CardYieldsToPicker).
+    pub fn recoveryAnswerUnsettled(self: *WorkerRuntime) bool {
+        return self.recovery_answer_unsettled.load(.seq_cst) and self.isProcessing();
     }
 
     /// The waiting events as a list of their own, from index 0; the caller
@@ -2702,7 +2718,7 @@ pub const WorkerRuntime = struct {
         self.worker_mutex.unlock(io);
         defer self.worker_mutex.lockUncancelable(io);
         pulse.pulse() catch |err| {
-            debug_trace.logf("worker", "cooperative wait ended reason=pulse_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("worker", "cooperative wait ended reason=pulse_failed err={t}", .{err});
             return error.Canceled;
         };
         var nap: std.Io.Duration = .fromMilliseconds(cooperative_wait_poll_ms);
@@ -3619,7 +3635,7 @@ pub const WorkerRuntime = struct {
         defer self.worker_mutex.unlock(io_mod.getIo());
         if (self.commit_gate and self.unacknowledged_finishes > 0 and self.queued_history_owed > 0) {
             self.propagateHistoryTurnToQueue(alloc, turn, null, .{ .given = ownership }) catch |err| {
-                debug_trace.logf("worker", "queued prompt misses a committed turn err={s} dropped=turn_in_queued_history", .{@errorName(err)});
+                debug_trace.logf("worker", "queued prompt misses a committed turn err={t} dropped=turn_in_queued_history", .{err});
             };
         }
         self.releaseFinishesLocked(1, "committed");
@@ -6027,6 +6043,7 @@ pub const WorkerRuntime = struct {
         }
         freeQuestionResponse(alloc, self.pending_question_response);
         self.pending_question_response = new_response;
+        self.recovery_answer_unsettled.store(self.pending_question_shared.?.source == .route_recovery, .seq_cst);
         if (answers != null) {
             // A route-recovery picker's answer can end the turn; its asker
             // marks the one that goes on (`markBeganWork`). A /compact's
@@ -6049,6 +6066,7 @@ pub const WorkerRuntime = struct {
     fn cancelPendingQuestionBatchLocked(self: *WorkerRuntime) bool {
         if (self.pending_question_shared == null or self.pending_question_response != .pending) return false;
         self.pending_question_response = .cancelled;
+        self.recovery_answer_unsettled.store(self.pending_question_shared.?.source == .route_recovery, .seq_cst);
         self.worker_cond.broadcast(io_mod.getIo());
         return true;
     }

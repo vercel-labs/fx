@@ -244,7 +244,9 @@ fn saveOnceWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?usi
 pub fn handle(msg: []const u8, first_trace_addr: ?usize) noreturn {
     const pc = first_trace_addr orelse @returnAddress();
     saveOnceWithPcOffset("panic", msg, pcOffsetFromBase(pc, imageRange()));
-    std.debug.defaultPanic(msg, first_trace_addr);
+    var masked_buf: [masked_buf_bytes]u8 = undefined;
+    const masked = text_utils.maskSecretsCutShortInto(masked_buf_bytes, &masked_buf, msg);
+    std.debug.defaultPanic(keptMessage(masked), first_trace_addr);
 }
 
 /// Panic handler for release builds: keeps every safety check, one static
@@ -449,7 +451,7 @@ fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?u
         &record_buf,
         build_options.app_version,
         build_options.git_commit,
-        io_mod.milliTimestamp(),
+        realtimeMilliTimestamp(),
         error_name,
         msg,
         pc_offset,
@@ -478,6 +480,21 @@ fn saveRecordWithPcOffset(error_name: []const u8, msg: []const u8, pc_offset: ?u
         return noteNotSaved();
     }
     writeNotice("fx: crash report saved to ", std.mem.sliceTo(&path_buf, 0), "\n");
+}
+
+/// Current wall-clock time in milliseconds via `clock_gettime(CLOCK_REALTIME)`,
+/// returning `0` on failure or non-POSIX targets so `writeLines` omits the time.
+/// Async-signal-safe and avoids `io_mod.getIo()` / `fallbackIo()`.
+fn realtimeMilliTimestamp() i64 {
+    switch (comptime builtin.target.os.tag) {
+        .windows, .wasi, .freestanding => return 0,
+        else => {},
+    }
+    if (comptime std.c.timespec == void) return 0;
+    var ts: std.c.timespec = undefined;
+    if (std.c.clock_gettime(.REALTIME, &ts) != 0) return 0;
+    const sec_ms = std.math.mul(i64, @as(i64, ts.sec), 1_000) catch return 0;
+    return std.math.add(i64, sec_ms, @divTrunc(@as(i64, ts.nsec), 1_000_000)) catch return 0;
 }
 
 /// The flags that open a folder without following a link at its end.
@@ -1199,4 +1216,45 @@ test "crash panic pcOffsetFromBase subtracts image base and rejects out-of-range
         try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + range.extent, imageRange()));
         try std.testing.expectEqual(@as(?usize, null), pcOffsetFromBase(range.base + 0x4000_0000, imageRange()));
     }
+}
+
+test "single_url_rule: panic stderr masks URL in message" {
+    if (comptime builtin.target.os.tag != .macos and builtin.target.os.tag != .linux) return error.SkipZigTest;
+    const tok_prefix = "tok_test_";
+    const tok_suffix = "CP1";
+    var fds: [2]std.c.fd_t = undefined;
+    try std.testing.expectEqual(@as(c_int, 0), std.c.pipe(&fds));
+    const pid = std.c.fork();
+    if (pid < 0) return error.Unexpected;
+    if (pid == 0) {
+        _ = std.c.close(fds[0]);
+        if (std.c.dup2(fds[1], std.posix.STDERR_FILENO) < 0) std.c._exit(2);
+        _ = std.c.close(fds[1]);
+        path_len = 0;
+        var msg_buf: [64]u8 = undefined;
+        const msg = std.mem.print(&msg_buf, "boom https://{s}{s}@example.com/y", .{ tok_prefix, tok_suffix }) catch std.c._exit(3);
+        handle(msg, null);
+    }
+    _ = std.c.close(fds[1]);
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(std.testing.allocator);
+    var chunk: [1024]u8 = undefined;
+    while (true) {
+        const n = std.c.read(fds[0], &chunk, chunk.len);
+        if (n < 0) {
+            if (std.posix.errno(n) == .INTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        const count: usize = @intCast(n);
+        if (out.items.len < 65536) try out.appendSlice(std.testing.allocator, chunk[0..@min(count, 65536 - out.items.len)]);
+    }
+    _ = std.c.close(fds[0]);
+    var status: c_int = 0;
+    while (true) {
+        const waited = std.c.waitpid(pid, &status, 0);
+        if (waited != -1 or std.posix.errno(waited) != .INTR) break;
+    }
+    try std.testing.expect(std.mem.find(u8, out.items, tok_prefix ++ tok_suffix) == null);
+    try std.testing.expect(std.mem.find(u8, out.items, "[redacted]") != null);
 }

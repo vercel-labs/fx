@@ -55,6 +55,7 @@ const max_frames: usize = 4 * 1024 * 1024;
 // mis-encode a newly introduced field type.
 // ---------------------------------------------------------------------------
 
+const Alignment = std.mem.Alignment;
 const DecodeError = error{ InvalidCache, OutOfMemory };
 
 const ByteCursor = struct {
@@ -72,105 +73,280 @@ const ByteCursor = struct {
         const raw = try self.take(8);
         return std.mem.readInt(u64, raw[0..8], .little);
     }
+
+    fn takeU32(self: *ByteCursor) DecodeError!u32 {
+        return std.math.cast(u32, try self.takeInt()) orelse error.InvalidCache;
+    }
 };
 
-fn decodeAny(comptime T: type, alloc: Allocator, cur: *ByteCursor) DecodeError!T {
-    switch (@typeInfo(T)) {
-        .bool => return switch ((try cur.take(1))[0]) {
-            0 => false,
-            1 => true,
-            else => error.InvalidCache,
-        },
+const Desc = union(enum) {
+    boolean,
+    void_val,
+    int: *const fn (u64, *anyopaque) DecodeError!void,
+    enum_val: *const fn (u8, *anyopaque) DecodeError!void,
+    optional: struct {
+        child: *const Desc,
+        set_null: *const fn (*anyopaque) void,
+        decode_some: *const fn (Allocator, *ByteCursor, *const Desc, *anyopaque) DecodeError!void,
+    },
+    bytes_slice,
+    slice: struct {
+        child: *const Desc,
+        elem_size: u32,
+        alignment: Alignment,
+        set: *const fn (*anyopaque, [*]u8, usize) void,
+    },
+    bytes_array: usize,
+    array: struct { child: *const Desc, elem_size: u32, len: usize },
+    @"struct": []const Field,
+    @"union": struct {
+        variants: []const Variant,
+        init: *const fn (*anyopaque, usize) *anyopaque,
+    },
+
+    const Field = struct { desc: *const Desc, offset: u32, absent: bool = false };
+    const Variant = struct { desc: ?*const Desc, tag: u64 };
+};
+
+fn describe(comptime T: type) *const Desc {
+    return &Described(T).desc;
+}
+
+fn Described(comptime T: type) type {
+    return struct {
+        const desc: Desc = buildDesc(T);
+    };
+}
+
+fn buildDesc(comptime T: type) Desc {
+    return switch (@typeInfo(T)) {
+        .bool => .boolean,
+        .void => .void_val,
         .int => |info| {
             if (info.bits > 64) @compileError("snapshot codec: integer too wide: " ++ @typeName(T));
-            const wide = try cur.takeInt();
-            if (info.signedness == .signed) {
-                const signed: i64 = @bitCast(wide);
-                return std.math.cast(T, signed) orelse error.InvalidCache;
-            }
-            return std.math.cast(T, wide) orelse error.InvalidCache;
+            return .{ .int = DecodeHelpers(T).decodeInt };
         },
-        .@"enum" => |info| {
-            const tag = (try cur.take(1))[0];
-            const raw = std.math.cast(info.tag_type, tag) orelse return error.InvalidCache;
-            inline for (@typeInfo(T).@"enum".field_values) |field_value| {
-                if (field_value == raw) return @fromBackingInt(@intCast(raw));
-            }
-            return error.InvalidCache;
-        },
-        .optional => {
-            return switch ((try cur.take(1))[0]) {
-                0 => null,
-                1 => try decodeAny(std.meta.Child(T), alloc, cur),
-                else => error.InvalidCache,
-            };
-        },
+        .@"enum" => .{ .enum_val = DecodeHelpers(T).decodeEnum },
+        .optional => |info| .{ .optional = .{
+            .child = describe(info.child),
+            .set_null = DecodeHelpers(T).setNull,
+            .decode_some = DecodeHelpers(T).decodeSome,
+        } },
         .pointer => |info| switch (info.size) {
             .slice => {
-                const len = try decodeAny(u32, alloc, cur);
-                if (info.child == u8) {
-                    const bytes = try alloc.alloc(u8, len);
-                    errdefer alloc.free(bytes);
-                    @memcpy(bytes, try cur.take(len));
-                    return bytes;
-                }
-                const items = try alloc.alloc(info.child, len);
-                var initialized: usize = 0;
-                errdefer {
-                    for (items[0..initialized]) |item| freeAny(alloc, info.child, item);
-                    alloc.free(items);
-                }
-                for (items) |*item| {
-                    item.* = try decodeAny(info.child, alloc, cur);
-                    initialized += 1;
-                }
-                return items;
+                if (info.sentinel_ptr != null) @compileError("snapshot codec: unsupported sentinel slice: " ++ @typeName(T));
+                if (info.child == u8) return .bytes_slice;
+                return .{ .slice = .{
+                    .child = describe(info.child),
+                    .elem_size = @sizeOf(info.child),
+                    .alignment = Alignment.of(info.child),
+                    .set = DecodeHelpers(T).setSlice,
+                } };
             },
             else => @compileError("snapshot codec: unsupported pointer: " ++ @typeName(T)),
         },
         .array => |info| {
-            var value: T = undefined;
-            if (info.child == u8) {
-                @memcpy(&value, try cur.take(info.len));
-            } else {
-                for (&value) |*item| item.* = try decodeAny(info.child, alloc, cur);
-            }
-            return value;
+            if (info.sentinel_ptr != null) @compileError("snapshot codec: unsupported sentinel array: " ++ @typeName(T));
+            if (info.child == u8) return .{ .bytes_array = info.len };
+            return .{ .array = .{ .child = describe(info.child), .elem_size = @sizeOf(info.child), .len = info.len } };
         },
         .@"struct" => |info| {
-            var value: T = undefined;
-            inline for (info.field_names, info.field_types) |field_name, field_type| {
-                if (comptime absentFromCaches(T, field_name)) {
-                    @field(value, field_name) = null;
-                } else {
-                    @field(value, field_name) = try decodeAny(field_type, alloc, cur);
+            if (info.layout == .@"packed") @compileError("snapshot codec: unsupported packed struct: " ++ @typeName(T));
+            const fields = comptime blk: {
+                var list: [info.field_names.len]Desc.Field = undefined;
+                for (info.field_names, info.field_types, info.field_attrs, 0..) |name, FieldType, attrs, i| {
+                    if (attrs.@"comptime") @compileError("snapshot codec: unsupported comptime field: " ++ @typeName(T) ++ "." ++ name);
+                    const absent = absentFromCaches(T, name);
+                    if (absent and @typeInfo(FieldType) != .optional) @compileError("snapshot codec: absent field must be optional: " ++ @typeName(T) ++ "." ++ name);
+                    list[i] = .{ .desc = describe(FieldType), .offset = @offsetOf(T, name), .absent = absent };
                 }
-            }
-            return value;
+                const final = list;
+                break :blk &final;
+            };
+            return .{ .@"struct" = fields };
         },
         .@"union" => |info| {
-            const tag_type = info.tag_type orelse
-                @compileError("snapshot codec: untagged union: " ++ @typeName(T));
-            const raw = (try cur.take(1))[0];
-            _ = tag_type;
-            const tag: std.meta.Tag(T) = tagblk: {
-                inline for (@typeInfo(T).@"union".field_names) |field_name| {
-                    const candidate = @field(std.meta.Tag(T), field_name);
-                    if (@as(u64, @backingInt(candidate)) == raw) break :tagblk candidate;
+            if (info.tag_type == null) @compileError("snapshot codec: untagged union: " ++ @typeName(T));
+            const variants = comptime blk: {
+                var list: [info.field_names.len]Desc.Variant = undefined;
+                for (info.field_names, info.field_types, 0..) |name, FieldType, i| {
+                    list[i] = .{
+                        .desc = if (FieldType == void) null else describe(FieldType),
+                        .tag = @as(u64, @backingInt(@field(std.meta.Tag(T), name))),
+                    };
                 }
-                return error.InvalidCache;
+                const final = list;
+                break :blk &final;
             };
-            switch (tag) {
-                inline else => |field_tag| {
-                    const Payload = @TypeOf(@field(@as(T, undefined), @tagName(field_tag)));
-                    const payload = try decodeAny(Payload, alloc, cur);
-                    return @unionInit(T, @tagName(field_tag), payload);
+            return .{ .@"union" = .{ .variants = variants, .init = DecodeHelpers(T).initVariant } };
+        },
+        else => @compileError("snapshot codec: unsupported type: " ++ @typeName(T)),
+    };
+}
+
+fn DecodeHelpers(comptime T: type) type {
+    return struct {
+        fn decodeInt(wide: u64, out: *anyopaque) DecodeError!void {
+            const info = @typeInfo(T).int;
+            const value = if (info.signedness == .signed)
+                std.math.cast(T, @as(i64, @bitCast(wide)))
+            else
+                std.math.cast(T, wide);
+            if (info.bits == 0) {
+                if (value == null) return error.InvalidCache;
+                return;
+            }
+            const dst: *T = @ptrCast(@alignCast(out));
+            dst.* = value orelse return error.InvalidCache;
+        }
+
+        fn decodeEnum(tag: u8, out: *anyopaque) DecodeError!void {
+            const info = @typeInfo(T).@"enum";
+            const raw = std.math.cast(info.tag_type, tag) orelse return error.InvalidCache;
+            inline for (info.field_values) |field_value| {
+                if (field_value == raw) {
+                    if (@sizeOf(T) != 0) {
+                        const dst: *T = @ptrCast(@alignCast(out));
+                        dst.* = @fromBackingInt(@intCast(raw));
+                    }
+                    return;
+                }
+            }
+            return error.InvalidCache;
+        }
+
+        fn setNull(out: *anyopaque) void {
+            const value: *T = @ptrCast(@alignCast(out));
+            value.* = null;
+        }
+
+        fn decodeSome(alloc: Allocator, cur: *ByteCursor, child: *const Desc, out: *anyopaque) DecodeError!void {
+            const Child = @typeInfo(T).optional.child;
+            const value: *T = @ptrCast(@alignCast(out));
+            if (@sizeOf(Child) == 0) {
+                var dummy: u8 = 0;
+                try decodeInto(alloc, cur, child, &dummy);
+                value.* = @as(Child, undefined);
+                return;
+            }
+            var payload: Child = undefined;
+            try decodeInto(alloc, cur, child, @ptrCast(&payload));
+            value.* = payload;
+        }
+
+        fn setSlice(out: *anyopaque, ptr: [*]u8, len: usize) void {
+            const Elem = @typeInfo(T).pointer.child;
+            const value: *T = @ptrCast(@alignCast(out));
+            if (@sizeOf(Elem) == 0) {
+                value.* = @as([*]Elem, undefined)[0..len];
+                return;
+            }
+            const items: [*]Elem = @ptrCast(@alignCast(ptr));
+            value.* = items[0..len];
+        }
+
+        fn initVariant(out: *anyopaque, index: usize) *anyopaque {
+            const info = @typeInfo(T).@"union";
+            if (info.field_names.len == 0) unreachable;
+            if (@sizeOf(T) == 0) return out;
+            const value: *T = @ptrCast(@alignCast(out));
+            switch (index) {
+                inline 0...info.field_names.len - 1 => |i| {
+                    const name = info.field_names[i];
+                    const Payload = info.field_types[i];
+                    if (Payload == void) {
+                        value.* = @unionInit(T, name, {});
+                        return out;
+                    }
+                    value.* = @unionInit(T, name, undefined);
+                    if (@sizeOf(Payload) == 0) return out;
+                    return @ptrCast(&@field(value.*, name));
                 },
+                else => unreachable,
+            }
+        }
+    };
+}
+
+/// Decodes one value described by `desc` into `out`; slice allocations are
+/// owned by `alloc` (an arena) and released together by the caller.
+noinline fn decodeInto(alloc: Allocator, cur: *ByteCursor, desc: *const Desc, out: *anyopaque) DecodeError!void {
+    switch (desc.*) {
+        .boolean => {
+            const dst: *bool = @ptrCast(out);
+            dst.* = switch ((try cur.take(1))[0]) {
+                0 => false,
+                1 => true,
+                else => return error.InvalidCache,
+            };
+        },
+        .void_val => {},
+        .int => |decode| try decode(try cur.takeInt(), out),
+        .enum_val => |decode| try decode((try cur.take(1))[0], out),
+        .optional => |opt| switch ((try cur.take(1))[0]) {
+            0 => opt.set_null(out),
+            1 => try opt.decode_some(alloc, cur, opt.child, out),
+            else => return error.InvalidCache,
+        },
+        .bytes_slice => {
+            const len = try cur.takeU32();
+            const bytes = try alloc.alloc(u8, len);
+            errdefer alloc.free(bytes);
+            @memcpy(bytes, try cur.take(len));
+            // `[]u8` and `[]const u8` share one layout.
+            const dst: *[]const u8 = @ptrCast(@alignCast(out));
+            dst.* = bytes;
+        },
+        .slice => |s| {
+            const len = try cur.takeU32();
+            if (len == 0) {
+                s.set(out, @ptrFromInt(s.alignment.toByteUnits()), 0);
+                return;
+            }
+            const total = std.math.mul(usize, len, s.elem_size) catch return error.OutOfMemory;
+            const raw: [*]u8 = if (total == 0)
+                @ptrFromInt(s.alignment.toByteUnits())
+            else
+                alloc.rawAlloc(total, s.alignment, @returnAddress()) orelse return error.OutOfMemory;
+            errdefer if (total != 0) alloc.rawFree(raw[0..total], s.alignment, @returnAddress());
+            for (0..len) |i| try decodeInto(alloc, cur, s.child, raw + i * s.elem_size);
+            s.set(out, raw, len);
+        },
+        .bytes_array => |len| @memcpy(@as([*]u8, @ptrCast(out))[0..len], try cur.take(len)),
+        .array => |a| {
+            const base: [*]u8 = @ptrCast(out);
+            for (0..a.len) |i| try decodeInto(alloc, cur, a.child, base + i * a.elem_size);
+        },
+        .@"struct" => |fields| {
+            const base: [*]u8 = @ptrCast(out);
+            for (fields) |field| {
+                const slot = base + field.offset;
+                if (field.absent) field.desc.optional.set_null(slot) else try decodeInto(alloc, cur, field.desc, slot);
             }
         },
-        .void => return {},
-        else => @compileError("snapshot codec: unsupported type: " ++ @typeName(T)),
+        .@"union" => |u| {
+            const raw = (try cur.take(1))[0];
+            for (u.variants, 0..) |variant, i| {
+                if (variant.tag != raw) continue;
+                const payload = u.init(out, i);
+                if (variant.desc) |d| try decodeInto(alloc, cur, d, payload);
+                return;
+            }
+            return error.InvalidCache;
+        },
     }
+}
+
+/// Decodes a `T` from `cur`; allocations are owned by `alloc` (an arena).
+fn decodeAny(comptime T: type, alloc: Allocator, cur: *ByteCursor) DecodeError!T {
+    var value: T = undefined;
+    if (@sizeOf(T) == 0) {
+        var dummy: u8 = 0;
+        try decodeInto(alloc, cur, describe(T), &dummy);
+        return value;
+    }
+    try decodeInto(alloc, cur, describe(T), @ptrCast(&value));
+    return value;
 }
 
 /// Fields added to the encoded types after the last release that wrote
@@ -181,29 +357,6 @@ fn absentFromCaches(comptime T: type, comptime field_name: []const u8) bool {
     return (T == types.CommittedFilePresentation and std.mem.eql(u8, field_name, "review_lines")) or
         (T == session_event.ConversationUser and std.mem.eql(u8, field_name, "input_id")) or
         (T == session_event.ConversationSteering and std.mem.eql(u8, field_name, "input_id"));
-}
-
-/// Frees a decoded value tree. Only needed when decoding without an arena.
-fn freeAny(alloc: Allocator, comptime T: type, value: T) void {
-    switch (@typeInfo(T)) {
-        .optional => if (value) |inner| freeAny(alloc, std.meta.Child(T), inner),
-        .pointer => |info| switch (info.size) {
-            .slice => {
-                if (info.child != u8) {
-                    for (value) |item| freeAny(alloc, info.child, item);
-                }
-                alloc.free(value);
-            },
-            else => unreachable,
-        },
-        .@"struct" => |info| inline for (info.field_names, info.field_types) |field_name, field_type| {
-            freeAny(alloc, field_type, @field(value, field_name));
-        },
-        .@"union" => switch (value) {
-            inline else => |payload| freeAny(alloc, @TypeOf(payload), payload),
-        },
-        else => {},
-    }
 }
 
 // ---------------------------------------------------------------------------
