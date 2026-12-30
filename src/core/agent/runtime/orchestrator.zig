@@ -24947,3 +24947,389 @@ test "pending_cancel_outcomes preserves ordered outcomes, commits, and unstarted
 test "pending_cancel_outcomes saved seeds fit buffer" {
     try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").pending_cancel_outcomes, PendingCancelTest.buffer_bytes);
 }
+
+test "early start EarlyCalls prefix, keptBy, and noteCarried contracts" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var fixture = support.PromptFixture{};
+    const cfg = fixture.config();
+    const job = fixture.job();
+    var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, cfg.workspace_root));
+    defer finalization.deinit();
+    var stream = runtime_assistant_stream.StreamChunkContext{ .hooks = &deps, .turn_id = 1, .step_id = 1, .alloc = alloc };
+    defer stream.deinit();
+    var recovery = runtime_request_recovery.RequestRecovery.init(&deps, &fixture.cancel_flag, .{});
+    defer recovery.deinit();
+    const pe = ProviderEventContext{
+        .finalization = &finalization,
+        .job = &job,
+        .messages = &.{},
+        .stream = &stream,
+        .recovery = &recovery,
+        .required_vision = false,
+        .config = &cfg,
+        .max_tool_result_bytes = 4096,
+        .advertised_dynamic_tool_names = &.{},
+    };
+    var strategy: ?resend_strategy.Strategy = null;
+    var cause: types.ModelRecoveryCause = .network_interrupted;
+    var evidence: resend_strategy.ToolEvidence = .none;
+    var suffix: std.ArrayList(ChatMessage) = .empty;
+    const completed: std.ArrayList([]u8) = .empty;
+    var persisted = false;
+    var stop_state: CommonStopState = .{};
+    var finish_trace: PromptFinishTrace = .{ .ctx = .{} };
+    const sc: StepCancel = .{
+        .deps = &deps,
+        .finalization = &finalization,
+        .job = &job,
+        .arena = arena,
+        .turn_id = 1,
+        .resend = .{ .strategy = &strategy, .cause = &cause, .tool_evidence = &evidence },
+        .within_turn_suffix = &suffix,
+        .completed_tool_names = &completed,
+        .interrupted_persisted = &persisted,
+        .step_ctx = .{},
+        .stop_state = &stop_state,
+        .finish_trace = &finish_trace,
+        .prompt_return = .{ .deps = &deps, .finalization = &finalization, .origin = .root, .persisted = &persisted, .materializing = &stop_state.terminal_materializing },
+        .step = 0,
+    };
+    const exit: LoopExitScope = undefined;
+    const makeEarly = struct {
+        fn init(sc_ptr: *const StepCancel, exit_ptr: *const LoopExitScope, cfg_ptr: *const Config, stream_ptr: *runtime_assistant_stream.StreamChunkContext, pe_ptr: *const ProviderEventContext) EarlyCalls {
+            return .{ .sc = sc_ptr, .exit = exit_ptr, .config = cfg_ptr, .stream = stream_ptr, .pe = pe_ptr, .root_ctx = "", .adv_names = &.{}, .adv_tools = &.{}, .model = "test/model", .unwrap = false };
+        }
+    }.init;
+
+    // 1. max_pending (16) cap and hasId.
+    try std.testing.expectEqual(@as(usize, 16), PendingCallScope.max_pending);
+    var early = makeEarly(&sc, &exit, &cfg, &stream, &pe);
+    for (0..PendingCallScope.max_pending + 2) |i| {
+        const id = try arena.print("c{d}", .{i});
+        early.started = early.len;
+        early.complete(.{ .id = id, .name = "shell", .arguments_json = "{}" });
+    }
+    try std.testing.expectEqual(@as(usize, 16), early.len);
+    try std.testing.expect(early.hasId("c0"));
+    try std.testing.expect(early.hasId("c15"));
+    try std.testing.expect(!early.hasId("c16"));
+    try std.testing.expect(!early.hasId("c17"));
+
+    // 2. blocked flag suppresses complete; ineligible leading call latches blocked.
+    var gated = makeEarly(&sc, &exit, &cfg, &stream, &pe);
+    gated.blocked = true;
+    gated.complete(.{ .id = "b0", .name = "shell", .arguments_json = "{}" });
+    try std.testing.expectEqual(@as(usize, 0), gated.len);
+    try std.testing.expect(!gated.hasId("b0"));
+
+    gated.blocked = false;
+    gated.complete(.{ .id = "e0", .name = "edit_file", .arguments_json = "{}" });
+    try std.testing.expectEqual(@as(usize, 1), gated.len);
+    try std.testing.expect(!gated.blocked);
+    gated.complete(.{ .id = "e1", .name = "shell", .arguments_json = "{}" });
+    try std.testing.expectEqual(@as(usize, 2), gated.len);
+    try std.testing.expect(gated.blocked);
+    gated.complete(.{ .id = "e2", .name = "shell", .arguments_json = "{}" });
+    try std.testing.expectEqual(@as(usize, 2), gated.len);
+    try std.testing.expect(!gated.hasId("e2"));
+
+    // 3. keptBy direct edge cases.
+    const c0: ToolCall = .{ .id = "k0", .name = "shell", .arguments_json = "{\"a\":1}" };
+    const c1: ToolCall = .{ .id = "k1", .name = "shell", .arguments_json = "{\"a\":2}" };
+    const tail: ToolCall = .{ .id = "k2", .name = "read_file", .arguments_json = "{}" };
+    early.calls[0] = c0;
+    early.calls[1] = c1;
+    early.len = 2;
+    early.started = 2;
+
+    const eff_ok = [_]ToolCall{ c0, c1, tail };
+    const prep_ok = [_]PreparedToolCall{ .{ .ready = c0 }, .{ .ready = c1 }, .{ .blocked = .{ .call = tail, .model_output = null, .kind = .lifecycle_block } } };
+    const def_ok = [_]bool{ false, false, true };
+    try std.testing.expect(early.keptBy(&eff_ok, &prep_ok, &def_ok));
+    try std.testing.expect(!early.keptBy(eff_ok[0..1], prep_ok[0..1], def_ok[0..1]));
+
+    var prep_blocked = prep_ok;
+    prep_blocked[1] = .{ .blocked = .{ .call = c1, .model_output = null, .kind = .lifecycle_block } };
+    try std.testing.expect(!early.keptBy(&eff_ok, &prep_blocked, &def_ok));
+
+    var prep_prov = prep_ok;
+    prep_prov[0] = .{ .provider_executed = c0 };
+    try std.testing.expect(!early.keptBy(&eff_ok, &prep_prov, &def_ok));
+
+    var def_true = def_ok;
+    def_true[1] = true;
+    try std.testing.expect(!early.keptBy(&eff_ok, &prep_ok, &def_true));
+
+    var eff_id = eff_ok;
+    eff_id[0].id = "k0_diff";
+    try std.testing.expect(!early.keptBy(&eff_id, &prep_ok, &def_ok));
+
+    var eff_name = eff_ok;
+    eff_name[1].name = "read_file";
+    try std.testing.expect(!early.keptBy(&eff_name, &prep_ok, &def_ok));
+
+    var eff_args = eff_ok;
+    eff_args[1].arguments_json = "{\"a\":9}";
+    try std.testing.expect(!early.keptBy(&eff_args, &prep_ok, &def_ok));
+
+    early.started = 0;
+    try std.testing.expect(early.keptBy(&.{}, &.{}, &.{}));
+
+    // 4. noteCarried contracts.
+    const malformed_note = try malformedToolCallFeedback(arena, 1, "read_file");
+    const output_cut_note = try outputLimitNote(arena, 32_768, 0, 1, "write_file", false);
+    const output_text_note = try outputLimitTextNote(arena, 32_768, true, false);
+    try std.testing.expectEqualStrings(imitated_message_note, try EarlyCalls.noteCarried(arena, imitated_message_note, false));
+    try std.testing.expectEqualStrings(malformed_note, try EarlyCalls.noteCarried(arena, malformed_note, false));
+    try std.testing.expectEqualStrings(output_cut_note, try EarlyCalls.noteCarried(arena, output_cut_note, false));
+
+    if (comptime experiment_build.early_start_built) {
+        const suffix_note = " Earlier started tool calls from that reply were kept above.";
+        const carried_imitated = try EarlyCalls.noteCarried(arena, imitated_message_note, true);
+        try std.testing.expect(std.mem.find(u8, carried_imitated, "did not run its remaining tool calls; earlier started calls were kept above.") != null);
+        try std.testing.expect(std.mem.find(u8, carried_imitated, "ran none of that reply's tool calls.") == null);
+        try std.testing.expect(std.mem.find(u8, carried_imitated, "fx ran its") == null);
+
+        for ([_][]const u8{ malformed_note, output_cut_note, output_text_note }) |base| {
+            const carried_note = try EarlyCalls.noteCarried(arena, base, true);
+            const expected = try std.mem.concat(arena, u8, &.{ base, suffix_note });
+            try std.testing.expectEqualStrings(expected, carried_note);
+            try std.testing.expect(std.mem.find(u8, carried_note, "fx ran its") == null);
+        }
+    }
+
+    // 5. Fixed-seed deterministic fuzz loop for hasId and keptBy against a naive reference oracle.
+    var prng = std.Random.DefaultPrng.init(0x5eed_e501_6022_0001);
+    const rand = prng.random();
+    const ids = [_][]const u8{ "a", "b", "c", "d", "e", "f", "g", "h", "z" };
+    const names = [_][]const u8{ "shell", "read_file", "edit_file" };
+    const args_pool = [_][]const u8{ "{}", "{\"x\":1}", "{\"x\":2}", "{\"action\":\"run\"}" };
+
+    for (0..1_000) |_| {
+        const len = rand.uintAtMost(usize, PendingCallScope.max_pending);
+        const started = rand.uintAtMost(usize, len);
+        const eff_len = rand.uintAtMost(usize, PendingCallScope.max_pending);
+        early.len = len;
+        early.started = started;
+        for (0..PendingCallScope.max_pending) |i| {
+            early.calls[i] = .{
+                .id = ids[rand.uintLessThan(usize, ids.len)],
+                .name = names[rand.uintLessThan(usize, names.len)],
+                .arguments_json = args_pool[rand.uintLessThan(usize, args_pool.len)],
+            };
+        }
+        var eff_buf: [PendingCallScope.max_pending]ToolCall = undefined;
+        var prep_buf: [PendingCallScope.max_pending]PreparedToolCall = undefined;
+        var def_buf: [PendingCallScope.max_pending]bool = undefined;
+        for (0..eff_len) |i| {
+            const base_call: ToolCall = if (i < started) early.calls[i] else .{
+                .id = ids[rand.uintLessThan(usize, ids.len)],
+                .name = names[rand.uintLessThan(usize, names.len)],
+                .arguments_json = args_pool[rand.uintLessThan(usize, args_pool.len)],
+            };
+            var cur = base_call;
+            if (i >= started or rand.uintLessThan(u8, 12) == 0) cur.id = ids[rand.uintLessThan(usize, ids.len)];
+            if (i >= started or rand.uintLessThan(u8, 12) == 0) cur.name = names[rand.uintLessThan(usize, names.len)];
+            if (i >= started or rand.uintLessThan(u8, 12) == 0) cur.arguments_json = args_pool[rand.uintLessThan(usize, args_pool.len)];
+            eff_buf[i] = cur;
+            const kind_roll = if (i >= started) rand.uintLessThan(u8, 3) else rand.uintLessThan(u8, 16);
+            prep_buf[i] = switch (kind_roll) {
+                1 => .{ .blocked = .{ .call = cur, .model_output = null, .kind = .lifecycle_block } },
+                2 => .{ .provider_executed = cur },
+                else => .{ .ready = cur },
+            };
+            def_buf[i] = if (i >= started) rand.boolean() else rand.uintLessThan(u8, 16) == 0;
+        }
+
+        const probe = ids[rand.uintLessThan(usize, ids.len)];
+        var oracle_has = false;
+        for (early.calls[0..len]) |c| {
+            if (std.mem.eql(u8, c.id, probe)) {
+                oracle_has = true;
+                break;
+            }
+        }
+        try std.testing.expectEqual(oracle_has, early.hasId(probe));
+
+        var oracle_kept = started <= eff_len;
+        if (oracle_kept) {
+            for (0..started) |i| {
+                const is_ready = switch (prep_buf[i]) {
+                    .ready => true,
+                    else => false,
+                };
+                if (!is_ready or def_buf[i] or
+                    !std.mem.eql(u8, eff_buf[i].id, early.calls[i].id) or
+                    !std.mem.eql(u8, eff_buf[i].name, early.calls[i].name) or
+                    !std.mem.eql(u8, eff_buf[i].arguments_json, early.calls[i].arguments_json))
+                {
+                    oracle_kept = false;
+                    break;
+                }
+            }
+        }
+        try std.testing.expectEqual(oracle_kept, early.keptBy(eff_buf[0..eff_len], prep_buf[0..eff_len], def_buf[0..eff_len]));
+    }
+}
+
+test "early start CarriedStreak preserves recovery state under lock and skips attempt zero" {
+    const support = @import("tests/support.zig");
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+
+    var fake = support.FakeAgentRuntimeDeps.init(alloc);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var fixture = support.PromptFixture{};
+    const cfg = fixture.config();
+    const job = fixture.job();
+    var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, cfg.workspace_root));
+    defer finalization.deinit();
+    var stream = runtime_assistant_stream.StreamChunkContext{ .hooks = &deps, .turn_id = 1, .step_id = 1, .alloc = alloc };
+    defer stream.deinit();
+    var pe_recovery = runtime_request_recovery.RequestRecovery.init(&deps, &fixture.cancel_flag, .{});
+    defer pe_recovery.deinit();
+    const pe = ProviderEventContext{
+        .finalization = &finalization,
+        .job = &job,
+        .messages = &.{},
+        .stream = &stream,
+        .recovery = &pe_recovery,
+        .required_vision = false,
+        .config = &cfg,
+        .max_tool_result_bytes = 4096,
+        .advertised_dynamic_tool_names = &.{},
+    };
+    var strategy: ?resend_strategy.Strategy = null;
+    var cause: types.ModelRecoveryCause = .network_interrupted;
+    var evidence: resend_strategy.ToolEvidence = .none;
+    var suffix: std.ArrayList(ChatMessage) = .empty;
+    const completed: std.ArrayList([]u8) = .empty;
+    var persisted = false;
+    var stop_state: CommonStopState = .{};
+    var finish_trace: PromptFinishTrace = .{ .ctx = .{} };
+    const sc: StepCancel = .{
+        .deps = &deps,
+        .finalization = &finalization,
+        .job = &job,
+        .arena = arena_state.allocator(),
+        .turn_id = 1,
+        .resend = .{ .strategy = &strategy, .cause = &cause, .tool_evidence = &evidence },
+        .within_turn_suffix = &suffix,
+        .completed_tool_names = &completed,
+        .interrupted_persisted = &persisted,
+        .step_ctx = .{},
+        .stop_state = &stop_state,
+        .finish_trace = &finish_trace,
+        .prompt_return = .{ .deps = &deps, .finalization = &finalization, .origin = .root, .persisted = &persisted, .materializing = &stop_state.terminal_materializing },
+        .step = 0,
+    };
+    const exit: LoopExitScope = undefined;
+    var early: EarlyCalls = .{ .sc = &sc, .exit = &exit, .config = &cfg, .stream = &stream, .pe = &pe, .root_ctx = "", .adv_names = &.{}, .adv_tools = &.{}, .model = "test/model", .unwrap = false };
+    const readStateAttempt = struct {
+        fn get(rr: *runtime_request_recovery.RequestRecovery) u16 {
+            rr.mutex.lockUncancelable(io_mod.getIo());
+            defer rr.mutex.unlock(io_mod.getIo());
+            return rr.state.attempt;
+        }
+    }.get;
+
+    // Case A: attempt == 0 does not capture state, and restore leaves fresh RequestRecovery untouched.
+    var rr_zero = runtime_request_recovery.RequestRecovery.init(&deps, &fixture.cancel_flag, .{});
+    defer rr_zero.deinit();
+    rr_zero.state.attempt = 0;
+    rr_zero.state.flags.no_fast = true;
+    rr_zero.unreadable_replies = 2;
+    var saved: ?CarriedStreak = null;
+    const rep_zero: RepetitionRetryState = .{ .guidance = repetition_retry_guidance, .same_streak = 2, .relaxed = true };
+
+    try std.testing.expect(!try early.carryForNextStep(&saved, &rr_zero, 2, rep_zero));
+    try std.testing.expect(saved == null);
+
+    early.carried = true;
+    try std.testing.expect(try early.carryForNextStep(&saved, &rr_zero, 2, rep_zero));
+    try std.testing.expect(!early.carried);
+    try std.testing.expect(saved == null);
+    try std.testing.expectEqual(@as(u16, 0), readStateAttempt(&rr_zero));
+
+    var rr_untouched = runtime_request_recovery.RequestRecovery.init(&deps, &fixture.cancel_flag, .{});
+    defer rr_untouched.deinit();
+    rr_untouched.state.attempt = 5;
+    rr_untouched.state.fast = true;
+    rr_untouched.send.compact_first = true;
+    rr_untouched.send.no_fast = false;
+    var malformed_untouched: usize = 7;
+    var rep_untouched: RepetitionRetryState = .{ .same_streak = 1 };
+    CarriedStreak.restore(&saved, &rr_untouched, &malformed_untouched, &rep_untouched);
+    try std.testing.expectEqual(@as(u16, 5), readStateAttempt(&rr_untouched));
+    try std.testing.expect(rr_untouched.send.compact_first);
+    try std.testing.expect(!rr_untouched.send.no_fast);
+    try std.testing.expectEqual(@as(usize, 7), malformed_untouched);
+    try std.testing.expectEqual(@as(u8, 1), rep_untouched.same_streak);
+    try std.testing.expectEqual(@as(u8, 0), rr_untouched.unreadable_replies);
+
+    // Case B: attempt >= 1 preserves recovery state under lock and keeps fast/fallback_switches/compact_first.
+    var rr_src = runtime_request_recovery.RequestRecovery.init(&deps, &fixture.cancel_flag, .{});
+    defer rr_src.deinit();
+    rr_src.state.attempt = 2;
+    rr_src.state.flags.no_fast = true;
+    rr_src.state.no_effort_updates = true;
+    rr_src.state.shown = 3;
+    rr_src.state.streak = 2;
+    rr_src.unreadable_replies = 2;
+    rr_src.unnamed_os_errors = 1;
+    const fp: [32]u8 = @splat(0x5a);
+    const rep_src: RepetitionRetryState = .{
+        .guidance = repetition_retry_guidance,
+        .last_fingerprint = fp,
+        .same_streak = 2,
+        .relaxed = true,
+    };
+
+    strategy = null;
+    early.carried = true;
+    try std.testing.expect(try early.carryForNextStep(&saved, &rr_src, 2, rep_src));
+    try std.testing.expect(saved != null);
+    try std.testing.expectEqual(@as(u16, 2), readStateAttempt(&rr_src));
+    try std.testing.expectEqual(@as(?resend_strategy.Strategy, .continue_after_confirmed_tool), strategy);
+
+    var rr_fresh = runtime_request_recovery.RequestRecovery.init(&deps, &fixture.cancel_flag, .{});
+    defer rr_fresh.deinit();
+    rr_fresh.state.fast = true;
+    rr_fresh.state.fallback_switches = 4;
+    rr_fresh.send.compact_first = true;
+    var malformed_fresh: usize = 0;
+    var rep_fresh: RepetitionRetryState = .{};
+
+    CarriedStreak.restore(&saved, &rr_fresh, &malformed_fresh, &rep_fresh);
+    try std.testing.expect(saved == null);
+    try std.testing.expectEqual(@as(u16, 2), readStateAttempt(&rr_fresh));
+    try std.testing.expect(rr_fresh.state.fast);
+    try std.testing.expectEqual(@as(u8, 4), rr_fresh.state.fallback_switches);
+    try std.testing.expectEqual(@as(u32, 0), rr_fresh.state.shown);
+    try std.testing.expectEqual(@as(u8, 2), rr_fresh.state.streak);
+    try std.testing.expect(rr_fresh.send.no_fast);
+    try std.testing.expect(rr_fresh.send.no_effort_updates);
+    try std.testing.expect(rr_fresh.send.compact_first);
+    try std.testing.expectEqual(@as(u8, 2), rr_fresh.unreadable_replies);
+    try std.testing.expectEqual(@as(u8, 1), rr_fresh.unnamed_os_errors);
+    try std.testing.expectEqual(@as(usize, 2), malformed_fresh);
+    try std.testing.expectEqualStrings(repetition_retry_guidance, rep_fresh.guidance.?);
+    try std.testing.expectEqualSlices(u8, &fp, &rep_fresh.last_fingerprint.?);
+    try std.testing.expectEqual(@as(u8, 2), rep_fresh.same_streak);
+    try std.testing.expect(rep_fresh.relaxed);
+
+    // Consumed slot makes a subsequent restore a no-op.
+    malformed_fresh = 9;
+    CarriedStreak.restore(&saved, &rr_fresh, &malformed_fresh, &rep_fresh);
+    try std.testing.expectEqual(@as(usize, 9), malformed_fresh);
+}

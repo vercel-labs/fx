@@ -3985,6 +3985,43 @@ test "rejected completion ignores a tracked provisional id when final id is untr
     }
 }
 
+test "early start finishRejectedCompletions records terminal once and skips duplicate settle" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses = ProvisionalToolStatuses{};
+    defer statuses.deinit(alloc);
+
+    _ = try statuses.recordTracked(alloc, "early_call_1", "shell", null);
+    try std.testing.expect(statuses.has("early_call_1"));
+
+    const calls = [_]ToolCall{.{
+        .id = "early_call_1",
+        .name = "shell",
+        .arguments_json = "{}",
+    }};
+    try statuses.finishRejectedCompletions(&hooks, alloc, arena, 1, &calls, &.{});
+    try std.testing.expect(!statuses.has("early_call_1"));
+
+    try statuses.finishRejectedCompletions(&hooks, alloc, arena, 1, &calls, &.{});
+    try statuses.finishUnmatchedRecoveryStarts(&hooks, alloc, arena, 1, &.{});
+    try std.testing.expect(!try statuses.finishDeniedCall(&hooks, alloc, arena, 1, calls[0], true, null, "Failed", &.{}));
+
+    var terminal_count: usize = 0;
+    for (capture.events.items) |event| {
+        if (event == .terminal) {
+            terminal_count += 1;
+            try std.testing.expectEqualStrings("early_call_1", event.terminal.id.call_id);
+        }
+    }
+    try std.testing.expectEqual(@as(usize, 1), terminal_count);
+    try std.testing.expect(!statuses.has("early_call_1"));
+}
+
 test "provisional lifecycle terminal matching prefers final id then provisional id" {
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);

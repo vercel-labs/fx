@@ -2617,6 +2617,290 @@ describe.skipIf(!EARLY_IS_DEV)("[dev-experiment:early_start] early tool start v1
       cleanupFixture(f);
     }
   }, TIMEOUT);
+
+  test("outside fuzz with fixed seed splits SSE streams across random breaks and skips with zero double runs", async () => {
+    const SEED = 0x5b6a_6022;
+    const TRIALS = 20;
+    const CONCURRENCY = 5;
+    const PER_TRIAL_TIMEOUT_MS = 15_000;
+    const ELIGIBLE_WAIT_MS = 600;
+    const NEGATIVE_HOLD_MS = 25;
+    const encoder = new TextEncoder();
+
+    const mulberry32 = (seed: number): (() => number) => {
+      let state = seed >>> 0;
+      return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    };
+    const randInt = (rng: () => number, min: number, max: number): number => min + Math.floor(rng() * (max - min + 1));
+    const randPick = <T>(rng: () => number, items: readonly T[]): T => items[randInt(rng, 0, items.length - 1)]!;
+    const sseLine = (event: object): string => `data: ${JSON.stringify(event)}\n\n`;
+
+    type SkipKind = "array" | "malformed" | "provider" | "edit_file";
+    type CallKind = "shell" | SkipKind;
+    type Ending = "tool-calls" | "content-filter" | "length" | "abort";
+    type TrialSpec = {
+      index: number;
+      k: number;
+      calls: CallKind[];
+      ending: Ending;
+      cutSeed: number;
+    };
+
+    const masterRng = mulberry32(SEED);
+    const skipKinds: readonly SkipKind[] = ["array", "malformed", "provider", "edit_file"];
+    const endings: readonly Ending[] = ["tool-calls", "content-filter", "length", "abort"];
+    const specs: TrialSpec[] = [];
+    for (let i = 0; i < TRIALS; i++) {
+      const k = randInt(masterRng, 1, 4);
+      const calls: CallKind[] = Array.from({ length: k }, () => "shell");
+      if (masterRng() < 0.55) {
+        const skipIdx = k === 1 ? 0 : randInt(masterRng, 0, 1);
+        calls[skipIdx] = randPick(masterRng, skipKinds);
+      }
+      specs.push({
+        index: i,
+        k,
+        calls,
+        ending: randPick(masterRng, endings),
+        cutSeed: Math.floor(masterRng() * 0x1_0000_0000) >>> 0,
+      });
+    }
+
+    const emitSplitBytes = async (
+      controller: ReadableStreamDefaultController<Uint8Array>,
+      bytes: Uint8Array,
+      rng: () => number,
+      isClosed: () => boolean,
+    ): Promise<void> => {
+      let offset = 0;
+      let chunkCount = 0;
+      while (offset < bytes.length && !isClosed()) {
+        const size = rng() < 0.5 ? randInt(rng, 1, 7) : randInt(rng, 8, 40);
+        const end = Math.min(bytes.length, offset + size);
+        try {
+          controller.enqueue(bytes.subarray(offset, end));
+        } catch {
+          return;
+        }
+        offset = end;
+        chunkCount += 1;
+        if (chunkCount % 6 === 0 && rng() < 0.35) {
+          await new Promise<void>((r) => setTimeout(r, 0));
+        }
+      }
+    };
+
+    const encodeCallEvents = (f: Fixture, trialIdx: number, idx: number, kind: CallKind, cutMid: boolean): { id: string; startEvent: string; restEvents: string } => {
+      const id = `es_fz_${trialIdx}_${idx}`;
+      if (kind === "shell") {
+        const cmd = earlyFastCmd(f, `c${idx}`, `ES_FZ_${trialIdx}_${idx}`);
+        const input = spacedJson({ action: "run", command: cmd, yield_time_ms: 30_000 });
+        const startEvent = sseLine({ type: "tool-input-start", id, toolName: "shell" });
+        if (cutMid) {
+          return { id, startEvent, restEvents: sseLine({ type: "tool-input-delta", id, delta: input.slice(0, 12) }) };
+        }
+        return {
+          id,
+          startEvent,
+          restEvents: sseLine({ type: "tool-input-delta", id, delta: input }) + sseLine({ type: "tool-input-end", id }) + sseLine({ type: "tool-call", toolCallId: id, toolName: "shell", input }),
+        };
+      }
+      if (kind === "array") {
+        return { id, startEvent: sseLine({ type: "tool-call", toolCallId: id, toolName: "shell", input: ["not-an-object"] }), restEvents: "" };
+      }
+      if (kind === "malformed") {
+        const startEvent = sseLine({ type: "tool-input-start", id, toolName: "shell" });
+        if (cutMid) return { id, startEvent, restEvents: "" };
+        return {
+          id,
+          startEvent,
+          restEvents: sseLine({ type: "tool-input-delta", id, delta: "{\"action\":" }) + sseLine({ type: "tool-input-end", id }) + sseLine({ type: "tool-call", toolCallId: id }),
+        };
+      }
+      if (kind === "provider") {
+        const startEvent = sseLine({ type: "tool-input-start", id, toolName: "exa_search", providerExecuted: true });
+        if (cutMid) return { id, startEvent, restEvents: "" };
+        return {
+          id,
+          startEvent,
+          restEvents:
+            sseLine({ type: "tool-input-delta", id, delta: "{\"query\":\"fx\"}" }) +
+            sseLine({ type: "tool-input-end", id }) +
+            sseLine({ type: "tool-call", toolCallId: id, toolName: "exa_search", input: { query: "fx" }, providerExecuted: true }) +
+            sseLine({ type: "tool-result", toolCallId: id, toolName: "exa_search", providerExecuted: true, result: { ok: true } }),
+        };
+      }
+      const target = `target_${idx}.txt`;
+      writeFileSync(join(f.workspace, target), "BEFORE\n");
+      const input = { path: target, old_string: "BEFORE", new_string: "AFTER" };
+      const startEvent = sseLine({ type: "tool-input-start", id, toolName: "edit_file" });
+      if (cutMid) {
+        return { id, startEvent, restEvents: sseLine({ type: "tool-input-delta", id, delta: `{"path":"${target}` }) };
+      }
+      return {
+        id,
+        startEvent,
+        restEvents: sseLine({ type: "tool-input-delta", id, delta: JSON.stringify(input) }) + sseLine({ type: "tool-input-end", id }) + sseLine({ type: "tool-call", toolCallId: id, toolName: "edit_file", input }),
+      };
+    };
+
+    let earlyStartTrials = 0;
+    let earlyCarriedTrials = 0;
+    let blockedPrefixTrials = 0;
+    let singleCallTrials = 0;
+
+    const runTrial = async (spec: TrialSpec): Promise<void> => {
+      const f = createEarlyFixture(`fuzz-${spec.index}`);
+      const cutRng = mulberry32(spec.cutSeed);
+      const chatReqs: string[] = [];
+      const encoded = spec.calls.map((kind, idx) => {
+        const cutMid = spec.ending === "length" && idx === spec.k - 1 && spec.k >= 2;
+        return encodeCallEvents(f, spec.index, idx, kind, cutMid);
+      });
+      const call0Ineligible = spec.calls[0] !== "shell";
+      const earlyEligible = spec.k >= 2 && !call0Ineligible && spec.calls[1] !== "provider";
+      const c0Started = join(f.markers, "c0.started");
+
+      let prefixSse = "";
+      let suffixSse = "";
+      if (spec.k === 1) {
+        prefixSse = encoded[0]!.startEvent + encoded[0]!.restEvents;
+      } else {
+        prefixSse = encoded[0]!.startEvent + encoded[0]!.restEvents + encoded[1]!.startEvent;
+        suffixSse = encoded[1]!.restEvents + encoded.slice(2).map((e) => e.startEvent + e.restEvents).join("");
+      }
+      if (spec.ending === "tool-calls") {
+        suffixSse += sseLine({ type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } });
+      } else if (spec.ending === "content-filter") {
+        suffixSse += sseLine({ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } });
+      } else if (spec.ending === "length") {
+        suffixSse += sseLine({ type: "finish", finishReason: { unified: "length", raw: "max_tokens" } });
+      }
+
+      const gw = startDynamicFakeGateway((raw) => {
+        if (raw.includes("Generate a short title")) return fakeGatewayFinalText("title");
+        chatReqs.push(raw);
+        if (chatReqs.length > 1) return fakeGatewayFinalText("ES_FUZZ_DONE");
+        let closed = false;
+        return new Response(
+          new ReadableStream<Uint8Array>({
+            start(controller) {
+              const isClosed = () => closed;
+              void (async () => {
+                await emitSplitBytes(controller, encoder.encode(prefixSse), cutRng, isClosed);
+                if (!closed) {
+                  if (earlyEligible) {
+                    await waitForCondition(() => existsSync(c0Started), ELIGIBLE_WAIT_MS, 5);
+                  } else {
+                    await waitForCondition(() => existsSync(c0Started) || existsSync(join(f.markers, "c1.started")), NEGATIVE_HOLD_MS, 5);
+                  }
+                }
+                if (spec.ending === "abort") {
+                  if (!closed) {
+                    closed = true;
+                    try { controller.error(new Error("fuzz stream reset")); } catch {}
+                  }
+                  return;
+                }
+                await emitSplitBytes(controller, encoder.encode(suffixSse), cutRng, isClosed);
+                if (!closed) {
+                  closed = true;
+                  try { controller.enqueue(encoder.encode("data: [DONE]\n\n")); } catch {}
+                  try { controller.close(); } catch {}
+                }
+              })();
+            },
+            cancel() {
+              closed = true;
+            },
+          }),
+          { headers: { "content-type": "text/event-stream", "cache-control": "no-cache" } },
+        );
+      });
+
+      try {
+        const res = await runFx(["ask", "--stream-events", "--yolo", `Fuzz trial ${spec.index}.`], {
+          bin: EARLY_BIN,
+          cwd: f.workspace,
+          env: earlyEnv(f, gw, { FX_PERMISSION_MODE: "full-access", FX_MAX_AGENT_STEPS: "4" }),
+          timeoutMs: PER_TRIAL_TIMEOUT_MS,
+        });
+        const earlyStarts = countTraceEvents(f.tracePath, "early_start");
+        const earlyCarried = countTraceEvents(f.tracePath, "early_carried");
+        const tag = `seed=0x${SEED.toString(16)} trial=${spec.index} k=${spec.k} calls=${spec.calls.join(",")} ending=${spec.ending} cutSeed=0x${spec.cutSeed.toString(16)}`;
+        const diag = `${tag} code=${res.code} reqs=${chatReqs.length} earlyStarts=${earlyStarts} earlyCarried=${earlyCarried} stderr=${res.stderr}\n${traceTail(f.tracePath, 25)}`;
+
+        expect(res.timedOut, `trial timed out: ${diag}`).toBe(false);
+
+        const startedIds = new Set<string>();
+        for (let idx = 0; idx < spec.k; idx++) {
+          if (spec.calls[idx] !== "shell") continue;
+          const count = readCount(f, `c${idx}`);
+          expect(count, `double run on c${idx}: ${diag}`).toBeLessThanOrEqual(1);
+          if (count > 0) {
+            startedIds.add(encoded[idx]!.id);
+            expect(existsSync(join(f.markers, `c${idx}.end`)), `started shell c${idx} did not finish cleanly: ${diag}`).toBe(true);
+          }
+        }
+
+        if (spec.k === 1 || call0Ineligible) {
+          expect(earlyStarts, `ineligible/single-call trial started early: ${diag}`).toBe(0);
+        }
+
+        for (let r = 1; r < chatReqs.length; r++) {
+          const seen = new Map<string, number>();
+          for (const tr of gwToolResults(chatReqs[r]!)) {
+            seen.set(tr.toolCallId, (seen.get(tr.toolCallId) ?? 0) + 1);
+          }
+          for (const id of startedIds) {
+            expect(seen.get(id) ?? 0, `duplicate tool-result for ${id} in req ${r}: ${diag}`).toBeLessThanOrEqual(1);
+          }
+        }
+
+        const events = res.stdout.split("\n").map((l) => l.trim()).filter(Boolean).map((l) => JSON.parse(l) as Record<string, unknown>);
+        const toolEnds = new Map<string, number>();
+        for (const ev of events) {
+          if (ev.type === "tool_start") {
+            expect(ev.name, `empty tool_start name: ${diag}`).not.toBe("");
+          } else if (ev.type === "tool_end" && typeof ev.call_id === "string") {
+            const next = (toolEnds.get(ev.call_id) ?? 0) + 1;
+            toolEnds.set(ev.call_id, next);
+            expect(next, `duplicate tool_end for ${ev.call_id}: ${diag}`).toBe(1);
+          }
+        }
+
+        if (earlyStarts > 0) earlyStartTrials += 1;
+        if (earlyCarried > 0) earlyCarriedTrials += 1;
+        if (call0Ineligible && earlyStarts === 0) blockedPrefixTrials += 1;
+        if (spec.k === 1 && earlyStarts === 0) singleCallTrials += 1;
+      } finally {
+        releaseGates(f);
+        gw.stop();
+        cleanupFixture(f);
+      }
+    };
+
+    let nextIdx = 0;
+    await Promise.all(
+      Array.from({ length: Math.min(CONCURRENCY, specs.length) }, async () => {
+        while (nextIdx < specs.length) {
+          const idx = nextIdx++;
+          await runTrial(specs[idx]!);
+        }
+      }),
+    );
+
+    const summary = `seed=0x${SEED.toString(16)} trials=${TRIALS} earlyStartTrials=${earlyStartTrials} earlyCarriedTrials=${earlyCarriedTrials} blockedPrefixTrials=${blockedPrefixTrials} singleCallTrials=${singleCallTrials}`;
+    expect(earlyStartTrials, `expected >= 1 early_start trial (${summary})`).toBeGreaterThanOrEqual(1);
+    expect(earlyCarriedTrials, `expected >= 1 early_carried trial (${summary})`).toBeGreaterThanOrEqual(1);
+    expect(blockedPrefixTrials, `expected >= 1 blocked-prefix trial with 0 early_start (${summary})`).toBeGreaterThanOrEqual(1);
+    expect(singleCallTrials, `expected >= 1 single-call trial with 0 early_start (${summary})`).toBeGreaterThanOrEqual(1);
+  }, 120_000);
 });
 
 describe.skipIf(EARLY_IS_DEV)("early tool start stable gate", () => {

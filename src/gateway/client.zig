@@ -11009,6 +11009,97 @@ test "consumeSseStream does not publish labels from malformed streamed arguments
     try std.testing.expectEqual(types.ToolArgumentIntegrity.malformed_json, completion.tool_calls[0].argument_integrity);
 }
 
+test "early start gateway SSE stream latches early_local_blocked after skipped call" {
+    const alloc = std.testing.allocator;
+    const Capture = struct {
+        arena: std.mem.Allocator,
+        local_ids: std.ArrayList([]const u8) = .empty,
+        oom: bool = false,
+
+        fn onContent(_: *anyopaque, _: []const u8) void {}
+
+        fn onToolResult(ctx: *anyopaque, call: types.ToolCall) void {
+            const self: *@This() = @ptrCast(@alignCast(ctx));
+            if (call.provenance != .fx_local) return;
+            const duped = self.arena.dupe(u8, call.id) catch {
+                self.oom = true;
+                return;
+            };
+            self.local_ids.append(self.arena, duped) catch {
+                self.oom = true;
+            };
+        }
+    };
+
+    const runCase = struct {
+        fn call(a: std.mem.Allocator, payload: []const u8) !struct { ids: [][]const u8, arena: std.heap.ArenaAllocator } {
+            var arena_state = std.heap.ArenaAllocator.init(a);
+            errdefer arena_state.deinit();
+            var capture = Capture{ .arena = arena_state.allocator() };
+            var reader = std.Io.Reader.fixed(payload);
+            var cancel_flag = std.atomic.Value(bool).init(false);
+            var completion = try consumeGatewaySseStream(
+                a,
+                &reader,
+                &capture,
+                Capture.onContent,
+                null,
+                null,
+                null,
+                null,
+                Capture.onToolResult,
+                null,
+                &cancel_flag,
+                null,
+                .{},
+                null,
+                null,
+                .{},
+            );
+            defer deinitGatewayCompletion(a, &completion);
+            try std.testing.expect(!capture.oom);
+            return .{ .ids = capture.local_ids.items, .arena = arena_state };
+        }
+    }.call;
+
+    // Case A: valid fx_local c0 followed by valid fx_local c1 delivers both in order.
+    var case_a = try runCase(
+        alloc,
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"c0\",\"toolName\":\"shell\",\"input\":{\"action\":\"run\",\"command\":\"echo a\"}}\n\n" ++
+            "data: {\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"shell\",\"input\":{\"action\":\"run\",\"command\":\"echo b\"}}\n\n" ++
+            "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n",
+    );
+    defer case_a.arena.deinit();
+    if (comptime experiment_build.early_start_built) {
+        try std.testing.expectEqual(@as(usize, 2), case_a.ids.len);
+        try std.testing.expectEqualStrings("c0", case_a.ids[0]);
+        try std.testing.expectEqualStrings("c1", case_a.ids[1]);
+    } else {
+        try std.testing.expectEqual(@as(usize, 0), case_a.ids.len);
+    }
+
+    // Case B: skipped c0 (array input, providerExecuted, or malformed JSON) latches early_local_blocked so c1 is not delivered.
+    const blocked_payloads = [_][]const u8{
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"c0\",\"toolName\":\"shell\",\"input\":[\"bad\"]}\n\n" ++
+            "data: {\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"shell\",\"input\":{\"action\":\"run\",\"command\":\"echo b\"}}\n\n" ++
+            "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n",
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"c0\",\"toolName\":\"exa_search\",\"input\":{\"query\":\"fx\"},\"providerExecuted\":true}\n\n" ++
+            "data: {\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"shell\",\"input\":{\"action\":\"run\",\"command\":\"echo b\"}}\n\n" ++
+            "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n",
+        "data: {\"type\":\"tool-input-start\",\"id\":\"c0\",\"toolName\":\"shell\"}\n\n" ++
+            "data: {\"type\":\"tool-input-delta\",\"id\":\"c0\",\"delta\":\"{\\\"action\\\":\"}\n\n" ++
+            "data: {\"type\":\"tool-input-end\",\"id\":\"c0\"}\n\n" ++
+            "data: {\"type\":\"tool-call\",\"toolCallId\":\"c0\"}\n\n" ++
+            "data: {\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"shell\",\"input\":{\"action\":\"run\",\"command\":\"echo b\"}}\n\n" ++
+            "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n",
+    };
+    for (blocked_payloads) |payload| {
+        var res = try runCase(alloc, payload);
+        defer res.arena.deinit();
+        try std.testing.expectEqual(@as(usize, 0), res.ids.len);
+    }
+}
+
 test "consumeSseStream traces malformed argument metadata without source bytes" {
     const alloc = std.testing.allocator;
     var tmp = std.testing.tmpDir(.{});
