@@ -222,36 +222,64 @@ jobs:
             tests/e2e/session-compat/run.sh
             tests/tla/acp/check.sh
             tests/tla/acp_eof/check.sh
+            tests/tla/activity_row/check.sh
             tests/tla/agent_runtime/check.sh
             tests/tla/agents/check.sh
+            tests/tla/agents_menu/check.sh
+            tests/tla/ask_presentation/check.sh
             tests/tla/auth/check.sh
+            tests/tla/auto_classifier/check.sh
+            tests/tla/cache_warming/check.sh
+            tests/tla/cancel_notice/check.sh
+            tests/tla/chat_completions/check.sh
+            tests/tla/cli/check.sh
             tests/tla/cli_hangup/check.sh
             tests/tla/compaction_progress/check.sh
             tests/tla/configured_provider/check.sh
+            tests/tla/durable/check.sh
+            tests/tla/fast_talker/check.sh
+            tests/tla/full_detail/check.sh
             tests/tla/gateway_charge/check.sh
             tests/tla/gateway_open/check.sh
+            tests/tla/grok_oauth/check.sh
+            tests/tla/herdr/check.sh
             tests/tla/hooks/check.sh
             tests/tla/live_row/check.sh
             tests/tla/live_steering/check.sh
+            tests/tla/loop_wake/check.sh
             tests/tla/managed_execution/check.sh
             tests/tla/mcp_call/check.sh
             tests/tla/recovery/check.sh
+            tests/tla/resize_runtime/check.sh
+            tests/tla/rex_rename/check.sh
+            tests/tla/rex_rule/check.sh
+            tests/tla/sandbox/check.sh
+            tests/tla/saved_turn/check.sh
             tests/tla/sdk/check.sh
+            tests/tla/secret/check.sh
             tests/tla/session/check.sh
             tests/tla/session_title/check.sh
             tests/tla/session_usage/check.sh
             tests/tla/shell_command/check.sh
+            tests/tla/shell_eval_error/check.sh
+            tests/tla/skills/check.sh
             tests/tla/subagent/check.sh
             tests/tla/submit_gate/check.sh
             tests/tla/talker/check.sh
             tests/tla/task_snapshot/check.sh
             tests/tla/team_readiness/check.sh
             tests/tla/terminal/check.sh
+            tests/tla/terminal_cancel/check.sh
             tests/tla/terminal_hangup/check.sh
+            tests/tla/tool_admission/check.sh
+            tests/tla/tool_bridge/check.sh
+            tests/tla/tool_rows/check.sh
             tests/tla/transcript_window/check.sh
             tests/tla/tui_close/check.sh
             tests/tla/turn_cancel/check.sh
+            tests/tla/web/check.sh
             tests/tla/web_fetch_dns/check.sh
+            tests/tla/worker_queue/check.sh
           )
           # bash -n parses only its first argument, so check each script.
           for script in "${scripts[@]}"; do
