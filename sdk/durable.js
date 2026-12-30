@@ -572,17 +572,20 @@ export function foldSessionLog(entries, { now = 0, alive = () => null } = {}) {
         break;
       }
       case "failed":
+        if (entry.a !== undefined && (entry.a ?? null) !== head) break;
         // A message whose turn could not start is answered and done.
         failed.set(entry.messageId, entry.error ?? { name: "Error", message: "the turn failed" });
         consume(entry.messageId);
         break;
       case "ended":
+        if (entry.a !== undefined && (entry.a ?? null) !== head) break;
         // A turn that ended before writing a record of its own, such as one
         // the harness refused or its cancel stopped first. Its outcome is on
         // the UI stream.
         consume(entry.messageId);
         break;
       case "stopped":
+        if (entry.a !== undefined && (entry.a ?? null) !== head) break;
         stops.set(entry.messageId, (stops.get(entry.messageId) ?? 0) + 1);
         break;
       default:
@@ -858,8 +861,9 @@ function createMemoryBackend({ maxDurationMs, reserveMs } = {}) {
           return session.entries.slice(Number(cursor));
         },
         async append(entry) {
-          const chained = entry.k === "lease" || entry.k === "release" || entry.k === "record";
-          if (chained && (entry.a ?? null) !== session.head) {
+          const chained = chainedKind(entry.k);
+          const fenced = fencedEntry(entry);
+          if (fenced && (entry.a ?? null) !== session.head) {
             // A retry of an entry that landed returns its cursor.
             const landed = session.entries.find((item) => item.entry.key !== undefined && item.entry.key === entry.key && item.entry.k === entry.k);
             if (landed) return landed.cursor;
@@ -979,6 +983,9 @@ function ulid(now = Date.now()) {
 function chainedKind(k) {
   return k === "lease" || k === "release" || k === "record";
 }
+// Terminal entries carry `a` to fence against `head` without advancing it;
+// legacy entries omitting `a` remain accepted when reading.
+const fencedEntry = (entry) => chainedKind(entry.k) || (entry.a !== undefined && (entry.k === "failed" || entry.k === "ended" || entry.k === "stopped"));
 
 // A run's in-band count right after its creation, as `@workflow/world`
 // defines it (`IN_BAND_SEQ_AT_RUN_CREATION`): `run_created` counts as the
@@ -1349,7 +1356,7 @@ function createWorldBackend(world, durability) {
       // written in-band, each expecting the World's count of in-band writes
       // at the entry it continues, so the World refuses one that continues a
       // superseded head and nothing of it lands. `inBandAt` maps a chained
-      // entry's cursor (`null` for an empty chain) to the count right after
+      // entry's cursor (`null` for an empty chain) to the newest known count at
       // it: from the snapshot a read returns, or from the write itself. The
       // check after a write stays, since a World may count per process.
       const inBandAt = new Map();
@@ -1360,11 +1367,12 @@ function createWorldBackend(world, durability) {
         if (inBandAt.size > 16) inBandAt.delete(inBandAt.keys().next().value);
       };
       // A snapshot is read before its listing, so it gives the count at the
-      // chain's head only when it covers the head's slot. It never replaces
-      // a count this worker's own write reported.
-      const noteSnapshot = (snapshot, cursor) => {
-        if (!inBand || cursor === undefined || inBandAt.has(cursor) || !Number.isSafeInteger(snapshot?.seqInBand)) return;
-        if (cursor !== "null" && !(Number(cursor) <= snapshot.seq)) return;
+      // chain's head only when it covers `cover` (the newest fenced entry). A
+      // higher monotonic count refreshes the cache after later terminal writes;
+      // a lower or equal count is ignored.
+      const noteSnapshot = (snapshot, cursor, cover = cursor) => {
+        if (!inBand || cursor === undefined || !Number.isSafeInteger(snapshot?.seqInBand) || (inBandAt.get(cursor) ?? -1) >= snapshot.seqInBand) return;
+        if (cover !== "null" && !(Number(cover) <= snapshot.seq)) return;
         noteInBand(cursor, snapshot.seqInBand);
       };
       const ensureRun = () => {
@@ -1429,7 +1437,7 @@ function createWorldBackend(world, durability) {
         // Ends the read. `head` is where the chain's head is when the read
         // found no chained entry, or undefined when the read does not show.
         const done = (head) => {
-          noteSnapshot(snapshot, newestChained ?? head);
+          noteSnapshot(snapshot, newestChained ?? head, events.find(({ entry }) => fencedEntry(entry))?.cursor ?? head);
           return { events, through, snapshot, newest, lowest, listed };
         };
         // A session's newest checkpoint is usually among its last few
@@ -1526,7 +1534,7 @@ function createWorldBackend(world, durability) {
           const next = reaches && gapless(since) ? extendLogView(view, since.events.reverse()) : null;
           if (!next) return fullRead();
           // The in-band count at the chain's head, as a full read notes it.
-          noteSnapshot(since.snapshot, next.head);
+          noteSnapshot(since.snapshot, next.head, next.entries.findLast(({ entry }) => fencedEntry(entry))?.cursor ?? next.head);
           rememberView(runId, next.entries, since.newest, next.through);
           covered = since.newest;
           return next.entries;
@@ -1538,11 +1546,12 @@ function createWorldBackend(world, durability) {
         async append(entry) {
           await ensureRun();
           const chained = chainedKind(entry.k);
-          // A chained entry asks the World to report every event since the
+          const fenced = fencedEntry(entry);
+          // A fenced entry asks the World to report every event since the
           // one it continues, so a competing continuation is seen.
-          const after = chained ? (entry.a === null || entry.a === undefined ? 0 : Number(entry.a)) : known;
+          const after = fenced ? (entry.a === null || entry.a === undefined ? 0 : Number(entry.a)) : known;
           const continues = entry.a === null || entry.a === undefined ? "null" : String(entry.a);
-          let expected = chained && inBand ? inBandAt.get(continues) : undefined;
+          let expected = fenced && inBand ? inBandAt.get(continues) : undefined;
           const event = {
             eventType: "step_created",
             correlationId: `step_${ulid()}`,
@@ -1585,9 +1594,9 @@ function createWorldBackend(world, durability) {
           }
           const slot = slotOf(result.event);
           if (slot > known) known = slot;
-          if (expected !== undefined && result.allocated !== undefined) noteInBand(String(slot), expected + result.allocated);
+          if (expected !== undefined) (result.allocated !== undefined ? noteInBand(chained ? String(slot) : continues, expected + result.allocated) : !chained && inBandAt.delete(continues));
           changed(runId);
-          if (!chained || slot === after + 1) return String(slot);
+          if (!fenced || slot === after + 1) return String(slot);
           const reported = Array.isArray(result.events) ? result.events : (await newestFirst(after, false)).events.map((item) => ({ eventId: `evnt_${String(item.cursor).padStart(26, "0")}`, ...item }));
           for (const event of reported) {
             const other = event.entry ?? logEntryOf(event);
@@ -2109,7 +2118,7 @@ class SessionWorker {
       // A session with no open turn starts its next prompt at once: the
       // first model request goes out while the lease is written, and
       // nothing else is written until it lands.
-      const startable = () => (this.running || state.lease ? null : earlyStart(state));
+      const startable = () => (this.running || state.lastLease ? null : earlyStart(state));
       let early = startable();
       if (!early) {
         if (!(await awaitBackstop())) return undefined;
@@ -2287,17 +2296,18 @@ class SessionWorker {
     let cut = early?.cut ?? noCutoffs;
     // Every chained entry, the harness's records included, continues the
     // newest one this worker wrote.
-    const chained = (entry) => {
+    const appendChained = (entry, advance) => {
       if (entry.k === "record") cut = afterRecord(cut, entry.marks);
       const appended = chain.then(async () => {
         if (failed) throw failed;
         try {
-          head = await log.append({ ...entry, a: head });
+          const cursor = await log.append({ ...entry, a: head });
+          if (advance) head = cursor;
           for (const mark of entry.marks ?? []) {
             if (typeof mark.start === "string") started.add(mark.start);
             else if (mark.end === true) endsStored += 1;
           }
-          return head;
+          return cursor;
         } catch (error) {
           failed = error;
           throw error;
@@ -2306,6 +2316,8 @@ class SessionWorker {
       chain = appended.catch(() => {});
       return appended;
     };
+    const chained = (entry) => appendChained(entry, true);
+    const fenced = (entry) => appendChained(entry, false);
     // A release after the deadline cut off a turn's step names that turn.
     const release = async (cutoff = null) => {
       await chain;
@@ -2455,15 +2467,19 @@ class SessionWorker {
         const id = state.openTurn.id;
         if (!state.failed.has(id)) {
           const error = { name: "Error", message: "the engine stopped each time it continued this turn, even to cancel it" };
-          await log.append({ k: "failed", messageId: id, error });
+          await fenced({ k: "failed", messageId: id, error });
           ui.push({ type: "turn_end", messageId: id, stopReason: "error", usage: {}, error });
         }
         for (const waiting of state.pending) {
-          await log.append({ k: "ended", messageId: waiting.messageId });
+          await fenced({ k: "ended", messageId: waiting.messageId });
           ui.push({ type: "turn_end", messageId: waiting.messageId, stopReason: "error", usage: {}, error: { name: "Error", message: "the session's open turn cannot continue" } });
         }
         await ui.settle();
         return "done";
+      }
+      if (!state.hasWork) {
+        await release();
+        return failed ? broken() : "done";
       }
       if (pastHardStop) {
         await release();
@@ -2493,7 +2509,7 @@ class SessionWorker {
         const waiting = state.openTurn && !state.openFailed ? state.openTurn.id : state.pending[0]?.messageId;
         if (waiting) {
           const summary = errorSummary(error);
-          await log.append({ k: "failed", messageId: waiting, error: summary });
+          await fenced({ k: "failed", messageId: waiting, error: summary });
           ui.push({ type: "turn_end", messageId: waiting, stopReason: "error", usage: {}, error: summary });
         }
         agent.emit("session.error", { sessionId: this.sessionId, error: errorSummary(error) });
@@ -2547,7 +2563,7 @@ class SessionWorker {
             const cancelled = state.cancelOpen && state.openTurn?.id === messageId;
             turn = harness.resume({ yieldAt, ...(spent ? { rerun: false } : {}), ...(cutOff ? { afterCutoff: true } : {}), ...(cancelled ? { cancelled: true } : {}) });
           } catch (error) {
-            await log.append({ k: "stopped", messageId });
+            await fenced({ k: "stopped", messageId });
             return unusable(error);
           }
         }
@@ -2558,7 +2574,7 @@ class SessionWorker {
           if ((state.stops.get(messageId) ?? 0) >= maxHarnessStops) {
             // An engine that stops each time it starts this turn would hold
             // the session forever; the turn ends with an error instead.
-            await log.append({ k: "ended", messageId });
+            await fenced({ k: "ended", messageId });
             ui.push({ type: "turn_end", messageId, stopReason: "error", usage: {}, error: { name: "Error", message: `the engine stopped each of the ${maxHarnessStops} times it started this turn` } });
             await ui.settle();
             state = this.fold(await log.read());
@@ -2567,7 +2583,7 @@ class SessionWorker {
           }
           if (next.cancelled) {
             // Its own cancel came before it started, so it never runs.
-            await log.append({ k: "ended", messageId });
+            await fenced({ k: "ended", messageId });
             ui.push({ type: "turn_end", messageId, stopReason: "cancelled", usage: {} });
             await ui.settle();
             state = this.fold(await log.read());
@@ -2587,7 +2603,7 @@ class SessionWorker {
           const withImages = await resolvePromptImages(log.images, next.input);
           if (withImages.missing) {
             // A history without the image is not the one its caller sent.
-            await log.append({ k: "ended", messageId });
+            await fenced({ k: "ended", messageId });
             const message = withImages.corrupt
               ? `the session's image store holds other bytes under image ${withImages.missing}`
               : `the session's image store does not hold image ${withImages.missing}`;
@@ -2600,7 +2616,7 @@ class SessionWorker {
           try {
             turn = harness.prompt(withImages.input ?? "", { turnId: messageId, yieldAt });
           } catch (error) {
-            await log.append({ k: "stopped", messageId });
+            await fenced({ k: "stopped", messageId });
             return unusable(error);
           }
           ui.push({ type: "turn_start", messageId, sessionId: this.sessionId, ...(typeof next.input === "string" ? { input: next.input } : {}) });
@@ -2642,7 +2658,7 @@ class SessionWorker {
             ui.push({ type: "turn_end", messageId, stopReason: "unknown", usage: {} });
             await ui.settle();
           } else {
-            await log.append({ k: "stopped", messageId });
+            await fenced({ k: "stopped", messageId });
           }
           return unusable(outcome.stopped);
         }
@@ -2653,7 +2669,7 @@ class SessionWorker {
           // log says so before its viewers hear it ended, so a retry that
           // reads the log finds it ended.
           state = this.fold(await log.read());
-          if (!state.taken(messageId)) await log.append({ k: "ended", messageId });
+          if (!state.taken(messageId)) await fenced({ k: "ended", messageId });
         }
         // The turn's records have landed, so its viewers hear it ended now;
         // the log is read after, for what comes next.
@@ -2683,6 +2699,12 @@ class SessionWorker {
       agent.track(harness.close().catch(() => {}));
       harness = null;
       return failed ? broken() : "done";
+    } catch (error) {
+      if (failed === error || isFenced(error)) {
+        failed ??= error;
+        return broken();
+      }
+      throw error;
     } finally {
       if (hardStop) clearTimeout(hardStop);
       if (handOffStop) clearTimeout(handOffStop);
