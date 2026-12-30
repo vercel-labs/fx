@@ -9568,7 +9568,7 @@ test "fuzz: parked tool-rows cancel notices keep NoDoubleNotice and ShownAfterEn
             const calls = 1 + rand.uintLessThan(usize, 3);
             var call_bufs: [3][8]u8 = undefined;
             for (0..calls) |c| {
-                const cid = try std.fmt.bufPrint(&call_bufs[c], "t{d}c{d}", .{ turn, c });
+                const cid = try std.mem.print(&call_bufs[c], "t{d}c{d}", .{ turn, c });
                 try app.startCall(turn, cid);
             }
             const cancelled = rand.boolean();
@@ -9578,7 +9578,7 @@ test "fuzz: parked tool-rows cancel notices keep NoDoubleNotice and ShownAfterEn
                 any_cancelled_turn = true;
                 try app.cancelRows(a, turn);
                 for (0..calls) |c| {
-                    const cid = try std.fmt.bufPrint(&call_bufs[c], "t{d}c{d}", .{ turn, c });
+                    const cid = try std.mem.print(&call_bufs[c], "t{d}c{d}", .{ turn, c });
                     switch (rand.uintLessThan(u8, 3)) {
                         0 => try app.endCall(turn, cid, .completed, "Ran ok"),
                         1 => {
@@ -9597,7 +9597,7 @@ test "fuzz: parked tool-rows cancel notices keep NoDoubleNotice and ShownAfterEn
                 }
             } else {
                 for (0..calls) |c| {
-                    const cid = try std.fmt.bufPrint(&call_bufs[c], "t{d}c{d}", .{ turn, c });
+                    const cid = try std.mem.print(&call_bufs[c], "t{d}c{d}", .{ turn, c });
                     try app.endCall(turn, cid, .completed, "Ran ok");
                 }
                 try app.endTurn(turn, .completed);
