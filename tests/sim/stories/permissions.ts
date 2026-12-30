@@ -69,11 +69,11 @@ export default [
       await fx.open();
       await fx.type("Read the three files.");
 
-      const waitPromptOrDone = async (file: string) =>
-        await fx.box.waitFor(
-          `s=$(tmux capture-pane -p -t fx); printf '%s' "$s" | grep -qF 'ALL DONE' || { printf '%s' "$s" | grep -qF 'Permission needed' && printf '%s' "$s" | grep -qF '${file}'; }`,
-          30,
-        ) && (await fx.screen()).includes("Permission needed");
+      const waitPromptOrDone = async (file: string) => {
+        if (!(await fx.shows("Permission needed|ALL DONE", 30))) return false;
+        const s = await fx.screen();
+        return s.includes("Permission needed") && (s.includes(file) || (await fx.shows(file.replaceAll(".", "\\."), 10)));
+      };
 
       const firstPrompt = await waitPromptOrDone("a.txt");
       if (firstPrompt) await fx.press("2");
