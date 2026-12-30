@@ -1,6 +1,5 @@
 const std = @import("std");
 const question_prompt = @import("../../core/agent/question_prompt.zig");
-const wait_card = @import("../../core/agent/wait_card.zig");
 const approval_prompt = @import("../../core/permissions/approval_prompt.zig");
 const auth_runtime = @import("../../core/auth/auth_runtime.zig");
 const activity_status = @import("../../core/output/activity_status.zig");
@@ -18,6 +17,7 @@ const command_specs = @import("../../core/slash_commands/command_specs.zig");
 const settings_catalog = @import("../../core/config/settings_catalog.zig");
 const skill_runtime = @import("../../core/skills/skill_runtime.zig");
 const display_width = @import("../../core/shared/display_width.zig");
+const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const text_utils = @import("../../core/shared/text_utils.zig");
 const types = @import("../../core/shared/types.zig");
 const workspace_access = @import("../../core/workspace/workspace_access.zig");
@@ -30,7 +30,6 @@ const info_panel = @import("../../core/input/info_panel.zig");
 const usage_menu = @import("../../core/session/usage_menu.zig");
 const core_input_runtime = @import("../../core/input/runtime.zig");
 const ui_render = @import("../render.zig");
-const render_engine = @import("../render_engine.zig");
 const render_request = @import("../render_request.zig");
 const shimmer_runtime = @import("../transcript/shimmer_runtime.zig");
 const transcript_runtime = @import("../transcript/runtime.zig");
@@ -501,7 +500,7 @@ pub fn modelMenuProjection(cache: *const model_cache_runtime.Runtime, query: []c
     };
 }
 
-pub const max_static_status_activity_rows: u16 = 3;
+pub const max_static_status_activity_rows: u8 = 3;
 
 /// The work that runs for the person while the screen shows other things:
 /// hidden subagents that work and the monitors of the agent on screen.
@@ -515,7 +514,6 @@ pub const RenderContext = struct {
     slash_registry: command_specs.SlashRegistry = .{},
     stream: StreamState,
     compaction: @import("../../core/output/compaction_activity.zig").Snapshot = .{},
-    pending_prompt_activity: bool = false,
     /// The clock of the waiting row while no turn runs: a waiting prompt's from
     /// its Enter, or a switch's the person started (`PromptRow.clockOr`).
     waiting_clock: ?turn_clock.Marks = null,
@@ -616,15 +614,18 @@ pub const RenderContext = struct {
     /// What runs out of sight, such as "1 subagent working · 2 monitors",
     /// shown on the right after the status above it (`input_presentation.composeHintRow`).
     background: BackgroundWork = .{},
+    /// Idle wait state for the on-screen agent, populated once per frame when the
+    /// two-row wait path is active. Defaults to empty (no idle wait, no problem).
+    idle_wait: activity_status.IdleWait = .{},
+    /// Formatted held turn summary appended after the idle-wait label.
+    pending_summary: ?[]const u8 = null,
+    /// Suppresses the idle-wait live row (for example, during exit flush or session handoff).
+    suppress_idle_wait: bool = false,
     danger_status: []const u8 = "",
     danger_status_compact: []const u8 = "",
     esc_clear_armed: bool = false,
     esc_interrupt_armed: bool = false,
     question: ?question_prompt.Projection = null,
-    /// The wait a view shows as a card for a subagent's item that only the
-    /// person can continue. It takes the block the question panel takes, and
-    /// never shows beside one.
-    wait_card: ?*const wait_card.WaitCardPrompt = null,
     statusline: ui_render.StatuslineItems = .{},
     activity: ActivityProjection = .none,
     transcript_depth: transcript_presentation.Depth = .inline_mode,
@@ -1010,43 +1011,148 @@ test "steering preview layout skips blank lines, so they draw no empty row or lo
     try std.testing.expectEqual(@as(u16, 3), steeringBannerRowsForMessages(&.{"first\n\nthird"}, true, 80));
 }
 
-pub fn transientActivityGapRows(shell: *const TranscriptRuntime, tool_before_activity: bool) u16 {
-    if (tool_before_activity) return 0;
-    return shell.transientAssistantGapRows();
-}
+pub const LiveRow = struct {
+    pub const Kind = enum { turn, wait_setup, status, compaction, waiting_on };
 
-pub fn activityProjectionRows(projection: ActivityProjection, cols: u16) u16 {
-    return switch (projection) {
-        .turn_thinking => |thinking| if (thinking.tone == .thinking)
-            1
-        else
-            shimmer_runtime.staticActivityLabelRows(thinking.label, cols, max_static_status_activity_rows),
-        .none, .tool_slot => 1,
+    kind: Kind,
+    /// Borrows the caller's `buf` passed to `buildLiveRow` (or a static literal
+    /// / slice in `ctx`). Valid until `buf` is reused or the frame ends.
+    label: []const u8,
+    tone: ActivityProjection.Tone = .thinking,
+    max_rows: u8 = 1,
+    /// Exact byte offset inside `label` where `dim_style` begins (for example,
+    /// the `" · "` before the held turn summary on `.waiting_on`, or `" (↑"` on
+    /// `.turn`). Never computed by substring search, so `" · "` inside a
+    /// `SubagentProblem` stays bright.
+    dim_from: ?usize = null,
+    blink: render_request.ActivityBlink = .animation,
+    /// Non-null when the row only needs 500 ms beat wakeups (`requestWaitRowDue`)
+    /// instead of 50 ms animation ticks.
+    beat_clock: ?turn_clock.Marks = null,
+
+    pub fn rowCount(self: LiveRow, cols: u16) u16 {
+        return if (self.max_rows <= 1) 1 else shimmer_runtime.staticActivityLabelRows(self.label, cols, self.max_rows);
+    }
+};
+
+pub fn buildLiveRow(buf: []u8, shell: *const TranscriptRuntime, ctx: RenderContext, approval: ?approval_prompt.Projection) ?LiveRow {
+    if (approval != null or ctx.question != null or ctx.transcript_depth.active()) return null;
+    const compaction_op = if (ctx.compaction.operation) |op| (if (op.visible(ctx.now_ms)) op else null) else null;
+    if (!ctx.stream.active and compaction_op == null) if (ctx.waiting_clock) |clock| if (clock.started_ms > 0) {
+        var shown = clock;
+        shown.started_ms = @min(clock.started_ms, ctx.now_ms);
+        const stream = activity_status.waitingStream(shown);
+        return .{ .kind = .wait_setup, .label = activity_status.buildTurnLabel(buf, stream, ctx.now_ms) orelse activity_status.markedTurnPhaseLabel(.working), .tone = .live, .blink = clockBlink(stream, ctx.now_ms), .beat_clock = shown };
     };
+    const base_blink = if (compaction_op) |op| (if (op.active()) clockBlink(activity_status.compactionClock(op), ctx.now_ms) else clockBlink(ctx.stream, ctx.now_ms)) else clockBlink(ctx.stream, ctx.now_ms);
+    switch (ctx.activity) {
+        .turn_thinking => |thinking| if (thinking.tone != .thinking) return .{ .kind = .status, .label = fitStatusLabel(thinking, shell.layout.cols).turn_thinking.label, .tone = thinking.tone, .max_rows = max_static_status_activity_rows, .blink = base_blink },
+        .none => {},
+    }
+    if (compaction_op) |op| {
+        const thinking = activity_status.compactionProjection(buf, ctx.compaction, ctx.now_ms).turn_thinking;
+        return .{ .kind = .compaction, .label = thinking.label, .tone = thinking.tone, .max_rows = if (op.active()) 1 else max_static_status_activity_rows, .blink = base_blink, .beat_clock = if (op.active()) turn_clock.compactionMarks(op) else null };
+    }
+    if (!ctx.stream.active) {
+        if (ctx.completed_assistant_presentation_tail) {
+            var deferred = ctx.stream;
+            deferred.phase = .generating;
+            const label = activity_status.buildTurnLabel(buf, deferred, ctx.now_ms) orelse "• Generating";
+            return .{ .kind = .turn, .label = label, .dim_from = std.mem.find(u8, label, " (↑"), .blink = base_blink };
+        }
+        if (ctx.writing_response) return .{ .kind = .turn, .label = activity_status.buildCompletedTurnLabel(buf, ctx.stream), .tone = .neutral, .blink = base_blink };
+        return if (ctx.idle_wait.active() and !ctx.suppress_idle_wait) buildWaitingOnRow(buf, ctx.idle_wait, ctx.pending_summary, ctx.now_ms) else null;
+    }
+    var visible = ctx.stream;
+    visible.phase = activity_status.displayTurnPhase(visible.phase, shell.collapse_tool_calls, shell.activeToolActivityCount());
+    const label = activity_status.buildTurnLabel(buf, visible, ctx.now_ms) orelse activity_status.markedTurnPhaseLabel(visible.phase);
+    return .{ .kind = .turn, .label = label, .dim_from = std.mem.find(u8, label, " (↑"), .blink = base_blink };
 }
 
-pub fn frameOwnedActivityProjection(
-    buf: []u8,
-    shell: *TranscriptRuntime,
-    ctx: RenderContext,
-    approval: ?approval_prompt.Projection,
-) ActivityProjection {
-    if (approval != null or ctx.question != null) return .none;
-    const compaction = activity_status.compactionProjection(buf, ctx.compaction, ctx.now_ms);
-    switch (waitRow(ctx)) {
-        .waiting => |clock| return activity_status.waitingProjection(buf, clock, ctx.now_ms),
-        .none => {},
+fn buildWaitingOnRow(buf: []u8, wait: activity_status.IdleWait, pending_summary: ?[]const u8, now_ms: i64) ?LiveRow {
+    var out: std.Io.Writer = .fixed(buf);
+    out.writeAll(activity_status.wait_status_prefix) catch return null;
+    if (wait.subagents > 0) {
+        fmt_rt.print(&out, "{d} subagent{s}", .{ wait.subagents, if (wait.subagents == 1) "" else "s" }) catch return null;
+        if (wait.problem) |problem| {
+            const shown_count = @min(@as(usize, problem.count), wait.subagents);
+            if (shown_count > 0) writeSubagentProblem(&out, problem, shown_count) catch {};
+        }
+        if (wait.monitors > 0) {
+            const saved = out.end;
+            fmt_rt.print(&out, " and {d} monitor{s}", .{ wait.monitors, if (wait.monitors == 1) "" else "s" }) catch {
+                out.end = saved;
+            };
+        }
+    } else {
+        fmt_rt.print(&out, "{d} monitor{s}", .{ wait.monitors, if (wait.monitors == 1) "" else "s" }) catch return null;
     }
-    switch (ctx.activity) {
-        .tool_slot => {},
-        .turn_thinking => |thinking| {
-            if (thinking.tone != .thinking) return fitStatusLabel(thinking, shell.layout.cols);
-        },
-        .none => {},
+    const started = if (wait.since_ms > 0) @min(wait.since_ms, now_ms) else 1;
+    if (wait.since_ms > 0) appendElapsed(&out, @divTrunc(now_ms - started, activity_status.activity_clock_ms_per_second)) catch {};
+    var dim_from: ?usize = null;
+    if (pending_summary) |raw_summary| {
+        const summary = std.mem.trimStart(u8, raw_summary, " ");
+        if (summary.len > 0) {
+            const saved = out.end;
+            if (appendSummarySuffix(&out, summary)) {
+                dim_from = saved;
+            } else |_| {
+                out.end = saved;
+            }
+        }
     }
-    if (compaction != .none) return compaction;
-    const turn = turnActivityProjection(buf, shell, ctx);
-    return turn;
+    const beat_clock: turn_clock.Marks = .{ .started_ms = started };
+    return .{ .kind = .waiting_on, .label = out.buffered(), .tone = .live, .dim_from = dim_from, .blink = clockBlink(activity_status.waitingStream(beat_clock), now_ms), .beat_clock = beat_clock };
+}
+
+fn appendSummarySuffix(out: *std.Io.Writer, summary: []const u8) std.Io.Writer.Error!void {
+    try out.writeAll(" · ");
+    try out.writeAll(summary);
+}
+
+fn appendElapsed(out: *std.Io.Writer, seconds: i64) std.Io.Writer.Error!void {
+    const saved = out.end;
+    errdefer out.end = saved;
+    try out.writeAll(" (");
+    try activity_status.writeElapsed(out, seconds);
+    try out.writeByte(')');
+}
+
+/// Appends `" (<count> <kind>[ · <sanitized detail>])"` to `out`.
+/// Copy below is draft placeholder text; final wording requires UI approval
+/// when a producer first populates `IdleWait.problem`.
+fn writeSubagentProblem(out: *std.Io.Writer, problem: activity_status.SubagentProblem, shown_count: usize) std.Io.Writer.Error!void {
+    const max = activity_status.SubagentProblem.max_detail_bytes;
+    const kind_text: []const u8 = switch (problem.kind) {
+        .needs_user => if (shown_count == 1) "needs you" else "need you",
+        .errored => if (shown_count == 1) "error" else "errors",
+        .stalled => "stalled",
+        .retrying => "retrying",
+    };
+    const bounded = text_utils.utf8PrefixByBytes(std.mem.trim(u8, problem.detail, " \t"), max);
+    // 128 invalid UTF-8 bytes each expand to 3-byte U+FFFD (384 bytes worst case).
+    var clean_buf: [max * 3]u8 = undefined;
+    var clean_w: std.Io.Writer = .fixed(&clean_buf);
+    var i: usize = 0;
+    while (i < bounded.len) {
+        const rune = display_width.decodeNextRune(bounded, i);
+        if (rune.len == 0) break;
+        const cp = rune.codepoint;
+        // Stop at line breaks and 7-bit / C1 escape introducers.
+        switch (cp) {
+            '\n', '\r', 0x1b, 0x85, 0x90, 0x98, 0x9b, 0x9d, 0x9e, 0x9f, 0x2028, 0x2029 => break,
+            else => {},
+        }
+        i += rune.len;
+        if (cp < 0x20 or cp == 0x7f or text_utils.isNonPrintingCodepoint(cp)) continue;
+        clean_w.writeAll(if (cp == 0xfffd and rune.len == 1) "\u{fffd}" else bounded[i - rune.len .. i]) catch break;
+    }
+    const detail = std.mem.trim(u8, text_utils.utf8PrefixByBytes(clean_w.buffered(), max), " ");
+    const saved_end = out.end;
+    errdefer out.end = saved_end;
+    try fmt_rt.print(out, " ({d} {s}", .{ shown_count, kind_text });
+    if (detail.len > 0) try fmt_rt.print(out, " · {s}", .{detail});
+    try out.writeByte(')');
 }
 
 /// A status with a short form shows it when the full label is wider than the
@@ -1106,165 +1212,12 @@ test "a status reads its label only up to the columns of its row" {
     try std.testing.expectEqual(reads[0], reads[1]);
 }
 
-/// How the activity row's bullet shows in this frame: on the clock of what
-/// holds the row, or with the animation for a row with no clock.
-pub fn frameActivityBlink(ctx: RenderContext) ActivityBlink {
-    if (ctx.compaction.operation) |op| {
-        if (op.active() and op.visible(ctx.now_ms)) {
-            return clockBlink(activity_status.compactionClock(op), ctx.now_ms);
-        }
-    }
-    // The frame that paints a waiting row is no animation (`waitHoldsRow`),
-    // so its bullet blinks on the clock from Enter, the cycle the turn's row
-    // goes on with.
-    switch (waitRow(ctx)) {
-        .none => {},
-        .waiting => |clock| return clockBlink(activity_status.waitingStream(clock), ctx.now_ms),
-    }
-    return clockBlink(ctx.stream, ctx.now_ms);
-}
-
 /// The bullet on `clock`'s turn clock, or with the animation when it times
 /// nothing, such as "Waiting on N subagents" after a turn that saved no end
 /// time.
 fn clockBlink(clock: StreamState, now_ms: i64) ActivityBlink {
     const lit = activity_status.activityBlinkVisible(clock, now_ms) orelse return .animation;
     return .of(lit);
-}
-
-/// Whether the waiting row holds the activity row, and on which clock.
-const WaitRow = union(enum) {
-    none,
-    waiting: turn_clock.Marks,
-};
-
-/// A compaction takes the row first. A running turn shows its own row, on
-/// the clock its prompt handed it. With no turn running, a waiting prompt, or
-/// a switch the person started, shows Working on its clock from Enter, from
-/// the first frame and over a status the last turn left
-/// (`tests/tla/turn_clock/TurnRow.tla` FirstFrameHasClock, WorkingWhileSetup).
-fn waitRow(ctx: RenderContext) WaitRow {
-    if (ctx.compaction.operation) |op| {
-        if (op.visible(ctx.now_ms)) return .none;
-    }
-    if (ctx.stream.active) return .none;
-    const clock = ctx.waiting_clock orelse return .none;
-    if (clock.started_ms <= 0) return .none;
-    // A wall clock that stepped back still shows (0s) and a lit bullet.
-    var shown = clock;
-    shown.started_ms = @min(clock.started_ms, ctx.now_ms);
-    return .{ .waiting = shown };
-}
-
-/// Whether the waiting row holds the activity row. It changes only on its
-/// beat (`activity_status.nextBeatMs`), so the frame that paints it is no
-/// animation.
-pub fn waitHoldsRow(ctx: RenderContext) bool {
-    return waitRow(ctx) != .none;
-}
-
-fn turnActivityProjection(
-    buf: []u8,
-    shell: *TranscriptRuntime,
-    ctx: RenderContext,
-) ActivityProjection {
-    if (!ctx.stream.active) {
-        if (ctx.completed_assistant_presentation_tail) {
-            var deferred_stream = ctx.stream;
-            deferred_stream.phase = .generating;
-            deferred_stream.last_activity_kind = null;
-            if (activity_status.buildTurnLabel(buf, deferred_stream, ctx.now_ms)) |label| {
-                return .{ .turn_thinking = .{ .label = label } };
-            }
-            return .{ .turn_thinking = .{ .label = "• Generating" } };
-        }
-        if (!ctx.writing_response) return .none;
-        return .{ .turn_thinking = .{
-            .label = activity_status.buildCompletedTurnLabel(buf, ctx.stream),
-            .tone = .neutral,
-        } };
-    }
-
-    var visible_stream = ctx.stream;
-    visible_stream.last_activity_kind = null;
-    visible_stream.phase = activity_status.displayTurnPhase(
-        visible_stream.phase,
-        shell.collapse_tool_calls,
-        shell.activeToolActivityCount(),
-    );
-    if (activity_status.buildTurnLabel(buf, visible_stream, ctx.now_ms)) |label| {
-        return .{ .turn_thinking = .{ .label = label } };
-    }
-    return .{ .turn_thinking = .{
-        .label = activity_status.markedTurnPhaseLabel(visible_stream.phase),
-    } };
-}
-
-fn toolSlotLabelWithTokens(buf: []u8, label: []const u8, stream: StreamState) []const u8 {
-    var out: std.Io.Writer = .fixed(buf);
-    out.writeAll(label) catch return label;
-    activity_status.appendTurnTokenSuffix(&out, stream) catch return out.buffered();
-    return out.buffered();
-}
-
-fn appendConnectedToolLabel(
-    alloc: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    label: []const u8,
-    cols: u16,
-) !void {
-    var marker_start: usize = 0;
-    while (marker_start < label.len and label[marker_start] == 0x1b) {
-        const ansi_end = display_width.ansiSequenceEnd(label, marker_start);
-        if (ansi_end <= marker_start) break;
-        marker_start = ansi_end;
-    }
-    const marker = display_width.decodeNextRune(label, marker_start);
-    if (marker.len == 0) return;
-    const marker_end = @min(marker_start + marker.len, label.len);
-    const marker_bytes = label[marker_start..marker_end];
-    const line_end = std.mem.findScalar(u8, label[marker_end..], '\n') orelse label[marker_end..].len;
-
-    // The live label arrives with the formatter's bold styling; the connected
-    // row belongs to the dimmed group block, so restyle it plain gray.
-    var connected: std.ArrayList(u8) = .empty;
-    defer connected.deinit(alloc);
-    try connected.appendSlice(alloc, ui_render.statusline_style);
-    // `■` is the cancelled marker older sessions recorded before `▪`.
-    if (std.mem.eql(u8, marker_bytes, "●") or std.mem.eql(u8, marker_bytes, "▪") or std.mem.eql(u8, marker_bytes, "■")) {
-        try connected.appendSlice(alloc, "└");
-        try appendWithoutAnsi(alloc, &connected, label[marker_end .. marker_end + line_end]);
-    } else {
-        try appendWithoutAnsi(alloc, &connected, label[0 .. marker_end + line_end]);
-    }
-
-    const clipped = try render_engine.transcript_blocks.formatCompactCommandStatus(
-        alloc,
-        connected.items,
-        cols,
-    );
-    defer alloc.free(clipped);
-    try out.appendSlice(alloc, clipped);
-    try out.appendSlice(alloc, ui_render.reset_style);
-}
-
-fn appendWithoutAnsi(
-    alloc: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    text: []const u8,
-) !void {
-    var index: usize = 0;
-    while (index < text.len) {
-        if (text[index] == 0x1b) {
-            const ansi_end = display_width.ansiSequenceEnd(text, index);
-            if (ansi_end > index) {
-                index = ansi_end;
-                continue;
-            }
-        }
-        try out.append(alloc, text[index]);
-        index += 1;
-    }
 }
 
 test "skillsMenuProjection mirrors runtime menu state" {
@@ -1319,28 +1272,6 @@ test "modelMenuProjection mirrors cache-owned catalog state" {
     try std.testing.expectEqual(cache.menu.catalog_state, projection.catalog_state);
 }
 
-pub fn activityFallbackLabel(buf: []u8, projection: ActivityProjection, ctx: RenderContext) []const u8 {
-    return switch (projection) {
-        .none => "",
-        .turn_thinking => |thinking| thinking.label,
-        .tool_slot => |slot| slot.thinking_label orelse toolSlotLabelWithTokens(buf, slot.fallback_label, ctx.stream),
-    };
-}
-
-pub fn appendActivityToolLabel(
-    alloc: std.mem.Allocator,
-    out: *std.ArrayList(u8),
-    projection: ActivityProjection,
-    cols: u16,
-) !void {
-    switch (projection) {
-        .tool_slot => |slot| if (slot.thinking_label != null) {
-            try appendConnectedToolLabel(alloc, out, slot.fallback_label, cols);
-        },
-        .none, .turn_thinking => {},
-    }
-}
-
 test "frame-owned thinking activity projects the thinking label" {
     var input = InputRuntime{};
     defer input.deinit(std.testing.allocator);
@@ -1355,10 +1286,8 @@ test "frame-owned thinking activity projects the thinking label" {
     };
 
     var dot_buf: [128]u8 = undefined;
-    switch (frameOwnedActivityProjection(&dot_buf, &shell, ctx, null)) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Thinking", thinking.label),
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    const row = buildLiveRow(&dot_buf, &shell, ctx, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("• Thinking", row.label);
 }
 
 test "collapsed mode shows Thinking instead of Running when no tool is active" {
@@ -1377,11 +1306,11 @@ test "collapsed mode shows Thinking instead of Running when no tool is active" {
 
     var dot_buf: [128]u8 = undefined;
     // Expanded mode keeps the held Running label unchanged.
-    try std.testing.expectEqualStrings("• Running", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Running", buildLiveRow(&dot_buf, &shell, ctx, null).?.label);
 
     // Collapsed mode with zero active tools flips held Running to Thinking.
     shell.collapse_tool_calls = true;
-    try std.testing.expectEqualStrings("• Thinking", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Thinking", buildLiveRow(&dot_buf, &shell, ctx, null).?.label);
 
     // Once a tool is active (provisional or authoritative), collapsed mode shows Running again.
     _ = try shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
@@ -1390,14 +1319,14 @@ test "collapsed mode shows Thinking instead of Running when no tool is active" {
         .tool_name = "shell",
         .activity_kind = .command,
     } });
-    try std.testing.expectEqualStrings("• Running", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Running", buildLiveRow(&dot_buf, &shell, ctx, null).?.label);
 
     // After the tool finishes, it returns to Thinking while waiting on the next step.
     _ = try shell.applyToolLifecycle(alloc, .{ .terminal = .{
         .id = .{ .turn_id = 1, .step_id = 1, .call_id = "c1" },
         .outcome = .{ .kind = .completed, .summary = "Ran" },
     } });
-    try std.testing.expectEqualStrings("• Thinking", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Thinking", buildLiveRow(&dot_buf, &shell, ctx, null).?.label);
 
     // A provisional (streaming) tool still counts as active so Running stays up.
     _ = try shell.applyToolLifecycle(alloc, .{ .provisional = .{
@@ -1405,7 +1334,7 @@ test "collapsed mode shows Thinking instead of Running when no tool is active" {
         .tool_name = "shell",
         .activity_kind = .command,
     } });
-    try std.testing.expectEqualStrings("• Running", frameOwnedActivityProjection(&dot_buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Running", buildLiveRow(&dot_buf, &shell, ctx, null).?.label);
 
     // Non-running phase (working) stays unchanged even when collapsed.
     _ = try shell.applyToolLifecycle(alloc, .{ .terminal = .{
@@ -1414,7 +1343,7 @@ test "collapsed mode shows Thinking instead of Running when no tool is active" {
     } });
     var working_ctx = ctx;
     working_ctx.stream.phase = .working;
-    try std.testing.expectEqualStrings("• Working", frameOwnedActivityProjection(&dot_buf, &shell, working_ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Working", buildLiveRow(&dot_buf, &shell, working_ctx, null).?.label);
 }
 
 test "frame compaction overrides idle and tool activity but not blocking feedback or questions" {
@@ -1434,23 +1363,22 @@ test "frame compaction overrides idle and tool activity but not blocking feedbac
         .input = &input,
     };
     var buf: [256]u8 = undefined;
-    try std.testing.expectEqualStrings("• Compacting 0% (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
-    try std.testing.expectEqual(ActivityBlink.dark, frameActivityBlink(ctx));
+    const compact = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqualStrings("• Compacting 0% (1s)", compact.label);
+    try std.testing.expectEqual(ActivityBlink.dark, compact.blink);
     try std.testing.expect(!ctx.stream.active);
-    ctx.activity = .{ .tool_slot = .{ .entry_id = 1, .fallback_label = "reading", .active = true, .kind = .read } };
-    try std.testing.expectEqualStrings("• Compacting 0% (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
     ctx.activity = .{ .turn_thinking = .{ .label = "Blocking status", .tone = .danger } };
-    try std.testing.expectEqualStrings("Blocking status", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("Blocking status", buildLiveRow(&buf, &shell, ctx, null).?.label);
     ctx.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
-    try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, ctx, null) == .none);
+    try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
     ctx.question = null;
     state.settle(id, .{ .outcome = .cancelled }, 2_500);
     ctx.compaction = state.snapshot;
     ctx.activity = .none;
-    try std.testing.expectEqual(ActivityProjection.Tone.neutral, frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.tone);
+    try std.testing.expectEqual(ActivityProjection.Tone.neutral, buildLiveRow(&buf, &shell, ctx, null).?.tone);
     try std.testing.expect(state.dismiss(id, state.snapshot.revision));
     ctx.compaction = state.snapshot;
-    try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, ctx, null) == .none);
+    try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
 }
 
 test "an idle agent has no standalone wait activity row until a turn starts" {
@@ -1466,17 +1394,15 @@ test "an idle agent has no standalone wait activity row until a turn starts" {
         .now_ms = 11_300,
     };
     var buf: [256]u8 = undefined;
-    try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, ctx, null) == .none);
+    try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
 
     // A waiting prompt's row takes the activity row, on its clock from Enter.
-    ctx.pending_prompt_activity = true;
     ctx.waiting_clock = .{ .started_ms = 10_000 };
-    try std.testing.expectEqualStrings("• Working (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
-    ctx.pending_prompt_activity = false;
+    try std.testing.expectEqualStrings("• Working (1s)", buildLiveRow(&buf, &shell, ctx, null).?.label);
     ctx.waiting_clock = null;
 
     ctx.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
-    try std.testing.expect(frameOwnedActivityProjection(&buf, &shell, ctx, null) == .none);
+    try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
 }
 
 test "a waiting prompt's first frame says Working with its seconds from Enter, over a status the last turn left" {
@@ -1486,7 +1412,6 @@ test "a waiting prompt's first frame says Working with its seconds from Enter, o
     defer shell.deinit(std.testing.allocator);
     const ctx: RenderContext = .{
         .stream = .{},
-        .pending_prompt_activity = true,
         .waiting_clock = .{ .started_ms = 20_000 },
         .has_api_key = true,
         .model = "gpt-5.1",
@@ -1495,25 +1420,18 @@ test "a waiting prompt's first frame says Working with its seconds from Enter, o
     };
 
     var label_buf: [128]u8 = undefined;
-    switch (frameOwnedActivityProjection(&label_buf, &shell, ctx, null)) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqualStrings("• Working (0s)", thinking.label);
-            try std.testing.expectEqual(ActivityProjection.Tone.live, thinking.tone);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
-    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
-    try std.testing.expect(waitHoldsRow(ctx));
+    const row = buildLiveRow(&label_buf, &shell, ctx, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("• Working (0s)", row.label);
+    try std.testing.expectEqual(ActivityProjection.Tone.live, row.tone);
+    try std.testing.expectEqual(ActivityBlink.lit, row.blink);
+    try std.testing.expectEqual(LiveRow.Kind.wait_setup, row.kind);
 
     var retry_ctx = ctx;
     retry_ctx.activity = .{ .turn_thinking = .{
         .label = "Previous request failed",
         .tone = .danger,
     } };
-    switch (frameOwnedActivityProjection(&label_buf, &shell, retry_ctx, null)) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Working (0s)", thinking.label),
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    try std.testing.expectEqualStrings("• Working (0s)", buildLiveRow(&label_buf, &shell, retry_ctx, null).?.label);
 }
 
 test "a waiting row counts from Enter and blinks on that one clock" {
@@ -1523,7 +1441,6 @@ test "a waiting row counts from Enter and blinks on that one clock" {
     defer shell.deinit(std.testing.allocator);
     var ctx: RenderContext = .{
         .stream = .{},
-        .pending_prompt_activity = true,
         .waiting_clock = .{ .started_ms = 18_000 },
         .has_api_key = true,
         .model = "gpt-5.1",
@@ -1531,25 +1448,27 @@ test "a waiting row counts from Enter and blinks on that one clock" {
         .now_ms = 20_000,
     };
     var buf: [128]u8 = undefined;
-    try std.testing.expectEqualStrings("• Working (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Working (2s)", buildLiveRow(&buf, &shell, ctx, null).?.label);
     ctx.waiting_clock = .{ .started_ms = 5_000 };
     ctx.now_ms = 5_000 + 75 * std.time.ms_per_s;
-    try std.testing.expectEqualStrings("• Working (1m15s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Working (1m15s)", buildLiveRow(&buf, &shell, ctx, null).?.label);
 
     // Each of its seconds starts with the bullet on.
     ctx.waiting_clock = .{ .started_ms = 10_000 };
     ctx.now_ms = 12_100;
-    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.lit, buildLiveRow(&buf, &shell, ctx, null).?.blink);
     ctx.now_ms = 12_600;
-    try std.testing.expectEqual(ActivityBlink.dark, frameActivityBlink(ctx));
+    try std.testing.expectEqual(ActivityBlink.dark, buildLiveRow(&buf, &shell, ctx, null).?.blink);
     // A clock held for the person's sign-in keeps its seconds and a steady bullet.
     ctx.waiting_clock = .{ .started_ms = 10_000, .waiting_since_ms = 11_200 };
-    try std.testing.expectEqualStrings("• Working (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
-    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
+    const held = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqualStrings("• Working (1s)", held.label);
+    try std.testing.expectEqual(ActivityBlink.lit, held.blink);
     // A wall clock that stepped back behind the start shows (0s) and a lit bullet, never a bare word.
     ctx.waiting_clock = .{ .started_ms = 30_000 };
-    try std.testing.expectEqualStrings("• Working (0s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
-    try std.testing.expectEqual(ActivityBlink.lit, frameActivityBlink(ctx));
+    const back = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqualStrings("• Working (0s)", back.label);
+    try std.testing.expectEqual(ActivityBlink.lit, back.blink);
 }
 
 test "a turn on screen shows its own row on the clock its prompt handed it, not the waiting row" {
@@ -1567,16 +1486,18 @@ test "a turn on screen shows its own row on the clock its prompt handed it, not 
         .input = &input,
         .now_ms = 20_000,
     };
-    try std.testing.expectEqualStrings("• Working (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
-    try std.testing.expect(!waitHoldsRow(ctx));
-    try std.testing.expectEqual(ActivityBlink.of(activity_status.activityBlinkVisible(ctx.stream, ctx.now_ms).?), frameActivityBlink(ctx));
+    const turn = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqualStrings("• Working (2s)", turn.label);
+    try std.testing.expect(turn.kind != .wait_setup);
+    try std.testing.expectEqual(ActivityBlink.of(activity_status.activityBlinkVisible(ctx.stream, ctx.now_ms).?), turn.blink);
     // A visible compaction takes the row from a waiting prompt too.
     ctx.stream = .{};
     var activity: @import("../../core/output/compaction_activity.zig").State = .{};
     _ = activity.begin(.manual, null, 19_000);
     ctx.compaction = activity.snapshot;
-    try std.testing.expect(!waitHoldsRow(ctx));
-    try std.testing.expectEqualStrings("• Compacting 0% (1s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    const compact = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expect(compact.kind != .wait_setup);
+    try std.testing.expectEqualStrings("• Compacting 0% (1s)", compact.label);
 }
 
 test "a waiting row never leaves its bullet to the animation phase" {
@@ -1588,20 +1509,22 @@ test "a waiting row never leaves its bullet to the animation phase" {
     const now_ms: i64 = 20_000;
     var rows: [4]RenderContext = @splat(base);
     // A prompt that waits to start after being idle.
-    rows[0].pending_prompt_activity = true;
     rows[0].waiting_clock = .{ .started_ms = now_ms - 100 };
     // A waiting row in the first and the second half of one of its seconds,
     // and one whose clock starts after the frame's.
     for (rows[1..], [_]i64{ now_ms - 2_100, now_ms - 2_600, now_ms + 500 }) |*row, started_ms| {
-        row.pending_prompt_activity = true;
         row.waiting_clock = .{ .started_ms = started_ms };
     }
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    var buf: [128]u8 = undefined;
     const expected = [_]ActivityBlink{ .lit, .lit, .dark, .lit };
     for (rows, expected) |row, blink| {
         var ctx = row;
         ctx.now_ms = now_ms;
-        try std.testing.expect(waitHoldsRow(ctx));
-        try std.testing.expectEqual(blink, frameActivityBlink(ctx));
+        const built = buildLiveRow(&buf, &shell, ctx, null).?;
+        try std.testing.expectEqual(LiveRow.Kind.wait_setup, built.kind);
+        try std.testing.expectEqual(blink, built.blink);
     }
 }
 
@@ -1622,15 +1545,15 @@ test "a running turn's own status keeps the row, and a waiting prompt's row repl
         .now_ms = 20_000,
     };
     // The retry's own row says more, so it stays, and its bullet keeps the turn's clock.
-    try std.testing.expectEqualStrings(retrying.label, frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
-    try std.testing.expectEqual(ActivityBlink.of(activity_status.activityBlinkVisible(ctx.stream, ctx.now_ms).?), frameActivityBlink(ctx));
-    try std.testing.expect(!waitHoldsRow(ctx));
+    const status_row = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqualStrings(retrying.label, status_row.label);
+    try std.testing.expectEqual(ActivityBlink.of(activity_status.activityBlinkVisible(ctx.stream, ctx.now_ms).?), status_row.blink);
+    try std.testing.expect(status_row.kind != .wait_setup);
 
     // No turn runs: the waiting prompt's row takes the row from a status the last turn left.
     ctx.stream = .{};
-    ctx.pending_prompt_activity = true;
     ctx.activity = .{ .turn_thinking = .{ .label = "⚠ Blocked by the content filter", .tone = .danger } };
-    try std.testing.expectEqualStrings("• Working (2s)", frameOwnedActivityProjection(&buf, &shell, ctx, null).turn_thinking.label);
+    try std.testing.expectEqualStrings("• Working (2s)", buildLiveRow(&buf, &shell, ctx, null).?.label);
 }
 
 test "frame-owned activity renders the thinking elapsed counter from the frame clock" {
@@ -1648,10 +1571,7 @@ test "frame-owned activity renders the thinking elapsed counter from the frame c
     };
 
     var counter_buf: [128]u8 = undefined;
-    switch (frameOwnedActivityProjection(&counter_buf, &shell, ctx, null)) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings("• Working (3s)", thinking.label),
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    try std.testing.expectEqualStrings("• Working (3s)", (buildLiveRow(&counter_buf, &shell, ctx, null) orelse return error.TestUnexpectedResult).label);
 }
 
 test "frame-owned activity keeps active tools out of the turn status row" {
@@ -1666,23 +1586,13 @@ test "frame-owned activity keeps active tools out of the turn status row" {
         .stream = .{ .active = true, .last_activity_kind = .read, .read_count = 1 },
         .has_api_key = true,
         .model = "gpt-5.1",
-        .activity = .{ .tool_slot = .{
-            .entry_id = 123,
-            .fallback_label = "reading src/main.zig",
-            .active = true,
-            .kind = .read,
-        } },
         .input = &input,
     };
 
     var active_buf: [256]u8 = undefined;
-    switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Working", thinking.label);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    const row = buildLiveRow(&active_buf, &shell, ctx, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ActivityProjection.Tone.thinking, row.tone);
+    try std.testing.expectEqualStrings("• Working", row.label);
 }
 
 test "current frame-owned activity leaves the focused tool in the transcript" {
@@ -1707,59 +1617,18 @@ test "current frame-owned activity leaves the focused tool in the transcript" {
         },
         .has_api_key = true,
         .model = "test-model",
-        .activity = .{ .tool_slot = .{
-            .entry_id = 123,
-            .fallback_label = "● Running\x1b[0m \x1b[38;5;245mzig build test\x1b[0m\n",
-            .active = true,
-            .kind = .command,
-        } },
         .now_ms = 13_000,
         .input = &input,
     };
 
     var active_buf: [256]u8 = undefined;
-    const projection = frameOwnedActivityProjection(&active_buf, &shell, ctx, null);
-    switch (projection) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings(
-            "• Running (12s) (↑50k ↓1.2k)",
-            thinking.label,
-        ),
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    try std.testing.expectEqualStrings("• Running (12s) (↑50k ↓1.2k)", (buildLiveRow(&active_buf, &shell, ctx, null) orelse return error.TestUnexpectedResult).label);
 
     var streaming_buf: [256]u8 = undefined;
     var streaming_ctx = ctx;
     streaming_ctx.stream.phase = .generating;
     streaming_ctx.writing_response = true;
-    switch (frameOwnedActivityProjection(&streaming_buf, &shell, streaming_ctx, null)) {
-        .turn_thinking => |thinking| try std.testing.expectEqualStrings(
-            "• Generating (12s) (↑50k ↓1.2k)",
-            thinking.label,
-        ),
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
-}
-
-test "minimal connected tool label clips with an ellipsis" {
-    const shared_theme = @import("../../core/shared/theme.zig");
-    const alloc = std.testing.allocator;
-    const projection: ActivityProjection = .{ .tool_slot = .{
-        .entry_id = 123,
-        .fallback_label = "● Running\x1b[0m \x1b[38;5;245mzig build test with a deliberately long target\x1b[0m\n",
-        .thinking_label = "• Thinking",
-        .active = true,
-        .kind = .command,
-    } };
-
-    var label: std.ArrayList(u8) = .empty;
-    defer label.deinit(alloc);
-    try appendActivityToolLabel(alloc, &label, projection, 24);
-
-    try std.testing.expect(std.mem.startsWith(u8, label.items, shared_theme.fx_dark.statusline_style ++ "└ Running"));
-    try std.testing.expect(std.mem.find(u8, label.items, "\x1b[1m") == null);
-    try std.testing.expect(std.mem.find(u8, label.items, "…") != null);
-    try std.testing.expect(std.mem.findScalar(u8, label.items, '\n') == null);
-    try std.testing.expect(display_width.visibleWidthIgnoringAnsi(label.items) <= 24);
+    try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", (buildLiveRow(&streaming_buf, &shell, streaming_ctx, null) orelse return error.TestUnexpectedResult).label);
 }
 
 test "frame-owned activity keeps a live retrying status in place of the thinking row" {
@@ -1779,13 +1648,9 @@ test "frame-owned activity keeps a live retrying status in place of the thinking
     };
 
     var active_buf: [256]u8 = undefined;
-    switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqual(ActivityProjection.Tone.live, thinking.tone);
-            try std.testing.expectEqualStrings("• Gateway error · retrying (try 4) · 1m 20s", thinking.label);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    const row = buildLiveRow(&active_buf, &shell, ctx, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ActivityProjection.Tone.live, row.tone);
+    try std.testing.expectEqualStrings("• Gateway error · retrying (try 4) · 1m 20s", row.label);
 }
 
 test "frame-owned activity preserves route recovery status tone" {
@@ -1805,13 +1670,9 @@ test "frame-owned activity preserves route recovery status tone" {
     };
 
     var active_buf: [256]u8 = undefined;
-    switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqual(ActivityProjection.Tone.warning, thinking.tone);
-            try std.testing.expectEqualStrings("⚠ API error · attempt 1/3 failed · retrying", thinking.label);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    const row = buildLiveRow(&active_buf, &shell, ctx, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ActivityProjection.Tone.warning, row.tone);
+    try std.testing.expectEqualStrings("⚠ API error · attempt 1/3 failed · retrying", row.label);
 
     var question_ctx = ctx;
     question_ctx.question = .{
@@ -1819,7 +1680,7 @@ test "frame-owned activity preserves route recovery status tone" {
         .current_index = 0,
         .entry_count = 0,
     };
-    try std.testing.expect(frameOwnedActivityProjection(&active_buf, &shell, question_ctx, null) == .none);
+    try std.testing.expect(buildLiveRow(&active_buf, &shell, question_ctx, null) == null);
 }
 
 test "frame-owned activity shows live streaming token progress" {
@@ -1848,26 +1709,18 @@ test "frame-owned activity shows live streaming token progress" {
     };
 
     var active_buf: [256]u8 = undefined;
-    switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", thinking.label);
-            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    const row = buildLiveRow(&active_buf, &shell, ctx, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", row.label);
+    try std.testing.expectEqual(ActivityProjection.Tone.thinking, row.tone);
 
     // Pacer caught up mid-response and is waiting on the next chunk: the
     // Generating phase holds instead of flipping inside every gap.
     var drained_ctx = ctx;
     drained_ctx.writing_response = false;
     var drained_buf: [256]u8 = undefined;
-    switch (frameOwnedActivityProjection(&drained_buf, &shell, drained_ctx, null)) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", thinking.label);
-            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    const drained = buildLiveRow(&drained_buf, &shell, drained_ctx, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", drained.label);
+    try std.testing.expectEqual(ActivityProjection.Tone.thinking, drained.tone);
 
     // The model moved on to a tool payload that prints nothing: only the phase
     // word changes while the marker, turn clock, and token totals remain.
@@ -1876,58 +1729,40 @@ test "frame-owned activity shows live streaming token progress" {
     composing_ctx.stream.turn_started_ms = 1_000;
     composing_ctx.now_ms = 13_000;
     var stalled_buf: [256]u8 = undefined;
-    switch (frameOwnedActivityProjection(&stalled_buf, &shell, composing_ctx, null)) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqualStrings("• Running (12s) (↑50k ↓1.2k)", thinking.label);
-            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    const stalled = buildLiveRow(&stalled_buf, &shell, composing_ctx, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("• Running (12s) (↑50k ↓1.2k)", stalled.label);
+    try std.testing.expectEqual(ActivityProjection.Tone.thinking, stalled.tone);
 
     var tail_ctx = ctx;
     tail_ctx.stream.active = false;
     tail_ctx.completed_assistant_presentation_tail = true;
     var tail_buf: [256]u8 = undefined;
-    switch (frameOwnedActivityProjection(&tail_buf, &shell, tail_ctx, null)) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", thinking.label);
-            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    const tail = buildLiveRow(&tail_buf, &shell, tail_ctx, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("• Generating (12s) (↑50k ↓1.2k)", tail.label);
+    try std.testing.expectEqual(ActivityProjection.Tone.thinking, tail.tone);
 
     var done_ctx = tail_ctx;
     done_ctx.writing_response = false;
     done_ctx.completed_assistant_presentation_tail = false;
     var done_buf: [256]u8 = undefined;
-    try std.testing.expect(frameOwnedActivityProjection(&done_buf, &shell, done_ctx, null) == .none);
+    try std.testing.expect(buildLiveRow(&done_buf, &shell, done_ctx, null) == null);
 }
 
 test "static turn status reserves wrapped activity rows" {
     const label = "⚠ API access denied · HTTP 403 · Provider: wafer · Your team has restricted access to this provider. Contact the owner of the account.";
-    const projection: ActivityProjection = .{ .turn_thinking = .{
-        .label = label,
-        .tone = .danger,
-    } };
-    const normal_thinking: ActivityProjection = .{ .turn_thinking = .{
-        .label = label,
-        .tone = .thinking,
-    } };
+    const status_row: LiveRow = .{ .kind = .status, .label = label, .tone = .danger, .max_rows = max_static_status_activity_rows };
+    const normal_thinking: LiveRow = .{ .kind = .turn, .label = label };
 
-    try std.testing.expectEqual(@as(u16, 1), activityProjectionRows(normal_thinking, 42));
-    try std.testing.expect(activityProjectionRows(projection, 42) > 1);
-    try std.testing.expectEqual(@as(u16, 1), activityProjectionRows(projection, 160));
+    try std.testing.expectEqual(@as(u16, 1), normal_thinking.rowCount(42));
+    try std.testing.expect(status_row.rowCount(42) > 1);
+    try std.testing.expectEqual(@as(u16, 1), status_row.rowCount(160));
 }
 
 test "static turn status wraps at word boundaries" {
-    const label = "⚠ aaaaaaaa bbbbbbbbbbb";
-    const projection: ActivityProjection = .{ .turn_thinking = .{
-        .label = label,
-        .tone = .danger,
-    } };
+    const status_row: LiveRow = .{ .kind = .status, .label = "⚠ aaaaaaaa bbbbbbbbbbb", .tone = .danger, .max_rows = max_static_status_activity_rows };
 
-    try std.testing.expectEqual(@as(u16, 3), activityProjectionRows(projection, 12));
-    try std.testing.expectEqual(@as(u16, 1), activityProjectionRows(projection, 30));
+    try std.testing.expectEqual(@as(u16, 3), status_row.rowCount(12));
+    try std.testing.expectEqual(@as(u16, 1), status_row.rowCount(30));
 }
 
 test "frame-owned activity uses clipped command activity label" {
@@ -1947,21 +1782,379 @@ test "frame-owned activity uses clipped command activity label" {
         },
         .has_api_key = true,
         .model = "gpt-5.1",
-        .activity = .{ .tool_slot = .{
-            .entry_id = 123,
-            .fallback_label = "running read-only tools",
-            .active = true,
-            .kind = .command,
-        } },
         .input = &input,
     };
 
     var active_buf: [256]u8 = undefined;
-    switch (frameOwnedActivityProjection(&active_buf, &shell, ctx, null)) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqual(ActivityProjection.Tone.thinking, thinking.tone);
-            try std.testing.expectEqualStrings("• Working (↑10 ↓20)", thinking.label);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
+    const row = buildLiveRow(&active_buf, &shell, ctx, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(ActivityProjection.Tone.thinking, row.tone);
+    try std.testing.expectEqualStrings("• Working (↑10 ↓20)", row.label);
+    try std.testing.expectEqual(std.mem.find(u8, row.label, " (↑"), row.dim_from);
+}
+
+test "buildLiveRow formats waiting_on, sanitizes SubagentProblem, enforces modals, and rolls back small buffers" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    var buf: [512]u8 = undefined;
+    var ctx: RenderContext = .{
+        .stream = .{},
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+        .now_ms = 128_000,
+        .idle_wait = .{ .subagents = 2, .monitors = 1, .since_ms = 1_000, .problem = .{ .kind = .retrying, .count = 5, .detail = "Gateway error\nline2" } },
+    };
+    const row = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqual(LiveRow.Kind.waiting_on, row.kind);
+    try std.testing.expectEqual(ActivityProjection.Tone.live, row.tone);
+    try std.testing.expectEqual(@as(u8, 1), row.max_rows);
+    try std.testing.expectEqual(@as(?usize, null), row.dim_from);
+    try std.testing.expectEqualStrings("• Waiting on 2 subagents (2 retrying · Gateway error) and 1 monitor (2m7s)", row.label);
+    // Modals and full transcript suppress the live row.
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(std.testing.allocator);
+    _ = try card.syncFromWait(std.testing.allocator, 1, .{ .kind = .need_user, .need = .quota }, "worker");
+    ctx.question = card.projection();
+    try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
+    ctx.question = null;
+    ctx.transcript_depth = .full;
+    try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
+    ctx.transcript_depth = .inline_mode;
+    // Sanitization, count == 0 drop, monitor-only drop, and since_ms == 0 2 Hz beat.
+    ctx.idle_wait = .{ .subagents = 1, .since_ms = 1_000, .problem = .{ .kind = .needs_user, .count = 0, .detail = "ignored" } };
+    try std.testing.expectEqualStrings("• Waiting on 1 subagent (2m7s)", buildLiveRow(&buf, &shell, ctx, null).?.label);
+    ctx.idle_wait = .{ .subagents = 0, .monitors = 2, .since_ms = 0, .problem = .{ .kind = .errored, .count = 1, .detail = "ignored" } };
+    const mon = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqualStrings("• Waiting on 2 monitors", mon.label);
+    try std.testing.expectEqual(@as(?turn_clock.Marks, .{ .started_ms = 1 }), mon.beat_clock);
+    for ([_][]const u8{ "\x1b[2Jbad", "\xc2\x9b2Jbad", "   " }) |detail| {
+        ctx.idle_wait = .{ .subagents = 1, .since_ms = 1_000, .problem = .{ .kind = .stalled, .count = 1, .detail = detail } };
+        try std.testing.expectEqualStrings("• Waiting on 1 subagent (1 stalled) (2m7s)", buildLiveRow(&buf, &shell, ctx, null).?.label);
     }
+    ctx.idle_wait = .{ .subagents = 1, .since_ms = 1_000, .problem = .{ .kind = .retrying, .count = 1, .detail = "foo\tbar\x00\u{202e}baz" } };
+    try std.testing.expectEqualStrings("• Waiting on 1 subagent (1 retrying · foobarbaz) (2m7s)", buildLiveRow(&buf, &shell, ctx, null).?.label);
+    // Small buffers roll back cleanly with no split UTF-8 or dangling separator.
+    ctx.idle_wait = .{ .subagents = 1, .monitors = 1, .since_ms = 1_000, .problem = .{ .kind = .errored, .count = 1, .detail = "err" } };
+    for (0..80) |len| {
+        if (buildLiveRow(buf[0..len], &shell, ctx, null)) |short| {
+            try std.testing.expect(std.unicode.utf8ValidateSlice(short.label));
+            try std.testing.expect(!std.mem.endsWith(u8, short.label, " · "));
+            try std.testing.expect(!std.mem.endsWith(u8, short.label, " ("));
+        }
+    }
+}
+
+test "buildLiveRow priority chain and subagent problem contract" {
+    const alloc = std.testing.allocator;
+    const CompactionState = @import("../../core/output/compaction_activity.zig").State;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(alloc);
+    var prompt: approval_prompt.ApprovalPrompt = .{};
+    defer prompt.deinit(alloc);
+    _ = try prompt.syncRequest(alloc, .{ .label = "shell.run echo hi" });
+    const approval = prompt.projection().?;
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(alloc);
+    _ = try card.syncFromWait(alloc, 1, .{ .kind = .need_user, .need = .quota }, "worker");
+    var compact_state: CompactionState = .{};
+    const cid = compact_state.begin(.manual, null, 10_000);
+    compact_state.running(cid, .summary);
+
+    var buf: [512]u8 = undefined;
+    var ctx: RenderContext = .{
+        .stream = .{},
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+        .now_ms = 15_000,
+        .waiting_clock = .{ .started_ms = 12_000 },
+        .activity = .{ .turn_thinking = .{ .label = "⚠ Status error", .tone = .danger } },
+        .idle_wait = .{ .subagents = 1, .since_ms = 0 },
+    };
+
+    // Modals and full transcript suppress every live row kind.
+    try std.testing.expect(buildLiveRow(&buf, &shell, ctx, approval) == null);
+    ctx.question = .{ .current_entry = null, .current_index = 0, .entry_count = 0 };
+    try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
+    ctx.question = card.projection();
+    try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
+    ctx.question = null;
+    ctx.transcript_depth = .full;
+    try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
+    ctx.transcript_depth = .inline_mode;
+
+    // Priority chain: wait_setup > status > compaction > turn > waiting_on > null.
+    const setup = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqual(LiveRow.Kind.wait_setup, setup.kind);
+    try std.testing.expectEqual(ActivityProjection.Tone.live, setup.tone);
+    try std.testing.expectEqual(@as(?usize, null), setup.dim_from);
+
+    ctx.waiting_clock = null;
+    ctx.compaction = compact_state.snapshot;
+    const status = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqual(LiveRow.Kind.status, status.kind);
+    try std.testing.expectEqual(max_static_status_activity_rows, status.max_rows);
+    try std.testing.expectEqual(@as(?usize, null), status.dim_from);
+
+    ctx.activity = .none;
+    ctx.stream = .{ .active = true, .phase = .working, .token_progress = .{ .input_tokens = 12, .output_tokens = 34 } };
+    const compact = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqual(LiveRow.Kind.compaction, compact.kind);
+    try std.testing.expectEqual(@as(u8, 1), compact.max_rows);
+    compact_state.settle(cid, .{ .outcome = .cancelled }, 15_000);
+    ctx.compaction = compact_state.snapshot;
+    try std.testing.expectEqual(max_static_status_activity_rows, buildLiveRow(&buf, &shell, ctx, null).?.max_rows);
+
+    ctx.compaction = .{};
+    const turn_tok = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqual(LiveRow.Kind.turn, turn_tok.kind);
+    try std.testing.expectEqual(std.mem.find(u8, turn_tok.label, " (↑"), turn_tok.dim_from);
+    try std.testing.expect(turn_tok.dim_from != null);
+
+    ctx.stream.token_progress = .{};
+    try std.testing.expectEqual(@as(?usize, null), buildLiveRow(&buf, &shell, ctx, null).?.dim_from);
+
+    ctx.stream = .{ .active = false, .token_progress = .{ .input_tokens = 3, .output_tokens = 4 } };
+    ctx.completed_assistant_presentation_tail = true;
+    const tail = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqual(LiveRow.Kind.turn, tail.kind);
+    try std.testing.expectEqual(std.mem.find(u8, tail.label, " (↑"), tail.dim_from);
+    ctx.completed_assistant_presentation_tail = false;
+    ctx.writing_response = true;
+    const done = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqual(LiveRow.Kind.turn, done.kind);
+    try std.testing.expectEqual(ActivityProjection.Tone.neutral, done.tone);
+    ctx.writing_response = false;
+
+    const untimed = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqual(LiveRow.Kind.waiting_on, untimed.kind);
+    try std.testing.expectEqualStrings("• Waiting on 1 subagent", untimed.label);
+    try std.testing.expectEqual(@as(?turn_clock.Marks, .{ .started_ms = 1 }), untimed.beat_clock);
+    try std.testing.expectEqual(@as(?usize, null), untimed.dim_from);
+
+    ctx.idle_wait = .{ .reminders = 2 };
+    try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
+
+    // Table-driven SubagentProblem kinds, counts, clamping, and monitors.
+    const cases = [_]struct {
+        wait: activity_status.IdleWait,
+        expected: []const u8,
+    }{
+        .{ .wait = .{ .subagents = 1, .problem = .{ .kind = .needs_user, .count = 1, .detail = "approval" } }, .expected = "• Waiting on 1 subagent (1 needs you · approval)" },
+        .{ .wait = .{ .subagents = 2, .problem = .{ .kind = .needs_user, .count = 2 } }, .expected = "• Waiting on 2 subagents (2 need you)" },
+        .{ .wait = .{ .subagents = 1, .problem = .{ .kind = .errored, .count = 1, .detail = "Provider error" } }, .expected = "• Waiting on 1 subagent (1 error · Provider error)" },
+        .{ .wait = .{ .subagents = 3, .problem = .{ .kind = .errored, .count = 2 } }, .expected = "• Waiting on 3 subagents (2 errors)" },
+        .{ .wait = .{ .subagents = 1, .problem = .{ .kind = .stalled, .count = 1 } }, .expected = "• Waiting on 1 subagent (1 stalled)" },
+        .{ .wait = .{ .subagents = 2, .problem = .{ .kind = .stalled, .count = 2, .detail = "no progress" } }, .expected = "• Waiting on 2 subagents (2 stalled · no progress)" },
+        .{ .wait = .{ .subagents = 1, .problem = .{ .kind = .retrying, .count = 1, .detail = "Gateway error" } }, .expected = "• Waiting on 1 subagent (1 retrying · Gateway error)" },
+        .{ .wait = .{ .subagents = 2, .problem = .{ .kind = .retrying, .count = 9, .detail = "Rate limited" } }, .expected = "• Waiting on 2 subagents (2 retrying · Rate limited)" },
+        .{ .wait = .{ .subagents = 2, .problem = .{ .kind = .retrying, .count = 0, .detail = "ignored" } }, .expected = "• Waiting on 2 subagents" },
+        .{ .wait = .{ .subagents = 0, .monitors = 1, .problem = .{ .kind = .errored, .count = 1, .detail = "ignored" } }, .expected = "• Waiting on 1 monitor" },
+        .{ .wait = .{ .subagents = 2, .monitors = 3, .since_ms = 10_000, .problem = .{ .kind = .stalled, .count = 1 } }, .expected = "• Waiting on 2 subagents (1 stalled) and 3 monitors (5s)" },
+        .{ .wait = .{ .subagents = 1, .monitors = 1, .since_ms = 20_000 }, .expected = "• Waiting on 1 subagent and 1 monitor (0s)" },
+    };
+    for (cases) |c| {
+        ctx.idle_wait = c.wait;
+        const row = buildLiveRow(&buf, &shell, ctx, null).?;
+        try std.testing.expectEqual(LiveRow.Kind.waiting_on, row.kind);
+        try std.testing.expectEqual(ActivityProjection.Tone.live, row.tone);
+        try std.testing.expectEqual(@as(u8, 1), row.max_rows);
+        try std.testing.expectEqual(@as(?usize, null), row.dim_from);
+        try std.testing.expectEqualStrings(c.expected, row.label);
+    }
+}
+
+test "buildLiveRow fuzz: random events and malformed subagent problems" {
+    const alloc = std.testing.allocator;
+    const CompactionState = @import("../../core/output/compaction_activity.zig").State;
+    const Problem = activity_status.SubagentProblem;
+    var input = InputRuntime{};
+    defer input.deinit(alloc);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(alloc);
+    var prompt: approval_prompt.ApprovalPrompt = .{};
+    defer prompt.deinit(alloc);
+    _ = try prompt.syncRequest(alloc, .{ .label = "shell.run true" });
+    const approval = prompt.projection().?;
+    var card: question_prompt.QuestionPrompt = .{};
+    defer card.deinit(alloc);
+    _ = try card.syncFromWait(alloc, 1, .{ .kind = .need_user, .need = .quota }, "worker");
+    var buf: [512]u8 = undefined;
+
+    const checkRow = struct {
+        fn run(row: LiveRow, max_len: ?usize) !void {
+            errdefer std.debug.print("checkRow fail kind={s} len={d} max={?d} dim={?d} valid_utf8={}\n", .{
+                @tagName(row.kind),
+                row.label.len,
+                max_len,
+                row.dim_from,
+                std.unicode.utf8ValidateSlice(row.label),
+            });
+            if (max_len) |limit| try std.testing.expect(row.label.len <= limit);
+            try std.testing.expect(std.unicode.utf8ValidateSlice(row.label));
+            var it = std.unicode.Utf8View.initUnchecked(row.label).iterator();
+            while (it.nextCodepoint()) |cp| {
+                try std.testing.expect(cp >= 0x20 and cp != 0x7f);
+                try std.testing.expect(!(cp >= 0x80 and cp <= 0x9f));
+                try std.testing.expect(!text_utils.isNonPrintingCodepoint(cp));
+            }
+            if (row.dim_from) |off| {
+                try std.testing.expect(off <= row.label.len);
+                if (off < row.label.len) try std.testing.expect((row.label[off] & 0xc0) != 0x80);
+            }
+            try std.testing.expect(!std.mem.endsWith(u8, row.label, " · "));
+            try std.testing.expect(!std.mem.endsWith(u8, row.label, " ("));
+        }
+    }.run;
+
+    const raw_ff: [128]u8 = @splat(0xff);
+    const long_a: [200]u8 = @splat('a');
+    const broken = [_][]const u8{
+        "\n",            "\r",            "\x1b[2J",           "\xc2\x9b2J",
+        "\xc2\x90",      "\xc2\x9d",      "\xc2\x85",          "\xe2\x80\xa8",
+        "\xe2\x80\xa9",  "\xe2\x80\xae",  "\xe2\x81\xa6",      "\xef\xbb\xbf",
+        "\x00",          "a\tb",          "\x7f",              &raw_ff,
+        &long_a,         "ok\x1b[2Jbad",  "ok\xc2\x9b2Jbad",   "ok\xc2\x90bad",
+        "ok\xc2\x9dbad", "ok\xc2\x85bad", "ok\xe2\x80\xa8bad", "ok\xe2\x80\xa9bad",
+        "\xc2\x98x",     "\xc2\x9ex",     "\xc2\x9fx",         "\x9b2J",
+    };
+
+    var ctx: RenderContext = .{ .stream = .{}, .has_api_key = true, .model = "gpt-5.1", .input = &input, .now_ms = 50_000 };
+    for (broken) |detail| {
+        ctx.idle_wait = .{ .subagents = 2, .monitors = 1, .since_ms = 42_000, .problem = .{ .kind = .retrying, .count = 1, .detail = detail } };
+        for (0..41) |len| {
+            if (buildLiveRow(buf[0..len], &shell, ctx, null)) |row| {
+                try checkRow(row, len);
+                try std.testing.expectEqual(std.mem.count(u8, row.label, "("), std.mem.count(u8, row.label, ")"));
+            }
+        }
+        const full = buildLiveRow(&buf, &shell, ctx, null).?;
+        try checkRow(full, buf.len);
+        if (std.mem.find(u8, detail, "\x1b[2J") != null or std.mem.find(u8, detail, "\xc2\x9b2J") != null) {
+            try std.testing.expect(std.mem.find(u8, full.label, "2J") == null);
+        }
+    }
+    ctx.idle_wait = .{ .subagents = 1, .problem = .{ .kind = .retrying, .count = 1, .detail = "a\tb" } };
+    try std.testing.expectEqualStrings("• Waiting on 1 subagent (1 retrying · ab)", buildLiveRow(&buf, &shell, ctx, null).?.label);
+    ctx.idle_wait = .{ .subagents = 1, .problem = .{ .kind = .retrying, .count = 1, .detail = &long_a } };
+    const capped = buildLiveRow(&buf, &shell, ctx, null).?;
+    const prefix = "• Waiting on 1 subagent (1 retrying · ";
+    try std.testing.expect(capped.label.len - prefix.len - 1 <= Problem.max_detail_bytes);
+    ctx.idle_wait = .{ .subagents = 1, .problem = .{ .kind = .retrying, .count = 1, .detail = &raw_ff } };
+    const replaced = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expect(replaced.label.len - prefix.len - 1 <= Problem.max_detail_bytes);
+
+    var prng = std.Random.DefaultPrng.init(20261229);
+    const rng = prng.random();
+    const phases = std.meta.tags(types.TurnPhase);
+    const tones = std.meta.tags(ActivityProjection.Tone);
+    const kinds = std.meta.tags(Problem.Kind);
+    const nasty = [_]u8{ 0x00, '\t', '\n', '\r', 0x1b, 0x7f, 0x80, 0x85, 0x90, 0x9b, 0x9d, 0xc2, 0xe2, 0xef, 0xff };
+    const status_labels = [_][]const u8{ "⚠ Retry later", "• Reconnecting", "Status note", "⚠ Denied" };
+    var detail_buf: [200]u8 = undefined;
+
+    for (0..1_000) |_| {
+        const now_ms: i64 = @intCast(rng.intRangeAtMost(u64, 0, 10_000_000));
+        const dlen = rng.intRangeAtMost(usize, 0, detail_buf.len);
+        rng.bytes(detail_buf[0..dlen]);
+        for (detail_buf[0..dlen]) |*b| {
+            if (rng.uintLessThan(u8, 4) == 0) b.* = nasty[rng.uintLessThan(usize, nasty.len)];
+        }
+        var cs: CompactionState = .{};
+        if (rng.uintLessThan(u8, 4) == 0) {
+            const id = cs.begin(.manual, null, @min(now_ms, @as(i64, @intCast(rng.intRangeAtMost(u64, 0, 10_000_000)))));
+            if (rng.boolean()) cs.settle(id, .{ .outcome = .cancelled }, now_ms);
+        }
+        const has_modal = rng.uintLessThan(u8, 8) == 0;
+        const rctx: RenderContext = .{
+            .stream = .{
+                .active = rng.boolean(),
+                .phase = phases[rng.uintLessThan(usize, phases.len)],
+                .turn_started_ms = if (rng.boolean()) @intCast(rng.intRangeAtMost(u64, 0, 10_000_000)) else 0,
+                .token_progress = if (rng.boolean()) .{ .input_tokens = rng.uintLessThan(u64, 50_000), .output_tokens = rng.uintLessThan(u64, 50_000) } else .{},
+            },
+            .completed_assistant_presentation_tail = rng.uintLessThan(u8, 5) == 0,
+            .writing_response = rng.uintLessThan(u8, 5) == 0,
+            .waiting_clock = if (rng.uintLessThan(u8, 4) == 0) .{ .started_ms = @intCast(rng.intRangeAtMost(u64, 0, 10_000_000)) } else null,
+            .activity = if (rng.uintLessThan(u8, 4) == 0) .{ .turn_thinking = .{
+                .label = status_labels[rng.uintLessThan(usize, status_labels.len)],
+                .tone = tones[rng.uintLessThan(usize, tones.len)],
+            } } else .none,
+            .compaction = cs.snapshot,
+            .question = if (has_modal and rng.boolean()) .{ .current_entry = null, .current_index = 0, .entry_count = 0 } else if (has_modal and rng.boolean()) card.projection() else null,
+            .transcript_depth = if (has_modal and rng.boolean()) .full else .inline_mode,
+            .idle_wait = .{
+                .subagents = rng.uintLessThan(usize, 5),
+                .monitors = rng.uintLessThan(usize, 4),
+                .reminders = rng.uintLessThan(usize, 3),
+                .since_ms = if (rng.boolean()) @intCast(rng.intRangeAtMost(u64, 0, 10_000_000)) else 0,
+                .problem = if (rng.uintLessThan(u8, 4) != 0) .{
+                    .kind = kinds[rng.uintLessThan(usize, kinds.len)],
+                    .count = rng.uintLessThan(u16, 8),
+                    .detail = detail_buf[0..dlen],
+                } else null,
+            },
+            .now_ms = now_ms,
+            .has_api_key = true,
+            .model = "gpt-5.1",
+            .input = &input,
+        };
+        const out_len = if (rng.uintLessThan(u8, 3) == 0) rng.intRangeAtMost(usize, 0, 40) else rng.intRangeAtMost(usize, 0, buf.len);
+        const maybe_approval: ?approval_prompt.Projection = if (has_modal and rng.boolean()) approval else null;
+        if (buildLiveRow(buf[0..out_len], &shell, rctx, maybe_approval)) |row| {
+            if (row.kind == .waiting_on or out_len >= 128) {
+                try checkRow(row, if (row.kind == .waiting_on) out_len else null);
+            } else if (row.dim_from) |off| {
+                try std.testing.expect(off <= row.label.len);
+                if (off < row.label.len) try std.testing.expect((row.label[off] & 0xc0) != 0x80);
+            }
+            _ = row.rowCount(@intCast(rng.intRangeAtMost(u16, 0, 120)));
+        }
+        const wctx: RenderContext = .{ .stream = .{}, .idle_wait = rctx.idle_wait, .now_ms = now_ms, .has_api_key = true, .model = "gpt-5.1", .input = &input };
+        if (buildLiveRow(buf[0..out_len], &shell, wctx, null)) |wrow| {
+            try std.testing.expectEqual(LiveRow.Kind.waiting_on, wrow.kind);
+            try std.testing.expectEqual(@as(?usize, null), wrow.dim_from);
+            try checkRow(wrow, out_len);
+        }
+    }
+}
+
+test "buildLiveRow appends pending_summary with exact dim_from, respects suppress_idle_wait, and rolls back on overflow" {
+    var input = InputRuntime{};
+    defer input.deinit(std.testing.allocator);
+    var shell = TranscriptRuntime{};
+    defer shell.deinit(std.testing.allocator);
+    var ctx: RenderContext = .{
+        .stream = .{},
+        .idle_wait = .{ .subagents = 1, .since_ms = 1_000 },
+        .pending_summary = "  Ran 1 command · 0s (↑2 ↓5)",
+        .now_ms = 1_000,
+        .has_api_key = true,
+        .model = "gpt-5.1",
+        .input = &input,
+    };
+    var buf: [256]u8 = undefined;
+    const row = buildLiveRow(&buf, &shell, ctx, null).?;
+    try std.testing.expectEqualStrings("• Waiting on 1 subagent (0s) · Ran 1 command · 0s (↑2 ↓5)", row.label);
+    const dim = row.dim_from.?;
+    try std.testing.expectEqualStrings(" · Ran 1 command · 0s (↑2 ↓5)", row.label[dim..]);
+
+    // Rollback on tiny buffer never leaves dangling separator or out-of-range dim_from.
+    for (0..row.label.len) |cap| {
+        if (buildLiveRow(buf[0..cap], &shell, ctx, null)) |small| {
+            try std.testing.expect(small.dim_from == null);
+            try std.testing.expect(!std.mem.endsWith(u8, small.label, " · "));
+            try std.testing.expect(std.unicode.utf8ValidateSlice(small.label));
+        }
+    }
+
+    // Blank summary leaves dim_from null; suppress_idle_wait returns null.
+    ctx.pending_summary = "   ";
+    try std.testing.expectEqual(@as(?usize, null), buildLiveRow(&buf, &shell, ctx, null).?.dim_from);
+    ctx.suppress_idle_wait = true;
+    try std.testing.expect(buildLiveRow(&buf, &shell, ctx, null) == null);
 }

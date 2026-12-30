@@ -154,6 +154,15 @@ noinline fn completePreparedRun(ctx: *const tool_dispatch.DispatchContext, reque
     };
 }
 
+noinline fn stashPendingCall(ctx: *const tool_dispatch.DispatchContext, runtime: *managed_execution.Runtime, run: *managed_execution.PendingRun, reason_line: ?[]const u8, bridge: ?*anyopaque) Allocator.Error!void {
+    const owned_id = try ctx.allocator.dupe(u8, run.execution_id);
+    const owned_reason = if (reason_line) |line| try ctx.allocator.dupe(u8, line) else null;
+    run.execution_id = owned_id;
+    const slot = try ctx.allocator.create(tool_dispatch.PendingCall);
+    slot.* = .{ .handle_id = owned_id, .change_seq = runtime.waitAnyChanged(0, 0), .run = run.*, .reason_line = owned_reason, .bridge_registration = bridge };
+    ctx.pending_call_sink.?.* = slot;
+}
+
 pub noinline fn awaitDeferred(ctx: *const tool_dispatch.DispatchContext, await_call: *const tool_dispatch.AwaitCall) !tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx.*);
     const pending = await_call.call;
@@ -168,12 +177,16 @@ pub noinline fn awaitDeferred(ctx: *const tool_dispatch.DispatchContext, await_c
         pending.bridge_registration = null;
         mcp_call_bridge.unfollow(@ptrCast(@alignCast(p)));
     };
+    const is_wait = pending.run.waiter_id != 0;
     if (await_call.action == .cancel) {
-        runtime.cancelUnpublished(pending.run.execution_id);
+        if (is_wait) runtime.cancelPendingWait(pending.run.execution_id, pending.run.waiter_id) else runtime.cancelUnpublished(pending.run.execution_id);
         return .{ .failure = ctx.allocator.dupe(u8, "command cancelled\n") catch &.{} }; // Empty body on OOM after cancelling.
     }
     const seq_before = runtime.waitAnyChanged(0, 0);
-    const polled = try runtime.pollPendingRun(ctx.allocator, &pending.run, ctx.cancel_flag, ctx.tool_yield_flag);
+    const polled = runtime.pollPendingRun(ctx.allocator, &pending.run, ctx.cancel_flag, ctx.tool_yield_flag) catch |err| {
+        if (is_wait) return runtimeFailure(ctx.*, err);
+        return err;
+    };
     if (polled == .still_running) {
         unfollow = false;
         pending.change_seq = seq_before;
@@ -183,6 +196,7 @@ pub noinline fn awaitDeferred(ctx: *const tool_dispatch.DispatchContext, await_c
     if (polled == .cancelled) return error.Cancelled;
     var prepared = polled.ready;
     defer prepared.deinit(ctx.allocator);
+    if (is_wait) return finishPrepared(withoutSteeringYield(ctx.*, pending.run.yield_time_ms), runtime, &prepared, .command);
     return completePreparedRun(ctx, ctx.allocator, runtime, pending.run.execution_id, pending.run.yield_time_ms, pending.reason_line, &prepared);
 }
 
@@ -1176,12 +1190,8 @@ fn callRun(
         if (deferred != .pending) break :blk deferred.existing;
         var run = deferred.pending;
         errdefer runtime.cancelUnpublished(run.execution_id);
-        const owned_id = try ctx.allocator.dupe(u8, run.execution_id);
-        const owned_reason = if (reason_line) |line| try ctx.allocator.dupe(u8, line) else null;
-        run.execution_id = owned_id;
-        const slot = try ctx.allocator.create(tool_dispatch.PendingCall);
-        slot.* = .{ .handle_id = owned_id, .change_seq = runtime.waitAnyChanged(0, 0), .run = run, .reason_line = owned_reason, .bridge_registration = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |reg| @ptrCast(reg) else null) else null };
-        ctx.pending_call_sink.?.* = slot;
+        const bridge: ?*anyopaque = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |reg| @ptrCast(reg) else null) else null;
+        try stashPendingCall(&ctx, runtime, &run, reason_line, bridge);
         bridge_handed_off = true;
         return .{ .success = &.{} };
     } else runtime.startCaptured(ctx.allocator, start_input);
@@ -2048,8 +2058,17 @@ fn callInteract(
     }
     // While this call waits, the rows of the command's `fx mcp call` requests
     // show in its group. They run whether or not it follows the command.
+    var follower_handed_off = false;
     const follower = followCommand(ctx, runtime.endNoticeId(session_id));
-    defer if (comptime mcp_call_bridge.supported) if (follower) |registration| mcp_call_bridge.unfollow(registration);
+    defer if (comptime mcp_call_bridge.supported) if (!follower_handed_off) if (follower) |registration| mcp_call_bridge.unfollow(registration);
+    if (ctx.defer_wait and yield_time_ms > 0 and ctx.pending_call_sink != null) {
+        var run = runtime.beginWaitDeferred(session_id, yield_time_ms, ctx.steer_yield_immediate) catch |err| return runtimeFailure(ctx, err);
+        errdefer runtime.cancelPendingWait(session_id, run.waiter_id);
+        const bridge: ?*anyopaque = if (comptime mcp_call_bridge.supported) (if (follower) |reg| @ptrCast(reg) else null) else null;
+        try stashPendingCall(&ctx, runtime, &run, null, bridge);
+        follower_handed_off = true;
+        return .{ .success = &.{} };
+    }
     var prepared = runtime.waitOrYield(
         ctx.allocator,
         session_id,
@@ -2427,6 +2446,7 @@ fn callTtyRun(
         .replay_output = observed.replay_output,
         .next_cursor = observed.next_cursor,
         .output_incomplete = observed.output_incomplete,
+        .output_truncated = observed.output_truncated,
         .error_name = if (observed.timed_out) "TimeoutExpired" else null,
         .max_output_bytes = ctx.max_command_output_bytes,
         .published_running = observed.state == .running,
@@ -2570,6 +2590,7 @@ fn callTtyInteract(
         .replay_output = observed.replay_output,
         .next_cursor = observed.next_cursor,
         .output_incomplete = observed.output_incomplete,
+        .output_truncated = observed.output_truncated,
         .error_name = if (observed.timed_out) "TimeoutExpired" else null,
         .max_output_bytes = ctx.max_command_output_bytes,
         .published_running = true,
@@ -2649,6 +2670,7 @@ fn callTtyStop(
         .replay_output = observed.replay_output,
         .next_cursor = observed.next_cursor,
         .output_incomplete = observed.output_incomplete,
+        .output_truncated = observed.output_truncated,
         .error_name = if (observed.timed_out) "TimeoutExpired" else null,
         .max_output_bytes = ctx.max_command_output_bytes,
         .published_running = true,

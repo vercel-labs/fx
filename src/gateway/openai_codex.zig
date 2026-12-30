@@ -584,6 +584,49 @@ test "OpenAI Codex omits reasoning when effort is auto" {
     try std.testing.expect(std.mem.find(u8, auto_body, "\"reasoning\"") == null);
 }
 
+test "codex request ignores omit reasoning summary" {
+    const alloc = std.testing.allocator;
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const base_default = try buildRequest(alloc, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .omit_reasoning_summary = false },
+    });
+    defer alloc.free(base_default);
+    const omit_default = try buildRequest(alloc, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .omit_reasoning_summary = true },
+    });
+    defer alloc.free(omit_default);
+    try std.testing.expectEqualStrings(base_default, omit_default);
+    try std.testing.expect(std.mem.find(u8, omit_default, "reasoningSummary") == null);
+
+    const base_reasoning = try buildRequest(alloc, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .auto,
+        .provider_options = .{ .reasoning = types.ReasoningEffort.literal("high"), .fast = true, .omit_reasoning_summary = false },
+    });
+    defer alloc.free(base_reasoning);
+    const omit_reasoning = try buildRequest(alloc, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .auto,
+        .provider_options = .{ .reasoning = types.ReasoningEffort.literal("high"), .fast = true, .omit_reasoning_summary = true },
+    });
+    defer alloc.free(omit_reasoning);
+    try std.testing.expectEqualStrings(base_reasoning, omit_reasoning);
+    try std.testing.expect(std.mem.find(u8, omit_reasoning, "\"summary\":\"auto\"") != null);
+    try std.testing.expect(std.mem.find(u8, omit_reasoning, "reasoningSummary") == null);
+}
+
 test "OpenAI Codex sends the instructions as one developer item first in input" {
     const instructions = [_]types.ChatMessage{
         .{ .role = .system, .content = "Be concise." },
