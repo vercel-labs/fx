@@ -537,7 +537,6 @@ pub const PendingCall = struct {
     reason_line: ?[]const u8 = null,
     bridge_registration: ?*anyopaque = null,
     await_fn: ?AwaitDeferredFn = null,
-    payload: ?*anyopaque = null,
 };
 pub const AwaitDeferredFn = *const fn (*const DispatchContext, *const AwaitCall) anyerror!ToolResult;
 pub const AwaitCall = struct {

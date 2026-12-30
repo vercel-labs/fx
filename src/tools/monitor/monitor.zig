@@ -288,7 +288,7 @@ noinline fn deferFirstLook(ctx: tool_dispatch.DispatchContext, registry: *monito
     errdefer runtime.cancelPendingWait(exec_id, run.waiter_id);
     run.execution_id = try ctx.allocator.dupe(u8, exec_id);
     const ps = try ctx.allocator.create(PendingStart);
-    ps.* = .{ .call = .{ .handle_id = run.execution_id, .run = run, .await_fn = awaitDeferred, .payload = ps }, .def = def };
+    ps.* = .{ .call = .{ .handle_id = run.execution_id, .run = run, .await_fn = awaitDeferred }, .def = def };
     inline for (.{ "id", "label", "command", "until", "workspace_root", "placement_profile" }) |f| @field(ps.def, f) = if (@typeInfo(@FieldType(monitor.saved.Entry, f)) == .optional) (if (@field(def, f)) |v| try ctx.allocator.dupe(u8, v) else null) else try ctx.allocator.dupe(u8, @field(def, f));
     return keepPending(&ctx, &ps.call, runtime.waitAnyChanged(0, 0));
 }
@@ -303,13 +303,13 @@ noinline fn awaitDeferred(ctx: *const tool_dispatch.DispatchContext, await_call:
     }
     const registry = ctx.monitors orelse return .{ .failure = try ctx.allocator.dupe(u8, "monitor is not available here: only terminal UI instances run monitors.") };
     const seq = runtime.waitAnyChanged(0, 0);
-    var polled = runtime.pollPendingRun(ctx.allocator, &await_call.call.run, ctx.cancel_flag, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else finishStreamStart(ctx.*, registry, await_call.call.run.execution_id, @as(*const PendingStart, @ptrCast(@alignCast(await_call.call.payload.?))).def, err);
+    var polled = runtime.pollPendingRun(ctx.allocator, &await_call.call.run, ctx.cancel_flag, null, null) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else finishStreamStart(ctx.*, registry, await_call.call.run.execution_id, @as(*const PendingStart, @fieldParentPtr("call", await_call.call)).def, err);
     if (polled == .still_running) return keepPending(ctx, await_call.call, seq);
     if (polled == .cancelled) {
         stopQuietly(ctx.*, await_call.call.run.execution_id);
         return error.Cancelled;
     }
-    return if (try checkFirstLook(ctx.*, runtime, await_call.call.run.execution_id, &polled.ready)) |ended| .{ .failure = ended } else finishStreamStart(ctx.*, registry, await_call.call.run.execution_id, @as(*const PendingStart, @ptrCast(@alignCast(await_call.call.payload.?))).def, null);
+    return if (try checkFirstLook(ctx.*, runtime, await_call.call.run.execution_id, &polled.ready)) |ended| .{ .failure = ended } else finishStreamStart(ctx.*, registry, await_call.call.run.execution_id, @as(*const PendingStart, @fieldParentPtr("call", await_call.call)).def, null);
 }
 
 noinline fn finishStreamStart(ctx: tool_dispatch.DispatchContext, registry: *monitor.Registry, exec_id: []const u8, def: monitor.saved.Entry, skip_err: ?anyerror) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
@@ -1151,6 +1151,7 @@ test "deferred monitor firstLook ignores tool_yield_flag and handles cancel and 
     try testStartExec(alloc, &runtime, "def-yield", "exec sleep 30");
     defer testStopExec(alloc, &runtime, "def-yield");
     var yield_flag = std.atomic.Value(bool).init(true);
+    var mail_since = managed_execution.AtomicI64.init(1);
     var slot: ?*tool_dispatch.PendingCall = null;
     const ctx: tool_dispatch.DispatchContext = .{
         .allocator = arena,
@@ -1158,6 +1159,7 @@ test "deferred monitor firstLook ignores tool_yield_flag and handles cancel and 
         .managed_executions = &runtime,
         .monitors = &registry,
         .tool_yield_flag = &yield_flag,
+        .mail_yield_since_ms = &mail_since,
         .steer_yield_immediate = true,
         .defer_wait = true,
         .pending_call_sink = &slot,
