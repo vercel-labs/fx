@@ -1319,9 +1319,10 @@ function createWorldBackend(world, durability) {
     if (!carriesPrompt(message)) return undefined;
     const input = message.input;
     if (!handle) {
-      // A World libfx created closes with its agent. The app's own World
-      // outlives it, so its queue keeps the message for the next agent.
-      if (owned) return undefined;
+      // A World libfx created whose queue is in memory closes with its agent.
+      // An app's World or a durable queue outlives it, so the message stays for
+      // another agent to deliver.
+      if (owned && !queueDurable) return undefined;
       throw new Error("no libfx agent is listening; the queue delivers this again");
     }
     const result = await handle(input, meta);
@@ -1359,7 +1360,6 @@ function createWorldBackend(world, durability) {
     world,
     newSessionId: () => `wrun_${typeof world.createRunId === "function" ? world.createRunId({}) : ulid()}`,
     validSessionId: (id) => typeof id === "string" && /^wrun_[0-9A-Za-z]{10,64}$/.test(id),
-    deadline: () => null,
     holderInfo: holderInfo ?? (() => ({})),
     // Whether a lease's holder still runs, as `delivery` can tell: a worker
     // of this process runs while it holds it, and the message its delivery
@@ -1380,17 +1380,15 @@ function createWorldBackend(world, durability) {
         if (typeof durability.startTurnKey === "function") await startInTurn(await durability.startTurnKey(), () => world.start());
         else await world.start();
       }
-      if (typeof world.getRuntimeDeadline === "function") {
-        backend.deadline = () => backend.runtimeDeadline ?? null;
-      }
     },
-    async refreshDeadline() {
-      if (typeof world.getRuntimeDeadline !== "function") return;
+    async deadline() {
+      if (typeof world.getRuntimeDeadline !== "function") return null;
       try {
         const deadline = await world.getRuntimeDeadline();
-        backend.runtimeDeadline = deadline instanceof Date ? deadline.getTime() : null;
+        const ts = deadline instanceof Date ? deadline.getTime() : NaN;
+        return Number.isFinite(ts) ? ts : null;
       } catch {
-        backend.runtimeDeadline = null;
+        return null;
       }
     },
     async session(runId) {
@@ -1643,18 +1641,24 @@ function createWorldBackend(world, durability) {
           if (expected !== undefined) (result.allocated !== undefined ? noteInBand(chained ? String(slot) : continues, expected + result.allocated) : !chained && inBandAt.delete(continues));
           changed(runId);
           if (!fenced || slot === after + 1) return String(slot);
-          const reported = Array.isArray(result.events) ? result.events : (await newestFirst(after, false)).events.map((item) => ({ eventId: `evnt_${String(item.cursor).padStart(26, "0")}`, ...item }));
-          for (const event of reported) {
-            const other = event.entry ?? logEntryOf(event);
-            const otherSlot = event.entry ? Number(event.cursor) : slotOf(event);
-            if (!other || otherSlot <= after || otherSlot >= slot) continue;
-            const otherChained = chainedKind(other.k);
-            if (!otherChained || (other.a ?? null) !== (entry.a ?? null)) continue;
-            // Our own earlier write of this entry landed first.
-            if (other.key !== undefined && other.key === entry.key && other.k === entry.k) return String(otherSlot);
-            throw new FencedError(`another worker continued session ${runId}`);
+          let incomplete = !Array.isArray(result.events) || Boolean(result.hasMore);
+          let reported = Array.isArray(result.events) ? result.events : [];
+          for (let raw = true; ; raw = false) {
+            const seenSlots = new Set();
+            for (const event of reported) {
+              const otherSlot = raw ? slotOf(event) : Number(event.cursor);
+              if (otherSlot <= after || otherSlot >= slot) continue;
+              seenSlots.add(otherSlot);
+              if (raw && event?.eventType === "step_created" && event.eventData?.stepName === logStep && !(event.eventData.input instanceof Uint8Array)) incomplete = true;
+              const other = raw ? logEntryOf(event) : event.entry;
+              if (!other || !chainedKind(other.k) || (other.a ?? null) !== (entry.a ?? null)) continue;
+              // Our own earlier write of this entry landed first.
+              if (other.key !== undefined && other.key === entry.key && other.k === entry.k) return String(otherSlot);
+              throw new FencedError(`another worker continued session ${runId}`);
+            }
+            if (!raw || (!incomplete && seenSlots.size >= slot - after - 1)) return String(slot);
+            reported = (await newestFirst(after, false)).events;
           }
-          return String(slot);
         },
         watch(fn) {
           let set = watchers.get(runId);
@@ -2067,7 +2071,7 @@ const runningBackstopSeconds = 2;
 
 // When a delivery that starts now must stop: its function's deadline, or
 // `maxDurationMs` after now; null when nothing stops it.
-const deliveryDeadline = (backend) => backend.deadline() ?? (backend.maxDurationMs === null ? null : Date.now() + backend.maxDurationMs);
+const deliveryDeadline = async (backend) => (await backend.deadline()) ?? (backend.maxDurationMs === null ? null : Date.now() + backend.maxDurationMs);
 
 // How long past the request's own deadline the queue keeps a prompt that
 // request runs itself, before it delivers it as a backstop.
@@ -2144,9 +2148,8 @@ class SessionWorker {
       state = this.fold(entries, delivery);
       return true;
     };
-    await this.backend.refreshDeadline?.();
     // When this delivery's function stops, if it does.
-    const deadline = this.backend.deadline() ?? (this.backend.maxDurationMs === null ? null : Date.now() + this.backend.maxDurationMs);
+    const deadline = await deliveryDeadline(this.backend);
     // A session runs only on the agent it belongs to, the one its first
     // stored input names. A message that reached another agent, as one sent
     // to another agent's session does, goes on to it.
@@ -3312,6 +3315,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         chosenDurability = chosen;
         const created = await createBackend(chosen);
         await created.start?.();
+        if (closed) return created;
         unlisten = created.listen((delivered, meta) => {
           // Only which input a delivery names is read from it: the rest of
           // its body, which a forged delivery would choose, is ignored.
@@ -3356,6 +3360,10 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
     // queue, with `delivery` naming the queue's message and attempt, or with
     // `inRequest` from the request that took the prompt.
     const receive = (created, message, delivery, { inRequest = false, handoff = null, backstop = null } = {}) => {
+      if (closed) {
+        void backstop?.catch(() => {});
+        return created.queueDurable || created.durability?.owned === false ? Promise.reject(new Error(`${label} is closed`)) : Promise.resolve(undefined);
+      }
       const worker = hold(created, message.sessionId);
       // A process handing off takes no new work: the queue delivers the message
       // again, to another process (tests/tla/sdk/DurableHandOff.tla HStart).
@@ -3453,8 +3461,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
           const queued = queuedMessage(full, created.store);
           const idempotencyKey = `${sessionId}:${message.type}:${message.messageId}`;
           if (inline) {
-            await created.refreshDeadline?.();
-            const deadline = deliveryDeadline(created);
+            const deadline = await deliveryDeadline(created);
             if (deadline !== null) {
               // This request runs the turn, and the queue keeps the message as
               // a backstop it delivers only after the request's deadline, by
@@ -3990,6 +3997,8 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         if (closed) return;
         closed = true;
         leaveGroup(agentsByName, agentName, registered, member);
+        unlisten?.();
+        unlisten = null;
         while (active.size > 0) await Promise.allSettled([...active]);
         if (backendPromise) {
           const created = await backendPromise.catch(() => null);

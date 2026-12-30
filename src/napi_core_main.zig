@@ -81,10 +81,7 @@ const max_effort_bytes = 64;
 const max_path_bytes = 16 * 1024;
 const max_url_bytes = 16 * 1024;
 const max_active_runtimes = 64;
-const runtime_handle_type_tag = c.napi_type_tag{
-    .lower = 0x4c4942465852544d,
-    .upper = 0xa71d7c52e9314b08,
-};
+var runtime_handle_type_tag: c.napi_type_tag = .{ .lower = 0, .upper = 0 };
 
 const ReadyNotifier = struct {
     reader: ?c_int,
@@ -912,7 +909,14 @@ fn releaseRuntimeSlot() void {
 fn ensureThreadedIo() void {
     if (threaded_io_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
         threaded_io = std.Io.Threaded.init(std.heap.c_allocator, .{ .async_limit = io_mod.process_async_limit });
-        io_mod.setIo(threaded_io.?.io());
+        const io = threaded_io.?.io();
+        var tag_bytes: [16]u8 = undefined;
+        io.random(&tag_bytes);
+        runtime_handle_type_tag = .{
+            .lower = std.mem.readInt(u64, tag_bytes[0..8], .little) ^ @as(u64, @intFromPtr(&runtime_handle_type_tag)),
+            .upper = std.mem.readInt(u64, tag_bytes[8..16], .little),
+        };
+        io_mod.setIo(io);
         // Leave the environment unset: Node.js owns and mutates libc's
         // environment concurrently, and every addon option crosses `createCore`.
         threaded_io_state.store(2, .release);
@@ -944,10 +948,15 @@ fn stringArg(env: c.napi_env, value: c.napi_value, alloc: Allocator, max_len: us
     var len: usize = 0;
     if (c.napi_get_value_string_utf8(env, value, null, 0, &len) != c.napi_ok) return error.InvalidArgument;
     if (len > max_len) return error.ArgumentTooLong;
+    if (len == 0) return &.{};
     const bytes = try alloc.alloc(u8, len + 1);
     errdefer alloc.free(bytes);
     var written: usize = 0;
     if (c.napi_get_value_string_utf8(env, value, bytes.ptr, bytes.len, &written) != c.napi_ok) return error.InvalidArgument;
+    if (written == 0) {
+        alloc.free(bytes);
+        return &.{};
+    }
     return bytes[0..written];
 }
 
@@ -1056,6 +1065,10 @@ fn getProvider(env: c.napi_env, options: c.napi_value) CreateError!?model_provid
     return configured;
 }
 
+fn isValidAbsolutePath(path: []const u8) bool {
+    return path.len > 0 and std.Io.Dir.path.isAbsolute(path) and std.mem.findScalar(u8, path, 0) == null;
+}
+
 fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
     if (!claimRuntimeSlot()) return error.TooManyRuntimes;
     errdefer releaseRuntimeSlot();
@@ -1111,12 +1124,14 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         else => return error.InvalidHome,
     }) orelse return error.InvalidHome;
     errdefer alloc.free(home);
+    if (!isValidAbsolutePath(home)) return error.InvalidHome;
     const workspace_root = (getNamedString(env, options, "workspaceRoot", alloc, max_path_bytes) catch |err| switch (err) {
         error.JavaScriptException => return error.JavaScriptException,
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidWorkspaceRoot,
     }) orelse return error.InvalidWorkspaceRoot;
     errdefer alloc.free(workspace_root);
+    if (!isValidAbsolutePath(workspace_root)) return error.InvalidWorkspaceRoot;
     const gateway_chat_url = (getNamedString(env, options, "gatewayChatUrl", alloc, max_url_bytes) catch |err| switch (err) {
         error.JavaScriptException => return error.JavaScriptException,
         error.OutOfMemory => return error.OutOfMemory,
@@ -1205,8 +1220,8 @@ fn throwCreateError(env: c.napi_env, err: CreateError) c.napi_value {
         error.InvalidEffort => throw(env, "LIBFX_INVALID_ARGUMENT", "effort must be a bounded string"),
         error.InvalidFast => throw(env, "LIBFX_INVALID_ARGUMENT", "fast must be a boolean"),
         error.InvalidUltrafast => throw(env, "LIBFX_INVALID_ARGUMENT", "ultrafast must be a boolean"),
-        error.InvalidHome => throw(env, "LIBFX_INVALID_ARGUMENT", "home is required and must be a bounded string"),
-        error.InvalidWorkspaceRoot => throw(env, "LIBFX_INVALID_ARGUMENT", "workspaceRoot is required and must be a bounded string"),
+        error.InvalidHome => throw(env, "LIBFX_INVALID_ARGUMENT", "home is required and must be a bounded absolute path"),
+        error.InvalidWorkspaceRoot => throw(env, "LIBFX_INVALID_ARGUMENT", "workspaceRoot is required and must be a bounded absolute path"),
         error.InvalidGatewayUrl => throw(env, "LIBFX_INVALID_ARGUMENT", "gatewayChatUrl must be a bounded string"),
         error.OutOfMemory => throw(env, "LIBFX_NATIVE_OOM", "could not allocate native runtime"),
         error.ThreadFailed => throw(env, "LIBFX_NATIVE_THREAD", "could not start native runtime thread"),
