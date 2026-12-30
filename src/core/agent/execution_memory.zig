@@ -608,8 +608,11 @@ pub fn dupePersistedToolCall(alloc: Allocator, call: ToolCall) !ToolCall {
 /// What a masked write of a call's arguments can fail with.
 const RedactWriteError = Allocator.Error || std.Io.Writer.Error;
 
+const ArgumentLeafFormatter = *const fn (Allocator, []const u8) Allocator.Error![]u8;
+
 const ArgumentRedactionPolicy = struct {
     web_fetch: bool = false,
+    format_leaf: ?ArgumentLeafFormatter = null,
 };
 
 const FetchRun = toolbox.FetchRun;
@@ -658,7 +661,7 @@ pub fn redactToolArgumentsJson(
 ) Allocator.Error![]u8 {
     var read = try ReadArguments.init(alloc, tool_name, arguments_json);
     defer read.deinit();
-    return redactReadArguments(alloc, arguments_json, read);
+    return redactReadArguments(alloc, arguments_json, read, null, json_depth.max_depth);
 }
 
 /// `redactToolArgumentsJson` for a call whose arguments can hold a URL that
@@ -676,17 +679,34 @@ pub fn redactFetchArgumentsJson(
     var read = try ReadArguments.init(alloc, tool_name, arguments_json);
     defer read.deinit();
     if (read.hold == .none) return null;
-    return try redactReadArguments(alloc, arguments_json, read);
+    return try redactReadArguments(alloc, arguments_json, read, null, json_depth.max_depth);
 }
 
-fn redactReadArguments(alloc: Allocator, arguments_json: []const u8, read: ReadArguments) Allocator.Error![]u8 {
+/// Like `redactToolArgumentsJson`, for a JSON object within
+/// `json_depth.max_depth` (counting nested stringified toolbox runs when
+/// `format_leaf` is set) whose fetch URL hold is readable, formatting each
+/// string leaf with `format_leaf` when set. Returns null otherwise. The caller
+/// owns the result.
+pub fn redactObjectArgumentsJson(alloc: Allocator, tool_name: []const u8, arguments_json: []const u8, format_leaf: ?ArgumentLeafFormatter) Allocator.Error!?[]u8 {
+    return redactObjectArgumentsDepth(alloc, tool_name, arguments_json, format_leaf, json_depth.max_depth);
+}
+
+fn redactObjectArgumentsDepth(alloc: Allocator, tool_name: []const u8, arguments_json: []const u8, format_leaf: ?ArgumentLeafFormatter, depth: u8) Allocator.Error!?[]u8 {
+    if (json_depth.exceedsDepth(arguments_json, depth)) return null;
+    var read = try ReadArguments.init(alloc, tool_name, arguments_json);
+    defer read.deinit();
+    if (read.hold == .unread or read.parsed == null or read.parsed.?.value != .object) return null;
+    return try redactReadArguments(alloc, arguments_json, read, format_leaf, depth);
+}
+
+fn redactReadArguments(alloc: Allocator, arguments_json: []const u8, read: ReadArguments, format_leaf: ?ArgumentLeafFormatter, depth: u8) Allocator.Error![]u8 {
     if (read.hold == .unread) return alloc.dupe(u8, unread_fetch_arguments);
     if (read.too_deep) return maskTextForDisplay(alloc, arguments_json);
     const parsed = read.parsed orelse return maskTextForDisplay(alloc, arguments_json);
 
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
-    writeHeldArguments(alloc, &out.writer, read.hold, parsed.value) catch |err| switch (err) {
+    writeHeldArguments(alloc, &out.writer, read.hold, parsed.value, format_leaf, depth) catch |err| switch (err) {
         error.OutOfMemory, error.WriteFailed => return error.OutOfMemory,
     };
     return out.toOwnedSlice();
@@ -694,11 +714,10 @@ fn redactReadArguments(alloc: Allocator, arguments_json: []const u8, read: ReadA
 
 /// A call's parsed arguments, no deeper than `json_depth.stringify_max_depth`,
 /// masked for display by what they hold of a fetch's URL.
-fn writeHeldArguments(alloc: Allocator, writer: *std.Io.Writer, hold: toolbox.FetchUrlHold, value: std.json.Value) RedactWriteError!void {
+fn writeHeldArguments(alloc: Allocator, writer: *std.Io.Writer, hold: toolbox.FetchUrlHold, value: std.json.Value, format_leaf: ?ArgumentLeafFormatter, depth: u8) RedactWriteError!void {
     switch (hold) {
-        .none => try writeRedactedJsonValue(alloc, writer, value, .{}, false),
-        .fetch => try writeRedactedJsonValue(alloc, writer, value, .{ .web_fetch = true }, false),
-        .run => |run| try writeFetchRun(alloc, writer, value.object, run),
+        .none, .fetch => try writeRedactedJsonValue(alloc, writer, value, .{ .web_fetch = hold == .fetch, .format_leaf = format_leaf }, false),
+        .run => |run| try writeFetchRun(alloc, writer, value.object, run, format_leaf, depth),
         .unread => try writer.writeAll(unread_fetch_arguments),
     }
 }
@@ -713,7 +732,7 @@ const unread_fetch_arguments = "\"" ++ url_reader.unreadable_text ++ "\"";
 /// written as JSON text stay text. A run of toolbox goes one parsed level
 /// deeper, within the depth `redactToolArgumentsJson` checked, or into
 /// shorter JSON text, so the walk ends.
-fn writeFetchRun(alloc: Allocator, writer: *std.Io.Writer, object: std.json.ObjectMap, run: FetchRun) RedactWriteError!void {
+fn writeFetchRun(alloc: Allocator, writer: *std.Io.Writer, object: std.json.ObjectMap, run: FetchRun, format_leaf: ?ArgumentLeafFormatter, depth: u8) RedactWriteError!void {
     try writer.writeByte('{');
     var iter = object.iterator();
     var first = true;
@@ -725,19 +744,24 @@ fn writeFetchRun(alloc: Allocator, writer: *std.Io.Writer, object: std.json.Obje
         try text_utils.writeJsonCompact(key, writer);
         try writer.writeByte(':');
         if (std.mem.eql(u8, key, "arguments")) {
-            try writeFetchRunArguments(alloc, writer, value, run);
+            try writeFetchRunArguments(alloc, writer, value, run, format_leaf, depth -| 1);
         } else {
-            try writeRedactedEntryValue(alloc, writer, key, value, .{ .web_fetch = true });
+            try writeRedactedEntryValue(alloc, writer, key, value, .{ .web_fetch = true, .format_leaf = format_leaf });
         }
     }
     try writer.writeByte('}');
 }
 
-fn writeFetchRunArguments(alloc: Allocator, writer: *std.Io.Writer, value: std.json.Value, run: FetchRun) RedactWriteError!void {
+fn writeFetchRunArguments(alloc: Allocator, writer: *std.Io.Writer, value: std.json.Value, run: FetchRun, format_leaf: ?ArgumentLeafFormatter, depth: u8) RedactWriteError!void {
     const run_name = @tagName(run);
     switch (value) {
-        .object => try writeHeldArguments(alloc, writer, toolbox.fetchUrlHold(run_name, value, false), value),
+        .object => try writeHeldArguments(alloc, writer, toolbox.fetchUrlHold(run_name, value, false), value, format_leaf, depth),
         .string => |text| {
+            if (format_leaf != null) {
+                const shown = try redactObjectArgumentsDepth(alloc, run_name, text, format_leaf, depth);
+                defer if (shown) |s| alloc.free(s);
+                return text_utils.writeJsonCompact(shown orelse url_reader.unreadable_text, writer);
+            }
             const shown = try redactToolArgumentsJson(alloc, run_name, text);
             defer alloc.free(shown);
             if (std.mem.eql(u8, shown, unread_fetch_arguments)) {
@@ -782,7 +806,7 @@ fn writeRedactedJsonValue(
             }
             try writer.writeByte(']');
         },
-        .string => |text| try writeMaskedJsonString(alloc, writer, text),
+        .string => |text| try writeMaskedJsonString(alloc, writer, text, policy.format_leaf),
         else => try text_utils.writeJsonCompact(value, writer),
     }
 }
@@ -798,14 +822,16 @@ fn writeRedactedEntryValue(
     if (!policy.web_fetch or !std.mem.eql(u8, key, "url")) {
         return writeRedactedJsonValue(alloc, writer, value, policy, shouldRedactArgumentValue(key, value));
     }
-    // The display rule is the whole mask here: a second `maskSecrets` pass
-    // would cut a URL's tail after a `key=` it sees, so ACP,
-    // `fx ask` and libfx show what `url_reader.writeDisplay` shows. A `url`
+    // Without `format_leaf`, the display rule is the whole mask here: a second
+    // `maskSecrets` pass would cut a URL's tail after a `key=` it sees, so ACP
+    // and libfx show what `url_reader.writeDisplay` shows (`fx ask` passes
+    // `format_leaf` to cut secret-named fields and bound long URLs). A `url`
     // that is not a string holds no URL a reader reads, so none of it shows.
     switch (value) {
         .string => |url| {
             const display_url = try url_reader.displayAlloc(alloc, url);
             defer alloc.free(display_url);
+            if (policy.format_leaf != null) return writeMaskedJsonString(alloc, writer, display_url, policy.format_leaf);
             try text_utils.writeJsonCompact(display_url, writer);
         },
         else => try text_utils.writeJsonCompact(url_reader.unreadable_text, writer),
@@ -816,8 +842,9 @@ fn writeMaskedJsonString(
     alloc: Allocator,
     writer: *std.Io.Writer,
     text: []const u8,
+    format_leaf: ?ArgumentLeafFormatter,
 ) !void {
-    const masked = try url_reader.maskForDisplayOwned(alloc, text);
+    const masked = if (format_leaf) |fmt| try fmt(alloc, text) else try url_reader.maskForDisplayOwned(alloc, text);
     defer alloc.free(masked);
     try text_utils.writeJsonCompact(masked, writer);
 }

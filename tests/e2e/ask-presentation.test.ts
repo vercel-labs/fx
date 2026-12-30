@@ -4295,6 +4295,7 @@ describe("fx ask web_fetch URLs", () => {
     { id: "cut_path", toolName: "web_fetch", input: { url: "https://example.com/hooks/ghp_SplitSecret123456..." } },
     { id: "cut_query", toolName: "web_fetch", input: { url: "https://example.com/p?x=sk-proj-abc\u2026" } },
     { id: "cut_args", toolName: "grep_files", input: { pattern: "ghp_SplitSecret123456... \u001b(0sk-proj-abc..." } },
+    { id: "cut_args_value", toolName: "grep_files", input: { pattern: "ghp_SplitValue123456... \u001b(0sk-proj-abc..." } },
     // A key in a later label of a host, or one that a `.` ends.
     { id: "host_label", toolName: "web_fetch", input: { url: "https://api.sk-proj-abc.../x" } },
     { id: "host_aws", toolName: "web_fetch", input: { url: "https://AKIAIOSFODNN7EXAMPLE.example.com/x" } },
@@ -4333,7 +4334,7 @@ describe("fx ask web_fetch URLs", () => {
       });
       expect(result.code, `${mode}: ${result.stderr}`).toBe(0);
       expect(result.stdout, mode).toContain("FX6588_ASK_DONE");
-      for (const secret of ["SplitSecret", "sk-proj", "IOSFODNN7", "fakeAccessToken"]) {
+      for (const secret of ["SplitSecret", "SplitValue", "sk-proj", "IOSFODNN7", "fakeAccessToken"]) {
         expect(result.stdout, mode).not.toContain(secret);
         expect(result.stderr, mode).not.toContain(secret);
       }
@@ -4343,6 +4344,15 @@ describe("fx ask web_fetch URLs", () => {
           const record = records.find((entry: { call_id: string }) => entry.call_id === call.id);
           if (call.id === "host_benign") {
             expect(record?.arguments, call.id).toEqual({ url: "https://sk-docs.example.com/v1" });
+            continue;
+          }
+          if (call.id === "cut_args") {
+            // `SplitSecret` contains the secret-named word `Secret`, so free-text masking cuts the whole line.
+            expect(record?.arguments, call.id).toEqual({ pattern: `${SECRET_CUT_MARKER}; 42 more bytes]` });
+            continue;
+          }
+          if (call.id === "cut_args_value") {
+            expect(record?.arguments, call.id).toEqual({ pattern: "[redacted]... \u001b(0[redacted]..." });
             continue;
           }
           expect(JSON.stringify(record?.arguments), call.id).toContain("[redacted");
