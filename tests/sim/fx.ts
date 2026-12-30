@@ -43,7 +43,11 @@ export class Fx {
 
   readonly model = {
     says: (say: string, seconds = 0, opts?: AnswerOptions) => void this.answers.push({ say, seconds, ...opts }),
-    subagentSays: (say: string, after?: string) => void this.answers.push({ say, chat: "subagent", ...(after ? { after } : {}) }),
+    empty: (chat: "main" | "subagent" = "main", gate?: string) => void this.answers.push({ finish: "stop", chat, ...(gate ? { gate } : {}) }),
+    subagentSays: (say: string, after?: string, gate?: string) => void this.answers.push({ say, chat: "subagent", ...(after ? { after } : {}), ...(gate ? { gate } : {}) }),
+    subagentCalls: (tool: string, input: object, gate?: string) => void this.answers.push({ tool, input, chat: "subagent", ...(gate ? { gate } : {}) }),
+    /// Lets any queued answer waiting on `gate` go out.
+    release: async (gate: string) => { await this.box.run(`touch ${quote(`/box/run/gate-${gate}`)}`); },
     calls: (tool: string, input: object, providerMetadata?: Record<string, unknown>, opts?: AnswerOptions) => void this.answers.push({ tool, input, ...(providerMetadata ? { providerMetadata } : {}), ...opts }),
     callsBatch: (list: { tool: string; input: object; id?: string }[]) => void this.answers.push({ calls: list }),
     runs: (command: string, opts?: AnswerOptions) => void this.answers.push({ tool: "shell", input: { request: { action: "run", command } }, ...opts }),
@@ -59,7 +63,7 @@ export class Fx {
 
   /// Opens fx in a terminal of 120 by 40.
   async open(args = "") {
-    await this.box.run("mkdir -p /box/run; if [ -f /box/run/model.pid ]; then kill $(cat /box/run/model.pid); fi; rm -f /box/run/seen /box/run/trace /box/run/tape /box/run/model.pid /box/run/code /box/run/req-*.json");
+    await this.box.run("mkdir -p /box/run; if [ -f /box/run/model.pid ]; then kill $(cat /box/run/model.pid); fi; rm -f /box/run/seen /box/run/trace /box/run/tape /box/run/model.pid /box/run/code /box/run/req-*.json /box/run/gate-*");
     await this.box.write("/box/run/answers.json", JSON.stringify({ answers: this.answers.splice(0), pingSeconds: this.setup.pingSeconds ?? 0, reviewerQuotes: this.setup.reviewerQuotes, ...(this.modelList ? { models: this.modelList } : {}), ...(this.setup.recordResults ? { recordResults: true } : {}), ...(this.setup.saveRequests ? { saveRequests: true } : {}) }));
     await this.box.run("(bun /box/model.ts > /box/run/model.log 2>&1 & echo $! > /box/run/model.pid)");
     if (!(await this.until("model.ready"))) throw new Error(`the fake model did not start: ${(await this.box.run("cat /box/run/model.log")).out}`);
@@ -96,9 +100,11 @@ export class Fx {
   async crashed() { return (await this.box.run('test -e /data/fx/diagnostics/last-crash.jsonl || [ "$(cat /box/run/code 2>/dev/null || echo 0)" -ge 128 ]')).code === 0; }
   wait(seconds: number) { return this.box.wait(seconds); }
 
-  /// Waits, in box time, until the screen shows `pattern`.
-  shows(pattern: string, seconds = 120): Promise<boolean> {
-    return this.box.waitFor(`tmux capture-pane -p -t fx | grep -qE ${quote(pattern)}`, seconds);
+  /// Waits, in box time, until the screen shows `pattern` at least `times` times (or none when `times` is 0).
+  shows(pattern: string, seconds = 120, times = 1): Promise<boolean> {
+    if (times === 1) return this.box.waitFor(`tmux capture-pane -p -t fx | grep -qE ${quote(pattern)}`, seconds);
+    const op = times === 0 ? "-eq 0" : `-ge ${times}`;
+    return this.box.waitFor(`[ "$(tmux capture-pane -p -t fx | grep -cE ${quote(pattern)})" ${op} ]`, seconds);
   }
 
   /// Waits, in box time, until an event happened `times` times.

@@ -1,13 +1,13 @@
 // The fake outside world, inside the box: the model, and the sign-in service.
 // It answers from /box/run/answers.json and writes each thing it sees to
 // /box/run/seen, one JSON object on each line.
-import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, watch, writeFileSync } from "node:fs";
 
 // On a Mac the clock of the box is a file (mac/clock.ts).
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
 type ToolSpec = { tool: string; input: object; id?: string };
-type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; after?: string; chat?: string; status?: number; body?: object; finish?: string; inputTokens?: number; encryptedReasoningBytes?: number };
+type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; after?: string; gate?: string; chat?: string; status?: number; body?: object; finish?: string; inputTokens?: number; encryptedReasoningBytes?: number };
 type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
 const { answers, pingSeconds, reviewerQuotes, models: listedModels, recordResults, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: ModelSpec[]; recordResults?: boolean; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
@@ -104,6 +104,37 @@ const promptPartsOf = (body: string): { toolResults?: string[]; userTexts?: stri
 const requests: { rest: string; headers: Record<string, string> }[] = [];
 let calls = 0;
 
+const waitForGate = (gate: string, signal: AbortSignal): Promise<boolean> => {
+  const gatePath = `/box/run/gate-${gate}`;
+  if (existsSync(gatePath)) return Promise.resolve(true);
+  if (signal.aborted) return Promise.resolve(false);
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    let watcher: ReturnType<typeof watch> | undefined;
+    const done = (ok: boolean, err?: unknown) => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener("abort", onAbort);
+      watcher?.close();
+      if (err !== undefined) reject(err);
+      else resolve(ok);
+    };
+    const onAbort = () => done(false);
+    try {
+      watcher = watch("/box/run", () => {
+        if (existsSync(gatePath)) done(true);
+      });
+    } catch (err) {
+      done(false, err);
+      return;
+    }
+    watcher.on("error", (err) => done(false, err));
+    signal.addEventListener("abort", onAbort, { once: true });
+    if (existsSync(gatePath)) done(true);
+    else if (signal.aborted) done(false);
+  });
+};
+
 Bun.serve({
   port: 8080, hostname: "127.0.0.1", idleTimeout: 0, maxRequestBodySize: 512 << 20,
   async fetch(req) {
@@ -137,12 +168,14 @@ Bun.serve({
       ...resultData,
     });
     if (answer.after) while (!existsSync(answer.after)) await Bun.sleep(20);
+    if (answer.gate && !(await waitForGate(answer.gate, req.signal))) return new Response(null, { status: 499 });
     if (answer.seconds) await clock.hold(answer.seconds);
     if (answer.status) {
       seen("refused", { status: answer.status, chat });
       return Response.json(answer.body ?? {}, { status: answer.status, headers: { "content-type": "application/json" } });
     }
     if (answer.finish === "content_filter") return sse({ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } });
+    if (answer.finish === "stop") return sse(end("stop"));
     if (answer.calls) return sse(...answer.calls.map((c) => ({ type: "tool-call", toolCallId: c.id ?? `call_${++calls}`, toolName: c.tool, input: c.input })), end("tool-calls"));
     return answer.tool
       ? call(`call_${++calls}`, answer.tool, answer.input!, answer)

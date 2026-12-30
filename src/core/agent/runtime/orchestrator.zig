@@ -1,5 +1,6 @@
 const std = @import("std");
 const experiment_build = @import("../../config/experiment_build.zig");
+const agent_frame = @import("../../shared/agent_frame.zig");
 const sort_utils = @import("../../shared/sort_utils.zig");
 const toolbox = @import("../../tooling/toolbox.zig");
 const mcp_tool_words = @import("../../mcp/tool_words.zig");
@@ -8738,6 +8739,16 @@ fn hasAssistantStep(messages: []const ChatMessage) bool {
     return false;
 }
 
+/// Whether `messages` contain only marked progress messages and background
+/// context notes.
+pub noinline fn onlyProgressMessages(messages: []const ChatMessage) bool {
+    for (messages) |msg| {
+        if (msg.role == .system and msg.context_note) continue;
+        if (msg.role != .user or msg.recovery_prompt or msg.restored_steering or !agent_frame.isProgressMessage(msg.content orelse return false)) return false;
+    }
+    return true;
+}
+
 /// What a route's stream says binds, as the compactor asks it.
 const RouteBinds = struct {
     provider: agent_stream_provider.Provider,
@@ -15991,6 +16002,7 @@ fn processQueuedPromptLoop(
         .materializing = &stop_state.terminal_materializing,
     };
     var silent_tool_steps: usize = 0;
+    var may_end_silently = if (comptime experiment_build.native) job.author == .child and job.resumed.checkpoint == null and job.resumed.request == null and job.resumed.stop == null and agent_frame.isProgressMessage(job.prompt) else false;
     var continuation_injected = false;
     // The last reply stopped for `other` with nothing in it and was answered
     // with the empty-reply nudge. A step that shows text or calls a tool clears
@@ -16494,6 +16506,7 @@ fn processQueuedPromptLoop(
             var root_model_pick_retry = false;
             var picked_settings: ?runtime_deps.PickedSettings = null;
             if (picked_model) {
+                may_end_silently = false;
                 if (config.origin != .root) {
                     if (try applyContinuedSelection(deps, arena, &job, &request_capabilities, &picked_settings)) {
                         modelChangedForImages(&image_route_state, request_capabilities);
@@ -19769,7 +19782,8 @@ fn processQueuedPromptLoop(
 
             // A reply cut at its output limit never ends the turn here: fx
             // asks the model to go on, or ends the turn above.
-            const empty_final: []const u8 = if (reply_imitated) imitated_message_end else "Done.";
+            var quiet = if (comptime experiment_build.native) may_end_silently and !has_content and !empty_other and !reply_imitated and finish_reason == .stop and !ran_provider_tools and !stream_ctx.saw_tool_start and stream_ctx.interrupted_source.items.len == 0 and fallback.switches == 0 and !finalization.refusal_fallback.active and resend_strategy.prompt(successful_recovery_strategy orelse .retry_request) == null and onlyProgressMessages(within_turn_suffix.items) and (deps.has_pending_child_work != null and deps.has_pending_child_work.?(deps.ctx)) else false;
+            const empty_final: []const u8 = if (reply_imitated) imitated_message_end else if (quiet) "" else "Done.";
             // A stalled reply keeps no stand-in text, so steering or a subagent's
             // report that continues the turn below never saves "Done." for it
             // (`tests/e2e/gateway-stream-lifecycle.test.ts` "an empty reply that
@@ -19777,9 +19791,9 @@ fn processQueuedPromptLoop(
             // Done.").
             const raw_final = if (has_content) answer else if (empty_other) "" else empty_final;
             const final_text = try runtime_assistant_stream.normalizeAssistantTextForDisplay(arena, raw_final);
-            const rendered = if (final_text.len > 0) final_text else empty_final;
-            const history_text = try arena.dupe(u8, raw_final);
-            const history_replay = if (has_content)
+            var rendered = if (final_text.len > 0) final_text else empty_final;
+            var history_text: []const u8 = try arena.dupe(u8, raw_final);
+            const history_replay = if (quiet) null else if (has_content)
                 try replayForProviderReply(deps, arena, final_provider_replay, history_text, completion.content orelse "")
             else
                 try deps.agent_stream_provider.projectReplay(arena, final_provider_replay, &.{}, false, true);
@@ -19854,8 +19868,9 @@ fn processQueuedPromptLoop(
             }
 
             noteFallbackAnswered(finalization, &fallback);
+            if (quiet and !deps.has_pending_child_work.?(deps.ctx)) quiet, rendered, history_text = .{ false, "Done.", try arena.dupe(u8, "Done.") };
             if (stopGateClosed(lifecycle, stop_state, &user_hooks)) {
-                if (!has_content) {
+                if (!has_content and !quiet) {
                     try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
                 }
                 try endReply(deps);
@@ -19906,16 +19921,13 @@ fn processQueuedPromptLoop(
                 return;
             }
 
-            try within_turn_suffix.append(arena, .{
-                .role = .assistant,
-                .content = history_text,
-                .provider_replay = history_replay,
-                .standalone_response = true,
-            });
-            stop_state.retained_candidate = history_text;
-            stop_state.retained_candidate_is_synthetic = !has_content;
+            if (!quiet) {
+                try within_turn_suffix.append(arena, .{ .role = .assistant, .content = history_text, .provider_replay = history_replay, .standalone_response = true });
+                stop_state.retained_candidate = history_text;
+                stop_state.retained_candidate_is_synthetic = !has_content;
+            }
             stop_state.latest_partial = null;
-            if (!has_content) {
+            if (!has_content and !quiet) {
                 try deps.push_text(deps.ctx, .{ .saved_reply = rendered });
             }
             // A Stop hook or steering may ask for another reply.

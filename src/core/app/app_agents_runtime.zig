@@ -866,6 +866,8 @@ const ReportPost = struct {
     /// Who started the turn that sent a message, read while that turn ran
     /// (`messageStartedBy`).
     started_by: ?subagent_reports.StartedBy = null,
+    /// Whether this is an ordinary progress message from the `subagent` tool.
+    progress: bool = false,
 
     fn create(host: *subagent_tool_host.Runtime, delivery: subagent_tool_host.Delivery, started_by: ?subagent_reports.StartedBy) !*ReportPost {
         const post = try handoff_alloc.create(ReportPost);
@@ -893,6 +895,7 @@ const ReportPost = struct {
             .end = if (delivery == .report) delivery.report.end else .{},
             .idle = delivery == .report and delivery.report.idle,
             .started_by = if (delivery == .message) started_by else null,
+            .progress = delivery == .message and delivery.message.progress,
         };
         if (delivery == .message) {
             // The others are freed by their own errdefers above.
@@ -5142,7 +5145,7 @@ pub fn Runtime(comptime App: type) type {
                     .end = post.end,
                     .idle = post.idle,
                 }, limit),
-                .message => subagent_reports.messageText(app.alloc, sender, post.child_id, post.text, limit, post.started_by, post.typed_lines) catch |err| {
+                .message => subagent_reports.messageText(app.alloc, sender, post.child_id, post.text, limit, post.started_by, post.typed_lines, post.progress) catch |err| {
                     target.worker.releaseAgentMessage();
                     return err;
                 },

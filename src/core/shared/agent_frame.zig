@@ -43,6 +43,21 @@ pub fn isFrame(text: []const u8) bool {
         monitorHeaderLen(text) != null;
 }
 
+/// Guidance appended as `"next"` to a subagent's progress message to its parent
+/// so the parent may end an otherwise-empty turn without text.
+pub const progress_tail = ",\"next\":\"If this turn also has input without this note, or you already replied or used a tool in it, reply as usual. Otherwise, unless these messages need a reply or action from you now, or the user must know now, end with no text instead of a status. Keep findings and updates for later.\"}\n";
+pub const progress_next = progress_tail[9 .. progress_tail.len - 3];
+
+noinline fn eqlBytes(a: []const u8, b: []const u8) bool {
+    return std.mem.eql(u8, a, b);
+}
+
+/// Whether `text` is a subagent message frame carrying `progress_next` as its
+/// trailing JSON field.
+pub noinline fn isProgressMessage(text: []const u8) bool {
+    return text.len >= message_header.len + progress_tail.len and eqlBytes(text[0..message_header.len], message_header) and eqlBytes(text[text.len - progress_tail.len ..], progress_tail);
+}
+
 /// The subagent and work a report came from.
 const Sender = struct { child_id: []const u8 = "", work_id: []const u8 = "" };
 

@@ -1,4 +1,5 @@
 const std = @import("std");
+const experiment_build = @import("../config/experiment_build.zig");
 const execution_observation = @import("../agent/runtime/observation.zig");
 const runtime_execution_memory = @import("../agent/runtime/execution_memory.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
@@ -983,7 +984,7 @@ pub const Runtime = struct {
             },
             .message => {},
         }
-        if (request.toParent()) return self.messageParent(alloc, request.message.message, options, from_root);
+        if (request.toParent()) return self.messageParent(alloc, request.message.message, options, from_root, request.message.progress);
         if (!from_root) return self.refuse(alloc, .{ .caller_unavailable = .not_owner });
 
         // A new child's profile sets its model and effort unless the
@@ -1378,6 +1379,7 @@ pub const Runtime = struct {
 
     fn wakeIfQuietLocked(self: *Runtime) void {
         if (!self.quietLocked()) return;
+        if (comptime experiment_build.native) debug_trace.eventf("mailbox", "host_quiet", .{}, "owner={s}", .{self.ownerName()});
         if (comptime @import("builtin").is_test) self.quiet_changed.broadcast(io_mod.getIo());
         if (comptime host_target.is_wasm) return;
         // A write that fails finds the pipe full, which already holds a wake.
@@ -4052,7 +4054,7 @@ pub const Runtime = struct {
     /// `message{agent: "parent"}`: a child of this host writes to the
     /// host's owner, and the owner, when it is a subagent, writes to its
     /// own parent. The message arrives framed as the subagent's.
-    fn messageParent(self: *Runtime, alloc: Allocator, text: []const u8, options: ExecuteOptions, from_root: bool) !ManagedExecutionResult {
+    fn messageParent(self: *Runtime, alloc: Allocator, text: []const u8, options: ExecuteOptions, from_root: bool, progress: bool) !ManagedExecutionResult {
         if (from_root and !self.owner_has_parent) return self.refuse(alloc, .{ .no_parent = .none });
         const sink = self.report_sink orelse return self.refuse(alloc, .{ .no_parent = .unreachable_now });
         var arena = std.heap.ArenaAllocator.init(alloc);
@@ -4076,6 +4078,7 @@ pub const Runtime = struct {
             .child_id = options.caller_id,
             .text = text,
             .user_typed = typed,
+            .progress = progress,
         } }) catch |err| return self.refuse(alloc, switch (err) {
             error.QueueFull => .{ .queue_full = .parent },
             error.ReceiverRestarting => .{ .no_parent = .restarting },
@@ -11793,9 +11796,13 @@ test "noteChildQuiet skips report_never, user_turn, and active commands and logs
 
     const Count = struct {
         messages: usize = 0,
+        saw_progress: bool = false,
         fn post(raw: ?*anyopaque, _: *Runtime, delivery: Delivery) PostReportError!void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
-            if (delivery == .message) self.messages += 1;
+            if (delivery == .message) {
+                self.messages += 1;
+                if (delivery.message.progress) self.saw_progress = true;
+            }
         }
     };
     var count: Count = .{};
@@ -11851,6 +11858,7 @@ test "noteChildQuiet skips report_never, user_turn, and active commands and logs
     defer alloc.free(child_work);
     callQuiet(runtime, &count, child_id, idle);
     try std.testing.expectEqual(@as(usize, 3), count.messages);
+    try std.testing.expect(!count.saw_progress);
     runtime.endUserWorkWithDetails(child_id, child_work, .completed, "child wake done", null, false);
 
     var trace_file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), trace_path, .{});
@@ -11877,10 +11885,12 @@ test "a subagent's message to its parent carries what the user typed in the turn
     defer runtime.deinit();
     const Capture = struct {
         posts: usize = 0,
+        progress: ?bool = null,
         lines: std.ArrayList([]u8) = .empty,
         fn post(raw: ?*anyopaque, _: *Runtime, delivery: Delivery) PostReportError!void {
             const self: *@This() = @ptrCast(@alignCast(raw.?));
             self.posts += 1;
+            self.progress = delivery.message.progress;
             for (self.lines.items) |line| std.testing.allocator.free(line);
             self.lines.clearRetainingCapacity();
             for (delivery.message.user_typed) |line| {
@@ -11908,6 +11918,7 @@ test "a subagent's message to its parent carries what the user typed in the turn
     worker.typed_turn_id = 3;
     try worker.typed_this_turn.append(alloc, try alloc.dupe(u8, "tell lead the schema changed"));
     for ([_]?*worker_runtime.WorkerRuntime{ &worker, null }) |caller_worker| {
+        capture.progress = null;
         var request = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "parent", .message = "the user says the schema changed" } });
         defer request.deinit(alloc);
         const result = try runtime.executeManaged(arena, &request, .{
@@ -11918,6 +11929,7 @@ test "a subagent's message to its parent carries what the user typed in the turn
             .caller_worker = caller_worker,
         });
         try std.testing.expect(std.mem.find(u8, result.body, "Sent to your parent") != null);
+        try std.testing.expectEqual(@as(?bool, false), capture.progress);
         if (caller_worker != null) {
             try std.testing.expectEqual(@as(usize, 1), capture.lines.items.len);
             try std.testing.expectEqualStrings("tell lead the schema changed", capture.lines.items[0]);
@@ -11926,6 +11938,27 @@ test "a subagent's message to its parent carries what the user typed in the turn
         }
     }
     try std.testing.expectEqual(@as(usize, 2), capture.posts);
+    // `executeManaged` forwards `Request.message.progress` (default false, e.g. `ask_user_question`).
+    for ([_]bool{ true, false }) |want_progress| {
+        capture.progress = null;
+        var request = try model_contract.validateRequest(alloc, .{ .message = .{ .agent = "parent", .message = "status update" } });
+        defer request.deinit(alloc);
+        if (want_progress) {
+            request.message.progress = true;
+        } else {
+            try std.testing.expect(!request.message.progress);
+        }
+        const result = try runtime.executeManaged(arena, &request, .{
+            .caller_id = "helper-1",
+            .invocation_id = if (want_progress) "call-progress-true" else "call-progress-false",
+            .defaults = .{ .provider = .gateway, .model = "test", .effort = .auto, .conversation_language = session.ConversationLanguage.literal("en") },
+            .timestamp_ms = 1,
+            .caller_worker = null,
+        });
+        try std.testing.expect(std.mem.find(u8, result.body, "Sent to your parent") != null);
+        try std.testing.expectEqual(@as(?bool, want_progress), capture.progress);
+    }
+    try std.testing.expectEqual(@as(usize, 4), capture.posts);
 }
 
 test "a subagent's message its parent can't take says so, and keeps nothing of what the user typed" {
@@ -16372,6 +16405,7 @@ test "a note tells the parent that a subagent waits on its approval" {
     defer t.deinit();
     const Capture = struct {
         posts: usize = 0,
+        progress: ?bool = null,
         text: ?[]u8 = null,
 
         fn post(raw: ?*anyopaque, _: *Runtime, delivery: Delivery) PostReportError!void {
@@ -16380,6 +16414,7 @@ test "a note tells the parent that a subagent waits on its approval" {
                 .report => return,
                 .message => |message| {
                     self.posts += 1;
+                    self.progress = message.progress;
                     if (self.text) |old| std.testing.allocator.free(old);
                     self.text = try std.testing.allocator.dupe(u8, message.text);
                 },
@@ -16400,6 +16435,7 @@ test "a note tells the parent that a subagent waits on its approval" {
 
     try std.testing.expect(t.runtime.noteChildApproval("child-1", "reviewer", "run touch marker"));
     try std.testing.expectEqual(@as(usize, 1), capture.posts);
+    try std.testing.expectEqual(@as(?bool, false), capture.progress);
     try expectAnswerHas(capture.text.?, "I wait for your approval to run: run touch marker");
     try expectAnswerHas(capture.text.?, "agent \"reviewer\"");
 }
@@ -17174,6 +17210,28 @@ test "wait card: the note to main names the reason and nothing else" {
     const resend = try waitingNoteText(alloc, "Out of credits", true);
     defer alloc.free(resend);
     try std.testing.expectEqualStrings("fx: my last request failed and waits for a follow-up (Out of credits). A message from you sends it again.", resend);
+
+    var t: ApprovalFixture = undefined;
+    try t.init();
+    defer t.deinit();
+    const Capture = struct {
+        posts: usize = 0,
+        saw_progress: bool = false,
+        fn post(raw: ?*anyopaque, _: *Runtime, delivery: Delivery) PostReportError!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (delivery == .message) {
+                self.posts += 1;
+                if (delivery.message.progress) self.saw_progress = true;
+            }
+        }
+    };
+    var capture: Capture = .{};
+    t.runtime.report_sink = .{ .context = &capture, .post_fn = Capture.post };
+    t.runtime.noteChildWaiting("child-1", "reviewer", "Out of credits", false);
+    t.runtime.noteChildWaiting("child-1", "reviewer", "Out of credits", true);
+    t.runtime.noteChildNeedsUser("child-1", "reviewer", "an MCP server asks for input");
+    try std.testing.expectEqual(@as(usize, 3), capture.posts);
+    try std.testing.expect(!capture.saw_progress);
 }
 
 test "batch close closes two idle subagents in order and preserves single close on agent" {

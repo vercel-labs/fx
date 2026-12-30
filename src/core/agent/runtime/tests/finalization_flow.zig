@@ -4259,6 +4259,411 @@ test "one message from someone else keeps a monitor's turn theirs, whatever orde
     }
 }
 
+/// A subagent's progress message as the root agent receives it.
+fn progressFrame(comptime agent: []const u8) []const u8 {
+    return agent_frame.message_header ++ "{\"agent\":\"" ++ agent ++
+        "\",\"child_id\":\"c1\",\"message\":\"halfway\",\"next\":\"" ++ agent_frame.progress_next ++ "\"}\n";
+}
+
+test "progress turns keep Done. once any other input opens or joins them, in any order" {
+    const alloc = std.testing.allocator;
+    const Entry = FakeAgentRuntimeDeps.SteeringEntry;
+    const Batch = FakeAgentRuntimeDeps.SteeringBatch;
+    const progress: Entry = .{ .text = progressFrame("lander"), .author = .child };
+    const again: Entry = .{ .text = progressFrame("scout"), .author = .child };
+    const unmarked: Entry = .{ .text = agent_frame.message_header ++ "{\"agent\":\"lander\",\"child_id\":\"c1\",\"message\":\"halfway\"}\n", .author = .child };
+    const wrong_next: Entry = .{ .text = agent_frame.message_header ++ "{\"agent\":\"lander\",\"child_id\":\"c1\",\"message\":\"halfway\",\"next\":\"stay quiet\"}\n", .author = .child };
+    const spoofed: Entry = .{ .text = progressFrame("lander"), .author = .user };
+    const report: Entry = .{ .text = agent_frame.report_header ++ "{\"agent\":\"scout\",\"child_id\":\"c2\",\"work_id\":\"w1\",\"outcome\":\"completed\",\"output\":\"all good\"}\n", .author = .child };
+    const event: Entry = .{ .text = agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"source\":\"monitor\",\"message\":\"tick\"}\n", .author = .child };
+    const person: Entry = .{ .text = "are you there?", .author = .user };
+    const cases = [_]struct {
+        opens: Entry,
+        joins: []const Batch = &.{},
+        pending_child_work: bool = true,
+        reply: []const u8 = "Done.",
+    }{
+        .{ .opens = progress, .joins = &.{.{ .take_at = 1, .messages = &.{report} }} },
+        .{ .opens = progress, .joins = &.{.{ .take_at = 2, .messages = &.{report} }} },
+        .{ .opens = progress, .joins = &.{.{ .take_at = 2, .messages = &.{event} }} },
+        .{ .opens = progress, .joins = &.{.{ .take_at = 1, .messages = &.{ report, again } }} },
+        .{ .opens = progress, .joins = &.{ .{ .take_at = 2, .messages = &.{event} }, .{ .take_at = 4, .messages = &.{again} } } },
+        .{ .opens = report, .joins = &.{.{ .take_at = 1, .messages = &.{progress} }} },
+        .{ .opens = person, .joins = &.{.{ .take_at = 2, .messages = &.{progress} }} },
+        // Same message header without the exact `next` field keeps Done. both as opener and as join.
+        .{ .opens = unmarked },
+        .{ .opens = unmarked, .joins = &.{.{ .take_at = 1, .messages = &.{progress} }} },
+        .{ .opens = progress, .joins = &.{.{ .take_at = 1, .messages = &.{unmarked} }} },
+        .{ .opens = progress, .joins = &.{.{ .take_at = 2, .messages = &.{unmarked} }} },
+        .{ .opens = wrong_next },
+        .{ .opens = wrong_next, .joins = &.{.{ .take_at = 1, .messages = &.{progress} }} },
+        .{ .opens = progress, .joins = &.{.{ .take_at = 1, .messages = &.{wrong_next} }} },
+        // User-authored opener with the exact frame is not a child message.
+        .{ .opens = spoofed },
+        // No pending child work left keeps Done. even on a pure marked progress turn.
+        .{ .opens = progress, .pending_child_work = false },
+        // Shows the frame above ends silently alone and with more marked joins while work waits.
+        .{ .opens = progress, .reply = "" },
+        .{ .opens = progress, .joins = &.{ .{ .take_at = 1, .messages = &.{again} }, .{ .take_at = 2, .messages = &.{again} } }, .reply = "" },
+    };
+    const completions: [3]FakeCompletion = @splat(.{ .content = "", .finish_reason = .stop });
+    for (cases, 0..) |case, index| {
+        errdefer std.debug.print("case {d}\n", .{index});
+        var gateway = FakeGateway.init(alloc, &completions);
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        deps.steering_batches = case.joins;
+        deps.pending_child_work = case.pending_child_work;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.author = case.opens.author;
+        job.prompt = @constCast(case.opens.text);
+        try runFakePrompt(&gateway, &deps, fixture.config(), job);
+        // Each input that joins after the first request gets one more.
+        var requests: usize = 1;
+        for (case.joins) |batch| requests += @intFromBool(batch.take_at > 1);
+        try std.testing.expectEqual(requests, gateway.request_bodies.items.len);
+        try std.testing.expectEqualStrings(case.reply, deps.finish_assistant_text.?);
+        if (case.reply.len == 0) {
+            try std.testing.expect(!textContains(&deps, "Done."));
+            for (deps.texts.items) |chunk| {
+                try std.testing.expectEqual(@as(usize, 0), std.mem.trim(u8, chunk, " \t\r\n").len);
+            }
+            try std.testing.expectEqual(@as(usize, 0), deps.assistant_sources.items.len);
+        }
+    }
+}
+
+test "progress turns keep Done. when resumed, after tools, recovery, or early text, and drop replay when quiet" {
+    const alloc = std.testing.allocator;
+    const progress = progressFrame("lander");
+    const unmarked = agent_frame.message_header ++ "{\"agent\":\"lander\",\"child_id\":\"c1\",\"message\":\"halfway\"}\n";
+    const empty_stop: FakeCompletion = .{ .content = "", .finish_reason = .stop };
+
+    // Each of the three `resumed` fields blocks silence on a marked child turn.
+    for ([_]enum { checkpoint, request, stop }{ .checkpoint, .request, .stop }) |kind| {
+        var gateway = FakeGateway.init(alloc, &.{empty_stop});
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.author = .child;
+        job.prompt = @constCast(progress);
+        switch (kind) {
+            .checkpoint => job.resumed.checkpoint = .{
+                .turn_id = job.turn_id,
+                .user = .{ .text = job.prompt, .author = .child },
+                .assistant_source = @constCast(""),
+                .execution = .{},
+                .cause = .network_interrupted,
+                .action = .retrying_request,
+                .authority = .{ .provider = .gateway, .model = job.model },
+                .requested_fast_mode = false,
+                .fast_mode = false,
+                .max_provider_attempts = 3,
+                .consumed_provider_attempts = 0,
+            },
+            .request => job.resumed.request = .{},
+            .stop => job.resumed.stop = .yielded,
+        }
+        try runFakePrompt(&gateway, &deps, fixture.config(), job);
+        try std.testing.expectEqualStrings("Done.", deps.finish_assistant_text.?);
+    }
+
+    // One tool step followed by an empty stop keeps Done.
+    {
+        const calls = [_]ToolCall{toolCall("call_1", "read_file", "{\"path\":\"a.txt\"}")};
+        const plans = [_]FakeExecPlan{.{ .result = .{ .model_output = "ok" } }};
+        var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &calls }, empty_stop });
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        deps.exec_plans = &plans;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.author = .child;
+        job.prompt = @constCast(progress);
+        try runFakePrompt(&gateway, &deps, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try std.testing.expectEqualStrings("Done.", deps.finish_assistant_text.?);
+    }
+
+    // An empty_other nudge followed by an empty stop keeps Done.
+    {
+        var gateway = FakeGateway.init(alloc, &.{ .{ .content = "", .finish_reason = .other }, empty_stop });
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.author = .child;
+        job.prompt = @constCast(progress);
+        try runFakePrompt(&gateway, &deps, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try expectBodyContains(&gateway, 1, empty_reply_nudge_text);
+        try std.testing.expectEqualStrings("Done.", deps.finish_assistant_text.?);
+    }
+
+    // A malformed tool call recovery followed by an empty stop keeps Done.
+    {
+        const bad_calls = [_]ToolCall{.{
+            .id = "call_bad",
+            .name = "read_file",
+            .arguments_json = "{}",
+            .argument_integrity = .malformed_json,
+        }};
+        var gateway = FakeGateway.init(alloc, &.{ .{ .tool_calls = &bad_calls }, empty_stop });
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.author = .child;
+        job.prompt = @constCast(progress);
+        try runFakePrompt(&gateway, &deps, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try std.testing.expectEqualStrings("Done.", deps.finish_assistant_text.?);
+    }
+
+    // Early text then a marked join then an empty stop keeps Done.
+    {
+        const scout_join = [_]FakeAgentRuntimeDeps.SteeringBatch{.{
+            .take_at = 2,
+            .messages = &.{.{ .text = progressFrame("scout"), .author = .child }},
+        }};
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .chunks = &.{"EARLY"}, .content = "EARLY", .finish_reason = .stop },
+            empty_stop,
+        });
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        deps.steering_batches = &scout_join;
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.author = .child;
+        job.prompt = @constCast(progress);
+        try runFakePrompt(&gateway, &deps, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try std.testing.expectEqualStrings("Done.", deps.finish_assistant_text.?);
+    }
+
+    // Partial text cut off by a transient stream error then an empty stop keeps Done.
+    {
+        var gateway = FakeGateway.init(alloc, &.{
+            .{ .chunks = &.{"PARTIAL"}, .stream_error_after_chunks = error.ReadFailed },
+            empty_stop,
+        });
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.author = .child;
+        job.prompt = @constCast(progress);
+        try runFakePrompt(&gateway, &deps, fixture.config(), job);
+        try std.testing.expectEqual(@as(usize, 2), gateway.request_bodies.items.len);
+        try std.testing.expectEqualStrings("Done.", deps.finish_assistant_text.?);
+    }
+
+    // A quiet turn drops provider_replay; an unmarked turn preserves it alongside Done.
+    const replay_json = "[{\"type\":\"reasoning\",\"text\":\"PRIVATE_REPLAY\"}]";
+    for ([_]struct { prompt: []const u8, quiet: bool }{
+        .{ .prompt = progress, .quiet = true },
+        .{ .prompt = unmarked, .quiet = false },
+    }) |case| {
+        var gateway = FakeGateway.init(alloc, &.{.{
+            .content = "",
+            .finish_reason = .stop,
+            .provider_state_json = replay_json,
+        }});
+        defer gateway.deinit();
+        var deps = FakeAgentRuntimeDeps.init(alloc);
+        defer deps.deinit();
+        var fixture = PromptFixture{};
+        var job = fixture.job();
+        job.author = .child;
+        job.prompt = @constCast(case.prompt);
+        try runFakePrompt(&gateway, &deps, fixture.config(), job);
+        const saved = deps.history_turns.items[0].assistant;
+        if (case.quiet) {
+            try std.testing.expectEqualStrings("", deps.finish_assistant_text.?);
+            try std.testing.expect(saved.provider_replay == null);
+        } else {
+            try std.testing.expectEqualStrings("Done.", deps.finish_assistant_text.?);
+            try std.testing.expectEqualStrings(replay_json, saved.provider_replay.?.parts_json);
+        }
+    }
+}
+
+test "progress turns keep Done. when pending child work drains before stop gate closes" {
+    const alloc = std.testing.allocator;
+    const Probe = struct {
+        fn hasPending(raw: *anyopaque) bool {
+            const state: *FakeAgentRuntimeDeps = @ptrCast(@alignCast(raw));
+            const was = state.pending_child_work;
+            state.pending_child_work = false;
+            return was;
+        }
+    };
+    var gateway = FakeGateway.init(alloc, &.{.{ .content = "", .finish_reason = .stop }});
+    defer gateway.deinit();
+    var hooks = FakeAgentRuntimeDeps.init(alloc);
+    defer hooks.deinit();
+    var fixture = PromptFixture{};
+    const config = fixture.config();
+    hooks.workspace_root = config.workspace_root;
+    var deps = hooks.deps();
+    deps.agent_stream_provider = gateway.provider();
+    deps.has_pending_child_work = Probe.hasPending;
+    var job = fixture.job();
+    job.author = .child;
+    job.prompt = @constCast(progressFrame("lander"));
+    var agent: @import("../agent.zig").Agent = .{};
+    defer agent.deinit(alloc);
+    try agent.restoreHistory(alloc, job.history);
+    try runtime_orchestrator.processAgentPrompt(
+        &agent,
+        &deps,
+        null,
+        testLifecycleContext(lifecycle_hooks.RuntimeView.empty(), alloc, config.workspace_root),
+        config,
+        job,
+    );
+    try std.testing.expectEqual(@as(usize, 1), gateway.request_bodies.items.len);
+    try std.testing.expectEqualStrings("Done.", hooks.finish_assistant_text.?);
+    try std.testing.expect(textContains(&hooks, "Done."));
+}
+
+test "fuzz: onlyProgressMessages and isProgressMessage accept only exact marked progress turns" {
+    const tail = ",\"next\":\"" ++ agent_frame.progress_next ++ "\"}\n";
+    const valid_one = agent_frame.message_header ++ "{\"agent\":\"lander\",\"child_id\":\"c1\",\"message\":\"halfway\"" ++ tail;
+    const valid_two = agent_frame.message_header ++ "{\"agent\":\"scout\",\"child_id\":\"c1\",\"message\":\"halfway\"" ++ tail;
+    const valid_escaped_body = agent_frame.message_header ++ "{\"agent\":\"a\",\"message\":\"hi \\\\\\\"next\\\\\\\"\\nline\",\"extra\":1" ++ tail;
+    const no_trailing_nl = valid_one[0 .. valid_one.len - 1];
+    try std.testing.expectEqualStrings(progressFrame("lander"), valid_one);
+
+    const Candidate = struct { text: []const u8, exact: bool };
+    const candidates = [_]Candidate{
+        .{ .text = valid_one, .exact = true },
+        .{ .text = valid_two, .exact = true },
+        .{ .text = valid_escaped_body, .exact = true },
+        // Unmarked and forged `next` attempts.
+        .{ .text = agent_frame.message_header ++ "{\"agent\":\"lander\",\"message\":\"halfway\"}\n", .exact = false },
+        .{ .text = agent_frame.message_header ++ "{\"agent\":\"a\",\"message\":\",\\\"next\\\":\\\"" ++ agent_frame.progress_next ++ "\\\"}\"}\n", .exact = false },
+        .{ .text = agent_frame.message_header ++ "{\"agent\":\"a\",\\\"next\\\":\"" ++ agent_frame.progress_next ++ "\"}\n", .exact = false },
+        .{ .text = valid_one ++ "\n", .exact = false },
+        .{ .text = no_trailing_nl, .exact = false },
+        .{ .text = no_trailing_nl ++ " \n", .exact = false },
+        .{ .text = agent_frame.message_header ++ "{\"next\":\"" ++ agent_frame.progress_next ++ "\"}\n", .exact = false },
+        .{ .text = agent_frame.message_header ++ "{\"agent\":\"a\", \"next\":\"" ++ agent_frame.progress_next ++ "\"}\n", .exact = false },
+        .{ .text = agent_frame.message_header ++ "{\"agent\":\"a\",\"next\":\"" ++ agent_frame.progress_next ++ "\",\"tail\":1}\n", .exact = false },
+        .{ .text = agent_frame.message_header ++ "{\"agent\":\"a\",\"next\":\"" ++ agent_frame.progress_next[0 .. agent_frame.progress_next.len - 1] ++ "\"}\n", .exact = false },
+        .{ .text = agent_frame.message_header ++ "{\"agent\":\"a\",\"next\":\"" ++ agent_frame.progress_next ++ " \"}\n", .exact = false },
+        .{ .text = agent_frame.report_header ++ "{\"agent\":\"a\",\"next\":\"" ++ agent_frame.progress_next ++ "\"}\n", .exact = false },
+        .{ .text = agent_frame.monitor_header ++ "{\"agent\":\"ci\",\"next\":\"" ++ agent_frame.progress_next ++ "\"}\n", .exact = false },
+        .{ .text = agent_frame.legacy_monitor_header ++ "{\"agent\":\"ci\",\"next\":\"" ++ agent_frame.progress_next ++ "\"}\n", .exact = false },
+        .{ .text = "{\"agent\":\"a\",\"next\":\"" ++ agent_frame.progress_next ++ "\"}\n", .exact = false },
+        .{ .text = " " ++ valid_one, .exact = false },
+        .{ .text = "hello from user", .exact = false },
+        .{ .text = "", .exact = false },
+    };
+    for (candidates) |c| {
+        try std.testing.expectEqual(c.exact, agent_frame.isProgressMessage(c.text));
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x511e_7001);
+    const rng = prng.random();
+
+    var frame_buf: [agent_frame.message_header.len + 128 + tail.len + 1]u8 = undefined;
+    @memcpy(frame_buf[0..agent_frame.message_header.len], agent_frame.message_header);
+    for (0..256) |_| {
+        const body_len = rng.uintLessThan(usize, 129);
+        const tail_start = agent_frame.message_header.len + body_len;
+        const frame_len = tail_start + tail.len;
+        rng.bytes(frame_buf[agent_frame.message_header.len..tail_start]);
+        @memcpy(frame_buf[tail_start..frame_len], tail);
+        try std.testing.expect(agent_frame.isProgressMessage(frame_buf[0..frame_len]));
+        switch (rng.uintLessThan(u8, 4)) {
+            0 => {
+                const pos = rng.uintLessThan(usize, agent_frame.message_header.len);
+                const saved = frame_buf[pos];
+                frame_buf[pos] ^= 1 + rng.uintLessThan(u8, 255);
+                try std.testing.expect(!agent_frame.isProgressMessage(frame_buf[0..frame_len]));
+                frame_buf[pos] = saved;
+            },
+            1 => {
+                const pos = tail_start + rng.uintLessThan(usize, tail.len);
+                frame_buf[pos] ^= 1 + rng.uintLessThan(u8, 255);
+                try std.testing.expect(!agent_frame.isProgressMessage(frame_buf[0..frame_len]));
+            },
+            2 => try std.testing.expect(!agent_frame.isProgressMessage(frame_buf[0 .. frame_len - 1])),
+            3 => {
+                frame_buf[frame_len] = rng.int(u8);
+                try std.testing.expect(!agent_frame.isProgressMessage(frame_buf[0 .. frame_len + 1]));
+            },
+            else => unreachable,
+        }
+    }
+
+    try std.testing.expect(runtime_orchestrator.onlyProgressMessages(&.{}));
+
+    var seen_true: usize = 0;
+    var seen_false: usize = 0;
+    var slice: [16]ChatMessage = undefined;
+    for (0..2_500) |trial| {
+        const len = rng.uintLessThan(usize, slice.len + 1);
+        const force_allowed = rng.uintLessThan(u8, 4) == 0;
+        var expected = true;
+        for (0..len) |i| {
+            var msg: ChatMessage = .{ .role = .user };
+            var is_exact = false;
+            if (force_allowed) {
+                if (rng.boolean()) {
+                    msg.role = .system;
+                    msg.context_note = true;
+                    msg.content = if (rng.uintLessThan(u8, 4) == 0) null else candidates[rng.uintLessThan(usize, candidates.len)].text;
+                } else {
+                    msg.role = .user;
+                    const pick = candidates[rng.uintLessThan(usize, 3)];
+                    msg.content = pick.text;
+                    is_exact = pick.exact;
+                }
+            } else {
+                const roles = [_]types.ChatRole{ .system, .user, .assistant, .tool };
+                msg.role = roles[rng.uintLessThan(usize, roles.len)];
+                msg.context_note = rng.boolean();
+                msg.recovery_prompt = rng.boolean();
+                msg.restored_steering = rng.boolean();
+                if (rng.uintLessThan(u8, 8) == 0) {
+                    msg.content = null;
+                } else {
+                    const pick = candidates[rng.uintLessThan(usize, candidates.len)];
+                    msg.content = pick.text;
+                    is_exact = pick.exact;
+                }
+            }
+            slice[i] = msg;
+            const elem_ok = (msg.role == .system and msg.context_note) or
+                (msg.role == .user and !msg.recovery_prompt and !msg.restored_steering and msg.content != null and is_exact);
+            if (!elem_ok) expected = false;
+        }
+        // Also ensure single-disqualifier slices are hit at random positions.
+        if (force_allowed and len > 0 and (trial % 8) == 1) {
+            const pos = rng.uintLessThan(usize, len);
+            slice[pos] = .{ .role = .user, .content = candidates[3 + rng.uintLessThan(usize, candidates.len - 3)].text };
+            expected = false;
+        }
+        errdefer std.debug.print("fuzz trial {d} len {d} expected {}\n", .{ trial, len, expected });
+        try std.testing.expectEqual(expected, runtime_orchestrator.onlyProgressMessages(slice[0..len]));
+        if (expected) seen_true += 1 else seen_false += 1;
+    }
+    try std.testing.expect(seen_true > 100);
+    try std.testing.expect(seen_false > 100);
+}
+
 test "TurnFinalizationGuard leaves a yielded turn open and still releases its terminal leases" {
     const alloc = std.testing.allocator;
     var hook_capture = PostTurnEndFinalizationCapture{};

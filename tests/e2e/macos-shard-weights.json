@@ -59,6 +59,7 @@
   { "file": "slack-install.test.ts", "weight": 10 },
   { "file": "subagent-authority-memory.test.ts", "weight": 5 },
   { "file": "subagent-failure-diagnostics.test.ts", "weight": 15 },
+  { "file": "subagent-progress-turns.test.ts", "weight": 120 },
   { "file": "subagent-retry-budget.test.ts", "weight": 45 },
   { "file": "theme-cli.test.ts", "weight": 2 },
   { "file": "tmux-helpers.test.ts", "weight": 77 },
