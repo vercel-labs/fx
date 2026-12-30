@@ -374,7 +374,7 @@ pub const ProvisionalToolStatuses = struct {
                 text_utils.utf8PrefixByBytes(masked, max_target_bytes)
             else
                 null;
-            fact_target = masked_target;
+            fact_target = if (masked_target) |masked| try scratch.allocator().dupe(u8, masked) else null;
         }
         const shown_label = if (masked_target) |masked|
             (try text_utils.encodeTerminalSafe(scratch.allocator(), masked, max_target_bytes)).bytes
@@ -6006,6 +6006,7 @@ test "observeArguments throttles live line counts to 250 ms and flushes on done"
     // 0 ms: path + first line emits immediately.
     try statuses.observeArguments(&hooks, alloc, 1, "w1", "{\"path\":\"out.txt\",\"content\":\"a\\n", 0);
     try std.testing.expectEqual(@as(usize, 4), capture.events.items.len);
+    try std.testing.expectEqualStrings("out.txt", capture.events.items[2].provisional.target.?);
     try std.testing.expectEqual(types.LiveLineCounts{ .added = 1, .removed = 0 }, capture.events.items[2].provisional.live_lines);
 
     // 100 ms and 249 ms: suppressed within the 250 ms window.
@@ -6016,11 +6017,13 @@ test "observeArguments throttles live line counts to 250 ms and flushes on done"
     // 250 ms: due -> emits accumulated 4 lines.
     try statuses.observeArguments(&hooks, alloc, 1, "w1", "{\"path\":\"out.txt\",\"content\":\"a\\nb\\nc\\nd\\n", 250);
     try std.testing.expectEqual(@as(usize, 6), capture.events.items.len);
+    try std.testing.expectEqualStrings("out.txt", capture.events.items[4].provisional.target.?);
     try std.testing.expectEqual(types.LiveLineCounts{ .added = 4, .removed = 0 }, capture.events.items[4].provisional.live_lines);
 
     // 260 ms: state == .done flushes immediately bypassing throttle.
     try statuses.observeArguments(&hooks, alloc, 1, "w1", "{\"path\":\"out.txt\",\"content\":\"a\\nb\\nc\\nd\\ne\"}", 260);
     try std.testing.expectEqual(@as(usize, 8), capture.events.items.len);
+    try std.testing.expectEqualStrings("out.txt", capture.events.items[6].provisional.target.?);
     try std.testing.expectEqual(types.LiveLineCounts{ .added = 5, .removed = 0 }, capture.events.items[6].provisional.live_lines);
 
     // Repeated identical complete payload does not re-emit.
@@ -6140,6 +6143,7 @@ test "fuzz observeArguments live line throttle and final flush across 200 seeded
                 const first_target = !saw_target and prov.target != null;
                 if (prov.target != null) saw_target = true;
                 try std.testing.expect(saw_target);
+                try std.testing.expectEqualStrings("f.txt", prov.target.?);
                 if (!done and counts_changed and !first_target) {
                     if (last_non_done_ms) |prev| {
                         try std.testing.expect(now_ms - prev >= live_line_interval_ms);
@@ -6155,4 +6159,34 @@ test "fuzz observeArguments live line throttle and final flush across 200 seeded
         };
         try std.testing.expectEqual(expected, last_counts);
     }
+}
+
+test "provisional target stays valid after tracked label replacement on updates" {
+    const alloc = std.testing.allocator;
+    const registry = test_builtin_tools.advertisement_set.registry;
+    var capture = ProvisionalStatusTestCapture{ .alloc = alloc, .tool_registry = registry };
+    defer capture.deinit();
+    const hooks = capture.hooks();
+    var statuses: ProvisionalToolStatuses = .{};
+    defer statuses.deinit(alloc);
+
+    const write_meta = ProvisionalToolStatuses.preflight(registry, "write_file", true) orelse return error.TestExpectedEqual;
+    try statuses.publishWithOrder(&hooks, alloc, 1, "w1", "write_file", write_meta.activity_kind, write_meta.action_label, null, null, null, true);
+    try statuses.observeArguments(&hooks, alloc, 1, "w1", "{\"path\":\"src/notes.txt\",\"content\":\"a\\n", 0);
+    try statuses.observeArguments(&hooks, alloc, 1, "w1", "{\"path\":\"src/notes.txt\",\"content\":\"a\\nb\\nc\\n", 300);
+    try std.testing.expectEqualStrings("src/notes.txt", capture.events.items[4].provisional.target.?);
+
+    const edit_meta = ProvisionalToolStatuses.preflight(registry, "edit_file", true) orelse return error.TestExpectedEqual;
+    try statuses.publishWithOrder(&hooks, alloc, 1, "e1", "edit_file", edit_meta.activity_kind, edit_meta.action_label, null, null, null, true);
+    try statuses.observeArguments(&hooks, alloc, 1, "e1", "{\"path\":\"src/main.zig\",\"old_string\":\"x\\n", 0);
+    const before_edit = capture.events.items.len;
+    try statuses.observeArguments(&hooks, alloc, 1, "e1", "{\"path\":\"src/main.zig\",\"old_string\":\"x\\ny\\n\",\"new_string\":\"z\\n", 300);
+    try std.testing.expectEqualStrings("src/main.zig", capture.events.items[before_edit].provisional.target.?);
+
+    // Also cover the fallback trackedLabel path when a later call omits the target field.
+    const sub_meta = ProvisionalToolStatuses.preflight(registry, "subagent", true) orelse return error.TestExpectedEqual;
+    try statuses.publishWithOrder(&hooks, alloc, 1, "s1", "subagent", sub_meta.activity_kind, sub_meta.action_label, null, "{\"agent\":\"scout\"}", null, true);
+    const before_sub = capture.events.items.len;
+    try statuses.publishWithOrder(&hooks, alloc, 1, "s1", "subagent", sub_meta.activity_kind, sub_meta.action_label, null, "{}", null, true);
+    try std.testing.expectEqualStrings("scout", capture.events.items[before_sub].provisional.target.?);
 }
