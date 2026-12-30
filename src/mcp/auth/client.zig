@@ -761,15 +761,15 @@ pub const Auth = struct {
             return true;
         }
         if (key == a.refresh_key) {
-            try a.onRefreshAnswer(status, answer);
+            try a.onRefreshAnswer(key, status, answer);
             return true;
         }
         if (key != a.flow_key) return key >= fetch_base;
         a.flow_key = 0;
         const fa = a.flow_arena.allocator();
-        if (status == 0) if (a.client.refusedError()) |msg| {
-            a.discovery_refusal = .internal_addr;
+        if (status == 0) if (a.client.refusedError(key)) |msg| {
             a.refused_media = try fa.dupe(u8, msg);
+            a.discovery_refusal = .internal_addr;
         };
         // A token answer is read from a scratch copy that goes back wiped as
         // this returns: `keepCredential` keeps its own copies of the tokens.
@@ -861,7 +861,7 @@ pub const Auth = struct {
         return true;
     }
 
-    fn onRefreshAnswer(a: *Auth, status: u16, body: []const u8) Error!void {
+    fn onRefreshAnswer(a: *Auth, key: u64, status: u16, body: []const u8) Error!void {
         a.refresh_key = 0;
         const probing = a.refresh_probing;
         a.refresh_probing = false;
@@ -881,13 +881,13 @@ pub const Auth = struct {
             if (a.options.refresh_via_host) try a.actions.append(a.gpa, .refresh_ended);
             return;
         } else |err| if (err == error.OutOfMemory) return error.OutOfMemory;
-        if (status == 0 and a.client.refusedError() != null and a.client.serverPeer() == .unknown) {
+        if (status == 0 and a.client.refusedError(key) != null and a.client.serverPeer() == .unknown) {
             a.refresh_probing = true;
             a.refresh_key = a.newKey();
             return a.client.fetch(a.refresh_key, .post, a.server_url, probe_body, "application/json", &.{.{ .name = "accept", .value = "application/json, text/event-stream" }}) catch a.refreshEnded(.failed);
         }
         // Status 0 is no answer: a timeout or a lost connection.
-        if (status == 0 and a.client.refusedError() == null) a.refresh_unanswered = true;
+        if (status == 0 and a.client.refusedError(key) == null) a.refresh_unanswered = true;
         // An answer naming a refusal refuses the refresh token for good, and
         // the sign-in it asks for says why.
         const refusal = oauth.refreshRefusal(status, body);

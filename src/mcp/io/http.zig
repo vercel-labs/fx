@@ -714,9 +714,9 @@ pub const Client = struct {
         return c.roots_error;
     }
 
-    /// Why the last delivered `fetch` was refused before connecting, if it was.
-    pub fn refusedError(c: *const Client) ?[]const u8 {
-        return if (c.held) |h| if (h == .fetched) h.fetched.refused else null else null;
+    /// Why the last delivered `fetch` for `key` was refused before connecting, if it was.
+    pub fn refusedError(c: *const Client, key: u64) ?[]const u8 {
+        return if (c.held) |h| if (h == .fetched and h.fetched.key == key) h.fetched.refused else null else null;
     }
 
     pub fn serverPeer(c: *const Client) PeerKind {
@@ -3051,7 +3051,8 @@ test "sign-in fetch from a public MCP server refuses private resolved addresses 
         try testing.expectEqual(@as(u16, 0), got.status);
         try testing.expectEqual(@as(u32, 0), FakeConnectIo.calls.load(.acquire));
         try testing.expectEqualStrings(case.expected, got.refused.?);
-        try testing.expectEqualStrings(case.expected, c.refusedError().?);
+        try testing.expectEqualStrings(case.expected, c.refusedError(1).?);
+        try testing.expectEqual(@as(?[]const u8, null), c.refusedError(2));
     }
 }
 
