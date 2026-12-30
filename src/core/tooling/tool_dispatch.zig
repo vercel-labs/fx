@@ -307,6 +307,7 @@ pub const DispatchContext = struct {
     /// (`WorkerRuntime.tool_yield_requested`). The shell tool then stops
     /// waiting and returns its command running; it never stops the command.
     tool_yield_flag: ?*const std.atomic.Value(bool) = null,
+    mail_yield_since_ms: ?*const managed_execution.AtomicI64 = null,
     /// Set when a later ready call in the same assistant batch is still slated
     /// to execute, so a short captured `run` yield keeps its requested duration.
     has_trailing_ready_call: bool = false,
