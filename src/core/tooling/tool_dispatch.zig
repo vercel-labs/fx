@@ -71,6 +71,24 @@ pub const default_max_read_file_lines: usize = 1000;
 const default_max_read_file_line_len: usize = 2000;
 
 pub const web_search_unavailable_message = "web_search is unavailable: no local runtime with a configured Gateway transport policy is installed";
+const web_fetch_env = "FX_WEB_FETCH";
+pub const web_fetch_disabled_message = "web_fetch is disabled.";
+
+pub noinline fn webFetchEnabled() bool {
+    return webFetchEnabledFrom(io_mod.envOverrideText(web_fetch_env));
+}
+
+fn webFetchEnabledFrom(raw: ?[]const u8) bool {
+    const value = io_mod.overrideText(raw orelse return true) orelse return true;
+    return core_types.parseEnvBool(value) orelse true;
+}
+
+pub noinline fn webFetchDisabledFailure(alloc: Allocator, tool: *const Tool) Allocator.Error!?[]u8 {
+    if (tool.executor_kind == .web_fetch and !webFetchEnabled()) {
+        return try alloc.dupe(u8, web_fetch_disabled_message);
+    }
+    return null;
+}
 const terminal_unavailable_message =
     "{\"error\":{\"tool\":\"shell\",\"code\":\"unsupported_host\",\"retryable\":false}}";
 const terminal_saved_session_required_message =
@@ -1070,6 +1088,7 @@ fn decodeAndValidateToolCall(
     tool: *const Tool,
     arguments_json: []const u8,
 ) DispatchError!ValidatedToolCall {
+    if (try webFetchDisabledFailure(ctx.allocator, tool)) |reason| return .{ .failure = reason };
     const decoded = try tool.decode(ctx, arguments_json);
     return switch (decoded) {
         .failure => |reason| .{ .failure = reason },
@@ -1238,6 +1257,9 @@ pub fn localToolAvailabilityFailureForCall(
     registry: Registry,
     call: message.ToolCall,
 ) DispatchError!?[]u8 {
+    if (registry.lookup(call.name)) |tool| {
+        if (try webFetchDisabledFailure(ctx.allocator, tool)) |reason| return reason;
+    }
     const validated = try decodeAndValidateRegisteredToolCall(ctx, registry, call);
     return switch (validated) {
         .not_registered, .failure => null,
@@ -1904,4 +1926,116 @@ test "ToolRegistry lookup returns hit and miss" {
     const found = registry.lookup("run_command") orelse return error.TestExpectedEqual;
     try std.testing.expectEqualStrings("run_command", found.name);
     try std.testing.expect(registry.lookup("missing") == null);
+}
+
+test "FX_WEB_FETCH disables direct dispatch, validation, and availability without decoding or calling" {
+    const alloc = std.testing.allocator;
+    const Hooks = struct {
+        var decode_calls: usize = 0;
+        var exec_calls: usize = 0;
+        fn decode(_: DispatchContext, _: []const u8) DispatchError!DecodeResult {
+            decode_calls += 1;
+            return .{ .failure = &.{} };
+        }
+        fn call(_: DispatchContext, _: ToolInput) DispatchError!ToolResult {
+            exec_calls += 1;
+            return .{ .success = &.{} };
+        }
+        fn readsOnly(_: ToolInput) bool {
+            return true;
+        }
+    };
+    Hooks.decode_calls = 0;
+    Hooks.exec_calls = 0;
+    const tool = Tool{
+        .name = "web_fetch",
+        .description = "Web fetch fixture.",
+        .model_schema = .{ .name = "web_fetch", .description = "Web fetch fixture." },
+        .executor_kind = .web_fetch,
+        .decode = Hooks.decode,
+        .call = Hooks.call,
+        .reads_only_fn = Hooks.readsOnly,
+    };
+    const registry = Registry{ .tools = &.{tool} };
+    const call = message.ToolCall{
+        .id = "wf-1",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\"https://example.com/docs\"}",
+    };
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("FX_WEB_FETCH", "0");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const avail = (try localToolAvailabilityFailureForCall(.{ .allocator = alloc }, registry, call)) orelse return error.TestExpectedEqual;
+    defer alloc.free(avail);
+    try std.testing.expectEqualStrings("web_fetch is disabled.", avail);
+
+    const validated = try validateRegisteredToolCall(.{ .allocator = alloc }, registry, call);
+    switch (validated) {
+        .failure => |reason| {
+            defer alloc.free(reason);
+            try std.testing.expectEqualStrings("web_fetch is disabled.", reason);
+        },
+        else => return error.TestExpectedEqual,
+    }
+
+    const dispatched = try dispatchAuthorizedToolCall(.{ .allocator = alloc }, registry, call);
+    defer dispatched.deinit(alloc);
+    try std.testing.expectEqual(.failure, dispatched.status);
+    try std.testing.expectEqualStrings("web_fetch is disabled.", dispatched.body);
+    try std.testing.expectEqual(@as(usize, 0), Hooks.decode_calls);
+    try std.testing.expectEqual(@as(usize, 0), Hooks.exec_calls);
+}
+
+test "FX_WEB_FETCH parsing honors parseEnvBool words, whitespace, and fixed-seed fuzz" {
+    const disabled = [_][]const u8{ "0", "false", "off", "no", "FALSE", "Off", "NO", " 0 ", "\tfalse\r\n" };
+    for (disabled) |raw| try std.testing.expect(!webFetchEnabledFrom(raw));
+
+    const enabled = [_]?[]const u8{ null, "", "   ", "\t\n", "1", "true", "on", "yes", "TRUE", "On", "YES", " 1 ", "maybe", "2", "none", "00", "falsehood", "n", "f" };
+    for (enabled) |raw| try std.testing.expect(webFetchEnabledFrom(raw));
+
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+    try std.testing.expect(webFetchEnabled());
+    for (disabled) |raw| {
+        try env.put("FX_WEB_FETCH", raw);
+        try std.testing.expect(!webFetchEnabled());
+    }
+    for (enabled[1..]) |raw| {
+        try env.put("FX_WEB_FETCH", raw.?);
+        try std.testing.expect(webFetchEnabled());
+    }
+
+    var prng = std.Random.DefaultPrng.init(0x9e3779b97f4a7c15);
+    const rng = prng.random();
+    const tokens = [_][]const u8{ "0", "1", "true", "false", "on", "off", "yes", "no", "none", "maybe", "" };
+    const spaces = " \t\r\n";
+    var buf: [24]u8 = undefined;
+    for (0..1000) |_| {
+        const len: usize = if (rng.boolean()) blk: {
+            const lead = rng.uintLessThan(usize, 3);
+            const trail = rng.uintLessThan(usize, 3);
+            const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+            for (0..lead) |i| buf[i] = spaces[rng.uintLessThan(usize, spaces.len)];
+            for (tok, 0..) |ch, i| buf[lead + i] = if (rng.boolean()) std.ascii.toUpper(ch) else std.ascii.toLower(ch);
+            for (0..trail) |i| buf[lead + tok.len + i] = spaces[rng.uintLessThan(usize, spaces.len)];
+            break :blk lead + tok.len + trail;
+        } else blk: {
+            const n = rng.uintLessThan(usize, 17);
+            for (0..n) |i| buf[i] = rng.intRangeAtMost(u8, 0x09, 0x7e);
+            break :blk n;
+        };
+        const raw = buf[0..len];
+        const trimmed = std.mem.trim(u8, raw, spaces);
+        const want_disabled = std.ascii.eqlIgnoreCase(trimmed, "0") or
+            std.ascii.eqlIgnoreCase(trimmed, "false") or
+            std.ascii.eqlIgnoreCase(trimmed, "off") or
+            std.ascii.eqlIgnoreCase(trimmed, "no");
+        try std.testing.expectEqual(!want_disabled, webFetchEnabledFrom(raw));
+    }
 }

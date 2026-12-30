@@ -39,6 +39,7 @@ const session = @import("../session/session.zig");
 const session_permission_state = @import("../permissions/session_permission_state.zig");
 const session_store = @import("../session/session_store.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const tool_dispatch_mod = @import("../tooling/tool_dispatch.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const toolbox_core = @import("../tooling/toolbox.zig");
 const types = @import("../shared/types.zig");
@@ -13965,7 +13966,9 @@ pub fn captureHostAuthorityWithMcpView(
 ) !authority.HostAuthority {
     var tool_names: std.ArrayList([]const u8) = .empty;
     defer tool_names.deinit(alloc);
+    const web_fetch_enabled = tool_dispatch_mod.webFetchEnabled();
     for (policy.tool_set.registry.tools) |registered_tool| {
+        if (!web_fetch_enabled and registered_tool.executor_kind == .web_fetch) continue;
         if (!policy.mode.allows(policy.tool_set, registered_tool.name)) continue;
         if (permissions.rulesDenyAllTargetsForTool(rules, registered_tool.name)) continue;
         try tool_names.append(alloc, registered_tool.name);
@@ -14011,6 +14014,38 @@ test "the root's authority names toolbox's open and search, less the ones a rule
     var plain = try captureHostAuthorityWithMcpView(alloc, .{ .tool_set = without, .mode = .full }, &.{}, .{}, &.{}, .{}, null);
     defer plain.deinit(alloc);
     for (toolbox_core.replaced) |name| try std.testing.expect(!contains(plain.tools, name));
+}
+
+test "FX_WEB_FETCH omits web_fetch from captured subagent host authority" {
+    const alloc = std.testing.allocator;
+    const builtin_tools = @import("../../builtins/tools.zig");
+    const tools = [_]@import("../tooling/tool_dispatch.zig").Tool{ builtin_tools.read_file, builtin_tools.web_fetch };
+    const set = tool_set_contract.ToolSet{
+        .registry = .{ .tools = &tools },
+        .order = &.{ "read_file", "web_fetch" },
+        .read_only_tool_names = &.{"read_file"},
+    };
+    const contains = struct {
+        fn in(names: []const []const u8, name: []const u8) bool {
+            for (names) |entry| if (std.mem.eql(u8, entry, name)) return true;
+            return false;
+        }
+    }.in;
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var enabled = try captureHostAuthorityWithMcpView(alloc, .{ .tool_set = set, .mode = .full }, &.{}, .{}, &.{}, .{}, null);
+    defer enabled.deinit(alloc);
+    try std.testing.expect(contains(enabled.tools, "web_fetch"));
+
+    try env.put("FX_WEB_FETCH", "0");
+    var disabled = try captureHostAuthorityWithMcpView(alloc, .{ .tool_set = set, .mode = .full }, &.{}, .{}, &.{}, .{}, null);
+    defer disabled.deinit(alloc);
+    try std.testing.expect(!contains(disabled.tools, "web_fetch"));
+    try std.testing.expect(contains(disabled.tools, "read_file"));
 }
 
 /// What each stop, close and quit test builds: a parent log, a fixture that

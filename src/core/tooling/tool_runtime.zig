@@ -1435,6 +1435,7 @@ fn explainToolboxRunTexts(raw: *anyopaque, arena: Allocator, tool: []const u8) a
     const ctx = state.runtime;
     if (toolbox.isCall(tool)) return .{ .model = try arena.dupe(u8, "toolbox can't run toolbox.") };
     if (ctx.tool_registry.lookup(tool)) |spec| {
+        if (try tool_dispatch.webFetchDisabledFailure(arena, spec)) |reason| return .{ .model = reason };
         if (!toolbox.runs(spec.*)) return model_context_encoding.formatModelAndDisplay(arena, "{f} is one of this host's tools; call it directly.", .{model_context_encoding.scalar(tool)});
         return model_context_encoding.formatModelAndDisplay(arena, "{f} didn't run: toolbox runs a tool only as part of the agent's turn.", .{model_context_encoding.scalar(tool)});
     }
@@ -5118,6 +5119,55 @@ test "web_fetch execution uses supplied registry entry" {
     const direct = try executeToolCallForTest(rt.context(), arena, call);
     try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.success, direct.status);
     try std.testing.expectEqualStrings("registry-owned web_fetch", direct.model_output);
+}
+
+test "FX_WEB_FETCH blocks executeToolCallAuthorized with classification_complete and toolbox run" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    var registered_web_fetch = test_builtin_tools.web_fetch;
+    registered_web_fetch.call = registryOwnedWebFetchCall;
+    const tools = [_]tool_dispatch.Tool{ registered_web_fetch, test_builtin_tools.toolbox };
+    var rt = TestRuntime{ .tool_registry = .{ .tools = &tools } };
+    defer rt.deinit(alloc);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put("FX_WEB_FETCH", "0");
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    const direct = try executeToolCallAuthorized(rt.context(), .{
+        .call_allocator = arena,
+        .result_allocator = arena,
+        .call = .{ .id = "wf-cls", .name = "web_fetch", .arguments_json = "{\"url\":\"https://example.com/docs\"}" },
+        .authority = .ordinary,
+        .permission_mode = .yolo,
+        .session_grants = &.{},
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
+        .classification_complete = true,
+        .toolbox_behind = &.{},
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, direct.status);
+    try std.testing.expectEqualStrings("web_fetch is disabled.", direct.model_output);
+
+    const via_toolbox = try executeToolCallAuthorized(rt.context(), .{
+        .call_allocator = arena,
+        .result_allocator = arena,
+        .call = .{ .id = "wf-tb", .name = "toolbox", .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"https://example.com/docs\"}}" },
+        .authority = .ordinary,
+        .permission_mode = .yolo,
+        .session_grants = &.{},
+        .advertised_dynamic_tool_names = &.{},
+        .agent_settings = .{ .max_tool_result_bytes = 64 * 1024 },
+        .classification_complete = true,
+        .toolbox_behind = &.{},
+    });
+    try std.testing.expectEqual(tool_contracts.ToolExecutionStatus.failure, via_toolbox.status);
+    try std.testing.expectEqualStrings("web_fetch is disabled.", via_toolbox.model_output);
 }
 
 test "web_search execution uses supplied registry entry" {
