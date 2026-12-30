@@ -3278,7 +3278,7 @@ test "an empty stop reply continued by steering omits Done. and preserves replay
         };
         switch (path) {
             .settle_after_reply => {
-                first.streamed_tool_starts = &provider_search_calls;
+                first.streamed_tool_starts = &provider_code_calls;
                 first.steer_after_tool_starts = &steer;
             },
             .pending_after_assistant => {
