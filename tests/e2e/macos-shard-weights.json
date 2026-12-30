@@ -95,6 +95,7 @@
   { "file": "tui-intercom.test.ts", "weight": 40 },
   { "file": "tui-interrupt-recovery.test.ts", "weight": 27 },
   { "file": "tui-keybindings.test.ts", "weight": 1 },
+  { "file": "tui-mail-yield-shell-wait.test.ts", "weight": 60 },
   { "file": "tui-mcp-deny-rules.test.ts", "weight": 7 },
   { "file": "tui-mcp-http-many-servers.test.ts", "weight": 4 },
   { "file": "tui-monitor.test.ts", "weight": 239 },

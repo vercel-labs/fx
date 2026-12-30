@@ -35,7 +35,7 @@ pub const max_command_bytes: usize = durable_model.max_bytes;
 
 /// What a chord text looks like, for the schema. It follows the chord module's
 /// own grammar; the parser is the rule that counts.
-pub const key_grammar_description = "A key chord: the modifiers ctrl, alt, shift, and super, each at most once and in any order, joined with +, then one key, such as ctrl+f, Alt+Shift+Left, or ctrl+. A plain key with no modifier is typing, not a chord.";
+pub const key_grammar_description = "A key chord: the modifiers ctrl, alt, shift, and super, each at most once and in any order, joined with +, then one key, such as ctrl+f, alt+shift+left, or ctrl+. A plain key with no modifier is typing, not a chord.";
 
 pub const ParseError = error{
     NotAnObject,

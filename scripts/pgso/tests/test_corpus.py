@@ -179,6 +179,7 @@ PR_CI_ONLY_E2E_TESTS = (
     "tui-subagent-retry-row-fuzz.test.ts",
     "tty-output-preserve.test.ts",
     "tty-output-preserve-fuzz.test.ts",
+    "tui-mail-yield-shell-wait.test.ts",
     "tui-crash-restore.test.ts",
     "tui-crash-restore-fuzz.test.ts",
 )
