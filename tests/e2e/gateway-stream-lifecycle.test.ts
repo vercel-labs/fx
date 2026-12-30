@@ -5908,7 +5908,7 @@ describe("gateway stream lifecycle", () => {
         session_id: string;
       };
       expect(firstJson.model).toBe(MODEL);
-      expect(firstJson.final_output).toBe("First saved turn completed.");
+      expect(firstJson.final_output).toBe("**First saved turn completed.**");
       expect(first.stdout).not.toContain("REPLAY_PRIVATE_REASONING");
       expect(first.stdout).not.toContain("REPLAY_TOOL_SIGNATURE");
       expect(gateway.requests[1].body).toContain("REPLAY_TOOL_SIGNATURE");
