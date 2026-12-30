@@ -79,6 +79,8 @@
     "verify-tui-compaction-activity": 103,
     "verify-tui-composer-edit-contracts": 113,
     "verify-tui-control-dir": 82,
+    "verify-tui-crash-restore": 30,
+    "verify-tui-crash-restore-fuzz": 45,
     "verify-tui-custom-connection-errors": 18,
     "verify-tui-decision-prompts": 228,
     "verify-tui-deferred-shell-run": 90,

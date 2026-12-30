@@ -1608,6 +1608,30 @@
       ],
       "test_file": "tty-output-preserve-fuzz.test.ts",
       "requires_tmux": false
+    },
+    {
+      "name": "verify-tui-crash-restore",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-crash-restore.test.ts"
+      ],
+      "test_file": "tui-crash-restore.test.ts",
+      "requires_tmux": true
+    },
+    {
+      "name": "verify-tui-crash-restore-fuzz",
+      "argv": [
+        "bun",
+        "test",
+        "--max-concurrency",
+        "1",
+        "./tui-crash-restore-fuzz.test.ts"
+      ],
+      "test_file": "tui-crash-restore-fuzz.test.ts",
+      "requires_tmux": false
     }
   ]
 }
