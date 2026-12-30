@@ -4631,7 +4631,7 @@ const FakeHostOAuthStore = struct {
         const rec = self.record orelse return null;
         const bytes = try alloc.dupe(u8, rec);
         errdefer secret.zeroAndFree(alloc, bytes);
-        const rev_str = try std.fmt.allocPrint(alloc, "{d}", .{self.rev});
+        const rev_str = try alloc.print("{d}", .{self.rev});
         return .{ .bytes = bytes, .revision = rev_str };
     }
 
@@ -4666,14 +4666,14 @@ const FakeHostOAuthStore = struct {
             if (expected != null) return error.OAuthSessionRevisionConflict;
         } else {
             var buf: [16]u8 = undefined;
-            const cur = std.fmt.bufPrint(&buf, "{d}", .{self.rev}) catch unreachable;
+            const cur = std.mem.print(&buf, "{d}", .{self.rev}) catch unreachable;
             if (expected == null or !std.mem.eql(u8, expected.?, cur)) {
                 return error.OAuthSessionRevisionConflict;
             }
         }
         const copy = try self.alloc.dupe(u8, bytes);
         errdefer self.alloc.free(copy);
-        const rev_str = try std.fmt.allocPrint(alloc, "{d}", .{self.next_rev});
+        const rev_str = try alloc.print("{d}", .{self.next_rev});
         if (self.record) |old| self.alloc.free(old);
         self.record = copy;
         self.rev = self.next_rev;
@@ -4962,8 +4962,7 @@ test "fx login refresh conflict fuzz holds across 256 seeded interleavings" {
         const t1 = teams[rand.intRangeLessThan(usize, 0, teams.len)];
         const t2 = teams[rand.intRangeLessThan(usize, 0, teams.len)];
         const next_rt = if (non_rotating) "r1" else "r2";
-        const body = try std.fmt.allocPrint(
-            alloc,
+        const body = try alloc.print(
             "{{\"access_token\":\"a2\",\"refresh_token\":\"{s}\",\"expires_in\":{d},\"scope\":\"openid\",\"token_type\":\"Bearer\"}}",
             .{ next_rt, if (partial) @as(u32, 0) else @as(u32, 3600) },
         );
