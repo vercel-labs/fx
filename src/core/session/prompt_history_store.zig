@@ -680,8 +680,8 @@ fn processCompleteLine(
     var record = parseRecord(alloc, line) catch |err| {
         debug_trace.logf(
             "prompt_history",
-            "skipped malformed record bytes={d} err={s}",
-            .{ line.len + 1, @errorName(err) },
+            "skipped malformed record bytes={d} err={t}",
+            .{ line.len + 1, err },
         );
         return;
     };

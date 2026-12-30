@@ -1,5 +1,3 @@
-pub const activity_overlay = @import("render_engine/activity_overlay.zig");
-pub const activity_placement = @import("render_engine/activity_placement.zig");
 pub const frame_builder = @import("render_engine/frame_builder.zig");
 pub const frame_fixed_point = @import("render_engine/frame_fixed_point.zig");
 pub const frame_layout = @import("render_engine/frame_layout.zig");

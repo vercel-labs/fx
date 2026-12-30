@@ -233,7 +233,7 @@ pub const HttpPool = struct {
         // Client.connect skips the TLS preamble that Client.request performs;
         // Tls.create requires the roots loaded and now set.
         tls_roots.prepareClient(&self.client, uri) catch |err| {
-            debug_trace.logf("gateway", "pool_warm result=error stage=tls_init err={s}", .{@errorName(err)});
+            debug_trace.logf("gateway", "pool_warm result=error stage=tls_init err={t}", .{err});
             return;
         };
         self.seedTlsClockStampIfLoaded();
@@ -245,7 +245,7 @@ pub const HttpPool = struct {
             if (needs_tls_lock) self.setup_lock.lockSharedUncancelable(io);
             defer if (needs_tls_lock) self.setup_lock.unlockShared(io);
             break :conn net_proxy.connect(&self.client, to.host, to.port, to.protocol) catch |err| {
-                debug_trace.logf("gateway", "pool_warm result=error err={s}", .{@errorName(err)});
+                debug_trace.logf("gateway", "pool_warm result=error err={t}", .{err});
                 return;
             };
         };

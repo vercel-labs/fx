@@ -1,22 +1,28 @@
 // The fake outside world, inside the box: the model, and the sign-in service.
 // It answers from /box/run/answers.json and writes each thing it sees to
 // /box/run/seen, one JSON object on each line.
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 
 // On a Mac the clock of the box is a file (mac/clock.ts).
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
-type Answer = { say?: string; tool?: string; input?: object; seconds?: number; chat?: string };
-const { answers, pingSeconds, reviewerQuotes }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
+type ToolSpec = { tool: string; input: object; id?: string };
+type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; chat?: string; status?: number; body?: object; finish?: string };
+const { answers, pingSeconds, reviewerQuotes, models: listedModels, recordResults, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: string[]; recordResults?: boolean; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
 const sse = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
 const end = (raw: string) => ({ type: "finish", finishReason: { unified: raw, raw }, usage });
-const call = (toolCallId: string, toolName: string, input: object) => sse({ type: "tool-call", toolCallId, toolName, input }, end("tool-calls"));
-const models = ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5"].map((id) => ({
+const call = (toolCallId: string, toolName: string, input: object, providerMetadata?: Record<string, unknown>) => sse({ type: "tool-call", toolCallId, toolName, input, ...(providerMetadata ? { providerMetadata } : {}) }, end("tool-calls"));
+const defaultModels = ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5"].map((id) => ({
   id, type: "language", owned_by: "anthropic", tags: ["explicit-caching", "reasoning", "tool-use", "vision", "file-input"], context_window: 1_000_000, max_tokens: 64_000,
   reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
 }));
+// A story that lists its own models gets plain ones, so picking one needs no
+// effort or speed choice after it.
+const models = listedModels
+  ? listedModels.map((id) => ({ id, type: "language", owned_by: "anthropic", tags: ["tool-use"], context_window: 1_000_000, max_tokens: 64_000 }))
+  : defaultModels;
 
 // The answer limit, and a hash of all the other bytes.
 const limitOf = (body: string) => {
@@ -34,6 +40,52 @@ const signIn = async (req: Request, path: string) => {
   if (path === "/.well-known/openid-configuration") return Response.json({ issuer: here, device_authorization_endpoint: `${here}/oauth/device`, token_endpoint: `${here}/oauth/token`, revocation_endpoint: `${here}/oauth/revoke` });
   if (path === "/v2/teams") return Response.json({ teams });
   if (path === "/oauth/revoke") { seen("revoke", { token: new URLSearchParams(await req.text()).get("token") }); return Response.json({ revoked: true }); }
+  if (path === "/oauth/device") {
+    seen("device");
+    return Response.json({ device_code: "device-code", user_code: "TEST-CODE", verification_uri: `${here}/verify`, verification_uri_complete: `${here}/verify?code=TEST-CODE`, expires_in: 300, interval: 1 });
+  }
+  if (path === "/oauth/token") {
+    const form = new URLSearchParams(await req.text());
+    if (form.get("grant_type") === "urn:ietf:params:oauth:grant-type:device_code") {
+      seen("device_token");
+      return Response.json({ error: "authorization_pending" }, { status: 400 });
+    }
+    seen("refresh");
+    return Response.json({ error: "invalid_grant", error_description: "The refresh token was rejected." }, { status: 400 });
+  }
+};
+const summarizeResults = (body: string) => {
+  const toolResults: { callId: string; toolName: string; outputType: string; value: string }[] = [];
+  let imageParts = 0;
+  for (const m of JSON.parse(body).prompt ?? []) {
+    if (!Array.isArray(m?.content)) continue;
+    for (const p of m.content) {
+      if (p?.type === "image" || p?.type === "input_image" || (p?.type === "file" && String(p.mediaType ?? "").startsWith("image/"))) imageParts += 1;
+      if (m.role !== "tool" || p?.type !== "tool-result") continue;
+      const o = p.output, outputType = o && typeof o === "object" && typeof o.type === "string" ? o.type : typeof o;
+      const raw = typeof o === "string" ? o : typeof o?.value === "string" ? o.value : JSON.stringify(o?.value ?? o ?? "");
+      toolResults.push({ callId: String(p.toolCallId ?? ""), toolName: String(p.toolName ?? ""), outputType, value: raw.slice(0, 512) });
+    }
+  }
+  return { toolResults, imageParts };
+};
+// The tool-result outputs a request carries, bounded per entry so large chats stay small in `seen`.
+const toolResultsOf = (body: string): string[] | undefined => {
+  if (!body.includes('"tool-result"')) return undefined;
+  try {
+    const prompt = (JSON.parse(body) as { prompt?: Array<{ content?: unknown }> }).prompt;
+    if (!Array.isArray(prompt)) return undefined;
+    const out: string[] = [];
+    for (const msg of prompt) {
+      if (!Array.isArray(msg.content)) continue;
+      for (const part of msg.content as Array<Record<string, unknown>>) {
+        if (part.type !== "tool-result") continue;
+        const text = typeof part.output === "string" ? part.output : JSON.stringify(part.output ?? "");
+        out.push(text.slice(0, 4096));
+      }
+    }
+    return out.length ? out : undefined;
+  } catch { return undefined; }
 };
 const requests: { rest: string; headers: Record<string, string> }[] = [];
 let calls = 0;
@@ -46,7 +98,6 @@ Bun.serve({
     if (signedIn) return signedIn;
     if (path.endsWith("/models")) return Response.json({ data: models });
     if (path.endsWith("/credits")) return Response.json({ balance: "100.00", total_used: "0.00" });
-    if (path.endsWith("/evaluation-model")) { seen("review"); return Response.json({ answers: { decision: { type: "choice", choice: "clear", probabilities: { clear: 0.99, caution: 0.01 } } }, rounding: { probabilityDecimals: 2, scoreDecimals: 2 }, usage: { inputTokens: 100, outputTokens: 10 }, warnings: [], providerMetadata: { typesafe: { confidence: { decision: 0.97 } } } }); }
     if (req.method !== "POST") return new Response("not found", { status: 404 });
     const body = await req.text();
     if (body.includes('"permission_decision"')) { seen("review"); return call("review", "permission_decision", reviewerQuotes ? { decision: "caution", category: "system_harm", evidence: reviewerQuotes } : { decision: "clear" }); }
@@ -60,11 +111,20 @@ Bun.serve({
       return sse(end("stop"));
     }
     requests.push({ rest, headers });
+    if (saveRequests) writeFileSync(`/box/run/req-${requests.length}.json`, body);
     const at = answers.findIndex((a) => (a.chat ?? "main") === chat);
     const answer: Answer = at < 0 ? { say: "NO MORE ANSWERS" } : answers.splice(at, 1)[0]!;
-    seen("request", { n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"] });
+    const toolResults = recordResults ? undefined : toolResultsOf(body);
+    const resultData = recordResults ? (body.length < (2 << 20) ? summarizeResults(body) : {}) : (toolResults ? { toolResults } : {});
+    seen("request", { n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"], ...resultData });
     if (answer.seconds) await clock.hold(answer.seconds);
-    return answer.tool ? call(`call_${++calls}`, answer.tool, answer.input!) : sse({ type: "text-delta", id: "a", delta: answer.say }, end("stop"));
+    if (answer.status) {
+      seen("refused", { status: answer.status, chat });
+      return Response.json(answer.body ?? {}, { status: answer.status, headers: { "content-type": "application/json" } });
+    }
+    if (answer.finish === "content_filter") return sse({ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } });
+    if (answer.calls) return sse(...answer.calls.map((c) => ({ type: "tool-call", toolCallId: c.id ?? `call_${++calls}`, toolName: c.tool, input: c.input })), end("tool-calls"));
+    return answer.tool ? call(`call_${++calls}`, answer.tool, answer.input!, answer.providerMetadata) : sse({ type: "text-delta", id: "a", delta: answer.say }, end("stop"));
   },
 });
 seen("ready");

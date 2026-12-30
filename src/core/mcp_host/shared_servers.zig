@@ -174,7 +174,7 @@ pub const Shared = struct {
         if (slot.registered and !s.disconnected) s.client.send(.{ .unregister = .{ .key = slot.key } }) catch |err| {
             // The owner stops the server when this connection closes; say the
             // unregister that would have stopped it sooner didn't go.
-            debug_trace.logf("mcp", "shared unregister not sent server={s} err={s}", .{ name, @errorName(err) });
+            debug_trace.logf("mcp", "shared unregister not sent server={s} err={t}", .{ name, err });
         };
         // A call that still waits ends as cancelled for `take`, and any late
         // answer from the owner names a call the adapter no longer has.
@@ -256,7 +256,7 @@ pub const Shared = struct {
         joined catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
-                debug_trace.logf("mcp", "shared server unavailable server={s} reason={s}", .{ name, @errorName(err) });
+                debug_trace.logf("mcp", "shared server unavailable server={s} reason={t}", .{ name, err });
                 return error.SharingUnavailable;
             },
         };
@@ -370,11 +370,11 @@ pub const Shared = struct {
     /// One that cannot register runs in the session.
     fn joinSlot(s: *Shared, slot: *Slot) void {
         if (!slot.registered) s.register(slot) catch |err| {
-            debug_trace.logf("mcp", "shared server not registered server={s} err={s}", .{ slot.name, @errorName(err) });
+            debug_trace.logf("mcp", "shared server not registered server={s} err={t}", .{ slot.name, err });
             return s.refuseToSession(slot);
         };
         s.sendNeed(slot) catch |err| {
-            debug_trace.logf("mcp", "shared server need not sent server={s} err={s}", .{ slot.name, @errorName(err) });
+            debug_trace.logf("mcp", "shared server need not sent server={s} err={t}", .{ slot.name, err });
         };
     }
 
@@ -422,7 +422,7 @@ pub const Shared = struct {
         // The session asked to end this call: say when the owner didn't hear,
         // since the call then runs on for its deadline.
         s.client.send(.{ .cancel = .{ .id = id } }) catch |err| {
-            debug_trace.logf("mcp", "shared cancel not sent id={d} err={s}", .{ id, @errorName(err) });
+            debug_trace.logf("mcp", "shared cancel not sent id={d} err={t}", .{ id, err });
         };
     }
 
@@ -434,7 +434,7 @@ pub const Shared = struct {
         // The session's answer to a 2026 input request: say when the owner
         // didn't hear, since the call then ends as unsupported input.
         s.client.send(.{ .respond = .{ .id = id, .values = out.written() } }) catch |err| {
-            debug_trace.logf("mcp", "shared respond not sent id={d} err={s}", .{ id, @errorName(err) });
+            debug_trace.logf("mcp", "shared respond not sent id={d} err={t}", .{ id, err });
         };
     }
 
@@ -443,7 +443,7 @@ pub const Shared = struct {
         // The user's answer to a 2025 question: say when the owner didn't hear,
         // since the server waits for it until the question is withdrawn.
         s.client.send(.{ .answer = .{ .key = slot.key, .slot = id.slot, .n = id.n, .action = answer.action, .content = answer.content } }) catch |err| {
-            debug_trace.logf("mcp", "shared answer not sent server={s} err={s}", .{ name, @errorName(err) });
+            debug_trace.logf("mcp", "shared answer not sent server={s} err={t}", .{ name, err });
         };
     }
 
@@ -583,7 +583,7 @@ pub const Shared = struct {
     /// more for that step, so the trace is the only record of it.
     fn appendPending(s: *Shared, event: engine.Event) void {
         s.pending.append(s.gpa, event) catch |err| {
-            debug_trace.logf("mcp", "shared event dropped server={s} kind={s} reason=out of memory err={s}", .{ event.server, @tagName(event.kind), @errorName(err) });
+            debug_trace.logf("mcp", "shared event dropped server={s} kind={s} reason=out of memory err={t}", .{ event.server, @tagName(event.kind), err });
         };
     }
 
@@ -660,7 +660,7 @@ pub const Shared = struct {
                         } else |err| {
                             // Only out of memory fails here; the session keeps
                             // the list it had.
-                            debug_trace.logf("mcp", "shared tool list dropped server={s} reason=out of memory err={s}", .{ slot.name, @errorName(err) });
+                            debug_trace.logf("mcp", "shared tool list dropped server={s} reason=out of memory err={t}", .{ slot.name, err });
                         }
                     } else {
                         debug_trace.logf("mcp", "shared tool list dropped server={s} reason=unreadable page", .{slot.name});
@@ -688,7 +688,7 @@ pub const Shared = struct {
                         // The owner's answer is this build's own JSON, so this
                         // is a broken frame: the call ends as malformed now
                         // rather than waiting out its deadline.
-                        debug_trace.logf("mcp", "shared call answer dropped server={s} reason=malformed answer err={s}", .{ slot.name, @errorName(err) });
+                        debug_trace.logf("mcp", "shared call answer dropped server={s} reason=malformed answer err={t}", .{ slot.name, err });
                         unreadable = true;
                     }
                 }
@@ -827,12 +827,12 @@ pub const Shared = struct {
         // The session lists it from now on: no heal waits for it.
         slot.relist = false;
         const name = s.gpa.dupe(u8, slot.name) catch |err| {
-            debug_trace.logf("mcp", "shared refusal dropped server={s} reason=out of memory err={s}", .{ slot.name, @errorName(err) });
+            debug_trace.logf("mcp", "shared refusal dropped server={s} reason=out of memory err={t}", .{ slot.name, err });
             return;
         };
         s.refused.append(s.gpa, name) catch |err| {
             s.gpa.free(name);
-            debug_trace.logf("mcp", "shared refusal dropped server={s} reason=out of memory err={s}", .{ slot.name, @errorName(err) });
+            debug_trace.logf("mcp", "shared refusal dropped server={s} reason=out of memory err={t}", .{ slot.name, err });
         };
     }
 

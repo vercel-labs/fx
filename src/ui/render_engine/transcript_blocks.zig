@@ -397,6 +397,10 @@ pub const TurnRecap = union(enum) {
     text: []const u8,
 };
 
+pub fn isTurnEndMark(raw: TranscriptEntry.RawBytesEntry) bool {
+    return raw.class == .turn_summary and raw.inline_hidden and std.mem.eql(u8, raw.bytes, "\n");
+}
+
 pub const TranscriptEntry = union(enum) {
     /// Banners, command-output summaries, system notices, spinners:
     /// content with a fixed byte shape that does not reshape across
@@ -1974,10 +1978,10 @@ fn renderCodeBlockForTranscriptWithTheme(
     else
         "";
     const styled_code = if (profile) |resolved|
-        if (resolved.diff_lines)
-            try code_highlight.highlightDiff(alloc, block.code, theme, ui_render.diff_added_marker_style, ui_render.diff_removed_marker_style)
-        else
-            try code_highlight.highlight(alloc, block.code, resolved, theme, null)
+        if (resolved.diff_lines) blk: {
+            const markers = ui_render.currentStyles();
+            break :blk try code_highlight.highlightDiff(alloc, block.code, theme, markers.diff_added_marker_style, markers.diff_removed_marker_style);
+        } else try code_highlight.highlight(alloc, block.code, resolved, theme, null)
     else
         null;
     defer if (styled_code) |code| alloc.free(code);

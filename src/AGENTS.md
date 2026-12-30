@@ -90,6 +90,18 @@ No unused code, declaration, or import, and no near-copy of a function that exis
 - Wrong: copy a duration formatter into a new file and change one line.
 - Right: use the existing function, or change it so it serves both callers.
 
+#### Binary-size guardrails
+
+Read `.fx/skills/fx-binary-size/SKILL.md` before adding large structs, formatting, tracing, `std` imports, crash/signal code, or touching `scripts/split_opt_*`.
+
+- `fx` is always a single static `ReleaseSafe` binary; never use `ReleaseSmall`, `ReleaseFast`, or `@setRuntimeSafety(false)`, and never drop features or safety checks.
+- Use `fmt_rt` (`src/core/shared/fmt_rt.zig`) for cold-path formatting (keep hot/streaming loops and std-only `src/protocol/` on `std`), and pass `{t}` plus the error value (not `{s}` plus `@errorName`) to `debug_trace.logf` and `eventf`.
+- Release arenas, parsed JSON, and allocating writers via `mem_utils.deinit_arena_ref(&arena)`, `mem_utils.deinitParsed(parsed)`, and `mem_utils.deinit_writer_allocating(&out)` (`src/core/shared/mem_utils.zig`; `RULES D7`).
+- Leave fixed buffers `= undefined` with an explicit length field, use `initInto(self: *T, ...)` for large structs, pass large structs by `*const T`, wrap repeated `!BigStruct` error returns with `inline fn failX` / `noinline fn failXDynamic`, and fold large outer `defer` chains into one `*ExitScope`.
+- Avoid forbidden `std` pulls (`std.math.big`, `std.heap.SmpAllocator`, `"{b64}"`/`"{b64e}"`, `std.base64.standard`, `std.json.innerParse`, `@tagName` on `std.posix.E` or `std.Target.Os.Tag`); use `json_decode`, `std.base64.Base64Encoder.init`, `std.enums.tagName`, and `command_admission.osTagName`.
+- Gate dev features on `comptime experiment_build.included` (`RULES H4`), `libfx_journal` on `comptime builtin.is_test or build_options.libfx_kernel`, and test fault hooks (`fail_at`, `InjectedCrash`) on `comptime builtin.is_test` / `build_options`. Prefer `collections.List(T)` for cold non-`u8` lists and keep cold shared helpers `noinline`.
+- Keep crash and signal handlers free of `io_mod`, `debug_trace`, and `futexWake` so `compress-cold-rodata` keeps `skipped_sink_auto_reachable == 0`. Never raise `scripts/binary-size-ceilings.json` or guard baselines in a code PR (`RULES M2`, `RULES P3`).
+
 ### Allocators and errors (RULES A8)
 
 Pass the allocator as an argument. Return an error; never panic on bad input or a failed system call. Say in the doc comment who frees the memory a function returns.
@@ -132,6 +144,7 @@ A folder that writes to disk is one of 3 kinds:
 ## Before you finish
 
 - Run `zig fmt --check src/`, and the unit tests of what you changed: `zig build test-fx -Dtest-filter='<name>' --summary all`.
+- Run `python3 -m scripts.check_binary_size_hygiene` (see `.fx/skills/fx-binary-size/SKILL.md` for full symbol and split-opt artifact checks).
 - Run the static checks your change can affect, such as `scripts/check-architecture-ratchet.sh` and the `scripts/check-*-boundary.sh` of the module.
 - Run the outside checks that `tests/AGENTS.md` names for your change.
 - In the PR, show: the binary size and startup change against the base (RULES P3); which checks ran, and what they do not cover (RULES V8); and for a change in structure, the architecture before and after, as a Mermaid diagram (RULES W8).
