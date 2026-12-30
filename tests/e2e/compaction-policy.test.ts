@@ -2993,7 +2993,7 @@ test("opaque reasoning: Gemini thoughtSignature priced at bytes/5 and HTTP 400 o
       expect(summaryCalls, `gem-a1 compacted early (duplicate sig counted twice?) trace=${trace1}`).toBe(0);
       expect(seenBodies.length).toBe(2);
       expect(seenBodies[1]).toContain(`"googleVertex":{"thoughtSignature":"${sig120k}"}`);
-      expect(seenBodies[1]).toContain(`"vertex":{"thoughtSignature":"${sig120k}"}`);
+      expect(seenBodies[1]).not.toContain(`"vertex":{"thoughtSignature":"${sig120k}"}`);
       const d1 = parseDecisionTraces(trace1);
       expect(d1.length, `gem-a1 decisions trace=${trace1}`).toBe(2);
       expect(d1[0]!.compact_at_tokens).toBe(41_600);
