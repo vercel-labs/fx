@@ -1284,14 +1284,14 @@ fn needStatus(need: Status.Need) Status {
         .daily_limit => needOf(need, usage_limit_name, ""),
         .content_filter => needOf(
             need,
-            content_filter_name ++ " · press Esc and rephrase",
-            "Blocked by content filter · Esc, then rephrase",
+            content_filter_name ++ " · press esc and rephrase",
+            "Blocked by content filter · esc, then rephrase",
         ),
-        .rejected => needOf(need, "The provider rejected this request · press Esc", ""),
+        .rejected => needOf(need, "The provider rejected this request · press esc", ""),
         .too_long => needOf(
             need,
-            "Still too long after compacting · press Esc and shorten your message",
-            "Still too long · Esc, then shorten it",
+            "Still too long after compacting · press esc and shorten your message",
+            "Still too long · esc, then shorten it",
         ),
     };
 }
@@ -1302,8 +1302,8 @@ fn notSentStatus(state: *const State) Status {
     return .{
         .kind = .need_user,
         .need = .rejected,
-        .text = textOf("Not sent: {s} · Enter to send again, ↑ to edit, Esc to stop", .{cause}),
-        .short = constText("Not sent · Enter to send again"),
+        .text = textOf("Not sent: {s} · enter to send again, ↑ to edit, esc to stop", .{cause}),
+        .short = constText("Not sent · enter to send again"),
     };
 }
 
@@ -1554,7 +1554,7 @@ test "a rejected request whose model is missing names its ID for the card and se
     try testing.expect(asked.save != null);
     try testing.expectEqual(Status.Kind.need_user, asked.status.?.kind);
     try testing.expectEqual(Status.Need.rejected, asked.status.?.need.?);
-    try testing.expectEqualStrings("The provider rejected this request \u{b7} press Esc", asked.status.?.text.slice());
+    try testing.expectEqualStrings("The provider rejected this request \u{b7} press esc", asked.status.?.text.slice());
     try testing.expectEqualStrings(model, asked.status.?.model_missing.slice());
     try testing.expect(waitsForUser(&state));
 
@@ -1585,7 +1585,7 @@ test "recovery: a rejected wait with a missing model uses the one askUser transi
     try testing.expect(asked.save != null);
     try testing.expectEqual(Status.Kind.need_user, asked.status.?.kind);
     try testing.expectEqual(Status.Need.rejected, asked.status.?.need.?);
-    try testing.expectEqualStrings("The provider rejected this request \u{b7} press Esc", asked.status.?.text.slice());
+    try testing.expectEqualStrings("The provider rejected this request \u{b7} press esc", asked.status.?.text.slice());
     try testing.expectEqualStrings(model, asked.status.?.model_missing.slice());
 }
 
@@ -1975,7 +1975,7 @@ test "too long compacts once at once, then waits for the user" {
     const ask = fail(&state, .too_long, 2_000);
     try testing.expect(ask.send == null);
     try testing.expectEqual(Status.Need.too_long, ask.status.?.need.?);
-    try testing.expectEqualStrings("Still too long · Esc, then shorten it", ask.status.?.short.slice());
+    try testing.expectEqualStrings("Still too long · esc, then shorten it", ask.status.?.short.slice());
 }
 
 test "out of credits waits for the user and continues after Enter" {
@@ -2773,8 +2773,8 @@ test "a request fx could not send waits for the person, says why, and goes out o
     try testing.expect(asked.save != null);
     try testing.expect(asked.finish == null);
     try testing.expectEqual(Status.Kind.need_user, asked.status.?.kind);
-    try testing.expectEqualStrings("Not sent: invalid gateway url · Enter to send again, ↑ to edit, Esc to stop", asked.status.?.text.slice());
-    try testing.expectEqualStrings("Not sent · Enter to send again", asked.status.?.short.slice());
+    try testing.expectEqualStrings("Not sent: invalid gateway url · enter to send again, ↑ to edit, esc to stop", asked.status.?.text.slice());
+    try testing.expectEqualStrings("Not sent · enter to send again", asked.status.?.short.slice());
     try testing.expect(waitsForUser(&state));
     // Time alone never sends it: fx cannot tell when the cause is gone.
     try testing.expect(step(&state, .tick, 600_000).send == null);
@@ -2785,7 +2785,7 @@ test "a request fx could not send names no cause it was not given" {
     var state: State = .{};
     _ = startNew(&state, 10_000, false);
     const asked = step(&state, .{ .failed = .{ .kind = .not_sent } }, 11_000);
-    try testing.expectEqualStrings("Not sent: fx couldn't send your message · Enter to send again, ↑ to edit, Esc to stop", asked.status.?.text.slice());
+    try testing.expectEqualStrings("Not sent: fx couldn't send your message · enter to send again, ↑ to edit, esc to stop", asked.status.?.text.slice());
 }
 
 test "a relaunch sends a request fx could not send once by itself, and asks again if it fails again" {
@@ -2860,7 +2860,7 @@ test "a blocked reply is resent at once three times, then the request needs the 
     try testing.expect(asked.send == null);
     try testing.expectEqual(Status.Kind.need_user, asked.status.?.kind);
     try testing.expectEqual(Status.Need.content_filter, asked.status.?.need.?);
-    try testing.expectEqualStrings("Blocked by the content filter · press Esc and rephrase", asked.status.?.text.slice());
+    try testing.expectEqualStrings("Blocked by the content filter · press esc and rephrase", asked.status.?.text.slice());
     try testing.expectEqual(Phase.need_user, state.phase);
     try testing.expectEqual(@as(u16, 4), state.attempt);
     // Nothing resends it after that but the user.

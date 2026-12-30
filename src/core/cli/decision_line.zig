@@ -32,7 +32,7 @@ const one_shot_tainted_notice = "Input came before the question showed, so this 
 
 /// `one_shot_tainted_notice` when that input left a line open: fx reads the
 /// rest of the line before it goes on.
-const one_shot_open_line_notice = "Input came before the question showed, so this counts as no. Press Enter to go on.\n";
+const one_shot_open_line_notice = "Input came before the question showed, so this counts as no. Press enter to go on.\n";
 
 /// The line a decision prompt writes when its drop was tainted.
 pub const tainted_notice = "Input from a paste was still arriving, so this counts as no.\n";
