@@ -91,9 +91,17 @@ async function withoutCredentials(response, credentials) {
       body = "Provider error details could not be decoded";
     }
   }
+  const forms = new Set();
   for (const secret of [credentials.accessToken, credentials.refreshToken]) {
     if (!secret) continue;
-    for (const form of new Set([secret, JSON.stringify(secret).slice(1, -1)])) body = body.split(form).join("*".repeat(form.length));
+    for (const value of [secret, secret.trim()]) {
+      if (!value) continue;
+      forms.add(value);
+      forms.add(JSON.stringify(value).slice(1, -1));
+    }
+  }
+  for (const form of [...forms].sort((a, b) => b.length - a.length)) {
+    body = body.split(form).join("*".repeat(form.length));
   }
   const headers = new Headers(response.headers);
   headers.delete("content-length");
