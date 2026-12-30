@@ -1,6 +1,6 @@
 //! The model tool projection for every surface that advertises tools. Choice
-//! between the four `shell` schemas and the `FX_WEB_SEARCH_BACKEND=none`
-//! override live here so CLI, TUI, ACP, libfx, and subagents share one path.
+//! between the four `shell` schemas and the `FX_WEB_SEARCH_BACKEND=none` and
+//! `FX_WEB_FETCH` overrides live here so CLI, TUI, ACP, libfx, and subagents share one path.
 
 const std = @import("std");
 const build_options = @import("build_options");
@@ -25,7 +25,7 @@ pub fn buildModelToolProjection(
     options: tool_projection.Options,
     variant: ShellVariant,
 ) !tool_projection.EffectiveToolProjection {
-    const effective = applyWebSearchAvailability(options);
+    const effective = applyWebAvailability(options);
     const tools = (try swappedTools(alloc, tool_set, variant)) orelse
         return registry.buildModelToolProjection(alloc, tool_set, mode_id, effective);
     defer alloc.free(tools);
@@ -40,7 +40,7 @@ pub fn buildModelToolProjectionForSet(
     options: tool_projection.Options,
     variant: ShellVariant,
 ) !tool_projection.EffectiveToolProjection {
-    const effective = applyWebSearchAvailability(options);
+    const effective = applyWebAvailability(options);
     const tools = (try swappedTools(alloc, tool_set, variant)) orelse
         return tool_projection.buildModelToolProjectionForSet(alloc, tool_set, effective);
     defer alloc.free(tools);
@@ -54,8 +54,10 @@ fn withWebSearchDisabled(options: tool_projection.Options, disabled: bool) tool_
     return out;
 }
 
-fn applyWebSearchAvailability(options: tool_projection.Options) tool_projection.Options {
-    return withWebSearchDisabled(options, builtin_gateway.webSearchDisabled());
+fn applyWebAvailability(options: tool_projection.Options) tool_projection.Options {
+    var out = withWebSearchDisabled(options, builtin_gateway.webSearchDisabled());
+    if (!tool_dispatch.webFetchEnabled()) out.web_fetch_available = false;
+    return out;
 }
 
 /// A copy of the tool list with its `shell` tool replaced. Null when the
@@ -158,4 +160,28 @@ test "withWebSearchDisabled removes web_search from both mode and set projection
     var by_set = try buildModelToolProjectionForSet(alloc, tool_set, opts, .{});
     defer by_set.deinit(alloc);
     try std.testing.expect(!tool_projection.containsName(by_set.advertised_names, "web_search"));
+}
+
+test "FX_WEB_FETCH removes web_fetch from both mode and set projections in full-access mode" {
+    const io_mod = @import("../core/shared/io.zig");
+    const alloc = std.testing.allocator;
+    const tool_set = builtin_tools.advertisement_set;
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var enabled_mode = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", .{ .permission_mode = .yolo }, .{});
+    defer enabled_mode.deinit(alloc);
+    try std.testing.expect(tool_projection.containsName(enabled_mode.advertised_names, "web_fetch"));
+
+    try env.put("FX_WEB_FETCH", "false");
+    var disabled_mode = try buildModelToolProjection(alloc, modes.registry, tool_set, "auto", .{ .permission_mode = .yolo }, .{});
+    defer disabled_mode.deinit(alloc);
+    try std.testing.expect(!tool_projection.containsName(disabled_mode.advertised_names, "web_fetch"));
+
+    var disabled_set = try buildModelToolProjectionForSet(alloc, tool_set, .{ .permission_mode = .yolo }, .{});
+    defer disabled_set.deinit(alloc);
+    try std.testing.expect(!tool_projection.containsName(disabled_set.advertised_names, "web_fetch"));
 }

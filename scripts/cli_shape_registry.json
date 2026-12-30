@@ -601,6 +601,10 @@
       "stability": "stable",
       "reader": "src/core/config/config_runtime.zig"
     },
+    "FX_WEB_FETCH": {
+      "job": "internal",
+      "stability": "internal"
+    },
     "FX_WEB_SEARCH_BACKEND": {
       "job": "internal",
       "stability": "internal"

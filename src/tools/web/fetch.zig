@@ -39,6 +39,9 @@ fn callWithTransport(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.T
 }
 
 fn callWithRuntimeAndTransport(ctx: tool_dispatch.DispatchContext, erased: tool_dispatch.ToolInput, runtime: *web_fetch_runtime.Runtime, transport: http_fetch.Transport) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    if (!tool_dispatch.webFetchEnabled()) {
+        return .{ .failure = try ctx.allocator.dupe(u8, tool_dispatch.web_fetch_disabled_message) };
+    }
     const input = erased.as(Input);
     const artifact_store = ctx.web_fetch_artifact_store;
     const started_at_ms = io_mod.milliTimestamp();
@@ -1430,4 +1433,31 @@ test "web_fetch transport failure redacts signed urls without changing schema" {
     try std.testing.expect(std.mem.find(u8, body, "\"error\":\"TlsConnectionTruncated\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"field\":\"url\"") != null);
     try std.testing.expect(std.mem.find(u8, body, "\"stage\"") == null);
+}
+
+test "FX_WEB_FETCH refuses fetch and cached responses without calling transport" {
+    const alloc = std.testing.allocator;
+    var runtime = web_fetch_runtime.Runtime.init(.{ .allocator = alloc });
+    defer runtime.deinit(alloc);
+    var transport = MockTransport{ .body = "cached ok", .content_type = "text/plain" };
+    defer transport.deinit(alloc);
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var primed = try callUrlWithRuntime(alloc, &runtime, "https://example.com/cached", &transport);
+    defer primed.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), transport.calls);
+
+    try env.put("FX_WEB_FETCH", "off");
+    var blocked = try callUrlWithRuntime(alloc, &runtime, "https://example.com/cached", &transport);
+    defer blocked.deinit(alloc);
+    const body = switch (blocked) {
+        .failure => |value| value,
+        else => return error.TestExpectedEqual,
+    };
+    try std.testing.expectEqualStrings("web_fetch is disabled.", body);
+    try std.testing.expectEqual(@as(usize, 1), transport.calls);
 }

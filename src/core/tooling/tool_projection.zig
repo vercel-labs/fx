@@ -19,6 +19,8 @@ pub const Options = struct {
     monitor_available: bool = false,
     /// Whether built-in web search is offered; false hides it even in full-access mode.
     web_search_available: bool = true,
+    /// Whether built-in web fetch is offered; false hides it even in full-access mode.
+    web_fetch_available: bool = true,
     /// Whether this agent's questions reach someone who can answer them:
     /// the person at the terminal, an ACP client that shows forms, or the
     /// agent's parent. fx's question tool is offered only then.
@@ -550,6 +552,7 @@ fn builtinOffered(tool: tool_dispatch.Tool, kind: BuildKind, tool_set: tool_set_
     if (std.mem.eql(u8, tool.name, "subagent") and !options.subagent_available) return false;
     if (std.mem.eql(u8, tool.name, "monitor") and !options.monitor_available) return false;
     if (tool.executor_kind == .web_search and !options.web_search_available) return false;
+    if (tool.executor_kind == .web_fetch and (!options.web_fetch_available or !tool_dispatch.webFetchEnabled())) return false;
     if (tool.executor_kind == .ask_user_question and !options.questions_answerable) return false;
     // fx calls vision by name while attached images wait; it is never offered.
     if (std.mem.eql(u8, tool.name, "vision")) return false;
@@ -1001,4 +1004,49 @@ test "web_search_available false hides web_search from direct tools, guidance, a
     });
     defer disabled_toolbox.deinit(alloc);
     try expectNotContainsName(disabled_toolbox.toolbox_builtins, "web_search");
+}
+
+test "FX_WEB_FETCH hides web_fetch in tool_projection even in full-access mode and behind toolbox" {
+    const io_mod = @import("../shared/io.zig");
+    const alloc = std.testing.allocator;
+    const tools = [_]tool_dispatch.Tool{ test_read_file, test_web_fetch };
+    const set = testToolSetForRegistry(&tools);
+    const behind = [_][]const u8{"web_fetch"};
+    var deny_rule = [_]types.PermissionRule{.{ .permission = @constCast("web_fetch"), .pattern = @constCast("*"), .action = .deny }};
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var unset_yolo = try buildModelToolProjectionForSet(alloc, set, .{
+        .permission_mode = .yolo,
+        .permission_rules = .{ .rules = &deny_rule },
+    });
+    defer unset_yolo.deinit(alloc);
+    try expectContainsName(unset_yolo.advertised_names, "web_fetch");
+
+    var explicit_disabled = try buildModelToolProjectionForSet(alloc, set, .{
+        .permission_mode = .yolo,
+        .web_fetch_available = false,
+    });
+    defer explicit_disabled.deinit(alloc);
+    try expectNotContainsName(explicit_disabled.advertised_names, "web_fetch");
+
+    try env.put("FX_WEB_FETCH", "1");
+    var enabled_yolo = try buildModelToolProjectionForSet(alloc, set, .{ .permission_mode = .yolo });
+    defer enabled_yolo.deinit(alloc);
+    try expectContainsName(enabled_yolo.advertised_names, "web_fetch");
+
+    try env.put("FX_WEB_FETCH", "0");
+    var disabled_direct = try buildModelToolProjectionForSet(alloc, set, .{ .permission_mode = .yolo });
+    defer disabled_direct.deinit(alloc);
+    try expectNotContainsName(disabled_direct.advertised_names, "web_fetch");
+
+    var disabled_toolbox = try buildModelToolProjectionForSet(alloc, set, .{
+        .permission_mode = .yolo,
+        .behind_toolbox = &behind,
+    });
+    defer disabled_toolbox.deinit(alloc);
+    try expectNotContainsName(disabled_toolbox.toolbox_builtins, "web_fetch");
 }

@@ -1635,3 +1635,264 @@ describe("web_fetch zstd window wrapping", () => {
     TIMEOUT * 2 + 10_000,
   );
 });
+
+function gatewayToolResultText(body: string, callId: string): string | undefined {
+  const prompt = (JSON.parse(body).prompt ?? []) as Array<{ content: unknown }>;
+  const part = prompt
+    .flatMap((message) => (Array.isArray(message.content) ? message.content : []))
+    .find((entry: any) => entry.type === "tool-result" && entry.toolCallId === callId) as
+    | { output?: string | { type?: string; value?: string } }
+    | undefined;
+  if (!part || part.output === undefined) return undefined;
+  return typeof part.output === "string" ? part.output : part.output.value;
+}
+
+function gatewayToolboxMenu(body: string): string {
+  const prompt = (JSON.parse(body).prompt ?? []) as Array<{ role?: string; content: unknown }>;
+  return (
+    prompt
+      .filter((message) => message.role === "system")
+      .map((message) => (typeof message.content === "string" ? message.content : JSON.stringify(message.content)))
+      .find((text) => text.includes("<toolbox>")) ?? ""
+  );
+}
+
+describe("web_fetch_env", () => {
+  test(
+    "FX_WEB_FETCH disable values hide web_fetch and refuse direct and toolbox calls in full-access mode",
+    async () => {
+      let requestCount = 0;
+      const httpServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          requestCount += 1;
+          return new Response("should not be reached", { status: 200 });
+        },
+      });
+      try {
+        for (const value of ["0", "false", "off", "no", " 0 ", "FALSE"] as const) {
+          const root = createIsolatedRoot();
+          const tracePath = join(root.root, "trace.jsonl");
+          writeFileSync(
+            join(root.home, ".fx", "settings.json"),
+            JSON.stringify({ tool_placement: { web_fetch: "on_demand" } }),
+          );
+          const gateway = startFakeGateway([
+            outerToolCalls([
+              { id: "direct_1", name: "web_fetch", input: { url: `http://127.0.0.1:${httpServer.port}/direct` } },
+              {
+                id: "toolbox_run_1",
+                name: "toolbox",
+                input: { run: "web_fetch", arguments: { url: `http://127.0.0.1:${httpServer.port}/toolbox` } },
+              },
+              { id: "toolbox_open_1", name: "toolbox", input: { open: "web_fetch" } },
+              { id: "toolbox_search_1", name: "toolbox", input: { search: "web_fetch" } },
+            ]),
+            outerText("disabled handled"),
+          ]);
+          try {
+            const result = await runFx(
+              ["ask", "--full-access", "--json", "--no-save", "Check web_fetch availability."],
+              {
+                cwd: root.workspace,
+                env: fakeGatewayEnv(root, gateway, {
+                  FX_WEB_FETCH: value,
+                  FX_TRACE_LOG: tracePath,
+                }),
+                timeoutMs: TIMEOUT,
+              },
+            );
+            const json = parseFxJson(result);
+            expect(json.output, `value=${JSON.stringify(value)} trace=${tracePath}`).toBe("disabled handled");
+            expect(gateway.requests).toHaveLength(2);
+            expect(toolSchema(requestJson(gateway.requests[0]!), "web_fetch")).toBeUndefined();
+            expect(gatewayToolboxMenu(gateway.requests[0]!.body)).not.toContain("web_fetch");
+
+            const followUp = gateway.requests[1]!.body;
+            const directText = gatewayToolResultText(followUp, "direct_1");
+            const toolboxRunText = gatewayToolResultText(followUp, "toolbox_run_1");
+            const toolboxOpenText = gatewayToolResultText(followUp, "toolbox_open_1");
+            const toolboxSearchText = gatewayToolResultText(followUp, "toolbox_search_1");
+            expect(directText, `value=${JSON.stringify(value)} trace=${tracePath}`).toBe("web_fetch is disabled.");
+            expect(toolboxRunText, `value=${JSON.stringify(value)} trace=${tracePath}`).toBe("web_fetch is disabled.");
+            expect(directText).not.toContain("FX_WEB_FETCH");
+            expect(toolboxRunText).not.toContain("FX_WEB_FETCH");
+            expect(toolboxOpenText ?? "").toContain("No");
+            expect(toolboxSearchText ?? "").not.toContain('"web_fetch"');
+            expect(requestCount).toBe(0);
+          } finally {
+            gateway.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        }
+      } finally {
+        httpServer.stop(true);
+      }
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "FX_WEB_FETCH unset and 1 keep web_fetch enabled even with a deny rule in full-access mode",
+    async () => {
+      for (const extra of [{} as Record<string, string | undefined>, { FX_WEB_FETCH: "1" }]) {
+        const root = createIsolatedRoot({ permission: { web_fetch: "deny" } });
+        const tracePath = join(root.root, "trace.jsonl");
+        const gateway = startFakeGateway([outerText("enabled ok")]);
+        try {
+          const result = await runFx(
+            ["ask", "--full-access", "--json", "--no-save", "Say enabled ok."],
+            {
+              cwd: root.workspace,
+              env: fakeGatewayEnv(root, gateway, { FX_TRACE_LOG: tracePath, ...extra }),
+              timeoutMs: TIMEOUT,
+            },
+          );
+          parseFxJson(result);
+          expect(gateway.requests).toHaveLength(1);
+          expectWebFetchSchema(gateway.requests[0]!);
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "FX_WEB_FETCH matches enabled/disabled contract across fixed-seed values",
+    async () => {
+      const cases = [
+        { value: "0", enabled: false },
+        { value: "false", enabled: false },
+        { value: "off", enabled: false },
+        { value: "no", enabled: false },
+        { value: "FALSE", enabled: false },
+        { value: "Off", enabled: false },
+        { value: " 0 ", enabled: false },
+        { value: "1", enabled: true },
+        { value: "true", enabled: true },
+        { value: "on", enabled: true },
+        { value: "yes", enabled: true },
+        { value: "TRUE", enabled: true },
+        { value: "", enabled: true },
+        { value: "   ", enabled: true },
+        { value: "maybe", enabled: true },
+        { value: "2", enabled: true },
+        { value: "none", enabled: true },
+      ] as const;
+
+      let requestCount = 0;
+      const httpServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          requestCount += 1;
+          return new Response("unexpected", { status: 200 });
+        },
+      });
+      const rng = { value: 0x4f3a91c7 };
+      try {
+        for (let seed = 0; seed < 20; seed++) {
+          const entry = cases[nextU32(rng) % cases.length]!;
+          const root = createIsolatedRoot();
+          const tracePath = join(root.root, "trace.jsonl");
+          const gateway = startFakeGateway(
+            entry.enabled
+              ? [outerText("seed enabled")]
+              : [
+                  outerToolCalls([
+                    { id: `d_${seed}`, name: "web_fetch", input: { url: `http://127.0.0.1:${httpServer.port}/s${seed}` } },
+                    {
+                      id: `t_${seed}`,
+                      name: "toolbox",
+                      input: { run: "web_fetch", arguments: { url: `http://127.0.0.1:${httpServer.port}/t${seed}` } },
+                    },
+                  ]),
+                  outerText("seed disabled"),
+                ],
+          );
+          try {
+            const result = await runFx(
+              ["ask", "--full-access", "--json", "--no-save", "Seed check."],
+              {
+                cwd: root.workspace,
+                env: fakeGatewayEnv(root, gateway, {
+                  FX_WEB_FETCH: entry.value,
+                  FX_TRACE_LOG: tracePath,
+                }),
+                timeoutMs: TIMEOUT,
+              },
+            );
+            parseFxJson(result);
+            const schema = toolSchema(requestJson(gateway.requests[0]!), "web_fetch");
+            if (entry.enabled) {
+              expect(schema, `seed=${seed} value=${JSON.stringify(entry.value)}`).toBeDefined();
+            } else {
+              expect(schema, `seed=${seed} value=${JSON.stringify(entry.value)}`).toBeUndefined();
+              const followUp = gateway.requests[1]!.body;
+              expect(gatewayToolResultText(followUp, `d_${seed}`)).toBe("web_fetch is disabled.");
+              expect(gatewayToolResultText(followUp, `t_${seed}`)).toBe("web_fetch is disabled.");
+            }
+            expect(requestCount).toBe(0);
+          } finally {
+            gateway.stop();
+            rmSync(root.root, { recursive: true, force: true });
+          }
+        }
+      } finally {
+        httpServer.stop(true);
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "FX_WEB_FETCH=0 omits web_fetch and refuses direct and toolbox calls in ACP",
+    async () => {
+      let requestCount = 0;
+      const httpServer = Bun.serve({
+        hostname: "127.0.0.1",
+        port: 0,
+        fetch() {
+          requestCount += 1;
+          return new Response("unexpected", { status: 200 });
+        },
+      });
+      const root = createIsolatedRoot();
+      const tracePath = join(root.root, "trace.jsonl");
+      const gateway = startFakeGateway([
+        outerToolCalls([
+          { id: "acp_d", name: "web_fetch", input: { url: `http://127.0.0.1:${httpServer.port}/acp` } },
+          {
+            id: "acp_t",
+            name: "toolbox",
+            input: { run: "web_fetch", arguments: { url: `http://127.0.0.1:${httpServer.port}/acp-tb` } },
+          },
+        ]),
+        outerText("acp disabled ok"),
+      ]);
+      const client = AcpClient.create(root.workspace, {
+        ...fakeGatewayEnv(root, gateway, { FX_WEB_FETCH: "0", FX_TRACE_LOG: tracePath }),
+      });
+      try {
+        await startAcpCodeSession(client);
+        await runAcpPrompt(client, "Try web_fetch.");
+        expect(gateway.requests).toHaveLength(2);
+        expect(toolSchema(requestJson(gateway.requests[0]!), "web_fetch")).toBeUndefined();
+        const followUp = gateway.requests[1]!.body;
+        expect(gatewayToolResultText(followUp, "acp_d")).toBe("web_fetch is disabled.");
+        expect(gatewayToolResultText(followUp, "acp_t")).toBe("web_fetch is disabled.");
+        expect(requestCount).toBe(0);
+      } finally {
+        await client.close();
+        gateway.stop();
+        httpServer.stop(true);
+        rmSync(root.root, { recursive: true, force: true });
+      }
+    },
+    TIMEOUT,
+  );
+});
