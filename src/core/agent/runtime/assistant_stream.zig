@@ -1675,11 +1675,6 @@ const NoticeCapture = struct {
         return .{
             .ctx = self,
             .tool_registry = test_tool_registry,
-            .tool_hidden_by_rules = struct {
-                fn f(_: *anyopaque, _: []const u8) bool {
-                    return false;
-                }
-            }.f,
             .append_runtime_context = appendRuntimeContext,
             .request_tool_permission = requestPermission,
             .describe_tool_action = describeAction,
@@ -1793,11 +1788,6 @@ const StreamCapture = struct {
         return .{
             .ctx = self,
             .tool_registry = test_tool_registry,
-            .tool_hidden_by_rules = struct {
-                fn f(_: *anyopaque, _: []const u8) bool {
-                    return false;
-                }
-            }.f,
             .append_runtime_context = noopAppendRuntimeContext,
             .request_tool_permission = noopRequestPermission,
             .describe_tool_action = noopDescribeAction,

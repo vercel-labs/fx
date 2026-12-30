@@ -13875,7 +13875,7 @@ fn buildToolExecutionRootUserContext(
 fn visionFallbackAvailable(deps: *const AgentRuntimeDeps, config: Config) bool {
     return config.provider_capabilities.vision_fallback and
         deps.tool_registry.lookup("vision") != null and
-        !deps.tool_hidden_by_rules(deps.ctx, "vision");
+        !(if (deps.tool_hidden_by_rules) |hidden| hidden(deps.ctx, "vision") else false);
 }
 
 /// Whether a request's images can go through the vision tool: the provider

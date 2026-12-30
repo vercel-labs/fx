@@ -1534,7 +1534,7 @@ fn commitContextCompaction(
 fn toolHiddenByRules(raw: *anyopaque, tool_name: []const u8) bool {
     const context: *Context = @ptrCast(@alignCast(raw));
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
-    defer arena.deinit();
+    defer mem_utils.deinit_arena_ref(&arena);
     const mode = context.turn.liveToolAuthorityProvider().livePermissionMode(arena.allocator()) orelse context.admission.permission_mode;
     return permissions.hidesToolInMode(mode, context.admission.rules, tool_name);
 }
