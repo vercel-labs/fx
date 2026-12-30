@@ -460,6 +460,7 @@ pub const CompactorCaller = struct {
     /// frees it unless `takeRenewed` took it.
     renewed: ?Renewed = null,
     renewal_tried: bool = false,
+    authority_epoch: u32 = 0,
 
     pub const Renewed = struct {
         credential: runtime_deps.RefreshedGatewayCredential,
@@ -606,6 +607,7 @@ pub const CompactorCaller = struct {
     }
 
     fn sendProviderCompaction(self: *CompactorCaller, alloc: Allocator, call: compactor.ProviderCall, conversation: agent_stream_provider.RequestData) compactor.CallError!ProviderAttempt {
+        try self.preflightCredential(call.trace_ctx);
         var capture = StreamCapture{ .alloc = alloc, .max_bytes = types.ProviderReplay.max_bytes };
         defer capture.deinit();
         var delivery = runtime_gateway_step.DeliveryCertainty.init();
@@ -729,6 +731,7 @@ pub const CompactorCaller = struct {
         receipt: *?session_usage.Receipt,
         stopped_receipt: *?session_usage.Receipt,
     ) Error!Outcome {
+        try self.preflightCredential(call.trace_ctx);
         const own = std.mem.eql(u8, call.model, self.model);
         return complete(alloc, .{
             .observer = self.observer,
@@ -763,6 +766,25 @@ pub const CompactorCaller = struct {
         });
     }
 
+    fn replaceRenewed(self: *CompactorCaller, next_in: Renewed) void {
+        var next = next_in;
+        if (next.credential.gateway_team == null) if (self.renewed) |*old| std.mem.swap(?[]u8, &next.credential.gateway_team, &old.credential.gateway_team);
+        self.deinit();
+        self.renewed = next;
+        self.api_key = next.credential.token;
+        if (next.credential.gateway_team) |team| self.gateway_team = team;
+    }
+
+    noinline fn preflightCredential(self: *CompactorCaller, trace_ctx: debug_trace.TraceContext) Allocator.Error!void {
+        if (self.credential_source != .fx_login or self.authority_epoch == 0) return;
+        const epoch = runtime_deps.authorityEpoch();
+        if (self.authority_epoch == epoch) return;
+        const deps = self.renewal_deps orelse return;
+        const loaded = (try credential_renewal.load(deps, std.heap.c_allocator, .{ .source = self.credential_source, .account_id = self.account_id }, .reload, null, trace_ctx)) orelse return;
+        self.replaceRenewed(.{ .credential = loaded, .mode = .reload });
+        self.authority_epoch = epoch;
+    }
+
     /// After a 401: the stored credential, or a forced refresh while the store
     /// still holds the rejected one. Once per compaction. Returns whether the
     /// call can be sent again.
@@ -785,11 +807,7 @@ pub const CompactorCaller = struct {
         // send must use bytes of its own.
         if (renewal.forced != null) if (renewal.stored) |stored| credential_renewal.free(alloc, stored);
         const newest = renewal.newest() orelse return false;
-        self.renewed = .{ .credential = newest, .mode = if (renewal.forced != null) .force else .reload };
-        self.api_key = newest.token;
-        // A team the host now sends with the login, such as one the user
-        // picked, goes with the next send too.
-        if (newest.gateway_team) |team| self.gateway_team = team;
+        self.replaceRenewed(.{ .credential = newest, .mode = if (renewal.forced != null) .force else .reload });
         return renewal.resend;
     }
 
@@ -1432,6 +1450,78 @@ test "a provider compaction request rejected with 401 is sent once more with the
                 try testing.expect(!case.block);
                 try testing.expectEqualStrings("kind=unauthorized", failure.detail);
             },
+        }
+    }
+}
+
+test "CompactorCaller preflight reloads fx_login only on authority epoch change and preserves gateway_team" {
+    const t = std.testing;
+    const support = @import("tests/support.zig");
+    const Fake = struct {
+        want_key: []const u8 = "",
+        want_team: []const u8 = "",
+        ok: bool = false,
+        fn stream(raw: ?*anyopaque, alloc: Allocator, req: agent_stream_provider.ModelRequest) !runtime_gateway_step.StreamResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try req.admission.admit();
+            self.ok = std.mem.eql(u8, req.credential.secret().?, self.want_key) and std.mem.eql(u8, req.credential.direct.tenant_context orelse "", self.want_team);
+            return .{ .completed = .{ .completion = .{ .content = try alloc.dupe(u8, "notes"), .finish_reason = .stop, .provider_state_json = try alloc.dupe(u8, "[{\"type\":\"text\"}]") }, .ownership = .owned } };
+        }
+        fn caps(_: *anyopaque, _: []const u8) model_capabilities.Capabilities {
+            return .{};
+        }
+        fn prov(_: []const u8) ?model_capabilities.ProviderCompaction {
+            return .anthropic;
+        }
+        fn holds(_: Allocator, _: model_capabilities.ProviderCompaction, _: []const u8, _: []const u8) bool {
+            return true;
+        }
+    };
+    const live_epoch = runtime_deps.authorityEpoch();
+    try t.expect(live_epoch >= 2);
+    var cancel = std.atomic.Value(bool).init(false);
+    const call: compactor.Call = .{ .model = "m", .reasoning = types.ReasoningEffort.literal("none"), .system = "s", .user = "u", .max_bytes = 1024, .cancel_flag = &cancel, .trace_ctx = .{} };
+    const instructions = [_]types.ChatMessage{.{ .role = .system, .content = "sys" }};
+    const history = [_]types.ChatMessage{ .{ .role = .user, .content = "hi" }, .{ .role = .assistant, .content = "ok" } };
+    const conv: agent_stream_provider.RequestData = .{ .model = "m", .instructions = &instructions, .messages = &history, .tools = .{ .advertised_names = &.{"shell"} }, .tool_choice = .auto, .provider_options = .{} };
+    const Step = struct { stale: bool = false, reloads: usize = 0, key: []const u8 = "launch-key", team: []const u8 = "team-a" };
+    // Covers 0/matching/non-fx_login no-ops, stale `send` steady-state + null team preservation, and `compact_with_provider`.
+    for ([_]struct { src: types.CredentialSource = .fx_login, epoch: u32, provider: bool = false, tokens: []const []const u8 = &.{"unused-tok"}, teams: []const ?[]const u8 = &.{}, steps: []const Step }{
+        .{ .epoch = 0, .steps = &.{.{}} },
+        .{ .epoch = live_epoch, .steps = &.{.{}} },
+        .{ .src = .ai_gateway_api_key, .epoch = 1, .steps = &.{.{}} },
+        .{ .epoch = 1, .tokens = &.{ "tok-2", "tok-3" }, .teams = &.{ "team-b", null }, .steps = &.{ .{ .reloads = 1, .key = "tok-2", .team = "team-b" }, .{ .reloads = 1, .key = "tok-2", .team = "team-b" }, .{ .stale = true, .reloads = 2, .key = "tok-3", .team = "team-b" } } },
+        .{ .epoch = 1, .provider = true, .tokens = &.{"tok-p"}, .teams = &.{"team-c"}, .steps = &.{.{ .reloads = 1, .key = "tok-p", .team = "team-c" }} },
+    }) |c| {
+        var fake: Fake = .{};
+        var hooks = support.FakeAgentRuntimeDeps.init(t.allocator);
+        defer hooks.deinit();
+        hooks.credential_refresh_tokens = c.tokens;
+        hooks.credential_refresh_teams = c.teams;
+        const deps = hooks.deps();
+        var sm: CompactorCaller = .{ .stream_provider = .{ .context = &fake, .stream_fn = Fake.stream }, .provider = .gateway, .model = "m", .api_key = "launch-key", .credential_source = c.src, .gateway_team = "team-a", .authority_epoch = c.epoch, .retry_count = 0, .capabilities_context = &fake, .capabilities_fn = Fake.caps, .renewal_deps = &deps, .conversation = if (c.provider) conv else null };
+        if (c.provider) {
+            sm.stream_provider.provider_compaction_fn = Fake.prov;
+            sm.stream_provider.holds_compaction_block_fn = Fake.holds;
+        }
+        defer sm.deinit();
+        const caller = sm.caller();
+        for (c.steps) |s| {
+            if (s.stale) sm.authority_epoch = 1;
+            fake.want_key = s.key;
+            fake.want_team = s.team;
+            fake.ok = false;
+            if (c.provider) {
+                const r = try caller.vtable.compact_with_provider.?(caller.context, t.allocator, .{ .older = null, .cancel_flag = &cancel, .trace_ctx = .{} });
+                defer for ([_][]const u8{ r.block.provider, r.block.text, r.block.parts_json }) |b| t.allocator.free(b);
+            } else t.allocator.free((try caller.vtable.send(caller.context, t.allocator, call)).text);
+            try t.expectEqual(s.reloads, hooks.credential_refresh_modes.items.len);
+            if (s.reloads > 0) {
+                try t.expectEqual(runtime_deps.CredentialRefreshMode.reload, hooks.credential_refresh_modes.items[s.reloads - 1]);
+                try t.expectEqual(live_epoch, sm.authority_epoch);
+            }
+            try t.expect(fake.ok);
+            try t.expectEqualStrings(s.team, sm.gateway_team.?);
         }
     }
 }

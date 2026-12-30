@@ -16593,16 +16593,18 @@ fn processQueuedPromptLoop(
             // A resend without Fast keeps it off for the rest of this request.
             const attempt_fast_mode = route_fast_mode and !request_recovery.send.no_fast;
             const just_rebuilt_request = skip_next_preflight_refresh and active_compaction_handoff != null and context_overflow_recovery != .pending;
-            if (skip_next_preflight_refresh and !credential_reload_pending) {
+            const epoch = runtime_deps.authorityEpoch();
+            const epoch_changed = job.credential_source == .fx_login and job.authority_epoch != 0 and job.authority_epoch != epoch;
+            if (skip_next_preflight_refresh and !credential_reload_pending and !epoch_changed) {
                 skip_next_preflight_refresh = false;
             } else {
                 skip_next_preflight_refresh = false;
-                _ = refreshGatewayCredentialForJobPinned(
+                const refreshed = refreshGatewayCredentialForJobPinned(
                     deps,
                     std.heap.c_allocator,
                     &job,
                     arena,
-                    if (credential_reload_pending or (root_model_pick_retry and job.credential_source == .fx_login)) .reload else .if_needed,
+                    if (credential_reload_pending or epoch_changed or (root_model_pick_retry and job.credential_source == .fx_login)) .reload else .if_needed,
                     &active_api_key,
                     &owned_refreshed_api_key,
                     step_ctx,
@@ -16619,6 +16621,7 @@ fn processQueuedPromptLoop(
                     },
                     else => return err,
                 };
+                if (refreshed and epoch_changed) job.authority_epoch = epoch;
                 credential_reload_pending = false;
             }
             // Interactive fx_login keeps its sign-in recovery wait rather than
@@ -17090,6 +17093,7 @@ fn processQueuedPromptLoop(
                         .credential_source = job.credential_source,
                         .account_id = job.account_id,
                         .gateway_team = job.gateway_team,
+                        .authority_epoch = job.authority_epoch,
                         .session_id = lifecycle.scope.session_id,
                         .agent_trace = lifecycle.agentTrace(),
                         .starts_user_turn = step == 0 and config.origin == .root,

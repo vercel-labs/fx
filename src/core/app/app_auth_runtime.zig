@@ -1124,6 +1124,13 @@ pub fn Runtime(comptime App: type) type {
             return auth_transition.provider_work_busy(turn_busy, agent.worker.queuedPromptCount());
         }
 
+        /// Whether `agent` can pick an already-usable Vercel team while work is
+        /// active or queued, keeping cross-provider and sign-in changes blocked.
+        pub noinline fn canSwitchTeamWhileBusy(app: *App, agent: *AppAgent) bool {
+            if (comptime !@hasField(App, "auth") or !provider_runtime.supported(App) or !@hasDecl(@TypeOf(app.auth), "credentialSource")) return false;
+            return provider_runtime.providerOf(app, agent) == .gateway and app.auth.credentialSource() == .fx_login;
+        }
+
         /// Whether `agent`'s work holds the AI Gateway team, so a team choice
         /// waits for it. A request that waits for the person's answer on AI
         /// Gateway, a subagent's too, renews its login with the team, as the
@@ -1139,7 +1146,7 @@ pub fn Runtime(comptime App: type) type {
             agent: *AppAgent,
             destination: auth_runtime.InventoryRefreshDestination,
         ) !void {
-            if (try reject_provider_picker_if_busy(app, agent)) return;
+            if (!canSwitchTeamWhileBusy(app, agent) and try reject_provider_picker_if_busy(app, agent)) return;
             const prefix = switch (destination) {
                 .provider_picker_login => picker_state.login_prefix,
                 .provider_picker_command => picker_state.provider_prefix,
@@ -1266,7 +1273,7 @@ pub fn Runtime(comptime App: type) type {
             const result = app.auth.takeSourceInventoryRefresh() orelse return;
             switch (result) {
                 .ready => |action| {
-                    if (action.destination != .auth_picker and try reject_provider_picker_if_busy(app, agent)) {
+                    if (action.destination != .auth_picker and !canSwitchTeamWhileBusy(app, agent) and try reject_provider_picker_if_busy(app, agent)) {
                         debug_trace.logf("auth", "provider picker publication dropped destination={t} reason=work_in_progress", .{action.destination});
                         if (comptime @hasField(App, "input_runtime")) {
                             if (app.input_runtime.picker.activeProviderCommand(&app.input_runtime.edit_state) != null) {
@@ -2443,8 +2450,10 @@ pub fn Runtime(comptime App: type) type {
             sign_in: model_provider.ProviderId,
             /// A choice of a saved or detected source, or `/auth` Automatic.
             source_choice,
-            /// A pick of a Vercel team, or the sign-in that team needs.
+            /// A pick of an already-usable Vercel team.
             team_choice,
+            /// A sign-in required by a chosen Vercel team (for example SAML SSO).
+            team_sign_in,
             /// The save of an API key, which makes it the active credential.
             api_key_save,
             /// A sign-out of the selected provider's account, which changes the credential a waiting prompt
@@ -2506,7 +2515,7 @@ pub fn Runtime(comptime App: type) type {
                     }
                     if (key_awaited) return false;
                 },
-                .team_choice => if (pendingPromptBlocksPreparation(app, agent) or teamChoiceBusy(app, agent)) {
+                .team_choice, .team_sign_in => if ((change == .team_sign_in or !canSwitchTeamWhileBusy(app, agent)) and (pendingPromptBlocksPreparation(app, agent) or teamChoiceBusy(app, agent))) {
                     try status_note.showOn(app, .{ .topic = "provider", .tone = .neutral, .body = provider_busy_message });
                     return true;
                 },
@@ -3185,7 +3194,7 @@ pub fn Runtime(comptime App: type) type {
         /// login stays until the new one can use the team.
         fn beginTeamSignIn(app: *App, agent: *AppAgent, index: usize) !void {
             if (comptime !@hasDecl(@TypeOf(app.auth), "openTeamSignIn")) return;
-            if (try refuseCredentialChange(app, agent, .team_choice)) return;
+            if (try refuseCredentialChange(app, agent, .team_sign_in)) return;
             try app.flushBeforeBlockingExternalWork();
             const selection = app.auth.loadedTeamSelection() orelse return;
             if (index >= selection.teams.items.len) return;
@@ -3295,7 +3304,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn finishTeamPreparation(app: *App, agent: *AppAgent, task: *auth_runtime.ProviderPreparation) !bool {
             const request = task.input.intent.team;
-            if (try rejectBusyProviderWork(app, teamChoiceBusy(app, agent))) return false;
+            if (try rejectBusyProviderWork(app, !canSwitchTeamWhileBusy(app, agent) and teamChoiceBusy(app, agent))) return false;
             if (task.failure) |err| debug_trace.logf("auth", "team preparation failed err={t}", .{err});
             const selection = app.auth.loadedTeamSelection() orelse {
                 debug_trace.logf("auth", "team preparation discarded reason=selection_closed", .{});
@@ -4592,6 +4601,8 @@ const ProviderSwitchFakeApp = struct {
     }
 };
 
+// Covers `teamChoiceBusy` on a stub without `fx_login`; on AI Gateway with an
+// active `fx_login` credential, `canSwitchTeamWhileBusy` permits live team picks.
 test "a team choice waits for a subagent's request in flight, but not for one that waits for the person's answer on AI Gateway" {
     const alloc = std.testing.allocator;
     var app = ProviderSwitchFakeApp.init(alloc);
@@ -5918,7 +5929,7 @@ const TestAuth = struct {
         return self.kept_sign_outs_dropped;
     }
 
-    fn credentialSource(self: *const TestAuth) ?credentials.Source {
+    pub fn credentialSource(self: *const TestAuth) ?credentials.Source {
         return self.active_source;
     }
 
@@ -7317,6 +7328,9 @@ test "a pick of a team that needs its own sign-in sends no model request and sel
     try std.testing.expectEqual(credentials.Source.ai_gateway_api_key, app.auth.active_source.?);
 }
 
+// Runs with `TestAuth.active_source` defaulting to `.ai_gateway_api_key`, where
+// both usable and sign-in-required teams wait; on AI Gateway with `fx_login`,
+// usable team switches run live while `.needs_team_sign_in` still waits.
 test "a pick of a team that needs its own sign-in waits for active and queued work, as a pick of any other team does" {
     const R = Runtime(TestApp);
     const Work = enum { none, queued, active_turn, answer_wait, answer_wait_queued, sign_in_wait, awaiting_auth_queued };
@@ -7362,6 +7376,95 @@ test "a pick of a team that needs its own sign-in waits for active and queued wo
             try std.testing.expectEqual(!refused, went_on);
             try std.testing.expectEqual(refused, std.mem.find(u8, app.transcript.items, provider_busy_message) != null);
         }
+    }
+}
+
+test "fx_login on AI Gateway allows usable team picks and picker open while busy, but blocks team sign-in, pending preparation, other sources, and other providers" {
+    const LiveTeamApp = struct {
+        alloc: std.mem.Allocator = std.testing.allocator,
+        selected_model: std.ArrayList(u8) = .empty,
+        selected_provider: model_provider.ProviderId = .gateway,
+        main_agent: @FieldType(TestApp, "main_agent") = .{},
+        auth: TestAuth = .{},
+        input_runtime: @FieldType(TestApp, "input_runtime") = .{},
+        model_cache: TestModelCache = .{},
+        shell: @FieldType(TestApp, "shell") = .{},
+        saw_busy: bool = false,
+        fn deinit(self: *@This()) void {
+            self.selected_model.deinit(self.alloc);
+            self.input_runtime.deinit(self.alloc);
+        }
+        pub fn writeDomainNotice(self: *@This(), notice: types.SemanticNotice, _: bool) !void {
+            if (std.mem.find(u8, notice.body, provider_busy_message) != null) self.saw_busy = true;
+        }
+        fn flushBeforeBlockingExternalWork(_: *@This()) !void {}
+        fn urlOpener(_: *@This()) host.UrlOpener {
+            return host.unavailable_url_opener;
+        }
+        pub fn agent(self: anytype) @TypeOf(&self.main_agent) {
+            return &self.main_agent;
+        }
+    };
+    const R = Runtime(LiveTeamApp);
+    const t = std.testing;
+    // 7x2 matrix: usable teams proceed while busy; sign-in-required teams still wait.
+    for ([_]struct { name: []const u8, active: bool = false, queued: usize = 0, need: ?enum { user, sign_in } = null, awaiting: bool = false, busy: bool }{
+        .{ .name = "none", .busy = false },
+        .{ .name = "queued", .queued = 1, .busy = true },
+        .{ .name = "active_turn", .active = true, .busy = true },
+        .{ .name = "answer_wait", .active = true, .need = .user, .busy = false },
+        .{ .name = "answer_wait_queued", .active = true, .queued = 1, .need = .user, .busy = true },
+        .{ .name = "sign_in_wait", .active = true, .need = .sign_in, .busy = false },
+        .{ .name = "awaiting_auth_queued", .queued = 1, .awaiting = true, .busy = true },
+    }) |w| for ([_]bool{ true, false }) |saml| {
+        errdefer std.debug.print("work={s} saml={}\n", .{ w.name, saml });
+        var app: LiveTeamApp = .{};
+        defer app.deinit();
+        app.auth.active_source = .fx_login;
+        if (saml) app.auth.team_selection.rows[0].state = .{ .needs_team_sign_in = .{ .saml = true } };
+        defer _ = app.shell.worker_status_state().clear();
+        defer app.agent().submission.pending = null;
+        app.agent().stream.active = w.active;
+        app.agent().worker.queued_prompts = w.queued;
+        if (w.need == .user) app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user }) else if (w.need == .sign_in) app.shell.worker_status_state().set_route_recovery(.{ .kind = .need_user, .need = .sign_in });
+        if (w.awaiting) {
+            app.agent().submission.pending = .{ .draft = .{ .turn_id = 1, .prompt = &.{}, .images = &.{}, .skill_display_spans = &.{} } };
+            app.agent().submission.pending.?.phase = .awaiting_auth;
+        }
+        try t.expect(R.canSwitchTeamWhileBusy(&app, app.agent()));
+        _ = try R.chooseTeam(&app, app.agent(), 0);
+        try t.expectEqual(!(saml and w.busy), (if (saml) app.auth.team_sign_in_open_count else app.auth.team_selection.select_count) == 1);
+        try t.expectEqual(saml and w.busy, app.saw_busy);
+    };
+    // Pending preparation, non-fx_login sources, and non-gateway providers remain blocked.
+    for ([_]struct { provider: model_provider.ProviderId = .gateway, source: ?credentials.Source = .fx_login, prep: bool = false, saml: bool = false }{
+        .{ .prep = true, .saml = false },
+        .{ .prep = true, .saml = true },
+        .{ .source = .ai_gateway_api_key },
+        .{ .source = null },
+        .{ .provider = .codex },
+        .{ .provider = .google, .source = .google_subscription },
+    }) |c| {
+        var app: LiveTeamApp = .{ .selected_provider = c.provider };
+        defer app.deinit();
+        app.auth.active_source = c.source;
+        if (c.prep) app.auth.provider_preparation = .team else app.agent().stream.active = true;
+        if (c.saml) app.auth.team_selection.rows[0].state = .{ .needs_team_sign_in = .{ .saml = true } };
+        if (!c.prep) try t.expect(!R.canSwitchTeamWhileBusy(&app, app.agent()));
+        _ = try R.chooseTeam(&app, app.agent(), 0);
+        try t.expectEqual(@as(usize, 0), app.auth.team_selection.select_count + app.auth.team_sign_in_open_count);
+        if (!c.prep) try t.expect(app.saw_busy);
+    }
+    // `/provider` and `/login` open and publish inventory while streaming on `fx_login`.
+    for ([_]bool{ false, true }) |login| {
+        var app: LiveTeamApp = .{};
+        defer app.deinit();
+        app.auth.active_source = .fx_login;
+        app.agent().stream.active = true;
+        if (login) try R.runLoginCommand(&app, app.agent()) else try R.runProviderCommand(&app, app.agent());
+        try t.expectEqual(@as(usize, 1), app.auth.source_inventory_refresh_count);
+        try R.collectSourceInventoryFacts(&app, app.agent());
+        try t.expect(!app.saw_busy);
     }
 }
 

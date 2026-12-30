@@ -317,6 +317,8 @@ comptime {
 // u32 keeps each slot atomic on wasm32; 0 means unverified and wrapping subtraction handles the ~49.7 day wrap.
 var request_path_verified_ms: [credential_source_count]std.atomic.Value(u32) = @splat(.init(0));
 var request_path_verified_fp: [credential_source_count]std.atomic.Value(u32) = @splat(.init(0));
+// 0 = untracked (tests/ACP), 1 = always-stale pinned credential, >= 2 = live epoch (u32 for wasm32; wraps modulo 2^32).
+var authority_epoch = std.atomic.Value(u32).init(2);
 
 fn normalizeStamp(raw: u32) u32 {
     return if (raw == 0) 1 else raw;
@@ -392,6 +394,13 @@ noinline fn requestPathCredentialVerifiedRecentlyAt(source: credentials.Source, 
 /// forced refreshes do not.
 pub fn requestPathCredentialVerifiedRecently(source: credentials.Source) bool {
     return requestPathCredentialVerifiedRecentlyAt(source, stampNowMs());
+}
+
+/// Process-local epoch bumped after `adoptPreparedCredential` commits an
+/// authority change, so workers detect switches without relying on the
+/// request-path verification window.
+pub fn authorityEpoch() u32 {
+    return authority_epoch.load(.acquire);
 }
 
 /// Returns one complete owned credential after a provider-specific refresh.
@@ -5136,6 +5145,7 @@ pub const Runtime = struct {
         if (change == .authority) {
             if (previous) |prev| if (prev != source) invalidateRequestPathCredentialVerification(prev);
             invalidateRequestPathCredentialVerification(source);
+            _ = authority_epoch.fetchAdd(1, .release);
         }
         self.configured_for = null;
         self.credential_failure = null;
@@ -6714,6 +6724,24 @@ test "auth runtime adoption distinguishes secret rotation from authority change"
         auth_transition.CredentialChange.authority,
         runtime.adoptPreparedCredential(alloc, &moved_team),
     );
+}
+
+test "authorityEpoch advances only on authority changes" {
+    const alloc = std.testing.allocator;
+    var runtime: Runtime = .{};
+    defer runtime.deinit(alloc);
+    const start = authorityEpoch();
+    try std.testing.expect(start >= 2);
+    for ([_]struct { tok: []const u8, id: []const u8, slug: []const u8, change: auth_transition.CredentialChange, delta: u32 }{
+        .{ .tok = "token-a", .id = "team_123", .slug = "vercel-labs", .change = .authority, .delta = 1 },
+        .{ .tok = "token-b", .id = "team_123", .slug = "vercel-labs", .change = .secret_only, .delta = 1 },
+        .{ .tok = "token-c", .id = "team_456", .slug = "other-team", .change = .authority, .delta = 2 },
+    }) |c| {
+        var cred = try makeTestCredential(alloc, c.tok, .fx_login, c.id, c.slug);
+        defer cred.deinit(alloc);
+        try std.testing.expectEqual(c.change, runtime.adoptPreparedCredential(alloc, &cred));
+        try std.testing.expectEqual(start +% c.delta, authorityEpoch());
+    }
 }
 
 test "a login read again from the store keeps its key when only how its team reads changed, and nothing else" {

@@ -497,7 +497,8 @@ pub fn Runtime(comptime App: type) type {
         pub fn submit(app: *App) !bool {
             if (comptime !supported(App)) return false;
             if (!hasQuery(app)) return false;
-            if (try AuthRuntime.reject_provider_picker_if_busy(app, agents.screenAgentOf(app))) return true;
+            const live = AuthRuntime.canSwitchTeamWhileBusy(app, agents.screenAgentOf(app));
+            if (!live and try AuthRuntime.reject_provider_picker_if_busy(app, agents.screenAgentOf(app))) return true;
             if (columnStatus(app)) |status| {
                 debug_trace.logf("provider", "provider picker ignored enter reason={t}", .{status});
                 return true;
@@ -508,6 +509,8 @@ pub fn Runtime(comptime App: type) type {
             // No matching option: let Enter fall through so the router reports
             // the unknown text instead of silently eating the key.
             const picked = selectedIndex(app, query, &column) orelse return false;
+            const stays_on_team = (query.stage == .provider and column.provider_rows[picked] == .builtin and column.provider_rows[picked].builtin == .gateway) or (query.provider == .gateway and (query.stage == .team or (query.stage == .method and provider_picker_catalog.parseMethod(column.labels[picked]) == .oauth)));
+            if (live and !stays_on_team and try AuthRuntime.reject_provider_picker_if_busy(app, agents.screenAgentOf(app))) return true;
             if (try openNextColumn(app, query, &column, picked)) return true;
             const selected = column.labels[picked];
 
@@ -1282,6 +1285,9 @@ const ColumnTestApp = struct {
         handoffs: usize = 0,
         /// A provider or team switch that still prepares.
         preparation: ?auth_runtime.ProviderPreparationIntent = null,
+        busy: bool = false,
+        can_switch_team_while_busy: bool = false,
+        busy_refusals: usize = 0,
 
         fn sourceInventoryRefreshActive(self: *const TestAuth) bool {
             return self.inventory_refresh_active;
@@ -1405,9 +1411,15 @@ const FakeAuthRuntime = struct {
         app.auth.handoffs += 1;
     }
 
-    /// No work runs in these tests, so nothing refuses a key.
-    pub fn reject_provider_picker_if_busy(_: *ColumnTestApp, _: *Agent) !bool {
-        return false;
+    pub fn canSwitchTeamWhileBusy(app: *ColumnTestApp, _: *Agent) bool {
+        return app.auth.can_switch_team_while_busy;
+    }
+
+    /// No work runs in these tests unless `busy` is set, so nothing refuses a key.
+    pub fn reject_provider_picker_if_busy(app: *ColumnTestApp, _: *Agent) !bool {
+        if (!app.auth.busy) return false;
+        app.auth.busy_refusals += 1;
+        return true;
     }
 
     /// The same three answers as the real `applySourceChoice`.
@@ -2935,4 +2947,33 @@ fn planSelectedForTest(app: *ColumnTestApp, query: ?Query) bool {
     _ = rt.columnOptions(app, shown, &column);
     const picked = rt.selectedIndex(app, shown, &column) orelse return false;
     return provider_picker_catalog.parseMethod(column.labels[picked]) == .plan;
+}
+
+test "provider picker allows only vercel oauth team path while busy and refuses cross-provider or api-key picks" {
+    const alloc = std.testing.allocator;
+    var app = ColumnTestApp.init(alloc);
+    defer app.deinit();
+    app.auth.busy = true;
+    for ([_]struct { input: []const u8, live: bool = true, refresh: bool = false, refused: bool = true, want: ?[]const u8 = null, teams: bool = false, handoffs: usize = 0 }{
+        .{ .input = "/provider ", .live = false, .refresh = true },
+        .{ .input = "/provider no-such-provider", .live = false },
+        .{ .input = "/provider vercel", .refused = false, .want = "/provider vercel " },
+        .{ .input = "/provider vercel oauth", .refused = false, .teams = true },
+        .{ .input = "/provider vercel oauth acme", .refused = false, .handoffs = 1 },
+        .{ .input = "/provider codex", .handoffs = 1 },
+        .{ .input = "/provider google", .handoffs = 1 },
+        .{ .input = "/provider vercel api-key", .handoffs = 1 },
+        .{ .input = "/provider google api-key", .handoffs = 1 },
+        .{ .input = "/provider google plan", .handoffs = 1 },
+    }) |c| {
+        const before = app.auth.busy_refusals;
+        app.auth.can_switch_team_while_busy = c.live;
+        app.auth.inventory_refresh_active = c.refresh;
+        try app.input_runtime.textReplacementState().replace(alloc, c.input);
+        try std.testing.expect(try Runtime(ColumnTestApp).submit(&app));
+        try std.testing.expectEqual(before + @intFromBool(c.refused), app.auth.busy_refusals);
+        if (c.want) |w| try std.testing.expectEqualStrings(w, app.input_runtime.edit_state.input.items) else if (c.refused) try std.testing.expectEqualStrings(c.input, app.input_runtime.edit_state.input.items);
+        if (c.teams) try std.testing.expect(app.auth.teams != null);
+        try std.testing.expectEqual(c.handoffs, app.auth.handoffs);
+    }
 }
