@@ -30,7 +30,7 @@ import {
   tapTextStream,
   type ResponseToolCall,
 } from "./eval-helpers";
-import { reportedCount, sumOrUnknown } from "./prompt-cache-ab";
+import { prefixBreaks as findPrefixBreaks, reportedCount, sumOrUnknown } from "./prompt-cache-ab";
 
 const UPSTREAM = "https://ai-gateway.vercel.sh";
 
@@ -173,9 +173,31 @@ export function applyVariant(body: Record<string, unknown>, variant: Variant): v
 /** Token counts a response reported. A count it left out is null, never 0. */
 export interface Usage {
   input: number | null;
+  noCache: number | null;
   cacheRead: number | null;
   cacheWrite: number | null;
   output: number | null;
+  reasoning: number | null;
+}
+
+export interface RequestUsage extends Usage {
+  costUsd: number | null;
+  bodyBytes: number;
+}
+
+export interface CostBudget {
+  maxCostUsd: number;
+  spentUsd: number;
+  missingCost: boolean;
+  trippedReason?: string;
+}
+
+export interface RunOptions {
+  budget?: CostBudget;
+  maxBodyBytes?: number;
+  maxOutputTokens?: number;
+  maxSteps?: number;
+  effort?: string;
 }
 
 export interface RecordedRequest {
@@ -183,10 +205,13 @@ export interface RecordedRequest {
   agent: boolean;
   toolsHash: string | null;
   toolsBytes: number;
+  bodyBytes?: number;
   /** Property names of each advertised function tool, as sent. */
   toolProps: Record<string, string[]>;
   prompt: Array<Record<string, unknown>> | null;
   usage: Usage | null;
+  costUsd?: number | null;
+  costMissing?: boolean;
   /** The response ran a provider-executed web search. */
   providerSearch: boolean;
   status: number;
@@ -194,18 +219,32 @@ export interface RecordedRequest {
   responseCalls?: ResponseToolCall[];
 }
 
-/** The usage the stream's last `finish` part reports, or null when it reports no count. */
-export function parseStreamUsage(stream: string): Usage | null {
-  let usage: Usage | null = null;
+const roundUsd = (usd: number) => Math.round(usd * 1e9) / 1e9;
+
+function lastFinishPart(stream: string): Record<string, unknown> | null {
+  let last: Record<string, unknown> | null = null;
   for (const line of stream.split("\n")) {
     if (!line.startsWith("data: ") || !line.includes('"finish"')) continue;
     try {
-      const part = JSON.parse(line.slice(6));
-      if (part.type !== "finish") continue;
-      usage = usageOf(part.usage);
+      const part = JSON.parse(line.slice(6)) as Record<string, unknown>;
+      if (part.type === "finish") last = part;
     } catch {}
   }
-  return usage;
+  return last;
+}
+
+/** The usage the stream's last `finish` part reports, or null when it reports no count. */
+export function parseStreamUsage(stream: string): Usage | null {
+  return usageOf(lastFinishPart(stream)?.usage);
+}
+
+/** The USD cost the stream's last `finish` part reports under gateway metadata, or null. */
+export function parseStreamCost(stream: string): number | null {
+  const gateway = (lastFinishPart(stream)?.providerMetadata as { gateway?: Record<string, unknown> } | undefined)?.gateway;
+  if (!gateway || typeof gateway !== "object") return null;
+  const raw = gateway.cost ?? gateway.gatewayCost;
+  const parsed = typeof raw === "number" ? raw : typeof raw === "string" && raw.trim() !== "" ? Number(raw) : NaN;
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
 }
 
 /** The counts of a response's `usage`, in either token shape, or null when it reports none. */
@@ -217,9 +256,11 @@ export function usageOf(usage: unknown): Usage | null {
   const total = (tokens: unknown) => (typeof tokens === "number" ? reportedCount(tokens) : detail(tokens, "total"));
   const counts: Usage = {
     input: total(inputTokens),
+    noCache: detail(inputTokens, "noCache"),
     cacheRead: detail(inputTokens, "cacheRead"),
     cacheWrite: detail(inputTokens, "cacheWrite"),
     output: total(outputTokens),
+    reasoning: detail(outputTokens, "reasoning"),
   };
   return Object.values(counts).every((count) => count === null) ? null : counts;
 }
@@ -227,25 +268,69 @@ export function usageOf(usage: unknown): Usage | null {
 /** A run's token totals; each is null when one of `requests` did not report its part. */
 export function usageTotals(
   requests: RecordedRequest[],
-): Pick<RunResult, "inputTokens" | "cacheReadTokens" | "cacheWriteTokens" | "outputTokens" | "usageMissing"> {
+): Pick<
+  RunResult,
+  | "inputTokens"
+  | "noCacheTokens"
+  | "cacheReadTokens"
+  | "cacheWriteTokens"
+  | "outputTokens"
+  | "reasoningTokens"
+  | "costUsd"
+  | "costMissing"
+  | "costMissingCount"
+  | "usageMissing"
+  | "perRequestUsage"
+  | "prefixBreaks"
+> {
   const total = (count: keyof Usage) => sumOrUnknown(requests.map((r) => r.usage?.[count] ?? null));
+  const rawCost = sumOrUnknown(requests.map((r) => r.costUsd ?? null));
+  const costMissingCount = requests.filter((r) => r.costMissing === true).length;
   return {
     inputTokens: total("input"),
+    noCacheTokens: total("noCache"),
     cacheReadTokens: total("cacheRead"),
     cacheWriteTokens: total("cacheWrite"),
     outputTokens: total("output"),
+    reasoningTokens: total("reasoning"),
+    costUsd: rawCost === null ? null : roundUsd(rawCost),
+    costMissing: costMissingCount > 0,
+    costMissingCount,
     usageMissing: requests.filter((r) => r.usage === null).length,
+    perRequestUsage: requests.map((r) => ({
+      input: r.usage?.input ?? null,
+      noCache: r.usage?.noCache ?? null,
+      cacheRead: r.usage?.cacheRead ?? null,
+      cacheWrite: r.usage?.cacheWrite ?? null,
+      output: r.usage?.output ?? null,
+      reasoning: r.usage?.reasoning ?? null,
+      costUsd: r.costUsd ?? null,
+      bodyBytes: r.bodyBytes ?? 0,
+    })),
+    prefixBreaks: findPrefixBreaks(
+      requests.flatMap((r) => (Array.isArray(r.prompt) ? [r.prompt as Array<{ role: string; content: unknown }>] : [])),
+    ).length,
   };
+}
+
+function guard501(code: string, message: string, extra?: Record<string, unknown>): Response {
+  return new Response(JSON.stringify({ error: { code, message, ...extra } }), {
+    status: 501,
+    headers: { "content-type": "application/json" },
+  });
 }
 
 export function startProxy(
   variant: Variant,
   testKey: string,
   transform?: Transform,
-  options?: { upstream?: string; stopTimeoutMs?: number },
+  options?: { upstream?: string; stopTimeoutMs?: number; maxCostUsd?: number } & Pick<RunOptions, "budget" | "maxBodyBytes" | "maxOutputTokens">,
 ) {
   const upstreamBase = options?.upstream ?? UPSTREAM;
   const stopTimeoutMs = options?.stopTimeoutMs ?? DEFAULT_PROXY_FLUSH_TIMEOUT_MS;
+  const budget =
+    options?.budget ??
+    (options?.maxCostUsd !== undefined ? { maxCostUsd: options.maxCostUsd, spentUsd: 0, missingCost: false } : undefined);
   const requests: RecordedRequest[] = [];
   const pending: Promise<void>[] = [];
   const upstreamAbort = new AbortController();
@@ -254,6 +339,7 @@ export function startProxy(
   // does not retry, or the stream ends with an error, and runOne marks the run
   // failed with the message.
   const transformErrors: string[] = [];
+  const guardErrors: string[] = [];
   const transformFailed = (message: string) => {
     transformErrors.push(message);
     console.error(`tool-schema-ab: transform ${message}`);
@@ -271,9 +357,18 @@ export function startProxy(
       if (transformErrors.length) {
         return new Response(`tool-schema-ab: transform ${transformErrors[0]}`, { status: 501 });
       }
+      const checkBudget = () => {
+        if (!budget || (!budget.trippedReason && budget.spentUsd < budget.maxCostUsd)) return null;
+        const message = budget.trippedReason ?? `cost cap reached: $${budget.spentUsd.toFixed(6)} >= $${budget.maxCostUsd}`;
+        budget.trippedReason ??= message;
+        guardErrors.push(message);
+        return guard501("max_cost_usd_exceeded", message, { spentUsd: budget.spentUsd, maxCostUsd: budget.maxCostUsd });
+      };
+      const blockedAtStart = checkBudget();
+      if (blockedAtStart) return blockedAtStart;
       let raw = req.method === "GET" || req.method === "HEAD" ? undefined : await req.text();
       const model = req.headers.get("ai-language-model-id") ?? "";
-      const record: RecordedRequest = { seq: requests.length + 1, agent: false, toolsHash: null, toolsBytes: 0, toolProps: {}, prompt: null, usage: null, providerSearch: false, status: 0 };
+      const record: RecordedRequest = { seq: requests.length + 1, agent: false, toolsHash: null, toolsBytes: 0, bodyBytes: 0, toolProps: {}, prompt: null, usage: null, costUsd: null, costMissing: false, providerSearch: false, status: 0 };
       let requestTransformError: string | null = null;
       if (raw) {
         try {
@@ -300,13 +395,34 @@ export function startProxy(
             record.toolsBytes = toolsJson.length;
             record.toolsHash = createHash("sha256").update(toolsJson).digest("hex").slice(0, 12);
           }
+          if (options?.maxOutputTokens !== undefined && !requestTransformError) {
+            const existing = body.maxOutputTokens;
+            body.maxOutputTokens =
+              typeof existing === "number" && Number.isFinite(existing) && existing >= 0
+                ? Math.min(existing, options.maxOutputTokens)
+                : options.maxOutputTokens;
+            raw = JSON.stringify(body);
+          }
         } catch {}
+        record.bodyBytes = Buffer.byteLength(raw, "utf8");
         requests.push(record);
       }
       if (requestTransformError) {
         transformFailed(requestTransformError);
         record.status = 501;
         return new Response(`tool-schema-ab: transform ${requestTransformError}`, { status: 501 });
+      }
+      const bodyBytes = record.bodyBytes ?? 0;
+      if (options?.maxBodyBytes !== undefined && bodyBytes > options.maxBodyBytes) {
+        const message = `request body ${bodyBytes} bytes exceeds --max-body-bytes ${options.maxBodyBytes}`;
+        guardErrors.push(message);
+        record.status = 501;
+        return guard501("max_body_bytes_exceeded", message, { bodyBytes, maxBodyBytes: options.maxBodyBytes });
+      }
+      const blockedBeforeSend = checkBudget();
+      if (blockedBeforeSend) {
+        record.status = 501;
+        return blockedBeforeSend;
       }
       const headers = new Headers(req.headers);
       for (const name of ["host", "content-length", "accept-encoding"]) headers.delete(name);
@@ -317,13 +433,27 @@ export function startProxy(
         signal: upstreamAbort.signal,
       });
       record.status = response.status;
+      const recordCost = (cost: number | null) => {
+        record.costUsd = cost;
+        record.costMissing = response.ok && raw !== undefined && cost === null;
+        if (!budget) return;
+        if (cost !== null) budget.spentUsd = roundUsd(budget.spentUsd + cost);
+        else if (record.costMissing) {
+          budget.missingCost = true;
+          budget.trippedReason ??= "upstream response omitted providerMetadata.gateway.cost";
+        }
+      };
       const outHeaders = new Headers(response.headers);
       for (const name of ["content-encoding", "content-length"]) outHeaders.delete(name);
-      if (!response.body) return new Response(null, { status: response.status, headers: outHeaders });
+      if (!response.body) {
+        recordCost(null);
+        return new Response(null, { status: response.status, headers: outHeaders });
+      }
       const stream = transform?.event && record.agent ? response.body.pipeThrough(transformStream(transform, model, transformFailed)) : response.body;
       openStreams += 1;
       const { stream: toClient, done } = tapTextStream(stream, (text) => {
         record.usage = parseStreamUsage(text);
+        recordCost(parseStreamCost(text));
         record.responseCalls = parseStreamToolCalls(text);
         record.providerSearch = /"toolName":"(exa_search|perplexity_search|parallel_search|web_search)"/.test(text);
       });
@@ -339,6 +469,8 @@ export function startProxy(
     url: `http://127.0.0.1:${server.port}`,
     requests,
     transformErrors,
+    guardErrors,
+    budget,
     async stop() {
       await awaitBoundedPending(pending, stopTimeoutMs, () => {
         if (openStreams > 0) {
@@ -924,7 +1056,10 @@ export function extractToolCalls(prompt: Array<Record<string, unknown>>): ToolCa
  */
 export function callFailure(call: ToolCallRecord): "rejected" | "exited" | null {
   if (!call.error) return null;
-  const started = call.commandStarted === true || /"state":"(running|completed|stopped|lost)"/.test(call.resultText);
+  const started =
+    call.commandStarted === true ||
+    /"state":"(running|completed|stopped|lost)"/.test(call.resultText) ||
+    /^state=(running|completed|stopped|lost)(?:[ \n]|$)/.test(call.resultText);
   return call.name === "shell" && started ? "exited" : "rejected";
 }
 
@@ -1459,10 +1594,17 @@ export interface RunResult {
   agentRequests: number;
   /** Each token total is null when an agent request did not report its part. */
   inputTokens: number | null;
+  noCacheTokens: number | null;
   /** Input tokens the provider reported reading from or writing to its prompt cache. */
   cacheReadTokens: number | null;
   cacheWriteTokens: number | null;
   outputTokens: number | null;
+  reasoningTokens: number | null;
+  costUsd: number | null;
+  costMissing: boolean;
+  costMissingCount: number;
+  perRequestUsage: RequestUsage[];
+  prefixBreaks: number;
   toolsBytes: number;
   toolsHash: string | null;
   /** Agent requests whose stream reported no usage. */
@@ -1481,7 +1623,16 @@ const LATE_CALL_INDEX = 10;
 let nextPort = 18700 + Math.floor(Math.random() * 500);
 
 /** `upstream` replaces AI Gateway, for a test that serves scripted replies. */
-export async function runOne(arm: Arm, model: string, task: Task, trial: number, testKey: string, noSave = false, upstream?: string): Promise<RunResult> {
+export async function runOne(
+  arm: Arm,
+  model: string,
+  task: Task,
+  trial: number,
+  testKey: string,
+  noSave = false,
+  upstream?: string,
+  options?: RunOptions,
+): Promise<RunResult> {
   // Keep the root under /tmp so the MCP owner socket stays within macOS's 103-byte Unix address limit.
   const root = realpathSync(mkdtempSync(join("/tmp", `fx-schema-ab-${task.id}-`)));
   const port = nextPort++;
@@ -1506,7 +1657,12 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
     const { repo, home, trackerLog } = writeFixture(root);
     task.setup?.(repo);
     setupRan = true;
-    proxy = startProxy(arm.variant, testKey, arm.transform, { upstream });
+    proxy = startProxy(arm.variant, testKey, arm.transform, {
+      upstream,
+      budget: options?.budget,
+      maxBodyBytes: options?.maxBodyBytes,
+      maxOutputTokens: options?.maxOutputTokens,
+    });
     const prompt = task.prompt({ port });
     const timeoutSec = task.timeoutSec ?? 300;
     const started = Date.now();
@@ -1518,11 +1674,21 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
       FX_TEST_SKIP_ONBOARDING: "1",
       FX_AUTO_UPGRADE: "0",
       FX_MODEL: model,
-      FX_MAX_AGENT_STEPS: "30",
+      FX_MAX_AGENT_STEPS: String(options?.maxSteps ?? 30),
       FX_GATEWAY_BASE_URL: proxy.url,
       FX_GATEWAY_CHAT_URL: `${proxy.url}/v4/ai/language-model`,
     }, { keepCredentials: true });
-    const askArgs = ["ask", "--full-access", "--json", ...(noSave ? ["--no-save"] : []), "--timeout", String(timeoutSec), "--", prompt];
+    const askArgs = [
+      "ask",
+      "--full-access",
+      "--json",
+      ...(noSave ? ["--no-save"] : []),
+      ...(options?.effort ? ["--effort", options.effort] : []),
+      "--timeout",
+      String(timeoutSec),
+      "--",
+      prompt,
+    ];
     child = spawn(arm.bin, askArgs, {
       cwd: repo,
       env: plainEnv(env),
@@ -1564,6 +1730,7 @@ export async function runOne(arm: Arm, model: string, task: Task, trial: number,
       check = { pass: false, reason: `oracle threw: ${error}` };
     }
     if (proxy.transformErrors.length) check = { pass: false, reason: `transform failed: ${proxy.transformErrors[0]}` };
+    else if (proxy.guardErrors.length) check = { pass: false, reason: `guard stopped run: ${proxy.guardErrors[0]}` };
     runTaskCleanupOnce();
     const agent = proxy.requests.filter((r) => r.agent);
     const props = root_request?.toolProps ?? agent[0]?.toolProps ?? {};
@@ -1943,6 +2110,16 @@ function arg(name: string, fallback?: string): string {
   throw new Error(`missing --${name}`);
 }
 
+function optNumber(name: string, integer = false): number | undefined {
+  if (!process.argv.includes(`--${name}`)) return undefined;
+  const raw = arg(name);
+  const value = Number(raw);
+  if (!raw.trim() || !Number.isFinite(value) || value < 0 || (integer && !Number.isInteger(value))) {
+    throw new Error(`invalid --${name}: ${raw}`);
+  }
+  return value;
+}
+
 function list(value: string): string[] {
   return value
     .split(",")
@@ -1992,13 +2169,26 @@ async function main(): Promise<void> {
     const outDir = arg("out");
     const concurrency = Number(arg("concurrency", "8"));
     const noSave = process.argv.includes("--no-save");
+    const maxCostUsd = optNumber("max-cost-usd");
+    const maxBodyBytes = optNumber("max-body-bytes", true);
+    const maxOutputTokens = optNumber("max-output-tokens", true);
+    const maxSteps = optNumber("max-steps", true);
+    if (maxSteps !== undefined && maxSteps < 1) throw new Error(`invalid --max-steps: ${maxSteps}`);
+    const effort = process.argv.includes("--effort") ? arg("effort") : undefined;
+    const runOptions: RunOptions = {
+      ...(maxCostUsd !== undefined ? { budget: { maxCostUsd, spentUsd: 0, missingCost: false } } : {}),
+      maxBodyBytes,
+      maxOutputTokens,
+      maxSteps,
+      effort,
+    };
     // --resume reuses each run whose result file a stopped run already wrote,
     // when that run's arm key matches the arm now; any other run runs again.
     const resume = process.argv.includes("--resume");
     mkdirSync(outDir, { recursive: true });
     writeFileSync(
       join(outDir, "config.json"),
-      JSON.stringify({ arms: arms.map((a) => ({ name: a.name, bin: a.bin, key: a.key, variantPath: a.variantPath, variant: a.variant })), models, tasks: tasks.map((t) => t.id), trials }, null, 2),
+      JSON.stringify({ arms: arms.map((a) => ({ name: a.name, bin: a.bin, key: a.key, variantPath: a.variantPath, variant: a.variant })), models, tasks: tasks.map((t) => t.id), trials, maxCostUsd, maxBodyBytes, maxOutputTokens, maxSteps, effort }, null, 2),
     );
 
     const jobs: Array<() => Promise<RunResult>> = [];
@@ -2020,7 +2210,7 @@ async function main(): Promise<void> {
                 const reused = stored && reusableRun(stored, arm.key, file);
                 if (reused) return reused;
               }
-              const result = await runOne(arm, model, task, trial, testKey, noSave);
+              const result = await runOne(arm, model, task, trial, testKey, noSave, undefined, runOptions);
               writeFileSync(file, JSON.stringify(result, null, 2));
               const calls = result.calls.map((c) => c.name + (c.error ? "!" : "")).join(",");
               console.log(
