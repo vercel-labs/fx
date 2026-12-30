@@ -43,6 +43,11 @@ noinline fn isCancelling(scratch: std.mem.Allocator, entry: TranscriptEntry) !bo
     return std.mem.eql(u8, try entryStatus(scratch, entry) orelse "", cancelling_label);
 }
 
+noinline fn trimmedText(value: ?[]const u8) ?[]const u8 {
+    const trimmed = std.mem.trim(u8, value orelse return null, " \t\r\n");
+    return if (trimmed.len > 0) trimmed else null;
+}
+
 // The small helpers marked `noinline` below are called from many places in
 // the rows and headers. LLVM would copy each into every caller, and those
 // copies cost more code than the calls do.
@@ -3736,7 +3741,7 @@ fn baseCommandLabel(label: []const u8) []const u8 {
 fn awaitsStatus(scratch: std.mem.Allocator, entry: TranscriptEntry, record: *const ToolDetailRecord) !bool {
     if (record.outcome != null or isPendingRequest(record)) return false;
     const phrase = try entryStatus(scratch, entry) orelse return false;
-    if (std.mem.eql(u8, phrase, record.tool_name)) return true;
+    if (std.mem.eql(u8, phrase, record.tool_name)) return !(file_mutation_contract.isToolName(record.tool_name) and trimmedText(record.live_target) != null);
     if (!std.mem.startsWith(u8, phrase, "Preparing ")) return false;
     return !(record.activity_kind == .subagent and !record.subagent_report and std.mem.eql(u8, knownSubagentAction(scratch, record) orelse "", "message"));
 }
@@ -3986,7 +3991,8 @@ fn subagentRowPhraseParts(scratch: std.mem.Allocator, phrase: []const u8, record
     const action = knownSubagentAction(scratch, record);
     if (isPendingRequest(record)) {
         if (std.mem.eql(u8, phrase, cancelling_label)) return .{ .before = cancelling_label };
-        const name = record.live_target orelse storyArgString(scratch, record, "agent") orelse
+        if (action) |a| if (!std.mem.eql(u8, a, "message")) return .{ .before = "Subagent" };
+        const name = trimmedText(record.live_target) orelse trimmedText(storyArgString(scratch, record, "agent")) orelse
             return .{ .before = "Setting up a subagent" };
         return .{ .before = if (started) "Writing task for " else "Writing message to ", .names = try terminalSafeText(scratch, name) };
     }
@@ -4449,12 +4455,7 @@ fn savedReadWords(scratch: std.mem.Allocator, record: *const ToolDetailRecord) !
     if (parsed != .object) return null;
     const words = read_tool_result_presentation.presentation(parsed.object) orelse return null;
     const verb = switch (state) {
-        .pending => if (std.mem.eql(u8, words.action_label, "Searching"))
-            "Preparing to search"
-        else if (std.mem.eql(u8, words.action_label, "Reopening"))
-            "Preparing to reopen"
-        else
-            "Preparing to read",
+        .pending => return null,
         .running => words.action_label,
         .done => words.completed_action_label,
         .cancelled => cancelled_label,
@@ -6048,7 +6049,7 @@ fn editRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, row: *const Sto
     const record = row.detail.?;
     const path = jsonArgString(scratch, change.arguments, "path") orelse
         statusFilePath(record, phrase) orelse
-        (if (record.outcome == null) record.live_target else null) orelse
+        (if (record.outcome == null) trimmedText(record.live_target) else null) orelse
         return try pendingPathPhrase(scratch, phrase, record);
     // Core writes the path terminal-safe, so a control byte in it shows
     // escaped.
@@ -6059,6 +6060,8 @@ fn editRowPhrase(scratch: std.mem.Allocator, phrase: []const u8, row: *const Sto
         found
     else if (record.outcome == null and std.mem.eql(u8, named, tooling_presentation.pending_edit_bare_label))
         .{ .label = tooling_presentation.pending_edit_target_label ++ " ", .path = path }
+    else if (record.outcome == null and std.mem.eql(u8, named, tooling_presentation.pending_write_bare_label))
+        .{ .label = "Writing ", .path = path }
     else if (merged)
         // The row's calls are completed or running changes, whose verb is
         // one word, such as "Edited".
@@ -6343,12 +6346,12 @@ fn nameListRowText(scratch: std.mem.Allocator, row: *const StoryRow, cols: u16) 
     // saved output or of fetches says what its newest call does, as that
     // call's own row does.
     const head = switch (kind) {
-        .read => if (row.preparing > 0) "Preparing to read " else "Read ",
+        .read => "Read ",
         .skill => skillReadLabel(row.detail.?.outcome == null, row.names.items.len),
         .more_output => try std.mem.concat(scratch, u8, &.{ try savedReadVerb(scratch, row, "Read"), " ", more_output_marker }),
         .output_search => try outputSearchHead(scratch, try savedReadVerb(scratch, row, "Searched"), row.identity.key),
         .fetch => try std.mem.concat(scratch, u8, &.{ phraseVerb(try entryStatus(scratch, row.entry) orelse "") orelse "Fetched", " " }),
-        else => if (std.mem.eql(u8, storySearchTool(row.identity.key), "glob_files")) (if (row.preparing > 0) "Preparing to match " else "Matched ") else (if (row.preparing > 0) "Preparing to search " else "Searched "),
+        else => if (std.mem.eql(u8, storySearchTool(row.identity.key), "glob_files")) "Matched " else "Searched ",
     };
     const tail = if (kind == .fetch) try std.mem.concat(scratch, u8, &.{ fetch_host_separator, try terminalSafeText(scratch, fetchKeyHost(row.identity.key)) }) else "";
 
@@ -7184,8 +7187,10 @@ fn collectStoryRows(
             const pending = isPendingRequest(record);
             const keep = if (shown or (pending and try isCancelling(scratch, entry)))
                 true
-            else if (!pending or file_mutation_contract.isToolName(record.tool_name))
+            else if (!pending)
                 rowSettled(record, identity)
+            else if (file_mutation_contract.isToolName(record.tool_name))
+                rowSettled(record, identity) and (trimmedText(record.live_target) orelse trimmedText(storyArgString(scratch, record, "path"))) != null
             else if (isCommandRequest(record))
                 storyHasArgs(record) and shellCallRuns(scratch, record)
             else
@@ -7298,7 +7303,7 @@ fn collectStoryRows(
                 target.message_refused = false;
             }
         }
-        if (subagentCallCanStart(scratch, detail)) target.starts_capable = true;
+        if (subagentCallCanStart(scratch, detail) or (shown and subagent != null)) target.starts_capable = true;
         try addCallNotices(scratch, target, detail);
         if (storyRowCallFailed(scratch, detail)) target.failures += 1;
         if (rechecksEndedCommand(scratch, target.detail, detail)) continue :calls;
@@ -7422,7 +7427,7 @@ fn liveTargetIdentity(scratch: std.mem.Allocator, detail: ?*const ToolDetailReco
     // A streaming `subagent` call keeps the agent core named with it while
     // its arguments arrive in any order, so its row does not move later.
     if (storyHasArgs(record) and !(record.streaming and record.activity_kind == .subagent)) return identity;
-    const target = record.live_target orelse return identity;
+    const target = trimmedText(record.live_target) orelse return identity;
     switch (identity.kind) {
         .single => {
             if (file_mutation_contract.isToolName(record.tool_name)) return try fileChangeIdentity(scratch, record, target);
@@ -7656,7 +7661,7 @@ const StoryRowText = struct {
 /// calls share the row. A command that passed after failing says so, so the
 /// earlier failures stay in the story.
 fn storyRowText(scratch: std.mem.Allocator, row: *const StoryRow, style: SummaryStyle, cols: u16) !StoryRowText {
-    if (row.identity.kind == .skill) return nameListRowText(scratch, row, cols);
+    if (row.identity.kind == .skill and !(rowWaits(row) and try isCancelling(scratch, row.entry))) return nameListRowText(scratch, row, cols);
     if (row.preparing > 0 and row.detail != null and row.detail.?.outcome == null) {
         return preparingRowText(scratch, row, style, cols);
     }
@@ -7705,7 +7710,8 @@ fn singleActionText(scratch: std.mem.Allocator, row: *const StoryRow, style: Sum
     else
         try entryStatus(scratch, row.entry) orelse if (row.detail) |record| record.tool_name else "tool activity";
     const status_phrase = if (row.detail) |record|
-        if ((isPendingRequest(record) or (row.shown and record.outcome == null)) and std.mem.eql(u8, raw_status_phrase, record.tool_name))
+        if ((isPendingRequest(record) or (record.outcome == null and (row.shown or file_mutation_contract.isToolName(record.tool_name)))) and
+            std.mem.eql(u8, raw_status_phrase, record.tool_name))
             tooling_presentation.pendingActionLabel(
                 record.tool_name,
                 record.activity_kind,
@@ -8786,6 +8792,7 @@ fn writeGroupBlock(
         if (!earlier_running) rows.items[rows.items.len - 1].group_open = true;
     }
     var tally: StoryTally = .{ .search_sites = &search_sites, .group_open = group_open };
+    var visible_summary: Summary = .{};
     var active_indices: std.ArrayList(usize) = .empty;
     var focused_in_group = false;
     for (status_indices) |status_index| {
@@ -8798,6 +8805,7 @@ fn writeGroupBlock(
         // folded change counts on its file's row, and a call with no row yet
         // is not counted at all.
         if (retries.fixed.contains(entry_id) or retries.folded_changes.contains(entry_id) or unshown.contains(entry_id)) continue;
+        if (focused_entry_id != entry_id) observeTool(&visible_summary, detail);
         if (collapse_tool_calls and isRunningCall(detail)) try active_indices.append(scratch, status_index);
         try tally.observe(scratch, entry, detail);
     }
@@ -8862,8 +8870,8 @@ fn writeGroupBlock(
         pending_rows;
     const skip_pending_rows: usize = pending_rows -| max_pending_visible;
     const visible_row_count: usize = rows.items.len - skip_pending_rows;
-    // A pending call is either shown as its own visible row or counted in the
-    // header's `preparing N` count, never both (UI-4.1, UI-4.14).
+    // Count visible pending calls so `header_pending` tracks only calls not
+    // already shown as rows; headers omit any `preparing N` count suffix.
     var visible_pending_calls: usize = 0;
     if (!collapse_tool_calls) {
         if (single_row) |row| {
@@ -8927,7 +8935,7 @@ fn writeGroupBlock(
             visible.states_without_mark = try std.mem.concat(scratch, u8, &.{ story.states_without_mark, suffix });
         }
         break :blk try applySummaryStyle(scratch, try clipStoryHeader(scratch, visible, cols), style);
-    } else try formatGroupHeader(scratch, summary, cols, style);
+    } else try formatGroupHeader(scratch, if (unshown.count() > 0 or focused_in_group) visible_summary else summary, cols, style);
     const header_entry_id = if (single_row) |row| row.entry_id else entries[status_indices[0]].id();
     try lines.append(alloc, .{ .entry = .{ .entry_id = header_entry_id, .entry_class = .tool_status, .projection_part = .group_header } });
     try out.writeAll(header);
@@ -9008,9 +9016,8 @@ fn groupCancelNotice(
 fn loneCancelNotice(scratch: std.mem.Allocator, call: CancelledCall, rows: []const StoryRow) !TranscriptEntry {
     var shown = call.entry;
     const name = if (isShellCommandCall(scratch, call.detail) or isWaitAction(scratch, call.detail)) "" else try cancelledCallName(scratch, rows, shown.id());
-    if (name) |shown_name| if (try cancelledNotice(scratch, shown.raw_bytes.bytes, shown_name)) |notice| {
-        shown.raw_bytes.bytes = notice;
-    };
+    const resolved = name orelse if (std.mem.eql(u8, try entryStatus(scratch, shown) orelse "", "Cancelled tool call")) "" else return shown;
+    if (try cancelledNotice(scratch, shown.raw_bytes.bytes, resolved)) |notice| shown.raw_bytes.bytes = notice;
     return shown;
 }
 
@@ -24417,6 +24424,14 @@ test "pr1 no preparing or bare edit flicker between lifecycle events" {
         defer alloc.free(raw);
         try std.testing.expectEqualStrings("● Writing edit for a.zig", std.mem.trim(u8, raw, "\n"));
     }
+    // Pending write_file with live_target and bare "Writing a file" renders "Writing out.txt".
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_write_bare_label ++ "\n")};
+        const d = [_]ToolDetailRecord{.{ .entry_id = 1, .tool_name = @constCast("write_file"), .activity_kind = .write, .live_target = @constCast("src/out.txt"), .streaming = true }};
+        const raw = try groupTextForTest(alloc, &e, &d);
+        defer alloc.free(raw);
+        try std.testing.expectEqualStrings("● Writing out.txt", std.mem.trim(u8, raw, "\n"));
+    }
 }
 
 test "pending tool row edge regressions: failed header, awaitsStatus, sub_seen, cancel, skill, whitespace" {
@@ -24460,7 +24475,28 @@ test "pending tool row edge regressions: failed header, awaitsStatus, sub_seen, 
         try std.testing.expect(std.mem.find(u8, raw, "2 failed") == null);
     }
 
-    // 3. awaitsStatus keeps subagent message visible in collapsed view.
+    // 2. Hidden pending reads and focused pending write do not leak into denied-only header.
+    {
+        const e = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● Denied a.zig\n"),
+            rowsEntryForTest(2, "● Denied b.zig\n"),
+            rowsEntryForTest(3, "● Preparing to read c.zig\n"),
+            rowsEntryForTest(4, "● Preparing to read d.zig\n"),
+            rowsEntryForTest(5, "● Writing secret.txt\n"),
+        };
+        const d = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"a.zig\"}"), .outcome = .denied },
+            .{ .entry_id = 2, .presentation_group_id = g, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"b.zig\"}"), .outcome = .denied },
+            .{ .entry_id = 3, .presentation_group_id = g, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"c.zig\"}"), .streaming = true },
+            .{ .entry_id = 4, .presentation_group_id = g, .tool_name = @constCast("read_file"), .activity_kind = .read, .arguments_json = @constCast("{\"path\":\"d.zig\"}"), .streaming = true },
+            .{ .entry_id = 5, .presentation_group_id = g, .tool_name = @constCast("write_file"), .activity_kind = .write, .arguments_json = @constCast("{\"path\":\"secret.txt\"}"), .streaming = true },
+        };
+        const raw = try render(alloc, &e, &d, 5, false, .{});
+        defer alloc.free(raw);
+        try std.testing.expectEqualStrings("● 2 reads · 2 denied", firstLineForTest(raw));
+    }
+
+    // 3. awaitsStatus keeps subagent message (and bare edit_file with live_target) visible in collapsed view.
     {
         const e = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_subagent_target_label ++ " scout\n")};
         var d = [_]ToolDetailRecord{.{
@@ -24479,6 +24515,19 @@ test "pending tool row edge regressions: failed header, awaitsStatus, sub_seen, 
         defer alloc.free(mid);
         try std.testing.expectEqualStrings("● Starting scout", std.mem.trim(u8, mid, "\n"));
         try std.testing.expect(std.mem.find(u8, mid, "Preparing") == null);
+
+        const e_edit = [_]TranscriptEntry{rowsEntryForTest(1, "● edit_file\n")};
+        const d_edit = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .presentation_group_id = g,
+            .tool_name = @constCast("edit_file"),
+            .activity_kind = .edit,
+            .live_target = @constCast("src/a.zig"),
+            .arguments_json = @constCast("{\"path\":\"src/a.zig\",\"old_string\":\"a\",\"new_string\":\"b\"}"),
+        }};
+        const mid_edit = try render(alloc, &e_edit, &d_edit, null, true, .{});
+        defer alloc.free(mid_edit);
+        try std.testing.expectEqualStrings("● Writing edit for a.zig", std.mem.trim(u8, mid_edit, "\n"));
     }
 
     // 4. sub_seen blocks unnamed pending subagent message after earlier named wait (no 3 -> 2 shrink).
@@ -24499,5 +24548,87 @@ test "pending tool row edge regressions: failed header, awaitsStatus, sub_seen, 
         const after = try render(alloc, &e, &d, null, false, .{});
         defer alloc.free(after);
         try std.testing.expect(std.mem.countScalar(u8, std.mem.trim(u8, after, "\n"), '\n') + 1 >= 1);
+    }
+
+    // 5. loneCancelNotice strips "tool call" on a single provisional cancelled read_file.
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "▪ Cancelled tool call · What can fx do differently?\n")};
+        const d = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .presentation_group_id = g,
+            .tool_name = @constCast("read_file"),
+            .activity_kind = .read,
+            .outcome = .cancelled,
+        }};
+        const raw = try render(alloc, &e, &d, null, false, .{});
+        defer alloc.free(raw);
+        try std.testing.expect(std.mem.find(u8, raw, "tool call") == null);
+        try std.testing.expect(std.mem.find(u8, raw, "Cancelled · What can fx do differently?") != null);
+    }
+
+    // 6. Pending cancelling toolbox skill open shows Cancelling… (not Reading skill demo).
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "▪ " ++ cancelling_label ++ "\n")};
+        const d = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .presentation_group_id = g,
+            .tool_name = @constCast("toolbox"),
+            .activity_kind = .read,
+            .toolbox_entry = .skill,
+            .live_target = @constCast("demo"),
+            .streaming = true,
+        }};
+        for ([_]bool{ false, true }) |collapsed| {
+            const raw = try render(alloc, &e, &d, null, collapsed, .{});
+            defer alloc.free(raw);
+            try std.testing.expectEqualStrings("● " ++ cancelling_label, std.mem.trim(u8, raw, "\n"));
+        }
+    }
+
+    // 7. Pathless edit_file {} and whitespace-only live_target stay hidden / unnamed.
+    {
+        const e_edit = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_edit_bare_label ++ "\n")};
+        const d_empty = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .arguments_json = @constCast("{}"), .streaming = true }};
+        const raw_empty = try render(alloc, &e_edit, &d_empty, null, false, .{});
+        defer alloc.free(raw_empty);
+        try std.testing.expectEqualStrings("", raw_empty);
+
+        const d_ws = [_]ToolDetailRecord{.{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("edit_file"), .activity_kind = .edit, .live_target = @constCast("   "), .streaming = true }};
+        const raw_ws = try render(alloc, &e_edit, &d_ws, null, false, .{});
+        defer alloc.free(raw_ws);
+        try std.testing.expectEqualStrings("", raw_ws);
+
+        const e_sub = [_]TranscriptEntry{
+            rowsEntryForTest(1, "● " ++ tooling_presentation.pending_subagent_bare_label ++ "\n"),
+            rowsEntryForTest(2, "● " ++ tooling_presentation.pending_subagent_target_label ++ " scout\n"),
+        };
+        const d_sub = [_]ToolDetailRecord{
+            .{ .entry_id = 1, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .subagent_action = .message, .live_target = @constCast("   "), .streaming = true },
+            .{ .entry_id = 2, .presentation_group_id = g, .tool_name = @constCast("subagent"), .activity_kind = .subagent, .subagent_action = .message, .live_target = @constCast("scout"), .streaming = true },
+        };
+        const raw_sub = try render(alloc, &e_sub, &d_sub, null, false, .{});
+        defer alloc.free(raw_sub);
+        try std.testing.expect(std.mem.find(u8, raw_sub, "Writing task for") == null);
+        try std.testing.expect(std.mem.find(u8, raw_sub, "scout") == null);
+    }
+
+    // 8. Shown pending subagent whose action flips away from message stays 2 lines and avoids "Writing task for".
+    {
+        const e = [_]TranscriptEntry{rowsEntryForTest(1, "● " ++ tooling_presentation.pending_subagent_target_label ++ " scout\n")};
+        const d = [_]ToolDetailRecord{.{
+            .entry_id = 1,
+            .presentation_group_id = g,
+            .tool_name = @constCast("subagent"),
+            .activity_kind = .subagent,
+            .arguments_json = @constCast("{\"action\":\"close\",\"agent\":\"scout\"}"),
+            .subagent_action = .other,
+            .live_target = @constCast("scout"),
+            .streaming = true,
+            .compact_row_shown = true,
+        }};
+        const raw = try render(alloc, &e, &d, null, false, .{});
+        defer alloc.free(raw);
+        try std.testing.expectEqual(@as(usize, 2), std.mem.countScalar(u8, std.mem.trim(u8, raw, "\n"), '\n') + 1);
+        try std.testing.expect(std.mem.find(u8, raw, "Writing task for") == null);
     }
 }

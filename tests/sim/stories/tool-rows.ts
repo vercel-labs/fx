@@ -107,6 +107,7 @@ async function runMixedBatch(fx: Fx, check: Check, collapsed: boolean) {
 
   const finished = await fx.until("trace.prompt_finish", 1, 60);
   check.way("turn finished after releasing gate", finished);
+  await fx.shows("ROWS_DONE", 30);
   await fx.look();
 
   const drawn = await fx.screens();
