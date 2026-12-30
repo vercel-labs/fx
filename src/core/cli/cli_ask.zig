@@ -5347,12 +5347,16 @@ fn resolveStreamTargetInWorkspace(
     return resolved;
 }
 
+/// When `args_masked` is `null`, returns the raw `formatShortSafeTarget` slice
+/// owned by `alloc`. When non-null, `alloc` must be an arena because masking
+/// `text` with `maskFreeText` does not free the intermediate slice.
 fn formatStreamStartTarget(
     alloc: Allocator,
     tool_registry: tool_dispatch.Registry,
     workspace_root: []const u8,
     call: ToolCall,
     display_target: ?[]const u8,
+    args_masked: ?bool,
 ) ![]const u8 {
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
     defer mem_utils.deinit_arena_ref(&scratch_state);
@@ -5365,12 +5369,8 @@ fn formatStreamStartTarget(
     );
     var resolved_call = call;
     if (resolved) |path| resolved_call.resolved_display_target = path;
-    return tool_presentation.formatShortSafeTarget(alloc, .{
-        .tool_registry = tool_registry,
-        .call = resolved_call,
-        .workspace_root = workspace_root,
-        .display_target = resolved orelse display_target,
-    });
+    const text = try tool_presentation.formatShortSafeTarget(alloc, .{ .tool_registry = tool_registry, .call = resolved_call, .workspace_root = workspace_root, .display_target = resolved orelse display_target, .mask_url = !(args_masked orelse false) });
+    return if (args_masked == null or (args_masked.? and resolved == null and display_target == null)) text else ask_tool_call_json.maskFreeText(alloc, text);
 }
 
 fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64) !void {
@@ -5386,20 +5386,23 @@ fn emitToolStartStreamEvent(ctx: *AskContext, started: anytype, started_ms: i64)
         try ask_tool_call_json.maskArguments(target_arena.allocator(), started.tool_name, raw)
     else
         null;
-    // The target is free text, such as a shell command, so it is masked and
-    // cut as `result` and string arguments are.
-    const target = try ask_tool_call_json.maskFreeText(target_arena.allocator(), try formatStreamStartTarget(
+    // When `arguments_json` is present it is already single-pass masked, so
+    // `formatStreamStartTarget` skips re-masking URLs and free text unless
+    // `resolved_display_target` or workspace symlink resolution supplied the
+    // text; `target_arena` owns both the raw and masked target slices.
+    const target = try formatStreamStartTarget(
         target_arena.allocator(),
         ctx.toolRegistry(),
         ctx.workspace_root,
         .{
             .id = started.id.call_id,
             .name = started.tool_name,
-            .arguments_json = started.arguments_json orelse "{}",
+            .arguments_json = arguments_json orelse started.arguments_json orelse "{}",
             .resolved_display_target = started.resolved_display_target,
         },
         started.resolved_display_target,
-    ));
+        arguments_json != null,
+    );
     const line = try renderToolStartEventJson(ctx.alloc, .{
         .call_id = started.id.call_id,
         .name = started.tool_name,
@@ -16703,7 +16706,7 @@ test "formatStreamStartTarget resolves symlinked workspace paths and keeps outsi
         .id = "r1",
         .name = "read_file",
         .arguments_json = existing_args,
-    }, null);
+    }, null, null);
     defer alloc.free(existing_target);
     try std.testing.expectEqualStrings("sub/a.txt", existing_target);
 
@@ -16715,7 +16718,7 @@ test "formatStreamStartTarget resolves symlinked workspace paths and keeps outsi
         .id = "w1",
         .name = "write_file",
         .arguments_json = new_args,
-    }, null);
+    }, null, null);
     defer alloc.free(new_target);
     try std.testing.expectEqualStrings("new.txt", new_target);
 
@@ -16737,7 +16740,7 @@ test "formatStreamStartTarget resolves symlinked workspace paths and keeps outsi
         .id = "r2",
         .name = "read_file",
         .arguments_json = outside_args,
-    }, null);
+    }, null, null);
     defer alloc.free(outside_target);
     try std.testing.expectEqualStrings(expected_outside, outside_target);
 
@@ -16745,7 +16748,7 @@ test "formatStreamStartTarget resolves symlinked workspace paths and keeps outsi
         .id = "r3",
         .name = "read_file",
         .arguments_json = "{\"path\":\"/etc/hosts\"}",
-    }, null);
+    }, null, null);
     defer alloc.free(short_outside_target);
     try std.testing.expectEqualStrings("/etc/hosts", short_outside_target);
 
@@ -16756,7 +16759,7 @@ test "formatStreamStartTarget resolves symlinked workspace paths and keeps outsi
         .id = "w2",
         .name = "write_file",
         .arguments_json = unresolvable_args,
-    }, null);
+    }, null, null);
     defer alloc.free(unresolvable_target);
     try std.testing.expectEqualStrings(unresolvable_path, unresolvable_target);
 }
@@ -16785,9 +16788,106 @@ test "formatStreamStartTarget abbreviates nested new files under symlinked works
         .id = "w_nested",
         .name = "write_file",
         .arguments_json = nested_args,
-    }, null);
+    }, null, null);
     defer alloc.free(target);
     try std.testing.expectEqualStrings("a/b/c/new.txt", target);
+}
+
+test "formatStreamStartTarget keeps masked targets aligned and still masks resolved or supplied paths" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const registry = builtin_tools.advertisement_set.registry;
+    const cut_48 = ask_tool_call_json.secret_cut_marker ++ "; 48 more bytes]";
+
+    const shell_target = try formatStreamStartTarget(arena, registry, "", .{
+        .id = "s1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"" ++ cut_48 ++ "\"}",
+    }, null, true);
+    try std.testing.expectEqualStrings(cut_48, shell_target);
+
+    const multiline_target = try formatStreamStartTarget(arena, registry, "", .{
+        .id = "s2",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"printf ok\\n" ++ ask_tool_call_json.secret_cut_marker ++ "; 55 more bytes]\"}",
+    }, null, true);
+    try std.testing.expectEqualStrings("printf ok " ++ ask_tool_call_json.secret_cut_marker ++ "; 55 more bytes]", multiline_target);
+
+    const fetch_target = try formatStreamStartTarget(arena, registry, "", .{
+        .id = "f1",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\"" ++ cut_48 ++ "\"}",
+    }, null, true);
+    try std.testing.expectEqualStrings(cut_48, fetch_target);
+
+    const fetch_nonstr = try formatStreamStartTarget(arena, registry, "", .{
+        .id = "f2",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\"[redacted URL]\"}",
+    }, null, true);
+    try std.testing.expectEqualStrings("[redacted URL]", fetch_nonstr);
+
+    const tb_obj = try formatStreamStartTarget(arena, registry, "", .{
+        .id = "t1",
+        .name = "toolbox",
+        .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":{\"url\":\"" ++ cut_48 ++ "\"}}",
+    }, null, true);
+    try std.testing.expectEqualStrings(cut_48, tb_obj);
+
+    const tb_str = try formatStreamStartTarget(arena, registry, "", .{
+        .id = "t2",
+        .name = "toolbox",
+        .arguments_json = "{\"run\":\"web_fetch\",\"arguments\":\"{\\\"url\\\":\\\"" ++ cut_48 ++ "\\\"}\"}",
+    }, null, true);
+    try std.testing.expectEqualStrings(cut_48, tb_str);
+
+    // Externally supplied display_target is still masked even when arguments_json was masked.
+    const supplied = try formatStreamStartTarget(arena, registry, "", .{
+        .id = "r_sup",
+        .name = "read_file",
+        .arguments_json = "{\"path\":\"note.txt\"}",
+        .resolved_display_target = "API_KEY=synth12345",
+    }, "API_KEY=synth12345", true);
+    try std.testing.expect(std.mem.startsWith(u8, supplied, ask_tool_call_json.secret_cut_marker));
+    try std.testing.expect(std.mem.find(u8, supplied, "synth12345") == null);
+
+    // A symlink resolved into a secret-named workspace directory is still masked.
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "real/secret_dir");
+    {
+        var file = try tmp.dir.createFile(io_mod.getIo(), "real/secret_dir/foo.txt", .{});
+        file.close(io_mod.getIo());
+    }
+    try tmp.dir.symLink(io_mod.getIo(), "real/secret_dir", "alias", .{ .is_directory = true });
+    const tmp_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+    const workspace_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, "real");
+    const link_path = try std.Io.Dir.path.join(arena, &.{ tmp_root, "alias", "foo.txt" });
+    const link_args = try std.json.Stringify.valueAlloc(arena, .{ .path = link_path }, .{});
+    const resolved_target = try formatStreamStartTarget(arena, registry, workspace_root, .{
+        .id = "r_sym",
+        .name = "read_file",
+        .arguments_json = link_args,
+    }, null, true);
+    try std.testing.expect(std.mem.startsWith(u8, resolved_target, ask_tool_call_json.secret_cut_marker));
+    try std.testing.expect(std.mem.find(u8, resolved_target, "secret_dir") == null);
+
+    // Unmasked fallback (args_masked = false) still applies URL masking and maskFreeText.
+    const unmasked_shell = try formatStreamStartTarget(arena, registry, "", .{
+        .id = "u1",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"API_KEY=synth12345\"}",
+    }, null, false);
+    try std.testing.expect(std.mem.startsWith(u8, unmasked_shell, ask_tool_call_json.secret_cut_marker));
+    try std.testing.expect(std.mem.find(u8, unmasked_shell, "synth12345") == null);
+
+    const unmasked_fetch = try formatStreamStartTarget(arena, registry, "", .{
+        .id = "u2",
+        .name = "web_fetch",
+        .arguments_json = "{\"url\":\"https://alice:synth12345@example.com/a\"}",
+    }, null, false);
+    try std.testing.expectEqualStrings("https://[redacted]@example.com/a", unmasked_fetch);
 }
 
 /// Stalls a Codex refresh's token request before its send and sets the turn's

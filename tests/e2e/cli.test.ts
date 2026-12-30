@@ -19250,7 +19250,11 @@ describe("cli: ask stream events", () => {
             expect(call.command_result.command, `${mode} ${id} command_result`).toBe(expected);
             expect(call.arguments.command, `${mode} ${id} arguments`).toBe(expected);
             if (mode === "--stream-events") {
-              expect(startById(id).arguments.command, `${mode} ${id} tool_start`).toBe(expected);
+              const start = startById(id);
+              expect(start.arguments.command, `${mode} ${id} tool_start`).toBe(expected);
+              if (id === "call_short") {
+                expect(start.target, `${mode} ${id} tool_start target`).toBe(call.command_result.command);
+              }
             }
           }
 
@@ -19263,6 +19267,8 @@ describe("cli: ask stream events", () => {
             const cookieStart = startById("call_cookie");
             expect(cookieStart.arguments.command, `${mode} cookie tool_start`).not.toContain("opaque-cookie-val");
             expect(cookieStart.arguments.command, `${mode} cookie start align`).toBe(cookieCall.arguments.command);
+            expect(cookieStart.target, `${mode} cookie tool_start target`).not.toContain("opaque-cookie-val");
+            expect(cookieStart.target, `${mode} cookie start target align`).toBe(`printf ok ${SECRET_CUT_MARKER}; 55 more bytes]`);
           }
 
           const credCall = byId("call_creds");
@@ -19387,12 +19393,17 @@ describe("cli: ask stream events", () => {
             const start = lines.find((item) => item.type === "tool_start" && item.call_id === entry.id)!;
             for (const needle of entry.forbidden) {
               expect(start.arguments.command, `${entry.id} start leaked`).not.toContain(needle);
+              expect(start.target, `${entry.id} target leaked`).not.toContain(needle);
               expect(call.arguments.command, `${entry.id} args leaked`).not.toContain(needle);
               expect(call.command_result.command, `${entry.id} result leaked`).not.toContain(needle);
               expect(JSON.stringify(call), `${entry.id} call leaked`).not.toContain(needle);
             }
             expect(start.arguments.command, `${entry.id} start vs args`).toBe(call.arguments.command);
             expect(call.arguments.command, `${entry.id} args vs command_result`).toBe(call.command_result.command);
+            const flattened = (call.command_result.command as string).replace(/^[\r\n \t]+/, "").replace(/[\r\n]+[ \t]*/g, " ");
+            if ((call.command_result.command as string).includes(SECRET_CUT_MARKER) && Buffer.byteLength(flattened, "utf8") <= 120) {
+              expect(start.target, `${entry.id} target vs flattened command_result`).toBe(flattened);
+            }
           }
           expect(existsSync(tracePath), tracePath).toBe(true);
           const markerEvents = readFileSync(tracePath, "utf8")

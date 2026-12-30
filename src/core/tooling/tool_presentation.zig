@@ -37,6 +37,7 @@ const ToolActionInput = struct {
     workspace_root: []const u8 = "",
     display_target: ?[]const u8 = null,
     command_placement: ?types.CommandPlacement = null,
+    mask_url: bool = true,
 };
 
 /// Formats a command action label with its non-local placement suffix (`"on remote"`,
@@ -2466,7 +2467,7 @@ pub fn formatShortSafeTarget(alloc: Allocator, input: ToolActionInput) ![]const 
     }
     const value = input.display_target orelse
         call.resolved_display_target orelse
-        try statusLabelValue(scratch, presentation, args) orelse
+        (if (presentation.label_arg_kind == .url and !input.mask_url) tool_dispatch.presentationLabelValue(presentation, args) else try statusLabelValue(scratch, presentation, args)) orelse
         "";
     const abbreviated = if (presentation.label_arg_kind == .path)
         abbreviateWorkspacePath(input.workspace_root, value)
