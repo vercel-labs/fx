@@ -1985,6 +1985,12 @@
       "module": "fx",
       "test": "pending_cancel_outcomes preserves ordered outcomes, commits, and unstarted suffix on fuzzed sequences",
       "iterations": 20000
+    },
+    {
+      "name": "hides_tool_in_mode",
+      "module": "fx",
+      "test": "hides_tool_in_mode: hidesToolInMode ignores yolo and matches rulesHideTool on fuzzed rules",
+      "iterations": 500000
     }
   ]
 }

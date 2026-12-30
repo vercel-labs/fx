@@ -202,11 +202,13 @@ test "a libfx prompt holds at most its limit of images and image bytes" {
 fn promptExecutionFailure(alloc: Allocator, err: anyerror, provider: model_provider.ProviderId) anyerror!TerminalOutcome {
     if (server.signInRequiredError(alloc, err, provider)) |rpc_error| return .{ .rpc_error = rpc_error };
     return switch (err) {
-        error.ModelImageCapabilityUnavailable,
-        error.SubscriptionNativeImageUnavailable,
-        => .{ .rpc_error = .{
+        error.ModelImageCapabilityUnavailable => .{ .rpc_error = .{
             .code = ErrorCode.invalid_params,
             .message = "Image prompts are unavailable for the selected model",
+        } },
+        error.SubscriptionNativeImageUnavailable => .{ .rpc_error = .{
+            .code = ErrorCode.invalid_params,
+            .message = image_attachments.model_image_unsupported_notice,
         } },
         // The guard's notice is the message; `crash_loop` tells a client why.
         // A server error code: the request's parameters were fine.
@@ -4410,6 +4412,7 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
         .check_tool_availability = checkToolAvailability,
         .request_tool_permission = requestToolPermissionOutcomeWithRequest,
         .snapshot_root_permission_mode = snapshotSessionPermissionMode,
+        .tool_hidden_by_rules = toolHiddenByRules,
         .instruction_read_allowed = if (ctx.state.cfg.allowsNativeTools()) instructionReadAllowed else null,
         .request_prepared_file_mutation_permission = requestPreparedFileMutationPermissionOutcomeForRuntime,
         .resolve_tool_action_display_target = if (ctx.state.cfg.allowsNativeTools()) resolveToolActionDisplayTarget else null,
@@ -4478,6 +4481,12 @@ fn agentRuntimeDeps(ctx: *AcpContext) agent_runtime.AgentRuntimeDeps {
 fn snapshotSessionPermissionMode(raw_ctx: *anyopaque) PermissionMode {
     const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
     return ctx.permissionMode();
+}
+
+fn toolHiddenByRules(raw_ctx: *anyopaque, tool_name: []const u8) bool {
+    const ctx: *AcpContext = @ptrCast(@alignCast(raw_ctx));
+    const session = promptSession(ctx) orelse return false;
+    return permissions.hidesToolInMode(ctx.permissionMode(), session.permission_rules, tool_name);
 }
 
 /// Drains steering at a turn boundary. ACP clients steer by sending
@@ -7779,24 +7788,18 @@ test "ACP ends a turn whose compaction could not confirm its save by telling the
     }
 }
 
-test "ACP maps selected-model image capability failures to one stable error" {
-    const failures = [_]anyerror{
-        error.ModelImageCapabilityUnavailable,
-        error.SubscriptionNativeImageUnavailable,
-    };
-    for (failures) |failure| {
-        const outcome = try promptExecutionFailure(std.testing.allocator, failure, .gateway);
-        switch (outcome) {
-            .rpc_error => |rpc_error| {
-                try std.testing.expectEqual(ErrorCode.invalid_params, rpc_error.code);
-                try std.testing.expectEqualStrings(
-                    "Image prompts are unavailable for the selected model",
-                    rpc_error.message,
-                );
-            },
-            .stop_reason => return error.UnexpectedStopReason,
-        }
-    }
+test "ACP splits selected-model image capability failures from missing vision fallback" {
+    const unknown = try promptExecutionFailure(std.testing.allocator, error.ModelImageCapabilityUnavailable, .gateway);
+    try std.testing.expectEqual(ErrorCode.invalid_params, unknown.rpc_error.code);
+    try std.testing.expectEqualStrings("Image prompts are unavailable for the selected model", unknown.rpc_error.message);
+
+    const unsupported = try promptExecutionFailure(std.testing.allocator, error.SubscriptionNativeImageUnavailable, .gateway);
+    try std.testing.expectEqual(ErrorCode.invalid_params, unsupported.rpc_error.code);
+    try std.testing.expectEqualStrings(image_attachments.model_image_unsupported_notice, unsupported.rpc_error.message);
+    try std.testing.expectEqualStrings(
+        "Image prompts are unavailable for the selected model without vision fallback",
+        unsupported.rpc_error.message,
+    );
     try std.testing.expectError(error.OutOfMemory, promptExecutionFailure(std.testing.allocator, error.OutOfMemory, .gateway));
 }
 

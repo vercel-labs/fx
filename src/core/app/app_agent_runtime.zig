@@ -307,11 +307,6 @@ pub fn Runtime(comptime App: type) type {
             return app.snapshotModelToolProjection(agent, alloc, permission_mode);
         }
 
-        fn admittedTool(run: *const agents.ChildRun, name: []const u8) bool {
-            for (run.admission.tool_names) |tool| if (std.mem.eql(u8, tool, name)) return true;
-            return false;
-        }
-
         fn childRun(agent: *AppAgent) ?*agents.ChildRun {
             if (comptime !agents.hasAgentField(App, "child_run")) return null;
             return if (agent.child_run) |*run| run else null;
@@ -519,12 +514,15 @@ pub fn Runtime(comptime App: type) type {
                     null;
             const selected_provider = selection.provider;
             const provider_bundle = if (comptime @hasDecl(App, "providerSet")) app.providerSet().select(selected_provider) else {};
-            const provider_capabilities = if (comptime @hasDecl(App, "providerSet"))
+            var provider_capabilities = if (comptime @hasDecl(App, "providerSet"))
                 provider_bundle.capabilities
             else if (selected_provider == .gateway)
                 provider_set.Bundle.Capabilities{ .fx_search = true, .vision_fallback = true }
             else
                 provider_set.Bundle.Capabilities{};
+            if (childRun(agent)) |run| {
+                provider_capabilities = subagent_agent_adapter.childProviderCapabilities(provider_capabilities, run.admission.tool_names);
+            }
             var ctx: tool_runtime.Context = .{
                 .workspace_root = workspace.root,
                 .sandbox_policy = if (comptime @hasField(App, "sandbox_policy")) app.sandbox_policy else null,
@@ -1760,7 +1758,7 @@ pub fn Runtime(comptime App: type) type {
                 );
                 // The vision fallback is offered as a tool, so a run not
                 // admitted with `vision` is not offered it.
-                if (!admittedTool(run, "vision")) config.provider_capabilities.vision_fallback = false;
+                config.provider_capabilities = subagent_agent_adapter.childProviderCapabilities(config.provider_capabilities, run.admission.tool_names);
             }
             const process_result = agent_runtime.processAgentPrompt(&agent.session.agent, &deps, semantic_presentation, lifecycleContext(app, agent), config, job);
             try process_result;

@@ -13393,8 +13393,7 @@ fn processQueuedPromptInner(
         if (deps.settle_launch_effort) |settle| settle(deps.ctx, .{ .effort = job.agent_settings.effort, .refused = verdict == .unlisted });
     }
 
-    const vision_fallback_available = config.provider_capabilities.vision_fallback and
-        deps.tool_registry.lookup("vision") != null;
+    const vision_fallback_available = visionFallbackAvailable(deps, config);
     var request_capabilities = launch_read orelse deps.available_model_capabilities(deps.ctx, job.model);
     if (launch_read == null and (job.agent_settings.ultrafast_mode or requiresResolvedRequestCapabilities(
         job.images.len > 0 or job.authorized_image_catalog.len > 0,
@@ -13873,12 +13872,17 @@ fn buildToolExecutionRootUserContext(
     );
 }
 
+fn visionFallbackAvailable(deps: *const AgentRuntimeDeps, config: Config) bool {
+    return config.provider_capabilities.vision_fallback and
+        deps.tool_registry.lookup("vision") != null and
+        !(if (deps.tool_hidden_by_rules) |hidden| hidden(deps.ctx, "vision") else false);
+}
+
 /// Whether a request's images can go through the vision tool: the provider
-/// offers it, it is registered, and the model takes tools, since the fallback
-/// asks the model to call it.
+/// offers it, it is registered, rules do not hide it, and the model takes
+/// tools, since the fallback asks the model to call it.
 fn visionToolReachable(deps: *const AgentRuntimeDeps, config: Config, capabilities: model_capabilities.Capabilities) bool {
-    return config.provider_capabilities.vision_fallback and deps.tool_registry.lookup("vision") != null and
-        !capabilities.refuses_tools;
+    return visionFallbackAvailable(deps, config) and !capabilities.refuses_tools;
 }
 
 /// The vision tool mode the request offers, for the mode the image route chose.
