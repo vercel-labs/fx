@@ -18691,6 +18691,7 @@ describe("fx session --id bidi escaping", () => {
       cleanupIsolatedTestHome(home);
     }
   }, 60_000);
+});
 
 describe("cli: ask stream events", () => {
   test(
