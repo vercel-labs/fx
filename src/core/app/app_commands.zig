@@ -1377,7 +1377,7 @@ pub fn Handlers(comptime App: type) type {
             // The verbs run on their own thread, and the tick shows what they print (collectHookVerbFacts).
             if (app.hook_job.running()) {
                 const body = if (app.hook_job.cancelable())
-                    "/hook test is still running. Press Esc twice to stop it."
+                    "/hook test is still running. Press esc twice to stop it."
                 else
                     "A /hook command is still running. Wait for it to finish.";
                 try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = body }, true);

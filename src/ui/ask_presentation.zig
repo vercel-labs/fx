@@ -352,10 +352,10 @@ fn dropQueuedInputTraced(fd: std.posix.fd_t, reason: []const u8) void {
     debug_trace.logf("ask", "open paste at exit dropped queued bytes={d} reason={s} taken={}", .{ queued, reason, dropped });
 }
 
-const open_paste_notice = "Waiting for the end of a paste before fx exits. Press Ctrl+C to drop it.\n";
+const open_paste_notice = "Waiting for the end of a paste before fx exits. Press ctrl+c to drop it.\n";
 
 /// `open_paste_notice` when no paste is open but a line is.
-const open_line_notice = "Waiting for the end of a line before fx exits. Press Enter to go on.\n";
+const open_line_notice = "Waiting for the end of a line before fx exits. Press enter to go on.\n";
 
 const OpenPasteRead = struct {
     end: enum { ended, input_gone, stopped },
