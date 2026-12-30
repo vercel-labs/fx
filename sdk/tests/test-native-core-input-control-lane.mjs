@@ -136,39 +136,53 @@ function makeControlFrame(method, sessionId, id = 1000) {
 }
 
 function fillNewlinesToCap(addon, core) {
+  let written = 0;
   for (const pad of NEWLINE_PADS) {
     for (;;) {
       try {
         addon.writeCore(core, pad);
+        written += pad.length;
       } catch (error) {
         assert.ok(isBackpressure(error), `unexpected error filling input queue: ${error}`);
         break;
       }
     }
   }
+  return written;
 }
+
+// Minimum bytes of OUTPUT_FILL_BURST the reader must pull before the 8 MiB
+// output queue can overflow (each 3-byte "{}\n" emits a 76-byte error reply).
+const MIN_PARK_DRAIN_BYTES = Math.floor((8 * 1024 * 1024) / 76) * 3;
 
 // Parks the native core reader thread inside OutputQueue.write and saturates
 // InputQueue to exact MAX_INPUT_BYTES (8,388,608) with `leadingFrames` placed
 // immediately after the output-filling burst, leaving zero bytes of regular space.
-async function parkAndSaturateInput(addon, core, leadingFrames = [], timeoutMs = 8000) {
+async function parkAndSaturateInput(addon, core, leadingFrames = [], timeoutMs = 15000, minDrainBytes = MIN_PARK_DRAIN_BYTES) {
   addon.writeCore(core, OUTPUT_FILL_BURST);
-  for (const frame of leadingFrames) addon.writeCore(core, frame);
+  let totalWritten = OUTPUT_FILL_BURST.length;
+  for (const frame of leadingFrames) {
+    addon.writeCore(core, frame);
+    totalWritten += frame.length;
+  }
   const stopAt = Date.now() + timeoutMs;
   let stable = 0;
   while (Date.now() < stopAt) {
-    fillNewlinesToCap(addon, core);
-    await pause(15);
+    totalWritten += fillNewlinesToCap(addon, core);
+    await pause(20);
     try {
       addon.writeCore(core, ONE_NEWLINE);
+      totalWritten += 1;
       stable = 0;
     } catch (error) {
       assert.ok(isBackpressure(error), `unexpected error probing input cap: ${error}`);
-      stable += 1;
-      if (stable >= 2) return;
+      if (totalWritten - MAX_INPUT_BYTES >= minDrainBytes) {
+        stable += 1;
+        if (stable >= 4) return;
+      }
     }
   }
-  throw new Error("timed out waiting for native reader to park at full output queue");
+  throw new Error(`timed out waiting for native reader to park at full output queue (drained=${totalWritten - MAX_INPUT_BYTES})`);
 }
 
 function createCoreHarness(addon) {
@@ -530,8 +544,8 @@ async function runNative() {
         return { type: "embedded", method: CONTROL_METHODS[step % CONTROL_METHODS.length] };
       }),
     );
-    for (let i = 0; i < plans.length; i += 4) {
-      await Promise.all(plans.slice(i, i + 4).map((plan, offset) => runTrial(i + offset, plan)));
+    for (let i = 0; i < plans.length; i += 1) {
+      await runTrial(i, plans[i]);
     }
   });
 
@@ -592,7 +606,7 @@ async function runNative() {
       turn.result.catch(() => {});
       await withTimeout(pressure.promise, 6000, "output.backpressure");
       // With drainOutput paused, park the native reader on OutputQueue and fill InputQueue to 8 MiB.
-      await parkAndSaturateInput(addon, coreHandle, [paddedResponse(97001, 4 * 1024 * 1024)]);
+      await parkAndSaturateInput(addon, coreHandle, [paddedResponse(97001, 4 * 1024 * 1024)], 15000, 0);
       assert.throws(() => addon.writeCore(coreHandle, paddedResponse(97002, 128)), isBackpressure);
       // turn.cancel() must resume output and queue session/cancel without throwing LIBFX_NATIVE_BACKPRESSURE.
       assert.doesNotThrow(() => turn.cancel());
