@@ -191,18 +191,6 @@ class ShellPathTests(unittest.TestCase):
         self.assertEqual("0", status.strip(), errors.read_text())
         self.assertEqual(os.path.realpath(self.root / "-"), os.path.realpath((spool / "job-1.out").read_text().strip()))
 
-    def test_crash_reports_are_copied_into_a_folder_whose_name_starts_with_a_dash(self) -> None:
-        reports = self.root / "home" / "Library" / "Logs" / "DiagnosticReports"
-        reports.mkdir(parents=True)
-        (reports / "fx-1.ips").write_text("report\n")
-        (reports / "fx-2.crash").write_text("report\n")
-        result = subprocess.run(
-            ["sh", str(ROOT / "scripts" / "pgso" / "collect-crash-reports.sh"), "-reports"],
-            cwd=self.root, env={**self.env, "HOME": str(self.root / "home")}, capture_output=True, text=True,
-        )
-        self.assertEqual(0, result.returncode, result.stderr)
-        self.assertEqual(["fx-1.ips", "fx-2.crash"], sorted(p.name for p in (self.root / "-reports").iterdir()))
-
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,6 +7,7 @@ const debug_trace = @import("../shared/debug_trace.zig");
 const child_env = @import("../child_env/child_env.zig");
 const experiment_build = @import("experiment_build.zig");
 const io_mod = @import("../shared/io.zig");
+const json_depth = @import("../shared/json_depth.zig");
 const host_target = @import("../hosts/target.zig");
 const net_proxy = if (build_options.libfx) struct {} else @import("../shared/net_proxy.zig");
 const gateway_base_url = @import("../shared/gateway_base_url.zig");
@@ -2036,7 +2037,7 @@ pub fn attemptProjectMcpMutation(
 }
 
 /// Like attemptProjectMcpMutation, for callers and tests with an explicit home.
-fn attemptProjectMcpMutationInHome(
+pub noinline fn attemptProjectMcpMutationInHome(
     alloc: Allocator,
     home: []const u8,
     workspace_root: []const u8,
@@ -2454,6 +2455,17 @@ pub fn applySettingOverrides(alloc: Allocator, settings: *Settings, overrides: [
 pub fn readSettingsFileJson(alloc: Allocator, path: []const u8) !?std.json.Parsed(std.json.Value) {
     const bytes = try readOptionalFile(alloc, path) orelse return null;
     defer alloc.free(bytes);
+    return try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .allocate = .alloc_always });
+}
+
+/// Reads and parses one settings file like `readSettingsFileJson`, rejecting
+/// nesting deeper than `json_depth.max_depth` for callers that walk or
+/// stringify arbitrary values, such as `fx config`. Null when the file is
+/// absent. Caller deinits the result, which owns all of its strings.
+pub fn readSettingsFileJsonBounded(alloc: Allocator, path: []const u8) !?std.json.Parsed(std.json.Value) {
+    const bytes = try readOptionalFile(alloc, path) orelse return null;
+    defer alloc.free(bytes);
+    if (json_depth.exceeds(bytes)) return error.SettingsTooDeep;
     return try std.json.parseFromSlice(std.json.Value, alloc, bytes, .{ .allocate = .alloc_always });
 }
 
@@ -7185,13 +7197,15 @@ test "attemptProjectMcpMutationInHome approve_all saves enableAllProjectMcpServe
     defer rejected.deinit(alloc);
     try std.testing.expect(rejected == .outcome);
 
-    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve_all = &.{ "docs\t0123456789abcdef", "blocked\tfedcba9876543211" } });
     defer approved.deinit(alloc);
     try std.testing.expect(approved == .outcome);
 
     var loaded = try loadProjectMcpChoicesFromHome(alloc, home, workspace);
     defer loaded.deinit(alloc);
-    try std.testing.expect(loaded.choices.enable_all);
+    try std.testing.expect(!loaded.choices.enable_all);
+    try std.testing.expectEqual(@as(usize, 1), loaded.choices.approved.len);
+    try std.testing.expectEqualStrings("docs\t0123456789abcdef", loaded.choices.approved[0]);
     try std.testing.expectEqual(@as(usize, 1), loaded.choices.rejected.len);
     try std.testing.expectEqualStrings("blocked", loaded.choices.rejected[0]);
 
@@ -7205,7 +7219,7 @@ test "attemptProjectMcpMutationInHome approve_all saves enableAllProjectMcpServe
     defer parsed.deinit();
     const workspaces = parsed.value.object.get("workspaces").?.object;
     const entry = workspaces.get(workspace).?.object;
-    try std.testing.expectEqual(true, entry.get(project_config.enable_all_key).?.bool);
+    try std.testing.expect(entry.get(project_config.enable_all_key) == null);
 }
 
 test "a failed project MCP save says which path failed: fx's folder, the save's lock, or the settings file" {
@@ -7231,7 +7245,7 @@ test "a failed project MCP save says which path failed: fx's folder, the save's 
 fn expectProjectMcpSaveFails(alloc: Allocator, dir: std.Io.Dir, home_name: []const u8, workspace: []const u8, path: settings_store.SavePath) !void {
     const home = try io_mod.dirRealpathAlloc(alloc, dir, home_name);
     defer alloc.free(home);
-    var attempt = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    var attempt = attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve_all = &.{"docs\t0123456789abcdef"} });
     defer attempt.deinit(alloc);
     try std.testing.expect(attempt == .failure);
     try std.testing.expectEqual(@as(?settings_store.SavePath, path), attempt.failure.path);
@@ -7249,7 +7263,7 @@ test "attemptProjectMcpMutationInHome revoke_all takes back approve_all, and an 
     defer alloc.free(workspace);
 
     // `fx hook trust` with no per-server choice leaves the folder's entry as the flag alone.
-    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    var approved = attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve_all = &.{"docs\t0123456789abcdef"} });
     defer approved.deinit(alloc);
     try std.testing.expect(approved == .outcome);
 
@@ -7277,7 +7291,7 @@ test "attemptProjectMcpMutationInHome revoke_all takes back approve_all, and an 
     defer again.deinit(alloc);
     try std.testing.expect(again == .outcome);
     try std.testing.expect(again.outcome == .unchanged);
-    var trusted_again = attemptProjectMcpMutationInHome(alloc, home, workspace, .approve_all);
+    var trusted_again = attemptProjectMcpMutationInHome(alloc, home, workspace, .{ .approve_all = &.{"docs\t0123456789abcdef"} });
     defer trusted_again.deinit(alloc);
     try std.testing.expect(trusted_again == .outcome);
 }
@@ -7491,6 +7505,80 @@ test "stable refuses enabled profile hooks but dev can run them" {
         defer parsed.deinit();
         try std.testing.expect(detectUnsupportedIsolation(parsed.value, "/w", false).any());
         try std.testing.expect(!detectUnsupportedIsolation(parsed.value, "/other", false).any());
+    }
+}
+
+test "readSettingsFileJsonBounded caps nesting while startup loading and readSettingsFileJson stay permissive" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home/.fx");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+
+    const at_limit_user = "{\"fast_mode\":true,\"extra\":" ++ text_utils.repeat("[", json_depth.max_depth - 1) ++ text_utils.repeat("]", json_depth.max_depth - 1) ++ "}";
+    const at_limit_project = "{\"extra\":" ++ text_utils.repeat("[", json_depth.max_depth - 1) ++ text_utils.repeat("]", json_depth.max_depth - 1) ++ "}";
+    try writeFixtureFile(tmp.dir, "home/.fx/settings.json", at_limit_user);
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", at_limit_project);
+
+    const home_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home_root);
+    const fx_home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx");
+    defer alloc.free(fx_home);
+    const workspace_root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace_root);
+    const user_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home/.fx/settings.json");
+    defer alloc.free(user_path);
+    const project_path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace/.fx.json");
+    defer alloc.free(project_path);
+
+    {
+        var inspected = (try readSettingsFileJson(alloc, user_path)) orelse return error.TestUnexpectedResult;
+        defer inspected.deinit();
+        var bounded = (try readSettingsFileJsonBounded(alloc, user_path)) orelse return error.TestUnexpectedResult;
+        defer bounded.deinit();
+        var parsed = try parseSettingsJsonForLayer(alloc, at_limit_user, .profile);
+        defer parsed.deinit(alloc);
+        var profile = try loadProfileSettingsFromFxHome(alloc, fx_home, workspace_root);
+        defer profile.deinit(alloc);
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), detailed.diagnostics.len);
+        try std.testing.expectEqual(@as(?bool, true), detailed.settings.fast_mode);
+    }
+
+    inline for (.{ json_depth.max_depth, 256, 257, 300 }) |brackets| {
+        const deep_project = "{\"extra\":" ++ text_utils.repeat("[", brackets) ++ text_utils.repeat("]", brackets) ++ "}";
+        try writeFixtureFile(tmp.dir, "workspace/.fx.json", deep_project);
+        try std.testing.expectError(error.SettingsTooDeep, readSettingsFileJsonBounded(alloc, project_path));
+
+        var inspected = (try readSettingsFileJson(alloc, project_path)) orelse return error.TestUnexpectedResult;
+        defer inspected.deinit();
+        try std.testing.expect(inspected.value == .object);
+
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), detailed.diagnostics.len);
+    }
+
+    try writeFixtureFile(tmp.dir, "workspace/.fx.json", "{}");
+    inline for (.{ json_depth.max_depth, 256, 257, 300 }) |brackets| {
+        const deep_user = "{\"fast_mode\":true,\"experimental\":{\"remove_env_secrets\":true},\"hooks\":" ++ text_utils.repeat("[", brackets) ++ text_utils.repeat("]", brackets) ++ "}";
+        try writeFixtureFile(tmp.dir, "home/.fx/settings.json", deep_user);
+        try std.testing.expectError(error.SettingsTooDeep, readSettingsFileJsonBounded(alloc, user_path));
+
+        var inspected = (try readSettingsFileJson(alloc, user_path)) orelse return error.TestUnexpectedResult;
+        defer inspected.deinit();
+        const experimental = inspected.value.object.get("experimental").?.object;
+        try std.testing.expectEqual(true, experimental.get("remove_env_secrets").?.bool);
+
+        var status = try parseStartupStatusSettingsJson(alloc, deep_user, null, .profile);
+        defer status.deinit(alloc);
+        try std.testing.expectEqual(@as(?usize, null), status.max_agent_steps);
+
+        var detailed = try loadMergedSettingsDetailedFromHome(alloc, home_root, workspace_root);
+        defer detailed.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 0), detailed.diagnostics.len);
+        try std.testing.expectEqual(@as(?bool, true), detailed.settings.fast_mode);
     }
 }
 

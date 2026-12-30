@@ -918,7 +918,7 @@ test("a paste during fx login google, with a closed first line and more lines in
   session.write(marked ? "echo PWNED\r\x1b[201~" : "echo PWNED\r");
   // The end marker may be forged, so fx reads the line after it to its end
   // too.
-  expect(await session.waitForOutput((output) => output.includes("Waiting for the end of a line before fx exits. Press Enter to go on."), TIMEOUT)).toBe(true);
+  expect(await session.waitForOutput((output) => output.includes("Waiting for the end of a line before fx exits. Press enter to go on."), TIMEOUT)).toBe(true);
   session.write("\r");
   expect(await waitUntil(() => existsSync(done), TIMEOUT)).toBe(true);
   writeFileSync(read, "");
@@ -2240,6 +2240,8 @@ for (const { close, draft, image: withImage } of [
       await session.sendLiteralText(draft);
       await session.waitForPane((value) => composerRow(value).includes(draft) && (!withImage || value.includes("[Image 1]")), TIMEOUT);
       releaseChild();
+      await session.waitForPane((value) => value.includes("payer asks"), TIMEOUT);
+      await session.sendKeys("C-x");
 
       const card = await session.waitForPane((value) => value.includes("Use a Gemini API key"), TIMEOUT);
       // The option's description wraps, so join its rows before reading it.
@@ -2426,6 +2428,8 @@ for (const choice of ["Open reviewer's screen", "Change model"] as const) {
       await session.waitForPane((value) => composerRow(value) === `┃ ${draft}`, TIMEOUT);
 
       releasePayer();
+      await session.waitForPane((value) => value.includes("payer asks"), TIMEOUT);
+      await session.sendKeys("C-x");
       const payerCard = await session.waitForPane((value) => value.includes("Use a Gemini API key"), TIMEOUT);
       await session.sendKeys(payerCard.match(/(\d)\) Use a Gemini API key/)?.[1] ?? "1");
       await session.waitForPane((value) => /^┃ \/provider google api-key\s*$/m.test(value) && value.includes("enter save"), TIMEOUT);
@@ -2433,6 +2437,8 @@ for (const choice of ["Open reviewer's screen", "Change model"] as const) {
       await session.waitForPane((value) => value.includes("•".repeat(key.length)), TIMEOUT);
 
       releaseReviewer();
+      await session.waitForPane((value) => value.includes("reviewer asks"), TIMEOUT);
+      await session.sendKeys("C-x");
       const reviewerCard = await session.waitForPane(
         (value) => value.includes("Open reviewer's screen") && value.includes("Change model"),
         TIMEOUT,
@@ -2444,7 +2450,7 @@ for (const choice of ["Open reviewer's screen", "Change model"] as const) {
       if (choice === "Open reviewer's screen") {
         // Reviewer's own screen: its prompt and its error, which Esc ends.
         await session.waitForPane(
-          (value) => value.includes("┃ KEY_CARD_REVIEWER") && value.includes("rejected this request · press Esc"),
+          (value) => value.includes("┃ KEY_CARD_REVIEWER") && value.includes("rejected this request · press esc"),
           TIMEOUT,
         );
         expect(traceText()).toContain("auth picker closed reason=agent_switched stage=api_key");
@@ -2454,14 +2460,16 @@ for (const choice of ["Open reviewer's screen", "Change model"] as const) {
         expect(reviewerPane).not.toContain("enter save");
         await session.sendKeys("BSpace");
         await session.waitForPane((value) => composerRow(value) === "┃", TIMEOUT);
-        await showMainFromAgentList(session, true);
+        await showMainFromAgentList(session, false);
       } else {
         await session.waitForPane((value) => /^┃ \/model\s*$/m.test(value), TIMEOUT);
         expect(traceText()).toContain("auth picker closed reason=card_model_picker stage=api_key");
         await session.sendKeys("Escape");
       }
-      // Main's turn still waits on reviewer, so its card comes back over the
-      // draft; Esc on it ends the turn and shows the draft.
+      // Main's turn still waits on reviewer, held behind the restored draft
+      // until Ctrl+X pulls it up; Esc ends the turn and keeps the draft.
+      await session.waitForPane((value) => value.includes("reviewer asks") || value.includes("Open reviewer's screen"), TIMEOUT);
+      if (!(await session.capturePane()).includes("Open reviewer's screen")) await session.sendKeys("C-x");
       await session.waitForPane((value) => value.includes("Open reviewer's screen"), TIMEOUT);
       await session.sendKeys("Escape");
       const after = await session.waitForPane(

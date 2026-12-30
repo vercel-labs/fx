@@ -42,6 +42,8 @@
 (*   view-only         the child's own screen cannot act     OwnScreenActable*)
 (*   lend-under-picker  a view lends the card under the picker it opened    *)
 (*                                                        CardYieldsToPicker *)
+(*   lend-before-queued  a view lends a card after the answer and before    *)
+(*                    the worker queues the picker      CardYieldsToPicker *)
 (*   lend-under-own   a view lends the card under its own prompt, such as   *)
 (*                    the sign-in that a card's Sign in opens   OneAtATime  *)
 (*   stale-pick       a continue keeps its pick, so a later request uses it  *)
@@ -57,18 +59,23 @@
 (*                                                                         *)
 (* A view's `/model` picker for a subagent's wait is not an item of its own: *)
 (* it stands where the card would (src/core/app/app_agents_runtime.zig       *)
-(* `modelPickerOpenFor`, `childWaitsForCard`, `viewShows`). While the picker  *)
-(* is queued for the view to open (`picker`, `picker_open` false: the        *)
-(* worker's `.open_model_picker` event, `hasPendingModelPicker`) or open, no *)
-(* card is lent for that child (`CardYieldsToPicker`) and the view counts the *)
-(* item as shown, so the footer stays quiet (`ShownNow`). A model choice and *)
+(* `modelPickerOpenFor`, `childWaitsForCard`, `viewShows`). It stands there  *)
+(* from the person's answer on (`picker`), in 3 steps (`picker_step`):       *)
+(* "answered", the child's worker has the answer and has not queued the      *)
+(* picker yet; "queued", its `.open_model_picker` event waits for the view;  *)
+(* and "open". The code holds the first two in one flag that the answer      *)
+(* itself sets (`recoveryAnswerUnsettled`, src/core/agent/worker_runtime.zig).*)
+(* In every step no card is lent for that child (`CardYieldsToPicker`) and   *)
+(* the view counts the item as shown, so the footer stays quiet              *)
+(* (`ShownNow`). A picker that is not open yet goes with its wait            *)
+(* (`ChildEnds`, `Resend`): no picker comes. A model choice and              *)
 (* the wait it continues arrive in one action, `ModelChosen`, which changes  *)
 (* nothing but where the choice goes; closing the picker without a choice    *)
 (* frees the item, and the next pass lends the card again (`PickerCloses`).  *)
 (* The new model's identity is not modelled: what the rules need is that the *)
 (* wait survives the choice and the choice reaches its owner. While the view  *)
 (* holds a picker, the picker is its one modal: `lendPrompt` lends nothing    *)
-(* (`CanLend`), a card the view already held goes back (`PickerQueued`), the  *)
+(* (`CanLend`), a card the view already held goes back (`PickerAnswered`), the*)
 (* picker counts as the view's item (`OneAtATime`), and the child it stands   *)
 (* for keeps it (`PickerHolds`). A picker that closes or takes a choice frees *)
 (* the view, so the next pass lends its tree's oldest waiting item again      *)
@@ -177,7 +184,7 @@ ASSUME Design \in {"a", "b", "current"}
 ASSUME Mutant \in {"none", "no-wait-card", "footer-blind", "picker-to-screen",
                    "own-model-keeps-pick", "no-settle", "lend-under-alt", "two-shown", "cross-tree",
                    "note-content", "main-answers", "view-only", "row-as-wait",
-                   "lend-under-picker", "lend-under-own", "stale-pick", "lend-under-hook",
+                   "lend-under-picker", "lend-before-queued", "lend-under-own", "stale-pick", "lend-under-hook",
                    "lend-beside-hook", "check-outlives-close"}
 ASSUME MaxClock \in Nat
 ASSUME Hazards \in {"none", "all"}
@@ -193,7 +200,8 @@ VARIABLES
   own_prompt,  \* each view: whether its own prompt is active
   shown,       \* each view: the child whose item the lend holds (design a)
   picker,      \* each view: the child whose wait its model picker is for
-  picker_open, \* each view: whether that picker has opened (false: queued)
+  picker_step, \* each view: how far that picker is: "none", "answered" (the
+               \* child's worker has the answer), "queued" or "open"
   served,      \* where the last action went
   main_did,    \* main's last action on a note
   note_text,   \* what the child's note carried
@@ -210,13 +218,23 @@ VARIABLES
   clock,       \* passes and ticks
   last_change  \* the clock of the last change to the items
 
-\* The picker a view holds for a child, whether queued or open, and whether
-\* the card must stay back for it.
+\* The picker a view holds for a child, from the answer on, and whether the
+\* card must stay back for it. `lend-before-queued` is the defect that forgets
+\* the picker until the worker queues it.
 PickerHolds(k) == \E v \in Views : picker[v] = k
-HeldByPicker(k) == PickerHolds(k) /\ Mutant # "lend-under-picker"
+PickerUnseen(v) ==
+  \/ Mutant = "lend-under-picker"
+  \/ Mutant = "lend-before-queued" /\ picker_step[v] = "answered"
+HeldByPicker(k) == \E v \in Views : picker[v] = k /\ ~PickerUnseen(v)
+
+\* The pickers once `gone`'s wait ended: one that has not opened yet never
+\* comes, and an open one stays until the person leaves it.
+Comes(v, gone) == picker[v] # gone \/ picker_step[v] = "open"
+PickerAfter(gone) == [v \in Views |-> IF Comes(v, gone) THEN picker[v] ELSE "none"]
+StepAfter(gone) == [v \in Views |-> IF Comes(v, gone) THEN picker_step[v] ELSE "none"]
 
 vars == <<kind, row, asked, alive, screen, alt, own_prompt, shown, picker,
-          picker_open, served, main_did, note_text, own_blocked, pick, used,
+          picker_step, served, main_did, note_text, own_blocked, pick, used,
           own_seen, held, clock, last_change>>
 
 Live(k) == kind[k] # "none" /\ alive[k] = "open"
@@ -271,7 +289,7 @@ Second(v) ==
   THEN {OtherKid(v)} ELSE {}
 CanLend(v) ==
   (alt = "none" \/ Mutant = "lend-under-alt") /\ (~own_prompt[v] \/ Mutant = "lend-under-own") /\
-  (picker[v] = "none" \/ Mutant = "lend-under-picker") /\
+  (picker[v] = "none" \/ PickerUnseen(v)) /\
   ~HeldIn(v) /\ LendTarget(v) # "none"
 LentAfter(v) ==
   IF Design = "b" THEN shown[v]
@@ -306,7 +324,7 @@ Init ==
   /\ own_prompt = [v \in Views |-> FALSE]
   /\ shown = [v \in Views |-> {}]
   /\ picker = [v \in Views |-> "none"]
-  /\ picker_open = [v \in Views |-> FALSE]
+  /\ picker_step = [v \in Views |-> "none"]
   /\ served = "none"
   /\ main_did = "none"
   /\ note_text = "none"
@@ -340,7 +358,7 @@ Raise(k, item) ==
   /\ own_seen' = [own_seen EXCEPT ![k] = FALSE]
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
-  /\ UNCHANGED <<alive, screen, alt, own_prompt, served, main_did, picker, picker_open, used, held>>
+  /\ UNCHANGED <<alive, screen, alt, own_prompt, served, main_did, picker, picker_step, used, held>>
 
 \* One pass of the main loop: settle a stale copy and lend the oldest.
 Sync ==
@@ -348,7 +366,7 @@ Sync ==
   /\ shown' = [v \in Views |-> LentAfter(v)]
   /\ clock' = clock + 1
   /\ UNCHANGED <<kind, row, asked, alive, screen, alt, own_prompt, served,
-                 main_did, note_text, own_blocked, last_change, picker, picker_open, pick, used, own_seen, held>>
+                 main_did, note_text, own_blocked, last_change, picker, picker_step, pick, used, own_seen, held>>
 
 \* The person switches screens. A lent copy goes back to its child.
 SwitchScreen(to) ==
@@ -360,7 +378,7 @@ SwitchScreen(to) ==
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
   /\ UNCHANGED <<kind, row, asked, alive, alt, own_prompt, served, main_did,
-                 note_text, own_blocked, picker, picker_open, pick, used, own_seen, held>>
+                 note_text, own_blocked, picker, picker_step, pick, used, own_seen, held>>
 
 \* The view gets its own prompt, which returns the lent one.
 OwnPrompt ==
@@ -369,12 +387,12 @@ OwnPrompt ==
   /\ screen \in Views
   /\ ~OwnHere
   /\ picker' = [v \in Views |-> IF v = screen THEN "none" ELSE picker[v]]
-  /\ picker_open' = [v \in Views |-> IF v = screen THEN FALSE ELSE picker_open[v]]
+  /\ picker_step' = [v \in Views |-> IF v = screen THEN "none" ELSE picker_step[v]]
   /\ own_prompt' = [v \in Views |-> own_prompt[v] \/ v = screen]
   /\ shown' = [v \in Views |-> IF Design = "b" THEN shown[v] ELSE {}]
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
-  /\ UNCHANGED <<kind, row, asked, alive, screen, alt, served, main_did, note_text, own_blocked, picker, picker_open, pick, used, own_seen, held>>
+  /\ UNCHANGED <<kind, row, asked, alive, screen, alt, served, main_did, note_text, own_blocked, picker, picker_step, pick, used, own_seen, held>>
 
 OwnPromptDone ==
   /\ clock < MaxClock
@@ -384,7 +402,7 @@ OwnPromptDone ==
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
   /\ UNCHANGED <<kind, row, asked, alive, screen, alt, shown, served, main_did,
-                 note_text, own_blocked, picker, picker_open, pick, used, own_seen, held>>
+                 note_text, own_blocked, picker, picker_step, pick, used, own_seen, held>>
 
 \* The child's wait ends by itself: its answer went in, its turn ended, or its
 \* MCP deadline passed. `finish_prompt` resets the stream without clearing the
@@ -407,8 +425,10 @@ ChildEnds(k) ==
   /\ pick' = [pick EXCEPT ![k] = 0]
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
+  /\ picker' = PickerAfter(k)
+  /\ picker_step' = StepAfter(k)
   /\ UNCHANGED <<alive, screen, alt, own_prompt, shown, served, main_did,
-                 note_text, own_blocked, picker, picker_open, used, own_seen, held>>
+                 note_text, own_blocked, used, own_seen, held>>
 
 Deadline(k) == ChildEnds(k)
 
@@ -428,8 +448,10 @@ Resend(k) ==
   /\ pick' = [pick EXCEPT ![k] = 0]
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
+  /\ picker' = PickerAfter(k)
+  /\ picker_step' = StepAfter(k)
   /\ UNCHANGED <<alive, screen, alt, own_prompt, shown, served, main_did,
-                 note_text, own_blocked, picker, picker_open, used, own_seen, held>>
+                 note_text, own_blocked, used, own_seen, held>>
 
 \* The recovery module's own clear of a row whose wait is gone
 \* (request_recovery.zig:348-360 for a success, :419-425 for a cancel).
@@ -439,7 +461,7 @@ RowClears(k) ==
   /\ row[k] # "none"
   /\ row' = [row EXCEPT ![k] = "none"]
   /\ UNCHANGED <<kind, asked, alive, screen, alt, own_prompt, shown, served,
-                 main_did, note_text, own_blocked, clock, last_change, picker, picker_open, pick, used, own_seen, held>>
+                 main_did, note_text, own_blocked, clock, last_change, picker, picker_step, pick, used, own_seen, held>>
 
 \* Main stops or closes the child: the lend returns in the same step
 \* (`stopSet`).
@@ -455,7 +477,7 @@ StopOrClose(k, how) ==
   /\ asked' = [asked EXCEPT ![k] = 0]
   /\ shown' = [v \in Views |-> shown[v] \ {k}]
   /\ picker' = [v \in Views |-> IF picker[v] = k THEN "none" ELSE picker[v]]
-  /\ picker_open' = [v \in Views |-> IF picker[v] = k THEN FALSE ELSE picker_open[v]]
+  /\ picker_step' = [v \in Views |-> IF picker[v] = k THEN "none" ELSE picker_step[v]]
   (* The child is gone, and with it its wait and any pick for it
      (a closed worker is deinit'd, so the pick goes too). *)
   /\ pick' = [pick EXCEPT ![k] = 0]
@@ -477,7 +499,7 @@ AltOpen ==
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
   /\ UNCHANGED <<kind, row, asked, alive, screen, own_prompt, served, main_did,
-                 note_text, own_blocked, picker, picker_open, pick, used, own_seen, held>>
+                 note_text, own_blocked, picker, picker_step, pick, used, own_seen, held>>
 
 AltClose ==
   /\ clock < MaxClock
@@ -487,14 +509,14 @@ AltClose ==
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
   /\ UNCHANGED <<kind, row, asked, alive, screen, own_prompt, shown, served,
-                 main_did, note_text, own_blocked, picker, picker_open, pick, used, own_seen, held>>
+                 main_did, note_text, own_blocked, picker, picker_step, pick, used, own_seen, held>>
 
 \* The person presses an action on what is shown. It must reach the child.
 Act(k) ==
   /\ Showable(k)
   /\ served' = IF Mutant = "picker-to-screen" /\ screen \in Views THEN "screen_agent" ELSE "owner"
   /\ UNCHANGED <<kind, row, asked, alive, screen, alt, own_prompt, shown,
-                 main_did, note_text, own_blocked, clock, last_change, picker, picker_open, pick, used, own_seen, held>>
+                 main_did, note_text, own_blocked, clock, last_change, picker, picker_step, pick, used, own_seen, held>>
 
 \* Main acts on the child's note: tell the person, stop, or close. It never
 \* answers the item.
@@ -504,7 +526,7 @@ MainTells(k) ==
   /\ Live(k)
   /\ main_did' = "tell"
   /\ UNCHANGED <<kind, row, asked, alive, screen, alt, own_prompt, shown,
-                 served, note_text, own_blocked, clock, last_change, picker, picker_open, pick, used, own_seen, held>>
+                 served, note_text, own_blocked, clock, last_change, picker, picker_step, pick, used, own_seen, held>>
 
 MainStops(k) ==
   /\ clock < MaxClock
@@ -516,7 +538,7 @@ MainStops(k) ==
   /\ asked' = [asked EXCEPT ![k] = 0]
   /\ shown' = [v \in Views |-> shown[v] \ {k}]
   /\ picker' = [v \in Views |-> IF picker[v] = k THEN "none" ELSE picker[v]]
-  /\ picker_open' = [v \in Views |-> IF picker[v] = k THEN FALSE ELSE picker_open[v]]
+  /\ picker_step' = [v \in Views |-> IF picker[v] = k THEN "none" ELSE picker_step[v]]
   (* The child is gone, and with it its wait and any pick for it. *)
   /\ pick' = [pick EXCEPT ![k] = 0]
   /\ main_did' = "stop"
@@ -541,20 +563,20 @@ MainAnswers(k) ==
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
   /\ UNCHANGED <<alive, screen, alt, own_prompt, shown, served, note_text,
-                 own_blocked, picker, picker_open, used, own_seen, held>>
+                 own_blocked, picker, picker_step, used, own_seen, held>>
 
 \* The person's answer on the item (the card's Change model, or the
-\* out-of-credits picker's "Switch to another model") returns the card and
-\* queues the picker the view opens for that child (`workerBridgeOpenModelPicker`
-\* sets the target when the event drains).
-PickerQueued(k) ==
+\* out-of-credits picker's "Switch to another model") returns the card, and
+\* the view's place is the picker's from here on. The child's worker has the
+\* answer now (`submitQuestionBatchAnswer`).
+PickerAnswered(k) ==
   /\ clock < MaxClock
   /\ Hazards = "all"
   /\ Waiting(k)
   /\ picker[Tree(k)] = "none"
   /\ ~own_prompt[Tree(k)]
   /\ picker' = [v \in Views |-> IF v = Tree(k) THEN k ELSE picker[v]]
-  /\ picker_open' = [v \in Views |-> IF v = Tree(k) THEN FALSE ELSE picker_open[v]]
+  /\ picker_step' = [v \in Views |-> IF v = Tree(k) THEN "answered" ELSE picker_step[v]]
   \* The picker is the view's one modal, so any card it holds goes back.
   /\ shown' = [v \in Views |-> IF v = Tree(k) THEN {} ELSE shown[v]]
   /\ clock' = clock + 1
@@ -562,28 +584,37 @@ PickerQueued(k) ==
   /\ UNCHANGED <<kind, row, asked, alive, screen, alt, own_prompt, served,
                  main_did, note_text, own_blocked, pick, used, own_seen, held>>
 
+\* The child's worker takes the answer and queues the picker for the view
+\* (`.open_model_picker`; `workerBridgeOpenModelPicker` sets the target when the
+\* event drains). The view can run passes before this (`Sync`). It is the
+\* worker's step, not a pass, so it takes no tick of the clock.
+PickerQueued(v) ==
+  /\ Hazards = "all"
+  /\ picker_step[v] = "answered"
+  /\ picker_step' = [w \in Views |-> IF w = v THEN "queued" ELSE picker_step[w]]
+  /\ UNCHANGED <<kind, row, asked, alive, screen, alt, own_prompt, shown, picker,
+                 served, main_did, note_text, own_blocked, clock, last_change, pick, used, own_seen, held>>
 \* The main loop drains that event: the picker opens, and the card stays back
 \* (`modelPickerOpenFor` in `childWaitsForCard` and `viewShows`).
 PickerOpens(v) ==
   /\ clock < MaxClock
   /\ Hazards = "all"
-  /\ picker[v] # "none"
-  /\ ~picker_open[v]
-  /\ picker_open' = [w \in Views |-> IF w = v THEN TRUE ELSE picker_open[w]]
+  /\ picker_step[v] = "queued"
+  /\ picker_step' = [w \in Views |-> IF w = v THEN "open" ELSE picker_step[w]]
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
   /\ UNCHANGED <<kind, row, asked, alive, screen, alt, own_prompt, shown,
                  picker, served, main_did, note_text, own_blocked, pick, used, own_seen, held>>
 
-\* The person leaves the picker without a choice: its target is cleared and
-\* the next pass lends the card again (`settleModelChoiceTarget`, then
-\* `lendPrompt`).
+\* The person leaves the picker without a choice, or the view could not open
+\* it: its target is cleared and the next pass lends the card again
+\* (`settleModelChoiceTarget`, then `lendPrompt`).
 PickerCloses(v) ==
   /\ clock < MaxClock
   /\ Hazards = "all"
-  /\ picker[v] # "none"
+  /\ picker_step[v] \in {"queued", "open"}
   /\ picker' = [w \in Views |-> IF w = v THEN "none" ELSE picker[w]]
-  /\ picker_open' = [w \in Views |-> IF w = v THEN FALSE ELSE picker_open[w]]
+  /\ picker_step' = [w \in Views |-> IF w = v THEN "none" ELSE picker_step[w]]
   /\ shown' = [w \in Views |-> IF w = v THEN {} ELSE shown[w]]
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
@@ -598,11 +629,11 @@ ModelChosen(v) ==
   /\ clock < MaxClock
   /\ Hazards = "all"
   /\ picker[v] # "none"
-  /\ picker_open[v]
+  /\ picker_step[v] = "open"
   /\ Live(picker[v])
   /\ served' = IF Mutant = "picker-to-screen" THEN "screen_agent" ELSE "owner"
   /\ picker' = [w \in Views |-> IF w = v THEN "none" ELSE picker[w]]
-  /\ picker_open' = [w \in Views |-> IF w = v THEN FALSE ELSE picker_open[w]]
+  /\ picker_step' = [w \in Views |-> IF w = v THEN "none" ELSE picker_step[w]]
   /\ shown' = [w \in Views |-> IF w = v THEN {} ELSE shown[w]]
   (* The pick is for this wait, and no own-screen choice is newer than it. *)
   /\ pick' = [pick EXCEPT ![picker[v]] = asked[picker[v]]]
@@ -619,12 +650,12 @@ PickHeld(v) ==
   /\ clock < MaxClock
   /\ Hazards = "all"
   /\ picker[v] # "none"
-  /\ picker_open[v]
+  /\ picker_step[v] = "open"
   /\ Live(picker[v])
   /\ ~held[picker[v]]
   /\ held' = [held EXCEPT ![picker[v]] = TRUE]
   /\ picker' = [w \in Views |-> IF w = v THEN "none" ELSE picker[w]]
-  /\ picker_open' = [w \in Views |-> IF w = v THEN FALSE ELSE picker_open[w]]
+  /\ picker_step' = [w \in Views |-> IF w = v THEN "none" ELSE picker_step[w]]
   /\ shown' = [w \in Views |-> IF w = v THEN {} ELSE shown[w]]
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
@@ -647,7 +678,7 @@ HookDecides(k, allowed) ==
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
   /\ UNCHANGED <<kind, row, asked, alive, screen, alt, own_prompt, shown,
-                 picker, picker_open, main_did, note_text, own_blocked, used>>
+                 picker, picker_step, main_did, note_text, own_blocked, used>>
 
 \* The person sets the child's own model on its own screen, as `/model` there
 \* does (`replaceModelFor` writes the subagent's own preference,
@@ -668,7 +699,7 @@ OwnModel(k) ==
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
   /\ UNCHANGED <<kind, row, asked, alive, screen, alt, own_prompt, shown, served,
-                 main_did, note_text, own_blocked, picker, picker_open, used, held>>
+                 main_did, note_text, own_blocked, picker, picker_step, used, held>>
 
 \* The wait's request runs again with what the person last chose: the pick made
 \* for this wait only when no own-screen choice came after it, else the
@@ -687,7 +718,7 @@ Continue(k) ==
   /\ clock' = clock + 1
   /\ last_change' = clock + 1
   /\ UNCHANGED <<kind, row, asked, alive, screen, alt, own_prompt, shown, served,
-                 main_did, note_text, own_blocked, picker, picker_open, own_seen, held>>
+                 main_did, note_text, own_blocked, picker, picker_step, own_seen, held>>
 
 Finished ==
   /\ clock = MaxClock
@@ -699,8 +730,8 @@ Next ==
        \/ MainAnswers(k) \/ Act(k) \/ Resend(k) \/ RowClears(k)
   \/ \E k \in Kids, how \in {"stop", "close"} : StopOrClose(k, how)
   \/ \E to \in Screen : SwitchScreen(to)
-  \/ \E k \in Kids : PickerQueued(k)
-  \/ \E v \in Views : PickerOpens(v) \/ PickerCloses(v) \/ ModelChosen(v) \/ PickHeld(v)
+  \/ \E k \in Kids : PickerAnswered(k)
+  \/ \E v \in Views : PickerQueued(v) \/ PickerOpens(v) \/ PickerCloses(v) \/ ModelChosen(v) \/ PickHeld(v)
   \/ \E k \in Kids, allowed \in BOOLEAN : HookDecides(k, allowed)
   \/ \E k \in Kids : Continue(k) \/ OwnModel(k)
   \/ Sync
@@ -722,8 +753,8 @@ TypeOK ==
   /\ own_prompt \in [Views -> BOOLEAN]
   /\ \A v \in Views : shown[v] \subseteq Kids
   /\ \A v \in Views : picker[v] \in KidsOf(v) \cup {"none"}
-  /\ picker_open \in [Views -> BOOLEAN]
-  /\ \A v \in Views : picker[v] = "none" => ~picker_open[v]
+  /\ picker_step \in [Views -> {"none", "answered", "queued", "open"}]
+  /\ \A v \in Views : (picker[v] = "none") = (picker_step[v] = "none")
   /\ served \in {"none", "owner", "screen_agent"}
   /\ main_did \in {"none", "tell", "stop", "close", "answer"}
   /\ note_text \in {"none", "reason", "content"}
@@ -751,7 +782,8 @@ OneAtATime ==
     Cardinality(Shown(v)) + (IF own_prompt[v] THEN 1 ELSE 0)
     + (IF picker[v] # "none" THEN 1 ELSE 0) <= 1
 
-\* No card is lent under the picker that stands where it would, queued or open.
+\* No card is lent under the picker that stands where it would, from the
+\* person's answer on. `OneAtATime` says the same of another child's card.
 CardYieldsToPicker ==
   \A v \in Views : \A k \in shown[v] : ~PickerHolds(k)
 

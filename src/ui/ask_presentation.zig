@@ -352,10 +352,10 @@ fn dropQueuedInputTraced(fd: std.posix.fd_t, reason: []const u8) void {
     debug_trace.logf("ask", "open paste at exit dropped queued bytes={d} reason={s} taken={}", .{ queued, reason, dropped });
 }
 
-const open_paste_notice = "Waiting for the end of a paste before fx exits. Press Ctrl+C to drop it.\n";
+const open_paste_notice = "Waiting for the end of a paste before fx exits. Press ctrl+c to drop it.\n";
 
 /// `open_paste_notice` when no paste is open but a line is.
-const open_line_notice = "Waiting for the end of a line before fx exits. Press Enter to go on.\n";
+const open_line_notice = "Waiting for the end of a line before fx exits. Press enter to go on.\n";
 
 const OpenPasteRead = struct {
     end: enum { ended, input_gone, stopped },
@@ -964,10 +964,7 @@ pub const Runtime = struct {
     /// the row of a failure the turn ended on says why (RULES A1). `fx ask`
     /// shows no turn summary, so the mark paints nothing.
     fn markTurnEnd(self: *Runtime) !void {
-        const bytes = try self.alloc.dupe(u8, "\n");
-        errdefer self.alloc.free(bytes);
-        const entry_id = try self.shell.appendRawBytesEntryClassifiedAt(self.alloc, bytes, .turn_summary, io_mod.milliTimestamp());
-        _ = self.shell.hideEntryInline(entry_id);
+        try self.shell.appendTurnEndMark(self.alloc, io_mod.milliTimestamp());
     }
 
     pub fn pushNotice(self: *Runtime, notice: types.SemanticNotice) !void {
@@ -1423,12 +1420,10 @@ pub const Runtime = struct {
         var invalidations = attempt.snapshot.invalidations;
         self.shell.normalizeFrameInvalidations(&invalidations);
 
-        const activity_state: render_engine.frame_layout.ActivityState = if (self.activity_row != .hidden)
-            .{ .thinking = .{
-                .gap_above_activity = self.shell.transientAssistantGapRows(),
-            } }
+        const activity_state: ?render_engine.paint_plan.LiveBand = if (self.activity_row != .hidden)
+            .{ .gap_above = self.shell.transientAssistantGapRows() }
         else
-            .none;
+            null;
 
         var solve_context = SolveContext{
             .runtime = self,
@@ -1454,23 +1449,13 @@ pub const Runtime = struct {
         const paint = if (prepared) |*value| value else return error.MissingTranscriptPaint;
         const target = resolved_target orelse return error.MissingResolvedTranscriptTarget;
 
-        const activity_placement: render_engine.activity_overlay.ActivityPlacement = if (self.activity_row != .hidden)
-            if (fixed.layout.activity_row) |row|
-                .{ .transient_row = .{
-                    .row = row,
-                    .row_count = @max(fixed.layout.activity_rows, 1),
-                    .gap_above_rows = activity_state.thinking.gap_above_activity,
-                } }
-            else
-                .none
-        else
-            .none;
+        const live_band = fixed.layout.placeActivity(activity_state);
 
-        const resting = self.restingPlace(paint, target, activity_placement);
+        const resting = self.restingPlace(paint, target, live_band);
         var plan = fixed.layout.toPaintPlan(.{
             .footer_rows = zeroFooterRows(self.shell.layout.rows),
             .viewport = target.selection(),
-            .activity = activity_placement,
+            .activity = live_band,
             .invalidation = invalidations,
             .synchronized_update = self.shell.sync_updates_enabled,
             .cursor_target = .{ .row = resting.at.row, .col = resting.at.col, .visible = false },
@@ -1502,7 +1487,7 @@ pub const Runtime = struct {
                 .document_append = transition.document_append,
                 .proven_clear_floor = transition.clear_floor,
                 .body_painter = .{ .ctx = &paint_context, .paint = PaintContext.paint },
-                .activity_painter = if (activity_placement != .none)
+                .activity_painter = if (live_band != null)
                     .{ .ctx = &paint_context, .paint = PaintContext.paintActivity }
                 else
                     null,
@@ -1592,7 +1577,7 @@ pub const Runtime = struct {
         self: *const Runtime,
         paint: *const transcript_painter.PreparedTranscriptSurfacePaint,
         target: transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget,
-        activity: render_engine.activity_overlay.ActivityPlacement,
+        activity: ?render_engine.paint_plan.LiveBand,
     ) Resting {
         const end: Cell = .{ .row = target.cursorRow(), .col = target.cursorCol() };
         const top = @max(self.shell.owned_top_row, 1);
@@ -1622,8 +1607,8 @@ pub const Runtime = struct {
             };
         }
         const finished = self.finishedTranscript();
-        if (activity.reservedTopRow()) |row| return .{
-            .at = .{ .row = @max(row, top), .col = 1 },
+        if (activity) |band| return .{
+            .at = .{ .row = @max(band.topRow(), top), .col = 1 },
             .split = .{ .rest = .first_unfinished_row, .kept = finished },
             .end = end,
         };
@@ -2005,11 +1990,11 @@ const PaintContext = struct {
             .thinking => activity_status.markedTurnPhaseLabel(.thinking),
             .held_block => |held| activity_status.formatHeldBlockLabel(&held_buf, held),
         };
-        _ = try shimmer_runtime.paintActivityIntoSurface(surface, .{
+        _ = try shimmer_runtime.paintLiveRow(surface, .{
             .label = label,
             .shimmer_pos = 0,
-            .style = .live,
-            .thinking_blink = .lit,
+            .tone = .live,
+            .blink = .lit,
         });
     }
 };

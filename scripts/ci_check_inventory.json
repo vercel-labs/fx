@@ -45,21 +45,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "scripts=(\n  benchmarks/startup.sh\n  scripts/check-agents-boundary.sh\n  scripts/check-architecture-lane.sh\n  scripts/check-architecture-ratchet.sh\n  scripts/check-capability-resolver-boundary.sh\n  scripts/check-child-env-boundary.sh\n  scripts/check-compactor-boundary.sh\n  scripts/check-continuation-boundary.sh\n  scripts/check-declaration-use.sh\n  scripts/check-gateway-routing-boundary.sh\n  scripts/check-hooks-boundary.sh\n  scripts/check-image-fit-boundary.sh\n  scripts/check-indexer-boundary.sh\n  scripts/check-libfx-boundary.sh\n  scripts/check-live-steering-boundary.sh\n  scripts/check-process-door-boundary.sh\n  scripts/check-provider-versions.sh\n  scripts/check-public-surface.sh\n  scripts/check-recovery-boundary.sh\n  scripts/check-request-door-boundary.sh\n  scripts/check-session-log-writer-boundary.sh\n  scripts/check-session-store-boundary.sh\n  scripts/check-session-usage-boundary.sh\n  scripts/check-task-snapshot-boundary.sh\n  scripts/check-team-readiness-boundary.sh\n  scripts/check-thread-start-boundary.sh\n  scripts/check-tmux-door-boundary.sh\n  scripts/check-tool-bridge-boundary.sh\n  scripts/check-toolbox-boundary.sh\n  scripts/check-transcript-derived-boundary.sh\n  scripts/check-transcript-write-boundary.sh\n  scripts/check-turn-settings-boundary.sh\n  scripts/check-unused-imports.sh\n  scripts/check-worker-wait-boundary.sh\n  scripts/ci-diff-base.sh\n  scripts/clean-git.sh\n  scripts/delete-older-caches.sh\n  scripts/detect-ci-need.sh\n  scripts/detect-macos-need.sh\n  scripts/detect-session-compat-need.sh\n  scripts/dev-channel-forward.sh\n  scripts/download-tla2tools.sh\n  scripts/download-verified.sh\n  scripts/pgso/collect-crash-reports.sh\n  scripts/sdk-model-check.sh\n  scripts/sdk-package-size-base.sh\n  scripts/sign-and-notarize-macos.sh\n  scripts/sign-release.sh\n  scripts/smoke-binary.sh\n  tests/e2e/ci-run-files.sh\n  tests/e2e/session-compat/run.sh\n  tests/tla/acp/check.sh\n  tests/tla/acp_eof/check.sh\n  tests/tla/agent_runtime/check.sh\n  tests/tla/agents/check.sh\n  tests/tla/auth/check.sh\n  tests/tla/cli_hangup/check.sh\n  tests/tla/compaction_progress/check.sh\n  tests/tla/configured_provider/check.sh\n  tests/tla/gateway_charge/check.sh\n  tests/tla/gateway_open/check.sh\n  tests/tla/hooks/check.sh\n  tests/tla/live_steering/check.sh\n  tests/tla/managed_execution/check.sh\n  tests/tla/mcp_call/check.sh\n  tests/tla/recovery/check.sh\n  tests/tla/sdk/check.sh\n  tests/tla/session/check.sh\n  tests/tla/session_title/check.sh\n  tests/tla/session_usage/check.sh\n  tests/tla/shell_command/check.sh\n  tests/tla/subagent/check.sh\n  tests/tla/submit_gate/check.sh\n  tests/tla/talker/check.sh\n  tests/tla/task_snapshot/check.sh\n  tests/tla/team_readiness/check.sh\n  tests/tla/terminal/check.sh\n  tests/tla/terminal_hangup/check.sh\n  tests/tla/transcript_window/check.sh\n  tests/tla/tui_close/check.sh\n  tests/tla/turn_cancel/check.sh\n  tests/tla/web_fetch_dns/check.sh\n)\n# bash -n parses only its first argument, so check each script.\nfor script in \"${scripts[@]}\"; do\n  bash -n \"$script\"\ndone\n# -x follows the files a script sources.\nshellcheck -x \"${scripts[@]}\""
-    },
-    {
-      "job": "static",
-      "step": "Validate PGSO corpus classification",
-      "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
-      "if": "",
-      "job_continue_on_error": "",
-      "continue_on_error": "",
-      "working_directory": "",
-      "shell": "",
-      "required_by": [
-        "CI"
-      ],
-      "run": "python3 -m scripts.pgso.corpus --manifest scripts/pgso/corpus.json --list\npython3 -m unittest scripts.pgso.tests.test_corpus"
+      "run": "scripts=(\n  benchmarks/startup.sh\n  scripts/check-agents-boundary.sh\n  scripts/check-architecture-lane.sh\n  scripts/check-architecture-ratchet.sh\n  scripts/check-capability-resolver-boundary.sh\n  scripts/check-child-env-boundary.sh\n  scripts/check-compactor-boundary.sh\n  scripts/check-continuation-boundary.sh\n  scripts/check-declaration-use.sh\n  scripts/check-gateway-routing-boundary.sh\n  scripts/check-hooks-boundary.sh\n  scripts/check-image-fit-boundary.sh\n  scripts/check-indexer-boundary.sh\n  scripts/check-libfx-boundary.sh\n  scripts/check-live-steering-boundary.sh\n  scripts/check-process-door-boundary.sh\n  scripts/check-provider-versions.sh\n  scripts/check-public-surface.sh\n  scripts/check-recovery-boundary.sh\n  scripts/check-request-door-boundary.sh\n  scripts/check-session-log-writer-boundary.sh\n  scripts/check-session-store-boundary.sh\n  scripts/check-session-usage-boundary.sh\n  scripts/check-task-snapshot-boundary.sh\n  scripts/check-team-readiness-boundary.sh\n  scripts/check-thread-start-boundary.sh\n  scripts/check-tmux-door-boundary.sh\n  scripts/check-tool-bridge-boundary.sh\n  scripts/check-toolbox-boundary.sh\n  scripts/check-transcript-derived-boundary.sh\n  scripts/check-transcript-write-boundary.sh\n  scripts/check-turn-settings-boundary.sh\n  scripts/check-unused-imports.sh\n  scripts/check-worker-wait-boundary.sh\n  scripts/ci-diff-base.sh\n  scripts/clean-git.sh\n  scripts/delete-older-caches.sh\n  scripts/detect-ci-need.sh\n  scripts/detect-macos-need.sh\n  scripts/detect-session-compat-need.sh\n  scripts/dev-channel-forward.sh\n  scripts/download-tla2tools.sh\n  scripts/download-verified.sh\n  scripts/sdk-model-check.sh\n  scripts/sdk-package-size-base.sh\n  scripts/sign-and-notarize-macos.sh\n  scripts/sign-release.sh\n  scripts/smoke-binary.sh\n  tests/e2e/ci-run-files.sh\n  tests/e2e/session-compat/run.sh\n  tests/tla/acp/check.sh\n  tests/tla/acp_eof/check.sh\n  tests/tla/activity_row/check.sh\n  tests/tla/agent_runtime/check.sh\n  tests/tla/agents/check.sh\n  tests/tla/agents_menu/check.sh\n  tests/tla/ask_presentation/check.sh\n  tests/tla/auth/check.sh\n  tests/tla/auto_classifier/check.sh\n  tests/tla/cache_warming/check.sh\n  tests/tla/cancel_notice/check.sh\n  tests/tla/chat_completions/check.sh\n  tests/tla/cli/check.sh\n  tests/tla/cli_hangup/check.sh\n  tests/tla/compaction_progress/check.sh\n  tests/tla/configured_provider/check.sh\n  tests/tla/durable/check.sh\n  tests/tla/fast_talker/check.sh\n  tests/tla/full_detail/check.sh\n  tests/tla/gateway_charge/check.sh\n  tests/tla/gateway_open/check.sh\n  tests/tla/grok_oauth/check.sh\n  tests/tla/herdr/check.sh\n  tests/tla/hooks/check.sh\n  tests/tla/live_row/check.sh\n  tests/tla/live_steering/check.sh\n  tests/tla/loop_wake/check.sh\n  tests/tla/mail_tool_yield/check.sh\n  tests/tla/managed_execution/check.sh\n  tests/tla/mcp_call/check.sh\n  tests/tla/recovery/check.sh\n  tests/tla/resize_runtime/check.sh\n  tests/tla/rex_rename/check.sh\n  tests/tla/rex_rule/check.sh\n  tests/tla/sandbox/check.sh\n  tests/tla/saved_turn/check.sh\n  tests/tla/sdk/check.sh\n  tests/tla/secret/check.sh\n  tests/tla/session/check.sh\n  tests/tla/session_title/check.sh\n  tests/tla/session_usage/check.sh\n  tests/tla/shell_command/check.sh\n  tests/tla/shell_eval_error/check.sh\n  tests/tla/skills/check.sh\n  tests/tla/subagent/check.sh\n  tests/tla/submit_gate/check.sh\n  tests/tla/talker/check.sh\n  tests/tla/task_snapshot/check.sh\n  tests/tla/team_readiness/check.sh\n  tests/tla/terminal/check.sh\n  tests/tla/terminal_cancel/check.sh\n  tests/tla/terminal_hangup/check.sh\n  tests/tla/tool_admission/check.sh\n  tests/tla/tool_bridge/check.sh\n  tests/tla/tool_rows/check.sh\n  tests/tla/transcript_window/check.sh\n  tests/tla/tui_close/check.sh\n  tests/tla/turn_cancel/check.sh\n  tests/tla/web/check.sh\n  tests/tla/web_fetch_dns/check.sh\n  tests/tla/worker_queue/check.sh\n)\n# bash -n parses only its first argument, so check each script.\nfor script in \"${scripts[@]}\"; do\n  bash -n \"$script\"\ndone\n# -x follows the files a script sources.\nshellcheck -x \"${scripts[@]}\""
     },
     {
       "job": "static",
@@ -539,6 +525,20 @@
     },
     {
       "job": "static",
+      "step": "Check key spelling",
+      "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "python3 -m scripts.check_key_spelling"
+    },
+    {
+      "job": "static",
       "step": "Check that every unit test is in exactly one shard",
       "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
       "if": "",
@@ -693,7 +693,7 @@
     },
     {
       "job": "more-script-tests",
-      "step": "Test the PGSO driver",
+      "step": "Test the PGSO addon driver",
       "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
       "if": "",
       "job_continue_on_error": "",
@@ -703,7 +703,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "mapfile -t modules < <(find scripts/pgso/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\\.py$||')\npython3 -m unittest \"${modules[@]}\""
+      "run": "python3 -m unittest scripts.pgso.tests.test_addon"
     },
     {
       "job": "more-script-tests",
@@ -1166,6 +1166,34 @@
         "CI"
       ],
       "run": "TLA2TOOLS_JAR=\"$RUNNER_TEMP/tla2tools.jar\" bun tests/tla/drivers/compaction_progress/driver.ts --self-check"
+    },
+    {
+      "job": "tla-live-row",
+      "step": "Model-check the live and finished turn-status row and its planted mutants",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'tla-live-row')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nTLA2TOOLS_JAR=\"$jar\" tests/tla/live_row/check.sh"
+    },
+    {
+      "job": "tla-mail-tool-yield",
+      "step": "Model-check mail tool yield and its planted mutants",
+      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'tla-mail-tool-yield')",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "set -euo pipefail\njar=\"$RUNNER_TEMP/tla2tools.jar\"\nscripts/download-tla2tools.sh \"$jar\"\nTLA2TOOLS_JAR=\"$jar\" tests/tla/mail_tool_yield/check.sh"
     },
     {
       "job": "tla-live-steering",
@@ -3249,7 +3277,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "python3 -m unittest scripts.tests.test_binary_size scripts.tests.test_pgso_size_estimate -v"
+      "run": "python3 -m unittest scripts.tests.test_binary_size -v"
     },
     {
       "job": "binary-size",
@@ -3351,18 +3379,6 @@
     },
     {
       "job": "binary-size",
-      "step": "Estimate the PGSO size",
-      "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
-      "if": "${{ !cancelled() && github.event_name == 'pull_request' }}",
-      "job_continue_on_error": "",
-      "continue_on_error": "true",
-      "working_directory": "",
-      "shell": "",
-      "required_by": [],
-      "run": ">-"
-    },
-    {
-      "job": "binary-size",
       "step": "Attribute Linux size growth",
       "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
       "if": "${{ !cancelled() && steps.linux-report.outputs.needs_attribution == 'true' }}",
@@ -3371,7 +3387,7 @@
       "working_directory": "",
       "shell": "",
       "required_by": [],
-      "run": "set -euo pipefail\nevidence_dir=\"$RUNNER_TEMP/fx-binary-size-evidence\"\npython3 -m scripts.binary_size_attribution \\\n  --target \"$TARGET\" \\\n  --total-delta-bytes \"$DELTA_BYTES\" \\\n  --repo-root \"$PWD\" \\\n  --base-sha \"$BASE_SHA\" \\\n  --head-zig \"$HEAD_ZIG\" \\\n  --base-zig \"$BASE_ZIG\" \\\n  --head-cache-dir \"$RUNNER_TEMP/fx-head-cache\" \\\n  --base-cache-dir \"$RUNNER_TEMP/fx-base-cache\" \\\n  --global-cache-dir \"$RUNNER_TEMP/fx-global-cache\" \\\n  --pgso-estimate-json \"$evidence_dir/pgso-estimate.json\" \\\n  --output-json \"$evidence_dir/attribution.json\" \\\n  --output-markdown \"$evidence_dir/attribution.md\" \\\n  --step-summary \"$GITHUB_STEP_SUMMARY\""
+      "run": "set -euo pipefail\nevidence_dir=\"$RUNNER_TEMP/fx-binary-size-evidence\"\npython3 -m scripts.binary_size_attribution \\\n  --target \"$TARGET\" \\\n  --total-delta-bytes \"$DELTA_BYTES\" \\\n  --repo-root \"$PWD\" \\\n  --base-sha \"$BASE_SHA\" \\\n  --head-zig \"$HEAD_ZIG\" \\\n  --base-zig \"$BASE_ZIG\" \\\n  --head-cache-dir \"$RUNNER_TEMP/fx-head-cache\" \\\n  --base-cache-dir \"$RUNNER_TEMP/fx-base-cache\" \\\n  --global-cache-dir \"$RUNNER_TEMP/fx-global-cache\" \\\n  --output-json \"$evidence_dir/attribution.json\" \\\n  --output-markdown \"$evidence_dir/attribution.md\" \\\n  --step-summary \"$GITHUB_STEP_SUMMARY\""
     },
     {
       "job": "session-compat",
@@ -3972,76 +3988,6 @@
         "CI"
       ],
       "run": "read -r -a targets <<< \"$TARGETS\"\ntest \"${#targets[@]}\" -gt 0\nfailed=()\nfor target in \"${targets[@]}\"; do\n  printf '::group::Fuzz %s\\n' \"$target\"\n  printf '=== Fuzz target: %s ===\\n' \"$target\"\n  if python3 -m scripts.fuzz_nightly run \\\n    --target \"$target\" \\\n    --out \"fuzz-output/$target\" \\\n    --budget-seconds 1\n  then\n    rm -rf \"fuzz-output/$target\"\n  else\n    printf '::error title=Fuzz target failed::%s\\n' \"$target\"\n    failed+=(\"$target\")\n  fi\n  printf '::endgroup::\\n'\ndone\nif [ \"${#failed[@]}\" -gt 0 ]; then\n  printf 'Failed fuzz targets (%s): %s\\n' \"${#failed[@]}\" \"${failed[*]}\" >&2\n  exit 1\nfi"
-    },
-    {
-      "job": "pgso-stale-linux-arm64",
-      "step": "Require native arm64 host",
-      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')",
-      "if": "",
-      "job_continue_on_error": "",
-      "continue_on_error": "",
-      "working_directory": "",
-      "shell": "",
-      "required_by": [
-        "CI"
-      ],
-      "run": "test \"$(uname -m)\" = aarch64"
-    },
-    {
-      "job": "pgso-stale-linux-arm64",
-      "step": "Find the last qualified night's profile",
-      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')",
-      "if": "",
-      "job_continue_on_error": "",
-      "continue_on_error": "",
-      "working_directory": "",
-      "shell": "",
-      "required_by": [
-        "CI"
-      ],
-      "run": "set +e\nnight=$(python3 -m scripts.pgso.stale find-profile --repo \"$GITHUB_REPOSITORY\" --target aarch64-linux)\nrc=$?\nset -e\nprintf '%s\\n' \"$night\"\nif [ \"$rc\" -eq 75 ]; then\n  status=$(jq -r '.status // empty' <<<\"$night\")\n  if [ \"$status\" != \"profile_stale\" ]; then\n    echo \"::error::find-profile exited 75 without status=profile_stale\"\n    exit 75\n  fi\n  echo \"::notice::No fresh PGSO stale profile is available yet; skipping PR stale check until the profile refreshes.\"\n  printf 'outcome=profile_stale\\n' >> \"$GITHUB_OUTPUT\"\n  exit 0\nelif [ \"$rc\" -ne 0 ]; then\n  exit \"$rc\"\nfi\n{\n  printf 'outcome=ok\\n'\n  printf 'run-id=%s\\n' \"$(jq -r .run_id <<<\"$night\")\"\n  printf 'artifact=%s\\n' \"$(jq -r .artifact <<<\"$night\")\"\n  printf 'head-sha=%s\\n' \"$(jq -r .head_sha <<<\"$night\")\"\n} >> \"$GITHUB_OUTPUT\""
-    },
-    {
-      "job": "pgso-stale-linux-arm64",
-      "step": "Download the night's candidate artifact",
-      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')",
-      "if": "steps.night.outputs.outcome == 'ok'",
-      "job_continue_on_error": "",
-      "continue_on_error": "",
-      "working_directory": "",
-      "shell": "",
-      "required_by": [
-        "CI"
-      ],
-      "run": "gh run download \"$RUN_ID\" --repo \"$GITHUB_REPOSITORY\" --name \"$ARTIFACT\" --dir \"$RUNNER_TEMP/fx-pgso-night\""
-    },
-    {
-      "job": "pgso-stale-linux-arm64",
-      "step": "Build the candidate from the night's profile",
-      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')",
-      "if": "steps.night.outputs.outcome == 'ok'",
-      "job_continue_on_error": "",
-      "continue_on_error": "",
-      "working_directory": "",
-      "shell": "",
-      "required_by": [
-        "CI"
-      ],
-      "run": "set +e\npython3 -m scripts.pgso.stale candidate \\\n  --profile-dir \"$RUNNER_TEMP/fx-pgso-night\" \\\n  --output-dir \"$RUNNER_TEMP/fx-pgso-stale\" \\\n  --llvm-bin \"${{ steps.setup.outputs.llvm-bin }}\" \\\n  --target aarch64-linux\nrc=$?\nset -e\nif [ \"$rc\" -eq 75 ]; then\n  manifest=\"$RUNNER_TEMP/fx-pgso-stale/manifest.json\"\n  if [ ! -f \"$manifest\" ] || [ \"$(jq -r '.status // empty' \"$manifest\")\" != \"profile_stale\" ]; then\n    echo \"::error::stale candidate exited 75 without a status=profile_stale manifest\"\n    exit 75\n  fi\n  echo \"::notice::PGSO profile (${{ steps.night.outputs.head-sha }}) drifted past the 10% cap; skipping PR failure until the profile refreshes.\"\n  printf 'outcome=profile_stale\\n' >> \"$GITHUB_OUTPUT\"\n  exit 0\nelif [ \"$rc\" -ne 0 ]; then\n  exit \"$rc\"\nfi\nprintf 'outcome=success\\n' >> \"$GITHUB_OUTPUT\""
-    },
-    {
-      "job": "pgso-stale-linux-arm64",
-      "step": "Smoke test the candidate",
-      "job_if": "contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')",
-      "if": "steps.build.outputs.outcome == 'success'",
-      "job_continue_on_error": "",
-      "continue_on_error": "",
-      "working_directory": "",
-      "shell": "",
-      "required_by": [
-        "CI"
-      ],
-      "run": "scripts/smoke-binary.sh \"$RUNNER_TEMP/fx-pgso-stale/candidate/fx\""
     },
     {
       "job": "split-opt-ir-tests",

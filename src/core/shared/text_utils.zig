@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const display_width = @import("display_width.zig");
 const ascii_case = @import("ascii_case.zig");
+const sort_utils = @import("sort_utils.zig");
 const testing_allocator = @import("testing_allocator.zig");
 const url_reader = @import("url_reader.zig");
 
@@ -10,13 +11,63 @@ pub const containsIgnoreCase = ascii_case.containsIgnoreCase;
 pub const hasMajorVersionAtLeast = ascii_case.hasMajorVersionAtLeast;
 pub const hasWordIgnoreCase = ascii_case.hasWordIgnoreCase;
 
+/// Writes `value` as a JSON string, replacing each byte outside a valid UTF-8
+/// sequence with `\ufffd` so the output stays valid UTF-8 (RFC 8259 section 8.1).
 pub noinline fn writeJsonString(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
-    return std.json.Stringify.encodeJsonString(value, .{}, writer);
+    if (std.unicode.utf8ValidateSlice(value)) {
+        return std.json.Stringify.encodeJsonString(value, .{}, writer);
+    }
+    try writer.writeByte('"');
+    var start: usize = 0;
+    var index: usize = 0;
+    while (index < value.len) {
+        if (validUtf8SequenceLength(value, index)) |sequence_len| {
+            index += sequence_len;
+            continue;
+        }
+        if (index > start) {
+            try std.json.Stringify.encodeJsonStringChars(value[start..index], .{}, writer);
+        }
+        try writer.writeAll("\\ufffd");
+        index += 1;
+        start = index;
+    }
+    if (start < value.len) {
+        try std.json.Stringify.encodeJsonStringChars(value[start..], .{}, writer);
+    }
+    return writer.writeByte('"');
 }
 
 noinline fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) std.Io.Writer.Error!void {
     if (value) |s| return writeJsonString(writer, s);
     return writer.writeAll("null");
+}
+
+/// Writes `value` as compact JSON with object keys sorted, so key order and spacing do not change the bytes; callers must bound nesting with `json_depth` or `server_json_depth.within`.
+pub noinline fn writeSortedJson(arena: std.mem.Allocator, out: *std.Io.Writer, value: std.json.Value) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
+    switch (value) {
+        .object => |object| {
+            const keys = try arena.dupe([]const u8, object.keys());
+            sort_utils.sort([]const u8, keys, {}, sort_utils.lessThanBytes);
+            try out.writeByte('{');
+            for (keys, 0..) |key, index| {
+                if (index > 0) try out.writeByte(',');
+                try writeJsonCompact(key, out);
+                try out.writeByte(':');
+                try writeSortedJson(arena, out, object.get(key).?);
+            }
+            try out.writeByte('}');
+        },
+        .array => |array| {
+            try out.writeByte('[');
+            for (array.items, 0..) |item, index| {
+                if (index > 0) try out.writeByte(',');
+                try writeSortedJson(arena, out, item);
+            }
+            try out.writeByte(']');
+        },
+        else => try writeJsonCompact(value, out),
+    }
 }
 
 /// Appends arbitrary `bytes` as a quoted JSON string, escaping non-printable-ASCII
@@ -959,7 +1010,7 @@ pub fn isTerminalSafe(raw: []const u8) bool {
 
 /// Returns true when `raw` draws as it is under `appendTerminalSafeText`:
 /// line breaks and tabs are its only control bytes, and the rest is valid
-/// UTF-8 with no C1 control.
+/// UTF-8 with no C1 or bidirectional formatting control.
 pub fn isTerminalSafeText(raw: []const u8) bool {
     var index: usize = 0;
     while (index < raw.len) {
@@ -978,11 +1029,12 @@ pub fn isTerminalSafeText(raw: []const u8) bool {
 
 /// Appends prose of any number of lines, such as a prompt or a model's reply,
 /// ready to draw: line breaks and tabs stay, a carriage return before a line
-/// break is dropped, and every other control byte, C1 control, and invalid
-/// UTF-8 byte becomes the visible escape `encodeTerminalSafe` writes. Unlike
-/// `appendTerminalSafeLine`, it keeps zero-width joiners, direction marks,
-/// and other invisible format characters, which emoji sequences and some
-/// scripts need.
+/// break is dropped, and every other control byte, C1 control, bidirectional
+/// formatting control (U+202A to U+202E, U+2066 to U+2069), and invalid UTF-8
+/// byte becomes the visible escape `encodeTerminalSafe` writes. Unlike
+/// `appendTerminalSafeLine`, it keeps zero-width joiners, direction marks
+/// (U+061C, U+200E, U+200F), and other invisible format characters that emoji
+/// sequences and some scripts need.
 pub fn appendTerminalSafeText(
     alloc: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -1173,14 +1225,86 @@ test "terminal-safe text keeps its lines and tabs and shows every other control 
 
     try std.testing.expect(isTerminalSafeText("one\ttwo\nthree caf\xc3\xa9"));
 
-    // A joined emoji, a zero-width non-joiner, and a right-to-left mark stay.
-    const joined = "team \u{1f469}\u{200d}\u{1f4bb} \u{200c}\u{200f}";
+    // A joined emoji, a zero-width non-joiner, directional marks, and RTL/CJK text stay.
+    const joined = "team \u{1f469}\u{200d}\u{1f4bb} \u{200c}\u{061c}\u{200e}\u{200f} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{05e9}\u{05dc}\u{05d5}\u{05dd} \u{65e5}\u{672c}\u{8a9e}";
     try std.testing.expect(isTerminalSafeText(joined));
     out.clearRetainingCapacity();
     try appendTerminalSafeText(alloc, &out, joined);
     try std.testing.expectEqualStrings(joined, out.items);
-    for ([_][]const u8{ "a\x1bb", "a\xc2\x9bb", "a\r\nb", "a\x7fb", "a\xffb" }) |raw| {
+    for ([_][]const u8{ "a\x1bb", "a\xc2\x9bb", "a\r\nb", "a\x7fb", "a\xffb", "a\u{202e}b", "a\u{2066}b" }) |raw| {
         try std.testing.expect(!isTerminalSafeText(raw));
+    }
+}
+
+test "terminal-safe text escapes bidirectional formatting controls and keeps directional marks" {
+    const alloc = std.testing.allocator;
+    const raw = "a\u{061c}b\u{200e}\u{200f}c\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}d\u{2066}\u{2067}\u{2068}\u{2069}e";
+    const escaped = "a\u{061c}b\u{200e}\u{200f}c\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}d\\u{2066}\\u{2067}\\u{2068}\\u{2069}e";
+    try std.testing.expect(!isTerminalSafeText(raw));
+    for ([_][]const u8{ "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}" }) |ctrl| {
+        try std.testing.expect(!isTerminalSafeText(ctrl));
+        try std.testing.expect(!isTerminalSafe(ctrl));
+    }
+    for ([_][]const u8{ "\u{061c}", "\u{200e}", "\u{200f}" }) |mark| {
+        try std.testing.expect(isTerminalSafeText(mark));
+        try std.testing.expect(!isTerminalSafe(mark));
+    }
+    const text = try dupeTerminalSafeText(alloc, raw);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(escaped, text);
+    try std.testing.expect(isTerminalSafeText(text));
+
+    const line = try alloc.print("{f}", .{terminalSafeTextLine(raw)});
+    defer alloc.free(line);
+    try std.testing.expectEqualStrings(escaped, line);
+
+    const kept = "\u{061b}\u{061c}\u{061d}\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{2010}\u{2029}\u{202f}\u{2065}\u{206a} \u{1f469}\u{200d}\u{1f4bb} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{05e9}\u{05dc}\u{05d5}\u{05dd}";
+    try std.testing.expect(isTerminalSafeText(kept));
+    const kept_text = try dupeTerminalSafeText(alloc, kept);
+    defer alloc.free(kept_text);
+    try std.testing.expectEqualStrings(kept, kept_text);
+}
+
+test "seeded fuzz appendTerminalSafeText escapes all bidi formatting controls and preserves directional marks" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7460_f022);
+    const rng = prng.random();
+    const tokens = [_][]const u8{
+        "a",        "Z",        "0",        " ",        "\t",        "\n",
+        "\r\n",     "\r",       "\x1b",     "\u{009b}", "\u{061c}",  "\u{200b}",
+        "\u{200c}", "\u{200d}", "\u{200e}", "\u{200f}", "\u{202a}",  "\u{202b}",
+        "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}",  "\u{2068}",
+        "\u{2069}", "\u{0645}", "\u{05e9}", "\u{65e5}", "\u{1f469}", "&#x202e;",
+        "\xff",
+    };
+    const forbidden = [_][]const u8{
+        "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}",
+        "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}",
+    };
+
+    for (0..1000) |_| {
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(alloc);
+        var has_forbidden = false;
+        const n = rng.intRangeAtMost(usize, 0, 24);
+        for (0..n) |_| {
+            const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+            try raw.appendSlice(alloc, tok);
+            for (forbidden) |f| {
+                if (std.mem.eql(u8, tok, f)) has_forbidden = true;
+            }
+        }
+        if (has_forbidden) try std.testing.expect(!isTerminalSafeText(raw.items));
+        const safe = try dupeTerminalSafeText(alloc, raw.items);
+        defer alloc.free(safe);
+        try std.testing.expect(isTerminalSafeText(safe));
+        for (forbidden) |f| {
+            try std.testing.expect(std.mem.find(u8, safe, f) == null);
+        }
+        // Idempotent: encoding an already terminal-safe string returns it unchanged.
+        const again = try dupeTerminalSafeText(alloc, safe);
+        defer alloc.free(again);
+        try std.testing.expectEqualStrings(safe, again);
     }
 }
 
@@ -3769,7 +3893,7 @@ const TerminalSafeToken = struct {
 };
 
 /// The code points a token writes as an escape: every non-printing one, or
-/// only the C1 controls a terminal acts on.
+/// only the C1 and bidirectional formatting controls a terminal acts on.
 const EscapedCodepoints = enum { non_printing, controls };
 
 fn terminalSafeToken(raw: []const u8, index: usize, buf: *[12]u8) TerminalSafeToken {
@@ -3803,7 +3927,7 @@ fn escapedToken(
     };
     const escape = switch (codepoints) {
         .non_printing => isNonPrintingCodepoint(codepoint),
-        .controls => isC1Control(codepoint),
+        .controls => isC1Control(codepoint) or isBidiFormattingControl(codepoint),
     };
     if (escape) {
         return .{ .source_len = sequence_len, .bytes = writeCodepointEscape(buf, codepoint) };
@@ -3853,12 +3977,21 @@ fn isC1Control(codepoint: u21) bool {
     return codepoint >= 0x80 and codepoint <= 0x9f;
 }
 
+/// Unicode bidirectional formatting controls that embed, override, or isolate
+/// text: U+202A to U+202E and U+2066 to U+2069. Ordinary directional marks
+/// (U+061C, U+200E, U+200F) stay outside this set so prose in scripts such as
+/// Arabic and Hebrew keeps them intact.
+pub fn isBidiFormattingControl(codepoint: u21) bool {
+    return (codepoint >= 0x202a and codepoint <= 0x202e) or
+        (codepoint >= 0x2066 and codepoint <= 0x2069);
+}
+
 /// The tags block (U+E0000 to U+E007F) and the supplementary variation
 /// selectors (U+E0100 to U+E01EF) draw nothing, so text can hide words in
 /// them, such as in an approval's command; they show as escapes too. The
 /// Arabic letter mark (U+061C) is a bidirectional control like the marks
 /// from U+200E, so it shows as an escape with them.
-fn isNonPrintingCodepoint(codepoint: u21) bool {
+pub fn isNonPrintingCodepoint(codepoint: u21) bool {
     return isC1Control(codepoint) or
         codepoint == 0x061c or
         (codepoint >= 0x200b and codepoint <= 0x200f) or
@@ -6135,7 +6268,7 @@ pub fn isSecretKey(key: []const u8) bool {
         if (eqlIgnoreCase(key, name)) return true;
     }
     for (secret_key_parts) |part| {
-        if (containsIgnoreCase(key, part)) return true;
+        if (containsIgnoreCase(key, part)) return !secretKeyClearedByBenignWords(key);
     }
     return false;
 }
@@ -6158,25 +6291,77 @@ test "isCountKey names counts, not words that end in count" {
     for ([_][]const u8{ "account", "account_pin", "token", "secretcount", "Count" }) |key| try std.testing.expect(!isCountKey(key));
 }
 
+pub const max_benign_key_bytes = 256;
+
+/// Whether `word` matches `secret_key_words` before benign-word clearing.
+pub noinline fn hasRawSecretKeyPart(word: []const u8) bool {
+    for (secret_key_words) |part| if (containsIgnoreCase(word, part)) return true;
+    return false;
+}
+
 /// Whether `word` holds a name or a part of the one key rule (`isSecretKey`),
 /// also written with `-` or with no separator in place of `_`, such as
 /// `x-api-key` or `privateKey`. Compared in any case. `fx ask --json` cuts
 /// free text before the first line that holds such a word.
-pub fn hasSecretKeyPart(word: []const u8) bool {
-    inline for (secret_key_words) |part| {
-        if (containsIgnoreCase(word, part)) return true;
+pub noinline fn hasSecretKeyPart(word: []const u8) bool {
+    var i: usize = 0;
+    while (i < word.len) : (i += 1) {
+        const start = i;
+        while (i < word.len and isTokenChar(word[i])) i += 1;
+        if (hasRawSecretKeyPart(word[start..i]) and !secretKeyClearedByBenignWords(word[start..i])) return true;
     }
     return false;
 }
 
-/// Whether `text` ends with a name or a part of the key rule, as
-/// `hasSecretKeyPart` reads them; a scan that feeds a word one byte at a
-/// time asks this after each byte.
-pub fn endsWithSecretKeyPart(text: []const u8) bool {
-    if (text.len == 0 or !secret_key_word_last_bytes[std.ascii.toLower(text[text.len - 1])]) return false;
-    inline for (secret_key_words) |part| {
-        if (std.ascii.endsWithIgnoreCase(text, part)) return true;
+noinline fn secretKeyClearedByBenignWords(text: []const u8) bool {
+    if (text.len > max_benign_key_bytes) return false;
+    var buf: [max_benign_key_bytes]u8 = undefined;
+    var len: usize, var i: usize = .{ 0, 0 };
+    while (i < text.len) : (len += 1) {
+        const skip = secretKeyBenignLenAt(text[i..]);
+        buf[len] = if (skip > 0) 0 else text[i];
+        i += @max(skip, 1);
     }
+    const rest = buf[0..len];
+    if (len == text.len or hasRawSecretKeyPart(rest)) return false;
+    var it = std.mem.splitScalar(u8, "creds|auth|pass|cred|key|sig|pwd|otp|pin|tok", '|');
+    while (it.next()) |w| if (w.len <= len) for (0..len - w.len + 1) |at| {
+        if (eqlIgnoreCase(rest[at..][0..w.len], w) and isAlphaWordEdge(rest, at, true) and
+            isAlphaWordEdge(rest, at + w.len, false)) return false;
+    };
+    return true;
+}
+
+noinline fn secretKeyBenignLenAt(tail: []const u8) usize {
+    if (tail.len <= 6) return 0;
+    const is_tok = eqlIgnoreCase(tail[0..6], "tokeni") and ((tail[6] | 0x20) == 'z' or (tail[6] | 0x20) == 's');
+    if (!is_tok and !eqlIgnoreCase(tail[0..6], "secret")) return 0;
+    const stem: usize = if (is_tok) 7 else 6;
+    const list = if (is_tok) "ations|ation|able|ers|ing|er|ed|es|e" else "ariats|arial|ariat|aries|ions|ary|ion|ory";
+    var it = std.mem.splitScalar(u8, list, '|');
+    next: while (it.next()) |suf| {
+        const end = stem + suf.len;
+        if (end > tail.len or !eqlIgnoreCase(tail[stem..end], suf) or !isAlphaWordEdge(tail, end, false)) continue;
+        const upper = std.ascii.isUpper(tail[1]);
+        for (tail[0..end], 0..) |ch, j| if (std.ascii.isUpper(ch) != upper and (j > 0 or upper)) continue :next;
+        return end;
+    }
+    return 0;
+}
+
+noinline fn isAlphaWordEdge(s: []const u8, i: usize, left: bool) bool {
+    if (i == if (left) @as(usize, 0) else s.len) return true;
+    const a, const b = .{ s[i - 1], s[i] };
+    return !std.ascii.isAlphabetic(if (left) a else b) or (std.ascii.isLower(a) and std.ascii.isUpper(b)) or
+        (left and std.ascii.isUpper(a) and std.ascii.isUpper(b) and i + 1 < s.len and std.ascii.isLower(s[i + 1]));
+}
+
+/// Whether `text` ends with a name or a part of the key rule, as
+/// `hasRawSecretKeyPart` reads them; a scan that feeds a word one byte at a
+/// time asks this after each byte.
+pub noinline fn endsWithSecretKeyPart(text: []const u8) bool {
+    if (text.len == 0 or !secret_key_word_last_bytes[std.ascii.toLower(text[text.len - 1])]) return false;
+    for (secret_key_words) |part| if (std.ascii.endsWithIgnoreCase(text, part)) return true;
     return false;
 }
 
@@ -6249,6 +6434,365 @@ test "hasSecretKeyPart finds the key rule's names and parts with any separator a
     for (secret) |word| try std.testing.expect(hasSecretKeyPart(word));
     const plain = [_][]const u8{ "name", "owner", "region", "api", "key", "private", "pass" };
     for (plain) |word| try std.testing.expect(!hasSecretKeyPart(word));
+}
+
+test "benign_secret_words: benign words stay visible and real secrets stay hidden" {
+    const hidden = [_][]const u8{
+        "api_token",
+        "accessToken",
+        "GITHUB_TOKEN2",
+        "token",
+        "apitoken",
+        "authtoken",
+        "mytoken",
+        "bottoken",
+        "dbpassword",
+        "clientsecret",
+        "secretkey",
+        "apikey",
+        "userpassword",
+        "PGPASSWORD",
+        "SECRET_KEY",
+        "tokensecret",
+        "tokenizer_token",
+        "tokenizer_secret",
+        "tokenizer_api_key",
+        "detokenizer_auth_token",
+        "secretary_password",
+        "secretary_token",
+        "tokenizertoken",
+        "tokenizersecret",
+        "tokentokenizer",
+        "secrettokenizer",
+        "tokenIzer",
+        "secretAry",
+        "secretArn",
+        "SECRETARN",
+        "secretEnv",
+        "SECRETENV",
+        "secretEd25519",
+        "SECRETED25519",
+        "SECRETE",
+        "SECRETES",
+        "secretEndsLine",
+        "tokenIssuer",
+        "TOKENISSUER",
+        "TOKENIZERCONFIG",
+        "passwordless",
+        "passwordless_otp",
+        "passwordless_code",
+        "totoken",
+        "atoken",
+        "tokenx",
+        "tiktoken_tokenizer",
+        "tokenizer_passwd",
+        "tokenizer_database_url",
+        "tokenizer_key",
+        "my_tokenizer_key",
+        "x-tokenizer-key",
+        "tokenizerKey",
+        "auth_tokenizer",
+        "tokenizer_auth",
+        "tokenizer_sig",
+        "tokenizer_pass",
+        "tokenizer_pwd",
+        "tokenizer_cred",
+        "secretary_key",
+        "secretary_auth",
+        "tok_tokenizer_en",
+        "TOKENizer",
+        "SECRETary",
+        "SECRETion",
+        "TOKENIzer",
+        "SECRETAry",
+        "tOKENIZER",
+        "TOkenizer",
+        "tokenizer_OAuth",
+        "OAuthTokenizer",
+        "tokenizerSSHKey",
+        "tokenizerTLSKey",
+        "tokenizerAWSKey",
+        "tokenizerJWTAuth",
+        "tokenizerDBPass",
+    };
+    for (hidden) |word| {
+        std.testing.expect(isSecretKey(word)) catch |err| {
+            std.debug.print("expected isSecretKey({s}) == true\n", .{word});
+            return err;
+        };
+        std.testing.expect(hasSecretKeyPart(word)) catch |err| {
+            std.debug.print("expected hasSecretKeyPart({s}) == true\n", .{word});
+            return err;
+        };
+    }
+
+    for ([_][]const u8{ "x-api-key", "privateKey" }) |word| {
+        std.testing.expect(hasSecretKeyPart(word)) catch |err| {
+            std.debug.print("expected hasSecretKeyPart({s}) == true\n", .{word});
+            return err;
+        };
+    }
+
+    const counts = [_][]const u8{
+        "max_tokens",
+        "token_count",
+        "token-count",
+        "tokenCount",
+        "INPUT_TOKEN_COUNT",
+        "input_tokens",
+        "output_tokens",
+        "maxOutputTokens",
+    };
+    for (counts) |word| {
+        try std.testing.expect(isSecretKey(word));
+        try std.testing.expect(hasSecretKeyPart(word));
+        try std.testing.expect(isCountKey(word));
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const masked_keys = [_][]const u8{
+        "api_token",
+        "apitoken",
+        "authtoken",
+        "tokenizer_token",
+        "tokenizer_key",
+        "dbpassword",
+        "clientsecret",
+    };
+    for (masked_keys) |key| {
+        const input = try alloc.print("{s}=foo", .{key});
+        const expected = try alloc.print("{s}=[redacted]", .{key});
+        const actual = try maskSecrets(alloc, input);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    const benign = [_][]const u8{
+        "detokenizer",
+        "detokenizer.py",
+        "tokenizer",
+        "tokenizer.json",
+        "tokenizer_config",
+        "tokenize",
+        "tokenization",
+        "tokenizing",
+        "tokenized",
+        "tokenizes",
+        "tokenizable",
+        "tokenizers",
+        "retokenize",
+        "untokenized",
+        "pretokenize",
+        "subtokenizer",
+        "bpe_tokenizer",
+        "fast_tokenizer",
+        "TOKENIZERS_PARALLELISM",
+        "TOKENIZER",
+        "Tokenizer",
+        "DeTokenizer",
+        "Detokenizer",
+        "DETOKENIZER",
+        "deTokenizer",
+        "TokenizerConfig",
+        "tokenizer2",
+        "tokeniser",
+        "detokeniser",
+        "tokenisation",
+        "secretary",
+        "secretaries",
+        "secretarial",
+        "secretariat",
+        "secretariats",
+        "undersecretary",
+        "SECRETARY_NAME",
+        "secretion",
+        "secretions",
+        "secretory",
+        "tokenize_argv",
+        "tokenizeAny",
+        "tokenizeScalar",
+    };
+    for (benign) |word| {
+        std.testing.expect(!isSecretKey(word)) catch |err| {
+            std.debug.print("expected isSecretKey({s}) == false\n", .{word});
+            return err;
+        };
+        std.testing.expect(!hasSecretKeyPart(word)) catch |err| {
+            std.debug.print("expected hasSecretKeyPart({s}) == false\n", .{word});
+            return err;
+        };
+    }
+
+    try std.testing.expectEqualStrings("detokenizer_path=foo", try maskSecrets(alloc, "detokenizer_path=foo"));
+}
+
+test "benign_secret_words: differential fuzz never exposes a secret hidden by the old rule" {
+    const OldRule = struct {
+        const names = [_][]const u8{ "passwd", "database_url" };
+        const parts = [_][]const u8{ "password", "api_key", "apikey", "secret", "token", "private_key", "access_key" };
+        const words = [_][]const u8{
+            "passwd",
+            "database_url",
+            "database-url",
+            "databaseurl",
+            "password",
+            "api_key",
+            "api-key",
+            "apikey",
+            "secret",
+            "token",
+            "private_key",
+            "private-key",
+            "privatekey",
+            "access_key",
+            "access-key",
+            "accesskey",
+        };
+
+        fn oldIsSecretKey(key: []const u8) bool {
+            for (names) |name| {
+                if (eqlIgnoreCase(key, name)) return true;
+            }
+            for (parts) |part| {
+                if (containsIgnoreCase(key, part)) return true;
+            }
+            return false;
+        }
+
+        fn oldHasSecretKeyPart(word: []const u8) bool {
+            inline for (words) |part| {
+                if (containsIgnoreCase(word, part)) return true;
+            }
+            return false;
+        }
+
+        fn randomizeCase(rng: std.Random, buf: []u8) void {
+            for (buf) |*ch| {
+                if (std.ascii.isAlphabetic(ch.*)) {
+                    ch.* = if (rng.boolean()) std.ascii.toUpper(ch.*) else std.ascii.toLower(ch.*);
+                }
+            }
+        }
+    };
+
+    const secret_keys = [_][]const u8{
+        "token",          "api_token",      "access_token",   "refresh_token",
+        "id_token",       "auth_token",     "session_token",  "bearer_token",
+        "csrf_token",     "oauth_token",    "github_token",   "npm_token",
+        "bot_token",      "apitoken",       "authtoken",      "accesstoken",
+        "refreshtoken",   "bottoken",       "mytoken",        "secret",
+        "client_secret",  "api_secret",     "app_secret",     "jwt_secret",
+        "cookie_secret",  "webhook_secret", "signing_secret", "shared_secret",
+        "session_secret", "clientsecret",   "secretkey",      "api_key",
+        "apikey",         "x-api-key",      "private_key",    "privateKey",
+        "access_key",     "access_key_id",  "password",       "db_password",
+        "user_password",  "dbpassword",     "pgpassword",     "passwd",
+        "database_url",
+    };
+    const prefixes = [_][]const u8{ "", "my", "app", "svc", "prod", "dev", "db", "aws", "gh", "x", "user", "client", "auth", "edge", "v2" };
+    const suffixes = [_][]const u8{ "", "1", "2", "id", "val", "raw", "hex", "hash", "v1", "v2", "data", "str", "out", "cfg", "key", "url", "prod", "new", "old" };
+    const seps = [_][]const u8{ "", "_", "-", "." };
+    const adjacent = [_][]const u8{ "detokenizer", "tokenizer", "secretary" };
+
+    var prng = std.Random.DefaultPrng.init(0x2026_6019);
+    const rng = prng.random();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    var buf: [256]u8 = undefined;
+    var assign_buf: [256]u8 = undefined;
+
+    for (0..5_000) |iter| {
+        _ = arena.reset(.retain_capacity);
+        const alloc = arena.allocator();
+        const key = secret_keys[rng.uintLessThan(usize, secret_keys.len)];
+        const prefix = prefixes[rng.uintLessThan(usize, prefixes.len)];
+        const suffix = suffixes[rng.uintLessThan(usize, suffixes.len)];
+        const psep = if (prefix.len > 0) seps[rng.uintLessThan(usize, seps.len)] else "";
+        const ssep = if (suffix.len > 0) seps[rng.uintLessThan(usize, seps.len)] else "";
+        const adj_mode = rng.uintLessThan(u8, 3);
+        const adj = adjacent[rng.uintLessThan(usize, adjacent.len)];
+        const asep = seps[rng.uintLessThan(usize, seps.len)];
+
+        const slice = switch (adj_mode) {
+            0 => try std.mem.print(&buf, "{s}{s}{s}{s}{s}", .{ prefix, psep, key, ssep, suffix }),
+            1 => try std.mem.print(&buf, "{s}{s}{s}{s}{s}{s}{s}", .{ adj, asep, prefix, psep, key, ssep, suffix }),
+            else => try std.mem.print(&buf, "{s}{s}{s}{s}{s}{s}{s}", .{ prefix, psep, key, ssep, suffix, asep, adj }),
+        };
+        OldRule.randomizeCase(rng, slice);
+
+        if (OldRule.oldHasSecretKeyPart(slice)) {
+            std.testing.expect(hasSecretKeyPart(slice)) catch |err| {
+                std.debug.print("fuzz iter={d} exposed hasSecretKeyPart({s})\n", .{ iter, slice });
+                return err;
+            };
+        }
+        if (OldRule.oldIsSecretKey(slice)) {
+            std.testing.expect(isSecretKey(slice)) catch |err| {
+                std.debug.print("fuzz iter={d} exposed isSecretKey({s})\n", .{ iter, slice });
+                return err;
+            };
+        }
+
+        for (slice, 0..) |ch, idx| {
+            assign_buf[idx] = if (isAssignmentKeyChar(ch)) ch else '_';
+        }
+        const assign_key = assign_buf[0..slice.len];
+        if (OldRule.oldIsSecretKey(assign_key)) {
+            const line = try alloc.print("{s}=tok_test_D", .{assign_key});
+            const masked = try maskSecrets(alloc, line);
+            std.testing.expect(std.mem.find(u8, masked, "tok_test_D") == null) catch |err| {
+                std.debug.print("fuzz iter={d} maskSecrets leaked for {s}: {s}\n", .{ iter, assign_key, masked });
+                return err;
+            };
+        }
+    }
+
+    const benign_roots = [_][]const u8{
+        "detokenizer",
+        "tokenizer",
+        "tokenization",
+        "secretary",
+        "secretariat",
+        "secretion",
+        "secretory",
+    };
+    const benign_prefixes = [_][]const u8{ "", "bpe_", "fast_", "my_", "app_", "default_", "custom_", "v2_", "core-" };
+    const benign_suffixes = [_][]const u8{ "", "_config", "_path", "_name", "_dir", "_file", "_mode", "_state", "_list", "_map", "_model", "-config", "-path", ".py", ".json", ".txt", ".ts", "2", "Config", "Path", "Name", "File", "Mode" };
+
+    for (0..1_000) |iter| {
+        const root = benign_roots[rng.uintLessThan(usize, benign_roots.len)];
+        const prefix = benign_prefixes[rng.uintLessThan(usize, benign_prefixes.len)];
+        const suffix = benign_suffixes[rng.uintLessThan(usize, benign_suffixes.len)];
+        const upper_ok = suffix.len == 0 or !std.ascii.isAlphabetic(suffix[0]);
+        const case_mode = rng.uintLessThan(u8, if (upper_ok) 4 else 3);
+
+        var root_buf: [32]u8 = undefined;
+        @memcpy(root_buf[0..root.len], root);
+        const root_slice = root_buf[0..root.len];
+        switch (case_mode) {
+            0 => {},
+            1 => root_slice[0] = std.ascii.toUpper(root_slice[0]),
+            2 => if (std.mem.eql(u8, root, "detokenizer")) {
+                root_slice[2] = 'T';
+            },
+            else => _ = std.ascii.upperString(root_slice, root_slice),
+        }
+
+        const slice = try std.mem.print(&buf, "{s}{s}{s}", .{ prefix, root_slice, suffix });
+        if (case_mode == 3) _ = std.ascii.upperString(slice, slice);
+
+        std.testing.expect(!hasSecretKeyPart(slice)) catch |err| {
+            std.debug.print("benign fuzz iter={d} unexpected hasSecretKeyPart({s})\n", .{ iter, slice });
+            return err;
+        };
+        std.testing.expect(!isSecretKey(slice)) catch |err| {
+            std.debug.print("benign fuzz iter={d} unexpected isSecretKey({s})\n", .{ iter, slice });
+            return err;
+        };
+    }
 }
 
 fn isAssignmentKeyChar(c: u8) bool {
@@ -10455,6 +10999,98 @@ test "writeJsonCompact matches std.json.Stringify.value across string and value 
     );
     defer parsed.deinit();
     try expectSame(alloc, parsed.value);
+}
+
+test "writeJsonString replaces invalid UTF-8 bytes with \\ufffd" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        input: []const u8,
+        expected_json: []const u8,
+        expected_decoded: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .input = "", .expected_json = "\"\"", .expected_decoded = "" },
+        .{ .input = "hello \"world\"\nΩ界\u{fffd}", .expected_json = "\"hello \\\"world\\\"\\nΩ界\u{fffd}\"", .expected_decoded = "hello \"world\"\nΩ界\u{fffd}" },
+        .{ .input = "\xff", .expected_json = "\"\\ufffd\"", .expected_decoded = "\u{fffd}" },
+        .{ .input = "\xfe", .expected_json = "\"\\ufffd\"", .expected_decoded = "\u{fffd}" },
+        .{ .input = "\xff\xfe", .expected_json = "\"\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}" },
+        .{ .input = "\x80", .expected_json = "\"\\ufffd\"", .expected_decoded = "\u{fffd}" },
+        .{ .input = "\xc3", .expected_json = "\"\\ufffd\"", .expected_decoded = "\u{fffd}" },
+        .{ .input = "\xe2\x82", .expected_json = "\"\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}" },
+        .{ .input = "\xc0\xaf", .expected_json = "\"\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}" },
+        .{ .input = "\xe0\x80\xaf", .expected_json = "\"\\ufffd\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}\u{fffd}" },
+        .{ .input = "\xed\xa0\x80", .expected_json = "\"\\ufffd\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}\u{fffd}" },
+        .{ .input = "\xf4\x90\x80\x80", .expected_json = "\"\\ufffd\\ufffd\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}\u{fffd}\u{fffd}" },
+        .{ .input = "a\xff\"b\n\xc3", .expected_json = "\"a\\ufffd\\\"b\\n\\ufffd\"", .expected_decoded = "a\u{fffd}\"b\n\u{fffd}" },
+        .{ .input = "caf\xc3\xa9\xff\x00Ω", .expected_json = "\"caf\xc3\xa9\\ufffd\\u0000Ω\"", .expected_decoded = "caf\xc3\xa9\u{fffd}\x00Ω" },
+    };
+
+    for (cases) |case| {
+        var actual: std.Io.Writer.Allocating = .init(alloc);
+        defer actual.deinit();
+        try writeJsonString(&actual.writer, case.input);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(actual.written()));
+        try std.testing.expectEqualStrings(case.expected_json, actual.written());
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, actual.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(case.expected_decoded, parsed.value.string);
+
+        var compact: std.Io.Writer.Allocating = .init(alloc);
+        defer compact.deinit();
+        try writeJsonCompact(case.input, &compact.writer);
+        try std.testing.expectEqualStrings(case.expected_json, compact.written());
+
+        if (std.unicode.utf8ValidateSlice(case.input)) {
+            var expected: std.Io.Writer.Allocating = .init(alloc);
+            defer expected.deinit();
+            try std.json.Stringify.value(case.input, .{}, &expected.writer);
+            try std.testing.expectEqualStrings(expected.written(), actual.written());
+        }
+    }
+}
+
+test "seeded fuzz writeJsonString always emits valid UTF-8 JSON matching std for valid UTF-8" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7461_f022);
+    const rng = prng.random();
+    const interesting = [_]u8{ 0x00, 0x08, 0x0a, 0x0d, 0x1f, '"', '\\', '/', 0x7f, 0x80, 0xbf, 0xc0, 0xc2, 0xc3, 0xa9, 0xe0, 0xe2, 0x82, 0xac, 0xed, 0xa0, 0xf0, 0x9f, 0x98, 0x80, 0xf4, 0x90, 0xfe, 0xff };
+    var buf: [64]u8 = undefined;
+
+    for (0..2000) |_| {
+        const len = rng.intRangeAtMost(usize, 0, buf.len);
+        for (buf[0..len]) |*b| {
+            b.* = if (rng.boolean()) interesting[rng.uintLessThan(usize, interesting.len)] else rng.int(u8);
+        }
+        const input = buf[0..len];
+        var actual: std.Io.Writer.Allocating = .init(alloc);
+        defer actual.deinit();
+        try writeJsonString(&actual.writer, input);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(actual.written()));
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, actual.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value == .string);
+
+        var expected_decoded: std.ArrayList(u8) = .empty;
+        defer expected_decoded.deinit(alloc);
+        var i: usize = 0;
+        while (i < input.len) {
+            if (validUtf8SequenceLength(input, i)) |seq_len| {
+                try expected_decoded.appendSlice(alloc, input[i .. i + seq_len]);
+                i += seq_len;
+            } else {
+                try expected_decoded.appendSlice(alloc, "\u{fffd}");
+                i += 1;
+            }
+        }
+        try std.testing.expectEqualStrings(expected_decoded.items, parsed.value.string);
+        if (std.unicode.utf8ValidateSlice(input)) {
+            var expected: std.Io.Writer.Allocating = .init(alloc);
+            defer expected.deinit();
+            try std.json.Stringify.encodeJsonString(input, .{}, &expected.writer);
+            try std.testing.expectEqualStrings(expected.written(), actual.written());
+        }
+    }
 }
 
 test "maskSecrets redacts PEM private keys while keeping public blocks and prose" {

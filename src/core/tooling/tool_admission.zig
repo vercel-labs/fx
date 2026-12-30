@@ -463,7 +463,6 @@ pub const PreparedFileMutationCall = struct {
 /// without retaining decoded tool inputs or filesystem proof allocations.
 pub const FileMutationActionIdentity = struct {
     kind: file_mutation_contract.Kind,
-    edit_range_hash: ?types.ContentHash = null,
     target_hash: types.ContentHash,
     first_argument_hash: types.ContentHash,
     second_argument_hash: types.ContentHash,
@@ -487,7 +486,6 @@ pub const FileMutationActionIdentity = struct {
             },
             .edit => |edit| {
                 identity.first_argument_hash = hashIdentityField(edit.old_string);
-                if (edit.edit_range) |range| identity.edit_range_hash = hashIdentityField(range);
                 identity.second_argument_hash = hashIdentityField(edit.new_string);
             },
         }
@@ -3374,7 +3372,7 @@ pub fn revalidateLiveActionPermissionOutcome(
         outcome.human_approval.kind == .none and
         outcome.decision != .permission_required)
     {
-        const still_noop = try fileMutationStillNoop(arena, call, &outcome);
+        const still_noop = try fileMutationStillNoop(arena, input.workspace_root, call, &outcome);
 
         if (!still_noop) {
             // A "Reveal once" disclosure grant covers only the unchanged no-op
@@ -3433,6 +3431,7 @@ pub fn revalidateLiveActionPermissionOutcome(
 // whether it is still a no-op.
 fn fileMutationStillNoop(
     arena: Allocator,
+    workspace_root: []const u8,
     call: ToolCall,
     outcome: *command_admission.PermissionOutcome,
 ) !bool {
@@ -3444,6 +3443,7 @@ fn fileMutationStillNoop(
             if (new_auth.prepared == null) {
                 switch (try file_mutation.prepare(
                     arena,
+                    workspace_root,
                     call,
                     new_auth.input,
                     new_auth.policy_targets,
@@ -3458,6 +3458,60 @@ fn fileMutationStillNoop(
         },
         else => return false,
     }
+}
+
+test "fileMutationStillNoop resolves nested relative external path against workspace root" {
+    if (!builtin_tools_built) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    try tmp.dir.createDirPath(io_mod.getIo(), "external/nested/dir");
+    try tmp.dir.writeFile(io_mod.getIo(), .{
+        .sub_path = "external/nested/dir/same.txt",
+        .data = "same\n",
+    });
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    const nested = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "external/nested/dir");
+    defer alloc.free(nested);
+
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const call: ToolCall = .{
+        .id = "noop-nested-rel",
+        .name = "write_file",
+        .arguments_json = "{\"path\":\"../external/nested/dir/same.txt\",\"content\":\"same\\n\"}",
+    };
+    const input: file_mutation_contract.FileMutationInput = .{ .write = .{
+        .path = try arena.dupe(u8, "../external/nested/dir/same.txt"),
+        .content = try arena.dupe(u8, "same\n"),
+    } };
+    const policy_targets = switch (try permissions.evaluateFileMutationTargets(
+        arena,
+        workspace,
+        input,
+        .ask,
+        .{},
+        &.{},
+        &.{},
+    )) {
+        .evaluated => |value| value,
+        .target_resolution_failure, .policy_denied => return error.TestExpectedAllowed,
+    };
+
+    var wrong_outcome: command_admission.PermissionOutcome = .{
+        .execution_authority = .{ .file_mutation = .{ .input = input, .policy_targets = policy_targets } },
+    };
+    try std.testing.expect(!try fileMutationStillNoop(arena, nested, call, &wrong_outcome));
+    try std.testing.expect(wrong_outcome.execution_authority.?.file_mutation.prepared == null);
+
+    var outcome: command_admission.PermissionOutcome = .{
+        .execution_authority = .{ .file_mutation = .{ .input = input, .policy_targets = policy_targets } },
+    };
+    try std.testing.expect(try fileMutationStillNoop(arena, workspace, call, &outcome));
+    try std.testing.expect(outcome.execution_authority.?.file_mutation.prepared != null);
 }
 
 fn carryApprovedAuthority(
@@ -7310,24 +7364,6 @@ test "prepared file mutation admission decodes and resolves exactly once without
     try std.testing.expectEqual(@as(usize, 1), file_mutation_decode_count);
     try std.testing.expectEqual(@as(usize, 1), file_mutation_resolution_count);
     try std.testing.expectEqual(@as(usize, 0), file_mutation.targetResolutionCheckCountForTest());
-}
-
-test "edit_range and old_string both bind the external edit identity" {
-    const path = "/outside/file";
-    var input: file_mutation_contract.FileMutationInput = .{ .edit = .{
-        .path = @constCast(path),
-        .old_string = @constCast("old"),
-        .new_string = @constCast("new"),
-    } };
-    const exact = FileMutationActionIdentity.init(path, input);
-    input.edit.edit_range = @constCast("first");
-    const guarded = FileMutationActionIdentity.init(path, input);
-    try std.testing.expect(!exact.eql(guarded));
-    input.edit.edit_range = @constCast("second");
-    try std.testing.expect(!guarded.eql(FileMutationActionIdentity.init(path, input)));
-    input.edit.edit_range = @constCast("first");
-    input.edit.old_string = @constCast("different");
-    try std.testing.expect(!guarded.eql(FileMutationActionIdentity.init(path, input)));
 }
 
 test "external file action identity is canonical across call IDs and distinguishes changed content" {

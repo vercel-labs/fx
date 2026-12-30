@@ -2,7 +2,6 @@ const std = @import("std");
 const monitor_supported = @import("../monitor/monitor.zig").supported;
 const agents = @import("../agents/agents.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
-const wait_card = @import("../agent/wait_card.zig");
 const input_completion_runtime = @import("input_completion_runtime.zig");
 const app_auth_runtime = @import("app_auth_runtime.zig");
 const app_commands = @import("app_commands.zig");
@@ -25,7 +24,6 @@ const provider_runtime = @import("provider_runtime.zig");
 const debug_trace = @import("../shared/debug_trace.zig");
 const loop_trace = @import("../shared/loop_trace.zig");
 const diff_mod = @import("../output/diff.zig");
-const display_width = @import("../shared/display_width.zig");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const permission_request = @import("../permissions/permission_request.zig");
@@ -44,7 +42,6 @@ const interaction_state = @import("../../ui/footer/interaction_state.zig");
 const approval_ui = @import("../../ui/footer/approval_ui.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const render_input = @import("../../ui/footer/render_input.zig");
-const footer_row_text = @import("../../ui/footer/row_text.zig");
 const turn_clock = @import("../output/turn_clock.zig");
 const picker_presentation = @import("../../ui/footer/picker_presentation.zig");
 const footer_viewport = @import("../../ui/footer/viewport.zig");
@@ -100,6 +97,8 @@ const FrameAttemptResult = struct {
     /// What this frame showed of an approval, inline or on its own screen,
     /// recorded once it commits (`noteApprovalOnTerminal`).
     approval_receipt: ?interaction_state.ApprovalScreenCommit = null,
+    /// Stamp of the lent question prompt shown on this frame, or 0.
+    question_stamp: u64 = 0,
 
     fn is_committed(self: FrameAttemptResult) bool {
         return self.shadow_state.is_committed();
@@ -373,12 +372,6 @@ fn hookStatusText(app: anytype) []const u8 {
     }
     if (comptime @hasField(App, "folder_trust")) return app.folder_trust.statusText();
     return "";
-}
-
-fn pendingPromptActivityVisible(app: anytype) bool {
-    if (comptime !agents.hasAgentField(@TypeOf(app.*), "submission")) return false;
-    const pending = agents.screenAgentOf(app).submission.pending orelse return false;
-    return !pending.showsOwnState();
 }
 
 fn buildPendingSteeringCardProjection(
@@ -1177,6 +1170,7 @@ pub fn Runtime(comptime App: type) type {
                     if (stops_turn) visible_stream.active = false;
                 }
             }
+            if (visible_stream.active and steering.pending_feedback.len > 0) visible_stream.phase = .working;
             if (!visible_stream.active and app.pacer.hasCompletedAssistantPresentationTail()) {
                 if (app.pacer.completedAssistantPresentationTokenProgress()) |progress| {
                     visible_stream.token_progress = progress;
@@ -1204,10 +1198,10 @@ pub fn Runtime(comptime App: type) type {
                 app.hiddenAgentWaitingNote(waiting_note_buf)
             else
                 "";
-            const subagent_wait = if (comptime @hasDecl(App, "subagentWaitStatus"))
-                app.subagentWaitStatus()
+            const idle_wait: activity_status.IdleWait = if (comptime @hasDecl(App, "subagentWaitAt"))
+                app.subagentWaitAt(now_ms)
             else
-                @import("app_agents_runtime.zig").SubagentWait{};
+                .{};
             // A waiting note takes the subagents' count's place, and the
             // monitors stay beside it.
             const background: render_input.BackgroundWork = .{
@@ -1215,14 +1209,13 @@ pub fn Runtime(comptime App: type) type {
                     (if (waiting_note.len == 0) app.hiddenSubagentsWorking() else 0)
                 else
                     0,
-                .monitors = subagent_wait.monitors.count,
-                .reminders = subagent_wait.monitors.reminders,
+                .monitors = idle_wait.monitors,
+                .reminders = idle_wait.reminders,
             };
             return .{
                 .slash_registry = app.slashRegistry(),
                 .stream = visible_stream,
                 .compaction = if (comptime @hasDecl(@TypeOf(agent.worker), "compactionActivitySnapshot")) agent.worker.compactionActivitySnapshot() else .{},
-                .pending_prompt_activity = pendingPromptActivityVisible(app),
                 .waiting_clock = waitingRowClock(app, agent),
                 .completed_assistant_presentation_tail = app.pacer.hasCompletedAssistantPresentationTail(),
                 .writing_response = app.pacer.hasPending(),
@@ -1367,6 +1360,7 @@ pub fn Runtime(comptime App: type) type {
                 .agent_label = if (comptime @hasDecl(App, "footerAgentLabel")) app.footerAgentLabel() else "",
                 .waiting_note = waiting_note,
                 .background = background,
+                .idle_wait = idle_wait,
                 .mcp_status = if (comptime @hasField(App, "mcp")) app.mcp.hostStatusText() else "",
                 .hook_status = hookStatusText(app),
                 .trace_status = if (comptime @hasField(App, "trace_job")) app.trace_job.statusText() else "",
@@ -1390,9 +1384,8 @@ pub fn Runtime(comptime App: type) type {
                 .esc_clear_armed = app.input_runtime.gestures.escapeClearArmed(),
                 .esc_interrupt_armed = app.input_runtime.gestures.escapeInterruptArmed(),
                 .question = shownQuestion(app, agent),
-                .wait_card = shownWaitCard(app, agent),
                 .statusline = statusline,
-                .activity = activityProjection(app),
+                .activity = app.shell.worker_status_state().projection() orelse .none,
                 .input = &app.input_runtime,
             };
         }
@@ -1522,7 +1515,8 @@ pub fn Runtime(comptime App: type) type {
                 // run before the owed-rows guard so Ctrl+O closes and replays if
                 // held prose or a frozen held block is the only owed primary work.
                 const released_held_language = releaseHeldLanguageTextForExit(app);
-                if (!froze_held_block and !released_held_language and !app.shell.fullTranscriptOwesPrimaryRows()) return;
+                const flushed_pending_summary = app.shell.flushPendingTurnSummary(app.alloc) catch false;
+                if (!froze_held_block and !released_held_language and !flushed_pending_summary and !app.shell.fullTranscriptOwesPrimaryRows()) return;
                 // Best effort: if closing the alternate screen fails on exit,
                 // `shutdownInteractiveShellForProcessExit` still restores modes.
                 app_lifecycle.closeFullTranscript(
@@ -1539,17 +1533,22 @@ pub fn Runtime(comptime App: type) type {
                 // renders and commits once, escaped, before the exit frame replay;
                 // rejected wrong-language text is dropped).
                 const released_held_language = releaseHeldLanguageTextForExit(app);
-                if (app.shell.terminal_reset_pending or
-                    (!froze_held_block and
-                        !released_held_language and
-                        !app.shell.flow_unwritten and
-                        !app.shell.historyCatchupPending() and
-                        app.shell.tail_block_previews.pausedBlock() == null))
+                if (app.shell.terminal_reset_pending) return;
+                const flushed_pending_summary = app.shell.flushPendingTurnSummary(app.alloc) catch false;
+                if (!froze_held_block and
+                    !released_held_language and
+                    !flushed_pending_summary and
+                    !app.shell.flow_unwritten and
+                    !app.shell.historyCatchupPending() and
+                    app.shell.tail_block_previews.pausedBlock() == null)
                 {
                     return;
                 }
             }
 
+            const prev_suppress_idle_wait = app.shell.suppress_idle_wait;
+            app.shell.suppress_idle_wait = true;
+            defer app.shell.suppress_idle_wait = prev_suppress_idle_wait;
             app.shell.releaseHistoryFillHold();
 
             // Process exit ends all live streaming; freeze any already-shown
@@ -1692,6 +1691,7 @@ pub fn Runtime(comptime App: type) type {
                 shell_runtime.ResizeFrameCommit.none;
             const attempted = attemptRequestedFrame(app, agent, snapshot) catch |err| {
                 noteApprovalOnTerminal(app, null);
+                noteQuestionOnTerminal(app, 0);
                 attempt.restore();
                 if (comptime @hasField(App, "terminal")) {
                     // Best-effort cleanup while recovering from the failed frame attempt; the original error is returned.
@@ -1740,6 +1740,7 @@ pub fn Runtime(comptime App: type) type {
 
             if (!result.is_committed()) {
                 noteApprovalOnTerminal(app, null);
+                noteQuestionOnTerminal(app, 0);
                 input_completion_runtime.CompletionRuntime(App).distrustFilePicker(app);
                 render_requests.resetInputPendingAbortStreak();
                 attempt.restore();
@@ -1782,6 +1783,7 @@ pub fn Runtime(comptime App: type) type {
                 if (snapshot.reasons.contains(.first_frame)) App.noteFirstFrameForMcp(app);
             }
             noteApprovalOnTerminal(app, result.approval_receipt);
+            noteQuestionOnTerminal(app, result.question_stamp);
             if (comptime @hasDecl(App, "notePendingFrameCommitted")) {
                 if (result.pending_prompt_presented) {
                     App.notePendingFrameCommitted(app, agent);
@@ -1840,6 +1842,10 @@ pub fn Runtime(comptime App: type) type {
             } else {
                 app.approval_screen.invalidateScreenCommit();
             }
+        }
+
+        fn noteQuestionOnTerminal(app: *App, stamp: u64) void {
+            if (comptime @hasField(App, "question_committed_stamp")) app.question_committed_stamp = stamp;
         }
 
         fn attemptRequestedFrame(
@@ -2012,6 +2018,7 @@ pub fn Runtime(comptime App: type) type {
             const render_requests = activeRenderRequests(app);
             var upgrade_status_buf: [64]u8 = undefined;
             var waiting_note_buf: [128]u8 = undefined;
+            var pending_summary_buf: [256]u8 = undefined;
             var steering = try buildSteeringProjection(App, app);
             defer steering.deinit(app.alloc);
             const shimmer_pos = if (snapshot.animation_candidate) |candidate|
@@ -2100,6 +2107,17 @@ pub fn Runtime(comptime App: type) type {
             const visible_approval = shownApproval(app, agent);
             {
                 footer_ctx.transcript_depth = presentation_shell.transcriptPresentationDepth();
+                const live_session_pending = if (comptime agents.hasAgentField(App, "session_persistence"))
+                    agent.session_persistence.pending_live_session_policy != null
+                else
+                    false;
+                footer_ctx.suppress_idle_wait = !presentation_commits_transcript or pending_card != null or live_session_pending or presentation_shell.suppress_idle_wait;
+                if (presentation_shell.suppress_idle_wait) footer_ctx.idle_wait = .{};
+                if (footer_ctx.idle_wait.active() and !footer_ctx.suppress_idle_wait) {
+                    if (presentation_shell.pending_turn_summary) |pending| {
+                        footer_ctx.pending_summary = pending.format(&pending_summary_buf);
+                    }
+                }
                 if (presentation_shell.fullTranscriptActive()) {
                     const full_diff_resolver: ?full_transcript_screen.FullDiffResolver =
                         if (comptime @hasDecl(App, "fullTranscriptDiffResolver"))
@@ -2121,10 +2139,6 @@ pub fn Runtime(comptime App: type) type {
                     visible_approval,
                     footer_ctx,
                 );
-                const omitted_entry_id: ?u32 = if (!presentation_shell.fullTranscriptActive() and footer_measurement != null) switch (footer_measurement.?.activity_projection) {
-                    .tool_slot => |slot| if (slot.active) slot.entry_id else null,
-                    .none, .turn_thinking => null,
-                } else null;
                 if (!presentation_shell.fullTranscriptActive()) {
                     const prepare = loop_trace.span(.prepare);
                     defer prepare.end();
@@ -2134,22 +2148,13 @@ pub fn Runtime(comptime App: type) type {
                         presentation_shell.tail_preview_max_rows = render_engine.frame_layout.replyAreaCapacity(
                             presentation_shell.layout,
                             measurement.frameLayoutMeasurement(),
-                            frameActivityStateFromMeasurement(presentation_shell, measurement),
+                            liveBandFromMeasurement(presentation_shell, measurement),
                         );
                     }
-                    if (omitted_entry_id) |entry_id| {
-                        owned_transcript_source = try presentation_shell.prepareTranscriptSourceForFrameInterruptible(
-                            app.alloc,
-                            entry_id,
-                            null,
-                            checkpoint,
-                        );
-                    } else {
-                        owned_transcript_source = try presentation_shell.cachedTranscriptSourceInterruptible(
-                            app.alloc,
-                            checkpoint,
-                        );
-                    }
+                    owned_transcript_source = try presentation_shell.cachedTranscriptSourceInterruptible(
+                        app.alloc,
+                        checkpoint,
+                    );
                     if (transcript_source == null) {
                         transcript_source = &owned_transcript_source.?;
                     }
@@ -2169,9 +2174,6 @@ pub fn Runtime(comptime App: type) type {
             defer if (footer_frame_initialized) footer_frame.deinit(app.alloc);
             var solved_layout: ?render_engine.frame_layout.FrameLayout = null;
             var resolved_transcript_target: ?transcript_runtime.TranscriptRuntime.ResolvedTranscriptTarget = null;
-            var inline_wait_row: u16 = 0;
-            var inline_wait_bytes: std.ArrayList(u8) = .empty;
-            defer inline_wait_bytes.deinit(app.alloc);
             const frame_owned_top: u16 = if (render_reconciliation.alternate_screen_owns_rendering)
                 1
             else
@@ -2193,22 +2195,22 @@ pub fn Runtime(comptime App: type) type {
                 else
                     footerMeasurementFromRows(footer_frame.paint.footer);
                 var frame_activity = if (footer_measurement) |*measurement|
-                    frameActivityStateFromMeasurement(presentation_shell, measurement)
+                    liveBandFromMeasurement(presentation_shell, measurement)
                 else
-                    activityStateFromPlacement(footer_frame.paint.activity);
-                if (pending_card != null and frame_activity == .thinking) {
+                    footer_frame.paint.activity;
+                if (pending_card != null) if (frame_activity) |*band| {
                     // The pending tail already includes the transcript cursor's blank row.
-                    frame_activity.thinking.gap_above_activity = render_engine.transcript_blocks.blockGapRowsBetween(
+                    band.gap_above = render_engine.transcript_blocks.blockGapRowsBetween(
                         .user_turn,
                         .assistant_turn,
                     ) -| 1;
-                }
+                };
                 const pending_tail_reserved_rows: u16 = if (pending_card) |card|
                     pendingTailReservedRows(
                         canonical_transcript_preview,
                         card,
                         pending_submission_card,
-                        frame_activity != .none,
+                        frame_activity != null,
                     )
                 else
                     0;
@@ -2217,10 +2219,6 @@ pub fn Runtime(comptime App: type) type {
                     pending_card,
                     pending_tail_reserved_rows,
                 );
-                const target_activity_projection: activity_runtime.ActivityProjection = if (footer_measurement) |*measurement|
-                    measurement.activity_projection
-                else
-                    .{ .turn_thinking = .{ .label = footer_frame.label() } };
                 const prompt_turn_reservation = promptTurnReservation(
                     app,
                     presentation_shell,
@@ -2243,7 +2241,6 @@ pub fn Runtime(comptime App: type) type {
                         footer_frame.paint.footer
                     else
                         null,
-                    .activity_projection = target_activity_projection,
                     .frame_activity = frame_activity,
                     .base_invalidation = if (footer_measurement != null)
                         render_engine.paint_plan.FrameInvalidationSet.empty()
@@ -2304,28 +2301,11 @@ pub fn Runtime(comptime App: type) type {
                     surface_frame.currentSurfaceFooterTranscriptState(presentation_shell).selection
                 else
                     footer_frame.paint.viewport;
-                const solved_projection = if (footer_measurement) |*measurement|
-                    measurement.activity_projection
-                else
-                    .none;
-                const solved_activity = if (footer_measurement != null)
-                    render_engine.activity_placement.resolve(
-                        solved_projection,
-                        frame_activity,
-                        solved,
-                    )
-                else
-                    render_engine.activity_placement.resolve(
-                        .{ .turn_thinking = .{ .label = footer_frame.label() } },
-                        frame_activity,
-                        solved,
-                    );
+                const solved_activity = solved.placeActivity(frame_activity);
                 const solved_cursor_visible = if (footer_measurement) |*measurement|
                     measurement.input_visible
-                else switch (solved_activity) {
-                    .transient_row => false,
-                    .none => true,
-                };
+                else
+                    solved_activity == null;
                 const solved_cursor_target = if (resolved_transcript_target) |target|
                     render_engine.paint_plan.FrameCursorTarget{
                         .row = target.cursorRow(),
@@ -2361,16 +2341,13 @@ pub fn Runtime(comptime App: type) type {
                         app.shell.terminal_reset_pending,
                     ),
                 });
-                if (comptime @hasDecl(App, "subagentWaitStatus")) {
-                    if (presentation_commits_transcript and !presentation_shell.fullTranscriptActive() and visible_approval == null and footer_ctx.question == null and footer_ctx.wait_card == null and (if (comptime agents.hasAgentField(App, "session_persistence")) agent.session_persistence.pending_live_session_policy == null else true) and !footer_ctx.pending_prompt_activity and pending_card == null and footer_measurement != null and footer_measurement.?.activity_projection == .none and presentation_shell.layout.cols > 0) {
-                        const wait = app.subagentWaitStatus();
-                        const rows = if (resolved_transcript_target) |t| (if (t.target.body_disposition == .paint) prepared_transcript.?.row_provenance.items else if (std.meta.eql(prepared_transcript.?.selection, t.selection())) presentation_shell.committedRowProvenance() else &.{}) else &.{};
-                        if (wait.label.len > 0) if (transcript_source) |source| if (findInlineWaitSummary(rows, solved_plan.transcript_band)) |hit| if (try formatInlineWaitRow(app.alloc, &inline_wait_bytes, wait.label, wait.since_ms, io_mod.milliTimestamp(), source, hit.entry_id, presentation_shell.layout.cols)) {
-                            inline_wait_row = hit.row;
-                            if (wait.subagents > 0) footer_ctx.background.working_subagents = 0;
-                            if (wait.monitors.count > 0) footer_ctx.background.monitors = 0;
-                        };
-                    }
+                const live_row_shows_wait = !solved_plan.activity_band.isEmpty() and
+                    footer_measurement != null and
+                    footer_measurement.?.live_row != null and
+                    footer_measurement.?.live_row.?.kind == .waiting_on;
+                if (live_row_shows_wait) {
+                    footer_ctx.background.working_subagents -|= footer_ctx.idle_wait.subagents;
+                    footer_ctx.background.monitors -|= footer_ctx.idle_wait.monitors;
                 }
                 if (footer_measurement) |*measurement| {
                     footer_frame = try surface_frame.prepareMeasuredSurfaceFooterFrameForPlan(
@@ -2470,32 +2447,13 @@ pub fn Runtime(comptime App: type) type {
                 },
             );
 
-            const observation_activity: activity_runtime.ActivityProjection =
-                if (footer_measurement) |*measurement|
-                    measurement.activity_projection
-                else
-                    .{ .turn_thinking = .{ .label = footer_frame.label() } };
             var frame_ctx = FramePaintContext(App){
                 .app = app,
                 .presentation_shell = presentation_shell,
                 .body = .transcript,
                 .prepared_transcript = if (prepared_transcript) |*prepared| prepared else null,
                 .footer_frame = &footer_frame,
-                .activity_style = switch (observation_activity) {
-                    .tool_slot => |slot| if (slot.thinking_label != null) .thinking else .tool_marker,
-                    .turn_thinking => |thinking| switch (thinking.tone) {
-                        .thinking => .thinking,
-                        .live => .live,
-                        .neutral => .neutral,
-                        .warning => .warning,
-                        .success => .success,
-                        .danger => .danger,
-                    },
-                    .none => .thinking,
-                },
-                .activity_result = .{ .painted = false, .overlay = false },
-                .inline_wait_row = inline_wait_row,
-                .inline_wait_bytes = inline_wait_bytes.items,
+                .activity_result = .{ .painted = false },
             };
             const document_append = if (transcript_transition) |*transition|
                 transition.document_append
@@ -2506,7 +2464,6 @@ pub fn Runtime(comptime App: type) type {
                     .paint => .paint,
                     .retain_committed => |retained| .{ .retain = retained },
                 } else .paint;
-            if (inline_wait_row != 0 or presentation_shell.shimmer_is_overlay) transcript_body = .paint;
             const pending_preview_overlaps_flow = pending_submission_card and if (prepared_transcript) |prepared|
                 pending_card.?.overlaps_flow_endpoint(prepared.cursor.cursor_col)
             else
@@ -2626,7 +2583,7 @@ pub fn Runtime(comptime App: type) type {
                     .observation = .{
                         .observer = &presentation_shell.ui_observer,
                         .row_provenance = observation_rows,
-                        .activity = observation_activity,
+                        .activity = if (footer_frame.live_row) |row| .{ .turn_thinking = .{ .label = footer_frame.label(), .tone = row.tone } } else .none,
                         .stream_active = footer_ctx.stream.active,
                         .completed_assistant_presentation_tail = footer_ctx.completed_assistant_presentation_tail,
                     },
@@ -2725,7 +2682,10 @@ pub fn Runtime(comptime App: type) type {
                 );
                 presentation_shell.recordCommittedPrimaryCleanupOffset();
                 presentation_shell.shimmer_active = frame_ctx.activity_result.painted;
-                presentation_shell.shimmer_is_overlay = frame_ctx.activity_result.overlay or inline_wait_row != 0;
+                presentation_shell.live_row_beat_clock = if (frame_ctx.activity_result.painted and footer_frame.live_row != null and footer_frame.live_row.?.kind == .waiting_on)
+                    footer_frame.live_row.?.beat_clock
+                else
+                    null;
                 presentation_shell.loading_marker_active = footer_frame.composed.loading_marker_visible;
                 if (scroll_plan.remaining_inline_advance_rows > 0) {
                     presentation_shell.markTranscriptDirty();
@@ -2739,7 +2699,7 @@ pub fn Runtime(comptime App: type) type {
             return .{
                 .shadow_state = result.state(),
                 // A waiting row changes only on its beat, which the event loop wakes for (`requestWaitRowDue`).
-                .animation_visible = (frame_ctx.activity_result.painted and !render_input.waitHoldsRow(footer_ctx)) or
+                .animation_visible = (frame_ctx.activity_result.painted and if (footer_frame.live_row) |row| row.kind != .wait_setup and row.kind != .waiting_on else true) or
                     footer_frame.composed.loading_marker_visible,
                 .yolo_warning_visible = !render_reconciliation.alternate_screen_owns_rendering and
                     footer_frame.composed.danger_status_visible,
@@ -2759,6 +2719,13 @@ pub fn Runtime(comptime App: type) type {
                     )
                 else
                     null,
+                .question_stamp = if (result.is_committed() and
+                    presentation_commits_transcript and !presentation_shell.fullTranscriptActive() and
+                    !render_reconciliation.alternate_screen_owns_rendering and
+                    footer_ctx.question != null)
+                    (if (comptime @hasField(@TypeOf(agent.question_prompt), "stamp")) agent.question_prompt.stamp else 0)
+                else
+                    0,
                 .file_picker_receipt = if (result.is_committed() and presentation_commits_transcript and
                     footer_measurement != null and footer_measurement.?.show_picker and
                     footer_measurement.?.picker_kind == .file and footer_measurement.?.picker_rows > 0)
@@ -3084,15 +3051,10 @@ pub fn Runtime(comptime App: type) type {
 
         fn shownQuestion(app: *const App, agent: *AppAgent) ?question_prompt.Projection {
             if (agentsMenuActive(app)) return null;
+            if (comptime @hasField(App, "terminal") and @hasField(@FieldType(App, "terminal"), "alternate_screen_owner")) {
+                if (agent.question_prompt.isWait() and app.terminal.alternate_screen_owner != .none) return null;
+            }
             return agent.question_prompt.projection();
-        }
-
-        /// The wait card the agent on screen holds. The open agent list takes
-        /// the footer, and `waitCardFor` holds it under the alternate screen,
-        /// so the card returns when either closes.
-        fn shownWaitCard(app: *const App, agent: *const AppAgent) ?*const wait_card.WaitCardPrompt {
-            if (agentsMenuActive(app)) return null;
-            return @import("app_agents_runtime.zig").Runtime(App).waitCardFor(app, agent);
         }
 
         fn forkMenuActive(_: *const App, agent: *const AppAgent) bool {
@@ -3138,10 +3100,6 @@ pub fn Runtime(comptime App: type) type {
                 if (input.workspace_menu.active) return true;
             }
             return false;
-        }
-
-        fn activityProjection(app: *const App) activity_runtime.ActivityProjection {
-            return shell_runtime.activityProjection(&app.shell);
         }
 
         fn activeRenderRequests(app: *App) *render_request.RenderRequestState {
@@ -3224,8 +3182,7 @@ fn FixedPointTranscriptContext(comptime App: type) type {
         replay_displaced_footer_history: bool,
         footer_measurement: ?*const surface_frame.SurfaceFooterMeasurement,
         fallback_footer_rows: ?render_engine.footer_layout.FooterRows,
-        activity_projection: activity_runtime.ActivityProjection,
-        frame_activity: render_engine.frame_layout.ActivityState,
+        frame_activity: ?render_engine.paint_plan.LiveBand,
         base_invalidation: render_engine.paint_plan.FrameInvalidationSet,
         attempt_invalidations: render_engine.paint_plan.FrameInvalidationSet,
         pending_tail_rows: u16 = 0,
@@ -3280,7 +3237,7 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 self.pending_tail_paint_rows,
                 self.pending_submission_card,
                 self.pending_submission_leading_rows,
-                self.frame_activity != .none,
+                self.frame_activity != null,
             );
             return .{
                 .inline_advance_rows = scroll_facts.planned_rows,
@@ -3310,15 +3267,10 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 )
             else
                 self.fallback_footer_rows orelse return error.MissingFooterRows;
-            const activity = render_engine.activity_placement.resolve(
-                self.activity_projection,
-                self.frame_activity,
-                candidate,
-            );
             var candidate_plan = candidate.toPaintPlan(.{
                 .footer_rows = footer_rows,
                 .viewport = prepared.selection,
-                .activity = activity,
+                .activity = self.frame_activity,
                 .invalidation = self.base_invalidation,
                 .cursor_target = .{
                     .row = prepared.cursor.cursor_row,
@@ -3351,7 +3303,6 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 scroll_plan,
                 scroll_facts,
                 destructive_invalidation,
-                false,
             );
             self.resolved_target.* = target;
             const occupied_rows = occupiedTranscriptRowsWithPendingTail(
@@ -3363,7 +3314,7 @@ fn FixedPointTranscriptContext(comptime App: type) type {
                 self.pending_tail_paint_rows,
                 self.pending_submission_card,
                 self.pending_submission_leading_rows,
-                activity != .none,
+                candidate_plan.activity != null,
             );
             return .{ .occupied_transcript_rows = @min(
                 occupied_rows,
@@ -3414,41 +3365,6 @@ fn transcriptAreaBeforePendingTail(
     return .{ .top = area.top, .bottom = area.top + canonical_rows - 1 };
 }
 
-fn findInlineWaitSummary(rows: []const render_engine.transcript_blocks.RowProvenance, band: render_engine.paint_plan.FrameBand) ?struct { row: u16, entry_id: u32 } {
-    var i = rows.len;
-    while (i > 0) : (i -= 1) {
-        const r = rows[i - 1];
-        if (!band.containsRow(r.row) or r.source == .block_separator) continue;
-        if (r.source != .entry) return null;
-        const e = r.source.entry;
-        if (e.entry_class == .system_notice or e.entry_class == .error_notice or e.entry_class == .context_notice) continue;
-        if (e.entry_class != .turn_summary) return null;
-        if ((i > 1 and rows[i - 2].source == .entry and rows[i - 2].source.entry.entry_id == e.entry_id) or (i < rows.len and rows[i].source == .entry and rows[i].source.entry.entry_id == e.entry_id)) return null;
-        return .{ .row = r.row, .entry_id = e.entry_id };
-    }
-    return null;
-}
-
-fn formatInlineWaitRow(alloc: std.mem.Allocator, out: *std.ArrayList(u8), label: []const u8, since_ms: i64, now_ms: i64, source: *const transcript_runtime.TranscriptPreparationSource, entry_id: u32, cols: u16) !bool {
-    var summary: []const u8 = "";
-    var j = @min(source.line_provenance.len, source.hard_line_starts.len);
-    while (j > 0) : (j -= 1) if (source.line_provenance[j - 1] == .entry and source.line_provenance[j - 1].entry.entry_id == entry_id) {
-        const ref = render_engine.viewport_selection.hardLineRefAt(.{ .starts = source.hard_line_starts, .ends_with_newline = source.hard_lines_end_with_newline }, source.bytes.len, j - 1);
-        summary = source.bytes[ref.start .. ref.start + ref.len];
-        break;
-    };
-    if (summary.len == 0) return false;
-    var trim: usize = 0;
-    while (trim < summary.len) {
-        if (summary[trim] == 0x1b) trim = display_width.ansiSequenceEnd(summary, trim) else if (summary[trim] == ' ') trim += 1 else break;
-    }
-    const lit = activity_status.activityBlinkVisible(.{ .turn_started_ms = since_ms }, now_ms) orelse true;
-    const raw = try std.mem.concat(alloc, u8, &.{ if (lit) ui_render.accent_style else "", if (lit) "•" else " ", if (lit) ui_render.reset_style else "", ui_render.permission_auto_style, if (std.mem.startsWith(u8, label, "•")) label["•".len..] else label, ui_render.dim_style, if (trim < summary.len) " · " else "", summary[trim..], ui_render.reset_style });
-    defer alloc.free(raw);
-    try footer_row_text.appendClippedEllipsized(alloc, out, raw, cols);
-    return true;
-}
-
 fn FramePaintContext(comptime App: type) type {
     return struct {
         app: *App,
@@ -3456,10 +3372,7 @@ fn FramePaintContext(comptime App: type) type {
         body: render_engine.frame_builder.FrameBody,
         prepared_transcript: ?*const transcript_painter.PreparedTranscriptSurfacePaint,
         footer_frame: *const surface_frame.SurfaceFooterFrame,
-        activity_style: shimmer_runtime.ActivityPaintStyle,
         activity_result: render_engine.paint_plan.ActivityPaintResult,
-        inline_wait_row: u16,
-        inline_wait_bytes: []const u8,
 
         fn paintBody(ctx: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
@@ -3469,7 +3382,6 @@ fn FramePaintContext(comptime App: type) type {
                     if (self.prepared_transcript) |prepared| {
                         try self.presentation_shell.paintPreparedTranscriptIntoSurface(self.app.alloc, surface, prepared);
                     }
-                    if (self.inline_wait_row != 0) _ = try surface.writeAnsiBandNoWrap(self.inline_wait_row, 1, self.inline_wait_bytes, .transcript, .same_owner);
                 },
                 .none => {},
             }
@@ -3482,13 +3394,8 @@ fn FramePaintContext(comptime App: type) type {
 
         fn paintActivity(ctx: *anyopaque, surface: *render_engine.frame_surface.FrameSurface) anyerror!void {
             const self: *@This() = @ptrCast(@alignCast(ctx));
-            self.activity_result = try shimmer_runtime.paintActivityIntoSurface(surface, .{
-                .label = self.footer_frame.label(),
-                .tool_label = self.footer_frame.toolLabel(),
-                .shimmer_pos = self.footer_frame.shimmer_pos,
-                .style = self.activity_style,
-                .thinking_blink = self.footer_frame.thinking_blink,
-            });
+            const row = self.footer_frame.live_row orelse return;
+            self.activity_result = try shimmer_runtime.paintLiveRow(surface, .{ .label = self.footer_frame.label(), .shimmer_pos = self.footer_frame.shimmer_pos, .tone = row.tone, .max_rows = row.max_rows, .dim_from = row.dim_from, .blink = row.blink, .clip_ellipsis = row.kind == .waiting_on });
         }
     };
 }
@@ -3528,9 +3435,9 @@ fn promptTurnReservation(
     canonical_preview: render_engine.frame_layout.TranscriptFlowPreview,
     pending_card: ?PendingCardProjection,
     footer_measurement: ?*const surface_frame.SurfaceFooterMeasurement,
-    frame_activity: render_engine.frame_layout.ActivityState,
+    frame_activity: ?render_engine.paint_plan.LiveBand,
 ) render_engine.frame_layout.PromptTurnReservation {
-    if (frame_activity != .none) return .{};
+    if (frame_activity != null) return .{};
     const measurement = footer_measurement orelse return .{};
     if (!measurement.input_visible or
         measurement.show_picker or
@@ -3545,7 +3452,7 @@ fn promptTurnReservation(
         }
     }
 
-    const future_activity = render_engine.frame_layout.ActivityState.thinkingAfterUserTurn();
+    const future_activity = render_engine.frame_layout.liveBandAfterUserTurn();
     const pending_submission_active = if (comptime agents.hasAgentField(@TypeOf(app.*), "submission"))
         agents.screenAgentOf(app).submission.pending != null
     else
@@ -3581,43 +3488,16 @@ fn footerMeasurementFromRows(rows: render_engine.footer_layout.FooterRows) rende
     };
 }
 
-fn activityStateFromPlacement(activity: render_engine.activity_overlay.ActivityPlacement) render_engine.frame_layout.ActivityState {
-    return switch (activity) {
-        .transient_row => |transient| .{ .thinking = .{
-            .gap_above_activity = transient.gap_above_rows,
-            .activity_rows = transient.row_count,
-            .footer_gap_after_activity = transient.footer_clearance_rows,
-            .tool_before_activity = transient.tool_row != null,
-        } },
-        .none => .none,
-    };
-}
-
-noinline fn frameActivityStateFromMeasurement(
+noinline fn liveBandFromMeasurement(
     shell: *const transcript_runtime.TranscriptRuntime,
     measurement: *const surface_frame.SurfaceFooterMeasurement,
-) render_engine.frame_layout.ActivityState {
-    return switch (measurement.activity_projection) {
-        .none => .none,
-        .tool_slot => |slot| if (slot.active)
-            transientActivityState(shell, measurement.activity_projection, slot.thinking_label != null)
-        else
-            .none,
-        .turn_thinking => transientActivityState(shell, measurement.activity_projection, false),
+) ?render_engine.paint_plan.LiveBand {
+    const row = measurement.live_row orelse return null;
+    return .{
+        .gap_above = shell.transientAssistantGapRows(),
+        .row_count = row.rowCount(shell.layout.cols),
+        .gap_below = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
     };
-}
-
-fn transientActivityState(
-    shell: *const transcript_runtime.TranscriptRuntime,
-    projection: activity_runtime.ActivityProjection,
-    tool_before_activity: bool,
-) render_engine.frame_layout.ActivityState {
-    return .{ .thinking = .{
-        .gap_above_activity = render_input.transientActivityGapRows(shell, tool_before_activity),
-        .activity_rows = render_input.activityProjectionRows(projection, shell.layout.cols),
-        .footer_gap_after_activity = render_engine.transcript_blocks.footerBoundaryGapRowsForTail(.turn_summary),
-        .tool_before_activity = tool_before_activity,
-    } };
 }
 
 fn framePlanBandsEqual(
@@ -6114,52 +5994,29 @@ test "core.app_render_runtime gives all transient activity the turn-summary foot
     defer shell.deinit(std.testing.allocator);
 
     const inactive = surface_frame.SurfaceFooterMeasurement{};
-    try std.testing.expectEqual(render_engine.frame_layout.ActivityState.none, frameActivityStateFromMeasurement(&shell, &inactive));
+    try std.testing.expectEqual(@as(?render_engine.paint_plan.LiveBand, null), liveBandFromMeasurement(&shell, &inactive));
 
     const active = surface_frame.SurfaceFooterMeasurement{
-        .activity_projection = .{ .turn_thinking = .{
-            .label = "thinking",
-        } },
+        .live_row = .{ .kind = .turn, .label = "thinking" },
     };
-    switch (frameActivityStateFromMeasurement(&shell, &active)) {
-        .thinking => |thinking| try std.testing.expectEqual(@as(u16, 1), thinking.footer_gap_after_activity),
-        .none => return error.TestUnexpectedResult,
-    }
-
-    const active_tool = surface_frame.SurfaceFooterMeasurement{
-        .activity_projection = .{ .tool_slot = .{
-            .entry_id = 9,
-            .fallback_label = "Running",
-            .active = true,
-            .kind = .read,
-        } },
-    };
-    switch (frameActivityStateFromMeasurement(&shell, &active_tool)) {
-        .thinking => |thinking| try std.testing.expectEqual(@as(u16, 1), thinking.footer_gap_after_activity),
-        .none => return error.TestUnexpectedResult,
-    }
+    const band = liveBandFromMeasurement(&shell, &active) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(u16, 1), band.gap_below);
 }
 
-test "core.app_render_runtime connects minimal focused tools to the transcript block" {
+test "core.app_render_runtime liveBandFromMeasurement handles boundary widths and tones" {
     var shell = transcript_runtime.TranscriptRuntime{};
     defer shell.deinit(std.testing.allocator);
-
-    const active_tool = surface_frame.SurfaceFooterMeasurement{
-        .activity_projection = .{ .tool_slot = .{
-            .entry_id = 9,
-            .fallback_label = "Running zig build",
-            .thinking_label = "Thinking",
-            .active = true,
-            .kind = .command,
-        } },
-    };
-
-    switch (frameActivityStateFromMeasurement(&shell, &active_tool)) {
-        .thinking => |thinking| {
-            try std.testing.expectEqual(@as(u16, 0), thinking.gap_above_activity);
-            try std.testing.expect(thinking.tool_before_activity);
-        },
-        .none => return error.TestUnexpectedResult,
+    const tones = [_]activity_runtime.ActivityProjection.Tone{ .thinking, .warning, .danger };
+    const labels = [_][]const u8{ "", "Working", "A very long status label that wraps across narrow terminal columns repeatedly" };
+    for ([_]u16{ 0, 1, 2, 10, 80, std.math.maxInt(u16) }) |cols| {
+        shell.layout = .{ .rows = 24, .cols = cols, .content_bottom = 20, .divider_top_row = 21, .input_row = 22 };
+        const none = surface_frame.SurfaceFooterMeasurement{};
+        try std.testing.expectEqual(@as(?render_engine.paint_plan.LiveBand, null), liveBandFromMeasurement(&shell, &none));
+        for (tones) |tone| for (labels) |label| {
+            const active = surface_frame.SurfaceFooterMeasurement{ .live_row = .{ .kind = if (tone == .thinking) .turn else .status, .label = label, .tone = tone, .max_rows = if (tone == .thinking) 1 else render_input.max_static_status_activity_rows } };
+            const band = liveBandFromMeasurement(&shell, &active) orelse return error.TestUnexpectedResult;
+            try std.testing.expect(band.row_count >= 1 and band.gap_below == 1);
+        };
     }
 }
 
@@ -6192,7 +6049,7 @@ test "core.app_render_runtime rejects prepared transcript outside final plan ban
             .hint = 45,
             .total_rows = 4,
         },
-        .activity = .{ .transient_row = .{ .row = 41, .gap_above_rows = 1 } },
+        .activity = .{ .row = 41, .gap_above = 1 },
         .preserved_band = render_engine.paint_plan.FrameBand.empty(.preserved_shell),
         .transcript_band = .{ .top = 1, .bottom = 39, .owner = .transcript },
         .activity_band = .{ .top = 41, .bottom = 41, .owner = .activity },
@@ -6780,6 +6637,8 @@ const CoordinatorTestWorker = struct {
     cancel_requested: bool = false,
     cancel_continues_turn: bool = false,
     steering_messages: []const []const u8 = &.{},
+    pending_feedback: []const []const u8 = &.{},
+    waits_for_boundary: bool = false,
     compaction: @import("../output/compaction_activity.zig").State = .{},
 
     pub fn compactionActivitySnapshot(self: *const @This()) @import("../output/compaction_activity.zig").Snapshot {
@@ -6792,11 +6651,20 @@ const CoordinatorTestWorker = struct {
     ) !@import("../agent/worker_runtime.zig").SteeringPresentationSnapshot {
         var snapshot: @import("../agent/worker_runtime.zig").SteeringPresentationSnapshot = .{};
         errdefer snapshot.deinit(alloc);
-        if (self.steering_messages.len == 0) return snapshot;
-        snapshot.messages = try alloc.alloc([]u8, self.steering_messages.len);
-        for (snapshot.messages) |*message| message.* = &.{};
-        for (self.steering_messages, 0..) |message, index| {
-            snapshot.messages[index] = try alloc.dupe(u8, message);
+        snapshot.waits_for_boundary = self.waits_for_boundary;
+        if (self.steering_messages.len > 0) {
+            snapshot.messages = try alloc.alloc([]u8, self.steering_messages.len);
+            for (snapshot.messages) |*message| message.* = &.{};
+            for (self.steering_messages, 0..) |message, index| {
+                snapshot.messages[index] = try alloc.dupe(u8, message);
+            }
+        }
+        if (self.pending_feedback.len > 0) {
+            snapshot.pending_feedback = try alloc.alloc([]u8, self.pending_feedback.len);
+            for (snapshot.pending_feedback) |*message| message.* = &.{};
+            for (self.pending_feedback, 0..) |message, index| {
+                snapshot.pending_feedback[index] = try alloc.dupe(u8, message);
+            }
         }
         return snapshot;
     }
@@ -7410,18 +7278,9 @@ test "core.app_render_runtime keeps Generating with turn start and tokens during
     const expected_secs = @divTrunc(ctx.now_ms - started_ms, std.time.ms_per_s);
     const expected_label = try std.mem.print(&expected_buf, "• Generating ({d}s) (↑50k ↓20k)", .{expected_secs});
     var activity_buf: [128]u8 = undefined;
-    switch (render_input.frameOwnedActivityProjection(
-        &activity_buf,
-        &app.shell,
-        ctx,
-        null,
-    )) {
-        .turn_thinking => |thinking| {
-            try std.testing.expectEqualStrings(expected_label, thinking.label);
-            try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.thinking, thinking.tone);
-        },
-        .none, .tool_slot => return error.TestUnexpectedResult,
-    }
+    const row = render_input.buildLiveRow(&activity_buf, &app.shell, ctx, null) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings(expected_label, row.label);
+    try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.thinking, row.tone);
 
     app.pacer.pending = false;
     app.pacer.completed_token_progress = null;
@@ -7435,12 +7294,7 @@ test "core.app_render_runtime keeps Generating with turn start and tokens during
         &steering,
     );
     var done_buf: [128]u8 = undefined;
-    try std.testing.expect(render_input.frameOwnedActivityProjection(
-        &done_buf,
-        &app.shell,
-        done_ctx,
-        null,
-    ) == .none);
+    try std.testing.expect(render_input.buildLiveRow(&done_buf, &app.shell, done_ctx, null) == null);
 }
 
 test "core.app_render_runtime switches footer from Generating to done in the same tick the summary row is written" {
@@ -7514,13 +7368,9 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
         const expected_secs = @divTrunc(ctx.now_ms - started_ms, std.time.ms_per_s);
         const expected_label = try std.mem.print(&expected_buf, "• Generating ({d}s) (↑120 ↓45)", .{expected_secs});
         var buf: [128]u8 = undefined;
-        switch (render_input.frameOwnedActivityProjection(&buf, &app.shell, ctx, null)) {
-            .turn_thinking => |thinking| {
-                try std.testing.expectEqualStrings(expected_label, thinking.label);
-                try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.thinking, thinking.tone);
-            },
-            .none, .tool_slot => return error.TestUnexpectedResult,
-        }
+        const row = render_input.buildLiveRow(&buf, &app.shell, ctx, null) orelse return error.TestUnexpectedResult;
+        try std.testing.expectEqualStrings(expected_label, row.label);
+        try std.testing.expectEqual(activity_runtime.ActivityProjection.Tone.thinking, row.tone);
     }
 
     // One tick releases all of "hello world", writes the summary row, and clears
@@ -7531,7 +7381,7 @@ test "core.app_render_runtime switches footer from Generating to done in the sam
     {
         const ctx = Runtime(CoordinatorTestApp).footerContext(&app, (&app).agent(), &upgrade_status_buf, &waiting_note_buf, 0, &steering);
         var buf: [128]u8 = undefined;
-        try std.testing.expect(render_input.frameOwnedActivityProjection(&buf, &app.shell, ctx, null) == .none);
+        try std.testing.expect(render_input.buildLiveRow(&buf, &app.shell, ctx, null) == null);
     }
 }
 
@@ -7566,14 +7416,7 @@ test "core.app_render_runtime hides loading after active tool cancellation" {
 
     try std.testing.expect(!ctx.stream.active);
     var activity_buf: [128]u8 = undefined;
-    try std.testing.expect(
-        render_input.frameOwnedActivityProjection(
-            &activity_buf,
-            &app.shell,
-            ctx,
-            null,
-        ) == .none,
-    );
+    try std.testing.expect(render_input.buildLiveRow(&activity_buf, &app.shell, ctx, null) == null);
 }
 
 test "core.app_render_runtime keeps loading while cancellation continues the turn" {
@@ -11554,7 +11397,7 @@ test "tiny terminal scrollback: flushOwedTranscriptForExit freezes provisional t
                     .hint = self.shell.layout.rows,
                     .total_rows = self.shell.layout.rows - footer_top + 1,
                 },
-                .activity = .none,
+                .activity = null,
                 .preserved_band = render_engine.paint_plan.FrameBand.empty(.preserved_shell),
                 .transcript_band = .{
                     .top = self.shell.owned_top_row,
@@ -11893,4 +11736,464 @@ test "renderFrameAttempt clears assistant_tail_writable when should_exit is set 
     app.shell.render_requests.request(.transcript);
     try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
     try std.testing.expect(!app.shell.notebook.transcript_release.assistant_tail_writable);
+}
+
+fn testSnapshotGridRows(alloc: std.mem.Allocator, grid: *vt_emulator.Grid) ![][]u8 {
+    var rows = try alloc.alloc([]u8, grid.rows);
+    for (rows) |*r| r.* = &.{};
+    errdefer {
+        for (rows) |r| if (r.len > 0) alloc.free(r);
+        alloc.free(rows);
+    }
+    var buf: std.ArrayList(u8) = .empty;
+    defer buf.deinit(alloc);
+    for (0..grid.rows) |i| {
+        buf.clearRetainingCapacity();
+        try grid.rowTextTrimmed(@intCast(i + 1), &buf);
+        rows[i] = try alloc.dupe(u8, buf.items);
+    }
+    return rows;
+}
+
+fn testFreeGridRows(alloc: std.mem.Allocator, rows: [][]u8) void {
+    for (rows) |r| alloc.free(r);
+    alloc.free(rows);
+}
+
+fn expectSingleSyncFrame(bytes: []const u8) !void {
+    const sync_begin = "\x1b[?2026h";
+    const sync_end = "\x1b[?2026l";
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, sync_begin));
+    try std.testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, sync_end));
+    try std.testing.expect(std.mem.find(u8, bytes, sync_begin).? < std.mem.find(u8, bytes, sync_end).?);
+}
+
+test "footerContext visible_stream.phase flips to working when active and pending_feedback present" {
+    const alloc = std.testing.allocator;
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{},
+    });
+    defer app.deinit();
+    var upgrade_buf: [64]u8 = undefined;
+    var waiting_buf: [128]u8 = undefined;
+    var fb = [_][]u8{@constCast("steered")};
+
+    const Case = struct {
+        active: bool,
+        pacer_pending: bool,
+        has_feedback: bool,
+        cancel_stops: bool,
+        expected_active: bool,
+        expected: @TypeOf(app.main_agent.stream.phase),
+    };
+    for ([_]Case{
+        .{ .active = true, .pacer_pending = false, .has_feedback = true, .cancel_stops = false, .expected_active = true, .expected = .working },
+        .{ .active = true, .pacer_pending = true, .has_feedback = true, .cancel_stops = false, .expected_active = true, .expected = .working },
+        .{ .active = true, .pacer_pending = false, .has_feedback = false, .cancel_stops = false, .expected_active = true, .expected = .running },
+        .{ .active = false, .pacer_pending = false, .has_feedback = true, .cancel_stops = false, .expected_active = false, .expected = .running },
+        .{ .active = true, .pacer_pending = false, .has_feedback = true, .cancel_stops = true, .expected_active = false, .expected = .running },
+    }) |c| {
+        app.agent().stream.active = c.active;
+        app.agent().stream.phase = .running;
+        app.agent().worker.cancel_requested = c.cancel_stops;
+        app.pacer.pending = c.pacer_pending;
+        const steering = SteeringProjection{
+            .pending_feedback = if (c.has_feedback) &fb else &.{},
+        };
+        const ctx = Runtime(CoordinatorTestApp).footerContext(&app, (&app).agent(), &upgrade_buf, &waiting_buf, 0, &steering);
+        try std.testing.expectEqual(c.expected_active, ctx.stream.active);
+        try std.testing.expectEqual(c.expected, ctx.stream.phase);
+    }
+}
+
+test "pending steering card frame keeps tail row, blank gap, and working phase" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "pending-steering-card.log", .{ .read = true, .truncate = true });
+    defer file.close(std.testing.io);
+
+    const cols: u16 = 98;
+    const rows: u16 = 27;
+    var app = try CoordinatorTestApp.init(.{
+        .alloc = alloc,
+        .shell = .{
+            .stdout_file = file,
+            .layout = .{ .cols = cols, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2 },
+            .owned_top_row = 1,
+            .viewport_top_row = 1,
+        },
+    });
+    defer app.deinit();
+    try app.selected_model.appendSlice(alloc, "test-model");
+    try app.shell.initBacking(alloc);
+    try app.shell.enableShadowVt(alloc);
+    defer app.shell.disableShadowVt();
+
+    var physical = try vt_emulator.Grid.init(alloc, cols, rows);
+    defer physical.deinit();
+    physical.defer_sync_updates = false;
+    var history: std.ArrayList(u8) = .empty;
+    defer history.deinit(alloc);
+    var offset: u64 = 0;
+
+    // Seed enough transcript rows so the screen is full above the pending card.
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("prior context line\n", 18), .unknown_raw);
+    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "ASSISTANT_INTRO_LINE_1\nASSISTANT_INTRO_LINE_2\n", .unknown_raw);
+    const group_id = types.ToolPresentationGroupId{ .turn_id = 1, .anchor_step_id = 1 };
+    const call_id = types.ToolLifecycleId{ .turn_id = 1, .step_id = 1, .call_id = "sh-0" };
+    _ = try app.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+        .id = call_id,
+        .presentation_group_id = group_id,
+        .reconciles_provisional_call_id = null,
+        .tool_name = "shell",
+        .activity_kind = .command,
+        .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 30\"}",
+        .step_order = .{ .step_id = 1, .ordinal = 0 },
+    } });
+
+    const steer_msg =
+        "STEER_LINE_01\nSTEER_LINE_02\nSTEER_LINE_03\nSTEER_LINE_04\n" ++
+        "STEER_LINE_05\nSTEER_LINE_06\nSTEER_LINE_07\nSTEER_LINE_08\n" ++
+        "STEER_LINE_09\nSTEER_LINE_10\nSTEER_LINE_11\nSTEER_LINE_12\n";
+    app.agent().stream.active = true;
+    app.agent().stream.phase = .running;
+    app.agent().worker.steering_messages = &.{steer_msg};
+    app.agent().worker.waits_for_boundary = true;
+
+    // Frame 1: Running row + ┋ queued banner.
+    app.shell.render_requests.request(.first_frame);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const f1_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+    defer alloc.free(f1_bytes);
+    try feedRewritePublicationFrame(alloc, &physical, &history, f1_bytes);
+    for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    try std.testing.expect(try coordinatorGridContains(physical, "Running"));
+    try std.testing.expect(try coordinatorGridContains(physical, "┋"));
+
+    // Rewrite ● Running -> ● Still running, settle onto the anchor so source_compatible == true,
+    // and ensure normal_buffer_recovery_pending == true (as after command output consolidation).
+    _ = try app.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+        .id = call_id,
+        .outcome = .{ .kind = .completed, .summary = "Still running sleep 30" },
+        .result_memory = .{},
+    } });
+    for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    try std.testing.expect(try coordinatorGridContains(physical, "● Still running"));
+    try std.testing.expectEqual(
+        app.shell.transcript_commit_state.stable.visual_offset,
+        app.shell.transcript_commit_state.stable.history_visual_offset,
+    );
+    app.shell.transcript_commit_state.stable.normal_buffer_recovery_pending = true;
+    // Leave shadow_vt with stale `● Running` so `stableViewShown == false` is exercised on Frame 2.
+    const still_row = (try findGridRow(alloc, app.shell.shadow_vt.?, "● Still running")) orelse return error.TestUnexpectedResult;
+    var stale_seq_buf: [64]u8 = undefined;
+    const stale_seq = try std.mem.print(&stale_seq_buf, "\x1b[{d};1H● Running sleep 30\x1b[K", .{still_row});
+    try app.shell.shadow_vt.?.feed(stale_seq);
+    try std.testing.expect(try coordinatorGridContains(app.shell.shadow_vt.?.*, "● Running sleep 30"));
+    const frame1_rows = try testSnapshotGridRows(alloc, &physical);
+    defer testFreeGridRows(alloc, frame1_rows);
+
+    // Move message into undrained pending_feedback, leave stream.active=true, phase=.running.
+    app.agent().worker.steering_messages = &.{};
+    app.agent().worker.waits_for_boundary = false;
+    app.agent().worker.pending_feedback = &.{steer_msg};
+    app.agent().stream.active = true;
+    app.agent().stream.phase = .running;
+
+    // Frame 2: single complete synchronized frame.
+    app.shell.render_requests.request(.transcript);
+    try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+    const f2_bytes = try readCoordinatorFrameBytes(alloc, file, &offset);
+    defer alloc.free(f2_bytes);
+    try expectSingleSyncFrame(f2_bytes);
+    try feedRewritePublicationFrame(alloc, &physical, &history, f2_bytes);
+    const frame2_rows = try testSnapshotGridRows(alloc, &physical);
+    defer testFreeGridRows(alloc, frame2_rows);
+
+    const frame2_dump = try rewritePublicationText(alloc, &physical, "");
+    defer alloc.free(frame2_dump);
+    errdefer std.debug.print("FRAME 2:\n{s}\n", .{frame2_dump});
+
+    try std.testing.expect(try coordinatorGridContains(physical, "● Still running"));
+    const card_row = (try findGridRow(alloc, &physical, "┃ STEER_LINE_01")) orelse return error.TestUnexpectedResult;
+    try std.testing.expect(card_row > 1);
+    var above_buf: std.ArrayList(u8) = .empty;
+    defer above_buf.deinit(alloc);
+    try physical.rowTextTrimmed(card_row - 1, &above_buf);
+    try std.testing.expectEqual(@as(usize, 0), above_buf.items.len);
+
+    // Live row must read Working (not Running).
+    var saw_working = false;
+    var saw_live_running = false;
+    for (frame2_rows) |r| {
+        if (std.mem.startsWith(u8, r, "• Working") or std.mem.startsWith(u8, r, "  Working")) saw_working = true;
+        if (std.mem.startsWith(u8, r, "• Running") or std.mem.startsWith(u8, r, "  Running")) saw_live_running = true;
+    }
+    try std.testing.expect(saw_working);
+    try std.testing.expect(!saw_live_running);
+
+    // Frame 3: drain/append user turn, clear pending_feedback, set phase=.working.
+    app.agent().worker.pending_feedback = &.{};
+    app.agent().stream.phase = .working;
+    const owned_msg = try alloc.dupe(u8, steer_msg);
+    defer alloc.free(owned_msg);
+    _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = owned_msg }, true, &.{});
+    _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    const frame3_rows = try testSnapshotGridRows(alloc, &physical);
+    defer testFreeGridRows(alloc, frame3_rows);
+    const frame3_dump = try rewritePublicationText(alloc, &physical, "");
+    defer alloc.free(frame3_dump);
+    errdefer std.debug.print("FRAME 3:\n{s}\n", .{frame3_dump});
+
+    // No transcript row visible in both Frame 1 and Frame 3 disappeared in Frame 2.
+    for (frame1_rows) |r1| {
+        if (r1.len == 0 or std.mem.startsWith(u8, r1, "┋") or std.mem.startsWith(u8, r1, "• ") or std.mem.startsWith(u8, r1, "  ")) continue;
+        var in_f3 = false;
+        for (frame3_rows) |r3| {
+            if (std.mem.eql(u8, r1, r3)) {
+                in_f3 = true;
+                break;
+            }
+        }
+        if (!in_f3) continue;
+        var in_f2 = false;
+        for (frame2_rows) |r2| {
+            if (std.mem.eql(u8, r1, r2)) {
+                in_f2 = true;
+                break;
+            }
+        }
+        try std.testing.expect(in_f2);
+    }
+    // Frame 2 transcript matches Frame 3, and Frame 3 catches up history_visual_offset.
+    const f3_card = (try findGridRow(alloc, &physical, "┃ STEER_LINE_01")) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(card_row, f3_card);
+    for (0..@min(frame2_rows.len, frame3_rows.len)) |idx| {
+        if (idx + 1 <= f3_card) {
+            try std.testing.expectEqualStrings(frame3_rows[idx], frame2_rows[idx]);
+        }
+    }
+    for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+    try std.testing.expectEqual(
+        app.shell.transcript_commit_state.stable.visual_offset,
+        app.shell.transcript_commit_state.stable.history_visual_offset,
+    );
+    try std.testing.expect(!app.shell.transcript_commit_state.stable.history_catchup_pending);
+}
+
+test "pending card wire frame fuzz keeps blank separator across widths and flows" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x5a17_b002);
+    const rng = prng.random();
+    const fixed_widths = [_]u16{ 27, 40, 98, 160 };
+    const FlowKind = enum { steer_feedback, permission_feedback, esc_cancel_queued, finished_tool_prompt };
+    const flows = [_]FlowKind{ .steer_feedback, .permission_feedback, .esc_cancel_queued, .finished_tool_prompt };
+
+    for (0..64) |trial| {
+        const cols: u16 = if (trial < fixed_widths.len) fixed_widths[trial] else rng.intRangeAtMost(u16, 27, 160);
+        const rows: u16 = rng.intRangeAtMost(u16, 16, 30);
+        const kind = flows[trial % flows.len];
+        const paste_lines = rng.intRangeAtMost(usize, 1, 10);
+        const trailing_nl = rng.boolean();
+        const prior_lines = rng.intRangeAtMost(usize, 2, 22);
+
+        var msg_buf: std.ArrayList(u8) = .empty;
+        defer msg_buf.deinit(alloc);
+        for (0..paste_lines) |i| {
+            var lb: [32]u8 = undefined;
+            try msg_buf.appendSlice(alloc, try std.mem.print(&lb, "FZ_MSG_{d:0>2}", .{i + 1}));
+            if (i + 1 < paste_lines or trailing_nl) try msg_buf.append(alloc, '\n');
+        }
+
+        var tmp = std.testing.tmpDir(.{});
+        defer tmp.cleanup();
+        var file = try tmp.dir.createFile(std.testing.io, "pending-fuzz.log", .{ .read = true, .truncate = true });
+        defer file.close(std.testing.io);
+
+        var app = try CoordinatorTestApp.init(.{
+            .alloc = alloc,
+            .shell = .{
+                .stdout_file = file,
+                .layout = .{ .cols = cols, .rows = rows, .content_bottom = rows - 4, .divider_top_row = rows - 3, .input_row = rows - 2 },
+                .owned_top_row = 1,
+                .viewport_top_row = 1,
+            },
+        });
+        defer app.deinit();
+        try app.selected_model.appendSlice(alloc, "test-model");
+        try app.shell.initBacking(alloc);
+        try app.shell.enableShadowVt(alloc);
+        defer app.shell.disableShadowVt();
+
+        var physical = try vt_emulator.Grid.init(alloc, cols, rows);
+        defer physical.deinit();
+        physical.defer_sync_updates = false;
+        var history: std.ArrayList(u8) = .empty;
+        defer history.deinit(alloc);
+        var offset: u64 = 0;
+
+        for (0..prior_lines) |i| {
+            var pb: [32]u8 = undefined;
+            _ = try app.shell.appendRawTranscriptEntryClassified(alloc, try std.mem.print(&pb, "CTX_{d:0>2}\n", .{i}), .unknown_raw);
+        }
+        const lid = types.ToolLifecycleId{ .turn_id = 1, .step_id = 1, .call_id = "fz-sh" };
+        _ = try app.shell.applyToolLifecycle(alloc, .{ .authoritative_started = .{
+            .id = lid,
+            .presentation_group_id = .{ .turn_id = 1, .anchor_step_id = 1 },
+            .reconciles_provisional_call_id = null,
+            .tool_name = "shell",
+            .activity_kind = .command,
+            .arguments_json = "{\"action\":\"run\",\"command\":\"echo hi\"}",
+            .step_order = .{ .step_id = 1, .ordinal = 0 },
+        } });
+
+        app.agent().stream.active = true;
+        app.agent().stream.phase = .running;
+        if (kind == .steer_feedback) {
+            app.agent().worker.steering_messages = &.{msg_buf.items};
+            app.agent().worker.waits_for_boundary = true;
+        }
+
+        app.shell.render_requests.request(.first_frame);
+        try Runtime(CoordinatorTestApp).flushRequestedFrame(&app, (&app).agent());
+        const b0 = try readCoordinatorFrameBytes(alloc, file, &offset);
+        defer alloc.free(b0);
+        try feedRewritePublicationFrame(alloc, &physical, &history, b0);
+        for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+
+        switch (kind) {
+            .steer_feedback => {
+                _ = try app.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = lid,
+                    .outcome = .{ .kind = .completed, .summary = "Still running echo hi" },
+                    .result_memory = .{},
+                } });
+            },
+            .permission_feedback => {
+                _ = try app.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = lid,
+                    .outcome = .{ .kind = .failed, .summary = "Denied echo hi" },
+                    .result_memory = .{},
+                } });
+            },
+            .esc_cancel_queued => {
+                _ = try app.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = lid,
+                    .outcome = .{ .kind = .cancelled, .summary = "Cancelled echo hi" },
+                    .result_memory = .{},
+                } });
+                _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "Cancelled by user\n", .unknown_raw);
+            },
+            .finished_tool_prompt => {
+                _ = try app.shell.applyToolLifecycle(alloc, .{ .terminal = .{
+                    .id = lid,
+                    .outcome = .{ .kind = .completed, .summary = "Ran echo hi" },
+                    .result_memory = .{ .command_process_presentation = .{ .exit_code = 0 } },
+                } });
+            },
+        }
+        for (0..3) |_| _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+        if (app.shell.transcript_commit_state == .stable) {
+            app.shell.transcript_commit_state.stable.normal_buffer_recovery_pending = rng.boolean() or trial < 16;
+        }
+        const before_rows = try testSnapshotGridRows(alloc, &physical);
+        defer testFreeGridRows(alloc, before_rows);
+
+        app.agent().worker.steering_messages = &.{};
+        app.agent().worker.waits_for_boundary = false;
+        switch (kind) {
+            .steer_feedback, .permission_feedback => {
+                app.agent().worker.pending_feedback = &.{msg_buf.items};
+                app.agent().stream.active = true;
+                app.agent().stream.phase = .running;
+            },
+            .esc_cancel_queued => {
+                app.agent().worker.steering_messages = &.{msg_buf.items};
+                app.agent().stream.active = true;
+                app.agent().stream.phase = .thinking;
+            },
+            .finished_tool_prompt => {
+                app.agent().stream.active = false;
+                app.agent().submission.pending = .{ .draft = .{
+                    .turn_id = 2,
+                    .prompt = try alloc.dupe(u8, msg_buf.items),
+                    .images = &.{},
+                    .skill_display_spans = &.{},
+                } };
+            },
+        }
+
+        _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+        const mid_rows = try testSnapshotGridRows(alloc, &physical);
+        defer testFreeGridRows(alloc, mid_rows);
+        const mid_dump = try rewritePublicationText(alloc, &physical, "");
+        defer alloc.free(mid_dump);
+        errdefer std.debug.print("wire fuzz trial={d} kind={t} {d}x{d} lines={d}\nMID:\n{s}\n", .{ trial, kind, cols, rows, paste_lines, mid_dump });
+
+        const content_bottom = rows - 4;
+        const needed_card_rows = paste_lines + @intFromBool(trailing_nl);
+        const card_row_opt = try findGridRow(alloc, &physical, "┃ FZ_MSG_01");
+        if (needed_card_rows + 5 <= content_bottom) {
+            try std.testing.expect(card_row_opt != null);
+        }
+        if (card_row_opt) |card_row| {
+            // Only verify blank gap when transcript rows precede the card.
+            if (card_row > 1) {
+                var has_transcript_above = false;
+                for (0..card_row - 1) |ri| {
+                    if (mid_rows[ri].len > 0) {
+                        has_transcript_above = true;
+                        break;
+                    }
+                }
+                if (has_transcript_above) {
+                    try std.testing.expectEqual(@as(usize, 0), mid_rows[card_row - 2].len);
+                }
+            }
+        }
+        if (kind == .steer_feedback or kind == .permission_feedback) {
+            var saw_mid_working = false;
+            var saw_mid_running = false;
+            for (mid_rows) |rm| {
+                if (std.mem.startsWith(u8, rm, "• Working") or std.mem.startsWith(u8, rm, "  Working")) saw_mid_working = true;
+                if (std.mem.startsWith(u8, rm, "• Running") or std.mem.startsWith(u8, rm, "  Running")) saw_mid_running = true;
+            }
+            try std.testing.expect(saw_mid_working);
+            try std.testing.expect(!saw_mid_running);
+        }
+
+        // Adopt into canonical transcript.
+        app.agent().worker.pending_feedback = &.{};
+        app.agent().worker.steering_messages = &.{};
+        if (app.agent().submission.pending) |*p| p.phase = .adopted;
+        app.agent().stream.phase = .working;
+        const owned = try alloc.dupe(u8, msg_buf.items);
+        defer alloc.free(owned);
+        _ = try app.shell.writeUserPromptCard(alloc, &app.metrics, .{ .text = owned }, true, &.{});
+        _ = try flushRebasedPublicationFrame(&app, file, &physical, &history, &offset);
+        const after_rows = try testSnapshotGridRows(alloc, &physical);
+        defer testFreeGridRows(alloc, after_rows);
+
+        for (before_rows) |rb| {
+            if (rb.len == 0 or std.mem.startsWith(u8, rb, "┋") or std.mem.startsWith(u8, rb, "• ") or std.mem.startsWith(u8, rb, "  ")) continue;
+            var in_after = false;
+            for (after_rows) |ra| {
+                if (std.mem.eql(u8, rb, ra)) {
+                    in_after = true;
+                    break;
+                }
+            }
+            if (!in_after) continue;
+            var in_mid = false;
+            for (mid_rows) |rm| {
+                if (std.mem.eql(u8, rb, rm)) {
+                    in_mid = true;
+                    break;
+                }
+            }
+            try std.testing.expect(in_mid);
+        }
+    }
 }
