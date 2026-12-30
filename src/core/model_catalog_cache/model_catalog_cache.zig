@@ -66,8 +66,8 @@ pub const FileName = [Sha256.digest_length * 2 + file_extension.len]u8;
 
 /// The name of the file that holds the copy of the catalog read from `scope`
 /// with `access`: `<sha256>.json`. The digest covers the scope and the access,
-/// so a copy is never read for another place, team, credential, or kind of
-/// access.
+/// so a copy is never read for another place, team, account, credential, or
+/// kind of access.
 pub fn fileName(scope: []const u8, access: model_catalog.AccessMetadata) FileName {
     const hex = std.fmt.bytesToHex(scopeDigest(scope, access), .lower);
     return (hex ++ file_extension.*);
@@ -82,6 +82,8 @@ fn scopeDigest(scope: []const u8, access: model_catalog.AccessMetadata) [Sha256.
     digest.update(if (access.source) |source| @tagName(source) else "");
     digest.update(&.{0});
     digest.update(if (access.public_only_reason) |reason| @tagName(reason) else "");
+    digest.update(&.{0});
+    digest.update(&access.scope_digest);
     var sum: [Sha256.digest_length]u8 = undefined;
     digest.final(&sum);
     return sum;
@@ -718,4 +720,173 @@ test "isFresh enforces exact 24 h TTL, future skew, zero, negative, and extreme 
         const diff: i128 = @as(i128, mtime) - @as(i128, base);
         try testing.expectEqual(diff >= -@as(i128, max_age_ns) and diff <= @as(i128, max_skew_ns), isFresh(mtime, base));
     }
+}
+
+test "fileName mixes scope_digest and separates embedded NUL boundaries" {
+    const credentials = @import("../auth/credentials.zig");
+    const acct_a = model_catalog.AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_1", "team_1", "acct_a"));
+    const acct_a_renewed = model_catalog.AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_2", "team_1", "acct_a"));
+    const acct_b = model_catalog.AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_1", "team_1", "acct_b"));
+    const team_b = model_catalog.AccessMetadata.init(credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_1", "team_2", "acct_a"));
+
+    const name_a = fileName("shared-scope", acct_a);
+    try testing.expectEqualStrings(&name_a, &fileName("shared-scope", acct_a_renewed));
+    try testing.expect(!std.mem.eql(u8, &name_a, &fileName("shared-scope", acct_b)));
+    try testing.expect(!std.mem.eql(u8, &name_a, &fileName("shared-scope", team_b)));
+
+    // Exact outer digest layout: scope \0 level \0 source \0 public_only_reason \0 scope_digest.
+    var expected = Sha256.init(.{});
+    expected.update("shared-scope\x00authenticated\x00fx_login\x00\x00");
+    expected.update(&acct_a.scope_digest);
+    const expected_name = std.fmt.bytesToHex(expected.finalResult(), .lower) ++ file_extension.*;
+    try testing.expectEqualStrings(&expected_name, &name_a);
+
+    // Embedded NUL bytes in scope cannot collide with level, source, or reason delimiters.
+    const pub_none = model_catalog.AccessMetadata.init(.{ .public_only = .no_credential });
+    const nul_scope_a = fileName("x\x00authenticated\x00fx_login\x00", pub_none);
+    const nul_scope_b = fileName("x", acct_a);
+    const nul_scope_c = fileName("x\x00", pub_none);
+    try testing.expect(!std.mem.eql(u8, &nul_scope_a, &nul_scope_b));
+    try testing.expect(!std.mem.eql(u8, &nul_scope_a, &nul_scope_c));
+    try testing.expect(!std.mem.eql(u8, &nul_scope_b, &nul_scope_c));
+}
+
+test "fileName and scope_digest match canonical tuple identity across seeded random inputs" {
+    const credentials = @import("../auth/credentials.zig");
+    const alloc = testing.allocator;
+    const AuthSource = @FieldType(@FieldType(credentials.CatalogAccess, "authenticated"), "source");
+    const all_sources = [_]AuthSource{
+        .vercel_oidc_token,
+        .ai_gateway_api_key,
+        .fx_login,
+        .stored_key,
+        .chatgpt_subscription,
+        .grok_subscription,
+        .gemini_api_key,
+        .google_subscription,
+    };
+    comptime std.debug.assert(all_sources.len == @typeInfo(AuthSource).@"enum".field_names.len);
+    const public_cases = [_]credentials.CatalogAccess{
+        .{ .public_only = .no_credential },
+        .{ .public_only = .fx_login_team_required },
+        .{ .public_only = .fx_login_refresh_required },
+        .{ .public_only = .{ .credential_refresh_required = .fx_login } },
+        .{ .public_only = .{ .credential_refresh_failed = .grok_subscription } },
+        .{ .public_only = .{ .authenticated_credential_rejected = .ai_gateway_api_key } },
+        .{ .public_only = .chatgpt_subscription },
+        .{ .public_only = .grok_subscription },
+    };
+    const pool = [_][]const u8{ "", "a", "b", "c", "ab", "bc", "a\x00b", "a\x00", "\x00b", "a\nb", "tok_1", "tok_2" };
+    const alphabet = "abc\x00\n\x01\xff";
+    const H = struct {
+        fn pickBytes(rng: std.Random, buf: *[16]u8) []const u8 {
+            if (rng.intRangeLessThan(u8, 0, 10) < 6) {
+                const chosen = pool[rng.intRangeLessThan(usize, 0, pool.len)];
+                @memcpy(buf[0..chosen.len], chosen);
+                return buf[0..chosen.len];
+            }
+            const len = rng.intRangeAtMost(usize, 0, buf.len);
+            for (buf[0..len]) |*b| {
+                b.* = if (rng.boolean()) alphabet[rng.intRangeLessThan(usize, 0, alphabet.len)] else rng.int(u8);
+            }
+            return buf[0..len];
+        }
+
+        fn pickOpt(rng: std.Random, buf: *[16]u8) ?[]const u8 {
+            return if (rng.intRangeLessThan(u8, 0, 3) == 0) null else pickBytes(rng, buf);
+        }
+
+        fn appendOpt(a: Allocator, out: *std.ArrayList(u8), value: ?[]const u8) !void {
+            if (value) |bytes| {
+                try out.append(a, 1);
+                var len_le: [4]u8 = undefined;
+                std.mem.writeInt(u32, &len_le, @intCast(bytes.len), .little);
+                try out.appendSlice(a, &len_le);
+                try out.appendSlice(a, bytes);
+            } else {
+                try out.append(a, 0);
+            }
+        }
+    };
+
+    var by_key: std.StringHashMapUnmanaged(FileName) = .empty;
+    defer {
+        var it = by_key.keyIterator();
+        while (it.next()) |k| alloc.free(k.*);
+        by_key.deinit(alloc);
+    }
+    var seen_names: std.StringHashMapUnmanaged(void) = .empty;
+    defer {
+        var it = seen_names.keyIterator();
+        while (it.next()) |k| alloc.free(k.*);
+        seen_names.deinit(alloc);
+    }
+    var key: std.ArrayList(u8) = .empty;
+    defer key.deinit(alloc);
+
+    var prng = std.Random.DefaultPrng.init(0xca1a_109c_2026_0001);
+    const rng = prng.random();
+    var hits: usize = 0;
+
+    for (0..2048) |_| {
+        var scope_buf: [16]u8 = undefined;
+        var acct_buf: [16]u8 = undefined;
+        var team_buf: [16]u8 = undefined;
+        var cred_buf: [16]u8 = undefined;
+        const scope = H.pickBytes(rng, &scope_buf);
+        const kind = rng.intRangeLessThan(u8, 0, 10);
+        const access: credentials.CatalogAccess = if (kind == 0)
+            public_cases[rng.intRangeLessThan(usize, 0, public_cases.len)]
+        else if (kind == 1)
+            .host_managed
+        else
+            .{ .authenticated = .{
+                .source = all_sources[rng.intRangeLessThan(usize, 0, all_sources.len)],
+                .credential = H.pickBytes(rng, &cred_buf),
+                .team_context = H.pickOpt(rng, &team_buf),
+                .account_id = H.pickOpt(rng, &acct_buf),
+                .authority = if (rng.boolean()) .automatic else .explicit,
+            } };
+
+        key.clearRetainingCapacity();
+        try H.appendOpt(alloc, &key, scope);
+        switch (access) {
+            .public_only => |p| {
+                try key.append(alloc, 0);
+                try H.appendOpt(alloc, &key, @tagName(p));
+                try H.appendOpt(alloc, &key, if (access.credentialSource()) |s| @tagName(s) else null);
+            },
+            .host_managed => try key.append(alloc, 1),
+            .authenticated => |a| {
+                const has_account = a.account_id != null and a.account_id.?.len > 0;
+                const effective_token: ?[]const u8 = switch (a.source) {
+                    .fx_login, .chatgpt_subscription, .grok_subscription, .google_subscription => if (has_account) null else a.credential,
+                    .vercel_oidc_token => null,
+                    .ai_gateway_api_key, .stored_key, .gemini_api_key => a.credential,
+                };
+                try key.append(alloc, 2);
+                try H.appendOpt(alloc, &key, @tagName(a.source));
+                try H.appendOpt(alloc, &key, a.account_id);
+                try H.appendOpt(alloc, &key, a.team_context);
+                try H.appendOpt(alloc, &key, effective_token);
+            },
+        }
+
+        const name = fileName(scope, model_catalog.AccessMetadata.init(access));
+        if (by_key.get(key.items)) |prev| {
+            try testing.expectEqualStrings(&prev, &name);
+            hits += 1;
+        } else {
+            try testing.expect(!seen_names.contains(&name));
+            try by_key.ensureUnusedCapacity(alloc, 1);
+            try seen_names.ensureUnusedCapacity(alloc, 1);
+            const owned_key = try alloc.dupe(u8, key.items);
+            errdefer alloc.free(owned_key);
+            const owned_name = try alloc.dupe(u8, &name);
+            by_key.putAssumeCapacity(owned_key, name);
+            seen_names.putAssumeCapacity(owned_name, {});
+        }
+    }
+    try testing.expect(hits > 0);
+    try testing.expect(seen_names.count() > 256);
 }

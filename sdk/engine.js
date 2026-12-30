@@ -2664,7 +2664,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
     }
     activeTurn = turn;
     activeTurnJournalEnded = false;
-    runtime.openSteering?.();
+    runtime.openSteering?.(resuming);
     const abort = () => turn.cancel();
     signal?.addEventListener("abort", abort, { once: true });
     const imagePrepCancelled = asyncImages ? new Promise((resolve, reject) => {
