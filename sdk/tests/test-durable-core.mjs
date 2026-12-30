@@ -14,6 +14,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { checkpointEntry, createDurableAgentFactory, extendLogView, foldSessionLog, handoffEntries, memory, messageEntries, wakeHandler } from "../durable.js";
 import { world } from "../durable/world.mjs";
+import { createFxEngine, engineInternals } from "../engine.js";
 import { holdWrites } from "./hold-writes.mjs";
 import { burstHarness, burstWord, slowChunkWrites, watchStreamWrites } from "./ui-order-fixtures.mjs";
 
@@ -1826,6 +1827,133 @@ if (durabilityKind === "queue") {
     await first.append({ k: "release", a: won, holder: "wkr_first" });
     assert.equal(foldSessionLog(await second.read()).lastLease, null);
     await agent.close();
+  });
+
+  test("checkpoint-fence: in-band World rejects superseded checkpoints and keeps following writes in sync", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "libfx-cp-fence-"));
+    dirs.push(dir);
+    const { durability, fence } = await queueWorldAt(dir, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true });
+    const agent = createAgent({ durability });
+    try {
+      const internals = agent[Symbol.for("libfx.durableInternals")];
+      const session = agent.session();
+      assert.equal((await textOf(session.prompt("tau"))).result.stopReason, "end_turn");
+      for (let tries = 0; internals.liveWorkers() > 0; tries += 1) {
+        assert.ok(tries < 200, "the worker never let go");
+        await sleep(10);
+      }
+      const first = await internals.openLog(session.id);
+      const second = await internals.openLog(session.id);
+      const h0 = foldSessionLog(await first.read()).head;
+      const h1 = await first.append({ k: "lease", a: h0, holder: "wkr_a", epoch: 10, expiresAt: Date.now() + 60_000, pid: 1, host: "test" });
+      const h2 = await first.append({ k: "record", a: h1, data: "", marks: [{ start: "t1" }] });
+      await first.append({ k: "checkpoint", a: h2, through: h2, data: "Y3Ax", pending: [], recent: ["t1"], lease: { holder: "wkr_a", epoch: 10 } });
+      // A following record and release continue `h2` without self-fencing.
+      const h3 = await first.append({ k: "record", a: h2, data: "", marks: [{ end: true }] });
+      await first.append({ k: "checkpoint", a: h3, through: h3, data: "Y3Ay", pending: [], recent: ["t1"], lease: { holder: "wkr_a", epoch: 10 } });
+      assert.equal(foldSessionLog(await second.read()).head, h3);
+      await first.append({ k: "release", a: h3, holder: "wkr_a" });
+      const beforeCreates = fence.creates.length;
+      await assert.rejects(
+        second.append({ k: "checkpoint", a: h3, through: h3, data: "c3RhbGU=", pending: [], recent: ["t1"], lease: { holder: "wkr_b", epoch: 9 } }),
+        (error) => error.code === "FX_FENCED",
+      );
+      assert.ok(fence.creates.slice(beforeCreates).some((c) => c.params?.inBand === true), "fenced checkpoint went in-band");
+      const raw = await first.readSince("0");
+      assert.equal(raw.some(({ entry }) => entry.k === "checkpoint" && entry.data === "c3RhbGU="), false, "superseded checkpoint never landed");
+      assert.equal(foldSessionLog(await first.read()).lastLease, null);
+    } finally {
+      await agent.close();
+    }
+  });
+
+  test("checkpoint-fence: fenced saveCheckpoint between read and append suppresses release on yield and turn end", async () => {
+    for (const mode of ["yielded", "end"]) {
+      const dir = await mkdtemp(join(tmpdir(), `libfx-cp-race-${mode}-`));
+      dirs.push(dir);
+      const { durability: base, fence } = await queueWorldAt(dir, { queueLeases: true, maxDurationMs: 600_000, inBandFence: true });
+      const [durability, writes] = holdWrites(base, (entry) => entry.k === "checkpoint");
+      let cpError = null;
+      let settledCalls = 0;
+      let recCursor = null;
+      let storeRef = null;
+      let workerHolder = null;
+      const factory = createDurableAgentFactory({
+        harness: () => ({
+          async open({ store }) {
+            storeRef = store;
+            await store.load();
+            return {
+              prompt(_input, { turnId }) {
+                const result = (async () => {
+                  const marks = mode === "yielded" ? [{ start: turnId }] : [{ start: turnId }, { end: true }];
+                  recCursor = (await store.append({ idempotencyKey: `r:${mode}`, data: encoder.encode("ok"), marks })).cursor;
+                  return { stopReason: mode === "yielded" ? "yielded" : "end_turn", usage: {} };
+                })();
+                return { result, steer: async () => {}, cancel() {}, async *[Symbol.asyncIterator]() {} };
+              },
+              resume() { throw new Error("unexpected resume"); },
+              get openTurn() { return null; },
+              settled: async () => {
+                settledCalls += 1;
+                if (mode === "end" && settledCalls === 2) {
+                  await storeRef.saveCheckpoint({ through: recCursor, data: encoder.encode("late-end") }).catch((e) => { cpError = e; });
+                }
+              },
+              saveCheckpoint: async () => {
+                if (mode === "yielded") {
+                  await storeRef.saveCheckpoint({ through: recCursor, data: encoder.encode("late-yield") }).catch((e) => { cpError = e; });
+                }
+              },
+              exportCheckpoint: async () => encoder.encode("[]"),
+              close: async () => {},
+            };
+          },
+        }),
+        defaultDurability: async () => durability,
+        name: `cpRace_${mode}`,
+      });
+      const events = [];
+      const agent = factory({ durability, onEvent: (e) => events.push(e.type) });
+      try {
+        const internals = agent[Symbol.for("libfx.durableInternals")];
+        const alphabet = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+        let ts = "";
+        for (let rest = Date.now(), i = 0; i < 10; i += 1, rest = Math.floor(rest / 32)) ts = alphabet[rest % 32] + ts;
+        const sessionId = `wrun_${ts}000000000CPRACE${mode === "yielded" ? "Y" : "E"}`;
+        const rival = await internals.openLog(sessionId);
+        await rival.append({ k: "input", key: "prompt:p1", type: "prompt", messageId: "p1", agent: "default", input: "go" });
+        const delivery = internals.deliver({ sessionId, type: "prompt", messageId: "p1" });
+        await writes.next();
+        // Checkpoint read already passed; rival takes over before append lands.
+        const cur = foldSessionLog(await rival.read());
+        workerHolder = cur.lastLease?.holder;
+        assert.ok(workerHolder, `${mode}: worker holds lease`);
+        assert.equal(cur.head, recCursor, `${mode}: head is worker's record`);
+        const rivalLease = await rival.append({ k: "lease", a: recCursor, holder: "wkr_rival", epoch: cur.lastEpoch + 1, expiresAt: Date.now() + 60_000, pid: 2, host: "rival" });
+        writes.release();
+        await delivery;
+        for (let tries = 0; internals.liveWorkers() > 0; tries += 1) {
+          assert.ok(tries < 200, `${mode}: worker did not exit`);
+          await sleep(10);
+        }
+        assert.equal(cpError?.code, "FX_FENCED", `${mode}: saveCheckpoint got FX_FENCED`);
+        assert.ok(events.includes("session.fenced"), `${mode}: worker reported session.fenced`);
+        const stepCreates = fence.creates
+          .filter((c) => c.runId === sessionId && c.data?.eventType === "step_created")
+          .map((c) => ({ entry: JSON.parse(decoder.decode(c.data.eventData.input)), inBand: c.params?.inBand }));
+        const cpCreates = stepCreates.filter((c) => c.entry.k === "checkpoint");
+        assert.ok(cpCreates.length >= 1 && cpCreates.every((c) => c.inBand === true), `${mode}: checkpoint went in-band`);
+        const workerReleases = stepCreates.filter((c) => c.entry.k === "release" && c.entry.holder === workerHolder);
+        assert.deepEqual(workerReleases, [], `${mode}: fenced worker never sends release (in-band or out-of-band)`);
+        const raw = await rival.readSince("0");
+        assert.equal(raw.some(({ entry }) => entry.k === "checkpoint"), false, `${mode}: rejected checkpoint never landed`);
+        assert.equal(foldSessionLog(raw).head, rivalLease, `${mode}: rival remains head`);
+      } finally {
+        writes.release();
+        await agent.close();
+      }
+    }
   });
 
   test("a worker that read the head while its in-band count was settling still continues it", async () => {
@@ -6895,6 +7023,715 @@ test("two retries of a turn that ended in an error read its message whole", asyn
       }
     });
   }
+}
+
+if (durabilityKind === "memory") {
+  test("checkpoint-fence: memory rejects stale checkpoints, keeps head, and preserves legacy and seed", async () => {
+    const dur = memory();
+    const backend = await dur.create();
+    const log = await backend.session("cp-mem");
+    const c1 = await log.append({ k: "lease", a: null, holder: "h1", epoch: 1 });
+    const c2 = await log.append({ k: "record", a: c1, data: "", marks: [{ start: "p1" }] });
+    const state = foldSessionLog(await log.read());
+    const plain = checkpointEntry(state, { through: c2, data: "bGVnYWN5", lease: { holder: "h1", epoch: 1 } });
+    assert.equal("a" in plain, false, "checkpointEntry omits a when not supplied");
+    const fenced = checkpointEntry(state, { through: c2, a: c2, data: "Z29vZA==", lease: { holder: "h1", epoch: 1 } });
+    assert.equal(fenced.a, c2);
+    const c3 = await log.append(fenced);
+    assert.equal(c3, "3");
+    // A checkpoint does not advance the chain head.
+    const c4 = await log.append({ k: "lease", a: c2, holder: "h2", epoch: 2 });
+    assert.equal(c4, "4");
+    await assert.rejects(
+      log.append({ k: "checkpoint", a: c2, through: c2, data: "c3RhbGU=", pending: [], recent: [], lease: { holder: "h1", epoch: 1 } }),
+      (error) => error.code === "FX_FENCED",
+    );
+    // Legacy checkpoint without `a` remains readable and writable.
+    const c5 = await log.append({ k: "checkpoint", through: c4, data: "b2xk", pending: [], recent: ["p1"], lease: { holder: "h2", epoch: 2 } });
+    assert.equal(c5, "5");
+    assert.equal(foldSessionLog(await log.read()).checkpoint?.data, "b2xk");
+    // Seed checkpoint without `a` and with `through: null` remains readable.
+    const seeded = await backend.session("cp-seed");
+    await seeded.append({ k: "checkpoint", through: null, data: "c2VlZA==" });
+    const seedState = foldSessionLog(await seeded.read());
+    assert.equal(seedState.checkpoint?.data, "c2VlZA==");
+    assert.equal(seedState.checkpoint?.through, null);
+  });
+
+  test("checkpoint-fence: foldSessionLog, extendLogView, and out-of-band world ignore stale checkpoints", async () => {
+    // Slots 1 and 2 are non-log run lifecycle events (omitted from entries).
+    const entries = [
+      { cursor: "3", entry: { k: "lease", a: null, holder: "h1", epoch: 1 } },
+      { cursor: "4", entry: { k: "record", a: "3", data: "", marks: [{ start: "p1" }, { end: true }] } },
+      { cursor: "5", entry: { k: "checkpoint", a: "4", through: "4", data: "good1", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } } },
+      { cursor: "6", entry: { k: "lease", a: "4", holder: "h2", epoch: 2 } },
+      { cursor: "7", entry: { k: "record", a: "6", data: "", marks: [{ start: "p2" }, { end: true }] } },
+      { cursor: "8", entry: { k: "checkpoint", a: "7", through: "7", data: "good2", pending: [], recent: ["p1", "p2"], lease: { holder: "h2", epoch: 2 } } },
+      { cursor: "9", entry: { k: "checkpoint", a: "4", through: "4", data: "stale", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } } },
+    ];
+    const folded = foldSessionLog(entries);
+    assert.equal(folded.checkpoint?.data, "good2");
+    assert.equal(folded.lastLease?.holder, "h2");
+    const extended = extendLogView({ entries: entries.slice(5, 6), through: 7 }, [entries[6]]);
+    assert.ok(extended);
+    assert.equal(extended.through, 7);
+    assert.equal(foldSessionLog(extended.entries).checkpoint?.data, "good2");
+    // A checkpoint whose `a` lies before the cached view cannot be confirmed without a full read.
+    assert.equal(
+      extendLogView({ entries: [{ cursor: "8", entry: { k: "input", key: "prompt:p", type: "prompt", messageId: "p" } }], through: 7 }, [
+        { cursor: "9", entry: { k: "checkpoint", a: "4", through: "4", data: "unconfirmed" } },
+      ]),
+      null,
+    );
+    // A checkpoint fenced at the empty chain (`a: null`) with run_created/run_started at slots 1-2 is valid.
+    assert.equal(
+      foldSessionLog([{ cursor: "3", entry: { k: "checkpoint", a: null, through: "0", data: "empty" } }]).checkpoint?.data,
+      "empty",
+    );
+    // Out-of-band World: a stale checkpoint lands, and both full and cached reads ignore it.
+    const runs = new Map();
+    const evId = (slot) => `evnt_${String(slot).padStart(26, "0")}`;
+    const fakeWorld = {
+      specVersion: 2,
+      events: {
+        async create(runId, data) {
+          let list = runs.get(runId);
+          if (!list) runs.set(runId, list = []);
+          const slot = list.length + 1;
+          const event = { ...data, eventId: evId(slot), runId, createdAt: new Date() };
+          list.push(event);
+          return { event };
+        },
+        async list({ runId, pagination = {} }) {
+          const list = runs.get(runId);
+          if (!list) throw Object.assign(new Error("not found"), { status: 404 });
+          const desc = [...list].reverse();
+          const start = pagination.cursor ? Number(pagination.cursor) : 0;
+          const limit = pagination.limit ?? 100;
+          const slice = desc.slice(start, start + limit);
+          const next = start + slice.length;
+          return { data: slice, hasMore: next < desc.length, cursor: next < desc.length ? String(next) : undefined };
+        },
+      },
+      streams: { async write() {}, async get() { return new ReadableStream({ start(c) { c.close(); } }); } },
+      queue: async () => ({ messageId: "m" }),
+      createQueueHandler: () => async () => new Response("ok"),
+    };
+    const agent = createAgent({ durability: world(fakeWorld, { name: "oob" }) });
+    try {
+      const internals = agent[Symbol.for("libfx.durableInternals")];
+      const runId = "wrun_checkpointfenceoob01";
+      const logA = await internals.openLog(runId);
+      const logB = await internals.openLog(runId);
+      const l1 = await logA.append({ k: "lease", a: null, holder: "h1", epoch: 1 });
+      const r1 = await logA.append({ k: "record", a: l1, data: "", marks: [{ start: "p1" }, { end: true }] });
+      // Insert a non-log event between `r1` and `good1` so confirmation must step past it.
+      await fakeWorld.events.create(runId, { eventType: "step_started", correlationId: "step_noop" });
+      await logA.append({ k: "checkpoint", a: r1, through: r1, data: "good1", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } });
+      const l2 = await logB.append({ k: "lease", a: r1, holder: "h2", epoch: 2 });
+      const r2 = await logB.append({ k: "record", a: l2, data: "", marks: [{ start: "p2" }, { end: true }] });
+      await logB.append({ k: "checkpoint", a: r2, through: r2, data: "good2", pending: [], recent: ["p1", "p2"], lease: { holder: "h2", epoch: 2 } });
+      // Warm cached view before the stale checkpoint lands.
+      const before = foldSessionLog(await logB.read());
+      assert.equal(before.checkpoint?.data, "good2");
+      // Stale worker writes a checkpoint referencing `r1`; it lands out-of-band and throws FX_FENCED.
+      await assert.rejects(
+        logA.append({ k: "checkpoint", a: r1, through: r1, data: "stale", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } }),
+        (error) => error.code === "FX_FENCED",
+      );
+      // Cached incremental read ignores the stale checkpoint.
+      const warm = foldSessionLog(await logB.read());
+      assert.equal(warm.checkpoint?.data, "good2");
+      assert.equal(warm.lastLease?.holder, "h2");
+      // Cold full read (new backend, no cache) also ignores the stale checkpoint.
+      const coldAgent = createAgent({ durability: world(fakeWorld, { name: "oob" }) });
+      try {
+        const coldLog = await coldAgent[Symbol.for("libfx.durableInternals")].openLog(runId);
+        const cold = foldSessionLog(await coldLog.read());
+        assert.equal(cold.checkpoint?.data, "good2");
+        assert.equal(cold.lastLease?.holder, "h2");
+      } finally {
+        await coldAgent.close();
+      }
+    } finally {
+      await agent.close();
+    }
+  });
+
+  test("checkpoint-fence: saveCheckpoint skips rewinds, guards stale claims on a reused worker, and folds through its cursor", async () => {
+    const dur = memory();
+    let backendRef = null;
+    const claims = [];
+    let claim2Started;
+    const waitClaim2 = new Promise((resolve) => { claim2Started = resolve; });
+    let releaseClaim2;
+    const holdClaim2 = new Promise((resolve) => { releaseClaim2 = resolve; });
+    let p2Injected = false;
+    let openCount = 0;
+    const wrapped = {
+      ...dur,
+      async create() {
+        const inner = await dur.create();
+        backendRef = inner;
+        const origSession = inner.session.bind(inner);
+        inner.session = async (id) => {
+          const s = await origSession(id);
+          const origAppend = s.append.bind(s);
+          s.append = async (entry) => {
+            const cursor = await origAppend(entry);
+            // Right when claim 1 releases, enqueue p2 so consume() loops and reuses the same SessionWorker for claim 2.
+            if (entry.k === "release" && claims.length === 1 && !p2Injected) {
+              p2Injected = true;
+              await origAppend({ k: "input", key: "prompt:p2", type: "prompt", messageId: "p2", input: "second" });
+            }
+            return cursor;
+          };
+          return s;
+        };
+        return inner;
+      },
+    };
+    const harness = () => ({
+      async open({ store }) {
+        await store.load();
+        const index = ++openCount;
+        const record = { store, cursors: [] };
+        claims.push(record);
+        return {
+          prompt(input, { turnId }) {
+            const result = (async () => {
+              if (index === 1) {
+                const { cursor: r1 } = await store.append({ idempotencyKey: "k1", data: encoder.encode("1"), marks: [{ start: turnId }] });
+                const { cursor: r2 } = await store.append({ idempotencyKey: "k2", data: encoder.encode("2"), marks: [{ end: true }] });
+                record.cursors.push(r1, r2);
+                await store.saveCheckpoint({ through: r2, data: encoder.encode("at-r2") });
+                // Backward rewind must be skipped.
+                await store.saveCheckpoint({ through: r1, data: encoder.encode("rewind") });
+              } else {
+                const { cursor: r3 } = await store.append({ idempotencyKey: "k3", data: encoder.encode("3"), marks: [{ start: turnId }] });
+                record.cursors.push(r3);
+                claim2Started();
+                await holdClaim2;
+                await store.append({ idempotencyKey: "k4", data: encoder.encode("4"), marks: [{ end: true }] });
+              }
+              return { stopReason: "end_turn", usage: {} };
+            })();
+            return { result, steer: async () => {}, cancel() {}, async *[Symbol.asyncIterator]() {} };
+          },
+          resume() { throw new Error("unexpected resume"); },
+          get openTurn() { return null; },
+          settled: async () => {},
+          saveCheckpoint: async () => {},
+          exportCheckpoint: async () => encoder.encode("[]"),
+          close: async () => {},
+        };
+      },
+    });
+    const createCustom = createDurableAgentFactory({ harness, defaultDurability: async () => wrapped, name: "createCpGuardAgent" });
+    const agent = createCustom({ durability: wrapped });
+    try {
+      const session = agent.session("cp-guard");
+      await session.prompt("first", { messageId: "p1" }).result;
+      await waitClaim2;
+      // Call stale claim 1's saveCheckpoint while claim 2 is active on the same SessionWorker.
+      await claims[0].store.saveCheckpoint({ through: claims[0].cursors[1], data: encoder.encode("stale-c1") });
+      releaseClaim2();
+      for (let tries = 0; agent[Symbol.for("libfx.durableInternals")].liveWorkers() > 0; tries += 1) {
+        assert.ok(tries < 200, "worker did not finish");
+        await sleep(10);
+      }
+      const raw = await (await backendRef.session("cp-guard")).readSince("0");
+      const leases = new Map(raw.filter(({ entry }) => entry.k === "lease").map(({ entry }) => [entry.epoch, entry.holder]));
+      assert.equal(leases.size, 2, "two claims ran");
+      assert.notEqual(leases.get(1), leases.get(2), "each claim got a distinct holder");
+      const cps = raw.filter(({ entry }) => entry.k === "checkpoint");
+      assert.equal(cps.length, 1, "rewind and post-release stale checkpoint were both skipped");
+      assert.equal(decoder.decode(Buffer.from(cps[0].entry.data, "base64")), "at-r2");
+      assert.equal(cps[0].entry.through, claims[0].cursors[1]);
+      assert.equal(cps[0].entry.a, claims[0].cursors[1]);
+      assert.equal(cps[0].entry.lease.epoch, 1);
+      assert.equal(cps[0].entry.lease.holder, leases.get(1));
+    } finally {
+      await agent.close();
+    }
+
+    // Folding only through `through` preserves a pending input that starts after `through`.
+    const dur2 = memory();
+    let rawLog2 = null;
+    let p2Cursor = null;
+    let throughCursor = null;
+    let startCursor = null;
+    const harness2 = () => ({
+      async open({ store }) {
+        await store.load();
+        return {
+          prompt(_input, { turnId }) {
+            const result = (async () => {
+              if (turnId === "p1") {
+                await store.append({ idempotencyKey: "s1", data: encoder.encode("1"), marks: [{ start: "p1" }] });
+                p2Cursor = await rawLog2.append({
+                  k: "input",
+                  key: "prompt:p2",
+                  type: "prompt",
+                  messageId: "p2",
+                  input: "next",
+                  context: { tenant: "t2" },
+                  settings: { mode: "strict" },
+                });
+                throughCursor = (await store.append({ idempotencyKey: "s2", data: encoder.encode("2"), marks: [{ end: true }] })).cursor;
+                startCursor = (await store.append({ idempotencyKey: "s3", data: encoder.encode("3"), marks: [{ start: "p2" }] })).cursor;
+                await store.saveCheckpoint({ through: throughCursor, data: encoder.encode("mid") });
+                await store.append({ idempotencyKey: "s4", data: encoder.encode("4"), marks: [{ end: true }] });
+              }
+              return { stopReason: "end_turn", usage: {} };
+            })();
+            return { result, steer: async () => {}, cancel() {}, async *[Symbol.asyncIterator]() {} };
+          },
+          resume() { throw new Error("unexpected resume"); },
+          get openTurn() { return null; },
+          settled: async () => {},
+          saveCheckpoint: async () => {},
+          exportCheckpoint: async () => encoder.encode("[]"),
+          close: async () => {},
+        };
+      },
+    });
+    const agent2 = createDurableAgentFactory({ harness: harness2, defaultDurability: async () => dur2, name: "createCpScopeAgent" })({ durability: dur2 });
+    try {
+      rawLog2 = await agent2[Symbol.for("libfx.durableInternals")].openLog("cp-scope");
+      await agent2.session("cp-scope").prompt("first", { messageId: "p1" }).result;
+      const all = await rawLog2.readSince("0");
+      const cpItem = all.find(({ entry }) => entry.k === "checkpoint");
+      assert.ok(cpItem);
+      assert.equal(cpItem.entry.through, throughCursor);
+      assert.equal(cpItem.entry.a, startCursor);
+      const kept = cpItem.entry.pending.find((item) => item.messageId === "p2");
+      assert.ok(kept, "p2 stays pending in the checkpoint because it starts after through");
+      assert.deepEqual(kept.context, { tenant: "t2" });
+      assert.deepEqual(kept.settings, { mode: "strict" });
+      // Fold from the checkpoint up through `startCursor` (before s4 ends p2).
+      const prefix = all.filter(({ cursor }) => Number(cursor) > Number(throughCursor) && Number(cursor) <= Number(cpItem.cursor));
+      const folded = foldSessionLog(prefix);
+      assert.equal(folded.openTurn?.id, "p2");
+      assert.equal(folded.openTurn?.from, Number(p2Cursor));
+      assert.deepEqual(folded.openTurn?.context, { tenant: "t2" });
+      assert.deepEqual(folded.openTurn?.settings, { mode: "strict" });
+    } finally {
+      await agent2.close();
+    }
+  });
+
+  test("checkpoint-fence: maybeCheckpoint skips saving on handoff, active turn, journal failure, or close during snapshot", async () => {
+    const runCase = async (mode) => {
+      let lineHandler = null;
+      let resolveExited;
+      const exited = new Promise((resolve) => { resolveExited = resolve; });
+      const attachments = new Map();
+      let snapshotReqId = null;
+      let promptReqId = null;
+      let snapshotRequested;
+      const waitSnapshot = new Promise((resolve) => { snapshotRequested = resolve; });
+      let failAppend = false;
+      let journalErrored;
+      const waitJournalError = new Promise((resolve) => { journalErrored = resolve; });
+      let saved = 0;
+      const initialRecord = encoder.encode(JSON.stringify({ format: "libfx-journal-v1", events: [{ seq: 1, type: "turn_committed", turnId: "t0" }] }));
+      const engine = await createFxEngine({
+        apiKey: "test-key",
+        model: "test/model",
+        onEvent(event) {
+          if (event.type === "journal.error") journalErrored();
+        },
+        persistence: {
+          async load() { return { journal: [{ cursor: "1", data: initialRecord }], head: "1" }; },
+          async append() {
+            if (failAppend) throw Object.assign(new Error("fenced"), { code: "FX_FENCED" });
+            return { cursor: "2" };
+          },
+          async saveCheckpoint() { saved += 1; },
+        },
+        async runtimeFactory() {
+          return {
+            exited,
+            setLineHandler(fn) { lineHandler = fn; },
+            write(raw) {
+              const msg = JSON.parse(raw);
+              if (msg.method === "initialize") queueMicrotask(() => lineHandler({ jsonrpc: "2.0", id: msg.id, result: {} }));
+              else if (msg.method === "libfx/new") queueMicrotask(() => lineHandler({ jsonrpc: "2.0", id: msg.id, result: { sessionId: "s1" } }));
+              else if (msg.method === "libfx/journal_open") queueMicrotask(() => lineHandler({ jsonrpc: "2.0", id: msg.id, result: { turns: 1 } }));
+              else if (msg.method === "libfx/snapshot") {
+                snapshotReqId = msg.id;
+                snapshotRequested();
+              } else if (msg.method === "session/prompt") {
+                promptReqId = msg.id;
+              } else if (msg.method === "session/cancel") {
+                const id = promptReqId;
+                promptReqId = null;
+                if (id !== null) queueMicrotask(() => lineHandler({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } }));
+              }
+            },
+            writeAttachment() {},
+            takeAttachment(id) {
+              const v = attachments.get(id) ?? null;
+              attachments.delete(id);
+              return v;
+            },
+            discardAttachments() {},
+            closeStdin() { resolveExited(0); },
+            abortHostEffects() {},
+            abort() { resolveExited(1); },
+          };
+        },
+      });
+      const cpPromise = engine[engineInternals].checkpoint();
+      await waitSnapshot;
+      attachments.set(7, new Uint8Array([1, 2, 3, 4]));
+      let turn = null;
+      if (mode === "handoff") {
+        turn = engine.prompt("hi");
+        turn.cancel({ reason: "handoff" });
+      } else if (mode === "active") {
+        turn = engine.prompt("hi");
+      } else if (mode === "journalFailure") {
+        failAppend = true;
+        lineHandler({ jsonrpc: "2.0", method: "libfx/journal_append", params: { sessionId: "s1", barrier: true, events: [{ seq: 2, type: "turn_progress" }] } });
+        await waitJournalError;
+      } else if (mode === "closing") {
+        resolveExited(0);
+      }
+      lineHandler({ jsonrpc: "2.0", id: snapshotReqId, result: { snapshotAttachment: 7, atSeq: 1 } });
+      await cpPromise;
+      if (turn) void turn.result.catch(() => {});
+      await engine.close().catch(() => {});
+      return saved;
+    };
+    assert.equal(await runCase("handoff"), 0, "handoff during snapshot skips saveCheckpoint");
+    assert.equal(await runCase("active"), 0, "active turn during snapshot skips saveCheckpoint");
+    assert.equal(await runCase("journalFailure"), 0, "journal failure during snapshot skips saveCheckpoint");
+    assert.equal(await runCase("closing"), 0, "runtime exit during snapshot skips saveCheckpoint");
+    assert.equal(await runCase("control"), 1, "unblocked snapshot still saves");
+  });
+
+  test("checkpoint-fence: legacy and fenced checkpoints interoperate in both directions", () => {
+    const log = [
+      { cursor: "1", entry: { k: "lease", a: null, holder: "h1", epoch: 1 } },
+      { cursor: "2", entry: { k: "record", a: "1", data: "", marks: [{ start: "p1" }, { end: true }] } },
+      { cursor: "3", entry: { k: "checkpoint", through: "2", data: "legacy", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } } },
+      { cursor: "4", entry: { k: "lease", a: "2", holder: "h2", epoch: 2 } },
+      { cursor: "5", entry: { k: "checkpoint", a: "1", through: "1", data: "stale-new", pending: [], recent: [], lease: { holder: "h1", epoch: 1 } } },
+    ];
+    assert.equal(foldSessionLog(log).checkpoint?.data, "legacy");
+    const withNew = [
+      ...log.slice(0, 4),
+      { cursor: "5", entry: { k: "record", a: "4", data: "", marks: [{ start: "p2" }, { end: true }] } },
+      { cursor: "6", entry: { k: "checkpoint", a: "5", through: "5", data: "new", pending: [], recent: ["p1", "p2"], lease: { holder: "h2", epoch: 2 } } },
+    ];
+    const newFold = foldSessionLog(withNew);
+    assert.equal(newFold.checkpoint?.data, "new");
+    assert.equal(newFold.head, "5");
+    // A reader that strips `a` folds the new checkpoint to the exact same head and state.
+    const stripped = withNew.map(({ cursor, entry }) => {
+      if (entry.k !== "checkpoint") return { cursor, entry };
+      const { a: _a, ...rest } = entry;
+      return { cursor, entry: rest };
+    });
+    assert.equal(foldSessionLog(stripped).head, "5");
+    assert.equal(foldSessionLog(stripped).checkpoint?.data, "new");
+  });
+
+  test("checkpoint-fence: saveCheckpoint skips appending on out-of-band World when rival already took over before read", async () => {
+    const runs = new Map();
+    const createdKinds = [];
+    const evId = (slot) => `evnt_${String(slot).padStart(26, "0")}`;
+    const fakeWorld = {
+      specVersion: 2,
+      events: {
+        async create(runId, data) {
+          let list = runs.get(runId);
+          if (!list) runs.set(runId, list = []);
+          const slot = list.length + 1;
+          const event = { ...data, eventId: evId(slot), runId, createdAt: new Date() };
+          list.push(event);
+          if (data.eventType === "step_created" && data.eventData?.stepName === "fx.log") {
+            createdKinds.push(JSON.parse(decoder.decode(data.eventData.input)).k);
+          }
+          return { event };
+        },
+        async list({ runId, pagination = {} }) {
+          const list = runs.get(runId);
+          if (!list) throw Object.assign(new Error("not found"), { status: 404 });
+          const desc = [...list].reverse();
+          const start = pagination.cursor ? Number(pagination.cursor) : 0;
+          const limit = pagination.limit ?? 100;
+          const slice = desc.slice(start, start + limit);
+          const next = start + slice.length;
+          return { data: slice, hasMore: next < desc.length, cursor: next < desc.length ? String(next) : undefined };
+        },
+      },
+      streams: { async write() {}, async get() { return new ReadableStream({ start(c) { c.close(); } }); } },
+      queue: async () => ({ messageId: "m" }),
+      createQueueHandler: () => async () => new Response("ok"),
+    };
+    let rivalLog = null;
+    const factory = createDurableAgentFactory({
+      harness: () => ({
+        async open({ store }) {
+          await store.load();
+          return {
+            prompt(_input, { turnId }) {
+              const result = (async () => {
+                const { cursor: rec } = await store.append({ idempotencyKey: "k1", data: encoder.encode("1"), marks: [{ start: turnId }, { end: true }] });
+                // Rival takes over before saveCheckpoint calls log.read().
+                const cur = foldSessionLog(await rivalLog.read());
+                await rivalLog.append({ k: "lease", a: rec, holder: "wkr_rival", epoch: cur.lastEpoch + 1, expiresAt: Date.now() + 60_000, pid: 2, host: "rival" });
+                // saveCheckpoint sees fold.head !== head and returns without appending.
+                await store.saveCheckpoint({ through: rec, data: encoder.encode("skipped-stale") });
+                return { stopReason: "end_turn", usage: {} };
+              })();
+              return { result, steer: async () => {}, cancel() {}, async *[Symbol.asyncIterator]() {} };
+            },
+            resume() { throw new Error("unexpected resume"); },
+            get openTurn() { return null; },
+            settled: async () => {},
+            saveCheckpoint: async () => {},
+            exportCheckpoint: async () => encoder.encode("[]"),
+            close: async () => {},
+          };
+        },
+      }),
+      defaultDurability: async () => world(fakeWorld, { name: "oob-skip" }),
+      name: "cpOobSkip",
+    });
+    const agent = factory({ durability: world(fakeWorld, { name: "oob-skip" }) });
+    try {
+      const internals = agent[Symbol.for("libfx.durableInternals")];
+      const sessionId = "wrun_01J000000000000000000BSK1P";
+      rivalLog = await internals.openLog(sessionId);
+      await rivalLog.append({ k: "input", key: "prompt:p1", type: "prompt", messageId: "p1", agent: "default", input: "go" });
+      await internals.deliver({ sessionId, type: "prompt", messageId: "p1" });
+      for (let tries = 0; internals.liveWorkers() > 0; tries += 1) {
+        assert.ok(tries < 200, "worker did not exit");
+        await sleep(10);
+      }
+      assert.equal(createdKinds.includes("checkpoint"), false, `stale checkpoint must not be appended on OOB World (${JSON.stringify(createdKinds)})`);
+    } finally {
+      await agent.close();
+    }
+  });
+
+  test("checkpoint-fence: saveCheckpoint skips non-canonical through values such as 0 and 003", async () => {
+    const dur = memory();
+    let recCursor = null;
+    const factory = createDurableAgentFactory({
+      harness: () => ({
+        async open({ store }) {
+          await store.load();
+          return {
+            prompt(_input, { turnId }) {
+              const result = (async () => {
+                recCursor = (await store.append({ idempotencyKey: "k1", data: encoder.encode("1"), marks: [{ start: turnId }, { end: true }] })).cursor;
+                for (const bad of ["0", "00", `00${recCursor}`, "", "-1", ` ${recCursor} `, `${recCursor}.0`, null, Number(recCursor)]) {
+                  await store.saveCheckpoint({ through: bad, data: encoder.encode(`bad-${String(bad)}`) });
+                }
+                await store.saveCheckpoint({ through: recCursor, data: encoder.encode("good") });
+                return { stopReason: "end_turn", usage: {} };
+              })();
+              return { result, steer: async () => {}, cancel() {}, async *[Symbol.asyncIterator]() {} };
+            },
+            resume() { throw new Error("unexpected resume"); },
+            get openTurn() { return null; },
+            settled: async () => {},
+            saveCheckpoint: async () => {},
+            exportCheckpoint: async () => encoder.encode("[]"),
+            close: async () => {},
+          };
+        },
+      }),
+      defaultDurability: async () => dur,
+      name: "cpCanon",
+    });
+    const agent = factory({ durability: dur });
+    try {
+      const log = await agent[Symbol.for("libfx.durableInternals")].openLog("cp-canon");
+      await agent.session("cp-canon").prompt("first", { messageId: "p1" }).result;
+      const raw = await log.readSince("0");
+      const cps = raw.filter(({ entry }) => entry.k === "checkpoint");
+      assert.equal(cps.length, 1, "only canonical positive cursor checkpoint saved");
+      assert.equal(cps[0].entry.through, recCursor);
+      assert.equal(decoder.decode(Buffer.from(cps[0].entry.data, "base64")), "good");
+    } finally {
+      await agent.close();
+    }
+  });
+
+  test("checkpoint-fence: malformed and future checkpoint anchors are ignored without shadowing valid checkpoints", () => {
+    const base = [
+      { cursor: "1", entry: { k: "lease", a: null, holder: "h1", epoch: 1 } },
+      { cursor: "2", entry: { k: "record", a: "1", data: "", marks: [{ start: "p1" }, { end: true }] } },
+      { cursor: "3", entry: { k: "checkpoint", a: "2", through: "2", data: "valid-early", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } } },
+    ];
+    for (const badA of ["", "0", 0, true, false, Infinity, -1, -0.5, "-1", "-0.5", "02", "04", " 4 ", NaN, "abc", "4", "99"]) {
+      const log = [...base, { cursor: "4", entry: { k: "checkpoint", a: badA, through: "2", data: "malformed", pending: [], recent: [] } }];
+      assert.equal(foldSessionLog(log).checkpoint?.data, "valid-early", `bad a=${JSON.stringify(badA)} must be ignored`);
+    }
+    // A future `a: "99"` sitting below a newer valid checkpoint cannot kill or shadow it.
+    const withFutureBelow = [
+      ...base,
+      { cursor: "4", entry: { k: "checkpoint", a: "99", through: "2", data: "future-below", pending: [], recent: [] } },
+      { cursor: "5", entry: { k: "input", key: "prompt:p2", type: "prompt", messageId: "p2" } },
+      { cursor: "6", entry: { k: "checkpoint", a: "2", through: "2", data: "valid-newer", pending: [], recent: ["p1"] } },
+    ];
+    assert.equal(foldSessionLog(withFutureBelow).checkpoint?.data, "valid-newer");
+    // Empty chain `a: null` and legacy `a === undefined` remain accepted.
+    assert.equal(foldSessionLog([{ cursor: "3", entry: { k: "checkpoint", a: null, through: "0", data: "empty-ok" } }]).checkpoint?.data, "empty-ok");
+    assert.equal(foldSessionLog([{ cursor: "3", entry: { k: "checkpoint", through: "2", data: "legacy-ok" } }]).checkpoint?.data, "legacy-ok");
+  });
+
+  test("checkpoint-fence: checkpoint with a < through is ignored so memory and world reads match", async () => {
+    const entries = [
+      { k: "lease", a: null, holder: "h1", epoch: 1 },
+      { k: "record", a: "1", data: "", marks: [{ start: "p1" }, { end: true }] },
+      { k: "checkpoint", a: "2", through: "2", data: "valid-2", pending: [], recent: ["p1"], lease: { holder: "h1", epoch: 1 } },
+      { k: "input", key: "prompt:p2", type: "prompt", messageId: "p2" },
+      { k: "input", key: "prompt:p3", type: "prompt", messageId: "p3" },
+      { k: "input", key: "prompt:p4", type: "prompt", messageId: "p4" },
+      { k: "input", key: "prompt:p5", type: "prompt", messageId: "p5" },
+      { k: "input", key: "prompt:p6", type: "prompt", messageId: "p6" },
+      { k: "input", key: "prompt:p7", type: "prompt", messageId: "p7" },
+      { k: "checkpoint", a: "2", through: "8", data: "inverted", pending: [], recent: ["p1"] },
+    ];
+    const items = entries.map((entry, i) => ({ cursor: String(i + 1), entry }));
+    assert.equal(foldSessionLog(items).checkpoint?.data, "valid-2");
+    const ext = extendLogView({ entries: items.slice(2, 9), through: 2 }, [items[9]]);
+    assert.ok(ext);
+    assert.equal(ext.through, 2);
+    // Compare memory().read() and world().read() with identical slot layout (1..10).
+    const memBackend = await memory().create();
+    const memLog = await memBackend.session("cp-inv");
+    const runs = new Map();
+    const runId = "wrun_01J0000000000000000CP1NVRT";
+    const worldEvents = entries.map((entry, i) => ({
+      eventType: "step_created",
+      eventId: `evnt_${String(i + 1).padStart(26, "0")}`,
+      runId,
+      createdAt: new Date(),
+      eventData: { stepName: "fx.log", input: encoder.encode(JSON.stringify(entry)) },
+    }));
+    runs.set(runId, worldEvents);
+    for (const entry of entries) await memLog.append(entry);
+    const fakeWorld = {
+      specVersion: 2,
+      events: {
+        async create() { throw new Error("unexpected create"); },
+        async list({ runId: id, pagination = {} }) {
+          const list = runs.get(id);
+          if (!list) throw Object.assign(new Error("not found"), { status: 404 });
+          const desc = [...list].reverse();
+          const start = pagination.cursor ? Number(pagination.cursor) : 0;
+          const limit = pagination.limit ?? 100;
+          const slice = desc.slice(start, start + limit);
+          const next = start + slice.length;
+          return { data: slice, hasMore: next < desc.length, cursor: next < desc.length ? String(next) : undefined };
+        },
+      },
+      streams: { async write() {}, async get() { return new ReadableStream({ start(c) { c.close(); } }); } },
+      queue: async () => ({ messageId: "m" }),
+      createQueueHandler: () => async () => new Response("ok"),
+    };
+    const worldAgent = createAgent({ durability: world(fakeWorld, { name: "inv" }) });
+    try {
+      const worldLog = await worldAgent[Symbol.for("libfx.durableInternals")].openLog(runId);
+      const memRead = await memLog.read();
+      const worldRead = await worldLog.read();
+      assert.deepEqual(worldRead, memRead, "world.read() matches memory().read() when a checkpoint has a < through");
+      assert.equal(memRead[0].cursor, "3", "both start right after the earlier valid checkpoint through=2");
+      assert.equal(foldSessionLog(worldRead).checkpoint?.data, "valid-2");
+    } finally {
+      await worldAgent.close();
+    }
+  });
+
+  test("checkpoint-fence: selection and extendLogView match the full-chain oracle across 20 seeds", () => {
+    const isChained = (k) => k === "lease" || k === "release" || k === "record";
+    const oracleLatest = (full) => {
+      let head = null;
+      let latest = null;
+      for (const item of full) {
+        if (!item.entry) continue;
+        if (isChained(item.entry.k)) {
+          if ((item.entry.a ?? null) === head) head = item.cursor;
+        } else if (item.entry.k === "checkpoint") {
+          if (item.entry.a === undefined || item.entry.a === head) latest = item;
+        }
+      }
+      return latest;
+    };
+    for (let seed = 1; seed <= 20; seed += 1) {
+      let s = seed * 2654435761;
+      const rand = () => {
+        s = (s * 1664525 + 1013904223) >>> 0;
+        return s / 4294967296;
+      };
+      const full = [];
+      const pastHeads = [null];
+      let head = null;
+      let through = 0;
+      const count = 40;
+      for (let slot = 1; slot <= count; slot += 1) {
+        const cursor = String(slot);
+        if (slot <= 2 || rand() < 0.1) {
+          full.push({ cursor, entry: null });
+          continue;
+        }
+        const r = rand();
+        if (r < 0.18 && pastHeads.length > 0) {
+          if (rand() < 0.25) {
+            // Legacy or seed checkpoint (no `a`).
+            const nextThrough = head === null ? null : String(Math.max(through, Number(head)));
+            through = nextThrough === null ? 0 : Number(nextThrough);
+            full.push({ cursor, entry: { k: "checkpoint", through: nextThrough, data: `c${slot}` } });
+          } else {
+            // Valid or stale fenced checkpoint referencing a previously valid chain head.
+            const a = rand() < 0.5 ? head : pastHeads[Math.floor(rand() * pastHeads.length)];
+            const aNum = a === null ? 0 : Number(a);
+            const floorThrough = a === head ? through : 0;
+            const span = Math.max(0, aNum - floorThrough);
+            const cpThrough = String(floorThrough + Math.floor(rand() * (span + 1)));
+            if (a === head) through = Math.max(through, Number(cpThrough));
+            full.push({ cursor, entry: { k: "checkpoint", a, through: cpThrough, data: `c${slot}` } });
+          }
+        } else if (r < 0.4) {
+          full.push({ cursor, entry: { k: "input", key: `prompt:p${slot}`, type: "prompt", messageId: `p${slot}` } });
+        } else {
+          const kind = ["lease", "record", "release"][Math.floor(rand() * 3)];
+          const a = rand() < 0.7 ? head : pastHeads[Math.floor(rand() * pastHeads.length)];
+          full.push({ cursor, entry: { k: kind, a } });
+          if (a === head) {
+            head = cursor;
+            pastHeads.push(cursor);
+          }
+        }
+      }
+      const log = full.filter((item) => item.entry !== null);
+      const expected = oracleLatest(full);
+      const expectedThrough = expected ? (expected.entry.through === null ? 0 : Number(expected.entry.through)) : 0;
+      const got = foldSessionLog(log).checkpoint;
+      assert.equal(got?.data ?? null, expected?.entry.data ?? null, `seed ${seed} full fold`);
+      const suffix = log.filter(({ cursor }) => Number(cursor) > expectedThrough);
+      assert.equal(foldSessionLog(suffix).checkpoint?.data ?? null, expected?.entry.data ?? null, `seed ${seed} suffix fold`);
+      for (let cut = 0; cut <= log.length; cut += 1) {
+        const prefix = log.slice(0, cut);
+        const prefixFull = full.slice(0, cut === 0 ? 0 : Number(log[cut - 1].cursor));
+        const pCp = oracleLatest(prefixFull);
+        const pThrough = pCp ? (pCp.entry.through === null ? 0 : Number(pCp.entry.through)) : 0;
+        const view = { entries: prefix.filter(({ cursor }) => Number(cursor) > pThrough), through: pThrough };
+        const next = extendLogView(view, log.slice(cut));
+        if (next === null) continue;
+        assert.equal(next.through, expectedThrough, `seed ${seed} cut ${cut} through`);
+        assert.equal(foldSessionLog(next.entries).checkpoint?.data ?? null, expected?.entry.data ?? null, `seed ${seed} cut ${cut} cp`);
+      }
+    }
+  });
 }
 
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.

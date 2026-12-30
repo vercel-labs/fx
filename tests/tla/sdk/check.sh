@@ -388,4 +388,26 @@ TerminalEntryFence TerminalEntryFence-UnchainedWrite NoStaleNewWorkerKillsLiveTu
 TerminalEntryFence TerminalEntryFence-DropLegacy LegacyEntriesPreserved -deadlock
 TerminalEntryFence TerminalEntryFence-LegacyAdvancesHead ChainedAfterLegacyPreserved -deadlock
 VERDICTS
+
+# CheckpointFence.tla: fencing and scoping durable-session checkpoints without
+# advancing the chain head, so seed and legacy checkpoints stay readable and
+# older and newer workers coexist. CheckpointFence checks an out-of-band store
+# (where stale checkpoints may land and must be skipped), InBand an in-band
+# store (where they are refused before landing), and Mixed a rolling upgrade
+# with one older and one newer worker. Each planted defect must break its rule.
+# A run ends with nothing left to do, so deadlock is not checked.
+echo "== CheckpointFence"
+# Every CheckpointFence check runs: this script's arguments are not config names.
+# shellcheck disable=SC2119
+tlc_verdicts <<'VERDICTS' || status=1
+CheckpointFence CheckpointFence - -deadlock
+CheckpointFence CheckpointFence-InBand - -deadlock
+CheckpointFence CheckpointFence-Mixed - -deadlock
+CheckpointFence CheckpointFence-UnfencedCheckpoint StaleCheckpointIgnored -deadlock
+CheckpointFence CheckpointFence-FoldPastThrough OpenTurnContextPreserved -deadlock
+CheckpointFence CheckpointFence-MutableHolder CheckpointHolderMatchesEpoch -deadlock
+CheckpointFence CheckpointFence-AllowRewind CheckpointThroughMonotonic -deadlock
+CheckpointFence CheckpointFence-DropLegacyCheckpoint LegacyAndSeedPreserved -deadlock
+CheckpointFence CheckpointFence-SkipRecheckAfterSnapshot NoCheckpointAfterHandoffOrFailure -deadlock
+VERDICTS
 exit "$status"
