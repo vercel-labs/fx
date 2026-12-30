@@ -181,7 +181,7 @@ export function createSubscriptionAuthorizer(specs, { credentials, onCredentials
     if (!onCredentials) return;
     const sessions = savedBy(next);
     const existing = sessions.get(sessionId);
-    if (existing || (sessionId === undefined && sessions.size > 0)) return existing;
+    if (existing || (sessionId === undefined && sessions.size > 0)) return existing ?? Promise.any(sessions.values()).catch(() => save(spec, next, sessionId));
     const pending = (async () => onCredentials(next, { provider: spec.provider, sessionId }))();
     pending.catch(() => sessions.delete(sessionId));
     sessions.set(sessionId, pending);

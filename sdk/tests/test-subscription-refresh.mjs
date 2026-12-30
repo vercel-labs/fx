@@ -64,7 +64,7 @@ function trackSignal(controller = new AbortController()) {
     if (type === "abort") removed += 1;
     return origRemove(type, listener, options);
   };
-  return { controller, signal, activeListeners: () => added - removed, added: () => added, removed: () => removed };
+  return { controller, signal, activeListeners: () => added - removed };
 }
 
 // 1. save() retries after async rejection and synchronous throw, then skips on success.
@@ -235,6 +235,65 @@ for (const syncThrow of [false, true]) {
   await send("s1");
   await send(undefined);
   assert.deepEqual(savedSessions, ["s1"], "session-less call does not duplicate a save a real session completed");
+}
+// Session-less caller arriving while a named-session save is in flight waits for it:
+// when s1 succeeds, no extra onCredentials call runs; when s1 fails, the session-less caller retries once.
+for (const s1Fails of [false, true]) {
+  const s1Gate = deferred();
+  const retryGate = deferred();
+  const calls = [];
+  const saved = [];
+  const spec = makeSpec(async () => cred(2));
+  const auth = createSubscriptionAuthorizer([spec], {
+    now: () => 0,
+    credentials: () => cred(1, { expiring: true }),
+    onCredentials: async (next, info) => {
+      calls.push(info.sessionId);
+      if (info.sessionId === "s1") {
+        await s1Gate.promise;
+        if (s1Fails) throw new Error("s1 save failed");
+      } else {
+        await retryGate.promise;
+      }
+      saved.push({ sessionId: info.sessionId, at: next.accessToken });
+    },
+  });
+  const settled = [];
+  const send = (label, sessionId) => auth.fetch(
+    spec,
+    endpoint,
+    async (_u, init) => new Response(new Headers(init.headers).get("authorization")),
+    endpoint,
+    { headers: sessionId ? { "session-id": sessionId } : {} },
+  ).then(async (res) => {
+    settled.push(label);
+    return res.text();
+  });
+
+  const pS1 = send("s1", "s1");
+  await flush();
+  assert.deepEqual(calls, ["s1"]);
+
+  const pU1 = send("u1", undefined);
+  const pU2 = send("u2", undefined);
+  await flush();
+  assert.deepEqual(calls, ["s1"], "session-less callers wait instead of starting a save while s1 is in flight");
+  assert.deepEqual(settled, [], "session-less callers do not resolve before s1's in-flight save settles");
+
+  s1Gate.resolve();
+  if (!s1Fails) {
+    assert.deepEqual(await Promise.all([pS1, pU1, pU2]), ["Bearer at-2", "Bearer at-2", "Bearer at-2"]);
+    assert.deepEqual(calls, ["s1"], "no extra onCredentials call when s1's in-flight save succeeds");
+    assert.deepEqual(saved, [{ sessionId: "s1", at: "at-2" }]);
+  } else {
+    await assert.rejects(pS1, /s1 save failed/);
+    await flush();
+    assert.deepEqual(calls, ["s1", undefined], "when s1 fails, waiting session-less callers share one fallback save");
+    assert.deepEqual(settled, [], "session-less callers wait for their fallback save to finish");
+    retryGate.resolve();
+    assert.deepEqual(await Promise.all([pU1, pU2]), ["Bearer at-2", "Bearer at-2"]);
+    assert.deepEqual(saved, [{ sessionId: undefined, at: "at-2" }]);
+  }
 }
 
 // 5. Descendants Case 1: A -> B, stale host supplies A while B gets 401 -> B -> C; later caller supplies B -> gets C.
@@ -717,8 +776,10 @@ for (let seed = 1; seed <= 24; seed += 1) {
   }
 }
 
-// 13. Outside test with the real libfx agent: a failed onCredentials on one
-// turn is retried on the next without redeeming the spent refresh token again.
+// 13. Outside test with the real libfx agent: failing onCredentials once per
+// sessionId (both the session-less models request and the named session turn)
+// causes transport retries to persist the rotated token for each without
+// redeeming the spent refresh token again.
 {
   const scriptDir = fileURLToPath(new URL(".", import.meta.url));
   const backendOptions = {
@@ -730,15 +791,26 @@ for (let seed = 1; seed <= 24; seed += 1) {
     'data: {"type":"response.output_item.added","output_index":0,"item":{"type":"message"}}\n\n' +
     'data: {"type":"response.output_text.delta","output_index":0,"delta":"ok"}\n\n' +
     'data: {"type":"response.completed","response":{"status":"completed","usage":{"input_tokens":5,"output_tokens":2}}}\n\n';
+  const models = {
+    data: [
+      { id: "grok-4.5", model: "grok-4.5", api_backend: "responses", context_window: 500000, supports_reasoning_effort: true, reasoning_efforts: [{ value: "low" }, { value: "high" }] },
+    ],
+  };
+  const languageModels = { models: [{ id: "grok-4.5", input_modalities: ["text", "image"], output_modalities: ["text"] }] };
   const tokenUrl = "https://auth.x.ai/oauth2/token";
   const userinfoUrl = "https://auth.x.ai/oauth2/userinfo";
+  const modelsUrl = "https://cli-chat-proxy.grok.com/v1/models";
+  const languageModelsUrl = "https://api.x.ai/v1/language-models";
   const responsesUrl = "https://cli-chat-proxy.grok.com/v1/responses";
   let refreshes = 0;
-  let saveCalls = 0;
-  let savedToken = null;
+  const failed = new Set();
+  const attempts = new Map();
+  const savedBySession = new Map();
   const spent = new Set();
   const fetch = async (input, init = {}) => {
     const url = String(input?.url ?? input);
+    if (url === modelsUrl) return Response.json(models);
+    if (url === languageModelsUrl) return Response.json(languageModels);
     if (url === tokenUrl) {
       const rt = new URLSearchParams(String(init.body)).get("refresh_token");
       assert.equal(spent.has(rt), false, `spent refresh token ${rt} redeemed twice`);
@@ -748,7 +820,7 @@ for (let seed = 1; seed <= 24; seed += 1) {
     }
     if (url === userinfoUrl) return Response.json({ sub: "acct-1", email: "user@example.com" });
     if (url === responsesUrl) return new Response(replySse, { status: 200, headers: { "content-type": "text/event-stream" } });
-    return Response.json({ models: [] });
+    return new Response(`unexpected ${url}`, { status: 599 });
   };
   const agent = createFxAgent({
     ...backendOptions,
@@ -757,22 +829,29 @@ for (let seed = 1; seed <= 24; seed += 1) {
     model: "grok-4.5",
     fetch,
     credentials: () => ({ accessToken: "at-1", refreshToken: "rt-1", accountId: "acct-1", expiresAt: Date.now() + 60_000 }),
-    onCredentials: (next) => {
-      saveCalls += 1;
-      if (saveCalls === 1) throw new Error("store unavailable");
-      savedToken = next.accessToken;
+    onCredentials: (next, { sessionId }) => {
+      attempts.set(sessionId, (attempts.get(sessionId) ?? 0) + 1);
+      if (!failed.has(sessionId)) {
+        failed.add(sessionId);
+        throw new Error("transient save failure");
+      }
+      savedBySession.set(sessionId, next.accessToken);
     },
   });
   try {
     const session = agent.session();
     const first = session.prompt("say ok");
+    const { sessionId } = await first.accepted;
+    assert.ok(sessionId, "outside: accepted turn has a sessionId");
     let text = "";
     for await (const event of first) if (event.type === "text_delta") text += event.delta;
     assert.equal((await first.result).stopReason, "end_turn");
     assert.equal(text, "ok");
-    assert.equal(refreshes, 1, "outside: one refresh even when first onCredentials throws");
-    assert.equal(savedToken, "at-2", "outside: transport retry re-invokes onCredentials and persists rotated token");
-    assert.ok(saveCalls >= 2, "outside: onCredentials was retried after failing");
+    assert.equal(refreshes, 1, "outside: one refresh even when onCredentials fails once per sessionId");
+    assert.equal(savedBySession.get(undefined), "at-2", "outside: session-less save retried and persisted at-2");
+    assert.equal(savedBySession.get(sessionId), "at-2", "outside: named session save retried and persisted at-2");
+    assert.equal(attempts.get(undefined), 2, "outside: session-less onCredentials called twice (fail then succeed)");
+    assert.equal(attempts.get(sessionId), 2, "outside: named session onCredentials called twice (fail then succeed)");
   } finally {
     await agent.close();
   }
