@@ -8018,13 +8018,6 @@ const HeldKeychainFixture = struct {
         return std.mem.find(u8, self.replies.items, needle) != null;
     }
 
-    fn dumpReplies(self: *HeldKeychainFixture, label: []const u8, id: i64) void {
-        const io = io_mod.getIo();
-        self.replies_mutex.lockUncancelable(io);
-        defer self.replies_mutex.unlock(io);
-        std.debug.print("request {d} {s}: {s}\n", .{ id, label, self.replies.items });
-    }
-
     /// Ends the client's input.
     fn closeInput(self: *HeldKeychainFixture) void {
         if (!self.input_open) return;
@@ -8075,7 +8068,10 @@ const HeldKeychainFixture = struct {
         const parsed = try self.reply(id);
         defer parsed.deinit();
         const err = (parsed.value.object.get("error") orelse {
-            self.dumpReplies("got no error", id);
+            const io = io_mod.getIo();
+            self.replies_mutex.lockUncancelable(io);
+            defer self.replies_mutex.unlock(io);
+            std.debug.print("request {d} got no error: {s}\n", .{ id, self.replies.items });
             return error.TestExpectedErrorReply;
         }).object;
         try std.testing.expectEqual(code, err.get("code").?.integer);
@@ -8086,7 +8082,10 @@ const HeldKeychainFixture = struct {
         const parsed = try self.reply(id);
         defer parsed.deinit();
         if (parsed.value.object.get("result") == null) {
-            self.dumpReplies("got no result", id);
+            const io = io_mod.getIo();
+            self.replies_mutex.lockUncancelable(io);
+            defer self.replies_mutex.unlock(io);
+            std.debug.print("request {d} got no result: {s}\n", .{ id, self.replies.items });
             return error.TestExpectedResultReply;
         }
     }
@@ -8137,7 +8136,10 @@ const HeldKeychainFixture = struct {
         const parsed = try self.reply(id);
         defer parsed.deinit();
         const result = parsed.value.object.get("result") orelse {
-            self.dumpReplies("got no result", id);
+            const io = io_mod.getIo();
+            self.replies_mutex.lockUncancelable(io);
+            defer self.replies_mutex.unlock(io);
+            std.debug.print("request {d} got no result: {s}\n", .{ id, self.replies.items });
             return error.TestExpectedResultReply;
         };
         try std.testing.expectEqualStrings(reason, result.object.get("stopReason").?.string);
