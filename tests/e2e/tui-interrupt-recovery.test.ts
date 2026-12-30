@@ -1,5 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { processAlive as processExists } from "./process-alive";
+import { execFileSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import {
+  pidWrittenTo,
+  processAlive as processExists,
+  signalProcess,
+} from "./process-alive";
 import {
   chmodSync,
   existsSync,
@@ -10,15 +16,31 @@ import {
   realpathSync,
   rmSync,
   statSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FX_BIN, runFx } from "../evals/eval-helpers";
+import {
+  cleanupIsolatedTestHome,
+  createIsolatedTestHome,
+  FX_BIN,
+  runFx,
+} from "../evals/eval-helpers";
 import { bunSpawnFxSync } from "./fx-spawn";
+import { SeededRng } from "./net-sandbox/prng";
 import { loadsPreloadedLibraries } from "./preloaded-libraries";
 import { findFooterBlocks, readTrace } from "./tui-render-assertions";
-import { onlySessionId, parseCompleteJsonlLines, savedSessionIds, sessionDir, storeRoot } from "./saved-sessions";
+import {
+  onlySessionId,
+  parseCompleteJsonlLines,
+  rootSessionIds,
+  savedSession,
+  savedSessionIds,
+  savedText,
+  sessionDir,
+  storeRoot,
+} from "./saved-sessions";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
@@ -28,6 +50,7 @@ import {
   heldFakeGatewayFinalText,
   lastComposerLine,
   shellQuote,
+  startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,
@@ -1981,6 +2004,227 @@ while :; do sleep 1; done
     }
   }, TIMEOUT * 4);
 
+  test(
+    "fast force exit: Ctrl+C twice with 4 monitors and 1 subagent wrapper ignoring TERM exits under 350 ms",
+    async () => {
+      const scale = forceExitScale();
+      const res = await runForceExitScenario({
+        scenario: "4mon_1sub_wrapper_ign",
+        ctrlcGapMs: 80,
+        preDelayMs: 80,
+        checkResumeAsk: true,
+      });
+      const diag = formatForceExitDiag(res);
+      expect(res.exitCode, diag).toBe(0);
+      expect(res.survivors, diag).toEqual([]);
+      expect(res.taggedSurvivors, diag).toEqual([]);
+      expect(res.elapsedMs, diag).toBeLessThan(350 * scale);
+      expect(res.reportTotalMs, diag).not.toBeNull();
+      expect(res.reportTotalMs!, diag).toBeLessThan(350 * scale);
+      expect(res.childrenStopMs, diag).not.toBeNull();
+      expect(res.childrenStopMs!, diag).toBeLessThan(250 * scale);
+      expect(res.sessionResumable, diag).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "fast force exit: Ctrl+C twice with 4 subagents ignoring TERM exits under 350 ms",
+    async () => {
+      const scale = forceExitScale();
+      // `sub_4x_ignore_term` already exits under 350 ms on main and guards
+      // against O(N) serial-stop regressions; `sub_4x_wrapper_ign` is the
+      // 700 ms descendant-grace reproduction.
+      for (const scenario of ["sub_4x_ignore_term", "sub_4x_wrapper_ign"] as const) {
+        const res = await runForceExitScenario({
+          scenario,
+          ctrlcGapMs: 80,
+          preDelayMs: 80,
+          checkResumeAsk: false,
+        });
+        const diag = formatForceExitDiag(res);
+        expect(res.exitCode, diag).toBe(0);
+        expect(res.survivors, diag).toEqual([]);
+        expect(res.taggedSurvivors, diag).toEqual([]);
+        expect(res.elapsedMs, diag).toBeLessThan(350 * scale);
+        expect(res.reportTotalMs, diag).not.toBeNull();
+        expect(res.reportTotalMs!, diag).toBeLessThan(350 * scale);
+        expect(res.childrenStopMs, diag).not.toBeNull();
+        expect(res.childrenStopMs!, diag).toBeLessThan(250 * scale);
+        expect(res.sessionResumable, diag).toBe(true);
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "fast force exit: Ctrl+C twice 40 ms apart on main wrapper exiting on TERM escalates under 350 ms",
+    async () => {
+      const scale = forceExitScale();
+      const res = await runForceExitScenario({
+        scenario: "main_wrapper_ign",
+        ctrlcGapMs: 40,
+        preDelayMs: 80,
+        checkResumeAsk: false,
+      });
+      const diag = formatForceExitDiag(res);
+      expect(res.exitCode, diag).toBe(0);
+      expect(res.survivors, diag).toEqual([]);
+      expect(res.taggedSurvivors, diag).toEqual([]);
+      expect(res.elapsedMs, diag).toBeLessThan(350 * scale);
+      expect(res.reportTotalMs, diag).not.toBeNull();
+      expect(res.reportTotalMs!, diag).toBeLessThan(350 * scale);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "fast force exit: queued prompt submitted during active wrapper survives double Ctrl+C",
+    async () => {
+      const scale = forceExitScale();
+      const res = await runForceExitScenario({
+        scenario: "main_wrapper_ign",
+        ctrlcGapMs: 80,
+        preDelayMs: 40,
+        checkResumeAsk: false,
+        queuedPrompt: "QUEUED_FORCE_EXIT_PROMPT_731",
+      });
+      const diag = formatForceExitDiag(res);
+      expect(res.exitCode, diag).toBe(0);
+      expect(res.survivors, diag).toEqual([]);
+      expect(res.taggedSurvivors, diag).toEqual([]);
+      expect(res.elapsedMs, diag).toBeLessThan(350 * scale);
+      expect(res.reportTotalMs, diag).not.toBeNull();
+      expect(res.reportTotalMs!, diag).toBeLessThan(350 * scale);
+      expect(res.queuedPromptInHistory || res.queuedPromptInJournal, diag).toBe(true);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "fast force exit: cooperative cancel (Esc-Esc and single Ctrl+C) keeps the 700 ms descendant grace",
+    async () => {
+      for (const gesture of ["esc_esc", "ctrl_c"] as const) {
+        const runTag = `FXE2E_GRACE_${randomBytes(4).toString("hex")}`;
+        const tracked: number[] = [];
+        let home: string | undefined;
+        let gw: ReturnType<typeof startFakeGateway> | undefined;
+        let s: TmuxSession | undefined;
+        try {
+          home = realpathSync(createIsolatedTestHome());
+          const workspace = join(home, "ws");
+          const stateDir = join(home, "st");
+          const tracePath = join(home, "trace.log");
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          mkdirSync(workspace, { recursive: true });
+          mkdirSync(stateDir, { recursive: true });
+          writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ model: FAKE_GATEWAY_MODEL, auto_upgrade: false }));
+          const pidFile = join(stateDir, "pid");
+          const cpidFile = join(stateDir, "cpid");
+          const markerFile = join(stateDir, "saved_gracefully");
+          const cmd = pythonWrapperCommand(pidFile, cpidFile, runTag, {
+            childOnTerm: `time.sleep(0.2); f=open(${JSON.stringify(markerFile)},"w"); f.write("SAVED_GRACEFULLY"); f.flush(); f.close(); os._exit(0)`,
+          });
+          gw = startFakeGateway([
+            fakeGatewayToolCall(`grace_${gesture}`, "shell", { request: { action: "run", command: cmd, yield_time_ms: 30_000 } }),
+            fakeGatewayFinalText("AFTER_GRACE"),
+          ]);
+          s = await TmuxSession.create({
+            cwd: workspace,
+            isolated: true,
+            remainOnExit: true,
+            width: 120,
+            height: 36,
+            env: forceExitEnv(home, gw, tracePath),
+          });
+          await s.waitForComposer(TIMEOUT);
+          await s.sendText(`Run graceful wrapper (${gesture}).`);
+          tracked.push(await pidWrittenTo(cpidFile, { timeoutMs: TIMEOUT }));
+          tracked.push(await pidWrittenTo(pidFile, { timeoutMs: TIMEOUT }));
+          if (gesture === "esc_esc") {
+            await s.sendInterruptEscapePair(TIMEOUT);
+          } else {
+            s.sendKeysImmediate(["C-c"]);
+          }
+          await s.waitForPane((p) => p.includes("What can fx do differently?") && !p.includes("Cancelling"), TIMEOUT);
+          expect(s.isPaneAlive(), `gesture=${gesture} exited unexpectedly`).toBe(true);
+          await waitForCondition(() => tracked.every((p) => !processExists(p)), `gesture=${gesture} descendants exited`);
+          expect(findTaggedSurvivors(runTag), `gesture=${gesture} tagged survivors`).toEqual([]);
+          expect(
+            existsSync(markerFile),
+            `gesture=${gesture} missing grace marker; trace=${tracePath}\n${readTrace(tracePath).split("\n").slice(-30).join("\n")}`,
+          ).toBe(true);
+          expect(readFileSync(markerFile, "utf8")).toBe("SAVED_GRACEFULLY");
+        } finally {
+          gw?.stop();
+          if (s) await s.kill();
+          killSurvivorsByPidAndTag(tracked, runTag);
+          if (home) cleanupIsolatedTestHome(home);
+        }
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "fast force exit: command with slow TERM file save plus grandchild is cut short under 350 ms with 0 survivors",
+    async () => {
+      const scale = forceExitScale();
+      const res = await runForceExitScenario({
+        scenario: "main_term_save",
+        ctrlcGapMs: 80,
+        preDelayMs: 80,
+        checkResumeAsk: false,
+      });
+      const diag = formatForceExitDiag(res);
+      expect(res.exitCode, diag).toBe(0);
+      expect(res.survivors, diag).toEqual([]);
+      expect(res.taggedSurvivors, diag).toEqual([]);
+      expect(res.elapsedMs, diag).toBeLessThan(350 * scale);
+      expect(res.reportTotalMs, diag).not.toBeNull();
+      expect(res.reportTotalMs!, diag).toBeLessThan(350 * scale);
+      if (scale === 1) expect(res.termSaveWritten, diag).toBe(false);
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "fixed-seed fuzz: forced exit stays under 350 ms with 0 survivors across 20 seeds",
+    async () => {
+      const scale = forceExitScale();
+      const SEED = 0x5f4e_3d2c;
+      const rng = new SeededRng(SEED);
+      const scenarios: ForceExitScenario[] = [
+        "4mon_1sub_wrapper_ign",
+        "4mon_1sub_child_pipe_ign",
+        "main_wrapper_ign",
+        "main_term_save",
+        "sub_4x_ignore_term",
+        "sub_4x_wrapper_ign",
+      ];
+      for (let i = 0; i < 20; i += 1) {
+        const scenario = scenarios[rng.int(0, scenarios.length - 1)]!;
+        const preDelayMs = rng.int(0, 120);
+        const ctrlcGapMs = rng.int(20, 180);
+        const res = await runForceExitScenario({
+          scenario,
+          preDelayMs,
+          ctrlcGapMs,
+          checkResumeAsk: i < 2,
+        });
+        const diag = `seed=0x${SEED.toString(16)} trial=${i} ${formatForceExitDiag(res)}`;
+        expect(res.exitCode, diag).toBe(0);
+        expect(res.survivors, diag).toEqual([]);
+        expect(res.taggedSurvivors, diag).toEqual([]);
+        expect(res.elapsedMs, diag).toBeLessThan(350 * scale);
+        expect(res.reportTotalMs, diag).not.toBeNull();
+        expect(res.reportTotalMs!, diag).toBeLessThan(350 * scale);
+        expect(res.sessionResumable, diag).toBe(true);
+      }
+    },
+    300_000,
+  );
+
   test("cancelling streaming subagent calls with a queued prompt and deferred cancel mark shows one Cancelled notice", async () => {
     root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cancel-queued-subagent-")));
     const home = join(root, "home");
@@ -2395,5 +2639,380 @@ async function expectRowsUnchanged(
   while (Date.now() < deadline) {
     expect(rowsNaming(await capture(), needle)).toEqual(shownRows);
     await Bun.sleep(100);
+  }
+}
+
+const SLEEP_BIN = existsSync("/bin/sleep") ? "/bin/sleep" : "/usr/bin/sleep";
+
+let forceExitScaleCache: number | undefined;
+function forceExitScale(): number {
+  forceExitScaleCache ??= readFileSync(FX_BIN).includes("__tsan_init") ? 5 : 1;
+  return forceExitScaleCache;
+}
+
+type ForceExitScenario =
+  | "4mon_1sub_wrapper_ign"
+  | "4mon_1sub_child_pipe_ign"
+  | "sub_4x_ignore_term"
+  | "sub_4x_wrapper_ign"
+  | "main_wrapper_ign"
+  | "main_term_save";
+
+type ForceExitResult = {
+  scenario: ForceExitScenario;
+  runTag: string;
+  preDelayMs: number;
+  ctrlcGapMs: number;
+  sendMs: number;
+  elapsedMs: number;
+  reportTotalMs: number | null;
+  childrenStopMs: number | null;
+  exitCode: number | null;
+  survivors: Array<{ tag: string; pid: number }>;
+  taggedSurvivors: string[];
+  termSaveWritten: boolean;
+  queuedPromptInHistory: boolean;
+  queuedPromptInJournal: boolean;
+  sessionResumable: boolean;
+  tracePath: string;
+  traceTail: string;
+};
+
+function formatForceExitDiag(r: ForceExitResult): string {
+  return (
+    `scenario=${r.scenario} tag=${r.runTag} pre=${r.preDelayMs}ms gap=${r.ctrlcGapMs}ms ` +
+    `elapsed=${r.elapsedMs.toFixed(1)}ms send=${r.sendMs.toFixed(1)}ms ` +
+    `report_total=${r.reportTotalMs}ms children_stop=${r.childrenStopMs}ms ` +
+    `exit=${r.exitCode} survivors=${JSON.stringify(r.survivors)} ` +
+    `tagged_survivors=${JSON.stringify(r.taggedSurvivors)} ` +
+    `term_save=${r.termSaveWritten} queued_hist=${r.queuedPromptInHistory} queued_log=${r.queuedPromptInJournal} ` +
+    `resumable=${r.sessionResumable} trace=${r.tracePath}\n${r.traceTail}`
+  );
+}
+
+function forceExitEnv(
+  home: string,
+  gw: { baseUrl: string; chatUrl: string },
+  tracePath: string,
+): Record<string, string | undefined> {
+  return {
+    HOME: home,
+    FX_HOME: join(home, ".fx"),
+    AI_GATEWAY_API_KEY: "fake-force-exit",
+    VERCEL_OIDC_TOKEN: undefined,
+    FX_SOUND: "0",
+    FX_AUTO_UPGRADE: "0",
+    FX_DISABLE_KEYCHAIN: "1",
+    FX_HERDR: "0",
+    FX_PERMISSION_MODE: "full-access",
+    FX_MODEL: FAKE_GATEWAY_MODEL,
+    FX_GATEWAY_BASE_URL: gw.baseUrl,
+    FX_GATEWAY_CHAT_URL: gw.chatUrl,
+    FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+    FX_TEST_GATEWAY_MODELS_URL: `${gw.baseUrl}/coding-agent/v1/models`,
+    FX_TRACE_LOG: tracePath,
+    FX_TRACE_SCOPES: "shutdown,core,interrupt",
+  };
+}
+
+function atomicPidPy(path: string): string {
+  return `p=${JSON.stringify(path)}; f=open(p+".t","w"); f.write(f"{os.getpid()}\\n"); f.close(); os.replace(p+".t",p)`;
+}
+
+function atomicPidSh(path: string): string {
+  return `printf '%s\\n' "$$" > ${shellQuote(`${path}.t`)} && mv ${shellQuote(`${path}.t`)} ${shellQuote(path)}`;
+}
+
+function pythonWrapperCommand(
+  pidFile: string,
+  cpidFile: string,
+  runTag: string,
+  opts: { childOnTerm?: string; parentOnTerm?: string } = {},
+): string {
+  const childCode = opts.childOnTerm
+    ? `import os,signal,time\ndef h(*a):\n ${opts.childOnTerm.replaceAll("; ", "\n ")}\nsignal.signal(signal.SIGTERM, h)\n${atomicPidPy(cpidFile)}\ntime.sleep(60)\n`
+    : `import os,signal,time\nsignal.signal(signal.SIGTERM, signal.SIG_IGN)\n${atomicPidPy(cpidFile)}\ntime.sleep(60)\n`;
+  const parentCode = opts.parentOnTerm
+    ? `import os,signal,subprocess,sys,time\ndef h(*a):\n ${opts.parentOnTerm.replaceAll("; ", "\n ")}\nsubprocess.Popen([sys.executable, "-c", ${JSON.stringify(childCode)}, ${JSON.stringify(runTag)}], start_new_session=True)\nwhile not os.path.exists(${JSON.stringify(cpidFile)}): time.sleep(0.005)\nsignal.signal(signal.SIGTERM, h)\n${atomicPidPy(pidFile)}\ntime.sleep(60)\n`
+    : `import os,signal,subprocess,sys,time\nsubprocess.Popen([sys.executable, "-c", ${JSON.stringify(childCode)}, ${JSON.stringify(runTag)}], start_new_session=True)\nwhile not os.path.exists(${JSON.stringify(cpidFile)}): time.sleep(0.005)\nsignal.signal(signal.SIGTERM, lambda *a: os._exit(0))\n${atomicPidPy(pidFile)}\ntime.sleep(60)\n`;
+  return `exec python3 -c ${shellQuote(parentCode)} ${shellQuote(runTag)}`;
+}
+
+function findTaggedSurvivors(runTag: string): string[] {
+  const out = execFileSync("ps", ["-eo", "pid=,command="], { encoding: "utf8", timeout: 10_000 });
+  const hits: string[] = [];
+  for (const raw of out.split("\n")) {
+    const line = raw.trim();
+    if (!line || !line.includes(runTag)) continue;
+    const pid = Number.parseInt(line.split(/\s+/)[0] ?? "", 10);
+    if (pid === process.pid) continue;
+    hits.push(line);
+  }
+  return hits;
+}
+
+function killSurvivorsByPidAndTag(pids: readonly number[], runTag: string): void {
+  const all = new Set<number>(pids);
+  try {
+    for (const line of findTaggedSurvivors(runTag)) {
+      const pid = Number.parseInt(line.split(/\s+/)[0] ?? "", 10);
+      if (Number.isSafeInteger(pid) && pid > 0) all.add(pid);
+    }
+  } catch {}
+  for (const pid of all) {
+    if (!processExists(pid)) continue;
+    try {
+      signalProcess(pid, "SIGKILL");
+    } catch {}
+  }
+}
+
+function toolCallsSse(calls: Array<{ id: string; name: string; input: object }>): Response {
+  return fakeGatewaySse([
+    ...calls.map((c) => ({ type: "tool-call", toolCallId: c.id, toolName: c.name, input: c.input })),
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
+function workloadCommand(
+  stateDir: string,
+  tag: string,
+  runTag: string,
+  taggedSleep: string,
+  kind: "ignore_term" | "child_pipe_ign" | "wrapper_ign" | "term_save",
+): string {
+  const pf = join(stateDir, `pid_${tag}`);
+  const cpf = join(stateDir, `cpid_${tag}`);
+  if (kind === "ignore_term") {
+    return `trap '' TERM; ${atomicPidSh(pf)}; while true; do ${shellQuote(taggedSleep)} 60; done # ${runTag}`;
+  }
+  if (kind === "child_pipe_ign") {
+    return `sh -c 'trap "" TERM; printf "%s\\n" "$$" > "$1.t" && mv "$1.t" "$1"; while true; do "$2" 60; done' ${shellQuote(runTag)} ${shellQuote(cpf)} ${shellQuote(taggedSleep)} & while [ ! -s ${shellQuote(cpf)} ]; do ${shellQuote(taggedSleep)} 0.01; done; ${atomicPidSh(pf)}; wait # ${runTag}`;
+  }
+  if (kind === "term_save") {
+    const saveFile = join(stateDir, `saved_${tag}`);
+    return pythonWrapperCommand(pf, cpf, runTag, {
+      parentOnTerm: `time.sleep(0.3); f=open(${JSON.stringify(saveFile)},"w"); f.write("SAVED"); f.flush(); f.close(); os._exit(0)`,
+    });
+  }
+  return pythonWrapperCommand(pf, cpf, runTag);
+}
+
+async function runForceExitScenario(opts: {
+  scenario: ForceExitScenario;
+  preDelayMs: number;
+  ctrlcGapMs: number;
+  checkResumeAsk: boolean;
+  queuedPrompt?: string;
+}): Promise<ForceExitResult> {
+  const runTag = `FXE2E_${randomBytes(4).toString("hex")}`;
+  const tracked: Array<{ tag: string; pid: number }> = [];
+  let home: string | undefined;
+  let tracePath = "";
+  let gw: ReturnType<typeof startDynamicFakeGateway> | undefined;
+  let s: TmuxSession | undefined;
+  let keepTraceOnFailure = false;
+  try {
+    home = realpathSync(createIsolatedTestHome());
+    const workspace = join(home, "ws");
+    const stateDir = join(home, "st");
+    tracePath = join(home, "trace.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    mkdirSync(stateDir, { recursive: true });
+    const taggedSleep = join(stateDir, `sleep_${runTag}`);
+    symlinkSync(SLEEP_BIN, taggedSleep);
+    writeFileSync(
+      join(home, ".fx", "settings.json"),
+      JSON.stringify({ model: FAKE_GATEWAY_MODEL, auto_upgrade: false, experimental: { monitor: true } }),
+    );
+
+    let exited = false;
+    gw = startDynamicFakeGateway((body) => {
+      const req = JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> };
+      const sysText = (req.prompt ?? [])
+        .filter((m) => m.role === "system")
+        .map((m) => (typeof m.content === "string" ? m.content : Array.isArray(m.content) ? m.content.map((p: any) => p?.text ?? "").join("") : ""))
+        .join("\n");
+      const doneIds = new Set<string>();
+      for (const m of req.prompt ?? []) {
+        if (m.role !== "tool" || !Array.isArray(m.content)) continue;
+        for (const p of m.content as Array<{ type?: string; toolCallId?: string }>) {
+          if (p?.type === "tool-result" && p.toolCallId) doneIds.add(p.toolCallId);
+        }
+      }
+      if (exited) return fakeGatewayFinalText("RESUMED_OK");
+
+      const sub = (["w1", "w2", "w3", "w4"] as const).find((n) => sysText.includes(`You are the subagent "${n}"`));
+      if (sub) {
+        const cid = `sh_${sub}`;
+        if (doneIds.has(cid)) return fakeGatewayFinalText("sub done");
+        const kind = opts.scenario === "4mon_1sub_child_pipe_ign"
+          ? "child_pipe_ign"
+          : opts.scenario === "sub_4x_ignore_term"
+            ? "ignore_term"
+            : "wrapper_ign";
+        return toolCallsSse([{ id: cid, name: "shell", input: { request: { action: "run", command: workloadCommand(stateDir, sub, runTag, taggedSleep, kind), yield_time_ms: 30_000 } } }]);
+      }
+
+      if (opts.scenario === "main_wrapper_ign" || opts.scenario === "main_term_save") {
+        if (doneIds.has("msh")) return fakeGatewayFinalText("DONE");
+        const kind = opts.scenario === "main_term_save" ? "term_save" : "wrapper_ign";
+        return toolCallsSse([{ id: "msh", name: "shell", input: { request: { action: "run", command: workloadCommand(stateDir, "main", runTag, taggedSleep, kind), yield_time_ms: 30_000 } } }]);
+      }
+
+      if (opts.scenario.startsWith("4mon_1sub_")) {
+        const missingMons = [1, 2, 3, 4].filter((i) => !doneIds.has(`mon${i}`));
+        if (missingMons.length > 0) {
+          return toolCallsSse(missingMons.map((i) => ({
+            id: `mon${i}`,
+            name: "toolbox",
+            input: { run: "monitor", arguments: { action: "start", command: `${atomicPidSh(join(stateDir, `mpid_${i}`))}; exec ${shellQuote(taggedSleep)} 600`, label: `m${i}` } },
+          })));
+        }
+        if (!doneIds.has("sub1")) {
+          return toolCallsSse([{ id: "sub1", name: "subagent", input: { request: { action: "message", agent: "w1", message: "work" } } }]);
+        }
+        return fakeGatewayFinalText("MAIN_IDLE");
+      }
+
+      const missingSubs = [1, 2, 3, 4].filter((i) => !doneIds.has(`sub${i}`));
+      if (missingSubs.length > 0) {
+        return toolCallsSse(missingSubs.map((i) => ({
+          id: `sub${i}`,
+          name: "subagent",
+          input: { request: { action: "message", agent: `w${i}`, message: "work" } },
+        })));
+      }
+      return fakeGatewayFinalText("MAIN_IDLE");
+    });
+
+    const env = forceExitEnv(home, gw, tracePath);
+    s = await TmuxSession.create({
+      cwd: workspace,
+      isolated: true,
+      remainOnExit: true,
+      width: 120,
+      height: 36,
+      env,
+    });
+    await s.waitForComposer(TIMEOUT);
+    const fxPid = s.processPid();
+    await s.sendText("go");
+
+    if (opts.scenario.startsWith("4mon_")) {
+      for (let i = 1; i <= 4; i += 1) tracked.push({ tag: `m${i}`, pid: await pidWrittenTo(join(stateDir, `mpid_${i}`), { timeoutMs: TIMEOUT }) });
+      tracked.push({ tag: "w1_c", pid: await pidWrittenTo(join(stateDir, "cpid_w1"), { timeoutMs: TIMEOUT }) });
+      tracked.push({ tag: "w1", pid: await pidWrittenTo(join(stateDir, "pid_w1"), { timeoutMs: TIMEOUT }) });
+      await s.waitForReplyAndTurnEnd("MAIN_IDLE", TIMEOUT);
+    } else if (opts.scenario.startsWith("sub_4x_")) {
+      for (let i = 1; i <= 4; i += 1) {
+        if (opts.scenario === "sub_4x_wrapper_ign") tracked.push({ tag: `w${i}_c`, pid: await pidWrittenTo(join(stateDir, `cpid_w${i}`), { timeoutMs: TIMEOUT }) });
+        tracked.push({ tag: `w${i}`, pid: await pidWrittenTo(join(stateDir, `pid_w${i}`), { timeoutMs: TIMEOUT }) });
+      }
+      await s.waitForReplyAndTurnEnd("MAIN_IDLE", TIMEOUT);
+    } else {
+      tracked.push({ tag: "main_c", pid: await pidWrittenTo(join(stateDir, "cpid_main"), { timeoutMs: TIMEOUT }) });
+      tracked.push({ tag: "main", pid: await pidWrittenTo(join(stateDir, "pid_main"), { timeoutMs: TIMEOUT }) });
+    }
+
+    if (opts.queuedPrompt) {
+      await s.sendText(opts.queuedPrompt);
+      await s.waitForText(opts.queuedPrompt, TIMEOUT);
+    }
+
+    if (opts.preDelayMs > 0) await Bun.sleep(opts.preDelayMs);
+    s.sendKeysImmediate(["C-c"]);
+    await Bun.sleep(opts.ctrlcGapMs);
+    const t0 = performance.now();
+    s.sendKeysImmediate(["C-c"]);
+    const sendMs = performance.now() - t0;
+    const exitDeadline = performance.now() + 10_000;
+    while (processExists(fxPid)) {
+      if (performance.now() >= exitDeadline) {
+        throw new Error(`fx pid ${fxPid} did not exit within 10s for ${opts.scenario}`);
+      }
+      await Bun.sleep(2);
+    }
+    const elapsedMs = performance.now() - t0;
+    exited = true;
+
+    await s.waitForPane(() => s!.paneStatus().dead, 5_000);
+    const exitCode = s.paneStatus().status;
+    await Bun.sleep(50);
+    const survivors = tracked.filter((t) => processExists(t.pid));
+    const taggedSurvivors = findTaggedSurvivors(runTag);
+    const termSaveWritten = existsSync(join(stateDir, "saved_main"));
+
+    const rptPath = join(home, ".fx", "diagnostics", "last-shutdown.json");
+    let reportTotalMs: number | null = null;
+    let childrenStopMs: number | null = null;
+    if (existsSync(rptPath)) {
+      const rpt = JSON.parse(readFileSync(rptPath, "utf8")) as {
+        total_ms?: number;
+        stages?: Array<{ name: string; step_ms: number }>;
+      };
+      reportTotalMs = typeof rpt.total_ms === "number" ? rpt.total_ms : null;
+      const cs = rpt.stages?.find((st) => st.name === "children_stop");
+      childrenStopMs = typeof cs?.step_ms === "number" ? cs.step_ms : null;
+    }
+
+    let queuedPromptInHistory = false;
+    let queuedPromptInJournal = false;
+    let sessionResumable = false;
+    try {
+      const roots = rootSessionIds(home);
+      if (opts.queuedPrompt) {
+        const histPath = join(home, ".fx", "history.jsonl");
+        if (existsSync(histPath)) queuedPromptInHistory = readFileSync(histPath, "utf8").includes(opts.queuedPrompt);
+        if (roots.length >= 1) queuedPromptInJournal = savedText(home, roots[0]!).includes(opts.queuedPrompt);
+      }
+      if (roots.length >= 1) {
+        const detail = await savedSession(home, roots[0]!);
+        if (detail.id === roots[0]!) {
+          if (opts.checkResumeAsk) {
+            const resumed = await runFx(["ask", "--json", "--resume", roots[0]!, "continue"], {
+              cwd: workspace,
+              env,
+              timeoutMs: TIMEOUT,
+            });
+            sessionResumable = resumed.code === 0 && JSON.parse(resumed.stdout).session_id === roots[0]!;
+          } else {
+            sessionResumable = true;
+          }
+        }
+      }
+    } catch {
+      sessionResumable = false;
+    }
+
+    const traceTail = readTrace(tracePath).split("\n").slice(-20).join("\n");
+    return {
+      scenario: opts.scenario,
+      runTag,
+      preDelayMs: opts.preDelayMs,
+      ctrlcGapMs: opts.ctrlcGapMs,
+      sendMs,
+      elapsedMs,
+      reportTotalMs,
+      childrenStopMs,
+      exitCode,
+      survivors,
+      taggedSurvivors,
+      termSaveWritten,
+      queuedPromptInHistory,
+      queuedPromptInJournal,
+      sessionResumable,
+      tracePath,
+      traceTail,
+    };
+  } catch (err) {
+    keepTraceOnFailure = true;
+    throw new Error(`${String(err)} (trace kept at ${tracePath})`);
+  } finally {
+    gw?.stop();
+    if (s) await s.kill();
+    killSurvivorsByPidAndTag(tracked.map((t) => t.pid), runTag);
+    if (home && !keepTraceOnFailure) cleanupIsolatedTestHome(home);
   }
 }

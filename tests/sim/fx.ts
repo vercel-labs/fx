@@ -16,7 +16,7 @@ export type Setup = Options & { settings?: object; mode?: "ask" | "auto" | "full
   recordResults?: boolean;
   /// Writes each non-ping model request body to /box/run/req-<n>.json.
   saveRequests?: boolean };
-export type AnswerOptions = { inputTokens?: number; encryptedReasoningBytes?: number };
+export type AnswerOptions = { inputTokens?: number; encryptedReasoningBytes?: number; chat?: "main" | "subagent" };
 export type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
 export type Seen = { at: number; room: string; name: string; data: Record<string, any>; log?: string };
 const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
@@ -77,6 +77,7 @@ export class Fx {
 
   async type(text: string) { await this.box.run(`tmux send-keys -t fx -l ${quote(text)}; sleep 0.3; tmux send-keys -t fx Enter`); }
   async press(key: string) { await this.box.run(`tmux send-keys -t fx ${key}`); }
+  async pressTwice(key: string, gapSeconds = 0.08) { await this.box.run(`tmux send-keys -t fx ${key} && sleep ${gapSeconds} && tmux send-keys -t fx ${key}`); }
   async screen() { return (await this.box.run("tmux capture-pane -p -t fx")).out; }
   /// Every screen that fx drew until now, from the bytes that it wrote. fx's own
   /// terminal emulator makes them, so no screen is missed, however short.

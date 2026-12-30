@@ -15959,6 +15959,72 @@ test "fx's exit stops every child's worker before it joins main's commands" {
     }
 }
 
+test "force stop marks force_cancel on every child before joining main commands" {
+    const managed_execution = @import("core/execution/managed_execution.zig");
+    const alloc = std.testing.allocator;
+    const Case = enum { main_force, main_cooperative, children_cooperative };
+    for ([_]Case{ .main_force, .main_cooperative, .children_cooperative }) |c| {
+        const expect_force = c == .main_force;
+        var fixture: NullSinkApp = undefined;
+        try fixture.init(alloc);
+        defer fixture.deinit();
+        const app = &fixture.app;
+        const first = try addTestChildAgent(app, "child-1");
+        const second = try addTestChildAgent(app, "child-2");
+        for ([_]*managed_execution.Runtime{ &first.agent.managed_executions, &second.agent.managed_executions }, 0..) |rt, i| {
+            var prep = try rt.registerTty(alloc, .{
+                .execution_id = if (i == 0) "c1" else "c2",
+                .command = "",
+                .state = .running,
+                .output = "",
+                .max_output_bytes = 64,
+                .published_running = true,
+            });
+            defer prep.deinit(alloc);
+            try rt.commitDelivery(prep.snapshot.execution_id, prep.reservation_id);
+        }
+        const Seen = struct {
+            var rts: [2]*managed_execution.Runtime = undefined;
+            var all_bg_cancelled: ?bool = null;
+            var all_force_cancelled: ?bool = null;
+            var second_shutting_down: ?bool = null;
+            fn run(_: *anyopaque) void {
+                if (all_bg_cancelled != null) return;
+                var bg = true;
+                var fc = true;
+                for (rts) |rt| {
+                    bg = bg and rt.backgroundCancelled();
+                    var found = false;
+                    for (rt.entries) |cand| {
+                        const e = cand orelse continue;
+                        found = true;
+                        fc = fc and e.force_cancel.load(.seq_cst);
+                    }
+                    fc = fc and found;
+                }
+                all_bg_cancelled = bg;
+                all_force_cancelled = fc;
+                second_shutting_down = rts[1].shutting_down;
+            }
+        };
+        Seen.rts = .{ &first.agent.managed_executions, &second.agent.managed_executions };
+        Seen.all_bg_cancelled = null;
+        Seen.all_force_cancelled = null;
+        Seen.second_shutting_down = null;
+        managed_execution.test_stop_window_hook = .{ .context = app, .run = Seen.run };
+        defer managed_execution.test_stop_window_hook = null;
+
+        switch (c) {
+            .main_force => App.AgentsAppRuntime.stopWorkersThenMainCommands(app, .force),
+            .main_cooperative => App.AgentsAppRuntime.stopWorkersThenMainCommands(app, .cooperative),
+            .children_cooperative => App.AgentsAppRuntime.stopChildren(app, .cooperative),
+        }
+        try std.testing.expectEqual(@as(?bool, expect_force), Seen.all_bg_cancelled);
+        try std.testing.expectEqual(@as(?bool, expect_force), Seen.all_force_cancelled);
+        try std.testing.expectEqual(@as(?bool, false), Seen.second_shutting_down);
+    }
+}
+
 /// The byte a terminal sends for Ctrl+C.
 const ctrl_c_byte: u8 = 0x03;
 

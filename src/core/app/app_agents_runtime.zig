@@ -4939,6 +4939,7 @@ pub fn Runtime(comptime App: type) type {
         /// `stopChildrenForExit`.
         pub fn stopWorkersThenMainCommands(app: *App, comptime mode: ChildStop) void {
             stopWorkers(app.child_agents.items);
+            if (mode == .force) for (app.child_agents.items) |child| child.agent.managed_executions.requestForceStop();
             if (comptime agents.hasAgentField(App, "mcp_call")) app.main_agent.mcp_call.end();
             stopCommands(&app.main_agent, mode);
         }
