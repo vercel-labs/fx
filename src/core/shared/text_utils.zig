@@ -3812,7 +3812,8 @@ fn cutShortSecretStart(text: []const u8, orig: ?[]const u8, orig_map: *OrigMap, 
     var orig_base_resolved = false;
     var orig_base: ?usize = null;
     var earliest: ?usize = null;
-    for (token_prefixes) |prefix| {
+    for (0..token_prefixes.len + 1) |idx| {
+        const prefix: []const u8 = if (idx < token_prefixes.len) token_prefixes[idx] else "eyJ";
         var search = run_start;
         while (std.mem.find(u8, text[search..end], prefix)) |relative| {
             const at = search + relative;
@@ -3827,7 +3828,7 @@ fn cutShortSecretStart(text: []const u8, orig: ?[]const u8, orig_map: *OrigMap, 
                 const orig_at = base +| (at - run_start);
                 break :blk if (orig_at <= orig_text.len) startsToken(orig_text, orig_at) else startsToken(text, at);
             } else startsToken(text, at);
-            if (is_start) {
+            if (is_start and (idx < token_prefixes.len or jwtEnd(text[0..end], at, true) != null)) {
                 if (earliest == null or at < earliest.?) earliest = at;
                 break;
             }
@@ -4709,7 +4710,8 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
     const b = text[start];
     const range = inline_key_first_bytes[b];
     const is_github = b == 'g';
-    if (range.len == 0 and !is_github) return null;
+    const is_jwt = b == 'e' and std.mem.startsWith(u8, text[start..], "eyJ");
+    if (range.len == 0 and !is_github and !is_jwt) return null;
     if (!startsToken(text, start)) return null;
     for (inline_key_shapes[range.start..][0..range.len]) |shape| {
         if (start + shape.prefix.len < text.len and std.mem.startsWith(u8, text[start..], shape.prefix)) {
@@ -4717,6 +4719,7 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
         }
     }
     if (is_github) if (matchesGithubToken(text, start)) |span| return throughAssignment(text, span);
+    if (is_jwt) if (jwtEnd(text, start, false)) |end| return throughAssignment(text, .{ .prefix_end = start, .value_len = end - start, .kind = "jwt" });
     return null;
 }
 
@@ -4753,6 +4756,24 @@ fn matchesGithubToken(text: []const u8, start: usize) ?SecretSpan {
     while (end < text.len and isTokenChar(text[end])) : (end += 1) {}
     if (end - (start + 4) < 36) return null;
     return .{ .prefix_end = start, .value_len = end - start, .kind = "github_token" };
+}
+
+/// End of a compact 3-part JWT starting at `start` (`eyJ` header and payload
+/// of at least 7 base64url bytes, signature of at least 8, no 4th segment), or
+/// `text.len` when `cut` is true and the token stops mid-payload or signature.
+noinline fn jwtEnd(text: []const u8, start: usize, cut: bool) ?usize {
+    var i = start;
+    for ([_]usize{ 7, 7, 8 }, 0..) |need, seg| {
+        if (seg < 2 and !std.mem.startsWith(u8, text[i..], "eyJ")) return null;
+        const from = i;
+        while (i < text.len and isTokenBodyChar(.random, text[i])) : (i += 1) {}
+        if (cut and seg > 0 and i == text.len) return i;
+        if (i - from < need) return null;
+        if (seg == 2) return if (i + 1 < text.len and text[i] == '.' and isTokenBodyChar(.random, text[i + 1])) null else i;
+        if (i >= text.len or text[i] != '.') return null;
+        i += 1;
+    }
+    unreachable;
 }
 
 /// How many bytes an AWS access key ID takes, its prefix included.
@@ -7355,6 +7376,200 @@ test "a key that never holds a dot ends at one, so a host name that starts like 
     // `Bearer` tokens hold dots, as a JWT does, and stay masked whole.
     const bearer = try maskSecrets(arena, "sent Bearer eyJhbGciOi.eyJzdWIiOiIx.c2lnbmF0dXJl now");
     for ([_][]const u8{ "eyJhbGciOi", "eyJzdWIiOiIx", "c2lnbmF0dXJl" }) |piece| try std.testing.expect(std.mem.find(u8, bearer, piece) == null);
+}
+
+test "jwt_mask: bare and cut-short JWTs are masked and non-JWTs stay intact" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0b2tfdGVzdF8xMjM0In0.tok_test_sig_1234567890";
+    const span = findSecretSpan(jwt, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), span.prefix_end);
+    try std.testing.expectEqual(jwt.len, span.value_len);
+    try std.testing.expectEqualStrings("jwt", span.kind);
+
+    const whole_cases = [_]struct { raw: []const u8, want: []const u8 }{
+        .{ .raw = jwt, .want = "[redacted]" },
+        .{ .raw = "eyJaaaa.eyJbbbb.cccccccc", .want = "[redacted]" },
+        .{ .raw = "{\"x-grafana-id\":\"" ++ jwt ++ "\"}", .want = "{\"x-grafana-id\":\"[redacted]\"}" },
+        .{ .raw = "bearer " ++ jwt, .want = "bearer [redacted]" },
+        .{ .raw = jwt ++ ".", .want = "[redacted]." },
+        .{ .raw = jwt ++ ",", .want = "[redacted]," },
+        .{ .raw = "(" ++ jwt ++ ")", .want = "([redacted])" },
+        .{ .raw = "\"" ++ jwt ++ "\"", .want = "\"[redacted]\"" },
+        .{ .raw = jwt ++ "...", .want = "[redacted]..." },
+        .{ .raw = "\x1b[1m" ++ jwt ++ "\x1b[0m", .want = "\x1b[1m[redacted]\x1b[0m" },
+    };
+    for (whole_cases) |case| {
+        try std.testing.expectEqualStrings(case.want, try maskSecrets(arena, case.raw));
+        try std.testing.expectEqualStrings(case.want, try maskSecretsCutShort(arena, case.raw));
+        try expectCutShortIntoWithin(arena, case.raw);
+    }
+
+    const bearer = try maskSecrets(arena, "Bearer " ++ jwt);
+    try std.testing.expectEqualStrings("[redacted]", bearer);
+
+    const url_query = try maskSecrets(arena, "https://example.com/cb?state=" ++ jwt ++ "&ok=1");
+    try std.testing.expect(std.mem.find(u8, url_query, "eyJzdWIi") == null);
+    try std.testing.expect(std.mem.find(u8, url_query, "tok_test_sig") == null);
+    try std.testing.expect(std.mem.find(u8, url_query, "[redacted]") != null);
+
+    const url_path = try maskSecrets(arena, "https://example.com/v1/" ++ jwt ++ "/info");
+    try std.testing.expect(std.mem.find(u8, url_path, "eyJzdWIi") == null);
+    try std.testing.expect(std.mem.find(u8, url_path, "tok_test_sig") == null);
+    try std.testing.expect(std.mem.find(u8, url_path, "[redacted]") != null);
+
+    const cut_cases = [_]struct { raw: []const u8, want: []const u8 }{
+        .{ .raw = "eyJaaaa.eyJabc...", .want = "[redacted]..." },
+        .{ .raw = "eyJaaaa.eyJ...", .want = "[redacted]..." },
+        .{ .raw = "eyJaaaa.eyJabcd.ab...", .want = "[redacted]..." },
+        .{ .raw = "eyJaaaa.eyJabcd.abcdefg...", .want = "[redacted]..." },
+        .{ .raw = "eyJaaaa.eyJabcd.ab....", .want = "[redacted]...." },
+        .{ .raw = "eyJaaaa.eyJabc\u{2026}", .want = "[redacted]\u{2026}" },
+        .{ .raw = "eyJaaaa.eyJabcd.ab\u{2026}", .want = "[redacted]\u{2026}" },
+        .{ .raw = "eyJaaaa.eyJabcd.\u{2026}", .want = "[redacted]\u{2026}" },
+        .{ .raw = "{\"x-grafana-id\":\"eyJaaaa.eyJabc...\"}", .want = "{\"x-grafana-id\":\"[redacted]...\"}" },
+        .{ .raw = "bearer eyJaaaa.eyJabc...", .want = "bearer [redacted]..." },
+        .{ .raw = "\x1b[1meyJaaaa.eyJabc...", .want = "\x1b[1m[redacted]..." },
+    };
+    for (cut_cases) |case| {
+        try std.testing.expectEqualStrings(case.raw, try maskSecrets(arena, case.raw));
+        try std.testing.expectEqualStrings(case.want, try maskSecretsCutShort(arena, case.raw));
+        try expectCutShortIntoWithin(arena, case.raw);
+    }
+
+    const url_cut = try maskSecretsCutShort(arena, "https://example.com/cb?state=eyJaaaa.eyJabc...");
+    try std.testing.expectEqualStrings("https://example.com/cb?[redacted]", url_cut);
+    try expectCutShortIntoWithin(arena, "https://example.com/cb?state=eyJaaaa.eyJabc...");
+
+    const split_cut = "TOKEN=\"a\"'b\n\x1b['&VeyJaaaa.eyJabc...";
+    try std.testing.expectEqualStrings("TOKEN=\"[redacted]&V[redacted]...", try maskSecretsCutShort(arena, split_cut));
+    try expectCutShortIntoWithin(arena, split_cut);
+
+    const negatives = [_][]const u8{
+        "eyJhbGci...",
+        "eyJhbGci\u{2026}",
+        "eyJaaaa.\u{2026}",
+        "eyJaaaa.ey...",
+        "eyJsb2NhdGlvbiI6Ik5ldyBZb3JrIn0...",
+        "eyJwYWdlIjogMn0=",
+        "eyJaaaa.eyJbbbb",
+        "eyJaaaa.eyJbbbb.cccccccc.dddd",
+        "eyJaaaa.eyJbbbb.eyJcccc.dddd",
+        "eyJaaaa.eyJbbbb.cccccccc.dddd...",
+        "eyJaaaa.eyJbbbb.cc.dd...",
+        "eyJa.eyJb.ab1",
+        "eyJaaa.eyJbbbb.cccccccc",
+        "eyJaaaa.eyJbbb.cccccccc",
+        "eyJaaaa.eyJbbbb.ccccccc",
+        "eyJaaa.eyJabc...",
+        "eyJaaaa.eyJ.ab...",
+        "foo_" ++ jwt,
+        "foo." ++ jwt,
+        "x-" ++ jwt,
+        "a" ++ jwt,
+        "foo_eyJaaaa.eyJabc...",
+        "foo.eyJaaaa.eyJabc...",
+        "x-eyJaaaa.eyJabc...",
+        "eyKaaaa.eyJbbbb.cccccccc",
+        "eyJaaaa.eyKbbbb.cccccccc",
+        "abcdaaa.efghbbb.cccccccc",
+        "eyJaaaa.eyKabc...",
+        "eyJaaaa.eyJbbbb/foo...",
+        "eyJaaaa.eyJbbbb&x=1...",
+    };
+    for (negatives) |plain| {
+        try std.testing.expectEqualStrings(plain, try maskSecrets(arena, plain));
+        try std.testing.expectEqualStrings(plain, try maskSecretsCutShort(arena, plain));
+        try std.testing.expect(!hasSecretTokenCutShort(plain));
+    }
+}
+
+test "jwt_mask: seeded fuzz preserves masking invariants for JWT-like strings" {
+    var prng = std.Random.DefaultPrng.init(0x4a57_545f_2026_1229);
+    const rng = prng.random();
+    const b64url = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+    const safe_pre = [_][]const u8{ "", " ", "val=", "\"", "(", "id:", "x/" };
+    const safe_post = [_][]const u8{ "", " ", ",", "\"", ")", ".", "/y" };
+    const joiners = [_]u8{ 'a', '9', '_', '-', '.' };
+    const markers = [_][]const u8{ "...", "\u{2026}" };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const fill = struct {
+        fn run(r: std.Random, alphabet: []const u8, buf: []u8) []const u8 {
+            for (buf) |*c| c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+            return buf;
+        }
+    }.run;
+
+    for (0..400) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const pre = safe_pre[rng.uintLessThan(usize, safe_pre.len)];
+        const post = safe_post[rng.uintLessThan(usize, safe_post.len)];
+        var s1_buf: [20]u8 = undefined;
+        var s2_buf: [20]u8 = undefined;
+        var s3_buf: [28]u8 = undefined;
+        var s4_buf: [8]u8 = undefined;
+
+        switch (rng.uintLessThan(u8, 4)) {
+            0 => {
+                const s1 = fill(rng, b64url, s1_buf[0..rng.intRangeAtMost(usize, 4, 20)]);
+                const s2 = fill(rng, b64url, s2_buf[0..rng.intRangeAtMost(usize, 4, 20)]);
+                const s3 = fill(rng, b64url, s3_buf[0..rng.intRangeAtMost(usize, 8, 28)]);
+                const raw = try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1, s2, s3, post });
+                const want = try arena.print("{s}[redacted]{s}", .{ pre, post });
+                const masked = try maskSecrets(arena, raw);
+                try std.testing.expectEqualStrings(want, masked);
+                try std.testing.expectEqualStrings(want, try maskSecretsCutShort(arena, raw));
+                try std.testing.expect(std.mem.find(u8, masked, s3) == null);
+                try expectCutShortIntoWithin(arena, raw);
+            },
+            1 => {
+                const s1 = fill(rng, b64url, s1_buf[0..rng.intRangeAtMost(usize, 4, 16)]);
+                const marker = markers[rng.uintLessThan(usize, markers.len)];
+                const post_cut = if (post.len > 0 and post[0] == '.') " " else post;
+                const raw = if (rng.boolean()) blk: {
+                    const s2 = fill(rng, b64url, s2_buf[0..rng.intRangeAtMost(usize, 0, 16)]);
+                    break :blk try arena.print("{s}eyJ{s}.eyJ{s}{s}{s}", .{ pre, s1, s2, marker, post_cut });
+                } else blk: {
+                    const s2 = fill(rng, b64url, s2_buf[0..rng.intRangeAtMost(usize, 4, 16)]);
+                    const s3_min: usize = if (marker[0] == '.') 1 else 0;
+                    const s3 = fill(rng, b64url, s3_buf[0..rng.intRangeAtMost(usize, s3_min, 7)]);
+                    break :blk try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}{s}", .{ pre, s1, s2, s3, marker, post_cut });
+                };
+                const want = try arena.print("{s}[redacted]{s}{s}", .{ pre, marker, post_cut });
+                try std.testing.expectEqualStrings(raw, try maskSecrets(arena, raw));
+                try std.testing.expectEqualStrings(want, try maskSecretsCutShort(arena, raw));
+                try expectCutShortIntoWithin(arena, raw);
+            },
+            2 => {
+                const s1 = fill(rng, b64url, s1_buf[0..rng.intRangeAtMost(usize, 4, 12)]);
+                const s2 = fill(rng, b64url, s2_buf[0..rng.intRangeAtMost(usize, 4, 12)]);
+                const s3 = fill(rng, b64url, s3_buf[0..rng.intRangeAtMost(usize, 8, 16)]);
+                const s4 = fill(rng, b64url, s4_buf[0..rng.intRangeAtMost(usize, 1, 8)]);
+                const raw = switch (rng.uintLessThan(u8, 6)) {
+                    0 => try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1[0..rng.intRangeAtMost(usize, 0, 3)], s2, s3, post }),
+                    1 => try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1, s2[0..rng.intRangeAtMost(usize, 0, 3)], s3, post }),
+                    2 => try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1, s2, s3[0..rng.intRangeAtMost(usize, 0, 7)], post }),
+                    3 => try arena.print("{s}eyJ{s}.eyJ{s}.{s}.{s}{s}", .{ pre, s1, s2, s3, s4, if (rng.boolean()) "..." else post }),
+                    4 => try arena.print("{s}eyJ{s}{s}{s}", .{ pre, s1, markers[rng.uintLessThan(usize, markers.len)], if (post.len > 0 and post[0] == '.') " " else post }),
+                    else => try arena.print("{s}x{c}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, joiners[rng.uintLessThan(usize, joiners.len)], s1, s2, s3, post }),
+                };
+                try std.testing.expectEqualStrings(raw, try maskSecrets(arena, raw));
+                try std.testing.expectEqualStrings(raw, try maskSecretsCutShort(arena, raw));
+            },
+            else => {
+                const chaos = "eyJab01_-..\"'/:?&=\x1b[1m ";
+                const len = rng.intRangeAtMost(usize, 0, 96);
+                const buf = try arena.alloc(u8, len);
+                const raw = fill(rng, chaos, buf);
+                try expectCutShortIntoWithin(arena, raw);
+            },
+        }
+    }
 }
 
 test "the text mask hides a URL host that holds a key in any label, after any //" {
