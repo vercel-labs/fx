@@ -314,6 +314,8 @@ pub fn Runtime(comptime App: type) type {
 
         const routeVisiblePickerMove = completion_rt.routeVisiblePickerMove;
         pub const loadAndInstallPromptHistory = history_rt.loadAndInstallPromptHistory;
+        pub const loadAndInstallSessionPromptHistory = history_rt.loadAndInstallSessionPromptHistory;
+        pub const installSessionTurnsFallback = history_rt.installSessionTurnsFallback;
 
         /// Reads the clipboard text in place. Only a build with no threads,
         /// whose host starts no child (fx-term.wasm), reads here: every other
@@ -29962,7 +29964,7 @@ test "app input bridge loads the most recent durable history in chronological or
     for (0..101) |index| {
         var text_buf: [32]u8 = undefined;
         const text = try std.mem.print(&text_buf, "prompt-{d}", .{index});
-        _ = try seed.append(alloc, @intCast(index), "/tmp/workspace", text);
+        _ = try seed.append(alloc, @intCast(index), "/tmp/workspace", null, text);
     }
 
     var app = FakeSubmitApp{ .alloc = alloc };

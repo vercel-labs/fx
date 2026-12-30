@@ -222,4 +222,5 @@ test {
     _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
     _ = @import("core/terminal/shell_resolver.zig");
     _ = @import("core/execution/managed_execution.zig");
+    _ = @import("core/session/prompt_history_store.zig");
 }

@@ -151,6 +151,7 @@ test {
     _ = @import("core/app/host_record.zig");
     _ = @import("core/app/input_approval_runtime.zig");
     _ = @import("core/app/input_completion_runtime.zig");
+    _ = @import("core/app/input_history_runtime.zig");
     _ = @import("core/app/input_interrupt_runtime.zig");
     _ = @import("core/app/input_paste_runtime.zig");
     _ = @import("core/app/input_question_runtime.zig");
