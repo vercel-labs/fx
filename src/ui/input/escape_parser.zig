@@ -385,6 +385,17 @@ pub fn isBareEscapeStage(stage: u8) bool {
     return baseEscapeStage(stage) == 1;
 }
 
+/// Bytes that introduce a multi-byte escape sequence after a bare Escape
+/// (`CSI`, `SS3`, `OSC`, `DCS`, `APC`, `PM`, `SOS`). Any other byte after
+/// `0x1b` is a legacy Alt/Meta chord or a second Escape, never a split
+/// terminal reply, arrow key, or bracketed-paste start marker.
+pub fn isEscapeSequenceIntroducerByte(byte: u8) bool {
+    return switch (byte) {
+        '[', 'O', ']', 'P', '_', '^', 'X' => true,
+        else => false,
+    };
+}
+
 /// True when two raw Escape bytes arrived back-to-back (`\x1b\x1b`), which may
 /// either prefix an Option+arrow sequence (`\x1b\x1b[D`) or represent a rapid
 /// double-Esc press if nothing follows before timeout.
@@ -616,22 +627,6 @@ fn sgrMouseAction(button: u16, column: u16, row: u16, terminator: u8) InputEscap
         .alt = (button & 8) != 0,
         .ctrl = (button & 16) != 0,
     } };
-}
-
-pub fn consumeInputEscapeByte(stage: *u8, param: *u16, param2: *u16, byte: u8) ?InputEscapeAction {
-    var mouse = MouseInput{};
-    return consumeInputEscapeByteWithMouse(stage, param, param2, &mouse, byte);
-}
-
-pub fn consumeInputEscapeByteWithMouse(
-    stage: *u8,
-    param: *u16,
-    param2: *u16,
-    mouse: *MouseInput,
-    byte: u8,
-) ?InputEscapeAction {
-    var chord: ?shortcut_rules.Chord = null;
-    return consumeKeyReport(stage, param, param2, mouse, byte, &chord);
 }
 
 pub fn consumeKeyReport(

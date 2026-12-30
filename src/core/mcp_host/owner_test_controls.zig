@@ -45,6 +45,10 @@ pub var poll_ms_override: if (builtin.is_test) ?u32 else void = if (builtin.is_t
 /// holds, so a test can see each closed key leave.
 pub var held_configs: if (builtin.is_test) ?*std.atomic.Value(usize) else void = if (builtin.is_test) null else {};
 
+/// Test builds only: incremented once per `ownerLoop` iteration when set, so
+/// idle-wake tests can confirm the loop sleeps instead of spinning.
+pub var owner_loop_iterations: if (builtin.is_test) ?*std.atomic.Value(usize) else void = if (builtin.is_test) null else {};
+
 test "a test build starts with empty owner test hooks" {
     try std.testing.expect(spawn_hook == null);
     try std.testing.expect(on_listening_hook == null);
@@ -55,4 +59,5 @@ test "a test build starts with empty owner test hooks" {
     try std.testing.expect(on_connections_reaped == null);
     try std.testing.expect(poll_ms_override == null);
     try std.testing.expect(held_configs == null);
+    try std.testing.expect(owner_loop_iterations == null);
 }

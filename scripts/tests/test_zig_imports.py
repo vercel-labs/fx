@@ -877,7 +877,7 @@ class ZigTextTests(unittest.TestCase):
 
 # The functions under scripts/ that write text to stderr that is not all
 # made with display(), each with those writes as written (`ast.unparse`) and
-# why their text is safe to show (R4.6). Every other write to stderr shows
+# why their text is safe to show (RULES S8). Every other write to stderr shows
 # outside text through zig_imports.show_error or display(). The writes
 # themselves, not only the function, so a new raw write in an allowed
 # function fails, and so does one put in place of another. The list holds
@@ -1102,7 +1102,7 @@ def stderr_problems(found: list[tuple[str, int, str, str]], allowed: dict[tuple[
 
 class StderrTests(unittest.TestCase):
     """Outside text that a script writes to stderr goes through display()
-    (R4.6)."""
+    (RULES S8)."""
 
     def test_every_script_shows_outside_text_on_stderr_through_display(self) -> None:
         found = []

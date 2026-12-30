@@ -212,43 +212,74 @@ jobs:
             scripts/dev-channel-forward.sh
             scripts/download-tla2tools.sh
             scripts/download-verified.sh
-            scripts/pgso/collect-crash-reports.sh
             scripts/sdk-model-check.sh
             scripts/sdk-package-size-base.sh
             scripts/sign-and-notarize-macos.sh
+            scripts/sign-release.sh
             scripts/smoke-binary.sh
             tests/e2e/ci-run-files.sh
             tests/e2e/session-compat/run.sh
             tests/tla/acp/check.sh
             tests/tla/acp_eof/check.sh
+            tests/tla/activity_row/check.sh
             tests/tla/agent_runtime/check.sh
             tests/tla/agents/check.sh
+            tests/tla/agents_menu/check.sh
+            tests/tla/ask_presentation/check.sh
             tests/tla/auth/check.sh
+            tests/tla/auto_classifier/check.sh
+            tests/tla/cache_warming/check.sh
+            tests/tla/cancel_notice/check.sh
+            tests/tla/chat_completions/check.sh
+            tests/tla/cli/check.sh
             tests/tla/cli_hangup/check.sh
             tests/tla/compaction_progress/check.sh
             tests/tla/configured_provider/check.sh
+            tests/tla/durable/check.sh
+            tests/tla/fast_talker/check.sh
+            tests/tla/full_detail/check.sh
             tests/tla/gateway_charge/check.sh
             tests/tla/gateway_open/check.sh
+            tests/tla/grok_oauth/check.sh
+            tests/tla/herdr/check.sh
             tests/tla/hooks/check.sh
+            tests/tla/live_row/check.sh
             tests/tla/live_steering/check.sh
+            tests/tla/loop_wake/check.sh
+            tests/tla/mail_tool_yield/check.sh
             tests/tla/managed_execution/check.sh
             tests/tla/mcp_call/check.sh
             tests/tla/recovery/check.sh
+            tests/tla/resize_runtime/check.sh
+            tests/tla/rex_rename/check.sh
+            tests/tla/rex_rule/check.sh
+            tests/tla/sandbox/check.sh
+            tests/tla/saved_turn/check.sh
             tests/tla/sdk/check.sh
+            tests/tla/secret/check.sh
             tests/tla/session/check.sh
             tests/tla/session_title/check.sh
             tests/tla/session_usage/check.sh
+            tests/tla/shell_command/check.sh
+            tests/tla/shell_eval_error/check.sh
+            tests/tla/skills/check.sh
             tests/tla/subagent/check.sh
             tests/tla/submit_gate/check.sh
             tests/tla/talker/check.sh
             tests/tla/task_snapshot/check.sh
             tests/tla/team_readiness/check.sh
             tests/tla/terminal/check.sh
+            tests/tla/terminal_cancel/check.sh
             tests/tla/terminal_hangup/check.sh
+            tests/tla/tool_admission/check.sh
+            tests/tla/tool_bridge/check.sh
+            tests/tla/tool_rows/check.sh
             tests/tla/transcript_window/check.sh
             tests/tla/tui_close/check.sh
             tests/tla/turn_cancel/check.sh
+            tests/tla/web/check.sh
             tests/tla/web_fetch_dns/check.sh
+            tests/tla/worker_queue/check.sh
           )
           # bash -n parses only its first argument, so check each script.
           for script in "${scripts[@]}"; do
@@ -275,11 +306,6 @@ jobs:
         with:
           version: "0.17.1"
           cache-key: pr-checks
-
-      - name: Validate PGSO corpus classification
-        run: |
-          python3 -m scripts.pgso.corpus --manifest scripts/pgso/corpus.json --list
-          python3 -m unittest scripts.pgso.tests.test_corpus
 
       - name: Audit public surface
         run: ./scripts/check-public-surface.sh
@@ -388,6 +414,9 @@ jobs:
       - name: Check CLI shape
         run: python3 -m scripts.check_cli_shape
 
+      - name: Check key spelling
+        run: python3 -m scripts.check_key_spelling
+
       - name: Check that every unit test is in exactly one shard
         run: python3 -m scripts.unit_test_shards check "$UNIT_SHARD_COUNT"
 
@@ -396,6 +425,84 @@ jobs:
 
       - name: Check that no new struct literal leaves an allocation on an error
         run: python3 -m scripts.check_alloc_literals
+
+      - name: Check binary-size source hygiene
+        run: python3 -m scripts.check_binary_size_hygiene
+
+      - name: Check binary-size baselines against base commit
+        if: github.event_name == 'pull_request'
+        run: |
+          set -euo pipefail
+          git fetch --quiet --no-tags --depth=2 origin "$GITHUB_SHA"
+          base="$(git rev-parse --verify "${GITHUB_SHA}^1^{commit}")"
+          base_dir="$RUNNER_TEMP/base-size-guard"
+          cleanup() {
+            rm -rf "$base_dir"
+          }
+          trap cleanup EXIT
+          rm -rf "$base_dir"
+          if ! git cat-file -e "$base:scripts/check_binary_size_hygiene.py" 2>/dev/null \
+            || ! git cat-file -e "$base:scripts/binary_size_hygiene_baseline.json" 2>/dev/null; then
+            echo "Skipping base-commit binary-size baseline check: base commit $base does not yet include check_binary_size_hygiene."
+            exit 0
+          fi
+          mkdir -p "$base_dir/scripts"
+          for rel in \
+            scripts/__init__.py \
+            scripts/check_binary_size_hygiene.py \
+            scripts/binary_size_hygiene_baseline.json \
+            scripts/check_test_sleeps.py \
+            scripts/child_process.py \
+            scripts/count_baseline.py \
+            scripts/zig_facts.py \
+            scripts/zig_facts.zig \
+            scripts/zig_imports.py \
+            scripts/zig_text.py; do
+            git show "$base:$rel" > "$base_dir/$rel"
+          done
+          has_artifact_base=false
+          if git cat-file -e "$base:scripts/check_split_opt_artifact.py" 2>/dev/null \
+            && git cat-file -e "$base:scripts/split_opt_artifact_baseline.json" 2>/dev/null; then
+            has_artifact_base=true
+            for rel in \
+              scripts/check_split_opt_artifact.py \
+              scripts/split_opt_artifact_baseline.json \
+              scripts/check_forbidden_symbols.py; do
+              git show "$base:$rel" > "$base_dir/$rel"
+            done
+          fi
+          head_dir="$PWD"
+          # Match scripts/binary-size-ceilings.json: allow raising
+          # scripts/split_opt_artifact_baseline.json only in a standalone PR
+          # that touches solely that file (guarded by CODEOWNERS approval).
+          # Any PR touching another file still enforces the base-commit ratchet,
+          # and scripts/binary_size_hygiene_baseline.json may never grow.
+          standalone_artifact_baseline="$(git diff --name-only -z "$base" "$GITHUB_SHA" | python3 -c 'import sys; items = [p for p in sys.stdin.buffer.read().split(b"\0") if p]; print("true" if items == [b"scripts/split_opt_artifact_baseline.json"] else "false")')"
+          (
+            CDPATH='' cd -- "$base_dir"
+            export PYTHONPATH="$base_dir"
+            python3 -B -m scripts.check_binary_size_hygiene \
+              --baseline "$head_dir/scripts/binary_size_hygiene_baseline.json" \
+              --check-baseline-against "$base_dir/scripts/binary_size_hygiene_baseline.json"
+            if [ "$has_artifact_base" = true ]; then
+              if [ "$standalone_artifact_baseline" = true ]; then
+                echo "Standalone scripts/split_opt_artifact_baseline.json PR: validating schema (CODEOWNERS approval required for increases)."
+                python3 -B -m scripts.check_split_opt_artifact \
+                  --baseline "$head_dir/scripts/split_opt_artifact_baseline.json" \
+                  --check-baseline-against "$head_dir/scripts/split_opt_artifact_baseline.json"
+              else
+                python3 -B -m scripts.check_split_opt_artifact \
+                  --baseline "$head_dir/scripts/split_opt_artifact_baseline.json" \
+                  --check-baseline-against "$base_dir/scripts/split_opt_artifact_baseline.json"
+              fi
+            fi
+            python3 -B -m scripts.check_binary_size_hygiene \
+              --root "$head_dir" \
+              --baseline "$base_dir/scripts/binary_size_hygiene_baseline.json"
+          )
+
+      - name: Check that no file uses old rule names
+        run: python3 -m scripts.rule_ids check
 
       - name: Check that every required check runs in the merge queue
         run: python3 -m unittest scripts.tests.test_merge_group scripts.tests.test_merge_group_base
@@ -486,13 +593,8 @@ jobs:
       - name: Test the verified download script
         run: python3 -m unittest scripts.tests.test_download_verified
 
-      # Every PGSO driver test but test_build_step, which builds fx's IR in
-      # ReleaseSafe for about 8 minutes. The nightly and release PGSO
-      # workflows run them all (`unittest discover -s scripts/pgso/tests`).
-      - name: Test the PGSO driver
-        run: |
-          mapfile -t modules < <(find scripts/pgso/tests -maxdepth 1 -name 'test_*.py' ! -name test_build_step.py | sort | sed 's|/|.|g; s|\.py$||')
-          python3 -m unittest "${modules[@]}"
+      - name: Test the PGSO addon driver
+        run: python3 -m unittest scripts.pgso.tests.test_addon
 
       - name: Test benchmark scripts
         run: python3 -m unittest benchmarks.shell_command_overhead_test benchmarks.mcp_tools_ready_test benchmarks.first_frame_test benchmarks.check_budgets_test benchmarks.ps_deadline_test benchmarks.session_list_pages_test benchmarks.startup_saved_sessions_test benchmarks.agent_capacity_test benchmarks.long_turn_memory_test
@@ -540,7 +642,7 @@ jobs:
       # one. A native build can emit instructions such as AVX-512 that those
       # runners lack, so target the baseline CPU like the release builds do.
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dupgrade-test-pubkey=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c,8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394
 
       - name: Smoke test fresh binary
         run: scripts/smoke-binary.sh zig-out/bin/fx
@@ -579,8 +681,10 @@ jobs:
 
       - name: Check stable feature set
         run: |
-          zig build -Doptimize=ReleaseSafe -Dcpu=baseline --prefix zig-out/stable
+          zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dstrip=false --prefix zig-out/stable
+          strip --strip-debug zig-out/stable/bin/fx
           python3 -m scripts.check_stable --run zig-out/stable/bin/fx
+          python3 -m scripts.check_forbidden_symbols --binary zig-out/stable/bin/fx --check-binary-symbols --require-symbols --min-simple-panic 20
 
   unit:
     name: Unit tests (${{ matrix.label }})
@@ -1070,6 +1174,38 @@ jobs:
       - name: Walk the compaction row's number along its model
         run: TLA2TOOLS_JAR="$RUNNER_TEMP/tla2tools.jar" bun tests/tla/drivers/compaction_progress/driver.ts --self-check
 
+  tla-live-row:
+    name: TLA+ live row model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-live-row')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check the live and finished turn-status row and its planted mutants
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/live_row/check.sh
+
+  tla-mail-tool-yield:
+    name: TLA+ mail tool yield model
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-mail-tool-yield')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check mail tool yield and its planted mutants
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/mail_tool_yield/check.sh
+
   tla-live-steering:
     name: TLA+ live steering model and driver
     needs: [plan]
@@ -1349,6 +1485,22 @@ jobs:
           jar="$RUNNER_TEMP/tla2tools.jar"
           scripts/download-tla2tools.sh "$jar"
           TLA2TOOLS_JAR="$jar" tests/tla/hooks/check.sh
+
+  tla-shell-command:
+    name: TLA+ shell command models
+    needs: [plan]
+    if: contains(fromJSON(needs.plan.outputs.groups), 'tla-shell-command')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check shell command, git admission, and failure streak specs
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          TLA2TOOLS_JAR="$jar" tests/tla/shell_command/check.sh
 
   tla-acp-eof:
     name: TLA+ ACP EOF model and drivers
@@ -3427,13 +3579,10 @@ jobs:
     # Long enough for the head and base builds and the size attribution's two
     # unstripped builds; one aarch64 ReleaseSafe build takes about 11 minutes.
     timeout-minutes: 60
-    # The PGSO size estimate reads the nightly release dry run's evidence, the
-    # growth label check reads the pull request's labels, and pushes to main
-    # prune stale binary-size base caches.
+    # Pushes to main prune stale binary-size base caches.
     permissions:
       actions: write
       contents: read
-      pull-requests: read
     strategy:
       fail-fast: false
       matrix:
@@ -3446,7 +3595,7 @@ jobs:
       EXPECTED_FILE: ${{ format('ELF 64-bit LSB.*{0}', matrix.arch == 'aarch64' && 'ARM aarch64' || 'x86-64') }}
       EVIDENCE_NAME: linux-${{ matrix.arch }}-${{ github.event.pull_request.number || github.sha }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
@@ -3487,7 +3636,7 @@ jobs:
           echo "base=$base_version" >> "$GITHUB_OUTPUT"
 
       - name: Setup Zig
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: ${{ steps.zig-versions.outputs.head }}
           use-cache: false
@@ -3502,7 +3651,7 @@ jobs:
 
       - name: Test size reporter
         if: github.event_name == 'pull_request'
-        run: python3 -m unittest scripts.tests.test_binary_size scripts.tests.test_pgso_size_estimate -v
+        run: python3 -m unittest scripts.tests.test_binary_size -v
 
       # Binary size measures the stable release channel with -Dtarget, matching
       # scripts/binary-size-ceilings.json and the cached main base binaries, so
@@ -3535,7 +3684,7 @@ jobs:
       - name: Check whether head binary is already cached
         id: head-cache
         if: github.event_name == 'push'
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/fx-binary-size-base-bin
           key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
@@ -3543,7 +3692,7 @@ jobs:
 
       - name: Save head binary
         if: github.event_name == 'push' && steps.head-cache.outputs.cache-hit != 'true' && vars.FX_NEW_CI == 'true'
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/fx-binary-size-base-bin
           key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.head }}-${{ env.HEAD_SHA }}
@@ -3560,7 +3709,7 @@ jobs:
 
       - name: Restore base binary
         id: base-cache
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ${{ runner.temp }}/fx-binary-size-base-bin
           key: binary-size-base-v1-${{ env.TARGET }}-zig-${{ steps.zig-versions.outputs.base }}-${{ env.BASE_SHA }}
@@ -3569,7 +3718,7 @@ jobs:
       # attribution when the base pins another Zig than the head.
       - name: Setup base Zig
         if: steps.base-cache.outputs.cache-hit != 'true' || steps.zig-versions.outputs.head != steps.zig-versions.outputs.base
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29 # v2
         with:
           version: ${{ steps.zig-versions.outputs.base }}
           use-cache: false
@@ -3625,49 +3774,14 @@ jobs:
           base="$(scripts/ci-diff-base.sh)"
           git diff --name-status -z "$base" HEAD > "$RUNNER_TEMP/fx-binary-size-evidence/changed-files.txt"
 
-      # Read the labels now: a re-run of the job keeps the old event payload,
-      # so a label added after a failed run would not count.
-      - name: Read the size growth label
-        id: growth-label
-        if: github.event_name == 'pull_request'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: |
-          set -euo pipefail
-          labels="$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR_NUMBER/labels" --jq '.[].name')"
-          if grep -qxF ci:size-growth <<< "$labels"; then
-            echo "present=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "present=false" >> "$GITHUB_OUTPUT"
-          fi
-
       - name: Report Linux binary size
         id: linux-report
         uses: ./.github/actions/binary-size-report
         with:
           has-base: ${{ steps.base-binary.outcome == 'success' }}
           event-name: ${{ github.event_name }}
-          growth-label: ${{ steps.growth-label.outputs.present == 'true' }}
           changed-files: ${{ runner.temp }}/fx-binary-size-evidence/changed-files.txt
           ceilings: scripts/binary-size-ceilings.json
-
-      # An early, informational warning: it estimates each PGSO target's size
-      # from this ReleaseSafe build and the newest passed nightly, and warns
-      # when one would lack PGSO's preferred headroom
-      # (scripts/pgso_size_estimate.py). It never fails the job.
-      - name: Estimate the PGSO size
-        if: ${{ !cancelled() && github.event_name == 'pull_request' }}
-        continue-on-error: true
-        timeout-minutes: 5
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: >-
-          python3 -m scripts.pgso_size_estimate
-          --repo "$GITHUB_REPOSITORY"
-          --measured-target "$TARGET"
-          --release-safe-binary "$RUNNER_TEMP/fx-binary-size-evidence/head-fx"
-          --output-json "$RUNNER_TEMP/fx-binary-size-evidence/pgso-estimate.json"
 
       # On growth warnings or ceiling breaches, build base and head once each
       # with -Dstrip=false, each with its own Zig, to print the top 10 growing
@@ -3694,14 +3808,13 @@ jobs:
             --head-cache-dir "$RUNNER_TEMP/fx-head-cache" \
             --base-cache-dir "$RUNNER_TEMP/fx-base-cache" \
             --global-cache-dir "$RUNNER_TEMP/fx-global-cache" \
-            --pgso-estimate-json "$evidence_dir/pgso-estimate.json" \
             --output-json "$evidence_dir/attribution.json" \
             --output-markdown "$evidence_dir/attribution.md" \
             --step-summary "$GITHUB_STEP_SUMMARY"
 
       - name: Upload size growth attribution
         if: ${{ !cancelled() && steps.linux-report.outputs.needs_attribution == 'true' }}
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: binary-size-attribution-${{ env.EVIDENCE_NAME }}
           path: |
@@ -4240,7 +4353,7 @@ jobs:
           cache-key: macos-build-ReleaseSafe-baseline
 
       - name: Build
-        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev
+        run: zig build -Doptimize=ReleaseSafe -Dcpu=baseline -Dupdate-channel=dev -Dupgrade-test-pubkey=8a88e3dd7409f195fd52db2d3cba5d72ca6709bf1d94121bf3748801b40f6f5c,8139770ea87d175f56a35466c34c7ecccb8d8a91b4ee37a25df60f5b8fc9b394
 
       - name: Smoke test fresh binary
         run: scripts/smoke-binary.sh zig-out/bin/fx
@@ -4657,110 +4770,36 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-  # Builds a Linux arm64 PGSO candidate from this commit using the newest
-  # qualified nightly profile (macOS arm64 stale PGSO runs only in nightly.yml).
-  pgso-stale-linux-arm64:
-    name: Stale-profile PGSO candidate (Linux arm64)
+  # Runs the shared split-opt LLVM IR and outliner-suffix pass tests against the
+  # pinned LLVM 22 toolchain (and Zig, which native test_ir_size cases invoke).
+  # Uses ubuntu-24.04 for the pinned LLVM linker's libxml2 (like sdk-napi-pgso)
+  # and to run the native x86_64 Linux runtime test in test_ir_size.py.
+  split-opt-ir-tests:
+    name: Split-opt IR pass tests (LLVM 22)
     needs: [plan]
-    if: contains(fromJSON(needs.plan.outputs.groups), 'pgso-stale')
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
-    env:
-      AI_GATEWAY_API_KEY: ""
-      VERCEL_OIDC_TOKEN: ""
-      FX_SOUND: "0"
+    if: contains(fromJSON(needs.plan.outputs.groups), 'split-opt-ir')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@v4
+
+      - name: Setup Zig
+        id: zig
+        uses: ./.github/actions/setup-zig
         with:
-          fetch-depth: 0
+          version: "0.17.1"
+          cache-key: pr-checks
 
-      - name: Require native arm64 host
-        run: test "$(uname -m)" = aarch64
+      - name: Setup LLVM
+        id: llvm
+        uses: ./.github/actions/setup-llvm
 
-      - name: Setup pinned tools
-        id: setup
-        uses: ./.github/actions/setup-pgso
-        with:
-          llvm: "true"
-
-      - name: Find the last qualified night's profile
-        id: night
+      - name: Run split-opt IR and outliner-suffix tests
         env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          set +e
-          night=$(python3 -m scripts.pgso.stale find-profile --repo "$GITHUB_REPOSITORY" --target aarch64-linux)
-          rc=$?
-          set -e
-          printf '%s\n' "$night"
-          if [ "$rc" -eq 75 ]; then
-            status=$(jq -r '.status // empty' <<<"$night")
-            if [ "$status" != "profile_stale" ]; then
-              echo "::error::find-profile exited 75 without status=profile_stale"
-              exit 75
-            fi
-            echo "::notice::No fresh PGSO stale profile is available yet; skipping PR stale check until the profile refreshes."
-            printf 'outcome=profile_stale\n' >> "$GITHUB_OUTPUT"
-            exit 0
-          elif [ "$rc" -ne 0 ]; then
-            exit "$rc"
-          fi
-          {
-            printf 'outcome=ok\n'
-            printf 'run-id=%s\n' "$(jq -r .run_id <<<"$night")"
-            printf 'artifact=%s\n' "$(jq -r .artifact <<<"$night")"
-            printf 'head-sha=%s\n' "$(jq -r .head_sha <<<"$night")"
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Download the night's candidate artifact
-        if: steps.night.outputs.outcome == 'ok'
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RUN_ID: ${{ steps.night.outputs.run-id }}
-          ARTIFACT: ${{ steps.night.outputs.artifact }}
-        run: gh run download "$RUN_ID" --repo "$GITHUB_REPOSITORY" --name "$ARTIFACT" --dir "$RUNNER_TEMP/fx-pgso-night"
-
-      - name: Build the candidate from the night's profile
-        id: build
-        if: steps.night.outputs.outcome == 'ok'
-        run: |
-          set +e
-          python3 -m scripts.pgso.stale candidate \
-            --profile-dir "$RUNNER_TEMP/fx-pgso-night" \
-            --output-dir "$RUNNER_TEMP/fx-pgso-stale" \
-            --llvm-bin "${{ steps.setup.outputs.llvm-bin }}" \
-            --target aarch64-linux
-          rc=$?
-          set -e
-          if [ "$rc" -eq 75 ]; then
-            manifest="$RUNNER_TEMP/fx-pgso-stale/manifest.json"
-            if [ ! -f "$manifest" ] || [ "$(jq -r '.status // empty' "$manifest")" != "profile_stale" ]; then
-              echo "::error::stale candidate exited 75 without a status=profile_stale manifest"
-              exit 75
-            fi
-            echo "::notice::PGSO profile (${{ steps.night.outputs.head-sha }}) drifted past the 10% cap; skipping PR failure until the profile refreshes."
-            printf 'outcome=profile_stale\n' >> "$GITHUB_OUTPUT"
-            exit 0
-          elif [ "$rc" -ne 0 ]; then
-            exit "$rc"
-          fi
-          printf 'outcome=success\n' >> "$GITHUB_OUTPUT"
-
-      - name: Smoke test the candidate
-        if: steps.build.outputs.outcome == 'success'
-        run: scripts/smoke-binary.sh "$RUNNER_TEMP/fx-pgso-stale/candidate/fx"
-
-      - name: Upload evidence
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: pgso-stale-linux-arm64-${{ github.sha }}-attempt-${{ github.run_attempt }}
-          overwrite: true
-          path: |
-            ${{ runner.temp }}/fx-pgso-stale/manifest.json
-            ${{ runner.temp }}/fx-pgso-stale/logs
-          if-no-files-found: warn
-          retention-days: 7
+          FX_PGSO_LLVM_BIN: ${{ steps.llvm.outputs.llvm-bin }}
+          FX_PGSO_TEST_LLVM_BIN: ${{ steps.llvm.outputs.llvm-bin }}
+          PYTHONDONTWRITEBYTECODE: "1"
+        run: python3 -B -m unittest -v scripts.split_opt.tests.test_ir_size scripts.split_opt.tests.test_ir_merge_similar scripts.split_opt.tests.test_outliner_suffix
   # ---- area: platform ---- end
 
   # The one check a pull request needs. It passes only when every always-on job
@@ -4789,6 +4828,8 @@ jobs:
       - tla-gateway-open
       - tla-session-title
       - tla-compaction-progress
+      - tla-live-row
+      - tla-mail-tool-yield
       - tla-live-steering
       - tla-talker-model
       - tla-talker-driver
@@ -4798,6 +4839,7 @@ jobs:
       - tla-task-snapshot-driver
       - tla-agents
       - tla-hooks
+      - tla-shell-command
       - tla-acp-eof
       - tla-web-fetch-dns
       - tla-terminal-hangup
@@ -4863,7 +4905,7 @@ jobs:
       - fuzz-debug-search
       - fuzz-plan
       - fuzz-search
-      - pgso-stale-linux-arm64
+      - split-opt-ir-tests
       # ---- area: platform ---- end
     runs-on: ubuntu-latest
     timeout-minutes: 5

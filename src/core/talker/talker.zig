@@ -311,7 +311,7 @@ fn stillBound(alloc: Allocator, provider: model_provider.ProviderId) Allocator.E
     }
     var registry = config_runtime.loadConfiguredProviders(alloc) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
-        debug_trace.logf("talker", "event=settings_unreadable err={s}", .{@errorName(err)});
+        debug_trace.logf("talker", "event=settings_unreadable err={t}", .{err});
         return false;
     };
     defer registry.deinit(alloc);
@@ -340,8 +340,8 @@ pub const Sink = struct {
 
 /// The Talker attempts of one conversation, each its own task. Every method
 /// returns without waiting for a provider, so a host calls them from its
-/// input path (RULES.md R2.1). `destroy` cancels every attempt and waits for
-/// each task to end (R3.9).
+/// input path (RULES.md H3). `destroy` cancels every attempt and waits for
+/// each task to end (RULES D7).
 pub const Attempts = struct {
     alloc: Allocator,
     io: std.Io,

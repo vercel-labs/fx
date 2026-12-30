@@ -31,7 +31,7 @@ const PreparationResume = transcript_blocks.PreparationResume;
 pub const Mode = enum { prepared, plain, compact };
 
 /// Process-wide monotonic slot identity so flows from different `FrozenPrefix`
-/// instances never collide (R1.8). Single-threaded targets (including
+/// instances never collide (RULES A4). Single-threaded targets (including
 /// `wasm32-wasi`, which lacks 64-bit atomics) use a plain `u64`.
 var next_slot_id: if (builtin.single_threaded) u64 else std.atomic.Value(u64) =
     if (builtin.single_threaded) 1 else .init(1);
@@ -49,7 +49,7 @@ fn takeSlotId() u64 {
     }
 }
 
-pub const Slot = struct {
+const Slot = struct {
     id: u64 = 0,
     key: u64,
     state: PreparationResume,
@@ -75,12 +75,16 @@ const RecentLines = struct {
 };
 
 pub const FrozenPrefix = struct {
+    /// A preparation overlay borrows the live store through a shallow copy
+    /// with this set: it may resume from a valid slot but never capture,
+    /// attach, or change counters or streaming caches.
+    read_only: bool = false,
     slots: [@typeInfo(Mode).@"enum".field_names.len]?Slot = @splat(null),
     /// Preparations that resumed, that found no valid slot, and captures,
-    /// for tests and traces.
-    hits: u64 = 0,
-    misses: u64 = 0,
-    captures: u64 = 0,
+    /// for tests.
+    hits: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
+    misses: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
+    captures: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
     /// Incremental wrap cache for a growing committed `.assistant_turn` entry,
     /// cleared once the finished turn is captured into the frozen prefix.
     assistant_wrap_cache: assistant_wrap.AssistantWrapCache = .{},
@@ -90,6 +94,7 @@ pub const FrozenPrefix = struct {
     recent_lines: ?RecentLines = null,
 
     pub fn deinit(self: *FrozenPrefix) void {
+        if (self.read_only) return;
         for (&self.slots) |*slot| clear(slot);
         self.clearStreamingCaches();
     }
@@ -108,12 +113,23 @@ pub const FrozenPrefix = struct {
         const slot = &(self.slots[@backingInt(mode)] orelse return null);
         const count = slot.state.entry_count;
         if (count > limit or count > entries.len) return null;
-        if (slot.key != key(mode, entries[0..count], actionsFor(actions, count), cols, styles)) return null;
+        const prefix_actions = if (actions.len == 0)
+            &.{}
+        else if (actions.len < count)
+            return null
+        else
+            actions[0..count];
+        if (slot.key != key(mode, entries[0..count], prefix_actions, cols, styles)) return null;
         return &slot.state;
     }
 
     /// Takes ownership of `state`, captured with `alloc`, replacing the slot.
     pub fn store(self: *FrozenPrefix, mode: Mode, slot_key: u64, state: PreparationResume, alloc: Allocator) void {
+        if (self.read_only) {
+            var discarded = state;
+            discarded.deinit(alloc);
+            return;
+        }
         const slot = &self.slots[@backingInt(mode)];
         clear(slot);
         slot.* = .{
@@ -122,7 +138,7 @@ pub const FrozenPrefix = struct {
             .state = state,
             .alloc = alloc,
         };
-        self.captures += 1;
+        if (comptime builtin.is_test) self.captures += 1;
     }
 
     /// Monotonic identity of the immutable bytes held in the slot for `mode`,
@@ -149,6 +165,7 @@ pub const FrozenPrefix = struct {
         starts: []const usize,
         visual_rows: []const u16,
     ) !void {
+        if (self.read_only) return;
         const slot = &(self.slots[@backingInt(mode)] orelse return);
         if (slot.lines != null) return;
         const prefix = slot.state.bytes;
@@ -170,12 +187,8 @@ pub const FrozenPrefix = struct {
         };
     }
 
-    pub fn discard(self: *FrozenPrefix, mode: Mode) void {
-        clear(&self.slots[@backingInt(mode)]);
-        if (mode == .prepared) self.clearStreamingCaches();
-    }
-
     pub fn clearStreamingCaches(self: *FrozenPrefix) void {
+        if (self.read_only) return;
         self.assistant_wrap_cache.clear();
         if (self.recent_lines) |recent| {
             recent.alloc.free(recent.lines.starts);
@@ -222,6 +235,7 @@ pub const FrozenPrefix = struct {
         visual_rows: []const u16,
         alloc: Allocator,
     ) !void {
+        if (self.read_only) return;
         const last_newline = std.mem.findScalarLast(u8, bytes, '\n') orelse return;
         const complete_end = last_newline + 1;
         const slot_end = if (self.lines(.prepared)) |slot_lines| slot_lines.complete_end else 0;
@@ -294,10 +308,6 @@ fn lastTurnEnd(entries: []const TranscriptEntry) usize {
         }
     }
     return 0;
-}
-
-fn actionsFor(actions: []const EntryRenderAction, count: usize) []const EntryRenderAction {
-    return if (actions.len == 0) &.{} else actions[0..count];
 }
 
 /// The content key of a prefix: its entries, their render actions, the width,
@@ -423,7 +433,7 @@ fn provenanceWord(line: transcript_blocks.LineProvenance) u64 {
         .folded_command_output => |value| tag |
             (if (value.entry_id) |id| @as(u64, id) << 8 | 1 << 40 else 0) |
             @as(u64, @backingInt(value.stream)) << 41,
-        .block_separator, .boundary_blank, .capped_continuation, .unattributed, .empty_transcript => tag,
+        .block_separator, .capped_continuation, .unattributed, .empty_transcript => tag,
     };
 }
 
@@ -513,6 +523,4 @@ test "a slot is valid only while its entries hash the same" {
     // An entry after it did not matter.
     const later = [_]TranscriptEntry{ rawEntry(1, "one\n", .unknown_raw), rawEntry(2, "0s\n", .turn_summary), rawEntry(3, "done\n", .tool_status) };
     try testing.expect(store.valid(.plain, &later, &.{}, 80, .{}, 3) != null);
-    store.discard(.plain);
-    try testing.expect(store.valid(.plain, &entries, &.{}, 80, .{}, 3) == null);
 }

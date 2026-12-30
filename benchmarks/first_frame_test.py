@@ -444,5 +444,99 @@ class ProcessStateWithoutProcTests(unittest.TestCase):
         self.assertEqual(10, run.call_args.kwargs["timeout"])
 
 
+class BalancedScheduleTests(unittest.TestCase):
+    def test_balanced_schedule_balances_predecessors_for_two_three_and_four_arms(self) -> None:
+        import collections
+
+        repo_root = str(pathlib.Path(__file__).resolve().parents[1])
+        if repo_root not in sys.path:
+            sys.path.insert(0, repo_root)
+        from scripts.benchmark_schedule import balanced_schedule
+
+        for arm_count in (1, 2, 3, 4):
+            runs_per_arm = arm_count * 3
+            warmup_per_arm = 2
+            sched = balanced_schedule(arm_count, runs_per_arm, warmup_per_arm=warmup_per_arm)
+            with self.subTest(arm_count=arm_count):
+                self.assertEqual(arm_count * warmup_per_arm, len(sched.warmup))
+                self.assertEqual(sched.seed_arm, sched.warmup[-1])
+                self.assertEqual(
+                    {arm: warmup_per_arm for arm in range(arm_count)},
+                    dict(collections.Counter(sched.warmup)),
+                )
+                self.assertEqual(arm_count * runs_per_arm, len(sched.measured))
+                self.assertEqual(
+                    {arm: runs_per_arm for arm in range(arm_count)},
+                    dict(collections.Counter(sched.measured)),
+                )
+                pairs = collections.Counter(
+                    zip((sched.warmup[-1], *sched.measured[:-1]), sched.measured)
+                )
+                expected_pairs = {
+                    (prev, curr): runs_per_arm // arm_count
+                    for prev in range(arm_count)
+                    for curr in range(arm_count)
+                }
+                self.assertEqual(expected_pairs, dict(pairs))
+
+        # Remainder runs still visit each arm exactly runs_per_arm times.
+        rem = balanced_schedule(3, 5, warmup_per_arm=1)
+        self.assertEqual({0: 5, 1: 5, 2: 5}, dict(collections.Counter(rem.measured)))
+        self.assertEqual(rem.seed_arm, rem.warmup[-1])
+
+    def test_first_frame_runs_binaries_in_predecessor_balanced_order(self) -> None:
+        import collections
+
+        with tempfile.TemporaryDirectory(prefix="fx-first-frame-order-") as tmp:
+            tmp_path = pathlib.Path(tmp)
+            trace_file = tmp_path / "order.txt"
+            json_out = tmp_path / "out.json"
+            stubs = []
+            for label in ("A", "B", "C"):
+                stub = tmp_path / f"stub-{label}"
+                stub.write_text(
+                    "#!/usr/bin/env python3\n"
+                    "import os, sys\n"
+                    f"with open({str(trace_file)!r}, 'a', encoding='utf-8') as fh:\n"
+                    f"    fh.write({label!r} + '\\n')\n"
+                    "sys.stdout.write('Run /help\\n')\n"
+                    "sys.stdout.flush()\n"
+                    "sys.stdin.read(1)\n",
+                    encoding="utf-8",
+                )
+                stub.chmod(0o755)
+                stubs.append(str(stub))
+
+            argv = [
+                sys.executable,
+                str(SCRIPT_PATH),
+                "--isolated-home",
+                "--cwd",
+                tmp,
+                "--runs",
+                "6",
+                "--warmup",
+                "1",
+                "--window",
+                "0.02",
+                "--json",
+                str(json_out),
+            ]
+            for stub in stubs:
+                argv.extend(["--binary", stub])
+            proc = subprocess.run(argv, capture_output=True, text=True, timeout=60)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+
+            seq = trace_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(3 + 18, len(seq), seq)
+            warmup_seq, measured_seq = seq[:3], seq[3:]
+            self.assertEqual({"A": 1, "B": 1, "C": 1}, dict(collections.Counter(warmup_seq)))
+            self.assertEqual({"A": 6, "B": 6, "C": 6}, dict(collections.Counter(measured_seq)))
+            self.assertNotEqual(["A", "B", "C"] * 6, measured_seq)
+            pairs = collections.Counter(zip((warmup_seq[-1], *measured_seq[:-1]), measured_seq))
+            expected_pairs = {(p, c): 2 for p in ("A", "B", "C") for c in ("A", "B", "C")}
+            self.assertEqual(expected_pairs, dict(pairs))
+
+
 if __name__ == "__main__":
     unittest.main()

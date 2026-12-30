@@ -1498,7 +1498,7 @@ tmuxTest(
     const menus: { command: string; open: (pane: string) => boolean }[] = [
       { command: "/settings", open: (pane) => /Settings [1-9]\d*/.test(pane) },
       { command: "/mcp", open: (pane) => catalogMenuShown(pane, "MCP servers") },
-      { command: "/skills", open: (pane) => /^skills\s/m.test(pane) && pane.includes("draft-review") },
+      { command: "/skills", open: (pane) => /^Skills\s/m.test(pane) && pane.includes("draft-review") },
       { command: "/resume", open: (pane) => /Sessions \d+/.test(pane) },
     ];
     for (const menu of menus) {
@@ -1862,7 +1862,7 @@ tmuxTest(
 
     await typeLiteral(active, "/images clear");
     await active.sendKeys("Enter");
-    await active.waitForPane((pane) => pane.includes("cleared pending images"), READY_TIMEOUT);
+    await active.waitForPane((pane) => pane.includes("Cleared pending images"), READY_TIMEOUT);
     expect(localGateway.requests).toHaveLength(0);
     const clearedGrid = await active.capturePaneGrid();
     const currentComposer = lastComposerLine(clearedGrid.join("\n"));

@@ -23,7 +23,7 @@ pub fn yieldRequested() bool {
 /// The host's steering for the running turn: closed once the turn takes no
 /// more, as when the user cancels it, or how many steers wait for a boundary
 /// and whether one that cannot join the turn waits to run next.
-pub const State = union(enum) {
+const State = union(enum) {
     closed,
     open: struct { queued: usize, handoff: bool },
 };

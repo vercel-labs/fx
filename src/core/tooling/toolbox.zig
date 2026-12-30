@@ -298,7 +298,7 @@ pub fn namesToolbox(name: []const u8) bool {
 pub const FetchRun = enum { web_fetch, toolbox };
 
 /// What a call's arguments hold of a URL that web_fetch reads, the one rule
-/// for every place that shows or keeps them (R1.8): ACP, `fx ask`, Ctrl+O,
+/// for every place that shows or keeps them (RULES A4): ACP, `fx ask`, Ctrl+O,
 /// and `/trace`.
 pub const FetchUrlHold = union(enum) {
     /// None: a call of another tool, a toolbox open or search, or a toolbox
@@ -754,7 +754,7 @@ pub const max_menu_bytes = 32 * 1024;
 /// discovery warning.
 pub const max_lead_bytes = 512;
 
-pub const Bounded = struct {
+const Bounded = struct {
     /// Owned by the caller.
     menu: []u8,
     /// True when the menu had to shorten descriptions or list fewer entries

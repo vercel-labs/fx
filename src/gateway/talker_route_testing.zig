@@ -19,7 +19,7 @@ const Allocator = std.mem.Allocator;
 
 pub const Reply = test_server.Reply;
 pub const Request = test_server.Request;
-pub const textEvents = test_server.textEvents;
+const textEvents = test_server.textEvents;
 
 /// The replies the tests send, as Responses event streams.
 pub const replies = struct {

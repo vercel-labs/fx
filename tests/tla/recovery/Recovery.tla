@@ -24,7 +24,7 @@
 (* FilterResends times in a row, and the next block needs the user         *)
 (* (FilterBounded). The interactive app then waits for the user            *)
 (* (AskingHostWaits). A host that cannot ask (`unattended`), such as       *)
-(* `fx ask`, ACP, a subagent, or libfx, has nobody to answer, so fx ends   *)
+(* `fx ask`, ACP, their subagents, or libfx (TUI subagents ask): fx ends   *)
 (* the turn on its own error (HostEnds, CannotAskEnds). `fx acp` keeps the *)
 (* record, so a death there counts when the session opens in the           *)
 (* interactive app, and libfx keeps its own journal; but a client's        *)
@@ -43,9 +43,9 @@
 (* before decoding, saving, or sending (CrashLoopStops). Otherwise fx      *)
 (* stops on its own only after the third unreadable reply, or the third OS *)
 (* error that Zig has no name for, in one request (ending the turn without *)
-(* reporting it to the module), or when a budgeted host (`fx ask`) spends  *)
+(* reporting it), or a budgeted host (`fx ask` and its subagents) spends   *)
 (* its retry budget (`BudgetEnds`, ending with done_failed). Non-budgeted  *)
-(* hosts (TUI, ACP, subagents, libfx) add no time cap. A provider can name *)
+(* hosts (TUI, ACP, their subagents, libfx) add no cap. A provider can set *)
 (* its own waits for its 5xx failures, as the Google AI Ultra plan does    *)
 (* for a 503 or 504 (`capped`): the module waits exactly those, and the    *)
 (* failure after the last one ends the request with done_failed on every  *)
@@ -89,6 +89,9 @@ Bugs == {"none", "stall_stop", "no_wake", "stale_socket", "frozen_status",
          "budget_on_unbudgeted", "budget_never_ends", "updates_return",
          "schedule_never_ends", "schedule_on_uncapped",
          "not_sent_ends", "not_sent_relaunch_asks", "pick_dropped",
+         "fallback_twice", "fallback_mutates_choice", "fallback_replays_tool",
+         "fallback_no_end", "fallback_retries_next",
+         "fallback_skips_chosen_retry",
          \* Planted in RecoveryTimed.tla.
          "unbounded_wait", "frozen_countdown", "handoff", "poll_hot",
          "never_poll"}
@@ -98,7 +101,7 @@ ASSUME /\ MaxFaults \in Nat /\ Ladder \in 1..4 /\ Bug \in Bugs
 Min(a, b) == IF a < b THEN a ELSE b
 
 \* done_failed: fx ended the turn on its own error, because the request
-\* needs the user on a host that cannot ask, or a budgeted host (fx ask)
+\* needs the user on an unattended host, or a budgeted host (fx ask/subagent)
 \* ended the turn because its retry budget ran out.
 \* done_crash_loop: a start found the turn at CrashLoopAfter abrupt deaths.
 Phases   == {"working", "waiting", "need_user", "done_ok", "done_cancel",
@@ -111,8 +114,10 @@ Statuses == {"clear", "waiting", "retrying", "need_user", "stopped", "failed",
 Alarms   == {"waiting", "retrying", "need_user", "stopped", "failed"}
 MaxAttempt == 3   \* attempts saturate here; status only distinguishes 1 from >1
 FilterResends == 3   \* recovery.zig content_filter_resends
+RefusalResends == 1   \* recovery.zig refusal_resends (2 tries total on chosen model)
+MaxFallbacks == 3   \* recovery.zig max_refusal_fallbacks (5.6 -> 5.5 -> 5 -> 4.8)
 CrashLoopAfter == 3   \* recovery.zig crash_loop_after
-Budget == 2          \* transient failures before a budgeted host (`fx ask`) ends
+Budget == 2          \* transient failures before a budgeted host (`fx ask` or subagent) ends
 Schedule == 2        \* a capped request's own waits (google_gemini.zig plan_unavailable_resend_waits_ms)
 
 VARIABLES
@@ -137,7 +142,7 @@ VARIABLES
     askedSignIn,    \* the module waits for a sign-in, so it resends now and then
     polling,        \* the send on the wire is such a resend (SignInPoll)
     unattended,     \* the host cannot ask the user (request_recovery.zig canAskUser)
-    budgeted,       \* the host bounds transient retries (`fx ask`)
+    budgeted,       \* the host bounds transient retries (`fx ask` and its subagents)
     budgetUsed,     \* transient failures counted toward `Budget`
     capped,         \* the provider names its own waits for its 5xx (the Google AI Ultra plan)
     capUsed,        \* a capped request's 5xx failures in this process
@@ -149,6 +154,10 @@ VARIABLES
     refuses,        \* world: a fallback that refuses effort updates answers the request
     localFault,     \* world: fx itself fails a send before it leaves
     notSent,        \* the module waits for the person because fx could not send (`not_sent`)
+    fbState,        \* refusal fallback state: off | armed | switched
+    fbSwitches,     \* refusal fallback switches made in this process (saturating at MaxFallbacks + 1)
+    chosenChanged,  \* whether a fallback switch changed the user's chosen model
+    toolRuns,       \* tool executions for this request (saturating at 2; >1 under planted bug)
     picked          \* a model the person picked waits for the sign-in resend on the wire
 
 \* Every variable but `picked`, which only PickDuringPoll and PickKept change.
@@ -156,7 +165,8 @@ requestVars == <<phase, status, inflight, flowing, attempt, sameFail, lastSendWa
           savedInflight, savedClean, hostCrashes, deaths, cleanExit, net,
           gateway, needUser, faults, alive, cancelled, askedSignIn, polling,
           unattended, budgeted, budgetUsed, capped, capUsed, filterRun, blocked, yielded,
-          dropped, drops, refuses, localFault, notSent>>
+          dropped, drops, refuses, localFault, notSent,
+          fbState, fbSwitches, chosenChanged, toolRuns>>
 vars == <<requestVars, picked>>
 
 \* The variables only the content filter's steps change.
@@ -164,6 +174,8 @@ filterVars == <<unattended, filterRun, blocked>>
 budgetVars == <<budgeted, budgetUsed, capped, capUsed>>
 \* The variables only the effort update refusal's steps change.
 updateVars == <<dropped, drops, refuses>>
+\* The variables tracking one-turn refusal fallback.
+fallbackVars == <<fbState, fbSwitches, chosenChanged, toolRuns>>
 
 \* The send on the wire carries effort updates that the fallback refuses.
 Refusing == refuses /\ ~dropped
@@ -204,11 +216,18 @@ TypeOK ==
     /\ localFault \in BOOLEAN
     /\ notSent \in BOOLEAN
     /\ (notSent => phase = "need_user")
+    /\ fbState \in {"off", "armed", "switched"}
+    /\ (fbState = "armed" => blocked)
+    /\ fbSwitches \in 0..(MaxFallbacks + 1)
+    /\ (fbState \in {"off", "armed"} => fbSwitches = 0)
+    /\ (fbState = "switched" => fbSwitches >= 1)
+    /\ chosenChanged \in BOOLEAN
+    /\ toolRuns \in 0..2
     /\ picked \in BOOLEAN
     /\ (picked => polling /\ inflight)
 
 \* start(null): the plan is save, send .{}. Three host kinds: asking,
-\* unattended without budget, and unattended with budget (`fx ask`).
+\* unattended without budget, and unattended with budget (`fx ask` and its subagents).
 Init ==
     /\ phase = "working"
     /\ status = "clear"
@@ -245,6 +264,10 @@ Init ==
     /\ refuses = FALSE
     /\ localFault = FALSE
     /\ notSent = FALSE
+    /\ fbState = "off"
+    /\ fbSwitches = 0
+    /\ chosenChanged = FALSE
+    /\ toolRuns = 0
     /\ picked = FALSE
 
 \* A model the person picked answers the failure of the resend on the wire.
@@ -299,12 +322,14 @@ OnFail(kind) ==
     /\ IF PickAnswers /\ kind = "need_user"
        THEN /\ SendNow(TRUE)
             /\ filterRun' = 0
-            /\ UNCHANGED <<sameFail, budgetUsed, capUsed>>
+            /\ fbState' = "off" /\ fbSwitches' = 0
+            /\ UNCHANGED <<sameFail, budgetUsed, capUsed, chosenChanged, toolRuns>>
        ELSE IF kind = "need_user" \/ (polling /\ ~PickAnswers /\ Bug # "poll_drop_reasks")
        THEN /\ phase' = "need_user" /\ status' = "need_user"
             /\ inflight' = FALSE /\ flowing' = FALSE /\ savedInflight' = FALSE
             /\ askedSignIn' = TRUE
             /\ UNCHANGED <<attempt, sameFail, lastSendWaited, filterRun, budgetUsed, capUsed>>
+            /\ UNCHANGED fallbackVars
        ELSE LET counted    == kind # "offline"
                 nextFail   == IF counted THEN Min(sameFail + 1, Ladder) ELSE sameFail
                 nextBudget == Min(budgetUsed + 1, Budget)
@@ -315,6 +340,10 @@ OnFail(kind) ==
                /\ askedSignIn' = FALSE
                /\ budgetUsed' = nextBudget
                /\ capUsed' = nextCap
+               /\ IF PickAnswers
+                     THEN fbState' = "off" /\ fbSwitches' = 0
+                     ELSE UNCHANGED <<fbState, fbSwitches>>
+               /\ UNCHANGED <<chosenChanged, toolRuns>>
                /\ IF Bug = "hot_retry"
                      \* Planted defect: resend at once, without waiting.
                      THEN SendNow(FALSE)
@@ -334,7 +363,7 @@ OnFail(kind) ==
                           /\ savedInflight' = FALSE
                           /\ UNCHANGED <<attempt, lastSendWaited>>
                   ELSE IF (budgeted \/ Bug = "budget_on_unbudgeted") /\ Bug # "budget_never_ends" /\ nextBudget >= Budget
-                     \* A budgeted host (`fx ask`) ends with done_failed once its
+                     \* A budgeted host (`fx ask` or subagent) ends with done_failed once its
                      \* retry budget is spent. Planted defects:
                      \* budget_on_unbudgeted ends a non-budgeted host;
                      \* budget_never_ends keeps waiting forever.
@@ -353,7 +382,8 @@ OnSuccess ==
     /\ inflight' = FALSE /\ flowing' = FALSE /\ savedInflight' = FALSE
     /\ askedSignIn' = FALSE /\ polling' = FALSE /\ budgetUsed' = 0 /\ capUsed' = 0
     /\ notSent' = FALSE
-    /\ UNCHANGED <<attempt, sameFail, lastSendWaited, filterRun>>
+    /\ fbState' = "off" /\ fbSwitches' = 0
+    /\ UNCHANGED <<attempt, sameFail, lastSendWaited, filterRun, chosenChanged, toolRuns>>
 
 -----------------------------------------------------------------------------
 (* The request on the wire.                                                *)
@@ -373,6 +403,7 @@ Responding ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* Planted defect handoff, the way fx was: `tick` after a resend has shown
@@ -392,6 +423,7 @@ HandOff ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* The gateway answers according to the world. These failures follow from
@@ -424,17 +456,56 @@ Blocked ==
     /\ net = "up" /\ ~needUser /\ gateway = "ok"
     /\ LET run   == Min(filterRun + 1, FilterResends + 1)
            limit == IF Bug = "filter_asks_early" THEN 0 ELSE FilterResends
+           needUserNext ==
+               /\ phase' = "need_user" /\ status' = "need_user"
+               /\ inflight' = FALSE /\ flowing' = FALSE
+               /\ savedInflight' = FALSE
+               /\ askedSignIn' = FALSE /\ polling' = FALSE
+               /\ notSent' = FALSE
+               /\ UNCHANGED <<attempt, lastSendWaited>>
+           switchNext ==
+               /\ SendNow(TRUE)
+               /\ fbState' = "switched"
+               /\ fbSwitches' = Min(fbSwitches + 1, MaxFallbacks + 1)
+               /\ chosenChanged' = (chosenChanged \/ Bug = "fallback_mutates_choice")
+               /\ toolRuns' = IF Bug = "fallback_replays_tool" THEN 2 ELSE toolRuns
        IN /\ filterRun' = IF PickAnswers THEN 0 ELSE run
           /\ sameFail' = 0
           \* A model picked during a sign-in resend answers its block.
-          /\ IF PickAnswers \/ run <= limit \/ Bug = "filter_unbounded"
-                THEN SendNow(TRUE)
-                ELSE /\ phase' = "need_user" /\ status' = "need_user"
-                     /\ inflight' = FALSE /\ flowing' = FALSE
-                     /\ savedInflight' = FALSE
-                     /\ askedSignIn' = FALSE /\ polling' = FALSE
-                     /\ notSent' = FALSE
-                     /\ UNCHANGED <<attempt, lastSendWaited>>
+          /\ IF PickAnswers
+                THEN /\ SendNow(TRUE)
+                     /\ fbState' = "off" /\ fbSwitches' = 0
+                     /\ UNCHANGED <<chosenChanged, toolRuns>>
+             ELSE IF fbState = "off"
+                THEN /\ IF run <= limit \/ Bug = "filter_unbounded"
+                           THEN SendNow(TRUE)
+                           ELSE needUserNext
+                     /\ UNCHANGED fallbackVars
+             ELSE IF fbState = "armed"
+                THEN IF run <= RefusalResends
+                        THEN IF Bug = "fallback_skips_chosen_retry"
+                                THEN switchNext
+                                ELSE /\ SendNow(TRUE)
+                                     /\ UNCHANGED fallbackVars
+                        \* Early exhaust models starting at the end of the chain or no later model available.
+                        ELSE \/ switchNext
+                             \/ (needUserNext /\ UNCHANGED fallbackVars)
+             ELSE IF fbSwitches < MaxFallbacks
+                THEN IF Bug = "fallback_retries_next"
+                        THEN /\ SendNow(TRUE)
+                             /\ UNCHANGED fallbackVars
+                        \* Early exhaust models remaining models unavailable or starting later in the chain.
+                        ELSE \/ switchNext
+                             \/ (needUserNext /\ UNCHANGED fallbackVars)
+             ELSE IF Bug = "fallback_twice"
+                THEN /\ SendNow(TRUE)
+                     /\ fbSwitches' = Min(fbSwitches + 1, MaxFallbacks + 1)
+                     /\ UNCHANGED <<fbState, chosenChanged, toolRuns>>
+             ELSE IF Bug = "fallback_no_end"
+                THEN /\ SendNow(TRUE)
+                     /\ UNCHANGED fallbackVars
+             ELSE /\ needUserNext
+                  /\ UNCHANGED fallbackVars
     /\ UNCHANGED <<savedClean, hostCrashes, deaths, cleanExit, net, gateway,
                    needUser, faults, alive, cancelled, unattended, blocked>>
     /\ UNCHANGED budgetVars
@@ -485,6 +556,7 @@ TimerFires ==
     /\ dropped' = IF Bug = "updates_return" THEN FALSE ELSE dropped
     /\ UNCHANGED <<drops, refuses>>
     /\ UNCHANGED localFault
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* While the module waits for a sign-in, it resends after a long wait
@@ -510,6 +582,7 @@ SignInPoll ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* The fallback refuses the send's effort updates (HTTP 400): fx reports
@@ -531,6 +604,7 @@ Refused ==
     /\ UNCHANGED budgetVars
     /\ UNCHANGED yielded
     /\ UNCHANGED localFault
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 -----------------------------------------------------------------------------
@@ -548,6 +622,7 @@ NetDown ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 NetUp ==
@@ -562,6 +637,7 @@ NetUp ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 GatewayBreak ==
@@ -576,6 +652,7 @@ GatewayBreak ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 GatewayHeal ==
@@ -590,6 +667,7 @@ GatewayHeal ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* Sign-in or quota trouble. On a host that cannot ask, the turn loop ends
@@ -606,6 +684,7 @@ NeedUserFault ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* The trouble goes away without the user: the gateway stops refusing the
@@ -622,6 +701,7 @@ TroubleClears ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* The content filter starts blocking the request's reply.
@@ -636,6 +716,7 @@ FilterFault ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* The filter lets a try through: it does not decide the same way every time.
@@ -643,6 +724,7 @@ FilterFault ==
 FilterClears ==
     /\ blocked
     /\ blocked' = FALSE
+    /\ fbState' = IF fbState = "armed" THEN "off" ELSE fbState
     /\ UNCHANGED <<phase, status, inflight, flowing, attempt, sameFail,
                    lastSendWaited, savedInflight, savedClean, hostCrashes,
                    deaths, cleanExit, net, gateway, needUser, faults, alive,
@@ -651,6 +733,26 @@ FilterClears ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED <<fbSwitches, chosenChanged, toolRuns>>
+    /\ PickKept
+
+\* The content filter starts refusing an eligible request while its one-turn
+\* fallback chain may apply. Distinct from RefusalFault below, which models
+\* HTTP 400 effort-update refusals.
+FallbackFault ==
+    \* Only while alive and active: Relaunch/Continue clears fbState, and Terminal cannot run Blocked.
+    /\ alive /\ phase \in Active
+    /\ ~blocked /\ fbState = "off" /\ faults < MaxFaults
+    /\ blocked' = TRUE /\ fbState' = "armed" /\ faults' = faults + 1
+    /\ UNCHANGED <<phase, status, inflight, flowing, attempt, sameFail,
+                   lastSendWaited, savedInflight, savedClean, hostCrashes,
+                   deaths, cleanExit, net, gateway, needUser, alive, cancelled,
+                   askedSignIn, polling, unattended, filterRun>>
+    /\ UNCHANGED budgetVars
+    /\ UNCHANGED yielded
+    /\ UNCHANGED updateVars
+    /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED <<fbSwitches, chosenChanged, toolRuns>>
     /\ PickKept
 
 \* The model's own provider fails, and the AI Gateway's fallback, which
@@ -666,6 +768,7 @@ RefusalFault ==
     /\ UNCHANGED budgetVars
     /\ UNCHANGED yielded
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* The model's own provider answers again.
@@ -680,6 +783,7 @@ RefusalClears ==
     /\ UNCHANGED budgetVars
     /\ UNCHANGED yielded
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* fx itself starts failing its sends before they leave, such as on a gateway
@@ -697,6 +801,7 @@ LocalFault ==
     /\ UNCHANGED budgetVars
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* The cause goes away: the person fixed a setting, or a relaunch cleared
@@ -712,6 +817,7 @@ LocalClears ==
     /\ UNCHANGED budgetVars
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* The send fails in fx before it leaves (`failed` with not_sent). The host
@@ -726,17 +832,20 @@ LocalFails ==
                /\ inflight' = FALSE /\ flowing' = FALSE /\ savedInflight' = FALSE
                /\ askedSignIn' = FALSE /\ polling' = FALSE /\ notSent' = FALSE
                /\ UNCHANGED <<attempt, sameFail, lastSendWaited, filterRun, budgetUsed, capUsed>>
+               /\ UNCHANGED fallbackVars
        \* A model picked during a sign-in resend answers it.
        ELSE IF PickAnswers
           THEN /\ SendNow(TRUE)
                /\ filterRun' = 0
-               /\ UNCHANGED <<sameFail, budgetUsed, capUsed>>
+               /\ fbState' = "off" /\ fbSwitches' = 0
+               /\ UNCHANGED <<sameFail, budgetUsed, capUsed, chosenChanged, toolRuns>>
        ELSE IF polling
           THEN OnFail("dropped")
        ELSE /\ phase' = "need_user" /\ status' = "need_user"
             /\ inflight' = FALSE /\ flowing' = FALSE /\ savedInflight' = FALSE
             /\ askedSignIn' = FALSE /\ polling' = FALSE /\ notSent' = TRUE
             /\ UNCHANGED <<attempt, sameFail, lastSendWaited, filterRun, budgetUsed, capUsed>>
+            /\ UNCHANGED fallbackVars
     /\ UNCHANGED <<savedClean, hostCrashes, deaths, cleanExit, net, gateway,
                    needUser, faults, alive, cancelled, unattended, blocked,
                    budgeted, capped, localFault>>
@@ -768,6 +877,7 @@ Crash ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* SIGHUP or SIGTERM: fx sends `closing` and saves the plan before exiting.
@@ -792,6 +902,7 @@ Close ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* start(record, crashes). At CrashLoopAfter abrupt deaths, the module ends
@@ -835,16 +946,18 @@ Relaunch ==
     /\ UNCHANGED yielded
     \* The new process builds the request again, with its updates.
     /\ dropped' = FALSE /\ drops' = 0 /\ UNCHANGED refuses
+    /\ fbState' = "off" /\ fbSwitches' = 0 /\ UNCHANGED <<chosenChanged, toolRuns>>
     /\ PickKept
 
 \* fx stops the request for its own restart (Ctrl+G for an upgrade), at
-\* the save right before a send (src/core/quiesce/quiesce.zig): it sends
-\* `closing`, so the record is clean, and exits before the send leaves.
-\* A yield is not a fault: nothing went wrong in the world. Once is enough
-\* for every rule below.
+\* the save right before a send (src/core/quiesce/quiesce.zig) or while waiting
+\* between retries: it sends `closing`, so the record is clean, and exits before
+\* the send leaves. A yield is not a fault: nothing went wrong in the world.
+\* Once is enough for every rule below.
 \* Like a close, it happens only in a host that keeps a record.
 Yield ==
-    /\ alive /\ ~unattended /\ phase = "working" /\ inflight /\ ~flowing /\ ~polling
+    /\ alive /\ ~unattended
+    /\ (phase = "waiting" \/ (phase = "working" /\ inflight /\ ~flowing /\ ~polling))
     /\ yielded = 0
     /\ yielded' = 1
     /\ alive' = FALSE
@@ -858,6 +971,7 @@ Yield ==
     /\ budgetUsed' = 0 /\ capUsed' = 0 /\ UNCHANGED <<budgeted, capped>>
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* The new fx continues the stopped turn: start(record, crashes, continues).
@@ -901,6 +1015,7 @@ Continue ==
     /\ UNCHANGED filterVars
     /\ budgetUsed' = 0 /\ capUsed' = 0 /\ UNCHANGED <<budgeted, capped>>
     /\ dropped' = FALSE /\ drops' = 0 /\ UNCHANGED refuses
+    /\ fbState' = "off" /\ fbSwitches' = 0 /\ UNCHANGED <<chosenChanged, toolRuns>>
     /\ PickKept
 
 -----------------------------------------------------------------------------
@@ -920,6 +1035,7 @@ UserCancels ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ notSent' = FALSE /\ UNCHANGED localFault
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* `user_continue`: Enter or a successful /login after fixing what was asked,
@@ -933,6 +1049,7 @@ UserActs ==
     /\ alive /\ (~unattended \/ Bug = "cannot_ask_resends") /\ phase = "need_user"
     /\ needUser' = FALSE
     /\ blocked' = FALSE
+    /\ fbState' = IF fbState = "armed" THEN "off" ELSE fbState
     /\ filterRun' = IF Bug = "filter_answer_keeps_count" THEN filterRun ELSE 0
     /\ SendNow(TRUE)
     /\ UNCHANGED <<sameFail, savedClean, hostCrashes, deaths, cleanExit, net,
@@ -941,6 +1058,7 @@ UserActs ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED localFault
+    /\ UNCHANGED <<fbSwitches, chosenChanged, toolRuns>>
     /\ PickKept
 
 \* `model_picked`: the person picks another model for the request while a
@@ -969,6 +1087,7 @@ HostEnds ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED <<localFault, notSent>>
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* Planted defect asking_host_resends: a host that can ask resends a request
@@ -984,6 +1103,7 @@ HostResends ==
     /\ UNCHANGED yielded
     /\ UNCHANGED updateVars
     /\ UNCHANGED localFault
+    /\ UNCHANGED fallbackVars
     /\ PickKept
 
 \* A finished request stays finished.
@@ -996,7 +1116,7 @@ Next ==
     \/ Responding \/ HandOff \/ Respond \/ Blocked \/ Refused \/ Drop \/ StaleSocket
     \/ TimerFires \/ SignInPoll
     \/ NetDown \/ NetUp \/ GatewayBreak \/ GatewayHeal \/ NeedUserFault
-    \/ TroubleClears \/ FilterFault \/ FilterClears \/ RefusalFault \/ RefusalClears
+    \/ TroubleClears \/ FilterFault \/ FilterClears \/ FallbackFault \/ RefusalFault \/ RefusalClears
     \/ LocalFault \/ LocalClears \/ LocalFails
     \/ Crash \/ Close \/ Relaunch \/ Yield \/ Continue
     \/ UserCancels \/ UserActs \/ PickDuringPoll \/ HostEnds \/ HostResends
@@ -1119,7 +1239,7 @@ SaveBeforeSend == alive => (savedInflight = inflight)
 \* resend that a model pick waits on is answered by that pick instead
 \* (PickAnswersPoll).
 FilterBounded ==
-    [][(Blocked /\ ~PickAnswers) =>
+    [][(Blocked /\ ~PickAnswers /\ fbState = "off") =>
          IF filterRun < FilterResends
             THEN inflight' /\ filterRun' = filterRun + 1
             ELSE phase' = "need_user" /\ ~inflight']_vars
@@ -1151,5 +1271,36 @@ NotSentAsks ==
 NotSentResendsOnRelaunch ==
     [][(Relaunch /\ phase = "need_user" /\ notSent /\ phase' # "done_crash_loop")
          => (phase' = "working" /\ inflight')]_vars
+
+\* At most MaxFallbacks refusal-fallback switches occur in a turn (within one process).
+FallbackOnce == fbSwitches <= MaxFallbacks
+
+\* Switching for a refusal never changes the user's chosen model.
+FallbackKeepsChoice == ~chosenChanged
+
+\* Switching for a refusal never executes a tool twice.
+FallbackNoDoubleTool == toolRuns <= 1
+
+\* An eligible refusal resends at most RefusalResends times on the chosen model
+\* before switching once or asking the user if no later model is available.
+FallbackBounded ==
+    [][(Blocked /\ ~PickAnswers /\ fbState = "armed") =>
+         IF filterRun < RefusalResends
+            THEN inflight' /\ filterRun' = filterRun + 1 /\ fbState' = "armed"
+            ELSE (inflight' /\ fbState' = "switched" /\ fbSwitches' = 1)
+                 \/ (phase' = "need_user" /\ ~inflight' /\ fbState' = "armed")]_vars
+
+\* Each fallback model gets a single try: a refusal either advances to the next
+\* fallback or needs the user when no remaining model is available.
+FallbackSingleTry ==
+    [][(Blocked /\ ~PickAnswers /\ fbState = "switched" /\ fbSwitches < MaxFallbacks) =>
+         (inflight' /\ fbState' = "switched" /\ fbSwitches' = fbSwitches + 1)
+         \/ (phase' = "need_user" /\ ~inflight' /\ fbState' = "switched" /\ fbSwitches' = fbSwitches)]_vars
+
+\* Once MaxFallbacks switches have been spent, a further refusal needs the user
+\* (and an unattended host ends via HostEnds).
+FallbackEnds ==
+    [][(Blocked /\ ~PickAnswers /\ fbState = "switched" /\ fbSwitches >= MaxFallbacks) =>
+         phase' = "need_user" /\ ~inflight']_vars
 
 =============================================================================

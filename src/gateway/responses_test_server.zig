@@ -4,7 +4,7 @@
 //! come, and answers each as the test set it: an event stream at once or
 //! once the test releases it, an HTTP error, or never. Its tasks
 //! run in one `std.Io.Group` that `stop` cancels, and every wait is on a
-//! signal (RULES.md R3.9, R7.3).
+//! signal (RULES.md D7, RULES V6).
 
 const std = @import("std");
 

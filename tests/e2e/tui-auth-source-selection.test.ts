@@ -393,6 +393,7 @@ function writeSeededFxLogin(
   expiresAtMs = Date.now() + 60 * 60 * 1000,
   issuer = "https://vercel.com",
   teamId?: string,
+  fxAccount?: string,
 ): void {
   const fxDir = join(testHome, ".fx");
   mkdirSync(fxDir, { recursive: true, mode: 0o700 });
@@ -412,6 +413,7 @@ function writeSeededFxLogin(
     auth.team_id = teamId;
     auth.team_slug = "example-internal-team";
   }
+  if (fxAccount) auth.fx_account = fxAccount;
   writeFileSync(authPath, JSON.stringify(auth) + "\n", { mode: 0o600 });
   chmodSync(authPath, 0o600);
 }
@@ -2654,7 +2656,7 @@ tmuxTest("/provider switches while a refused request waits, without Esc, and the
   )]);
   const prompt = "Answer after the provider changes.";
   await session!.sendText(prompt);
-  await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+  await session!.waitForText("The provider rejected this request · press esc", TIMEOUT);
   await session!.sendText("/provider");
   await switchToCodexAndSendAgain(prompt);
 }, TIMEOUT * 2);
@@ -2682,7 +2684,7 @@ tmuxTest("/provider takes Tab, Right, Left, and Space while a refused request wa
   });
   const prompt = "Answer after the picker keys.";
   await session!.sendText(prompt);
-  await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+  await session!.waitForText("The provider rejected this request · press esc", TIMEOUT);
   await session!.sendText("/provider");
   await session!.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
   // Right acts as Enter on the highlighted row: into vercel's methods.
@@ -2718,14 +2720,14 @@ tmuxTest("/provider takes Tab, Right, Left, and Space while a refused request wa
 
 // A sign-in that /login opens during the wait shows over it, so it takes
 // the keys and pastes: a pasted code goes to its masked field, never to the
-// composer, where Enter could send it (R4.8).
+// composer, where Enter could send it (RULES S3).
 tmuxTest("a sign-in opened while a refused request waits takes the pasted code, and the switch puts the prompt back", async () => {
   const grok = startFakeGrokOAuth();
   try {
     await startWaitingForProviderSwitch("fx-provider-signin-wait-", [GATEWAY_REFUSED], grok.env);
     const prompt = "Answer after the Grok sign-in.";
     await session!.sendText(prompt);
-    await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+    await session!.waitForText("The provider rejected this request · press esc", TIMEOUT);
     await session!.sendText("/login");
     await session!.waitForPane((pane) => pane.includes("vercel") && pane.includes("codex") && pane.includes("grok"), TIMEOUT);
     await session!.sendKeys("Down");
@@ -4286,7 +4288,7 @@ tmuxTest(
     });
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Answer after the code expires.");
-    await session.waitForText("Press Enter to retry with your current login", TIMEOUT);
+    await session.waitForText("Press enter to retry with your current login", TIMEOUT);
     // fx tried the current login once by itself, and that refusal did not
     // open a second sign-in.
     await session.waitForPane(
@@ -4332,7 +4334,7 @@ tmuxTest(
     });
     await session.waitForComposer(TIMEOUT);
     await session.sendText("Answer after the gateway recovers.");
-    await session.waitForText("Press Enter to retry with your current login", TIMEOUT);
+    await session.waitForText("Press enter to retry with your current login", TIMEOUT);
     await session.waitForPane((pane) => gateway!.requests.length === 2, TIMEOUT);
     // A retry after the 503 would come within a few seconds. The request
     // keeps waiting for the sign-in instead, and opens no second one.
@@ -4415,7 +4417,7 @@ tmuxTest(
     });
     await session.waitForComposer(TIMEOUT);
     await session.sendText(EARLIER_PROMPT);
-    await session.waitForText("Press Enter to retry with your current login", TIMEOUT);
+    await session.waitForText("Press enter to retry with your current login", TIMEOUT);
     await session.waitForPane(() => earlierSends === 2, TIMEOUT);
     // While the turn runs, the provider picker takes keys but shows no rows.
     // Enter picks its first row, vercel, once its list is ready, and is
@@ -4610,7 +4612,7 @@ tmuxTest(
     const refused = await session.captureFullScrollback();
     expect(refused).toContain("not allowed for this team");
     expect(refused).toContain("Vercel team example-internal-team");
-    expect(refused).toContain("Wrong team? Press Esc twice, run /login, choose another team, and send it again");
+    expect(refused).toContain("Wrong team? Press esc twice, run /login, choose another team, and send it again");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
   60_000,
@@ -4719,7 +4721,7 @@ tmuxTest(
     const transcript = await session.captureFullScrollback();
     // The notice wraps at the pane's width.
     expect(transcript.replace(/\s+/g, " ")).toContain("The current credential is unchanged; run /login to try again.");
-    expect(transcript).not.toContain("Press Enter to retry with your current login");
+    expect(transcript).not.toContain("Press enter to retry with your current login");
     expect(gateway.requests).toHaveLength(0);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
   },
@@ -5284,7 +5286,7 @@ for (const [provider, previousProvider] of [
           }
           await session.sendText("/model");
           const catalog = await session.waitForPane(
-            (pane) => /^models\s/m.test(pane) && pane.includes(model) && pane.includes(otherModel),
+            (pane) => /^Models\s/m.test(pane) && pane.includes(model) && pane.includes(otherModel),
             10_000,
           );
           if (provider !== "gateway") expect(catalog).not.toContain(FAKE_GATEWAY_MODEL);
@@ -5477,7 +5479,7 @@ tmuxTest(
     await session.sendText("/model");
     const codexCatalog = await session.waitForPane(
       (pane) =>
-        /^models\s/m.test(pane) &&
+        /^Models\s/m.test(pane) &&
         pane.includes("gpt-5.6-sol") &&
         pane.includes("gpt-5.4-mini") &&
         !pane
@@ -5735,7 +5737,7 @@ tmuxTest(
     await session.sendLiteral("keep my draft");
     await session.waitForText("keep my draft", TIMEOUT);
     await session.sendKeys("C-p");
-    await session.waitForPane((pane) => !pane.includes("keep my draft") && /^models\s/m.test(pane), TIMEOUT);
+    await session.waitForPane((pane) => !pane.includes("keep my draft") && /^Models\s/m.test(pane), TIMEOUT);
     await session.sendLiteral("gpt");
     await session.waitForPane((pane) => pane.split("\n").some((line) => line.trim() === "┃ gpt"), TIMEOUT);
     releaseRefresh();
@@ -5830,7 +5832,7 @@ for (const key of ["Enter", "Escape"] as const) {
 
 // Ctrl+C on that sign-in steps it back one stage and goes no further: it arms
 // no exit and stops no turn, not even the request that waits for the sign-in,
-// and the search help holds in the composer under it stays (R3.8).
+// and the search help holds in the composer under it stays (RULES D9).
 tmuxTest(
   "Ctrl+C on a sign-in that opens over help steps it back, stops no turn, and keeps help's search",
   async () => {
@@ -6809,7 +6811,7 @@ tmuxTest(
     expect(completionRequestsWith("FORK_SIGN_IN_CHILD_DONE")).toHaveLength(1);
 
     held.expire!();
-    await session.waitForText("Press Enter to retry with your current login", TIMEOUT);
+    await session.waitForText("Press enter to retry with your current login", TIMEOUT);
     await waitForTrace(tracePath, "sign-in code expired; the waiting request tries its saved login");
     await waitUntil(() => completionRequestsWith("FORK_SIGN_IN_CHILD_DONE").length >= 2, "the waiting turn's try of its saved login");
     const sent = completionRequestsWith("FORK_SIGN_IN_CHILD_DONE");
@@ -7645,14 +7647,14 @@ tmuxTest(
     await session.waitForPane((pane) => pane.includes("Vercel team · Search:") && pane.includes(pickerHint), TIMEOUT);
 
     releaseRefusal();
-    const card = await session.waitForPane((pane) => pane.includes(cardOf("helper")) && pane.includes("Change model"), TIMEOUT);
+    const card = await session.waitForPane((pane) => cardShown(pane, "helper") && pane.includes("Change model"), TIMEOUT);
     expect(card).not.toContain("Vercel team · Search:");
     expect(card).not.toContain("type to search");
     expect(card).not.toContain("enter use");
 
     await session.sendKeys("Escape");
     const back = await session.waitForPane(
-      (pane) => !pane.includes(cardOf("helper")) && pane.includes("Vercel team · Search:"),
+      (pane) => !cardShown(pane, "helper") && pane.includes("Vercel team · Search:"),
       TIMEOUT,
     );
     expect(back).toContain(pickerHint);
@@ -7775,8 +7777,8 @@ tmuxTest(
     await session.sendText("TEAM_STOP_MAIN_TASK");
     await mainOpen;
     releaseRefusal();
-    const card = await session.waitForPane((pane) => pane.includes(cardOf("signer")) && pane.includes("Sign in"), TIMEOUT);
-    const signIn = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+    const card = await session.waitForPane((pane) => cardShown(pane, "signer") && pane.includes("Sign in"), TIMEOUT);
+    const signIn = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
       .find((match) => match?.[2].includes("Sign in"));
     if (!signIn) throw new Error(`no Sign in option in:\n${card}`);
     await session.sendKeys(signIn[1]);
@@ -7795,7 +7797,7 @@ tmuxTest(
     // The picker's first screen closes on the next Ctrl+C, and the subagent,
     // which still waits, lends its card again.
     await session.sendKeys("C-c");
-    const closed = await session.waitForPane((pane) => pane.includes(cardOf("signer")), TIMEOUT);
+    const closed = await session.waitForPane((pane) => cardShown(pane, "signer"), TIMEOUT);
     expect(closed).not.toContain("Cancelled");
     expect(closed).not.toContain("ctrl+c again");
     expect(mainReply.cancelled).toBe(false);
@@ -7878,19 +7880,19 @@ tmuxTest(
     expect(deviceCodesIssued()).toBe(1);
 
     releaseRefusal();
-    const card = await session.waitForPane((pane) => pane.includes(cardOf("signer")) && pane.includes("Sign in"), TIMEOUT);
-    const signIn = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+    const card = await session.waitForPane((pane) => cardShown(pane, "signer") && pane.includes("Sign in"), TIMEOUT);
+    const signIn = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
       .find((match) => match?.[2].includes("Sign in"));
     if (!signIn) throw new Error(`no Sign in option in:\n${card}`);
     await session.sendKeys(signIn[1]);
-    await session.waitForPane((pane) => !pane.includes(cardOf("signer")) && pane.includes("TEST-CODE"), TIMEOUT);
+    await session.waitForPane((pane) => !cardShown(pane, "signer") && pane.includes("TEST-CODE"), TIMEOUT);
     expect(deviceCodesIssued()).toBe(1);
 
     approved = true;
     await session.waitForText("Vercel team · Search:", TIMEOUT);
     await session.sendKeys("Enter");
     await session.waitForText("ADOPT_TRIGGER_DONE", TIMEOUT);
-    await session.waitForPane((pane) => pane.includes(cardOf("signer")) && !pane.includes("Vercel team · Search:"), TIMEOUT);
+    await session.waitForPane((pane) => cardShown(pane, "signer") && !pane.includes("Vercel team · Search:"), TIMEOUT);
     expect(deviceCodesIssued()).toBe(1);
     expect(session.isAlive()).toBe(true);
     expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -7971,12 +7973,14 @@ tmuxTest(
     await session.sendLiteral("keep my draft");
     await session.waitForText("keep my draft", TIMEOUT);
     releaseRefusal();
+    await session.waitForPane((pane) => pane.includes("refuser asks"), TIMEOUT);
+    await session.sendKeys("C-x");
     const card = await session.waitForPane(
-      (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+      (pane) => cardShown(pane, "refuser") && pane.includes("Change model"),
       TIMEOUT,
     );
     const cardOption = (pane: string, label: string): string => {
-      const option = pane.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      const option = pane.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
         .find((match) => match?.[2].includes(label));
       if (!option) throw new Error(`no ${label} option in:\n${pane}`);
       return option[1];
@@ -7989,8 +7993,9 @@ tmuxTest(
     await waitForTrace(tracePath, "model picker closed and its query cleared reason=auth_picker_opened picker=agent_choice query_bytes=9");
 
     // The person left the picker without a choice, so the subagent's card
-    // comes back, over the sign-in as a refused request card always shows,
-    // with the draft given back behind it.
+    // waits behind the restored draft until Ctrl+X pulls it up.
+    await session.waitForPane((pane) => !pane.includes("┃ /model") && (pane.includes("refuser asks") || pane.includes("Change model")), TIMEOUT);
+    if (!(await session.capturePane()).includes("Change model")) await session.sendKeys("C-x");
     const back = await session.waitForPane((pane) => pane.includes("Change model") && !pane.includes("┃ /model"), TIMEOUT);
     await session.sendKeys(cardOption(back, "Stop refuser"));
 
@@ -8119,12 +8124,14 @@ tmuxTest(
     await session.sendLiteral("keep my draft");
     await session.waitForText("keep my draft", TIMEOUT);
     releaseRefusal();
+    await session.waitForPane((pane) => pane.includes("refuser asks"), TIMEOUT);
+    await session.sendKeys("C-x");
     const card = await session.waitForPane(
-      (pane) => pane.includes("refuser: The provider rejected this request") && pane.includes("Change model"),
+      (pane) => cardShown(pane, "refuser") && pane.includes("Change model"),
       TIMEOUT,
     );
     const cardOption = (pane: string, label: string): string => {
-      const option = pane.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+      const option = pane.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
         .find((match) => match?.[2].includes(label));
       if (!option) throw new Error(`no ${label} option in:\n${pane}`);
       return option[1];
@@ -8226,28 +8233,32 @@ async function startRefusedCards(
   await session.sendLiteral("keep my draft");
   await session.waitForText("keep my draft", TIMEOUT);
   releases[0]!();
+  await session.waitForPane((pane) => pane.includes(`${children[0]!} asks`), TIMEOUT);
+  await session.sendKeys("C-x");
   const card = await session.waitForPane(
-    (pane) => pane.includes(cardOf(children[0]!)) && pane.includes("Change model"),
+    (pane) => cardShown(pane, children[0]!) && pane.includes("Change model"),
     TIMEOUT,
   );
   for (const [index, name] of children.entries()) {
     if (index === 0) continue;
     releases[index]!();
-    await session.waitForText(`${name} needs you`, TIMEOUT);
+    // The card's hint row names only the shown wait; main hears of each
+    // other waiting child as its message.
+    await session.waitForText(`Message from ${name}`, TIMEOUT);
   }
   return { card, workspace, tracePath };
 }
 
-/** The first line of `name`'s wait card for a refused request. */
-function cardOf(name: string): string {
-  return `${name}: The provider rejected this request`;
-}
+const REFUSED_CARD_TITLE = "The provider rejected this request. What should fx do?";
 
-const REFUSER_CARD = cardOf("refuser");
+/** Whether `pane` shows the refused card for `name`. */
+function cardShown(pane: string, name: string): boolean {
+  return pane.includes(REFUSED_CARD_TITLE) && pane.includes(`Open ${name}'s screen`);
+}
 
 /** Picks `openai/gpt-5-mini` in the model picker the card's "Change model" opens, and submits it. */
 async function pickModelFromCard(card: string): Promise<void> {
-  const option = card.split("\n").map((line) => line.match(/^\s*(?:[▸›>]\s*)?(\d)\.?\s+(.*)$/))
+  const option = card.split("\n").map((line) => line.match(/^\s*(\d)\)\s+(.*)$/))
     .find((match) => match?.[2].includes("Change model"));
   if (!option) throw new Error(`no Change model option in:\n${card}`);
   await session!.sendKeys(option[1]);
@@ -8306,14 +8317,16 @@ tmuxTest(
     await session!.sendLiteral("x");
     const held = await session!.waitForPane((pane) => pane.includes("keep my draftx"), TIMEOUT);
     expect(held).toContain("Checking hooks for the model change");
-    expect(held).not.toContain(REFUSER_CARD);
+    expect(cardShown(held, "refuser")).toBe(false);
 
     // Esc twice, as the footer says, stops the check, and the subagent stays.
     await session!.sendKeys("Escape");
     await session!.sendKeys("Escape");
     await session!.waitForText("The model change was cancelled", TIMEOUT);
-    // The refused request still waits, so its card comes back.
-    await session!.waitForText(REFUSER_CARD, TIMEOUT);
+    // The refused request still waits behind "keep my draftx" until Ctrl+X opens it.
+    await session!.waitForPane((pane) => pane.includes("refuser asks"), TIMEOUT);
+    await session!.sendKeys("C-x");
+    await session!.waitForPane((pane) => cardShown(pane, "refuser"), TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("refuser was cancelled");
     expect(readFileSync(tracePath, "utf8")).not.toContain("choice=cancel");
@@ -8341,15 +8354,17 @@ tmuxTest(
     // beside it, the footer names beta, and the keys reach the composer.
     await session!.sendLiteral("x");
     const held = await session!.waitForPane((pane) => pane.includes("keep my draftx"), TIMEOUT);
-    expect(held).not.toContain(cardOf("alpha"));
-    expect(held).not.toContain(cardOf("beta"));
+    expect(cardShown(held, "alpha")).toBe(false);
+    expect(cardShown(held, "beta")).toBe(false);
     expect(held).toContain("beta needs you");
 
     await session!.sendKeys("Escape");
     await session!.sendKeys("Escape");
     await session!.waitForText("The model change was cancelled", TIMEOUT);
-    // Alpha still waits, and its card is the oldest, so it comes back first.
-    await session!.waitForText(cardOf("alpha"), TIMEOUT);
+    // Alpha and beta wait behind "keep my draftx"; Ctrl+X opens the oldest (alpha) first.
+    await session!.waitForPane((pane) => pane.includes("2 agents require attention") || pane.includes("alpha asks"), TIMEOUT);
+    await session!.sendKeys("C-x");
+    await session!.waitForPane((pane) => cardShown(pane, "alpha"), TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("beta was cancelled");
     expect(scrollback).not.toContain("alpha was cancelled");
@@ -8388,7 +8403,7 @@ tmuxTest(
     expect(alive(hookPid)).toBe(true);
     // Beta's card waits beside the held pick, so the composer has the keys.
     await session!.waitForText("keep my draft", TIMEOUT);
-    expect(await session!.capturePane()).not.toContain(cardOf("beta"));
+    expect(cardShown(await session!.capturePane(), "beta")).toBe(false);
 
     // Close alpha in the agent list. The list puts a subagent that waits for
     // the person first, so beta's row comes before alpha's: Down opens the
@@ -8413,7 +8428,7 @@ tmuxTest(
     expect(alive(hookPid)).toBe(false);
     await session!.sendKeys("Escape");
     // Nothing holds the view now, so beta's card is lent, and beta still waits.
-    await session!.waitForText(cardOf("beta"), TIMEOUT);
+    await session!.waitForPane((pane) => cardShown(pane, "beta"), TIMEOUT);
     const scrollback = await session!.captureFullScrollback();
     expect(scrollback).not.toContain("beta was cancelled");
     expect(scrollback).not.toContain("the session changed while its hooks ran");
@@ -8734,7 +8749,7 @@ tmuxTest(
     await session.sendKeys("BSpace");
     await session.sendKeys("BSpace");
     const erased = await session.waitForPane((pane) => composerLine(pane) === "┃ /provider vercel oaut" && !pane.includes("vercel-labs"), TIMEOUT);
-    expect(erased).not.toContain("no matching providers");
+    expect(erased).not.toContain("No matching providers");
     expect(erased).toContain("oauth");
     expect(erased).not.toContain("api-key");
     // Enter there takes the row it shows, back into the team column.
@@ -9428,7 +9443,7 @@ async function expectStaleSaveLeftNoTrace(testHome: string): Promise<void> {
 // The inline key field asks the save to switch to the gateway, but a choice
 // the person makes while the save still runs is the newer one: the save only
 // stores the key, and that choice keeps its provider, credential, and any
-// switch it started (R4.7).
+// switch it started (RULES H7).
 tmuxTest(
   "an inline key save that lands after a local provider pick keeps the local provider and sends nothing to the gateway",
   async () => {
@@ -9629,7 +9644,7 @@ tmuxTest(
 );
 
 // A sign-out that leaves the credential fx uses as it was is still the
-// person's choice: the save only stores its key (R4.7).
+// person's choice: the save only stores its key (RULES H7).
 for (const signedOut of ["on a local provider", "on the gateway's environment key"] as const) {
   tmuxTest(
     `an inline key save that lands after /logout ${signedOut} keeps the provider and credential in use`,
@@ -9754,7 +9769,7 @@ function lastComposerRow(pane: string): string | undefined {
 
 // Ctrl+U took the key line while the key saved, which closes the key column,
 // so a `/provider` or `/login` command typed after it is the person's and the
-// save's end keeps it (R3.8).
+// save's end keeps it (RULES D9).
 for (const typed of ["/provider vercel", "/login vercel"] as const) {
   tmuxTest(
     `${typed.split(" ")[0]} typed after Ctrl+U took the key line while the key saved stays when the save ends`,
@@ -9772,7 +9787,7 @@ for (const typed of ["/provider vercel", "/login vercel"] as const) {
         // key column, so the composer below is what that end left.
         const saved = await session!.waitForText("Saved the API key to profile file", TIMEOUT);
         expect(lastComposerRow(saved)).toBe(`┃ ${typed}`);
-        expect(saved).not.toContain("saving the key");
+        expect(saved).not.toContain("Saving the key");
         expect(readFileSync(join(home, ".fx", "api-key"), "utf8")).toBe(STALE_SAVE_KEY);
         const output = await session!.captureFullScrollback();
         expect(output).not.toContain(STALE_SAVE_KEY);
@@ -9786,7 +9801,7 @@ for (const typed of ["/provider vercel", "/login vercel"] as const) {
 }
 
 // Ctrl+C and text typed after it reach fx in one read: the key field closes
-// with its line on Ctrl+C, so the text lands in the composer (R3.8).
+// with its line on Ctrl+C, so the text lands in the composer (RULES D9).
 tmuxTest(
   "Ctrl+C on the /provider key field and text in the same read keeps the text and saves no key",
   async () => {
@@ -12135,7 +12150,7 @@ tmuxTest(
       await waitForNewScrollbackText(session, "Switched to Grok subscription with grok-4.20.", grokSwitches);
       await session.sendText("/model");
       const grokCatalog = await session.waitForPane(
-        (pane) => /^models\s/m.test(pane) && pane.includes("grok-4.20"),
+        (pane) => /^Models\s/m.test(pane) && pane.includes("grok-4.20"),
         TIMEOUT,
       );
       expect(grokCatalog).toContain("< All >");
@@ -12814,6 +12829,7 @@ test("native terminal outcomes preserve recovery and incomplete warnings", async
       if (rejected) {
         expect(result.stderr).toContain("invalid_prompt: OUTCOME_REJECTED");
         expect(result.stderr).not.toContain("retrying");
+        expect(result.stderr).not.toMatch(/· in \d+/);
         if (mode === "rejected-partial") {
           const detail = await runFx(["session", "--json", "--id", output.session_id], { cwd: profile, env });
           expect(detail.code).toBe(0);
@@ -12842,7 +12858,7 @@ test("native terminal outcomes preserve recovery and incomplete warnings", async
           expect(direct!.bodies[1]).toContain("Continue exactly where it stopped, without repeating it.");
         }
         // A retry shows the recovery module's wording, never the provider's detail.
-        else expect(result.stderr).toMatch(/^\[notice\] Gateway error · retrying in 1s \(try 2\)$/m);
+        else expect(result.stderr).toMatch(/^\[notice\] Gateway error · in 1s \(try 2\)$/m);
         const detail = await runFx(["session", "--json", "--id", output.session_id], { cwd: profile, env });
         expect(detail.code).toBe(0);
         const history = JSON.parse(detail.stdout).history;
@@ -15111,7 +15127,7 @@ tmuxTest(
 
     await session.sendKeys("Escape");
     await session.waitForPane(
-      (pane) => !/^models\s/m.test(pane) && !pane.includes("esc close"),
+      (pane) => !/^Models\s/m.test(pane) && !pane.includes("esc close"),
       TIMEOUT,
     );
     await session.waitForComposer(TIMEOUT);
@@ -15498,7 +15514,7 @@ for (const reply of ["a team list", "a failed team list"] as const) {
         const pane = await session.capturePane();
         expect(pane).toContain("/provider google");
         expect(pane).not.toContain("google oauth");
-        expect(pane).not.toContain("no matching sign-in methods");
+        expect(pane).not.toContain("No matching sign-in methods");
         expect(providerSetting()).toBe(providerBefore);
         expect(readFileSync(stderrPath, "utf8")).toBe("");
       } finally {
@@ -15896,10 +15912,10 @@ for (const scenario of [
 
       await session.sendText("/model");
       const pane = await session.waitForPane(
-        (text) => text.includes("no models.") && text.includes(scenario.status),
+        (text) => text.includes("No models.") && text.includes(scenario.status),
         TIMEOUT,
       );
-      expect(pane).toContain("no models.");
+      expect(pane).toContain("No models.");
       expect(pane).toContain(scenario.status);
 
       expect(gateway.modelRequests).toHaveLength(scenario.authenticated ? 2 : 1);
@@ -16573,7 +16589,7 @@ tmuxTest(
       },
     });
     oauth = startFakeOAuth("unexpected-refresh-token");
-    writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_123");
+    writeSeededFxLogin(home, Date.now() + 3_600_000, oauth.issuerUrl, "team_123", "acct_fixture");
 
     session = await startFx(home, stderrPath, gateway, oauth.issuerUrl, tracePath, {
       AI_GATEWAY_API_KEY: undefined,
@@ -17612,7 +17628,7 @@ tmuxTest(
     await session.waitForPane(
       (pane) =>
         pane.includes("Gemini API key saved.") &&
-        pane.includes("Switched to Google with gemini-4-hydrogen."),
+        pane.includes("Switched to Google with gemini-helium."),
       TIMEOUT,
     );
 
@@ -17641,8 +17657,9 @@ tmuxTest(
       TIMEOUT,
     );
     expect(modelPicker).toContain("Google catalog: authenticated with Gemini API key.");
-    // Hydrogen, the default, leads, then Neon and Carbon, whatever order Google lists them in.
-    const order = ["Gemini 4 Hydrogen", "Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 3.5 Flash-Lite"].map((name) => modelPicker.indexOf(name));
+    // Helium, the default, leads, then Neon, Carbon, and Hydrogen, whatever order Google lists them in.
+    const order = ["Gemini Helium", "Gemini 4 Neon", "Gemini 4 Carbon", "Gemini 4 Hydrogen", "Gemini 3.5 Flash-Lite"].map((name) => modelPicker.indexOf(name));
+    expect(order).not.toContain(-1);
     expect(order).toEqual([...order].sort((a, b) => a - b));
     await session.sendKeys("Escape");
     await session.waitForPane((pane) => !pane.includes("esc close"), TIMEOUT);
@@ -17994,7 +18011,7 @@ tmuxTest("choosing a SAML team opens its SSO sign-in, waits, and selects it with
     await session!.sendKeys("Up");
     await session!.sendKeys("Enter");
     await session!.waitForPane((pane) => collapsedText(pane).includes(
-      "Internal Playground (internal-playground) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; Esc cancels.",
+      "Internal Playground (internal-playground) uses SAML single sign-on. Sign in with SSO on the Vercel page, then approve fx. The current team stays until then; esc cancels.",
     ), TIMEOUT);
     // A link stays on screen in case the browser did not open, and it asks
     // for the team too.
@@ -18763,7 +18780,7 @@ tmuxTest(
 );
 
 // In auto mode the instance's safety review never uses the first instance's
-// reviewer, AI Gateway's, which would get the ChatGPT token (R4.8).
+// reviewer, AI Gateway's, which would get the ChatGPT token (RULES S3).
 tmuxTest(
   "a Codex instance beside an AI Gateway first instance reviews on Codex and never sends AI Gateway its ChatGPT token",
   async () => {
@@ -18876,6 +18893,179 @@ test.skipIf(process.platform !== "darwin" || !tmuxAvailable())(
     }
     expect(trace).toContain("startup credential settled");
     expect(readFileSync(stderrPath, "utf8")).toBe("");
+  },
+  60_000,
+);
+
+tmuxTest(
+  "fx_login TUI stops new prompt and mid-turn step after cross-process fx logout",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-cross-logout-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    const doneFile = join(home, "logged-out");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const logoutShellCmd = [
+      "env",
+      `HOME=${shellQuote(home)}`,
+      "FX_DISABLE_KEYCHAIN=1",
+      "FX_AUTO_UPGRADE=0",
+      "FX_SOUND=0",
+      "FX_OAUTH_CLIENT_ID=test-client",
+      `FX_TEST_OAUTH_ISSUER_URL=${shellQuote(issuer.issuerUrl)}`,
+      shellQuote(FX_BIN),
+      "logout",
+      "&&",
+      "touch",
+      shellQuote(doneFile),
+    ].join(" ");
+    let calls = 0;
+    gateway = startDynamicFakeGateway((body) => {
+      calls += 1;
+      if (body.includes("MID_TURN_LOGOUT") && calls === 1) {
+        return fakeGatewayToolCall("c_tui_lo", "shell", { request: { action: "run", command: logoutShellCmd, yield_time_ms: 30_000 } });
+      }
+      return fakeGatewayFinalText("TUI_OK");
+    });
+    const runLogout = async () => {
+      const out = await runFx(["logout"], {
+        env: {
+          HOME: home!,
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_OAUTH_CLIENT_ID: "test-client",
+          FX_TEST_OAUTH_ISSUER_URL: issuer.issuerUrl,
+        },
+        timeoutMs: 10_000,
+      });
+      expect(out.code, `logout stderr=${out.stderr}`).toBe(0);
+    };
+    try {
+      // Case 1: brand-new prompt after startup (with prewarm already settled) + cross-process logout.
+      writeFxLogin(home, issuer.issuerUrl, "tok-tui-1", { fxAccount: "acct_a" });
+      session = await startFx(home, stderrPath, gateway, issuer.issuerUrl, tracePath, {
+        AI_GATEWAY_API_KEY: undefined,
+        FX_TRACE_SCOPES: "auth,gateway,prompt",
+        FX_SOUND: "0",
+      });
+      await session.waitForComposer(TIMEOUT);
+      await runLogout();
+      await session.sendText("FIRST_AFTER_LOGOUT");
+      await session.waitForPane(
+        (pane) => pane.includes("Sign-in") || pane.includes("sign in") || pane.includes("Request failed") || pane.includes("unavailable") || pane.includes("/login") || pane.includes("TUI_OK"),
+        TIMEOUT,
+      );
+      expect(gateway.requests.map((r) => r.headers.get("authorization")), `trace=${tracePath}`).toEqual([]);
+      await session.kill();
+      session = undefined;
+
+      // Case 2: prompt 1 succeeds, cross-process logout within 30s stops prompt 2.
+      writeFxLogin(home, issuer.issuerUrl, "tok-tui-p1", { fxAccount: "acct_a" });
+      const p2Trace = join(home, "p2-trace.log");
+      session = await startFx(home, stderrPath, gateway, issuer.issuerUrl, p2Trace, {
+        AI_GATEWAY_API_KEY: undefined,
+        FX_TRACE_SCOPES: "auth,gateway,prompt",
+        FX_SOUND: "0",
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("PROMPT_ONE_OK");
+      await session.waitForReplyAndTurnEnd("TUI_OK", TIMEOUT);
+      expect(gateway.requests.map((r) => r.headers.get("authorization")), `trace=${p2Trace}`).toEqual(["Bearer tok-tui-p1"]);
+      await runLogout();
+      await session.sendText("PROMPT_TWO_AFTER_LOGOUT");
+      await session.waitForPane(
+        (pane) => pane.includes("Sign-in") || pane.includes("sign in") || pane.includes("Request failed") || pane.includes("unavailable") || pane.includes("/login") || gateway!.requests.length > 1,
+        TIMEOUT,
+      );
+      expect(gateway.requests.map((r) => r.headers.get("authorization")), `trace=${p2Trace}`).toEqual(["Bearer tok-tui-p1"]);
+      await session.kill();
+      session = undefined;
+
+      // Case 3: mid-turn tool call runs fx logout in a second process.
+      writeFxLogin(home, issuer.issuerUrl, "tok-tui-2", { fxAccount: "acct_a" });
+      calls = 0;
+      const midTrace = join(home, "mid-trace.log");
+      session = await startFx(home, stderrPath, gateway, issuer.issuerUrl, midTrace, {
+        AI_GATEWAY_API_KEY: undefined,
+        FX_TRACE_SCOPES: "auth,gateway,prompt",
+        FX_SOUND: "0",
+      }, home, undefined, ["--yolo"]);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("MID_TURN_LOGOUT");
+      await session.waitForPane(() => existsSync(doneFile), TIMEOUT);
+      await session.waitForPane((pane) => pane.includes("Request failed") || pane.includes("unavailable") || pane.includes("TUI_OK"), TIMEOUT);
+      expect(calls, `trace=${midTrace}`).toBe(1);
+      expect(gateway.requests.map((r) => r.headers.get("authorization")), `trace=${midTrace}`).toEqual(["Bearer tok-tui-p1", "Bearer tok-tui-2"]);
+    } finally {
+      issuer.stop();
+    }
+  },
+  60_000,
+);
+
+tmuxTest(
+  "fx_login TUI subagent stops after cross-process fx logout",
+  async () => {
+    home = mkdtempSync(join(tmpdir(), "fx-tui-sub-logout-"));
+    stderrPath = join(home, "stderr.log");
+    writeFileSync(stderrPath, "");
+    const tracePath = join(home, "trace.log");
+    const doneFile = join(home, "sub-logged-out");
+    const issuer = startFakeIssuer({ refresh: () => "unexpected-refresh" });
+    const logoutShellCmd = [
+      "env",
+      `HOME=${shellQuote(home)}`,
+      "FX_DISABLE_KEYCHAIN=1",
+      "FX_AUTO_UPGRADE=0",
+      "FX_SOUND=0",
+      "FX_OAUTH_CLIENT_ID=test-client",
+      `FX_TEST_OAUTH_ISSUER_URL=${shellQuote(issuer.issuerUrl)}`,
+      shellQuote(FX_BIN),
+      "logout",
+      "&&",
+      "touch",
+      shellQuote(doneFile),
+    ].join(" ");
+    let mainCalls = 0;
+    let childCalls = 0;
+    gateway = startDynamicFakeGateway((body) => {
+      const isChild = !body.includes("SPAWN_TUI_CHILD");
+      if (isChild) {
+        childCalls += 1;
+        if (childCalls === 1) {
+          return fakeGatewayToolCall("c_sub_lo", "shell", { request: { action: "run", command: logoutShellCmd, yield_time_ms: 30_000 } });
+        }
+        return fakeGatewayFinalText("SUB_MUST_NOT_SEND");
+      }
+      mainCalls += 1;
+      if (mainCalls === 1) {
+        return fakeGatewayToolCall("c_spawn", "subagent", {
+          request: { action: "message", agent: "helper", message: "TUI_CHILD_LOGOUT" },
+        });
+      }
+      if (mainCalls === 2) {
+        return fakeGatewayToolCall("c_wait", "subagent", { request: { action: "wait" } });
+      }
+      return fakeGatewayFinalText("MAIN_MUST_NOT_SEND");
+    });
+    try {
+      writeFxLogin(home, issuer.issuerUrl, "tok-tui-sub", { fxAccount: "acct_a" });
+      session = await startFx(home, stderrPath, gateway, issuer.issuerUrl, tracePath, {
+        AI_GATEWAY_API_KEY: undefined,
+        FX_TRACE_SCOPES: "auth,gateway,prompt",
+        FX_SOUND: "0",
+      }, home, undefined, ["--yolo"]);
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("SPAWN_TUI_CHILD");
+      await session.waitForPane(() => existsSync(doneFile), TIMEOUT);
+      await session.waitForPane((pane) => pane.includes("Request failed") || pane.includes("unavailable") || pane.includes("MAIN_MUST_NOT_SEND") || (turnSettled(pane) && mainCalls >= 2), TIMEOUT);
+      expect(childCalls, `trace=${tracePath} mainCalls=${mainCalls}`).toBe(1);
+      expect(mainCalls, `trace=${tracePath}`).toBeLessThanOrEqual(2);
+    } finally {
+      issuer.stop();
+    }
   },
   60_000,
 );

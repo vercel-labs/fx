@@ -17,7 +17,7 @@ const types = @import("../../core/shared/types.zig");
 
 const Allocator = std.mem.Allocator;
 
-pub const Input = struct {
+const Input = struct {
     handle: []u8,
     selector: union(enum) {
         range: struct {
@@ -262,10 +262,11 @@ fn reportOpenedRecord(
 }
 
 fn readOutput(ctx: tool_dispatch.DispatchContext, input: *Input) ![]u8 {
+    const response_cap = @min(result_store.read_max_bytes, ctx.max_tool_result_bytes);
     if (ctx.session_child_capability) |capability| {
         const ordinary = switch (input.selector) {
-            .query => |query| result_store.searchByQueryManaged(ctx.allocator, capability, input.handle, query),
-            .range => |range| result_store.readByRangeManaged(ctx.allocator, capability, input.handle, range.start_byte, range.byte_count),
+            .query => |query| result_store.searchByQueryManagedWithCap(ctx.allocator, capability, input.handle, query, response_cap),
+            .range => |range| result_store.readByRangeManagedWithCap(ctx.allocator, capability, input.handle, range.start_byte, range.byte_count, response_cap),
             .search => unreachable,
         };
         return ordinary catch |err| switch (err) {
@@ -275,14 +276,15 @@ fn readOutput(ctx: tool_dispatch.DispatchContext, input: *Input) ![]u8 {
                     capability,
                     input.handle,
                     query,
-                    result_store.read_max_bytes,
+                    response_cap,
                 ),
-                .range => |range| command_replay_store.readAgentPageManaged(
+                .range => |range| command_replay_store.readAgentPageManagedWithCap(
                     ctx.allocator,
                     capability,
                     input.handle,
                     range.start_byte,
                     range.byte_count,
+                    response_cap,
                 ),
                 .search => unreachable,
             },
@@ -297,14 +299,15 @@ fn readOutput(ctx: tool_dispatch.DispatchContext, input: *Input) ![]u8 {
                 store,
                 input.handle,
                 query,
-                result_store.read_max_bytes,
+                response_cap,
             ),
-            .range => |range| command_replay_store.readAgentPageEphemeral(
+            .range => |range| command_replay_store.readAgentPageEphemeralWithCap(
                 ctx.allocator,
                 store,
                 input.handle,
                 range.start_byte,
                 range.byte_count,
+                response_cap,
             ),
             .search => unreachable,
         };
@@ -312,8 +315,8 @@ fn readOutput(ctx: tool_dispatch.DispatchContext, input: *Input) ![]u8 {
 
     const dir = ctx.tool_result_dir.?;
     return switch (input.selector) {
-        .query => |query| result_store.searchByQuery(ctx.allocator, dir, input.handle, query),
-        .range => |range| result_store.readByRange(ctx.allocator, dir, input.handle, range.start_byte, range.byte_count),
+        .query => |query| result_store.searchByQueryWithCap(ctx.allocator, dir, input.handle, query, response_cap),
+        .range => |range| result_store.readByRangeWithCap(ctx.allocator, dir, input.handle, range.start_byte, range.byte_count, response_cap),
         .search => unreachable,
     };
 }
@@ -330,17 +333,8 @@ fn formatReadFailureResult(ctx: tool_dispatch.DispatchContext, handle: []const u
     return tool_result_errors.failureForError(ctx, model_text, err);
 }
 
-fn formatReadFailure(alloc: Allocator, handle: []const u8, err: anyerror) ![]u8 {
-    const res = try formatReadFailureResult(.{ .allocator = alloc }, handle, err);
-    return res.failure;
-}
-
 pub fn readsOnly(_: tool_dispatch.ToolInput) bool {
     return true;
-}
-
-pub fn isIrreversible(_: tool_dispatch.ToolInput) bool {
-    return false;
 }
 
 /// Labels each call by what it reads. See `read_tool_result_presentation.zig`.
@@ -1021,8 +1015,7 @@ test "read_tool_result opens and searches turns and tool calls saved by compacti
     for (saved) |record| {
         const id, const content = record;
         var name: compactor.RecordFileBuffer = undefined;
-        var entry = try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
-        entry.deinit(alloc);
+        try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
     }
     const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .session_child_capability = &capability };
     const requests = [_]struct { []const u8, []const u8 }{
@@ -1086,8 +1079,7 @@ test "read_tool_result search takes six phrases and finds each, and past six sea
     for (saved) |record| {
         const id, const content = record;
         var name: compactor.RecordFileBuffer = undefined;
-        var entry = try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
-        entry.deinit(alloc);
+        try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
     }
     const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .session_child_capability = &capability };
 
@@ -1185,8 +1177,7 @@ test "a reopened tool call record reports what the saved call did, and the model
     for (saved) |record| {
         const id, const content = record;
         var name: compactor.RecordFileBuffer = undefined;
-        var entry = try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
-        entry.deinit(alloc);
+        try capability.atomicReplace(alloc, .tool_results, compactor.recordFile(&name, id).?, content);
     }
     const ctx: tool_dispatch.DispatchContext = .{ .allocator = alloc, .session_child_capability = &capability };
     const Case = struct { args: []const u8, kind: ?types.OpenedRecord.Kind = null, target: []const u8 = "" };
@@ -1233,8 +1224,7 @@ test "a reopened record's head is read and parsed in the scratch allocator and l
     const note = text_utils.repeat("a line\\n", 768);
     var name: compactor.RecordFileBuffer = undefined;
     const file = compactor.recordFile(&name, "T7").?;
-    var entry = try capability.atomicReplace(alloc, .tool_results, file, "T7 read_file: notes.txt\nCall ID: c7\n\nArguments:\n{\"path\":\"notes.txt\",\"note\":\"" ++ note ++ "\"}\n\nResult:\nnotes\n");
-    entry.deinit(alloc);
+    try capability.atomicReplace(alloc, .tool_results, file, "T7 read_file: notes.txt\nCall ID: c7\n\nArguments:\n{\"path\":\"notes.txt\",\"note\":\"" ++ note ++ "\"}\n\nResult:\nnotes\n");
 
     var memory: ?types.ToolResultMemory = null;
     var turn: testing_allocator.TurnArena = .init();
@@ -1252,12 +1242,12 @@ test "a reopened record's head is read and parsed in the scratch allocator and l
     try std.testing.expect(turn.requested_bytes < 1024);
 }
 
-test "read_tool_result formatReadFailure encodes control bytes and quotes and leaves plain handles unchanged" {
+test "read_tool_result formatReadFailureResult encodes control bytes and quotes and leaves plain handles unchanged" {
     const alloc = std.testing.allocator;
     const raw_handle = "bad\x1b[31m\x07\n\"handle";
     const encoded_handle = "bad&#x1b;[31m&#x07;&#x0a;&quot;handle";
 
-    const not_found = try formatReadFailure(alloc, raw_handle, error.ResultHandleNotFound);
+    const not_found = (try formatReadFailureResult(.{ .allocator = alloc }, raw_handle, error.ResultHandleNotFound)).failure;
     defer alloc.free(not_found);
     try std.testing.expect(std.mem.startsWith(u8, not_found, "read_tool_result failed for handle "));
     try std.testing.expect(std.mem.findScalar(u8, not_found, 0x1b) == null);
@@ -1266,18 +1256,80 @@ test "read_tool_result formatReadFailure encodes control bytes and quotes and le
     try std.testing.expect(std.mem.findScalar(u8, not_found, '"') == null);
     try std.testing.expect(std.mem.find(u8, not_found, encoded_handle) != null);
 
-    const other_err = try formatReadFailure(alloc, raw_handle, error.InvalidHandle);
+    const other_err = (try formatReadFailureResult(.{ .allocator = alloc }, raw_handle, error.InvalidHandle)).failure;
     defer alloc.free(other_err);
     try std.testing.expectEqualStrings("read_tool_result failed for handle " ++ encoded_handle ++ ": InvalidHandle", other_err);
 
-    const plain_not_found = try formatReadFailure(alloc, "unknown-dogfood-handle", error.ResultHandleNotFound);
+    const plain_not_found = (try formatReadFailureResult(.{ .allocator = alloc }, "unknown-dogfood-handle", error.ResultHandleNotFound)).failure;
     defer alloc.free(plain_not_found);
     try std.testing.expectEqualStrings(
         "read_tool_result failed for handle unknown-dogfood-handle: ResultHandleNotFound. No exact match exists in the active tool-result store; handles are session-scoped and must be copied exactly from the tool result preview.",
         plain_not_found,
     );
 
-    const plain_other = try formatReadFailure(alloc, "plain-handle-1", error.InvalidHandle);
+    const plain_other = (try formatReadFailureResult(.{ .allocator = alloc }, "plain-handle-1", error.InvalidHandle)).failure;
     defer alloc.free(plain_other);
     try std.testing.expectEqualStrings("read_tool_result failed for handle plain-handle-1: InvalidHandle", plain_other);
+}
+
+test "w11 read_tool_result honors max_tool_result_bytes below 65536 on range and query" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const dir = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(dir);
+    var replay_store = command_replay_store.EphemeralStore.initForTesting(alloc, dir);
+    defer replay_store.deinit();
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const body = text_utils.repeat("match-line-payload-0123456789\n", 400);
+    const rs_handle = try result_store.storeLargeResult(alloc, dir, "call-cap", "read_file", body);
+    defer alloc.free(rs_handle);
+
+    const capture = try command_replay_store.Capture.createEphemeral(arena, 0, &replay_store);
+    try capture.appendAcceptedRequired(arena, .stdout, body);
+    const sh_desc = (try capture.retainRequired(arena)) orelse return error.TestExpectedReplay;
+    defer capture.releaseRetained(arena);
+
+    const small_cap: usize = 2048;
+    const rs_ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .tool_result_dir = dir,
+        .max_tool_result_bytes = small_cap,
+    };
+    const sh_ctx: tool_dispatch.DispatchContext = .{
+        .allocator = alloc,
+        .ephemeral_command_replay = &replay_store,
+        .max_tool_result_bytes = small_cap,
+    };
+
+    var rs_range: Input = .{ .handle = try alloc.dupe(u8, rs_handle), .selector = .{ .range = .{ .start_byte = 1, .byte_count = 8192 } } };
+    defer rs_range.deinit(alloc);
+    const rs_page = try readOutput(rs_ctx, &rs_range);
+    defer alloc.free(rs_page);
+    try std.testing.expect(rs_page.len <= small_cap);
+    try std.testing.expect(std.mem.endsWith(u8, rs_page, "\n</tool_result>"));
+
+    var rs_q: Input = .{ .handle = try alloc.dupe(u8, rs_handle), .selector = .{ .query = try alloc.dupe(u8, "match-line") } };
+    defer rs_q.deinit(alloc);
+    const rs_q_out = try readOutput(rs_ctx, &rs_q);
+    defer alloc.free(rs_q_out);
+    try std.testing.expect(rs_q_out.len <= small_cap);
+    try std.testing.expect(std.mem.endsWith(u8, rs_q_out, "</tool_result_query>"));
+
+    var sh_range: Input = .{ .handle = try alloc.dupe(u8, sh_desc.handle), .selector = .{ .range = .{ .start_byte = 1, .byte_count = 8192 } } };
+    defer sh_range.deinit(alloc);
+    const sh_page = try readOutput(sh_ctx, &sh_range);
+    defer alloc.free(sh_page);
+    try std.testing.expect(sh_page.len <= small_cap);
+    try std.testing.expect(std.mem.endsWith(u8, sh_page, "</command_output>"));
+
+    var sh_q: Input = .{ .handle = try alloc.dupe(u8, sh_desc.handle), .selector = .{ .query = try alloc.dupe(u8, "match-line") } };
+    defer sh_q.deinit(alloc);
+    const sh_q_out = try readOutput(sh_ctx, &sh_q);
+    defer alloc.free(sh_q_out);
+    try std.testing.expect(sh_q_out.len <= small_cap);
+    try std.testing.expect(std.mem.endsWith(u8, sh_q_out, "</command_output_query>"));
 }

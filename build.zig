@@ -1,5 +1,6 @@
 const std = @import("std");
 const test_env = @import("build_test_env.zig");
+const std_tls = @import("build_std_tls.zig");
 
 const UpdateChannel = enum { stable, dev };
 
@@ -12,9 +13,9 @@ const WasmSurface = enum {
 const PgsoArtifact = enum {
     fx,
     file_index,
+    grep,
     ui_activity,
     approval_review,
-    unit_tests,
 };
 
 const NapiSurface = enum {
@@ -69,6 +70,7 @@ pub fn build(b: *std.Build) void {
     const build_number = readBuildNumber(b);
     const app_version = @import("src/version.zig").version;
     const update_channel = b.option(UpdateChannel, "update-channel", "Build update channel (stable or dev)") orelse .stable;
+    const upgrade_test_pubkey = b.option([]const u8, "upgrade-test-pubkey", "Test-only Ed25519 public key hex (stable[,dev]) for upgrade tests");
 
     const build_options = b.addOptions();
     build_options.addOption([]const u8, "git_commit", git_commit);
@@ -76,7 +78,6 @@ pub fn build(b: *std.Build) void {
     build_options.addOption([]const u8, "app_version", app_version);
     build_options.addOption([]const u8, "update_channel", @tagName(update_channel));
     build_options.addOption(bool, "include_experiments", update_channel == .dev);
-    build_options.addOption(WasmSurface, "wasm_surface", .none);
     // Whether this is a libfx artifact, which leaves out what only the fx
     // binary uses, such as its E2E test controls.
     build_options.addOption(bool, "libfx", false);
@@ -89,6 +90,7 @@ pub fn build(b: *std.Build) void {
     // (src/core/cli/acp_runner.zig).
     build_options.addOption(bool, "libfx_kernel", false);
     build_options.addOption([]const u8, "google_oauth_client_secret", readGoogleOAuthClientSecret(b));
+    build_options.addOption(?[]const u8, "upgrade_test_pubkey", upgrade_test_pubkey);
 
     const fuzz_target = b.option(
         []const u8,
@@ -163,11 +165,7 @@ pub fn build(b: *std.Build) void {
         }),
     });
     watcher_check.root_module.addImport("build_options", build_options.createModule());
-    watcher_check.root_module.addImport("fuzz_corpus", fuzz_corpus);
-    watcher_check.root_module.addImport("fuzz_seed", fuzz_seed);
-    watcher_check.root_module.addImport("testing_permissions", testing_permissions);
-    const watcher_session_manager = addSessionManager(b, watcher_check.root_module, target, .debug, null, fuzz_corpora);
-    watcher_session_manager.addImport("testing_permissions", testing_permissions);
+    _ = addSessionManager(b, watcher_check.root_module, target, .debug, null, fuzz_corpora);
     attachColdBlobs(b, watcher_check.root_module);
     attachProtocol(b, watcher_check.root_module);
     watcher_check.expect_errors = .{ .contains = "a gateway request's watcher runs beside the request, so a single-threaded build cannot send one" };
@@ -211,19 +209,6 @@ pub fn build(b: *std.Build) void {
     const test_paths_module = test_paths.createModule();
     exe.root_module.addImport("test_paths", test_paths_module);
     addStagedLabs(b, exe.root_module, target, optimize);
-    // The unit tests for the Linux PGSO step that relinks them from
-    // transformed code. It builds them position independent: a test there
-    // defines the wasm host's `extern "fx"` functions itself, and Zig rejects
-    // a library extern in a static executable that is not. `install-test`
-    // does not install fx, so the build links only the tests. Run it from the
-    // repository root after `zig build` with the same prefix.
-    const pgso_tests = b.addTest(.{
-        .root_module = exe.root_module,
-        .filters = test_filters,
-    });
-    pgso_tests.pie = true;
-    const install_pgso_tests = b.addInstallArtifact(pgso_tests, .{ .dest_sub_path = "fx-test" });
-    b.step("install-test", "Install the unit test executable without running it").dependOn(&install_pgso_tests.step);
 
     // The session manager's own tests, as fx compiles it (no hooks).
     const session_manager_tests = b.addTest(.{ .root_module = session_manager });
@@ -410,11 +395,6 @@ pub fn build(b: *std.Build) void {
     });
     const run_file_index_bench_tests = runTests(b, file_index_bench_tests);
     test_step.dependOn(&run_file_index_bench_tests.step);
-    const test_file_index_bench_step = b.step(
-        "test-bench-file-index",
-        "Run the file_index search benchmark's tests",
-    );
-    test_file_index_bench_step.dependOn(&run_file_index_bench_tests.step);
 
     // --- grep_files scan benchmark ---
     const grep_bench = b.addExecutable(.{
@@ -428,8 +408,6 @@ pub fn build(b: *std.Build) void {
     });
     grep_bench.root_module.addImport("benchmark_exports", benchmark_exports_mod);
     const install_grep_bench = b.addInstallArtifact(grep_bench, .{});
-    const bench_grep_step = b.step("bench-grep", "Build the grep_files scan benchmark");
-    bench_grep_step.dependOn(&install_grep_bench.step);
 
     const run_grep_bench = b.addRunArtifact(grep_bench);
     run_grep_bench.step.dependOn(&install_grep_bench.step);
@@ -479,11 +457,6 @@ pub fn build(b: *std.Build) void {
     );
     const run_ui_activity_bench_tests = runTests(b, ui_activity_bench_tests);
     test_step.dependOn(&run_ui_activity_bench_tests.step);
-    const test_ui_activity_bench_step = b.step(
-        "test-ui-activity-benchmark",
-        "Run UI activity benchmark policy tests",
-    );
-    test_ui_activity_bench_step.dependOn(&run_ui_activity_bench_tests.step);
 
     // --- file-diff approval review benchmark ---
     const approval_review_bench = b.addExecutable(.{
@@ -531,48 +504,29 @@ pub fn build(b: *std.Build) void {
     );
     const run_approval_review_bench_tests = runTests(b, approval_review_bench_tests);
     test_step.dependOn(&run_approval_review_bench_tests.step);
-    const test_approval_review_bench_step = b.step(
-        "test-approval-review-benchmark",
-        "Run file-diff approval review benchmark qualification tests",
-    );
-    test_approval_review_bench_step.dependOn(
-        &run_approval_review_bench_tests.step,
-    );
 
     const pgso_ir_step = b.step(
         "pgso-ir",
-        "Emit selected ReleaseSafe LLVM bitcode for PGO/PGSO qualification",
+        "Check the selected ReleaseSafe artifact and print its compile command for PGO/PGSO bitcode emission",
     );
     if (pgso_artifact) |artifact| {
         const selected: *std.Build.Step.Compile = switch (artifact) {
             .fx => exe,
             .file_index => file_index_bench,
+            .grep => grep_bench,
             .ui_activity => ui_activity_bench,
             .approval_review => approval_review_bench,
-            .unit_tests => pgso_tests,
         };
-        const output_name = switch (artifact) {
-            .fx => "pgso/fx.bc",
-            .file_index => "pgso/file-index.bc",
-            .ui_activity => "pgso/ui-activity.bc",
-            .approval_review => "pgso/approval-review.bc",
-            .unit_tests => "pgso/unit-tests.bc",
-        };
-        // Zig 0.17.1 writes this bitcode after LLVM's passes. PGSO needs the
-        // module before them, so scripts/pgso/pipeline.py runs this compile
-        // again with --verbose-llvm-bc (`emit_bitcode`).
-        const install_ir = b.addInstallFile(
-            selected.getEmittedLlvmBc(),
-            output_name,
-        );
-        pgso_ir_step.dependOn(&install_ir.step);
-        // The tests launch the fx installed under this build's prefix. Run `fx`
-        // before the unit test IR compile so their LLVM passes do not overlap on
-        // a 16 GiB runner.
-        if (artifact == .unit_tests) {
-            selected.step.dependOn(b.getInstallStep());
-            pgso_ir_step.dependOn(b.getInstallStep());
-        }
+        // Zig 0.17.1 writes `-femit-llvm-bc` after LLVM's passes, so split-opt
+        // reruns the printed compile with `--verbose-llvm-bc`. Build a no-emit
+        // twin here so `zig build pgso-ir --verbose` prints the compile
+        // command and updates its cache manifest without running LLVM -O2.
+        const no_emit = b.addExecutable(.{
+            .name = selected.name,
+            .root_module = selected.root_module,
+        });
+        no_emit.pie = selected.pie;
+        pgso_ir_step.dependOn(&no_emit.step);
     } else {
         const missing_artifact = b.addFail(
             "pgso-ir requires -Dpgso-artifact",
@@ -582,6 +536,7 @@ pub fn build(b: *std.Build) void {
 
     addTestCompileStep(b, exe, test_step);
     addInstallTestBundleStep(b, exe, test_step, test_fx_step, test_filters);
+    std_tls.attach(b);
     refuseTestRunsWithTmux(b);
 }
 
@@ -765,6 +720,7 @@ fn addWasmArtifact(
     wasm_options.addOption(bool, "libfx_kernel", surface == .core);
     // libfx has no Google plan sign-in, so it never carries the secret.
     wasm_options.addOption([]const u8, "google_oauth_client_secret", "");
+    wasm_options.addOption(?[]const u8, "upgrade_test_pubkey", null);
 
     const wasm_root = switch (surface) {
         .core => "src/wasm_core_main.zig",
@@ -840,7 +796,6 @@ fn addNapiArtifact(
     napi_options.addOption([]const u8, "git_commit", git_commit);
     napi_options.addOption([]const u8, "app_version", app_version);
     napi_options.addOption([]const u8, "update_channel", @tagName(update_channel));
-    napi_options.addOption(NapiSurface, "napi_surface", surface);
     napi_options.addOption(bool, "libfx", true);
     // The addon starts with `minimal_kernel`, so startup never calls
     // `configureFromEnv` and nothing sets a log file
@@ -852,6 +807,7 @@ fn addNapiArtifact(
     napi_options.addOption(bool, "libfx_kernel", true);
     napi_options.addOption(bool, "coverage", coverage_dir != null);
     napi_options.addOption([]const u8, "google_oauth_client_secret", "");
+    napi_options.addOption(?[]const u8, "upgrade_test_pubkey", null);
 
     const root = switch (surface) {
         .core => "src/napi_core_main.zig",

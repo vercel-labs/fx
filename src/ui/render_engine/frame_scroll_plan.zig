@@ -149,18 +149,6 @@ pub const FrameScrollPlan = struct {
         if (!std.meta.eql(self, expected)) return error.InvalidFrameScrollPlan;
     }
 
-    pub fn acceptedPreservedRows(self: FrameScrollPlan, committed_terminal_scroll_rows: u16) u16 {
-        return self.acceptedRows(committed_terminal_scroll_rows).preserved_release_rows;
-    }
-
-    pub fn acceptedInlineRows(self: FrameScrollPlan, committed_terminal_scroll_rows: u16) u32 {
-        return self.acceptedRows(committed_terminal_scroll_rows).inline_advance_rows;
-    }
-
-    pub fn acceptedRows(self: FrameScrollPlan, committed_terminal_scroll_rows: u16) AcceptedScrollRows {
-        return self.commit(committed_terminal_scroll_rows).accepted_rows;
-    }
-
     pub fn commit(self: FrameScrollPlan, committed_terminal_scroll_rows: u16) FrameScrollCommit {
         return self.commitWithExpectedRows(
             committed_terminal_scroll_rows,
@@ -370,7 +358,7 @@ test "merge chunks inline advancement above u16 terminal movement limit" {
     );
     try std.testing.expectEqual(
         @as(u32, std.math.maxInt(u16)),
-        plan.acceptedInlineRows(plan.terminal_scroll_rows),
+        plan.commit(plan.terminal_scroll_rows).accepted_rows.inline_advance_rows,
     );
     try plan.validate(24);
 }
@@ -403,22 +391,17 @@ test "merge saturates zero and one based ownership boundaries" {
 test "accepted rows acknowledge release before inline advancement" {
     const plan = merge(10, 5, 3, 4);
 
-    const partial = plan.acceptedRows(2);
+    const partial = plan.commit(2).accepted_rows;
     try std.testing.expectEqual(@as(u16, 2), partial.preserved_release_rows);
     try std.testing.expectEqual(@as(u32, 0), partial.inline_advance_rows);
-    try std.testing.expectEqual(@as(u16, 2), plan.acceptedPreservedRows(2));
-    try std.testing.expectEqual(@as(u32, 0), plan.acceptedInlineRows(2));
 
-    const split = plan.acceptedRows(5);
+    const split = plan.commit(5).accepted_rows;
     try std.testing.expectEqual(@as(u16, 4), split.preserved_release_rows);
     try std.testing.expectEqual(@as(u32, 1), split.inline_advance_rows);
-    try std.testing.expectEqual(@as(u16, 4), plan.acceptedPreservedRows(5));
-    try std.testing.expectEqual(@as(u32, 1), plan.acceptedInlineRows(5));
 
-    const overflow = plan.acceptedRows(99);
+    const overflow = plan.commit(99).accepted_rows;
     try std.testing.expectEqual(@as(u16, 4), overflow.preserved_release_rows);
     try std.testing.expectEqual(@as(u32, 3), overflow.inline_advance_rows);
-    try std.testing.expectEqual(@as(u32, 3), plan.acceptedInlineRows(99));
 
     const commit = plan.commit(99);
     try std.testing.expectEqual(@as(u16, 99), commit.physical_terminal_scroll_rows);
@@ -476,11 +459,11 @@ test "inline movement consumes preserved prefix before transcript advancement" {
     try std.testing.expectEqual(@as(u32, 3), plan.remaining_inline_advance_rows);
     try std.testing.expectEqual(@as(u16, 3), plan.post_scroll_owned_top);
 
-    const partial = plan.acceptedRows(2);
+    const partial = plan.commit(2).accepted_rows;
     try std.testing.expectEqual(@as(u16, 2), partial.preserved_release_rows);
     try std.testing.expectEqual(@as(u32, 0), partial.inline_advance_rows);
 
-    const complete = plan.acceptedRows(plan.terminal_scroll_rows);
+    const complete = plan.commit(plan.terminal_scroll_rows).accepted_rows;
     try std.testing.expectEqual(@as(u16, 3), complete.preserved_release_rows);
     try std.testing.expectEqual(@as(u32, 0), complete.inline_advance_rows);
 }

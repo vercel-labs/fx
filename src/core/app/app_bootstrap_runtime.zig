@@ -184,7 +184,7 @@ fn launchCursorOf(app: anytype) ?*shell_runtime.launch_cursor.LaunchCursor {
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = if (@hasField(App, "main_agent")) @FieldType(App, "main_agent") else struct {};
-        pub const LaunchOverrides = struct {
+        const LaunchOverrides = struct {
             provider: ?model_provider.ProviderId = null,
             model: ?[]const u8 = null,
             effort: ?types.ReasoningEffort = null,
@@ -342,7 +342,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Records skill discovery issues. Unreadable roots and unreadable skill
         /// entries are shown inline as warnings so the user knows what was
-        /// skipped and why (R2.3); metadata and link diagnostics stay in the
+        /// skipped and why (RULES D10); metadata and link diagnostics stay in the
         /// full transcript because most roots belong to other agent tools.
         /// Claiming the body keeps later refreshes and skill calls from repeating it.
         pub fn writeSkillDiagnosticsNotice(app: *App, agent: *AppAgent) !void {
@@ -407,7 +407,7 @@ pub fn Runtime(comptime App: type) type {
                 var statuses_arena: std.heap.ArenaAllocator = .init(app.alloc);
                 defer statuses_arena.deinit();
                 const statuses = app.mcpHostStatusesNow(statuses_arena.allocator()) catch |err| blk: {
-                    debug_trace.logf("bootstrap", "session assembly mcp statuses failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("bootstrap", "session assembly mcp statuses failed err={t}", .{err});
                     break :blk null;
                 };
                 if (statuses) |list| for (list) |status| {
@@ -536,11 +536,11 @@ pub fn Runtime(comptime App: type) type {
             if (!credential_deferred and !inventory_deferred) {
                 if (comptime @hasDecl(@TypeOf(app.auth), "refreshSourceInventory")) {
                     app.auth.refreshSourceInventory(app.alloc) catch |err| {
-                        debug_trace.logf("auth", "startup source inventory refresh failed err={s}", .{@errorName(err)});
+                        debug_trace.logf("auth", "startup source inventory refresh failed err={t}", .{err});
                     };
                 } else if (comptime @hasDecl(@TypeOf(app.auth), "refreshChatGptSourceInventory")) {
                     app.auth.refreshChatGptSourceInventory(app.alloc) catch |err| {
-                        debug_trace.logf("auth", "startup source inventory refresh failed err={s}", .{@errorName(err)});
+                        debug_trace.logf("auth", "startup source inventory refresh failed err={t}", .{err});
                     };
                 }
                 const startup_auth_view = app.auth.view();
@@ -551,14 +551,10 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasField(App, "terminal_input_runtime") and @hasField(App, "terminal")) {
                 // Own theme protocol bytes even under FX_THEME; probing stays gated.
                 app.terminal_input_runtime.terminal_theme_monitor.start();
-                if (startup.theme_background_probe_write_uncertain or
-                    app.terminal_input_runtime.terminal_launch_cursor.startup_da1_write_uncertain)
-                {
+                if (startup.theme_background_probe_write_uncertain) {
                     app.terminal_input_runtime.terminal_theme_monitor.noteDa1WriteUncertain();
                 } else if (startup.theme_background_probe_asked) {
                     app.terminal_input_runtime.terminal_theme_monitor.noteLaunchBackgroundQuerySent(null, shared_io.milliTimestamp());
-                } else if (app.terminal_input_runtime.terminal_launch_cursor.startup_da1_outstanding) {
-                    app.terminal_input_runtime.terminal_theme_monitor.noteDa1Sent();
                 }
                 // tmux answers the color-scheme report from its pane's
                 // background, which fx's own OSC 11 sets.
@@ -582,10 +578,10 @@ pub fn Runtime(comptime App: type) type {
                         app.terminal_input_runtime.terminal_theme_monitor.holdSchemeRequest();
                     } else {
                         app.terminal.enableThemeNotifications() catch |err| {
-                            debug_trace.logf("theme", "theme_notification_enable_failed err={s}", .{@errorName(err)});
+                            debug_trace.logf("theme", "theme_notification_enable_failed err={t}", .{err});
                         };
                         app.terminal.requestThemeColorScheme() catch |err| {
-                            debug_trace.logf("theme", "theme_color_scheme_query_failed err={s}", .{@errorName(err)});
+                            debug_trace.logf("theme", "theme_color_scheme_query_failed err={t}", .{err});
                         };
                     }
                 }
@@ -726,7 +722,7 @@ pub fn Runtime(comptime App: type) type {
             app.statusline_session = startup.statusline_session;
             if (comptime @hasField(App, "session_title_generation")) {
                 app.session_title_generation = startup.session_title_generation;
-                if (comptime @hasField(App, "cache_warming")) app.cache_warming = startup.cache_warming;
+                if (comptime @hasField(App, "cache_warming")) app.cache_warming.store(startup.cache_warming, .release);
                 if (comptime @hasField(App, "rex_session_rename_enabled")) app.rex_session_rename_enabled = startup.rex_session_rename;
             }
             if (comptime @hasField(App, "workspace_identity")) {
@@ -745,7 +741,7 @@ pub fn Runtime(comptime App: type) type {
                     .home = shared_io.homeDir(),
                     .workspace_root = app.workspace_root,
                 }) catch |err| blk: {
-                    debug_trace.logf("hooks", "could not start hooks: {s}", .{@errorName(err)});
+                    debug_trace.logf("hooks", "could not start hooks: {t}", .{err});
                     break :blk null;
                 };
             }
@@ -833,12 +829,24 @@ pub fn Runtime(comptime App: type) type {
             {
                 var detail_writer: std.Io.Writer.Allocating = .init(app.alloc);
                 defer detail_writer.deinit();
+                var warnings: std.Io.Writer.Allocating = .init(app.alloc);
+                defer warnings.deinit();
                 var reported: usize = 0;
                 for (startup.config_diagnostics) |diagnostic| {
                     if (!diagnostic.reportAtStartup()) continue;
+                    if (diagnostic.isVisibleWarning()) {
+                        if (warnings.written().len > 0) try warnings.writer.writeByte('\n');
+                        const start = warnings.written().len;
+                        try config_runtime.writeDiagnosticLine(&warnings.writer, diagnostic);
+                        try app.writeDomainNotice(.{ .topic = "config", .tone = .warning, .body = warnings.written()[start..] }, true);
+                        continue;
+                    }
                     if (reported > 0) try detail_writer.writer.writeByte('\n');
                     try config_runtime.writeDiagnosticLine(&detail_writer.writer, diagnostic);
                     reported += 1;
+                }
+                if (comptime agents.hasAgentField(App, "session_persistence")) {
+                    if (warnings.written().len > 0) agent.session_persistence.startup_config_warnings = try warnings.toOwnedSlice();
                 }
                 if (reported > 0) {
                     const summary = try app.alloc.print("{d} configuration issue{s}", .{
@@ -848,7 +856,9 @@ pub fn Runtime(comptime App: type) type {
                     defer app.alloc.free(summary);
                     try writeCollapsedStartupNotice(app, "config", summary, detail_writer.written());
                 }
+                const has_reviewer = hasPermissionReviewer(app, agent);
                 for (startup.config_diagnostics) |diagnostic| {
+                    if (diagnostic.cause == .removed_review_model and !has_reviewer) continue;
                     const text = diagnostic.note() orelse continue;
                     try app.writeDomainNotice(.{
                         .topic = "note",
@@ -871,8 +881,8 @@ pub fn Runtime(comptime App: type) type {
                         app.prompt_history.writes_available = false;
                         debug_trace.logf(
                             "prompt_history",
-                            "startup load failed err={s}",
-                            .{@errorName(err)},
+                            "startup load failed err={t}",
+                            .{err},
                         );
                         const history_body = try app.alloc.print(
                             "failed to load durable prompt history ({s})",
@@ -898,6 +908,16 @@ pub fn Runtime(comptime App: type) type {
             // while the session loads (`app_lifecycle.finishLaunchViewport`).
             try deps.finish_launch_viewport(app, launch_rows);
             app.shell.render_requests.request(.first_frame);
+        }
+
+        fn hasPermissionReviewer(app: *App, agent: *agents.Agent) bool {
+            if (comptime @hasDecl(App, "providerSet")) {
+                return app.providerSet().select(provider_runtime.providerOf(app, agent)).permission_reviewer != null;
+            }
+            if (comptime @hasDecl(App, "permissionReviewerProvider")) {
+                return app.permissionReviewerProvider(agent) != null;
+            }
+            return true;
         }
     };
 }
@@ -967,6 +987,8 @@ const TestCapture = struct {
     load_skills_error: ?skill_loading.LoadSkillsError = null,
     emit_skill_diagnostic: bool = false,
     emit_config_diagnostics: bool = false,
+    emit_visible_config_warnings: bool = false,
+    emit_removed_review_model: bool = false,
     startup_with_credential: bool = true,
     startup_theme: ?[]const u8 = null,
     initial_model_source: config_runtime.ModelSource = .process_override,
@@ -1047,6 +1069,25 @@ const TestApp = struct {
     deinit_calls: usize = 0,
     theme_source: themes.Source = .{},
     theme_sync: app_theme_runtime.State = .{},
+    reviewer_configured: bool = true,
+
+    pub fn providerSet(self: *const TestApp) @import("../gateway/provider_set.zig").Set {
+        const provider_set = @import("../gateway/provider_set.zig");
+        const auto_classifier = @import("../permissions/auto_classifier.zig");
+        const Dummy = struct {
+            fn review(
+                _: ?*anyopaque,
+                _: Allocator,
+                _: auto_classifier.ProviderInput,
+                _: auto_classifier.ReviewRequest,
+            ) anyerror!auto_classifier.ParseOutcome {
+                return error.Unavailable;
+            }
+        };
+        return provider_set.gateway_only(.{
+            .permission_reviewer = if (self.reviewer_configured) .{ .review_fn = Dummy.review } else null,
+        });
+    }
 
     fn init(alloc: Allocator) TestApp {
         return .{ .alloc = alloc };
@@ -1150,8 +1191,6 @@ fn bootstrapInteractiveAppForTest(cfg: app_lifecycle.BootstrapConfig) !startup_s
         .content_bottom = 20,
         .divider_top_row = 21,
         .input_row = 22,
-        .divider_bottom_row = 23,
-        .hint_row = 24,
     };
     if (capture.bootstrap_error) |err| {
         if (capture.bootstrap_init_backing_before_error) {
@@ -1202,10 +1241,22 @@ fn makeStartupState(alloc: Allocator) !startup_state.StartupState {
     state.effort = types.ReasoningEffort.literal("high");
     state.statusline_workspace = true;
     if (active_capture.?.emit_config_diagnostics) {
+        const key = try alloc.dupe(u8, "model");
+        errdefer alloc.free(key);
+        const backup = try alloc.dupe(u8, "/Users/example/.fx/settings.json.bak");
+        errdefer alloc.free(backup);
         const diagnostics = try alloc.alloc(config_runtime.ConfigDiagnostic, 2);
-        errdefer alloc.free(diagnostics);
-        diagnostics[0] = .{ .layer = .user, .cause = .malformed_settings };
-        diagnostics[1] = .{ .layer = .project, .cause = .settings_too_large };
+        diagnostics[0] = .{ .layer = .project, .cause = .ignored_project_user_only_setting, .setting_key = key };
+        diagnostics[1] = .{ .layer = .user, .cause = .manual_backup_available, .recovery_path = backup };
+        state.config_diagnostics = diagnostics;
+    } else if (active_capture.?.emit_visible_config_warnings) {
+        const diagnostics = try alloc.alloc(config_runtime.ConfigDiagnostic, 2);
+        diagnostics[0] = .{ .layer = .user, .cause = .invalid_tool_placement };
+        diagnostics[1] = .{ .layer = .user, .cause = .malformed_settings };
+        state.config_diagnostics = diagnostics;
+    } else if (active_capture.?.emit_removed_review_model) {
+        const diagnostics = try alloc.alloc(config_runtime.ConfigDiagnostic, 1);
+        diagnostics[0] = .{ .layer = .user, .cause = .removed_review_model };
         state.config_diagnostics = diagnostics;
     }
     // Startup showing a theme from its file.
@@ -1744,7 +1795,24 @@ test "app_bootstrap_runtime collapses config diagnostics into one neutral summar
     try runBootstrapForTest(&app, &capture);
 
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "» config: 2 configuration issues (ctrl+o to view)\n") != null);
-    try std.testing.expect(std.mem.find(u8, app.transcript.items, "~/.fx/settings.json is ignored: fx can't read it as settings\n.fx.json is ignored: it is too large to read [full-only]\n") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, ".fx.json: model is ignored, since only ~/.fx/settings.json can set it\n~/.fx/settings.json: a backup you can restore is at /Users/example/.fx/settings.json.bak [full-only]\n") != null);
+    try std.testing.expectEqual(@as(usize, 0), app.agent().session_persistence.startup_config_warnings.len);
+}
+
+test "app_bootstrap_runtime renders visible config warnings inline and stores them for resume" {
+    const alloc = std.testing.allocator;
+    var capture = TestCapture.init(alloc);
+    capture.emit_visible_config_warnings = true;
+    var app = TestApp.init(alloc);
+    defer app.deinit();
+
+    try runBootstrapForTest(&app, &capture);
+
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "configuration issue") == null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "! config: ~/.fx/settings.json: tool_placement is ignored, and other settings still load;") != null);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "! config: ~/.fx/settings.json is ignored: fx can't read it as settings\n") != null);
+    try std.testing.expect(std.mem.find(u8, app.agent().session_persistence.startup_config_warnings, "tool_placement") != null);
+    try std.testing.expect(std.mem.find(u8, app.agent().session_persistence.startup_config_warnings, "fx can't read it as settings") != null);
 }
 
 test "writeSessionAssemblyBody renders bounded facts" {
@@ -1877,4 +1945,60 @@ test "app_bootstrap_runtime keeps launch profile model for main agent while keep
     try std.testing.expect(app.agent().session_persistence.launch_choices.pair == null);
     try std.testing.expect(app.agent().session_persistence.launch_pair_choice == null);
     try std.testing.expect(app.instances.seed.launch_choices.pair == null);
+}
+
+test "app_bootstrap_runtime gates removed review model note on providerSet permission_reviewer" {
+    const alloc = std.testing.allocator;
+    const note_text = (config_runtime.ConfigDiagnostic{
+        .layer = .user,
+        .cause = .removed_review_model,
+    }).note().?;
+
+    // App declaring providerSet without permissionReviewerProvider:
+    // without a reviewer, the fallback note stays hidden even when Jev was set.
+    {
+        var capture = TestCapture.init(alloc);
+        capture.emit_removed_review_model = true;
+        var app = TestApp.init(alloc);
+        defer app.deinit();
+        app.reviewer_configured = false;
+
+        try runBootstrapForTest(&app, &capture);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, note_text) == null);
+    }
+    // With a reviewer and Jev configured, the fallback note is emitted once.
+    {
+        var capture = TestCapture.init(alloc);
+        capture.emit_removed_review_model = true;
+        var app = TestApp.init(alloc);
+        defer app.deinit();
+        app.reviewer_configured = true;
+
+        try runBootstrapForTest(&app, &capture);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, note_text) != null);
+    }
+    // With a reviewer and Jev not configured, the fallback note is not emitted.
+    {
+        var capture = TestCapture.init(alloc);
+        var app = TestApp.init(alloc);
+        defer app.deinit();
+        app.reviewer_configured = true;
+
+        try runBootstrapForTest(&app, &capture);
+        try std.testing.expect(std.mem.find(u8, app.transcript.items, note_text) == null);
+    }
+    // Fallback app declaring only permissionReviewerProvider.
+    {
+        const LegacyApp = struct {
+            present: bool,
+            pub fn permissionReviewerProvider(self: *const @This(), _: *const agents.Agent) ?u8 {
+                return if (self.present) 1 else null;
+            }
+        };
+        var dummy_agent: agents.Agent = .{};
+        var legacy_none = LegacyApp{ .present = false };
+        var legacy_some = LegacyApp{ .present = true };
+        try std.testing.expect(!Runtime(LegacyApp).hasPermissionReviewer(&legacy_none, &dummy_agent));
+        try std.testing.expect(Runtime(LegacyApp).hasPermissionReviewer(&legacy_some, &dummy_agent));
+    }
 }

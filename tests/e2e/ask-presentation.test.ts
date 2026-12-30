@@ -68,10 +68,10 @@ const PATH_COLUMN_TABLE =
   "| 3. Fix review friction | Reviewers must respect replies and dismissals. | src/review/github/ |\n";
 
 const RISK_TABLE =
-  "| Rank | Sev | Failure Mode (Source-Verified on 48785e1) | Exact Gap in vpg Today | Prior Art Parallel |\n" +
+  "| Rank | Sev | Failure Mode (Sample-Reviewed on 1a2b3c4) | Exact Gap in kvs Today | Prior Art Parallel |\n" +
   "|---:|---|---|---|---|\n" +
-  "| 1 | P0 | **GET /v1/pg Describe can execute mutations** | crates/pg-gateway/src/http/pg.rs:290 calls live query during Describe for row-returning SQL, including INSERT/UPDATE/DELETE ... RETURNING, *before* Execute or wire Sync | PG extended-protocol contract / Supabase PostgREST dry-run |\n" +
-  "| 2 | P0 | **Snapshot pin leaks across pooled sessions** | crates/vpage/src/snapshot.rs:118 keeps the pinned version in a thread-local that survives connection reuse | Neon compute pinning / PgBouncer transaction mode |\n";
+  "| 1 | P0 | **GET /v1/kv Prefetch can trigger refreshes** | crates/kv-replica/src/http/kv.rs:142 opens warm fetch during Prefetch for key-reloading ops, including APPEND/RENAME/EXPIRE ... BROADCAST, *before* Confirm or tail Mark | KV deferred-response contract / Upstream CacheNode dry-run |\n" +
+  "| 2 | P0 | **Manifest tag stays across pooled requests** | crates/store/src/revision.rs:204 holds the cached counter in a worker-local that outlasts connection reuse | Edge replica tagging / PoolProxy transaction mode |\n";
 
 const SHORT_COLUMNS_TABLE =
   "| Model | In | Out | p50 | p95 | Err | Cost | Cache | Tools |\n" +
@@ -718,7 +718,7 @@ describe("fx ask presentation", () => {
     expect(result.code).toBe(0);
     const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
     expect(warnings).toEqual([
-      "fx ask: warning: FX_GATEWAY_BASE_URL=https://[redacted]@example.com/v1?q=zig&token=[redacted]#sig=[redacted] is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
+      "fx ask: warning: FX_GATEWAY_BASE_URL=https://[redacted]@example.com/v1?q=zig&token=[redacted] is ignored: it is not an http:// address. fx uses the default gateway; this variable takes only a loopback http:// address with a port, such as http://127.0.0.1:8080.",
     ]);
     expect(result.stderr).not.toContain("tok_test_");
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
@@ -743,7 +743,7 @@ describe("fx ask presentation", () => {
     const warnings = result.stderr.split("\n").filter((line) => line.includes("FX_GATEWAY_BASE_URL="));
     expect(warnings).toHaveLength(1);
     expect(warnings[0]).toStartWith(
-      "fx ask: warning: FX_GATEWAY_BASE_URL=https://example.com/v1?next=https://[redacted]@other.com/x#HTTP://[redacted]@o.com/ is ignored:",
+      "fx ask: warning: FX_GATEWAY_BASE_URL=https://example.com/[redacted] is ignored:",
     );
     expect(result.stderr).not.toContain("tok_test_");
     expect(JSON.parse(result.stdout).output).toBe("Still answering.\n");
@@ -754,34 +754,34 @@ describe("fx ask presentation", () => {
   test("a FX_GATEWAY_BASE_URL warning hides a URL joined to the next one by `;`, and nested user info that holds a `&`", async () => {
     const cases = [
       { value: "https://example.com/v1?a=https://a.com;token=tok_test_WREG1", shown: "https://example.com/v1?a=[redacted]" },
-      { value: "https://example.com/v1?a=https://a.com/x;token=tok_test_WREG2", shown: "https://example.com/v1?a=https://a.com/x;token=[redacted]" },
-      { value: "https://example.com/v1?a=https://a.com;b=https://user:tok_test_WADV1@b.com/y", shown: "https://example.com/v1?a=[redacted]" },
-      { value: "https://example.com/v1?next=https://user:1234&tok_test_WADV2@other.com/x", shown: "https://example.com/v1?next=https://[redacted]@other.com/x" },
+      { value: "https://example.com/v1?a=https://a.com/x;token=tok_test_WREG2", shown: "https://example.com/v1?a=https://a.com/[redacted]" },
+      { value: "https://example.com/v1?a=https://a.com;b=https://user:tok_test_WADV1@b.com/y", shown: "https://example.com/[redacted]" },
+      { value: "https://example.com/v1?next=https://user:1234&tok_test_WADV2@other.com/x", shown: "https://example.com/[redacted]" },
       { value: "https://a.com;b=https://user:tok_test_WADV3@b.com/y", shown: "[redacted URL]" },
       // A host that holds a byte no host name holds, a path that starts with `//` after an empty port or a port, a
       // `%3B` parameter in a nested path, and a `&` after a numeric password never show their secret.
       { value: "https://a.com}https://user:tok_test_BYP1@b.com/y", shown: "[redacted URL]" },
-      { value: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { value: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com/p?a=[redacted]" },
-      { value: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { value: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { value: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-      { value: "http://https://user:tok_test_BYP7@b.com/y", shown: "http://https:/[redacted]" },
-      { value: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "https://a.com-https:/[redacted]" },
-      { value: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "https://[::1]:/[redacted]" },
-      { value: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "https://example.com/p?a=http://https:/[redacted]" },
-      { value: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
-      { value: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "https://example.com/r/https://a.com-https:/[redacted]" },
-      { value: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=https://a.com/x%3Btoken=[redacted]" },
-      { value: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com/p#[redacted]" },
-      { value: "https://a.com:443//user:tok_test_WRP1@b.com/y", shown: "https://a.com:443/[redacted]" },
+      { value: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com/[redacted]" },
+      { value: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com/[redacted]" },
+      { value: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "https://example.com/[redacted]" },
+      { value: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "https://example.com/[redacted]" },
+      { value: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "https://example.com/[redacted]" },
+      { value: "http://https://user:tok_test_BYP7@b.com/y", shown: "[redacted URL]" },
+      { value: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "[redacted URL]" },
+      { value: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "[redacted URL]" },
+      { value: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "https://example.com/[redacted]" },
+      { value: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "https://example.com/[redacted]" },
+      { value: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "https://example.com/[redacted]" },
+      { value: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=[redacted]" },
+      { value: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com/[redacted]" },
+      { value: "https://a.com:443//user:tok_test_WRP1@b.com/y", shown: "[redacted URL]" },
       // Nested user info that a `&` cuts runs past a `/` or `?` to an `@` in the fragment, or past an earlier `@` to
       // the last one.
-      { value: "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
-      { value: "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
-      { value: "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
-      { value: "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x", shown: "https://example.com/p?next=[redacted]" },
-      { value: "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x", shown: "https://example.com/p?next=[redacted]" },
+      { value: "https://example.com/p?next=https://user:1234&a/b&tok_test_LEAK1#@other.com/x", shown: "https://example.com/[redacted]" },
+      { value: "https://example.com/p?next=https://user:1234&a?b&tok_test_LEAK2#@other.com/x", shown: "https://example.com/[redacted]" },
+      { value: "https://example.com/p?next=https://user:pw&a/b&tok_test_LEAK3#@other.com/x", shown: "https://example.com/[redacted]" },
+      { value: "https://example.com/p?next=https://user:1234&a@/b&tok_test_LEAK5@other.com/x", shown: "https://example.com/[redacted]" },
+      { value: "https://example.com/p?next=https://user:1234&a@?b&tok_test_LEAK6@other.com/x", shown: "https://example.com/[redacted]" },
     ];
     for (const { value, shown } of cases) {
       const root = createRoot();
@@ -828,7 +828,7 @@ describe("fx ask presentation", () => {
   // A control byte makes the value unreadable, so the warning shows none of it; a space in a path still reads.
   for (const [name, path, shownPath] of [
     ["a CR LF", "/v1\r\nX-Injected: 1", null],
-    ["a space", "/v1 x", "/v1 x"],
+    ["a space", "/v1 x", "/[redacted]"],
   ] as const) {
     test(`a loopback FX_GATEWAY_BASE_URL with ${name} in its path warns once and the ask still answers`, async () => {
       const root = createRoot();
@@ -1297,6 +1297,305 @@ describe("fx ask presentation", () => {
     expect(result.stderr).toContain("Reading fixture.txt");
   }, TIMEOUT);
 
+  test("JSON and stream-events preserve raw trimmed inline Markdown in final_output on unfenced replies", async () => {
+    const root = createRoot();
+    const fxHome = join(root.home, ".fx");
+    const rawReply = "\nCheck `src/main.zig`, **bold**, *italic*, and **p\\***.\n";
+    const expectedReply = "Check `src/main.zig`, **bold**, *italic*, and **p\\***.";
+    const expectedBytes = Buffer.byteLength(expectedReply);
+
+    const expectFinalTrace = (tracePath: string, bytes: number) => {
+      const trace = readFileSync(tracePath, "utf8");
+      const updatePattern = new RegExp(
+        `\\[cli_ask\\] event=final_output_update\\b[^\\n]*outcome=completed reason=appended prev_bytes=0 segment_bytes=${bytes} next_bytes=${bytes}\\b`,
+      );
+      expect(trace, `missing final_output_update (${bytes} bytes); trace: ${tracePath}`).toMatch(updatePattern);
+      expect(trace, `missing prompt_finish; trace: ${tracePath}`).toMatch(
+        /\[agent\] event=prompt_finish\b[^\n]*outcome_kind=assistant\b/,
+      );
+    };
+
+    const gateway = startFakeGateway([
+      fakeGatewayFinalText(rawReply),
+      fakeGatewayFinalText(rawReply),
+      fakeGatewayFinalText(rawReply),
+    ]);
+    gateways.push(gateway);
+
+    const rawTrace = join(root.home, "trace-raw.log");
+    const rawRes = await runFx(["ask", "--no-save", "Inspect formatting."], {
+      cwd: root.workspace,
+      env: {
+        ...gatewayEnv(root.home, gateway),
+        FX_HOME: fxHome,
+        FX_SOUND: "0",
+        FX_TRACE_LOG: rawTrace,
+        FX_TRACE_SCOPES: "cli_ask,agent",
+      },
+      timeoutMs: TIMEOUT,
+    });
+    expect(rawRes.code, `${rawRes.stderr}\ntrace: ${rawTrace}`).toBe(0);
+    expect(rawRes.stdout, `trace: ${rawTrace}`).toBe(rawReply);
+    expect(rawRes.stderr, `trace: ${rawTrace}`).toBe("");
+
+    const jsonTrace = join(root.home, "trace-json.log");
+    const jsonRes = await runFx(["ask", "--json", "--no-save", "Inspect formatting."], {
+      cwd: root.workspace,
+      env: {
+        ...gatewayEnv(root.home, gateway),
+        FX_HOME: fxHome,
+        FX_SOUND: "0",
+        FX_TRACE_LOG: jsonTrace,
+        FX_TRACE_SCOPES: "cli_ask,agent",
+      },
+      timeoutMs: TIMEOUT,
+    });
+    expect(jsonRes.code, `${jsonRes.stderr}\ntrace: ${jsonTrace}`).toBe(0);
+    const jsonOut = JSON.parse(jsonRes.stdout) as { output: string; final_output: string };
+    expect(jsonOut.output, `trace: ${jsonTrace}`).toBe(rawReply);
+    expect(jsonOut.final_output, `trace: ${jsonTrace}`).toBe(expectedReply);
+    expectFinalTrace(jsonTrace, expectedBytes);
+
+    const streamTrace = join(root.home, "trace-stream.log");
+    const streamRes = await runFx(["ask", "--stream-events", "--no-save", "Inspect formatting."], {
+      cwd: root.workspace,
+      env: {
+        ...gatewayEnv(root.home, gateway),
+        FX_HOME: fxHome,
+        FX_SOUND: "0",
+        FX_TRACE_LOG: streamTrace,
+        FX_TRACE_SCOPES: "cli_ask,agent",
+      },
+      timeoutMs: TIMEOUT,
+    });
+    expect(streamRes.code, `${streamRes.stderr}\ntrace: ${streamTrace}`).toBe(0);
+    const events = streamRes.stdout
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as { type: string; output?: string; final_output?: string });
+    expect(events.length, `trace: ${streamTrace}`).toBeGreaterThan(0);
+    const lastEvent = events[events.length - 1]!;
+    expect(lastEvent.type, `trace: ${streamTrace}`).toBe("result");
+    expect(lastEvent.final_output, `trace: ${streamTrace}`).toBe(expectedReply);
+    expect(lastEvent.final_output, `trace: ${streamTrace}`).toBe(jsonOut.final_output);
+    expect(lastEvent.output, `trace: ${streamTrace}`).toBe(jsonOut.output);
+    expectFinalTrace(streamTrace, expectedBytes);
+
+    // Multi-step tool loop keeps only the final trimmed Markdown reply in final_output.
+    writeFileSync(join(root.workspace, "fixture.txt"), "fixture contents\n");
+    const intermediate = "Checking `fixture.txt` with **bold** first.\n";
+    const finalRaw = "\nDone reading `fixture.txt`: **ok**, *clean*.\n";
+    const finalExpected = "Done reading `fixture.txt`: **ok**, *clean*.";
+    const finalBytes = Buffer.byteLength(finalExpected);
+    const toolGateway = startFakeGateway([
+      fakeGatewaySerializedToolCall(
+        "read_fixture_markdown",
+        "read_file",
+        JSON.stringify({ path: "fixture.txt" }),
+        intermediate,
+      ),
+      fakeGatewayFinalText(finalRaw),
+    ]);
+    gateways.push(toolGateway);
+
+    const toolTrace = join(root.home, "trace-tool.log");
+    const toolRes = await runFx(["ask", "--json", "--auto", "--no-save", "Read fixture.txt and summarize."], {
+      cwd: root.workspace,
+      env: {
+        ...gatewayEnv(root.home, toolGateway),
+        FX_HOME: fxHome,
+        FX_SOUND: "0",
+        FX_TRACE_LOG: toolTrace,
+        FX_TRACE_SCOPES: "cli_ask,agent",
+      },
+      timeoutMs: TIMEOUT,
+    });
+    expect(toolRes.code, `${toolRes.stderr}\ntrace: ${toolTrace}`).toBe(0);
+    const toolOut = JSON.parse(toolRes.stdout) as {
+      output: string;
+      final_output: string;
+      tool_calls: Array<{ name: string; status: string }>;
+    };
+    expect(toolOut.output, `trace: ${toolTrace}`).toContain(intermediate.trim());
+    expect(toolOut.output, `trace: ${toolTrace}`).toContain(finalExpected);
+    expect(toolOut.output.indexOf(intermediate.trim()), `trace: ${toolTrace}`).toBeLessThan(
+      toolOut.output.indexOf(finalExpected),
+    );
+    expect(toolOut.final_output, `trace: ${toolTrace}`).toBe(finalExpected);
+    expect(toolOut.final_output, `trace: ${toolTrace}`).not.toContain(intermediate.trim());
+    expect(withoutCallDetails(toolOut.tool_calls), `trace: ${toolTrace}`).toEqual([
+      { name: "read_file", status: "success" },
+    ]);
+    expect(toolGateway.requests, `trace: ${toolTrace}`).toHaveLength(2);
+    expectFinalTrace(toolTrace, finalBytes);
+  }, TIMEOUT * 2);
+
+  test("seeded fuzz preserves inline Markdown in fx ask final_output across chunk boundaries", async () => {
+    const seed = 0x2f6e2b1f;
+    let state = seed >>> 0;
+    const nextU32 = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const randInt = (min: number, max: number) => min + (nextU32() % (max - min + 1));
+    const pick = <T,>(items: readonly T[]): T => items[nextU32() % items.length]!;
+
+    const tokens = [
+      "*",
+      "**",
+      "`",
+      "``",
+      "\\",
+      "~",
+      " ",
+      " ",
+      "\t",
+      "\n",
+      ".",
+      ",",
+      "-",
+      ":",
+      "/",
+      "alpha",
+      "beta",
+      "code",
+      "item",
+      "node",
+      "path",
+      "val",
+      "0",
+      "1",
+      "2",
+      "9",
+      "é",
+      "—",
+      "中",
+    ] as const;
+    const words = ["alpha", "beta", "gamma", "delta", "code", "node", "item", "val"] as const;
+    const padTokens = ["", " ", "\t", "\n", "\r\n", "  \n\t"] as const;
+
+    const hasFenceLine = (text: string) =>
+      text.split("\n").some((line) => /^[ \t]*(?:```|~~~)/.test(line));
+    const hasIntroLine = (text: string) => {
+      const trimmed = text.replace(/^[ \r\n\t]+|[ \r\n\t]+$/g, "");
+      const nl = trimmed.indexOf("\n");
+      if (nl === -1) return false;
+      const first = trimmed.slice(0, nl).toLowerCase();
+      return first.includes("i'm fx") || first.includes("i am fx") || first.includes("local coding assistant");
+    };
+    const generateReply = (): string => {
+      for (;;) {
+        const targetLen = randInt(40, 250);
+        const lead = pick(padTokens);
+        const trail = pick(padTokens);
+        const word = pick(words);
+        const anchor = nextU32() % 2 === 0 ? ` **${word}** ` : ` \`${word}\` `;
+        let body = anchor;
+        while (lead.length + body.length + trail.length < targetLen) {
+          const tok = pick(tokens);
+          if (lead.length + body.length + tok.length + trail.length > 250) break;
+          body += tok;
+        }
+        // Prevent any line from starting with a Markdown fence after optional spaces/tabs.
+        body = body
+          .split("\n")
+          .map((line) => (/^[ \t]*(?:```|~~~)/.test(line) ? `x ${line}` : line))
+          .join("\n");
+        const raw = `${lead}${body}${trail}`;
+        const expected = raw.replace(/^[ \r\n\t]+|[ \r\n\t]+$/g, "");
+        if (raw.length < 40 || raw.length > 250) continue;
+        if (expected.length === 0) continue;
+        if (hasFenceLine(raw) || hasIntroLine(raw)) continue;
+        return raw;
+      }
+    };
+    const chunkUtf8 = (text: string): string[] => {
+      const buf = Buffer.from(text, "utf8");
+      const chunks: string[] = [];
+      let offset = 0;
+      while (offset < buf.length) {
+        const step = randInt(1, 17);
+        let end = Math.min(buf.length, offset + step);
+        while (end > offset && end < buf.length && (buf[end]! & 0xc0) === 0x80) {
+          end -= 1;
+        }
+        if (end === offset) {
+          end = offset + 1;
+          while (end < buf.length && (buf[end]! & 0xc0) === 0x80) {
+            end += 1;
+          }
+        }
+        chunks.push(buf.subarray(offset, end).toString("utf8"));
+        offset = end;
+      }
+      return chunks;
+    };
+
+    const root = createRoot();
+    const fxHome = join(root.home, ".fx");
+    let nextResponse: Response | null = null;
+    const gateway = startDynamicFakeGateway(() => {
+      if (!nextResponse) throw new Error("unexpected fake gateway request");
+      const response = nextResponse;
+      nextResponse = null;
+      return response;
+    });
+    gateways.push(gateway);
+
+    const trials = 20;
+    for (let trial = 0; trial < trials; trial += 1) {
+      const mode = trial % 2 === 0 ? "--json" : "--stream-events";
+      const raw = generateReply();
+      const expected = raw.replace(/^[ \r\n\t]+|[ \r\n\t]+$/g, "");
+      const expectedBytes = Buffer.byteLength(expected);
+      const chunks = chunkUtf8(raw);
+      expect(chunks.join("")).toBe(raw);
+
+      nextResponse = fakeGatewaySse([
+        ...chunks.map((delta) => ({ type: "text-delta", id: "answer_1", delta })),
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+
+      const tracePath = join(root.home, `fuzz-trace-${trial}.log`);
+      const label = `seed=0x${seed.toString(16)} trial=${trial} mode=${mode} trace=${tracePath}`;
+      const result = await runFx(["ask", mode, "--no-save", `Trial ${trial}.`], {
+        cwd: root.workspace,
+        env: {
+          ...gatewayEnv(root.home, gateway),
+          FX_HOME: fxHome,
+          FX_SOUND: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "cli_ask",
+        },
+        timeoutMs: TIMEOUT,
+      });
+
+      expect(result.code, `${label}\n${result.stderr}`).toBe(0);
+      let finalOutput: string | undefined;
+      if (mode === "--json") {
+        finalOutput = (JSON.parse(result.stdout) as { final_output: string }).final_output;
+      } else {
+        const events = result.stdout
+          .split("\n")
+          .filter((line) => line.length > 0)
+          .map((line) => JSON.parse(line) as { type: string; final_output?: string });
+        const lastEvent = events[events.length - 1];
+        expect(lastEvent?.type, label).toBe("result");
+        finalOutput = lastEvent?.final_output;
+      }
+      expect(finalOutput, `${label}\nraw=${JSON.stringify(raw)}`).toBe(expected);
+
+      const trace = readFileSync(tracePath, "utf8");
+      const updatePattern = new RegExp(
+        `\\[cli_ask\\] event=final_output_update\\b[^\\n]*outcome=completed reason=appended prev_bytes=0 segment_bytes=${expectedBytes} next_bytes=${expectedBytes}\\b`,
+      );
+      expect(trace, `${label}\nmissing final_output_update (${expectedBytes} bytes)`).toMatch(updatePattern);
+    }
+    expect(gateway.requests).toHaveLength(trials);
+  }, TIMEOUT * 3);
+
   test("tool recovery keeps progress updates ordered before the final response", async () => {
     const root = createRoot();
     writeFileSync(join(root.workspace, "fallback.txt"), "fallback contents\n");
@@ -1431,7 +1730,7 @@ describe("fx ask presentation", () => {
   }
 
   // A failed call's row says why only when the turn ended on it, as in the
-  // TUI (R1.4); `fx ask` marks its turn's end when it finishes.
+  // TUI (RULES A1); `fx ask` marks its turn's end when it finishes.
   test.skipIf(!tmuxAvailable())(
     "a shell request that fails last in the turn says why on its row",
     async () => {
@@ -2336,9 +2635,9 @@ describe("fx ask presentation", () => {
       expect(scrollback).not.toMatch(/[┌┬│┼└]/);
       expect(lines).toContain("Rank: 1");
       expect(lines).toContain("Sev: P0");
-      expect(lines).toContain("Failure Mode (Source-Verified on 48785e1)");
-      expect(lines).toContain("GET /v1/pg Describe can execute");
-      expect(lines).toContain("crates/pg-gateway/src/http/pg.rs:290");
+      expect(lines).toContain("Failure Mode (Sample-Reviewed on 1a2b3c4)");
+      expect(lines).toContain("GET /v1/kv Prefetch can trigger");
+      expect(lines).toContain("crates/kv-replica/src/http/kv.rs:142");
       expect(lines.filter((line) => /^─{20,}$/.test(line))).toHaveLength(1);
       expect(Math.max(...scrollback.split("\n").map((line) => Bun.stringWidth(line.trimEnd())))).toBeLessThanOrEqual(44);
       expect(readFileSync(stderrPath, "utf8")).toBe("");
@@ -3956,7 +4255,7 @@ describe("fx ask presentation", () => {
       expect(output.lastIndexOf("\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
       expect(output.lastIndexOf("\x1b[?25h\x1b[?7h")).toBeGreaterThan(lastAutowrapOff);
       // After the Ctrl-C, fx starts no new area below the form, which would ask the terminal
-      // for its cursor first (R2.5).
+      // for its cursor first (RULES P2).
       const ctrlC = output.indexOf("^C");
       expect(ctrlC).toBeGreaterThanOrEqual(0);
       expect(output.slice(ctrlC)).not.toContain("\x1b[?7l");
@@ -4197,51 +4496,51 @@ describe("fx ask web_fetch URLs", () => {
   // Each URL shows as the one URL reader shows it in every line fx ask writes: no user info, no credential value,
   // and none of a URL no reader reads the same way.
   const calls = [
-    { id: "fetch_tail", url: "https://example.com/p?a&token=tok_test_A1&b=1#x&y", shown: "https://example.com/p?a&token=[redacted]&b=1#x&y" },
-    { id: "fetch_fragment", url: "https://example.com/cb#access_token=tok_test_A2&state=x", shown: "https://example.com/cb#access_token=[redacted]&state=x" },
+    { id: "fetch_tail", url: "https://example.com/p?a&token=tok_test_A1&b=1#x&y", shown: "https://example.com/p?a&token=[redacted]" },
+    { id: "fetch_fragment", url: "https://example.com/cb#access_token=tok_test_A2&state=x", shown: "https://example.com/cb#access_token=[redacted]" },
     { id: "fetch_user", url: "https://user:tok_test_A3@docs.example.org/p", shown: "https://[redacted]@docs.example.org/p" },
     { id: "fetch_port", url: "https://user:pw@host:tok_test_A4/x", shown: "[redacted URL]" },
     { id: "fetch_bracket", url: "https://[user:tok_test_A5]foo?x=@host/", shown: "[redacted URL]" },
     { id: "fetch_plain", url: "https://example.com/docs?q=zig", shown: "https://example.com/docs?q=zig" },
     { id: "fetch_user_query", url: "https://user:tok_test_123@example.com/p?q=zig", shown: "https://[redacted]@example.com/p?q=zig" },
-    // A URL inside a query or fragment value shows by the same rule.
-    { id: "fetch_nest_https", url: "https://example.com/p?next=https://user:tok_test_A6@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
-    { id: "fetch_nest_frag", url: "https://example.com/p#http://user:tok_test_A7@other.com/x", shown: "https://example.com/p#http://[redacted]@other.com/x" },
-    { id: "fetch_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_A8@db/prod", shown: "https://example.com/p?a=1;DATABASE_URL=[redacted]" },
+    // A URL inside a query or fragment value is cut at the authority or parameter.
+    { id: "fetch_nest_https", url: "https://example.com/p?next=https://user:tok_test_A6@other.com/x", shown: "https://example.com/[redacted]" },
+    { id: "fetch_nest_frag", url: "https://example.com/p#http://user:tok_test_A7@other.com/x", shown: "https://example.com/[redacted]" },
+    { id: "fetch_nest_db", url: "https://example.com/p?a=1;DATABASE_URL=postgres://user:tok_test_A8@db/prod", shown: "https://example.com/[redacted]" },
     // A url that is not a string shows none of it, and its error names no URL.
     { id: "fetch_nonstr_array", url: ["https://user:pw@host:tok_test_NONSTR1/x"], shown: "[redacted URL]", errorNamesUrl: false },
     { id: "fetch_nonstr_object", url: { u: "https://user:pw@host:tok_test_NONSTR2/x" }, shown: "[redacted URL]", errorNamesUrl: false },
     // A host that holds a `;` or `,`, a credential `;` parameter in a nested path, and nested user info that holds a
     // `&` never show their secret.
     { id: "fetch_semi_token", url: "https://example.com/p?a=https://a.com;token=tok_test_REG1", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/x;token=[redacted]" },
-    { id: "fetch_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_comma_url", url: "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", shown: "https://example.com/p?list=[redacted]" },
-    { id: "fetch_semi_db", url: "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_amp_query", url: "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x", shown: "https://example.com/p?next=https://[redacted]@other.com/x" },
-    { id: "fetch_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/p#https://[redacted]@other.com/x" },
-    { id: "fetch_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/r/[redacted]" },
+    { id: "fetch_semi_path", url: "https://example.com/p?a=https://a.com/x;token=tok_test_REG2", shown: "https://example.com/p?a=https://a.com/[redacted]" },
+    { id: "fetch_semi_url", url: "https://example.com/p?a=https://a.com;b=https://user:tok_test_ADV1@b.com/y", shown: "https://example.com/[redacted]" },
+    { id: "fetch_comma_url", url: "https://example.com/p?list=https://a.com,https://user:tok_test_ADV2@b.com/y", shown: "https://example.com/[redacted]" },
+    { id: "fetch_semi_db", url: "https://example.com/p?a=https://a.com;DATABASE_URL=postgres://user:tok_test_ADV3@db/prod", shown: "https://example.com/[redacted]" },
+    { id: "fetch_amp_query", url: "https://example.com/p?next=https://user:1234&tok_test_ADV4@other.com/x", shown: "https://example.com/[redacted]" },
+    { id: "fetch_amp_frag", url: "https://example.com/p#https://user:pw&tok_test_ADV5@other.com/x", shown: "https://example.com/[redacted]" },
+    { id: "fetch_path_comma", url: "https://example.com/r/https://a.com,https://user:tok_test_ADV6@b.com/x", shown: "https://example.com/[redacted]" },
     { id: "fetch_top_semi", url: "https://a.com;b=https://user:tok_test_ADV7@b.com/y", shown: "[redacted URL]" },
     // A host that holds a byte no host name holds, a path that starts with `//` after an empty port or a port, a
     // `%3B` parameter in a nested path, and a `&` after a numeric password never show their secret.
     { id: "fetch_byp1", url: "https://a.com}https://user:tok_test_BYP1@b.com/y", shown: "[redacted URL]" },
-    { id: "fetch_byp2", url: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_byp3", url: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_byp4", url: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_byp5", url: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_byp6", url: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "https://example.com/p?a=[redacted]" },
-    { id: "fetch_byp7", url: "http://https://user:tok_test_BYP7@b.com/y", shown: "http://https:/[redacted]" },
-    { id: "fetch_byp8", url: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "https://a.com-https:/[redacted]" },
-    { id: "fetch_byp9", url: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "https://[::1]:/[redacted]" },
-    { id: "fetch_byp10", url: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "https://example.com/p?a=http://https:/[redacted]" },
-    { id: "fetch_byp11", url: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "https://example.com/p?a=https://a.com-https:/[redacted]" },
-    { id: "fetch_byp12", url: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "https://example.com/r/https://a.com-https:/[redacted]" },
-    { id: "fetch_byp13", url: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=https://a.com/x%3Btoken=[redacted]" },
-    { id: "fetch_byp14", url: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com/p#[redacted]" },
-    { id: "fetch_rp1", url: "https://example.com:443//user:tok_test_RP1@b.com/y", shown: "https://example.com:443/[redacted]" },
+    { id: "fetch_byp2", url: "https://example.com/p?a=https://a.com}https://user:tok_test_BYP2@b.com/y", shown: "https://example.com/[redacted]" },
+    { id: "fetch_byp3", url: 'https://example.com/p?a=https://a.com"https://user:tok_test_BYP3@b.com/y', shown: "https://example.com/[redacted]" },
+    { id: "fetch_byp4", url: "https://example.com/p?a=https://a.com_https://user:tok_test_BYP4@b.com/y", shown: "https://example.com/[redacted]" },
+    { id: "fetch_byp5", url: "https://example.com/p?a=https://a.com~https://user:tok_test_BYP5@b.com/y", shown: "https://example.com/[redacted]" },
+    { id: "fetch_byp6", url: "https://example.com/p?a=https://a.com`https://user:tok_test_BYP6@b.com/y", shown: "https://example.com/[redacted]" },
+    { id: "fetch_byp7", url: "http://https://user:tok_test_BYP7@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp8", url: "https://a.com-https://user:tok_test_BYP8@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp9", url: "https://[::1]://user:tok_test_BYP9@b.com/y", shown: "[redacted URL]" },
+    { id: "fetch_byp10", url: "https://example.com/p?a=http://https://user:tok_test_BYP10@b.com/y", shown: "https://example.com/[redacted]" },
+    { id: "fetch_byp11", url: "https://example.com/p?a=https://a.com-https://user:tok_test_BYP11@b.com/y", shown: "https://example.com/[redacted]" },
+    { id: "fetch_byp12", url: "https://example.com/r/https://a.com-https://user:tok_test_BYP12@b.com/y", shown: "https://example.com/[redacted]" },
+    { id: "fetch_byp13", url: "https://example.com/p?a=https://a.com/x%3Btoken=tok_test_BYP13", shown: "https://example.com/p?a=[redacted]" },
+    { id: "fetch_byp14", url: "https://example.com/p#https://user:1234&tok_test_BYP14?@other.com/x", shown: "https://example.com/[redacted]" },
+    { id: "fetch_rp1", url: "https://example.com:443//user:tok_test_RP1@b.com/y", shown: "[redacted URL]" },
     // Nested user info that a `&` cuts runs to an `@` in the fragment, or to the last `@`.
-    { id: "c_leak_frag_at", url: "https://example.com/p?next=https://user:1234&a/b&tok_test_WF_LEAK1#@other.com/x", shown: "https://example.com/p?next=[redacted]#@other.com/x" },
-    { id: "c_leak_two_at", url: "https://example.com/p?next=https://user:1234&a@/b&tok_test_WF_LEAK2@other.com/x", shown: "https://example.com/p?next=[redacted]" },
+    { id: "c_leak_frag_at", url: "https://example.com/p?next=https://user:1234&a/b&tok_test_WF_LEAK1#@other.com/x", shown: "https://example.com/[redacted]" },
+    { id: "c_leak_two_at", url: "https://example.com/p?next=https://user:1234&a@/b&tok_test_WF_LEAK2@other.com/x", shown: "https://example.com/[redacted]" },
   ];
 
   function fetchGateway() {
@@ -4486,6 +4785,223 @@ describe("fx ask web_fetch URLs", () => {
     },
     TIMEOUT,
   );
+});
+
+describe("fx ask benign secret-like words", () => {
+  test("benign_secret_words: fx ask --json keeps detokenizer.py and hides real secrets", async () => {
+    const root = createRoot();
+    const tracePath = join(root.root, "fx-trace.log");
+    mkdirSync(join(root.workspace, "src"), { recursive: true });
+
+    const benignFiles = [
+      { id: "b_detok_py", path: "src/detokenizer.py", content: "def decode(ids):\n    return \"ok\"\n", expectText: "src/detokenizer.py" },
+      { id: "b_file_eq", path: "case_file_eq.txt", content: "file=detokenizer.py\n", expectText: "file=detokenizer.py" },
+      { id: "b_line_ref", path: "case_line_ref.txt", content: "detokenizer.py:12: ok\n", expectText: "detokenizer.py:12: ok" },
+      { id: "b_tok_json", path: "case_tok_json.txt", content: "tokenizer.json\n", expectText: "tokenizer.json" },
+      { id: "b_tok_cfg", path: "case_tok_cfg.txt", content: "tokenizer_config\n", expectText: "tokenizer_config" },
+      { id: "b_tok_ion", path: "case_tok_ion.txt", content: "tokenization\n", expectText: "tokenization" },
+      { id: "b_sec_rep", path: "case_sec_rep.txt", content: "secretary_report.txt\n", expectText: "secretary_report.txt" },
+    ];
+    for (const file of benignFiles) writeFileSync(join(root.workspace, file.path), file.content);
+
+    writeFileSync(join(root.workspace, "case_mixed.txt"), "detokenizer.py\nGITHUB_TOKEN2=tok_test_RAW9\n");
+
+    const secretKeys = [
+      { id: "s_apitoken", path: "sec_1.txt", key: "apitoken", value: "tok_test_RAW1" },
+      { id: "s_authtoken", path: "sec_2.txt", key: "authtoken", value: "tok_test_RAW2" },
+      { id: "s_mytoken", path: "sec_3.txt", key: "mytoken", value: "tok_test_RAW3" },
+      { id: "s_bottoken", path: "sec_4.txt", key: "bottoken", value: "tok_test_RAW4" },
+      { id: "s_dbpassword", path: "sec_5.txt", key: "dbpassword", value: "tok_test_RAW5" },
+      { id: "s_clientsecret", path: "sec_6.txt", key: "clientsecret", value: "tok_test_RAW6" },
+      { id: "s_api_token", path: "sec_7.txt", key: "api_token", value: "tok_test_RAW7" },
+      { id: "s_tok_token", path: "sec_8.txt", key: "tokenizer_token", value: "tok_test_RAW8" },
+      { id: "s_tok_key", path: "sec_10.txt", key: "tokenizer_key", value: "tok_test_RAW10" },
+      { id: "s_sec_pw", path: "sec_11.txt", key: "secretary_password", value: "tok_test_RAW11" },
+    ];
+    for (const item of secretKeys) writeFileSync(join(root.workspace, item.path), `${item.key}=${item.value}\n`);
+
+    const toolCalls = [
+      ...benignFiles.map((file) => ({ type: "tool-call", toolCallId: file.id, toolName: "read_file", input: { path: file.path } })),
+      { type: "tool-call", toolCallId: "mixed_lines", toolName: "read_file", input: { path: "case_mixed.txt" } },
+      ...secretKeys.map((item) => ({ type: "tool-call", toolCallId: item.id, toolName: "read_file", input: { path: item.path } })),
+      {
+        type: "tool-call",
+        toolCallId: "shell_stderr",
+        toolName: "shell",
+        input: { request: { action: "run", command: "printf 'detokenizer.py\\n' >&2", yield_time_ms: 30_000 } },
+      },
+    ];
+
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        ...toolCalls,
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("BENIGN_SECRET_WORDS_DONE\n"),
+    ]);
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--no-save", "--no-color", "--full-access", "Inspect the files."], {
+      cwd: root.workspace,
+      env: { ...gatewayEnv(root.home, gateway), FX_TRACE_LOG: tracePath },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code, `trace=${tracePath}: ${result.stderr}`).toBe(0);
+    expect(result.stdout, `trace=${tracePath}`).toContain("BENIGN_SECRET_WORDS_DONE");
+
+    expect(result.stdout, `trace=${tracePath}`).not.toContain("tok_test_RAW");
+    expect(result.stderr, `trace=${tracePath}`).not.toContain("tok_test_RAW");
+
+    const records = JSON.parse(result.stdout).tool_calls as Array<{
+      call_id: string;
+      status: string;
+      arguments?: Record<string, unknown>;
+      result?: { text: string; bytes: number; truncated: boolean };
+    }>;
+    const byId = (id: string) => {
+      const found = records.find((entry) => entry.call_id === id);
+      expect(found, `missing call ${id} (trace=${tracePath})`).toBeDefined();
+      return found!;
+    };
+
+    for (const item of secretKeys) {
+      const rec = byId(item.id);
+      expect(rec.status, item.id).toBe("success");
+      expect(rec.result?.truncated, item.id).toBe(true);
+      expect(rec.result?.text, item.id).toContain(SECRET_CUT_MARKER);
+    }
+
+    for (const file of benignFiles) {
+      const rec = byId(file.id);
+      expect(rec.status, file.id).toBe("success");
+      expect(rec.arguments?.path, `${file.id} path (trace=${tracePath})`).toBe(file.path);
+      expect(rec.result?.truncated, `${file.id} truncated (trace=${tracePath})`).toBe(false);
+      expect(rec.result?.text, `${file.id} marker (trace=${tracePath})`).not.toContain(SECRET_CUT_MARKER);
+      expect(rec.result?.text, `${file.id} text (trace=${tracePath})`).toContain(file.expectText);
+    }
+
+    const mixed = byId("mixed_lines");
+    expect(mixed.status, "mixed_lines").toBe("success");
+    expect(mixed.result?.truncated, "mixed_lines").toBe(true);
+    expect(mixed.result?.text, "mixed_lines").toContain("detokenizer.py");
+    expect(mixed.result?.text, "mixed_lines").toContain(SECRET_CUT_MARKER);
+    expect(mixed.result?.text, "mixed_lines").not.toContain("tok_test_RAW9");
+
+    const shellRec = byId("shell_stderr");
+    expect(shellRec.status, "shell_stderr").toBe("success");
+    expect(shellRec.result?.truncated, "shell_stderr").toBe(false);
+    expect(shellRec.result?.text, "shell_stderr").not.toContain(SECRET_CUT_MARKER);
+    expect(shellRec.result?.text, "shell_stderr").toContain("detokenizer.py");
+  }, TIMEOUT);
+
+  test("benign_secret_words: outside seeded fuzz sends benign and secret keys to real fx", async () => {
+    let state = 0x20266019 >>> 0;
+    const nextU32 = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const pick = <T,>(items: readonly T[]): T => items[nextU32() % items.length]!;
+
+    const benignRoots = ["detokenizer", "tokenizer", "tokenization", "secretary", "secretariat"] as const;
+    const benignPrefixes = ["", "bpe_", "fast_", "my_", "app_", "default_", "v2_"] as const;
+    const benignSuffixes = ["", "_config", "_path", "_name", "_file", "_mode", ".py", ".json", ".txt", "2", "Config", "Path", "File"] as const;
+    const secretPool = [
+      "api_token", "access_token", "refresh_token", "auth_token", "github_token",
+      "apitoken", "authtoken", "mytoken", "bottoken", "dbpassword",
+      "clientsecret", "secret_key", "api_key", "private_key", "access_key",
+      "password", "passwd", "database_url", "tokenizer_token", "tokenizer_key",
+      "secretary_password", "tokentokenizer", "secretArn", "tokenIssuer",
+    ] as const;
+    const secretPrefixes = ["", "my_", "app_", "prod_", "svc_"] as const;
+    const secretSuffixes = ["", "_1", "_v2", "_val", "_raw"] as const;
+
+    const root = createRoot();
+    const tracePath = join(root.root, "fx-trace.log");
+
+    const benignCases: Array<{ id: string; path: string; word: string }> = [];
+    for (let i = 0; i < 20; i += 1) {
+      const base = pick(benignRoots);
+      const prefix = pick(benignPrefixes);
+      const suffix = pick(benignSuffixes);
+      const upperOk = suffix.length === 0 || !/^[A-Za-z]/.test(suffix);
+      const mode = nextU32() % (upperOk ? 4 : 3);
+      let styled = base;
+      if (mode === 1) styled = base[0]!.toUpperCase() + base.slice(1);
+      else if (mode === 2 && base === "detokenizer") styled = "deTokenizer";
+      let word = `${prefix}${styled}${suffix}`;
+      if (mode === 3) word = word.toUpperCase();
+      const path = `fuzz_b_${i}.txt`;
+      writeFileSync(join(root.workspace, path), `item_${i}: ${word}\n`);
+      benignCases.push({ id: `fb_${i}`, path, word });
+    }
+
+    const secretCases: Array<{ id: string; path: string; sentinel: string }> = [];
+    for (let i = 0; i < 20; i += 1) {
+      const base = pick(secretPool);
+      const prefix = pick(secretPrefixes);
+      const suffix = pick(secretSuffixes);
+      let key = `${prefix}${base}${suffix}`;
+      const caseMode = nextU32() % 3;
+      if (caseMode === 1) key = key.toUpperCase();
+      else if (caseMode === 2) key = key.toLowerCase();
+      const sentinel = `tok_test_FUZZ_${i}`;
+      const path = `fuzz_s_${i}.txt`;
+      writeFileSync(join(root.workspace, path), `${key}=${sentinel}\n`);
+      secretCases.push({ id: `fs_${i}`, path, sentinel });
+    }
+
+    const gateway = startFakeGateway([
+      fakeGatewaySse([
+        ...benignCases.map((item) => ({ type: "tool-call", toolCallId: item.id, toolName: "read_file", input: { path: item.path } })),
+        ...secretCases.map((item) => ({ type: "tool-call", toolCallId: item.id, toolName: "read_file", input: { path: item.path } })),
+        { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+      ]),
+      fakeGatewayFinalText("BENIGN_FUZZ_DONE\n"),
+    ]);
+    gateways.push(gateway);
+
+    const result = await runFx(["ask", "--json", "--no-save", "--no-color", "--full-access", "Read all fuzz files."], {
+      cwd: root.workspace,
+      env: { ...gatewayEnv(root.home, gateway), FX_TRACE_LOG: tracePath },
+      timeoutMs: TIMEOUT,
+    });
+    expect(result.code, `trace=${tracePath}: ${result.stderr}`).toBe(0);
+    expect(result.stdout, `trace=${tracePath}`).toContain("BENIGN_FUZZ_DONE");
+
+    for (const item of secretCases) {
+      expect(result.stdout, `${item.id} stdout`).not.toContain(item.sentinel);
+      expect(result.stderr, `${item.id} stderr`).not.toContain(item.sentinel);
+    }
+
+    const records = JSON.parse(result.stdout).tool_calls as Array<{
+      call_id: string;
+      status: string;
+      result?: { text: string; bytes: number; truncated: boolean };
+    }>;
+    const byId = (id: string) => {
+      const found = records.find((entry) => entry.call_id === id);
+      expect(found, `missing call ${id} (trace=${tracePath})`).toBeDefined();
+      return found!;
+    };
+
+    for (const item of secretCases) {
+      const rec = byId(item.id);
+      expect(rec.status, item.id).toBe("success");
+      expect(rec.result?.truncated, item.id).toBe(true);
+      expect(rec.result?.text, item.id).toContain(SECRET_CUT_MARKER);
+    }
+
+    for (const item of benignCases) {
+      const rec = byId(item.id);
+      expect(rec.status, item.id).toBe("success");
+      expect(rec.result?.truncated, `${item.id} (${item.word}) truncated`).toBe(false);
+      expect(rec.result?.text, `${item.id} (${item.word}) marker`).not.toContain(SECRET_CUT_MARKER);
+      expect(rec.result?.text, `${item.id} (${item.word}) path`).toContain(item.path);
+      expect(rec.result?.text, `${item.id} (${item.word}) word`).toContain(item.word);
+    }
+  }, TIMEOUT);
 });
 
 // fx ask on a terminal that stops reading for a while, such as a stopped tmux
@@ -5295,7 +5811,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(ask.pty.output().split("\x1b[6n").length - 1).toBe(2);
   });
 
-  const OPEN_LINE_NOTICE = "Waiting for the end of a line before fx exits. Press Enter to go on.";
+  const OPEN_LINE_NOTICE = "Waiting for the end of a line before fx exits. Press enter to go on.";
 
   /// A paste's end marker may be forged, so fx ask reads the line after the
   /// last one it read to its end before it exits: waits
@@ -5662,7 +6178,7 @@ describe("fx ask's late probe answers and pasted text", () => {
   /// A paste of about 24 KB of shell lines: more than one bounded read of
   /// the late answers takes (16 KiB).
   const SHELL_LINES = Array.from({ length: 1_000 }, (_, index) => `echo PWNED-${String(index).padStart(4, "0")}-padding\r`).join("");
-  const OPEN_PASTE_NOTICE = "Waiting for the end of a paste before fx exits. Press Ctrl+C to drop it.";
+  const OPEN_PASTE_NOTICE = "Waiting for the end of a paste before fx exits. Press ctrl+c to drop it.";
 
   test("a paste that overlaps fx ask's end, past the late-answer read's bound, never reaches the shell", async () => {
     const ask = await startOnTestTerminal({ replyOnly: true });
@@ -5697,7 +6213,7 @@ describe("fx ask's late probe answers and pasted text", () => {
         await pressEnterAtLineWait(ask.pty);
       } else process.kill(fxChildPid(ask.pty.pid), signal);
       expect(await ask.pty.waitForOutput((output) => LEFT.test(output) && output.includes("__STATUS_["), TIMEOUT)).toBe(true);
-      // A signal ends fx at once (R2.5): only the shell's own read of what
+      // A signal ends fx at once (RULES P2): only the shell's own read of what
       // is left takes time.
       if (signal !== null) expect(Date.now() - started).toBeLessThan(3_000);
       expect(leftInInput(ask.pty)).toBe("");
@@ -6006,3 +6522,210 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(existsSync(ask.files.approved)).toBe(false);
   }, TIMEOUT * 3);
 });
+
+test.skipIf(!tmuxAvailable())(
+  "terminal fx ask respects collapse_tool_calls",
+  async () => {
+    const { home, workspace } = createRoot();
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ collapse_tool_calls: true }));
+    writeFileSync(join(workspace, "main.zig"), "pub fn main() void {}\n");
+    const tracePath = join(home, "trace.log");
+    const gateway = startFakeGateway([
+      fakeShellRun("c1", "echo one"),
+      fakeShellRun("c2", "echo two"),
+      fakeGatewayToolCall("c3", "read_file", { path: "main.zig" }),
+      fakeGatewayFinalText("ASK_COLLAPSE_DONE"),
+    ]);
+    gateways.push(gateway);
+    const session = await TmuxSession.create({
+      cmd: `${shellQuote(FX_BIN)} ask --no-save 'check'`,
+      cwd: workspace,
+      env: { ...gatewayEnv(home, gateway), FX_PERMISSION_MODE: "yolo", FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "ask,tool" },
+      width: 100,
+      height: 24,
+      remainOnExit: true,
+    });
+    sessions.push(session);
+    const pane = await session.waitForText("ASK_COLLAPSE_DONE", TIMEOUT);
+    expect(pane, `trace: ${tracePath}`).toContain("● Ran 2 commands, read 1 file ✓");
+    const treeLines = pane.split("\n").map((l) => l.trimEnd()).filter((l) => /^[├└] /.test(l));
+    expect(treeLines, `trace: ${tracePath}`).toEqual([]);
+  },
+  TIMEOUT * 2,
+);
+
+const SINGLE_URL_HARMLESS = [
+  "https://www.npmjs.com/package/@types/node",
+  "https://unpkg.com/react@18/index.js",
+  "https://medium.com/@writer/post",
+  "https://github.com/a/b/blob/main/My%20File.md",
+  "https://github.com/a/b/blob/main/README.md#L10-L20",
+  "https://example.com/search?q=zig+uri",
+  "http://localhost:3000/api/health",
+  "http://[::1]:8080/status",
+  "https://docs.example.com/guide#install",
+  "https://example.com/caf\u00e9/menu",
+  "[docs](https://example.com/docs)",
+  "https://github.com/org/repo.git",
+] as const;
+
+function mulberry32(seed: number): () => number {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = Math.imul(a ^ (a >>> 15), 1 | a);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function badRequest(message: string): () => Response {
+  return () => Response.json({ error: { type: "invalid_request_error", message } }, { status: 400 });
+}
+
+test("single_url_rule: outside exit doors mask secrets and keep answer verbatim", async () => {
+  expect(existsSync(FX_BIN)).toBe(true);
+  const { home, workspace } = createRoot();
+  const tracePath = join(home, "trace.log");
+  const keptFive = [0, 1, 2, 3, 9].map((i) => SINGLE_URL_HARMLESS[i]!);
+  const answer = "See https://tok_test_P2@example.com/y and https://www.npmjs.com/package/@types/node";
+  const errMsg = [
+    "https://tok_test_P2@example.com/y",
+    "https://user:p@ss@example.com/path",
+    "postgres://bob:tok_test_P4@db/prod",
+    ...keptFive,
+  ].join(" ");
+  const gateway = startFakeGateway([
+    fakeGatewayFinalText("ok\n"),
+    badRequest(errMsg),
+    fakeGatewayFinalText(answer),
+    fakeGatewayFinalText(answer),
+  ]);
+  gateways.push(gateway);
+  const baseEnv = { ...gatewayEnv(home, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath };
+
+  const warn = await runFx(["ask", "--no-save", "--no-color", "hi"], {
+    cwd: workspace,
+    env: {
+      ...baseEnv,
+      FX_GATEWAY_BASE_URL: "https://example.com/p?next=https%3A%2F%2Fevil.com%2Fcb%3Ftoken%3Dtok_test_ENC1",
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+    },
+    timeoutMs: TIMEOUT,
+  });
+  expect(warn.code, `trace: ${tracePath}`).toBe(0);
+  expect(warn.stderr, `trace: ${tracePath}`).toContain("FX_GATEWAY_BASE_URL=");
+  expect(warn.stderr + warn.stdout, `trace: ${tracePath}`).not.toContain("tok_test_ENC1");
+
+  const err = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env: baseEnv, timeoutMs: TIMEOUT });
+  expect(err.code, `trace: ${tracePath}`).toBe(1);
+  for (const s of ["tok_test_P2", "@ss@", "tok_test_P4"]) {
+    expect(err.stdout + err.stderr, `trace: ${tracePath}`).not.toContain(s);
+  }
+  for (const link of keptFive) expect(err.stderr, `trace: ${tracePath}`).toContain(link);
+
+  const trace = readFileSync(tracePath, "utf8");
+  for (const s of ["tok_test_P2", "@ss@", "tok_test_P4", "tok_test_ENC1"]) expect(trace, `trace: ${tracePath}`).not.toContain(s);
+  expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
+
+  const plainEnv = { ...gatewayEnv(home, gateway), FX_SOUND: "0" };
+  const txt = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env: plainEnv, timeoutMs: TIMEOUT });
+  expect(txt.code).toBe(0);
+  expect(txt.stdout.trim()).toBe(answer);
+  const js = await runFx(["ask", "--json", "--no-save", "--no-color", "hi"], { cwd: workspace, env: plainEnv, timeoutMs: TIMEOUT });
+  expect(js.code).toBe(0);
+  const parsed = JSON.parse(js.stdout) as { output: string; final_output?: string };
+  expect(parsed.output.trim()).toBe(answer);
+  if (parsed.final_output !== undefined) expect(parsed.final_output.trim()).toBe(answer);
+}, TIMEOUT * 2);
+
+test("single_url_rule: outside seeded fuzz sends random URLs to real fx", async () => {
+  const { home, workspace } = createRoot();
+  const tracePath = join(home, "fuzz-trace.log");
+  const rng = mulberry32(0x20261229);
+  const hosts = ["example.com", "a.example.test", "api.example.org"];
+  const urls: string[] = [];
+  for (let i = 0; i < 36; i++) {
+    const h = hosts[Math.floor(rng() * hosts.length)]!;
+    const tag = `F${i}_${Math.floor(rng() * 0xffff).toString(16)}`;
+    const kind = i < 12 ? i : Math.floor(rng() * 12);
+    urls.push([
+      `https://tok_test_${tag}@${h}/p`,
+      `https://user:p@tok_test_${tag}@${h}/path`,
+      `https://${h}:tok_test_${tag}/path`,
+      `https://${h}/p?next=https%3A%2F%2Fevil.com%2Fcb%3Ftoken%3Dtok_test_${tag}`,
+      `postgres://bob:tok_test_${tag}@db.example/prod`,
+      `https:\\\\user:tok_test_${tag}@${h}/x`,
+      `https://${h}/x;token=tok_test_${tag}`,
+      `https://${h}/#token=#tok_test_${tag}`,
+      `https://${h}/cb?next=https%3A%2F%2Fevil.com%2F%3Ftoken%3Dtok_test_${tag}`,
+      `https://${h}/?next=https://a.com/?next=https://b.com/?next=https://c.com/?v=tok_test_${tag}`,
+      `https://${h}/?next=https%3A%2F%2Fa.com%2F%3Fnext%3Dhttps%253A%252F%252Fb.com%252F%253Fnext%253Dhttps%25253A%25252F%25252Fc.com%25252F%25253Fv%25253Dtok_test_${tag}`,
+      `https://${h}/?next=https%3A%2F%2Fa.com%2F%ZZtok_test_${tag}`,
+    ][kind]!);
+  }
+  const cleanHost = hosts[Math.floor(rng() * hosts.length)]!;
+  const cleanNested = [
+    `https://${cleanHost}/?next=https://a.com/x`,
+    `https://${cleanHost}/?next=https%3A%2F%2Fa.com%2Fx`,
+    `https://${cleanHost}/?next=https://a.com/?next=https://b.com/x`,
+    `https://${cleanHost}/?next=https%3A%2F%2Fa.com%2F%3Fnext%3Dhttps%253A%252F%252Fb.com%252Fx`,
+  ];
+  const batches: string[] = [];
+  for (const u of urls) {
+    const last = batches[batches.length - 1];
+    if (last && last.length + 1 + u.length <= 600) batches[batches.length - 1] = `${last} ${u}`;
+    else batches.push(u);
+  }
+  const warnBases = [...urls.slice(0, 4), urls[8]!];
+  const cleanWarnBases = cleanNested.slice(0, 2);
+  const gateway = startFakeGateway([
+    ...batches.map(badRequest),
+    badRequest(SINGLE_URL_HARMLESS.join(" ")),
+    badRequest(cleanNested.join(" ")),
+    ...warnBases.map(() => fakeGatewayFinalText("ok\n")),
+    ...cleanWarnBases.map(() => fakeGatewayFinalText("ok\n")),
+  ]);
+  gateways.push(gateway);
+  const baseEnv = { ...gatewayEnv(home, gateway), FX_SOUND: "0", FX_TRACE_LOG: tracePath };
+
+  for (const _ of batches) {
+    const r = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env: baseEnv, timeoutMs: TIMEOUT });
+    expect(r.code, `trace: ${tracePath}`).toBe(1);
+    expect(r.stdout + r.stderr, `trace: ${tracePath}`).not.toContain("tok_test_");
+  }
+  const safe = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env: baseEnv, timeoutMs: TIMEOUT });
+  expect(safe.code, `trace: ${tracePath}`).toBe(1);
+  for (const link of SINGLE_URL_HARMLESS) expect(safe.stderr, `trace: ${tracePath}`).toContain(link);
+
+  const safeNested = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env: baseEnv, timeoutMs: TIMEOUT });
+  expect(safeNested.code, `trace: ${tracePath}`).toBe(1);
+  for (const link of cleanNested) expect(safeNested.stderr, `trace: ${tracePath}`).toContain(link);
+
+  for (const base of warnBases) {
+    const r = await runFx(["ask", "--no-save", "--no-color", "hi"], {
+      cwd: workspace,
+      env: { ...baseEnv, FX_GATEWAY_BASE_URL: base, FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(r.code, `trace: ${tracePath}`).toBe(0);
+    expect(r.stderr, `trace: ${tracePath}`).toContain("FX_GATEWAY_BASE_URL=");
+    expect(r.stdout + r.stderr, `trace: ${tracePath}`).not.toContain("tok_test_");
+    if (base === urls[8]) {
+      expect(r.stderr, `trace: ${tracePath}`).toContain(`FX_GATEWAY_BASE_URL=${base.split("?")[0]}?next=[redacted] is ignored:`);
+    }
+  }
+  for (const clean of cleanWarnBases) {
+    const r = await runFx(["ask", "--no-save", "--no-color", "hi"], {
+      cwd: workspace,
+      env: { ...baseEnv, FX_GATEWAY_BASE_URL: clean, FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits" },
+      timeoutMs: TIMEOUT,
+    });
+    expect(r.code, `trace: ${tracePath}`).toBe(0);
+    expect(r.stderr, `trace: ${tracePath}`).toContain(`FX_GATEWAY_BASE_URL=${clean} is ignored:`);
+  }
+  const trace = readFileSync(tracePath, "utf8");
+  expect(trace, `trace: ${tracePath}`).not.toContain("tok_test_");
+  expect(trace, `trace: ${tracePath}`).toContain("event=secret_redacted_v1");
+}, TIMEOUT * 3);

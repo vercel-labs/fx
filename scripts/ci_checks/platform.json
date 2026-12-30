@@ -7,7 +7,9 @@
         "src/acp/input_watch.zig",
         "src/builtins/hooks/herdr.zig",
         "src/builtins/tools.zig",
+        "src/ci_test_runner.zig",
         "src/core/agent/runtime/closer.zig",
+        "src/core/agent/runtime/tests/deferred_shell_run_test.zig",
         "src/core/app/app_commands.zig",
         "src/core/app/app_control_runtime.zig",
         "src/core/app/app_entry_runtime.zig",
@@ -67,7 +69,10 @@
         "src/core/mcp_host/mcp_call_client.zig",
         "src/core/mcp_host/owner.zig",
         "src/core/mcp_host/owner_client.zig",
+        "src/core/mcp_host/saved_tool_names.zig",
         "src/core/mcp_host/verbs.zig",
+        "src/core/net_steps/net_steps.zig",
+        "src/core/network_watch/network_watch.zig",
         "src/core/notifications/sound.zig",
         "src/core/permissions/direct_command.zig",
         "src/core/permissions/session_permission_state.zig",
@@ -79,12 +84,16 @@
         "src/core/runner/vercel/bring_back.zig",
         "src/core/runner/vercel/credentials.zig",
         "src/core/runner/vercel/stream.zig",
+        "src/core/session/cancel_marker.zig",
         "src/core/session/command_replay_store.zig",
         "src/core/session/session_layout.zig",
         "src/core/session_manager/log.zig",
         "src/core/session_manager/storage.zig",
         "src/core/shared/child_wait.zig",
         "src/core/shared/darwin_process_spawn.zig",
+        "src/core/shared/dataless_policy.zig",
+        "src/core/shared/dataless_policy_probe.zig",
+        "src/core/shared/http_pool.zig",
         "src/core/shared/io.zig",
         "src/core/shared/job_stop.zig",
         "src/core/shared/local_address.zig",
@@ -148,6 +157,7 @@
         "scripts/pgso/",
         "scripts/sign-and-notarize-macos.sh",
         "scripts/smoke-binary.sh",
+        "scripts/split_opt/",
         "scripts/tests/__init__.py",
         "scripts/tests/test_binary_size.py",
         "scripts/tests/test_macos_signing.py",
@@ -163,6 +173,7 @@
         "tests/e2e/ci-retry-filter.ts",
         "tests/e2e/ci-shards.ts",
         "tests/e2e/cli.test.ts",
+        "tests/e2e/cloud-files.test.ts",
         "tests/e2e/e2e-part.ts",
         "tests/e2e/file-tool-permissions.test.ts",
         "tests/e2e/gateway-stream-lifecycle.test.ts",
@@ -171,23 +182,30 @@
         "tests/e2e/mcp-auth.test.ts",
         "tests/e2e/mcp-shared.test.ts",
         "tests/e2e/oauth-keychain-migration.test.ts",
+        "tests/e2e/process-alive.test.ts",
         "tests/e2e/runner.test.ts",
         "tests/e2e/sandbox-provider.test.ts",
+        "tests/e2e/session-usage-sync.test.ts",
         "tests/e2e/sessions.test.ts",
         "tests/e2e/tmux-helpers.test.ts",
         "tests/e2e/tui-auth-source-selection.test.ts",
+        "tests/e2e/tui-cache-warming-stop.test.ts",
         "tests/e2e/tui-command-permissions.test.ts",
+        "tests/e2e/tui-deferred-shell-run.test.ts",
         "tests/e2e/tui-full-transcript-brutal.test.ts",
+        "tests/e2e/tui-host-instances.test.ts",
         "tests/e2e/tui-interrupt-recovery.test.ts",
         "tests/e2e/tui-performance.test.ts",
         "tests/e2e/tui-resume-brutal.test.ts",
         "tests/e2e/tui-resume-history-fill.test.ts",
         "tests/e2e/tui-resume.test.ts",
         "tests/e2e/tui-slash-extra.test.ts",
+        "tests/e2e/tui-startup.test.ts",
         "tests/e2e/tui-terminal-tool.test.ts",
         "tests/e2e/tui-tool-story.test.ts",
         "tests/e2e/tui-wait-wakeups.test.ts",
         "tests/e2e/vision-route-fake-gateway.test.ts",
+        "tests/e2e/web-fetch-fake-network.test.ts",
         "tests/e2e/yolo-permission-mode.test.ts",
         "tests/tla/drivers/mcp_host/store-lock-budget.test.ts",
         "tests/tla/mcp_host/StoreLockBudget.cfg",
@@ -279,7 +297,6 @@
         "src/acp/mcp_servers.zig",
         "src/acp/prompt.zig",
         "src/builtins/context.zig",
-        "src/builtins/gateway/typesafe_permission_reviewer.zig",
         "src/core/agent/assistant_presentation.zig",
         "src/core/agent/execution_memory.zig",
         "src/core/agent/presentation/inline_render.zig",
@@ -288,6 +305,7 @@
         "src/core/agent/runtime/journal.zig",
         "src/core/agent/runtime/orchestrator.zig",
         "src/core/agent/runtime/parallel_execution.zig",
+        "src/core/agent/runtime/recovery_fuzz.zig",
         "src/core/agent/runtime/response_language.zig",
         "src/core/agent/runtime/vision_contracts.zig",
         "src/core/agent/worker_runtime.zig",
@@ -314,6 +332,7 @@
         "src/core/cli/decision_exit_fuzz.zig",
         "src/core/cli/doctor_child_status.zig",
         "src/core/compactor/compactor.zig",
+        "src/core/config/config_runtime.zig",
         "src/core/config/configured_provider.zig",
         "src/core/config/fast_talker.zig",
         "src/core/config/tool_placement.zig",
@@ -356,6 +375,7 @@
         "src/core/permissions/control_file_targets.zig",
         "src/core/profiles/profiles.zig",
         "src/core/profiles/started_with.zig",
+        "src/core/recovery/recovery.zig",
         "src/core/regex/regex_fuzz.zig",
         "src/core/rex_rename/answers.zig",
         "src/core/rex_rule/plan.zig",
@@ -383,6 +403,7 @@
         "src/core/session_manager/storage.zig",
         "src/core/session_usage/session_usage.zig",
         "src/core/shared/base64_decode.zig",
+        "src/core/shared/cert_chain_check.zig",
         "src/core/shared/cert_der_check.zig",
         "src/core/shared/debug_trace.zig",
         "src/core/shared/display_width.zig",
@@ -415,10 +436,10 @@
         "src/core/tool_repair/tool_repair.zig",
         "src/core/tooling/command_output_content.zig",
         "src/core/tooling/command_policy.zig",
-        "src/core/tooling/edit_range.zig",
         "src/core/tooling/file_mutation.zig",
         "src/core/tooling/tool_mcp_registry.zig",
         "src/core/tooling/tool_presentation.zig",
+        "src/core/tooling/tool_result_limits.zig",
         "src/core/tooling/toolbox.zig",
         "src/core/upgrade/update_target.zig",
         "src/core/upgrade/upgrade_helpers.zig",
@@ -444,6 +465,7 @@
         "src/tools/agent/ask_user_question.zig",
         "src/tools/capabilities/toolbox.zig",
         "src/tools/session/read_tool_result.zig",
+        "src/tools/shell/shell.zig",
         "src/tools/web/http_fetch.zig",
         "src/tools/web/url_policy.zig",
         "src/ui/assistant/pacer.zig",
@@ -483,27 +505,26 @@
       ],
       "why": "PR fuzz search: runs 1 round for each changed decoder target selected by fuzz:<target>, or all targets when fuzzing setup changes."
     },
-    "pgso-stale": {
+    "split-opt-ir": {
       "covers": [
         "src/core/shared/pgso_inflate.zig"
       ],
       "own": [
+        ".github/actions/setup-llvm/",
         "scripts/__init__.py",
-        "scripts/child_process.py",
-        "scripts/clean_git.py",
-        "scripts/pgso/",
-        "scripts/release_dry_run.py",
-        "scripts/smoke-binary.sh",
+        "scripts/split_opt/",
+        "scripts/split_opt_artifact_baseline.json",
+        "scripts/split_opt_build.py",
+        "scripts/split_opt_hot_prefixes.txt",
+        "scripts/split_opt_rodata_exclude_prefixes.txt",
+        "scripts/split_opt_std_neutral.txt",
         "scripts/zig_imports.py",
         "scripts/zig_verbose.py"
       ],
-      "labels": [
-        "ci:pgso-stale"
-      ],
       "jobs": [
-        "pgso-stale-linux-arm64"
+        "split-opt-ir-tests"
       ],
-      "why": "Linux arm64 stale-profile PGSO candidate check when PGSO pipeline files change."
+      "why": "LLVM 22 split-opt IR and outliner-suffix pass tests (and native Zig-compiled inflate/helper checks) when split-opt files or pgso_inflate.zig change."
     },
     "fuzz:acp_command_output_utf8": {
       "covers": [
@@ -674,6 +695,32 @@
       },
       "why": "Fuzz target capture_retention_parse covering src/core/workspace/capture_retention.zig."
     },
+    "fuzz:cert_chain_check": {
+      "covers": [
+        "src/core/shared/cert_chain_check.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/cert_chain_check/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "cert_chain_check"
+      },
+      "why": "Fuzz target cert_chain_check covering src/core/shared/cert_chain_check.zig."
+    },
+    "fuzz:cert_name_constraints": {
+      "covers": [
+        "src/core/shared/cert_chain_check.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/cert_name_constraints/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "cert_name_constraints"
+      },
+      "why": "Fuzz target cert_name_constraints covering src/core/shared/cert_chain_check.zig."
+    },
     "fuzz:cert_der_check": {
       "covers": [
         "src/core/shared/cert_der_check.zig"
@@ -713,18 +760,19 @@
       },
       "why": "Fuzz target checkpoint_provider_block covering src/core/compactor/compactor.zig."
     },
-    "fuzz:checksum_hex": {
+    "fuzz:cli_config_authority": {
       "covers": [
-        "src/core/upgrade/upgrade_helpers.zig"
+        "src/core/cli/cli_config.zig",
+        "src/core/permissions/control_file_targets.zig"
       ],
       "own": [
-        "tests/fuzz/corpus/checksum_hex/"
+        "tests/fuzz/corpus/cli_config_authority/"
       ],
       "jobs": [],
       "measure": {
-        "zig-test": "checksum_hex"
+        "zig-test": "cli_config_authority"
       },
-      "why": "Fuzz target checksum_hex covering src/core/upgrade/upgrade_helpers.zig."
+      "why": "Fuzz target cli_config_authority covering src/core/cli/cli_config.zig."
     },
     "fuzz:cli_flags": {
       "covers": [
@@ -738,6 +786,19 @@
         "zig-test": "cli_flags"
       },
       "why": "Fuzz target cli_flags covering src/core/cli/cli_flags.zig."
+    },
+    "fuzz:clip_line_around_match": {
+      "covers": [
+        "src/core/tooling/tool_result_limits.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/clip_line_around_match/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "clip_line_around_match"
+      },
+      "why": "Fuzz target clip_line_around_match covering src/core/tooling/tool_result_limits.zig."
     },
     "fuzz:clipboard_read": {
       "covers": [
@@ -908,6 +969,19 @@
       },
       "why": "Fuzz target control_dir_command covering src/core/app/app_control_runtime.zig."
     },
+    "fuzz:control_file_fx_folder": {
+      "covers": [
+        "src/core/permissions/control_file_targets.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/control_file_fx_folder/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "control_file_fx_folder"
+      },
+      "why": "Fuzz target control_file_fx_folder covering src/core/permissions/control_file_targets.zig."
+    },
     "fuzz:control_file_settings": {
       "covers": [
         "src/core/permissions/control_file_targets.zig"
@@ -1077,19 +1151,6 @@
       },
       "why": "Fuzz target edit_failure_hints covering src/core/tooling/file_mutation.zig."
     },
-    "fuzz:edit_range": {
-      "covers": [
-        "src/core/tooling/edit_range.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/edit_range/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "edit_range"
-      },
-      "why": "Fuzz target edit_range covering src/core/tooling/edit_range.zig."
-    },
     "fuzz:effort_update_refusal": {
       "covers": [
         "src/core/shared/gateway_error_format.zig"
@@ -1207,6 +1268,19 @@
       },
       "why": "Fuzz target fuzzy_match covering src/core/shared/fuzzy_match.zig."
     },
+    "fuzz:fx_login_failure_no_fallback": {
+      "covers": [
+        "src/core/auth/credentials.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/fx_login_failure_no_fallback/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "fx_login_failure_no_fallback"
+      },
+      "why": "Fuzz target fx_login_failure_no_fallback covering src/core/auth/credentials.zig."
+    },
     "fuzz:fx_login_replace_rejected": {
       "covers": [
         "src/core/auth/credentials.zig"
@@ -1311,6 +1385,19 @@
       },
       "why": "Fuzz target gateway_json_decode covering src/gateway/client.zig."
     },
+    "fuzz:gateway_replay_metadata": {
+      "covers": [
+        "src/gateway/vercel_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gateway_replay_metadata/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gateway_replay_metadata"
+      },
+      "why": "Fuzz target gateway_replay_metadata covering src/gateway/vercel_protocol.zig."
+    },
     "fuzz:gateway_team_display": {
       "covers": [
         "src/core/shared/types.zig"
@@ -1362,6 +1449,20 @@
         "zig-test": "gemini_refusal_key"
       },
       "why": "Fuzz target gemini_refusal_key covering src/gateway/google_gemini.zig."
+    },
+    "fuzz:gemini_tool_images": {
+      "covers": [
+        "src/core/agent/runtime/request_image_budget.zig",
+        "src/gateway/gemini_interactions_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/gemini_tool_images/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "gemini_tool_images"
+      },
+      "why": "Fuzz target gemini_tool_images covering src/gateway/gemini_interactions_protocol.zig."
     },
     "fuzz:google_http_date": {
       "covers": [
@@ -1661,19 +1762,6 @@
         "zig-test": "intercom_contact"
       },
       "why": "Fuzz target intercom_contact covering src/core/intercom/contact.zig."
-    },
-    "fuzz:jev_decision": {
-      "covers": [
-        "src/builtins/gateway/typesafe_permission_reviewer.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/jev_decision/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "jev_decision"
-      },
-      "why": "Fuzz target jev_decision covering src/builtins/gateway/typesafe_permission_reviewer.zig."
     },
     "fuzz:journal_crash_count": {
       "covers": [
@@ -2299,6 +2387,32 @@
       },
       "why": "Fuzz target oauth_reply_secrets covering src/core/auth/oauth.zig."
     },
+    "fuzz:oauth_signin_url_validation": {
+      "covers": [
+        "src/core/auth/oauth.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/oauth_signin_url_validation/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "oauth_signin_url_validation"
+      },
+      "why": "Fuzz target oauth_signin_url_validation covering src/core/auth/oauth.zig."
+    },
+    "fuzz:old_login_swap_digest": {
+      "covers": [
+        "src/core/auth/oauth_session.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/old_login_swap_digest/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "old_login_swap_digest"
+      },
+      "why": "Fuzz target old_login_swap_digest covering src/core/auth/oauth_session.zig."
+    },
     "fuzz:out_of_credits": {
       "covers": [
         "src/core/shared/gateway_error_format.zig"
@@ -2376,6 +2490,19 @@
         "zig-test": "profile_parse"
       },
       "why": "Fuzz target profile_parse covering src/core/profiles/profiles.zig."
+    },
+    "fuzz:project_settings_profile_only": {
+      "covers": [
+        "src/core/config/config_runtime.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/project_settings_profile_only/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "project_settings_profile_only"
+      },
+      "why": "Fuzz target project_settings_profile_only covering src/core/config/config_runtime.zig."
     },
     "fuzz:prose_wrap": {
       "covers": [
@@ -2545,6 +2672,20 @@
         "zig-test": "recent_file"
       },
       "why": "Fuzz target recent_file covering src/core/session_manager/recent.zig."
+    },
+    "fuzz:recovery_retry_budget": {
+      "covers": [
+        "src/core/recovery/recovery.zig",
+        "src/core/agent/runtime/recovery_fuzz.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/recovery_retry_budget/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "recovery_retry_budget"
+      },
+      "why": "Fuzz target recovery_retry_budget covering src/core/recovery/recovery.zig."
     },
     "fuzz:regex_compile": {
       "covers": [
@@ -2767,6 +2908,19 @@
       },
       "why": "Fuzz target secret_pieces covering src/core/shared/text_utils.zig."
     },
+    "fuzz:sensitive_auto_write_target": {
+      "covers": [
+        "src/core/tooling/tool_admission.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/sensitive_auto_write_target/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "sensitive_auto_write_target"
+      },
+      "why": "Fuzz target sensitive_auto_write_target covering src/core/tooling/tool_admission.zig."
+    },
     "fuzz:session_address": {
       "covers": [
         "src/core/session/session_adapter.zig"
@@ -2988,6 +3142,19 @@
       },
       "why": "Fuzz target sgr_state covering src/ui/assistant/pacer.zig."
     },
+    "fuzz:shell_action_repair": {
+      "covers": [
+        "src/tools/shell/shell.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/shell_action_repair/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "shell_action_repair"
+      },
+      "why": "Fuzz target shell_action_repair covering src/tools/shell/shell.zig."
+    },
     "fuzz:shell_parity": {
       "covers": [
         "src/core/shell_command/command_effect.zig"
@@ -3117,6 +3284,19 @@
         "zig-test": "stable_tool_result_stamps"
       },
       "why": "Fuzz target stable_tool_result_stamps covering src/core/agent/runtime/execution_memory.zig."
+    },
+    "fuzz:std_cert_der_bounds": {
+      "covers": [
+        "src/core/shared/cert_der_check.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/std_cert_der_bounds/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "std_cert_der_bounds"
+      },
+      "why": "Fuzz target std_cert_der_bounds covering src/core/shared/cert_der_check.zig."
     },
     "fuzz:still_image_first_frame": {
       "covers": [

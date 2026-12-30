@@ -33,6 +33,7 @@ entries=(
   "3|9|bun tests/tla/drivers/drive.mjs write --walks 20 --seed 4"
   "3|10|bun tests/tla/drivers/drive.mjs cutoff --walks 20 --seed 5"
   "3|10|bun tests/tla/drivers/drive.mjs cutoff --walks 1 --seed 5 --release-lag 5200"
+  "3|10|bun tests/tla/drivers/drive.mjs cutoff --walks 1 --seed 5 --record-lag 6500"
   "3|9|bun tests/tla/drivers/drive.mjs handoff --walks 25 --seed 7"
   "3|1|bun tests/tla/drivers/drive.mjs leased --walks 40 --seed 12"
   "3|4|bun tests/tla/drivers/drive.mjs leased --walks 20 --seed 12 --lease-lag 150"

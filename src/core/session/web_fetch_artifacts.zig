@@ -1,6 +1,5 @@
 const std = @import("std");
 const fmt_rt = @import("../shared/fmt_rt.zig");
-const config_runtime = @import("../config/config_runtime.zig");
 const io_mod = @import("../shared/io.zig");
 const session_child_store = @import("session_child_store.zig");
 const testing_fifo = @import("../shared/testing_fifo.zig");
@@ -697,7 +696,7 @@ test "web_fetch artifact quota reconciles existing files on resume" {
     defer alloc.free(session_dir);
     const artifact_dir = try std.Io.Dir.path.join(alloc, &.{ session_dir, relative_dir });
     defer alloc.free(artifact_dir);
-    try config_runtime.makeAbsolutePath(artifact_dir);
+    try @import("../config/config_runtime.zig").makeAbsolutePath(artifact_dir);
     const existing_path = try std.Io.Dir.path.join(alloc, &.{ artifact_dir, "artifact-existing.bin" });
     defer alloc.free(existing_path);
     try createFileAbsolute(existing_path, "abc");
@@ -740,7 +739,7 @@ test "web_fetch failed artifact write rolls back quota reservation" {
 
     const final_dir = try std.Io.Dir.path.join(alloc, &.{ store.dir, "artifact-conflict.bin" });
     defer alloc.free(final_dir);
-    try config_runtime.makeAbsolutePath(final_dir);
+    try @import("../config/config_runtime.zig").makeAbsolutePath(final_dir);
 
     try std.testing.expectError(error.IsDir, store.writeWithHandleForTest(alloc, "artifact-conflict.bin", "application/octet-stream", "ab"));
     try std.testing.expectEqual(@as(usize, 0), store.usedBytesForTest());
@@ -762,7 +761,7 @@ test "web_fetch artifact store refuses symlinks and partial temp files determini
         defer alloc.free(session_dir);
         const artifact_dir = try std.Io.Dir.path.join(alloc, &.{ session_dir, relative_dir });
         defer alloc.free(artifact_dir);
-        try config_runtime.makeAbsolutePath(artifact_dir);
+        try @import("../config/config_runtime.zig").makeAbsolutePath(artifact_dir);
         const temp_path = try std.Io.Dir.path.join(alloc, &.{ artifact_dir, ".artifact-leftover.tmp" });
         defer alloc.free(temp_path);
         try createFileAbsolute(temp_path, "partial");
@@ -840,7 +839,7 @@ test "web_fetch corrupt durable artifact store fails instead of degrading to sto
     defer alloc.free(session_dir);
     const artifact_dir = try std.Io.Dir.path.join(alloc, &.{ session_dir, relative_dir });
     defer alloc.free(artifact_dir);
-    try config_runtime.makeAbsolutePath(artifact_dir);
+    try @import("../config/config_runtime.zig").makeAbsolutePath(artifact_dir);
     const corrupt_path = try std.Io.Dir.path.join(alloc, &.{ artifact_dir, "not-managed.bin" });
     defer alloc.free(corrupt_path);
     try createFileAbsolute(corrupt_path, "corrupt");

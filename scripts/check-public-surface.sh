@@ -71,7 +71,7 @@ fi
 
 # Which ticket, pull request, or review led to a line is history: it goes in
 # the commit and the pull request, not in code, a comment, or a test name
-# (R4.9, R6.4). The patterns, in any case: a ticket ID with or without its
+# (RULES W9). The patterns, in any case: a ticket ID with or without its
 # dash; a review stage; a pull request named as the source of a line; a
 # security finding ID; a #number in a comment, which reads as a pull request,
 # so a comment writes "the 100th event", not "event #100"; and a #number in
@@ -81,7 +81,7 @@ fi
 # checked first, and letter classes stand in for the slower -i. A scan exits 1
 # when nothing matches; any other failure stops the check, so a broken scan
 # never passes.
-code_paths=(src tests scripts benchmarks sdk build.zig build_test_env.zig build_cold_blobs.zig
+code_paths=(src tests scripts benchmarks sdk build.zig build_test_env.zig build_cold_blobs.zig build_std_tls.zig
   ':(exclude)scripts/check-public-surface.sh' ':(exclude)sdk/AGENTS.md')
 history_status=0
 history_notes="$(clean_git . grep -n -I -E \

@@ -1,18 +1,22 @@
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
 import pathlib
+import random
 import re
+import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
 import textwrap
 import unittest
 
 from scripts.tests.git_env import run_git
-from scripts.tests.workflow_text import first_code_line, has_line, header_line, step_end, step_index, top_level_block, workflow_job
+from scripts.tests.workflow_text import first_code_line, has_line, header_line, read_workflow, step_end, step_index, top_level_block, workflow_job
 
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
@@ -176,12 +180,21 @@ def keeps_every_waiting_publish(workflow: str) -> bool:
     return has_line(block, "cancel-in-progress: false", indent="  ") and has_line(block, "queue: max", indent="  ")
 
 
-def add_package(path: pathlib.Path, name: str) -> None:
-    manifest = json.dumps({"name": name, "version": VERSION}).encode()
+def add_package(
+    path: pathlib.Path, name: str, *, version: str = VERSION, payload: bytes | None = None, optional_deps: dict[str, str] | None = None,
+) -> bytes:
+    data: dict[str, object] = {"name": name, "version": version}
+    if optional_deps is not None:
+        data["optionalDependencies"] = optional_deps
+    entries = [("package/package.json", json.dumps(data).encode())]
+    if payload is not None:
+        entries.append(("package/payload.bin", payload))
     with tarfile.open(path, "w:gz") as archive:
-        info = tarfile.TarInfo("package/package.json")
-        info.size = len(manifest)
-        archive.addfile(info, io.BytesIO(manifest))
+        for arcname, content in entries:
+            info = tarfile.TarInfo(arcname)
+            info.size = len(content)
+            archive.addfile(info, io.BytesIO(content))
+    return path.read_bytes()
 
 
 class PublishQueueTests(unittest.TestCase):
@@ -435,6 +448,144 @@ class WaitForPublishedPackagesTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertFalse((self.root / "calls.json").exists(), "npm must not be asked about an empty version")
         self.assertIn("::error::LIBFX_VERSION is empty", result.stdout)
+
+
+def _find_bash4() -> str | None:
+    for candidate in (shutil.which("bash"), "/opt/homebrew/bin/bash", "/usr/local/bin/bash", "/bin/bash"):
+        if candidate and os.access(candidate, os.X_OK):
+            probe = subprocess.run([candidate, "-c", 'printf "%s" "${BASH_VERSINFO[0]}"'], capture_output=True, text=True, timeout=10)
+            if probe.returncode == 0 and probe.stdout.isdigit() and int(probe.stdout) >= 4:
+                return candidate
+    return None
+
+
+def _populate_bundle(folder: pathlib.Path, version: str, payloads: dict[str, bytes], *, corrupt: bool = False) -> dict[str, str]:
+    (folder / "libfx-native").mkdir(parents=True, exist_ok=True)
+    deps, hashes, lines = {name: version for name in PACKAGES[1:]}, {}, []
+    for idx, name in enumerate(PACKAGES):
+        rel = "libfx-package.tgz" if idx == 0 else f"libfx-native/{name[len('@libfx/'):]}.tgz"
+        digest = hashlib.sha256(add_package(folder / rel, name, version=version, payload=payloads[name], optional_deps=deps if idx == 0 else None)).hexdigest()
+        hashes[name] = digest
+        shown = (("0" if digest[0] != "0" else "1") + digest[1:]) if (corrupt and idx == 0) else digest
+        lines.append(f"{shown}  {rel}\n")
+    (folder / "libfx-packages.sha256").write_text("".join(lines), encoding="utf-8")
+    return hashes
+
+
+class PublishArtifactIsolationTests(unittest.TestCase):
+    PUBLISH_STEP = "Publish the verified archive with npm trusted publishing"
+    CONFIRM_STEP = "Confirm dev publish moves the dev tag forward"
+
+    def setUp(self) -> None:
+        self.job = read_workflow(textwrap.dedent(workflow_job(WORKFLOW_PATH.read_text(encoding="utf-8"), "publish")))
+        steps = self.job["steps"]
+        self.download = next(s for s in steps if str(s.get("uses", "")).startswith("actions/download-artifact@") and (s.get("with") or {}).get("name") == "libfx-package")
+        self.checksum = next(s for s in steps if "sha256sum" in str(s.get("run", "")) and "libfx-packages.sha256" in str(s.get("run", "")))
+        self.confirm = next(s for s in steps if s.get("name") == self.CONFIRM_STEP)
+        self.publish = next(s for s in steps if s.get("name") == self.PUBLISH_STEP)
+
+    def _run(self, script: str, cwd: pathlib.Path, env: dict[str, str], shell: str = "bash") -> subprocess.CompletedProcess[str]:
+        return subprocess.run([shell, "-c", script], cwd=cwd, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=60)
+
+    def _write_tools(self, tools: pathlib.Path, *, include_npm: bool = False) -> None:
+        tools.mkdir(parents=True, exist_ok=True)
+        shims: list[tuple[str, str]] = []
+        if shutil.which("sha256sum") is None:
+            shims.append(("sha256sum", "#!/usr/bin/env python3\nimport hashlib, pathlib, sys\nassert sys.argv[1] == '--check', sys.argv\n"
+                          "ok = all((p := pathlib.Path(n.lstrip('*'))).is_file() and hashlib.sha256(p.read_bytes()).hexdigest() == d "
+                          "for d, n in (l.split(None, 1) for l in pathlib.Path(sys.argv[2]).read_text().splitlines()))\nraise SystemExit(0 if ok else 1)\n"))
+        if include_npm:
+            shims.append(("npm", "#!/usr/bin/env python3\nimport hashlib, json, os, pathlib, sys, tarfile\na = sys.argv[1:]\n"
+                          "if a and a[0] == 'view': raise SystemExit(1)\nassert a and a[0] == 'publish', a\n"
+                          "p = pathlib.Path(next(x for x in a[1:] if not x.startswith('-')))\n"
+                          "with tarfile.open(p, 'r:gz') as tf: name = json.loads(tf.extractfile('package/package.json').read())['name']\n"
+                          "with pathlib.Path(os.environ['PUBLISH_LOG']).open('a', encoding='utf-8') as out:\n"
+                          "    out.write(json.dumps({'name': name, 'resolved': str(p.resolve()), 'sha256': hashlib.sha256(p.read_bytes()).hexdigest()}) + '\\n')\n"))
+        for name, body in shims:
+            (tools / name).write_text(body, encoding="utf-8")
+            (tools / name).chmod(0o755)
+
+    def _trials(self, base: pathlib.Path):
+        rng = random.Random(20261227)
+        for trial in range(5):
+            tag = f"{trial}-{rng.randrange(1000, 9999)}"
+            rt_name = rng.choice((f"runner temp {tag}", f"rt  two spaces {tag}", f"pkg-{tag} dir"))
+            version = f"{rng.randint(1, 9)}.{rng.randint(0, 20)}.{rng.randint(0, 20)}"
+            real, decoy = {}, {}
+            for name in PACKAGES:
+                r, d = rng.randbytes(rng.randint(24, 96)), rng.randbytes(rng.randint(24, 96))
+                real[name], decoy[name] = r, (d + b"x" if d == r else d)
+            yield trial, rt_name, version, real, decoy, base / f"checkout {tag}", base / rt_name
+
+    def test_publish_wiring_uses_runner_temp_artifacts(self) -> None:
+        self.assertIsNone(((self.job.get("defaults") or {}).get("run") or {}).get("working-directory"))
+        for step in (self.checksum, self.confirm, self.publish):
+            self.assertIsNone(step.get("working-directory"))
+        self.assertNotIn("RUNNER_TEMP/artifacts", self.confirm["run"])
+        steps = self.job["steps"]
+        self.assertLess(steps.index(self.download), steps.index(self.checksum))
+        self.assertLess(steps.index(self.checksum), steps.index(self.publish))
+        with self.subTest("download path"):
+            self.assertEqual((self.download.get("with") or {}).get("path"), "${{ runner.temp }}/artifacts")
+        with self.subTest("publish cd"):
+            self.assertTrue(has_line(self.publish["run"], 'cd "$RUNNER_TEMP/artifacts"'))
+
+    def test_checksum_reads_only_runner_temp_artifacts(self) -> None:
+        with tempfile.TemporaryDirectory() as temp:
+            base = pathlib.Path(temp)
+            tools = base / "tools"
+            self._write_tools(tools)
+            for trial, rt_name, version, real, decoy, checkout, runner_temp in self._trials(base):
+                artifacts = runner_temp / "artifacts"
+                env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(runner_temp)}
+                with self.subTest(trial=trial, runner_temp=rt_name):
+                    _populate_bundle(artifacts, version, real)
+                    _populate_bundle(checkout, version, decoy, corrupt=True)
+                    ok = self._run(self.checksum["run"], checkout, env)
+                    self.assertEqual(ok.returncode, 0, ok.stdout + ok.stderr)
+                    _populate_bundle(checkout, version, decoy)
+                    _populate_bundle(artifacts, version, real, corrupt=True)
+                    self.assertNotEqual(self._run(self.checksum["run"], checkout, env).returncode, 0)
+                    shutil.rmtree(artifacts)
+                    self.assertNotEqual(self._run(self.checksum["run"], checkout, env).returncode, 0)
+
+    def test_publish_reads_only_runner_temp_artifacts(self) -> None:
+        bash4 = _find_bash4()
+        if bash4 is None or shutil.which("jq") is None:
+            if sys.platform.startswith("linux") or os.environ.get("CI"):
+                self.fail("bash 4+ and jq are required on Linux/CI to run the publish step")
+            self.skipTest("bash 4+ and jq are required locally; publish step uses associative arrays")
+        with tempfile.TemporaryDirectory() as temp:
+            base = pathlib.Path(temp)
+            tools = base / "tools"
+            self._write_tools(tools, include_npm=True)
+            for trial, rt_name, version, real, decoy, checkout, runner_temp in self._trials(base):
+                artifacts, log = runner_temp / "artifacts", base / f"pub-{trial}.jsonl"
+                real_hashes = _populate_bundle(artifacts, version, real)
+                decoy_hashes = _populate_bundle(checkout, version, decoy)
+                env = {**os.environ, "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", "RUNNER_TEMP": str(runner_temp),
+                       "LIBFX_VERSION": version, "NPM_TAG": "latest", "CHANNEL": "stable", "PUBLISH_LOG": str(log)}
+                with self.subTest(trial=trial, runner_temp=rt_name):
+                    res = self._run(self.publish["run"], checkout, env, shell=bash4)
+                    self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                    rows = list(map(json.loads, log.read_text(encoding="utf-8").splitlines()))
+                    self.assertEqual((len(rows), rows[-1]["name"]), (len(PACKAGES), "libfx"))
+                    self.assertEqual({r["name"]: r["sha256"] for r in rows}, real_hashes)
+                    self.assertNotEqual(real_hashes, decoy_hashes)
+                    self.assertTrue(all(pathlib.Path(r["resolved"]).is_relative_to(artifacts.resolve()) for r in rows))
+                if trial == 0:
+                    (artifacts / "libfx-native" / "libfx-linux-x64-gnu.tgz").unlink()
+                    log.unlink()
+                    self.assertNotEqual(self._run(self.publish["run"], checkout, env, shell=bash4).returncode, 0)
+                    if log.exists():
+                        seen = list(map(json.loads, log.read_text(encoding="utf-8").splitlines()))
+                        self.assertTrue(all(pathlib.Path(r["resolved"]).is_relative_to(artifacts.resolve()) for r in seen))
+                        self.assertTrue({"@libfx/libfx-linux-x64-gnu", "libfx"}.isdisjoint(r["name"] for r in seen))
+                    _populate_bundle(artifacts, version, real)
+                    (artifacts / "libfx-package.tgz").unlink()
+                    log.unlink(missing_ok=True)
+                    self.assertNotEqual(self._run(self.publish["run"], checkout, env, shell=bash4).returncode, 0)
+                    self.assertFalse(log.exists())
 
 
 if __name__ == "__main__":

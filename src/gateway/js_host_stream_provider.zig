@@ -27,7 +27,7 @@ pub const transport = host_stream_provider.Transport{
     .retry_after_fn = retryAfter,
 };
 
-const provider_context = host_stream_provider.initContext(builtin_gateway.buildAgentRequest, .{ .resolve = builtin_gateway.agentChatUrl }, transport);
+const provider_context = host_stream_provider.initContext(builtin_gateway.buildAgentRequest, .{ .resolve = builtin_gateway.defaultChatUrl }, transport);
 
 pub fn provider() stream_provider.Provider {
     return host_stream_provider.provider(@constCast(&provider_context));

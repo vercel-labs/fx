@@ -7,13 +7,15 @@
 //! report can say which subagent did what. Every agent's worker thread
 //! records here, so one mutex guards the ring.
 
+const builtin = @import("builtin");
 const std = @import("std");
 const io_mod = @import("../shared/io.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const chat_totals = @import("../shared/chat_totals.zig");
 
-pub const ring_capacity: usize = 128;
+pub const ring_capacity: usize = if (builtin.target.cpu.arch.isWasm()) 16 else 128;
 const max_session_id_len: usize = 64;
+const max_name_len: usize = 64;
 pub const max_model_len: usize = 96;
 const max_label_len: usize = 16;
 /// Bytes kept of a turn's prompt: enough to say what the subagent was asked.
@@ -31,6 +33,8 @@ pub const Turn = struct {
     ended_at_ms: i64 = 0,
     session_id_buf: [max_session_id_len]u8 = @splat(0),
     session_id_len: u8 = 0,
+    name_buf: [max_name_len]u8 = @splat(0),
+    name_len: u8 = 0,
     model_buf: [max_model_len]u8 = @splat(0),
     model_len: u8 = 0,
     effort_buf: [max_label_len]u8 = @splat(0),
@@ -44,6 +48,11 @@ pub const Turn = struct {
     /// The subagent's session ID: the name of its folder in the session store.
     pub fn sessionId(self: *const Turn) []const u8 {
         return self.session_id_buf[0..self.session_id_len];
+    }
+
+    /// The subagent's name, or empty for a one-off or unnamed subagent.
+    pub fn name(self: *const Turn) []const u8 {
+        return self.name_buf[0..self.name_len];
     }
 
     pub fn model(self: *const Turn) []const u8 {
@@ -71,6 +80,7 @@ pub const Start = struct {
     subagent_id: u64,
     chat: u64 = 0,
     session_id: []const u8,
+    name: []const u8 = "",
     model: []const u8,
     effort: []const u8,
     prompt: []const u8,
@@ -125,6 +135,7 @@ pub fn recordStart(start: Start) void {
     slot.ended_at_ms = 0;
     slot.outcome_len = 0;
     copyInto(&slot.session_id_buf, &slot.session_id_len, start.session_id);
+    copyInto(&slot.name_buf, &slot.name_len, start.name);
     copyInto(&slot.model_buf, &slot.model_len, start.model);
     copyInto(&slot.effort_buf, &slot.effort_len, start.effort);
     copyInto(&slot.prompt_buf, &slot.prompt_len, keptPrompt(start.prompt));
@@ -197,14 +208,15 @@ pub fn chatTotalTurns(chat: u64) ?u64 {
     return counted.turns;
 }
 
-pub fn reset() void {
+pub fn resetForTest() void {
+    if (comptime !builtin.is_test) @compileError("resetForTest is test-only");
     const zio = io_mod.getIo();
     mutex.lockUncancelable(zio);
     defer mutex.unlock(zio);
     head = 0;
     stored = 0;
     total = 0;
-    chat_turns.clear();
+    chat_turns.chats = @splat(0);
 }
 
 const testing = std.testing;
@@ -230,12 +242,15 @@ fn freeForTest(turns: []Turn) void {
 }
 
 test "a subagent turn keeps its session, model, prompt, and outcome" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
-    recordStart(startForTest(4, "child-cards"));
+    var start = startForTest(4, "child-cards");
+    start.name = "cards";
+    recordStart(start);
     var turns = try snapshotForTest();
     try testing.expectEqual(@as(usize, 1), turns.len);
+    try testing.expectEqualStrings("cards", turns[0].name());
     try testing.expectEqualStrings("running", turns[0].outcome());
     freeForTest(turns);
 
@@ -254,8 +269,8 @@ test "a subagent turn keeps its session, model, prompt, and outcome" {
 }
 
 test "a turn with no number, and an end with no start, record nothing" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     recordStart(startForTest(0, "child-root"));
     recordEnd(9, "completed", 2000);
@@ -266,8 +281,8 @@ test "a turn with no number, and an end with no start, record nothing" {
 }
 
 test "the ring keeps the newest turns and counts every turn" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     var id: u64 = 1;
     while (id <= ring_capacity + 1) : (id += 1) recordStart(startForTest(id, "child"));
@@ -283,8 +298,8 @@ test "the ring keeps the newest turns and counts every turn" {
 }
 
 test "long values are cut on a UTF-8 boundary" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     var model_name: [max_model_len + 1]u8 = undefined;
     @memset(model_name[0 .. max_model_len - 1], 'a');
@@ -337,11 +352,11 @@ test "a prompt cut keeps no part of a secret the cut splits" {
 }
 
 test "a reset clears the turns" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     recordStart(startForTest(2, "child"));
-    reset();
+    resetForTest();
     const turns = try snapshotForTest();
     defer freeForTest(turns);
     try testing.expectEqual(@as(usize, 0), turns.len);
@@ -349,8 +364,8 @@ test "a reset clears the turns" {
 }
 
 test "the ring matches a reference list on seeded random sequences" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     const Ref = struct { id: u64, ended: bool };
     var reference: std.ArrayList(Ref) = .empty;
@@ -362,7 +377,7 @@ test "the ring matches a reference list on seeded random sequences" {
     while (seed < 64) : (seed += 1) {
         var prng = std.Random.DefaultPrng.init(seed);
         const random = prng.random();
-        reset();
+        resetForTest();
         reference.clearRetainingCapacity();
         var next_id: u64 = 1;
         const steps = random.uintAtMost(u32, 400);
@@ -370,7 +385,7 @@ test "the ring matches a reference list on seeded random sequences" {
         while (step < steps) : (step += 1) {
             const roll = random.uintLessThan(u8, 100);
             if (roll == 0) {
-                reset();
+                resetForTest();
                 reference.clearRetainingCapacity();
             } else if (roll < 60 or reference.items.len == 0) {
                 recordStart(startForTest(next_id, "child"));
@@ -396,8 +411,8 @@ test "the ring matches a reference list on seeded random sequences" {
 }
 
 test "turns recorded from many threads stay bounded and each end lands on its start" {
-    reset();
-    defer reset();
+    resetForTest();
+    defer resetForTest();
 
     const thread_count = 16;
     const per_thread = 10_000;

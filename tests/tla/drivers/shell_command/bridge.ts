@@ -145,7 +145,8 @@ function config(design: Design, body: string): string {
     `  Design = "${design}"`,
     '  AdmissionReads = "normalized"',
     "  GuessAmbiguous = FALSE",
-    "  MaxCalls = 3",
+    "  RepairCorrupted = FALSE",
+    "  MaxCalls = 4",
     "",
   ].join("\n");
 }

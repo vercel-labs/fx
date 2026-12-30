@@ -56,23 +56,6 @@ fn tokenMatch(
     return if (actual.eql(expected)) .matched else .mismatched;
 }
 
-fn readLinuxProcStat(file: std.Io.File, buffer: []u8) !usize {
-    if (builtin.target.os.tag != .linux) return error.ProcessIdentityUnsupported;
-    while (true) {
-        const rc = std.posix.system.read(file.handle, buffer.ptr, buffer.len);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => {
-                const read_len: usize = @intCast(rc);
-                if (read_len == 0) return error.ProcessNotFound;
-                return read_len;
-            },
-            .INTR => continue,
-            .SRCH => return error.ProcessNotFound,
-            else => return error.ProcessIdentityUnavailable,
-        }
-    }
-}
-
 fn captureLinuxToken(
     alloc: Allocator,
     pid: std.posix.pid_t,
@@ -119,7 +102,7 @@ fn captureLinuxToken(
     };
     defer stat_file.close(zio);
     var stat_text: [4096]u8 = undefined;
-    const stat_text_len = try readLinuxProcStat(stat_file, &stat_text);
+    const stat_text_len = try process_tree.readLinuxProcFile(stat_file, &stat_text);
     const stat = stat_text[0..stat_text_len];
     const close_paren = std.mem.findScalarLast(u8, stat, ')') orelse
         return error.ProcessIdentityUnavailable;

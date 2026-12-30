@@ -33,8 +33,10 @@
 (*   cross_unarmed      an unarmed wait reports a crossing                 *)
 (*   never_cross        a wait never reports a crossing                    *)
 (*   steer_never_cross  a steering yield never reports a crossing          *)
-(*   no_rearm           output during a wait does not arm it               *)
-(*   ceiling_late       a wait runs one tick past its ceiling              *)
+(*   no_rearm            output during a wait does not arm it              *)
+(*   ceiling_late        a wait runs one tick past its ceiling             *)
+(*   cross_while_active  an active command reports a crossing              *)
+(*   lose_deferred       a deferred active crossing is forgotten           *)
 (***************************************************************************)
 EXTENDS Naturals
 
@@ -45,7 +47,7 @@ CONSTANTS
 
 Bugs == {"none", "notice_any_quiet", "notice_when_done", "end_at_crossing",
          "cross_unarmed", "never_cross", "steer_never_cross", "no_rearm",
-         "ceiling_late"}
+         "ceiling_late", "cross_while_active", "lose_deferred"}
 
 ASSUME /\ Limit \in 1..6 /\ MaxCeil \in 0..12 /\ Bug \in Bugs
 
@@ -65,14 +67,17 @@ VARIABLES
     outDuring,    \* output came during the wait (a ghost)
     spellCrosses, \* crossings reported in the current quiet spell (a ghost, 0..2)
     result,       \* the last result a wait returned
-    steerDue      \* steering is due (steerYieldDue) during the open wait
+    steerDue,     \* steering is due (steerYieldDue) during the open wait
+    deferred,     \* quiet_deferred_output_ms matches the current quiet spell
+    shouldDefer   \* ghost: a crossing in this spell was withheld for activity
 
 vars == <<cmd, quiet, waiting, ceil, waitAge, armed, polled, under, outDuring,
-          spellCrosses, result, steerDue>>
+          spellCrosses, result, steerDue, deferred, shouldDefer>>
 
 NoResult == [end |-> "none", running |-> FALSE, quietDue |-> FALSE,
              notice |-> FALSE, crossed |-> FALSE, armed |-> FALSE,
-             under |-> FALSE, output |-> FALSE, waitAge |-> 0, ceil |-> 0]
+             under |-> FALSE, output |-> FALSE, waitAge |-> 0, ceil |-> 0,
+             active |-> FALSE, deferredIn |-> FALSE]
 
 Due == quiet >= Limit
 
@@ -95,6 +100,8 @@ TypeOK ==
     /\ result.end \in Ends
     /\ result.crossed \in BOOLEAN
     /\ steerDue \in BOOLEAN
+    /\ deferred \in BOOLEAN
+    /\ shouldDefer \in BOOLEAN
 
 Init ==
     /\ cmd = "running"
@@ -109,6 +116,8 @@ Init ==
     /\ spellCrosses = 0
     /\ result = NoResult
     /\ steerDue = FALSE
+    /\ deferred = FALSE
+    /\ shouldDefer = FALSE
 
 \* The command prints: Entry.appendOutput on the worker thread.
 Output ==
@@ -118,6 +127,8 @@ Output ==
     /\ under' = (under \/ waiting)
     /\ outDuring' = (outDuring \/ waiting)
     /\ spellCrosses' = 0
+    /\ deferred' = FALSE
+    /\ shouldDefer' = FALSE
     /\ UNCHANGED <<cmd, waiting, ceil, waitAge, armed, result, steerDue>>
 
 \* The command exits: Entry.workerMain reaches a terminal state.
@@ -125,7 +136,7 @@ Finish ==
     /\ cmd = "running"
     /\ cmd' = "done"
     /\ polled' = FALSE
-    /\ UNCHANGED <<quiet, waiting, ceil, waitAge, armed, under, outDuring, spellCrosses, result, steerDue>>
+    /\ UNCHANGED <<quiet, waiting, ceil, waitAge, armed, under, outDuring, spellCrosses, result, steerDue, deferred, shouldDefer>>
 
 \* One tick of the clock. An open wait has looked since the last change. Its
 \* age stops one tick past the ceiling: the code tells no later age apart.
@@ -134,7 +145,7 @@ Tick ==
     /\ quiet' = IF quiet + 1 > QSat THEN QSat ELSE quiet + 1
     /\ waitAge' = IF waiting /\ waitAge <= ceil THEN waitAge + 1 ELSE waitAge
     /\ polled' = FALSE
-    /\ UNCHANGED <<cmd, waiting, ceil, armed, under, outDuring, spellCrosses, result, steerDue>>
+    /\ UNCHANGED <<cmd, waiting, ceil, armed, under, outDuring, spellCrosses, result, steerDue, deferred, shouldDefer>>
 
 \* A wait begins: shell interact on a captured session, quiet_notice.beginWait.
 Begin(c) ==
@@ -147,7 +158,7 @@ Begin(c) ==
     /\ outDuring' = FALSE
     /\ polled' = FALSE
     /\ steerDue' = FALSE
-    /\ UNCHANGED <<cmd, quiet, spellCrosses, result>>
+    /\ UNCHANGED <<cmd, quiet, spellCrosses, result, deferred, shouldDefer>>
 
 \* Steering becomes due during an open wait on a running command
 \* (steerYieldDue). The waiter looks on its next pass.
@@ -155,13 +166,13 @@ Steer ==
     /\ waiting /\ cmd = "running" /\ ~steerDue
     /\ steerDue' = TRUE
     /\ polled' = FALSE
-    /\ UNCHANGED <<cmd, quiet, waiting, ceil, waitAge, armed, under, outDuring, spellCrosses, result>>
+    /\ UNCHANGED <<cmd, quiet, waiting, ceil, waitAge, armed, under, outDuring, spellCrosses, result, deferred, shouldDefer>>
 
 \* The waiter looks: one pass of Runtime.waitOrYield's loop. A finished
 \* command ends the wait first. Next, steering is checked before
 \* quiet_notice.poll: it ends the wait using crossedAt without polling
 \* quiet_notice.
-Poll ==
+PollWith(isActive) ==
     /\ waiting /\ ~polled
     /\ LET steerEnds == cmd = "running" /\ steerDue
            runPoll == cmd = "running" /\ ~steerEnds
@@ -172,27 +183,36 @@ Poll ==
                 ELSE IF Bug = "end_at_crossing" /\ a /\ Due THEN "ceiling"
                 ELSE IF pastCeil THEN "ceiling"
                 ELSE "none"
-           c == CASE e = "steer" -> IF Bug = "steer_never_cross" THEN FALSE
-                                    ELSE IF Bug = "cross_unarmed" THEN Due
-                                    ELSE armed /\ Due
-                  [] e = "ceiling" -> IF Bug = "cross_unarmed" THEN Due
-                                      ELSE IF Bug = "never_cross" THEN FALSE
-                                      ELSE a /\ Due
-                  [] OTHER -> FALSE
-       IN /\ armed' = a
+           raw == CASE e = "steer" -> IF Bug = "steer_never_cross" THEN FALSE
+                                      ELSE IF Bug = "cross_unarmed" THEN Due
+                                      ELSE armed /\ Due
+                    [] e = "ceiling" -> IF Bug = "cross_unarmed" THEN Due
+                                        ELSE IF Bug = "never_cross" THEN FALSE
+                                        ELSE a /\ Due
+                    [] OTHER -> FALSE
+           eligible == e \in {"steer", "ceiling"} /\ Due /\ (raw \/ deferred)
+           defer == eligible /\ isActive /\ Bug # "cross_while_active"
+           c == eligible /\ ~defer
+       IN /\ isActive => eligible
+          /\ armed' = a
           /\ polled' = TRUE
           /\ IF e = "none"
-             THEN UNCHANGED <<waiting, spellCrosses, result, steerDue>>
+             THEN UNCHANGED <<waiting, spellCrosses, result, steerDue, deferred, shouldDefer>>
              ELSE /\ waiting' = FALSE
                   /\ steerDue' = FALSE
+                  /\ deferred' = (defer /\ Bug # "lose_deferred")
+                  /\ shouldDefer' = (eligible /\ isActive)
                   /\ spellCrosses' =
                         IF c THEN (IF spellCrosses < 2 THEN spellCrosses + 1 ELSE 2)
                         ELSE spellCrosses
                   /\ result' = [end |-> e, running |-> cmd = "running",
                                 quietDue |-> Due, notice |-> Notice(cmd = "running"),
                                 crossed |-> c, armed |-> a, under |-> under,
-                                output |-> outDuring, waitAge |-> waitAge, ceil |-> ceil]
+                                output |-> outDuring, waitAge |-> waitAge, ceil |-> ceil,
+                                active |-> isActive, deferredIn |-> deferred]
     /\ UNCHANGED <<cmd, quiet, ceil, waitAge, under, outDuring>>
+
+Poll == \E isActive \in BOOLEAN : PollWith(isActive)
 
 Next ==
     \/ Output
@@ -219,14 +239,23 @@ NoEarlyEnd ==
         (result.end = "steer" \/ (result.end = "ceiling" /\ result.waitAge = result.ceil))
 
 \* (b) A crossing is reported only when the wait saw the command under the
-\* limit and the command is running past the limit at the end.
+\* limit (or inherited a deferred active crossing in the same spell) and the
+\* command is running past the limit at the end.
 CrossingNeedsUnder ==
-    result.crossed => (result.running /\ result.quietDue /\ result.under)
+    result.crossed => (result.running /\ result.quietDue /\ (result.under \/ result.deferredIn))
 
-\* (c) A running wait that saw the command under the limit and ends past it
-\* always reports a crossing.
+\* (c) A running wait that saw the command under the limit (or carried a
+\* deferred crossing) and ends past it while idle always reports a crossing.
 CrossingReported ==
-    (result.running /\ result.under /\ result.quietDue) => result.crossed
+    (result.running /\ result.quietDue /\ ~result.active /\ (result.under \/ result.deferredIn)) => result.crossed
+
+\* A crossing is never emitted while the command is actively using CPU or writing.
+NoCrossWhileActive ==
+    result.crossed => ~result.active
+
+\* Every crossing withheld for activity stays deferred until idle, exit, or output.
+DeferredKept ==
+    deferred \/ ~shouldDefer
 
 \* (d) One quiet spell reports at most one crossing across waits.
 OncePerSpell ==

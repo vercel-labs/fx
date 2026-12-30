@@ -4,8 +4,6 @@ const tool_dispatch = @import("tool_dispatch.zig");
 const tool_mcp_runtime = @import("tool_mcp_runtime.zig");
 const result_store = @import("../session/result_store.zig");
 const model_context_encoding = @import("../shared/model_context_encoding.zig");
-const mcp_tool_words = @import("../mcp/tool_words.zig");
-const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -48,7 +46,6 @@ fn dynamicTool(name: []const u8) tool_dispatch.Tool {
         .decode = decode,
         .call = call,
         .reads_only_fn = readsOnly,
-        .irreversible_fn = isIrreversible,
     };
 }
 
@@ -125,22 +122,7 @@ pub fn unsupportedOutputTexts(
     mcp_tool: ?core_types.McpToolName,
 ) Allocator.Error!model_context_encoding.ModelAndDisplay {
     if (carried_by == null) return tool_dispatch.unsupportedToolOutputTexts(alloc, .{}, .{}, name);
-    const texts = try model_context_encoding.formatModelAndDisplay(
-        alloc,
-        "{f} is no longer available. Use toolbox search to find current tools.",
-        .{model_context_encoding.scalar(name)},
-    );
-    errdefer texts.deinit(alloc);
-    var scratch = std.heap.ArenaAllocator.init(alloc);
-    defer scratch.deinit();
-    const shown = if (core_types.isMcpToolName(name) or mcp_tool != null)
-        try mcp_tool_words.words(scratch.allocator(), name, mcp_tool, "")
-    else
-        try scratch.allocator().print("{f}", .{text_utils.terminalSafe(name)});
-    const display = try alloc.print("{s} is no longer available.", .{shown});
-    display[0] = std.ascii.toUpper(display[0]);
-    if (texts.display) |old| alloc.free(old);
-    return .{ .model = texts.model, .display = display };
+    return tool_mcp_runtime.unavailableOutputTexts(alloc, name, mcp_tool);
 }
 
 fn unsupported(
@@ -154,10 +136,6 @@ fn unsupported(
 }
 
 fn readsOnly(_: tool_dispatch.ToolInput) bool {
-    return false;
-}
-
-fn isIrreversible(_: tool_dispatch.ToolInput) bool {
     return false;
 }
 
@@ -187,7 +165,7 @@ test "a call of a tool fx does not know names it as visible text, and a plain na
     };
     for (cases) |case| {
         const shown = (try unsupportedOutputTexts(arena, case.name, null, null)).model;
-        // Some cases hold control bytes, which `expectEqualStrings` would print raw (R4.6).
+        // Some cases hold control bytes, which `expectEqualStrings` would print raw (RULES S8).
         @import("fuzz_seed").expectEqualEscaped(case.shown, shown) catch |failure| {
             std.debug.print("name: \"{f}\"\n", .{@import("fuzz_seed").preview(case.name)});
             return failure;
@@ -372,9 +350,14 @@ test "dynamic MCP descriptor executes through registered dispatch" {
     // A registry that holds the tool and one that does not name the same kind
     // of call: an MCP tool's.
     const without_it = tool_dispatch.Registry{ .tools = tools[0..0] };
-    const kind = tool_dispatch.toolActivityKind(registry, "mcp_fs_read");
+    const tool_call = core_types.ToolCall{
+        .id = "dynamic-test",
+        .name = "mcp_fs_read",
+        .arguments_json = "{\"path\":\"README.md\"}",
+    };
+    const kind = tool_dispatch.toolActivityKindForCall(registry, tool_call);
     try std.testing.expectEqual(@as(@TypeOf(kind), .mcp), kind);
-    try std.testing.expectEqual(tool_dispatch.toolActivityKind(without_it, "mcp_fs_read"), kind);
+    try std.testing.expectEqual(tool_dispatch.toolActivityKindForCall(without_it, tool_call), kind);
     var execution_error: ?anyerror = null;
     const result = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = std.testing.allocator,

@@ -18,7 +18,7 @@ const unicode_classes = @import("../../core/shared/unicode_classes.zig");
 const Allocator = std.mem.Allocator;
 
 /// Copies `answers` and every string in them, terminal-safe as streamed text
-/// is (R4.6): the block draws them, and a saved result that a resume decodes
+/// is (RULES S8): the block draws them, and a saved result that a resume decodes
 /// can hold any byte. The caller owns the result and frees it with
 /// `freeAnswers`.
 pub fn dupeAnswers(alloc: Allocator, answers: []const types.QuestionAnswer) ![]types.QuestionAnswer {
@@ -56,10 +56,11 @@ pub fn answersRetainedBytes(answers: []const types.QuestionAnswer) usize {
 
 /// Styles for Markdown shown outside the assistant's text, in the active theme.
 pub fn markdownStyles() transcript_blocks.Styles {
+    const styles = ui_render.currentStyles();
     return .{
         .reset_style = ui_render.reset_style,
-        .dim_style = ui_render.dim_style,
-        .code_highlight_theme = if (ui_render.is_light) .light else .dark,
+        .dim_style = styles.dim_style,
+        .code_highlight_theme = if (styles.is_light) .light else .dark,
     };
 }
 
@@ -84,7 +85,7 @@ pub fn compose(
 /// `compose` that counts its work for `checkpoint`: each answer pair, the
 /// rows it draws, and the bytes its pass for the characters no row holds
 /// reads, so a pending key stops many answers or one long one in Ctrl+O
-/// (R2.1).
+/// (RULES H3).
 pub fn composeInterruptible(
     alloc: Allocator,
     answers: []const types.QuestionAnswer,
@@ -128,7 +129,7 @@ fn writeQuestionAnswer(
     if (!try writeMarkdownQuestion(alloc, writer, question_prefix, indent, question, cols, checkpoint)) {
         try writeField(writer, question_prefix, indent, question, cols, null, checkpoint);
     }
-    try writeField(writer, indent, indent, answer, cols, ui_render.statusline_style, checkpoint);
+    try writeField(writer, indent, indent, answer, cols, ui_render.currentStyles().statusline_style, checkpoint);
 }
 
 /// Writes the question as Markdown, as the prompt showed it, with its rows
@@ -155,7 +156,7 @@ fn writeMarkdownQuestion(
         if (err == error.InputPending) return error.InputPending;
         // The question still shows, as plain text, as it does when the
         // terminal is too narrow for its Markdown.
-        debug_trace.logf("question", "answered question markdown failed err={s}; drawn as plain text", .{@errorName(err)});
+        debug_trace.logf("question", "answered question markdown failed err={t}; drawn as plain text", .{err});
         return false;
     };
     defer alloc.free(rendered);
@@ -552,7 +553,7 @@ test "dupeAnswers frees what it copied when an allocation fails" {
 
 test "an answered question draws the control bytes of its question and answer as text" {
     // A resume decodes the saved result, whose JSON can hold any control
-    // byte, so the block draws the question and the answer as text (R4.6).
+    // byte, so the block draws the question and the answer as text (RULES S8).
     const alloc = std.testing.allocator;
     const raw = "a \x1b[2J b \x1b[31mred c \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ d \xc2\x9b31m e";
     const answers = [_]types.QuestionAnswer{.{ .question = "Pick " ++ raw, .answer = "ans " ++ raw }};

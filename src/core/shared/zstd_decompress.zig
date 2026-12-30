@@ -10,7 +10,7 @@ const Reader = std.Io.Reader;
 const Writer = std.Io.Writer;
 const Limit = std.Io.Limit;
 
-pub const block_size_max: usize = 128 * 1024;
+const block_size_max: usize = 128 * 1024;
 const default_window_len: usize = 8 * 1024 * 1024;
 /// Buffer size supporting a full 8 MiB window plus one output block and two
 /// 128 KiB scratch regions (compressed block input + decoded literals).
@@ -37,7 +37,6 @@ pub const Error = error{
     HuffmanTreeIncomplete,
     InvalidBitStream,
     MalformedAccuracyLog,
-    MalformedBlock,
     MalformedCompressedBlock,
     MalformedFrame,
     MalformedFseBits,
@@ -59,7 +58,7 @@ pub const Error = error{
     WindowSizeUnknown,
 };
 
-pub const Options = struct {
+const Options = struct {
     verify_checksum: bool = true,
     window_len: usize = default_window_len,
 };
@@ -462,6 +461,7 @@ pub const Decompress = struct {
     frame_content_size: ?u64 = null,
     frame_has_checksum: bool = false,
     frame_decoded_bytes: u64 = 0,
+    wrap_len: usize = 0,
     hasher: std.hash.XxHash64 = std.hash.XxHash64.init(0),
     repeat_offsets: [3]usize = .{ 1, 4, 8 },
     huff: HuffTable = .{},
@@ -607,6 +607,11 @@ pub const Decompress = struct {
             }
 
             self.in_frame = true;
+            self.wrap_len = 0;
+            if (self.reader.seek == self.reader.end) {
+                self.reader.seek = 0;
+                self.reader.end = 0;
+            }
             self.frame_window_size = @intCast(@max(window_size, 1024));
             self.frame_content_size = fcs;
             self.frame_has_checksum = has_checksum;
@@ -621,14 +626,29 @@ pub const Decompress = struct {
         }
     }
 
-    fn slideWindowForBlock(self: *Decompress) void {
+    fn frameHistoryLen(self: *const Decompress) usize {
+        return @intCast(@min(self.frame_decoded_bytes, self.frame_window_size));
+    }
+
+    fn slideWindowForBlock(self: *Decompress, needed: usize) void {
         const r = &self.reader;
-        if (r.buffer.len - r.end >= block_size_max) return;
-        const keep_history = @min(r.seek, self.frame_window_size);
+        if (r.buffer.len - r.end >= needed) return;
+        const unread = r.end - r.seek;
+        if (r.seek >= self.frame_window_size and unread + needed <= r.buffer.len) {
+            // Leave r.buffer[0..r.seek] in place as the wrapped history tail so
+            // small blocks do not repeatedly copy the full window.
+            if (unread > 0) @memmove(r.buffer[0..unread], r.buffer[r.seek..r.end]);
+            self.wrap_len = if (unread < self.frame_window_size) r.seek else 0;
+            r.seek = 0;
+            r.end = unread;
+            return;
+        }
+        const keep_history = @min(r.seek, self.frameHistoryLen());
         const start = r.seek - keep_history;
         const live = r.end - start;
         if (start > 0) {
             @memmove(r.buffer[0..live], r.buffer[start..r.end]);
+            self.wrap_len = 0;
             r.seek -= start;
             r.end -= start;
         }
@@ -655,27 +675,28 @@ pub const Decompress = struct {
             const block_size: usize = hdr >> 3;
 
             if (block_size > block_size_max) return error.BlockOversize;
+            if (block_type == 3) return error.ReservedBlock;
             const max_block_out = @min(block_size_max, self.frame_window_size);
+            if (block_type <= 1 and block_size > max_block_out) return error.BlockOversize;
+            const needed: usize = if (block_type <= 1) block_size else max_block_out;
 
-            self.slideWindowForBlock();
+            self.slideWindowForBlock(needed);
             const r = &self.reader;
-            if (r.buffer.len - r.end < block_size_max) return error.OutputBufferUndersize;
+            if (r.buffer.len - r.end < needed) return error.OutputBufferUndersize;
             const out_start = r.end;
 
             const written: usize = switch (block_type) {
                 0 => blk: {
-                    if (block_size > max_block_out) return error.BlockOversize;
                     try self.readExact(r.buffer[out_start .. out_start + block_size]);
                     break :blk block_size;
                 },
                 1 => blk: {
-                    if (block_size > max_block_out) return error.BlockOversize;
                     const byte = try self.readByte();
                     @memset(r.buffer[out_start .. out_start + block_size], byte);
                     break :blk block_size;
                 },
                 2 => try self.decodeCompressedBlock(block_size, out_start, max_block_out),
-                3 => return error.ReservedBlock,
+                3 => unreachable,
             };
 
             r.end = out_start + written;
@@ -809,7 +830,7 @@ pub const Decompress = struct {
                     if (6 + sum123 > streams.len) return error.MalformedLiteralsSection;
                     const chunk = (regen_size + 3) / 4;
                     if (chunk * 3 > regen_size) return error.MalformedLiteralsSection;
-                    const p1 = 6;
+                    const p1: usize = 6;
                     const p2 = p1 + s1;
                     const p3 = p2 + s2;
                     const p4 = p3 + s3;
@@ -948,15 +969,25 @@ pub const Decompress = struct {
             // Copy match.
             if (actual_offset == 0 or actual_offset > self.frame_window_size) return error.MalformedSequence;
             const total_frame_so_far = self.frame_decoded_bytes + (out_pos - out_start);
-            if (actual_offset > out_pos or actual_offset > total_frame_so_far) return error.MalformedSequence;
+            if (actual_offset > total_frame_so_far) return error.MalformedSequence;
             if (out_pos + ml_len > out_limit) return error.BlockOversize;
 
-            const match_start = out_pos - actual_offset;
-            if (actual_offset >= ml_len) {
-                @memcpy(out_buf[out_pos .. out_pos + ml_len], out_buf[match_start .. match_start + ml_len]);
+            if (actual_offset <= out_pos) {
+                const match_start = out_pos - actual_offset;
+                if (actual_offset >= ml_len) {
+                    @memcpy(out_buf[out_pos .. out_pos + ml_len], out_buf[match_start .. match_start + ml_len]);
+                } else {
+                    for (0..ml_len) |k| {
+                        out_buf[out_pos + k] = out_buf[match_start + k];
+                    }
+                }
             } else {
-                for (0..ml_len) |k| {
-                    out_buf[out_pos + k] = out_buf[match_start + k];
+                if (self.wrap_len < self.frame_window_size) return error.MalformedSequence;
+                const src_start = self.wrap_len - (actual_offset - out_pos);
+                const tail_len = @min(ml_len, self.wrap_len - src_start);
+                @memmove(out_buf[out_pos .. out_pos + tail_len], out_buf[src_start .. src_start + tail_len]);
+                for (0..ml_len - tail_len) |k| {
+                    out_buf[out_pos + tail_len + k] = out_buf[k];
                 }
             }
             out_pos += ml_len;
@@ -1032,11 +1063,12 @@ pub const Decompress = struct {
         const self: *Decompress = @fieldParentPtr("reader", r);
         if (capacity > r.buffer.len) return error.EndOfStream;
         if (r.buffer.len - r.end >= capacity) return;
-        const keep_history = @min(r.seek, self.frame_window_size);
+        const keep_history = if (self.in_frame) @min(r.seek, self.frameHistoryLen()) else 0;
         const start = r.seek - keep_history;
         const live = r.end - start;
         if (start > 0) {
             @memmove(r.buffer[0..live], r.buffer[start..r.end]);
+            self.wrap_len = 0;
             r.seek -= start;
             r.end -= start;
         }
@@ -1129,6 +1161,278 @@ test "decodes RFC 8878 raw, RLE, skippable, checksum, and multi-block FSE vector
         try testing.expectError(error.ReadFailed, dec.reader.streamRemaining(&out.writer));
         try testing.expectEqual(@as(?Error, error.WindowOversize), dec.err);
     }
+}
+
+test "decodes a block whose first three literal streams pass 64 KiB" {
+    // 128 KiB of random base64 letters: the literals stay Huffman-coded in
+    // four streams, about 96 KiB in all.
+    const alloc = testing.allocator;
+    const vec = @embedFile("testdata/large_literals.zst");
+    const expected = try decodeStd(alloc, vec);
+    defer alloc.free(expected);
+    const actual = try decodeCompact(alloc, vec);
+    defer alloc.free(actual);
+    try testing.expectEqual(@as(usize, 128 * 1024), actual.len);
+    try testing.expectEqualSlices(u8, expected, actual);
+}
+
+test "four-stream literal offsets past u16 max return clean errors across fixed-seed sizes" {
+    const alloc = testing.allocator;
+    const frame_buf = try alloc.alloc(u8, block_size_max + 64);
+    defer alloc.free(frame_buf);
+    const dec_buf = try alloc.alloc(u8, block_size_max * 4);
+    defer alloc.free(dec_buf);
+    var out_buf: [1024]u8 = undefined;
+
+    const fixed_cases = [_][3]u16{
+        .{ 65530, 0, 0 }, // p2 == 65536
+        .{ 32765, 32765, 0 }, // p3 == 65536
+        .{ 21843, 21843, 21844 }, // p4 == 65536
+        .{ 21843, 21843, 21843 }, // p4 == 65535
+    };
+    var prng = std.Random.DefaultPrng.init(0x7096_2026);
+    const rng = prng.random();
+
+    for (0..fixed_cases.len + 32) |i| {
+        const sizes: [3]u16 = if (i < fixed_cases.len) fixed_cases[i] else blk: {
+            const budget = rng.intRangeAtMost(usize, 65520, block_size_max - 16);
+            const s1 = rng.intRangeAtMost(u16, 0, @intCast(@min(budget, std.math.maxInt(u16))));
+            const rem1 = budget - s1;
+            const s2 = rng.intRangeAtMost(u16, 0, @intCast(@min(rem1, std.math.maxInt(u16))));
+            const rem2 = rem1 - s2;
+            const s3 = rng.intRangeAtMost(u16, 0, @intCast(@min(rem2, std.math.maxInt(u16))));
+            break :blk .{ s1, s2, s3 };
+        };
+        const sum: usize = @as(usize, sizes[0]) + sizes[1] + sizes[2];
+        const streams_len = 6 + sum + 1;
+        const comp_lit_size = 2 + streams_len; // 1-byte direct header + 1 weight byte + streams
+        const comp_size = 5 + comp_lit_size + 1; // 5-byte lit hdr + payload + 0 sequences byte
+        if (comp_size > block_size_max) continue;
+
+        @memset(frame_buf[0 .. 9 + comp_size], 0);
+        // Magic + FHD (single_segment=0) + Window_Descriptor (128 KiB).
+        std.mem.writeInt(u32, frame_buf[0..4], zstd_magic, .little);
+        frame_buf[4] = 0x00;
+        frame_buf[5] = 0x38;
+        // Last compressed block header.
+        const hdr: u24 = (@as(u24, @intCast(comp_size)) << 3) | (2 << 1) | 1;
+        std.mem.writeInt(u24, frame_buf[6..9], hdr, .little);
+        // Compressed literals header (lit_type=2, size_fmt=3), regen_size=128.
+        const lit_hdr: u40 = 2 | (3 << 2) | (@as(u40, 128) << 4) | (@as(u40, @intCast(comp_lit_size)) << 22);
+        std.mem.writeInt(u40, frame_buf[9..14], lit_hdr, .little);
+        // Direct Huffman tree: 1 explicit weight (sym 0 -> weight 1, implicit sym 1 -> weight 1).
+        frame_buf[14] = 128;
+        frame_buf[15] = 0x10;
+        std.mem.writeInt(u16, frame_buf[16..18], sizes[0], .little);
+        std.mem.writeInt(u16, frame_buf[18..20], sizes[1], .little);
+        std.mem.writeInt(u16, frame_buf[20..22], sizes[2], .little);
+
+        var in_r: Reader = .fixed(frame_buf[0 .. 9 + comp_size]);
+        var dec = Decompress.init(&in_r, dec_buf, .{ .window_len = block_size_max });
+        var out_w: Writer = .fixed(&out_buf);
+        // Error is asserted via `dec.err != null` on the next line.
+        _ = dec.reader.streamRemaining(&out_w) catch {};
+        try testing.expect(dec.err != null);
+    }
+}
+
+fn appendSingleSeqBlock(
+    alloc: std.mem.Allocator,
+    out: *std.ArrayList(u8),
+    last: bool,
+    literals: []const u8,
+    actual_offset: usize,
+    ml_len: usize,
+) !void {
+    std.debug.assert(literals.len < 32 and actual_offset >= 1 and ml_len >= 3);
+    const offset_value: u64 = actual_offset + 3;
+    const of_sym: u6 = @intCast(63 - @clz(offset_value));
+    const of_extra: u64 = offset_value - (@as(u64, 1) << of_sym);
+    var ml_sym: u8 = 0;
+    var ml_eb: u6 = 0;
+    var ml_extra: u64 = 0;
+    if (ml_len < 35) {
+        ml_sym = @intCast(ml_len - 3);
+    } else {
+        for (ml_bases, ml_extra_bits, 0..) |base, eb, idx| {
+            const span = @as(usize, 1) << eb;
+            if (ml_len >= base and ml_len < base + span) {
+                ml_sym = @intCast(32 + idx);
+                ml_eb = eb;
+                ml_extra = ml_len - base;
+                break;
+            }
+        } else unreachable;
+    }
+    var seq_bytes: [8]u8 = undefined;
+    const total_bits: u6 = of_sym + ml_eb;
+    const packed_bits: u64 = (@as(u64, 1) << total_bits) | (of_extra << ml_eb) | ml_extra;
+    const seq_len: usize = (@as(usize, total_bits) + 1 + 7) / 8;
+    std.mem.writeInt(u64, &seq_bytes, packed_bits, .little);
+
+    const comp_size: usize = 1 + literals.len + 5 + seq_len;
+    const hdr: u24 = (@as(u24, @intCast(comp_size)) << 3) | (2 << 1) | @intFromBool(last);
+    var hdr_bytes: [3]u8 = undefined;
+    std.mem.writeInt(u24, &hdr_bytes, hdr, .little);
+    try out.appendSlice(alloc, &hdr_bytes);
+    try out.append(alloc, @intCast(literals.len << 3)); // raw literals, 5-bit size
+    try out.appendSlice(alloc, literals);
+    try out.appendSlice(alloc, &.{ 1, 0x54, @intCast(literals.len), of_sym, ml_sym });
+    try out.appendSlice(alloc, seq_bytes[0..seq_len]);
+}
+
+test "small blocks past an 8 MiB window wrap without copying the full window" {
+    const alloc = testing.allocator;
+    var frame: std.ArrayList(u8) = .empty;
+    defer frame.deinit(alloc);
+    // Magic + FHD(0x00) + WD(0x68: 8 MiB window).
+    try frame.appendSlice(alloc, "\x28\xb5\x2f\xfd\x00\x68");
+    // 64 RLE blocks of 128 KiB fill the 8 MiB window.
+    for (0..64) |_| try frame.appendSlice(alloc, "\x02\x00\x10\x20");
+    // 140,000 1-byte raw blocks push past the 8 MiB + 128 KiB buffer end.
+    const small_blocks: usize = 140_000;
+    for (0..small_blocks) |i| {
+        try frame.appendSlice(alloc, &.{ 0x08, 0x00, 0x00, @intCast('A' + (i % 26)) });
+    }
+    // Also a 1-byte RLE block and empty raw block, then last empty block.
+    try frame.appendSlice(alloc, "\x0a\x00\x00Z\x00\x00\x00\x01\x00\x00");
+
+    const buf = try alloc.alloc(u8, recommended_buffer_len);
+    defer alloc.free(buf);
+    var in_r: Reader = .fixed(frame.items);
+    var dec = Decompress.init(&in_r, buf, .{});
+    var discard_buf: [4096]u8 = undefined;
+    var discard: Writer.Discarding = .init(&discard_buf);
+    const discarded = try dec.reader.streamRemaining(&discard.writer);
+    try testing.expectEqual(@as(usize, 64 * block_size_max + small_blocks + 1), discarded);
+    // After wrapping, the cursor stays well below 8 MiB instead of sliding at 8 MiB + 1.
+    try testing.expect(dec.reader.end < default_window_len);
+    try testing.expect(dec.wrap_len >= default_window_len);
+
+    // Reserved block type 3 is rejected cleanly even before sliding.
+    try testing.expectError(error.ReservedBlock, decodeCompact(alloc, "\x28\xb5\x2f\xfd\x20\x01\x07\x00\x00"));
+}
+
+test "wrapped window matches decode identically to std.compress.zstd across fixed-seed cases" {
+    const alloc = testing.allocator;
+    const win_len: usize = 1024;
+    const buf_len = win_len + 3 * block_size_max; // win_buf_len = 132096 = 129 * 1024
+    const compact_buf = try alloc.alloc(u8, buf_len);
+    defer alloc.free(compact_buf);
+    const std_buf = try alloc.alloc(u8, win_len + std.compress.zstd.block_size_max);
+    defer alloc.free(std_buf);
+
+    var prng = std.Random.DefaultPrng.init(0x5a57_5201);
+    const rng = prng.random();
+
+    const edge_cases = [_][2]usize{
+        .{ 1024, 512 }, // src_start == out_pos at exact window edge (when wrap_len == win_buf_len)
+        .{ 1024, 1020 }, // ml_len spans window edge
+        .{ 600, 1000 }, // overlapping repeat (ml_len > actual_offset) crossing wrap
+        .{ 1023, 1020 }, // tail_len < ml_len crossing into head
+        .{ 100, 40 }, // ml_len < tail_len wholly inside wrapped tail
+    };
+
+    // For each edge case (plus 8 fixed-seed cases), fill exactly win_buf_len bytes
+    // (129 * 1024) or win_buf_len - 16 so the very next compressed block wraps to
+    // out_start == 0 (or 1), guaranteeing actual_offset > out_pos on the sequence.
+    var raw_block: [1024]u8 = undefined;
+    var lit_buf: [15]u8 = undefined;
+    for (0..edge_cases.len + 8) |case_i| {
+        var frame: std.ArrayList(u8) = .empty;
+        defer frame.deinit(alloc);
+        try frame.appendSlice(alloc, "\x28\xb5\x2f\xfd\x00\x00"); // WD=0 => 1024-byte window
+        for (0..129) |_| {
+            rng.bytes(&raw_block);
+            const hdr: u24 = (@as(u24, 1024) << 3) | 0;
+            var hb: [3]u8 = undefined;
+            std.mem.writeInt(u24, &hb, hdr, .little);
+            try frame.appendSlice(alloc, &hb);
+            try frame.appendSlice(alloc, &raw_block);
+        }
+        // Shift alignment by 0 or 1 byte after wrapping so wrap_len and out_pos vary.
+        const shift: usize = case_i % 3;
+        for (0..shift) |_| try frame.appendSlice(alloc, "\x08\x00\x00Q");
+
+        const lit_len: usize = if (case_i < edge_cases.len) case_i % 4 else rng.intRangeAtMost(usize, 0, 15);
+        rng.bytes(lit_buf[0..lit_len]);
+        const min_off = @min(win_len, shift + lit_len + 1);
+        const offset = if (case_i < edge_cases.len) edge_cases[case_i][0] else rng.intRangeAtMost(usize, min_off, win_len);
+        const max_ml = win_len - lit_len;
+        const ml_len = if (case_i < edge_cases.len)
+            @min(edge_cases[case_i][1], max_ml)
+        else
+            rng.intRangeAtMost(usize, 3, max_ml);
+        try appendSingleSeqBlock(alloc, &frame, true, lit_buf[0..lit_len], offset, ml_len);
+
+        var in_s: Reader = .fixed(frame.items);
+        var dec_s = std.compress.zstd.Decompress.init(&in_s, std_buf, .{ .window_len = win_len });
+        var out_s: Writer.Allocating = .init(alloc);
+        defer out_s.deinit();
+        _ = try dec_s.reader.streamRemaining(&out_s.writer);
+
+        var in_c: Reader = .fixed(frame.items);
+        var dec_c = Decompress.init(&in_c, compact_buf, .{ .window_len = win_len });
+        var out_c: Writer.Allocating = .init(alloc);
+        defer out_c.deinit();
+        _ = try dec_c.reader.streamRemaining(&out_c.writer);
+
+        try testing.expect(dec_c.wrap_len >= 129 * 1024);
+        try testing.expectEqualSlices(u8, out_s.written(), out_c.written());
+
+        // Also test unread > 0 across wrap (500 bytes < win_len, and 1024 bytes == win_len)
+        // by leaving bytes buffered at the end of win_buf_len and calling fillMore() so
+        // slideWindowForBlock wraps without rebaseImpl running first.
+        if (case_i == 2 or case_i == 3) {
+            const hold_unread: usize = if (case_i == 2) 500 else 1024;
+            var in_u: Reader = .fixed(frame.items);
+            var dec_u = Decompress.init(&in_u, compact_buf, .{ .window_len = win_len });
+            var out_u: std.ArrayList(u8) = .empty;
+            defer out_u.deinit(alloc);
+            const target = out_s.written().len;
+            const win_buf_len = 129 * 1024;
+            const before_wrap = win_buf_len - hold_unread;
+            while (out_u.items.len < before_wrap) {
+                try dec_u.reader.fillMore();
+                const avail = dec_u.reader.buffered();
+                const take = @min(avail.len, before_wrap - out_u.items.len);
+                try out_u.appendSlice(alloc, avail[0..take]);
+                dec_u.reader.toss(take);
+            }
+            // Top up to win_buf_len so r.seek == before_wrap and r.end == win_buf_len.
+            while (dec_u.reader.bufferedLen() < hold_unread) try dec_u.reader.fillMore();
+            // Trigger wrap with unread == hold_unread > 0 (fillMore may call rebase first).
+            _ = try dec_u.decodeNextBlock();
+            while (out_u.items.len < target) {
+                const avail = dec_u.reader.buffered();
+                if (avail.len > 0) {
+                    try out_u.appendSlice(alloc, avail);
+                    dec_u.reader.toss(avail.len);
+                } else {
+                    dec_u.reader.fillMore() catch |err| switch (err) {
+                        error.EndOfStream => break,
+                        else => |e| return e,
+                    };
+                }
+            }
+            try testing.expectEqualSlices(u8, out_s.written(), out_u.items);
+        }
+    }
+
+    // A second frame started while frame-1 unread bytes remain in the buffer (r.seek < r.end)
+    // cannot reference frame-1's history.
+    var two: std.ArrayList(u8) = .empty;
+    defer two.deinit(alloc);
+    try two.appendSlice(alloc, "\x28\xb5\x2f\xfd\x00\x00");
+    try two.appendSlice(alloc, "\x02\x02\x00A"); // 64 bytes of 'A' (64<<3 | 2 = 0x202)
+    try two.appendSlice(alloc, "\x01\x00\x00"); // end frame 1
+    try two.appendSlice(alloc, "\x28\xb5\x2f\xfd\x00\x00");
+    try appendSingleSeqBlock(alloc, &two, true, "ab", 10, 4);
+    var in_bad: Reader = .fixed(two.items);
+    var dec_bad = Decompress.init(&in_bad, compact_buf, .{ .window_len = win_len });
+    // Keep 32 bytes of frame 1 unread when requesting 100 bytes (forces frame 2 to start with seek < end).
+    try testing.expectError(error.ReadFailed, dec_bad.reader.fill(100));
+    try testing.expectEqual(@as(?Error, error.MalformedSequence), dec_bad.err);
 }
 
 test "fuzz compact zstd decoder against std.compress.zstd without crashing" {

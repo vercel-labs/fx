@@ -3,22 +3,13 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const io_mod = @import("../shared/io.zig");
 const session_codec = @import("session_codec.zig");
 const session_event = @import("session_event.zig");
-const session_projection = @import("session_projection.zig");
 const text_utils = @import("../shared/text_utils.zig");
 
 const Allocator = std.mem.Allocator;
 const Identifier = session_event.Identifier;
 
-pub const CommitPosition = struct {
-    log_generation: Identifier,
-    through_seq: u64,
+const CommitPosition = struct {
     through_event_id: Identifier,
-    through_event_log_bytes: u64,
-};
-
-const RecoveryValidation = enum {
-    valid,
-    invalid,
 };
 
 pub const LineRead = struct {
@@ -191,16 +182,6 @@ pub fn readLineAt(
     return readLineAtWithCancellation(alloc, file, offset, max_end, null);
 }
 
-fn readLineAtCancellable(
-    alloc: Allocator,
-    file: std.Io.File,
-    offset: u64,
-    max_end: u64,
-    cancelled: *const std.atomic.Value(bool),
-) !?LineRead {
-    return readLineAtWithCancellation(alloc, file, offset, max_end, cancelled);
-}
-
 fn readLineAtWithCancellation(
     alloc: Allocator,
     file: std.Io.File,
@@ -265,9 +246,9 @@ test "cancelled event reads release work before reading another frame" {
     const bytes = "{\"event\":1}\n";
     try file.writeStreamingAll(std.testing.io, bytes);
     var cancelled = std.atomic.Value(bool).init(true);
-    try std.testing.expectError(error.Cancelled, readLineAtCancellable(alloc, file, 0, bytes.len, &cancelled));
+    try std.testing.expectError(error.Cancelled, readLineAtWithCancellation(alloc, file, 0, bytes.len, &cancelled));
     cancelled.store(false, .release);
-    const line = (try readLineAtCancellable(alloc, file, 0, bytes.len, &cancelled)).?;
+    const line = (try readLineAtWithCancellation(alloc, file, 0, bytes.len, &cancelled)).?;
     defer alloc.free(line.bytes);
     try std.testing.expectEqualStrings(bytes, line.bytes);
     try std.testing.expectEqual(@as(u64, bytes.len), line.next_offset);
@@ -312,58 +293,22 @@ pub fn readSubagentChildIdentityWithin(
 fn readSessionStarted(alloc: Allocator, file: std.Io.File) !session_event.Envelope {
     const length = try file.length(io_mod.getIo());
     const first = try readLineAt(alloc, file, 0, length) orelse
-        return error.InvalidSessionFormat;
+        return session_event.failEnvelope(error.InvalidSessionFormat);
     defer alloc.free(first.bytes);
     return decodeSessionStarted(alloc, first.bytes);
 }
 
 fn decodeSessionStarted(alloc: Allocator, bytes: []const u8) !session_event.Envelope {
     var envelope = session_event.decodeFrame(alloc, bytes) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        error.UnsupportedEventSchema => return error.UnsupportedSessionSchema,
-        else => return error.InvalidSessionFormat,
+        error.OutOfMemory => return session_event.failEnvelope(error.OutOfMemory),
+        error.UnsupportedEventSchema => return session_event.failEnvelope(error.UnsupportedSessionSchema),
+        else => return session_event.failEnvelope(error.InvalidSessionFormat),
     };
     errdefer envelope.deinit(alloc);
     if (envelope.seq != 1 or envelope.kind() != .session_started) {
-        return error.InvalidSessionFormat;
+        return session_event.failEnvelope(error.InvalidSessionFormat);
     }
     return envelope;
-}
-
-fn scanCommitPosition(
-    alloc: Allocator,
-    file: std.Io.File,
-    position: CommitPosition,
-) !session_projection.EventBoundary {
-    var state = try replayBoundary(alloc, file, position);
-    state.deinit(alloc);
-    return eventBoundary(position);
-}
-
-fn validateCommitPositionForRecovery(
-    alloc: Allocator,
-    file: std.Io.File,
-    position: CommitPosition,
-) !RecoveryValidation {
-    var state = replayBoundaryRaw(alloc, file, position) catch |err| switch (err) {
-        error.UnsupportedEventSchema => return error.UnsupportedSessionSchema,
-        error.OutOfMemory, error.ReadFailed => return err,
-        else => return .invalid,
-    };
-    state.deinit(alloc);
-    return .valid;
-}
-
-fn replayBoundary(
-    alloc: Allocator,
-    file: std.Io.File,
-    position: CommitPosition,
-) !session_codec.DurableSessionState {
-    return replayBoundaryRaw(alloc, file, position) catch |err| switch (err) {
-        error.OutOfMemory, error.ReadFailed => return err,
-        error.UnsupportedEventSchema => return error.UnsupportedSessionSchema,
-        else => return error.InvalidSessionFormat,
-    };
 }
 
 /// Owns `state`; callers must call `deinit` or transfer it with `takeState`.
@@ -400,23 +345,6 @@ test "exact replay failures preserve exact error types and identities" {
     try std.testing.expectError(
         error.UnsupportedSessionSchema,
         failExactReplay(error.UnsupportedSessionSchema),
-    );
-}
-
-fn replayExactPosition(
-    alloc: Allocator,
-    file: std.Io.File,
-    expected_generation: Identifier,
-    expected_seq: u64,
-    expected_bytes: u64,
-) !ExactReplay {
-    return replayPosition(
-        alloc,
-        file,
-        expected_generation,
-        expected_seq,
-        expected_bytes,
-        true,
     );
 }
 
@@ -485,165 +413,9 @@ fn replayPosition(
     return .{
         .state = state,
         .position = .{
-            .log_generation = through.log_generation,
-            .through_seq = through.seq,
             .through_event_id = through.event_id,
-            .through_event_log_bytes = through.byte_offset,
         },
     };
-}
-
-fn replayFromCheckpoint(
-    alloc: Allocator,
-    file: std.Io.File,
-    checkpoint: CommitPosition,
-    state: session_codec.DurableSessionState,
-    position: CommitPosition,
-) !session_codec.DurableSessionState {
-    return replayRangeRaw(
-        alloc,
-        file,
-        checkpoint,
-        state,
-        position,
-    ) catch |err| switch (err) {
-        error.OutOfMemory, error.ReadFailed => return err,
-        error.UnsupportedEventSchema => return error.UnsupportedSessionSchema,
-        else => return error.InvalidSessionFormat,
-    };
-}
-
-fn replayBoundaryRaw(
-    alloc: Allocator,
-    file: std.Io.File,
-    position: CommitPosition,
-) !session_codec.DurableSessionState {
-    return replayRangeRaw(alloc, file, null, null, position);
-}
-
-fn replayRangeRaw(
-    alloc: Allocator,
-    file: std.Io.File,
-    checkpoint: ?CommitPosition,
-    initial: ?session_codec.DurableSessionState,
-    position: CommitPosition,
-) !session_codec.DurableSessionState {
-    var owned_initial = initial;
-    errdefer if (owned_initial) |*state| state.deinit(alloc);
-    if ((checkpoint == null) != (owned_initial == null) or
-        position.through_event_log_bytes == 0)
-    {
-        return error.InvalidSessionFormat;
-    }
-    const start_bytes: u64 = if (checkpoint) |start| start.through_event_log_bytes else 0;
-    if (checkpoint) |start| {
-        if (!std.mem.eql(u8, &start.log_generation, &position.log_generation) or
-            start.through_seq > position.through_seq or
-            start.through_event_log_bytes > position.through_event_log_bytes)
-        {
-            return error.InvalidSessionFormat;
-        }
-        if (start.through_seq == position.through_seq) {
-            if (start.through_event_log_bytes != position.through_event_log_bytes or
-                !std.mem.eql(u8, &start.through_event_id, &position.through_event_id))
-            {
-                return error.InvalidSessionFormat;
-            }
-            const state = owned_initial.?;
-            owned_initial = null;
-            return state;
-        }
-    }
-    const length = try file.length(io_mod.getIo());
-    if (length < position.through_event_log_bytes) return error.InvalidSessionFormat;
-
-    var file_buffer: [8192]u8 = undefined;
-    var file_reader = file.reader(io_mod.getIo(), &file_buffer);
-    if (start_bytes > 0) try file_reader.seekTo(start_bytes);
-    var limit_buffer: [4096]u8 = undefined;
-    var limited = file_reader.interface.limited(
-        .limited64(position.through_event_log_bytes - start_bytes),
-        &limit_buffer,
-    );
-    const start = if (checkpoint) |boundary|
-        session_event.ReductionStart{
-            .generation = boundary.log_generation,
-            .next_seq = std.math.add(u64, boundary.through_seq, 1) catch
-                return error.InvalidSessionFormat,
-        }
-    else
-        session_event.ReductionStart{};
-    const moved_initial = owned_initial;
-    owned_initial = null;
-    var reduction = try session_event.reduceJsonlFrom(
-        alloc,
-        &limited.interface,
-        moved_initial,
-        start,
-    );
-    errdefer reduction.deinit(alloc);
-    if (reduction.truncate_from != null or
-        reduction.bytes_consumed != position.through_event_log_bytes - start_bytes)
-    {
-        return error.InvalidSessionFormat;
-    }
-    const through = if (reduction.through) |boundary|
-        session_projection.EventBoundary{
-            .log_generation = boundary.log_generation,
-            .seq = boundary.seq,
-            .event_id = boundary.event_id,
-            .event_log_bytes = start_bytes + boundary.byte_offset,
-            .semantic = true,
-        }
-    else if (checkpoint) |boundary|
-        eventBoundary(boundary)
-    else
-        return error.InvalidSessionFormat;
-    if (through.seq != position.through_seq or
-        through.event_log_bytes != position.through_event_log_bytes or
-        !std.mem.eql(u8, &through.log_generation, &position.log_generation) or
-        !std.mem.eql(u8, &through.event_id, &position.through_event_id))
-    {
-        return error.InvalidSessionFormat;
-    }
-    const state = reduction.state;
-    reduction.state = undefined;
-    return state;
-}
-
-fn reduceBoundaryReader(
-    alloc: Allocator,
-    source: *std.Io.Reader,
-) !session_codec.DurableSessionState {
-    var reduction = try session_event.reduceJsonl(alloc, source, null);
-    errdefer reduction.deinit(alloc);
-    if (reduction.truncate_from != null) return error.InvalidSessionFormat;
-    const state = reduction.state;
-    reduction.state = undefined;
-    return state;
-}
-
-fn eventBoundary(position: CommitPosition) session_projection.EventBoundary {
-    return .{
-        .log_generation = position.log_generation,
-        .seq = position.through_seq,
-        .event_id = position.through_event_id,
-        .event_log_bytes = position.through_event_log_bytes,
-        .semantic = true,
-    };
-}
-
-fn checkRecoveryValidationAllocationFailures(
-    alloc: Allocator,
-    path: []const u8,
-    position: CommitPosition,
-) !void {
-    var file = try std.Io.Dir.openFileAbsolute(io_mod.getIo(), path, .{});
-    defer file.close(io_mod.getIo());
-    try std.testing.expectEqual(
-        RecoveryValidation.valid,
-        try validateCommitPositionForRecovery(alloc, file, position),
-    );
 }
 
 test "recovery replay preserves reader failure identity" {
@@ -681,7 +453,7 @@ test "recovery replay preserves reader failure identity" {
     source.init();
     try std.testing.expectError(
         error.ReadFailed,
-        reduceBoundaryReader(std.testing.allocator, &source.interface),
+        session_event.reduceJsonl(std.testing.allocator, &source.interface, null),
     );
 }
 
@@ -729,117 +501,22 @@ test "session replay parser honors exact copied boundary" {
     }
     var file = try tmp.dir.openFile(io_mod.getIo(), "events.jsonl", .{});
     defer file.close(io_mod.getIo());
-    const copied = CommitPosition{
-        .log_generation = generation,
-        .through_seq = 1,
-        .through_event_id = first_id,
-        .through_event_log_bytes = first.len,
-    };
-
-    const boundary = try scanCommitPosition(alloc, file, copied);
-    try std.testing.expectEqual(@as(u64, 1), boundary.seq);
-    var state = try replayBoundary(alloc, file, copied);
-    defer state.deinit(alloc);
-    try std.testing.expectEqualStrings("replay-boundary", state.id);
-    try std.testing.expect(!state.preferences.fast_mode);
-    try std.testing.expectError(
-        error.InvalidSessionFormat,
-        replayExactPosition(
-            alloc,
-            file,
-            generation,
-            copied.through_seq,
-            copied.through_event_log_bytes,
-        ),
-    );
     var imported = try replayCommittedPrefix(
         alloc,
         file,
         generation,
-        copied.through_seq,
-        copied.through_event_log_bytes,
+        1,
+        first.len,
     );
     defer imported.deinit(alloc);
     try std.testing.expectEqualStrings("replay-boundary", imported.state.id);
     try std.testing.expect(!imported.state.preferences.fast_mode);
-
-    const complete = CommitPosition{
-        .log_generation = generation,
-        .through_seq = 2,
-        .through_event_id = second_id,
-        .through_event_log_bytes = first.len + second.len,
-    };
-    const checkpoint_state = try replayBoundary(alloc, file, copied);
-    var resumed = try replayFromCheckpoint(
-        alloc,
-        file,
-        copied,
-        checkpoint_state,
-        complete,
-    );
-    defer resumed.deinit(alloc);
-    try std.testing.expect(resumed.preferences.fast_mode);
-
-    const exact_state = try replayBoundary(alloc, file, copied);
-    var exact = try replayFromCheckpoint(
-        alloc,
-        file,
-        copied,
-        exact_state,
-        copied,
-    );
-    defer exact.deinit(alloc);
-    try std.testing.expect(!exact.preferences.fast_mode);
-
-    var mismatched = complete;
-    mismatched.through_event_id = @splat(0xff);
-    const rejected_state = try replayBoundary(alloc, file, copied);
-    try std.testing.expectError(
-        error.InvalidSessionFormat,
-        replayFromCheckpoint(
-            alloc,
-            file,
-            copied,
-            rejected_state,
-            mismatched,
-        ),
-    );
-
-    var unreadable = try tmp.dir.openFile(
-        io_mod.getIo(),
-        "events.jsonl",
-        .{ .mode = .write_only },
-    );
-    defer unreadable.close(io_mod.getIo());
-    try std.testing.expectError(
-        error.ReadFailed,
-        replayBoundary(alloc, unreadable, complete),
-    );
-    const read_failure_state = try replayBoundary(alloc, file, copied);
-    try std.testing.expectError(
-        error.ReadFailed,
-        replayFromCheckpoint(
-            alloc,
-            unreadable,
-            copied,
-            read_failure_state,
-            complete,
-        ),
-    );
-
-    const path = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "events.jsonl");
-    defer alloc.free(path);
-    try std.testing.checkAllAllocationFailures(
-        testing_allocator.no_resize,
-        checkRecoveryValidationAllocationFailures,
-        .{ path, copied },
-    );
+    try std.testing.expectEqualSlices(u8, &first_id, &imported.position.through_event_id);
 }
 
 test "session replay parser rejects malformed or truncated bounded input" {
     const alloc = std.testing.allocator;
     const generation: Identifier = @splat(0x40);
-    const event_id: Identifier = @splat(0x50);
     const malformed = "{not-json}\n";
 
     var tmp = std.testing.tmpDir(.{});
@@ -852,22 +529,13 @@ test "session replay parser rejects malformed or truncated bounded input" {
     }
     var file = try tmp.dir.openFile(io_mod.getIo(), "events.jsonl", .{});
     defer file.close(io_mod.getIo());
-    const copied = CommitPosition{
-        .log_generation = generation,
-        .through_seq = 1,
-        .through_event_id = event_id,
-        .through_event_log_bytes = malformed.len,
-    };
 
-    try std.testing.expectError(error.InvalidSessionFormat, replayBoundary(alloc, file, copied));
-    try std.testing.expectError(error.InvalidSessionFormat, scanCommitPosition(alloc, file, copied));
+    try std.testing.expectError(error.InvalidSessionFormat, replayCommittedPrefix(alloc, file, generation, 1, malformed.len));
     try std.testing.expectError(error.TruncatedEventFrame, readLineAt(alloc, file, 0, malformed.len - 1));
 }
 
 test "session replay parser rejects oversized bounded frame" {
     const alloc = std.testing.allocator;
-    const generation: Identifier = @splat(0x60);
-    const event_id: Identifier = @splat(0x70);
     const oversized = try alloc.alloc(u8, session_event.event_frame_max_bytes + 1);
     defer alloc.free(oversized);
     @memset(oversized, 'x');
@@ -883,16 +551,10 @@ test "session replay parser rejects oversized bounded frame" {
     }
     var file = try tmp.dir.openFile(io_mod.getIo(), "events.jsonl", .{});
     defer file.close(io_mod.getIo());
-    const copied = CommitPosition{
-        .log_generation = generation,
-        .through_seq = 1,
-        .through_event_id = event_id,
-        .through_event_log_bytes = oversized.len,
-    };
 
     try std.testing.expectError(
         error.EventFrameTooLarge,
-        readLineAt(alloc, file, 0, copied.through_event_log_bytes),
+        readLineAt(alloc, file, 0, oversized.len),
     );
 }
 
@@ -1005,15 +667,8 @@ test "session replay parser frees line allocation on every caller path" {
     }
     var file = try tmp.dir.openFile(io_mod.getIo(), "events.jsonl", .{});
     defer file.close(io_mod.getIo());
-    const copied = CommitPosition{
-        .log_generation = generation,
-        .through_seq = 1,
-        .through_event_id = event_id,
-        .through_event_log_bytes = frame.len,
-    };
 
-    const line = try readLineAt(alloc, file, 0, copied.through_event_log_bytes);
+    const line = try readLineAt(alloc, file, 0, frame.len);
     defer alloc.free(line.?.bytes);
     _ = try readFirstGeneration(alloc, file);
-    _ = try scanCommitPosition(alloc, file, copied);
 }

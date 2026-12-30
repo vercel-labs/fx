@@ -13,7 +13,7 @@
 # architecture check, beside store work (TargetPickScan), since the sink
 # picks the store by the build target once.
 # So no code in src/acp holds a store, and every fact a session keeps names
-# its barrier once (RULES.md R6.6). Zig's own parser reads the imports, which
+# its barrier once (RULES.md A4). Zig's own parser reads the imports, which
 # text is code, and every name, function, and binding (zig_facts --names);
 # scripts/check_boundaries.py holds the rule and runs the check.
 

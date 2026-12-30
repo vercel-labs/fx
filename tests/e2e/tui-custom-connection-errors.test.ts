@@ -202,10 +202,10 @@ describe("TUI custom connection errors", () => {
       await tui.waitForComposer(15000);
       await tui.sendText("hello");
       await tui.sendKeys("Enter");
-      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/, 20000);
+      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise timeouts\.first_response_ms · in \d+s \(try \d+\)/, 20000);
       // A narrow row wraps the status and keeps all of it.
       await tui.resizeWindow(60, 30);
-      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · retrying in \d+s \(try \d+\)/, 20000);
+      await tui.waitForText(/⚠ local did not send a first response within 500 ms; raise\s*\n\s*timeouts\.first_response_ms · in \d+s \(try \d+\)/, 20000);
       expect(f.requests.length).toBeGreaterThan(0);
     } finally {
       await tui?.kill();
@@ -647,7 +647,7 @@ describe("TUI custom connection /provider switching", () => {
       await waitForPane(session, (text) => text.includes("remote") && text.includes("settings"), 10_000);
       for (let i = 0; i < 5; i += 1) await session.sendKeys("Down");
       await session.sendKeys("Enter");
-      await session.waitForText("Provider preparation is still in progress. ctrl+c cancels.", TIMEOUT_MS);
+      await session.waitForText("Provider preparation is still in progress. Press ctrl+c to cancel.", TIMEOUT_MS);
 
       expect(await session.capturePane()).not.toContain("Switched to remote with remote-model.");
       const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));

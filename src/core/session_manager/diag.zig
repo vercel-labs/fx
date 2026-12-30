@@ -48,8 +48,6 @@ pub const Kind = enum {
     /// its entry could not be checked against the log. The listing goes on
     /// with the entry as it stands (D107).
     index_unreadable,
-    /// Rebuild removed `count` leftover `.tmp` or `.trash` entries.
-    rebuild_swept,
     /// An index write failed after the session change it records had
     /// succeeded; the entry is stale until the next change or a rebuild.
     index_stale,

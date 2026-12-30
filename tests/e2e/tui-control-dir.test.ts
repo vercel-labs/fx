@@ -1510,7 +1510,7 @@ describe.skipIf(SKIP)("tui: --control-dir external control channel", () => {
   );
 
   describe("upgrade relaunch", () => {
-    const UPDATE_READY_TEXT = "update ready: ctrl+g to reload";
+    const UPDATE_READY_TEXT = "Update ready: ctrl+g to reload";
     const UPGRADE_TIMEOUT = TIMEOUT * 2;
     const UPGRADE_TEST_TIMEOUT = 180_000;
     let release: ReturnType<typeof startUpgradeServer> | null = null;
