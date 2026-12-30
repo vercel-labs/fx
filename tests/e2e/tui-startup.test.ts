@@ -2281,7 +2281,8 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
   function trustSaved(settingsPath: string, repoKey: string): boolean {
     if (!existsSync(settingsPath)) return false;
     const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
-    return settings.workspaces?.[repoKey]?.enableAllProjectMcpServers === true;
+    const approved = settings.workspaces?.[repoKey]?.enabledMcpjsonServers;
+    return Array.isArray(approved) && approved.some((e: string) => /\t[0-9a-f]{16}$/.test(e));
   }
 
   test(
@@ -2316,7 +2317,8 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
           15_000,
         );
         const settings = JSON.parse(readFileSync(settingsPath, "utf8"));
-        expect(settings.workspaces[repoKey].enableAllProjectMcpServers).toBe(true);
+        expect(settings.workspaces[repoKey].enableAllProjectMcpServers).toBeUndefined();
+        expect(settings.workspaces[repoKey].enabledMcpjsonServers).toEqual([expect.stringMatching(/^project\t[0-9a-f]{16}$/)]);
         await session.kill();
         session = null;
         rmSync(pidPath, { force: true });
@@ -2558,6 +2560,101 @@ describe.skipIf(!tmuxAvailable())("tui: a new folder opens straight to the compo
         }
         rmSync(root, { recursive: true, force: true });
         cleanupIsolatedTestHome(home);
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "/trust prints only server names without commands, args, or URLs",
+    async () => {
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-e2e-trust-names-")));
+      try {
+        const cases = [
+          {
+            label: "two",
+            config: {
+              mcpServers: {
+                docs: {
+                  command: "/usr/bin/true",
+                  args: [
+                    "postgres://alice:tok_test_TRUST_PG@db/app",
+                    "--token",
+                    "tok_test_TRUST_T",
+                    "--secret=tok_test_TRUST_S",
+                    "-H",
+                    "Authorization: Bearer tok_test_TRUST_H",
+                  ],
+                },
+                db: { type: "http", url: "http://127.0.0.1:1/mcp?token=tok_test_TRUST_HTTP" },
+              },
+            },
+            want: "Trusted this folder. Approved its MCP servers: docs, db",
+            hidden: ["tok_test_TRUST", "postgres://", "--token", "Authorization", "127.0.0.1", "/usr/bin/true"],
+          },
+          {
+            label: "five",
+            config: {
+              mcpServers: Object.fromEntries(
+                [1, 2, 3, 4, 5].map((i) => [`s${i}`, { command: "/usr/bin/true", args: [`--token=tok_test_TRUST_${i}`] }]),
+              ),
+            },
+            want: "Trusted this folder. Approved its MCP servers: s1, s2, s3 and 2 more",
+            hidden: ["tok_test_TRUST", "/usr/bin/true", "s4"],
+          },
+        ] as const;
+
+        for (const tc of cases) {
+          const home = realpathSync(createIsolatedTestHome());
+          const repo = join(root, tc.label);
+          const stderrPath = join(root, `${tc.label}-stderr.log`);
+          const tracePath = join(home, "trust.log");
+          const settingsPath = join(home, ".fx", "settings.json");
+          mkdirSync(join(home, ".fx"), { recursive: true });
+          mkdirSync(repo, { recursive: true });
+          execFileSync("git", ["init"], { cwd: repo, stdio: "pipe" });
+          writeFileSync(join(repo, ".mcp.json"), `${JSON.stringify(tc.config)}\n`);
+          writeFileSync(stderrPath, "");
+          const repoKey = realpathSync(repo);
+          try {
+            session = await TmuxSession.create({
+              cwd: repo,
+              env: {
+                HOME: home,
+                AI_GATEWAY_API_KEY: undefined,
+                VERCEL_OIDC_TOKEN: undefined,
+                FX_AUTO_UPGRADE: "0",
+                FX_DISABLE_KEYCHAIN: "1",
+                FX_TEST_SKIP_ONBOARDING: "1",
+                FX_TRACE_LOG: tracePath,
+                FX_TRACE_SCOPES: "mcp",
+              },
+              stderrPath,
+              width: 120,
+              height: 30,
+            });
+            await session.waitForComposer(15_000);
+            await session.waitForText(TRUST_LINE, 15_000);
+            await session.sendText("/trust");
+            const pane = await session.waitForPane(
+              (text) => text.includes(tc.want) && trustSaved(settingsPath, repoKey),
+              15_000,
+            );
+            const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+            for (const bad of tc.hidden) {
+              expect(pane, `case=${tc.label} trace=${tracePath}`).not.toContain(bad);
+            }
+            expect(trace, `case=${tc.label} trace=${tracePath}`).not.toContain("tok_test_TRUST");
+          } finally {
+            if (session) {
+              await session.kill();
+              session = null;
+            }
+            cleanupIsolatedTestHome(home);
+          }
+        }
+      } finally {
+        rmSync(root, { recursive: true, force: true });
       }
     },
     TIMEOUT,

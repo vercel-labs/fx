@@ -3800,3 +3800,48 @@ fn fuzzGatewayReplayMetadata(_: void, smith: *std.testing.Smith) anyerror!void {
         }
     }
 }
+
+test "writeReplayMetadataValue preserves pre-saved duplicate googleVertex and vertex thoughtSignature" {
+    const alloc = std.testing.allocator;
+    const raw_json = "{\"googleVertex\":{\"thoughtSignature\":\"SIG_SAVED_DUP\"},\"vertex\":{\"thoughtSignature\":\"SIG_SAVED_DUP\"}}";
+    const parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw_json, .{});
+    defer parsed.deinit();
+
+    for (std.meta.tags(ReplayPartKind)) |kind| {
+        for (std.meta.tags(vercel_model_policy.OpenAITextMetadata)) |policy| {
+            var out: std.Io.Writer.Allocating = .init(alloc);
+            defer out.deinit();
+            try std.testing.expect(try writeReplayMetadataValue(&out.writer, parsed.value, kind, policy));
+            try std.testing.expectEqualStrings(raw_json, out.written());
+        }
+    }
+
+    const calls = [_]ToolCall{.{ .id = "call-dup", .name = "read_file", .arguments_json = "{\"path\":\"note.txt\"}" }};
+    const parts_json =
+        "[{\"type\":\"reasoning\",\"text\":\"plan\",\"providerOptions\":" ++ raw_json ++ "}," ++
+        "{\"type\":\"tool-call\",\"toolCallId\":\"call-dup\",\"providerOptions\":" ++ raw_json ++ "}," ++
+        "{\"type\":\"text\",\"offset\":0,\"length\":4,\"providerOptions\":" ++ raw_json ++ "}]";
+    const messages = [_]ChatMessage{
+        .{
+            .role = .assistant,
+            .content = "done",
+            .tool_calls = &calls,
+            .provider_replay = .{
+                .source = .{ .provider = .gateway, .model = "google/gemini-2.5-flash" },
+                .parts_json = parts_json,
+            },
+        },
+        .{ .role = .tool, .tool_call_id = "call-dup", .tool_name = "read_file", .content = "ok" },
+    };
+    const body = try buildGatewayRequestBodyWithOptionsAndOutputLimit(alloc, "[]", &messages, .{}, .auto, null);
+    defer alloc.free(body);
+    const body_parsed = try std.json.parseFromSlice(std.json.Value, alloc, body, .{});
+    defer body_parsed.deinit();
+    const content = body_parsed.value.object.get("prompt").?.array.items[0].object.get("content").?.array.items;
+    try std.testing.expectEqual(@as(usize, 3), content.len);
+    for (content) |part| {
+        const opts = part.object.get("providerOptions").?.object;
+        try std.testing.expectEqualStrings("SIG_SAVED_DUP", opts.get("googleVertex").?.object.get("thoughtSignature").?.string);
+        try std.testing.expectEqualStrings("SIG_SAVED_DUP", opts.get("vertex").?.object.get("thoughtSignature").?.string);
+    }
+}

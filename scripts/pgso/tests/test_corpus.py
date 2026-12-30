@@ -174,6 +174,12 @@ PR_CI_ONLY_E2E_TESTS = (
     "cloud-files.test.ts",
     "tui-deferred-shell-interact-fuzz.test.ts",
     "read-file-zero-size-and-cap-fuzz.test.ts",
+    "tui-subagent-wait-card-fuzz.test.ts",
+    "tui-subagent-typing-gate-fuzz.test.ts",
+    "tui-subagent-retry-row-fuzz.test.ts",
+    "tty-output-preserve.test.ts",
+    "tty-output-preserve-fuzz.test.ts",
+    "tui-mail-yield-shell-wait.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
