@@ -34,7 +34,35 @@ type ShellJson = {
   output_delta?: string;
   output_truncated?: boolean;
   full_output_handle?: string;
+  error?: unknown;
+  failure?: unknown;
 };
+
+function summarizePolls(polls: readonly ShellJson[]): string {
+  return JSON.stringify(
+    polls.map((p, i) => {
+      const delta = p.output_delta ?? "";
+      return {
+        i,
+        state: p.state,
+        exit_code: p.exit_code,
+        output_truncated: p.output_truncated,
+        error: p.error,
+        failure: p.failure,
+        output_bytes: Buffer.byteLength(delta, "utf8"),
+        tail: delta.slice(-80),
+      };
+    }),
+  );
+}
+
+function assertNoPollErrors(polls: readonly ShellJson[], label: string): void {
+  const summary = summarizePolls(polls);
+  for (const [i, p] of polls.entries()) {
+    expect(p.error, `${label} poll=${i}: unexpected tool error polls=${summary}`).toBeUndefined();
+    expect(p.failure, `${label} poll=${i}: unexpected tool failure polls=${summary}`).toBeUndefined();
+  }
+}
 
 type CallRecord = {
   id: string;
@@ -452,8 +480,10 @@ describe("tty output preservation", () => {
       let lessQuit: { json: ShellJson; events: TraceEvent[] } | undefined;
       let altInit: { json: ShellJson; events: TraceEvent[] } | undefined;
       let altPlain: { json: ShellJson; events: TraceEvent[] } | undefined;
+      let altQuit: { json: ShellJson; events: TraceEvent[] } | undefined;
       let altExitInit: { json: ShellJson; events: TraceEvent[] } | undefined;
       let altExitDone: { json: ShellJson; events: TraceEvent[] } | undefined;
+      const allPolls: ShellJson[] = [];
 
       const nextId = (prefix: string) => {
         seq += 1;
@@ -466,7 +496,9 @@ describe("tty output preservation", () => {
         const all = projectEvents(f.tracePath);
         const events = all.slice(traceCursor);
         traceCursor = all.length;
-        return { json: parseToolResultJson<ShellJson>(raw.outputText), events };
+        const json = parseToolResultJson<ShellJson>(raw.outputText);
+        allPolls.push(json);
+        return { json, events };
       };
 
       await runAskSession(
@@ -519,7 +551,7 @@ describe("tty output preservation", () => {
             const res = takeResult(byId);
             if (res.json.state === "running" && polls < MAX_POLLS) {
               polls += 1;
-              return sseCalls([ttyInteractCall(nextId("less_quit_poll"), lessSid, { chars: "q", yieldMs: 250 })]);
+              return sseCalls([ttyInteractCall(nextId("less_quit_poll"), lessSid, { yieldMs: 5_000 })]);
             }
             lessQuit = res;
             phase = "alt_wait_start";
@@ -579,8 +611,9 @@ describe("tty output preservation", () => {
             const res = takeResult(byId);
             if (res.json.state === "running" && polls < MAX_POLLS) {
               polls += 1;
-              return sseCalls([ttyInteractCall(nextId("alt_quit_poll"), altSid, { chars: "q\n", yieldMs: 250 })]);
+              return sseCalls([ttyInteractCall(nextId("alt_quit_poll"), altSid, { yieldMs: 5_000 })]);
             }
+            altQuit = res;
             phase = "altx_wait_start";
             return sseCalls([ttyRunCall(nextId("altx_run"), `python3 ${altExitScript} ${altExitReady}`, 150)]);
           }
@@ -616,7 +649,7 @@ describe("tty output preservation", () => {
             const res = takeResult(byId);
             if (res.json.state === "running" && polls < MAX_POLLS) {
               polls += 1;
-              return sseCalls([ttyInteractCall(nextId("altx_poll2"), altExitSid, { chars: "k\n", yieldMs: 250 })]);
+              return sseCalls([ttyInteractCall(nextId("altx_poll2"), altExitSid, { yieldMs: 5_000 })]);
             }
             altExitDone = res;
             phase = "done";
@@ -626,6 +659,8 @@ describe("tty output preservation", () => {
         },
         "less",
       );
+
+      assertNoPollErrors(allPolls, "less");
 
       // Multi-poll less assertions.
       expect(lessInit?.json.state).toBe("running");
@@ -653,6 +688,7 @@ describe("tty output preservation", () => {
       expect(altInit?.json.output_delta ?? "").toContain("ALT_READY");
       assertTraceEvent(altInit!.events, { mode: "screen", trunc: "true" }, "alt_init", f.tracePath);
 
+      expect(altIdle?.json.state).toBe("running");
       expect(altIdle?.json.output_delta ?? "").toBe("");
       expect(altIdle?.json.output_truncated).toBeUndefined();
 
@@ -661,6 +697,7 @@ describe("tty output preservation", () => {
       expect(altPlain?.json.output_delta ?? "").toContain("ALT_READY");
       expect(altPlain?.json.output_truncated).toBe(true);
       assertTraceEvent(altPlain!.events, { mode: "screen", trunc: "true" }, "alt_plain", f.tracePath);
+      expect(altQuit?.json.state).toBe("completed");
 
       // Cross-poll alt-screen exit drops pre-exit alt frames and clears.
       expect(altExitInit?.json.state).toBe("running");
@@ -721,7 +758,7 @@ describe("tty output preservation", () => {
           "os.write(1, b'PRE1_\\x1b[3')",
           "pathlib.Path(sys.argv[1]).write_text('1')",
           "go = pathlib.Path(sys.argv[2])",
-          "for _ in range(600):",
+          "for _ in range(3000):",
           "    if go.exists():",
           "        break",
           "    time.sleep(0.01)",
@@ -751,6 +788,7 @@ describe("tty output preservation", () => {
 
       let stopResult: { json: ShellJson; events: TraceEvent[] } | undefined;
       let splitFinal: ShellJson | undefined;
+      const allPolls: ShellJson[] = [];
 
       const nextId = (prefix: string) => {
         seq += 1;
@@ -763,7 +801,9 @@ describe("tty output preservation", () => {
         const all = projectEvents(f.tracePath);
         const events = all.slice(traceCursor);
         traceCursor = all.length;
-        return { json: parseToolResultJson<ShellJson>(raw.outputText), events };
+        const json = parseToolResultJson<ShellJson>(raw.outputText);
+        allPolls.push(json);
+        return { json, events };
       };
 
       await runAskSession(
@@ -825,7 +865,7 @@ describe("tty output preservation", () => {
             writeFileSync(splitGo, "go\n");
             phase = "split_wait_part2";
             polls = 0;
-            return sseCalls([ttyInteractCall(nextId("split_p2"), splitSid, { chars: "g", yieldMs: 2_000 })]);
+            return sseCalls([ttyInteractCall(nextId("split_p2"), splitSid, { yieldMs: 5_000 })]);
           }
 
           if (phase === "split_wait_part2") {
@@ -833,7 +873,7 @@ describe("tty output preservation", () => {
             splitPart2Buf += res.json.output_delta ?? "";
             if (res.json.state === "running" && polls < MAX_POLLS) {
               polls += 1;
-              return sseCalls([ttyInteractCall(nextId("split_p2"), splitSid, { chars: "g", yieldMs: 250 })]);
+              return sseCalls([ttyInteractCall(nextId("split_p2"), splitSid, { yieldMs: 5_000 })]);
             }
             splitFinal = res.json;
             phase = "done";
@@ -844,9 +884,11 @@ describe("tty output preservation", () => {
         "stop-split",
       );
 
+      assertNoPollErrors(allPolls, "stop-split");
+
       // Scenario 10 assertions.
       expect(stopHelloBuf).toContain("HELLO");
-      expect(stopResult?.json.state).not.toBe("running");
+      expect(stopResult?.json.state, JSON.stringify(stopResult?.json)).toBe("stopped");
       const stopOut = stopResult?.json.output_delta ?? "";
       expect(stopOut).not.toContain("\x1b");
       expect(stopOut).toContain("BYE");

@@ -5558,7 +5558,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       await session!.sendText("Trigger restricted provider.");
       // The reason goes to the transcript; the status line says what to do.
       await session!.waitForText("! Your team has restricted access to this provider.", TIMEOUT);
-      await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+      await session!.waitForText("The provider rejected this request · press esc", TIMEOUT);
       await session!.sendKeys("Escape");
       await session!.waitForPane(
         (pane) => !pane.includes("The provider rejected this request"),
@@ -5975,7 +5975,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
       );
 
       await session!.sendText("Send a request the provider rejects once.");
-      await session!.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+      await session!.waitForText("The provider rejected this request · press esc", TIMEOUT);
       expect(queuedGateway.requests).toHaveLength(1);
       await session!.sendKeys("Enter");
       const scrollback = await waitForScrollback(
@@ -15657,7 +15657,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         const prompt1 = "MREC_B_TYPED_PROMPT";
         await run.tmuxSession.sendText(prompt1);
         await run.tmuxSession.waitForAllText(
-          [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+          [`Model '${ALPHA}' not found`, "The provider rejected this request · press esc"],
           TIMEOUT,
         );
         expect(run.sent).toHaveLength(2);
@@ -15701,7 +15701,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         const prompt2 = "MREC_B_SECOND_404";
         await run.tmuxSession.sendText(prompt2);
         await run.tmuxSession.waitForAllText(
-          [`Model '${BETA}' not found`, "The provider rejected this request · press Esc"],
+          [`Model '${BETA}' not found`, "The provider rejected this request · press esc"],
           TIMEOUT,
         );
         expect(run.sent).toHaveLength(4);
@@ -15769,7 +15769,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         denyAlpha = true;
         const prompt = "MREC_OLDER_SAME_ACCOUNT";
         await run.tmuxSession.sendText(prompt);
-        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"], TIMEOUT);
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press esc"], TIMEOUT);
 
         // While the turn waits, the older fx renews the login and picks
         // another team; the gateway no longer takes this chat's token.
@@ -15829,7 +15829,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         // The tool runs once, then the next request on alpha gets a 404.
         phase = "emit_write";
         await run.tmuxSession.sendText("MREC_OLDER_TOOL_PROMPT");
-        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"], TIMEOUT);
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press esc"], TIMEOUT);
         const writtenPath = join(run.workspace, "older.txt");
         expect(readFileSync(writtenPath, "utf8")).toBe("OLDER_V1\n");
         writeFileSync(writtenPath, "OLDER_V1\nSENTINEL_AFTER_404\n");
@@ -15897,7 +15897,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
           denyAlpha = true;
           const prompt = "MREC_UNLEARNED_PICK";
           await run.tmuxSession.sendText(prompt);
-          await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"], TIMEOUT);
+          await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press esc"], TIMEOUT);
 
           // While the turn waits, the older fx renews the login on the same team.
           olderFxRewritesLogin(run.home, olderFx.token, FX_LOGIN_TEAM_ID, run.issuer.issuerUrl);
@@ -15954,7 +15954,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         denyAlpha = true;
         const prompt = "MREC_UNNAMED_PICK";
         await run.tmuxSession.sendText(prompt);
-        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"], TIMEOUT);
+        await run.tmuxSession.waitForAllText([`Model '${ALPHA}' not found`, "The provider rejected this request · press esc"], TIMEOUT);
 
         // While the turn waits, its token expires and an older fx signs in
         // as another account on the same team.
@@ -15983,7 +15983,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
   );
 
   type RecoveryRun = Awaited<ReturnType<typeof launchModelRecoveryTui>>;
-  const WAITING_STATUS = "The provider rejected this request · press Esc";
+  const WAITING_STATUS = "The provider rejected this request · press esc";
 
   async function waitForModelRejection(run: RecoveryRun, model: string): Promise<string> {
     return run.tmuxSession.waitForAllText([`Model '${model}' not found`, WAITING_STATUS], TIMEOUT);
@@ -16181,7 +16181,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         onRequest: ({ model }) => (denyBeta && model === BETA ? modelNotFound(BETA) : undefined),
       });
       try {
-        const rejection = ["The provider rejected this request · press Esc"];
+        const rejection = ["The provider rejected this request · press esc"];
         // Low and fast on alpha; the typed pick asks for high and normal.
         await run.tmuxSession.sendText(`/model ${ALPHA} low fast`);
         await run.tmuxSession.waitForText(`Switched to ${ALPHA} (`, TIMEOUT);
@@ -16262,7 +16262,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
   );
 
   const GPT6 = "openai/gpt-6.2";
-  const REJECTED = "The provider rejected this request · press Esc";
+  const REJECTED = "The provider rejected this request · press esc";
 
   /** The effort updates one outgoing request carries, in order (D106). */
   function effortUpdates(body: string): string[] {
@@ -16477,7 +16477,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         writeFileSync(join(run.workspace, "pixel.png"), solidPng(4, 4));
         await run.tmuxSession.sendText("MREC_IMAGE_PROMPT @pixel.png please");
         const waiting = await run.tmuxSession.waitForAllText(
-          [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+          [`Model '${ALPHA}' not found`, "The provider rejected this request · press esc"],
           TIMEOUT,
         );
         // The image was not the cause, so no request goes out without it.
@@ -16563,7 +16563,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         await run.tmuxSession.sendText("MREC_IMAGE_INPUT_PROMPT @pixel.png please");
         const pane = await run.tmuxSession.waitForReplyAndTurnEnd(`REPLY_2_${ALPHA}`, TIMEOUT);
         expect(pane).toContain("so fx sent it again without the image");
-        expect(pane).not.toContain("The provider rejected this request · press Esc");
+        expect(pane).not.toContain("The provider rejected this request · press esc");
         expect(run.sent.map((call) => `${call.model}/${call.status}/${pngsIn(call.body)}`)).toEqual([
           `${ALPHA}/404/1`,
           `${ALPHA}/200/0`,
@@ -16781,20 +16781,20 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         // Control 2: ordinary HTTP 400 non-model rejection + /model switch does NOT auto-resume and keeps canonical notice/status.
         ordinaryBadRequest = true;
         await run.tmuxSession.sendText("MREC_B_ORDINARY_400");
-        await run.tmuxSession.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+        await run.tmuxSession.waitForText("The provider rejected this request · press esc", TIMEOUT);
         const callsBeforeOrdinarySwitch = run.sent.length;
         await run.tmuxSession.sendText(`/model ${BETA} low normal`);
         await run.tmuxSession.waitForPane(
           (pane) =>
             pane.includes(`Next turn will use ${BETA} (`) &&
-            pane.includes("The provider rejected this request · press Esc"),
+            pane.includes("The provider rejected this request · press esc"),
           TIMEOUT,
         );
         expect(run.sent).toHaveLength(callsBeforeOrdinarySwitch);
         await run.tmuxSession.sendKeys("Escape");
         const afterOrdinaryEsc = await run.tmuxSession.waitForPane(
           (pane) =>
-            !pane.includes("The provider rejected this request · press Esc") &&
+            !pane.includes("The provider rejected this request · press esc") &&
             pane.includes("Cancelled") &&
             hasEmptyComposer(pane),
           TIMEOUT,
@@ -16814,7 +16814,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         const callsBeforeToolTurn = run.sent.length;
         await run.tmuxSession.sendText("MREC_B_TOOL_PROMPT");
         await run.tmuxSession.waitForAllText(
-          [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+          [`Model '${ALPHA}' not found`, "The provider rejected this request · press esc"],
           TIMEOUT,
         );
         expect(writeToolCalls).toBe(1);
@@ -16868,11 +16868,11 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
 
         const escPrompt = "MREC_B_ESC_KEEP_PROMPT";
         await run.tmuxSession.sendText(escPrompt);
-        await run.tmuxSession.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+        await run.tmuxSession.waitForText("The provider rejected this request · press esc", TIMEOUT);
         await run.tmuxSession.sendKeys("Escape");
         await run.tmuxSession.waitForPane(
           (pane) =>
-            !pane.includes("The provider rejected this request · press Esc") &&
+            !pane.includes("The provider rejected this request · press esc") &&
             pane.includes("Cancelled") &&
             (lastComposerLine(pane)?.includes(escPrompt) ?? false),
           TIMEOUT,
@@ -16883,7 +16883,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         // A draft typed during a 404 wait stays when Esc ends it, and the
         // given-back prompt follows it, so neither is lost.
         await run.tmuxSession.sendText("MREC_B_DRAFT_REJECTED");
-        await run.tmuxSession.waitForText("The provider rejected this request · press Esc", TIMEOUT);
+        await run.tmuxSession.waitForText("The provider rejected this request · press esc", TIMEOUT);
         await run.tmuxSession.sendLiteral("KEEP_EXISTING_DRAFT");
         await run.tmuxSession.waitForPane((pane) => lastComposerLine(pane)?.includes("KEEP_EXISTING_DRAFT") ?? false, TIMEOUT);
         await run.tmuxSession.sendKeys("Escape");
@@ -16892,7 +16892,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
         // given-back prompt actually lands on the live composer's last row.
         const afterDraftEsc = await run.tmuxSession.waitForPane(
           (pane) =>
-            !pane.includes("The provider rejected this request · press Esc") &&
+            !pane.includes("The provider rejected this request · press esc") &&
             pane.includes("Cancelled") &&
             composerContains(pane, "KEEP_EXISTING_DRAFT") &&
             (lastComposerLine(pane)?.includes("MREC_B_DRAFT_REJECTED") ?? false),
@@ -17011,7 +17011,7 @@ describe("root-chat model-switch recovery after definitive model_not_found", () 
           await session.waitForStableComposer(TIMEOUT);
           await session.sendText(tc.prompt);
           await session.waitForAllText(
-            [`Model '${ALPHA}' not found`, "The provider rejected this request · press Esc"],
+            [`Model '${ALPHA}' not found`, "The provider rejected this request · press esc"],
             TIMEOUT,
           );
           expect(issuer.refreshes.length).toBe(0);
