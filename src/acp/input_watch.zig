@@ -1,7 +1,7 @@
 //! Reads the client's input in a task of its own while the reader's thread
 //! waits inside a request, such as for the model catalog's load. Nothing else
 //! reads the input then, so without it EOF and a cancel would wait for the
-//! load (RULES R2.4, R2.5). The end of the input, or a cancel of the waiting
+//! load (RULES D6, RULES P2). The end of the input, or a cancel of the waiting
 //! request, sets the wait's cancel flag. Every byte it reads stays in the
 //! reader's buffer, and the reader handles each line after the wait, in
 //! order, as if it had read it itself (`tests/tla/acp_eof/CatalogWait.tla`).
@@ -44,11 +44,11 @@ pub const Watch = struct {
         if (comptime builtin.single_threaded) return;
         if (reader.fd == null) return;
         self.stop_pipe = std.Io.Threaded.pipe2(.{ .CLOEXEC = true }) catch |err| {
-            debug_trace.logf("acp", "input watch not started err={s}", .{@errorName(err)});
+            debug_trace.logf("acp", "input watch not started err={t}", .{err});
             return;
         };
         self.task = std.Io.concurrent(io_mod.getIo(), run, .{self}) catch |err| {
-            debug_trace.logf("acp", "input watch not started err={s}", .{@errorName(err)});
+            debug_trace.logf("acp", "input watch not started err={t}", .{err});
             self.closeStopPipe();
             return;
         };
@@ -85,7 +85,7 @@ pub const Watch = struct {
                 .{ .fd = self.stop_pipe[0], .events = std.posix.POLL.IN, .revents = 0 },
             };
             _ = std.posix.poll(&fds, -1) catch |err| {
-                debug_trace.logf("acp", "input watch stopped err={s}", .{@errorName(err)});
+                debug_trace.logf("acp", "input watch stopped err={t}", .{err});
                 return;
             };
             // macOS does not poll some devices. A read there could block
@@ -134,7 +134,7 @@ pub const Watch = struct {
             if (self.checkLines(reader, checked)) return;
             var input = [_]std.posix.pollfd{.{ .fd = reader.fd.?, .events = std.posix.POLL.IN, .revents = 0 }};
             const ready = std.posix.poll(&input, 0) catch |err| {
-                debug_trace.logf("acp", "input watch stopped err={s}", .{@errorName(err)});
+                debug_trace.logf("acp", "input watch stopped err={t}", .{err});
                 return;
             };
             if (ready == 0 or input[0].revents & std.posix.POLL.NVAL != 0) return;

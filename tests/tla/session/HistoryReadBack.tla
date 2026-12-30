@@ -16,7 +16,7 @@
 (* history start with no new compaction.                                   *)
 (*                                                                         *)
 (* A step is one finished tool step, named by a number. A history turn is  *)
-(* the number fx gives it (an extends chain's first turn, RULES R1.8), its *)
+(* the number fx gives it (an extends chain's first turn, RULES A4), its *)
 (* steps as fx's history holds them, and whether it stopped. A summary is  *)
 (* named by its compaction line.                                           *)
 (*                                                                         *)

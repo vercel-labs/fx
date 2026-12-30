@@ -80,10 +80,11 @@ pub const Response = struct {
     disposition: Disposition,
     /// Owned bytes allocated with the allocator passed to `Provider.execute`.
     body: []u8,
-    /// The HTTP status, or 0 when the transport doesn't say. Every transport
-    /// fx sends requests through sets it, so `redirected` sees each 3xx and
-    /// `refusedByIssuer` each refusal. A caller that takes any 2xx, as an
-    /// RFC 7009 revocation does, reads it.
+    /// The HTTP status, or 0 when the transport doesn't say (for example,
+    /// an opaque or host-followed redirect on the JS host). Every other
+    /// response sets it, so `redirected` sees each 3xx and `refusedByIssuer`
+    /// each refusal. A caller that accepts any 2xx beyond RFC 7009 section
+    /// 2.2's 200, such as token revocation, calls `isSuccess`.
     status: u16 = 0,
     /// Optional `DPoP-Nonce` response header, owned by `Response`.
     dpop_nonce: ?[]u8 = null,
@@ -98,6 +99,18 @@ pub const Response = struct {
             .disposition = .rejected,
             .body = &.{},
         };
+    }
+
+    /// True for any 2xx status (`200..=299`), or `disposition == .accepted`
+    /// when `status == 0` (the transport reported no status). When `status`
+    /// is non-zero it decides regardless of `disposition`, so callers need
+    /// no separate `redirected` check. Callers requiring strictly 200 (such
+    /// as token endpoints) keep checking `disposition == .accepted`; this
+    /// helper assumes transports set `.accepted` only for 200 when `status`
+    /// is 0.
+    pub fn isSuccess(self: Response) bool {
+        if (self.status == 0) return self.disposition == .accepted;
+        return self.status >= 200 and self.status <= 299;
     }
 
     /// True for a 3xx. No transport follows one, so its body is not the
@@ -374,6 +387,34 @@ test "only a 4xx other than 429 is a refusal by the issuer" {
         const response: Response = .{ .disposition = .rejected, .body = &.{}, .status = case.status };
         try std.testing.expectEqual(case.refused, response.refusedByIssuer());
     }
+}
+
+test "isSuccess accepts 2xx statuses and falls back to disposition when status is 0" {
+    const cases = [_]struct { status: u16, accepted: bool, rejected: bool }{
+        .{ .status = 0, .accepted = true, .rejected = false },
+        .{ .status = 199, .accepted = false, .rejected = false },
+        .{ .status = 200, .accepted = true, .rejected = true },
+        .{ .status = 201, .accepted = true, .rejected = true },
+        .{ .status = 204, .accepted = true, .rejected = true },
+        .{ .status = 299, .accepted = true, .rejected = true },
+        .{ .status = 300, .accepted = false, .rejected = false },
+        .{ .status = 302, .accepted = false, .rejected = false },
+        .{ .status = 400, .accepted = false, .rejected = false },
+        .{ .status = 500, .accepted = false, .rejected = false },
+        .{ .status = 600, .accepted = false, .rejected = false },
+        .{ .status = 999, .accepted = false, .rejected = false },
+        .{ .status = 1023, .accepted = false, .rejected = false },
+        .{ .status = 65535, .accepted = false, .rejected = false },
+    };
+    for (cases) |c| {
+        const acc: Response = .{ .disposition = .accepted, .body = &.{}, .status = c.status };
+        const rej: Response = .{ .disposition = .rejected, .body = &.{}, .status = c.status };
+        try std.testing.expectEqual(c.accepted, acc.isSuccess());
+        try std.testing.expectEqual(c.rejected, rej.isSuccess());
+    }
+    var r: Response = .{ .disposition = .rejected, .body = &.{}, .status = 204 };
+    r.deinit(std.testing.allocator);
+    try std.testing.expect(!r.isSuccess());
 }
 
 test "response transfers owned bytes exactly once" {

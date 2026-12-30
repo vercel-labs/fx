@@ -741,6 +741,8 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TRACE_SCOPES",
   "FX_TRACE_STDERR",
   "FX_BENCH",
+  // Nightly fuzz-coverage test runner folder override; tests inherit the binary's baked-in folder.
+  "FX_COVERAGE_DIR",
   "FX_UI_OBSERVE_DIR",
   "FX_AUTH_MODE",
   "FX_OAUTH_CLIENT_ID",
@@ -800,6 +802,7 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_SHUTDOWN_RELEASE_RELEASE",
   "FX_TEST_SKIP_ONBOARDING",
   "FX_TEST_STEER_YIELD_GRACE_MS",
+  "FX_TEST_STEP_WAIT_BUDGET_MS",
   "FX_TEST_SUBAGENT_CLOSE_HELD",
   "FX_TEST_SUBAGENT_CLOSE_RELEASE",
   "FX_TEST_SUBAGENT_END_HELD",
@@ -812,18 +815,13 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   "FX_TEST_SUBAGENT_START_HELD",
   "FX_TEST_SUBAGENT_START_RELEASE",
   "FX_TEST_SUBAGENT_START_WAIT_MS",
-  "FX_TEST_TERMINAL_BACKEND_CLEANUP_DELAY_MS",
-  "FX_TEST_TERMINAL_COMMAND_BOUNDARY_DELAY_MS",
-  "FX_TEST_TERMINAL_FAIL_CANCELLATION_OPEN",
-  "FX_TEST_TERMINAL_FAIL_SIGNAL_STAGE",
-  "FX_TEST_TERMINAL_WRITE_BARRIER_PATH",
-  "FX_TEST_TERMINAL_WRITE_DELAY_MS",
   "FX_TEST_WORKSPACE_CAPTURE_START_HELD",
   "FX_TEST_WORKSPACE_CAPTURE_START_RELEASE",
   "FX_TEST_WEB_FETCH_DNS_READY",
   "FX_TEST_WEB_FETCH_DNS_RELEASE",
   "FX_TEST_GREP_RELEASE",
   "FX_TEST_HISTORY_SLICE_BYTES",
+  "FX_TEST_HISTORY_FILL_RELEASE",
   "FX_TEST_ACP_PROMPT_TERMINAL_READY",
   "FX_TEST_ACP_PROMPT_REAP_READY",
   "FX_TEST_ACP_PROMPT_RELEASE",
@@ -835,6 +833,12 @@ export const DEFAULT_UNSET_ENV_KEYS = [
   // ran at the developer's server.
   "TMUX",
   "TMUX_PANE",
+  // SSH session variables from the host shell (such as a remote test runner).
+  // They switch fx into remote-terminal clipboard, browser-open, and inline-
+  // image modes; tests of SSH behavior set them explicitly.
+  "SSH_CONNECTION",
+  "SSH_CLIENT",
+  "SSH_TTY",
 ] as const;
 
 /// The names on `DEFAULT_UNSET_ENV_KEYS` that tmux sets for each pane it

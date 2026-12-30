@@ -11,7 +11,6 @@ const context_contract = @import("../workspace/context_contract.zig");
 const diff = @import("../output/diff.zig");
 const approval_prompt = @import("../permissions/approval_prompt.zig");
 const question_prompt = @import("../agent/question_prompt.zig");
-const wait_card = @import("../agent/wait_card.zig");
 const submission_state = @import("../session/submission_state.zig");
 const session_runtime = @import("../session/session.zig");
 const session_persistence = @import("../session/session_persistence.zig");
@@ -86,7 +85,7 @@ test "a notice never names no turn" {
 /// NoticeKept). They are at most as many turns as the turn marks' ring
 /// holds, the ring that tells the screen a turn is final; `park` refuses one
 /// more, which then keeps saying "Cancelling…".
-pub const ClosingCancelNotices = struct {
+const ClosingCancelNotices = struct {
     items: [turn_marks.capacity]CancelNotice = undefined,
     len: usize = 0,
 
@@ -149,15 +148,18 @@ pub const Agent = struct {
     stream: types.StreamState = .{},
     /// The cancel whose transcript still says "Cancelling…", or null.
     cancel_notice: ?CancelNotice = null,
+    /// True while draining committed assistant events released from the
+    /// response-language hold at user cancel (`assistant_presentation.Event.cancelled_held_begin`).
+    releasing_cancelled_held_assistant: bool = false,
+    /// Entry id of the active cancel notice line ("Cancelling…" or "Cancelled")
+    /// so held prose released at cancel inserts ahead of it even after settle.
+    cancel_line_entry_id: u32 = 0,
     /// Earlier turns' cancels that still say "Cancelling…" once a later
     /// turn began: a later turn's first write closes such a turn's log turn,
     /// and then it says "Cancelled" (`turn_marks.closed_by_another_turn_is_final`).
     closing_cancel_notices: ClosingCancelNotices = .{},
     approval_prompt: approval_prompt.ApprovalPrompt = .{},
     question_prompt: question_prompt.QuestionPrompt = .{},
-    /// The card a view shows for a wait only the person can continue, while
-    /// the view holds it; empty on the subagent that waits.
-    wait_card_prompt: wait_card.WaitCardPrompt = .{},
     /// The work id the next prompt queued for this agent carries: main's
     /// message to a subagent, so its saved turn can be found. Set only
     /// while that prompt is queued. Borrowed.
@@ -247,6 +249,26 @@ pub const Agent = struct {
     /// What this instance's session held when this process resumed it, or
     /// null for a session that started here. Main loop only.
     trace_restored: ?TraceRestored = null,
+
+    /// Initializes every field to its declared default in place so callers do
+    /// not materialize a full `Agent` aggregate or its large nested runtimes.
+    pub fn initInto(self: *Agent) void {
+        @setEvalBranchQuota(10_000);
+        const agent_info = @typeInfo(Agent).@"struct";
+        inline for (agent_info.field_names, agent_info.field_types, agent_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "session") or
+                std.mem.eql(u8, field_name, "session_persistence") or
+                std.mem.eql(u8, field_name, "worker")) continue;
+            if (comptime field_type == void) {
+                @field(self.*, field_name) = {};
+                continue;
+            }
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.session.initInto(max_history_turns);
+        self.session_persistence.initInto();
+        self.worker.initInto();
+    }
 
     /// This instance's chat number, opened on its first use.
     pub fn traceChat(self: *Agent) u64 {

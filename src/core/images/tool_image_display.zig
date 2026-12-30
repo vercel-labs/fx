@@ -35,7 +35,7 @@ const making_suffix = ".new";
 const private_dir: std.Io.File.Permissions = .fromMode(0o700);
 const private_file: std.Io.File.Permissions = .fromMode(0o600);
 
-/// The most images the store keeps (R3.7). The oldest file goes first. The
+/// The most images the store keeps (RULES D8). The oldest file goes first. The
 /// transcript owes the terminal at most as many (`inline_images.Screen`).
 pub const max_images = 64;
 
@@ -104,7 +104,7 @@ pub const Store = struct {
     /// Removes the folder and every image in it, and keeps the store's
     /// memory: for a process exit, which frees nothing. No image is written
     /// after it.
-    pub fn removeFolder(self: *Store) void {
+    fn removeFolder(self: *Store) void {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
@@ -365,7 +365,7 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
         return false;
     };
     defer dir.close(io);
-    if (!ownPrivateFolder(dir)) {
+    if (!io_mod.ownPrivateFolder(dir)) {
         debug_trace.logf("images", "image folder sweep left name={s}: not this user's private folder", .{name});
         return false;
     }
@@ -381,23 +381,6 @@ fn sweepFolder(io: std.Io, base_dir: std.Io.Dir, name: []const u8) bool {
     };
     debug_trace.logf("images", "image folder sweep removed a dead fx's folder name={s}", .{name});
     return true;
-}
-
-/// Whether the open folder belongs to this user and only this user can use
-/// it, as `tool_bridge/sweep.zig` asks of its socket folders.
-fn ownPrivateFolder(dir: std.Io.Dir) bool {
-    // A WebAssembly host makes no store, and has no user to ask about.
-    if (comptime builtin.target.os.tag == .wasi) return false;
-    if (comptime builtin.target.os.tag == .linux) {
-        const linux = std.os.linux;
-        var buf = std.mem.zeroes(linux.Statx);
-        if (linux.errno(linux.statx(dir.handle, "", linux.AT.EMPTY_PATH, linux.STATX.BASIC_STATS, &buf)) != .SUCCESS) return false;
-        return buf.uid == linux.geteuid() and buf.mode & 0o077 == 0;
-    } else {
-        var buf = std.mem.zeroes(std.c.Stat);
-        if (std.c.fstat(dir.handle, &buf) != 0) return false;
-        return buf.uid == std.c.geteuid() and buf.mode & 0o077 == 0;
-    }
 }
 
 /// Whether `bytes` are a whole PNG: its signature, then chunks whose

@@ -11,6 +11,8 @@ const testing_allocator = @import("../shared/testing_allocator.zig");
 const mcp_contract = @import("mcp_contract.zig");
 const http_config = @import("http_config.zig");
 const text_utils = @import("../shared/text_utils.zig");
+const json_depth = @import("../shared/json_depth.zig");
+const server_json_depth = @import("server_json_depth.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 
 const Allocator = std.mem.Allocator;
@@ -30,7 +32,7 @@ pub const ProjectMcpChoices = struct {
     approved: [][]u8 = &.{},
     rejected: [][]u8 = &.{},
 
-    pub fn deinit(self: *ProjectMcpChoices, alloc: Allocator) void {
+    pub noinline fn deinit(self: *ProjectMcpChoices, alloc: Allocator) void {
         freeOwnedStrings(alloc, self.approved);
         freeOwnedStrings(alloc, self.rejected);
         self.* = undefined;
@@ -39,17 +41,17 @@ pub const ProjectMcpChoices = struct {
 
 pub const ProjectMcpAction = union(enum) {
     approve: []const u8,
+    pin: []const []const u8,
     reject: []const u8,
-    approve_all,
-    /// Takes back `approve_all` (`fx hook untrust`): every server waits for approval again, except one the person
-    /// approved or rejected by itself, which keeps that choice.
+    approve_all: []const []const u8,
+    /// Takes back `approve_all` (`fx hook untrust`): clears all approved project servers so they wait for
+    /// approval again, keeping only explicitly rejected ones.
     revoke_all,
     reset,
 };
 
 const ProjectMcpTransition = struct {
     choices: ProjectMcpChoices,
-    authority_reduced: bool,
 };
 
 const ParsePolicy = struct {
@@ -74,14 +76,13 @@ const WorkspaceDiagnosticCause = enum {
     missing_environment_variable,
     environment_expansion_limit_exceeded,
     approved_rejected_overlap,
+    server_changed,
     /// Under "mcpServers" in a profile that also has "mcp".
     ignored_alias,
     /// A key the server sets that fx doesn't act on.
     ignored_key,
     /// A profile key that looks like a misspelling of its servers key.
     misspelled_key,
-    /// Two or more enabled mods define the same MCP server name.
-    mod_clash,
 };
 
 /// The keys fx reads but doesn't act on.
@@ -136,8 +137,16 @@ pub const EntryProblem = enum {
     variable,
     /// A name with a control character, or another a terminal can't show as is.
     name,
+    name_empty,
+    name_leading_dash,
+    too_deep,
     other,
 };
+
+/// Whether an MCP server name starts with `-`, so `fx mcp` would parse it as a flag.
+pub fn serverNameReadsAsOption(name: []const u8) bool {
+    return name.len > 0 and name[0] == '-';
+}
 
 /// Notes `name` as skipped because fx can't read it.
 fn noteInvalidEntry(alloc: Allocator, notes: *std.ArrayList(WorkspaceDiagnostic), profile: bool, name: []const u8, err: anyerror, value: std.json.Value) Allocator.Error!void {
@@ -172,6 +181,8 @@ fn urlProblem(value: std.json.Value) ?EntryProblem {
 
 fn entryProblem(err: anyerror) EntryProblem {
     return switch (err) {
+        error.McpConfigEmptyName => .name_empty,
+        error.McpConfigLeadingDashName => .name_leading_dash,
         error.McpConfigServerMustBeObject => .not_object,
         error.McpConfigUrlWithoutType => .url_without_type,
         error.McpConfigInvalidCommand => .command,
@@ -188,6 +199,7 @@ fn entryProblem(err: anyerror) EntryProblem {
         error.McpConfigInvalidStartupTimeout => .startup_timeout_ms,
         error.McpConfigInvalidOperationTimeout => .operation_timeout_ms,
         error.McpConfigInvalidRestartLimit => .restart_limit,
+        error.McpConfigTooDeep => .too_deep,
         else => .other,
     };
 }
@@ -195,8 +207,6 @@ fn entryProblem(err: anyerror) EntryProblem {
 pub const WorkspaceDiagnostic = struct {
     /// About `~/.fx/mcp.json` rather than `.mcp.json`.
     profile: bool = false,
-    mod_name: ?[]u8 = null,
-    mod_list: ?[]u8 = null,
     server_name: ?[]u8 = null,
     environment_variable: ?[]u8 = null,
     environment_field: ?WorkspaceEnvironmentField = null,
@@ -211,26 +221,29 @@ pub const WorkspaceDiagnostic = struct {
     cause: WorkspaceDiagnosticCause,
 
     pub fn deinit(self: *WorkspaceDiagnostic, alloc: Allocator) void {
-        if (self.mod_name) |mod_name| alloc.free(mod_name);
-        if (self.mod_list) |mod_list| alloc.free(mod_list);
         if (self.server_name) |name| alloc.free(name);
         if (self.environment_variable) |name| alloc.free(name);
         self.* = undefined;
     }
 };
 
+pub noinline fn formatChangedServer(alloc: Allocator, name: []const u8) Allocator.Error![]u8 {
+    var encoded = try text_utils.encodeTerminalSafe(alloc, name, 160);
+    defer encoded.deinit(alloc);
+    return fmt_rt.allocPrint(alloc, "The MCP server \"{s}\" has changed since you approved it.", .{encoded.bytes});
+}
+
 pub fn renderWorkspaceDiagnostic(
     alloc: Allocator,
     diagnostic: WorkspaceDiagnostic,
 ) ![]u8 {
+    if (diagnostic.cause == .server_changed) return formatChangedServer(alloc, diagnostic.server_name orelse "unknown");
     var encoded_server = try text_utils.encodeTerminalSafe(
         alloc,
         diagnostic.server_name orelse "unknown",
         160,
     );
     defer encoded_server.deinit(alloc);
-    const file = try diagnosticFileAlloc(alloc, diagnostic);
-    defer alloc.free(file);
     if (diagnostic.cause == .missing_environment_variable) {
         var encoded_variable = try text_utils.encodeTerminalSafe(
             alloc,
@@ -246,7 +259,7 @@ pub fn renderWorkspaceDiagnostic(
             alloc,
             "{s} server '{s}' field {s} requires environment variable '{s}'; set it or use ${{{s}:-default}}.",
             .{
-                file,
+                diagnosticFile(diagnostic),
                 encoded_server.bytes,
                 field,
                 encoded_variable.bytes,
@@ -257,23 +270,18 @@ pub fn renderWorkspaceDiagnostic(
     if (diagnostic.cause == .ignored_key) return fmt_rt.allocPrint(
         alloc,
         "{s} server '{s}' sets \"{s}\", which fx ignores; remove it.",
-        .{ file, encoded_server.bytes, @tagName(diagnostic.ignored_key orelse .required) },
+        .{ diagnosticFile(diagnostic), encoded_server.bytes, @tagName(diagnostic.ignored_key orelse .required) },
     );
     if (diagnostic.cause == .misspelled_key) {
         const misspelled = diagnostic.misspelled orelse return alloc.dupe(u8, "the profile has a key that looks like a misspelling of its servers key.");
         const words = try misspelledWords(alloc, misspelled);
         defer alloc.free(words);
-        return fmt_rt.allocPrint(alloc, "{s}: {s}.", .{ file, words });
+        return fmt_rt.allocPrint(alloc, "{s}: {s}.", .{ diagnosticFile(diagnostic), words });
     }
     if (diagnostic.server_name == null) if (wholeFileWords(diagnostic)) |why| return fmt_rt.allocPrint(
         alloc,
         "{s} was skipped: {s}, so fx loads none of its servers.",
-        .{ file, why },
-    );
-    if (diagnostic.cause == .mod_clash) return fmt_rt.allocPrint(
-        alloc,
-        "MCP server '{s}' is defined by multiple mods ({s}), so neither loads.",
-        .{ encoded_server.bytes, diagnostic.mod_list orelse "multiple mods" },
+        .{ diagnosticFile(diagnostic), why },
     );
     // Every reason is a constant, so this is the one `print` there is.
     const why: []const u8 = if (diagnostic.cause == .invalid_entry) entryProblemWords(diagnostic.problem orelse .other) else if (diagnostic.cause == .ignored_alias)
@@ -283,7 +291,7 @@ pub fn renderWorkspaceDiagnostic(
     return fmt_rt.allocPrint(
         alloc,
         "{s} server '{s}' was skipped: {s}.",
-        .{ file, encoded_server.bytes, why },
+        .{ diagnosticFile(diagnostic), encoded_server.bytes, why },
     );
 }
 
@@ -311,6 +319,8 @@ pub fn entryProblemWords(problem: EntryProblem) []const u8 {
         .command => "it needs a \"command\", with any \"args\" as strings",
         .variable => "a ${...} in it isn't valid",
         .name => "its name has a character fx won't print",
+        .name_empty => "its name is empty",
+        .name_leading_dash => "its name starts with \"-\"",
         .authorization => "fx won't send its Authorization header; put the token in \"bearer_token_env\", or sign in with login",
         .url_insecure => "fx uses plain http only for localhost, 127.0.0.1 and [::1]; use https",
         .url_credentials => "its \"url\" has a user name or password in it; remove it",
@@ -318,6 +328,7 @@ pub fn entryProblemWords(problem: EntryProblem) []const u8 {
         .url_space_or_control => "its \"url\" has a space or control character in it; remove it, or write a space as %20",
         .url_no_host => "its \"url\" has no host name",
         .url_scheme => "its \"url\" must start with https:// (or http:// for localhost)",
+        .too_deep => std.fmt.comptimePrint("it is nested more than {d} levels deep", .{json_depth.max_depth}),
         .other => "fx can't read it",
         inline else => |field| "its \"" ++ @tagName(field) ++ "\" isn't valid",
     };
@@ -338,27 +349,20 @@ pub fn noteIgnoredKeys(
         for (keys) |maybe| if (maybe) |key| {
             const owned = try alloc.dupe(u8, c.name);
             errdefer alloc.free(owned);
-            const owned_mod = if (c.mod_name) |m| try alloc.dupe(u8, m) else null;
-            errdefer if (owned_mod) |m| alloc.free(m);
-            try notes.append(alloc, .{ .profile = c.source != .workspace, .mod_name = owned_mod, .server_name = owned, .cause = .ignored_key, .ignored_key = key });
+            try notes.append(alloc, .{ .profile = c.source != .workspace, .server_name = owned, .cause = .ignored_key, .ignored_key = key });
         };
     }
 }
 
-fn diagnosticFileAlloc(alloc: Allocator, diagnostic: WorkspaceDiagnostic) Allocator.Error![]u8 {
-    if (diagnostic.mod_name) |mod_name| {
-        var encoded_mod = try text_utils.encodeTerminalSafe(alloc, mod_name, 160);
-        defer encoded_mod.deinit(alloc);
-        return fmt_rt.allocPrint(alloc, "{s}/mods/{s}/mod.json", .{ profile_paths.displayRoot(), encoded_mod.bytes });
-    }
-    return alloc.dupe(u8, if (diagnostic.profile) profile_paths.displayText("~/.fx/mcp.json") else ".mcp.json");
+fn diagnosticFile(diagnostic: WorkspaceDiagnostic) []const u8 {
+    return if (diagnostic.profile) profile_paths.displayText("~/.fx/mcp.json") else ".mcp.json";
 }
 
 pub const WorkspaceParseResult = struct {
     configs: std.ArrayList(McpServerConfig) = .empty,
     diagnostics: std.ArrayList(WorkspaceDiagnostic) = .empty,
 
-    pub fn deinit(self: *WorkspaceParseResult, alloc: Allocator) void {
+    pub noinline fn deinit(self: *WorkspaceParseResult, alloc: Allocator) void {
         for (self.configs.items) |*config| config.deinit(alloc);
         self.configs.deinit(alloc);
         for (self.diagnostics.items) |*diagnostic| diagnostic.deinit(alloc);
@@ -367,7 +371,6 @@ pub const WorkspaceParseResult = struct {
     }
 };
 
-const ProfileDiagnosticCause = mcp_contract.ProfileConfigWarningCause;
 const ProfileDiagnostic = mcp_contract.ProfileConfigWarning;
 
 pub const ProfileParseResult = struct {
@@ -453,10 +456,6 @@ const SuspiciousKeyScan = union(enum) {
     indeterminate,
 };
 
-pub fn parseProfileJson(alloc: Allocator, json_text: []const u8) !std.ArrayList(McpServerConfig) {
-    return parseProfileServers(alloc, json_text, null);
-}
-
 /// The profile's servers. With `skipped`, an entry fx can't read is left out
 /// and noted there instead of failing the file.
 pub fn parseProfileServers(alloc: Allocator, json_text: []const u8, skipped: ?*std.ArrayList(WorkspaceDiagnostic)) !std.ArrayList(McpServerConfig) {
@@ -493,11 +492,7 @@ pub fn parseProfileDocument(alloc: Allocator, json_text: []const u8, skipped: ?*
     // keep working, and the ones under the misspelled key are not read.
     const real_is_mcp = canonical != null;
     if (canonical orelse alias) |servers| {
-        var result = ProfileParseResult{ .configs = try parseProfileServerMap(alloc, servers, .{
-            .source = .profile,
-            .scope = .profile,
-            .allow_stored_credentials = true,
-        }, skipped) };
+        var result = ProfileParseResult{ .configs = try parseProfileServerMap(alloc, servers, skipped) };
         errdefer result.deinit(alloc);
         switch (scanSuspiciousProfileKeys(object)) {
             .clear => if (canonical != null and alias != null and profileAliasIsNonEmpty(alias.?)) {
@@ -549,10 +544,9 @@ pub fn parseProfileDocument(alloc: Allocator, json_text: []const u8, skipped: ?*
     };
 }
 
-pub fn parseProfileServerMap(
+fn parseProfileServerMap(
     alloc: Allocator,
     servers: std.json.Value,
-    policy: ParsePolicy,
     skipped: ?*std.ArrayList(WorkspaceDiagnostic),
 ) !std.ArrayList(McpServerConfig) {
     if (servers != .object) return error.McpConfigServersMustBeObject;
@@ -561,10 +555,14 @@ pub fn parseProfileServerMap(
     errdefer deinitConfigs(alloc, &configs);
     var it = servers.object.iterator();
     while (it.next()) |entry| {
-        const config = parseServerEntry(alloc, entry.key_ptr.*, entry.value_ptr.*, policy) catch |err| {
+        const config = parseServerEntry(alloc, entry.key_ptr.*, entry.value_ptr.*, .{
+            .source = .profile,
+            .scope = .profile,
+            .allow_stored_credentials = true,
+        }) catch |err| {
             const notes = skipped orelse return err;
             if (err == error.OutOfMemory) return error.OutOfMemory;
-            try noteInvalidEntry(alloc, notes, policy.source != .workspace, entry.key_ptr.*, err, entry.value_ptr.*);
+            try noteInvalidEntry(alloc, notes, true, entry.key_ptr.*, err, entry.value_ptr.*);
             continue;
         };
         configs.append(alloc, config) catch |err| {
@@ -814,7 +812,8 @@ fn parseWorkspaceJsonWithEnvironment(
     return result;
 }
 
-fn parseWorkspaceJsonInternal(
+/// `std.json.parseFromSlice` is iterative; each `mcpServers` entry is bounded to `json_depth.max_depth` (64) via `server_json_depth.within` before fingerprinting so top-level keys stay readable per `ConfigEdit.tla`.
+noinline fn parseWorkspaceJsonInternal(
     alloc: Allocator,
     json_text: []const u8,
     scope: mcp_contract.ConfigScope,
@@ -843,14 +842,17 @@ fn parseWorkspaceJsonInternal(
 
     var it = servers.object.iterator();
     while (it.next()) |entry| {
-        const admission = resolveAdmission(entry.key_ptr.*, choices);
-        const config = parseServerEntry(alloc, entry.key_ptr.*, entry.value_ptr.*, .{
+        if (!server_json_depth.within(entry.value_ptr.*, json_depth.max_depth)) {
+            try noteInvalidEntry(alloc, &result.diagnostics, false, entry.key_ptr.*, error.McpConfigTooDeep, entry.value_ptr.*);
+            continue;
+        }
+        var config = parseServerEntry(alloc, entry.key_ptr.*, entry.value_ptr.*, .{
             .source = .workspace,
             .scope = scope,
             .force_optional = true,
             .allow_stored_credentials = false,
             .allow_authorization_header = true,
-            .workspace_admission = admission,
+            .workspace_admission = .pending,
         }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => {
@@ -858,11 +860,23 @@ fn parseWorkspaceJsonInternal(
                 continue;
             },
         };
-        result.configs.append(alloc, config) catch |err| {
-            var mutable = config;
-            mutable.deinit(alloc);
-            return err;
-        };
+        errdefer config.deinit(alloc);
+        config.fingerprint = try entryFingerprint(parsed.arena.allocator(), entry.value_ptr.*);
+        switch (resolveAdmission(config.name, config.fingerprint, choices)) {
+            .approved => config.workspace_admission = .approved,
+            .legacy => {
+                config.workspace_admission = .approved;
+                config.needs_pin = true;
+            },
+            .changed => {
+                config.approval_changed = true;
+                try result.diagnostics.ensureUnusedCapacity(alloc, 1);
+                result.diagnostics.appendAssumeCapacity(.{ .server_name = try alloc.dupe(u8, config.name), .cause = .server_changed });
+            },
+            .rejected => config.workspace_admission = .rejected,
+            .pending => {},
+        }
+        try result.configs.append(alloc, config);
     }
     return result;
 }
@@ -898,7 +912,7 @@ fn expandConfigs(
     var index: usize = 0;
     while (index < configs.items.len) {
         const config = &configs.items[index];
-        const expands = if (profile) (config.source == .profile or config.source == .mod) else config.workspace_admission == .approved;
+        const expands = if (profile) config.source == .profile else config.workspace_admission == .approved;
         if (!expands) {
             index += 1;
             continue;
@@ -914,14 +928,11 @@ fn expandConfigs(
         };
         const server_name = try alloc.dupe(u8, config.name);
         errdefer mem_utils.free(alloc, server_name);
-        const mod_name = if (config.mod_name) |m| try alloc.dupe(u8, m) else null;
-        errdefer if (mod_name) |m| alloc.free(m);
         switch (failure) {
             .missing => |missing| {
                 errdefer mem_utils.free(alloc, missing.variable_name);
                 try diagnostics.append(alloc, .{
                     .profile = profile,
-                    .mod_name = mod_name,
                     .server_name = server_name,
                     .environment_variable = missing.variable_name,
                     .environment_field = missing.field,
@@ -930,14 +941,12 @@ fn expandConfigs(
             },
             .invalid => try diagnostics.append(alloc, .{
                 .profile = profile,
-                .mod_name = mod_name,
                 .server_name = server_name,
                 .cause = .invalid_entry,
                 .problem = .variable,
             }),
             .limit_exceeded => try diagnostics.append(alloc, .{
                 .profile = profile,
-                .mod_name = mod_name,
                 .server_name = server_name,
                 .cause = .environment_expansion_limit_exceeded,
             }),
@@ -982,35 +991,6 @@ const WorkspaceTemplateExpansion = union(enum) {
         self.* = undefined;
     }
 };
-
-pub fn hasValidEnvTemplates(config: *const McpServerConfig) bool {
-    if (config.command) |command| if (!validateTemplateSyntax(command)) return false;
-    for (config.args) |argument| if (!validateTemplateSyntax(argument)) return false;
-    for (config.env) |entry| if (!validateTemplateSyntax(entry.value)) return false;
-    for (config.headers) |header| if (!validateTemplateSyntax(header.value)) return false;
-    return true;
-}
-
-fn validateTemplateSyntax(input: []const u8) bool {
-    var cursor: usize = 0;
-    while (cursor < input.len) {
-        const relative_start = std.mem.find(u8, input[cursor..], "${") orelse return true;
-        const start = cursor + relative_start;
-        if (start > cursor and input[start - 1] == '$') {
-            cursor = start + 2;
-            continue;
-        }
-        const expression_start = start + 2;
-        const relative_end = std.mem.findScalar(u8, input[expression_start..], '}') orelse return false;
-        const end = expression_start + relative_end;
-        const expression = input[expression_start..end];
-        const default_marker = std.mem.find(u8, expression, ":-");
-        const variable_name = if (default_marker) |index| expression[0..index] else expression;
-        if (!isValidEnvName(variable_name)) return false;
-        cursor = end + 1;
-    }
-    return true;
-}
 
 fn expandWorkspaceTemplate(
     alloc: Allocator,
@@ -1158,7 +1138,7 @@ fn expandOwnedMutableWorkspaceValue(
     return failure;
 }
 
-pub fn parseChoices(
+pub noinline fn parseChoices(
     alloc: Allocator,
     workspace_value: ?std.json.Value,
     diagnostics: *std.ArrayList(WorkspaceDiagnostic),
@@ -1187,8 +1167,9 @@ pub fn parseChoices(
     errdefer freeOwnedList(alloc, &normalized_approved);
     try normalized_approved.ensureTotalCapacity(alloc, approved.len);
     for (approved) |name| {
-        if (containsName(rejected, name)) {
-            const server_name = try alloc.dupe(u8, name);
+        const server = splitEntry(name).name;
+        if (containsName(rejected, server)) {
+            const server_name = try alloc.dupe(u8, server);
             errdefer mem_utils.free(alloc, server_name);
             try diagnostics.append(alloc, .{
                 .server_name = server_name,
@@ -1210,7 +1191,7 @@ pub fn parseChoices(
     };
 }
 
-pub fn applyAction(
+pub noinline fn applyAction(
     alloc: Allocator,
     current: ProjectMcpChoices,
     action: ProjectMcpAction,
@@ -1221,85 +1202,135 @@ pub fn applyAction(
     errdefer freeOwnedList(alloc, &rejected);
 
     switch (action) {
-        .approve => |name| {
+        .approve => |entry| {
             try appendNamesExcept(alloc, &approved, current.approved, null);
-            if (!containsName(approved.items, name)) try appendOwnedName(alloc, &approved, name);
-            try appendNamesExcept(alloc, &rejected, current.rejected, name);
+            try setApproved(alloc, &approved, entry);
+            try appendNamesExcept(alloc, &rejected, current.rejected, .{ .value = splitEntry(entry).name, .strip_hash = false });
         },
         .reject => |name| {
-            try appendNamesExcept(alloc, &approved, current.approved, name);
+            try appendNamesExcept(alloc, &approved, current.approved, .{ .value = name, .strip_hash = true });
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
             if (!containsName(rejected.items, name)) try appendOwnedName(alloc, &rejected, name);
         },
-        .approve_all, .revoke_all => {
+        .approve_all, .pin => |entries| {
             try appendNamesExcept(alloc, &approved, current.approved, null);
+            for (entries) |entry| {
+                const name = splitEntry(entry).name;
+                if (if (action == .approve_all) !containsName(current.rejected, name) else resolveAdmission(name, 2, current) == .legacy) {
+                    try setApproved(alloc, &approved, entry);
+                }
+            }
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
         },
+        .revoke_all => try appendNamesExcept(alloc, &rejected, current.rejected, null),
         .reset => {},
     }
 
-    const authority_reduced = switch (action) {
-        .approve, .approve_all => false,
-        .reject => |name| current.enable_all or containsName(current.approved, name),
-        .revoke_all => current.enable_all,
-        .reset => current.enable_all or current.approved.len > 0,
-    };
     const approved_slice = try approved.toOwnedSlice(alloc);
     errdefer freeOwnedStrings(alloc, approved_slice);
     const rejected_slice = try rejected.toOwnedSlice(alloc);
     return .{
         .choices = .{
             .enable_all = switch (action) {
-                .approve_all => true,
-                .revoke_all, .reset => false,
+                .approve_all, .pin, .revoke_all, .reset => false,
                 else => current.enable_all,
             },
             .approved = approved_slice,
             .rejected = rejected_slice,
         },
-        .authority_reduced = authority_reduced,
     };
 }
 
-fn resolveAdmission(
+pub const Admission = enum { pending, approved, legacy, changed, rejected };
+
+pub noinline fn splitEntry(entry: []const u8) struct { name: []const u8, hash: u64 } {
+    return splitAt(entry, '\t');
+}
+
+noinline fn splitAt(entry: []const u8, sep: u8) @TypeOf(splitEntry("")) {
+    const at = std.mem.findScalarLast(u8, entry, sep) orelse return .{ .name = entry, .hash = 0 };
+    if (at == 0 or entry.len - at != 17) return .{ .name = entry, .hash = 0 };
+    var h: u64 = 0;
+    for (entry[at + 1 ..]) |b| {
+        const d: u8 = if (b >= '0' and b <= '9') b - '0' else if (b >= 'a' and b <= 'f') b - 'a' + 10 else return .{ .name = entry, .hash = 0 };
+        h = (h << 4) | d;
+    }
+    return .{ .name = entry[0..at], .hash = if (h == 0) 2 else h };
+}
+
+pub noinline fn formatEntry(alloc: Allocator, name: []const u8, hash: u64) Allocator.Error![]u8 {
+    return fmt_rt.allocPrint(alloc, "{s}\t{x:0>16}", .{ name, hash });
+}
+
+pub noinline fn formatEntries(alloc: Allocator, configs: []const McpServerConfig, only_needs_pin: bool) Allocator.Error![][]u8 {
+    var out: std.ArrayList([]u8) = .empty;
+    errdefer freeOwnedList(alloc, &out);
+    for (configs) |*cfg| {
+        if (only_needs_pin and !cfg.needs_pin) continue;
+        try out.append(alloc, try formatEntry(alloc, cfg.name, cfg.fingerprint));
+    }
+    return out.toOwnedSlice(alloc);
+}
+
+pub noinline fn formatMetaNames(alloc: Allocator, c: *const McpServerConfig) Allocator.Error!?[]u8 {
+    var out: std.ArrayList(u8) = .empty;
+    errdefer out.deinit(alloc);
+    var env = false;
+    for (c.env) |e| try appendMeta(alloc, &out, "env: ", &env, e.key);
+    for (c.header_env) |h| try appendMeta(alloc, &out, "env: ", &env, h.env);
+    inline for (.{ c.bearer_token_env, if (c.auth) |a| a.client_secret_env else null }) |v| if (v) |s| try appendMeta(alloc, &out, "env: ", &env, s);
+    var hdr = false;
+    const hlabel: []const u8 = if (env) " · headers: " else "headers: ";
+    for (c.headers) |h| try appendMeta(alloc, &out, hlabel, &hdr, h.name);
+    for (c.header_env) |h| try appendMeta(alloc, &out, hlabel, &hdr, h.name);
+    return if (out.items.len == 0) null else try out.toOwnedSlice(alloc);
+}
+
+noinline fn appendMeta(alloc: Allocator, out: *std.ArrayList(u8), label: []const u8, started: *bool, name: []const u8) Allocator.Error!void {
+    try out.appendSlice(alloc, if (started.*) ", " else label);
+    started.* = true;
+    try out.appendSlice(alloc, name);
+}
+
+noinline fn entryFingerprint(arena: Allocator, value: std.json.Value) Allocator.Error!u64 {
+    var buf: [256]u8 = undefined;
+    var hashing: std.Io.Writer.Hashing(std.crypto.hash.sha2.Sha256) = .init(&buf);
+    hashing.hasher.update("fx-mcp-v1\x00");
+    text_utils.writeSortedJson(arena, &hashing.writer, value) catch return error.OutOfMemory;
+    hashing.writer.flush() catch return error.OutOfMemory;
+    return std.mem.readInt(u64, hashing.hasher.finalResult()[0..8], .big) | 1;
+}
+
+pub noinline fn resolveAdmission(
     name: []const u8,
+    fp: u64,
     choices: ProjectMcpChoices,
-) mcp_contract.WorkspaceAdmission {
+) Admission {
     if (containsName(choices.rejected, name)) return .rejected;
-    if (choices.enable_all or containsName(choices.approved, name)) return .approved;
-    return .pending;
+    var state: Admission = .pending;
+    for (choices.approved) |entry| {
+        const parts = splitEntry(entry);
+        if (!std.mem.eql(u8, parts.name, name)) continue;
+        if (parts.hash != 0) {
+            if (parts.hash != fp) return .changed;
+            state = .approved;
+        } else if (state == .pending and splitAt(entry, '@').hash == 0 and text_utils.isTerminalSafe(entry)) {
+            state = .legacy;
+        }
+    }
+    if (state == .pending and choices.enable_all) return .legacy;
+    return state;
 }
 
-fn mergeNative(
+pub fn mergeNative(
     alloc: Allocator,
     primary: *std.ArrayList(McpServerConfig),
-    workspace: *std.ArrayList(McpServerConfig),
-) !std.ArrayList(McpServerConfig) {
-    var empty_mods: std.ArrayList(McpServerConfig) = .empty;
-    return mergeNativeWithMods(alloc, primary, &empty_mods, workspace);
-}
-
-/// Merges `primary` (`~/.fx/mcp.json`), then `mod_configs` (mods in name order),
-/// then `workspace` (`.mcp.json`) into one list without changing `primary` +
-/// `workspace` semantics when `mod_configs` is empty. Consumes all three lists.
-pub fn mergeNativeWithMods(
-    alloc: Allocator,
-    primary: *std.ArrayList(McpServerConfig),
-    mod_configs: *std.ArrayList(McpServerConfig),
     workspace: *std.ArrayList(McpServerConfig),
 ) !std.ArrayList(McpServerConfig) {
     var merged: std.ArrayList(McpServerConfig) = .empty;
     errdefer deinitConfigs(alloc, &merged);
-    try merged.ensureTotalCapacity(alloc, primary.items.len + mod_configs.items.len + workspace.items.len);
+    try merged.ensureTotalCapacity(alloc, primary.items.len + workspace.items.len);
     while (primary.items.len > 0) merged.appendAssumeCapacity(primary.orderedRemove(0));
-    while (mod_configs.items.len > 0) {
-        var candidate = mod_configs.orderedRemove(0);
-        if (configNamePresent(merged.items, candidate.name)) {
-            candidate.deinit(alloc);
-            continue;
-        }
-        merged.appendAssumeCapacity(candidate);
-    }
     while (workspace.items.len > 0) {
         var candidate = workspace.orderedRemove(0);
         if (configNamePresent(merged.items, candidate.name)) {
@@ -1366,7 +1397,7 @@ test "the skip note for an entry whose URL fx won't use says why, and the strict
         const want = try alloc.print("~/.fx/mcp.json server 'web' was skipped: {s}.", .{entryProblemWords(c.problem)});
         defer alloc.free(want);
         try std.testing.expectEqualStrings(want, said);
-        try std.testing.expectError(error.McpConfigInvalidUrl, parseProfileJson(alloc, json));
+        try std.testing.expectError(error.McpConfigInvalidUrl, parseProfileServers(alloc, json, null));
     }
 }
 
@@ -1461,7 +1492,7 @@ test "misspelledKey reads every key and entry, and the load scan gives the same 
     try std.testing.expectEqualStrings("servers", (try foundKey(alloc, wide.items)).key());
     var scanned = try parseProfileDocument(alloc, wide.items, null);
     defer scanned.deinit(alloc);
-    try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_key_scan_indeterminate, scanned.diagnostic.?.cause);
+    try std.testing.expectEqual(mcp_contract.ProfileConfigWarningCause.suspicious_key_scan_indeterminate, scanned.diagnostic.?.cause);
 
     // Not misspellings: the real keys, a servers key that holds no servers, text that isn't an object.
     try std.testing.expect(try misspelledKey(alloc, "{\"mcpServers\":{\"a\":{\"command\":\"x\"}}}") == null);
@@ -1492,7 +1523,7 @@ test "misspelledKey reads every key and entry, and the load scan gives the same 
     // Without notes the load still flags the key, and the edit check finds the same one.
     var strict = try parseProfileDocument(alloc, typo, null);
     defer strict.deinit(alloc);
-    try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_server_key, strict.diagnostic.?.cause);
+    try std.testing.expectEqual(mcp_contract.ProfileConfigWarningCause.suspicious_server_key, strict.diagnostic.?.cause);
     try std.testing.expectEqualStrings("mcp_servers", strict.diagnostic.?.key().?);
     try std.testing.expectEqualStrings("mcp_servers", (try foundKey(alloc, typo)).key());
 }
@@ -1586,6 +1617,8 @@ fn parseServerEntry(
     value: std.json.Value,
     policy: ParsePolicy,
 ) !McpServerConfig {
+    if (name.len == 0) return failServerConfig(error.McpConfigEmptyName);
+    if (serverNameReadsAsOption(name)) return failServerConfig(error.McpConfigLeadingDashName);
     if (value != .object) return failServerConfig(error.McpConfigServerMustBeObject);
     if (!mcp_contract.sourceAllowsScope(policy.source, policy.scope) or
         !mcp_contract.sourceAllowsWorkspaceAdmission(policy.source, policy.workspace_admission))
@@ -1790,13 +1823,11 @@ fn parseProfileAuth(alloc: Allocator, object: std.json.ObjectMap) !?McpAuthConfi
     var auth: McpAuthConfig = .{};
     errdefer auth.deinit(alloc);
     auth.resource = try parseOptionalOwnedString(alloc, auth_object, "resource");
-    auth.issuer = try parseOptionalOwnedString(alloc, auth_object, "issuer");
     auth.client_id = try parseOptionalOwnedString(alloc, auth_object, "client_id");
     auth.client_secret_env = try parseOptionalOwnedString(alloc, auth_object, "client_secret_env");
     auth.client_metadata_url = try parseOptionalOwnedString(alloc, auth_object, "client_metadata_url");
     if (auth_object.get("scopes")) |field| {
         auth.scopes = try parseStringArray(alloc, field);
-        auth.scopes_configured = true;
     }
     auth.callback_port = try parseOptionalPort(auth_object, "callback_port");
     if (auth.client_secret_env) |field| {
@@ -1945,19 +1976,30 @@ fn parseUniqueStringArray(alloc: Allocator, value: std.json.Value) ![][]u8 {
     return unique.toOwnedSlice(alloc);
 }
 
-fn appendNamesExcept(
+noinline fn setApproved(alloc: Allocator, approved: *std.ArrayList([]u8), entry: []const u8) !void {
+    const name = splitEntry(entry).name;
+    var i: usize = 0;
+    while (i < approved.items.len) {
+        if (std.mem.eql(u8, splitEntry(approved.items[i]).name, name)) {
+            alloc.free(approved.orderedRemove(i));
+        } else i += 1;
+    }
+    try appendOwnedName(alloc, approved, entry);
+}
+
+noinline fn appendNamesExcept(
     alloc: Allocator,
     output: *std.ArrayList([]u8),
     input: []const []const u8,
-    excluded: ?[]const u8,
+    excluded: ?struct { value: []const u8, strip_hash: bool },
 ) !void {
     for (input) |name| {
-        if (excluded) |value| if (std.mem.eql(u8, name, value)) continue;
+        if (excluded) |ex| if (std.mem.eql(u8, if (ex.strip_hash) splitEntry(name).name else name, ex.value)) continue;
         if (!containsName(output.items, name)) try appendOwnedName(alloc, output, name);
     }
 }
 
-fn appendOwnedName(
+noinline fn appendOwnedName(
     alloc: Allocator,
     output: *std.ArrayList([]u8),
     name: []const u8,
@@ -1979,7 +2021,7 @@ fn cloneStrings(alloc: Allocator, values: []const []const u8) ![][]u8 {
     return result;
 }
 
-fn containsName(values: []const []const u8, name: []const u8) bool {
+noinline fn containsName(values: []const []const u8, name: []const u8) bool {
     for (values) |value| if (std.mem.eql(u8, value, name)) return true;
     return false;
 }
@@ -1991,18 +2033,18 @@ pub fn configNamePresent(configs: []const McpServerConfig, name: []const u8) boo
     return false;
 }
 
-pub fn deinitConfigs(alloc: Allocator, configs: *std.ArrayList(McpServerConfig)) void {
+fn deinitConfigs(alloc: Allocator, configs: *std.ArrayList(McpServerConfig)) void {
     for (configs.items) |*config| config.deinit(alloc);
     configs.deinit(alloc);
 }
 
-fn freeOwnedStrings(alloc: Allocator, values: []const []const u8) void {
+pub noinline fn freeOwnedStrings(alloc: Allocator, values: []const []const u8) void {
     if (values.len == 0) return;
     for (values) |value| alloc.free(value);
     alloc.free(values);
 }
 
-fn freeOwnedList(alloc: Allocator, values: *std.ArrayList([]u8)) void {
+noinline fn freeOwnedList(alloc: Allocator, values: *std.ArrayList([]u8)) void {
     for (values.items) |value| alloc.free(value);
     values.deinit(alloc);
 }
@@ -2084,7 +2126,7 @@ test "profile document keeps canonical mcp and reports ignored nonempty alias" {
 
     try std.testing.expectEqual(@as(usize, 1), result.configs.items.len);
     try std.testing.expectEqualStrings("canonical", result.configs.items[0].name);
-    try std.testing.expectEqual(ProfileDiagnosticCause.ignored_mcp_servers_alias, result.diagnostic.?.cause);
+    try std.testing.expectEqual(mcp_contract.ProfileConfigWarningCause.ignored_mcp_servers_alias, result.diagnostic.?.cause);
     // Both keys are real ones, so the edit check flags neither.
     try std.testing.expect(try misspelledKey(alloc, text) == null);
 }
@@ -2125,7 +2167,7 @@ test "profile document blocks suspicious sibling keys beside canonical mcp" {
     try std.testing.expectEqual(@as(usize, 1), result.configs.items.len);
     try std.testing.expectEqualStrings("canonical", result.configs.items[0].name);
     try std.testing.expect(result.diagnostic != null);
-    try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_server_key, result.diagnostic.?.cause);
+    try std.testing.expectEqual(mcp_contract.ProfileConfigWarningCause.suspicious_server_key, result.diagnostic.?.cause);
     try std.testing.expectEqualStrings("MCP-Servers", result.diagnostic.?.key().?);
     // The edit check finds the same key, so a write is refused.
     try std.testing.expectEqualStrings("MCP-Servers", (try foundKey(alloc, text)).key());
@@ -2138,7 +2180,7 @@ test "profile document reports the first exact server-like unsupported key" {
     defer result.deinit(alloc);
 
     try std.testing.expectEqual(@as(usize, 0), result.configs.items.len);
-    try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_server_key, result.diagnostic.?.cause);
+    try std.testing.expectEqual(mcp_contract.ProfileConfigWarningCause.suspicious_server_key, result.diagnostic.?.cause);
     try std.testing.expectEqualStrings("MCP-Servers", result.diagnostic.?.key().?);
     try std.testing.expectEqual(@as(usize, 1), result.diagnostic.?.additional_matches);
     // The edit check names the same first key.
@@ -2160,7 +2202,7 @@ test "profile document bounds suspicious-key scans" {
 
     var result = try parseProfileDocument(alloc, json, null);
     defer result.deinit(alloc);
-    try std.testing.expectEqual(ProfileDiagnosticCause.suspicious_key_scan_indeterminate, result.diagnostic.?.cause);
+    try std.testing.expectEqual(mcp_contract.ProfileConfigWarningCause.suspicious_key_scan_indeterminate, result.diagnostic.?.cause);
     // The load scan gives up on a big file, but the edit check reads every key, so it decides: none here is a misspelling.
     try std.testing.expect(try misspelledKey(alloc, json) == null);
 }
@@ -2191,7 +2233,7 @@ test "profile parser preserves validation precedence for multiply invalid entrie
     inline for (cases) |case| {
         try std.testing.expectError(
             case.expected,
-            parseProfileJson(std.testing.allocator, case.json),
+            parseProfileServers(std.testing.allocator, case.json, null),
         );
     }
 }
@@ -2437,9 +2479,10 @@ test "workspace Authorization header expansion does not broaden profile headers"
 
     try std.testing.expectError(
         error.McpConfigAuthorizationHeader,
-        parseProfileJson(
+        parseProfileServers(
             alloc,
             "{\"mcp\":{\"remote\":{\"type\":\"http\",\"url\":\"https://example.test/mcp\",\"headers\":{\"Authorization\":\"Bearer ${TOKEN}\"}}}}",
+            null,
         ),
     );
 }
@@ -2459,7 +2502,7 @@ test "workspace parsing isolates invalid entries" {
 
 test "streamable-http reads as http in both files" {
     const alloc = std.testing.allocator;
-    var profile = try parseProfileJson(alloc, "{\"mcpServers\":{\"web\":{\"type\":\"streamable-http\",\"url\":\"https://w.example/mcp\"}}}");
+    var profile = try parseProfileServers(alloc, "{\"mcpServers\":{\"web\":{\"type\":\"streamable-http\",\"url\":\"https://w.example/mcp\"}}}", null);
     defer deinitConfigs(alloc, &profile);
     try std.testing.expectEqual(McpTransport.http, profile.items[0].transport);
     var project = try parseWorkspaceJson(alloc, "{\"mcpServers\":{\"web\":{\"type\":\"streamable-http\",\"url\":\"https://w.example/mcp\"}}}", .workspace, .{});
@@ -2478,14 +2521,12 @@ test "choice transitions are normalized and reject precedence is stable" {
     defer current.deinit(alloc);
     var rejected = try applyAction(alloc, current, .{ .reject = "alpha" });
     defer rejected.choices.deinit(alloc);
-    try std.testing.expect(rejected.authority_reduced);
-    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.rejected, resolveAdmission("alpha", rejected.choices));
-    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.approved, resolveAdmission("beta", rejected.choices));
+    try std.testing.expectEqual(Admission.rejected, resolveAdmission("alpha", 1, rejected.choices));
+    try std.testing.expectEqual(Admission.legacy, resolveAdmission("beta", 1, rejected.choices));
 
-    var approved = try applyAction(alloc, rejected.choices, .{ .approve = "alpha" });
+    var approved = try applyAction(alloc, rejected.choices, .{ .approve = "alpha\t0000000000000001" });
     defer approved.choices.deinit(alloc);
-    try std.testing.expect(!approved.authority_reduced);
-    try std.testing.expectEqual(mcp_contract.WorkspaceAdmission.approved, resolveAdmission("alpha", approved.choices));
+    try std.testing.expectEqual(Admission.approved, resolveAdmission("alpha", 1, approved.choices));
 }
 
 test "native merge keeps the primary whole entry" {
@@ -2657,7 +2698,7 @@ test "a profile entry fx can't read is skipped with a note naming it, and the re
         try std.testing.expectEqualStrings(words, said);
     }
     // Without a list the file still fails, as rewriting it needs.
-    try std.testing.expectError(error.McpConfigUrlWithoutType, parseProfileJson(alloc, json));
+    try std.testing.expectError(error.McpConfigUrlWithoutType, parseProfileServers(alloc, json, null));
 }
 
 test "a project entry fx can't read says why in words" {
@@ -2695,7 +2736,7 @@ test "a server reads \"shared\": false, and a value that isn't a bool says so" {
     // A profile server with the same value fails outright, as its other fields do.
     try std.testing.expectError(
         error.McpConfigInvalidShared,
-        parseProfileJson(alloc, "{\"mcp\":{\"odd\":{\"command\":[\"node\"],\"shared\":\"no\"}}}"),
+        parseProfileServers(alloc, "{\"mcp\":{\"odd\":{\"command\":[\"node\"],\"shared\":\"no\"}}}", null),
     );
 }
 
@@ -2725,40 +2766,7 @@ test "a note about a whole MCP config file names the file and why, not a server"
     }
 }
 
-test "parseProfileServerMap with mod policy and renderWorkspaceDiagnostic name the mod" {
-    const alloc = std.testing.allocator;
-    var parsed = try std.json.parseFromSlice(std.json.Value, alloc,
-        \\{"web":{"type":"http","url":"https://example.com/mcp","bearer_token_env":"TOKEN"}}
-    , .{ .duplicate_field_behavior = .@"error" });
-    defer parsed.deinit();
-
-    var configs = try parseProfileServerMap(alloc, parsed.value, .{
-        .source = .mod,
-        .scope = .profile,
-        .allow_stored_credentials = true,
-        .allow_authorization_header = false,
-        .force_optional = false,
-    }, null);
-    defer deinitConfigs(alloc, &configs);
-    try std.testing.expectEqual(@as(usize, 1), configs.items.len);
-    try std.testing.expectEqual(mcp_contract.ConfigSource.mod, configs.items[0].source);
-    try std.testing.expect(configs.items[0].allow_stored_credentials);
-    try std.testing.expect(hasValidEnvTemplates(&configs.items[0]));
-
-    var diag: WorkspaceDiagnostic = .{
-        .profile = true,
-        .mod_name = try alloc.dupe(u8, "alpha"),
-        .server_name = try alloc.dupe(u8, "web"),
-        .cause = .invalid_entry,
-        .problem = .authorization,
-    };
-    defer diag.deinit(alloc);
-    const rendered = try renderWorkspaceDiagnostic(alloc, diag);
-    defer alloc.free(rendered);
-    try std.testing.expect(std.mem.startsWith(u8, rendered, "~/.fx/mods/alpha/mod.json server 'web' was skipped:"));
-}
-
-test "revoke_all takes back approve_all and keeps each server's own choice" {
+test "revoke_all clears all approved servers and keeps rejected ones" {
     const alloc = std.testing.allocator;
     var approved = [_][]u8{@constCast("docs")};
     var rejected = [_][]u8{@constCast("other")};
@@ -2766,13 +2774,637 @@ test "revoke_all takes back approve_all and keeps each server's own choice" {
     var transition = try applyAction(alloc, current, .revoke_all);
     defer transition.choices.deinit(alloc);
     try std.testing.expect(!transition.choices.enable_all);
-    try std.testing.expect(transition.authority_reduced);
-    try std.testing.expectEqual(@as(usize, 1), transition.choices.approved.len);
-    try std.testing.expectEqualStrings("docs", transition.choices.approved[0]);
+    try std.testing.expectEqual(@as(usize, 0), transition.choices.approved.len);
     try std.testing.expectEqual(@as(usize, 1), transition.choices.rejected.len);
     try std.testing.expectEqualStrings("other", transition.choices.rejected[0]);
 
     var unchanged = try applyAction(alloc, .{}, .revoke_all);
     defer unchanged.choices.deinit(alloc);
-    try std.testing.expect(!unchanged.authority_reduced);
+}
+
+test "empty and leading-dash MCP server names are skipped with warnings while valid servers load" {
+    const alloc = std.testing.allocator;
+    const workspace_json =
+        \\{"mcpServers":{
+        \\  "":{"command":"true"},
+        \\  "-":{"command":"true"},
+        \\  "--all":{"command":"true"},
+        \\  "-h":{"type":"http","url":"https://x.example/mcp"},
+        \\  "caf\u00e9 two":{"command":"true"},
+        \\  "my-server":{"command":"true"}
+        \\}}
+    ;
+    var ws = try parseWorkspaceJson(alloc, workspace_json, .workspace, .{});
+    defer ws.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), ws.configs.items.len);
+    try std.testing.expectEqualStrings("caf\u{e9} two", ws.configs.items[0].name);
+    try std.testing.expectEqualStrings("my-server", ws.configs.items[1].name);
+    try std.testing.expectEqual(@as(usize, 4), ws.diagnostics.items.len);
+    const expected_ws = [_][]const u8{
+        ".mcp.json server '' was skipped: its name is empty.",
+        ".mcp.json server '-' was skipped: its name starts with \"-\".",
+        ".mcp.json server '--all' was skipped: its name starts with \"-\".",
+        ".mcp.json server '-h' was skipped: its name starts with \"-\".",
+    };
+    for (ws.diagnostics.items, expected_ws) |diag, want| {
+        const rendered = try renderWorkspaceDiagnostic(alloc, diag);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(want, rendered);
+    }
+
+    const profile_json =
+        \\{"mcp":{
+        \\  "":{"command":["true"]},
+        \\  "-":{"command":["true"]},
+        \\  "--all":{"command":["true"]},
+        \\  "-h":{"type":"http","url":"https://x.example/mcp"},
+        \\  "my-server":{"command":["true"]}
+        \\}}
+    ;
+    var notes: std.ArrayList(WorkspaceDiagnostic) = .empty;
+    defer {
+        for (notes.items) |*note| note.deinit(alloc);
+        notes.deinit(alloc);
+    }
+    var configs = try parseProfileServers(alloc, profile_json, &notes);
+    defer deinitConfigs(alloc, &configs);
+    try std.testing.expectEqual(@as(usize, 1), configs.items.len);
+    try std.testing.expectEqualStrings("my-server", configs.items[0].name);
+    try std.testing.expectEqual(@as(usize, 4), notes.items.len);
+    const expected_profile = [_][]const u8{
+        "~/.fx/mcp.json server '' was skipped: its name is empty.",
+        "~/.fx/mcp.json server '-' was skipped: its name starts with \"-\".",
+        "~/.fx/mcp.json server '--all' was skipped: its name starts with \"-\".",
+        "~/.fx/mcp.json server '-h' was skipped: its name starts with \"-\".",
+    };
+    for (notes.items, expected_profile) |note, want| {
+        const rendered = try renderWorkspaceDiagnostic(alloc, note);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings(want, rendered);
+    }
+
+    try std.testing.expect(!serverNameReadsAsOption(""));
+    try std.testing.expect(!serverNameReadsAsOption("my-server"));
+    try std.testing.expect(serverNameReadsAsOption("-"));
+    try std.testing.expect(serverNameReadsAsOption("--all"));
+    try std.testing.expectError(error.McpConfigEmptyName, parseProfileServers(alloc, "{\"mcp\":{\"\":7}}", null));
+    try std.testing.expectError(error.McpConfigLeadingDashName, parseProfileServers(alloc, "{\"mcp\":{\"--all\":7}}", null));
+    try std.testing.expectEqual(EntryProblem.name_empty, (try entryProblemIn(alloc, true, profile_json, "")).?);
+    try std.testing.expectEqual(EntryProblem.name_leading_dash, (try entryProblemIn(alloc, true, profile_json, "-")).?);
+    try std.testing.expectEqual(EntryProblem.name_leading_dash, (try entryProblemIn(alloc, false, workspace_json, "--all")).?);
+    try std.testing.expect(try entryProblemIn(alloc, true, profile_json, "my-server") == null);
+}
+
+test "inline hash parsing, admission, meta names, and transitions" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { in: []const u8, name: []const u8, hash: u64 }{
+        .{ .in = "docs", .name = "docs", .hash = 0 },
+        .{ .in = "docs@0123456789abcdef", .name = "docs@0123456789abcdef", .hash = 0 },
+        .{ .in = "docs\tprod", .name = "docs\tprod", .hash = 0 },
+        .{ .in = "docs\t123", .name = "docs\t123", .hash = 0 },
+        .{ .in = "\t0123456789abcdef", .name = "\t0123456789abcdef", .hash = 0 },
+        .{ .in = "docs\t0123456789ABCDEF", .name = "docs\t0123456789ABCDEF", .hash = 0 },
+        .{ .in = "@scope/docs", .name = "@scope/docs", .hash = 0 },
+        .{ .in = "@scope/docs\t000000000000000f", .name = "@scope/docs", .hash = 0xf },
+        .{ .in = "docs\t0000000000000000", .name = "docs", .hash = 2 },
+    };
+    for (cases) |c| {
+        const s = splitEntry(c.in);
+        try std.testing.expectEqualStrings(c.name, s.name);
+        try std.testing.expectEqual(c.hash, s.hash);
+    }
+    const fmt = try formatEntry(alloc, "@scope/docs", 0xf);
+    defer alloc.free(fmt);
+    try std.testing.expectEqualStrings("@scope/docs\t000000000000000f", fmt);
+    const msg = try formatChangedServer(alloc, "d\x1b[2J");
+    defer alloc.free(msg);
+    try std.testing.expectEqualStrings("The MCP server \"d\\x1b[2J\" has changed since you approved it.", msg);
+
+    var a = try parseWorkspaceJson(alloc, "{\"mcpServers\":{\"d\":{\"args\":[\"1\"],\"command\":\"x\"}}}", .workspace, .{});
+    defer a.deinit(alloc);
+    var b = try parseWorkspaceJson(alloc, "{\n \"mcpServers\": { \"d\": { \"command\": \"x\", \"args\": [\"1\"] } }\n}", .workspace, .{});
+    defer b.deinit(alloc);
+    var c = try parseWorkspaceJson(alloc, "{\"mcpServers\":{\"d\":{\"command\":\"y\"}}}", .workspace, .{});
+    defer c.deinit(alloc);
+    const fp = a.configs.items[0].fingerprint;
+    try std.testing.expectEqual(fp, b.configs.items[0].fingerprint);
+    try std.testing.expect(fp != c.configs.items[0].fingerprint);
+    try std.testing.expect(fp & 1 == 1);
+
+    const pinned = try formatEntry(alloc, "d", fp);
+    defer alloc.free(pinned);
+    var ok_list = [_][]u8{pinned};
+    var conflict = [_][]u8{ pinned, @constCast("d\t0000000000000003") };
+    var bare = [_][]u8{@constCast("d")};
+    var rej = [_][]u8{@constCast("d")};
+    try std.testing.expectEqual(Admission.approved, resolveAdmission("d", fp, .{ .approved = &ok_list }));
+    try std.testing.expectEqual(Admission.changed, resolveAdmission("d", fp, .{ .approved = &conflict, .enable_all = true }));
+    try std.testing.expectEqual(Admission.legacy, resolveAdmission("d", fp, .{ .approved = &bare }));
+    try std.testing.expectEqual(Admission.legacy, resolveAdmission("d", fp, .{ .enable_all = true }));
+    try std.testing.expectEqual(Admission.rejected, resolveAdmission("d", fp, .{ .approved = &ok_list, .rejected = &rej, .enable_all = true }));
+    try std.testing.expectEqual(Admission.pending, resolveAdmission("d", fp, .{}));
+
+    var env_arr = [_]McpEnvVar{.{ .key = @constCast("API_KEY"), .value = @constCast("tok_test_VAL_SECRET") }};
+    var hdr_arr = [_]McpHttpHeader{.{ .name = @constCast("X-Tenant"), .value = @constCast("hdr_test_VAL_SECRET") }};
+    var henv_arr = [_]McpHttpHeaderEnv{.{ .name = @constCast("X-Auth"), .env = @constCast("HDR_ENV") }};
+    const cfg: McpServerConfig = .{
+        .name = "d",
+        .env = &env_arr,
+        .headers = &hdr_arr,
+        .header_env = &henv_arr,
+        .bearer_token_env = @constCast("BEARER_ENV"),
+        .auth = .{ .client_secret_env = @constCast("OAUTH_SECRET_ENV") },
+    };
+    const meta = (try formatMetaNames(alloc, &cfg)).?;
+    defer alloc.free(meta);
+    try std.testing.expectEqualStrings("env: API_KEY, HDR_ENV, BEARER_ENV, OAUTH_SECRET_ENV · headers: X-Tenant, X-Auth", meta);
+    try std.testing.expect(std.mem.find(u8, meta, "VAL_SECRET") == null);
+    try std.testing.expect((try formatMetaNames(alloc, &.{ .name = "empty" })) == null);
+
+    var pin_rej = try applyAction(alloc, .{ .approved = &bare, .rejected = &rej, .enable_all = true }, .{ .pin = &.{pinned} });
+    defer pin_rej.choices.deinit(alloc);
+    try std.testing.expect(!pin_rej.choices.enable_all);
+    try std.testing.expectEqualStrings("d", pin_rej.choices.approved[0]);
+    var pin_ok = try applyAction(alloc, .{ .approved = &bare, .enable_all = true }, .{ .pin = &.{pinned} });
+    defer pin_ok.choices.deinit(alloc);
+    try std.testing.expect(!pin_ok.choices.enable_all);
+    try std.testing.expectEqualStrings(pinned, pin_ok.choices.approved[0]);
+    var all_res = try applyAction(alloc, .{ .rejected = &rej }, .{ .approve_all = &.{ pinned, "other\t0000000000000005" } });
+    defer all_res.choices.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), all_res.choices.approved.len);
+    try std.testing.expectEqualStrings("other\t0000000000000005", all_res.choices.approved[0]);
+}
+
+test "parseWorkspaceJson enforces json_depth.max_depth per server entry" {
+    const alloc = std.testing.allocator;
+    // Entry object itself is level 1, so 63 inner `[` reach depth 64 (allowed) and 64 reach 65 (rejected).
+    const prefix = "{\"mcpServers\":{\"bad\":{\"command\":\"true\",\"x\":";
+    const mid = "},\"good\":{\"command\":\"true\"}},\"notes\":";
+    const deep_notes = text_utils.repeat("[", 300) ++ text_utils.repeat("]", 300);
+    const at_limit = prefix ++ text_utils.repeat("[", json_depth.max_depth - 1) ++ "0" ++ text_utils.repeat("]", json_depth.max_depth - 1) ++ mid ++ deep_notes ++ "}";
+    var ok = try parseWorkspaceJson(alloc, at_limit, .workspace, .{});
+    defer ok.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 2), ok.configs.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ok.diagnostics.items.len);
+    try std.testing.expect(ok.configs.items[0].fingerprint != 0);
+
+    const past_limit = prefix ++ text_utils.repeat("[", json_depth.max_depth) ++ "0" ++ text_utils.repeat("]", json_depth.max_depth) ++ mid ++ deep_notes ++ "}";
+    var deep_one = try parseWorkspaceJson(alloc, past_limit, .workspace, .{});
+    defer deep_one.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1), deep_one.configs.items.len);
+    try std.testing.expectEqualStrings("good", deep_one.configs.items[0].name);
+    try std.testing.expectEqual(@as(usize, 1), deep_one.diagnostics.items.len);
+    try std.testing.expectEqual(EntryProblem.too_deep, deep_one.diagnostics.items[0].problem.?);
+    const rendered = try renderWorkspaceDiagnostic(alloc, deep_one.diagnostics.items[0]);
+    defer alloc.free(rendered);
+    try std.testing.expectEqualStrings(".mcp.json server 'bad' was skipped: it is nested more than 64 levels deep.", rendered);
+
+    for ([_]struct { open: []const u8, close: []const u8 }{
+        .{ .open = "[", .close = "]" },
+        .{ .open = "{\"a\":", .close = "}" },
+    }) |shape| {
+        var huge: std.ArrayList(u8) = .empty;
+        defer huge.deinit(alloc);
+        try huge.appendSlice(alloc, prefix);
+        for (0..100_000) |_| try huge.appendSlice(alloc, shape.open);
+        try huge.append(alloc, '0');
+        for (0..100_000) |_| try huge.appendSlice(alloc, shape.close);
+        try huge.appendSlice(alloc, "},\"good\":{\"command\":\"true\"}}}");
+        var deep_huge = try parseWorkspaceJson(alloc, huge.items, .workspace, .{});
+        defer deep_huge.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), deep_huge.configs.items.len);
+        try std.testing.expectEqualStrings("good", deep_huge.configs.items[0].name);
+        try std.testing.expectEqual(EntryProblem.too_deep, deep_huge.diagnostics.items[0].problem.?);
+    }
+}
+
+test "inline hash fixed-seed property fuzz" {
+    const alloc = std.testing.allocator;
+    var prng: std.Random.DefaultPrng = .init(0x2026_1228);
+    const rand = prng.random();
+    const alphabet = "abcdef0123456789@\t/_-ABCDEFg!";
+    for (0..320) |i| {
+        var buf: [40]u8 = undefined;
+        const n = rand.intRangeAtMost(usize, 0, buf.len);
+        for (buf[0..n]) |*b| b.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        const s = splitEntry(buf[0..n]);
+        try std.testing.expect(s.name.len <= n);
+        if (s.hash != 0) try std.testing.expectEqual(n - 17, s.name.len);
+
+        const h: u64 = rand.int(u64) | 1;
+        const nlen = rand.intRangeAtMost(usize, 1, 16);
+        const enc = try formatEntry(alloc, buf[0..nlen], h);
+        defer alloc.free(enc);
+        const dec = splitEntry(enc);
+        try std.testing.expectEqualStrings(buf[0..nlen], dec.name);
+        try std.testing.expectEqual(h, dec.hash);
+
+        const j1 = try alloc.print("{{\"mcpServers\":{{\"s\":{{\"command\":\"c{d}\",\"env\":{{\"A\":\"{d}\",\"B\":\"{d}\"}}}}}}}}", .{ i, i, i + 1 });
+        defer alloc.free(j1);
+        const j2 = try alloc.print(" {{ \"mcpServers\": {{ \"s\": {{ \"env\": {{ \"B\": \"{d}\", \"A\": \"{d}\" }}, \"command\": \"c{d}\" }} }} }} ", .{ i + 1, i, i });
+        defer alloc.free(j2);
+        var r1 = try parseWorkspaceJson(alloc, j1, .workspace, .{});
+        defer r1.deinit(alloc);
+        var r2 = try parseWorkspaceJson(alloc, j2, .workspace, .{});
+        defer r2.deinit(alloc);
+        try std.testing.expectEqual(r1.configs.items[0].fingerprint, r2.configs.items[0].fingerprint);
+
+        var sentinel_buf: [24]u8 = undefined;
+        const val = try std.mem.print(&sentinel_buf, "tok_fuzz_{x}", .{rand.int(u32)});
+        var ev = [_]McpEnvVar{.{ .key = @constCast("K"), .value = val }};
+        const m = (try formatMetaNames(alloc, &.{ .name = "s", .env = &ev })).?;
+        defer alloc.free(m);
+        try std.testing.expect(std.mem.find(u8, m, val) == null);
+
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(alloc);
+        const mode = i % 3;
+        if (mode == 0) {
+            const depth = rand.intRangeAtMost(usize, 0, 100);
+            try raw.appendSlice(alloc, "{\"mcpServers\":{\"s\":{\"command\":\"true\",\"x\":");
+            try raw.appendNTimes(alloc, '[', depth);
+            try raw.append(alloc, '0');
+            try raw.appendNTimes(alloc, ']', depth);
+            try raw.appendSlice(alloc, "},\"ok\":{\"command\":\"true\"}}}");
+            var rf = try parseWorkspaceJson(alloc, raw.items, .workspace, .{});
+            defer rf.deinit(alloc);
+            if (depth + 1 > json_depth.max_depth) {
+                try std.testing.expectEqual(@as(usize, 1), rf.configs.items.len);
+                try std.testing.expectEqualStrings("ok", rf.configs.items[0].name);
+                try std.testing.expectEqual(EntryProblem.too_deep, rf.diagnostics.items[0].problem.?);
+            } else {
+                try std.testing.expectEqual(@as(usize, 2), rf.configs.items.len);
+                try std.testing.expectEqual(@as(usize, 0), rf.diagnostics.items.len);
+            }
+        } else if (mode == 1) {
+            const depth = rand.intRangeAtMost(usize, 0, 100);
+            try raw.appendSlice(alloc, "{\"mcpServers\":{\"ok\":{\"command\":\"true\"}},\"notes\":");
+            try raw.appendNTimes(alloc, '[', depth);
+            try raw.appendNTimes(alloc, ']', depth);
+            try raw.append(alloc, '}');
+            var rf = try parseWorkspaceJson(alloc, raw.items, .workspace, .{});
+            defer rf.deinit(alloc);
+            try std.testing.expectEqual(@as(usize, 1), rf.configs.items.len);
+            try std.testing.expectEqual(@as(usize, 0), rf.diagnostics.items.len);
+        } else {
+            const json_chars = "{}[]\"\\a:,0";
+            const rlen = rand.intRangeAtMost(usize, 0, 160);
+            for (0..rlen) |_| try raw.append(alloc, json_chars[rand.uintLessThan(usize, json_chars.len)]);
+            var rf = try parseWorkspaceJson(alloc, raw.items, .workspace, .{});
+            defer rf.deinit(alloc);
+        }
+    }
+
+    for (0..320) |i| {
+        var name_buf: [16]u8 = undefined;
+        const name_len = rand.intRangeAtMost(usize, 1, name_buf.len);
+        for (name_buf[0..name_len]) |*b| b.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+        if (i % 2 == 0) name_buf[rand.uintLessThan(usize, name_len)] = '@';
+        const name = name_buf[0..name_len];
+        const other_name: []const u8 = if (std.mem.eql(u8, name, "other@srv")) "alt@srv" else "other@srv";
+
+        const fp: u64 = rand.int(u64) | 1;
+        const step: u64 = rand.int(u64) << 1;
+        const fp_other: u64 = fp ^ (if (step == 0) 2 else step);
+        const other_fp: u64 = rand.int(u64) | 1;
+
+        const pin_fp = try formatEntry(alloc, name, fp);
+        defer alloc.free(pin_fp);
+        const pin_other = try formatEntry(alloc, name, fp_other);
+        defer alloc.free(pin_other);
+        const other_pin = try formatEntry(alloc, other_name, other_fp);
+        defer alloc.free(other_pin);
+
+        const has_rejected = rand.boolean();
+        const has_match = rand.boolean();
+        const has_mismatch = rand.boolean();
+        const has_legacy = rand.boolean();
+        const enable_all = rand.boolean();
+        const other_approved_bare = rand.boolean();
+        const other_approved_pin = rand.boolean();
+        const other_rejected = rand.boolean();
+
+        var approved: std.ArrayList([]u8) = .empty;
+        defer approved.deinit(alloc);
+        if (has_match) try approved.append(alloc, pin_fp);
+        if (has_mismatch) try approved.append(alloc, pin_other);
+        if (has_legacy) try approved.append(alloc, name);
+        if (other_approved_bare) try approved.append(alloc, @constCast(other_name));
+        if (other_approved_pin) try approved.append(alloc, other_pin);
+        rand.shuffle([]u8, approved.items);
+
+        var rejected: std.ArrayList([]u8) = .empty;
+        defer rejected.deinit(alloc);
+        if (has_rejected) try rejected.append(alloc, name);
+        if (other_rejected) try rejected.append(alloc, @constCast(other_name));
+        rand.shuffle([]u8, rejected.items);
+
+        const choices: ProjectMcpChoices = .{
+            .enable_all = enable_all,
+            .approved = approved.items,
+            .rejected = rejected.items,
+        };
+        const legacy_ok = has_legacy and text_utils.isTerminalSafe(name);
+        const want: Admission = if (has_rejected)
+            .rejected
+        else if (has_mismatch)
+            .changed
+        else if (has_match)
+            .approved
+        else if (legacy_ok or enable_all)
+            .legacy
+        else
+            .pending;
+        try std.testing.expectEqual(want, resolveAdmission(name, fp, choices));
+
+        const want_other: Admission = if (has_rejected)
+            .rejected
+        else if (has_match)
+            .changed
+        else if (has_mismatch)
+            .approved
+        else if (legacy_ok or enable_all)
+            .legacy
+        else
+            .pending;
+        try std.testing.expectEqual(want_other, resolveAdmission(name, fp_other, choices));
+
+        const unrelated_before = resolveAdmission(other_name, other_fp, choices);
+
+        var t_approve = try applyAction(alloc, choices, .{ .approve = pin_fp });
+        defer t_approve.choices.deinit(alloc);
+        try std.testing.expectEqual(Admission.approved, resolveAdmission(name, fp, t_approve.choices));
+        try std.testing.expectEqual(Admission.changed, resolveAdmission(name, fp_other, t_approve.choices));
+        try std.testing.expect(!containsName(t_approve.choices.rejected, name));
+        try std.testing.expectEqual(enable_all, t_approve.choices.enable_all);
+        try std.testing.expectEqual(unrelated_before, resolveAdmission(other_name, other_fp, t_approve.choices));
+        var name_entries: usize = 0;
+        for (t_approve.choices.approved) |entry| {
+            if (std.mem.eql(u8, splitEntry(entry).name, name)) {
+                try std.testing.expectEqualStrings(pin_fp, entry);
+                name_entries += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(usize, 1), name_entries);
+
+        var t_reapprove = try applyAction(alloc, t_approve.choices, .{ .approve = pin_other });
+        defer t_reapprove.choices.deinit(alloc);
+        try std.testing.expectEqual(Admission.approved, resolveAdmission(name, fp_other, t_reapprove.choices));
+        try std.testing.expectEqual(Admission.changed, resolveAdmission(name, fp, t_reapprove.choices));
+
+        var t_reject = try applyAction(alloc, choices, .{ .reject = name });
+        defer t_reject.choices.deinit(alloc);
+        try std.testing.expectEqual(Admission.rejected, resolveAdmission(name, fp, t_reject.choices));
+        try std.testing.expectEqual(Admission.rejected, resolveAdmission(name, fp_other, t_reject.choices));
+        try std.testing.expect(containsName(t_reject.choices.rejected, name));
+        for (t_reject.choices.approved) |entry| try std.testing.expect(!std.mem.eql(u8, splitEntry(entry).name, name));
+        try std.testing.expectEqual(unrelated_before, resolveAdmission(other_name, other_fp, t_reject.choices));
+
+        var t_pin = try applyAction(alloc, choices, .{ .pin = &.{pin_fp} });
+        defer t_pin.choices.deinit(alloc);
+        try std.testing.expect(!t_pin.choices.enable_all);
+        try std.testing.expectEqual(if (want == .legacy) Admission.approved else want, resolveAdmission(name, fp, t_pin.choices));
+        if (want == .legacy) try std.testing.expectEqual(Admission.changed, resolveAdmission(name, fp_other, t_pin.choices));
+
+        var t_all = try applyAction(alloc, choices, .{ .approve_all = &.{pin_fp} });
+        defer t_all.choices.deinit(alloc);
+        try std.testing.expect(!t_all.choices.enable_all);
+        if (has_rejected) {
+            try std.testing.expectEqual(Admission.rejected, resolveAdmission(name, fp, t_all.choices));
+        } else {
+            try std.testing.expectEqual(Admission.approved, resolveAdmission(name, fp, t_all.choices));
+            try std.testing.expectEqual(Admission.changed, resolveAdmission(name, fp_other, t_all.choices));
+        }
+
+        var t_revoke = try applyAction(alloc, choices, .revoke_all);
+        defer t_revoke.choices.deinit(alloc);
+        try std.testing.expect(!t_revoke.choices.enable_all);
+        try std.testing.expectEqual(@as(usize, 0), t_revoke.choices.approved.len);
+        try std.testing.expectEqual(has_rejected, containsName(t_revoke.choices.rejected, name));
+        try std.testing.expectEqual(if (has_rejected) Admission.rejected else Admission.pending, resolveAdmission(name, fp, t_revoke.choices));
+        try std.testing.expectEqual(if (other_rejected) Admission.rejected else Admission.pending, resolveAdmission(other_name, other_fp, t_revoke.choices));
+    }
+
+    // Literal rejection isolation and tab-separated legacy pin invariants (512+ steps).
+    const long_245 = text_utils.repeat("a", 245);
+    const long_1024 = text_utils.repeat("b", 1007) ++ "@0123456789abcdef";
+    const long_1041 = text_utils.repeat("c", 1024) ++ "\t0123456789abcdef";
+    const pool = [_][]const u8{
+        "docs",
+        "docs@0123456789abcdef",
+        "docs@0000000000000000",
+        "docs\tprod",
+        "docs\t0123456789ABCDEF",
+        "docs\t0123456789abcdef",
+        "server\x00a",
+        long_245,
+        long_1024,
+        long_1041,
+    };
+    for ([_][]const u8{ "docs@0123456789abcdef", "docs\tprod" }) |legacy_entry| {
+        var app = [_][]u8{@constCast(legacy_entry)};
+        try std.testing.expectEqual(Admission.pending, resolveAdmission("docs", 0x0123456789abcdef, .{ .approved = &app }));
+        try std.testing.expectEqual(Admission.pending, resolveAdmission("docs", 1, .{ .approved = &app }));
+    }
+    var plain_docs = [_][]u8{@constCast("docs")};
+    try std.testing.expectEqual(Admission.legacy, resolveAdmission("docs", 0x11, .{ .approved = &plain_docs }));
+    var pinned_docs = try applyAction(alloc, .{ .approved = &plain_docs }, .{ .pin = &.{"docs\t0000000000000011"} });
+    defer pinned_docs.choices.deinit(alloc);
+    try std.testing.expectEqualStrings("docs\t0000000000000011", pinned_docs.choices.approved[0]);
+
+    var cur: ProjectMcpChoices = .{};
+    defer cur.deinit(alloc);
+    for (0..540) |step| {
+        if (step % 45 == 0) {
+            cur.deinit(alloc);
+            cur = .{};
+        }
+        const pick = pool[rand.uintLessThan(usize, pool.len)];
+        const h: u64 = rand.int(u64) | 1;
+        const pin = try formatEntry(alloc, pick, h);
+        defer alloc.free(pin);
+        const pick2 = pool[rand.uintLessThan(usize, pool.len)];
+        const pin2 = try formatEntry(alloc, pick2, rand.int(u64) | 1);
+        defer alloc.free(pin2);
+        const action: ProjectMcpAction = switch (rand.uintLessThan(u8, 6)) {
+            0 => .{ .approve = pin },
+            1 => .{ .reject = pick },
+            2 => .{ .approve_all = &.{ pin, pin2 } },
+            3 => .{ .pin = &.{pin} },
+            4 => .revoke_all,
+            else => .reset,
+        };
+        var next = try applyAction(alloc, cur, action);
+        errdefer next.choices.deinit(alloc);
+
+        // Invariant 1: a rejected entry disappears only on .reset or exact .approve of its literal name.
+        for (cur.rejected) |r| {
+            const may_drop = switch (action) {
+                .reset => true,
+                .approve => |e| std.mem.eql(u8, splitEntry(e).name, r),
+                else => false,
+            };
+            if (!may_drop) try std.testing.expect(containsName(next.choices.rejected, r));
+        }
+        // Invariant 2: .reject removes only entries whose splitEntry(entry).name equals literal name, and removes all such entries.
+        if (action == .reject) {
+            for (next.choices.approved) |e| try std.testing.expect(!std.mem.eql(u8, splitEntry(e).name, pick));
+            for (cur.approved) |e| {
+                if (!std.mem.eql(u8, splitEntry(e).name, pick)) try std.testing.expect(containsName(next.choices.approved, e));
+            }
+            try std.testing.expect(containsName(next.choices.rejected, pick));
+        }
+        cur.deinit(alloc);
+        cur = next.choices;
+    }
+}
+
+test "saved choice forms only admit exact pinned entries or plain legacy names" {
+    const Ref = struct {
+        fn parseTrailingHex(entry: []const u8, sep: u8) ?struct { prefix: []const u8, hash: u64 } {
+            if (entry.len < 18 or entry[entry.len - 17] != sep) return null;
+            const at = entry.len - 17;
+            var h: u64 = 0;
+            for (entry[at + 1 ..]) |b| {
+                const d: u8 = switch (b) {
+                    '0'...'9' => b - '0',
+                    'a'...'f' => b - 'a' + 10,
+                    else => return null,
+                };
+                h = (h << 4) | d;
+            }
+            return .{ .prefix = entry[0..at], .hash = if (h == 0) 2 else h };
+        }
+
+        fn model(name: []const u8, fp: u64, choices: ProjectMcpChoices) Admission {
+            for (choices.rejected) |r| {
+                if (std.mem.eql(u8, r, name)) return .rejected;
+            }
+            var has_match = false;
+            var has_legacy = false;
+            for (choices.approved) |e| {
+                if (parseTrailingHex(e, '\t')) |p| {
+                    if (std.mem.eql(u8, p.prefix, name)) {
+                        if (p.hash != fp) return .changed;
+                        has_match = true;
+                    }
+                    continue;
+                }
+                if (std.mem.eql(u8, e, name) and parseTrailingHex(e, '@') == null and text_utils.isTerminalSafe(e)) {
+                    has_legacy = true;
+                }
+            }
+            if (has_match) return .approved;
+            if (choices.enable_all or has_legacy) return .legacy;
+            return .pending;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const h_hex = "0123456789abcdef";
+    const h_val: u64 = 0x0123456789abcdef;
+    const z_hex = "0000000000000000";
+
+    // Explicit check: .pin must not convert "docs@0123456789abcdef" for either name, while plain "docs" upgrades.
+    {
+        var legacy_at = [_][]u8{@constCast("docs@" ++ h_hex)};
+        const choices: ProjectMcpChoices = .{ .approved = &legacy_at };
+        try std.testing.expectEqual(Admission.pending, resolveAdmission("docs", h_val, choices));
+        try std.testing.expectEqual(Admission.pending, resolveAdmission("docs@" ++ h_hex, h_val, choices));
+        var pin_attempt = try applyAction(alloc, choices, .{
+            .pin = &.{ "docs\t" ++ h_hex, "docs@" ++ h_hex ++ "\t" ++ h_hex },
+        });
+        defer pin_attempt.choices.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), pin_attempt.choices.approved.len);
+        try std.testing.expectEqualStrings("docs@" ++ h_hex, pin_attempt.choices.approved[0]);
+        try std.testing.expectEqual(Admission.pending, resolveAdmission("docs", h_val, pin_attempt.choices));
+        try std.testing.expectEqual(Admission.pending, resolveAdmission("docs@" ++ h_hex, h_val, pin_attempt.choices));
+
+        var plain = [_][]u8{@constCast("docs")};
+        var pin_plain = try applyAction(alloc, .{ .approved = &plain }, .{ .pin = &.{"docs\t" ++ h_hex} });
+        defer pin_plain.choices.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), pin_plain.choices.approved.len);
+        try std.testing.expectEqualStrings("docs\t" ++ h_hex, pin_plain.choices.approved[0]);
+    }
+
+    const forms = [_][]const u8{
+        "docs",
+        "docs@" ++ h_hex,
+        "docs@" ++ z_hex,
+        "@" ++ h_hex,
+        "docs\t" ++ h_hex,
+        "docs\t" ++ z_hex,
+        "\t" ++ h_hex,
+        "docs@" ++ h_hex ++ "\t" ++ h_hex,
+        "docs\t" ++ h_hex ++ "@" ++ h_hex,
+        "docs@" ++ h_hex ++ "@" ++ h_hex,
+        "docs\t" ++ h_hex ++ "\t" ++ h_hex,
+        "docs@0123456789ABCDEF",
+        "docs@0123456789AbCdEf",
+        "docs@0123456789abcde",
+        "docs@0123456789abcdef0",
+        "docs\tprod",
+        "docs\nprod",
+        "docs\x00prod",
+        "",
+    };
+
+    const fps = [_]u64{ 0, 1, 2, h_val, h_val ^ 2, 0xffff_ffff_ffff_ffff };
+    for (forms) |name| {
+        for (forms) |entry| {
+            var app = [_][]u8{@constCast(entry)};
+            for (fps) |fp| {
+                for ([_]bool{ false, true }) |enable_all| {
+                    const ch: ProjectMcpChoices = .{ .enable_all = enable_all, .approved = &app };
+                    try std.testing.expectEqual(Ref.model(name, fp, ch), resolveAdmission(name, fp, ch));
+                }
+            }
+        }
+    }
+
+    var prng: std.Random.DefaultPrng = .init(0x2026_1230);
+    const rand = prng.random();
+    const alphabet = "ab019fF@\t\n";
+    var rand_bufs: [8][48]u8 = undefined;
+    for (0..1200) |iter| {
+        var rand_slices: [8][]u8 = undefined;
+        for (0..rand_bufs.len) |k| {
+            const len = rand.intRangeAtMost(usize, 0, rand_bufs[k].len);
+            for (rand_bufs[k][0..len]) |*b| b.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+            rand_slices[k] = rand_bufs[k][0..len];
+        }
+        var approved: std.ArrayList([]u8) = .empty;
+        defer approved.deinit(alloc);
+        var rejected: std.ArrayList([]u8) = .empty;
+        defer rejected.deinit(alloc);
+        const n_app = rand.intRangeAtMost(usize, 0, 6);
+        for (0..n_app) |_| {
+            const item: []u8 = if (rand.boolean())
+                @constCast(forms[rand.uintLessThan(usize, forms.len)])
+            else
+                rand_slices[rand.uintLessThan(usize, rand_slices.len)];
+            try approved.append(alloc, item);
+        }
+        const n_rej = rand.intRangeAtMost(usize, 0, 4);
+        for (0..n_rej) |_| {
+            const item: []u8 = if (rand.boolean())
+                @constCast(forms[rand.uintLessThan(usize, forms.len)])
+            else
+                rand_slices[rand.uintLessThan(usize, rand_slices.len)];
+            try rejected.append(alloc, item);
+        }
+        const query: []const u8 = if (iter % 3 == 0)
+            forms[rand.uintLessThan(usize, forms.len)]
+        else if (iter % 3 == 1 and approved.items.len > 0)
+            approved.items[rand.uintLessThan(usize, approved.items.len)]
+        else
+            rand_slices[rand.uintLessThan(usize, rand_slices.len)];
+        const fp: u64 = if (rand.boolean()) fps[rand.uintLessThan(usize, fps.len)] else (rand.int(u64) | 1);
+        const choices: ProjectMcpChoices = .{
+            .enable_all = rand.boolean(),
+            .approved = approved.items,
+            .rejected = rejected.items,
+        };
+        try std.testing.expectEqual(Ref.model(query, fp, choices), resolveAdmission(query, fp, choices));
+    }
 }

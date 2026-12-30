@@ -5,13 +5,10 @@ const host_target = @import("target.zig");
 pub const Profile = struct {
     cooperative_agent: bool,
     durable_sessions: bool,
-    profile_usage: bool,
     native_auth: bool,
     file_index: bool,
     mcp: bool,
     hooks: bool,
-    mods: bool,
-    subagents: bool,
     auto_upgrade: bool,
     skills: bool,
     clipboard: bool,
@@ -27,7 +24,7 @@ pub const Profile = struct {
     js_host_workspace: bool,
 };
 
-pub const Capability = std.meta.FieldEnum(Profile);
+const Capability = std.meta.FieldEnum(Profile);
 
 pub fn allows(comptime App: type, comptime capability: Capability) bool {
     if (!@hasDecl(App, "host_profile")) return @field(native, @tagName(capability));
@@ -37,13 +34,10 @@ pub fn allows(comptime App: type, comptime capability: Capability) bool {
 pub const native = Profile{
     .cooperative_agent = false,
     .durable_sessions = true,
-    .profile_usage = true,
     .native_auth = true,
     .file_index = true,
     .mcp = true,
     .hooks = experiment_build.included,
-    .mods = experiment_build.included,
-    .subagents = true,
     .auto_upgrade = true,
     .skills = true,
     .clipboard = true,
@@ -62,14 +56,10 @@ pub const native = Profile{
 pub const wasm = Profile{
     .cooperative_agent = true,
     .durable_sessions = false,
-    // `/usage` reads through the JS host's fetch.
-    .profile_usage = true,
     .native_auth = false,
     .file_index = false,
     .mcp = false,
     .hooks = false,
-    .mods = false,
-    .subagents = false,
     .auto_upgrade = false,
     .skills = false,
     .clipboard = false,

@@ -232,11 +232,11 @@ pub const TurnHooks = struct {
         if (comptime !file_hooks_included) return;
         for (outcome.notices) |notice| {
             const text = noticeText(arena, notice) catch |err| {
-                debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
                 continue;
             };
             self.deps.pushHookNotice(hookNoticeTone(notice.kind), text) catch |err| {
-                debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
             };
         }
     }
@@ -273,7 +273,7 @@ pub const TurnHooks = struct {
         };
         const fields = withPermissionName(&buffer, 4, mcp);
         const outcome = (self.dispatchWithInputDepth(arena, .permission_request, tool.match(), fields, json_depth.stringify_max_depth, mcp) catch |err| {
-            debug_trace.logf("hooks", "dropped PermissionRequest hooks: {s}; fx asks the person", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PermissionRequest hooks: {t}; fx asks the person", .{err});
             return null;
         }) orelse return null;
         // A cancel wins over every answer: fx never prompts and never allows after a cancel.
@@ -315,7 +315,7 @@ pub const TurnHooks = struct {
         };
         const fields = withPermissionName(&buffer, 4, mcp);
         const outcome = (self.dispatchWithInputDepth(arena, .permission_denied, tool.match(), fields, json_depth.stringify_max_depth, mcp) catch |err| {
-            debug_trace.logf("hooks", "dropped PermissionDenied hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PermissionDenied hooks: {t}", .{err});
             return false;
         }) orelse return false;
         if (!outcome.retry) return false;
@@ -368,16 +368,16 @@ pub const TurnHooks = struct {
         original: []const u8,
     ) PostToolApplied {
         const prepared = tool_result_limits.prepareModelOutputWithTruncation(arena, tool_name, updated, self.max_tool_result_bytes) catch |err| {
-            debug_trace.logf("hooks", "dropped a post-tool replacement for {s}: {s}; the tool's own output is kept", .{ tool_name, @errorName(err) });
+            debug_trace.logf("hooks", "dropped a post-tool replacement for {s}: {t}; the tool's own output is kept", .{ tool_name, err });
             return .{ .output = original };
         };
         if (prepared.truncated) {
             if (arena.print("Hook output for {f} was cut to {d} bytes, the tool result limit", .{ text_utils.terminalSafe(tool_name), self.max_tool_result_bytes })) |text| {
                 self.deps.pushHookNotice(.neutral, text) catch |err| {
-                    debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+                    debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
                 };
             } else |err| {
-                debug_trace.logf("hooks", "dropped the cut notice for {s}: {s}", .{ tool_name, @errorName(err) });
+                debug_trace.logf("hooks", "dropped the cut notice for {s}: {t}", .{ tool_name, err });
             }
         }
         return .{ .output = prepared.model_output, .replaced = true };
@@ -396,7 +396,7 @@ pub const TurnHooks = struct {
         const tool = hookToolOf(call);
         if (succeeded) {
             const response_value = toolResponseValue(arena, output) catch |err| {
-                debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
+                debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {t}; the tool's own output is kept", .{ call.name, err });
                 return null;
             };
             var buffer = [_]hooks_engine.Field{
@@ -407,7 +407,7 @@ pub const TurnHooks = struct {
                 undefined,
             };
             return self.dispatchWithInputDepth(arena, .post_tool_use, tool.match(), withPermissionName(&buffer, 4, mcp), json_depth.stringify_max_depth, mcp) catch |err| {
-                debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
+                debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {t}; the tool's own output is kept", .{ call.name, err });
                 return null;
             };
         }
@@ -420,7 +420,7 @@ pub const TurnHooks = struct {
             undefined,
         };
         return self.dispatchWithInputDepth(arena, .post_tool_use_failure, tool.match(), withPermissionName(&buffer, 5, mcp), json_depth.stringify_max_depth, mcp) catch |err| {
-            debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {s}; the tool's own output is kept", .{ call.name, @errorName(err) });
+            debug_trace.logf("hooks", "dropped post-tool hooks for {s}: {t}; the tool's own output is kept", .{ call.name, err });
             return null;
         };
     }
@@ -439,24 +439,24 @@ pub const TurnHooks = struct {
         if (!self.wants(.post_tool_batch, null)) return;
 
         const tool_calls = toolCallsJson(arena, calls) catch |err| {
-            debug_trace.logf("hooks", "dropped PostToolBatch hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PostToolBatch hooks: {t}", .{err});
             return;
         };
         const fields = [_]hooks_engine.Field{
             .{ .key = "tool_calls", .value = .{ .json = tool_calls } },
         };
         const outcome = (self.dispatch(arena, .post_tool_batch, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PostToolBatch hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PostToolBatch hooks: {t}", .{err});
             return;
         }) orelse return;
 
         if (outcome.additional_context) |text| {
             const framed = frameContext(arena, "PostToolBatch", null, text) catch |err| {
-                debug_trace.logf("hooks", "dropped PostToolBatch context: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped PostToolBatch context: {t}", .{err});
                 return;
             };
             runtime_tool_batch.appendToolNotice(arena, batch, framed) catch |err| {
-                debug_trace.logf("hooks", "dropped PostToolBatch context: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped PostToolBatch context: {t}", .{err});
             };
         }
         if (outcome.stop_reason) |reason| {
@@ -483,12 +483,12 @@ pub const TurnHooks = struct {
             .{ .key = "last_assistant_message", .value = .{ .string = last_reply } },
         };
         const outcome = (self.dispatch(arena, event_name, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped Stop hooks: {s}; the turn ends", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped Stop hooks: {t}; the turn ends", .{err});
             return null;
         }) orelse return null;
         const reason = outcome.continue_reason orelse return null;
         return frameContext(arena, event_name.fileName(), null, reason) catch |err| {
-            debug_trace.logf("hooks", "dropped Stop continuation: {s}; the turn ends", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped Stop continuation: {t}; the turn ends", .{err});
             return null;
         };
     }
@@ -522,7 +522,7 @@ pub const TurnHooks = struct {
             .permission_mode = self.captured_mode.label(),
             .trust_required = self.trust_required,
         }) catch |err| {
-            debug_trace.logf("hooks", "dropped SessionStart hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped SessionStart hooks: {t}", .{err});
             return;
         };
         self.noticeHeldHooks(arena, session_id);
@@ -532,7 +532,7 @@ pub const TurnHooks = struct {
             // The subagent's number reaches a SubagentStart hook as the scope's `agent_id`, which
             // protocol.zig writes, so the event adds no field of its own.
             const outcome = self.dispatch(arena, .subagent_start, null, &.{}) catch |err| {
-                debug_trace.logf("hooks", "dropped SubagentStart hooks: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped SubagentStart hooks: {t}", .{err});
                 return;
             };
             self.keepStartContext(arena, session_id, "SubagentStart", outcome);
@@ -543,7 +543,7 @@ pub const TurnHooks = struct {
         const source: []const u8 = if (resumed) "resume" else "startup";
         const fields = [_]hooks_engine.Field{.{ .key = "source", .value = .{ .string = source } }};
         const outcome = self.dispatch(arena, .session_start, source, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped SessionStart hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped SessionStart hooks: {t}", .{err});
             return;
         };
         self.keepStartContext(arena, session_id, "SessionStart", outcome);
@@ -559,18 +559,18 @@ pub const TurnHooks = struct {
         const hint = trustHint(self.surface) orelse return;
         const runtime = self.runtime orelse return;
         const notices = heldNotices(arena, runtime.heldHooks(arena) catch |err| {
-            debug_trace.logf("hooks", "dropped the held-hooks notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped the held-hooks notice: {t}", .{err});
             return;
         }, hint, self.workspace_root) catch |err| {
-            debug_trace.logf("hooks", "dropped the held-hooks notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped the held-hooks notice: {t}", .{err});
             return;
         };
         if (!runtime.heldNoticeDue(session_id, notices.key())) return;
         if (notices.waiting) |text| self.deps.pushHookNotice(.neutral, text) catch |err| {
-            debug_trace.logf("hooks", "dropped the waiting-hooks notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped the waiting-hooks notice: {t}", .{err});
         };
         if (notices.changed) |text| self.deps.pushHookNotice(.warning, text) catch |err| {
-            debug_trace.logf("hooks", "dropped the changed-hooks notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped the changed-hooks notice: {t}", .{err});
         };
     }
 
@@ -580,7 +580,7 @@ pub const TurnHooks = struct {
         if (!self.active()) return null;
         const session_id = self.session_id orelse return null;
         return self.runtime.?.sessionContext(arena, session_id) catch |err| {
-            debug_trace.logf("hooks", "dropped session context: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped session context: {t}", .{err});
             return null;
         };
     }
@@ -602,11 +602,11 @@ pub const TurnHooks = struct {
         const cut = hooks_engine.limits.cutChars(raw, room);
         if (cut.was_cut) debug_trace.logf("hooks", "{s} context cut to {d} characters to fit the session limit", .{ event, room });
         const framed = frameContext(arena, event, null, cut.text) catch |err| {
-            debug_trace.logf("hooks", "dropped {s} context: {s}", .{ event, @errorName(err) });
+            debug_trace.logf("hooks", "dropped {s} context: {t}", .{ event, err });
             return;
         };
         self.runtime.?.setSessionContext(session_id, framed) catch |err| {
-            debug_trace.logf("hooks", "dropped {s} context: {s}", .{ event, @errorName(err) });
+            debug_trace.logf("hooks", "dropped {s} context: {t}", .{ event, err });
         };
     }
 
@@ -637,7 +637,7 @@ pub const TurnHooks = struct {
             .{ .key = "prompt", .value = .{ .string = prompt } },
         };
         const outcome = (self.dispatch(arena, .user_prompt_submit, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped UserPromptSubmit hooks: {s}; the prompt goes on unchanged", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped UserPromptSubmit hooks: {t}; the prompt goes on unchanged", .{err});
             return .{};
         }) orelse return .{};
 
@@ -649,7 +649,7 @@ pub const TurnHooks = struct {
         var applied: PromptSubmitApplied = .{ .prompt = outcome.updated_input };
         if (outcome.additional_context) |text| {
             applied.context = frameContext(arena, "UserPromptSubmit", null, text) catch |err| blk: {
-                debug_trace.logf("hooks", "dropped UserPromptSubmit context: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped UserPromptSubmit context: {t}", .{err});
                 break :blk null;
             };
         }
@@ -668,7 +668,7 @@ pub const TurnHooks = struct {
             .{ .key = "custom_instructions", .value = .null_value },
         };
         const outcome = (self.dispatch(arena, .pre_compact, trigger, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PreCompact hooks: {s}; the compaction goes on unchanged", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PreCompact hooks: {t}; the compaction goes on unchanged", .{err});
             return .{};
         }) orelse return .{};
 
@@ -688,7 +688,7 @@ pub const TurnHooks = struct {
             .{ .key = "summary_bytes", .value = tokenValue(@as(u64, summary_bytes)) },
         };
         _ = self.dispatch(arena, .post_compact, trigger, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PostCompact hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PostCompact hooks: {t}", .{err});
             return;
         };
     }
@@ -700,7 +700,7 @@ pub const TurnHooks = struct {
         if (!self.active()) return null;
         const session_id = self.session_id orelse return null;
         return self.runtime.?.takeSessionNotes(arena, session_id) catch |err| {
-            debug_trace.logf("hooks", "dropped queued session notes: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped queued session notes: {t}", .{err});
             return null;
         };
     }
@@ -713,7 +713,7 @@ pub const TurnHooks = struct {
         if (!self.wants(.interrupt, null)) return;
 
         _ = self.dispatch(arena, .interrupt, null, &.{}) catch |err| {
-            debug_trace.logf("hooks", "dropped Interrupt hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped Interrupt hooks: {t}", .{err});
             return;
         };
     }
@@ -726,9 +726,9 @@ pub const TurnHooks = struct {
         if (!self.wants(.stop_failure, null)) return;
 
         // A provider's error can quote the key it refused, whole or cut short,
-        // and a hook is a program fx does not own (R4.8).
+        // and a hook is a program fx does not own (RULES S3).
         const masked_detail = text_utils.maskSecretsCutShort(arena, detail) catch |err| {
-            debug_trace.logf("hooks", "dropped StopFailure hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped StopFailure hooks: {t}", .{err});
             return;
         };
         const fields = [_]hooks_engine.Field{
@@ -736,7 +736,7 @@ pub const TurnHooks = struct {
             .{ .key = "status", .value = .{ .integer = status } },
         };
         _ = self.dispatch(arena, .stop_failure, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped StopFailure hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped StopFailure hooks: {t}", .{err});
             return;
         };
     }
@@ -752,7 +752,7 @@ pub const TurnHooks = struct {
             .{ .key = "message_count", .value = .{ .integer = @intCast(message_count) } },
         };
         _ = self.dispatch(arena, .pre_model_request, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PreModelRequest hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PreModelRequest hooks: {t}", .{err});
             return;
         };
     }
@@ -778,7 +778,7 @@ pub const TurnHooks = struct {
             .{ .key = "output_tokens", .value = tokenValue(output_tokens) },
         };
         _ = self.dispatch(arena, .post_model_request, null, &fields) catch |err| {
-            debug_trace.logf("hooks", "dropped PostModelRequest hooks: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped PostModelRequest hooks: {t}", .{err});
             return;
         };
     }
@@ -840,7 +840,7 @@ pub const TurnHooks = struct {
         if (outcome.decision == .deny) {
             const notice = try denyNoticeFor(arena, &outcome, name);
             self.deps.pushHookNotice(.warning, notice) catch |err| {
-                debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+                debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
             };
             prepared.* = try runtime_lifecycle.makePreparedBlocked(
                 arena,
@@ -858,7 +858,7 @@ pub const TurnHooks = struct {
                 const who = outcome.decided_by orelse "?";
                 const notice = try arena.print("Hook {f} returned updated input that is not a JSON object; fx ignores it", .{text_utils.terminalSafe(who)});
                 self.deps.pushHookNotice(.warning, notice) catch |err| {
-                    debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+                    debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
                 };
             }
         }
@@ -920,7 +920,7 @@ fn withPermissionName(buffer: []hooks_engine.Field, count: usize, mcp: ?types.Mc
 
 /// The warning a PreToolUse deny shows on screen: the hook, the tool it stopped, and its reason
 /// when it gave one. The model gets the bare reason separately, unescaped. The hook's id, its reason,
-/// and the tool's name are outside text, so they are escaped here, where the person's text is built (R4.6).
+/// and the tool's name are outside text, so they are escaped here, where the person's text is built (RULES S8).
 fn denyNoticeText(arena: std.mem.Allocator, hook_id: []const u8, tool: []const u8, reason: ?[]const u8) std.mem.Allocator.Error![]u8 {
     if (reason) |text| {
         if (text.len > 0) return arena.print("Hook {f} blocked {f}: {f}", .{ text_utils.terminalSafe(hook_id), text_utils.terminalSafe(tool), text_utils.terminalSafe(text) });
@@ -935,12 +935,12 @@ fn compactionStopNotice(arena: std.mem.Allocator, outcome: *const hooks_engine.O
     const reason = outcome.reason orelse "no reason given";
     if (decidedByChangedHook(outcome)) {
         return arena.print("Compaction stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-            debug_trace.logf("hooks", "stopped compaction notice shortened: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "stopped compaction notice shortened: {t}", .{err});
             break :blk "Compaction stopped: a hook changed since you trusted this folder.";
         };
     }
     return arena.print("A hook blocked this compaction: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-        debug_trace.logf("hooks", "blocked compaction notice shortened: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "blocked compaction notice shortened: {t}", .{err});
         break :blk "A hook blocked this compaction.";
     };
 }
@@ -961,13 +961,13 @@ fn promptBlockNotice(arena: std.mem.Allocator, outcome: *const hooks_engine.Outc
     if (outcome.decision == .deny and decidedByChangedHook(outcome)) {
         const reason = outcome.reason orelse "no reason given";
         return arena.print("Prompt stopped: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-            debug_trace.logf("hooks", "stopped prompt notice shortened: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "stopped prompt notice shortened: {t}", .{err});
             break :blk "Prompt stopped: a hook changed since you trusted this folder.";
         };
     }
     const reason = if (outcome.decision == .deny) outcome.reason orelse "no reason given" else outcome.stop_reason orelse "no reason given";
     return arena.print("A hook blocked this prompt: {f}", .{text_utils.terminalSafe(reason)}) catch |err| blk: {
-        debug_trace.logf("hooks", "blocked prompt notice shortened: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "blocked prompt notice shortened: {t}", .{err});
         break :blk "A hook blocked this prompt.";
     };
 }
@@ -986,12 +986,12 @@ fn changeRefusal(arena: std.mem.Allocator, kind: ChangeKind, outcome: *const hoo
     const reason = outcome.reason orelse "no reason given";
     if (decidedByChangedHook(outcome)) {
         return arena.print("{s}: {f}", .{ kind.stoppedLabel(), text_utils.terminalSafe(reason) }) catch |err| blk: {
-            debug_trace.logf("hooks", "stopped change notice shortened: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "stopped change notice shortened: {t}", .{err});
             break :blk kind.fallbackStopped();
         };
     }
     return arena.print("A hook refused {s}: {f}", .{ kind.subject(), text_utils.terminalSafe(reason) }) catch |err| blk: {
-        debug_trace.logf("hooks", "refusal notice shortened: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "refusal notice shortened: {t}", .{err});
         break :blk kind.fallbackRefusal();
     };
 }
@@ -1017,7 +1017,7 @@ fn denyNoticeFor(arena: std.mem.Allocator, outcome: *const hooks_engine.Outcome,
 }
 
 /// The notice a PreToolUse hook's stop shows the person: the reason the hook gave, escaped as the
-/// other hook notices are (R4.6). The model's copy of the reason is a tool result, built elsewhere.
+/// other hook notices are (RULES S8). The model's copy of the reason is a tool result, built elsewhere.
 pub fn stopNoticeText(arena: std.mem.Allocator, reason: []const u8) std.mem.Allocator.Error![]u8 {
     if (comptime !file_hooks_included) return arena.dupe(u8, "");
     return arena.print("A hook ended the turn: {f}", .{text_utils.terminalSafe(reason)});
@@ -1118,11 +1118,11 @@ fn appendPostToolNote(
     text: []const u8,
 ) void {
     const framed = frameContext(arena, event, tool, text) catch |err| {
-        debug_trace.logf("hooks", "dropped {s} context for {s}: {s}", .{ event, tool, @errorName(err) });
+        debug_trace.logf("hooks", "dropped {s} context for {s}: {t}", .{ event, tool, err });
         return;
     };
     runtime_tool_batch.appendToolNotice(arena, batch, framed) catch |err| {
-        debug_trace.logf("hooks", "dropped {s} context for {s}: {s}", .{ event, tool, @errorName(err) });
+        debug_trace.logf("hooks", "dropped {s} context for {s}: {t}", .{ event, tool, err });
     };
 }
 
@@ -1231,14 +1231,14 @@ fn allowInstruction(context: *anyopaque, path: []const u8, reason: context_contr
         .fields = &fields,
     };
     const outcome = (runtime.dispatch(arena, event, lifecycle.trust_required, null) catch |err| {
-        debug_trace.logf("hooks", "dropped InstructionsLoaded hooks for {s}: {s}; the file loads", .{ path, @errorName(err) });
+        debug_trace.logf("hooks", "dropped InstructionsLoaded hooks for {s}: {t}; the file loads", .{ path, err });
         return true;
     }) orelse return true;
     for (outcome.notices) |notice| debug_trace.logf("hooks", "InstructionsLoaded notice: kind={s} bytes={d}", .{ @tagName(notice.kind), notice.text.len });
     const allow = outcome.decision != .deny;
     if (session_id) |id| {
         runtime.rememberInstructionDecision(id, path, stamp, allow) catch |err| {
-            debug_trace.logf("hooks", "InstructionsLoaded decision not remembered for {s}: {s}", .{ path, @errorName(err) });
+            debug_trace.logf("hooks", "InstructionsLoaded decision not remembered for {s}: {t}", .{ path, err });
         };
     }
     return allow;
@@ -1341,7 +1341,7 @@ const ChangeKind = enum {
     }
 };
 
-/// The one decision for a ConfigChange or PreModelSwitch event (R1.8). It runs the hooks that listen for `event`
+/// The one decision for a ConfigChange or PreModelSwitch event (RULES A4). It runs the hooks that listen for `event`
 /// with `cancel` (null when nothing can cancel it), and returns the refusal (null when no hook refused) and the
 /// notices. The synchronous callers and the HookGate thread both call it, so they decide alike. A dispatch error
 /// lets the change go ahead.
@@ -1356,7 +1356,7 @@ fn decideChange(
     if (kind == .observed) return observeEvent(runtime, arena, event, trust_required, cancel);
     const label = event.name.fileName();
     const outcome = (runtime.dispatch(arena, event, trust_required, cancel) catch |err| {
-        debug_trace.logf("hooks", "dropped {s} hooks: {s}; the change goes ahead", .{ label, @errorName(err) });
+        debug_trace.logf("hooks", "dropped {s} hooks: {t}; the change goes ahead", .{ label, err });
         return .{};
     }) orelse return .{};
     for (outcome.notices) |notice| debug_trace.logf("hooks", "{s} notice: kind={s} bytes={d}", .{ label, @tagName(notice.kind), notice.text.len });
@@ -1374,7 +1374,7 @@ fn wouldRunFor(lifecycle: runtime_lifecycle.LifecycleContext, name: hooks_engine
     const runtime = lifecycle.user_hooks orelse return false;
     runtime.refresh();
     return runtime.hasTrustedMatch(name, match_value) catch |err| blk: {
-        debug_trace.logf("hooks", "could not check for a {s} hook: {s}; the change waits for its answer", .{ name.fileName(), @errorName(err) });
+        debug_trace.logf("hooks", "could not check for a {s} hook: {t}; the change waits for its answer", .{ name.fileName(), err });
         break :blk true;
     };
 }
@@ -1444,11 +1444,11 @@ fn dupeOptional(arena: std.mem.Allocator, text: ?[]const u8) std.mem.Allocator.E
     return try arena.dupe(u8, value);
 }
 
-/// Runs one ConfigChange or PreModelSwitch decision on a thread, so the UI thread never waits for a hook (R2.1).
+/// Runs one ConfigChange or PreModelSwitch decision on a thread, so the UI thread never waits for a hook (RULES H3).
 /// The hook adapter owns it. `start` copies the event into the gate's own arena, so the caller may reuse its buffers.
-/// `requestCancel` sets the flag the hooks poll (R2.4). `take` returns the result once the task has finished, and
+/// `requestCancel` sets the flag the hooks poll (RULES D6). `take` returns the result once the task has finished, and
 /// never waits for it. A gate cancelled while its task still runs stays open until the task ends, and the next
-/// `take` frees it. `deinit` cancels and awaits a gate that is still open, for exit (R3.9).
+/// `take` frees it. `deinit` cancels and awaits a gate that is still open, for exit (RULES D7).
 pub const HookGate = struct {
     alloc: std.mem.Allocator,
     current: ?*Job = null,
@@ -1552,11 +1552,6 @@ pub const HookGate = struct {
         return !job.done.load(.acquire);
     }
 
-    /// Whether a gate is open: started, and not yet taken.
-    fn isOpen(self: *const HookGate) bool {
-        return self.current != null;
-    }
-
     /// Cancels and awaits an open gate, then frees it. The hooks stop within one poll, so exit does not wait on them.
     pub fn deinit(self: *HookGate) void {
         if (comptime !file_hooks_included) {
@@ -1601,14 +1596,14 @@ fn observeEvent(
 ) ChangeDecision {
     const label = event.name.fileName();
     const outcome = (runtime.dispatch(arena, event, trust_required, cancel) catch |err| {
-        debug_trace.logf("hooks", "dropped {s} hooks: {s}", .{ label, @errorName(err) });
+        debug_trace.logf("hooks", "dropped {s} hooks: {t}", .{ label, err });
         return .{};
     }) orelse return .{};
     for (outcome.notices) |notice| debug_trace.logf("hooks", "{s} notice: kind={s} bytes={d}", .{ label, @tagName(notice.kind), notice.text.len });
     const notices = decidedNotices(arena, outcome.notices);
     const text = outcome.additional_context orelse return .{ .notices = notices };
     const framed = frameContext(arena, label, null, text) catch |err| {
-        debug_trace.logf("hooks", "dropped {s} context: {s}", .{ label, @errorName(err) });
+        debug_trace.logf("hooks", "dropped {s} context: {t}", .{ label, err });
         return .{ .notices = notices };
     };
     return .{ .notices = notices, .context = framed };
@@ -1623,7 +1618,7 @@ pub fn queueObservedContext(runtime: *runtime_lifecycle.UserHooksRuntime, sessio
         return;
     };
     runtime.queueSessionNote(id, framed) catch |err| {
-        debug_trace.logf("hooks", "dropped PostModelSwitch context: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "dropped PostModelSwitch context: {t}", .{err});
     };
 }
 
@@ -1716,20 +1711,20 @@ fn decidedNotices(arena: std.mem.Allocator, notices: []const hooks_engine.answer
     var out: std.ArrayList(deps_mod.HookNotice) = .empty;
     for (notices) |notice| {
         const text = noticeText(arena, notice) catch |err| {
-            debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
             continue;
         };
         out.append(arena, .{ .tone = hookNoticeTone(notice.kind), .text = text }) catch |err| {
-            debug_trace.logf("hooks", "dropped hook notice: {s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "dropped hook notice: {t}", .{err});
         };
     }
     return out.toOwnedSlice(arena) catch |err| {
-        debug_trace.logf("hooks", "dropped hook notices: {s}", .{@errorName(err)});
+        debug_trace.logf("hooks", "dropped hook notices: {t}", .{err});
         return &.{};
     };
 }
 
-/// The text a person reads for a hook notice. Hook text is escaped here, where the notice is built (R4.6),
+/// The text a person reads for a hook notice. Hook text is escaped here, where the notice is built (RULES S8),
 /// so every consumer (the screen, `fx ask`, ACP) gets safe text and must not escape it again.
 /// Allocated with `arena`.
 fn noticeText(arena: std.mem.Allocator, notice: hooks_engine.answer.Notice) std.mem.Allocator.Error![]u8 {
@@ -1778,7 +1773,7 @@ const HeldNotices = struct {
     }
 };
 
-/// The notices for `held`, worded for `hint`. Paths are outside text, so they are escaped here (R4.6). Allocated with
+/// The notices for `held`, worded for `hint`. Paths are outside text, so they are escaped here (RULES S8). Allocated with
 /// `arena`.
 fn heldNotices(arena: std.mem.Allocator, held: hooks_host.Held, hint: TrustHint, folder: []const u8) std.mem.Allocator.Error!HeldNotices {
     var notices: HeldNotices = .{};
@@ -3421,7 +3416,7 @@ test "a StopFailure hook gets the provider's error with every key masked, and no
     );
 
     // The mask's own allocation fails: the hook gets nothing rather than the
-    // unmasked text, though later allocations would succeed (R4.8).
+    // unmasked text, though later allocations would succeed (RULES S3).
     try fixture.tmp.dir.deleteFile(io_mod.getIo(), "workspace/stop-failure.json");
     var one_shot = testing_allocator.OneShotFailure{ .child = arena, .fail_index = 0 };
     turn.stopFailure(one_shot.allocator(), 403, detail);
@@ -3558,7 +3553,7 @@ test "a Notification hook runs in the background with its type" {
         .trust_required = false,
     };
     notification(lifecycle, "permission_prompt", "fx needs your permission to continue");
-    // The run is in the background. deinit cancels a background run at exit (R2.5), so wait for it first.
+    // The run is in the background. deinit cancels a background run at exit (RULES P2), so wait for it first.
     runtime.waitDetached();
     runtime.deinit();
     runtime_live = false;
@@ -4074,7 +4069,7 @@ test "a PreModelSwitch hook refuses a model change" {
     try std.testing.expectEqualStrings("A hook refused the model change: pinned", notice);
 }
 
-/// Gate tests wait for a decision or a pid with a deadline, and never sleep (R7.3).
+/// Gate tests wait for a decision or a pid with a deadline, and never sleep (RULES V6).
 const gate_wait_ms = 5000;
 
 /// Waits for the gate's check to finish, then takes its decision. A gate that never finishes fails the test.
@@ -4290,14 +4285,14 @@ test "a second gate is refused while one is open, and the first one still finish
     const fields = [_]hooks_engine.Field{.{ .key = "source", .value = .{ .string = "settings" } }};
 
     try gate.start(&runtime, .setting, settingEvent(&fixture, "settings", &fields), false);
-    try std.testing.expect(gate.isOpen());
+    try std.testing.expect(gate.current != null);
     try std.testing.expectError(error.HookGateBusy, gate.start(&runtime, .model, settingEvent(&fixture, "settings", &fields), false));
 
     try std.testing.expect(gate.requestCancel());
     var result = try waitForGate(&gate);
     defer result.deinit();
     try std.testing.expectEqual(HookGate.Outcome.cancelled, result.outcome);
-    try std.testing.expect(!gate.isOpen());
+    try std.testing.expect(gate.current == null);
 }
 
 test "wouldRunFor is true only for an enabled, trusted hook that listens for the event" {
@@ -4382,4 +4377,60 @@ test "toolResponseValue returns OutOfMemory on parse OOM and string fallback on 
         .string => |s| try std.testing.expectEqualStrings("plain text", s),
         else => return error.TestUnexpectedResult,
     }
+}
+
+test "a turn reads hook and trust files with the caller's policy and a deny hook still denies" {
+    const probe = @import("../../shared/dataless_policy_probe.zig");
+    if (!probe.is_macos) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    try writeHookFile(alloc, &fixture, deny_file);
+    const trust_path = try profile_paths.rootPath(alloc, fixture.home, &.{"hooks-trust.json"});
+    defer alloc.free(trust_path);
+    try io_mod.writeFileAtomic(alloc, trust_path, "{\"version\":1}\n");
+    try std.Io.Dir.cwd().setFilePermissions(io_mod.getIo(), trust_path, std.Io.File.Permissions.fromMode(0o600), .{});
+
+    const old = probe.threadPolicy();
+    defer _ = probe.setThreadPolicy(old);
+    _ = probe.setThreadPolicy(2);
+    const Watch = struct {
+        var hooks_seen = false;
+        var trust_seen = false;
+        var bad = false;
+        fn check(path: []const u8) std.Io.Dir.StatFileError!void {
+            if (std.mem.endsWith(u8, path, "/hooks.json")) {
+                hooks_seen = true;
+                if (probe.threadPolicy() != 2) bad = true;
+            }
+            if (std.mem.endsWith(u8, path, "/hooks-trust.json")) {
+                trust_seen = true;
+                if (probe.threadPolicy() != 2) bad = true;
+            }
+        }
+    };
+    io_mod.stat_check_for_test = &Watch.check;
+    defer io_mod.stat_check_for_test = null;
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    var capture = NoticeCapture{};
+    var deps = testDeps();
+    deps.ctx = &capture;
+    deps.push_system_notice = NoticeCapture.pushSystem;
+    deps.push_hook_notice = NoticeCapture.pushHook;
+    var turn = hookTurnWithDeps(&runtime, fixture.workspace, arena, &deps);
+    var call = readyCall();
+    var subject: ?types.ToolCall = null;
+    _ = try turn.preToolUse(arena, &call, &subject);
+    io_mod.stat_check_for_test = null;
+    try std.testing.expect(Watch.hooks_seen and Watch.trust_seen and !Watch.bad);
+    switch (call) {
+        .blocked => {},
+        else => return error.ExpectedBlocked,
+    }
+    try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
+    try std.testing.expect(std.mem.endsWith(u8, capture.hook_texts[0], "blocked shell: no rm"));
 }

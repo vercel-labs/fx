@@ -47,7 +47,11 @@ const agent = createFxAgent({
   gatewayChatUrl: `http://127.0.0.1:${port}/chat`,
   model: "journal/model",
   tools: [wait],
-  ...(mode === "off" ? { handOffOnSigterm: false } : {}),
+  ...(mode === "off"
+    ? { handOffOnSigterm: false }
+    : mode === "short"
+      ? { handOffOnSigterm: { within: 5_000 } }
+      : {}),
 });
 if (mode === "short") {
   // Registered after libfx's listener, so it prints once libfx has asked the

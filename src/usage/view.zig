@@ -72,10 +72,6 @@ pub const Availability = struct {
     month: bool = true,
 };
 
-pub fn build(gpa: Allocator, entry: ?cache.Entry, period: Period, now_ms: i64) Allocator.Error!View {
-    return buildParts(gpa, entry, period, now_ms, .{});
-}
-
 pub fn buildParts(gpa: Allocator, entry: ?cache.Entry, period: Period, now_ms: i64, available: Availability) Allocator.Error!View {
     var arena = std.heap.ArenaAllocator.init(gpa);
     errdefer arena.deinit();
@@ -152,7 +148,7 @@ test "7d adds today's numbers to the finished days, per model" {
         .finished = .{ .day = 20737, .at_ms = now - 1000, .days_7 = &.{testRow("a", 10, 5)}, .month = &.{testRow("a", 30, 9)} },
         .budget = .{ .at_ms = now, .value = .{ .limit = 100, .spent = 41, .period = .monthly } },
     };
-    var week = try build(testing.allocator, entry, .days_7, now);
+    var week = try buildParts(testing.allocator, entry, .days_7, now, .{});
     defer week.deinit();
     try testing.expectEqual(@as(usize, 2), week.models.len);
     try testing.expectEqualStrings("a", week.models[0].model);
@@ -161,7 +157,7 @@ test "7d adds today's numbers to the finished days, per model" {
     try testing.expect(week.today_current and week.finished_current);
     try testing.expectEqual(@as(f64, 41), week.budget.?.spent);
 
-    var day = try build(testing.allocator, entry, .today, now);
+    var day = try buildParts(testing.allocator, entry, .today, now, .{});
     defer day.deinit();
     try testing.expectEqual(@as(f64, 5), day.totals.total_cost);
 }
@@ -173,12 +169,12 @@ test "after midnight yesterday's numbers are not shown as today" {
         .finished = .{ .day = 20736, .at_ms = yesterday, .days_7 = &.{testRow("a", 1, 1)}, .month = &.{testRow("a", 2, 1)} },
     };
     const just_after: i64 = 20737 * day_ms + 1000;
-    var today = try build(testing.allocator, entry, .today, just_after);
+    var today = try buildParts(testing.allocator, entry, .today, just_after, .{});
     defer today.deinit();
     try testing.expect(!today.today_current);
     try testing.expectEqual(@as(usize, 0), today.models.len);
     try testing.expect(today.empty());
-    var week = try build(testing.allocator, entry, .days_7, just_after);
+    var week = try buildParts(testing.allocator, entry, .days_7, just_after, .{});
     defer week.deinit();
     try testing.expect(!week.finished_current);
     try testing.expectEqual(@as(f64, 1), week.totals.total_cost);

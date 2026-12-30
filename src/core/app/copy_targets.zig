@@ -47,7 +47,7 @@ pub fn collect(alloc: std.mem.Allocator, replies: []const []const u8) ![]Target 
 }
 
 const max_nesting = 16;
-/// The most targets `/copy` offers from its replies, so the picker's lists have a cap (RULES.md R3.7).
+/// The most targets `/copy` offers from its replies, so the picker's lists have a cap (RULES.md D8).
 const max_targets = 1000;
 
 fn scan(alloc: std.mem.Allocator, targets: *std.ArrayList(Target), names: *Names, reply: []const u8, depth: usize) anyerror!void {
@@ -1010,8 +1010,8 @@ test "pipe candidates match renderer completion" {
         defer output.deinit(std.testing.allocator);
         var capture: Capture = .{};
         const completion: presentation.TableCompletion = .{ .ctx = &capture, .deliver = Capture.deliver };
-        try processor.pushWithTableCompletion(std.testing.allocator, reply, &output, &completion);
-        try processor.flushWithTableCompletion(std.testing.allocator, &output, &completion);
+        try processor.pushWithCompletions(std.testing.allocator, reply, &output, .{ .table = &completion });
+        try processor.flushWithCompletions(std.testing.allocator, &output, .{ .table = &completion });
         const targets = try collect(std.testing.allocator, &.{reply});
         defer free(std.testing.allocator, targets);
         var found: usize = 0;

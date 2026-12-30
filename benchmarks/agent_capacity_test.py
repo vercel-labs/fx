@@ -402,8 +402,8 @@ class MainTest(unittest.TestCase):
 
 class BenchWorkflowTest(unittest.TestCase):
     def test_the_agent_capacity_job_uploads_the_trace_with_the_measurements(self):
-        workflow = (SCRIPT.parent.parent / ".github/workflows/bench.yml").read_text()
-        job = workflow.split("\n  agent-capacity:\n", 1)[1].split("\n  shell-command-overhead:\n", 1)[0]
+        workflow = (SCRIPT.parent.parent / ".github/workflows/nightly.yml").read_text()
+        job = workflow.split("\n  agent-capacity:\n", 1)[1].split("\n  libfx-ttft:\n", 1)[0]
         self.assertIn("${{ runner.temp }}/agent-capacity/measurements.json", job)
         self.assertIn("${{ runner.temp }}/agent-capacity/trace.log", job)
 

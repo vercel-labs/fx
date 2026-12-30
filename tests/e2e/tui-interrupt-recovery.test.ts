@@ -1213,7 +1213,7 @@ while :; do sleep 1; done
       await session.waitForStableComposer(TIMEOUT);
       await session.sendText("UNSENT_PROMPT_TEXT_517 keep me");
       const failed = await session.waitForText("Not sent: invalid e2e gateway url", TIMEOUT);
-      expect(failed).toContain("Enter to send again, ↑ to edit, Esc to stop");
+      expect(failed).toContain("enter to send again, ↑ to edit, esc to stop");
       expect(failed).toContain("UNSENT_PROMPT_TEXT_517 keep me");
       expect(failed).not.toContain("Request failed");
       await session.sendText("/quit");
@@ -1266,7 +1266,7 @@ while :; do sleep 1; done
         stderrPath, env,
       });
       // The relaunch sends it once, fx fails again, and it asks again.
-      await session.waitForText("Enter to send again, ↑ to edit, Esc to stop", TIMEOUT);
+      await session.waitForText("enter to send again, ↑ to edit, esc to stop", TIMEOUT);
       await session.sendKeys("Up");
       const recalled = await session.waitForPane(
         (pane) => (lastComposerLine(pane) ?? "").includes("UNSENT_RECALL_TEXT_519"),
@@ -1828,7 +1828,392 @@ while :; do sleep 1; done
     expect(trace).not.toContain("synced_before_send");
   }, TIMEOUT * 3);
 
+  test("Ctrl+D exits immediately after Esc+Esc cancels a slow-exiting tool, while non-empty composer and active stream stay open", async () => {
+    // 1. Esc+Esc cancels a 400 ms SIGTERM-trap shell, draws Cancelled on an empty composer,
+    //    and a single Ctrl+D exits cleanly without leaking the shell process.
+    {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ctrl-d-cancel-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(home); mkdirSync(workspace);
+      const ready = join(root, "ready"), pidFile = join(root, "shell.pid"), tracePath = join(root, "trace.log");
+      const cmd = `echo $$ > ${shellQuote(pidFile)}; trap 'sleep 0.4; exit 0' TERM; touch ${shellQuote(ready)}; sleep 60`;
+      gateway = startFakeGateway([
+        fakeGatewayToolCall("c0", "shell", { action: "run", command: cmd, yield_time_ms: 30_000 }),
+        fakeGatewayFinalText("AFTER_TOOL"),
+      ]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        isolated: true,
+        remainOnExit: true,
+        width: 120,
+        height: 36,
+        env: {
+          HOME: home, AI_GATEWAY_API_KEY: "fake-key", VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: "full-access", FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input,interrupt,worker,shutdown",
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Run the slow-exit shell.");
+      await waitForCondition(() => existsSync(ready), "slow-exit shell ready");
+      const shellPid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+      await session.sendInterruptEscapePair(TIMEOUT);
+      await session.waitForPane((p) => p.includes("▪ Cancelled · What can fx do differently?") && !p.includes("Cancelling"), TIMEOUT);
+      await session.sendKeys("C-d");
+      await session.waitForPane(() => session!.paneStatus().dead, 5_000);
+      await waitForCondition(() => !processExists(shellPid), `shell pid ${shellPid} stopped`);
+      await session.kill(); session = null;
+      gateway.stop(); gateway = null;
+      rmSync(root, { recursive: true, force: true }); root = null;
+    }
+
+    // 2. Control: Ctrl+D during a normal (non-cancelled) active stream does not exit,
+    //    and Ctrl+D with a non-empty composer after Esc+Esc deletes forward instead of exiting.
+    {
+      root = realpathSync(mkdtempSync(join(tmpdir(), "fx-ctrl-d-controls-")));
+      const home = join(root, "home"), workspace = join(root, "workspace");
+      mkdirSync(home); mkdirSync(workspace);
+      const ready = join(root, "ready"), tracePath = join(root, "trace.log");
+      const cmd = `trap 'sleep 0.4; exit 0' TERM; touch ${shellQuote(ready)}; sleep 60`;
+      gateway = startFakeGateway([
+        fakeGatewayToolCall("c1", "shell", { action: "run", command: cmd, yield_time_ms: 30_000 }),
+        fakeGatewayFinalText("AFTER_TOOL"),
+      ]);
+      session = await TmuxSession.create({
+        cwd: workspace,
+        isolated: true,
+        remainOnExit: true,
+        width: 120,
+        height: 36,
+        env: {
+          HOME: home, AI_GATEWAY_API_KEY: "fake-key", VERCEL_OIDC_TOKEN: undefined,
+          FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: "full-access", FX_MODEL: FAKE_GATEWAY_MODEL,
+          FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+          FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input,interrupt,worker,shutdown",
+        },
+      });
+      await session.waitForComposer(TIMEOUT);
+      await session.sendText("Run active shell.");
+      await waitForCondition(() => existsSync(ready), "control shell ready");
+      // Ctrl+D during a normal running turn must not exit.
+      await session.sendKeys("C-d");
+      await session.sendLiteral("abc");
+      await session.waitForPane((p) => (lastComposerLine(p) ?? "").includes("abc"), TIMEOUT);
+      expect(session.paneStatus().dead).toBe(false);
+      // Cancel with Esc+Esc while composer holds "abc"; Ctrl+D at start deletes 'a' and does not exit.
+      await session.sendKeys("C-a");
+      await session.sendInterruptEscapePair(TIMEOUT);
+      await session.waitForPane((p) => p.includes("▪ Cancelled · What can fx do differently?") && !p.includes("Cancelling"), TIMEOUT);
+      await session.sendKeys("C-d");
+      await session.waitForPane((p) => {
+        const line = lastComposerLine(p) ?? "";
+        return line.includes("bc") && !line.includes("abc");
+      }, TIMEOUT);
+      expect(session.paneStatus().dead).toBe(false);
+    }
+  }, TIMEOUT * 3);
+
+  test("fixed-seed fuzz: Ctrl+D exits cleanly across 20 teardown delays (0-800 ms) after Esc+Esc cancel", async () => {
+    const SEED = 0x4c7d_9105;
+    const TRIALS = 20;
+    let state = SEED >>> 0;
+    const nextRand = () => {
+      state = (state + 0x6d2b_79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+    };
+    const cases = Array.from({ length: TRIALS }, (_, idx) => ({
+      idx,
+      delayMs: Math.floor(nextRand() * 801),
+      mode: nextRand() < 0.5 ? "auto" : "full-access",
+    }));
+
+    const runOne = async (c: { idx: number; delayMs: number; mode: string }) => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-cd-fuzz-${c.idx}-`)));
+      const home = join(dir, "home"), workspace = join(dir, "workspace");
+      mkdirSync(home); mkdirSync(workspace);
+      const ready = join(dir, "ready"), pidFile = join(dir, "sh.pid"), tracePath = join(dir, "trace.log");
+      const delaySec = (c.delayMs / 1000).toFixed(3);
+      const cmd = `echo $$ > ${shellQuote(pidFile)}; trap 'sleep ${delaySec}; exit 0' TERM; touch ${shellQuote(ready)}; sleep 60`;
+      const gw = startFakeGateway([
+        fakeGatewayToolCall(`fc_${c.idx}`, "shell", { action: "run", command: cmd, yield_time_ms: 30_000 }),
+        fakeGatewayFinalText(`ACK_${c.idx}`),
+      ]);
+      let s: TmuxSession | undefined;
+      try {
+        s = await TmuxSession.create({
+          cwd: workspace,
+          isolated: true,
+          remainOnExit: true,
+          width: 120,
+          height: 36,
+          env: {
+            HOME: home, AI_GATEWAY_API_KEY: "fake-key", VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0", FX_PERMISSION_MODE: c.mode, FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_GATEWAY_BASE_URL: gw.baseUrl, FX_GATEWAY_CHAT_URL: gw.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl, FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "input,interrupt,worker,shutdown",
+          },
+        });
+        await s.waitForComposer(TIMEOUT);
+        await s.sendText(`Start fuzz ${c.idx}.`);
+        await waitForCondition(() => existsSync(ready), `fuzz ${c.idx} ready`);
+        const pid = Number.parseInt(readFileSync(pidFile, "utf8").trim(), 10);
+        await s.sendInterruptEscapePair(TIMEOUT);
+        await s.waitForPane((p) => p.includes("▪ Cancelled · What can fx do differently?") && !p.includes("Cancelling"), TIMEOUT);
+        await s.sendKeys("C-d");
+        try {
+          await s.waitForPane(() => s!.paneStatus().dead, 5_000);
+        } catch (err) {
+          throw new Error(`seed=0x${SEED.toString(16)} trial=${c.idx} delayMs=${c.delayMs} mode=${c.mode}: ${err}\nTRACE:\n${readTrace(tracePath).slice(-2000)}`);
+        }
+        await waitForCondition(() => !processExists(pid), `fuzz ${c.idx} pid ${pid} stopped`);
+      } finally {
+        gw.stop();
+        if (s) await s.kill();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    for (let i = 0; i < cases.length; i += 4) {
+      await Promise.all(cases.slice(i, i + 4).map(runOne));
+    }
+  }, TIMEOUT * 4);
+
+  test("cancelling streaming subagent calls with a queued prompt and deferred cancel mark shows one Cancelled notice", async () => {
+    root = realpathSync(mkdtempSync(join(tmpdir(), "fx-cancel-queued-subagent-")));
+    const home = join(root, "home");
+    const workspace = join(root, "workspace");
+    const stderrPath = join(root, "stderr.log");
+    const tracePath = join(root, "trace.log");
+    mkdirSync(join(home, ".fx"), { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+
+    gateway = startFakeGateway([
+      () => heldProvisionalSubagentsResponse(["map-a", "map-b"]),
+      fakeGatewayFinalText("FOLLOWUP_AFTER_CANCEL"),
+    ]);
+    session = await TmuxSession.create({
+      cwd: workspace,
+      stderrPath,
+      isolated: true,
+      width: 140,
+      height: 40,
+      env: {
+        HOME: home,
+        AI_GATEWAY_API_KEY: "fake-cancel-queued-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_AUTO_UPGRADE: "0",
+        FX_SOUND: "0",
+        FX_PERMISSION_MODE: "full-access",
+        FX_TEST_CANCEL_MARK_DEFERRED: "1",
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: FAKE_GATEWAY_MODEL,
+        FX_TRACE_LOG: tracePath,
+        FX_TRACE_SCOPES: "agent,input,interrupt,worker,ui_activity",
+      },
+    });
+    await session.waitForComposer(TIMEOUT);
+    await session.sendText("Start two subagents.");
+    await session.waitForText("map-b", TIMEOUT);
+
+    await session.sendText("Use a smaller model instead.");
+    await session.waitForText("Use a smaller model instead.", TIMEOUT);
+
+    await session.sendInterruptEscapePair(TIMEOUT);
+    await session.waitForText("FOLLOWUP_AFTER_CANCEL", TIMEOUT);
+    await waitForCondition(
+      () =>
+        countOccurrences(readTrace(tracePath), "event=prompt_finish ") >= 2 &&
+        countOccurrences(readTrace(tracePath), "finish processing queued=") >= 2,
+      `both turns finished (trace: ${tracePath})`,
+    );
+
+    const scrollback = await session.captureFullScrollback();
+    const marks = cancelMarkLines(scrollback);
+    if (marks.length !== 1 || marks[0] !== "▪ Cancelled · What can fx do differently?" || scrollback.includes("Cancelling")) {
+      throw new Error(`expected one Cancelled mark and no Cancelling, got ${JSON.stringify(marks)} (trace: ${tracePath})\n${scrollback}`);
+    }
+    expect(readTrace(tracePath)).not.toContain("cancel notice settled turn_id=1 reason=closed_by_later_turn");
+    expect(readFileSync(stderrPath, "utf8")).toBe("");
+    expect(session.isPaneAlive()).toBe(true);
+  }, TIMEOUT * 2);
+
+  test("fixed-seed fuzz: cancelling an active tool with a queued prompt shows one Cancelled notice across 20 trials", async () => {
+    const SEED = 0x5c3a_719b;
+    const TRIALS = 20;
+    let state = SEED >>> 0;
+    const nextRand = () => {
+      state = (state + 0x6d2b_79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4_294_967_296;
+    };
+    const cases = Array.from({ length: TRIALS }, (_, idx) => ({
+      idx,
+      kind: nextRand() < 0.5 ? ("subagent" as const) : ("shell" as const),
+      subagentCount: 1 + Math.floor(nextRand() * 3),
+      deferred: nextRand() < 0.6,
+      mode: nextRand() < 0.5 ? ("auto" as const) : ("full-access" as const),
+      jitterMs: Math.floor(nextRand() * 120),
+    }));
+
+    const runOne = async (c: (typeof cases)[number]) => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-cn-fuzz-${c.idx}-`)));
+      let gw: ReturnType<typeof startFakeGateway> | undefined;
+      let s: TmuxSession | undefined;
+      try {
+        const home = join(dir, "home");
+        const workspace = join(dir, "workspace");
+        const tracePath = join(dir, "trace.log");
+        const stderrPath = join(dir, "stderr.log");
+        const ready = join(dir, "ready");
+        mkdirSync(join(home, ".fx"), { recursive: true });
+        mkdirSync(workspace, { recursive: true });
+        writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ session_titles: false }));
+
+        const agents = Array.from({ length: c.subagentCount }, (_, k) => `agent-${k}`);
+        const shellCmd = `touch ${shellQuote(ready)}; sleep 60 & sp=$!; trap 'kill "$sp" 2>/dev/null; wait "$sp" 2>/dev/null; exit 143' TERM INT; wait "$sp"`;
+        gw = startFakeGateway([
+          c.kind === "subagent"
+            ? () => heldProvisionalSubagentsResponse(agents)
+            : fakeGatewayToolCall(`sh_${c.idx}`, "shell", { action: "run", command: shellCmd, yield_time_ms: 30_000 }),
+          fakeGatewayFinalText(`FUZZ_OK_${c.idx}`),
+        ]);
+        s = await TmuxSession.create({
+          cwd: workspace,
+          stderrPath,
+          isolated: true,
+          width: 140,
+          height: 40,
+          env: {
+            HOME: home,
+            AI_GATEWAY_API_KEY: "fake-key",
+            VERCEL_OIDC_TOKEN: undefined,
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_PERMISSION_MODE: c.mode,
+            FX_TEST_STEER_YIELD_GRACE_MS: "600000",
+            ...(c.deferred ? { FX_TEST_CANCEL_MARK_DEFERRED: "1" } : {}),
+            FX_GATEWAY_BASE_URL: gw.baseUrl,
+            FX_GATEWAY_CHAT_URL: gw.chatUrl,
+            FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+            FX_MODEL: FAKE_GATEWAY_MODEL,
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "agent,interrupt,worker",
+          },
+        });
+        await s.waitForComposer(TIMEOUT);
+        await s.sendText(`Start ${c.idx}`);
+        if (c.kind === "subagent") {
+          await s.waitForText(agents.at(-1)!, TIMEOUT);
+        } else {
+          await waitForCondition(() => existsSync(ready), `trial ${c.idx} ready`);
+          await s.waitForText("Running", TIMEOUT);
+        }
+        await s.sendText(`Queued ${c.idx}`);
+        await s.waitForText(`Queued ${c.idx}`, TIMEOUT);
+        if (c.jitterMs > 0) await Bun.sleep(c.jitterMs);
+        await s.sendInterruptEscapePair(TIMEOUT);
+        await s.waitForText(`FUZZ_OK_${c.idx}`, TIMEOUT);
+        await waitForCondition(
+          () =>
+            countOccurrences(readTrace(tracePath), "event=prompt_finish ") >= 2 &&
+            countOccurrences(readTrace(tracePath), "finish processing queued=") >= 2,
+          `trial ${c.idx} finished`,
+        );
+        const scrollback = await s.captureFullScrollback();
+        const marks = cancelMarkLines(scrollback);
+        const trace = readTrace(tracePath);
+        const expectedMark =
+          c.kind === "subagent" && c.subagentCount === 1
+            ? "▪ Cancelled agent-0 · What can fx do differently?"
+            : "▪ Cancelled · What can fx do differently?";
+        if (
+          marks.length !== 1 ||
+          marks[0] !== expectedMark ||
+          scrollback.includes("Cancelling") ||
+          trace.includes("cancel notice settled turn_id=1 reason=closed_by_later_turn")
+        ) {
+          throw new Error(
+            `seed=0x${SEED.toString(16)} trial=${c.idx} ${JSON.stringify(c)} marks=${JSON.stringify(marks)}\nTRACE:\n${trace}`,
+          );
+        }
+        expect(readFileSync(stderrPath, "utf8")).toBe("");
+        expect(s.isPaneAlive()).toBe(true);
+      } finally {
+        if (s) await s.kill().catch(() => {});
+        if (gw) {
+          try {
+            gw.stop();
+          } catch {}
+        }
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    for (let i = 0; i < cases.length; i += 4) {
+      await Promise.all(cases.slice(i, i + 4).map(runOne));
+    }
+  }, TIMEOUT * 4);
+
 });
+
+function cancelMarkLines(text: string): string[] {
+  return text
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("▪ Cancelled"));
+}
+
+function heldProvisionalSubagentsResponse(agents: string[]): Response {
+  const encoder = new TextEncoder();
+  let timer: ReturnType<typeof setInterval> | undefined;
+  let closed = false;
+  return new Response(
+    new ReadableStream<Uint8Array>({
+      start(controller) {
+        const send = (obj: object) => controller.enqueue(encoder.encode(`data: ${JSON.stringify(obj)}\n\n`));
+        send({ type: "text-delta", id: "lead", delta: "Starting agents.\n\n" });
+        for (let i = 0; i < agents.length - 1; i++) {
+          const id = `sub_${i}`;
+          send({ type: "tool-input-start", id, toolName: "subagent" });
+          send({
+            type: "tool-input-delta",
+            id,
+            delta: JSON.stringify({ action: "message", agent: agents[i], message: "Work" }),
+          });
+          send({ type: "tool-input-end", id });
+        }
+        const lastId = `sub_${agents.length - 1}`;
+        send({ type: "tool-input-start", id: lastId, toolName: "subagent" });
+        send({
+          type: "tool-input-delta",
+          id: lastId,
+          delta: `{"action":"message","agent":"${agents.at(-1)}","message":"Work`,
+        });
+        timer = setInterval(() => {
+          if (closed) return;
+          try {
+            controller.enqueue(encoder.encode(": hold-provisional-subagent\n\n"));
+          } catch {
+            closed = true;
+            if (timer) clearInterval(timer);
+          }
+        }, 50);
+      },
+      cancel() {
+        closed = true;
+        if (timer) clearInterval(timer);
+      },
+    }),
+    { headers: { "content-type": "text/event-stream" } },
+  );
+}
 
 function heldPartialResponse(state: HoldState): Response {
   const encoder = new TextEncoder();

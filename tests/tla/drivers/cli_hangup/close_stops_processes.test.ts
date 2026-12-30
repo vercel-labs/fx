@@ -232,7 +232,7 @@ async function startRun(host: Host, kind: Kind, endTurn?: string): Promise<Run> 
       case "foreground":
         return helpers.fakeShellRun(CALL_ID, slowScript(run));
       case "background":
-        return helpers.fakeShellRun(CALL_ID, slowScript(run), { yield_time_ms: 250 });
+        return helpers.fakeShellRun(CALL_ID, slowScript(run), { yield_time_ms: 0 });
       case "tty":
       case "tty-hup":
       case "tty-job":

@@ -16,7 +16,7 @@
 set -eu
 
 CDPATH='' cd -- "$(dirname -- "$0")/."
-# shellcheck source=../lib/tlc.sh
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 
 sim="-simulate num=${SIM_RUNS:-20000} -depth 20 -seed 1"
@@ -29,6 +29,7 @@ LaunchSelection current-effort HonestEffort
 LaunchSelection current-late-error AskFailsEarly
 LaunchSelection current-canonical Canonical
 LaunchSelection mutant-reject-weak NoFalseReject
+LaunchSelection mutant-reject-disk-copy NoFalseReject
 LaunchSelection mutant-no-canonical Canonical
 LaunchSelection mutant-block-frame FirstFrameNotBlocked
 LaunchSelection mutant-persist SettingsUntouched

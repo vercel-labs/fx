@@ -21,7 +21,7 @@ import pathlib
 import platform
 import re
 import shlex
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import ClassVar
 
 from scripts.pgso.model import (
@@ -45,7 +45,7 @@ from scripts.pgso.pipeline import (
     parse_llvm_function_name,
     ir_size_argv,
 )
-from scripts.pgso.runner import CommandResult, run_checked
+from scripts.pgso.runner import CommandResult, LARGE_OUTPUT_CHARS, run_checked
 from scripts.pgso.toolchain import Toolchain, llvm_profile_runtime
 from scripts.zig_imports import display
 
@@ -69,9 +69,6 @@ def external_control_strip_argv(
     # The link's `-s` already removes every symbol.
     return ()
 PROFILE_SECTIONS = ("__llvm_prf_cnts", "__llvm_prf_data")
-# The whole fx object's symbol table and the linker's removed-section list
-# exceed the default capture limit.
-LARGE_OUTPUT_CHARS = 256 * 1024 * 1024
 
 _GC_REMOVED = re.compile(r"removing unused section (.+):\((.+)\)")
 _OUTLINED_IR_HELPER = re.compile(r"outlined_ir_func_[0-9]+(?:\.[0-9]+)?")
@@ -160,26 +157,55 @@ def os_versions(paths: PipelinePaths) -> dict[str, str]:
 # The control's link.
 
 
-def _final_link(text: str) -> list[str]:
+def _control_link_output_names(paths: PipelinePaths) -> frozenset[str]:
+    """Output basenames that Zig's final `ld.lld` link may write for `paths`."""
+    if paths.selector == "unit_tests":
+        # `install-test` installs `b.addTest(...)` (linked as `test`) as `bin/fx-test`.
+        return frozenset({paths.binary_name, "test"})
+    return frozenset({paths.binary_name})
+
+
+def _link_output_name(argv: Sequence[str]) -> str | None:
+    outputs: list[str] = []
+    index = 1
+    while index < len(argv):
+        if argv[index] == "-o":
+            if index + 1 >= len(argv):
+                return None
+            outputs.append(argv[index + 1])
+            index += 2
+            continue
+        index += 1
+    if len(outputs) != 1:
+        return None
+    return pathlib.PurePosixPath(outputs[0]).name
+
+
+def _final_link(text: str, *, output_names: Collection[str] | None = None) -> list[str]:
     # A verbose build log can be several MiB. Split only lines that mention
     # the linker. Zig prefixes the first command with "error: " even on success.
-    links = []
+    links: list[list[str]] = []
     for match in re.finditer(r"ld\.lld [^\n]*", text):
         start = text.rfind("\n", 0, match.start()) + 1
         for line in text[start:match.end()].splitlines():
             command = line.strip().removeprefix("error: ")
             if command.startswith("ld.lld ") and " -r " not in command:
-                links.append(command)
+                argv = shlex.split(command)
+                if output_names is None or _link_output_name(argv) in output_names:
+                    links.append(argv)
     if len(links) != 1:
         raise PgsoError(f"control build must print one final ld.lld link, found {len(links)}")
-    return shlex.split(links[0])
+    return links[0]
 
 
 def record_control_build(toolchain: Toolchain, result: CommandResult, paths: PipelinePaths) -> None:
     """Keep Zig's link of the control, and the hashes of the inputs it reuses."""
     if result.stdout_truncated or result.stderr_truncated:
         raise PgsoError("control build output was truncated before its link command")
-    argv = _final_link(result.stdout + "\n" + result.stderr)
+    argv = _final_link(
+        result.stdout + "\n" + result.stderr,
+        output_names=_control_link_output_names(paths),
+    )
     objects = [item for item in argv if item.endswith("_zcu.o")]
     if len(objects) != 1:
         raise PgsoError(f"control link must name one Zig object, found {objects}")
@@ -352,25 +378,41 @@ def link_instrumented(
     toolchain: Toolchain,
     paths: PipelinePaths,
     control: Mapping[str, object],
+    *,
+    objects: Sequence[pathlib.Path] | None = None,
 ) -> None:
+    link_objects = tuple(objects) if objects is not None else (paths.instrumented_object,)
+    if not link_objects:
+        raise PgsoError("instrumented link requires at least one object file")
     # clang adds this reference on Linux; without it the static link drops the
     # runtime's registration and the instrumented binary writes no profile.
-    keep_runtime = ("-u", "__llvm_profile_runtime")
+    # llvm-split externalizes __llvm_prf_nm without SHF_GNU_RETAIN, so keep it
+    # alive under --gc-sections when linking split shard objects.
+    keep_runtime = (
+        ("-u", "__llvm_profile_runtime", "-u", "__llvm_prf_nm")
+        if len(link_objects) > 1
+        else ("-u", "__llvm_profile_runtime")
+    )
     if paths.selector == "fx":
         argv: Sequence[str] = relink_argv(
             toolchain,
             paths,
-            paths.instrumented_object,
+            link_objects[0],
             paths.instrumented_binary,
             flags=keep_runtime,
-            inputs=(toolchain.profile_runtime,),
+            inputs=(*link_objects[1:], toolchain.profile_runtime),
         )
     else:
+        zig_keep = (
+            ("-Wl,-u,__llvm_profile_runtime", "-Wl,-u,__llvm_prf_nm")
+            if len(link_objects) > 1
+            else ("-Wl,-u,__llvm_profile_runtime",)
+        )
         argv = _zig_cc_argv(
             toolchain,
-            (paths.instrumented_object, toolchain.profile_runtime),
+            (*link_objects, toolchain.profile_runtime),
             paths.instrumented_binary,
-            "-Wl,-u,__llvm_profile_runtime",
+            *zig_keep,
         )
     run_checked(
         argv,
@@ -389,7 +431,10 @@ def link_instrumented(
         "--wide",
     )
     names = _section_names(sections)
-    missing = [section for section in PROFILE_SECTIONS if section not in names]
+    required_sections = (
+        (*PROFILE_SECTIONS, "__llvm_prf_names") if len(link_objects) > 1 else PROFILE_SECTIONS
+    )
+    missing = [section for section in required_sections if section not in names]
     if missing:
         raise PgsoError(f"instrumented executable lacks profile sections: {missing}")
 
@@ -572,6 +617,16 @@ def unnamed_function_sections(link_map: str, obj: pathlib.Path) -> list[str]:
 _CRT1_ADDRSIG_WARNING = re.compile(
     r".*warning: .*/crt1\.o: --icf=safe conservatively ignores SHT_LLVM_ADDRSIG \[index \d+\] with sh_link=0.*"
 )
+# With `-z noseparate-code`, lld advances the file offset across `.tbss` to
+# satisfy its alignment (16 bytes for `fx`), while TLS `SHT_NOBITS` does not
+# advance the next non-TLS section's virtual address. When `.got` starts the
+# RELRO `PT_LOAD` with a smaller alignment (8 bytes), its offset modulo
+# `max-page-size` can fall below the post-`.tbss` offset and wrap by a full
+# page (64 KiB on AArch64, 4 KiB on x86_64). Aligning `.got` to at least
+# `.tbss`'s alignment avoids the wrap without altering `.text`, segment flags,
+# RELRO, or `max-page-size`. In lld, `ALIGNOF(.tbss)` evaluates to 0 when
+# `.tbss` is absent.
+_GOT_ALIGN_SCRIPT = "OVERWRITE_SECTIONS { .got : ALIGN(MAX(8, ALIGNOF(.tbss))) { *(.got) } }\n"
 
 
 def check_candidate_link_stderr(stderr: str) -> None:
@@ -651,6 +706,8 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
     ordered, helpers = append_outlined_helpers(ordered, functions, paths.profile_use_ir, seen)
     order_file = paths.logs / "candidate-order.txt"
     write_text(order_file, "".join(f"{name}\n" for name in ordered), "candidate order")
+    align_script = paths.logs / "candidate-got-align.ld"
+    write_text(align_script, _GOT_ALIGN_SCRIPT, "candidate GOT alignment script")
 
     link_map = paths.logs / "candidate-link.map"
     argv = relink_argv(
@@ -661,6 +718,7 @@ def _link_ordered_candidate(toolchain: Toolchain, paths: PipelinePaths) -> None:
         flags=(
             f"--symbol-ordering-file={order_file}",
             "--icf=safe",
+            f"--script={align_script}",
             f"-Map={link_map}",
             # lld warns about every ordered symbol it removed; the map check
             # below accounts for each one instead.

@@ -88,7 +88,7 @@ pub fn Runtime(comptime App: type) type {
         }
 
         /// Restore and Resume use the same unattended check. The approval the
-        /// monitor's start got covers it until it ends (R4.2), so only a deny
+        /// monitor's start got covers it until it ends (RULES S1), so only a deny
         /// rule, a changed placement, or hooks hold it. The result borrows arena.
         pub fn admit(app: *App, agent: *AppAgent, arena: Allocator, entry: saved.Entry) Admission {
             const args = saved.buildStartArgsJson(arena, entry) catch
@@ -432,14 +432,20 @@ test "monitor controls: Resume refuses a restored monitor fx never approved, wit
     Actions.drainPending(&app, &app.main_agent, 1000);
     try std.testing.expectEqual(0, app.readmission_calls);
     try std.testing.expect(std.mem.find(u8, app.main_agent.notices.items[app.main_agent.notices.items.len - 1], "ask the agent to start it again") != null);
-    try std.testing.expectEqual(@as(usize, 0), registry.count());
+    try std.testing.expectEqual(@as(usize, 0), blk: {
+        const act = registry.activity();
+        break :blk act.count + act.reminders;
+    });
 
     // Once fx's approval covers it, the same Resume restarts it.
     registry.markApproved("mon-1");
     try std.testing.expectEqual(monitor.QueueResumeResult.queued, try registry.queueResume("mon-1"));
     Actions.drainPending(&app, &app.main_agent, 2000);
     try std.testing.expectEqual(1, app.readmission_calls);
-    try std.testing.expectEqual(@as(usize, 1), registry.count());
+    try std.testing.expectEqual(@as(usize, 1), blk: {
+        const act = registry.activity();
+        break :blk act.count + act.reminders;
+    });
 }
 
 test "monitor controls: a queued resume only applies to the exact paused definition" {
@@ -447,7 +453,7 @@ test "monitor controls: a queued resume only applies to the exact paused definit
     var app = ActionTestApp.init(alloc);
     defer app.deinit();
     const registry = &app.main_agent.monitors;
-    const id = try registry.addReminder(alloc, "daily", "Check PRs", "1d", 86_400_000, 900_000, null);
+    const id = try registry.start(alloc, .{ .label = "daily", .prompt = "Check PRs", .every = "1d" }, .{ .reminder = "" }, 900_000 - 86_400_000);
     defer alloc.free(id);
 
     try std.testing.expect((try registry.queueResume(id)) == .not_paused);
@@ -498,9 +504,10 @@ test "monitor controls: deferred owner-tick Resume restarts a paused monitor and
     var app = ActionTestApp.init(alloc);
     defer app.deinit();
 
-    const sched_id = try app.main_agent.monitors.addScheduledCommand(alloc, "", "ci", "echo ok", "5m", 300_000, 900_000, null, testSchedCfg());
+    const sched_id = try app.main_agent.monitors.start(alloc, .{ .label = "ci", .command = "echo ok", .every = "5m" }, .{ .scheduled_command = testSchedCfg() }, 600_000);
     defer alloc.free(sched_id);
-    const rem_id = try app.main_agent.monitors.addReminder(alloc, "daily", "Check PRs", "1d", 86_400_000, 900_000, null);
+    app.main_agent.monitors.cancelScheduledInFlight(sched_id);
+    const rem_id = try app.main_agent.monitors.start(alloc, .{ .label = "daily", .prompt = "Check PRs", .every = "1d" }, .{ .reminder = "" }, 900_000 - 86_400_000);
     defer alloc.free(rem_id);
 
     const p_sched = try app.main_agent.monitors.pause(alloc, sched_id);

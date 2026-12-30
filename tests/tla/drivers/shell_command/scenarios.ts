@@ -4,7 +4,7 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ObservedCall, ObservedTurn } from "./bridge";
-import { targetModule } from "../lib/context";
+import { stripCarriedContextNotes, targetModule } from "../lib/context";
 
 const { parseCompleteJsonlLines, parseEndedJsonlLines } = await targetModule("saved-sessions.ts");
 
@@ -95,6 +95,7 @@ export function encode(e: Emission, sid: string): string {
     case "both_bare": return JSON.stringify({ command: MARK, session_id: sid });
     case "action_command": return JSON.stringify({ action: e.intent === "run_eq" ? EQ : MARK });
     case "action_word": return JSON.stringify({ action: e.intent === "stop" ? "halt" : "pwd" });
+    case "action_corrupted": return JSON.stringify({ action: e.intent === "stop" ? "stop<arg_key>b" : "interact<arg_key>a" });
   }
   throw new Error(`unknown shape ${e.shape}`);
 }
@@ -112,7 +113,7 @@ function parts(body: string): any[] {
 /** What fx did, read from the tool result body. */
 export function interpret(body: string, sid: string | null): Pick<ObservedCall, "executed" | "decoded" | "outcome"> {
   let value: any;
-  try { value = JSON.parse(body); } catch { return { executed: null, decoded: "unknown", outcome: "unknown" }; }
+  try { value = JSON.parse(stripCarriedContextNotes(body)); } catch { return { executed: null, decoded: "unknown", outcome: "unknown" }; }
   const error = value?.error;
   if (error?.code === "invalid_shell_request" && error.executed === false) {
     return { executed: false, decoded: "none", outcome: "rejected" };
@@ -261,6 +262,10 @@ export function turnSpecs(emits: string[]): TurnSpec[] {
     { name: "no guard after accepted repeats", calls: Array(2).fill({ intent: "run", shape: "flat_action" }) },
     { name: "no guard for different rejected calls",
       calls: [{ intent: "run", shape: "wrapped_broken" }, { intent: "observe", shape: "both_bare" }] },
+    { name: "no guard for two distinct corrupted calls",
+      calls: [{ intent: "run", shape: "action_corrupted" }, { intent: "stop", shape: "action_corrupted" }] },
+    { name: "no guard for three distinct rejected calls",
+      calls: [{ intent: "run", shape: "action_corrupted" }, { intent: "stop", shape: "action_corrupted" }, { intent: "run", shape: "action_word" }] },
   ];
 }
 

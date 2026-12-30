@@ -25,7 +25,95 @@
 # mktemp -d makes under TMPDIR for each run, so another user cannot plant a
 # file or link where a log will be written.
 #
-# TLC_WORKERS sets TLC's worker count for every check; it defaults to auto.
+# TLC_WORKERS sets TLC's worker count for every check. When unset (and the row's
+# extra flags do not already pass -workers), passing (-), simulation, and
+# temporal checks default to auto. Expected-violation checks default to auto
+# when <config>.cfg checks no other invariant or property that can race with
+# <expect> (no invariants/properties for deadlock; only <expect> and optional
+# TypeOK for a named invariant or action property), and to 1 otherwise so TLC
+# explores states in a fixed order and always reports the same violated
+# property when a config breaks more than one.
+
+# Prints the default -workers value (auto or 1) for a check whose config is
+# $1 and expected verdict is $2.
+tlc_default_workers() {
+    cfg_path="$1"
+    expect_verdict="$2"
+    case "$expect_verdict" in
+    - | simulate | temporal)
+        echo auto
+        return
+        ;;
+    esac
+    if [ ! -f "$cfg_path" ]; then
+        echo 1
+        return
+    fi
+    awk -v expect="$expect_verdict" '
+        function is_keyword(tok) {
+            return tok == "SPECIFICATION" || tok == "INIT" || tok == "NEXT" ||
+                tok == "CONSTANT" || tok == "CONSTANTS" ||
+                tok == "INVARIANT" || tok == "INVARIANTS" ||
+                tok == "PROPERTY" || tok == "PROPERTIES" ||
+                tok == "CONSTRAINT" || tok == "CONSTRAINTS" ||
+                tok == "ACTION_CONSTRAINT" || tok == "ACTION_CONSTRAINTS" ||
+                tok == "SYMMETRY" || tok == "VIEW" ||
+                tok == "CHECK_DEADLOCK" || tok == "ALIAS" ||
+                tok == "POSTCONDITION" || tok == "TERMINAL"
+        }
+        {
+            line = $0
+            # Strip (* ... *) block comments and \* line comments in order:
+            # outside a block comment, whichever marker comes first wins.
+            while (1) {
+                if (in_comment) {
+                    end_pos = index(line, "*)")
+                    if (end_pos == 0) { line = ""; break }
+                    line = substr(line, end_pos + 2)
+                    in_comment = 0
+                }
+                line_pos = index(line, "\\*")
+                start_pos = index(line, "(*")
+                if (line_pos > 0 && (start_pos == 0 || line_pos < start_pos)) {
+                    line = substr(line, 1, line_pos - 1)
+                    break
+                }
+                if (start_pos == 0) break
+                before = substr(line, 1, start_pos - 1)
+                after = substr(line, start_pos + 2)
+                end_pos = index(after, "*)")
+                if (end_pos == 0) {
+                    line = before
+                    in_comment = 1
+                    break
+                }
+                line = before " " substr(after, end_pos + 2)
+            }
+            n = split(line, toks, /[ \t\r]+/)
+            for (i = 1; i <= n; i++) {
+                tok = toks[i]
+                if (tok == "") continue
+                if (is_keyword(tok)) {
+                    if (tok == "INVARIANT" || tok == "INVARIANTS" ||
+                        tok == "PROPERTY" || tok == "PROPERTIES") {
+                        in_prop = 1
+                    } else {
+                        in_prop = 0
+                    }
+                    continue
+                }
+                if (in_prop) {
+                    if (expect == "deadlock") {
+                        has_other = 1
+                    } else if (tok != expect && tok != "TypeOK") {
+                        has_other = 1
+                    }
+                }
+            }
+        }
+        END { print (has_other ? "1" : "auto") }
+    ' "$cfg_path"
+}
 
 tlc_find() {
     tlc_jar="${TLA2TOOLS_JAR:-$HOME/.local/share/tla/tla2tools.jar}"
@@ -68,12 +156,19 @@ tlc_verdicts() {
         tlc_ran="$tlc_ran $config"
         log="$tlc_work/$config.log"
         mkdir -p "$tlc_work/$config.tmp"
+        workers="${TLC_WORKERS:-}"
+        if [ -z "$workers" ]; then
+            case " $flags " in
+            *" -workers "*) workers="" ;;
+            *) workers="$(tlc_default_workers "$config.cfg" "$expect")" ;;
+            esac
+        fi
         # $flags is split on purpose: it holds zero or more TLC flags.
         # shellcheck disable=SC2086
         # A private java.io.tmpdir per run: TLC unpacks its standard modules
         # there, and concurrent runs sharing one folder can lose them.
         if "$tlc_java" -XX:+UseParallelGC -Xss4m "-Djava.io.tmpdir=$tlc_work/$config.tmp" -cp "$tlc_jar" tlc2.TLC \
-            -workers "${TLC_WORKERS:-auto}" -cleanup -metadir "$tlc_work/$config.states" \
+            ${workers:+-workers "$workers"} -cleanup -metadir "$tlc_work/$config.states" \
             $flags -config "$config.cfg" "$spec.tla" >"$log" 2>&1; then
             code=0
         else
@@ -87,7 +182,7 @@ tlc_verdicts() {
             fi
             ;;
         temporal)
-            if grep -q "Temporal properties were violated" "$log"; then
+            if grep -qE "Temporal properties( .*)? were violated|Temporal property .* was violated" "$log"; then
                 echo "ok    $config: temporal property violated, as required"
                 continue
             fi

@@ -20,7 +20,6 @@ const std = @import("std");
 const builtin = @import("builtin");
 const schema = @import("schema.zig");
 const storage = @import("storage.zig");
-const lock_wait = @import("lock_wait.zig");
 const fold = @import("fold.zig");
 const log_mod = @import("log.zig");
 const session_mod = @import("session.zig");
@@ -45,7 +44,7 @@ const Diagnostics = diag.Sink;
 pub const Page = session_mod.Page;
 pub const Entry = session_mod.Entry;
 pub const Cursor = session_mod.Cursor;
-pub const ReportsStart = session_mod.ReportsStart;
+const ReportsStart = session_mod.ReportsStart;
 pub const From = session_mod.From;
 pub const Direction = session_mod.Direction;
 pub const ForkPoint = session_mod.ForkPoint;
@@ -57,7 +56,6 @@ pub const Summary = catalog_mod.Summary;
 const ListPage = catalog_mod.Page;
 pub const ListCursor = catalog_mod.Cursor;
 pub const Filter = catalog_mod.Filter;
-const Rebuilt = catalog_mod.Rebuilt;
 const BlobHash = [schema.blob_hash_len]u8;
 pub const max_blob_bytes = session_mod.max_blob_bytes;
 pub const new_id_len = schema.new_id_len;
@@ -77,18 +75,14 @@ const ReadError = error{ InvalidArgument, NotFound, OutOfMemory } || storage.IoF
 const SessionReadError = error{ InvalidArgument, SessionClosed, OutOfMemory } || storage.IoFault;
 pub const BlobError = error{ InvalidArgument, NotFound, Corrupt, OutOfMemory } || storage.IoFault;
 const ListError = error{ Busy, OutOfMemory } || storage.IoFault;
-const DeleteError = error{ InvalidArgument, NotFound, Busy, OutOfMemory } || storage.IoFault;
+const DeleteError = if (builtin.is_test) error{ InvalidArgument, NotFound, Busy, OutOfMemory } || storage.IoFault else error{};
 const DiscardError = error{InvalidArgument} || storage.IoFault;
 const VerifyError = error{ InvalidArgument, NotFound, OutOfMemory } || storage.IoFault;
-const RebuildError = error{ Busy, OutOfMemory } || storage.IoFault;
-
-const Backend = enum { posix };
 
 const InitOptions = struct {
     /// The sessions root, `~/.fx/sessions/v2` in fx (D19); created on first
     /// use, with any missing parent folders, all `0700`.
     root: []const u8,
-    backend: Backend = .posix,
     /// Called once for every repair or drop (D14).
     diagnostics: ?Diagnostics = null,
     /// How long an open waits for a session or index lock before Busy.
@@ -494,7 +488,7 @@ pub const Manager = struct {
 
     /// `lastOpened`, from only the newest entries of the index, for a check
     /// that runs at every start: its cost does not grow with saved sessions
-    /// (R2.2). A session `host` last worked in long ago is not found, and no
+    /// (RULES P1). A session `host` last worked in long ago is not found, and no
     /// log is read to check an entry (`Catalog.resolveRecent`). The caller
     /// frees the id.
     pub fn lastOpenedRecently(m: *Manager, gpa: std.mem.Allocator, workspace: []const u8, host: Host) OpenError!?[]u8 {
@@ -556,17 +550,19 @@ pub const Manager = struct {
         return m.catalog().recentPage(gpa, filter, @max(limit, 1), skip_id);
     }
 
-    /// Deletes a session and the children it owns. Busy if any is open.
+    /// Test-only: deletes a session and the children it owns. Busy if any is open.
     /// Order per session (`tests/tla/session_manager/Catalog.tla`): children first, then the
     /// rename to `.trash`, the index tombstone, and the purge. fx removes
     /// the matching terminal folders (D13).
     pub fn delete(m: *Manager, id: []const u8) DeleteError!void {
+        if (comptime !builtin.is_test) @compileError("Manager.delete is test-only");
         try checkId(id);
         if (!try readyToRead(m)) return error.NotFound;
         return m.deleteDepth(id, 0);
     }
 
     fn deleteDepth(m: *Manager, id: []const u8, depth: usize) DeleteError!void {
+        if (comptime !builtin.is_test) @compileError("Manager.deleteDepth is test-only");
         const children = try session_mod.childrenOf(&m.env, id);
         defer {
             for (children) |c| m.gpa.free(c);
@@ -583,12 +579,7 @@ pub const Manager = struct {
         try session_mod.purgeTrashed(&m.env, id);
     }
 
-    /// Doctor: checks every line and snapshot of one session.
-    pub fn verify(m: *Manager, id: []const u8) VerifyError!Verified {
-        return m.verifyWith(id, .{});
-    }
-
-    /// Doctor: `verify`, with the blob check and the stop `options` choose.
+    /// Doctor: checks every line and snapshot of one session, with the blob check and the stop `options` choose.
     pub fn verifyWith(m: *Manager, id: []const u8, options: VerifyOptions) VerifyError!Verified {
         try checkId(id);
         if (!try readyToRead(m)) return error.NotFound;
@@ -597,12 +588,6 @@ pub const Manager = struct {
             error.Busy, error.ChildSession, error.Corrupt, error.UnsupportedVersion => error.Io,
             else => |io_err| storage.ioFault(io_err),
         };
-    }
-
-    /// Doctor: re-derives the index and sweeps leftovers.
-    pub fn rebuild(m: *Manager) RebuildError!Rebuilt {
-        try ready(m);
-        return m.catalog().rebuild(m.gpa);
     }
 };
 
@@ -655,7 +640,7 @@ pub const Session = struct {
         const result = try s.inner.appendReport(events, ts_ms);
         // A turn's start is written at once, one index line per turn, so `-c`
         // finds the session a host worked in last even when fx dies before
-        // the close and another window worked meanwhile (D104, R3.7). Its end
+        // the close and another window worked meanwhile (D104, RULES D8). Its end
         // is written at once too, so the list's time and turn count are final
         // without waiting for a close that a crash or a closed tab never
         // reaches (D107). A turn whose first message comes after its start
@@ -805,9 +790,9 @@ pub fn testDiskFull(full: bool) void {
     if (builtin.is_test) storage.test_disk_full.store(full, .release);
 }
 
-/// Whether a session log keeps a reserve for the cancel mark on this system
-/// (D117).
-pub const reserve_supported = storage.reserve_supported;
+/// Test-only: whether a session log keeps a reserve for the cancel mark on
+/// this system (D117).
+pub const reserve_supported_for_test = if (builtin.is_test) storage.reserve_supported_for_test else @compileError("reserve_supported_for_test is test-only");
 
 /// Test builds: a log whose snapshots read as an older fx wrote them.
 pub const testLogWithOlderSnapshots = session_mod.testLogWithOlderSnapshots;
@@ -1016,7 +1001,7 @@ const boundary_tests = struct {
     }
 
     fn allowed(name: []const u8) bool {
-        const packages = [_][]const u8{ "std", "builtin", "build_options" };
+        const packages = [_][]const u8{ "std", "builtin", "build_options", "testing_permissions" };
         for (packages) |package| {
             if (std.mem.eql(u8, name, package)) return true;
         }
@@ -1031,6 +1016,7 @@ const boundary_tests = struct {
             \\const std = @import("std");
             \\const log = @import("log.zig");
             \\const options = @import("build_options");
+            \\const perms = @import("testing_permissions");
         ));
     }
 
@@ -1139,6 +1125,14 @@ const api_tests = struct {
         }
     };
 
+    fn deleteIndex(m: *api.Manager) !void {
+        if (!m.root_open) return;
+        m.env.s.deleteFile(m.env.root, catalog_mod.index_name) catch |err| switch (err) {
+            error.NotFound => {},
+            else => return err,
+        };
+    }
+
     /// fx's message types (`session_adapter.message_item_types`).
     const test_message_types = [_][]const u8{ "user", "assistant", "steering" };
     const piece: api.Event = .{ .item = .{ .type = "assistant", .data = "{\"text\":\"hi\"}" } };
@@ -1225,7 +1219,7 @@ const api_tests = struct {
         try testing.expectError(error.NotFound, f.manager.read(gpa, "AAAAAAAAAAAA", .start, .forward, 10));
         try testing.expectError(error.NotFound, f.manager.getBlob(gpa, "AAAAAAAAAAAA", &@as([64]u8, @splat('0'))));
         try testing.expectError(error.NotFound, f.manager.openResume(.{ .target = .last, .workspace = "/w", .host = .acp }));
-        try testing.expectError(error.NotFound, f.manager.verify("AAAAAAAAAAAA"));
+        try testing.expectError(error.NotFound, f.manager.verifyWith("AAAAAAAAAAAA", .{}));
         try testing.expectError(error.NotFound, f.manager.delete("AAAAAAAAAAAA"));
         try testing.expectError(error.FileNotFound, f.dir());
         // Once a session is saved, the same calls find it.
@@ -1241,6 +1235,8 @@ const api_tests = struct {
     }
 
     test "a read-only session folder fails with AccessDenied, not Io (D29)" {
+        const testing_permissions = @import("testing_permissions");
+        try testing_permissions.skipIfWritePermissionsBypassed();
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1305,7 +1301,7 @@ const api_tests = struct {
         try testing.expectEqual(@as(u64, 1), state.committed);
         try testing.expect(state.clean_exit);
         r.release();
-        const verified = try m.verify(id);
+        const verified = try m.verifyWith(id, .{});
         try testing.expectEqual(@as(?u64, null), verified.damaged_at);
         try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
     }
@@ -1454,7 +1450,7 @@ const api_tests = struct {
         try testing.expectEqualStrings(a_id, continued);
     }
 
-    test "a long turn writes the index at its start and its end, and at nothing else (D104, D107, R3.7)" {
+    test "a long turn writes the index at its start and its end, and at nothing else (D104, D107, RULES D8)" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1613,8 +1609,10 @@ const api_tests = struct {
         try testing.expectEqualStrings("/x", listed.items[0].workspace);
         try testing.expectEqualStrings("/w", listed.items[0].origin.?);
         try testing.expect(std.mem.find(u8, try newestPutLine(&f, a, id), "\"workspace\":\"/x\",\"origin\":\"/w\",") != null);
-        // A rebuild reads it from line 1 as well.
-        _ = try m.rebuild();
+        // Listing after index loss reads it from line 1 as well.
+        try deleteIndex(m);
+        var relisted = try m.list(gpa, .all, null, 10);
+        defer relisted.deinit();
         try testing.expect(std.mem.find(u8, try newestPutLine(&f, a, id), "\"workspace\":\"/x\",\"origin\":\"/w\",") != null);
     }
 
@@ -1763,12 +1761,9 @@ const api_tests = struct {
         defer freeIds(ids);
         try expectIdSet(ids, &.{id});
         try testing.expect(try m.lastOpened(gpa, "/w", .app) == null);
-        try dir.deleteFile(io, "index.jsonl");
-        _ = try m.rebuild();
-        try testing.expect(try m.lastOpened(gpa, "/w", .app) == null);
     }
 
-    test "a direct rebuild restores the creating host when the index is missing" {
+    test "listing restores the creating host when the index is missing" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1779,14 +1774,15 @@ const api_tests = struct {
         var dir = try f.dir();
         defer dir.close(io);
         try dir.deleteFile(io, "index.jsonl");
-        _ = try m.rebuild();
+        var relisted = try m.list(gpa, .all, null, 10);
+        relisted.deinit();
         const found = try m.lastOpened(gpa, "/w", .app) orelse return error.MissingSession;
         defer gpa.free(found);
         try testing.expectEqualStrings(s.id(), found);
         try testing.expect(try m.lastOpened(gpa, "/w", .ask) == null);
     }
 
-    test "listing and rebuilding skip a folder whose name differs from its log id" {
+    test "listing skips a folder whose name differs from its log id" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -1803,8 +1799,6 @@ const api_tests = struct {
         const ids = try listIds(m, .all);
         defer freeIds(ids);
         try testing.expectEqual(@as(usize, 0), ids.len);
-        try testing.expectEqual(@as(usize, 0), try indexLines(&f));
-        try testing.expectEqual(@as(u64, 0), (try m.rebuild()).sessions);
         try testing.expectEqual(@as(usize, 0), try indexLines(&f));
     }
 
@@ -1826,13 +1820,10 @@ const api_tests = struct {
         try testing.expect(state.v1_source != null);
         var dir = try f.dir();
         defer dir.close(io);
-        for ([_]bool{ false, true }) |rebuild| {
-            try dir.deleteFile(io, "index.jsonl");
-            if (rebuild) _ = try m.rebuild();
-            const found = try m.lastOpened(gpa, "/w", .app) orelse return error.MissingFork;
-            defer gpa.free(found);
-            try testing.expectEqualStrings(fork.id(), found);
-        }
+        try dir.deleteFile(io, "index.jsonl");
+        const found = try m.lastOpened(gpa, "/w", .app) orelse return error.MissingFork;
+        defer gpa.free(found);
+        try testing.expectEqualStrings(fork.id(), found);
     }
 
     test "lastOpened names the app's session from the index, and isBusy sees its writer" {
@@ -2440,13 +2431,19 @@ const api_tests = struct {
         m.env.s.closeFile(file);
     }
 
-    test "a listing pays the store's lock wait once, however many entries need a write (D107, R2.3)" {
+    test "a listing pays the store's lock wait once, however many entries need a write (D107, RULES D10)" {
+        const Marks = struct {
+            waits: usize = 0,
+
+            fn note(context: *anyopaque, name: []const u8) void {
+                const self: *@This() = @ptrCast(@alignCast(context));
+                if (std.mem.eql(u8, name, "index_lock_wait")) self.waits += 1;
+            }
+        };
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
         const m = f.manager;
-        // A wait long enough to measure, and short enough for a test.
-        m.env.options.lock_wait_ms = 100;
 
         const first = try m.openNew(.{ .workspace = "/w", .host = .app });
         _ = try first.append(&.{ .turn_started, piece, .turn_committed });
@@ -2475,38 +2472,56 @@ const api_tests = struct {
         var held = true;
         defer if (held) releaseIndexLockOfTest(m, lock);
 
+        var recorder: Recorder = .{};
+        defer recorder.kinds.deinit(gpa);
+        const wait_ms: u64 = 100;
+        const lister = try api.Manager.init(gpa, SlowSleeps.wrap(1), .{
+            .root = f.root,
+            .lock_wait_ms = wait_ms,
+            .diagnostics = recorder.sink(),
+        });
+        defer lister.deinit();
+
         // One refusal for the damaged line, then the same listing again with
         // three more sessions whose folders are gone. The pass pays the wait
-        // once, so the second costs one wait, not one wait per entry that
-        // wanted a write. A bound tied to the wait itself, not to what the
-        // first listing happened to cost, so a slow machine cannot pass it
-        // for the wrong reason.
-        const one = try timeList(m, &.{ kept, gone[0], gone[1], gone[2] }, &.{});
+        // once, so the second costs one lock wait and one budget on the fake
+        // monotonic clock, not one wait per entry that wanted a write.
+        var marks: Marks = .{};
+        const scope = api.CloseTrace.start(.{ .context = &marks, .begin_fn = Marks.note });
+        defer scope.end();
+
+        SlowSleeps.restart();
+        try expectList(lister, &.{ kept, gone[0], gone[1], gone[2] }, &.{});
+        try testing.expectEqual(@as(usize, 1), marks.waits);
+        try testing.expectEqual(@as(usize, 1), recorder.count(.index_stale));
+        try expectWaitEndsAtBudget(wait_ms, 5);
+
         for (gone) |id| {
             const path = try std.Io.Dir.path.join(gpa, &.{ "sessions", "v2", id });
             defer gpa.free(path);
             try f.tmp.dir.deleteTree(io, path);
         }
-        const many = try timeList(m, &.{kept}, &.{ gone[0], gone[1], gone[2] });
+        marks = .{};
+        recorder.kinds.clearRetainingCapacity();
+        SlowSleeps.restart();
+        try expectList(lister, &.{kept}, &.{ gone[0], gone[1], gone[2] });
         releaseIndexLockOfTest(m, lock);
         held = false;
 
-        try testing.expect(one >= m.env.options.lock_wait_ms / 2);
-        try testing.expect(many < one + m.env.options.lock_wait_ms / 2);
+        try testing.expectEqual(@as(usize, 1), marks.waits);
+        try testing.expectEqual(@as(usize, 4), recorder.count(.index_stale));
+        try expectWaitEndsAtBudget(wait_ms, 5);
     }
 
-    /// Times one listing and holds it to what it must answer: exactly these
+    /// Runs one listing and holds it to what it must answer: exactly these
     /// sessions, once each, and none of `gone`.
-    fn timeList(m: *api.Manager, expected: []const []const u8, gone: []const []const u8) !u64 {
-        const started = std.Io.Timestamp.now(io, .awake);
+    fn expectList(m: *api.Manager, expected: []const []const u8, gone: []const []const u8) !void {
         var page = try m.list(gpa, .all, null, 10);
         defer page.deinit();
-        const elapsed = lock_wait.elapsedMs(started, std.Io.Timestamp.now(io, .awake));
         try expectListedSet(page.items, expected);
         for (page.items) |item| {
             for (gone) |id| try testing.expect(!std.mem.eql(u8, item.id, id));
         }
-        return elapsed;
     }
 
     test "a converted session with no turn lists at its created time and stamps no host (D104)" {
@@ -2516,7 +2531,7 @@ const api_tests = struct {
         const m = f.manager;
         const empty = "1786460757753-empty";
         const s = try m.openImport(.{ .id = empty, .workspace = "/w", .host = .app, .created_ms = 2000 });
-        _ = try s.appendAt(&.{.{ .set = .{ .key = .title, .value = "\"empty\"" } }}, 3000);
+        _ = try s.appendAt(&.{ .{ .set = .{ .key = .v1_source, .value = "{}" } }, .{ .set = .{ .key = .title, .value = "\"empty\"" } } }, 3000);
         try s.publishImport();
         var st = try s.state(gpa);
         defer st.deinit(gpa);
@@ -2524,13 +2539,15 @@ const api_tests = struct {
         s.release();
         for (0..2) |pass| {
             // The second pass reads the time back from the log alone.
-            if (pass == 1) _ = try m.rebuild();
+            if (pass == 1) try deleteIndex(m);
             var listed = try m.list(gpa, .all, null, 10);
             defer listed.deinit();
             try testing.expectEqual(@as(usize, 1), listed.items.len);
             try testing.expectEqualStrings(empty, listed.items[0].id);
             try testing.expectEqual(@as(u64, 2000), listed.items[0].updated_ms);
-            try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
+            const last = try m.lastOpened(gpa, "/w", .app);
+            defer if (last) |v| gpa.free(v);
+            try testing.expectEqual(@as(?[]u8, null), last);
         }
     }
 
@@ -2582,7 +2599,7 @@ const api_tests = struct {
         var ids: [4][]const u8 = undefined;
         for (expected, 0..) |want, i| ids[i] = want[0];
         for (0..2) |pass| {
-            if (pass == 1) _ = try m.rebuild();
+            if (pass == 1) try deleteIndex(m);
             var listed = try m.list(gpa, .all, null, 10);
             defer listed.deinit();
             try expectListedExactly(listed.items, ids[0..expected.len]);
@@ -2764,7 +2781,7 @@ const api_tests = struct {
         try testing.expectEqual(live_state.created_ms, live_state.updated_ms);
         live.release();
         for (0..2) |pass| {
-            if (pass == 1) _ = try m.rebuild();
+            if (pass == 1) try deleteIndex(m);
             for ([_]struct { []const u8, u64 }{ .{ imported, 1000 }, .{ live_id, live_state.created_ms } }) |want| {
                 var peeked = try m.peek(gpa, want[0]);
                 defer peeked.deinit(gpa);
@@ -2875,7 +2892,7 @@ const api_tests = struct {
         defer for (ids) |id| gpa.free(id);
         for (0..3) |pass| {
             // Then from the logs alone, and after an open with no turn.
-            if (pass == 1) _ = try m.rebuild();
+            if (pass == 1) try deleteIndex(m);
             if (pass == 2) (try m.openResume(.{ .target = .{ .id = ids[0] }, .workspace = "/w", .host = .app })).release();
             var listed = try m.list(gpa, .all, null, 10);
             defer listed.deinit();
@@ -2936,15 +2953,17 @@ const api_tests = struct {
         (try m.openResume(.{ .target = .{ .id = older }, .workspace = "/w", .host = .app })).release();
         for (0..2) |pass| {
             // The second pass reads the times back from the logs alone.
-            if (pass == 1) _ = try m.rebuild();
+            if (pass == 1) {
+                // Neither the import nor an open with no turn is the app's work.
+                try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
+                try deleteIndex(m);
+            }
             var listed = try m.list(gpa, .all, null, 10);
             defer listed.deinit();
             try expectListedExactly(listed.items, &.{ newer, older });
             try testing.expectEqual(@as(u64, 5000), listed.items[0].updated_ms);
             try testing.expectEqual(@as(u64, 2000), listed.items[1].updated_ms);
         }
-        // Neither the import nor an open with no turn is the app's work.
-        try testing.expectEqual(@as(?[]u8, null), try m.lastOpened(gpa, "/w", .app));
 
         // A turn in the older one is new activity: it leads the list and -c.
         {
@@ -3049,12 +3068,12 @@ const api_tests = struct {
         try testing.expectEqual(@as(u64, 1), st.committed);
         try testing.expectEqualStrings(big, st.prefs.?);
         try testing.expectEqualStrings(big, st.usage.?);
-        const verified = try m.verify(id);
+        const verified = try m.verifyWith(id, .{});
         try testing.expectEqual(@as(?u64, null), verified.damaged_at);
         try testing.expectEqual(@as(u64, 0), verified.bad_snapshots);
     }
 
-    test "list self-heals a missing folder and rebuild restores the index, each reported once" {
+    test "list self-heals a missing folder once and recovers a lost index" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -3080,21 +3099,12 @@ const api_tests = struct {
         defer freeIds(again);
         try testing.expectEqual(@as(usize, 1), f.recorder.count(.index_healed));
 
-        // The index is lost, and a leftover sits in .trash.
+        // The index is lost; listing recovers the remaining sessions.
         try root.deleteFile(io, "index.jsonl");
-        try root.createDirPath(io, ".trash/leftover");
         const recovered = try listIds(m, .all);
         defer freeIds(recovered);
         try testing.expectEqual(healed.len, recovered.len);
         for (healed, recovered) |expected, actual| try testing.expectEqualStrings(expected, actual);
-        try root.deleteFile(io, "index.jsonl");
-        const rebuilt = try m.rebuild();
-        try testing.expectEqual(@as(u64, 2), rebuilt.sessions);
-        try testing.expectEqual(@as(u64, 1), rebuilt.swept);
-        try testing.expectEqual(@as(usize, 1), f.recorder.count(.rebuild_swept));
-        const restored = try listIds(m, .all);
-        defer freeIds(restored);
-        try testing.expectEqual(@as(usize, 2), restored.len);
     }
 
     test "a torn index tail is cut before the next record, and a big index compacts" {
@@ -3223,7 +3233,7 @@ const api_tests = struct {
         try testing.expectEqual(@as(usize, 1), std.mem.count(u8, bytes, "\"kind\":\"item\",\"turn\":1,\"type\":\"steering\""));
     }
 
-    test "the conversation language is listed, follows changes, survives rebuild and resume" {
+    test "the conversation language is listed, follows changes, survives index loss and resume" {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
@@ -3246,8 +3256,8 @@ const api_tests = struct {
         s.release();
         try expectListedLanguage(m, "\"und-Latn\"");
 
-        // The index is derived: a rebuild finds the language in the log.
-        _ = try m.rebuild();
+        // The index is derived: listing after index loss finds the language in the log.
+        try deleteIndex(m);
         try expectListedLanguage(m, "\"und-Latn\"");
 
         const r = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app });
@@ -3360,39 +3370,42 @@ const api_tests = struct {
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();
-        const m = f.manager;
-        const held = try m.openNew(.{ .workspace = "/w", .host = .app });
+        const held = try f.manager.openNew(.{ .workspace = "/w", .host = .app });
         _ = try held.append(&.{ .turn_started, piece, .turn_committed });
         const id = try gpa.dupe(u8, held.id());
         defer gpa.free(id);
         var released = false;
         defer if (!released) held.release();
 
+        const contender = try api.Manager.init(gpa, SlowSleeps.wrap(1), .{ .root = f.root, .lock_wait_ms = 50 });
+        defer contender.deinit();
+
         const Timed = struct {
-            fn busyAfterMs(manager: *api.Manager, session_id: []const u8, wait: ?u64) !i64 {
-                const started = std.Io.Timestamp.now(io, .awake).toMilliseconds();
+            fn expectBusyAfter(manager: *api.Manager, session_id: []const u8, wait: ?u64) !void {
+                SlowSleeps.restart();
                 try testing.expectError(error.Busy, manager.openResume(.{ .target = .{ .id = session_id }, .workspace = "/w", .host = .app, .lock_wait_ms = wait }));
-                return std.Io.Timestamp.now(io, .awake).toMilliseconds() - started;
             }
         };
-        // The fixture's manager waits 50 ms; each open's own wait wins.
-        try testing.expect(try Timed.busyAfterMs(m, id, 400) >= 400);
-        try testing.expect(try Timed.busyAfterMs(m, id, 0) < 400);
+        // The contender waits 50 ms by default; each open's own wait wins.
+        try Timed.expectBusyAfter(contender, id, 400);
+        try expectWaitEndsAtBudget(400, 10);
+        try Timed.expectBusyAfter(contender, id, 0);
+        try testing.expectEqual(@as(u64, 0), SlowSleeps.sleeps);
+        try testing.expectEqual(@as(i96, 0), SlowSleeps.elapsedMs());
         // No wait of its own still waits out the manager's.
-        const default_ms = try Timed.busyAfterMs(m, id, null);
-        try testing.expect(default_ms >= @as(i64, @intCast(m.env.options.lock_wait_ms)));
-        try testing.expect(default_ms < 400);
+        try Timed.expectBusyAfter(contender, id, null);
+        try expectWaitEndsAtBudget(50, 10);
 
         held.release();
         released = true;
-        const reopened = try m.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app, .lock_wait_ms = 0 });
+        const reopened = try contender.openResume(.{ .target = .{ .id = id }, .workspace = "/w", .host = .app, .lock_wait_ms = 0 });
         reopened.release();
     }
 
     /// `io` with sleeps that return at once and move a fake monotonic clock
     /// `factor` times as far as they asked, as a loaded machine or a
     /// background process stretches every sleep. It never waits in real time
-    /// (`RULES.md` R7.3). The copied vtable and the clock are process
+    /// (`RULES.md` V6). The copied vtable and the clock are process
     /// storage, so one test uses it at a time.
     const SlowSleeps = struct {
         var vtable: std.Io.VTable = undefined;
@@ -3562,16 +3575,19 @@ const api_tests = struct {
             const id = try gpa.dupe(u8, s.id());
             defer gpa.free(id);
             s.release();
-            try testing.expectEqual(@as(u64, 0), (try m.verify(id)).bad_blobs);
+            try testing.expectEqual(@as(u64, 0), (try m.verifyWith(id, .{})).bad_blobs);
 
             var root = try f.dir();
             defer root.close(io);
             const path = try gpa.print("{s}/blobs/{s}", .{ id, &hash });
             defer gpa.free(path);
             if (overwrite) {
+                const testing_permissions = @import("testing_permissions");
                 // A blob is read-only (D49), so damage replaces the file, as
                 // an editor that renames over it would.
-                try testing.expectError(error.AccessDenied, root.writeFile(io, .{ .sub_path = path, .data = "x" }));
+                if (!testing_permissions.canBypassWritePermissions()) {
+                    try testing.expectError(error.AccessDenied, root.writeFile(io, .{ .sub_path = path, .data = "x" }));
+                }
                 try root.deleteFile(io, path);
                 try root.writeFile(io, .{ .sub_path = path, .data = "the body of a long ANSWER" });
             } else {
@@ -3579,7 +3595,7 @@ const api_tests = struct {
             }
 
             // The log is intact; the blob it names is not.
-            const verified = try m.verify(id);
+            const verified = try m.verifyWith(id, .{});
             try testing.expectEqual(@as(u64, 1), verified.bad_blobs);
             try testing.expectEqual(@as(?u64, null), verified.damaged_at);
             try testing.expectError(if (overwrite) error.Corrupt else error.NotFound, m.getBlob(gpa, id, &hash));
@@ -3625,7 +3641,7 @@ const api_tests = struct {
         defer st.deinit(gpa);
         try testing.expectEqualStrings(value, st.moved_files.?);
         r.release();
-        try testing.expectEqual(@as(u64, 0), (try m.verify(id)).bad_blobs);
+        try testing.expectEqual(@as(u64, 0), (try m.verifyWith(id, .{})).bad_blobs);
         const fork = try m.openFork(.{ .source = id, .at = .{ .turn = 2 }, .workspace = "/w", .host = .app });
         const fork_id = try gpa.dupe(u8, fork.id());
         defer gpa.free(fork_id);
@@ -3640,7 +3656,7 @@ const api_tests = struct {
         const path = try gpa.print("{s}/blobs/{s}", .{ id, &hash });
         defer gpa.free(path);
         try root.deleteFile(io, path);
-        try testing.expectEqual(@as(u64, 1), (try m.verify(id)).bad_blobs);
+        try testing.expectEqual(@as(u64, 1), (try m.verifyWith(id, .{})).bad_blobs);
         const copy = try m.openFork(.{ .source = id, .at = .last_good, .workspace = "/w", .host = .app });
         var copied = try copy.state(gpa);
         defer copied.deinit(gpa);
@@ -3675,7 +3691,7 @@ const api_tests = struct {
         // and it counts once though two lines name it.
         try root.deleteFile(io, path);
         try root.writeFile(io, .{ .sub_path = path, .data = "A body from the side folder" });
-        try testing.expectEqual(@as(u64, 1), (try m.verify(id)).bad_blobs);
+        try testing.expectEqual(@as(u64, 1), (try m.verifyWith(id, .{})).bad_blobs);
         try testing.expectEqual(@as(u64, 0), (try m.verifyWith(id, .{ .blobs = .exists })).bad_blobs);
         // A missing blob is found either way.
         try root.deleteFile(io, path);
@@ -3690,7 +3706,7 @@ const api_tests = struct {
         const stopped = try m.verifyWith(id, .{ .stop = .{ .context = &context, .requested = Always.requested } });
         try testing.expectEqual(@as(?u64, 0), stopped.stopped_at);
         try testing.expectEqual(@as(u64, 0), stopped.lines);
-        const whole = try m.verify(id);
+        const whole = try m.verifyWith(id, .{});
         try testing.expectEqual(@as(?u64, null), whole.stopped_at);
 
         // A stop that comes once the last line is read leaves the check whole.
@@ -3744,7 +3760,7 @@ const api_tests = struct {
         defer st.deinit(gpa);
         try testing.expectEqualStrings(second, st.compaction_records.?);
         r.release();
-        try testing.expectEqual(@as(u64, 0), (try m.verify(id)).bad_blobs);
+        try testing.expectEqual(@as(u64, 0), (try m.verifyWith(id, .{})).bad_blobs);
 
         // A fork at turn 1 keeps the first map and links its records.
         const fork = try m.openFork(.{ .source = id, .at = .{ .turn = 1 }, .workspace = "/w", .host = .app });
@@ -3760,6 +3776,8 @@ const api_tests = struct {
     }
 
     test "a blob is read-only and its path opens to its bytes, in the session and in a fork (D49)" {
+        const testing_permissions = @import("testing_permissions");
+        try testing_permissions.skipIfWritePermissionsBypassed();
         var f: Fixture = undefined;
         try f.init();
         defer f.deinit();

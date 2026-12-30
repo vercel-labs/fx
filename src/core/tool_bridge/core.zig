@@ -579,7 +579,7 @@ fn letGo(state: *State, out: *Output, index: usize) void {
 
 /// The owner whose token this is. Every registered token is compared in
 /// constant time, so the time taken says nothing about which one matched.
-pub fn ownerOf(state: *const State, token: Token) ?OwnerId {
+fn ownerOf(state: *const State, token: Token) ?OwnerId {
     var found: ?OwnerId = null;
     for (&state.owners) |*slot| {
         const owner = slot.* orelse continue;

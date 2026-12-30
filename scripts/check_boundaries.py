@@ -1,6 +1,6 @@
 """Fail CI when a module's code crosses its boundary.
 
-Each module boundary in AGENTS.md is one rule below, written as data, and
+Each module boundary in docs/reference.md is one rule below, written as data, and
 scripts/check-<name>-boundary.sh runs this check for it:
 
     python3 -B -m scripts.check_boundaries NAME...
@@ -380,7 +380,6 @@ TRANSCRIPT_DETAIL_SETTERS = (
 # lists themselves: they add, remove, or free details and entries, or hand
 # out a pointer to one.
 TRANSCRIPT_DETAIL_DOOR = (
-    "appendTurnSummaryEntry",
     "attachCommandOutputEntryForLifecycle",
     "clearToolDetails",
     "commitCommandProcessPresentationEntry",
@@ -445,7 +444,6 @@ class StartDoor:
 # starts below a file's first test too; some are helpers that only tests call.
 THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/acp/server.zig", "startPromptWithInputId"),
-    ("src/builtins/gateway/typesafe_permission_reviewer.zig", "start"),
     ("src/builtins/skills.zig", "copyFileRace"),
     ("src/core/agent/runtime/closer.zig", "start"),
     ("src/core/agent/runtime/parallel_execution.zig", "runParallelCalls"),
@@ -455,7 +453,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/app/app_agent_runtime.zig", "askMcpQuestion"),
     ("src/core/app/app_mcp_runtime.zig", "startMenuTools"),
     ("src/core/app/app_mcp_runtime.zig", "startVerbs"),
-    ("src/core/app/app_mods_runtime.zig", "startVerbs"),
     ("src/core/app/app_process_runtime.zig", "startAgentWorkerThread"),
     ("src/core/app/app_session_runtime.zig", "installDetached"),
     ("src/core/auth/auth_runtime.zig", "leaveForExit"),
@@ -504,7 +501,6 @@ THREAD_STARTS_BEFORE: tuple[tuple[str, str], ...] = (
     ("src/core/shared/testing_listener.zig", "start"),
     ("src/core/shared/testing_signal_storm.zig", "start"),
     ("src/core/shared/testing_threads.zig", "spawn"),
-    ("src/core/subagent/approval_registry.zig", "expectChangeEndsWait"),
     ("src/core/subagent/managed_owner.zig", "startSlot"),
     ("src/core/subagent/managed_owner.zig", "testCancellationJoin"),
     ("src/core/subagent/tool_host.zig", "start"),
@@ -651,7 +647,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "src/core/compactor",
             "The compactor may import only shared basics; hand anything else in through its API:",
             names=frozenset({"std", "fuzz_seed", "fuzz_corpus"}),
-            paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "debug_trace", "token_estimate", "text_utils", "io", "history_range", "testing_allocator", "json_decode", "sort_utils", "chat_totals", "agent_frame"))
+            paths=tuple(f"src/core/shared/{name}.zig" for name in ("types", "debug_trace", "token_estimate", "text_utils", "io", "fmt_rt", "history_range", "testing_allocator", "json_decode", "sort_utils", "chat_totals", "agent_frame"))
             + ("src/core/config/model_capabilities.zig", "src/core/config/model_provider.zig", "src/core/config/auto_compact_percent.zig"),
         ),
     ),
@@ -674,7 +670,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 r"\b\w*options\.provider_(?:order|strict)\s*=[^=]",
             ),
             "Only GatewayRouting in src/core/config/model_capabilities.zig decides the AI Gateway routing a request "
-            "sends (RULES.md R1.8): take the session's routing for the request's own provider with GatewayRouting.on, "
+            "sends (RULES.md A4): take the session's routing for the request's own provider with GatewayRouting.on, "
             "and give it to the request with GatewayRouting.apply, not by hand:",
             # Code after a file's first test too: the hand copies in fx ask,
             # fx acp, and the subagent adapter sat below tests.
@@ -724,7 +720,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         OwnImports(
             "src/core/indexer",
             "The indexer may import only std, its own files, io.zig and debug_trace.zig:",
-            names=frozenset({"std", "builtin"}),
+            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
             paths=("src/core/shared/io.zig", "src/core/shared/debug_trace.zig"),
         ),
         Scan(
@@ -769,7 +765,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 r"\bpub\s+const\s+\w+\s*(?::[^=]*)?=\s*&?\s*(?:@import\b|[a-z_]\w*\s*\.|(?:[A-Z]\w*\s*\.\s*)+[a-z_]\w*\s*;)",
             ),
             "State.step is the only operation of the live steering module, so every host decides each event the same way "
-            "(RULES.md R1.4, R1.7). Keep other functions private, and declare public types and constants in "
+            "(RULES.md A1, RULES A3). Keep other functions private, and declare public types and constants in "
             "live_steering.zig itself rather than re-exporting them:",
         ),
         Scan(
@@ -779,15 +775,6 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "A type in a private live steering file has no public methods: State's fields reach every caller, so a "
             "method there would be a second operation. Give the front door a top-level function instead:",
             allowed=("src/core/live_steering/live_steering.zig",),
-        ),
-    ),
-    "mods-store": (
-        OwnImports(
-            ("src/core/mods/store.zig", "src/core/mods/pins.zig", "src/core/mods/manifest.zig"),
-            "The mod store builds standalone for its TLA+ labs, so store.zig, pins.zig, and manifest.zig may import only std, builtin, and each other:",
-            names=frozenset({"std", "builtin", "fuzz_seed", "fuzz_corpus"}),
-            own=False,
-            paths=("src/core/mods/store.zig", "src/core/mods/pins.zig", "src/core/mods/manifest.zig"),
         ),
     ),
     "process-door": (
@@ -851,6 +838,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             ),
             # Test fixtures after their file's first test.
             allowed_decls=(
+                ("src/gateway/client.zig", "FirstOpenStalls"),
                 ("src/gateway/client.zig", "RequestOpenProbe"),
                 ("src/gateway/client.zig", "StuckLookupOpen"),
                 ("src/mcp/io/http.zig", "bypassingRequest"),
@@ -876,7 +864,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "src",
             starts_thread,
             (),
-            "Every thread fx starts has one owner that stops it and waits for it (RULES.md R3.9): run new background "
+            "Every thread fx starts has one owner that stops it and waits for it (RULES.md D7): run new background "
             "work as a std.Io task (io.concurrent or std.Io.Group) that its owner awaits or cancels, not with "
             "std.Thread.spawn or .detach(). The sites in the rule's list predate this check and still have to move "
             "to owned std.Io tasks:",
@@ -915,7 +903,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 r'"(?:[^"\s]*/)?(?:env|exec|nice|nohup|setsid|stdbuf|sudo|timeout)"\s*,[^;\n]*"tmux"\s*[,}]',
                 # tmux as any word of an argv before one of its options or
                 # commands, whatever wrapper comes before it.
-                r'"(?:[^"\s]*/)*tmux"' + tmux_argv_next(),
+                r'"(?:[^"\s/]*/)*tmux"' + tmux_argv_next(),
                 r'\b(?:const|var)\s+\w+\s*(?::[^=\n]+)?=\s*"tmux"\s*;',
                 r'^\s*\w+\s*=\s*"tmux"\s*;',
                 r'\]\s*=\s*"tmux"\s*;',
@@ -983,7 +971,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
                 "src/core/hosts/js_host_journal.zig",
             ),
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig), so no code "
-            "here holds a journal or a snapshot, and every fact a session keeps names its barrier once (RULES.md R6.6). "
+            "here holds a journal or a snapshot, and every fact a session keeps names its barrier once (RULES.md A4). "
             "Call the sink:",
             (),
             "",
@@ -993,7 +981,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             SESSION_LOG_NAMES,
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no host "
             "import declared here, and no pick of the store by the build target, which the sink's case types make "
-            "once (RULES.md R6.6). Call the sink:",
+            "once (RULES.md A4). Call the sink:",
             # Every pattern is code: a string that names one is text.
             view="code",
             outside_tests=True,
@@ -1003,7 +991,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             "src/acp",
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no switch "
             "over the sink, no @field of its session log's case, `v2`, and no @field that picks the store by the "
-            "build target (RULES.md R6.6). Call the sink:",
+            "build target (RULES.md A4). Call the sink:",
             # The store picks the Scan above finds as names, named by a string.
             fields=("v2", "durable_sessions", "has_v2_session_store"),
             switch_on=("sink",),
@@ -1011,7 +999,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
         TargetPickScan(
             "src/acp",
             "src/acp reaches a session's store only through its sink (src/core/session/session_sink.zig): no function "
-            "picks the build target beside store work, which the sink's case types pick once (RULES.md R6.6). Call "
+            "picks the build target beside store work, which the sink's case types pick once (RULES.md A4). Call "
             "the sink:",
             # host_target.is_wasm, a wasm architecture check such as
             # builtin.target.cpu.arch.isWasm() or .wasm32, and the session
@@ -1113,7 +1101,7 @@ RULES: dict[str, tuple[FrontDoor | OwnImports | NoReach | Scan | DoorScan | Fiel
             TRANSCRIPT_WRITE_PATTERNS,
             "Only the transcript store, the command output runtime, and the detail door of src/ui/transcript/runtime.zig "
             "change a notebook's entries, tool details, or command output blocks, so each change passes one place that "
-            "knows what it changed (RULES.md R1.1). Change them there, through a store function or a detail setter:",
+            "knows what it changed (RULES.md A3). Change them there, through a store function or a detail setter:",
             allowed=(
                 "src/ui/transcript/store.zig",
                 "src/ui/transcript/command_output_runtime.zig",

@@ -6,7 +6,7 @@ Where each control lives in the code, and the traps that break a change. Read it
 
 | Control | Files |
 |---|---|
-| Command or subcommand | The command kind in `src/core/slash_commands/command_specs.zig`, its spec in `src/builtins/commands.zig`, and its dispatch in `src/core/cli/cli_surface.zig`, as `AGENTS.md` describes under "Adding a Command" |
+| Command or subcommand | The command kind in `src/core/slash_commands/command_specs.zig`, its spec in `src/builtins/commands.zig`, and its dispatch in `src/core/cli/cli_surface.zig`, as `docs/reference.md` describes under "Adding a command" |
 | Flag | The command's `OptionDoc` list in `src/builtins/commands.zig` and the field in its parser's flag enum |
 | Setting | Its entry in `src/core/config/settings_keys.zig`, its parsing in `src/core/config/config_runtime.zig`, and the `fx config` lists in `src/core/cli/cli_config.zig` |
 | Env var | Its row in `scripts/cli_shape_registry.json`, and `src/core/config/env_settings.zig` when it overrides a setting |

@@ -1,7 +1,7 @@
 name: Sign macOS arm64 from run
 
-# Signs and notarizes the macOS arm64 PGSO candidate that an earlier Release
-# run built, when that run's own sign-macos job cannot run. It uploads
+# Signs and notarizes the macOS arm64 split-opt candidate that an earlier
+# Release run built, when that run's own sign-macos job cannot run. It uploads
 # fx-macos-aarch64 the same way Release does, for a release published by hand.
 # It never publishes. The job holds the Apple signing secrets, so it accepts
 # only a Release push run on main at the commit the maintainer names, signs
@@ -15,7 +15,7 @@ on:
         required: true
         type: string
       artifact_name:
-        description: The run's PGSO candidate artifact, such as pgso-candidate-<sha>-attempt-<n>
+        description: The run's split-opt candidate artifact, normally split-opt-aarch64-macos
         required: true
         type: string
       expected_head_sha:
@@ -23,7 +23,7 @@ on:
         required: true
         type: string
       expected_sha256:
-        description: The SHA-256 of the run's candidate/fx, checked by a maintainer
+        description: The SHA-256 of the run's fx binary, checked by a maintainer
         required: true
         type: string
 
@@ -78,25 +78,34 @@ jobs:
           name: ${{ inputs.artifact_name }}
           run-id: ${{ inputs.run_id }}
           github-token: ${{ github.token }}
-          path: ${{ runner.temp }}/fx-pgso-aggregate
+          path: ${{ runner.temp }}/fx-split-opt
 
       - name: Restore executable mode
-        run: chmod +x "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+        run: chmod +x "$RUNNER_TEMP/fx-split-opt/fx"
 
-      # Release's "Confirm release eligibility" step is left out on purpose:
-      # this workflow exists for a run whose qualification failed on a
-      # test-only bug. The SHA-256 a maintainer gives decides which bytes are
-      # signed; the artifact's own manifest.json comes with the bytes, so it
-      # proves nothing about them.
+      # Release's split-opt summary guard is left out on purpose: this workflow
+      # exists to re-sign a candidate whose original signing job could not run.
+      # The SHA-256 a maintainer gives decides which bytes are signed; the
+      # artifact's own summary.json comes with the bytes, so it proves nothing
+      # about them.
       - name: Confirm the candidate is the expected binary
         env:
           EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
         run: |
-          actual=$(shasum -a 256 "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" | cut -d ' ' -f 1)
+          actual=$(shasum -a 256 "$RUNNER_TEMP/fx-split-opt/fx" | cut -d ' ' -f 1)
           if [[ "$actual" != "$EXPECTED_SHA256" ]]; then
             echo "::error::candidate SHA-256 $actual is not the expected $EXPECTED_SHA256"
             exit 1
           fi
+
+      - name: Guard arm64 release binary
+        env:
+          EXPECTED_SHA256: ${{ inputs.expected_sha256 }}
+        run: |
+          python3 -m scripts.release_guard check-binary \
+            --binary "$RUNNER_TEMP/fx-split-opt/fx" \
+            --target aarch64-macos \
+            --expected-sha256 "$EXPECTED_SHA256"
 
       # Release's validate-only path also signs a 4096-byte page control and
       # its "Verify notarized arm64 binaries" step runs both binaries with
@@ -109,14 +118,14 @@ jobs:
           APPLE_NOTARY_KEY_P8_BASE64: ${{ secrets.APPLE_NOTARY_KEY_P8_BASE64 }}
           APPLE_NOTARY_KEY_ID: ${{ secrets.APPLE_NOTARY_KEY_ID }}
           APPLE_NOTARY_ISSUER_ID: ${{ secrets.APPLE_NOTARY_ISSUER_ID }}
-        run: scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx"
+        run: scripts/sign-and-notarize-macos.sh "$RUNNER_TEMP/fx-split-opt/fx"
 
       - name: Package stable release candidate
         run: |
           archive="$RUNNER_TEMP/fx-macos-aarch64.tar.gz"
           package_dir="$RUNNER_TEMP/fx-release-package"
           mkdir -p "$package_dir"
-          cp "$RUNNER_TEMP/fx-pgso-aggregate/candidate/fx" LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
+          cp "$RUNNER_TEMP/fx-split-opt/fx" LICENSE THIRD_PARTY_NOTICES.md "$package_dir/"
           tar -czf "$archive" -C "$package_dir" fx LICENSE THIRD_PARTY_NOTICES.md
           cd "$RUNNER_TEMP"
           shasum -a 256 fx-macos-aarch64.tar.gz > fx-macos-aarch64.tar.gz.sha256

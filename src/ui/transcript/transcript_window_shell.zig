@@ -39,14 +39,10 @@ const config_slice = 64;
 pub const Shell = struct {
     state: core.State,
     /// Entry ids of the held finished blocks in finish order: the block
-    /// numbered `base + i` is `finished.items[i]`.
+    /// numbered `i` is `finished.items[i]`.
     finished: std.ArrayList(u32) = .empty,
-    base: core.Seq = 0,
     /// The highest entry id reported to the core.
     seen_through: u32 = 0,
-    /// Entries the core dropped that the runtime has not removed yet,
-    /// because a row of theirs is still on screen.
-    pending_drops: std.ArrayList(u32) = .empty,
 
     pub fn init(is_saved: bool) Shell {
         return .{ .state = core.State.init(.{
@@ -59,25 +55,20 @@ pub const Shell = struct {
 
     pub fn deinit(self: *Shell, alloc: Allocator) void {
         self.finished.deinit(alloc);
-        self.pending_drops.deinit(alloc);
     }
 
-    pub fn saved(self: *const Shell) bool {
+    fn saved(self: *const Shell) bool {
         return self.state.config.saved;
     }
 
     /// Starts over, for a transcript that was cleared or replaced (`/new`, `/clear`, `/resume`).
     pub fn reset(self: *Shell, alloc: Allocator) void {
-        var ignored: std.ArrayList(u32) = .empty;
-        defer ignored.deinit(alloc);
-        self.apply(.session_cleared, &ignored);
+        _ = alloc;
+        self.apply(.session_cleared);
         var finished = self.finished;
         finished.clearRetainingCapacity();
-        var pending_drops = self.pending_drops;
-        pending_drops.clearRetainingCapacity();
         self.* = init(self.saved());
         self.finished = finished;
-        self.pending_drops = pending_drops;
     }
 
     /// Starts from a transcript rebuilt from the session log: every entry is
@@ -85,15 +76,14 @@ pub const Shell = struct {
     /// first of them.
     pub fn resumed(self: *Shell, alloc: Allocator, entries: []const TranscriptEntry) !void {
         self.reset(alloc);
-        var ignored: std.ArrayList(u32) = .empty;
-        defer ignored.deinit(alloc);
         if (!self.saved()) {
+            var ignored: std.ArrayList(u32) = .empty;
+            defer ignored.deinit(alloc);
             try self.sync(alloc, entries, &ignored);
             return;
         }
         // A failed reserve leaves the window empty, so the next sync reports the resumed entries again.
         try self.finished.ensureTotalCapacity(alloc, entries.len);
-        try ignored.ensureTotalCapacity(alloc, entries.len);
         for (entries) |entry| {
             self.finished.appendAssumeCapacity(entry.id());
             self.seen_through = @max(self.seen_through, entry.id());
@@ -102,9 +92,9 @@ pub const Shell = struct {
             .cycle = 0,
             .cycle_first = 0,
             .next_seq = @intCast(entries.len),
-        } }, &ignored);
+        } });
         // The resume path painted the held entries already.
-        while (self.state.reprinting) self.apply(.reprint_tick, &ignored);
+        while (self.state.reprinting) self.apply(.reprint_tick);
     }
 
     /// Reports the live blocks that finished and the entries not reported
@@ -125,13 +115,13 @@ pub const Shell = struct {
         // A failed reserve returns before the shell changes.
         try self.finished.ensureUnusedCapacity(alloc, can_finish);
         try drops.ensureUnusedCapacity(alloc, self.finished.items.len + can_finish);
-        self.finishUnpinned(entries, drops);
+        self.finishUnpinned(entries);
         var highest = self.seen_through;
         for (entries) |entry| {
             const id = entry.id();
             if (id <= self.seen_through) continue;
             highest = @max(highest, id);
-            self.report(entry, drops);
+            self.report(entry);
         }
         self.seen_through = highest;
     }
@@ -145,14 +135,13 @@ pub const Shell = struct {
         drops: *std.ArrayList(u32),
     ) !void {
         try self.sync(alloc, entries, drops);
-        self.apply(.compacted, drops);
+        self.apply(.compacted);
     }
 
     /// Finishes the live blocks whose entry is gone or no longer pinned.
     fn finishUnpinned(
         self: *Shell,
         entries: []const TranscriptEntry,
-        drops: *std.ArrayList(u32),
     ) void {
         if (self.state.live.len == 0) return;
         var still_live: [core.max_live]bool = @splat(false);
@@ -170,20 +159,20 @@ pub const Shell = struct {
             done[count] = id;
             count += 1;
         }
-        for (done[0..count]) |id| self.apply(.{ .block_finished = id }, drops);
+        for (done[0..count]) |id| self.apply(.{ .block_finished = id });
     }
 
-    fn report(self: *Shell, entry: TranscriptEntry, drops: *std.ArrayList(u32)) void {
+    fn report(self: *Shell, entry: TranscriptEntry) void {
         const id = entry.id();
-        if (entry == .user_turn and !self.state.turn_open) self.apply(.turn_started, drops);
+        if (entry == .user_turn and !self.state.turn_open) self.apply(.turn_started);
         if (turnEnd(entry)) |end| {
             while (self.state.live.len > 0) {
-                self.apply(.{ .block_finished = self.state.live.ids[0] }, drops);
+                self.apply(.{ .block_finished = self.state.live.ids[0] });
             }
-            self.apply(.{ .block_finished = id }, drops);
-            if (self.state.turn_open) self.apply(.turn_ended, drops);
+            self.apply(.{ .block_finished = id });
+            if (self.state.turn_open) self.apply(.turn_ended);
             if (end == .summary and self.saved()) {
-                self.apply(.{ .saved_through = self.state.next_seq }, drops);
+                self.apply(.{ .saved_through = self.state.next_seq });
             }
             return;
         }
@@ -197,10 +186,10 @@ pub const Shell = struct {
             // A full live set: the block counts as arrived final.
             traceRejected(.{ .block_opened = id }, out.rejected.?);
         }
-        self.apply(.{ .block_finished = id }, drops);
+        self.apply(.{ .block_finished = id });
     }
 
-    fn apply(self: *Shell, event: core.Event, drops: *std.ArrayList(u32)) void {
+    fn apply(self: *Shell, event: core.Event) void {
         const out = core.step(self.state, event);
         if (out.rejected) |why| {
             traceRejected(event, why);
@@ -209,25 +198,10 @@ pub const Shell = struct {
         if (event == .block_finished) self.finished.appendAssumeCapacity(@intCast(event.block_finished));
         self.state = out.state;
         trace(event, out.effect);
-        if (out.effect) |effect| switch (effect) {
-            .drop => |range| if (event != .session_cleared) self.drop(range, drops),
-            .paint_final, .repaint_block, .reprint_begin, .reprint_slice, .repaint_live, .ctrlo_show, .read_log => {},
-        };
-        // Block `base + i` is `finished.items[i]`, through the core's last block.
+        // Block `i` is `finished.items[i]`, through the core's last block.
         if (event != .session_cleared) {
-            std.debug.assert(self.state.next_seq == self.base + self.finished.items.len);
+            std.debug.assert(self.state.next_seq == self.finished.items.len);
         }
-    }
-
-    fn drop(self: *Shell, range: core.Range, drops: *std.ArrayList(u32)) void {
-        // The core drops from the oldest held block, which is `base`.
-        std.debug.assert(range.from == self.base and range.to <= self.base + self.finished.items.len);
-        const count = range.to - range.from;
-        drops.appendSliceAssumeCapacity(self.finished.items[0..count]);
-        const rest = self.finished.items[count..];
-        @memmove(self.finished.items[0..rest.len], rest);
-        self.finished.shrinkRetainingCapacity(rest.len);
-        self.base = range.to;
     }
 };
 
@@ -344,7 +318,6 @@ test "the transcript window shell keeps all blocks across mid-turn compaction an
     try shell.sync(alloc, entries.items, &drops);
     try testing.expectEqual(@as(usize, 0), drops.items.len);
     try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6, 7 }, shell.finished.items);
-    try testing.expectEqual(@as(core.Seq, 0), shell.base);
     shell.reset(alloc);
     try testing.expectEqual(@as(usize, 0), shell.finished.items.len);
     try testing.expectEqual(@as(core.Seq, 0), shell.state.next_seq);
@@ -379,10 +352,7 @@ test "a failed allocation in a sync leaves the transcript window shell as it was
         drops.clearAndFree(alloc);
         const finished_before = try alloc.dupe(u32, shell.finished.items);
         defer alloc.free(finished_before);
-        const pending_before = try alloc.dupe(u32, shell.pending_drops.items);
-        defer alloc.free(pending_before);
         const seen_before = shell.seen_through;
-        const base_before = shell.base;
         const state_before = shell.state;
 
         failing.fail_index = failing.alloc_index + fail_after;
@@ -393,15 +363,12 @@ test "a failed allocation in a sync leaves the transcript window shell as it was
             try result;
             try testing.expectEqual(@as(usize, 0), drops.items.len);
             try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 6, 7 }, shell.finished.items);
-            try testing.expectEqual(@as(core.Seq, 0), shell.base);
             break;
         }
         induced_failures += 1;
         try testing.expectError(error.OutOfMemory, result);
         try testing.expectEqualSlices(u32, finished_before, shell.finished.items);
-        try testing.expectEqualSlices(u32, pending_before, shell.pending_drops.items);
         try testing.expectEqual(seen_before, shell.seen_through);
-        try testing.expectEqual(base_before, shell.base);
         // The live ids past `len` are undefined, so the core state is compared through `abstract`.
         try testing.expectEqualDeep(core.abstract(&state_before), core.abstract(&shell.state));
         try testing.expectEqualSlices(core.BlockId, state_before.live.items(), shell.state.live.items());
@@ -435,7 +402,16 @@ test "a failed allocation in a resume leaves the transcript window shell empty" 
 
         var resumed_entries: std.ArrayList(TranscriptEntry) = .empty;
         defer resumed_entries.deinit(alloc);
-        try resumed_entries.appendSlice(alloc, &.{ user(10), rawEntry(11, .tool_status, false), rawEntry(12, .turn_summary, false), notice(13) });
+        try resumed_entries.appendSlice(alloc, &.{
+            user(10),
+            rawEntry(11, .tool_status, false),
+            rawEntry(12, .turn_summary, false),
+            notice(13),
+            user(14),
+            rawEntry(15, .tool_status, false),
+            rawEntry(16, .turn_summary, false),
+            notice(17),
+        });
         shell.finished.shrinkAndFree(alloc, shell.finished.items.len);
 
         failing.fail_index = failing.alloc_index + fail_after;
@@ -444,18 +420,16 @@ test "a failed allocation in a resume leaves the transcript window shell empty" 
         failing.fail_index = std.math.maxInt(usize);
         if (!induced) {
             try result;
-            try testing.expectEqualSlices(u32, &.{ 10, 11, 12, 13 }, shell.finished.items);
-            try testing.expectEqual(@as(u32, 13), shell.seen_through);
+            try testing.expectEqualSlices(u32, &.{ 10, 11, 12, 13, 14, 15, 16, 17 }, shell.finished.items);
+            try testing.expectEqual(@as(u32, 17), shell.seen_through);
             break;
         }
         induced_failures += 1;
         try testing.expectError(error.OutOfMemory, result);
         try testing.expectEqual(@as(usize, 0), shell.finished.items.len);
-        try testing.expectEqual(@as(usize, 0), shell.pending_drops.items.len);
         try testing.expectEqual(@as(u32, 0), shell.seen_through);
-        try testing.expectEqual(@as(core.Seq, 0), shell.base);
         try shell.sync(alloc, resumed_entries.items, &drops);
-        try testing.expectEqualSlices(u32, &.{ 10, 11, 12, 13 }, shell.finished.items);
+        try testing.expectEqualSlices(u32, &.{ 10, 11, 12, 13, 14, 15, 16, 17 }, shell.finished.items);
     }
     try testing.expect(induced_failures > 0);
 }

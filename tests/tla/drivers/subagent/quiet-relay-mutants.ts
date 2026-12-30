@@ -29,8 +29,8 @@ const mutants: Mutant[] = [
   {
     name: "wait-never-crosses",
     file: "src/core/execution/managed_execution.zig",
-    from: "        var prepared = try self.prepareSnapshotForEntry(alloc, entry);\n        // A command that ended as the wait finished is no crossing.\n        if (quiet_crossed) prepared.snapshot.quiet_crossed = prepared.snapshot.quiet_notice;",
-    to: "        var prepared = try self.prepareSnapshotForEntry(alloc, entry);\n        prepared.snapshot.quiet_crossed = false;",
+    from: "        // A command that ended as the wait finished is no crossing; an active one is deferred.\n        return self.prepareSnapshotForEntryWithCrossing(alloc, entry, quiet_crossed);",
+    to: "        // A command that ended as the wait finished is no crossing; an active one is deferred.\n        return self.prepareSnapshotForEntryWithCrossing(alloc, entry, null);",
   },
   {
     name: "memory-drops-crossing",
@@ -53,8 +53,8 @@ const mutants: Mutant[] = [
   {
     name: "closed-not-checked",
     file: "src/core/subagent/tool_host.zig",
-    from: "if (!self.childOpen(child_id)) return",
-    to: "if (false and !self.childOpen(child_id)) return",
+    from: "if (self.quietRelayDropReason(child_id)) |reason| {",
+    to: "if (false) if (self.quietRelayDropReason(child_id)) |reason| {",
   },
   {
     name: "status-no-call",

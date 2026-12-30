@@ -12,12 +12,18 @@ from scripts.tests.workflow_text import workflow_job
 
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "sdk-model-check.sh"
-CI = ROOT / ".github" / "workflows" / "ci.yml"
+CI = ROOT / ".github" / "workflows" / "pr.yml"
+PR = ROOT / ".github" / "workflows" / "pr.yml"
 LIBFX_GATE = "if: needs.ci-need.outputs.libfx == 'true'"
 
 
 def parts() -> list[tuple[str, str]]:
     listed = subprocess.run([str(SCRIPT), "--list"], cwd=ROOT, capture_output=True, text=True, check=True)
+    return [tuple(line.split("\t", 1)) for line in listed.stdout.splitlines()]
+
+
+def shards() -> list[tuple[str, str]]:
+    listed = subprocess.run([str(SCRIPT), "--list-shards"], cwd=ROOT, capture_output=True, text=True, check=True)
     return [tuple(line.split("\t", 1)) for line in listed.stdout.splitlines()]
 
 
@@ -52,46 +58,58 @@ class SdkModelCheckTests(unittest.TestCase):
 
     def test_ci_runs_every_part(self) -> None:
         job = workflow_job(self.workflow, "sdk-model")
-        matrix = re.search(r"^        part: \[(.*)\]$", job, re.MULTILINE)
+        matrix = re.search(r"^        shard: \[(.*)\]$", job, re.MULTILINE)
         self.assertIsNotNone(matrix)
-        self.assertEqual(sorted({part for part, _ in parts()}), sorted(p.strip() for p in matrix.group(1).split(",")))
-        self.assertIn('scripts/sdk-model-check.sh "$PART"', job)
+        self.assertEqual(sorted({s for s, _ in shards()}), sorted(p.strip() for p in matrix.group(1).split(",")))
+        self.assertIn('scripts/sdk-model-check.sh --shard "$SHARD"', job)
 
-    def test_every_step_of_a_part_waits_for_the_libfx_need(self) -> None:
-        # The job itself runs on every change, so it reports success when the
-        # change does not need the check, and Build & Test can require it.
-        job = workflow_job(self.workflow, "sdk-model")
-        self.assertNotRegex(job, r"(?m)^    if: .*libfx")
-        for step in steps(job):
-            with self.subTest(step.splitlines()[0]):
-                self.assertIn(LIBFX_GATE, step)
+    def test_sdk_model_jobs_are_gated_on_sdk_model_group(self) -> None:
+        for name in ("sdk-model-tlc", "sdk-model"):
+            with self.subTest(name):
+                job = workflow_job(self.workflow, name)
+                self.assertIn("fromJSON(needs.plan.outputs.groups), 'sdk-model'", job)
 
     def test_the_bun_job_no_longer_runs_the_model_check(self) -> None:
         job = workflow_job(self.workflow, "sdk-bun")
         self.assertNotIn("tests/tla/sdk/check.sh", job)
         self.assertNotIn("tests/tla/drivers/drive", job)
 
-    def test_a_job_that_waits_for_ci_need_reads_it(self) -> None:
-        # Waiting for ci-need only makes sense for a job that reads its
-        # outputs; sdk-bun kept the wait after its model step moved out.
-        for name in ("sdk-bun", "sdk-model"):
-            with self.subTest(name):
-                job = workflow_job(self.workflow, name)
-                self.assertEqual("ci-need" in needs(job), "needs.ci-need." in job)
-
-    def test_build_and_test_requires_every_part(self) -> None:
-        job = workflow_job(self.workflow, "zig")
-        required = needs(job)
+    def test_ci_gate_requires_every_sdk_model_job(self) -> None:
+        job = workflow_job(self.workflow, "ci")
+        required = re.findall(r"(?m)^      - ([A-Za-z0-9_-]+)$", job)
+        self.assertIn("sdk-model-tlc", required)
         self.assertIn("sdk-model", required)
         self.assertIn("sdk-bun", required)
-        count = re.search(r"length == (\d+) and all\(\.\[\]; \. == \"success\"\)", job)
-        self.assertIsNotNone(count)
-        self.assertEqual(len(required), int(count.group(1)))
 
     def test_a_part_out_of_range_is_refused(self) -> None:
         for argument in ("0", "5", "x"):
             with self.subTest(argument):
                 result = subprocess.run([str(SCRIPT), argument], cwd=ROOT, capture_output=True, text=True)
+                self.assertEqual(2, result.returncode)
+
+    def test_shards_cover_every_command_once_and_pr_runs_every_shard(self) -> None:
+        part_commands = [command for _, command in parts()]
+        shard_entries = shards()
+        shard_commands = [command for _, command in shard_entries]
+        self.assertEqual(part_commands, shard_commands)
+        expected_shards = {str(index) for index in range(1, 11)}
+        self.assertEqual(expected_shards, {shard for shard, _ in shard_entries})
+
+        pr_workflow = PR.read_text(encoding="utf-8")
+        tlc_job = workflow_job(pr_workflow, "sdk-model-tlc")
+        self.assertIn("tests/tla/sdk/check.sh", tlc_job)
+        self.assertIn("name: sdk-model-graphs", tlc_job)
+
+        pr_job = workflow_job(pr_workflow, "sdk-model")
+        matrix = re.search(r"^        shard: \[(.*)\]$", pr_job, re.MULTILINE)
+        self.assertIsNotNone(matrix)
+        self.assertEqual(sorted(expected_shards), sorted(s.strip() for s in matrix.group(1).split(",")))
+        self.assertIn('scripts/sdk-model-check.sh --shard "$SHARD"', pr_job)
+
+    def test_a_shard_out_of_range_is_refused(self) -> None:
+        for argument in ("0", "11", "x"):
+            with self.subTest(argument):
+                result = subprocess.run([str(SCRIPT), "--shard", argument], cwd=ROOT, capture_output=True, text=True)
                 self.assertEqual(2, result.returncode)
 
 

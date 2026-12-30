@@ -27,7 +27,6 @@ import {
 import {
   fakeGatewayFinalText,
   fakeGatewayToolCall,
-  startDynamicFakeGateway,
   startFakeGateway,
   TmuxSession,
   tmuxAvailable,

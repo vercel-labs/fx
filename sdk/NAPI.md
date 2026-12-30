@@ -105,7 +105,7 @@ The native kernel installs host-stream and host model-catalog providers. It does
 
 This ABI is internal. Consumers should use `createFxAgent()` from `sdk/node.js`; exposing the primitive functions keeps the native boundary small and testable.
 
-The addon ABI version is independent of the public JavaScript API version, which remains `2`. Only low-level core addons must declare version `4`.
+The addon ABI version is independent of the public JavaScript API version, which remains `3`. Only low-level core addons must declare version `4`.
 
 Response operations return numeric outcomes: `0` means the operation was stale and ignored, `1` means it was applied, and `2` means a response push encountered bounded backpressure. Stale callbacks never mutate a newer fetch. The addon does not write ambient diagnostics for these outcomes; the JavaScript adapter observes the numeric result and owns any explicit host reporting.
 
@@ -281,7 +281,7 @@ zig build libfx-napi -Dnapi-surface=core
 
 The addon always builds `ReleaseSafe` (`napi_optimize` in `build.zig`); `-Doptimize` does not change it. Retaining safety checks is intentional for code processing untrusted JavaScript and protocol input.
 
-The published Linux addons keep those checks and are smaller. `python3 -m scripts.pgso.addon build` builds the `ReleaseSafe` addon as the control, trains an instrumented build on the native SDK lane and the libfx benchmarks, and compiles the functions that the profile finds cold for size, with the fx PGSO flags (`scripts/pgso/README.md`). It trains on the host, so each platform builds on a runner of its own. `python3 -m scripts.pgso.addon measure` times both in alternating rounds and fails when, in the median round, the candidate is more than 10% slower than the control on any p50 or p95 of `benchmarks/libfx/bench-runtime.mjs` and `bench-capacity.mjs`. The publish workflow runs both, and the native SDK lane, before it ships each Linux addon, and CI does the same, so its package size checks measure the shipped Linux addons. The macOS addons ship the `ReleaseSafe` build: on Intel Macs profile use left the bulk stream more than 10% slower, and on the Apple silicon runner the speed check measured two copies of one addon more than 10% apart.
+The published Linux addons keep those checks and are smaller. `python3 -m scripts.pgso.addon build` builds the `ReleaseSafe` addon as the control, trains an instrumented build on the native SDK lane and the libfx benchmarks, and compiles the functions that the profile finds cold for size (see `scripts/pgso/addon.py` and `scripts/split_opt/README.md`). It trains on the host, so each platform builds on a runner of its own. `python3 -m scripts.pgso.addon measure` times both in alternating rounds and fails when, in the median round, the candidate is more than 10% slower than the control on any p50 or p95 of `benchmarks/libfx/bench-runtime.mjs` and `bench-capacity.mjs`. The publish workflow runs both, and the native SDK lane, before it ships each Linux addon, and CI does the same, so its package size checks measure the shipped Linux addons. The macOS addons ship the `ReleaseSafe` build: on Intel Macs profile use left the bulk stream more than 10% slower, and on the Apple silicon runner the speed check measured two copies of one addon more than 10% apart.
 
 Each supported tuple has one platform package:
 

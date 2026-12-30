@@ -14,10 +14,10 @@ pub const Feedback = struct {
     publication: Publication = .not_published,
     /// Deliberately retains the original erased host/provider error, not text.
     err: ?anyerror = null,
-    /// `/compact` on a model whose provider writes the compaction block: the
-    /// compaction runs right before the next message is sent, the one request
-    /// fx can send to the provider exactly as before.
-    scheduled: bool = false,
+    /// The person answered No to a typed `/compact` that asked first, on a
+    /// model whose provider compacts the conversation itself
+    /// (`compaction_note.local_compaction_question`).
+    declined: bool = false,
     /// A PreCompact hook stopped the compaction, and its own notice already says why,
     /// so the activity shows no text of its own and no row.
     stopped_by_hook: bool = false,

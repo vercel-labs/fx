@@ -8,7 +8,7 @@ pub const Direction = enum {
     down,
 };
 
-pub const Line = struct {
+const Line = struct {
     start: usize,
     content_end: usize,
     next_start: usize,
@@ -114,37 +114,6 @@ fn fullRowEnd(buffer: []const u8, start: usize, end: usize, content_width: usize
     }
     if (width < content_width) return end;
     return text_boundaries.nextCharacterEnd(row, visible_start orelse return end);
-}
-
-pub fn lineCount(buffer: []const u8, cursor: usize, content_width: usize) usize {
-    if (buffer.len == 0) return 1;
-
-    const safe_cursor = normalizedCursor(buffer, cursor);
-    var count: usize = 0;
-    var start: usize = 0;
-    var last_width: usize = 0;
-    var trailing_hard_break = false;
-    while (start < buffer.len) {
-        const line = nextLine(buffer, start, content_width);
-        count += 1;
-        last_width = display_width.visibleWidth(buffer[line.start..line.content_end]);
-        if (last_width >= content_width and
-            ((line.hard_break and safe_cursor == line.content_end) or
-                (safe_cursor >= line.start and safe_cursor < line.content_end and
-                    display_width.visibleWidth(buffer[safe_cursor..line.content_end]) == 0)))
-        {
-            count += 1;
-        }
-        trailing_hard_break = line.hard_break and line.next_start == buffer.len;
-        start = line.next_start;
-    }
-
-    if (trailing_hard_break or
-        (safe_cursor == buffer.len and last_width >= content_width))
-    {
-        count += 1;
-    }
-    return count;
 }
 
 pub fn moveCursor(
@@ -297,16 +266,6 @@ test "vertical movement is inert beyond the first and last row" {
     const down = moveCursor(buffer, buffer.len, 20, .down, null);
     try std.testing.expectEqual(buffer.len, down.cursor);
     try std.testing.expect(!down.moved);
-}
-
-test "line count includes trailing and exact-width cursor rows" {
-    try std.testing.expectEqual(@as(usize, 2), lineCount("one\n", 4, 20));
-    try std.testing.expectEqual(@as(usize, 2), lineCount("one\n", 0, 20));
-    try std.testing.expectEqual(@as(usize, 2), lineCount("four", 4, 4));
-    try std.testing.expectEqual(@as(usize, 3), lineCount("four\n", 4, 4));
-    try std.testing.expectEqual(@as(usize, 3), lineCount("four\nab", 4, 4));
-    try std.testing.expectEqual(@as(usize, 2), lineCount("界", 3, 1));
-    try std.testing.expectEqual(@as(usize, 2), lineCount("aaaa\u{0301}", 4, 4));
 }
 
 test "a full row leaves a standalone character for the next row and keeps its marks" {

@@ -73,24 +73,13 @@ pub fn writeTableCellInline(
 pub const builds_previews = !(host_target.is_wasm and build_options.wasm_surface == .core);
 
 /// open_end shows an unfinished line as if the stream ended now, so no raw mark shows.
-pub const Mode = union(enum) {
+pub const Mode = enum {
     committed,
-    /// Set to true when an open-end rule changes the text.
-    open_end: *bool,
+    open_end,
 
     pub fn isOpenEnd(self: Mode) bool {
         if (comptime !builds_previews) return false;
-        return switch (self) {
-            .committed => false,
-            .open_end => true,
-        };
-    }
-
-    fn noteFired(self: Mode) void {
-        switch (self) {
-            .committed => {},
-            .open_end => |fired| fired.* = true,
-        }
+        return self == .open_end;
     }
 };
 
@@ -149,7 +138,6 @@ fn renderInline(
     var end_closes: std.ArrayList(u32) = .empty;
     defer end_closes.deinit(alloc);
     try matchDelimiters(alloc, tokens.items, &matches, &end_closes, options.mode);
-    if (scan.rule_fired or end_closes.items.len > 0 or finalRunLeftLiteral(tokens.items, scan.end)) options.mode.noteFired();
 
     const matched: Matched = .{ .matches = matches.items, .end_closes = end_closes.items, .end = scan.end };
     var drawing = options;
@@ -337,16 +325,28 @@ fn tokenize(
             if (mode.isOpenEnd()) {
                 // An unpartnered run opens a code span that runs to the end
                 // of the text. In a table cell, a shorter run that ends the
-                // text may still grow into its closer, so it shows nothing
-                // yet: a cell that got narrower could bring back a layout
-                // the table had left (`expectOpenCellNeverNarrows`).
+                // text may still grow into its closer, and once it closes
+                // `codeSpanAt` strips one leading and one trailing space when
+                // the content is not all spaces. Hide both while open so a
+                // cell never gets narrower and brings back a layout the table
+                // had left (`expectOpenCellNeverNarrows`).
+                var content_start = i + run;
                 var content_end = limit;
                 if (table_cell) {
-                    while (content_end > i + run and text[content_end - 1] == '`') content_end -= 1;
+                    while (content_end > content_start and text[content_end - 1] == '`') content_end -= 1;
                     if (limit - content_end >= run) content_end = limit;
+                    const tentative = text[content_start..content_end];
+                    if (tentative.len >= 1 and tentative[0] == ' ' and
+                        std.mem.trim(u8, tentative, " ").len > 0)
+                    {
+                        content_start += 1;
+                        if (tentative.len >= 2 and tentative[tentative.len - 1] == ' ') {
+                            content_end -= 1;
+                        }
+                    }
                 }
                 try flushLiteral(alloc, text, tokens, literal_start, i);
-                try tokens.append(alloc, .{ .code = text[i + run .. content_end] });
+                try tokens.append(alloc, .{ .code = text[content_start..content_end] });
                 literal_start = limit;
                 i = limit;
                 rule_fired = true;
@@ -1092,9 +1092,10 @@ fn emitTokens(
                 try restoreAfterSpan(alloc, out, code_close_ends, &drawn, depth, options);
             },
             .link_label => |around| {
-                try out.appendSlice(alloc, ansi.inline_code_open);
+                const code = ansi.inlineCodeMark();
+                try out.appendSlice(alloc, code.open);
                 try out.appendSlice(alloc, content);
-                try out.appendSlice(alloc, ansi.inline_code_close);
+                try out.appendSlice(alloc, code.close);
                 try restoreInLinkLabel(alloc, out, &drawn, depth_start, base, around);
             },
             .image_description => try out.appendSlice(alloc, content),
@@ -1369,7 +1370,8 @@ fn endsAttributeOf(closes: []const u8, open: []const u8) bool {
 
 /// A code span at the top level, linked when it holds only a URL.
 fn emitCodeSpan(alloc: Allocator, out: *std.ArrayList(u8), content: []const u8, link_id: *u32) !void {
-    try out.appendSlice(alloc, ansi.inline_code_open);
+    const code = ansi.inlineCodeMark();
+    try out.appendSlice(alloc, code.open);
     if (codeSpanUrlEnd(content)) |url_end| {
         const id = link_id.*;
         link_id.* +%= 1;
@@ -1384,7 +1386,7 @@ fn emitCodeSpan(alloc: Allocator, out: *std.ArrayList(u8), content: []const u8, 
     } else {
         try out.appendSlice(alloc, content);
     }
-    try out.appendSlice(alloc, ansi.inline_code_close);
+    try out.appendSlice(alloc, code.close);
 }
 
 /// A link inside a link label or an image description, as the text it shows.
@@ -2058,8 +2060,7 @@ fn renderMode(alloc: Allocator, text: []const u8, open: bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var link_id: u32 = 1;
-    var fired = false;
-    const mode: Mode = if (open) .{ .open_end = &fired } else .committed;
+    const mode: Mode = if (open) .open_end else .committed;
     try writeInline(alloc, text, &out, null, &link_id, mode);
     return out.toOwnedSlice(alloc);
 }
@@ -2118,7 +2119,7 @@ test "open end runs an unpartnered backtick run to the end of the text" {
     const alloc = std.testing.allocator;
     const out = try renderMode(alloc, "a `b *c", true);
     defer alloc.free(out);
-    try std.testing.expect(std.mem.find(u8, out, ansi.inline_code_open) != null);
+    try std.testing.expect(std.mem.find(u8, out, ansi.inlineCodeMark().open) != null);
     try std.testing.expect(std.mem.find(u8, out, "b *c") != null);
 }
 
@@ -2424,10 +2425,11 @@ test "a code span in a link label shows as code, and the link color comes back a
     const shown = try shownTextForTest(alloc, out);
     defer alloc.free(shown);
     try std.testing.expectEqualStrings("PR #536 merged", shown);
+    const code_mark = ansi.inlineCodeMark();
     const code = try std.mem.concat(alloc, u8, &.{
-        ansi.inline_code_open,
+        code_mark.open,
         "PR #536",
-        ansi.inline_code_close,
+        code_mark.close,
         shared_theme.closingFor(link_style),
         ansi.underline_close,
         ansi.underline_open,
@@ -2498,7 +2500,7 @@ test "an image shows its description as plain text" {
     defer alloc.free(shown);
     try std.testing.expectEqualStrings("▧ alt c", shown);
     try std.testing.expect(std.mem.find(u8, out, ansi.bold_open) == null);
-    try std.testing.expect(std.mem.find(u8, out, ansi.inline_code_open) == null);
+    try std.testing.expect(std.mem.find(u8, out, ansi.inlineCodeMark().open) == null);
 }
 
 test "a bare URL keeps its underscores and stars as text" {
@@ -2580,8 +2582,7 @@ fn renderCellMode(alloc: Allocator, text: []const u8, open: bool) ![]u8 {
     var out: std.ArrayList(u8) = .empty;
     errdefer out.deinit(alloc);
     var link_id: u32 = 1;
-    var fired = false;
-    const mode: Mode = if (open) .{ .open_end = &fired } else .committed;
+    const mode: Mode = if (open) .open_end else .committed;
     try writeTableCellInline(alloc, text, &out, false, null, &link_id, mode);
     return out.toOwnedSlice(alloc);
 }
@@ -2616,7 +2617,8 @@ test "a table cell breaks its line at each form of <br> and keeps the rest liter
     }
     const code = try renderCellMode(alloc, "`a<br>b`", false);
     defer alloc.free(code);
-    const want_code = try std.mem.concat(alloc, u8, &.{ ansi.inline_code_open, "a<br>b", ansi.inline_code_close });
+    const code_mark = ansi.inlineCodeMark();
+    const want_code = try std.mem.concat(alloc, u8, &.{ code_mark.open, "a<br>b", code_mark.close });
     defer alloc.free(want_code);
     try std.testing.expectEqualStrings(want_code, code);
     // A link label renders with table_cell off, so its <br> stays text and the link stays on one line.
@@ -2703,9 +2705,8 @@ fn expectOpenEndProperties(alloc: Allocator, text: []const u8) !void {
 
         var open_tokens: std.ArrayList(Token) = .empty;
         defer open_tokens.deinit(alloc);
-        var fired = false;
-        const open_scan = try tokenize(alloc, text, &open_tokens, null, .{ .open_end = &fired }, table_cell, null);
-        if (try matchesLeaveOpener(alloc, open_tokens.items, .{ .open_end = &fired })) return error.OpenerLeftOpen;
+        const open_scan = try tokenize(alloc, text, &open_tokens, null, .open_end, table_cell, null);
+        if (try matchesLeaveOpener(alloc, open_tokens.items, .open_end)) return error.OpenerLeftOpen;
 
         const committed_out = if (table_cell) try renderCellMode(alloc, text, false) else try renderMode(alloc, text, false);
         defer alloc.free(committed_out);
@@ -2744,6 +2745,26 @@ fn widestOpenCellLine(alloc: Allocator, cell: []const u8) !usize {
     var lines = std.mem.splitScalar(u8, out, payload.table_cell_line_break);
     while (lines.next()) |line| widest = @max(widest, display_width.visibleWidthIgnoringAnsi(line));
     return widest;
+}
+
+test "open table cell never narrows when a space-padded code span closes" {
+    const cases = [_][]const u8{
+        "` a `",
+        "prefix ` a `",
+        "`` a ``",
+        "`` a  ``",
+        "``  ` ``",
+        "```  ` ` ```",
+    };
+    for (cases) |full| {
+        var prev: usize = 0;
+        for (1..full.len + 1) |prefix_len| {
+            try expectOpenCellNeverNarrows(std.testing.allocator, full[0..prefix_len]);
+            const width = try widestOpenCellLine(std.testing.allocator, full[0..prefix_len]);
+            try std.testing.expect(width >= prev);
+            prev = width;
+        }
+    }
 }
 
 test "the decided part of an open line shows as the line does when it ends there" {

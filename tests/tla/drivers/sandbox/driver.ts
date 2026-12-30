@@ -273,7 +273,7 @@ async function runScenario(s: Scenario, dir: string): Promise<Run> {
     if (s.ready === false) config.provider = ["/nonexistent/fx-sandbox-provider"];
     writeFileSync(join(fxHome, "sandbox", "config.json"), JSON.stringify(config));
 
-    const callArgs = s.then ? { yield_time_ms: 500 } : s.tty ? { tty: true } : {};
+    const callArgs = s.then ? { yield_time_ms: 0 } : s.tty ? { tty: true } : {};
     const responses: unknown[] = [fakeShellRun("run_1", remote, { ...callArgs, ...(s.timeoutMs ? { timeout_ms: s.timeoutMs } : {}) })];
     if (s.then === "stop") {
       responses.push(async (body: string) => {

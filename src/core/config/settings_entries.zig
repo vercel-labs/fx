@@ -385,7 +385,7 @@ test "stable collect omits experimental and experimental-only secondary settings
     const alloc = std.testing.allocator;
     var profile = try parseForTest(
         \\{"fast_mode":true,"env_allow":["GH_TOKEN"],"sandbox_team":"acme","sandbox_project":"web",
-        \\ "experimental":{"hooks":true,"mods":true,"sandbox_execution":true}}
+        \\ "experimental":{"hooks":true,"inline_tool_images":true,"sandbox_execution":true}}
     );
     defer profile.deinit();
     var entries = try collectFor(alloc, .{ .profile = profile.value, .workspace_root = "/w" }, .all, false);

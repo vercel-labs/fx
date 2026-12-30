@@ -4,6 +4,7 @@ import json
 import pathlib
 import tempfile
 import unittest
+from unittest import mock
 
 from scripts import e2e_shard_weights as weights
 
@@ -152,6 +153,51 @@ class CommandTests(unittest.TestCase):
             with self.subTest(count=count):
                 self.assertEqual(1, weights.main(["e2e_shard_weights", "fetch", "/tmp/logs", "--runs", count]))
         self.assertEqual(2, weights.main(["e2e_shard_weights", "other"]))
+
+
+class FetchTests(unittest.TestCase):
+    def test_fetch_paginates_jobs_and_downloads_only_passing_numbered_shards(self) -> None:
+        calls: list[tuple[str, ...]] = []
+        pr_log = LOG.replace("Running E2E shard 1/2 (3 files):", "Running E2E job 2/35 (3 files):")
+
+        def fake_gh(*args: str) -> str:
+            calls.append(args)
+            if args == (
+                "api",
+                "repos/vercel-labs/fx/actions/workflows/pr.yml/runs?branch=main&event=push&status=success&per_page=1",
+            ):
+                return json.dumps({"workflow_runs": [{"id": 50955641039, "head_sha": "114123b281911fae"}]})
+            if args == (
+                "api",
+                "--paginate",
+                "--slurp",
+                "repos/vercel-labs/fx/actions/runs/50955641039/jobs?per_page=100&filter=latest",
+            ):
+                return json.dumps(
+                    [
+                        {"jobs": [{"id": 10, "name": "Build fx", "conclusion": "success"}]},
+                        {
+                            "jobs": [
+                                {"id": 20, "name": "E2E (MCP conformance)", "conclusion": "success"},
+                                {"id": 21, "name": "E2E (1/35)", "conclusion": "success"},
+                                {"id": 22, "name": "E2E (2/35)", "conclusion": "failure"},
+                            ]
+                        },
+                        {"jobs": [{"id": 30, "name": "E2E (35/35)", "conclusion": "success"}]},
+                    ]
+                )
+            if args == ("api", "--allow-escape-sequences", "repos/vercel-labs/fx/actions/jobs/21/logs"):
+                return LOG
+            if args == ("api", "--allow-escape-sequences", "repos/vercel-labs/fx/actions/jobs/30/logs"):
+                return pr_log
+            raise AssertionError(f"unexpected gh call: {args}")
+
+        with tempfile.TemporaryDirectory() as temp, mock.patch.object(weights, "_gh", side_effect=fake_gh):
+            root = pathlib.Path(temp)
+            weights.fetch(root, 1)
+            saved = sorted(p.name for p in (root / "50955641039").glob("*.log"))
+            self.assertEqual(["21.log", "30.log"], saved)
+            self.assertEqual({"a.test.ts": 10.0, "b.test.ts#1/2": 18.0, "b.test.ts#2/2": 4.0}, weights.unit_seconds(pr_log))
 
 
 if __name__ == "__main__":

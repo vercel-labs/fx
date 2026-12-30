@@ -14,11 +14,7 @@ WORKFLOWS = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows
 # The checks branch protection requires on main, and the workflow that reports
 # each one.
 REQUIRED_CHECKS = {
-    "Shellcheck": "ci.yml",
-    "Build & Test": "ci.yml",
-    "E2E (deterministic)": "ci.yml",
-    "Startup Latency": "bench.yml",
-    "macOS arm64": "macos.yml",
+    "CI": "pr.yml",
 }
 
 
@@ -176,12 +172,16 @@ class MergeGroupTests(unittest.TestCase):
 
     def test_no_required_check_skips_by_event(self) -> None:
         # GitHub counts a skipped required check as passed, so a required job
-        # whose `if:` depends on the event would pass a queue run unchecked.
-        # The aggregate jobs fail on their own when a job they need is skipped.
+        # whose `if:` skips merge_group would pass a queue run unchecked.
+        # The pr.yml gate only skips closed pull requests (so merge_group and
+        # push always run it).
         for check, file in REQUIRED_CHECKS.items():
             with self.subTest(check):
                 workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
-                self.assertNotIn("event_name", job_condition(workflow, check))
+                cond = job_condition(workflow, check)
+                self.assertNotIn("merge_group", cond)
+                if "event_name" in cond:
+                    self.assertIn("github.event_name != 'pull_request'", cond)
 
     def test_the_condition_reader_sees_an_event_condition(self) -> None:
         workflow = "on:\n  merge_group:\njobs:\n  lint:\n    name: Shellcheck\n    if: github.event_name != 'merge_group'\n    runs-on: x\n"
@@ -231,17 +231,15 @@ class MergeGroupTests(unittest.TestCase):
                 self.assertTrue(cancels_in_progress(workflow, "merge_group"))
 
     def test_a_push_to_main_still_waits_for_the_running_ci(self) -> None:
-        workflow = (WORKFLOWS / "ci.yml").read_text(encoding="utf-8")
+        workflow = (WORKFLOWS / "pr.yml").read_text(encoding="utf-8")
         self.assertFalse(cancels_in_progress(workflow, "push"))
         self.assertTrue(cancels_in_progress(workflow, "pull_request"))
-        self.assertFalse(cancels_in_progress(workflow, "merge_group", dev_gate=True))
+        self.assertTrue(cancels_in_progress(workflow, "merge_group"))
 
     def test_a_newer_push_to_main_never_cancels_a_running_run(self) -> None:
-        # Merges land faster than these runs finish. From Dec 7 to Dec 10,
-        # 2026, while tla-mcp-call.yml, tla-mods.yml, and bench.yml cancelled
-        # on push, 656, 550, and 515 of about 690 push runs each ended
-        # cancelled, so main almost never got their result. A newer push
-        # waits instead, and GitHub keeps only the newest waiting run.
+        # Merges land faster than these runs finish. A newer push or scheduled
+        # run waits instead of cancelling a running run, and GitHub keeps only
+        # the newest waiting run.
         checked = set()
         for path in sorted(WORKFLOWS.glob("*.yml")):
             workflow = path.read_text(encoding="utf-8")
@@ -255,14 +253,12 @@ class MergeGroupTests(unittest.TestCase):
                 with self.subTest(workflow=path.name, event=event):
                     self.assertFalse(cancels_in_progress(workflow, event))
             checked.add(path.name)
-        self.assertLessEqual({"ci.yml", "bench.yml", "tla-mcp-call.yml", "tla-mods.yml"}, checked)
+        self.assertLessEqual({"pr.yml", "nightly.yml", "maintenance.yml"}, checked)
 
     def test_a_pull_request_still_cancels_its_running_run(self) -> None:
-        for file in ("ci.yml", "bench.yml", "tla-mcp-call.yml", "tla-mods.yml"):
-            with self.subTest(file):
-                workflow = (WORKFLOWS / file).read_text(encoding="utf-8")
-                self.assertTrue(cancels_in_progress(workflow, "pull_request"))
-                self.assertFalse(cancels_in_progress(workflow, "workflow_dispatch"))
+        workflow = (WORKFLOWS / "pr.yml").read_text(encoding="utf-8")
+        self.assertTrue(cancels_in_progress(workflow, "pull_request"))
+        self.assertFalse(cancels_in_progress(workflow, "push"))
 
     def test_the_concurrency_readers_read_only_the_whole_top_level_header(self) -> None:
         # A header with a comment after it is still the concurrency header,
@@ -347,7 +343,7 @@ class MergeGroupTests(unittest.TestCase):
             with self.subTest(name):
                 with self.assertRaises(AssertionError):
                     cancels_in_progress(workflow(value), "merge_group")
-        # The forms ci.yml uses still read the same.
+        # The forms pr.yml uses still read the same.
         self.assertTrue(cancels_in_progress(workflow("${{ !(inputs.dev_gate) && !(github.event_name != 'merge_group') }}"), "merge_group"))
         self.assertTrue(cancels_in_progress(workflow("${{ inputs.dev_gate == false }}"), "merge_group"))
         self.assertTrue(cancels_in_progress(workflow("${{ (github.event_name == 'push') == false }}"), "merge_group"))

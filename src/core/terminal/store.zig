@@ -1,5 +1,7 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const fmt_rt = @import("../shared/fmt_rt.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const contracts = @import("contracts.zig");
 const operation = @import("operation.zig");
@@ -491,6 +493,8 @@ pub const ProfileStore = struct {
     /// `open_terminal` refuses these ids and `ownerCatalog` leaves them out
     /// (`tests/tla/terminal/TerminalLifecycle.tla` `NoIndexBeforeStartReturns`).
     starting: std.ArrayList([]u8) = .empty,
+    test_output_changed: if (builtin.is_test) std.Io.Condition else void = if (builtin.is_test) .init else {},
+    test_output_seq: if (builtin.is_test) u64 else void = if (builtin.is_test) 0 else {},
 
     /// The folder above FX_HOME could not be opened. A link to nothing is
     /// refused as NotDir, as the session store refuses it; a folder that is
@@ -628,11 +632,46 @@ pub const ProfileStore = struct {
         }
     }
 
+    /// Test-only: reports whether `session_id` has an unfinished start mark.
     pub fn is_starting(self: *ProfileStore, session_id: []const u8) bool {
+        if (comptime !builtin.is_test) @compileError("is_starting is test-only");
         const zio = io_mod.getIo();
         self.mutex.lockUncancelable(zio);
         defer self.mutex.unlock(zio);
         return self.starting_locked(session_id);
+    }
+
+    fn note_output_change_locked(self: *ProfileStore, zio: std.Io) void {
+        if (comptime !builtin.is_test) @compileError("note_output_change_locked is test-only");
+        self.test_output_seq +%= 1;
+        self.test_output_changed.broadcast(zio);
+    }
+
+    /// Test-only: returns the monotonic sequence incremented on durable output or terminal-state updates.
+    pub fn output_seq_for_test(self: *ProfileStore) u64 {
+        if (comptime !builtin.is_test) @compileError("output_seq_for_test is test-only");
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        return self.test_output_seq;
+    }
+
+    /// Test-only: blocks until `output_seq_for_test` advances past `after_seq` or `deadline_ms` expires.
+    pub fn wait_output_change_for_test(self: *ProfileStore, after_seq: u64, deadline_ms: i64) !void {
+        if (comptime !builtin.is_test) @compileError("wait_output_change_for_test is test-only");
+        const zio = io_mod.getIo();
+        self.mutex.lockUncancelable(zio);
+        defer self.mutex.unlock(zio);
+        while (self.test_output_seq == after_seq) {
+            const left = deadline_ms - io_mod.awakeMilliTimestamp();
+            if (left <= 0) return error.TestUnexpectedResult;
+            self.test_output_changed.waitTimeout(zio, &self.mutex, .{
+                .duration = .{ .clock = .awake, .raw = .fromMilliseconds(left) },
+            }) catch |err| switch (err) {
+                error.Timeout => return error.TestUnexpectedResult,
+                error.Canceled => |e| return e,
+            };
+        }
     }
 
     fn starting_locked(self: *ProfileStore, session_id: []const u8) bool {
@@ -642,7 +681,7 @@ pub const ProfileStore = struct {
         return false;
     }
 
-    pub fn unregister_resident(
+    fn unregister_resident(
         self: *ProfileStore,
         session: *DurableSession,
     ) void {
@@ -921,7 +960,7 @@ pub const ProfileStore = struct {
                 &capability,
                 terminal_id,
             ) catch continue;
-            defer authority.deinit();
+            defer mem_utils.deinitParsed(authority);
             if (!owner_catalog_scope_matches(
                 claim.principal,
                 authority.value.grant.principal,
@@ -935,17 +974,8 @@ pub const ProfileStore = struct {
             );
             const session_id = try self.alloc.dupe(u8, record.session_id);
             errdefer self.alloc.free(session_id);
-            const cwd = try self.alloc.dupe(u8, record.cwd);
-            errdefer self.alloc.free(cwd);
-            const workspace_root = try self.alloc.dupe(
-                u8,
-                authority.value.grant.principal.workspace_root,
-            );
-            errdefer self.alloc.free(workspace_root);
             try result.entries.append(self.alloc, .{
                 .facts = facts_from_record(record, session_id),
-                .cwd = cwd,
-                .workspace_root = workspace_root,
                 .authorization = catalog_authorization(
                     &record,
                     &authority.value,
@@ -1011,6 +1041,7 @@ pub const ProfileStore = struct {
                     break :blk &detached.?;
                 };
                 defer if (detached) |*value| value.deinit();
+                if (session.commit_indeterminate) continue;
                 try session.retry_journal_cleanup();
                 try session.retry_checkpoint_cleanup();
                 try session.retry_event_cleanup_locked();
@@ -1148,12 +1179,6 @@ pub const ProfileStore = struct {
             if (self.is_resident(terminal_id)) continue;
             var session = self.open_existing(owner_id, terminal_id) catch |err| {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
-                try recovered.append_diagnostic(
-                    self.alloc,
-                    owner_id,
-                    terminal_id,
-                    @errorName(err),
-                );
                 continue;
             };
             var keep = false;
@@ -1162,7 +1187,7 @@ pub const ProfileStore = struct {
                 .running, .unknown => continue,
                 .gone => {},
             }
-            try self.recover_terminal(recovered, owner_id, terminal_id, &session, now_ms);
+            try self.recover_terminal(owner_id, terminal_id, &session, now_ms);
             try recovered.sessions.append(self.alloc, session);
             keep = true;
         }
@@ -1171,110 +1196,26 @@ pub const ProfileStore = struct {
     /// Repairs one record whose owner process instance is gone.
     fn recover_terminal(
         self: *ProfileStore,
-        recovered: *RecoveredList,
         owner_id: []const u8,
         terminal_id: []const u8,
         session: *DurableSession,
         now_ms: i64,
     ) !void {
-        const repaired_close = session.reconcile_close_transaction(now_ms) catch |err| switch (classify_close_recovery_error(err)) {
+        _ = session.reconcile_close_transaction(now_ms) catch |err| switch (classify_close_recovery_error(err)) {
             .isolate => blk: {
                 try session.isolate_invalid_close_transaction(now_ms);
-                try recovered.append_diagnostic(
-                    self.alloc,
-                    owner_id,
-                    terminal_id,
-                    "InvalidCloseTransaction",
-                );
                 break :blk false;
             },
             .propagate => return err,
         };
-        if (repaired_close) {
-            try recovered.append_diagnostic(
-                self.alloc,
-                owner_id,
-                terminal_id,
-                "CloseTransactionReconciled",
-            );
-        }
-        const removed_orphans = session.reconcile_unreferenced_artifacts() catch |err| blk: {
-            try recovered.append_diagnostic(
-                self.alloc,
-                owner_id,
-                terminal_id,
-                @errorName(err),
-            );
-            break :blk false;
-        };
-        if (removed_orphans) {
-            try recovered.append_diagnostic(
-                self.alloc,
-                owner_id,
-                terminal_id,
-                "UnreferencedArtifacts",
-            );
-        }
-        const repaired_authority = session.reconcile_authority() catch |err| blk: {
+        _ = session.reconcile_unreferenced_artifacts() catch false;
+        _ = session.reconcile_authority() catch |err| blk: {
             if (!is_definitive_recovery_authority_error(err)) return err;
-            try recovered.append_diagnostic(
-                self.alloc,
-                owner_id,
-                terminal_id,
-                @errorName(err),
-            );
             break :blk false;
         };
-        if (repaired_authority) {
-            try recovered.append_diagnostic(
-                self.alloc,
-                owner_id,
-                terminal_id,
-                "AuthorityRecordReconciled",
-            );
-        }
-        const repaired_journal = session.reconcile_journals() catch |err| blk: {
-            try recovered.append_diagnostic(
-                self.alloc,
-                owner_id,
-                terminal_id,
-                @errorName(err),
-            );
-            break :blk false;
-        };
-        if (repaired_journal) {
-            try recovered.append_diagnostic(
-                self.alloc,
-                owner_id,
-                terminal_id,
-                "CorruptJournalChain",
-            );
-        }
-        session.reconcile_checkpoint() catch |err| {
-            try recovered.append_diagnostic(
-                self.alloc,
-                owner_id,
-                terminal_id,
-                @errorName(err),
-            );
-        };
-        const repaired_events = session.reconcile_events() catch |err| blk: {
-            try recovered.append_diagnostic(
-                self.alloc,
-                owner_id,
-                terminal_id,
-                @errorName(err),
-            );
-            break :blk false;
-        };
-        if (repaired_events) {
-            try recovered.append_diagnostic(
-                self.alloc,
-                owner_id,
-                terminal_id,
-                "CorruptEventChain",
-            );
-        }
+        _ = session.reconcile_journals() catch false;
+        session.reconcile_checkpoint() catch {};
+        _ = session.reconcile_events() catch false;
         const decision = recovery.reconcile(.{
             .record = .valid,
             .lifecycle = session.record.lifecycle,
@@ -1285,7 +1226,6 @@ pub const ProfileStore = struct {
                 self.process_provider,
                 session.record,
             ),
-            .checkpoint = checkpoint_evidence_for(session.record),
         });
         switch (decision.disposition) {
             .mark_lost => {
@@ -1310,8 +1250,6 @@ pub const ProfileStore = struct {
                 }
             },
             .retain_final => {},
-            // An absent owner can never retain a live terminal.
-            .retain_live, .unavailable, .isolate_corrupt => unreachable,
         }
         session.release_completed_handles();
     }
@@ -1319,13 +1257,9 @@ pub const ProfileStore = struct {
 
 const CatalogEntry = struct {
     facts: contracts.SessionFacts,
-    cwd: []u8,
-    workspace_root: []u8,
     authorization: Authorization,
 
     fn deinit(self: *CatalogEntry, alloc: Allocator) void {
-        alloc.free(self.workspace_root);
-        alloc.free(self.cwd);
         alloc.free(self.facts.session_id);
         self.* = undefined;
     }
@@ -1342,55 +1276,18 @@ const CatalogList = struct {
     }
 };
 
-const RecoveryDiagnostic = struct {
-    owner_session_id: []u8,
-    terminal_session_id: []u8,
-    reason: []u8,
-
-    fn deinit(self: *RecoveryDiagnostic, alloc: Allocator) void {
-        alloc.free(self.reason);
-        alloc.free(self.terminal_session_id);
-        alloc.free(self.owner_session_id);
-        self.* = undefined;
-    }
-};
-
 const RecoveredList = struct {
     profile: ?*ProfileStore = null,
     sessions: std.ArrayList(DurableSession) = .empty,
-    diagnostics: std.ArrayList(RecoveryDiagnostic) = .empty,
 
     pub fn deinit(self: *RecoveredList) void {
         const profile = self.profile orelse {
             std.debug.assert(self.sessions.items.len == 0);
-            std.debug.assert(self.diagnostics.items.len == 0);
             return;
         };
         for (self.sessions.items) |*session| session.deinit();
         self.sessions.deinit(profile.alloc);
-        for (self.diagnostics.items) |*diagnostic| {
-            diagnostic.deinit(profile.alloc);
-        }
-        self.diagnostics.deinit(profile.alloc);
         self.* = undefined;
-    }
-
-    fn append_diagnostic(
-        self: *RecoveredList,
-        alloc: Allocator,
-        owner_session_id: []const u8,
-        terminal_session_id: []const u8,
-        reason: []const u8,
-    ) !void {
-        const owner = try alloc.dupe(u8, owner_session_id);
-        errdefer alloc.free(owner);
-        const terminal = try alloc.dupe(u8, terminal_session_id);
-        errdefer alloc.free(terminal);
-        try self.diagnostics.append(alloc, .{
-            .owner_session_id = owner,
-            .terminal_session_id = terminal,
-            .reason = try alloc.dupe(u8, reason),
-        });
     }
 };
 
@@ -1557,20 +1454,6 @@ fn reconcile_takeover_owner_record(
         .{record.session_id},
     );
     return true;
-}
-
-fn checkpoint_evidence_for(record: Record) recovery.CheckpointEvidence {
-    return switch (record.screen_recovery) {
-        .available => .valid_contiguous,
-        .unavailable => |reason| switch (reason) {
-            .missing => .missing,
-            .corrupt => .corrupt,
-            .unsupported_schema => .unsupported,
-            .retention_evicted => .retention_evicted,
-            .raw_gap => .disconnected,
-            .resize_uncheckpointed => .resize_uncheckpointed,
-        },
-    };
 }
 
 const PayloadCandidate = struct {
@@ -1749,8 +1632,8 @@ fn cleanup_session_artifacts_in(
             error.FileNotFound => {},
             else => debug_trace.logf(
                 "terminal_store",
-                "partial artifact cleanup failed file={s} err={s}",
-                .{ name, @errorName(err) },
+                "partial artifact cleanup failed file={s} err={t}",
+                .{ name, err },
             ),
         };
     }
@@ -1848,7 +1731,7 @@ fn record_wire(record: Record) RecordWire {
 
 fn render_json(alloc: Allocator, value: anytype) ![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
-    defer out.deinit();
+    defer mem_utils.deinit_writer_allocating(&out);
     text_utils.writeJsonCompact(value, &out.writer) catch
         return error.OutOfMemory;
     out.writer.writeByte('\n') catch return error.OutOfMemory;
@@ -1931,7 +1814,7 @@ fn clone_record(alloc: Allocator, wire: RecordWire) Allocator.Error!Record {
 }
 
 fn parse_record(alloc: Allocator, bytes: []const u8) !Record {
-    var parsed = json_decode.parseFromSlice(
+    const parsed = json_decode.parseFromSlice(
         RecordWire,
         alloc,
         bytes,
@@ -1940,7 +1823,7 @@ fn parse_record(alloc: Allocator, bytes: []const u8) !Record {
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidTerminalRecord,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value.schema_version != record_schema_version) {
         return error.UnsupportedTerminalSchema;
     }
@@ -2061,7 +1944,7 @@ fn load_event(
         else => return err,
     };
     defer alloc.free(bytes);
-    var parsed = json_decode.parseFromSlice(
+    const parsed = json_decode.parseFromSlice(
         EventWire,
         alloc,
         bytes,
@@ -2070,7 +1953,7 @@ fn load_event(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidDurableEvent,
     };
-    defer parsed.deinit();
+    defer mem_utils.deinitParsed(parsed);
     if (parsed.value.schema_version != event_schema_version or
         parsed.value.event.id != event_id)
     {
@@ -2204,8 +2087,8 @@ fn verify_owner_catalog_claim(
         "catalog-authority-{s}.json",
         .{&key},
     );
-    var authority = try load_owner_catalog_authority(alloc, &capability, name);
-    defer authority.deinit();
+    const authority = try load_owner_catalog_authority(alloc, &capability, name);
+    defer mem_utils.deinitParsed(authority);
     try verify_owner_catalog_authority(authority.value, claim);
 }
 
@@ -2310,16 +2193,6 @@ pub const CloseCommitOutcome = union(enum) {
     indeterminate: anyerror,
 };
 
-const EventReplay = struct {
-    events: []DurableEvent,
-    next_event_id: u64,
-
-    pub fn deinit(self: *EventReplay, alloc: Allocator) void {
-        alloc.free(self.events);
-        self.* = undefined;
-    }
-};
-
 pub const Authorization = struct {
     actor: contracts.ActorRole,
     controls: contracts.AllowedControls,
@@ -2388,8 +2261,8 @@ pub fn loadOrCreateOwnerCatalogClaim(
     defer authority_lock.release();
 
     if (load_owner_catalog_authority(alloc, owner, catalog_authority_name)) |parsed_value| {
-        var parsed = parsed_value;
-        defer parsed.deinit();
+        const parsed = parsed_value;
+        defer mem_utils.deinitParsed(parsed);
         var proof = try read_owner_catalog_proof(alloc, owner, catalog_proof_name);
         defer std.crypto.secureZero(u8, @volatileCast(proof.bytes[0..]));
         const claim = contracts.OwnerCatalogAuthorityClaim{
@@ -2442,7 +2315,7 @@ pub fn reloadOwnerAuthorityClaim(
         return error.PrincipalMismatch;
     }
     const authority = try load_authority(alloc, owner, input.terminal_session_id);
-    defer authority.deinit();
+    defer mem_utils.deinitParsed(authority);
     const principal = authority.value.grant.principal;
     if (!std.mem.eql(u8, principal.profile_user, input.profile_user) or
         !std.mem.eql(u8, principal.durable_session_id, input.durable_session_id) or
@@ -2460,62 +2333,6 @@ pub fn reloadOwnerAuthorityClaim(
         .actor = input.actor,
         .generation = record.authority_generation,
     });
-}
-
-/// Mints the session-shaped claim used only for an interactive human
-/// takeover. The proof remains an owner-catalog proof; the host recognizes
-/// and verifies that proof separately from the terminal's agent grant.
-fn reloadHumanTakeoverAuthorityClaim(
-    alloc: Allocator,
-    owner: *session_child_store.SessionChildCapability,
-    input: OwnerAuthorityReload,
-) !operation.OwnedAuthorityClaim {
-    try contracts.validate_session_id(input.terminal_session_id);
-    try contracts.validate_session_id(input.durable_session_id);
-    if (input.actor != .human) return error.ActorRoleMismatch;
-
-    var record = try load_record(alloc, owner, input.terminal_session_id);
-    defer record.deinit(alloc);
-    if (!std.mem.eql(u8, record.owner_session_id, input.durable_session_id)) {
-        return error.PrincipalMismatch;
-    }
-    const authority = try load_authority(alloc, owner, input.terminal_session_id);
-    defer authority.deinit();
-    const principal = authority.value.grant.principal;
-    if (!std.mem.eql(u8, principal.profile_user, input.profile_user) or
-        !std.mem.eql(u8, principal.durable_session_id, input.durable_session_id) or
-        !std.mem.eql(u8, principal.workspace_root, input.workspace_root) or
-        principal.transport_role != input.transport_role or
-        !std.mem.eql(u8, principal.cwd, record.cwd) or
-        principal.backend != record.backend or
-        principal.lifetime != .session or
-        authority.value.revoked or record.authority_revoked)
-    {
-        return error.PrincipalMismatch;
-    }
-    if (authority.value.grant.actor == .human) {
-        return reloadAuthorityClaim(alloc, owner, .{
-            .terminal_session_id = input.terminal_session_id,
-            .principal = principal,
-            .actor = .human,
-            .generation = record.authority_generation,
-        });
-    }
-
-    var catalog = try loadOrCreateOwnerCatalogClaim(alloc, owner, .{
-        .profile_user = input.profile_user,
-        .durable_session_id = input.durable_session_id,
-        .workspace_root = input.workspace_root,
-        .transport_role = input.transport_role,
-        .actor = .human,
-    });
-    defer catalog.deinit();
-    return operation.ownAuthorityClaim(alloc, .{
-        .principal = principal,
-        .actor = .human,
-        .generation = record.authority_generation,
-        .proof = .{ .bytes = catalog.view().proof.bytes },
-    }, .humanTakeover());
 }
 
 /// Reloads a proof only through the managed-child capability of the durable fx
@@ -2545,7 +2362,7 @@ fn reloadAuthorityClaim(
         owner,
         input.terminal_session_id,
     );
-    defer authority.deinit();
+    defer mem_utils.deinitParsed(authority);
     if (record.authority_revoked or authority.value.revoked) {
         return failReloadedAuthorityClaim(error.AuthorityRevoked);
     }
@@ -2602,6 +2419,8 @@ pub const DurableSession = struct {
     state: ?session_child_store.SessionChildCapability,
     record: Record,
     journal: ?session_child_store.ManagedFile,
+    journal_hasher: ?std.crypto.hash.sha2.Sha256 = null,
+    commit_indeterminate: bool = false,
     registered: bool = false,
 
     pub fn create(profile: *ProfileStore, input: CreateInput) !DurableSession {
@@ -2624,7 +2443,7 @@ pub const DurableSession = struct {
         );
         defer proofs.deinit();
         return create_started(profile, input, &state, &proofs) catch |err| {
-            if (err != error.InjectedCrash) {
+            if ((comptime !builtin.is_test) or err != error.InjectedCrash) {
                 cleanup_partial_start(
                     profile.alloc,
                     &state,
@@ -2734,15 +2553,15 @@ pub const DurableSession = struct {
         );
         errdefer journal.deinit();
         try journal.sync();
-        if (profile.options.fail_at == .after_journal_create) {
+        if (failAt(profile.options, .after_journal_create)) {
             return error.InjectedCrash;
         }
 
         try write_proof(alloc, proofs, input.session_id, input.persistence.proof);
-        if (profile.options.fail_at == .after_proof_write) {
+        if (failAt(profile.options, .after_proof_write)) {
             return error.InjectedCrash;
         }
-        if (profile.options.fail_at == .grant) return error.InjectedFailure;
+        if (failAt(profile.options, .grant)) return error.InjectedFailure;
         try write_authority(
             alloc,
             state,
@@ -2751,16 +2570,17 @@ pub const DurableSession = struct {
             input.persistence.proof,
             false,
         );
-        if (profile.options.fail_at == .after_authority_write) {
+        if (failAt(profile.options, .after_authority_write)) {
             return error.InjectedCrash;
         }
-        if (profile.options.fail_at == .start) return error.InjectedFailure;
+        if (failAt(profile.options, .start)) return error.InjectedFailure;
         try save_record(alloc, state, record);
         return .{
             .profile = profile,
             .state = state.*,
             .record = record,
             .journal = journal,
+            .journal_hasher = .init(.{}),
         };
     }
 
@@ -2776,6 +2596,7 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         if (self.record.lifecycle != .starting or self.record.pid != null) {
             return error.InvalidLifecycle;
         }
@@ -2789,6 +2610,7 @@ pub const DurableSession = struct {
         }
         if (self.journal) |*journal| journal.deinit();
         self.journal = null;
+        self.journal_hasher = null;
         var proofs = try self.profile.open_capability(
             self.record.owner_session_id,
             true,
@@ -2803,7 +2625,18 @@ pub const DurableSession = struct {
         );
     }
 
+    fn require_consistent_commit(self: *const DurableSession) !void {
+        if (self.commit_indeterminate) return error.SessionChildCommitIndeterminate;
+    }
+
     fn state_capability(
+        self: *DurableSession,
+    ) !*session_child_store.SessionChildCapability {
+        try self.require_consistent_commit();
+        return self.open_state_capability();
+    }
+
+    fn open_state_capability(
         self: *DurableSession,
     ) !*session_child_store.SessionChildCapability {
         if (self.state == null) {
@@ -2827,6 +2660,7 @@ pub const DurableSession = struct {
         if (!is_completed(self.record.lifecycle)) return;
         if (self.journal) |*journal| journal.deinit();
         self.journal = null;
+        self.journal_hasher = null;
         if (self.state) |*state| state.deinit();
         self.state = null;
     }
@@ -2884,6 +2718,7 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         if (self.record.timed_out) return;
         if (self.record.timeout_at_ms == null) return error.InvalidLifecycle;
         const previous_timed_out = self.record.timed_out;
@@ -2905,8 +2740,9 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         if (bytes.len == 0) return;
-        if (self.profile.options.fail_at == .append) return error.InjectedFailure;
+        if (failAt(self.profile.options, .append)) return error.InjectedFailure;
         const appended_len = std.math.cast(u64, bytes.len) orelse
             return error.CapacityExceeded;
         const reserve = try checkpoint_reserve_bytes(self.record.dimensions);
@@ -2944,6 +2780,11 @@ pub const DurableSession = struct {
             error.CapacityExceeded => {
                 self.evict_live_covered_journals() catch
                     return error.CapacityExceeded;
+                retained_after = std.math.add(
+                    u64,
+                    self.record.journal_payload_bytes,
+                    appended_len,
+                ) catch return error.CapacityExceeded;
                 try self.profile.ensure_profile_capacity(
                     appended_len,
                     self.record.session_id,
@@ -2970,135 +2811,7 @@ pub const DurableSession = struct {
             remaining = remaining[write_len..];
         }
         std.debug.assert(self.record.journal_payload_bytes == retained_after);
-    }
-
-    pub fn begin_raw_gap(self: *DurableSession, now_ms: i64) !contracts.RawGap {
-        const zio = io_mod.getIo();
-        self.profile.mutex.lockUncancelable(zio);
-        defer self.profile.mutex.unlock(zio);
-        if (!is_live(self.record.lifecycle)) return error.InvalidLifecycle;
-        const next_segment = std.math.add(
-            u64,
-            self.record.output_cursor.segment,
-            1,
-        ) catch return error.CapacityExceeded;
-        const next_cursor = contracts.RawCursor{
-            .segment = next_segment,
-            .offset = 0,
-        };
-        const collapse_previous_gap = self.record.raw_gap != null;
-        const gap = contracts.RawGap{
-            .missing_from = if (collapse_previous_gap)
-                self.record.available_from
-            else
-                self.record.output_cursor,
-            .available_from = next_cursor,
-        };
-        const previous_files = self.record.journal_files;
-        const expanded = try self.profile.alloc.alloc(
-            JournalFile,
-            if (collapse_previous_gap) 1 else previous_files.len + 1,
-        );
-        errdefer self.profile.alloc.free(expanded);
-        if (!collapse_previous_gap) {
-            @memcpy(expanded[0..previous_files.len], previous_files);
-        }
-        const next_file_id = std.math.add(
-            u64,
-            previous_files[previous_files.len - 1].file_id,
-            1,
-        ) catch return error.CapacityExceeded;
-        expanded[expanded.len - 1] = .{
-            .file_id = next_file_id,
-            .range = .{ .start = next_cursor, .end = next_cursor },
-            .payload_bytes = 0,
-            .checksum = contracts.checkpoint_checksum(""),
-        };
-        const name = try journal_name(
-            self.profile.alloc,
-            self.record.session_id,
-            next_file_id,
-        );
-        defer self.profile.alloc.free(name);
-        var journal = try (try self.state_capability()).createExclusiveFile(
-            self.profile.alloc,
-            .terminal_state,
-            name,
-        );
-        var journal_owned = true;
-        errdefer if (journal_owned) {
-            journal.deinit();
-            if (self.state_capability() catch null) |capability| {
-                capability.delete(.terminal_state, name) catch {};
-            }
-        };
-        try journal.sync();
-
-        const previous_cursor = self.record.output_cursor;
-        const previous_available = self.record.available_from;
-        const previous_gap = self.record.raw_gap;
-        const previous_exact = self.record.raw_replay_exact;
-        const previous_journal_bytes = self.record.journal_payload_bytes;
-        const previous_journal_cleanup = self.record.journal_cleanup_through;
-        const previous_recovery = self.record.screen_recovery;
-        const previous_checkpoint_bytes = self.record.checkpoint_payload_bytes;
-        const previous_checkpoint_generation = self.record.checkpoint_generation;
-        const previous_checkpoint_cleanup = self.record.checkpoint_cleanup_generation;
-        const previous_updated_at_ms = self.record.updated_at_ms;
-        self.record.journal_files = expanded;
-        self.record.output_cursor = next_cursor;
-        if (collapse_previous_gap) {
-            self.record.available_from = next_cursor;
-            self.record.journal_payload_bytes = 0;
-            self.record.journal_cleanup_through = @max(
-                self.record.journal_cleanup_through,
-                previous_files[previous_files.len - 1].file_id,
-            );
-        }
-        self.record.raw_gap = gap;
-        self.record.raw_replay_exact = false;
-        self.record.screen_recovery = .{ .unavailable = .raw_gap };
-        self.record.checkpoint_payload_bytes = 0;
-        self.record.checkpoint_generation = 0;
-        self.record.checkpoint_cleanup_generation = if (previous_checkpoint_generation == 0)
-            previous_checkpoint_cleanup
-        else
-            previous_checkpoint_generation;
-        self.record.updated_at_ms = now_ms;
-        save_record(
-            self.profile.alloc,
-            try self.state_capability(),
-            self.record,
-        ) catch |err| {
-            self.record.journal_files = previous_files;
-            self.record.output_cursor = previous_cursor;
-            self.record.available_from = previous_available;
-            self.record.raw_gap = previous_gap;
-            self.record.raw_replay_exact = previous_exact;
-            self.record.journal_payload_bytes = previous_journal_bytes;
-            self.record.journal_cleanup_through = previous_journal_cleanup;
-            self.record.screen_recovery = previous_recovery;
-            self.record.checkpoint_payload_bytes = previous_checkpoint_bytes;
-            self.record.checkpoint_generation = previous_checkpoint_generation;
-            self.record.checkpoint_cleanup_generation = previous_checkpoint_cleanup;
-            self.record.updated_at_ms = previous_updated_at_ms;
-            return err;
-        };
-        self.profile.alloc.free(previous_files);
-        if (self.journal) |*previous| previous.deinit();
-        self.journal = journal;
-        journal_owned = false;
-        self.retry_journal_cleanup() catch |err| debug_trace.logf(
-            "terminal_store",
-            "raw gap journal cleanup deferred id={s} err={s}",
-            .{ self.record.session_id, @errorName(err) },
-        );
-        self.retry_checkpoint_cleanup() catch |err| debug_trace.logf(
-            "terminal_store",
-            "raw gap checkpoint cleanup deferred id={s} err={s}",
-            .{ self.record.session_id, @errorName(err) },
-        );
-        return gap;
+        if (comptime builtin.is_test) self.profile.note_output_change_locked(zio);
     }
 
     fn append_journal_chunk(
@@ -3108,12 +2821,14 @@ pub const DurableSession = struct {
     ) !void {
         const alloc = self.profile.alloc;
         const previous_files = self.record.journal_files;
+        const previous_file_bytes = previous_files[previous_files.len - 1].payload_bytes;
         var working = try alloc.dupe(JournalFile, previous_files);
         var working_owned = true;
         defer if (working_owned) alloc.free(working);
 
         var replacement: ?session_child_store.ManagedFile = null;
         var replacement_name: ?[]u8 = null;
+        var wrote_in_place = false;
         defer if (replacement_name) |name| alloc.free(name);
         self.write_journal_chunk(
             bytes,
@@ -3123,26 +2838,45 @@ pub const DurableSession = struct {
             &working_owned,
             &replacement,
             &replacement_name,
+            &wrote_in_place,
         ) catch |err| {
             if (replacement) |*file| file.deinit();
-            if (err != error.InjectedCrash) {
-                if (replacement_name) |name| {
-                    const capability = self.state_capability() catch |cleanup_err| blk: {
-                        debug_trace.logf(
-                            "terminal_store",
-                            "journal rollback open failed file={s} err={s}",
-                            .{ name, @errorName(cleanup_err) },
-                        );
-                        break :blk null;
-                    };
-                    if (capability) |value| {
-                        value.delete(.terminal_state, name) catch |cleanup_err| {
+            if ((comptime !builtin.is_test) or err != error.InjectedCrash) {
+                if (err != error.SessionChildCommitIndeterminate) {
+                    if (replacement_name) |name| {
+                        const capability = self.state_capability() catch |cleanup_err| blk: {
                             debug_trace.logf(
                                 "terminal_store",
-                                "journal rollback delete failed file={s} err={s}",
-                                .{ name, @errorName(cleanup_err) },
+                                "journal rollback open failed file={s} err={t}",
+                                .{ name, cleanup_err },
                             );
+                            break :blk null;
                         };
+                        if (capability) |value| {
+                            value.delete(.terminal_state, name) catch |cleanup_err| {
+                                debug_trace.logf(
+                                    "terminal_store",
+                                    "journal rollback delete failed file={s} err={t}",
+                                    .{ name, cleanup_err },
+                                );
+                            };
+                        }
+                    } else if (wrote_in_place) {
+                        if (self.journal) |*journal| {
+                            // Best-effort trim of uncommitted bytes only when
+                            // the record rename did not become indeterminate (RULES S6).
+                            journal.truncate(previous_file_bytes) catch {};
+                        }
+                    }
+                }
+                if (wrote_in_place) {
+                    if (self.journal) |*journal| {
+                        // Drop the open handle so any later append rotates to a
+                        // fresh segment instead of appending past uncommitted or
+                        // indeterminate bytes.
+                        journal.deinit();
+                        self.journal = null;
+                        self.journal_hasher = null;
                     }
                 }
             }
@@ -3159,6 +2893,7 @@ pub const DurableSession = struct {
         working_owned: *bool,
         replacement: *?session_child_store.ManagedFile,
         replacement_name: *?[]u8,
+        wrote_in_place: *bool,
     ) !void {
         const alloc = self.profile.alloc;
         const resumes_reopened_journal = self.journal == null;
@@ -3183,13 +2918,15 @@ pub const DurableSession = struct {
                 .checksum = contracts.checkpoint_checksum(""),
             };
             const name = try journal_name(alloc, self.record.session_id, next_id);
-            replacement_name.* = name;
+            var name_owned = true;
+            defer if (name_owned) alloc.free(name);
             replacement.* = try (try self.state_capability()).createExclusiveFile(
                 alloc,
                 .terminal_state,
                 name,
             );
-            try replacement.*.?.sync();
+            replacement_name.* = name;
+            name_owned = false;
             if (resumes_reopened_journal) {
                 debug_trace.logf(
                     "terminal_store",
@@ -3210,9 +2947,10 @@ pub const DurableSession = struct {
             value
         else
             return error.TerminalStoreFailed;
+        if (replacement.* == null) wrote_in_place.* = true;
         try file.writeAll(bytes);
         try file.sync();
-        if (self.profile.options.fail_at == .after_journal_sync) {
+        if (failAt(self.profile.options, .after_journal_sync)) {
             return error.InjectedCrash;
         }
 
@@ -3229,10 +2967,13 @@ pub const DurableSession = struct {
         ) catch return error.CapacityExceeded;
         extent.range.end.offset = next_offset;
         extent.payload_bytes = next_file_bytes;
-        extent.checksum = try self.journal_checksum(
-            extent.file_id,
-            next_file_bytes,
-        );
+        var next_hasher = if (replacement.* != null)
+            std.crypto.hash.sha2.Sha256.init(.{})
+        else
+            self.journal_hasher orelse return error.TerminalStoreFailed;
+        next_hasher.update(bytes);
+        var digest_hasher = next_hasher;
+        digest_hasher.final(&extent.checksum);
 
         const previous_output_cursor = self.record.output_cursor;
         const previous_journal_bytes = self.record.journal_payload_bytes;
@@ -3249,11 +2990,15 @@ pub const DurableSession = struct {
             alloc,
             try self.state_capability(),
             self.record,
-        ) catch {
+        ) catch |err| {
             self.record.journal_files = previous_files;
             self.record.output_cursor = previous_output_cursor;
             self.record.journal_payload_bytes = previous_journal_bytes;
             self.record.updated_at_ms = previous_updated_at_ms;
+            if (err == error.SessionChildCommitIndeterminate) {
+                self.commit_indeterminate = true;
+                return error.SessionChildCommitIndeterminate;
+            }
             return error.TerminalStoreFailed;
         };
         alloc.free(previous_files);
@@ -3263,28 +3008,7 @@ pub const DurableSession = struct {
             self.journal = new_file;
             replacement.* = null;
         }
-    }
-
-    fn journal_checksum(
-        self: *DurableSession,
-        file_id: u64,
-        expected_bytes: u64,
-    ) !contracts.CheckpointChecksum {
-        const alloc = self.profile.alloc;
-        const name = try journal_name(alloc, self.record.session_id, file_id);
-        defer alloc.free(name);
-        var file = try (try self.state_capability()).openFileReadOnly(
-            alloc,
-            .terminal_state,
-            name,
-        );
-        defer file.deinit();
-        const max_bytes = std.math.cast(usize, expected_bytes) orelse
-            return error.CapacityExceeded;
-        const contents = try file.readToEnd(alloc, max_bytes + 1);
-        defer alloc.free(contents);
-        if (contents.len != max_bytes) return error.CorruptJournalSegment;
-        return contracts.checkpoint_checksum(contents);
+        self.journal_hasher = next_hasher;
     }
 
     pub fn read(
@@ -3357,7 +3081,7 @@ pub const DurableSession = struct {
             );
             const name = try journal_name(alloc, self.record.session_id, extent.file_id);
             defer alloc.free(name);
-            var file = (try self.state_capability()).openFileReadOnly(
+            var file = (try self.open_state_capability()).openFileReadOnly(
                 alloc,
                 .terminal_state,
                 name,
@@ -3385,91 +3109,6 @@ pub const DurableSession = struct {
         };
     }
 
-    pub fn contains(
-        self: *DurableSession,
-        pattern: []const u8,
-        requested: contracts.RawCursor,
-    ) !bool {
-        const zio = io_mod.getIo();
-        self.profile.mutex.lockUncancelable(zio);
-        defer self.profile.mutex.unlock(zio);
-        if (pattern.len == 0) return error.InvalidMatchPattern;
-        try requested.validate();
-        if (contracts.compare_raw_cursors(
-            requested,
-            self.record.output_cursor,
-        ) == .gt) return false;
-        var start = if (contracts.compare_raw_cursors(
-            requested,
-            self.record.available_from,
-        ) == .lt)
-            self.record.available_from
-        else
-            requested;
-        if (self.record.raw_gap) |gap| {
-            if (contracts.compare_raw_cursors(start, gap.missing_from) != .lt and
-                contracts.compare_raw_cursors(start, gap.available_from) == .lt)
-            {
-                start = gap.available_from;
-            }
-        }
-        var carry: std.ArrayList(u8) = .empty;
-        defer carry.deinit(self.profile.alloc);
-        try carry.ensureTotalCapacity(self.profile.alloc, pattern.len - 1);
-        var cursor = start;
-        while (contracts.compare_raw_cursors(
-            cursor,
-            self.record.output_cursor,
-        ) == .lt) {
-            if (self.record.raw_gap) |gap| {
-                if (contracts.compare_raw_cursors(cursor, gap.missing_from) == .eq) {
-                    carry.clearRetainingCapacity();
-                    cursor = gap.available_from;
-                    continue;
-                }
-            }
-            const index = find_journal_file(self.record.journal_files, cursor) orelse
-                return error.MissingJournalSegment;
-            const extent = self.record.journal_files[index];
-            const name = try journal_name(
-                self.profile.alloc,
-                self.record.session_id,
-                extent.file_id,
-            );
-            defer self.profile.alloc.free(name);
-            var file = (try self.state_capability()).openFileReadOnly(
-                self.profile.alloc,
-                .terminal_state,
-                name,
-            ) catch |err| switch (err) {
-                error.FileNotFound => return error.MissingJournalSegment,
-                else => return err,
-            };
-            defer file.deinit();
-            const offset = cursor.offset - extent.range.start.offset;
-            const length = std.math.cast(usize, extent.payload_bytes - offset) orelse
-                return error.CapacityExceeded;
-            const bytes = try file.readRange(self.profile.alloc, offset, length);
-            defer self.profile.alloc.free(bytes);
-            if (bytes.len != length) return error.CorruptJournalSegment;
-            var combined: std.ArrayList(u8) = .empty;
-            defer combined.deinit(self.profile.alloc);
-            try combined.appendSlice(self.profile.alloc, carry.items);
-            try combined.appendSlice(self.profile.alloc, bytes);
-            if (std.mem.find(u8, combined.items, pattern) != null) return true;
-            carry.clearRetainingCapacity();
-            const tail_len = @min(combined.items.len, pattern.len - 1);
-            if (tail_len != 0) {
-                try carry.appendSlice(
-                    self.profile.alloc,
-                    combined.items[combined.items.len - tail_len ..],
-                );
-            }
-            cursor = extent.range.end;
-        }
-        return false;
-    }
-
     pub fn store_checkpoint(
         self: *DurableSession,
         envelope: contracts.CheckpointEnvelope,
@@ -3479,13 +3118,14 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         try self.retry_checkpoint_cleanup();
         try envelope.validate(payload);
         if (contracts.compare_raw_cursors(
             envelope.applied_cursor,
             self.record.output_cursor,
         ) == .gt) return error.InvalidCheckpoint;
-        if (self.profile.options.fail_at == .checkpoint_replacement) {
+        if (failAt(self.profile.options, .checkpoint_replacement)) {
             return error.InjectedFailure;
         }
         const payload_len = std.math.cast(u64, payload.len) orelse
@@ -3515,14 +3155,13 @@ pub const DurableSession = struct {
             next_generation,
         );
         defer self.profile.alloc.free(name);
-        var entry = try (try self.state_capability()).atomicReplace(
+        try (try self.state_capability()).atomicReplace(
             self.profile.alloc,
             .terminal_state,
             name,
             bytes,
         );
-        entry.deinit(self.profile.alloc);
-        if (self.profile.options.fail_at == .after_checkpoint_write) {
+        if (failAt(self.profile.options, .after_checkpoint_write)) {
             return error.InjectedCrash;
         }
         const previous_recovery = self.record.screen_recovery;
@@ -3550,7 +3189,7 @@ pub const DurableSession = struct {
             self.record.updated_at_ms = previous_updated_at_ms;
             return err;
         };
-        if (self.profile.options.fail_at == .after_checkpoint_record) {
+        if (failAt(self.profile.options, .after_checkpoint_record)) {
             return error.InjectedCrash;
         }
         try self.retry_checkpoint_cleanup();
@@ -3580,7 +3219,7 @@ pub const DurableSession = struct {
             self.record.checkpoint_generation,
         );
         defer alloc.free(name);
-        var file = (try self.state_capability()).openFileReadOnly(
+        var file = (try self.open_state_capability()).openFileReadOnly(
             alloc,
             .terminal_state,
             name,
@@ -3625,25 +3264,15 @@ pub const DurableSession = struct {
         );
     }
 
-    pub fn append_event(
-        self: *DurableSession,
-        kind: contracts.HostEvent,
-        now_ms: i64,
-    ) !u64 {
-        const zio = io_mod.getIo();
-        self.profile.mutex.lockUncancelable(zio);
-        defer self.profile.mutex.unlock(zio);
-        return self.append_event_locked(kind, now_ms);
-    }
-
     fn append_event_locked(
         self: *DurableSession,
         kind: contracts.HostEvent,
         now_ms: i64,
     ) !u64 {
+        try self.require_consistent_commit();
         const event_id = self.record.next_event_id;
         try self.write_event_locked(kind, now_ms);
-        if (self.profile.options.fail_at == .after_event_write) {
+        if (failAt(self.profile.options, .after_event_write)) {
             return error.InjectedCrash;
         }
         const previous_updated_at_ms = self.record.updated_at_ms;
@@ -3708,44 +3337,12 @@ pub const DurableSession = struct {
             event.id,
         );
         defer self.profile.alloc.free(name);
-        var entry = try capability.atomicReplace(
+        try capability.atomicReplace(
             self.profile.alloc,
             .terminal_state,
             name,
             bytes,
         );
-        entry.deinit(self.profile.alloc);
-    }
-
-    pub fn acknowledge(self: *DurableSession, event_id: u64, now_ms: i64) !void {
-        const zio = io_mod.getIo();
-        self.profile.mutex.lockUncancelable(zio);
-        defer self.profile.mutex.unlock(zio);
-        if (event_id <= self.record.acknowledged_event_id) {
-            try self.retry_event_cleanup_locked();
-            return;
-        }
-        if (event_id >= self.record.next_event_id) return error.UnknownEventId;
-        if (self.profile.options.fail_at == .acknowledgement) {
-            return error.InjectedFailure;
-        }
-        const previous_acknowledged = self.record.acknowledged_event_id;
-        const previous_updated_at_ms = self.record.updated_at_ms;
-        self.record.acknowledged_event_id = event_id;
-        self.record.updated_at_ms = now_ms;
-        save_record(
-            self.profile.alloc,
-            try self.state_capability(),
-            self.record,
-        ) catch |err| {
-            self.record.acknowledged_event_id = previous_acknowledged;
-            self.record.updated_at_ms = previous_updated_at_ms;
-            return err;
-        };
-        if (self.profile.options.fail_at == .after_acknowledgement_record) {
-            return error.InjectedCrash;
-        }
-        try self.retry_event_cleanup_locked();
     }
 
     fn retry_event_cleanup_locked(self: *DurableSession) !void {
@@ -3772,133 +3369,6 @@ pub const DurableSession = struct {
         try save_record(self.profile.alloc, try self.state_capability(), self.record);
     }
 
-    pub fn replay_events(
-        self: *DurableSession,
-        alloc: Allocator,
-        after_event_id: u64,
-        max_events: usize,
-    ) !EventReplay {
-        const zio = io_mod.getIo();
-        self.profile.mutex.lockUncancelable(zio);
-        defer self.profile.mutex.unlock(zio);
-        if (max_events == 0 or max_events > @as(usize, event_retention_limit)) {
-            return error.InvalidEventReplayLimit;
-        }
-        const requested = std.math.add(u64, after_event_id, 1) catch
-            return error.EventIdExhausted;
-        const retained_after = @max(
-            self.record.acknowledged_event_id,
-            self.record.event_gap_through,
-        );
-        var id = @max(
-            requested,
-            std.math.add(u64, retained_after, 1) catch
-                return error.EventIdExhausted,
-        );
-        var events: std.ArrayList(DurableEvent) = .empty;
-        errdefer events.deinit(alloc);
-        while (id < self.record.next_event_id and events.items.len < max_events) : (id += 1) {
-            const event = try load_event(
-                alloc,
-                try self.state_capability(),
-                self.record.session_id,
-                id,
-            );
-            try events.append(alloc, event);
-        }
-        return .{
-            .events = try events.toOwnedSlice(alloc),
-            .next_event_id = @min(id, self.record.next_event_id),
-        };
-    }
-
-    pub fn resize(
-        self: *DurableSession,
-        dimensions: contracts.Dimensions,
-        now_ms: i64,
-    ) !void {
-        const zio = io_mod.getIo();
-        self.profile.mutex.lockUncancelable(zio);
-        defer self.profile.mutex.unlock(zio);
-        try self.retry_checkpoint_cleanup();
-        try self.check_resize_capacity_locked(dimensions);
-        const previous_reserve = if (is_live(self.record.lifecycle))
-            @max(
-                try checkpoint_reserve_bytes(self.record.dimensions),
-                self.record.checkpoint_payload_bytes,
-            )
-        else
-            self.record.checkpoint_payload_bytes;
-        const next_reserve = if (is_live(self.record.lifecycle))
-            @max(
-                try checkpoint_reserve_bytes(dimensions),
-                self.record.checkpoint_payload_bytes,
-            )
-        else
-            self.record.checkpoint_payload_bytes;
-        try self.profile.ensure_profile_capacity(
-            next_reserve -| previous_reserve,
-            self.record.session_id,
-        );
-        const previous_dimensions = self.record.dimensions;
-        const previous_raw_replay_exact = self.record.raw_replay_exact;
-        const previous_screen_recovery = self.record.screen_recovery;
-        const previous_checkpoint_payload_bytes = self.record.checkpoint_payload_bytes;
-        const previous_checkpoint_generation = self.record.checkpoint_generation;
-        const previous_checkpoint_cleanup_generation = self.record.checkpoint_cleanup_generation;
-        const previous_updated_at_ms = self.record.updated_at_ms;
-        self.record.dimensions = dimensions;
-        self.record.raw_replay_exact = false;
-        self.record.screen_recovery = .{ .unavailable = .resize_uncheckpointed };
-        self.record.checkpoint_payload_bytes = 0;
-        self.record.checkpoint_generation = 0;
-        self.record.checkpoint_cleanup_generation = if (previous_checkpoint_generation == 0)
-            previous_checkpoint_cleanup_generation
-        else
-            previous_checkpoint_generation;
-        self.record.updated_at_ms = now_ms;
-        save_record(
-            self.profile.alloc,
-            try self.state_capability(),
-            self.record,
-        ) catch |err| {
-            self.record.dimensions = previous_dimensions;
-            self.record.raw_replay_exact = previous_raw_replay_exact;
-            self.record.screen_recovery = previous_screen_recovery;
-            self.record.checkpoint_payload_bytes = previous_checkpoint_payload_bytes;
-            self.record.checkpoint_generation = previous_checkpoint_generation;
-            self.record.checkpoint_cleanup_generation = previous_checkpoint_cleanup_generation;
-            self.record.updated_at_ms = previous_updated_at_ms;
-            return err;
-        };
-    }
-
-    pub fn check_resize_capacity(
-        self: *const DurableSession,
-        dimensions: contracts.Dimensions,
-    ) !void {
-        const zio = io_mod.getIo();
-        self.profile.mutex.lockUncancelable(zio);
-        defer self.profile.mutex.unlock(zio);
-        try self.check_resize_capacity_locked(dimensions);
-    }
-
-    fn check_resize_capacity_locked(
-        self: *const DurableSession,
-        dimensions: contracts.Dimensions,
-    ) !void {
-        try dimensions.validate();
-        const reserve = try checkpoint_reserve_bytes(dimensions);
-        const session_after = std.math.add(
-            u64,
-            self.record.journal_payload_bytes,
-            @max(reserve, self.record.checkpoint_payload_bytes),
-        ) catch return error.CapacityExceeded;
-        if (session_after > self.profile.options.per_session_limit) {
-            return error.CapacityExceeded;
-        }
-    }
-
     pub fn persist_termination(
         self: *DurableSession,
         termination: PersistedTermination,
@@ -3909,7 +3379,7 @@ pub const DurableSession = struct {
         defer self.profile.mutex.unlock(zio);
         try self.reject_close_intent_locked();
         try termination.validate();
-        if (self.profile.options.fail_at == .finalization) {
+        if (failAt(self.profile.options, .finalization)) {
             return error.InjectedFailure;
         }
         const previous_lifecycle = self.record.lifecycle;
@@ -3944,6 +3414,7 @@ pub const DurableSession = struct {
         };
         if (previous_owner_pid) |value| self.profile.alloc.free(value);
         if (previous_owner_process_token) |value| self.profile.alloc.free(value);
+        if (comptime builtin.is_test) self.profile.note_output_change_locked(zio);
         _ = try self.append_event_locked(.lifecycle, now_ms);
     }
 
@@ -3963,7 +3434,7 @@ pub const DurableSession = struct {
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
         try self.reject_close_intent_locked();
-        if (self.profile.options.fail_at == .finalization) {
+        if (failAt(self.profile.options, .finalization)) {
             return error.InjectedFailure;
         }
         defer self.release_completed_handles_locked();
@@ -3985,70 +3456,8 @@ pub const DurableSession = struct {
             self.record.updated_at_ms = previous_updated_at_ms;
             return err;
         };
+        if (comptime builtin.is_test) self.profile.note_output_change_locked(zio);
         _ = try self.append_event_locked(.lifecycle, now_ms);
-    }
-
-    pub fn revoke(self: *DurableSession, now_ms: i64) !void {
-        const zio = io_mod.getIo();
-        self.profile.mutex.lockUncancelable(zio);
-        defer self.profile.mutex.unlock(zio);
-        try self.revoke_locked(now_ms);
-    }
-
-    fn revoke_locked(self: *DurableSession, now_ms: i64) !void {
-        if (self.record.authority_revoked) {
-            try self.persist_attention_locked(.{}, now_ms);
-            return;
-        }
-        if (self.profile.options.fail_at == .revoke) return error.InjectedFailure;
-        const authority = try load_authority(
-            self.profile.alloc,
-            try self.state_capability(),
-            self.record.session_id,
-        );
-        defer authority.deinit();
-        const next_generation = try self.record.authority_generation.next();
-        const previous_generation = self.record.authority_generation;
-        const previous_revoked = self.record.authority_revoked;
-        const previous_attention = self.record.attention;
-        const previous_owner_pid = self.record.takeover_owner_pid;
-        const previous_owner_process_token = self.record.takeover_owner_process_token;
-        const previous_updated_at_ms = self.record.updated_at_ms;
-        var grant = authority.value.grant;
-        grant.generation = next_generation;
-        try write_authority(
-            self.profile.alloc,
-            try self.state_capability(),
-            self.record.session_id,
-            grant,
-            .{ .bytes = @splat(1) },
-            true,
-        );
-        if (self.profile.options.fail_at == .after_authority_write) {
-            return error.InjectedCrash;
-        }
-        self.record.authority_generation = next_generation;
-        self.record.authority_revoked = true;
-        self.record.attention = .{};
-        self.record.takeover_owner_pid = null;
-        self.record.takeover_owner_process_token = null;
-        self.record.updated_at_ms = now_ms;
-        save_record(
-            self.profile.alloc,
-            try self.state_capability(),
-            self.record,
-        ) catch |err| {
-            self.record.authority_generation = previous_generation;
-            self.record.authority_revoked = previous_revoked;
-            self.record.attention = previous_attention;
-            self.record.takeover_owner_pid = previous_owner_pid;
-            self.record.takeover_owner_process_token = previous_owner_process_token;
-            self.record.updated_at_ms = previous_updated_at_ms;
-            return err;
-        };
-        if (previous_owner_process_token) |value| self.profile.alloc.free(value);
-        if (previous_owner_pid) |value| self.profile.alloc.free(value);
-        _ = try self.append_event_locked(.authority_revoked, now_ms);
     }
 
     pub fn begin_close(
@@ -4059,17 +3468,20 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        if (self.commit_indeterminate) {
+            return .{ .indeterminate = error.SessionChildCommitIndeterminate };
+        }
         claim.validate() catch |err| return .{ .previous = err };
         const capability = self.state_capability() catch |err| {
             return .{ .previous = err };
         };
-        var existing = load_close_transaction(
+        const existing = load_close_transaction(
             self.profile.alloc,
             capability,
             self.record.session_id,
         ) catch |err| return .{ .indeterminate = err };
-        if (existing) |*transaction| {
-            defer transaction.deinit();
+        if (existing) |transaction| {
+            defer mem_utils.deinitParsed(transaction);
             const expected = transaction.value.initiator_verifier orelse
                 return .{ .previous = error.AuthorityRevoked };
             const actual = close_initiator_verifier(claim);
@@ -4088,7 +3500,7 @@ pub const DurableSession = struct {
         _ = self.authorize_locked(claim, .close) catch |err| {
             return .{ .previous = err };
         };
-        if (self.profile.options.fail_at == .close) {
+        if (failAt(self.profile.options, .close)) {
             return .{ .previous = error.InjectedFailure };
         }
         const authority_generation = self.record.authority_generation.next() catch |err| {
@@ -4120,12 +3532,12 @@ pub const DurableSession = struct {
     }
 
     fn reject_close_intent_locked(self: *DurableSession) !void {
-        var transaction = (try load_close_transaction(
+        const transaction = (try load_close_transaction(
             self.profile.alloc,
             try self.state_capability(),
             self.record.session_id,
         )) orelse return;
-        transaction.deinit();
+        mem_utils.deinitParsed(transaction);
         return error.CloseIntentCommitted;
     }
 
@@ -4133,16 +3545,17 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         if (try self.reconcile_close_transaction_locked(now_ms, true)) return;
         if (self.record.lifecycle != .closed) return error.CloseIntentNotFound;
         self.release_completed_handles_locked();
     }
 
     fn reconcile_close_transaction(self: *DurableSession, now_ms: i64) !bool {
-        if (self.profile.options.fail_at == .before_close_recovery_oom) {
+        if (failAt(self.profile.options, .before_close_recovery_oom)) {
             return error.OutOfMemory;
         }
-        if (self.profile.options.fail_at == .before_close_recovery_capability) {
+        if (failAt(self.profile.options, .before_close_recovery_capability)) {
             return error.PrivateStatePermissionsUnsupported;
         }
         const zio = io_mod.getIo();
@@ -4162,7 +3575,7 @@ pub const DurableSession = struct {
             capability,
             self.record.session_id,
         )) orelse return false;
-        defer parsed.deinit();
+        defer mem_utils.deinitParsed(parsed);
         try self.reconcile_close_authority_locked(capability, parsed.value);
 
         if (parsed.value.lifecycle_event == null) {
@@ -4198,6 +3611,7 @@ pub const DurableSession = struct {
                 self.record.updated_at_ms = previous_updated_at_ms;
                 return err;
             };
+            if (comptime builtin.is_test) self.profile.note_output_change_locked(io_mod.getIo());
         }
         if (closeFailureAt(self.profile, .after_close_lifecycle_record)) {
             return error.InjectedCrash;
@@ -4227,12 +3641,12 @@ pub const DurableSession = struct {
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
         const capability = try self.state_capability();
-        var authority = try load_authority(
+        const authority = try load_authority(
             self.profile.alloc,
             capability,
             self.record.session_id,
         );
-        defer authority.deinit();
+        defer mem_utils.deinitParsed(authority);
         try validate_recovery_principal(&self.record, &authority.value);
         const current_generation = @max(
             self.record.authority_generation.value,
@@ -4266,12 +3680,12 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
-        var transaction = try load_close_transaction(
+        const transaction = try load_close_transaction(
             self.profile.alloc,
-            try self.state_capability(),
+            try self.open_state_capability(),
             self.record.session_id,
         );
-        defer if (transaction) |*value| value.deinit();
+        defer if (transaction) |value| mem_utils.deinitParsed(value);
         return transaction != null;
     }
 
@@ -4280,12 +3694,12 @@ pub const DurableSession = struct {
         capability: *session_child_store.SessionChildCapability,
         transaction: CloseTransaction,
     ) !void {
-        var authority = try load_authority(
+        const authority = try load_authority(
             self.profile.alloc,
             capability,
             self.record.session_id,
         );
-        defer authority.deinit();
+        defer mem_utils.deinitParsed(authority);
         try validate_recovery_principal(&self.record, &authority.value);
         if (authority.value.grant.generation.value >
             transaction.authority_generation.value)
@@ -4408,17 +3822,6 @@ pub const DurableSession = struct {
         };
     }
 
-    pub fn verify_claim(
-        self: *DurableSession,
-        claim: contracts.AuthorityClaim,
-        action: contracts.Action,
-    ) !void {
-        const zio = io_mod.getIo();
-        self.profile.mutex.lockUncancelable(zio);
-        defer self.profile.mutex.unlock(zio);
-        _ = try self.authorize_locked(claim, action);
-    }
-
     pub fn authorize(
         self: *DurableSession,
         claim: contracts.AuthorityClaim,
@@ -4455,7 +3858,7 @@ pub const DurableSession = struct {
             try self.state_capability(),
             self.record.session_id,
         );
-        defer authority.deinit();
+        defer mem_utils.deinitParsed(authority);
         if (authority.value.revoked or self.record.authority_revoked) {
             return error.AuthorityRevoked;
         }
@@ -4553,7 +3956,7 @@ pub const DurableSession = struct {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
-        if (self.profile.options.fail_at == .cancellation) {
+        if (failAt(self.profile.options, .cancellation)) {
             return error.InjectedCancellationPersistenceFailure;
         }
         const authorization = try self.resolve_claim_locked(claim);
@@ -4645,18 +4048,6 @@ pub const DurableSession = struct {
         try self.persist_attention_locked(attention, now_ms);
     }
 
-    pub fn revoke_claim(
-        self: *DurableSession,
-        claim: contracts.AuthorityClaim,
-        now_ms: i64,
-    ) !void {
-        const zio = io_mod.getIo();
-        self.profile.mutex.lockUncancelable(zio);
-        defer self.profile.mutex.unlock(zio);
-        _ = try self.authorize_locked(claim, .close);
-        try self.revoke_locked(now_ms);
-    }
-
     fn persist_attention_locked(
         self: *DurableSession,
         attention: contracts.AttentionState,
@@ -4696,6 +4087,7 @@ pub const DurableSession = struct {
         takeover_owner_process_token: ?[]const u8,
         now_ms: i64,
     ) !void {
+        try self.require_consistent_commit();
         try attention.validate();
         const owner_complete = takeover_owner_pid != null and
             takeover_owner_process_token != null;
@@ -4828,6 +4220,7 @@ pub const DurableSession = struct {
         reason: contracts.ScreenUnavailableReason,
         now_ms: i64,
     ) !void {
+        try self.require_consistent_commit();
         if (self.record.checkpoint_generation == 0) {
             switch (self.record.screen_recovery) {
                 .unavailable => |current| if (current == reason) return,
@@ -4863,10 +4256,11 @@ pub const DurableSession = struct {
         try self.retry_checkpoint_cleanup();
     }
 
-    pub fn reconcile_checkpoint(self: *DurableSession) !void {
+    fn reconcile_checkpoint(self: *DurableSession) !void {
         const zio = io_mod.getIo();
         self.profile.mutex.lockUncancelable(zio);
         defer self.profile.mutex.unlock(zio);
+        try self.require_consistent_commit();
         try self.retry_checkpoint_cleanup();
         switch (self.record.screen_recovery) {
             .unavailable => return,
@@ -4900,7 +4294,7 @@ pub const DurableSession = struct {
             try self.state_capability(),
             self.record.session_id,
         );
-        defer authority.deinit();
+        defer mem_utils.deinitParsed(authority);
         try validate_recovery_principal(&self.record, &authority.value);
         if (authority.value.grant.generation.value <
             self.record.authority_generation.value)
@@ -5188,6 +4582,7 @@ pub const DurableSession = struct {
     }
 
     fn evict_completed_output(self: *DurableSession) !void {
+        try self.require_consistent_commit();
         if (!is_completed(self.record.lifecycle) or
             self.record.journal_payload_bytes == 0)
         {
@@ -5197,6 +4592,7 @@ pub const DurableSession = struct {
     }
 
     fn evict_completed_checkpoint(self: *DurableSession) !void {
+        try self.require_consistent_commit();
         if (!is_completed(self.record.lifecycle) or
             self.record.checkpoint_payload_bytes == 0)
         {
@@ -5221,13 +4617,14 @@ pub const DurableSession = struct {
             self.record.checkpoint_cleanup_generation = previous_cleanup;
             return err;
         };
-        if (self.profile.options.fail_at == .after_eviction_record) {
+        if (failAt(self.profile.options, .after_eviction_record)) {
             return error.InjectedCrash;
         }
         try self.retry_checkpoint_cleanup();
     }
 
     fn evict_live_covered_journals(self: *DurableSession) !void {
+        try self.require_consistent_commit();
         if (!is_live(self.record.lifecycle)) return error.InvalidEviction;
         const checkpoint = switch (self.record.screen_recovery) {
             .unavailable => return error.InvalidEviction,
@@ -5253,6 +4650,7 @@ pub const DurableSession = struct {
         self: *DurableSession,
         remove_count: usize,
     ) !void {
+        try self.require_consistent_commit();
         if (remove_count == 0 or remove_count > self.record.journal_files.len) {
             return error.InvalidEviction;
         }
@@ -5300,12 +4698,13 @@ pub const DurableSession = struct {
             return err;
         };
         alloc.free(previous_files);
-        if (self.profile.options.fail_at == .after_eviction_record) {
+        if (failAt(self.profile.options, .after_eviction_record)) {
             return error.InjectedCrash;
         }
         if (retained.len == 0) {
             if (self.journal) |*journal| journal.deinit();
             self.journal = null;
+            self.journal_hasher = null;
         }
         try self.retry_journal_cleanup();
     }
@@ -5381,7 +4780,6 @@ fn facts_from_record(record: Record, session_id: []const u8) contracts.SessionFa
         .lifecycle = record.lifecycle,
         .attention = record.attention,
         .backend = record.backend,
-        .model_managed = true,
         .timed_out = record.timed_out,
         .output_cursor = record.output_cursor,
         .unread_range = unread_range,
@@ -5399,7 +4797,7 @@ fn cleanup_partial_start(
     cleanup_session_artifacts(alloc, state, proofs, session_id);
 }
 
-pub const Checkpoint = struct {
+const Checkpoint = struct {
     envelope: contracts.CheckpointEnvelope,
     payload: []u8,
 
@@ -5453,13 +4851,12 @@ fn save_record(
     if (bytes.len > max_record_bytes) return error.TerminalRecordTooLarge;
     const name = try record_name(alloc, record.session_id);
     defer alloc.free(name);
-    var entry = try capability.atomicReplace(
+    try capability.atomicReplace(
         alloc,
         .terminal_state,
         name,
         bytes,
     );
-    entry.deinit(alloc);
 }
 
 inline fn failRecord(err: anytype) @TypeOf(err)!Record {
@@ -5511,13 +4908,12 @@ fn write_owner_catalog_proof(
     proof: contracts.OwnerCatalogProof,
 ) !void {
     try proof.validate();
-    var entry = try capability.atomicReplace(
+    try capability.atomicReplace(
         alloc,
         .terminal_proofs,
         name,
         &proof.bytes,
     );
-    entry.deinit(alloc);
 }
 
 fn read_owner_catalog_proof(
@@ -5559,13 +4955,12 @@ fn write_owner_catalog_authority(
         .verifier = owner_catalog_verifier(claim),
     });
     defer alloc.free(bytes);
-    var entry = try capability.atomicReplace(
+    try capability.atomicReplace(
         alloc,
         .terminal_state,
         name,
         bytes,
     );
-    entry.deinit(alloc);
 }
 
 fn load_owner_catalog_authority(
@@ -5584,7 +4979,7 @@ fn load_owner_catalog_authority(
     defer file.deinit();
     const bytes = try file.readToEnd(alloc, max_record_bytes);
     defer alloc.free(bytes);
-    var parsed = json_decode.parseFromSlice(
+    const parsed = json_decode.parseFromSlice(
         OwnerCatalogAuthorityWire,
         alloc,
         bytes,
@@ -5593,7 +4988,7 @@ fn load_owner_catalog_authority(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidAuthorityRecord,
     };
-    errdefer parsed.deinit();
+    errdefer mem_utils.deinitParsed(parsed);
     if (parsed.value.schema_version != owner_catalog_authority_schema_version) {
         return error.TerminalAuthorityRetired;
     }
@@ -5610,13 +5005,12 @@ fn write_proof(
     try proof.validate();
     const name = try proof_name(alloc, session_id);
     defer alloc.free(name);
-    var entry = try capability.atomicReplace(
+    try capability.atomicReplace(
         alloc,
         .terminal_proofs,
         name,
         &proof.bytes,
     );
-    entry.deinit(alloc);
 }
 
 fn read_proof(
@@ -5668,13 +5062,12 @@ fn write_authority(
     defer alloc.free(bytes);
     const name = try authority_name(alloc, session_id);
     defer alloc.free(name);
-    var entry = try capability.atomicReplace(
+    try capability.atomicReplace(
         alloc,
         .terminal_state,
         name,
         bytes,
     );
-    entry.deinit(alloc);
 }
 
 fn load_authority(
@@ -5695,7 +5088,7 @@ fn load_authority(
     defer file.deinit();
     const bytes = try file.readToEnd(alloc, max_record_bytes);
     defer alloc.free(bytes);
-    var parsed = json_decode.parseFromSlice(
+    const parsed = json_decode.parseFromSlice(
         AuthorityWire,
         alloc,
         bytes,
@@ -5704,7 +5097,7 @@ fn load_authority(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidAuthorityRecord,
     };
-    errdefer parsed.deinit();
+    errdefer mem_utils.deinitParsed(parsed);
     if (parsed.value.schema_version != authority_schema_version) {
         return error.TerminalAuthorityRetired;
     }
@@ -5743,8 +5136,13 @@ fn validate_recovery_authority(
     }
 }
 
-fn closeFailureAt(profile: *ProfileStore, point: FailurePoint) bool {
-    return profile.options.fail_at == point;
+inline fn failAt(options: Options, point: FailurePoint) bool {
+    return (comptime builtin.is_test) and options.fail_at == point;
+}
+
+inline fn closeFailureAt(profile: *ProfileStore, point: FailurePoint) bool {
+    if (comptime !builtin.is_test) return false;
+    return failAt(profile.options, point);
 }
 
 fn write_close_transaction(
@@ -5759,13 +5157,12 @@ fn write_close_transaction(
     if (bytes.len > max_event_bytes) return error.CloseTransactionTooLarge;
     const name = try close_transaction_name(alloc, session_id);
     defer alloc.free(name);
-    var entry = try capability.atomicReplace(
+    try capability.atomicReplace(
         alloc,
         .terminal_state,
         name,
         bytes,
     );
-    entry.deinit(alloc);
 }
 
 fn load_close_transaction(
@@ -5786,7 +5183,7 @@ fn load_close_transaction(
     defer file.deinit();
     const bytes = try file.readToEnd(alloc, max_event_bytes);
     defer alloc.free(bytes);
-    var parsed = json_decode.parseFromSlice(
+    const parsed = json_decode.parseFromSlice(
         CloseTransaction,
         alloc,
         bytes,
@@ -5795,7 +5192,7 @@ fn load_close_transaction(
         error.OutOfMemory => return error.OutOfMemory,
         else => return error.InvalidCloseTransaction,
     };
-    errdefer parsed.deinit();
+    errdefer mem_utils.deinitParsed(parsed);
     parsed.value.validate() catch return error.InvalidCloseTransaction;
     return parsed;
 }
@@ -6206,25 +5603,18 @@ const ConcurrentAppend = struct {
     }
 };
 
-const ConcurrentResize = struct {
-    session: *DurableSession,
-    result: ?anyerror = null,
-
-    fn run(self: *ConcurrentResize) void {
-        self.session.resize(.{ .rows = 100, .columns = 100 }, 2) catch |err| {
-            self.result = err;
-        };
-    }
-};
-
 fn checkStoreAllocationFailures(alloc: Allocator) !void {
     var fixture = try TestStoreFixture.init(alloc, test_options());
     defer fixture.deinit();
     var session = try fixture.create("terminal-store-allocation");
     defer session.deinit();
-    _ = try session.append_event(.output, 2);
-    var replay = try session.replay_events(alloc, 0, 1);
-    defer replay.deinit(alloc);
+    _ = try session.append_event_locked(.output, 2);
+    _ = try load_event(
+        alloc,
+        try session.open_state_capability(),
+        "terminal-store-allocation",
+        1,
+    );
 }
 
 fn checkAuthorityReloadAllocationFailures(alloc: Allocator) !void {
@@ -6367,8 +5757,6 @@ test "owner catalog enumerates the exact durable owner without a terminal anchor
 
     var first = try fixture.create("terminal-catalog-first");
     defer first.deinit();
-    var second = try fixture.create("terminal-catalog-second");
-    defer second.deinit();
     var third = try fixture.create("terminal-catalog-third");
     defer third.deinit();
     var foreign_persistence = test_persistence();
@@ -6385,7 +5773,6 @@ test "owner catalog enumerates the exact durable owner without a terminal anchor
         3,
     ));
     try first.finish_close(3);
-    try second.revoke(4);
 
     var owner = try fixture.owner_capability(
         "terminal-store-owner",
@@ -6409,18 +5796,13 @@ test "owner catalog enumerates the exact durable owner without a terminal anchor
 
     var catalog = try fixture.profile.ownerCatalog(catalog_claim);
     defer catalog.deinit();
-    try std.testing.expectEqual(@as(usize, 3), catalog.entries.items.len);
+    try std.testing.expectEqual(@as(usize, 2), catalog.entries.items.len);
     var found_closed = false;
-    var found_revoked = false;
     var found_live = false;
     for (catalog.entries.items) |entry| {
         if (std.mem.eql(u8, entry.facts.session_id, "terminal-catalog-first")) {
             found_closed = entry.facts.lifecycle == .closed and
                 !entry.authorization.controls.read and
-                !entry.authorization.controls.inspect;
-        }
-        if (std.mem.eql(u8, entry.facts.session_id, "terminal-catalog-second")) {
-            found_revoked = !entry.authorization.controls.read and
                 !entry.authorization.controls.inspect;
         }
         if (std.mem.eql(u8, entry.facts.session_id, "terminal-catalog-third")) {
@@ -6433,7 +5815,6 @@ test "owner catalog enumerates the exact durable owner without a terminal anchor
         ));
     }
     try std.testing.expect(found_closed);
-    try std.testing.expect(found_revoked);
     try std.testing.expect(found_live);
 
     var forged = catalog_claim;
@@ -6755,13 +6136,12 @@ fn replace_test_close_transaction(
 ) !void {
     const name = try close_transaction_name(alloc, session.record.session_id);
     defer alloc.free(name);
-    var entry = try (try session.state_capability()).atomicReplace(
+    try (try session.state_capability()).atomicReplace(
         alloc,
         .terminal_state,
         name,
         bytes,
     );
-    entry.deinit(alloc);
 }
 
 fn expect_pending_close_unchanged(
@@ -6792,12 +6172,16 @@ fn expect_pending_close_unchanged(
     defer authority.deinit();
     try std.testing.expect(authority.value.revoked);
     try std.testing.expectEqual(generation, authority.value.grant.generation);
-    var replay = try unchanged.replay_events(alloc, 0, 16);
-    defer replay.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 1), replay.events.len);
+    try std.testing.expectEqual(@as(u64, 2), unchanged.record.next_event_id);
+    const event = try load_event(
+        alloc,
+        try unchanged.open_state_capability(),
+        session_id,
+        1,
+    );
     try std.testing.expectEqual(
         contracts.HostEvent.authority_revoked,
-        replay.events[0].kind,
+        event.kind,
     );
 }
 
@@ -6824,10 +6208,6 @@ test "durable journal rotates with monotonic cursors and reads exact bytes" {
     var next = try session.read(alloc, page.range.?.end, 64);
     defer next.deinit(alloc);
     try std.testing.expectEqualStrings("", next.output);
-    try std.testing.expect(try session.contains(
-        "cde",
-        .{ .segment = 1, .offset = 0 },
-    ));
 }
 
 test "durable create load and replay release every allocation failure" {
@@ -6936,87 +6316,6 @@ test "checkpoint replacement stays opaque and separates raw gaps from screen sta
     );
 }
 
-test "host absence gap retains both raw segments without matching across them" {
-    const alloc = std.testing.allocator;
-    var fixture = try TestStoreFixture.init(alloc, test_options());
-    defer fixture.deinit();
-    var session = try fixture.create("terminal-host-gap");
-    try session.append("left", 2);
-    const gap = try session.begin_raw_gap(3);
-    try std.testing.expectEqual(
-        contracts.RawCursor{ .segment = 1, .offset = 4 },
-        gap.missing_from,
-    );
-    try std.testing.expectEqual(
-        contracts.RawCursor{ .segment = 2, .offset = 0 },
-        gap.available_from,
-    );
-    try session.append("right", 4);
-
-    var before = try session.read(alloc, .{ .segment = 1, .offset = 0 }, 64);
-    defer before.deinit(alloc);
-    try std.testing.expectEqualStrings("left", before.output);
-    try std.testing.expect(before.gap == null);
-    var after = try session.read(alloc, gap.missing_from, 64);
-    defer after.deinit(alloc);
-    try std.testing.expectEqualStrings("right", after.output);
-    try std.testing.expectEqual(gap, after.gap.?);
-    try std.testing.expect(!try session.contains("ftr", .{ .segment = 1, .offset = 0 }));
-    try std.testing.expect(try session.contains("right", .{ .segment = 1, .offset = 0 }));
-
-    session.deinit();
-    var reopened = try fixture.profile.open_existing(
-        "terminal-store-owner",
-        "terminal-host-gap",
-    );
-    defer reopened.deinit();
-    try std.testing.expectEqual(gap, reopened.record.raw_gap.?);
-    var reopened_after = try reopened.read(alloc, gap.missing_from, 64);
-    defer reopened_after.deinit(alloc);
-    try std.testing.expectEqualStrings("right", reopened_after.output);
-
-    const second_gap = try reopened.begin_raw_gap(5);
-    try std.testing.expectEqual(
-        contracts.RawCursor{ .segment = 1, .offset = 0 },
-        second_gap.missing_from,
-    );
-    try std.testing.expectEqual(
-        contracts.RawCursor{ .segment = 3, .offset = 0 },
-        second_gap.available_from,
-    );
-    try reopened.append("third", 6);
-    var collapsed = try reopened.read(alloc, .{ .segment = 1, .offset = 0 }, 64);
-    defer collapsed.deinit(alloc);
-    try std.testing.expectEqualStrings("third", collapsed.output);
-    try std.testing.expectEqual(second_gap, collapsed.gap.?);
-}
-
-test "reopened gap resumes the existing journal segment" {
-    const alloc = std.testing.allocator;
-    var fixture = try TestStoreFixture.init(alloc, test_options());
-    defer fixture.deinit();
-    var session = try fixture.create("terminal-reopened-gap");
-    try session.append("left", 2);
-    const gap = try session.begin_raw_gap(3);
-    session.deinit();
-
-    var reopened = try fixture.profile.open_existing(
-        "terminal-store-owner",
-        "terminal-reopened-gap",
-    );
-    defer reopened.deinit();
-    try reopened.append("right", 4);
-
-    try std.testing.expectEqual(gap, reopened.record.raw_gap.?);
-    try std.testing.expectEqual(
-        contracts.RawCursor{ .segment = 2, .offset = 5 },
-        reopened.record.output_cursor,
-    );
-    var page = try reopened.read(alloc, gap.available_from, 64);
-    defer page.deinit(alloc);
-    try std.testing.expectEqualStrings("right", page.output);
-}
-
 test "available checkpoint record payload bytes match envelope" {
     const alloc = std.testing.allocator;
     var fixture = try TestStoreFixture.init(alloc, test_options());
@@ -7066,13 +6365,12 @@ test "fresh reopen isolates checkpoint payload byte mismatch before accounting" 
     defer alloc.free(bytes);
     const name = try record_name(alloc, malformed.session_id);
     defer alloc.free(name);
-    var entry = try (try session.state_capability()).atomicReplace(
+    try (try session.state_capability()).atomicReplace(
         alloc,
         .terminal_state,
         name,
         bytes,
     );
-    entry.deinit(alloc);
     session.deinit();
     try fixture.reopen();
 
@@ -7084,11 +6382,6 @@ test "fresh reopen isolates checkpoint payload byte mismatch before accounting" 
     var recovered = try recover_profile_for_test(&fixture.profile, 3);
     defer recovered.deinit();
     try std.testing.expectEqual(@as(usize, 0), recovered.sessions.items.len);
-    try std.testing.expectEqual(@as(usize, 1), recovered.diagnostics.items.len);
-    try std.testing.expectEqualStrings(
-        "InvalidTerminalRecord",
-        recovered.diagnostics.items[0].reason,
-    );
 }
 
 test "authority proof is principal bound generation checked and revocable" {
@@ -7099,72 +6392,72 @@ test "authority proof is principal bound generation checked and revocable" {
     defer session.deinit();
     const persistence = test_persistence();
     const claim = test_claim(persistence);
-    try session.verify_claim(claim, .read);
+    _ = try session.authorize(claim, .read);
 
     var foreign = claim;
     foreign.principal.profile_user = "foreign-profile";
     try std.testing.expectError(
         error.PrincipalMismatch,
-        session.verify_claim(foreign, .read),
+        session.authorize(foreign, .read),
     );
     foreign = claim;
     foreign.principal.durable_session_id = "foreign-session";
     try std.testing.expectError(
         error.PrincipalMismatch,
-        session.verify_claim(foreign, .read),
+        session.authorize(foreign, .read),
     );
     foreign = claim;
     foreign.principal.workspace_root = "/foreign";
     try std.testing.expectError(
         error.PrincipalMismatch,
-        session.verify_claim(foreign, .read),
+        session.authorize(foreign, .read),
     );
     foreign = claim;
     foreign.principal.cwd = "/foreign";
     try std.testing.expectError(
         error.PrincipalMismatch,
-        session.verify_claim(foreign, .read),
+        session.authorize(foreign, .read),
     );
     foreign = claim;
     foreign.principal.transport_role = .headless;
     try std.testing.expectError(
         error.PrincipalMismatch,
-        session.verify_claim(foreign, .read),
+        session.authorize(foreign, .read),
     );
     foreign = claim;
     foreign.principal.transport_role = .acp;
     try std.testing.expectError(
         error.PrincipalMismatch,
-        session.verify_claim(foreign, .read),
+        session.authorize(foreign, .read),
     );
     foreign = claim;
     foreign.principal.backend = .tmux;
     try std.testing.expectError(
         error.PrincipalMismatch,
-        session.verify_claim(foreign, .read),
+        session.authorize(foreign, .read),
     );
     foreign = claim;
     foreign.actor = .human;
     try std.testing.expectError(
         error.ActorRoleMismatch,
-        session.verify_claim(foreign, .read),
+        session.authorize(foreign, .read),
     );
     foreign = claim;
     foreign.generation = .{ .value = 2 };
     try std.testing.expectError(
         error.StaleAuthorityGeneration,
-        session.verify_claim(foreign, .read),
+        session.authorize(foreign, .read),
     );
     foreign = claim;
     foreign.proof.bytes[0] ^= 1;
     try std.testing.expectError(
         error.InvalidHolderProof,
-        session.verify_claim(foreign, .read),
+        session.authorize(foreign, .read),
     );
-    try session.revoke(5);
+    try expect_close_candidate(session.begin_close(claim, 5));
     try std.testing.expectError(
         error.AuthorityRevoked,
-        session.verify_claim(claim, .read),
+        session.authorize(claim, .read),
     );
 }
 
@@ -7232,15 +6525,6 @@ test "close recovery isolates a malformed transaction from a live sibling" {
     try std.testing.expectEqual(contracts.Lifecycle.closed, isolated.record.lifecycle);
     try std.testing.expect(isolated.record.authority_revoked);
     try std.testing.expect(try isolated.close_cleanup_pending());
-    try std.testing.expectEqual(@as(usize, 1), recovered.diagnostics.items.len);
-    try std.testing.expectEqualStrings(
-        "terminal-close-invalid-transaction",
-        recovered.diagnostics.items[0].terminal_session_id,
-    );
-    try std.testing.expectEqualStrings(
-        "InvalidCloseTransaction",
-        recovered.diagnostics.items[0].reason,
-    );
 }
 
 test "close recovery isolates an oversized transaction from a live sibling" {
@@ -7280,15 +6564,6 @@ test "close recovery isolates an oversized transaction from a live sibling" {
     try std.testing.expectEqual(contracts.Lifecycle.closed, isolated.record.lifecycle);
     try std.testing.expect(isolated.record.authority_revoked);
     try std.testing.expect(try isolated.close_cleanup_pending());
-    try std.testing.expectEqual(@as(usize, 1), recovered.diagnostics.items.len);
-    try std.testing.expectEqualStrings(
-        "terminal-close-oversized-transaction",
-        recovered.diagnostics.items[0].terminal_session_id,
-    );
-    try std.testing.expectEqualStrings(
-        "InvalidCloseTransaction",
-        recovered.diagnostics.items[0].reason,
-    );
 }
 
 test "close recovery propagates allocation failure without durable mutation" {
@@ -7413,8 +6688,7 @@ test "authority reload requires owner capability and exact durable scope" {
     var loaded = try reloadAuthorityClaim(alloc, &owner, input);
     defer loaded.deinit();
     try std.testing.expect(persistence.grant.principal.eql(loaded.view().principal));
-    try std.testing.expectEqual(persistence.grant.controls, loaded.controls);
-    try session.verify_claim(loaded.view(), .write);
+    _ = try session.authorize(loaded.view(), .write);
 
     var foreign = input;
     foreign.principal.profile_user = "foreign-profile";
@@ -7497,13 +6771,12 @@ test "authority reload rejects malformed state proof lifetime and revocation" {
     defer writable_owner.deinit();
     const proof_file = try proof_name(alloc, input.terminal_session_id);
     defer alloc.free(proof_file);
-    var malformed = try writable_owner.atomicReplace(
+    try writable_owner.atomicReplace(
         alloc,
         .terminal_proofs,
         proof_file,
         "bad",
     );
-    malformed.deinit(alloc);
     try std.testing.expectError(
         error.InvalidHolderProof,
         reloadAuthorityClaim(alloc, &writable_owner, input),
@@ -7513,13 +6786,12 @@ test "authority reload rejects malformed state proof lifetime and revocation" {
     defer malformed_record.deinit();
     const record_file = try record_name(alloc, "terminal-malformed-record");
     defer alloc.free(record_file);
-    var bad_record = try writable_owner.atomicReplace(
+    try writable_owner.atomicReplace(
         alloc,
         .terminal_state,
         record_file,
         "bad",
     );
-    bad_record.deinit(alloc);
     var malformed_record_input = input;
     malformed_record_input.terminal_session_id = "terminal-malformed-record";
     try std.testing.expectError(
@@ -7552,13 +6824,12 @@ test "authority reload rejects malformed state proof lifetime and revocation" {
         "terminal-malformed-lifetime",
     );
     defer alloc.free(authority_file);
-    var bad_authority = try writable_owner.atomicReplace(
+    try writable_owner.atomicReplace(
         alloc,
         .terminal_state,
         authority_file,
         invalid_lifetime,
     );
-    bad_authority.deinit(alloc);
     var malformed_lifetime_input = input;
     malformed_lifetime_input.terminal_session_id = "terminal-malformed-lifetime";
     try std.testing.expectError(
@@ -7591,13 +6862,12 @@ test "authority reload rejects malformed state proof lifetime and revocation" {
         "terminal-retired-authority",
     );
     defer alloc.free(retired_authority_file);
-    var retired_authority_write = try writable_owner.atomicReplace(
+    try writable_owner.atomicReplace(
         alloc,
         .terminal_state,
         retired_authority_file,
         legacy_authority,
     );
-    retired_authority_write.deinit(alloc);
     var retired_input = input;
     retired_input.terminal_session_id = "terminal-retired-authority";
     try std.testing.expectError(
@@ -7607,7 +6877,7 @@ test "authority reload rejects malformed state proof lifetime and revocation" {
 
     var revoked = try fixture.create("terminal-revoked-reload");
     defer revoked.deinit();
-    try revoked.revoke(5);
+    try expect_close_candidate(revoked.begin_close(test_claim(test_persistence()), 5));
     var revoked_input = input;
     revoked_input.terminal_session_id = "terminal-revoked-reload";
     try std.testing.expectError(
@@ -7702,6 +6972,26 @@ test "cancellation persistence failure preserves the lease for a clean retry" {
     );
 }
 
+fn test_human_takeover_claim(
+    alloc: Allocator,
+    owner: *session_child_store.SessionChildCapability,
+) !operation.OwnedAuthorityClaim {
+    var catalog = try loadOrCreateOwnerCatalogClaim(alloc, owner, .{
+        .profile_user = "profile-user",
+        .durable_session_id = "terminal-store-owner",
+        .workspace_root = "/workspace",
+        .transport_role = .interactive,
+        .actor = .human,
+    });
+    defer catalog.deinit();
+    return operation.ownAuthorityClaim(alloc, .{
+        .principal = test_persistence().grant.principal,
+        .actor = .human,
+        .generation = .{ .value = 1 },
+        .proof = .{ .bytes = catalog.view().proof.bytes },
+    }, .humanTakeover());
+}
+
 test "human owner takeover proof is narrow and excludes agent writes" {
     const alloc = std.testing.allocator;
     var fixture = try TestStoreFixture.init(alloc, test_options());
@@ -7713,33 +7003,26 @@ test "human owner takeover proof is narrow and excludes agent writes" {
         .writable,
     );
     defer owner.deinit();
-    var takeover = try reloadHumanTakeoverAuthorityClaim(alloc, &owner, .{
-        .terminal_session_id = "terminal-human-takeover",
-        .profile_user = "profile-user",
-        .durable_session_id = "terminal-store-owner",
-        .workspace_root = "/workspace",
-        .transport_role = .interactive,
-        .actor = .human,
-    });
+    var takeover = try test_human_takeover_claim(alloc, &owner);
     defer takeover.deinit();
     takeover.value.process_owner = try test_process_owner(
         alloc,
         fixture.profile.process_provider,
     );
 
-    try session.verify_claim(takeover.view(), .screen);
-    try session.verify_claim(takeover.view(), .resize);
+    _ = try session.authorize(takeover.view(), .screen);
+    _ = try session.authorize(takeover.view(), .resize);
     try std.testing.expectError(
         error.ControlDenied,
-        session.verify_claim(takeover.view(), .read),
+        session.authorize(takeover.view(), .read),
     );
     try std.testing.expectError(
         error.ControlDenied,
-        session.verify_claim(takeover.view(), .close),
+        session.authorize(takeover.view(), .close),
     );
     try std.testing.expectError(
         error.ControlDenied,
-        session.verify_claim(takeover.view(), .signal),
+        session.authorize(takeover.view(), .signal),
     );
     _ = try session.acquire_write_lease(takeover.view(), 2);
     try std.testing.expectEqual(
@@ -7750,9 +7033,9 @@ test "human owner takeover proof is narrow and excludes agent writes" {
         session.facts().attention,
     );
     const agent_claim = test_claim(test_persistence());
-    try session.verify_claim(agent_claim, .read);
-    try session.verify_claim(agent_claim, .screen);
-    try session.verify_claim(agent_claim, .signal);
+    _ = try session.authorize(agent_claim, .read);
+    _ = try session.authorize(agent_claim, .screen);
+    _ = try session.authorize(agent_claim, .signal);
     try std.testing.expectError(
         error.LeaseConflict,
         session.acquire_write_lease(agent_claim, 3),
@@ -7795,14 +7078,7 @@ test "human takeover lease is reclaimable only after its fx process owner is gon
         .writable,
     );
     defer owner.deinit();
-    var takeover = try reloadHumanTakeoverAuthorityClaim(alloc, &owner, .{
-        .terminal_session_id = "terminal-takeover-reclaim",
-        .profile_user = "profile-user",
-        .durable_session_id = "terminal-store-owner",
-        .workspace_root = "/workspace",
-        .transport_role = .interactive,
-        .actor = .human,
-    });
+    var takeover = try test_human_takeover_claim(alloc, &owner);
     defer takeover.deinit();
     takeover.value.process_owner = try test_process_owner(
         alloc,
@@ -7927,26 +7203,10 @@ test "durable event IDs and acknowledgement cursor are monotonic and idempotent"
     defer fixture.deinit();
     var session = try fixture.create("terminal-events");
     defer session.deinit();
-    const first = try session.append_event(.output, 2);
-    const second = try session.append_event(.lifecycle, 3);
+    const first = try session.append_event_locked(.output, 2);
+    const second = try session.append_event_locked(.lifecycle, 3);
     try std.testing.expectEqual(@as(u64, 1), first);
     try std.testing.expectEqual(@as(u64, 2), second);
-    try session.acknowledge(second, 4);
-    try session.acknowledge(second, 5);
-    try std.testing.expectEqual(second, session.record.acknowledged_event_id);
-    try std.testing.expectEqual(@as(u64, 0), session.record.event_gap_through);
-    try std.testing.expectEqual(second, session.record.event_cleanup_through);
-    try std.testing.expectError(
-        error.UnknownEventId,
-        session.acknowledge(3, 6),
-    );
-    var reconnected = try fixture.profile.open_existing(
-        "terminal-store-owner",
-        "terminal-events",
-    );
-    defer reconnected.deinit();
-    try reconnected.acknowledge(second, 7);
-    try std.testing.expectEqual(second, reconnected.record.acknowledged_event_id);
 }
 
 test "quota eviction selects oldest completed output before checkpoints and covered live journals" {
@@ -8019,10 +7279,388 @@ test "live quota evicts only journal segments covered by the pinned checkpoint" 
         session.record.available_from,
     );
     try std.testing.expect(session.record.screen_recovery == .available);
-    try std.testing.expectError(
-        error.CapacityExceeded,
-        session.check_resize_capacity(.{ .rows = 100, .columns = 100 }),
+}
+
+test "profile quota eviction of active session's covered journals recomputes retained_after" {
+    const alloc = std.testing.allocator;
+    const reserve = try checkpoint_reserve_bytes(.{ .rows = 24, .columns = 80 });
+    var options = test_options();
+    options.per_session_limit = reserve + 64 * 1024;
+    options.profile_limit = 2 * reserve + 12 * 1024;
+    options.segment_bytes = 1024;
+    var fixture = try TestStoreFixture.init(alloc, options);
+    defer fixture.deinit();
+
+    var session_a = try fixture.create("terminal-profile-quota-a");
+    defer session_a.deinit();
+    var session_b = try fixture.create("terminal-profile-quota-b");
+    defer session_b.deinit();
+
+    const block: [1000]u8 = @splat('x');
+    for (0..10) |index| try session_a.append(&block, @intCast(index + 2));
+    const payload = "checkpoint";
+    try session_a.store_checkpoint(.{
+        .engine_schema_revision = 1,
+        .applied_cursor = session_a.record.output_cursor,
+        .payload_len = payload.len,
+        .checksum = contracts.checkpoint_checksum(payload),
+    }, payload, 20);
+
+    // Fits inside per_session_limit, exceeds profile_limit, so eviction runs in
+    // the `ensure_profile_capacity` fallback path and must keep retained_after aligned.
+    const additional: [5000]u8 = @splat('y');
+    try session_a.append(&additional, 21);
+    try std.testing.expectEqual(@as(u64, 10_000 - 9 * 1024 + 5000), session_a.record.journal_payload_bytes);
+    try std.testing.expect(session_a.record.raw_gap != null);
+}
+
+test "incremental journal checksum matches sha256 and rolls back on in-place save failure" {
+    const alloc = std.testing.allocator;
+    var options = test_options();
+    options.segment_bytes = 8;
+    var fixture = try TestStoreFixture.init(alloc, options);
+    defer fixture.deinit();
+
+    const FailOnce = struct {
+        armed: bool = false,
+
+        fn syncFile(raw: ?*anyopaque, file: std.Io.File) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.armed) {
+                self.armed = false;
+                return error.InjectedRecordSyncFailure;
+            }
+            try file.sync(io_mod.getIo());
+        }
+    };
+    var fail: FailOnce = .{};
+
+    var session = try fixture.create("terminal-inc-sha");
+    defer session.deinit();
+    {
+        var owner_dir = try fixture.profile.sessions_dir.dir.openDir(
+            io_mod.getIo(),
+            "terminal-store-owner",
+            .{ .iterate = true, .follow_symlinks = false },
+        );
+        defer owner_dir.close(io_mod.getIo());
+        const display_path = try session_layout.sessionDirPath(
+            alloc,
+            fixture.profile.display_sessions_path,
+            "terminal-store-owner",
+        );
+        defer alloc.free(display_path);
+        if (session.state) |*old| old.deinit();
+        session.state = null;
+        session.state = try session_child_store.SessionChildCapability.initForTesting(
+            alloc,
+            owner_dir,
+            display_path,
+            .writable,
+            .{ .replace_ops = .{ .ctx = &fail, .sync_file = FailOnce.syncFile } },
+        );
+    }
+
+    try session.append("a", 2);
+    try session.append("b", 3);
+    try std.testing.expectEqual(@as(usize, 1), session.record.journal_files.len);
+    try std.testing.expectEqualSlices(
+        u8,
+        &contracts.checkpoint_checksum("ab"),
+        &session.record.journal_files[0].checksum,
     );
+
+    // Fail save_record on an in-place append; the segment must be truncated back
+    // to 2 bytes and the open handle dropped so the next append rotates cleanly.
+    fail.armed = true;
+    try std.testing.expectError(error.TerminalStoreFailed, session.append("bad", 4));
+    try std.testing.expect(session.journal == null);
+    try std.testing.expect(session.journal_hasher == null);
+    try std.testing.expectEqual(@as(u64, 2), session.record.journal_payload_bytes);
+    const first_name = try journal_name(alloc, session.record.session_id, 1);
+    defer alloc.free(first_name);
+    var first_file = try (try session.state_capability()).openFileReadOnly(
+        alloc,
+        .terminal_state,
+        first_name,
+    );
+    defer first_file.deinit();
+    try std.testing.expectEqual(@as(u64, 2), (try first_file.stat()).size);
+
+    try session.append("cd", 5);
+    try session.append("efghijkl", 6);
+    try std.testing.expectEqual(@as(usize, 3), session.record.journal_files.len);
+    try std.testing.expectEqualSlices(
+        u8,
+        &contracts.checkpoint_checksum("ab"),
+        &session.record.journal_files[0].checksum,
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        &contracts.checkpoint_checksum("cdefghij"),
+        &session.record.journal_files[1].checksum,
+    );
+    try std.testing.expectEqualSlices(
+        u8,
+        &contracts.checkpoint_checksum("kl"),
+        &session.record.journal_files[2].checksum,
+    );
+}
+
+test "indeterminate journal commit leaves in-place and rotated segments intact for recovery" {
+    const alloc = std.testing.allocator;
+    const FailSyncDirOnce = struct {
+        armed: bool = false,
+
+        fn syncDir(raw: ?*anyopaque, dir: std.Io.Dir) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            if (self.armed) {
+                self.armed = false;
+                return error.InjectedDirSyncFailure;
+            }
+            try io_mod.syncVerifiedDir(dir);
+        }
+    };
+
+    const install_fail_sync_dir = struct {
+        fn call(
+            a: Allocator,
+            fixture: *TestStoreFixture,
+            session: *DurableSession,
+            fail: *FailSyncDirOnce,
+        ) !void {
+            var owner_dir = try fixture.profile.sessions_dir.dir.openDir(
+                io_mod.getIo(),
+                "terminal-store-owner",
+                .{ .iterate = true, .follow_symlinks = false },
+            );
+            defer owner_dir.close(io_mod.getIo());
+            const display_path = try session_layout.sessionDirPath(
+                a,
+                fixture.profile.display_sessions_path,
+                "terminal-store-owner",
+            );
+            defer a.free(display_path);
+            if (session.state) |*old| old.deinit();
+            session.state = null;
+            session.state = try session_child_store.SessionChildCapability.initForTesting(
+                a,
+                owner_dir,
+                display_path,
+                .writable,
+                .{ .replace_ops = .{ .ctx = fail, .sync_dir = FailSyncDirOnce.syncDir } },
+            );
+        }
+    }.call;
+
+    // In-place append: post-rename dir sync failure must not truncate the
+    // segment behind the already-renamed record.
+    {
+        var options = test_options();
+        options.segment_bytes = 8;
+        var fixture = try TestStoreFixture.init(alloc, options);
+        defer fixture.deinit();
+        var fail: FailSyncDirOnce = .{};
+
+        var session = try fixture.create("terminal-indeterminate-inplace");
+        var session_owned = true;
+        defer if (session_owned) session.deinit();
+        try install_fail_sync_dir(alloc, &fixture, &session, &fail);
+
+        try session.append("ab", 2);
+        const lifecycle_before = session.record.lifecycle;
+        fail.armed = true;
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.append("cd", 3),
+        );
+        try std.testing.expect(session.journal == null);
+        try std.testing.expect(session.journal_hasher == null);
+        try std.testing.expect(session.commit_indeterminate);
+
+        // Even after sync_dir recovers (`fail.armed == false`), live follow-up
+        // mutations must fail closed without clearing the marker or overwriting
+        // the renamed record with stale state.
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.append("zz", 4),
+        );
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.persist_lost(5),
+        );
+        try std.testing.expectEqual(lifecycle_before, session.record.lifecycle);
+        switch (session.begin_close(test_claim(test_persistence()), 6)) {
+            .indeterminate => |err| try std.testing.expect(err == error.SessionChildCommitIndeterminate),
+            else => return error.TestExpectedEqual,
+        }
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.finish_close(7),
+        );
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.append("ww", 8),
+        );
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.state_capability(),
+        );
+        {
+            const state = &session.state.?;
+            var entries = try state.iterate(alloc, .terminal_state);
+            defer entries.deinit();
+            var found = false;
+            for (entries.names) |entry| {
+                if (state.hasIndeterminateEntry(.terminal_state, entry)) found = true;
+            }
+            try std.testing.expect(found);
+        }
+        {
+            var confirmed = try session.read(alloc, .{ .segment = 1, .offset = 0 }, 64);
+            defer confirmed.deinit(alloc);
+            try std.testing.expectEqualStrings("ab", confirmed.output);
+        }
+        {
+            const first_name = try journal_name(alloc, session.record.session_id, 1);
+            defer alloc.free(first_name);
+            var first_file = try (try session.open_state_capability()).openFileReadOnly(
+                alloc,
+                .terminal_state,
+                first_name,
+            );
+            defer first_file.deinit();
+            try std.testing.expectEqual(@as(u64, 4), (try first_file.stat()).size);
+        }
+
+        session.deinit();
+        session_owned = false;
+        try fixture.reopen();
+        var recovered = try recover_profile_for_test(&fixture.profile, 9);
+        defer recovered.deinit();
+        try std.testing.expectEqual(@as(usize, 1), recovered.sessions.items.len);
+        var page = try recovered.sessions.items[0].read(
+            alloc,
+            .{ .segment = 1, .offset = 0 },
+            64,
+        );
+        defer page.deinit(alloc);
+        try std.testing.expectEqualStrings("abcd", page.output);
+        try std.testing.expect(page.gap == null);
+    }
+
+    // Rotated append: a transient post-rename dir sync failure must not delete
+    // the new segment, and follow-up append/persist_lost must fail closed.
+    {
+        var options = test_options();
+        options.segment_bytes = 8;
+        var fixture = try TestStoreFixture.init(alloc, options);
+        defer fixture.deinit();
+        var fail: FailSyncDirOnce = .{};
+
+        var session = try fixture.create("terminal-indeterminate-rotated");
+        var session_owned = true;
+        defer if (session_owned) session.deinit();
+        try install_fail_sync_dir(alloc, &fixture, &session, &fail);
+
+        try session.append("12345678", 2);
+        const lifecycle_before = session.record.lifecycle;
+        fail.armed = true;
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.append("xy", 3),
+        );
+        try std.testing.expect(session.commit_indeterminate);
+
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.append("zz", 4),
+        );
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.persist_lost(5),
+        );
+        try std.testing.expectEqual(lifecycle_before, session.record.lifecycle);
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.finish_close(6),
+        );
+        try std.testing.expectError(
+            error.SessionChildCommitIndeterminate,
+            session.append("ww", 7),
+        );
+        {
+            const state = &session.state.?;
+            var entries = try state.iterate(alloc, .terminal_state);
+            defer entries.deinit();
+            var found = false;
+            for (entries.names) |entry| {
+                if (state.hasIndeterminateEntry(.terminal_state, entry)) found = true;
+            }
+            try std.testing.expect(found);
+        }
+        {
+            const second_name = try journal_name(alloc, session.record.session_id, 2);
+            defer alloc.free(second_name);
+            var second_file = try (try session.open_state_capability()).openFileReadOnly(
+                alloc,
+                .terminal_state,
+                second_name,
+            );
+            defer second_file.deinit();
+            try std.testing.expectEqual(@as(u64, 2), (try second_file.stat()).size);
+        }
+
+        session.deinit();
+        session_owned = false;
+        try fixture.reopen();
+        var recovered = try recover_profile_for_test(&fixture.profile, 8);
+        defer recovered.deinit();
+        try std.testing.expectEqual(@as(usize, 1), recovered.sessions.items.len);
+        var page = try recovered.sessions.items[0].read(
+            alloc,
+            .{ .segment = 1, .offset = 0 },
+            64,
+        );
+        defer page.deinit(alloc);
+        try std.testing.expectEqualStrings("12345678xy", page.output);
+        try std.testing.expect(page.gap == null);
+    }
+}
+
+test "rotated journal append does not delete pre-existing segment on PathAlreadyExists" {
+    const alloc = std.testing.allocator;
+    var options = test_options();
+    options.segment_bytes = 8;
+    var fixture = try TestStoreFixture.init(alloc, options);
+    defer fixture.deinit();
+
+    var session = try fixture.create("terminal-rotate-exists");
+    defer session.deinit();
+    try session.append("12345678", 2);
+
+    const second_name = try journal_name(alloc, session.record.session_id, 2);
+    defer alloc.free(second_name);
+    {
+        var existing = try (try session.state_capability()).createExclusiveFile(
+            alloc,
+            .terminal_state,
+            second_name,
+        );
+        defer existing.deinit();
+        try existing.writeAll("keep");
+    }
+
+    try std.testing.expectError(error.PathAlreadyExists, session.append("xy", 3));
+    var kept = try (try session.state_capability()).openFileReadOnly(
+        alloc,
+        .terminal_state,
+        second_name,
+    );
+    defer kept.deinit();
+    const contents = try kept.readToEnd(alloc, 16);
+    defer alloc.free(contents);
+    try std.testing.expectEqualStrings("keep", contents);
 }
 
 test "checkpoint cadence follows the journal byte boundary" {
@@ -8065,56 +7703,6 @@ test "checkpoint cadence follows the journal byte boundary" {
     try std.testing.expectEqual(@as(u64, 1), session.record.checkpoint_generation);
 }
 
-test "failed resize checkpoint stays unavailable after fresh reopen" {
-    const alloc = std.testing.allocator;
-    var fixture = try TestStoreFixture.init(alloc, test_options());
-    defer fixture.deinit();
-    var session = try fixture.create_with_dimensions(
-        "terminal-resize-checkpoint-failure",
-        .{ .rows = 2, .columns = 4 },
-    );
-    try session.append("abcdef", 2);
-    const before_payload = "before";
-    try session.store_checkpoint(.{
-        .engine_schema_revision = 1,
-        .applied_cursor = session.record.output_cursor,
-        .payload_len = before_payload.len,
-        .checksum = contracts.checkpoint_checksum(before_payload),
-    }, before_payload, 3);
-
-    const resized = contracts.Dimensions{ .rows = 2, .columns = 6 };
-    try session.resize(resized, 4);
-    try std.testing.expect(!session.record.raw_replay_exact);
-    try std.testing.expectEqual(
-        contracts.ScreenRecovery{ .unavailable = .resize_uncheckpointed },
-        session.record.screen_recovery,
-    );
-
-    fixture.profile.options.fail_at = .checkpoint_replacement;
-    const resized_payload = "resized";
-    try std.testing.expectError(error.InjectedFailure, session.store_checkpoint(.{
-        .engine_schema_revision = 1,
-        .applied_cursor = session.record.output_cursor,
-        .payload_len = resized_payload.len,
-        .checksum = contracts.checkpoint_checksum(resized_payload),
-    }, resized_payload, 5));
-    fixture.profile.options.fail_at = null;
-    session.deinit();
-    try fixture.reopen();
-
-    var reopened = try fixture.profile.open_existing(
-        "terminal-store-owner",
-        "terminal-resize-checkpoint-failure",
-    );
-    defer reopened.deinit();
-    try std.testing.expectEqual(resized, reopened.record.dimensions);
-    try std.testing.expect(!reopened.record.raw_replay_exact);
-    try std.testing.expectEqual(
-        contracts.ScreenRecovery{ .unavailable = .resize_uncheckpointed },
-        reopened.facts().screen_recovery,
-    );
-}
-
 test "profile quota serializes concurrent commitments at fixed limits" {
     const alloc = std.testing.allocator;
     const small_reserve = try checkpoint_reserve_bytes(.{ .rows = 1, .columns = 1 });
@@ -8150,43 +7738,6 @@ test "profile quota serializes concurrent commitments at fixed limits" {
             const first_thread = try std.Thread.spawn(.{}, ConcurrentAppend.run, .{&first_attempt});
             defer first_thread.join();
             const second_thread = try std.Thread.spawn(.{}, ConcurrentAppend.run, .{&second_attempt});
-            defer second_thread.join();
-        }
-        const failures = @as(usize, @intFromBool(first_attempt.result != null)) +
-            @as(usize, @intFromBool(second_attempt.result != null));
-        try std.testing.expectEqual(@as(usize, 1), failures);
-        const failure = first_attempt.result orelse second_attempt.result.?;
-        try std.testing.expectEqual(error.CapacityExceeded, failure);
-    }
-    {
-        const large_reserve = try checkpoint_reserve_bytes(.{
-            .rows = 100,
-            .columns = 100,
-        });
-        var fixture = try TestStoreFixture.init(alloc, .{
-            .per_session_limit = large_reserve,
-            .profile_limit = small_reserve + large_reserve,
-            .segment_bytes = 4,
-        });
-        defer fixture.deinit();
-        var first = try fixture.create_with_dimensions(
-            "terminal-concurrent-resize-a",
-            .{ .rows = 1, .columns = 1 },
-        );
-        defer first.deinit();
-        var second = try fixture.create_with_dimensions(
-            "terminal-concurrent-resize-b",
-            .{ .rows = 1, .columns = 1 },
-        );
-        defer second.deinit();
-        var first_attempt = ConcurrentResize{ .session = &first };
-        var second_attempt = ConcurrentResize{ .session = &second };
-        // Both threads join once when this block ends, so a failing assertion
-        // below cannot join one twice.
-        {
-            const first_thread = try std.Thread.spawn(.{}, ConcurrentResize.run, .{&first_attempt});
-            defer first_thread.join();
-            const second_thread = try std.Thread.spawn(.{}, ConcurrentResize.run, .{&second_attempt});
             defer second_thread.join();
         }
         const failures = @as(usize, @intFromBool(first_attempt.result != null)) +
@@ -8297,15 +7848,16 @@ test "close intent converges every durable boundary without reviving authority" 
             error.AuthorityRevoked,
             reopened.authorize(claim, .read),
         );
-        var replay = try reopened.replay_events(alloc, 0, 16);
-        defer replay.deinit(alloc);
-        try std.testing.expectEqual(@as(usize, 2), replay.events.len);
+        try std.testing.expectEqual(@as(u64, 3), reopened.record.next_event_id);
         var authority_events: usize = 0;
         var closed_events: usize = 0;
-        var previous_id: u64 = 0;
-        for (replay.events) |event| {
-            try std.testing.expect(event.id > previous_id);
-            previous_id = event.id;
+        for ([_]u64{ 1, 2 }) |event_id| {
+            const event = try load_event(
+                alloc,
+                try reopened.open_state_capability(),
+                session_id,
+                event_id,
+            );
             if (event.kind == .authority_revoked) authority_events += 1;
             if (event.kind == .lifecycle and event.lifecycle == .closed) {
                 closed_events += 1;
@@ -8385,14 +7937,24 @@ test "close retries authenticate only while the durable winner remains" {
             .candidate, .indeterminate => return error.TestExpectedPreviousWinner,
         }
     }
-    var replay = try partial.replay_events(alloc, 0, 16);
-    defer replay.deinit(alloc);
-    try std.testing.expectEqual(@as(usize, 2), replay.events.len);
+    try std.testing.expectEqual(@as(u64, 3), partial.record.next_event_id);
+    const first_event = try load_event(
+        alloc,
+        try partial.open_state_capability(),
+        partial.record.session_id,
+        1,
+    );
+    const second_event = try load_event(
+        alloc,
+        try partial.open_state_capability(),
+        partial.record.session_id,
+        2,
+    );
     try std.testing.expectEqual(
         contracts.HostEvent.authority_revoked,
-        replay.events[0].kind,
+        first_event.kind,
     );
-    try std.testing.expectEqual(contracts.HostEvent.lifecycle, replay.events[1].kind);
+    try std.testing.expectEqual(contracts.HostEvent.lifecycle, second_event.kind);
 }
 
 test "durable failure boundaries do not report success" {
@@ -8442,15 +8004,6 @@ test "durable failure boundaries do not report success" {
         error.InjectedFailure,
         session.store_checkpoint(envelope, payload, 3),
     );
-    fixture.profile.options.fail_at = null;
-    const event_id = try session.append_event(.output, 4);
-    fixture.profile.options.fail_at = .acknowledgement;
-    try std.testing.expectError(
-        error.InjectedFailure,
-        session.acknowledge(event_id, 5),
-    );
-    fixture.profile.options.fail_at = .revoke;
-    try std.testing.expectError(error.InjectedFailure, session.revoke(6));
     fixture.profile.options.fail_at = .close;
     switch (session.begin_close(test_claim(test_persistence()), 7)) {
         .previous => |err| try std.testing.expectEqual(error.InjectedFailure, err),
@@ -8481,7 +8034,6 @@ test "recovery leaves partial start artifacts to the process writing them" {
         var recovered = try recover_profile_for_test(&fixture.profile, 10);
         defer recovered.deinit();
         try std.testing.expectEqual(@as(usize, 0), recovered.sessions.items.len);
-        try std.testing.expectEqual(@as(usize, 0), recovered.diagnostics.items.len);
     }
 }
 
@@ -8538,36 +8090,6 @@ test "fresh reopen reconciles journal checkpoint event authority and cleanup com
     loaded.deinit(alloc);
     checkpoint_recovery.deinit();
 
-    var authority_persistence = test_persistence();
-    authority_persistence.grant.actor = .human;
-    var authority = try fixture.create_with_persistence(
-        "terminal-crash-authority",
-        .{ .rows = 24, .columns = 80 },
-        authority_persistence,
-    );
-    fixture.profile.options.fail_at = .after_authority_write;
-    try std.testing.expectError(error.InjectedCrash, authority.revoke(2));
-    fixture.profile.options.fail_at = null;
-    authority.deinit();
-    try fixture.reopen();
-    var authority_recovery = try recover_profile_for_test(&fixture.profile, 3);
-    const authority_index = recovered_session_index(
-        authority_recovery.sessions.items,
-        "terminal-crash-authority",
-    ).?;
-    try std.testing.expect(
-        authority_recovery.sessions.items[authority_index].record.authority_revoked,
-    );
-    const recovered_authority = try load_authority(
-        alloc,
-        try authority_recovery.sessions.items[authority_index]
-            .state_capability(),
-        "terminal-crash-authority",
-    );
-    defer recovered_authority.deinit();
-    try std.testing.expect(recovered_authority.value.revoked);
-    authority_recovery.deinit();
-
     var committed_checkpoint = try fixture.create("terminal-crash-checkpoint-record");
     try committed_checkpoint.store_checkpoint(.{
         .engine_schema_revision = 1,
@@ -8601,28 +8123,6 @@ test "fresh reopen reconciles journal checkpoint event authority and cleanup com
     committed_loaded.deinit(alloc);
     committed_recovery.deinit();
 
-    var acknowledged = try fixture.create("terminal-crash-acknowledgement");
-    const acknowledged_id = try acknowledged.append_event(.output, 2);
-    fixture.profile.options.fail_at = .after_acknowledgement_record;
-    try std.testing.expectError(
-        error.InjectedCrash,
-        acknowledged.acknowledge(acknowledged_id, 3),
-    );
-    fixture.profile.options.fail_at = null;
-    acknowledged.deinit();
-    try fixture.reopen();
-    var acknowledged_recovery = try recover_profile_for_test(&fixture.profile, 4);
-    const acknowledged_index = recovered_session_index(
-        acknowledged_recovery.sessions.items,
-        "terminal-crash-acknowledgement",
-    ).?;
-    try std.testing.expectEqual(
-        acknowledged_id,
-        acknowledged_recovery.sessions.items[acknowledged_index]
-            .record.event_cleanup_through,
-    );
-    acknowledged_recovery.deinit();
-
     var evicted = try fixture.create("terminal-crash-eviction");
     try evicted.append("gone", 2);
     try evicted.persist_lost(3);
@@ -8651,7 +8151,7 @@ test "fresh reopen reconciles journal checkpoint event authority and cleanup com
     fixture.profile.options.fail_at = .after_event_write;
     try std.testing.expectError(
         error.InjectedCrash,
-        events.append_event(.output, 2),
+        events.append_event_locked(.output, 2),
     );
     fixture.profile.options.fail_at = null;
     events.deinit();
@@ -8661,11 +8161,15 @@ test "fresh reopen reconciles journal checkpoint event authority and cleanup com
         event_recovery.sessions.items,
         "terminal-crash-events",
     ).?;
-    var replay = try event_recovery.sessions.items[event_index]
-        .replay_events(alloc, 0, 10);
-    try std.testing.expectEqual(@as(usize, 1), replay.events.len);
-    try std.testing.expectEqual(contracts.HostEvent.lifecycle, replay.events[0].kind);
-    replay.deinit(alloc);
+    const recovered_events = &event_recovery.sessions.items[event_index];
+    try std.testing.expectEqual(@as(u64, 2), recovered_events.record.next_event_id);
+    const event = try load_event(
+        alloc,
+        try recovered_events.open_state_capability(),
+        "terminal-crash-events",
+        1,
+    );
+    try std.testing.expectEqual(contracts.HostEvent.lifecycle, event.kind);
     event_recovery.deinit();
 }
 
@@ -8705,13 +8209,12 @@ test "journal recovery validates the complete chain and retains only a verified 
     try session.append("abcdefghijkl", 2);
     const name = try journal_name(alloc, session.record.session_id, 2);
     defer alloc.free(name);
-    var replacement = try (try session.state_capability()).atomicReplace(
+    try (try session.state_capability()).atomicReplace(
         alloc,
         .terminal_state,
         name,
         "WXYZ",
     );
-    replacement.deinit(alloc);
     session.deinit();
     try fixture.reopen();
 
@@ -8784,10 +8287,6 @@ test "host restart marks native work lost without restart and reconnect is idemp
     );
     defer page.deinit(alloc);
     try std.testing.expectEqualStrings("durable-output", page.output);
-    try std.testing.expect(try first.sessions.items[0].contains(
-        "durable-output",
-        .{ .segment = 1, .offset = 0 },
-    ));
     first.deinit();
 
     var second = try recover_profile_for_test(&fixture.profile, 4);
@@ -8822,18 +8321,16 @@ test "recovery isolates partial corrupt and unsupported records" {
             break :blk rendered;
         };
         defer alloc.free(bytes);
-        var entry = try (try session.state_capability()).atomicReplace(
+        try (try session.state_capability()).atomicReplace(
             alloc,
             .terminal_state,
             name,
             bytes,
         );
-        entry.deinit(alloc);
         session.deinit();
     }
 
     var recovered = try recover_profile_for_test(&fixture.profile, 5);
     defer recovered.deinit();
     try std.testing.expectEqual(@as(usize, 0), recovered.sessions.items.len);
-    try std.testing.expectEqual(@as(usize, 3), recovered.diagnostics.items.len);
 }

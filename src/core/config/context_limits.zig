@@ -139,7 +139,7 @@ pub const Value = union(enum) {
     bytes: usize,
     off,
 
-    pub fn normalBytes(self: Value) ?usize {
+    fn normalBytes(self: Value) ?usize {
         return switch (self) {
             .bytes => |bytes| bytes,
             .off => null,

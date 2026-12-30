@@ -681,36 +681,18 @@ describe.skipIf(!PYTHON)("CliHangup spec-to-code driver", () => {
       }
     }
 
-    // 3d. fx mod on a terminal that hung up before it started: its listing (output) and its install question (input) end quietly with 129.
+    // 3d. fx mcp list on a terminal that hung up before it started ends quietly with 129.
     {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-mods-")));
+      const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-wfd-mcp-")));
       const home = join(root, "home");
-      const installedSource = join(root, "glm");
-      const newSource = join(root, "plain");
       mkdirSync(join(home, ".fx"), { recursive: true });
-      // Mods ship dark; this profile turns them on (`src/core/config/experiments.zig`).
-      writeFileSync(join(home, ".fx", "settings.json"), JSON.stringify({ experimental: { mods: true } }));
-      mkdirSync(installedSource, { recursive: true });
-      mkdirSync(newSource, { recursive: true });
-      writeFileSync(join(installedSource, "mod.json"), JSON.stringify({ name: "glm", version: "1.0.0", description: "Coding plan" }));
-      writeFileSync(join(newSource, "mod.json"), JSON.stringify({ name: "plain", version: "1.0.0", description: "Plain" }));
+      writeFileSync(join(home, ".fx", "settings.json"), "{}");
       try {
-        // A listing needs an installed mod, so the output has text to write to the hung-up terminal.
-        const installed = Bun.spawnSync([binary, "mod", "add", "--yes", installedSource], { cwd: root, env: testEnvironment({ HOME: home }), stdout: "pipe", stderr: "pipe" });
-        expect(installed.exitCode).toBe(0);
-        expect(await runPty({ mode: "immediate", argv: ["mod", "list"], cwd: root, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
         // A listing longer than the 1 KiB output buffer fails mid-write: the failed write must not add an error message on stderr.
         const servers = Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`server-${String(i).padStart(2, "0")}`, { command: "/bin/false" }]));
         writeFileSync(join(home, ".fx", "mcp.json"), JSON.stringify({ mcpServers: servers }));
         expect(await runPty({ mode: "immediate", argv: ["mcp", "list"], cwd: root, env: { HOME: home } })).toEqual({ status: 129, stderr: "" });
         mark({ termState: "hung_up", phase: "done", errKind: "TerminalHungUp", errOnOpenTerm: false, hasCatch: true, outcome: "quiet_129", msgPrinted: "none" });
-
-        const closedAdd = await runPty({ mode: "immediate", argv: ["mod", "add", newSource], cwd: root, env: { HOME: home } });
-        expect(closedAdd).toEqual({ status: 129, stderr: "" });
-        // With stderr on the same hung-up terminal, a `--yes` install must end before it installs anything.
-        const closedYesAdd = await runPty({ mode: "immediate_hung_err", argv: ["mod", "add", "--yes", newSource], cwd: root, env: { HOME: home } });
-        expect(closedYesAdd).toEqual({ status: 129, stderr: "" });
-        expect(existsSync(join(home, ".fx", "mods", "plain"))).toBe(false);
       } finally {
         rmSync(root, { recursive: true, force: true });
       }

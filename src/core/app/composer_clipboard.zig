@@ -1,5 +1,5 @@
 //! Cmd+C and Cmd+X on the composer's selection, off the input loop
-//! (`RULES.md` R2.1). The key starts one copy as a `loop_job.Job` task and
+//! (`RULES.md` H3). The key starts one copy as a `loop_job.Job` task and
 //! returns at once, so the composer keeps drawing and taking keys while
 //! `pbcopy` or `xclip` runs; the tick takes the finished copy and applies it
 //! (`app_input_runtime` `collectComposerClipboardFacts`). A cut closes the
@@ -13,7 +13,7 @@
 //! waits for it, so a quick Cmd+C then Cmd+X lands both, in order, as when
 //! the copy ran on the loop; a press past that one is refused with a note.
 //! The App owns the job and the waiting press, and its shutdown leaves or
-//! frees them (R3.9).
+//! frees them (RULES D7).
 
 const std = @import("std");
 const host = @import("../hosts/host.zig");
@@ -384,7 +384,7 @@ test "a cut keeps its text when a cover opens and closes before its copy lands" 
         state.observeCovers(case.opened);
         state.observeCovers(.{});
         held.release.set(io);
-        while (state.job.poll() == null) std.atomic.spinLoopHint();
+        while (!state.job.task.?.done.load(.acquire)) std.atomic.spinLoopHint();
         var landed = state.take(.{}).?;
         defer landed.deinit();
         var now = unchanged;
@@ -408,11 +408,11 @@ test "a cut keeps its text when a cover opens and closes before its copy lands" 
         state.observeCovers(.{ .composer_hidden = true });
         state.observeCovers(.{});
         held.release.set(io);
-        while (state.job.poll() == null) std.atomic.spinLoopHint();
+        while (!state.job.task.?.done.load(.acquire)) std.atomic.spinLoopHint();
         var first = state.take(.{}).?;
         defer first.deinit();
         try testing.expect(state.startWaiting(testing.allocator) == null);
-        while (state.job.poll() == null) std.atomic.spinLoopHint();
+        while (!state.job.task.?.done.load(.acquire)) std.atomic.spinLoopHint();
         var second = state.take(.{}).?;
         defer second.deinit();
         var now = unchanged;
@@ -433,7 +433,7 @@ test "a cut keeps its text when a cover opens and closes before its copy lands" 
 
         state.observeCovers(.{});
         held.release.set(io);
-        while (state.job.poll() == null) std.atomic.spinLoopHint();
+        while (!state.job.task.?.done.load(.acquire)) std.atomic.spinLoopHint();
         var landed = state.take(.{}).?;
         defer landed.deinit();
         var now = unchanged;
@@ -468,7 +468,7 @@ const HeldClipboard = struct {
 };
 
 fn takeLanded(state: *State) Copy {
-    while (state.job.poll() == null) std.atomic.spinLoopHint();
+    while (!state.job.task.?.done.load(.acquire)) std.atomic.spinLoopHint();
     return state.job.take().?;
 }
 

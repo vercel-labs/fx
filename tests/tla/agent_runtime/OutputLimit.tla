@@ -83,12 +83,13 @@ VARIABLES
     sent,     \* what each request carried, in order
     big,      \* whether each request asked for the raised limit
     replies,  \* each reply, in order; replies[i] answers sent[i]
+    over,     \* whether each reply's observed output exceeded fx's fallback
     ran,      \* whether fx ran calls of each reply
     parts,    \* cut replies' texts since the last tool activity
     answer,   \* the replies whose text the final answer holds, 0 until it ends
     outcome   \* how the turn ended
 
-vars == <<phase, limit, steps, cuts, sent, big, replies, ran, parts, answer, outcome>>
+vars == <<phase, limit, steps, cuts, sent, big, replies, over, ran, parts, answer, outcome>>
 
 InitWith(l) ==
     /\ phase = "waiting"
@@ -98,6 +99,7 @@ InitWith(l) ==
     /\ sent = <<"prompt">>
     /\ big = <<FALSE>>
     /\ replies = <<>>
+    /\ over = <<>>
     /\ ran = <<>>
     /\ parts = 0
     /\ answer = 0
@@ -114,6 +116,7 @@ Reset(l) ==
     /\ sent' = <<"prompt">>
     /\ big' = <<FALSE>>
     /\ replies' = <<>>
+    /\ over' = <<>>
     /\ ran' = <<>>
     /\ parts' = 0
     /\ answer' = 0
@@ -122,9 +125,20 @@ Reset(l) ==
 \* fx may start another step.
 AllowsStep == limit = 0 \/ steps < limit
 
+\* Whether an earlier reply in this turn was already cut off.
+HasCut == \E j \in 1..Len(replies) : replies[j] \in Cuts
+
 \* Whether the turn asks for the raised limit: from the first cut fx went on
-\* from. no_raise: it never does.
-Raised(after_cut) == IF Bug = "no_raise" THEN FALSE ELSE after_cut \/ big[Len(big)]
+\* from when that cut's observed output did not exceed fx's fallback. When the
+\* first cut already exceeded the fallback, fx leaves the limit unset for the
+\* rest of the turn so it never caps a later request below observed output.
+\* no_raise: it never raises. lower_below_observed: it raises to the fallback
+\* even when the first cut exceeded it.
+Raised(after_cut, over_fallback) ==
+    IF Bug = "no_raise" THEN FALSE
+    ELSE IF big[Len(big)] THEN TRUE
+    ELSE IF ~after_cut \/ HasCut THEN FALSE
+    ELSE ~over_fallback \/ Bug = "lower_below_observed"
 
 Send(carry, b) ==
     /\ sent' = Append(sent, carry)
@@ -156,7 +170,7 @@ NextStep(carry, b) ==
 \* A finished tool reply. no_reset: the cut count survives it.
 ToolReply ==
     /\ cuts' = IF Bug = "no_reset" THEN cuts ELSE 0
-    /\ NextStep("tools", Raised(FALSE))
+    /\ NextStep("tools", Raised(FALSE, FALSE))
 
 \* The cut reply that ends the turn: the notes are spent, or there is nothing
 \* to run and no step left.
@@ -164,7 +178,7 @@ EndsTurn(k) ==
     \/ cuts >= MaxNotes /\ Bug # "no_cap"
     \/ k \in NothingToRun /\ ~AllowsStep /\ Bug # "ignore_limit"
 
-CutReply(k) ==
+CutReply(k, o) ==
     /\ cuts' = cuts + 1
     /\ IF Bug = "today" /\ k \in {"cut_text", "cut_empty"}
          \* fx before the change ended the turn as completed, with the cut
@@ -179,12 +193,12 @@ CutReply(k) ==
          THEN /\ UNCHANGED steps
               /\ Finish("failed_cut")
        ELSE IF k = "cut_complete"
-         THEN NextStep(IF cuts > 0 THEN "ran_note_again" ELSE "ran_note", Raised(TRUE))
+         THEN NextStep(IF cuts > 0 THEN "ran_note_again" ELSE "ran_note", Raised(TRUE, o))
        ELSE IF k = "cut_text"
          THEN /\ steps' = steps + 1
-              /\ Send(IF cuts > 0 THEN "text_note_again" ELSE "text_note", Raised(TRUE))
+              /\ Send(IF cuts > 0 THEN "text_note_again" ELSE "text_note", Raised(TRUE, o))
        ELSE /\ steps' = steps + 1
-            /\ Send(IF cuts > 0 THEN "note_again" ELSE "note", Raised(TRUE))
+            /\ Send(IF cuts > 0 THEN "note_again" ELSE "note", Raised(TRUE, o))
 
 \* Whether fx runs calls of reply k. run_cut: it runs a cut call too.
 Runs(k) ==
@@ -199,9 +213,10 @@ PartsAfter(k) ==
       [] k \in ToolActivity -> 0
       [] OTHER -> parts
 
-Reply(k) ==
+Reply(k, o) ==
     /\ phase = "waiting"
     /\ replies' = Append(replies, k)
+    /\ over' = Append(over, o)
     /\ ran' = Append(ran, Runs(k))
     /\ parts' = PartsAfter(k)
     /\ UNCHANGED limit
@@ -210,11 +225,15 @@ Reply(k) ==
               \* drop_parts: the answer keeps only the reply that ended it.
               /\ Answer(IF Bug = "drop_parts" THEN 1 ELSE parts + 1)
          [] k = "tool" -> ToolReply
-         [] k \in Cuts -> CutReply(k)
+         [] k \in Cuts -> CutReply(k, o)
 
 Ended == phase = "done" /\ UNCHANGED vars
 
-Next == (\E k \in ReplyKinds : Reply(k)) \/ Ended
+\* Whether the first cut reply's observed output exceeded fx's fallback changes
+\* whether the raise is taken; later replies reuse that decision.
+OverChoices(k) == IF k \in Cuts /\ ~HasCut THEN {FALSE, TRUE} ELSE {FALSE}
+
+Next == (\E k \in ReplyKinds : \E o \in OverChoices(k) : Reply(k, o)) \/ Ended
 
 Spec == Init /\ [][Next]_vars
 
@@ -230,6 +249,7 @@ TypeOK ==
     /\ sent \in Seq(Carries)
     /\ big \in Seq(BOOLEAN) /\ Len(big) = Len(sent)
     /\ replies \in Seq(Kinds)
+    /\ over \in Seq(BOOLEAN) /\ Len(over) = Len(replies)
     /\ ran \in Seq(BOOLEAN) /\ Len(ran) = Len(replies)
     /\ parts \in 0..MaxRequests
     /\ answer \in 0..MaxRequests
@@ -280,11 +300,23 @@ EndsAfterThird ==
         (replies[i] \in Cuts /\ CutsInARow(i) > MaxNotes)
             => (Len(sent) = i /\ outcome = "failed_cut" /\ ~ran[i])
 
+FirstOf(S) == CHOOSE j \in S : \A x \in S : j <= x
+
 \* Every request after the first cut fx went on from asks for the raised
-\* limit, and none before it.
+\* limit when that cut's observed output did not exceed the fallback, and none
+\* before the first cut does.
 RaisedAfterCut ==
     \A i \in 1..Len(sent) :
-        big[i] = (\E j \in 1..(i - 1) : replies[j] \in Cuts)
+        LET earlier == {j \in 1..(i - 1) : replies[j] \in Cuts}
+        IN /\ earlier = {} => ~big[i]
+           /\ (earlier # {} /\ ~over[FirstOf(earlier)]) => big[i]
+
+\* Once the first cut reply exceeded the fallback with no limit set, fx never
+\* caps a later request at the lower fallback.
+NeverLowerBelowObserved ==
+    \A i \in 1..Len(sent) :
+        LET earlier == {j \in 1..(i - 1) : replies[j] \in Cuts}
+        IN (earlier # {} /\ over[FirstOf(earlier)]) => ~big[i]
 
 \* The turn never starts more steps than its limit.
 StepsBounded == limit # 0 => steps <= limit

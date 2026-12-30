@@ -5,7 +5,6 @@
 
 const std = @import("std");
 const debug_trace = @import("../shared/debug_trace.zig");
-const io_mod = @import("../shared/io.zig");
 
 /// Which containers a nested text is made of.
 pub const Shape = enum(u8) { objects, arrays, mixed };
@@ -15,7 +14,7 @@ fn isObject(level: usize, shape: Shape, object_root: bool) bool {
 }
 
 /// Writes `depth` containers inside one another, level 0 outermost, with 1 at the bottom. `{}` has depth 1.
-pub fn write(writer: *std.Io.Writer, depth: usize, shape: Shape, object_root: bool) std.Io.Writer.Error!void {
+fn write(writer: *std.Io.Writer, depth: usize, shape: Shape, object_root: bool) std.Io.Writer.Error!void {
     for (0..depth) |level| try writer.writeAll(if (isObject(level, shape, object_root)) "{\"a\":" else "[");
     try writer.writeAll("1");
     var level = depth;
@@ -164,33 +163,22 @@ pub fn errorResponse(alloc: std.mem.Allocator, depth: usize, shape: Shape) std.m
 
 /// The trace the code under test writes in the `mcp` scope, in a temporary file.
 pub const TraceCapture = struct {
-    tmp: std.testing.TmpDir,
+    file: debug_trace.TestTraceFile,
     alloc: std.mem.Allocator,
-    path: []u8,
 
     pub fn start(alloc: std.mem.Allocator) !TraceCapture {
-        var tmp = std.testing.tmpDir(.{});
-        errdefer tmp.cleanup();
-        const root = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-        defer alloc.free(root);
-        const path = try std.Io.Dir.path.join(alloc, &.{ root, "trace.log" });
-        errdefer alloc.free(path);
-        debug_trace.resetForTest();
-        try debug_trace.configureForTestWithScopes(alloc, path, "mcp");
-        return .{ .tmp = tmp, .alloc = alloc, .path = path };
+        return .{
+            .file = try debug_trace.TestTraceFile.start(alloc, "trace.log", "mcp"),
+            .alloc = alloc,
+        };
     }
 
     pub fn stop(self: *TraceCapture) void {
-        debug_trace.resetForTest();
-        self.alloc.free(self.path);
-        self.tmp.cleanup();
+        self.file.deinit(self.alloc);
     }
 
     pub fn read(self: *const TraceCapture) ![]u8 {
-        const zio = io_mod.getIo();
-        var file = try std.Io.Dir.openFileAbsolute(zio, self.path, .{});
-        defer file.close(zio);
-        return io_mod.readFileToEnd(self.alloc, &file, 64 * 1024);
+        return self.file.read(self.alloc, 64 * 1024);
     }
 
     /// The text after `[mcp] ` of each trace line that holds `needle`.

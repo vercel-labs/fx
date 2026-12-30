@@ -131,11 +131,6 @@ fn checkSnapshot(arena: Allocator, raw_target: []const u8) !output_contracts.The
             snapshot.summary = try arena.print("{s} is a theme fx ships, with no file to check", .{target});
             return snapshot;
         },
-        .in_two_mods => {
-            snapshot.outcome = "in_two_mods";
-            snapshot.summary = try arena.print("more than one enabled mod has {s}, so neither loads · disable or remove one of those mods", .{target});
-            return withValueError(arena, snapshot, "in_two_mods");
-        },
         .missing => {
             snapshot.outcome = "missing";
             if (io_mod.homeDir() == null) {
@@ -156,7 +151,6 @@ fn checkSnapshot(arena: Allocator, raw_target: []const u8) !output_contracts.The
     for (file_checks, files) |*checked, *file| {
         file.* = .{
             .file = try safePath(arena, checked.file),
-            .mod = checked.mod,
             .mode = if (checked.loads()) themes.modeText(checked.light.?) else null,
             .problems = try fileProblems(arena, checked),
             .left_out = checked.report.left_out,
@@ -270,7 +264,6 @@ fn listSnapshot(arena: Allocator, catalog: *const themes.Catalog, current: []con
             .mode = if (entry.problem != null) null else if (entry.light) |light| themes.modeText(light) else "both",
             .about = try themes.describe(arena, entry),
             .file = if (entry.kind == .file) try filePath(arena, entry.name) else null,
-            .mod = entry.mod,
             .problem = try problemText(arena, entry),
             .current = themes.isCurrent(entry, current),
         };
@@ -327,7 +320,6 @@ fn showSnapshot(
             // The loader says where the theme is, so a theme past the
             // list's cap of files in one folder is named right too.
             snapshot.source = @tagName(found.source);
-            snapshot.mod = found.mod;
             // The loader reads the file whose colors show last.
             if (report.file.len > 0) snapshot.file = try safePath(arena, report.file);
             snapshot.problems = try reportProblems(arena, &report);
@@ -346,10 +338,7 @@ fn showSnapshot(
             // A named value always has an origin: only `fx` is a default.
             const why = (try themes.fallbackNotice(arena, configured.origin.?, value, &resolved, null)).?;
             const file: ?[]const u8 = switch (resolved) {
-                .broken => |*broken| if (broken.mod() == null and broken.problem != .in_two_mods)
-                    try filePath(arena, try safePath(arena, broken.file()))
-                else
-                    null,
+                .broken => |*broken| try filePath(arena, try safePath(arena, broken.file())),
                 else => null,
             };
             snapshot.problems = try arena.dupe(output_contracts.ThemeProblemSnapshot, &.{

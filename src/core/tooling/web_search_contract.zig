@@ -96,14 +96,12 @@ const TerminalIncomplete = struct {
 };
 
 pub const ResultItem = union(enum) {
-    commentary: []const u8,
     search: SearchBlock,
     error_text: []const u8,
     terminal_incomplete: TerminalIncomplete,
 
     pub fn deinit(self: ResultItem, alloc: Allocator) void {
         switch (self) {
-            .commentary => |text| alloc.free(text),
             .search => |search| search.deinit(alloc),
             .error_text => |text| alloc.free(text),
             .terminal_incomplete => |incomplete| incomplete.deinit(alloc),
@@ -187,7 +185,7 @@ test "backend identity compares provider-owned values" {
 
 test "provider response transfers ordered results to output" {
     const content = [_]ResultItem{
-        .{ .commentary = "researching" },
+        .{ .search = .{ .tool_use_id = "search_1", .content = &.{} } },
         .{ .error_text = "bounded failure" },
     };
     var response = ProviderResponse{
@@ -201,6 +199,6 @@ test "provider response transfers ordered results to output" {
     };
 
     try std.testing.expectEqual(@as(usize, 0), response.content.len);
-    try std.testing.expectEqualStrings("researching", output.results[0].commentary);
+    try std.testing.expectEqualStrings("search_1", output.results[0].search.tool_use_id);
     try std.testing.expectEqualStrings("bounded failure", output.results[1].error_text);
 }

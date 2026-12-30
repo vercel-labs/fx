@@ -20,22 +20,23 @@
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { binary, targetHelpers, testEnvironment } from "../lib/context";
+import { binary, parseToolResultJson, targetHelpers, testEnvironment } from "../lib/context";
 import { TLA_ROOT, outDir, runTlc } from "../lib/tlc";
 
 // The model's clock for this driver: one tick is TickMs of the binary's
 // time, and the quiet limit FX_TEST_SHELL_QUIET_NOTICE_MS is Limit ticks.
-// An interact without input waits at least 5 seconds
+// A captured interact without input waits at least 30 seconds
 // (effective_interact_yield_time in src/tools/shell/shell.zig), so the
 // yields start there.
-const TickMs = 1_000;
-const Limit = 3;
+const TickMs = 3_000;
+const Limit = 1;
 const LimitMs = Limit * TickMs;
-const Yields = [5_000, 6_000, 8_000];
+const Yields = [30_000, 33_000];
 const MaxCeil = Math.max(...Yields) / TickMs + 1;
-// A wait that ends this much before its yield ended early; one with a
-// notice that ends within EarlyMs of it may have ended either way.
+// A wait that ends more than EarlyMs before its yield ended early; one that
+// runs more than LateMs past its yield ended late.
 const EarlyMs = 300;
+const LateMs = 10_000;
 const MODEL = "openai/gpt-5.5";
 
 type Observation = {
@@ -93,19 +94,9 @@ function planFor(random: () => number): Plan {
   for (let i = 0; i < lines; i += 1) {
     parts.push(`sleep ${pick([0.3, 1.5, 3.5, 5.5])}`, `printf 'line-${i}\\n'`);
   }
-  parts.push(random() < 0.5 ? "sleep 40" : `sleep ${pick([0.5, 4.5])}; exit 0`);
+  parts.push(random() < 0.5 ? "sleep 120" : `sleep ${pick([0.5, 4.5])}; exit 0`);
   const yields = Array.from({ length: 2 + Math.floor(random() * 2) }, () => pick(Yields));
   return { command: parts.join("; "), yields };
-}
-
-function contentText(content: unknown): string {
-  if (typeof content === "string") return content;
-  if (Array.isArray(content)) return content.map(contentText).join("");
-  if (content && typeof content === "object") {
-    const value = content as Record<string, unknown>;
-    return [contentText(value.text), contentText(value.value), contentText(value.content)].join("");
-  }
-  return "";
 }
 
 function shellResult(body: string, callId: string): Record<string, any> {
@@ -113,7 +104,7 @@ function shellResult(body: string, callId: string): Record<string, any> {
   for (const message of prompt) {
     if (!Array.isArray(message.content)) continue;
     for (const part of message.content as Array<Record<string, unknown>>) {
-      if (part.type === "tool-result" && part.toolCallId === callId) return JSON.parse(contentText(part.output));
+      if (part.type === "tool-result" && part.toolCallId === callId) return parseToolResultJson(part.output);
     }
   }
   throw new Error(`missing tool result for ${callId}`);
@@ -126,11 +117,11 @@ function countCrossings(tracePath: string): number {
 
 function observe(result: Record<string, any>, yieldMs: number, waitedMs: number, crossed: boolean): Observation {
   const running = result.state === "running";
-  // Under the new rule, a running wait never ends early before its ceiling; an
-  // early return yields `ends: []` so QuietWaitTrace rejects it.
+  // Under the new rule, a running wait ends at its ceiling; an early or late
+  // return yields `ends: []` so QuietWaitTrace rejects it.
   const ends = !running
     ? ["done"]
-    : waitedMs < yieldMs - EarlyMs
+    : waitedMs < yieldMs - EarlyMs || waitedMs > yieldMs + LateMs
       ? []
       : ["ceiling"];
   const quietMs = typeof result.quiet_ms === "number" ? result.quiet_ms : null;
@@ -290,7 +281,7 @@ for (let i = 0; i < options.runs; i += 1) {
   const observations = await runOnce(i, plan, out);
   waits += observations.length;
   for (const o of observations) {
-    const label = o.ends.length === 0 ? "early" : o.ends.join("|");
+    const label = o.ends.length === 0 ? (o.waitedMs < o.yieldMs - EarlyMs ? "early" : "late") : o.ends.join("|");
     endCounts.set(label, (endCounts.get(label) ?? 0) + 1);
   }
   writeFileSync(join(out, `run-${i}.observations.json`), `${JSON.stringify(observations, null, 2)}\n`);

@@ -405,7 +405,7 @@ scenario("Esc closes the fork menu without forking", async f => {
 scenario("/fork with no prompt yet says so and saves nothing", async f => {
   const app = await f.app();
   await app.session.sendText("/fork");
-  await app.session.waitForText("nothing to fork yet", TIMEOUT);
+  await app.session.waitForText("Nothing to fork yet", TIMEOUT);
   await f.quit(app);
   expect(f.sessions()).toHaveLength(0);
   requireAccepted(await f.judge(["wiring"], []));

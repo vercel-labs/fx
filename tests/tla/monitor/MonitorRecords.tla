@@ -2,7 +2,7 @@
 (***************************************************************************)
 (* How monitor saved records and log folders survive quit, session switch, *)
 (* /fork, /close, and crash without losing recent changes or clobbering    *)
-(* another fx process's live session (R3.6, R3.7). Models                  *)
+(* another fx process's live session (RULES D2, RULES D8). Models                  *)
 (* src/core/monitor/{monitor,saved,output_log}.zig,                        *)
 (* src/core/app/app_monitor_runtime.zig, and                               *)
 (* src/core/app/app_session_runtime.zig (closeV2Session).                  *)
@@ -206,7 +206,7 @@ TypeOK ==
     /\ live \subseteq Monitors
     /\ unsaved \in BOOLEAN
 
-\* Exclusive session writer lock (R3.6).
+\* Exclusive session writer lock (RULES D2).
 ExclusiveLock == openSession # "none" => p2Lock # openSession
 
 \* Clean quit/switch/fork/close preserves all live monitors (even unsaved < 1s),
@@ -216,7 +216,7 @@ QuitKeepsRecord ==
     \A s \in Sessions :
         (s # openSession /\ hasExpected[s]) => record[s] = expected[s]
 
-\* No concurrent process clobbering (R3.6).
+\* No concurrent process clobbering (RULES D2).
 NoConcurrentClobber == ~clobbered
 
 \* Disk stays bounded: a cleanly closed session with empty record has no logs.

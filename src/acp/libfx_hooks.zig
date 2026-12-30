@@ -75,11 +75,11 @@ pub const Bridge = struct {
         var out: std.Io.Writer.Allocating = .init(self.alloc);
         defer out.deinit();
         std.json.Stringify.value(WireEvent{ .bridge = self, .step = step, .event = event }, .{}, &out.writer) catch |err| {
-            debug_trace.logf("hooks", "event encoding failed err={s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "event encoding failed err={t}", .{err});
             return;
         };
         self.writer.writeNotification(self.alloc, "libfx/hook", out.written()) catch |err| {
-            debug_trace.logf("hooks", "event delivery failed err={s}", .{@errorName(err)});
+            debug_trace.logf("hooks", "event delivery failed err={t}", .{err});
         };
     }
 };
