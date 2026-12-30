@@ -30,6 +30,12 @@ export interface Setup {
   recheck?: boolean;
   /** The host's refreshLock: refreshes take turns across memories. */
   lock?: boolean;
+  /** The host may keep or return an older token and reject token 1. */
+  staleHost?: boolean;
+  /** Planted bug: Best follows only one hop in desc. */
+  singleHop?: boolean;
+  /** Planted bug: Save records only sup -> next, omitting cur -> next. */
+  dropCurEdge?: boolean;
 }
 
 const sha256 = (bytes: string | Buffer) => createHash("sha256").update(bytes).digest("hex");
@@ -60,6 +66,9 @@ export function constantDefinitions(setup: Setup): string {
     `MCSharedMemory == ${bool(setup.sharedMemory ?? false)}`,
     `MCRecheck == ${bool(setup.recheck ?? false)}`,
     `MCLock == ${bool(setup.lock ?? false)}`,
+    `MCStaleHost == ${bool(setup.staleHost ?? false)}`,
+    `MCSingleHop == ${bool(setup.singleHop ?? false)}`,
+    `MCDropCurEdge == ${bool(setup.dropCurEdge ?? false)}`,
   ].join("\n");
 }
 
@@ -68,6 +77,7 @@ export const constantOverrides = [
   "UrlOf <- MCUrlOf", "Expiring <- MCExpiring", "Rejecting <- MCRejecting", "ForeignRefresh <- MCForeignRefresh",
   "CheckAccount <- MCCheckAccount", "ScopeAll <- MCScopeAll", "NoSingleFlight <- MCNoSingleFlight",
   "SharedMemory <- MCSharedMemory", "Recheck <- MCRecheck", "Lock <- MCLock",
+  "StaleHost <- MCStaleHost", "SingleHop <- MCSingleHop", "DropCurEdge <- MCDropCurEdge",
 ].map((line) => `  ${line}`).join("\n");
 
 export interface TlcRun { exitCode: number; log: string; dir: string; command: string[] }
