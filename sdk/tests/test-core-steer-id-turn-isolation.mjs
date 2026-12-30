@@ -76,7 +76,6 @@ function createFakeRuntime(options = {}) {
         if (message.method === "initialize") { deliver({ id: message.id, result: {} }); continue; }
         if (message.method === "libfx/new") { deliver({ id: message.id, result: { sessionId: "s1" } }); continue; }
         if (message.method === "libfx/journal_open") { deliver({ id: message.id, result: {} }); continue; }
-        if (message.method === "session/prompt") activePromptId = message.id;
         if (message.method === "session/cancel" && activePromptId !== null) {
           const id = activePromptId;
           activePromptId = null;
@@ -84,6 +83,7 @@ function createFakeRuntime(options = {}) {
           continue;
         }
         options.onWrite?.(message, deliver);
+        if (message.method === "session/prompt") activePromptId = message.id;
       }
     },
     writeAttachment() {},
@@ -146,77 +146,15 @@ function createGatedJournal() {
 
 // --- Part 1: Deterministic fake-runtime tests ---
 
-// 1a. Delayed Turn 1 input_accepted does not prematurely resolve Turn 2's steer (Turn 1 taken).
-async function testDelayedAcceptedAfterTaken() {
+// 1a. Core-answered RPC error waits for journalSettled(), and a held Turn 1 steer reply
+//     keeps Turn 1's stored acceptance isolated from Turn 2 reusing the same id.
+async function testDelayedAcceptedAfterRpcError() {
   const id = "shared-accept-taken";
   const journal = createGatedJournal();
   const gates = [];
   let journalSeq = 0;
-  let promptCalls = 0;
-  const promptIds = [];
-  journal.setOnAppend((events) => {
-    if (events.some((e) => e.type === "input_accepted" && e.data?.id === id)) {
-      const gate = deferred();
-      gates.push(gate);
-      return gate;
-    }
-    return null;
-  });
-  const runtime = createFakeRuntime({
-    onWrite(msg, deliver) {
-      if (msg.method === "session/prompt") {
-        promptCalls++;
-        promptIds.push(msg.id);
-      } else if (msg.method === "libfx/steer") {
-        deliver(journalAppendMsg([{ seq: ++journalSeq, type: "input_accepted", data: { id: msg.params.id, kind: "steer", text: msg.params.text } }]));
-        deliver({ id: msg.id, result: null });
-        deliver(steerTakenUpdate(msg.params.id, msg.params.text));
-      }
-    },
-  });
-  const agent = await createRawEngine({ apiKey: "fixture", runtimeFactory: () => runtime, persistence: journal.persistence });
-  try {
-    const turn1 = agent.prompt("turn 1");
-    const s1 = turn1.steer("first", id);
-    const s1State = track(s1);
-    await flushTicks();
-    assert.equal(gates.length, 1, "turn 1 append should be paused");
-    assert.equal(s1State.status, "pending");
-
-    runtime.deliver({ id: promptIds[0], error: { code: -32000, message: "upstream failed" } });
-    await assert.rejects(turn1.result, /upstream failed/);
-
-    const turn2 = agent.prompt("turn 2");
-    assert.equal(promptCalls, 2);
-    const s2 = turn2.steer("second", id);
-    const s2State = track(s2);
-    await flushTicks();
-    assert.equal(s2State.status, "pending");
-
-    gates[0].resolve();
-    await flushTicks();
-    assert.deepEqual(await withTimeout(s1, "turn 1 steer"), { id });
-    assert.equal(gates.length, 2, "turn 2 append should now be in flight");
-    assert.equal(s2State.status, "pending", "turn 1 input_accepted must not resolve turn 2 steer");
-
-    gates[1].resolve();
-    assert.deepEqual(await withTimeout(s2, "turn 2 steer"), { id });
-
-    runtime.deliver({ id: promptIds[1], result: { stopReason: "end_turn" } });
-    assert.equal((await turn2.result).stopReason, "end_turn");
-  } finally {
-    journal.releaseAll();
-    await agent.close();
-  }
-}
-
-// 1b. Delayed Turn 1 input_accepted when Turn 1 ended before taking the steer.
-async function testDelayedAcceptedAfterHandBack() {
-  const id = "shared-accept-handback";
-  const journal = createGatedJournal();
-  const gates = [];
-  let journalSeq = 0;
   let steerCount = 0;
+  let heldSteer1Id = null;
   const promptIds = [];
   journal.setOnAppend((events) => {
     if (events.some((e) => e.type === "input_accepted" && e.data?.id === id)) {
@@ -233,21 +171,91 @@ async function testDelayedAcceptedAfterHandBack() {
       } else if (msg.method === "libfx/steer") {
         const n = ++steerCount;
         deliver(journalAppendMsg([{ seq: ++journalSeq, type: "input_accepted", data: { id: msg.params.id, kind: "steer", text: msg.params.text } }]));
-        deliver({ id: msg.id, result: null });
-        if (n === 2) deliver(steerTakenUpdate(msg.params.id, msg.params.text));
+        if (n === 1) heldSteer1Id = msg.id;
+        else deliver({ id: msg.id, result: null });
+        deliver(steerTakenUpdate(msg.params.id, msg.params.text));
       }
     },
   });
   const agent = await createRawEngine({ apiKey: "fixture", runtimeFactory: () => runtime, persistence: journal.persistence });
   try {
     const turn1 = agent.prompt("turn 1");
+    const turn1State = track(turn1.result);
     const s1 = turn1.steer("first", id);
+    const s1State = track(s1);
     await flushTicks();
-    assert.equal(gates.length, 1);
+    assert.equal(gates.length, 1, "turn 1 append should be paused");
+    assert.ok(heldSteer1Id !== null);
+    assert.equal(s1State.status, "pending");
 
     runtime.deliver({ id: promptIds[0], error: { code: -32000, message: "upstream failed" } });
+    await flushTicks();
+    assert.equal(turn1State.status, "pending", "core-answered error must wait for journalSettled()");
+
+    gates[0].resolve();
     await assert.rejects(turn1.result, /upstream failed/);
-    await assert.rejects(s1, /the turn ended before it took the steer/);
+    assert.equal(s1State.status, "pending", "turn 1 steer still waits for held reply");
+
+    const turn2 = agent.prompt("turn 2");
+    const s2 = turn2.steer("second", id);
+    const s2State = track(s2);
+    await flushTicks();
+    assert.equal(gates.length, 2, "turn 2 append should now be in flight");
+    assert.equal(s2State.status, "pending", "turn 1 input_accepted must not resolve turn 2 steer");
+
+    runtime.deliver({ id: heldSteer1Id, result: null });
+    assert.deepEqual(await withTimeout(s1, "turn 1 steer"), { id });
+    await flushTicks();
+    assert.equal(s2State.status, "pending", "releasing turn 1 steer must not resolve turn 2 steer");
+
+    gates[1].resolve();
+    assert.deepEqual(await withTimeout(s2, "turn 2 steer"), { id });
+
+    runtime.deliver({ id: promptIds[1], result: { stopReason: "end_turn" } });
+    assert.equal((await turn2.result).stopReason, "end_turn");
+  } finally {
+    journal.releaseAll();
+    await agent.close();
+  }
+}
+
+// 1b. Delayed Turn 1 input_accepted after a non-core-answered write failure does not resolve Turn 2.
+async function testDelayedAcceptedAfterWriteError() {
+  const id = "shared-accept-write-error";
+  const journal = createGatedJournal();
+  const gates = [];
+  let journalSeq = 0;
+  let promptCalls = 0;
+  const promptIds = [];
+  journal.setOnAppend((events) => {
+    if (events.some((e) => e.type === "input_accepted" && e.data?.id === id)) {
+      const gate = deferred();
+      gates.push(gate);
+      return gate;
+    }
+    return null;
+  });
+  const runtime = createFakeRuntime({
+    onWrite(msg, deliver) {
+      if (msg.method === "session/prompt") {
+        if (++promptCalls === 1) {
+          runtime.deliver(journalAppendMsg([{ seq: ++journalSeq, type: "input_accepted", data: { id, kind: "steer", text: "first" } }]));
+          throw new Error("write failed");
+        }
+        promptIds.push(msg.id);
+      } else if (msg.method === "libfx/steer") {
+        deliver(journalAppendMsg([{ seq: ++journalSeq, type: "input_accepted", data: { id: msg.params.id, kind: "steer", text: msg.params.text } }]));
+        deliver({ id: msg.id, result: null });
+        deliver(steerTakenUpdate(msg.params.id, msg.params.text));
+      }
+    },
+  });
+  const agent = await createRawEngine({ apiKey: "fixture", runtimeFactory: () => runtime, persistence: journal.persistence });
+  try {
+    const turn1 = agent.prompt("turn 1");
+    await assert.rejects(turn1.result, /write failed/);
+    await flushTicks();
+    assert.equal(gates.length, 1, "turn 1 append remains in flight after write error");
 
     const turn2 = agent.prompt("turn 2");
     const s2 = turn2.steer("second", id);
@@ -262,7 +270,7 @@ async function testDelayedAcceptedAfterHandBack() {
     gates[1].resolve();
     assert.deepEqual(await withTimeout(s2, "turn 2 steer"), { id });
 
-    runtime.deliver({ id: promptIds[1], result: { stopReason: "end_turn" } });
+    runtime.deliver({ id: promptIds[0], result: { stopReason: "end_turn" } });
     assert.equal((await turn2.result).stopReason, "end_turn");
   } finally {
     journal.releaseAll();
@@ -270,12 +278,13 @@ async function testDelayedAcceptedAfterHandBack() {
   }
 }
 
-// 2. Delayed Turn 1 input_withdrawn does not prematurely resolve Turn 2's withdraw.
+// 2. Delayed Turn 1 input_withdrawn after a write failure does not prematurely resolve Turn 2's withdraw.
 async function testDelayedWithdrawnIsolation() {
   const id = "shared-withdraw";
   const journal = createGatedJournal();
   const withdrawGates = [];
   let journalSeq = 0;
+  let promptCalls = 0;
   const promptIds = [];
   journal.setOnAppend((events) => {
     if (events.some((e) => e.type === "input_withdrawn" && e.data?.id === id)) {
@@ -288,6 +297,10 @@ async function testDelayedWithdrawnIsolation() {
   const runtime = createFakeRuntime({
     onWrite(msg, deliver) {
       if (msg.method === "session/prompt") {
+        if (++promptCalls === 1) {
+          runtime.deliver(journalAppendMsg([{ seq: ++journalSeq, type: "input_withdrawn", data: { id } }]));
+          throw new Error("write failed");
+        }
         promptIds.push(msg.id);
       } else if (msg.method === "libfx/steer") {
         deliver(journalAppendMsg([{ seq: ++journalSeq, type: "input_accepted", data: { id: msg.params.id, kind: "steer", text: msg.params.text } }]));
@@ -301,17 +314,9 @@ async function testDelayedWithdrawnIsolation() {
   const agent = await createRawEngine({ apiKey: "fixture", runtimeFactory: () => runtime, persistence: journal.persistence });
   try {
     const turn1 = agent.prompt("turn 1");
-    const s1 = turn1.steer("first", id);
+    await assert.rejects(turn1.result, /write failed/);
     await flushTicks();
-    const w1 = turn1.withdraw(id);
-    const w1State = track(w1);
-    await flushTicks();
-    assert.equal(withdrawGates.length, 1);
-    assert.equal(w1State.status, "pending");
-
-    runtime.deliver({ id: promptIds[0], error: { code: -32000, message: "upstream failed" } });
-    await assert.rejects(turn1.result, /upstream failed/);
-    await assert.rejects(s1, /the turn ended before it took the steer/);
+    assert.equal(withdrawGates.length, 1, "turn 1 withdraw append remains in flight");
 
     const turn2 = agent.prompt("turn 2");
     const s2 = turn2.steer("second", id);
@@ -322,7 +327,6 @@ async function testDelayedWithdrawnIsolation() {
 
     withdrawGates[0].resolve();
     await flushTicks();
-    assert.equal(await withTimeout(w1, "turn 1 withdraw"), "withdrawn");
     assert.equal(withdrawGates.length, 2);
     assert.equal(w2State.status, "pending", "turn 1 input_withdrawn must not resolve turn 2 withdraw");
     assert.equal(s2State.status, "pending", "turn 1 withdraw must not reject turn 2 taken waiter");
@@ -331,7 +335,7 @@ async function testDelayedWithdrawnIsolation() {
     assert.equal(await withTimeout(w2, "turn 2 withdraw"), "withdrawn");
     assert.deepEqual(await withTimeout(s2, "turn 2 steer"), { id, withdrawn: true });
 
-    runtime.deliver({ id: promptIds[1], result: { stopReason: "end_turn" } });
+    runtime.deliver({ id: promptIds[0], result: { stopReason: "end_turn" } });
     assert.equal((await turn2.result).stopReason, "end_turn");
   } finally {
     journal.releaseAll();
@@ -545,7 +549,7 @@ async function testCoalescedBatchPreservesQueueSeq() {
   const journal = createGatedJournal();
   const gates = [];
   let journalSeq = 0;
-  let steerCount = 0;
+  let promptCalls = 0;
   const promptIds = [];
   journal.setOnAppend(() => {
     const gate = deferred();
@@ -554,27 +558,27 @@ async function testCoalescedBatchPreservesQueueSeq() {
   });
   const runtime = createFakeRuntime({
     onWrite(msg, deliver) {
-      if (msg.method === "session/prompt") promptIds.push(msg.id);
-      else if (msg.method === "libfx/steer") {
-        const n = ++steerCount;
+      if (msg.method === "session/prompt") {
+        if (++promptCalls === 1) {
+          // Queued while turn 1 is active, sitting in journalQueue behind turn_progress.
+          runtime.deliver(journalAppendMsg([{ seq: ++journalSeq, type: "input_accepted", data: { id, kind: "steer", text: "first" } }]));
+          throw new Error("boom");
+        }
+        promptIds.push(msg.id);
+      } else if (msg.method === "libfx/steer") {
         deliver({ id: msg.id, result: null });
-        if (n === 2) deliver(steerTakenUpdate(id, "second"));
+        deliver(steerTakenUpdate(id, "second"));
       }
     },
   });
   const agent = await createRawEngine({ apiKey: "fixture", runtimeFactory: () => runtime, persistence: journal.persistence });
   try {
-    const turn1 = agent.prompt("turn 1");
     runtime.deliver(journalAppendMsg([{ seq: ++journalSeq, type: "turn_progress" }], false));
     await flushTicks();
     assert.equal(gates.length, 1, "turn_progress append in flight");
 
-    const s1 = turn1.steer("first", id);
-    // Queued while turn 1 is active, sitting in journalQueue behind turn_progress.
-    runtime.deliver(journalAppendMsg([{ seq: ++journalSeq, type: "input_accepted", data: { id, kind: "steer", text: "first" } }]));
-    runtime.deliver({ id: promptIds[0], error: { code: -32000, message: "boom" } });
+    const turn1 = agent.prompt("turn 1");
     await assert.rejects(turn1.result, /boom/);
-    await assert.rejects(s1, /the turn ended before it took the steer/);
 
     const turn2 = agent.prompt("turn 2");
     const s2 = turn2.steer("second", id);
@@ -597,7 +601,7 @@ async function testCoalescedBatchPreservesQueueSeq() {
     assert.deepEqual(await withTimeout(s2, "turn 2 steer"), { id });
 
     journal.setOnAppend(null);
-    runtime.deliver({ id: promptIds[1], result: { stopReason: "end_turn" } });
+    runtime.deliver({ id: promptIds[0], result: { stopReason: "end_turn" } });
     assert.equal((await turn2.result).stopReason, "end_turn");
   } finally {
     journal.releaseAll();
@@ -721,24 +725,28 @@ async function testBoundedMapsAcross1000Turns() {
     const journal = createGatedJournal();
     let journalSeq = 0;
     let promptId = null;
+    let pendingLeakId = null;
     const runtime = createFakeRuntime({
       onWrite(msg, deliver) {
-        if (msg.method === "session/prompt") promptId = msg.id;
-        else if (msg.method === "libfx/steer") deliver({ id: msg.id, result: null });
+        if (msg.method === "session/prompt") {
+          if (pendingLeakId !== null) {
+            const leakId = pendingLeakId;
+            pendingLeakId = null;
+            runtime.deliver(journalAppendMsg([{ seq: ++journalSeq, type: "input_accepted", data: { id: leakId, kind: "steer", text: "x" } }]));
+            throw new Error("write failed");
+          }
+          promptId = msg.id;
+        } else if (msg.method === "libfx/steer") deliver({ id: msg.id, result: null });
       },
     });
     agent = await createRawEngine({ apiKey: "fixture", runtimeFactory: () => runtime, persistence: journal.persistence });
     for (let i = 0; i < 1000; i++) {
-      const id = `leak-${i}`;
       const gate = deferred();
       journal.setOnAppend(() => gate);
+      pendingLeakId = `leak-${i}`;
       const turn = agent.prompt(`t${i}`);
-      const steer = turn.steer("x", id);
-      runtime.deliver(journalAppendMsg([{ seq: ++journalSeq, type: "input_accepted", data: { id, kind: "steer", text: "x" } }]));
+      await assert.rejects(turn.result, /write failed/);
       await Promise.resolve();
-      runtime.deliver({ id: promptId, error: { code: -32000, message: "fail" } });
-      await assert.rejects(turn.result, /fail/);
-      await assert.rejects(steer, /the turn ended before it took the steer/);
       // Append resolves strictly after the turn finished and local calls hit zero.
       gate.resolve();
       await Promise.resolve();
@@ -801,8 +809,8 @@ async function testRuntimeExitRejectsAllSequences() {
   await agent.close();
 }
 
-await testDelayedAcceptedAfterTaken();
-await testDelayedAcceptedAfterHandBack();
+await testDelayedAcceptedAfterRpcError();
+await testDelayedAcceptedAfterWriteError();
 await testDelayedWithdrawnIsolation();
 await testHeldSteerReplyIsolation();
 await testHeldWithdrawReplyDoesNotCancelTurn2();
