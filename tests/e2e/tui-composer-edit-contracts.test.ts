@@ -923,6 +923,94 @@ tmuxTest(
 );
 
 tmuxTest(
+  "double Escape in ask_user_question freeform draft clears only the freeform draft and keeps the hidden composer draft",
+  async () => {
+    let releaseQuestion!: () => void;
+    const questionReleased = new Promise<void>((resolve) => {
+      releaseQuestion = resolve;
+    });
+    const dynamicGateway = startDynamicFakeGateway(
+      async (body) => {
+        if (body.includes('"ask_m20"')) return fakeGatewayFinalText("DONE_M20");
+        await questionReleased;
+        return fakeGatewayToolCall("ask_m20", "ask_user_question", {
+          questions: [{ question: "PICK_ONE_M20", options: [{ label: "OptAlpha" }, { label: "OptBeta" }] }],
+        });
+      },
+      {
+        models: [{
+          id: FAKE_GATEWAY_MODEL,
+          type: "language",
+          tags: ["tool-use"],
+          context_window: 1_000_000,
+          max_tokens: 16_000,
+        }],
+      },
+    );
+    const active = await startFx(false, 0, false, "input", undefined, {
+      AI_GATEWAY_API_KEY: "fake-edit-contract-key",
+      FX_GATEWAY_BASE_URL: dynamicGateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: dynamicGateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${dynamicGateway.baseUrl}/coding-agent/v1/models`,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+    });
+    const tracePath = join(root!, "trace.log");
+    try {
+      await active.sendText("trigger");
+      const gotRequest = await waitUntil(() => dynamicGateway.requests.length >= 1, WAIT_TIMEOUT_MS);
+      expect(gotRequest).toBe(true);
+      await active.waitForPane((p) => !turnSettled(p) && hasEmptyComposer(p), WAIT_TIMEOUT_MS);
+
+      await active.sendLiteralText("KEEP_THIS_DRAFT");
+      await active.waitForPane((p) => lastComposerLine(p) === "┃ KEEP_THIS_DRAFT", WAIT_TIMEOUT_MS);
+
+      releaseQuestion();
+      await active.waitForText("PICK_ONE_M20", WAIT_TIMEOUT_MS);
+
+      // Select the freeform row (Up from the first option wraps to it) and type `qdraft`.
+      await active.sendKeys("Up");
+      await active.sendLiteralText("qdraft");
+      await active.waitForText("qdraft", WAIT_TIMEOUT_MS);
+
+      // Replaying the 2nd Esc with cancel_pending=true clears only the freeform
+      // draft (`escape_clear`) and leaves the hidden composer draft intact.
+      await active.sendHexBytes(["1b", "1b", "78", "79"]);
+      const paneAfter = await active.waitForPane(
+        (p) => p.includes("xy") && !p.includes("qdraft"),
+        WAIT_TIMEOUT_MS,
+      );
+      expect(paneAfter).toContain("xy");
+      const trace = readFileSync(tracePath, "utf8");
+      expect(trace).toContain("question draft discarded reason=escape_clear");
+      expect(trace).not.toContain("draft cleared reason=double_escape");
+
+      // Pre-existing decoder `:662` (`discarded = .before_byte` on 2nd Esc) latches
+      // the dropped-input guard on decision surfaces; Right clears the guard, then
+      // Enter submits `xy` so the finished turn reveals the intact hidden draft.
+      await active.sendKeys("Right");
+      await active.waitForPane((p) => !p.includes("Press an arrow key"), WAIT_TIMEOUT_MS);
+      await active.sendKeys("Enter");
+      const paneDone = await active.waitForPane(
+        (p) => p.includes("DONE_M20") && lastComposerLine(p) === "┃ KEEP_THIS_DRAFT",
+        WAIT_TIMEOUT_MS,
+      );
+      expect(lastComposerLine(paneDone)).toBe("┃ KEEP_THIS_DRAFT");
+      expectCleanRuntime(active);
+    } catch (error) {
+      const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8").trim() : "(missing)";
+      throw new Error(
+        `${error instanceof Error ? error.message : String(error)}\ntrace=${tracePath}\n${trace || "(empty)"}`,
+        { cause: error },
+      );
+    } finally {
+      releaseQuestion();
+      dynamicGateway.stop();
+    }
+  },
+  TIMEOUT,
+);
+
+tmuxTest(
   "CRLF paste reaches Gateway as one logical newline",
   async () => {
     const active = await startFx(true);
