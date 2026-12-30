@@ -27,12 +27,12 @@ async function savedHistory(fx: Fx, count: number): Promise<{ user: { text: stri
   const findLog = `grep -rl --include='log.jsonl' '${PROMPT}' /data/fx/sessions/v2 2>/dev/null | head -1`;
   const readJson = `FX_HOME=/data/fx FX_DISABLE_KEYCHAIN=1 FX_AUTO_UPGRADE=0 FX_SOUND=0 /fx/fx session --id "$id" --json`;
   const ok = await fx.box.waitFor(
-    `log=$(${findLog}); [ -n "$log" ] && id=$(basename "$(dirname "$log")") && n=$(${readJson} 2>/dev/null | bun -e 'const s = JSON.parse(await Bun.stdin.text()); console.log(s.history?.length ?? 0)') && [ "$n" -ge ${count} ]`,
+    `log=$(${findLog}); [ -n "$log" ] && [ "$(grep -cF '"kind":"turn_committed"' "$log" 2>/dev/null)" -ge ${count} ]`,
     30,
   );
   const { out } = await fx.box.run(`log=$(${findLog}); id=$(basename "$(dirname "$log")"); ${readJson}`);
   const history = out.trim() ? (JSON.parse(out).history ?? []) : [];
-  if (!ok) throw new Error(`expected ${count} saved turns, got ${history.length}: ${out.slice(0, 300)}`);
+  if (!ok || history.length < count) throw new Error(`expected ${count} saved turns, got ${history.length}: ${out.slice(0, 300)}`);
   return history;
 }
 
@@ -139,7 +139,7 @@ export default [{
     );
     check.way(
       "the footer cleared the working subagent",
-      await fx.box.waitFor('! tmux capture-pane -p -t fx | grep -qE "[0-9]+ subagents? working|Waiting on"', 30),
+      await fx.shows("[0-9]+ subagents? working|Waiting on", 30, 0),
     );
     await fx.model.release("main-reply");
     check.way("main finished the progress turn", await fx.until("trace.prompt_finish", 3, 30));
@@ -179,7 +179,7 @@ export default [{
     check.way("main finished the user follow-up turn", await fx.until("trace.prompt_finish", 5, 30));
     check.way(
       "both Done. lines drew on screen",
-      await fx.box.waitFor('[ "$(tmux capture-pane -p -t fx | grep -cE "^[[:space:]]*Done\\.[[:space:]]*$")" -ge 2 ]', 30),
+      await fx.shows("^[[:space:]]*Done\\.[[:space:]]*$", 30, 2),
     );
     const history = await savedHistory(fx, 4);
     await fx.look();

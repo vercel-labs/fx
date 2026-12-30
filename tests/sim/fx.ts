@@ -100,9 +100,11 @@ export class Fx {
   async crashed() { return (await this.box.run('test -e /data/fx/diagnostics/last-crash.jsonl || [ "$(cat /box/run/code 2>/dev/null || echo 0)" -ge 128 ]')).code === 0; }
   wait(seconds: number) { return this.box.wait(seconds); }
 
-  /// Waits, in box time, until the screen shows `pattern`.
-  shows(pattern: string, seconds = 120): Promise<boolean> {
-    return this.box.waitFor(`tmux capture-pane -p -t fx | grep -qE ${quote(pattern)}`, seconds);
+  /// Waits, in box time, until the screen shows `pattern` at least `times` times (or none when `times` is 0).
+  shows(pattern: string, seconds = 120, times = 1): Promise<boolean> {
+    if (times === 1) return this.box.waitFor(`tmux capture-pane -p -t fx | grep -qE ${quote(pattern)}`, seconds);
+    const op = times === 0 ? "-eq 0" : `-ge ${times}`;
+    return this.box.waitFor(`[ "$(tmux capture-pane -p -t fx | grep -cE ${quote(pattern)})" ${op} ]`, seconds);
   }
 
   /// Waits, in box time, until an event happened `times` times.
