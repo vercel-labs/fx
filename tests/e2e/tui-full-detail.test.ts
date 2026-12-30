@@ -537,7 +537,7 @@ describe("Ctrl+O full detail", () => {
     try {
       session = await start(shellQuote(FX_BIN), env.workspace, env.env);
       await session.sendText("Block me four times");
-      await session.waitForText("press Esc and rephrase", TIMEOUT);
+      await session.waitForText("press esc and rephrase", TIMEOUT);
       // At fx's question, one Esc ends the turn.
       await session.sendKeys("Escape");
       await session.waitForText("▪ Cancelled", TIMEOUT);

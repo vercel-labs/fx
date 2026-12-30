@@ -647,7 +647,7 @@ describe("TUI custom connection /provider switching", () => {
       await waitForPane(session, (text) => text.includes("remote") && text.includes("settings"), 10_000);
       for (let i = 0; i < 5; i += 1) await session.sendKeys("Down");
       await session.sendKeys("Enter");
-      await session.waitForText("Provider preparation is still in progress. ctrl+c cancels.", TIMEOUT_MS);
+      await session.waitForText("Provider preparation is still in progress. Press ctrl+c to cancel.", TIMEOUT_MS);
 
       expect(await session.capturePane()).not.toContain("Switched to remote with remote-model.");
       const saved = JSON.parse(readFileSync(f.settingsPath, "utf8"));

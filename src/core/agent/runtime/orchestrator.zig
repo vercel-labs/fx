@@ -6781,9 +6781,10 @@ const ParallelCancelContext = struct {
             self.remaining_calls[admitted_len..],
             self.advertised_dynamic_tool_names,
         );
+        const pending_siblings: ?[]const ToolCall = if (self.pending_scope.len > 0) try self.pending_scope.cancelAndPrepend(self.remaining_calls[admitted_len..]) else null;
         try runtime_tool_batch.drainPendingUserSuffix(self.arena, self.step_batch, self.within_turn_suffix);
-        if (self.pending_scope.len > 0) {
-            try runtime_interruption.persistInterruptedTurnWithPendingOnce(self.deps, self.finalization, self.job, self.partial_assistant, interrupted_call, self.completed_tool_names.items, self.interrupted_persisted, self.step_ctx, self.within_turn_suffix.items, self.stop_state.retained_candidate, &self.stop_state.terminal_materializing, try self.pending_scope.cancelAndPrepend(self.remaining_calls[admitted_len..]));
+        if (pending_siblings) |siblings| {
+            try runtime_interruption.persistInterruptedTurnWithPendingOnce(self.deps, self.finalization, self.job, self.partial_assistant, interrupted_call, self.completed_tool_names.items, self.interrupted_persisted, self.step_ctx, self.within_turn_suffix.items, self.stop_state.retained_candidate, &self.stop_state.terminal_materializing, siblings);
         } else {
             try runtime_interruption.persistInterruptedTurnOnce(self.deps, self.finalization, self.job.*, self.partial_assistant, interrupted_call, self.completed_tool_names.items, self.interrupted_persisted, self.step_ctx, self.within_turn_suffix.items, self.stop_state.retained_candidate, &self.stop_state.terminal_materializing);
         }
@@ -9123,11 +9124,11 @@ fn pushRefusedTeamHint(deps: *const AgentRuntimeDeps, arena: Allocator, job: *co
     // name reaches the terminal.
     const message = if (types.displayGatewayTeam(job.gateway_team_label, job.gateway_team)) |team|
         try arena.print(
-            "fx sent this request for the Vercel team {s}.\n└ Wrong team? Press Esc twice, run /login, choose another team, and send it again.",
+            "fx sent this request for the Vercel team {s}.\n└ Wrong team? Press esc twice, run /login, choose another team, and send it again.",
             .{team},
         )
     else
-        "fx sent this request for this login's Vercel team.\n└ Wrong team? Press Esc twice, run /login, choose another team, and send it again.";
+        "fx sent this request for this login's Vercel team.\n└ Wrong team? Press esc twice, run /login, choose another team, and send it again.";
     try deps.pushWarningNotice(message);
 }
 
@@ -14438,6 +14439,23 @@ test "compaction stays below a learned context window only where the catalog giv
     try std.testing.expectEqual(@as(?usize, null), compactionSize(&agent, .{}, 80, .gateway, "other/model").compact_at_tokens);
 }
 
+test "compactionSize applies text correction only when opaque_bytes is explicitly zero" {
+    var agent: runtime_agent.Agent = .{};
+    defer agent.deinit(std.testing.allocator);
+    for ([_]?usize{ null, 400, 0 }) |opaque_bytes| {
+        agent.storeRequestTokenCalibration("gateway\x00m", .{
+            .request = .{ .serialized_bytes = 400_000, .text_tokens = 100_000, .estimated_input_tokens = 100_000, .opaque_bytes = opaque_bytes },
+            .exact_input_tokens = 5_000,
+        });
+        const correction = compactionSize(&agent, .{}, 80, .gateway, "m").correction;
+        if (opaque_bytes == 0) {
+            try std.testing.expectEqual(@as(usize, 5_000), correction.?.measured);
+        } else {
+            try std.testing.expect(correction == null);
+        }
+    }
+}
+
 /// The sizes compaction works with for `provider`'s `model`, including what
 /// `agent` measured of its recent requests to them: their fixed part, how
 /// far fx's token estimate ran from the provider's count, and the context
@@ -14455,7 +14473,7 @@ fn compactionSize(agent: *const runtime_agent.Agent, capabilities: model_capabil
     size.fixed_tokens = agent.requestFixedTokens(provider.label(), model);
     if (agent.request_token_calibration) |*calibration| {
         const cost = calibration.cost;
-        if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null) {
+        if (model_provider.routeKeyMatches(calibration.routeSlice(), provider.label(), model) and cost.request.image_identity == null and cost.request.opaque_bytes == 0) {
             size.correction = .{ .estimated = cost.request.text_tokens, .measured = cost.exact_input_tokens };
         }
     }
@@ -15351,6 +15369,22 @@ const PendingCallSlot = struct {
     cancelled: bool = false,
 };
 
+/// Remaining step shell-wait budget after `now_ms - start_ms` elapsed,
+/// saturating at 0 and ignoring backward clock steps.
+pub fn remainingStepWaitMs(budget: u32, start_ms: i64, now_ms: i64) u32 {
+    if (now_ms <= start_ms) return budget;
+    return budget -| @as(u32, @intCast(@min(now_ms -| start_ms, @as(i64, budget))));
+}
+
+/// Initial step shell-wait budget, reading `FX_TEST_STEP_WAIT_BUDGET_MS` in
+/// dev and native test builds and clamping positive values to the ceiling.
+pub fn initialStepWaitBudgetMs() u32 {
+    const cap = tool_dispatch.max_wait_ceiling_ms;
+    if (comptime !experiment_build.native or host_target.is_wasm) return cap;
+    const parsed = std.fmt.parseInt(u32, io_mod.getenv("FX_TEST_STEP_WAIT_BUDGET_MS") orelse return cap, 10) catch return cap;
+    return if (parsed == 0) cap else std.math.clamp(parsed, 1, cap);
+}
+
 const PendingCallScope = struct {
     const max_pending = 16;
     const FlushMode = enum { all, at_least_one, until_index };
@@ -15371,6 +15405,7 @@ const PendingCallScope = struct {
     step_ctx: TraceContext,
     slots: [max_pending]*PendingCallSlot = undefined,
     len: usize = 0,
+    remaining_wait_ms: u32 = tool_dispatch.max_wait_ceiling_ms,
     cancelled_any: bool = false,
     saved_observer: @FieldType(runtime_tool_batch.StepBatchState, "observer") = null,
     observer_emitted: usize = 0,
@@ -15451,6 +15486,12 @@ const PendingCallScope = struct {
         return self.effective_calls.len;
     }
 
+    fn reorderLastToolResult(self: *PendingCallScope, call_index: usize) void {
+        var at = self.within_turn_suffix.items.len - 1;
+        while (at > self.step_results_base and !(self.within_turn_suffix.items[at - 1].role == .tool and self.callIndexOf(self.within_turn_suffix.items[at - 1].tool_call_id orelse "") <= call_index)) : (at -= 1) {}
+        if (at < self.within_turn_suffix.items.len - 1) self.within_turn_suffix.insertAssumeCapacity(at, self.within_turn_suffix.pop().?);
+    }
+
     noinline fn settleSlot(self: *PendingCallScope, idx: usize, steering_yielded: *bool) !void {
         const slot = self.slots[idx];
         self.removeAt(idx);
@@ -15469,15 +15510,7 @@ const PendingCallScope = struct {
         try runtime_tool_batch.appendOrdinaryExecutedResult(self.deps.tool_registry, self.arena, self.within_turn_suffix, self.completed_tool_names, self.step_batch, call, prepared.model_output, prepared.memory, exec_ptr.*);
         const appended = self.within_turn_suffix.items[self.within_turn_suffix.items.len - 1];
         if (appended.tool_result_memory == null and slot.call_index < 64) self.hook_replaced_bits |= @as(u64, 1) << @intCast(slot.call_index);
-        var insert_at = self.within_turn_suffix.items.len - 1;
-        while (insert_at > self.step_results_base) : (insert_at -= 1) {
-            const prev = self.within_turn_suffix.items[insert_at - 1];
-            if (prev.role == .tool and self.callIndexOf(prev.tool_call_id orelse "") <= slot.call_index) break;
-        }
-        if (insert_at < self.within_turn_suffix.items.len - 1) {
-            const msg = self.within_turn_suffix.pop().?;
-            self.within_turn_suffix.insertAssumeCapacity(insert_at, msg);
-        }
+        self.reorderLastToolResult(slot.call_index);
         if (exec_ptr.result_commit) |c| {
             exec_ptr.result_commit = null;
             try c.commit();
@@ -15486,7 +15519,13 @@ const PendingCallScope = struct {
         self.flushObserverEvents();
     }
 
+    fn spendWait(self: *PendingCallScope, start_ms: i64) void {
+        self.remaining_wait_ms = remainingStepWaitMs(self.remaining_wait_ms, start_ms, io_mod.awakeMilliTimestamp());
+    }
+
     noinline fn flushPendingCalls(self: *PendingCallScope, mode: FlushMode, target_idx: usize, steering_yielded: *bool) !void {
+        const wait_start_ms = io_mod.awakeMilliTimestamp();
+        defer self.spendWait(wait_start_ms);
         var settled_count: usize = 0;
         while (self.len > 0) {
             if (mode == .at_least_one and settled_count > 0) return;
@@ -15562,7 +15601,7 @@ const PendingCallScope = struct {
             try self.flushPendingCalls(.until_index, slot.call_index, steering_yielded);
             return;
         }
-        slot.finished = self.execAwait(slot, .cancel, 0, true) catch |err| blk: {
+        if (slot.finished == null) slot.finished = self.execAwait(slot, .cancel, 0, true) catch |err| blk: {
             if (err == error.OutOfMemory or err == error.TerminalHungUp) return err;
             break :blk ToolExecutionResult{ .status = .failure, .cancelled = true, .model_output = "command cancelled\n" };
         };
@@ -15586,24 +15625,23 @@ const PendingCallScope = struct {
             const slot = self.slots[self.len];
             if (slot.finished) |*exec| {
                 if (exec.result_commit) |c| c.cancel();
+                self.finishCancelledRow(slot);
             } else if (!slot.cancelled) {
                 const res = self.execAwait(slot, .cancel, 0, true) catch null;
                 if (res) |r| if (r.result_commit) |c| c.cancel();
                 self.finishCancelledRow(slot);
             }
         }
-        if (self.saved_observer) |obs| {
-            self.step_batch.observer = obs;
-            self.saved_observer = null;
-        }
+        self.flushObserverEvents();
     }
 
     noinline fn persistCancelled(self: *PendingCallScope, finalization: *TurnFinalizationGuard, job: *const QueuedPrompt, partial_assistant: []const u8, interrupted_persisted: *bool, stop_state: *CommonStopState, finish_trace: *PromptFinishTrace, later: []const ToolCall, mark_later: bool) !void {
         runtime_telemetry.traceCancelObserved(self.step_ctx, true);
         if (mark_later) try finishPendingCancelledCalls(self.deps, self.provisional_statuses, self.provisional_alloc, self.arena, self.config.*, self.max_tool_result_bytes, self.turn_id, later, self.advertised_dynamic_tool_names);
         const remaining = try self.cancelAndPrepend(later);
+        const has_step_result = self.within_turn_suffix.items.len > self.step_results_base;
         try runtime_tool_batch.drainPendingUserSuffix(self.arena, self.step_batch, self.within_turn_suffix);
-        try runtime_interruption.persistInterruptedTurnWithPendingOnce(self.deps, finalization, job, partial_assistant, if (remaining.len > 0) remaining[0] else null, self.completed_tool_names.items, interrupted_persisted, self.step_ctx, self.within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, if (remaining.len > 0) remaining[1..] else &.{});
+        try runtime_interruption.persistInterruptedTurnWithPendingOnce(self.deps, finalization, job, @as(?[]const u8, if (has_step_result) null else partial_assistant), null, self.completed_tool_names.items, interrupted_persisted, self.step_ctx, self.within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, remaining);
         finish_trace.finish("interrupted");
     }
 
@@ -15617,15 +15655,30 @@ const PendingCallScope = struct {
 
     noinline fn cancelAndPrepend(self: *PendingCallScope, later: []const ToolCall) ![]const ToolCall {
         if (self.len == 0) return later;
-        var out = try self.arena.alloc(ToolCall, self.len + later.len);
-        var n: usize = 0;
-        for (self.slots[0..self.len]) |s| if (s.finished == null) {
-            out[n] = self.slotCall(s);
-            n += 1;
+        if (self.config.cancel_flag.load(.seq_cst)) for (self.slots[0..self.len]) |slot| {
+            if (slot.finished != null or slot.cancelled) continue;
+            const res = self.execAwait(slot, .poll, slot.pending.change_seq, true) catch |err| {
+                if (err == error.OutOfMemory or err == error.TerminalHungUp) return err;
+                if (err == error.Cancelled) {
+                    slot.cancelled = true;
+                    self.finishCancelledRow(slot);
+                } else slot.finished = .{ .status = .failure, .model_output = try self.deps.format_tool_execution_error(self.deps.ctx, self.arena, self.slotCall(slot).name, err) };
+                continue;
+            };
+            if (res.pending_call == null) slot.finished = res;
         };
+        var i: usize = 0;
+        var ignored_steer = false;
+        while (i < self.len) {
+            if (self.slots[i].finished != null) try self.settleSlot(i, &ignored_steer) else i += 1;
+        }
+        const aborted = self.slots[0..self.len];
         self.cancelAllAndJoin();
-        @memcpy(out[n .. n + later.len], later);
-        return out[0 .. n + later.len];
+        for (aborted) |slot| {
+            try self.within_turn_suffix.append(self.arena, try runtime_tool_batch.toolResultMessage(self.arena, self.slotCall(slot), session_runtime.aborted_tool_output, null, .failure));
+            self.reorderLastToolResult(slot.call_index);
+        }
+        return later;
     }
 };
 
@@ -20481,7 +20534,7 @@ fn processQueuedPromptLoop(
         const step_results_base = within_turn_suffix.items.len;
         var parallel_skip_until: usize = 0;
         var steering_yielded = false;
-        var pending_scope: PendingCallScope = .{ .deps = deps, .config = &config, .arena = arena, .provisional_statuses = &stream_ctx.provisional_statuses, .provisional_alloc = stream_ctx.alloc, .within_turn_suffix = &within_turn_suffix, .completed_tool_names = &completed_tool_names, .step_batch = &step_batch, .failure_retry = &shell_execution_failure_retry, .effective_calls = effective_tool_calls, .step_results_base = step_results_base, .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes, .turn_id = turn_id, .advertised_dynamic_tool_names = advertised_dynamic_tool_names, .step_ctx = step_ctx };
+        var pending_scope: PendingCallScope = .{ .deps = deps, .config = &config, .arena = arena, .provisional_statuses = &stream_ctx.provisional_statuses, .provisional_alloc = stream_ctx.alloc, .within_turn_suffix = &within_turn_suffix, .completed_tool_names = &completed_tool_names, .step_batch = &step_batch, .failure_retry = &shell_execution_failure_retry, .effective_calls = effective_tool_calls, .step_results_base = step_results_base, .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes, .turn_id = turn_id, .advertised_dynamic_tool_names = advertised_dynamic_tool_names, .step_ctx = step_ctx, .remaining_wait_ms = initialStepWaitBudgetMs() };
         defer pending_scope.cancelAllAndJoin();
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
@@ -21115,8 +21168,9 @@ fn processQueuedPromptLoop(
                         admitted_later_calls,
                         advertised_dynamic_tool_names,
                     );
+                    const pending_siblings = try pending_scope.cancelAndPrepend(admitted_later_calls);
                     try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                    try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, cancelled_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, try pending_scope.cancelAndPrepend(admitted_later_calls));
+                    try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, @as(?[]const u8, if (cancelled_call == null and within_turn_suffix.items.len > pending_scope.step_results_base) null else partial_assistant), cancelled_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, pending_siblings);
                     finish_trace.finish("interrupted");
                     return;
                 }
@@ -21148,8 +21202,9 @@ fn processQueuedPromptLoop(
                     effective_tool_calls[tool_call_index..],
                     advertised_dynamic_tool_names,
                 );
+                const pending_siblings = try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]);
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]));
+                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, pending_siblings);
                 finish_trace.finish("interrupted");
                 return;
             }
@@ -21975,8 +22030,9 @@ fn processQueuedPromptLoop(
                     effective_tool_calls[tool_call_index + 1 ..],
                     advertised_dynamic_tool_names,
                 );
+                const pending_siblings = try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]);
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]));
+                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, pending_siblings);
                 finish_trace.finish("interrupted");
                 return;
             };
@@ -22281,8 +22337,9 @@ fn processQueuedPromptLoop(
                     effective_tool_calls[tool_call_index + 1 ..],
                     advertised_dynamic_tool_names,
                 );
+                const pending_siblings = try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]);
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
-                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]));
+                try runtime_interruption.persistInterruptedTurnWithPendingOnce(deps, finalization, &job, partial_assistant, identity_call, completed_tool_names.items, &interrupted_persisted, step_ctx, within_turn_suffix.items, stop_state.retained_candidate, &stop_state.terminal_materializing, pending_siblings);
                 finish_trace.finish("interrupted");
                 return;
             }
@@ -22312,6 +22369,7 @@ fn processQueuedPromptLoop(
             } else null;
             const has_trailing = hasTrailingReadyCall(prepared_tool_calls, preparation_batch.preparations, context_deferred_calls, tool_call_index) or pending_scope.len > 0;
             const defer_wait = (comptime !build_options.libfx and !host_target.is_wasm) and (tool_call_index + 1 < prepared_tool_calls.len or pending_scope.len > 0);
+            const wait_start_ms = if (execution_is_command) io_mod.awakeMilliTimestamp() else 0;
             var execution_error: ?anyerror = null;
             var execution = if (expected_mcp_binding != null and
                 expected_mcp_runtime_generation == null and
@@ -22353,6 +22411,7 @@ fn processQueuedPromptLoop(
                 .has_trailing_ready_call = has_trailing,
                 .defer_wait = defer_wait,
                 .steer_yield_immediate = steering_yielded,
+                .max_wait_ms = pending_scope.remaining_wait_ms,
                 .expected_read_identity = permission_result.expected_read_identity,
             }) catch |err| blk: {
                 if (err == error.OutOfMemory) return error.OutOfMemory;
@@ -22367,6 +22426,7 @@ fn processQueuedPromptLoop(
                 execution_error = err;
                 break :blk ToolExecutionResult{ .status = .failure, .model_output = try deps.format_tool_execution_error(deps.ctx, arena, tool_call.name, err) };
             };
+            if (execution_is_command) pending_scope.spendWait(wait_start_ms);
             if (execution.pending_call) |pending| {
                 const slot = arena.create(PendingCallSlot) catch |err| {
                     const tmp: PendingCallSlot = .{ .call_index = tool_call_index, .execution_call = execution_call, .status_started = status_started, .pending = pending };
@@ -22427,6 +22487,7 @@ fn processQueuedPromptLoop(
                 if (execution_is_command) {
                     try deps.push_command_output_complete(deps.ctx, execution_lifecycle_id);
                 }
+                const pending_siblings = try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]);
                 try runtime_tool_batch.drainPendingUserSuffix(arena, &step_batch, &within_turn_suffix);
                 // A wait has no result to name whom it waited for, so the turn
                 // keeps the names its row showed (D102).
@@ -22435,7 +22496,6 @@ fn processQueuedPromptLoop(
                     .{ .waited_for = tool_display_target }
                 else
                     null;
-                const pending_siblings = try pending_scope.cancelAndPrepend(effective_tool_calls[tool_call_index + 1 ..]);
                 const persist_error = if (execution_is_command)
                     runtime_interruption.persistInterruptedCommandTurnOnce(
                         deps,
@@ -24389,4 +24449,268 @@ test "onProviderEvent latches standalone early tool-call without notices, empty 
         }
         try std.testing.expectEqual(@as(usize, 2), running_count);
     }
+}
+
+const PendingCancelTest = struct {
+    const buffer_bytes: usize = 256;
+    const max_started: usize = 6;
+    const max_later: usize = 3;
+    const ids = [_][]const u8{ "c0", "c1", "c2", "c3", "c4", "c5", "c6", "c7", "c8" };
+    const handles = [_][]const u8{ "shell-1", "shell-2", "shell-3", "shell-4", "shell-5", "shell-6" };
+    const done_out = [_][]const u8{ "DONE_0", "DONE_1", "DONE_2", "DONE_3", "DONE_4", "DONE_5" };
+    const poll_out = [_][]const u8{ "POLL_0", "POLL_1", "POLL_2", "POLL_3", "POLL_4", "POLL_5" };
+    const sync_out = [_][]const u8{ "SYNC_0", "SYNC_1", "SYNC_2", "SYNC_3", "SYNC_4", "SYNC_5" };
+    const CommitToken = @typeInfo(@FieldType(ToolExecutionResult, "result_commit")).optional.child;
+    const PollKind = enum { running, terminal, err, still_pending, delivered };
+    const Expected = enum { sync_done, done, polled_done, polled_err, conflict_cancelled, aborted };
+
+    const ExecState = struct {
+        poll_kind: [max_started]PollKind = @splat(.running),
+        issued: [max_started]bool = @splat(false),
+        commits: [max_started]usize = @splat(0),
+        cancels: [max_started]usize = @splat(0),
+        saw_result: [max_started]bool = @splat(false),
+
+        fn token(self: *ExecState, idx: usize) CommitToken {
+            self.issued[idx] = true;
+            return .{ .context = self, .identity = idx, .commit_fn = commitFn, .cancel_fn = cancelFn };
+        }
+        fn commitFn(raw: *anyopaque, id: u64) anyerror!void {
+            const self: *ExecState = @ptrCast(@alignCast(raw));
+            self.commits[@intCast(id)] += 1;
+        }
+        fn cancelFn(raw: *anyopaque, id: u64) void {
+            const self: *ExecState = @ptrCast(@alignCast(raw));
+            self.cancels[@intCast(id)] += 1;
+        }
+        fn emit(raw: *anyopaque, _: usize, event: observation.Event) void {
+            const self: *ExecState = @ptrCast(@alignCast(raw));
+            if (event != .tool_result) return;
+            for (ids[0..max_started], 0..) |id, k| {
+                if (std.mem.eql(u8, event.tool_result.call.id, id)) self.saw_result[k] = true;
+            }
+        }
+        fn exec(raw: *anyopaque, req: runtime_tool_contracts.ToolExecutionRequest) anyerror!ToolExecutionResult {
+            const self: *ExecState = @ptrCast(@alignCast(raw));
+            const aw = req.await_call orelse return error.UnexpectedNonAwait;
+            const k: usize = for (handles, 0..) |h, i| {
+                if (std.mem.eql(u8, aw.call.handle_id, h)) break i;
+            } else return error.UnknownHandle;
+            if (aw.action == .cancel) return .{ .status = .failure, .cancelled = true, .model_output = "command cancelled\n" };
+            return switch (self.poll_kind[k]) {
+                .terminal => blk: {
+                    self.poll_kind[k] = .delivered;
+                    break :blk .{ .status = .success, .model_output = poll_out[k], .result_commit = self.token(k) };
+                },
+                .err => blk: {
+                    self.poll_kind[k] = .delivered;
+                    break :blk error.TestPollFailure;
+                },
+                .still_pending => .{ .model_output = "", .pending_call = aw.call },
+                .running, .delivered => error.Cancelled,
+            };
+        }
+    };
+
+    fn run(_: void, smith: *std.testing.Smith) !void {
+        const support = @import("tests/support.zig");
+        var buf: [buffer_bytes]u8 = undefined;
+        const ops = buf[0..smith.slice(&buf)];
+        if (ops.len < 2) return;
+        const alloc = std.testing.allocator;
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer mem_utils.deinit_arena_ref(&arena_state);
+        const arena = arena_state.allocator();
+
+        const n_started: usize = 1 + (ops[0] % max_started);
+        const n_later: usize = (ops[0] >> 3) % (max_later + 1);
+        const sync_mask: u8 = ops[1] & 0x3f;
+        const cancel_flag_set: bool = (ops[1] & 0x40) != 0;
+        const use_persist_cancel: bool = (ops[1] & 0x80) != 0;
+        const total = n_started + n_later;
+
+        var calls_buf: [max_started + max_later]ToolCall = undefined;
+        for (0..total) |k| {
+            calls_buf[k] = .{ .id = ids[k], .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"true\"}" };
+        }
+        const effective = calls_buf[0..total];
+        const later = calls_buf[n_started..total];
+
+        var fake_deps = support.FakeAgentRuntimeDeps.init(alloc);
+        defer fake_deps.deinit();
+        var state: ExecState = .{};
+        fake_deps.tool_execution_override = .{ .context = &state, .execute_fn = ExecState.exec };
+        var fixture = support.PromptFixture{};
+        var cfg = fixture.config();
+        var deps = fake_deps.deps();
+        var provisional: runtime_tool_presentation.ProvisionalToolStatuses = .{};
+        var suffix: std.ArrayList(ChatMessage) = .empty;
+        try suffix.append(arena, .{ .role = .assistant, .content = "Running.", .tool_calls = effective });
+        var completed_names: std.ArrayList([]u8) = .empty;
+        var obs = observation.Observer{ .sink = .{ .context = &state, .emit_fn = ExecState.emit } };
+        var step_batch: runtime_tool_batch.StepBatchState = .{ .observer = &obs };
+        var failure_retry: runtime_tool_admission.ShellExecutionFailureRetryState = .{};
+        var scope: PendingCallScope = .{
+            .deps = &deps,
+            .config = &cfg,
+            .arena = arena,
+            .provisional_statuses = &provisional,
+            .provisional_alloc = arena,
+            .within_turn_suffix = &suffix,
+            .completed_tool_names = &completed_names,
+            .step_batch = &step_batch,
+            .failure_retry = &failure_retry,
+            .effective_calls = effective,
+            .step_results_base = 1,
+            .max_tool_result_bytes = 64 * 1024,
+            .turn_id = 1,
+            .advertised_dynamic_tool_names = &.{},
+            .step_ctx = .{ .turn_id = 1, .step_id = 1 },
+        };
+
+        var expected: [max_started]Expected = @splat(.aborted);
+        var slot_ptrs: [max_started]?*PendingCallSlot = @splat(null);
+        var pushed_any = false;
+        for (0..n_started) |k| {
+            const is_sync = ((sync_mask >> @intCast(k)) & 1) != 0 and (pushed_any or k + 1 < n_started);
+            if (is_sync) {
+                expected[k] = .sync_done;
+                try suffix.append(arena, try runtime_tool_batch.toolResultMessage(arena, effective[k], sync_out[k], null, .success));
+            } else {
+                const pending = try arena.create(runtime_tool_contracts.PendingCall);
+                pending.* = .{ .handle_id = handles[k], .run = undefined };
+                const slot = try arena.create(PendingCallSlot);
+                slot.* = .{ .call_index = k, .execution_call = effective[k], .status_started = false, .pending = pending };
+                scope.push(slot);
+                slot_ptrs[k] = slot;
+                pushed_any = true;
+            }
+        }
+
+        var steer = false;
+        for (ops[2..]) |b| {
+            const k: usize = @as(usize, b) % n_started;
+            const slot = slot_ptrs[k] orelse continue;
+            if (scope.findByHandle(handles[k]) == null) continue;
+            switch ((b >> 3) & 7) {
+                0 => if (slot.finished == null and !slot.cancelled and !state.issued[k]) {
+                    slot.finished = .{ .status = .success, .model_output = done_out[k], .result_commit = state.token(k) };
+                    expected[k] = .done;
+                },
+                1 => if (slot.finished == null and !slot.cancelled and state.poll_kind[k] == .running) {
+                    state.poll_kind[k] = .terminal;
+                },
+                2 => if (slot.finished == null and !slot.cancelled and state.poll_kind[k] == .running) {
+                    state.poll_kind[k] = .err;
+                },
+                3 => if (slot.finished == null and !slot.cancelled and state.poll_kind[k] == .running) {
+                    state.poll_kind[k] = .still_pending;
+                },
+                4 => if (slot.finished == null and !slot.cancelled) {
+                    slot.cancelled = true;
+                    expected[k] = .aborted;
+                },
+                5 => if (!slot.cancelled) {
+                    const was_finished = slot.finished != null;
+                    try scope.resolveConflict(.{ .handle_id = handles[k], .immediate_stop = true }, &steer);
+                    expected[k] = if (was_finished) .done else .conflict_cancelled;
+                },
+                else => {},
+            }
+        }
+
+        fixture.cancel_flag.store(cancel_flag_set, .seq_cst);
+        for (0..n_started) |k| {
+            const slot = slot_ptrs[k] orelse continue;
+            if (scope.findByHandle(handles[k]) == null) continue;
+            if (slot.finished != null) {
+                expected[k] = .done;
+            } else if (!slot.cancelled and cancel_flag_set) {
+                expected[k] = switch (state.poll_kind[k]) {
+                    .terminal => .polled_done,
+                    .err => .polled_err,
+                    .running, .still_pending, .delivered => .aborted,
+                };
+            } else {
+                expected[k] = .aborted;
+            }
+        }
+
+        if (use_persist_cancel) {
+            var guard = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(hooks.RuntimeView.empty(), alloc, cfg.workspace_root));
+            defer guard.deinit();
+            var job = fixture.job();
+            job.turn_id = 1;
+            var persisted = false;
+            var stop_state: CommonStopState = .{};
+            var finish_trace = PromptFinishTrace{ .ctx = .{ .turn_id = 1, .subagent_id = 0 } };
+            try scope.persistCancelled(&guard, &job, "Running.", &persisted, &stop_state, &finish_trace, later, false);
+            try std.testing.expect(persisted);
+            try std.testing.expectEqual(@as(usize, 1), fake_deps.history_turns.items.len);
+            const interrupted = fake_deps.history_turns.items[0].interrupted;
+            try std.testing.expect(interrupted.tool_call == null);
+            try std.testing.expect(interrupted.assistant == null);
+            try std.testing.expectEqual(later.len, interrupted.cancelled_pending_calls.len);
+            for (later, interrupted.cancelled_pending_calls) |a, r| try std.testing.expectEqualStrings(a.id, r.id);
+        } else {
+            const rem = try scope.cancelAndPrepend(later);
+            try std.testing.expectEqual(later.len, rem.len);
+            for (later, rem) |a, r| try std.testing.expectEqualStrings(a.id, r.id);
+        }
+
+        try std.testing.expectEqual(@as(usize, 0), scope.len);
+        try std.testing.expect(scope.saved_observer == null);
+        try std.testing.expectEqual(&obs, step_batch.observer.?);
+
+        const out_msgs = suffix.items[1..];
+        try std.testing.expectEqual(n_started, out_msgs.len);
+        for (out_msgs, 0..) |msg, k| {
+            try std.testing.expectEqual(types.ChatRole.tool, msg.role);
+            try std.testing.expectEqualStrings(ids[k], msg.tool_call_id.?);
+            switch (expected[k]) {
+                .sync_done => try std.testing.expectEqualStrings(sync_out[k], msg.content.?),
+                .done => {
+                    try std.testing.expectEqual(types.PersistedToolStatus.success, msg.tool_result_status.?);
+                    try std.testing.expectEqualStrings(done_out[k], msg.content.?);
+                },
+                .polled_done => {
+                    try std.testing.expectEqual(types.PersistedToolStatus.success, msg.tool_result_status.?);
+                    try std.testing.expectEqualStrings(poll_out[k], msg.content.?);
+                },
+                .polled_err => try std.testing.expectEqual(types.PersistedToolStatus.failure, msg.tool_result_status.?),
+                .conflict_cancelled => {
+                    try std.testing.expectEqual(types.PersistedToolStatus.failure, msg.tool_result_status.?);
+                    try std.testing.expectEqualStrings("command cancelled\n", msg.content.?);
+                },
+                .aborted => {
+                    try std.testing.expectEqual(types.PersistedToolStatus.failure, msg.tool_result_status.?);
+                    try std.testing.expectEqualStrings(session_runtime.aborted_tool_output, msg.content.?);
+                    try std.testing.expect(!state.saw_result[k]);
+                },
+            }
+            if (state.issued[k]) {
+                try std.testing.expectEqual(@as(usize, 1), state.commits[k] + state.cancels[k]);
+                const should_commit = expected[k] == .done or expected[k] == .polled_done;
+                try std.testing.expectEqual(@as(usize, if (should_commit) 1 else 0), state.commits[k]);
+            }
+        }
+    }
+};
+
+test "pending_cancel_outcomes preserves ordered outcomes, commits, and unstarted suffix on fuzzed sequences" {
+    try std.testing.fuzz({}, PendingCancelTest.run, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            &.{ 2 | (1 << 3), 0x40, 1 | (0 << 3), 0 | (4 << 3), 2 | (4 << 3) },
+            &.{ 2 | (2 << 3), 0x40, 1 | (1 << 3) },
+            &.{ 2 | (0 << 3), 0x40, 1 | (0 << 3), 1 | (5 << 3) },
+            &.{ 2 | (0 << 3), 0x40, 1 | (5 << 3) },
+            &.{ 3 | (1 << 3), 0x02 | 0x40, 2 | (2 << 3), 0 | (3 << 3) },
+            &.{ 2 | (1 << 3), 0x00, 1 | (1 << 3), 0 | (0 << 3) },
+            &.{ 2 | (2 << 3), 0xc0, 1 | (0 << 3) },
+        }) ++ @import("fuzz_corpus").pending_cancel_outcomes.*),
+    });
+}
+
+test "pending_cancel_outcomes saved seeds fit buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").pending_cancel_outcomes, PendingCancelTest.buffer_bytes);
 }

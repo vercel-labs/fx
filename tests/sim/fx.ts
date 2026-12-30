@@ -12,15 +12,19 @@ export type Setup = Options & { settings?: object; mode?: "ask" | "auto" | "full
   reviewerQuotes?: string;
   /// Signs in with a fake Vercel login, not with an API key.
   login?: boolean;
+  /// Records compact tool-result summaries and image part counts on model.request events.
+  recordResults?: boolean;
   /// Writes each non-ping model request body to /box/run/req-<n>.json.
   saveRequests?: boolean };
+export type AnswerOptions = { inputTokens?: number; encryptedReasoningBytes?: number };
+export type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
 export type Seen = { at: number; room: string; name: string; data: Record<string, any>; log?: string };
 const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;
 
 export class Fx {
   timeline: Seen[] = [];
   private answers: object[] = [];
-  private modelList: string[] | null = null;
+  private modelList: ModelSpec[] | null = null;
   private constructor(readonly box: Box, private readonly setup: Setup) {}
 
   static async start(setup: Setup = {}, id?: string): Promise<Fx> {
@@ -38,10 +42,11 @@ export class Fx {
   }
 
   readonly model = {
-    says: (say: string, seconds = 0) => void this.answers.push({ say, seconds }),
-    subagentSays: (say: string) => void this.answers.push({ say, chat: "subagent" }),
-    calls: (tool: string, input: object, providerMetadata?: Record<string, unknown>) => void this.answers.push({ tool, input, ...(providerMetadata ? { providerMetadata } : {}) }),
-    runs: (command: string) => void this.answers.push({ tool: "shell", input: { request: { action: "run", command } } }),
+    says: (say: string, seconds = 0, opts?: AnswerOptions) => void this.answers.push({ say, seconds, ...opts }),
+    subagentSays: (say: string, after?: string) => void this.answers.push({ say, chat: "subagent", ...(after ? { after } : {}) }),
+    calls: (tool: string, input: object, providerMetadata?: Record<string, unknown>, opts?: AnswerOptions) => void this.answers.push({ tool, input, ...(providerMetadata ? { providerMetadata } : {}), ...opts }),
+    callsBatch: (list: { tool: string; input: object; id?: string }[]) => void this.answers.push({ calls: list }),
+    runs: (command: string, opts?: AnswerOptions) => void this.answers.push({ tool: "shell", input: { request: { action: "run", command } }, ...opts }),
     /// Answers the next request from `chat` with an HTTP error instead of a
     /// reply, as a provider refuses a request.
     refuses: (status: number, body: object = {}, chat: "main" | "subagent" = "main") => void this.answers.push({ chat, status, body }),
@@ -49,13 +54,13 @@ export class Fx {
     /// finish reason, as a provider blocks a reply.
     filters: (count = 1, chat: "main" | "subagent" = "subagent") => { for (let i = 0; i < count; i++) this.answers.push({ chat, finish: "content_filter" }); },
     /// The models the gateway lists, in this order.
-    models: (ids: string[]) => void (this.modelList = ids),
+    models: (ids: ModelSpec[]) => void (this.modelList = ids),
   };
 
   /// Opens fx in a terminal of 120 by 40.
   async open(args = "") {
     await this.box.run("mkdir -p /box/run; if [ -f /box/run/model.pid ]; then kill $(cat /box/run/model.pid); fi; rm -f /box/run/seen /box/run/trace /box/run/tape /box/run/model.pid /box/run/code /box/run/req-*.json");
-    await this.box.write("/box/run/answers.json", JSON.stringify({ answers: this.answers.splice(0), pingSeconds: this.setup.pingSeconds ?? 0, reviewerQuotes: this.setup.reviewerQuotes, ...(this.modelList ? { models: this.modelList } : {}), ...(this.setup.saveRequests ? { saveRequests: true } : {}) }));
+    await this.box.write("/box/run/answers.json", JSON.stringify({ answers: this.answers.splice(0), pingSeconds: this.setup.pingSeconds ?? 0, reviewerQuotes: this.setup.reviewerQuotes, ...(this.modelList ? { models: this.modelList } : {}), ...(this.setup.recordResults ? { recordResults: true } : {}), ...(this.setup.saveRequests ? { saveRequests: true } : {}) }));
     await this.box.run("(bun /box/model.ts > /box/run/model.log 2>&1 & echo $! > /box/run/model.pid)");
     if (!(await this.until("model.ready"))) throw new Error(`the fake model did not start: ${(await this.box.run("cat /box/run/model.log")).out}`);
     const env = {
@@ -66,7 +71,7 @@ export class Fx {
       FX_AUTO_UPGRADE: "0", FX_SOUND: "0", FX_DISABLE_KEYCHAIN: "1", FX_NO_OPEN_BROWSER: "1", FX_TEST_SKIP_ONBOARDING: "1", ...this.setup.env,
     };
     await this.box.write("/box/run/start.sh", `cd /data/ws; env -i ${Object.entries(env).map(([k, v]) => `${k}=${quote(v)}`).join(" ")} /fx/fx ${args}; code=$?; date +%s%3N > /box/run/ended; echo $code > /box/run/code; echo "FX ENDED $code"; sleep 99999\n`);
-    await this.box.run("tmux -f /dev/null new-session -d -s fx -x 120 -y 40 'bash /box/run/start.sh'");
+    await this.box.run("tmux kill-session -t fx 2>/dev/null || true; tmux -f /dev/null new-session -d -s fx -x 120 -y 40 'bash /box/run/start.sh'");
     if (!(await this.shows("❯|>|┃", 60))) throw new Error(`fx did not start:\n${await this.screen()}`);
   }
 
