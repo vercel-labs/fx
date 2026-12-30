@@ -3993,18 +3993,29 @@ describe("fx mcp leading-dash and empty server names", () => {
   }, 60_000);
 
   test("fx mcp show and login approval hints quote shell glob and special characters without changing plain names", async () => {
-    const cases = [
-      { name: "docs*", expected: "fx mcp approve 'docs*'", checkSibling: true },
-      { name: "my 's' *", expected: "fx mcp approve 'my '\\''s'\\'' *'", checkSibling: false },
-      { name: "docs", expected: "fx mcp approve docs", checkSibling: false },
-    ] as const;
+    const longName = "a".repeat(245);
+    const longPrefix = "a".repeat(240);
+    const cases: {
+      name: string;
+      display?: string;
+      expected: string | null;
+      sibling?: string;
+      siblingFile?: boolean;
+    }[] = [
+      { name: "docs*", expected: "fx mcp approve 'docs*'", sibling: "docs-prod", siblingFile: true },
+      { name: "my 's' *", expected: "fx mcp approve 'my '\\''s'\\'' *'" },
+      { name: "docs", expected: "fx mcp approve docs" },
+      { name: "docs  prod", display: "docs prod", expected: "fx mcp approve 'docs  prod'", sibling: "docs prod" },
+      { name: longName, display: `${"a".repeat(237)}...`, expected: null, sibling: longPrefix },
+    ];
 
     for (const [index, entry] of cases.entries()) {
+      const display = entry.display ?? entry.name;
       const c = createIsolatedCase({
         project: {
           mcpServers: {
             [entry.name]: { type: "http", url: LOOPBACK_DEAD },
-            ...(entry.checkSibling ? { "docs-prod": { type: "http", url: LOOPBACK_DEAD } } : {}),
+            ...(entry.sibling ? { [entry.sibling]: { type: "http", url: LOOPBACK_DEAD } } : {}),
           },
         },
       });
@@ -4018,19 +4029,26 @@ describe("fx mcp leading-dash and empty server names", () => {
         if (v !== undefined) shellEnv[k] = v;
       }
 
-      if (entry.checkSibling) {
-        expect((await runMcp(c, "reject", "docs-prod")).code).toBe(0);
-        writeFileSync(join(c.workspace, "docs-prod"), "");
+      if (entry.sibling) {
+        expect((await runMcp(c, "reject", entry.sibling)).code).toBe(0);
+        if (entry.siblingFile) writeFileSync(join(c.workspace, entry.sibling), "");
       }
 
       const shown = await runFx(["mcp", "show", entry.name], { cwd: c.workspace, env, timeoutMs: 20_000 });
       expect(shown.code, `show name=${entry.name} trace=${trace} stderr=${shown.stderr}`).toBe(1);
-      expect(shown.stdout, `show name=${entry.name} trace=${trace}`).toContain(`  next       ${entry.expected}\n`);
 
       const login = await runFx(["mcp", "login", "--no-browser", entry.name], { cwd: c.workspace, env, timeoutMs: 20_000 });
       expect(login.code, `login name=${entry.name} trace=${trace} stdout=${login.stdout}`).toBe(1);
+
+      if (entry.expected === null) {
+        expect(shown.stdout, `show name=${entry.name} trace=${trace}`).not.toContain("  next       ");
+        expect(login.stderr, `login name=${entry.name} trace=${trace}`).toBe(`${display} is waiting for approval.\n`);
+        continue;
+      }
+
+      expect(shown.stdout, `show name=${entry.name} trace=${trace}`).toContain(`  next       ${entry.expected}\n`);
       expect(login.stderr, `login name=${entry.name} trace=${trace}`).toBe(
-        `${entry.name} is waiting for approval: ${entry.expected}.\n`,
+        `${display} is waiting for approval: ${entry.expected}.\n`,
       );
 
       const showLine = shown.stdout.split("\n").find((l) => l.startsWith("  next       "));
@@ -4045,7 +4063,7 @@ describe("fx mcp leading-dash and empty server names", () => {
       expect(list.code, `list name=${entry.name} trace=${trace} stderr=${list.stderr}`).toBe(0);
       const statuses = new Map((JSON.parse(list.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status]));
       expect(statuses.get(entry.name), `name=${entry.name}`).toBe("idle");
-      if (entry.checkSibling) expect(statuses.get("docs-prod"), `name=${entry.name}`).toBe("rejected");
+      if (entry.sibling) expect(statuses.get(entry.sibling), `name=${entry.name}`).toBe("rejected");
     }
   }, 60_000);
 });

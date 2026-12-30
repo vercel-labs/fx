@@ -1111,7 +1111,7 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
         try fmt_rt.print(w, "  source     {s}\n", .{fileLabel(sourceFile(status))});
         if (status.last_error) |e| try fmt_rt.print(w, "  error      {s}\n", .{try safe(arena, e)});
         if (status.needs_login) try fmt_rt.print(w, "  next       {s} login {s}\n", .{ c.surface.prog(), try safe(arena, name) });
-        if (status.state == .waiting_for_approval) try fmt_rt.print(w, "  next       {s} {s}\n", .{ c.surface.prog(), try commandLine(arena, "approve", &.{try safe(arena, name)}) });
+        if (status.state == .waiting_for_approval and text_utils.isTerminalSafe(name) and name.len <= 240) try fmt_rt.print(w, "  next       {s} {s}\n", .{ c.surface.prog(), try commandLine(arena, "approve", &.{name}) });
         if (tools.len > 0) {
             try fmt_rt.print(w, "  tools      {d}\n", .{tools.len});
             var width: usize = 0;
@@ -1544,7 +1544,7 @@ fn beginLogin(c: Context, arena: Allocator, host: *Host, server: @import("config
         error.Held => {
             const status = findStatus(try host.runtime.statuses(arena), name) orelse return try missing(c, arena, name);
             try fmt_rt.print(c.err, "{s} is {s}", .{ try safe(arena, name), try status_words.row(arena, status) });
-            if (status.state == .waiting_for_approval) try fmt_rt.print(c.err, ": {s} {s}", .{ c.surface.prog(), try commandLine(arena, "approve", &.{try safe(arena, name)}) });
+            if (status.state == .waiting_for_approval and text_utils.isTerminalSafe(name) and name.len <= 240) try fmt_rt.print(c.err, ": {s} {s}", .{ c.surface.prog(), try commandLine(arena, "approve", &.{name}) });
             try c.err.writeAll(".\n");
             return 1;
         },
