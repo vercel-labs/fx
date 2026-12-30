@@ -761,7 +761,7 @@ pub const Auth = struct {
             return true;
         }
         if (key == a.refresh_key) {
-            try a.onRefreshAnswer(key, status, answer);
+            try a.onRefreshAnswer(status, answer);
             return true;
         }
         if (key != a.flow_key) return key >= fetch_base;
@@ -861,7 +861,8 @@ pub const Auth = struct {
         return true;
     }
 
-    fn onRefreshAnswer(a: *Auth, key: u64, status: u16, body: []const u8) Error!void {
+    fn onRefreshAnswer(a: *Auth, status: u16, body: []const u8) Error!void {
+        const key = a.refresh_key;
         a.refresh_key = 0;
         const probing = a.refresh_probing;
         a.refresh_probing = false;
