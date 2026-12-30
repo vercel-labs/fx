@@ -1541,7 +1541,7 @@ fn callHostToolWithSchemaTypes(
     defer mem_utils.deinit_arena_ref(&arena_state);
     const sent = try hostToolArguments(arena_state.allocator(), state.host_tools.dynamic_tools, name, arguments_json);
     if (comptime host_target.is_wasm) {
-        const result = js_host_tools.provider().call(alloc, name, call_id, sent, max_result_bytes, cancel_flag);
+        const result = js_host_tools.provider().call(alloc, name, call_id, sent, @min(state.turn_settings.max_tool_result_bytes, max_result_bytes), cancel_flag);
         // The web core reads no ACP message while a host tool runs, so it
         // learns of a user cancel when the call comes back cancelled: the
         // cancel's journal mark goes now, before the turn's end.
@@ -1730,6 +1730,34 @@ test "a host tool result whose parse runs out of memory returns OutOfMemory, and
     }
 }
 
+test "callHostTool truncates oversized plain text, sanitizes unsafe bytes, clamps limit, and rejects non-string" {
+    const alloc = std.testing.allocator;
+    var scratch: std.heap.ArenaAllocator = .init(alloc);
+    defer scratch.deinit();
+    const sa = scratch.allocator();
+    var state = try initTestAcpState(alloc, "/tmp/workspace", .ask);
+    defer state.deinit();
+    state.turn_settings.max_tool_result_bytes = 64 * 1024;
+    const a = try sa.alloc(u8, 65_537);
+    @memset(a, 'a');
+    const j65 = try sa.print("{{\"content\":\"{s}\"}}", .{a});
+    const exp = (try @import("../core/tooling/tool_content.zig").plainResult(sa, a, 65_536, false)).success;
+    const exp256 = (try @import("../core/tooling/tool_content.zig").plainResult(sa, a, 256, false)).success;
+    for ([_]struct { []const u8, usize, bool, []const u8 }{
+        .{ try sa.print("{{\"content\":\"{s}\"}}", .{a[0..65_536]}), 65_536, false, a[0..65_536] },            .{ j65, 65_536, false, exp },
+        .{ j65, 128 * 1024, false, exp },                                                                      .{ try sa.print("{{\"content\":\"{s}\",\"isError\":true}}", .{a}), 65_536, true, exp },
+        .{ "{\"content\":\"a\\u0000b\"}", 65_536, false, "binary or non-utf8 tool output omitted (3 bytes)" }, .{ "{\"content\":123}", 65_536, true, "Host tool returned an invalid result" },
+        .{ j65, 256, false, exp256 },
+    }) |c| {
+        var ans: AnswerHostToolResult = .{ .state = &state, .result_json = c[0] };
+        state.writer = jsonrpc.Writer.initCallback(&ans, AnswerHostToolResult.onFrame);
+        const res = try callHostTool(&state, alloc, "lookup", "call_1", "{}", c[1], null);
+        defer res.deinit(alloc);
+        try std.testing.expectEqualStrings(c[3], if (c[2]) res.failure else res.success);
+    }
+    try std.testing.expect(state.pending_outbound.count() == 0 and !@hasField(server.Config, "max_tool_result_bytes") and exp256.len == 256);
+}
+
 test "a permission request whose write fails leaves nothing in the outbound registry" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1882,23 +1910,18 @@ fn callHostTool(
     }
     const content = parsed.value.object.get("content") orelse
         return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") };
-    if (content == .string) {
-        if (parsed.value.object.get("contentType")) |kind| {
-            if (kind == .string and std.mem.eql(u8, kind.string, "rich")) {
-                const failed = if (parsed.value.object.get("isError")) |value| value == .bool and value.bool else false;
-                return @import("../core/tooling/tool_content.zig").parseRichResult(alloc, content.string, @min(state.turn_settings.max_tool_result_bytes, max_result_bytes), failed);
-            }
+    if (content != .string) {
+        return .{ .failure = try alloc.dupe(u8, "Host tool returned an invalid result") };
+    }
+    const limit = @min(state.turn_settings.max_tool_result_bytes, max_result_bytes);
+    const is_error = if (parsed.value.object.get("isError")) |value| value == .bool and value.bool else false;
+    const tool_content = @import("../core/tooling/tool_content.zig");
+    if (parsed.value.object.get("contentType")) |kind| {
+        if (kind == .string and std.mem.eql(u8, kind.string, "rich")) {
+            return tool_content.parseRichResult(alloc, content.string, limit, is_error);
         }
     }
-    if (content != .string or content.string.len > @min(state.turn_settings.max_tool_result_bytes, max_result_bytes)) {
-        return .{ .failure = try alloc.dupe(u8, "Host tool result exceeded the configured limit") };
-    }
-    const owned = try alloc.dupe(u8, content.string);
-    const is_error = if (parsed.value.object.get("isError")) |value|
-        value == .bool and value.bool
-    else
-        false;
-    return if (is_error) .{ .failure = owned } else .{ .success = owned };
+    return tool_content.plainResult(alloc, content.string, limit, is_error);
 }
 
 /// Whether main's questions reach this client: it shows forms, and this fx
@@ -9588,7 +9611,6 @@ pub fn testServerConfig() server.Config {
         .max_read_file_lines = 1000,
         .max_read_file_line_len = 4096,
         .max_command_output_bytes = 1024 * 1024,
-        .max_tool_result_bytes = 1024 * 1024,
         .max_history_turns = 8,
         .context_registry = test_acp_context_registry,
         .mode_registry = test_acp_mode_registry,
@@ -13185,7 +13207,6 @@ test "only a prompt that sends a model request asks for one" {
             .max_read_file_lines = 0,
             .max_read_file_line_len = 0,
             .max_command_output_bytes = 0,
-            .max_tool_result_bytes = 1024,
             .max_history_turns = 10,
             .context_registry = undefined,
             .mode_registry = undefined,
@@ -13244,7 +13265,6 @@ test "ACP promptCommand matches only bare text /compact on native non-journaled 
             .max_read_file_lines = 0,
             .max_read_file_line_len = 0,
             .max_command_output_bytes = 0,
-            .max_tool_result_bytes = 1024,
             .max_history_turns = 10,
             .context_registry = undefined,
             .mode_registry = undefined,
@@ -13333,7 +13353,6 @@ test "acpTitleCall requests none reasoning only on AI Gateway when the title mod
             .max_read_file_lines = 0,
             .max_read_file_line_len = 0,
             .max_command_output_bytes = 0,
-            .max_tool_result_bytes = 1024,
             .max_history_turns = 10,
             .context_registry = undefined,
             .mode_registry = undefined,

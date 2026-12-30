@@ -196,7 +196,7 @@ export interface FxHostTool<Input = any> {
   description: string;
   /** A JSON Schema object for the tool's input. */
   inputSchema: FxJsonSchema;
-  /** Runs one call. A string is sent as is, an `FxToolResult` as rich content, and any other value as JSON text. */
+  /** Runs one call. A string is sent as is, an `FxToolResult` as rich content, and any other value as JSON text. Strings and JSON text over 64 KiB of UTF-8 are truncated at a UTF-8 boundary rather than failing; response frames over 8 MiB still fail. */
   execute: (input: Input, context: FxToolContext) => unknown;
   /** Running a call twice is safe, so a call cut off by a crash runs again. Default `false`. */
   idempotent?: boolean;

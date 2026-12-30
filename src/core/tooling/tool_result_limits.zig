@@ -562,7 +562,7 @@ fn truncateText(arena: std.mem.Allocator, opts: TruncateOptions) ![]const u8 {
         .{ opts.trace_label, opts.text.len, opts.max_bytes },
     );
 
-    if (parts.kept.len == 0) return try arena.dupe(u8, opts.marker);
+    if (parts.kept.len == 0) return try arena.dupe(u8, text_utils.utf8PrefixByBytes(opts.marker, opts.max_bytes));
     return try std.mem.concat(arena, u8, &.{ parts.kept, opts.marker });
 }
 

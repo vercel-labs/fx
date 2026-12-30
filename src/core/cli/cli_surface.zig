@@ -2732,7 +2732,6 @@ noinline fn runColdNonInteractiveWithDeps(
                 .max_read_file_lines = cfg.max_read_file_lines,
                 .max_read_file_line_len = cfg.max_read_file_line_len,
                 .max_command_output_bytes = cfg.max_command_output_bytes,
-                .max_tool_result_bytes = cfg.max_tool_result_bytes,
                 .max_history_turns = cfg.max_history_turns,
                 .context_registry = cfg.context_registry,
                 .mode_registry = cfg.mode_registry,
@@ -8639,7 +8638,6 @@ test "ACP command routes parsed options and launch config through the injected r
                 cfg.max_read_file_lines == expected.max_read_file_lines and
                 cfg.max_read_file_line_len == expected.max_read_file_line_len and
                 cfg.max_command_output_bytes == expected.max_command_output_bytes and
-                cfg.max_tool_result_bytes == expected.max_tool_result_bytes and
                 cfg.max_history_turns == expected.max_history_turns and
                 std.mem.eql(
                     u8,

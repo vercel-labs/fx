@@ -770,7 +770,6 @@ const Runtime = struct {
                 .max_read_file_lines = 0,
                 .max_read_file_line_len = 0,
                 .max_command_output_bytes = 0,
-                .max_tool_result_bytes = 64 * 1024,
                 .max_history_turns = 100,
                 .context_registry = .{ .default_provider = context_contract.empty_provider },
                 .mode_registry = builtin_modes.registry,
