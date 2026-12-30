@@ -51,7 +51,6 @@ const types = @import("../shared/types.zig");
 const execution_memory = @import("../agent/execution_memory.zig");
 const worker_runtime = @import("../agent/worker_runtime.zig");
 const workspace_access = @import("../workspace/workspace_access.zig");
-const current_branch = @import("../workspace/current_branch.zig");
 const diagnostics = @import("../workspace/diagnostics.zig");
 const result_store = @import("../session/result_store.zig");
 const session_child_store = @import("../session/session_child_store.zig");
@@ -1029,9 +1028,6 @@ const FileMutationAdmission = union(enum) {
     resolved: command_admission.PermissionOutcome,
     prompt: struct {
         authorization: file_mutation_contract.FileExecutionAuthorization,
-        /// Set when the prompt asks the person about an action whose safety
-        /// review gave no decision: the hold that stands when no answer comes.
-        unavailable_review: ?command_admission.PermissionOutcome = null,
     },
 };
 
@@ -1319,7 +1315,6 @@ fn reviewRequestForCall(
     review_turn.current_turn_untrusted_messages = &.{};
     return .{
         .review_turn = review_turn,
-        .proven_bindings = try provenBindingsForAction(arena, action),
         .prior_tool_results = prior_tool_results,
         .targets = targets,
         .action = action,
@@ -1394,86 +1389,6 @@ fn shellInputNotTtyText(arena: Allocator, call: ToolCall) ![]const u8 {
     );
 }
 
-fn provenBindingsForAction(
-    arena: Allocator,
-    action: permission_auto_classifier.Action,
-) !permission_auto_classifier.ProvenBindings {
-    const command = switch (action) {
-        .command => |value| if (builtin_tools_built) value else return .{},
-        .file_mutation, .tool, .shell_input => return .{},
-    };
-    const expected = try directGitPushBranch(arena, command.command) orelse
-        return .{};
-    const branch = try current_branch.read(arena, command.resolved_cwd) orelse
-        return .{};
-    return if (std.mem.eql(u8, expected, branch))
-        .{ .current_branch = branch }
-    else
-        .{};
-}
-
-fn directGitPushBranch(
-    arena: Allocator,
-    command: []const u8,
-) Allocator.Error!?[]const u8 {
-    if (command_lex.unsafe_compound_indicator(command)) return null;
-    var argv = command_lex.tokenize_argv(arena, command) catch |err| switch (err) {
-        error.OutOfMemory => return error.OutOfMemory,
-        else => return null,
-    };
-    defer argv.deinit(arena);
-    if (argv.tokens.len < 4 or
-        !std.mem.eql(u8, argv.tokens[0].value, "git") or
-        !std.mem.eql(u8, argv.tokens[1].value, "push"))
-    {
-        return null;
-    }
-    for (argv.tokens) |token| {
-        // A word that starts with an unquoted `#` starts a comment, so the
-        // words after it are not the branch that git pushes.
-        if (token.raw.len > 0 and token.raw[0] == '#') return null;
-        if (!token.quoted and (command_lex.redirection_kind(token.value) or
-            command_lex.isListOperator(token.value))) return null;
-    }
-    const branch = argv.tokens[argv.tokens.len - 1];
-    if (branch.value.len == 0 or branch.value[0] == '-' or
-        std.mem.eql(u8, branch.value, "HEAD") or
-        !literalShellToken(branch.raw))
-    {
-        return null;
-    }
-    return try arena.dupe(u8, branch.value);
-}
-
-fn literalShellToken(raw: []const u8) bool {
-    var in_single = false;
-    var in_double = false;
-    var escaped = false;
-    for (raw) |byte| {
-        if (escaped) {
-            escaped = false;
-            continue;
-        }
-        if (byte == '\\' and !in_single) {
-            escaped = true;
-            continue;
-        }
-        if (byte == '\'' and !in_double) {
-            in_single = !in_single;
-            continue;
-        }
-        if (byte == '"' and !in_single) {
-            in_double = !in_double;
-            continue;
-        }
-        if (in_single) continue;
-        if (byte == '$' or byte == '`') return false;
-        if (!in_double and (byte == '*' or byte == '?' or byte == '[' or
-            byte == '~')) return false;
-    }
-    return !escaped and !in_single and !in_double;
-}
-
 test "a monitor start is judged as a command run, and its list and stop as terminal actions" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
@@ -1502,49 +1417,6 @@ test "a monitor start is judged as a command run, and its list and stop as termi
     try std.testing.expectEqualStrings("terminal", try permissionNameForCall(input, arena, stop));
     try std.testing.expectEqualStrings("terminal", try permissionNameForCall(input, arena, shell_stop));
     try std.testing.expectError(error.NotRunCommand, runCommandContext(input, arena, list));
-}
-
-test "direct git push branch proof accepts only explicit literal operands" {
-    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    try std.testing.expectEqualStrings(
-        "feature/media-ui",
-        (try directGitPushBranch(
-            arena,
-            "git push origin feature/media-ui",
-        )).?,
-    );
-    try std.testing.expectEqualStrings(
-        "feature/media-ui",
-        (try directGitPushBranch(
-            arena,
-            "git push origin 'feature/media-ui'",
-        )).?,
-    );
-    for ([_][]const u8{
-        "rtk git push origin feature/media-ui",
-        "git push origin HEAD",
-        "git push origin $BRANCH",
-        "git push origin \"${BRANCH}\"",
-        "git push origin `current-branch`",
-        "git push origin $(current-branch)",
-        "git push origin feature/*",
-        "git push origin feature/media-ui && printf done",
-        // The `#` starts a comment, so the last word is not the pushed branch.
-        "git push origin feature/media-ui # other-branch",
-        "git push origin #feature/media-ui",
-        "git push origin other # feature/media-ui",
-    }) |command| {
-        try std.testing.expect(try directGitPushBranch(arena, command) == null);
-    }
-    // The shell pushes `feature/media-ui\r`, so the proof keeps the `\r` and
-    // no longer matches the current branch.
-    try std.testing.expectEqualStrings(
-        "feature/media-ui\r",
-        (try directGitPushBranch(arena, "git push origin feature/media-ui\r")).?,
-    );
 }
 
 /// What `/trace` keeps of one review's result.
@@ -1754,61 +1626,6 @@ fn unavailableReviewExplanation(
     };
 }
 
-/// Whether fx asks about an action whose review gave no decision. Only a
-/// person or a fresh check may let it run: the terminal's and an ACP
-/// client's prompters reach a person, and a subagent's reaches its parent,
-/// which answers only through its own check. Elsewhere, as in `fx ask`, the
-/// hold stands (`tests/tla/auto_classifier/ReviewWait.tla`
-/// OnlyPersonOrParentAsked, NoSilentHold).
-fn unavailableReviewAsks(input: Input, outcome: command_admission.PermissionOutcome) bool {
-    if (auto_review.active()) return false;
-    if (outcome.denial_reason != .review_unavailable) return false;
-    const prompter = input.permission_prompter orelse return false;
-    return prompter.reachesCheck();
-}
-
-/// Asks about `hold`, an action whose safety review gave no decision, and
-/// says why. A prompt that cannot open keeps the hold.
-fn promptUnavailableReview(
-    input: Input,
-    arena: Allocator,
-    call: ToolCall,
-    hold: command_admission.PermissionOutcome,
-    label_override: ?[]const u8,
-) !command_admission.PermissionOutcome {
-    debug_trace.logf(
-        "permission",
-        "event=auto_review_unavailable_prompt tool_name={s} fallback_reason={s} call_id={s}",
-        .{ call.name, if (hold.auto_review_failure) |failure| @tagName(failure) else "none", call.id },
-    );
-    const explanation = if (hold.warning) |w|
-        if (hold.review_explanation) |base| try fmt_rt.allocPrint(arena, "{s} {s}", .{ w, base }) else w
-    else
-        hold.review_explanation;
-    const asked = promptPermissionOutcome(input, arena, call, null, label_override, .approval_required, explanation) catch |err| switch (err) {
-        error.OutOfMemory, error.Cancelled => return err,
-        // A subagent whose request has no turn to wait in cannot ask.
-        else => {
-            traceUnavailablePromptFailed(call, err);
-            return hold;
-        },
-    };
-    if (asked.decision == .permission_required) return hold;
-    var result = asked;
-    if (result.warning == null) result.warning = hold.warning;
-    return result;
-}
-
-/// Names the call whose prompt about a review with no decision could not
-/// open, and why: its hold stands.
-fn traceUnavailablePromptFailed(call: ToolCall, err: anyerror) void {
-    debug_trace.logf(
-        "permission",
-        "event=auto_review_unavailable_prompt_failed tool_name={s} call_id={s} err={t} kept=hold",
-        .{ call.name, call.id, err },
-    );
-}
-
 /// Reduces advisory review into exact execution or a model-visible hold.
 fn nonAllowAutoReviewOutcome(
     arena: Allocator,
@@ -1913,7 +1730,7 @@ fn automaticReviewOutcome(
     var attempt_log: permission_auto_classifier.AttemptLog = .{};
     if (request.action == .command) request.action.command.git_config_warning = git_config_warning;
     request.attempt_log = &attempt_log;
-    if (auto_review.active() and review_turn.prefetched_review == null) {
+    if (review_turn.prefetched_review == null) {
         request.review_payload = (try auto_review.buildPayloadForRequest(arena, request, review_turn.current_turn_untrusted_messages, input.auto_classifier.provider_input.cancel_flag)) orelse if (input.auto_classifier.override_fn == null) {
             debug_trace.logf("permission", "event=auto_review_compose_result result=evidence_incomplete outcome=evidence_incomplete target_call_id={s}", .{call.id});
             return .{ .decision = .deny, .denial_reason = .review_evidence_incomplete, .display_output = if (request.action == .file_mutation) request.ctrl_target else null, .review_explanation = try oversizedWriteFileDiffExplanation(arena, call, if (reviewable_file) |r| r.authorization else null, input.auto_classifier.provider_input.cancel_flag) };
@@ -2307,10 +2124,6 @@ fn resolveFileMutationPreflightAdmission(
                     null,
                 );
                 if (reviewed.decision != .permission_required) {
-                    if (unavailableReviewAsks(input, reviewed)) break :blk .{ .prompt = .{
-                        .authorization = authorization,
-                        .unavailable_review = reviewed,
-                    } };
                     break :blk .{ .resolved = reviewed };
                 }
                 // Model ask carries auto_review_result. Without a prompter, keep
@@ -3166,10 +2979,6 @@ noinline fn requestPermissionOutcomeResolvedInner(input: Input, arena: Allocator
         false,
     );
     if (resolution.decision != .permission_required) {
-        if (unavailableReviewAsks(input, resolution)) return bindVisionPathExecutionAuthority(
-            try promptUnavailableReview(input, arena, call, resolution, vision_path_label),
-            vision_path_authority,
-        );
         return bindVisionPathExecutionAuthority(resolution, vision_path_authority);
     }
     const unavailable_requirement: command_admission.PermissionRequirement = .approval_required;
@@ -3769,7 +3578,7 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
     return switch (admission) {
         .resolved => |outcome| outcome,
         .prompt => |pending| blk: {
-            const unavailable: command_admission.PermissionOutcome = pending.unavailable_review orelse .{
+            const unavailable: command_admission.PermissionOutcome = .{
                 .decision = .permission_required,
                 .denial_reason = .permission_required,
                 .requirement = if (fileMutationTargetsContainConfiguredAsk(
@@ -3788,11 +3597,10 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
                 &prepared.review
             else
                 break :blk unavailable;
-            var request_view = try fileMutationPermissionRequest(
+            const request_view = try fileMutationPermissionRequest(
                 "file_mutation",
                 authorization,
             );
-            if (pending.unavailable_review) |hold| request_view.explanation = hold.review_explanation;
             const shell_epoch = shell_snapshot.processOwner().approvalEpoch();
             const read_disclosure_only = authorization.read_disclosure_required and
                 authorization.approval_intent == .equality_disclosure;
@@ -3847,13 +3655,7 @@ fn requestFileMutationPermissionOutcomeFromAdmission(
             ) catch |err| switch (err) {
                 error.PermissionPromptUnavailable => break :blk unavailable,
                 error.OutOfMemory, error.Cancelled => return err,
-                // A review with no decision whose prompt cannot open, as for
-                // a subagent whose request has no turn to wait in, keeps its
-                // hold.
-                else => if (pending.unavailable_review != null) {
-                    traceUnavailablePromptFailed(call, err);
-                    break :blk unavailable;
-                } else return err,
+                else => return err,
             };
             defer response.deinit();
             // A person's Always for a control file allows this change only: no grant stands in for their next answer.
@@ -8046,7 +7848,6 @@ const FakeAutoClassifier = struct {
     review_root_text: []const u8 = "",
     review_target_call_id: []const u8 = "",
     review_untrusted_message_count: usize = 0,
-    proven_current_branch: ?[]const u8 = null,
     action_tag: ?std.meta.Tag(permission_auto_classifier.Action) = null,
     exact_command: ?[]const u8 = null,
     git_config_warning: ?[]const u8 = null,
@@ -8068,7 +7869,6 @@ const FakeAutoClassifier = struct {
         self.review_root_text = request.review_turn.trusted_root_context;
         self.review_target_call_id = request.review_turn.target_call_id;
         self.review_untrusted_message_count = request.review_turn.current_turn_untrusted_messages.len;
-        self.proven_current_branch = request.proven_bindings.current_branch;
         self.action_tag = std.meta.activeTag(request.action);
         switch (request.action) {
             .shell_input => |shell_input| self.exact_arguments_json = shell_input.arguments_json,
@@ -10146,63 +9946,6 @@ test "automatic review receives exact command and mints matching one-call author
             );
         },
     }
-}
-
-test "automatic review includes only matching host-proven branch for direct git push" {
-    const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    try tmp.dir.createDirPath(std.testing.io, "repo/.git");
-    try tmp.dir.writeFile(std.testing.io, .{
-        .sub_path = "repo/.git/HEAD",
-        .data = "ref: refs/heads/feature/media-ui\n",
-    });
-    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "repo");
-    defer alloc.free(workspace);
-
-    var arena_state = std.heap.ArenaAllocator.init(alloc);
-    defer arena_state.deinit();
-    var worker: WorkerRuntime = .{};
-    defer worker.deinit(alloc);
-    var fake = FakeAutoClassifier{};
-    var input = testInputWithClassifier(
-        &worker,
-        permission_auto_classifier.Classifier.withOverride(
-            @ptrCast(&fake),
-            FakeAutoClassifier.classify,
-        ),
-    );
-    input.workspace_root = workspace;
-
-    _ = try requestPermissionOutcome(
-        input,
-        arena_state.allocator(),
-        .{
-            .id = "matching-push",
-            .name = "shell",
-            .arguments_json = "{\"action\":\"run\",\"command\":\"git push origin feature/media-ui\"}",
-        },
-        .auto,
-        &.{},
-    );
-    try std.testing.expectEqualStrings(
-        "feature/media-ui",
-        fake.proven_current_branch orelse return error.TestExpectedEqual,
-    );
-
-    fake.proven_current_branch = null;
-    _ = try requestPermissionOutcome(
-        input,
-        arena_state.allocator(),
-        .{
-            .id = "mismatched-push",
-            .name = "shell",
-            .arguments_json = "{\"action\":\"run\",\"command\":\"git push origin feature/other\"}",
-        },
-        .auto,
-        &.{},
-    );
-    try std.testing.expect(fake.proven_current_branch == null);
 }
 
 test "automatic destructive command reaches reviewer without human prompter" {
@@ -19604,7 +19347,6 @@ test "oversized write_file overwrite diff returns actionable advice without prom
     const held = try requestPermissionOutcome(inp, arena, big_write, .auto, &.{});
     try std.testing.expectEqual(ToolPermissionDecision.deny, held.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_evidence_incomplete, held.denial_reason.?);
-    try std.testing.expect(!unavailableReviewAsks(inp, held));
     try std.testing.expectEqual(@as(usize, 0), no_send.sends);
     try std.testing.expectEqual(@as(usize, 0), prompter.calls);
     const advice = held.review_explanation orelse return error.TestExpectedEqual;
@@ -19629,7 +19371,7 @@ test "oversized write_file overwrite diff returns actionable advice without prom
     var parent_inp = runWith(&worker, workspace, &no_send, &parent_prompter, true, big_write);
     parent_inp.permission_review_turn.?.pending_assistant = .{ .role = .assistant, .tool_calls = &pending_big };
     const parent_held = try requestPermissionOutcome(parent_inp, arena, big_write, .auto, &.{});
-    try std.testing.expect(!unavailableReviewAsks(parent_inp, parent_held));
+    try std.testing.expectEqual(ToolPermissionDecision.deny, parent_held.decision);
     try std.testing.expectEqual(@as(usize, 0), parent_prompter.calls);
 
     // 3. read_file deny halts before reading/diffing and suppresses advice entirely (no byte-length/diff oracle, RULES S1).

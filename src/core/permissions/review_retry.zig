@@ -28,7 +28,7 @@ const min_test_budget_ms: u64 = 100;
 const attempt_timeout_schedule_ms = [_]u32{ 4_000, 8_000, 15_000 };
 /// Floor when clamping an attempt deadline to the remaining retry budget,
 /// unless the caller's own `max_timeout_ms` is smaller.
-pub const min_attempt_timeout_ms: u32 = 1_000;
+const min_attempt_timeout_ms: u32 = 1_000;
 
 /// Returns `default_budget_ms`, or `value` when it is a whole number of
 /// milliseconds from `min_test_budget_ms` to the default.
