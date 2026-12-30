@@ -857,4 +857,75 @@ for (const googlePlan of [false, true]) {
   }
 }
 
+// 14. An HTTP 200 stream failure (error event or failed interaction) masks
+// JSON-escaped tokens and credential-named fields across the turn stream,
+// events, and saved log, on both API key and plan routes.
+{
+  const created = JSON.stringify({
+    event_type: "interaction.created",
+    interaction: { id: "int_1", status: "in_progress", object: "interaction", model: "gemini-4-hydrogen" },
+  });
+  const apiKey = "AIzaSyHostStreamFake0123456789abcdef";
+  const oauthToken = "ya29.a0HostStreamFakeToken0123456789abcdef";
+  const opaque = "opaque-stream-field-7Qm2";
+  const decoded = (text) => text.replace(/\\+u([0-9a-fA-F]{4})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  for (const googlePlan of [false, true]) {
+    const endpoint = googlePlan ? planUrl : interactionsUrl;
+    const payloads = [
+      [
+        "failed interaction",
+        sse(
+          ["interaction.created", created],
+          ["interaction.completed", `{"event_type":"interaction.completed","interaction":{"id":"int_1","status":"failed","error":{"message":"bad \\u0041${apiKey.slice(1)} and \\u0079${oauthToken.slice(1)}"},"api_key":"${opaque}"}}`],
+        ),
+      ],
+      [
+        "raw error event",
+        sse(
+          ["interaction.created", created],
+          ["error", `{"event_type":"error","detail":"bad \\u0041${apiKey.slice(1)} and \\u0079${oauthToken.slice(1)}","api_key":"${opaque}"}`],
+        ),
+      ],
+    ];
+    for (const [label, body] of payloads) {
+      const world = googleWorld({ endpoint, answer: () => body });
+      const durability = memory();
+      const events = [];
+      const streamed = [];
+      const agent = createFxAgent({
+        ...backendOptions,
+        durability,
+        provider: "google",
+        ...(googlePlan ? { googlePlan } : {}),
+        model: "gemini-4-hydrogen",
+        fetch: world.fetch,
+        credentials: () => googlePlan ? { accessToken: oauthToken } : { apiKey },
+        onEvent: (event) => events.push(event),
+      });
+      let sessionId;
+      let turnResult;
+      try {
+        const turn = agent.session().prompt("say ok");
+        ({ sessionId } = await turn.accepted);
+        for await (const event of turn) streamed.push(event);
+        turnResult = await turn.result;
+      } finally {
+        await agent.close();
+      }
+      assert.equal(turnResult.stopReason, "refused", `${label} (${googlePlan ? "plan" : "key"}) ends as refused`);
+      assert.equal(world.log.length, 1, `${label} (${googlePlan ? "plan" : "key"}) is not retried`);
+      const streamedText = JSON.stringify(streamed);
+      assert.equal(streamedText.includes("[redacted]"), true, `${label} (${googlePlan ? "plan" : "key"}) shows masked detail`);
+      const stored = await durability.create().session(sessionId);
+      const log = JSON.stringify(await stored.readSince(0), (_, value) => value instanceof Uint8Array ? Buffer.from(value).toString("latin1") : value);
+      for (const [where, content] of [["stream", streamedText], ["events", JSON.stringify(events)], ["result", JSON.stringify(turnResult)], ["saved log", log]]) {
+        const plain = decoded(content);
+        for (const needle of [apiKey, apiKey.slice(1), oauthToken, oauthToken.slice(1), opaque]) {
+          assert.equal(plain.includes(needle), false, `${label} (${googlePlan ? "plan" : "key"}) ${where} must not repeat ${needle.slice(0, 6)}`);
+        }
+      }
+    }
+  }
+}
+
 console.log(`${process.versions.bun ? "Bun" : "Node"} ${backend} Google agent passed`);
