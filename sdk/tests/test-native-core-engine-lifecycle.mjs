@@ -10,7 +10,7 @@ import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createFxEngine, createMemoryPersistence } from "../node.js";
-import { createFxEngine as createScriptedEngine, engineInternals, persistenceImages } from "../fx-sdk.js";
+import { createFxEngine as createScriptedEngine, coreAnswered, engineInternals, persistenceImages } from "../fx-sdk.js";
 
 const scriptDir = fileURLToPath(new URL(".", import.meta.url));
 const addonPath = resolve(process.argv[2] || resolve(scriptDir, "../../zig-out/lib/libfx.node"));
@@ -598,6 +598,9 @@ await run("native crash_loop awaits pending journal append before rejecting turn
     const res = await outcome;
     assert.equal(res.ok, false);
     assert.equal(res.e.code, "crash_loop");
+    const retried = second.prompt("retry after crash loop", { turnId: "native-crash-turn" });
+    assert.equal((await retried.result).stopReason, "end_turn");
+    assert.equal(second.resume(), null);
   } finally {
     gate.resolve();
     await second.close().catch(() => {});
@@ -938,6 +941,181 @@ await run("turn.cancel aborts tools and host effects when session/cancel throws 
   assert.equal(closeScripted.stats().closeStdinCalls, 1);
   assert.equal(closeScripted.stats().abortHostEffectsCalls, 1);
 });
+
+// 8. Real native core: core-answered RPC error with 0 journal events leaves lastTurnId intact.
+await run("native rejected image prompt without journal end events preserves lastTurnId and allows retry", async () => {
+  const sseReply = (text) => new Response(
+    `data: {"type":"text-delta","id":"a","delta":${JSON.stringify(text)}}\n\n`
+      + 'data: {"type":"finish","finishReason":{"unified":"stop","raw":"stop"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}\n\ndata: [DONE]\n\n',
+    { status: 200, headers: { "content-type": "text/event-stream" } },
+  );
+  async function runScenario(retryFirst) {
+    const recorded = [];
+    let posts = 0;
+    const persistence = makeGatedPersistence({
+      onAppend({ data }) {
+        recorded.push(...JSON.parse(decoder.decode(data)).events);
+      },
+    });
+    const agent = await createFxEngine({
+      nativeAddon: addonPath,
+      backend: "native",
+      home: root,
+      workspaceRoot: root,
+      apiKey: "test-key",
+      gatewayChatUrl: "http://127.0.0.1:9/chat",
+      model: MODEL,
+      persistence,
+      fetch: catalogFetch(() => sseReply(`ok-${++posts}`)),
+    });
+    try {
+      const t1 = agent.prompt("first", { turnId: "t-1" });
+      for await (const _ of t1) {}
+      assert.equal((await t1.result).stopReason, "end_turn");
+      assert.equal(posts, 1);
+
+      const eventsBefore = recorded.length;
+      const t2Img = agent.prompt(
+        [{ type: "text", text: "look" }, { type: "image", data: PNG_BYTES, mimeType: "image/png" }],
+        { turnId: "t-2" },
+      );
+      await assert.rejects(
+        t2Img.result,
+        (error) => error?.[coreAnswered] === true && /Image prompts are unavailable for the selected model/.test(error.message),
+      );
+      assert.equal(posts, 1);
+      assert.equal(recorded.length, eventsBefore, "rejected image prompt emitted 0 journal events");
+
+      const retried = agent.prompt("retry", { turnId: retryFirst });
+      for await (const _ of retried) {}
+      assert.equal((await retried.result).stopReason, "end_turn");
+      return { posts, agent };
+    } catch (error) {
+      await agent.close().catch(() => {});
+      throw error;
+    }
+  }
+
+  const retryT2 = await runScenario("t-2");
+  try {
+    const retryT1 = await runScenario("t-1");
+    try {
+      assert.deepEqual(
+        { t2RetriedRan: retryT2.posts === 2, t1RetriedDeduped: retryT1.posts === 1 },
+        { t2RetriedRan: true, t1RetriedDeduped: true },
+      );
+    } finally {
+      await retryT1.agent.close();
+    }
+  } finally {
+    await retryT2.agent.close();
+  }
+});
+
+// 9. Real native core: close() finishes promptly when session/cancel hits backpressure during a host tool call.
+async function withTimeout(promise, ms, label) {
+  let timer;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise((_res, rej) => {
+        timer = setTimeout(() => rej(new Error(`timed out after ${ms}ms: ${label}`)), ms);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+for (const mode of ["cancel-then-close", "close-directly"]) {
+  await run(`native close finishes without deadlock when session/cancel hits backpressure (${mode})`, async () => {
+    let coreHandle = null;
+    let blockedCancels = 0;
+    let closeCoreCalls = 0;
+    const wrappedAddon = new Proxy(realAddon, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop);
+        if (typeof value !== "function") return value;
+        if (prop === "createCore") {
+          return (...args) => {
+            coreHandle = value.apply(target, args);
+            return coreHandle;
+          };
+        }
+        if (prop === "writeCore") {
+          return (handle, buffer) => {
+            if (Buffer.isBuffer(buffer) && buffer.toString("utf8").includes('"method":"session/cancel"')) {
+              blockedCancels += 1;
+              const error = new Error("native runtime input queue is full");
+              error.code = "LIBFX_NATIVE_BACKPRESSURE";
+              throw error;
+            }
+            return value.call(target, handle, buffer);
+          };
+        }
+        if (prop === "closeCore") {
+          return (...args) => {
+            closeCoreCalls += 1;
+            return value.apply(target, args);
+          };
+        }
+        return value.bind(target);
+      },
+    });
+    const toolStarted = deferred();
+    let toolSignal = null;
+    let posts = 0;
+    const agent = await createFxEngine({
+      nativeAddon: wrappedAddon,
+      backend: "native",
+      home: root,
+      workspaceRoot: root,
+      apiKey: "test-key",
+      gatewayChatUrl: "http://127.0.0.1:9/chat",
+      model: MODEL,
+      tools: [{
+        name: "slow",
+        description: "blocks until aborted",
+        inputSchema: { type: "object", properties: {} },
+        execute: (_input, ctx) => {
+          toolSignal = ctx.signal;
+          toolStarted.resolve();
+          return new Promise((_res, rej) => {
+            ctx.signal.addEventListener("abort", () => rej(new Error("tool aborted")), { once: true });
+          });
+        },
+      }],
+      fetch: catalogFetch(() => {
+        posts += 1;
+        const body = 'data: {"type":"tool-call","toolCallId":"tc-bp","toolName":"slow","input":{}}\n\n'
+          + 'data: {"type":"finish","finishReason":{"unified":"tool-calls","raw":"tool-calls"},"usage":{"inputTokens":{"total":1},"outputTokens":{"total":1}}}\n\ndata: [DONE]\n\n';
+        return new Response(body, { status: 200, headers: { "content-type": "text/event-stream" } });
+      }),
+    });
+    let closePromise = null;
+    try {
+      const turn = agent.prompt("run slow tool");
+      await withTimeout(toolStarted.promise, 4000, "tool call started");
+      assert.equal(posts, 1);
+      if (mode === "cancel-then-close") {
+        assert.throws(() => turn.cancel(), (error) => error?.code === "LIBFX_NATIVE_BACKPRESSURE");
+        assert.equal(toolSignal.aborted, true, "tool aborted despite cancel backpressure");
+      }
+      closePromise = agent.close();
+      assert.equal(await withTimeout(closePromise, 4000, `agent.close (${mode})`), undefined);
+      await withTimeout(turn.result.catch(() => {}), 4000, `turn.result (${mode})`);
+      assert.equal(toolSignal.aborted, true);
+      assert.equal(blockedCancels, 1);
+      assert.equal(closeCoreCalls, 1);
+    } finally {
+      if (coreHandle) {
+        try { realAddon.closeCore(coreHandle); } catch {}
+      }
+      if (closePromise) await closePromise.catch(() => {});
+      else await agent.close().catch(() => {});
+    }
+  });
+}
 
 rmSync(root, { recursive: true, force: true });
 clearTimeout(deadline);

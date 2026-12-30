@@ -2205,6 +2205,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
       const turn = activeTurn;
       // cancel() already aborted tools and host effects; finish shutting down.
       try { turn?.cancel(); } catch {}
+      if (turn?.cancelFailed && !closing) { closing = true; runtime.closeStdin(); }
       if (turn) await turn.result.catch(() => {});
       // A checkpoint being taken needs the core; it finishes first.
       await checkpointing;
@@ -2576,6 +2577,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
         try {
           if (!closing) { send({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId } }); sent = true; }
         } finally {
+          if (!sent) turn.cancelFailed = true;
           for (const controller of toolControllers) controller.abort();
           // The native core ends its side of the turn's open model request
           // itself, once it takes the cancel and marks the turn cancelling, so
@@ -2714,7 +2716,7 @@ export async function createFxEngine(options = {}, defaultRuntimeFactory = undef
             terminalError = reportJournalFailure();
             throw terminalError;
           }
-          noteTurnEnded();
+          if (isCancelled || activeTurnJournalEnded) noteTurnEnded();
           if (isCancelled) return { stopReason: "cancelled" };
         }
         terminalError = error;
