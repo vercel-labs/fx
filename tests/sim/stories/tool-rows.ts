@@ -124,15 +124,16 @@ async function runMixedBatch(fx: Fx, check: Check, collapsed: boolean) {
   const pausedScreen = runningScreens[runningScreens.length - 1] ?? "";
 
   if (collapsed) {
-    check.screens(drawn, ["Running sh gate.sh", "ROWS_DONE"]);
+    check.screens(drawn, ["Running sh gate.sh · 3 of 6", "ROWS_DONE"]);
     check.way(
-      "paused collapsed screen shows Running sh gate.sh without '· preparing' or extra suffix",
-      pausedScreen.includes("Running sh gate.sh") &&
+      "paused collapsed screen shows Running sh gate.sh · 3 of 6 without '· preparing' or extra suffix",
+      pausedScreen.includes("Running sh gate.sh · 3 of 6") &&
         !pausedScreen.includes("· preparing") &&
-        !/Running sh gate\.sh · (?!still running)/.test(pausedScreen),
+        !/Running sh gate\.sh · 3 of 6 · (?!still running)/.test(pausedScreen),
     );
   } else {
     check.screens(drawn, ["Running sh gate.sh", "Writing out.txt", "Writing edit for a.zig", "ROWS_DONE"]);
+    check.way("paused full screen omits step progress suffix", !pausedScreen.includes("· 3 of 6"));
     check.way(
       "paused full screen shows Writing out.txt and Writing edit for a.zig",
       pausedScreen.includes("Writing out.txt") && pausedScreen.includes("Writing edit for a.zig"),
@@ -157,8 +158,54 @@ export default [
     run: (fx, check) => runMixedBatch(fx, check, false),
   },
   {
-    name: "ROWS-2: mixed batch behind gated shell shows clean Running row in collapsed view",
+    name: "ROWS-2: mixed batch behind gated shell shows step progress in collapsed view",
     setup: { mode: "full-access", settings: { collapse_tool_calls: true } },
     run: (fx, check) => runMixedBatch(fx, check, true),
+  },
+  {
+    name: "ROWS-3: four pending subagents show count suffix in collapsed view",
+    setup: { mode: "full-access", settings: { collapse_tool_calls: true } },
+    async run(fx, check) {
+      const agents = ["scout", "audit", "trace", "security"] as const;
+      fx.model.callsBatch(
+        agents.map((agent) => ({
+          tool: "subagent",
+          input: { action: "message", agent, message: `Check ${agent}`, report: "never" },
+        })),
+        { hold: true },
+      );
+      for (const _ of agents) fx.model.subagentSays("CHILD_OK");
+      fx.model.says("ROWS3_DONE");
+
+      await fx.open();
+      await fx.type("Fan out to four.");
+
+      const uiPending = await fx.box.waitFor(
+        'l=$(grep -nF "event=lifecycle_reduced kind=provisional " /box/run/trace 2>/dev/null | sed -n 4p | cut -d: -f1); [ -n "$l" ] && tail -n +"$l" /box/run/trace | grep -qF "[frame_commit]"',
+        30,
+      );
+      check.way("UI committed pending frame for all four subagents", uiPending);
+      check.way("collapsed pending screen shows Writing task for security", await fx.shows("Writing task for security", 15));
+      await fx.model.releaseStream();
+
+      check.way("main and all four subagents finished", await fx.until("trace.prompt_finish", 5, 60));
+      await fx.shows("ROWS3_DONE", 30);
+      await fx.look();
+
+      const drawn = await fx.screens();
+      const forbiddenHits = FORBIDDEN.filter((word) => drawn.some((screen) => screen.includes(word)));
+      check.way(
+        `no drawn screen contains forbidden words${forbiddenHits.length ? `; saw: ${forbiddenHits.join(", ")}` : ""}`,
+        forbiddenHits.length === 0,
+      );
+      const pendingScreens = drawn.filter((screen) => screen.includes("Writing task for security"));
+      check.way("recorded at least one pending screen for security", pendingScreens.length > 0);
+      check.way(
+        "pending collapsed screen shows Writing task for security · 4 subagents",
+        pendingScreens.some((screen) => screen.includes("Writing task for security · 4 subagents")),
+      );
+      check.result("main finished in 2 requests", fx.count("model.request", { chat: "main" }) === 2);
+      check.result("all 4 subagents sent 1 request", fx.count("model.request", { chat: "subagent" }) === 4);
+    },
   },
 ] satisfies Story[];

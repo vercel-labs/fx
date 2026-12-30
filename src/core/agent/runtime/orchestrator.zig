@@ -20485,7 +20485,11 @@ fn processQueuedPromptLoop(
             malformed_arguments_retry.observe(tool_call);
         }
         for (effective_tool_calls, 0..) |*call, call_index| {
-            const order: types.ToolStepOrder = .{ .step_id = step_ctx.step_id, .ordinal = @intCast(call_index) };
+            const order: types.ToolStepOrder = .{
+                .step_id = step_ctx.step_id,
+                .ordinal = @intCast(call_index),
+                .total = @intCast(effective_tool_calls.len),
+            };
             call.step_order = order;
             if (toolbox_subjects[call_index]) |*subject| subject.step_order = order;
         }
