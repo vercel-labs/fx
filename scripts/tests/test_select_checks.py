@@ -858,7 +858,7 @@ class SdkCoverageSelfCheckTests(unittest.TestCase):
         extern_fx_files = sorted(
             path.relative_to(select_checks.REPO_ROOT).as_posix()
             for path in (select_checks.REPO_ROOT / "src").rglob("*.zig")
-            if re.search(r'^\s*(?:pub\s+)?extern\s+"fx"\s+', path.read_text(encoding="utf-8"), re.M)
+            if re.search(r'^\s*(?:pub\s+)?extern\s+"fx"\s+', zig_text.read(path), re.M)
         )
         uncovered = [path for path in extern_fx_files if not select_checks.starts_with(path, sdk_covers)]
         self.assertEqual(uncovered, [], f'extern "fx" files missing from sdk.covers: {uncovered}')
