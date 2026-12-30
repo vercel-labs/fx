@@ -71,19 +71,19 @@ const instantWait = {
   execute: async () => "waited",
 };
 
-// Fails with `what` unless the promise settles within guardMs.
-function guarded(promise, what) {
+// Fails with `what` unless the promise settles within `ms`.
+function guarded(promise, what, ms = guardMs) {
   let timer;
   const expired = new Promise((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${what} did not happen within ${guardMs} ms`)), guardMs);
+    timer = setTimeout(() => reject(new Error(`${what} did not happen within ${ms} ms`)), ms);
   });
   return Promise.race([promise, expired]).finally(() => clearTimeout(timer));
 }
 
 // Starts a child for `mode` on the journal in `dir`. `line(prefix)` resolves
 // with the first line the child prints that starts with `prefix`.
-function startChild(mode, dir) {
-  const child = spawn(process.execPath, [resolve(scriptDir, "sigterm-agent.mjs"), mode, dir, String(port), addon], {
+function startChild(mode, dir, extraArgs = []) {
+  const child = spawn(process.execPath, [resolve(scriptDir, "sigterm-agent.mjs"), mode, dir, String(port), addon, ...extraArgs], {
     stdio: ["pipe", "pipe", "inherit"],
   });
   const printed = [];
@@ -265,12 +265,57 @@ test("one SIGTERM listener serves every agent, and close() removes it", async ()
   }
 });
 
+test("closing the last agent and creating another mid-handoff keeps one listener, hands off the new agent, and exits on SIGTERM", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "libfx-sigterm-"));
+  const { child, exited, line } = startChild("replace-mid-handoff", dir);
+  try {
+    await waitInTool(line);
+    const requestsBefore = requests.length;
+    child.kill("SIGTERM");
+    await line("sigterm-seen");
+    const listenersLine = await line("listeners-after-replace ");
+    const listeners = Number(listenersLine.slice("listeners-after-replace ".length));
+    child.stdin.write("go\n");
+    const status = await guarded(exited, "the child's exit", 4_000);
+    assert.equal(status.signal, "SIGTERM");
+    assert.equal(status.code, null);
+    assert.equal(listeners, 1, `expected 1 SIGTERM listener after replace, got ${listeners}`);
+    await guarded(line("second-handoff-started"), "second agent hand-off start", 1_000);
+    await guarded(line("second-handoff-finished"), "second agent hand-off finish", 1_000);
+    assert.equal(requests.length, requestsBefore, "the replacement agent or first agent called the model after SIGTERM");
+  } finally {
+    killIfRunning(child);
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("seeded interleaved create, close, and SIGTERM sequences keep one listener and exit on SIGTERM", async () => {
+  const seeds = Array.from({ length: 20 }, (_, i) => i + 1);
+  for (let start = 0; start < seeds.length; start += 5) {
+    await Promise.all(seeds.slice(start, start + 5).map(async (seed) => {
+      const dir = await mkdtemp(join(tmpdir(), "libfx-sigterm-fuzz-"));
+      const { child, exited } = startChild("fuzz", dir, [String(seed)]);
+      try {
+        const status = await guarded(exited, `fuzz seed ${seed} exit`, 4_000);
+        assert.equal(status.signal, "SIGTERM", `seed ${seed}: expected SIGTERM, got code=${status.code} signal=${status.signal}`);
+        assert.equal(status.code, null);
+      } finally {
+        killIfRunning(child);
+        await rm(dir, { recursive: true, force: true });
+      }
+    }));
+  }
+});
+
+const filter = process.argv[2];
+const selected = filter ? cases.filter(({ name }) => name.includes(filter)) : cases;
+if (selected.length === 0) throw new Error(`no test matched filter "${filter}"`);
 try {
-  for (const { name, body } of cases) {
+  for (const { name, body } of selected) {
     await body();
     console.log(`ok - ${name}`);
   }
-  console.log(`durable SIGTERM hand-off passed: ${cases.length} tests`);
+  console.log(`durable SIGTERM hand-off passed: ${selected.length} tests`);
 } finally {
   server.closeAllConnections();
   await new Promise((resolveClose) => server.close(resolveClose));
