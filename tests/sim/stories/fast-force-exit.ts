@@ -90,7 +90,7 @@ export default [
         "shell",
         { request: { action: "run", yield_time_ms: 30_000, command: `exec /bin/sh /data/ws/.m/wrap.sh /data/ws/.m/w1.pid /data/ws/.m/w1c.pid ${tsleep} ${tag}` } },
         undefined,
-        "subagent",
+        { chat: "subagent" },
       );
       fx.model.subagentSays("done");
 
