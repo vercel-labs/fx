@@ -45,6 +45,7 @@ pub const Config = struct {
         .vision_fallback = true,
     },
     custom_tool_guidance: []const u8 = "",
+    subagent_profile_guidance: []const u8 = "",
     agent_step_limit: usize,
     cancel_flag: *std.atomic.Value(bool),
     /// Set by a host that can ask the user, which only the TUI does: a

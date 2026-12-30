@@ -2372,6 +2372,7 @@ pub fn Runtime(comptime App: type) type {
                 else
                     .{},
                 .custom_tool_guidance = tool_projection.custom_guidance,
+                .subagent_profile_guidance = tool_projection.profile_guidance,
                 .agent_step_limit = app.agent_step_limit,
                 .cancel_flag = &agent.worker.worker_cancel_requested,
                 .recovery_continue_flag = &agent.worker.recovery_continue_requested,
@@ -5571,10 +5572,12 @@ test "app agent runtime queued prompt config builds from the captured job, not s
         .effort = types.ReasoningEffort.literal("high"),
     };
     const custom_guidance = try alloc.dupe(u8, "app custom tool guidance");
+    const profile_guidance = try alloc.dupe(u8, "app subagent profile guidance");
     var tool_projection = tool_projection_mod.EffectiveToolProjection{
         .advertised_names = try alloc.alloc([]const u8, 0),
         .advertised_functions = try alloc.alloc(model_tool_schema.FunctionSchema, 0),
         .custom_guidance = custom_guidance,
+        .profile_guidance = profile_guidance,
         .toolbox_builtins = try alloc.alloc([]const u8, 0),
     };
     defer tool_projection.deinit(alloc);
@@ -5583,6 +5586,7 @@ test "app agent runtime queued prompt config builds from the captured job, not s
     try std.testing.expectEqualSlices([]const u8, tool_projection.advertised_names, config.advertised_tool_names);
     try std.testing.expectEqualSlices(model_tool_schema.FunctionSchema, tool_projection.advertised_functions, config.advertised_functions);
     try std.testing.expectEqualStrings(tool_projection.custom_guidance, config.custom_tool_guidance);
+    try std.testing.expectEqualStrings(tool_projection.profile_guidance, config.subagent_profile_guidance);
     try std.testing.expectEqualStrings(test_prompt_policy.system_prompt, config.system_prompt);
     try std.testing.expectEqualStrings("test model overlay", config.model_prompt_overlay.?);
     try std.testing.expect(!app.fast_mode);

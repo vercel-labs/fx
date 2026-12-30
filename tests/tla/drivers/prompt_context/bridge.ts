@@ -85,6 +85,8 @@ const SKILL_USED = "<fx-skill-used>";
 type SystemKind = (typeof ORDER)[number] | (typeof INSERTED)[number] | "catalog" | "other";
 
 function systemKind(content: string): SystemKind {
+  // Agent profile guidance sits right after the base breakpoint and before the toolbox menu; match it first so repository profile descriptions cannot be misread as rule tags.
+  if (content.startsWith("Agent profiles for the subagent tool's profile")) return "menu";
   // Rules delivered at tool time: scoped rules with the guidance preamble, but no project rules.
   if (content.includes("<scoped-rules") && !content.includes("<project-rules")) return "scoped";
   if (content.startsWith(SKILL_TEXT)) return "skill";
@@ -191,7 +193,7 @@ export function abstractRequest(body: string, family: Family): Abstraction {
       continue;
     }
     const at = ORDER.indexOf(kind as (typeof ORDER)[number]);
-    if (kind === "rt" && groups.at(-1)!.kind === "rt") {
+    if ((kind === "rt" || kind === "menu") && groups.at(-1)!.kind === kind) {
       groups.at(-1)!.messages.push(i);
       continue;
     }

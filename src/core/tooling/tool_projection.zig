@@ -405,6 +405,8 @@ pub const EffectiveToolProjection = struct {
     /// slice storage is owned by this projection.
     advertised_functions: []const model_tool_schema.FunctionSchema,
     custom_guidance: []u8,
+    /// Owned by this projection; freed in `deinit`.
+    profile_guidance: []u8 = &.{},
     /// The built-in tools behind toolbox that this agent may use: the ones
     /// `Options.behind_toolbox` names that would be offered if they were
     /// direct. Toolbox lists, searches, opens, and runs only these. Borrowed
@@ -416,6 +418,7 @@ pub const EffectiveToolProjection = struct {
         alloc.free(self.toolbox_builtins);
         alloc.free(self.advertised_functions);
         alloc.free(self.custom_guidance);
+        alloc.free(self.profile_guidance);
         self.* = undefined;
     }
 };
@@ -515,6 +518,9 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
 
     const custom_guidance = try guidance_out.toOwnedSlice();
     errdefer alloc.free(custom_guidance);
+    if (containsName(advertised_names.items, "subagent") and hasAdvertisedProfiles(options.subagent_profiles)) try writeProfileGuidance(&guidance_out.writer, options.subagent_profiles);
+    const profile_guidance = try guidance_out.toOwnedSlice();
+    errdefer alloc.free(profile_guidance);
     const names = try advertised_names.toOwnedSlice(alloc);
     errdefer alloc.free(names);
     const functions = try advertised_functions.toOwnedSlice(alloc);
@@ -524,6 +530,7 @@ fn buildToolProjection(alloc: Allocator, tool_set: tool_set_contract.ToolSet, ki
         .advertised_names = names,
         .advertised_functions = functions,
         .custom_guidance = custom_guidance,
+        .profile_guidance = profile_guidance,
         .toolbox_builtins = toolbox_builtins,
     };
 }
@@ -580,14 +587,6 @@ fn appendBuiltinTool(
     try advertised_names.append(alloc, tool.name);
     if (!tool.provider_executed and tool.write_provider_advertisement_fn == null) {
         try advertised_functions.append(alloc, tool.model_schema);
-    }
-    if (std.mem.eql(u8, tool.name, "subagent") and hasAdvertisedProfiles(options.subagent_profiles)) {
-        if (first_custom_guidance.*) {
-            first_custom_guidance.* = false;
-        } else {
-            try guidance_writer.writeAll("\n\n");
-        }
-        try writeProfileGuidance(guidance_writer, options.subagent_profiles);
     }
     if (tool.write_provider_advertisement_fn != null) {
         if (first_custom_guidance.*) {
@@ -1001,4 +1000,195 @@ test "web_search_available false hides web_search from direct tools, guidance, a
     });
     defer disabled_toolbox.deinit(alloc);
     try expectNotContainsName(disabled_toolbox.toolbox_builtins, "web_search");
+}
+
+test "profile guidance stays separate from custom tool guidance and follows subagent advertisement" {
+    const alloc = std.testing.allocator;
+    const sample = [_]profiles.Entry{
+        .{ .name = "main", .description = "fx itself", .source = .builtin },
+        .{ .name = "agent", .description = "default child", .source = .builtin },
+        .{ .name = "custom", .description = "home helper", .source = .home },
+        .{ .name = "reviewer", .description = "checks diffs\ncarefully", .source = .project },
+    };
+    const builtin_only = [_]profiles.Entry{
+        .{ .name = "main", .description = "fx itself", .source = .builtin },
+        .{ .name = "agent", .description = "default child", .source = .builtin },
+    };
+
+    var with_search = try buildTestModelToolProjection(alloc, .{
+        .subagent_available = true,
+        .subagent_profiles = &sample,
+    });
+    defer with_search.deinit(alloc);
+    try std.testing.expectEqualStrings(test_web_search.description, with_search.custom_guidance);
+    try std.testing.expect(std.mem.startsWith(u8, with_search.profile_guidance, "Agent profiles for the subagent tool's profile"));
+    try std.testing.expect(std.mem.find(u8, with_search.profile_guidance, test_web_search.description) == null);
+    try std.testing.expect(std.mem.find(u8, with_search.profile_guidance, "- main") == null);
+    try std.testing.expect(std.mem.find(u8, with_search.profile_guidance, "- agent") == null);
+    try std.testing.expect(std.mem.find(u8, with_search.profile_guidance, "- custom: home helper") != null);
+    try std.testing.expect(std.mem.find(u8, with_search.profile_guidance, "- reviewer (from this repository): checks diffs carefully") != null);
+
+    var without_search = try buildTestModelToolProjection(alloc, .{
+        .subagent_available = true,
+        .web_search_available = false,
+        .subagent_profiles = &sample,
+    });
+    defer without_search.deinit(alloc);
+    try std.testing.expectEqualStrings("", without_search.custom_guidance);
+    try std.testing.expectEqualStrings(with_search.profile_guidance, without_search.profile_guidance);
+
+    var unavailable = try buildTestModelToolProjection(alloc, .{ .subagent_profiles = &sample });
+    defer unavailable.deinit(alloc);
+    try std.testing.expectEqualStrings(test_web_search.description, unavailable.custom_guidance);
+    try std.testing.expectEqualStrings("", unavailable.profile_guidance);
+
+    var denied_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("subagent"),
+        .pattern = @constCast("*"),
+        .action = .deny,
+    }};
+    var denied = try buildTestModelToolProjection(alloc, .{
+        .subagent_available = true,
+        .permission_rules = .{ .rules = &denied_rules },
+        .subagent_profiles = &sample,
+    });
+    defer denied.deinit(alloc);
+    try expectNotContainsName(denied.advertised_names, "subagent");
+    try std.testing.expectEqualStrings("", denied.profile_guidance);
+
+    const behind = [_][]const u8{"subagent"};
+    var hidden = try buildTestModelToolProjection(alloc, .{
+        .subagent_available = true,
+        .behind_toolbox = &behind,
+        .subagent_profiles = &sample,
+    });
+    defer hidden.deinit(alloc);
+    try expectNotContainsName(hidden.advertised_names, "subagent");
+    try std.testing.expectEqualStrings("", hidden.profile_guidance);
+
+    var only_builtin = try buildTestModelToolProjection(alloc, .{
+        .subagent_available = true,
+        .subagent_profiles = &builtin_only,
+    });
+    defer only_builtin.deinit(alloc);
+    try std.testing.expectEqualStrings("", only_builtin.profile_guidance);
+
+    var read_only = try buildReadOnlyModelToolProjectionForSet(alloc, test_tool_set, .{
+        .subagent_available = true,
+        .subagent_profiles = &sample,
+    });
+    defer read_only.deinit(alloc);
+    try std.testing.expectEqualStrings("", read_only.profile_guidance);
+}
+
+test "effective tool projection with subagent profiles cleans up every partial allocation failure" {
+    const Check = struct {
+        fn run(alloc: Allocator) !void {
+            const long_desc: [200]u8 = @splat('d');
+            const sample = [_]profiles.Entry{
+                .{ .name = "main", .description = "fx itself", .source = .builtin },
+                .{ .name = "helper", .description = "home helper", .source = .home },
+                .{ .name = "reviewer", .description = &long_desc, .source = .project },
+            };
+            var projection = buildTestModelToolProjection(alloc, .{
+                .subagent_available = true,
+                .subagent_profiles = &sample,
+            }) catch |err| return switch (err) {
+                error.WriteFailed => error.OutOfMemory,
+                else => err,
+            };
+            defer projection.deinit(alloc);
+            try expectContainsName(projection.advertised_names, "subagent");
+            try std.testing.expectEqualStrings(test_web_search.description, projection.custom_guidance);
+            try std.testing.expect(std.mem.find(u8, projection.profile_guidance, "- helper: home helper") != null);
+            try std.testing.expect(std.mem.find(u8, projection.profile_guidance, "- reviewer (from this repository): ") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, Check.run, .{});
+}
+
+test "effective tool projection profile guidance fuzz with fixed seed" {
+    const alloc = std.testing.allocator;
+    const names = [_][]const u8{ "main", "agent", "alpha", "beta", "gamma", "delta", "reviewer", "ops" };
+    const sources = [_]profiles.Source{ .home, .project, .builtin };
+    var prng = std.Random.DefaultPrng.init(0x2026_1233);
+    const rand = prng.random();
+    const behind_subagent = [_][]const u8{"subagent"};
+    var deny_rules = [_]types.PermissionRule{.{
+        .permission = @constCast("subagent"),
+        .pattern = @constCast("*"),
+        .action = .deny,
+    }};
+
+    for (0..200) |_| {
+        const subagent_available = rand.boolean();
+        const web_search_available = rand.boolean();
+        const deny_subagent = rand.boolean();
+        const behind = rand.boolean();
+        const count = rand.intRangeAtMost(usize, 0, 8);
+        var entries: [8]profiles.Entry = undefined;
+        var desc_bufs: [8][220]u8 = undefined;
+        for (0..count) |i| {
+            const len = rand.intRangeAtMost(usize, 0, desc_bufs[i].len);
+            for (0..len) |j| {
+                desc_bufs[i][j] = switch (rand.intRangeLessThan(u8, 0, 10)) {
+                    0 => '\n',
+                    1 => '\r',
+                    2 => '\t',
+                    3 => 0x00,
+                    4 => 0x7f,
+                    else => rand.intRangeAtMost(u8, 0x20, 0x7e),
+                };
+            }
+            entries[i] = .{
+                .name = names[rand.intRangeLessThan(usize, 0, names.len)],
+                .description = desc_bufs[i][0..len],
+                .source = sources[rand.intRangeLessThan(usize, 0, sources.len)],
+            };
+        }
+        const slice = entries[0..count];
+        var projection = try buildTestModelToolProjection(alloc, .{
+            .subagent_available = subagent_available,
+            .web_search_available = web_search_available,
+            .permission_rules = if (deny_subagent) .{ .rules = &deny_rules } else .{},
+            .behind_toolbox = if (behind) &behind_subagent else &.{},
+            .subagent_profiles = slice,
+        });
+        defer projection.deinit(alloc);
+
+        try std.testing.expectEqualStrings(if (web_search_available) test_web_search.description else "", projection.custom_guidance);
+        try std.testing.expect(std.mem.find(u8, projection.custom_guidance, "Agent profiles for the subagent") == null);
+
+        const advertised = subagent_available and !deny_subagent and !behind;
+        try std.testing.expectEqual(advertised, containsName(projection.advertised_names, "subagent"));
+        if (!advertised or !hasAdvertisedProfiles(slice)) {
+            try std.testing.expectEqualStrings("", projection.profile_guidance);
+            continue;
+        }
+
+        var lines = std.mem.splitScalar(u8, projection.profile_guidance, '\n');
+        try std.testing.expect(std.mem.startsWith(u8, lines.next().?, "Agent profiles for the subagent tool's profile"));
+        for (slice) |entry| {
+            if (!isAdvertisedProfile(entry)) continue;
+            const line = lines.next() orelse return error.TestUnexpectedResult;
+            for (line) |b| try std.testing.expect(b >= 0x20 and b != 0x7f);
+            var expected_buf: [256]u8 = undefined;
+            const prefix = try std.mem.print(&expected_buf, "- {s}{s}: ", .{
+                entry.name,
+                if (entry.source == .project) " (from this repository)" else "",
+            });
+            var pos = prefix.len;
+            const shown = entry.description[0..@min(entry.description.len, max_profile_description_bytes)];
+            for (shown) |b| {
+                expected_buf[pos] = if (b < 0x20 or b == 0x7f) ' ' else b;
+                pos += 1;
+            }
+            if (entry.description.len > shown.len) {
+                @memcpy(expected_buf[pos .. pos + 3], "...");
+                pos += 3;
+            }
+            try std.testing.expectEqualStrings(expected_buf[0..pos], line);
+        }
+        try std.testing.expectEqual(@as(?[]const u8, null), lines.next());
+    }
 }

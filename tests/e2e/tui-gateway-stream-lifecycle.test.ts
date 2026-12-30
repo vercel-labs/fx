@@ -19311,3 +19311,494 @@ test.skipIf(!tmuxAvailable())(
   },
   TIMEOUT,
 );
+
+const PROFILE_GUIDANCE_MODEL = "anthropic/claude-sonnet-4.6";
+const PROFILE_GUIDANCE_PREFIX = "Agent profiles for the subagent tool's profile";
+const PROFILE_GUIDANCE_TRACE_RE = /\[context\] profile guidance kept bytes=(\d+)/g;
+const PROFILE_GUIDANCE_MODELS: FakeGatewayModel[] = [
+  {
+    id: PROFILE_GUIDANCE_MODEL,
+    type: "language",
+    tags: ["explicit-caching", "tool-use"],
+    context_window: 200_000,
+    max_tokens: 64_000,
+  },
+];
+
+type ProfilePromptMessage = {
+  role?: unknown;
+  content?: unknown;
+  providerOptions?: { anthropic?: { cacheControl?: unknown } };
+};
+
+function hasAnthropicCacheBreakpoint(message: ProfilePromptMessage): boolean {
+  if (message.providerOptions?.anthropic?.cacheControl) return true;
+  return (
+    Array.isArray(message.content) &&
+    message.content.some((part: any) => Boolean(part?.providerOptions?.anthropic?.cacheControl))
+  );
+}
+
+function anthropicBreakpointIndices(prompt: readonly ProfilePromptMessage[]): number[] {
+  return prompt.flatMap((message, index) => (hasAnthropicCacheBreakpoint(message) ? [index] : []));
+}
+
+function profileGuidanceIndices(prompt: readonly ProfilePromptMessage[]): number[] {
+  return prompt.flatMap((message, index) =>
+    contentText(message.content).includes(PROFILE_GUIDANCE_PREFIX) ? [index] : []
+  );
+}
+
+function readProfileGuidanceTraceBytes(tracePath: string): number[] {
+  if (!existsSync(tracePath)) return [];
+  const text = readFileSync(tracePath, "utf8");
+  return [...text.matchAll(PROFILE_GUIDANCE_TRACE_RE)].map((match) => Number(match[1]));
+}
+
+function writeWorkspaceProfile(workspace: string, name: string, description: string): void {
+  const dir = join(workspace, ".fx", "agents", name);
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "profile.json"), JSON.stringify({ description }));
+}
+
+function startProfileGuidanceGateway(nextReply: (index: number) => string) {
+  const prompts: ProfilePromptMessage[][] = [];
+  const host = startDynamicFakeGateway(
+    (raw) => {
+      const parsed = JSON.parse(raw) as {
+        maxOutputTokens?: number;
+        prompt?: ProfilePromptMessage[];
+      };
+      if (parsed.maxOutputTokens === 1) {
+        return fakeGatewaySse([
+          {
+            type: "finish",
+            finishReason: { unified: "stop", raw: "stop" },
+            usage: { inputTokens: { total: 10 }, outputTokens: { total: 1 } },
+          },
+        ]);
+      }
+      prompts.push(parsed.prompt ?? []);
+      return fakeGatewayFinalText(nextReply(prompts.length));
+    },
+    { models: PROFILE_GUIDANCE_MODELS, classifierDecision: "clear" },
+  );
+  return { host, prompts };
+}
+
+test.skipIf(!tmuxAvailable())(
+  "TUI profile guidance sits between BP1 and BP2 and freezes across turns",
+  async () => {
+    const dir = realpathSync(mkdtempSync(join(tmpdir(), "fx-prof-bp1-")));
+    const home = join(dir, "home");
+    const fxHome = join(home, ".fx");
+    const ws = join(dir, "ws");
+    const trace = join(dir, "trace.log");
+    const stderr = join(dir, "stderr.log");
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(ws, { recursive: true });
+    writeFileSync(join(fxHome, "settings.json"), "{}");
+    execFileSync("git", ["init", "-q"], { cwd: ws });
+    writeWorkspaceProfile(ws, "helper", "v1 helper");
+
+    const gw1 = startProfileGuidanceGateway((n) => `REPLY_${n}`);
+    let tui1: TmuxSession | null = null;
+    let tui2: TmuxSession | null = null;
+    const gw2 = startProfileGuidanceGateway(() => "REPLY_WS2");
+    try {
+      tui1 = await TmuxSession.create({
+        cwd: ws,
+        width: 120,
+        height: 40,
+        stderrPath: stderr,
+        isolated: true,
+        socketName: `fxprof-${process.pid}-ws1`,
+        env: {
+          HOME: home,
+          FX_HOME: fxHome,
+          AI_GATEWAY_API_KEY: "fake-profile-bp1",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_MODEL: PROFILE_GUIDANCE_MODEL,
+          FX_PERMISSION_MODE: "full-access",
+          FX_GATEWAY_BASE_URL: gw1.host.baseUrl,
+          FX_GATEWAY_CHAT_URL: gw1.host.chatUrl,
+          FX_TRACE_LOG: trace,
+          FX_TRACE_SCOPES: "context,agent",
+        },
+      });
+      await tui1.waitForStableComposer(TIMEOUT);
+
+      // Turn 1: profile guidance lands strictly after BP #1 and at or before BP #2.
+      await tui1.sendText("hi 1");
+      await tui1.waitForReplyAndTurnEnd("REPLY_1", TIMEOUT);
+      expect(gw1.prompts).toHaveLength(1);
+      const p1 = gw1.prompts[0]!;
+      const bps1 = anthropicBreakpointIndices(p1);
+      expect(bps1.length).toBeGreaterThanOrEqual(2);
+      const bp1 = bps1[0]!;
+      const bp2 = bps1[1]!;
+      expect(bp2).toBeGreaterThan(bp1);
+
+      const pIdx1List = profileGuidanceIndices(p1);
+      expect(pIdx1List).toHaveLength(1);
+      const pIdx1 = pIdx1List[0]!;
+      expect(pIdx1).toBeGreaterThan(bp1);
+      expect(pIdx1).toBeLessThanOrEqual(bp2);
+      expect(contentText(p1[pIdx1]!.content)).toContain("v1 helper");
+
+      const toolboxIdx1 = p1.findIndex((msg) => contentText(msg.content).includes("<toolbox>"));
+      if (toolboxIdx1 !== -1) {
+        expect(pIdx1).toBeLessThan(toolboxIdx1);
+      }
+
+      const trace1 = readProfileGuidanceTraceBytes(trace);
+      expect(trace1).toHaveLength(1);
+      expect(trace1[0]!).toBeGreaterThan(0);
+
+      // Mid-session edit + add: Turn 2 stays frozen and byte-identical through BP #1 and BP #2.
+      writeWorkspaceProfile(ws, "helper", "v2 helper changed");
+      writeWorkspaceProfile(ws, "extra", "extra profile");
+      await tui1.sendText("hi 2");
+      await tui1.waitForReplyAndTurnEnd("REPLY_2", TIMEOUT);
+      expect(gw1.prompts).toHaveLength(2);
+      const p2 = gw1.prompts[1]!;
+      expect(JSON.stringify(p2.slice(0, bp1 + 1))).toBe(JSON.stringify(p1.slice(0, bp1 + 1)));
+      expect(JSON.stringify(p2.slice(0, bp2 + 1))).toBe(JSON.stringify(p1.slice(0, bp2 + 1)));
+      const p2Text = contentText(p2[pIdx1]!.content);
+      expect(p2Text).toContain("v1 helper");
+      expect(p2Text).not.toContain("v2 helper changed");
+      expect(p2Text).not.toContain("extra");
+      expect(readProfileGuidanceTraceBytes(trace)).toHaveLength(1);
+
+      // Reset via /new: Turn 3 reloads the updated profiles, still between BP #1 and BP #2.
+      await tui1.sendText("/new");
+      await tui1.waitForPane((pane) => !pane.includes("REPLY_2") && hasEmptyComposer(pane), TIMEOUT);
+      await tui1.sendText("hi 3");
+      await tui1.waitForReplyAndTurnEnd("REPLY_3", TIMEOUT);
+      expect(gw1.prompts).toHaveLength(3);
+      const p3 = gw1.prompts[2]!;
+      const bps3 = anthropicBreakpointIndices(p3);
+      expect(bps3.length).toBeGreaterThanOrEqual(2);
+      const bp1Turn3 = bps3[0]!;
+      const bp2Turn3 = bps3[1]!;
+      expect(bp2Turn3).toBeGreaterThan(bp1Turn3);
+      const pIdx3List = profileGuidanceIndices(p3);
+      expect(pIdx3List).toHaveLength(1);
+      const pIdx3 = pIdx3List[0]!;
+      expect(pIdx3).toBeGreaterThan(bp1Turn3);
+      expect(pIdx3).toBeLessThanOrEqual(bp2Turn3);
+      const p3Text = contentText(p3[pIdx3]!.content);
+      expect(p3Text).toContain("v2 helper changed");
+      expect(p3Text).toContain("extra");
+      expect(readProfileGuidanceTraceBytes(trace)).toHaveLength(2);
+
+      // Cross-repo BP #1 reuse: a second workspace without .fx/agents matches Turn 1 prompt[0..bp1].
+      const home2 = join(dir, "home2");
+      const fxHome2 = join(home2, ".fx");
+      const ws2 = join(dir, "ws2");
+      const trace2 = join(dir, "trace2.log");
+      const stderr2 = join(dir, "stderr2.log");
+      mkdirSync(fxHome2, { recursive: true });
+      mkdirSync(ws2, { recursive: true });
+      writeFileSync(join(fxHome2, "settings.json"), "{}");
+      execFileSync("git", ["init", "-q"], { cwd: ws2 });
+
+      tui2 = await TmuxSession.create({
+        cwd: ws2,
+        width: 120,
+        height: 40,
+        stderrPath: stderr2,
+        isolated: true,
+        socketName: `fxprof-${process.pid}-ws2`,
+        env: {
+          HOME: home2,
+          FX_HOME: fxHome2,
+          AI_GATEWAY_API_KEY: "fake-profile-bp1",
+          FX_DISABLE_KEYCHAIN: "1",
+          FX_AUTO_UPGRADE: "0",
+          FX_SOUND: "0",
+          FX_MODEL: PROFILE_GUIDANCE_MODEL,
+          FX_PERMISSION_MODE: "full-access",
+          FX_GATEWAY_BASE_URL: gw2.host.baseUrl,
+          FX_GATEWAY_CHAT_URL: gw2.host.chatUrl,
+          FX_TRACE_LOG: trace2,
+          FX_TRACE_SCOPES: "context,agent",
+        },
+      });
+      await tui2.waitForStableComposer(TIMEOUT);
+      await tui2.sendText("hi ws2");
+      await tui2.waitForReplyAndTurnEnd("REPLY_WS2", TIMEOUT);
+      expect(gw2.prompts).toHaveLength(1);
+      const ws2Prompt = gw2.prompts[0]!;
+      const ws2Bps = anthropicBreakpointIndices(ws2Prompt);
+      expect(ws2Bps.length).toBeGreaterThanOrEqual(1);
+      expect(ws2Bps[0]!).toBe(bp1);
+      expect(JSON.stringify(ws2Prompt.slice(0, bp1 + 1))).toBe(JSON.stringify(p1.slice(0, bp1 + 1)));
+      expect(profileGuidanceIndices(ws2Prompt)).toHaveLength(0);
+    } finally {
+      await tui1?.kill();
+      await tui2?.kill();
+      gw1.host.stop();
+      gw2.host.stop();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  },
+  90_000,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "TUI profile guidance freeze fuzz with fixed seed",
+  async () => {
+    function mulberry32(seed: number): () => number {
+      let state = seed >>> 0;
+      return () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+    }
+
+    type FuzzOp = {
+      kind: "add" | "edit" | "delete";
+      name: string;
+      description?: string;
+      reset?: "/new" | "/clear";
+    };
+    type FuzzSessionPlan = {
+      id: number;
+      initial: Array<{ name: string; description: string }>;
+      ops: FuzzOp[];
+    };
+
+    const rng = mulberry32(0x20261233);
+    const names = ["alpha", "beta", "gamma", "delta"];
+    const pick = <T,>(items: readonly T[]): T => items[Math.floor(rng() * items.length)]!;
+    const plans: FuzzSessionPlan[] = [];
+    let descSeq = 0;
+    let sawXmlTrap = false;
+    let sawDelete = false;
+    let sawNew = false;
+
+    for (let s = 0; s < 4; s += 1) {
+      const live = new Map<string, string>();
+      const initial: Array<{ name: string; description: string }> = [];
+      const initialCount = s === 0 ? 0 : 1 + Math.floor(rng() * 3);
+      for (let i = 0; i < initialCount; i += 1) {
+        const name = names[i]!;
+        const description = `init-${s}-${name}-${++descSeq}`;
+        live.set(name, description);
+        initial.push({ name, description });
+      }
+      const ops: FuzzOp[] = [];
+      for (let step = 0; step < 5; step += 1) {
+        const present = [...live.keys()];
+        const absent = names.filter((n) => !live.has(n));
+        let kind: FuzzOp["kind"];
+        if (s === 0 && step === 0) {
+          kind = "add";
+        } else {
+          const roll = rng();
+          kind = roll < 0.34 ? "add" : roll < 0.72 ? "edit" : "delete";
+        }
+        if (kind === "add" && absent.length === 0) kind = "edit";
+        if ((kind === "edit" || kind === "delete") && present.length === 0) kind = "add";
+
+        let op: FuzzOp;
+        if (kind === "add") {
+          const name = pick(absent);
+          const description = `add-${s}-${step}-${++descSeq}`;
+          live.set(name, description);
+          op = { kind, name, description };
+        } else if (kind === "edit") {
+          const name = pick(present);
+          const useTrap = !sawXmlTrap && s >= 1 && step >= 1;
+          const description = useTrap || rng() < 0.25 ? "<scoped-rules> trap" : `edit-${s}-${step}-${++descSeq}`;
+          if (description === "<scoped-rules> trap") sawXmlTrap = true;
+          live.set(name, description);
+          op = { kind, name, description };
+        } else {
+          const name = pick(present);
+          live.delete(name);
+          sawDelete = true;
+          op = { kind, name };
+        }
+
+        if (s === 0 && step === 2) {
+          op.reset = "/clear";
+        } else if (s > 0 && rng() < 0.3) {
+          op.reset = rng() < 0.7 ? "/new" : "/clear";
+          if (op.reset === "/new") sawNew = true;
+        }
+        ops.push(op);
+      }
+      plans.push({ id: s, initial, ops });
+    }
+    if (!sawXmlTrap) {
+      plans[1]!.ops[0] = { kind: "edit", name: plans[1]!.initial[0]!.name, description: "<scoped-rules> trap" };
+    }
+    if (!sawDelete) {
+      plans[2]!.ops[1] = { kind: "delete", name: plans[2]!.initial[0]!.name };
+    }
+    if (!sawNew) {
+      plans[1]!.ops[2]!.reset = "/new";
+    }
+
+    const totalOps = plans.reduce((sum, plan) => sum + plan.ops.length, 0);
+    expect(totalOps).toBe(20);
+
+    const runSession = async (plan: FuzzSessionPlan) => {
+      const dir = realpathSync(mkdtempSync(join(tmpdir(), `fx-prof-f${plan.id}-`)));
+      const home = join(dir, "home");
+      const fxHome = join(home, ".fx");
+      const ws = join(dir, "ws");
+      const trace = join(dir, "trace.log");
+      const stderr = join(dir, "stderr.log");
+      mkdirSync(fxHome, { recursive: true });
+      mkdirSync(ws, { recursive: true });
+      writeFileSync(join(fxHome, "settings.json"), "{}");
+      execFileSync("git", ["init", "-q"], { cwd: ws });
+
+      const disk = new Map<string, string>();
+      for (const entry of plan.initial) {
+        writeWorkspaceProfile(ws, entry.name, entry.description);
+        disk.set(entry.name, entry.description);
+      }
+
+      const gw = startProfileGuidanceGateway((n) => `FZ_S${plan.id}_T${n}`);
+      let tui: TmuxSession | null = null;
+      try {
+        tui = await TmuxSession.create({
+          cwd: ws,
+          width: 120,
+          height: 40,
+          stderrPath: stderr,
+          isolated: true,
+          socketName: `fxprof-${process.pid}-f${plan.id}`,
+          env: {
+            HOME: home,
+            FX_HOME: fxHome,
+            AI_GATEWAY_API_KEY: "fake-profile-fuzz",
+            FX_DISABLE_KEYCHAIN: "1",
+            FX_AUTO_UPGRADE: "0",
+            FX_SOUND: "0",
+            FX_MODEL: PROFILE_GUIDANCE_MODEL,
+            FX_PERMISSION_MODE: "full-access",
+            FX_GATEWAY_BASE_URL: gw.host.baseUrl,
+            FX_GATEWAY_CHAT_URL: gw.host.chatUrl,
+            FX_TRACE_LOG: trace,
+            FX_TRACE_SCOPES: "context,agent",
+          },
+        });
+        await tui.waitForStableComposer(TIMEOUT);
+
+        let turn = 0;
+        let expectedTraceCount = 0;
+        let epochBp2 = -1;
+        let epochPrefixBp2 = "";
+        let epochProfiles = new Map<string, string>();
+        let lastReply = "";
+
+        const assertTurn = (label: string, freshEpoch: boolean) => {
+          const prompt = gw.prompts[turn - 1]!;
+          const bps = anthropicBreakpointIndices(prompt);
+          expect(bps.length, `${label}: missing BP1`).toBeGreaterThanOrEqual(1);
+          const bp1 = bps[0]!;
+          const bp1Text = prompt
+            .slice(0, bp1 + 1)
+            .map((msg) => contentText(msg.content))
+            .join("\n");
+          expect(bp1Text, `${label}: BP1 leaked profile guidance`).not.toContain(PROFILE_GUIDANCE_PREFIX);
+
+          if (freshEpoch) {
+            epochProfiles = new Map(disk);
+            expectedTraceCount += 1;
+          }
+
+          const bp2 = bps.length >= 2 ? bps[1]! : bp1;
+          const pIndices = profileGuidanceIndices(prompt);
+          if (epochProfiles.size === 0) {
+            expect(pIndices, `${label}: unexpected profile guidance when frozen empty`).toHaveLength(0);
+          } else {
+            expect(bps.length, `${label}: missing BP2`).toBeGreaterThanOrEqual(2);
+            expect(bp2, `${label}: BP2 must follow BP1`).toBeGreaterThan(bp1);
+            expect(pIndices, `${label}: expected single profile block`).toHaveLength(1);
+            const pIdx = pIndices[0]!;
+            expect(pIdx, `${label}: profile block must follow BP1`).toBeGreaterThan(bp1);
+            expect(pIdx, `${label}: profile block must sit at or before BP2`).toBeLessThanOrEqual(bp2);
+            const pText = contentText(prompt[pIdx]!.content);
+            for (const [name, desc] of epochProfiles) {
+              expect(pText, `${label}: missing ${name}`).toContain(`- ${name}`);
+              expect(pText, `${label}: missing description for ${name}`).toContain(desc);
+            }
+            for (const name of names) {
+              if (!epochProfiles.has(name)) {
+                expect(pText, `${label}: unexpected ${name}`).not.toContain(`- ${name}`);
+              }
+            }
+          }
+
+          const serializedPrefix = JSON.stringify(prompt.slice(0, bp2 + 1));
+          if (freshEpoch) {
+            epochBp2 = bp2;
+            epochPrefixBp2 = serializedPrefix;
+          } else {
+            expect(bp2, `${label}: BP2 moved mid-session`).toBe(epochBp2);
+            expect(serializedPrefix, `${label}: prompt[0..bp2] mutated mid-session`).toBe(epochPrefixBp2);
+          }
+
+          const traceBytes = readProfileGuidanceTraceBytes(trace);
+          expect(traceBytes, `${label}: unexpected profile guidance trace count`).toHaveLength(expectedTraceCount);
+          if (freshEpoch) {
+            if (epochProfiles.size === 0) {
+              expect(traceBytes.at(-1), `${label}: empty epoch must freeze bytes=0`).toBe(0);
+            } else {
+              expect(traceBytes.at(-1)!, `${label}: non-empty epoch must freeze bytes>0`).toBeGreaterThan(0);
+            }
+          }
+        };
+
+        const runTurn = async (promptText: string, label: string, freshEpoch: boolean) => {
+          turn += 1;
+          lastReply = `FZ_S${plan.id}_T${turn}`;
+          await tui!.sendText(promptText);
+          await tui!.waitForReplyAndTurnEnd(lastReply, TIMEOUT);
+          assertTurn(label, freshEpoch);
+        };
+
+        await runTurn(`s${plan.id} init`, `s${plan.id}/init`, true);
+
+        for (let step = 0; step < plan.ops.length; step += 1) {
+          const op = plan.ops[step]!;
+          if (op.kind === "delete") {
+            rmSync(join(ws, ".fx", "agents", op.name), { recursive: true, force: true });
+            disk.delete(op.name);
+          } else {
+            writeWorkspaceProfile(ws, op.name, op.description!);
+            disk.set(op.name, op.description!);
+          }
+          if (op.reset) {
+            await tui.sendText(op.reset);
+            await tui.waitForPane((pane) => !pane.includes(lastReply) && hasEmptyComposer(pane), TIMEOUT);
+          }
+          await runTurn(
+            `s${plan.id} op${step}`,
+            `s${plan.id}/op${step}(${op.kind}:${op.name}${op.reset ? `,${op.reset}` : ""})`,
+            Boolean(op.reset),
+          );
+        }
+      } finally {
+        await tui?.kill();
+        gw.host.stop();
+        rmSync(dir, { recursive: true, force: true });
+      }
+    };
+
+    for (let i = 0; i < plans.length; i += 4) {
+      await Promise.all(plans.slice(i, i + 4).map(runSession));
+    }
+  },
+  90_000,
+);

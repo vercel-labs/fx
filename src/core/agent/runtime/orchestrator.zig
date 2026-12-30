@@ -14205,6 +14205,15 @@ fn appendStablePromptContext(
     // a session in another worktree or repository can read them from the
     // cache (tests/tla/prompt_context/PromptCache.tla CrossRepoReuse).
     markCacheBreakpoint(messages.items[start..]);
+    if (tool_projection.containsName(config.advertised_tool_names, "subagent")) {
+        const text = agent.subagent_profile_guidance orelse blk: {
+            const kept = try owner.dupe(u8, config.subagent_profile_guidance);
+            agent.subagent_profile_guidance = kept;
+            debug_trace.logf("context", "profile guidance kept bytes={d}", .{kept.len});
+            break :blk kept;
+        };
+        if (text.len > 0) try messages.append(alloc, .{ .role = .system, .content = try alloc.dupe(u8, text) });
+    }
     for ([_][]const u8{ inputs.catalog orelse "", config.host_instructions }) |content| {
         if (content.len > 0) try messages.append(alloc, .{ .role = .system, .content = content });
     }
