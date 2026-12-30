@@ -2197,6 +2197,7 @@ fn endOfInput(state: *ServerState) void {
     // (`tests/tla/acp_eof/AcpEof.tla` NoWaitAfterEof).
     closeOutboundOnEof(state);
     handleCancel(state, false);
+    if (state.active_prompt) |active| if (!active.reapable.load(.seq_cst)) if (state.cfg.host_fetch_abort) |fetch| fetch.abort();
 }
 
 /// A prompt runs that the end of input closes: one the client has not

@@ -413,9 +413,19 @@ const FetchBridge = struct {
     retry_after_seconds: i32 = -1,
     ready: ?*ReadyNotifier = null,
 
+    fn wipeClear(list: *std.ArrayList(u8)) void {
+        if (list.capacity > 0) std.crypto.secureZero(u8, list.allocatedSlice());
+        list.clearRetainingCapacity();
+    }
+
     fn clearPendingRequest(self: *FetchBridge) void {
-        self.request.clearRetainingCapacity();
+        wipeClear(&self.request);
         self.request_body.clearRetainingCapacity();
+    }
+
+    fn clearResponse(self: *FetchBridge) void {
+        wipeClear(&self.response);
+        self.response_offset = 0;
     }
 
     fn advance_handle(self: *FetchBridge) void {
@@ -452,17 +462,18 @@ const FetchBridge = struct {
             .url = url,
             .headers = headers,
         };
-        var writer: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
+        var wiping: secret.Wiping = .init(std.heap.c_allocator);
+        var writer: std.Io.Writer.Allocating = .init(wiping.allocator());
         defer writer.deinit();
         try std.json.Stringify.value(request, .{}, &writer.writer);
         const metadata = writer.writer.buffered();
         // The body travels raw beside its metadata, and both share one budget.
         if (metadata.len > max_fetch_request_bytes - body.len) return error.HostStreamBackpressure;
         self.clearPendingRequest();
+        errdefer self.clearPendingRequest();
         try self.request.appendSlice(std.heap.c_allocator, metadata);
         try self.request_body.appendSlice(std.heap.c_allocator, body);
-        self.response_offset = 0;
-        self.response.clearRetainingCapacity();
+        self.clearResponse();
         self.phase = decision.phase;
         self.advance_handle();
         self.wake.broadcast(io);
@@ -473,10 +484,11 @@ const FetchBridge = struct {
     fn statusFn(raw: ?*anyopaque, handle: i32, status_out: *u16) i32 {
         const self: *FetchBridge = @ptrCast(@alignCast(raw.?));
         const io = io_mod.getIo();
+        const deadline = next_idle_wait.toDeadline(io);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         while (true) switch (fetch_state.statusStep(self.phase, handle)) {
-            .wait => self.wake.waitUncancelable(io, &self.mutex),
+            .wait => self.wake.waitTimeout(io, &self.mutex, deadline) catch |err| return if (err == error.Timeout) 0 else -2,
             .status => {
                 status_out.* = self.status;
                 return 1;
@@ -507,8 +519,7 @@ const FetchBridge = struct {
                 .stale => return -2,
                 .failed => return -1,
                 .end => {
-                    self.response.clearRetainingCapacity();
-                    self.response_offset = 0;
+                    self.clearResponse();
                     return 0;
                 },
                 .bytes => {
@@ -518,10 +529,7 @@ const FetchBridge = struct {
                     self.wake.broadcast(io);
                     return @intCast(len);
                 },
-                .wait => {
-                    self.response.clearRetainingCapacity();
-                    self.response_offset = 0;
-                },
+                .wait => self.clearResponse(),
             }
             // While no bytes arrive, the reader checks its request's cancel
             // flag and deadline every pulse, so a cancel the core sets, such
@@ -557,8 +565,7 @@ const FetchBridge = struct {
         self.phase = decision.phase;
         self.status = 0;
         self.retry_after_seconds = -1;
-        self.response.clearRetainingCapacity();
-        self.response_offset = 0;
+        self.clearResponse();
         self.wake.broadcast(io);
         self.ready.?.notify();
     }
@@ -637,6 +644,7 @@ const FetchBridge = struct {
         const decision = fetch_state.decide(self.phase, .cancel);
         self.last_consumed_handle = fetch_state.consumed_after(self.phase, self.last_consumed_handle, .cancel);
         self.clearPendingRequest();
+        self.clearResponse();
         self.phase = decision.phase;
         self.wake.broadcast(io);
         self.ready.?.notify();
@@ -656,14 +664,15 @@ const FetchBridge = struct {
         defer self.mutex.unlock(io);
         const decision = fetch_state.decide(self.phase, .shutdown);
         self.clearPendingRequest();
+        self.clearResponse();
         self.phase = decision.phase;
         self.wake.broadcast(io);
     }
 
     fn deinit(self: *FetchBridge) void {
-        self.request.deinit(std.heap.c_allocator);
+        secret.zeroAndFree(std.heap.c_allocator, self.request.allocatedSlice());
         self.request_body.deinit(std.heap.c_allocator);
-        self.response.deinit(std.heap.c_allocator);
+        secret.zeroAndFree(std.heap.c_allocator, self.response.allocatedSlice());
     }
 };
 
