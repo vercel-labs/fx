@@ -2492,6 +2492,8 @@ fn secretEndsLine(line: []const u8, after: []const u8) bool {
         else
             span.in_string;
         last_end = if (open_at_end) span.prefix_end + span.value_len else null;
+        // A curl user value can wrap a standalone token or URL secret that ends at the break.
+        if (last_end == null and span.prefix_end + span.value_len == tail.len and std.mem.eql(u8, span.kind, "curl_user") and knownSecretEnds(tail[span.prefix_end..], 0, span.value_len, span.value_len)) return true;
     }
     if (last_end == tail.len) return true;
     // A line no longer than the window was read whole.
@@ -2512,12 +2514,17 @@ fn secretEndsLine(line: []const u8, after: []const u8) bool {
     // or after a terminal escape sequence, whose `ESC` is such a byte: every
     // match rejects a start right after one that can (`insideKeyWord`).
     const walk_end = @min(line.len, if (key_break_in_run) window_start + secret_prefix_room_bytes else run_start + 1);
+    return knownSecretEnds(line, run_start -| secret_prefix_room_bytes, walk_end, run_start);
+}
+
+/// Whether a standalone key, token, assignment, or URL secret starting in
+/// `text[from..walk_end]` ends at `text.len`. Positions strictly after
+/// `skip_after` inside a keyword run are skipped.
+noinline fn knownSecretEnds(text: []const u8, from: usize, walk_end: usize, skip_after: usize) bool {
     var url_cache: url_reader.SpanCache = .{};
-    var at = run_start -| secret_prefix_room_bytes;
-    while (at < walk_end) : (at += 1) {
-        const known = if (at > run_start and insideKeyWord(line, at)) null else findKnownSecretSpan(line, at);
-        const span = known orelse urlSpan(line, 0, line.len, at, false, &url_cache, 0) orelse continue;
-        if (span.prefix_end + span.value_len == line.len) return true;
+    for (from..@max(from, walk_end)) |at| {
+        const span = (if (at > skip_after and insideKeyWord(text, at)) null else findKnownSecretSpan(text, at)) orelse urlSpan(text, 0, text.len, at, false, &url_cache, 0) orelse continue;
+        if (span.prefix_end + span.value_len == text.len) return true;
     }
     return false;
 }
@@ -2568,6 +2575,114 @@ test "joinLinesInsideSecrets stops joining past the longest secret it needs whol
     const first_break = std.mem.findScalar(u8, joined, '\n').?;
     try std.testing.expect(first_break > max_cut_short_secret_len);
     try std.testing.expect(first_break < 2 * max_cut_short_secret_len);
+}
+
+test "curl user values preserve split-token continuation for inner standalone secrets" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sk = "sk-proj-" ++ repeat("aB1c", 8);
+    const vck = "vck_" ++ repeat("xY2z", 8);
+    const ghp = "ghp_" ++ repeat("mN3p", 9);
+    const pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+
+    // Unquoted, attached, long-flag, quoted, joined, URL, escaped-newline, and
+    // JSON-wrapped curl user credentials holding a standalone secret ending at
+    // the break must keep masking the opaque continuation run on the next line.
+    const split_cases = [_]struct { input: []const u8, suffix: []const u8, keep: ?[]const u8 = " ok" }{
+        .{ .input = "curl -u " ++ sk ++ "\nSUF_UNQ1 ok", .suffix = "SUF_UNQ1" },
+        .{ .input = "curl -u " ++ vck ++ "\nSUF_VCK1 ok", .suffix = "SUF_VCK1" },
+        .{ .input = "curl -u " ++ ghp ++ "\nSUF_GHP1 ok", .suffix = "SUF_GHP1" },
+        .{ .input = "curl -u user:" ++ sk ++ "\nSUF_USER1 ok", .suffix = "SUF_USER1" },
+        .{ .input = "curl -u :" ++ sk ++ "\nSUF_COL1 ok", .suffix = "SUF_COL1" },
+        .{ .input = "curl -u" ++ sk ++ "\nSUF_ATT1 ok", .suffix = "SUF_ATT1" },
+        .{ .input = "curl --user=" ++ sk ++ "\nSUF_EQ1 ok", .suffix = "SUF_EQ1" },
+        .{ .input = "curl --user " ++ sk ++ "\nSUF_SP1 ok", .suffix = "SUF_SP1" },
+        .{ .input = "curl -u 'user':" ++ sk ++ "\nSUF_JOIN1 ok", .suffix = "SUF_JOIN1" },
+        .{ .input = "curl -u \"" ++ sk ++ "\nSUF_DQ1\" ok", .suffix = "SUF_DQ1" },
+        .{ .input = "curl -u '" ++ sk ++ "\nSUF_SQ1' ok", .suffix = "SUF_SQ1" },
+        .{ .input = "curl -u \"curl -u " ++ sk ++ "\nSUF_NEST1\" ok", .suffix = "SUF_NEST1" },
+        .{ .input = "curl -u " ++ sk ++ "\\nSUF_ESC1 ok", .suffix = "SUF_ESC1" },
+        .{ .input = "curl -u user:" ++ sk ++ "\\nSUF_ESC2 ok", .suffix = "SUF_ESC2" },
+        .{ .input = "{\"command\":\"curl -u " ++ sk ++ "\\nSUF_JSON1 ok\"}", .suffix = "SUF_JSON1" },
+        .{ .input = "{\"command\":\"echo hi\\ncurl -u " ++ sk ++ "\\nSUF_JSON2 ok\"}", .suffix = "SUF_JSON2" },
+        .{ .input = "{\"command\":\"echo hi\\ncurl -u \\\"" ++ sk ++ "\\nSUF_JSON3\\\" ok\"}", .suffix = "SUF_JSON3" },
+        .{ .input = "curl -u https://user:pw@example.com/p?token=" ++ vck ++ "\nSUF_URL1 ok", .suffix = "SUF_URL1" },
+        .{ .input = "curl -u https://user:pw\nSUF_URL2@example.com ok", .suffix = "SUF_URL2" },
+        .{ .input = "echo " ++ repeat("x", 1100) ++ " && curl -u " ++ sk ++ "\nSUF_WIN1 ok", .suffix = "SUF_WIN1" },
+        .{ .input = "curl -u sk-proj-" ++ repeat("A", 1100) ++ "\nSUF_LONG1 ok", .suffix = "SUF_LONG1" },
+        .{ .input = "curl -u " ++ sk ++ "\r\n  SUF_IND1 ok", .suffix = "SUF_IND1" },
+        .{ .input = "curl -u \"" ++ "-----BEGIN PRIVATE KEY-----\n" ++ pem_body ++ "\nSUF_PEM1\"", .suffix = "SUF_PEM1", .keep = null },
+    };
+    for (split_cases) |case| {
+        errdefer std.debug.print("split case failed: {s}\n", .{case.suffix});
+        const masked = try maskToolSecrets(arena, case.input);
+        try std.testing.expect(std.mem.find(u8, masked, case.suffix) == null);
+        if (case.keep) |keep| try std.testing.expect(std.mem.find(u8, masked, keep) != null);
+        if (try std.json.validate(arena, case.input)) try std.testing.expect(try std.json.validate(arena, masked));
+    }
+
+    // `joinLinesInsideSecrets` also rejoins split standalone keys inside curl user values.
+    try std.testing.expectEqualStrings(
+        "curl -u " ++ sk ++ "SUF_J1 ok",
+        try joinLinesInsideSecrets(arena, "curl -u " ++ sk ++ "\nSUF_J1 ok"),
+    );
+    try std.testing.expectEqualStrings(
+        "curl -u \"" ++ sk ++ "SUF_J2\" ok",
+        try joinLinesInsideSecrets(arena, "curl -u \"" ++ sk ++ "\nSUF_J2\" ok"),
+    );
+
+    // Plain credentials, closed quotes, trailing colons, and PEM blocks that close
+    // on the line must NOT mask the following line.
+    const keep_cases = [_]struct { input: []const u8, keep: []const u8 }{
+        .{ .input = "curl -u alice:secret\necho done", .keep = "echo done" },
+        .{ .input = "curl -u alice:plainpass\necho ok", .keep = "echo ok" },
+        .{ .input = "curl -u \"alice:secret\"\necho done", .keep = "echo done" },
+        .{ .input = "curl -u \"" ++ sk ++ "\"\necho done", .keep = "echo done" },
+        .{ .input = "curl -u " ++ sk ++ ":\necho done", .keep = "echo done" },
+        .{ .input = "curl -u https://user:secret@example.com\necho done", .keep = "echo done" },
+        .{ .input = "{\"command\":\"echo hi\\ncurl -u alice:secret\\necho done\"}", .keep = "echo done" },
+        .{ .input = "curl -u '-----BEGIN PRIVATE KEY-----\n" ++ pem_body ++ "\n-----END PRIVATE KEY-----'\necho done", .keep = "echo done" },
+    };
+    for (keep_cases) |case| {
+        errdefer std.debug.print("keep case failed: {s}\n", .{case.input});
+        const masked = try maskToolSecrets(arena, case.input);
+        try std.testing.expect(std.mem.find(u8, masked, case.keep) != null);
+        try std.testing.expect(std.mem.find(u8, masked, pem_body) == null);
+    }
+    const plain = "curl -u alice:secret\necho done";
+    try std.testing.expectEqual(plain.ptr, (try joinLinesInsideSecrets(arena, plain)).ptr);
+}
+
+test "seeded fuzz curl user split tokens always redact opaque next-line suffixes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var prng = std.Random.DefaultPrng.init(0x2026_1230);
+    const rng = prng.random();
+    const flags = [_][]const u8{ "-u ", "-u", "--user ", "--user=" };
+    const heads = [_][]const u8{
+        "sk-proj-" ++ repeat("aB1c", 6),
+        "vck_" ++ repeat("xY2z", 6),
+        "ghp_" ++ repeat("mN3p", 9),
+    };
+    const breaks = [_][]const u8{ "\n", "\r\n", "\\n", "\\r\\n" };
+    for (0..80) |iter| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const fl = flags[rng.uintLessThan(usize, flags.len)];
+        const head = heads[rng.uintLessThan(usize, heads.len)];
+        const br = breaks[rng.uintLessThan(usize, breaks.len)];
+        const suffix = try arena.print("SUFFUZZ{d}X{x}", .{ iter, rng.int(u16) });
+        const user_prefix = if (rng.boolean()) "svc:" else "";
+        const input = if (br[0] == '\\' and rng.boolean())
+            try arena.print("{{\"command\":\"echo ok\\ncurl {s}{s}{s}{s}{s} keep{d}\"}}", .{ fl, user_prefix, head, br, suffix, iter })
+        else
+            try arena.print("curl {s}{s}{s}{s}{s} keep{d}", .{ fl, user_prefix, head, br, suffix, iter });
+        const masked = try maskToolSecrets(arena, input);
+        try std.testing.expect(std.mem.find(u8, masked, suffix) == null);
+        const keep = try arena.print("keep{d}", .{iter});
+        try std.testing.expect(std.mem.find(u8, masked, keep) != null);
+    }
 }
 
 /// `text` with the parts of secrets that start a line after a break masked. A
