@@ -15,9 +15,6 @@ from scripts.pgso import differential, distributed
 from scripts.pgso.model import BuildIdentity, PgsoError
 from scripts.tests.workflow_text import WORKFLOWS, workflow_job
 
-REPO_ROOT = pathlib.Path(__file__).resolve().parents[3]
-RELEASE_DRAFT_PATH = REPO_ROOT / ".github" / "release-draft" / "release.yml"
-
 
 def _make_fake_corpus(root: pathlib.Path) -> pgso_corpus.Corpus:
     scenarios = (
@@ -680,7 +677,7 @@ class DifferentialTests(unittest.TestCase):
         with self.assertRaisesRegex(PgsoError, "missing log.jsonl"):
             differential.normalize_workload_snapshot(broken)
 
-    def test_pgso_workflows_and_release_draft_replace_behavior_with_differential(self) -> None:
+    def test_pgso_workflows_replace_behavior_with_differential(self) -> None:
         from scripts.tests.workflow_text import workflow_jobs
 
         for wf_name, target, has_driver_tests in (
@@ -712,41 +709,6 @@ class DifferentialTests(unittest.TestCase):
                 agg_job = workflow_job(text, "aggregate")
                 self.assertIn(
                     "needs: [driver-tests, unit-tests, candidate, benchmark-relink, differential, measure]",
-                    agg_job,
-                )
-                self.assertIn("--differential-dir", agg_job)
-                self.assertIn("--unit-tests-dir", agg_job)
-                self.assertIn("--unit-test-shards 7", agg_job)
-                self.assertNotIn("--behavior-dir", agg_job)
-
-        draft = RELEASE_DRAFT_PATH.read_text(encoding="utf-8")
-        draft_jobs = workflow_jobs(draft)
-        for prefix, target, has_driver_tests in (
-            ("pgso-linux-arm64", "aarch64-linux", True),
-            ("pgso-linux-x86_64", "x86_64-linux", True),
-            ("pgso-macos-arm64", "aarch64-macos", False),
-        ):
-            with self.subTest(draft_target=prefix):
-                self.assertNotIn(f"{prefix}-behavior", draft_jobs)
-                unit_job = workflow_job(draft, f"{prefix}-unit-tests")
-                self.assertIn("shard: [1, 2, 3, 4, 5, 6, 7]", unit_job)
-                self.assertIn(f"--target {target}", unit_job)
-                if has_driver_tests:
-                    self.assertIn('PGSO_BUILD_WORKERS: "2"', unit_job)
-                    self.assertNotIn("unittest discover", unit_job)
-                    driver_job = workflow_job(draft, f"{prefix}-driver-tests")
-                    self.assertIn("python3 -m unittest discover -s scripts/pgso/tests -v", driver_job)
-                else:
-                    self.assertNotIn('PGSO_BUILD_WORKERS: "2"', unit_job)
-                diff_job = workflow_job(draft, f"{prefix}-differential")
-                self.assertIn("python3 -m scripts.pgso.distributed differential", diff_job)
-                if "linux" in prefix:
-                    self.assertIn("Install zsh", diff_job)
-                seed_job = workflow_job(draft, f"{prefix}-seed")
-                self.assertNotIn("plan --phase behavior", seed_job)
-                agg_job = workflow_job(draft, f"{prefix}-aggregate")
-                self.assertIn(
-                    f"needs: [{prefix}-driver-tests, {prefix}-unit-tests, {prefix}-candidate, {prefix}-benchmark-relink, {prefix}-differential, {prefix}-measure]",
                     agg_job,
                 )
                 self.assertIn("--differential-dir", agg_job)

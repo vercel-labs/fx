@@ -200,6 +200,10 @@ pub const ResumeProjection = struct {
         _ = try self.runtime.appendTurnSummaryEntry(self.alloc, summary);
     }
 
+    pub fn holdTurnSummary(self: *ResumeProjection, summary: types.TurnSummary, awaiting_monitor_restore: bool) !void {
+        try self.runtime.holdTurnSummary(self.alloc, summary, awaiting_monitor_restore);
+    }
+
     pub fn appendCommandOutput(
         self: *ResumeProjection,
         lifecycle_id: ?types.ToolLifecycleId,
@@ -460,6 +464,9 @@ pub const ResumeProjection = struct {
         target.notebook.replaceable_last_line = self.runtime.notebook.replaceable_last_line;
         target.replaceable_row = self.runtime.replaceable_row;
         target.notebook.replaceable_start = self.runtime.notebook.replaceable_start;
+        if (target.pending_turn_summary) |*existing| existing.deinit(self.alloc);
+        target.pending_turn_summary = self.runtime.pending_turn_summary;
+        self.runtime.pending_turn_summary = null;
         const installed = self.publication_source.?;
         self.publication_source = null;
         target.recomputeCursorFromTranscript();
@@ -853,4 +860,30 @@ test "resume projection appendRawClassified and appendToolStatus survive randomi
             }
         }
     }
+}
+
+test "resume projection transfers pending_turn_summary on install without leaking or double-freeing" {
+    const alloc = std.testing.allocator;
+    var source: TranscriptRuntime = .{ .layout = .{ .rows = 24, .cols = 80, .content_bottom = 20, .divider_top_row = 21, .input_row = 22 } };
+    defer source.deinit(alloc);
+    var projection = try ResumeProjection.initEmpty(alloc, &source, 42, 1);
+    defer projection.deinit();
+    _ = try projection.appendUserTurn(.{ .text = @constCast("hi") });
+    try projection.holdTurnSummary(.{ .completed_at_ms = 250, .turn_duration_ms = 1_000 }, true);
+    projection.runtime.pending_turn_summary.?.recap = .{ .text = try alloc.dupe(u8, "Ran 1 command · ") };
+    try projection.finalize();
+
+    var target: TranscriptRuntime = .{ .layout = source.layout };
+    defer target.deinit(alloc);
+    try target.holdTurnSummary(alloc, .{ .completed_at_ms = 100, .turn_duration_ms = 500 }, false);
+    target.pending_turn_summary.?.recap = .{ .text = try alloc.dupe(u8, "Old · ") };
+    projection.install(&target);
+    try std.testing.expect(projection.runtime.pending_turn_summary == null);
+    const held = target.pending_turn_summary.?;
+    try std.testing.expect(held.awaiting_monitor_restore);
+    try std.testing.expectEqual(@as(u64, 1_000), held.summary.turn_duration_ms);
+    var fmt_buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("Ran 1 command · 1s", held.format(&fmt_buf));
+    try std.testing.expect(try target.flushPendingTurnSummary(alloc));
+    try std.testing.expect(target.pending_turn_summary == null);
 }

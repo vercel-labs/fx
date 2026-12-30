@@ -40,6 +40,7 @@ const served_model = @import("../core/config/served_model.zig");
 const token_pass = @import("../core/gateway/token_pass.zig");
 const vercel_model_policy = @import("vercel_model_policy.zig");
 const vercel_protocol = @import("vercel_protocol.zig");
+const vercel_failure_diagnostics = @import("vercel_failure_diagnostics.zig");
 const gateway_base_url = @import("../core/shared/gateway_base_url.zig");
 const gateway_endpoint = @import("../core/gateway_endpoint/gateway_endpoint.zig");
 const raw_answer_testing = @import("raw_answer_testing.zig");
@@ -497,40 +498,6 @@ test "all TLS ReadError variants unwrap as retryable agent errors without alteri
     }
 }
 
-test "fetchWholeBodyOnOpenJobWithDelivery marks delivery possibly_sent only after open" {
-    var unsent = DeliveryCertainty.init();
-    const refused = fetchWholeBodyOnOpenJobWithDelivery(.{
-        .location = .{ .url = "http://127.0.0.1:1/v1/review" },
-        .method = .POST,
-        .payload = "{}",
-        .redirect_behavior = .unhandled,
-    }, &unsent);
-    try std.testing.expect(std.meta.isError(refused));
-    try std.testing.expectEqual(DeliveryCertainty.State.definitely_unsent, unsent.load());
-
-    const alloc = std.testing.allocator;
-    var server = try raw_answer_testing.AnswerServer.start(alloc, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok");
-    var server_finished = false;
-    errdefer if (!server_finished) server.abandon();
-    const url = try server.url(alloc, "/v1/review");
-    defer alloc.free(url);
-
-    var delivery = DeliveryCertainty.init();
-    var out_buf: [16]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&out_buf);
-    const result = try fetchWholeBodyOnOpenJobWithDelivery(.{
-        .location = .{ .url = url },
-        .method = .POST,
-        .payload = "{}",
-        .response_writer = &out,
-        .redirect_behavior = .unhandled,
-    }, &delivery);
-    try server.finish();
-    server_finished = true;
-    try std.testing.expectEqual(std.http.Status.ok, result.status);
-    try std.testing.expectEqual(DeliveryCertainty.State.possibly_sent, delivery.load());
-}
-
 test "isRetryableGatewayError matches active retryable transport errors" {
     try std.testing.expect(isRetryableGatewayError(error.HttpConnectionClosing));
     try std.testing.expect(isRetryableGatewayError(error.ConnectionResetByPeer));
@@ -538,6 +505,8 @@ test "isRetryableGatewayError matches active retryable transport errors" {
     try std.testing.expect(isRetryableGatewayError(error.ConnectionTimedOut));
     try std.testing.expect(isRetryableGatewayError(error.LocalAddressGone));
     try std.testing.expect(!isRetryableGatewayError(error.AccessDenied));
+    try std.testing.expect(!isRetryableAgentNetworkError(error.TlsCertificateKeyUsageNotAllowed));
+    try std.testing.expect(!isRetryableConnectionSetupError(error.TlsCertificateKeyUsageNotAllowed));
 }
 
 test "native network failure evidence covers setup send read and resume failures" {
@@ -2528,7 +2497,7 @@ fn raceOpens(
         }
         // Proxy 407 requires different credentials; do not keep launching later
         // race attempts while an earlier attempt is still stalled.
-        if (race.last_error) |err| if (err == error.ProxyAuthenticationRequired) {
+        if (race.last_error) |err| if (err == error.ProxyAuthenticationRequired or err == error.TlsCertificateKeyUsageNotAllowed) {
             race.stopAll(uri, options, @errorName(err));
             return err;
         };
@@ -4362,27 +4331,9 @@ const OAuthFetchResult = struct {
 /// followed: `options.redirect_behavior` must be `.unhandled`, and the
 /// caller gets the 3xx status. A plain body shorter than its Content-Length is `error.HttpBodyCutOff`.
 pub fn fetchWholeBodyOnOpenJob(options: std.http.Client.FetchOptions) !std.http.Client.FetchResult {
-    return fetchWholeBodyOnOpenJobCore(options, null);
-}
-
-/// Like `fetchWholeBodyOnOpenJob`, claiming `delivery.beginDelivery()` once
-/// the connection opens and before the first request byte is written (returning
-/// `error.Cancelled` if its gate refuses).
-pub fn fetchWholeBodyOnOpenJobWithDelivery(
-    options: std.http.Client.FetchOptions,
-    delivery: *DeliveryCertainty,
-) !std.http.Client.FetchResult {
-    return fetchWholeBodyOnOpenJobCore(options, delivery);
-}
-
-fn fetchWholeBodyOnOpenJobCore(
-    options: std.http.Client.FetchOptions,
-    delivery: ?*DeliveryCertainty,
-) !std.http.Client.FetchResult {
     std.debug.assert(options.redirect_behavior == .unhandled);
     var opened = try openRequestOnJob(fetchMethod(options), try fetchUri(options), fetchRequestOptions(options));
     defer opened.deinit();
-    if (delivery) |state| if (!state.beginDelivery()) return error.Cancelled;
     return fetchOnRequest(&opened.request, options, true);
 }
 
@@ -5613,7 +5564,25 @@ fn mergeReplayMetadata(alloc: std.mem.Allocator, previous: ?[]const u8, next: st
     else
         std.json.Value{ .object = .empty };
     try mergeReplayObject(arena, &merged, next);
+    if (merged == .object) try dedupeVertexThoughtSignature(arena, &merged.object);
     return (try vercel_protocol.sanitizeReplayMetadata(alloc, merged, .reasoning, .keep)) orelse error.InvalidProviderState;
+}
+
+/// Drops `vertex.thoughtSignature` on capture only when byte-identical to `googleVertex.thoughtSignature`, cloning in `arena` so caller JSON is never mutated.
+fn dedupeVertexThoughtSignature(arena: std.mem.Allocator, dst: *std.json.ObjectMap) !void {
+    const canonical = dst.get("googleVertex") orelse return;
+    const legacy = dst.getPtr("vertex") orelse return;
+    if (canonical != .object or legacy.* != .object) return;
+    const gs = canonical.object.get("thoughtSignature") orelse return;
+    const vs = legacy.object.get("thoughtSignature") orelse return;
+    if (gs != .string or vs != .string or !std.mem.eql(u8, gs.string, vs.string)) return;
+    if (legacy.object.count() == 1) {
+        _ = dst.orderedRemove("vertex");
+        return;
+    }
+    var copy = try legacy.object.clone(arena);
+    _ = copy.orderedRemove("thoughtSignature");
+    legacy.* = .{ .object = copy };
 }
 
 fn mergeReplayObject(alloc: std.mem.Allocator, target: *std.json.Value, next: std.json.Value) !void {
@@ -6106,10 +6075,12 @@ fn deinitGatewayCompletion(alloc: std.mem.Allocator, completion: *types.ModelCom
     completion.* = .{};
 }
 
-/// The failure detail that a stream's error events name.
+/// The failure detail named by an error or a refused finish.
 const FailureDetail = struct {
     /// Owned, at most `provider_failure_detail_max_bytes`.
     text: ?[]u8 = null,
+    from_refusal_explanation: bool = false,
+    refusal_fallback: types.RefusalFallback = .allow,
     /// The key the request sent. The detail masks it before the trim and the
     /// cut, so a cut that splits it shows none of its bytes (RULES.md S3).
     key: ?[]const u8 = null,
@@ -6771,6 +6742,12 @@ fn parseSseFinishEvent(
     const finish_reason = try parseSseFinishReason(root);
     if (finish_reason == .provider_error) {
         try captureProviderFailureDetail(alloc, provider_failure_detail, root);
+    } else if (finish_reason == .content_filter) {
+        if (vercel_failure_diagnostics.anthropicRefusal(root, &provider_failure_detail.refusal_fallback)) |text| {
+            const prev = provider_failure_detail.text;
+            try replaceProviderFailureDetail(alloc, provider_failure_detail, text);
+            provider_failure_detail.from_refusal_explanation = provider_failure_detail.text != null and (prev == null or provider_failure_detail.text.?.ptr != prev.?.ptr);
+        }
     }
     const usage = parseSseUsage(root);
     return .{
@@ -7777,6 +7754,8 @@ fn consumeSseStreamBounded(
     else
         streamFailureCause(error_event_class, finish_reason_holder, finish_timeout);
     completion.provider_failure_detail = scope.provider_failure_detail.text;
+    completion.has_refusal_explanation = scope.provider_failure_detail.from_refusal_explanation;
+    completion.refusal_fallback = if (finish_reason_holder == .content_filter) scope.provider_failure_detail.refusal_fallback else .allow;
     scope.provider_failure_detail.text = null;
     completion.generation_id = scope.generation_id;
     scope.generation_id = null;
@@ -8421,8 +8400,13 @@ fn fuzzGatewayErrorShowsNoKeyPiece(_: void, smith: *std.testing.Smith) !void {
         "data: {{\"type\":\"error\",\"error\":{{\"code\":\"invalid_api_key\",\"message\":{f}}}}}\n\n",
         "data: {{\"type\":\"error\",\"error\":{f}}}\n\n",
         "data: {{\"type\":\"error\",\"error\":{{\"message\":{f}}}}}\n\n",
+        "data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"content-filter\"}},\"providerMetadata\":{{\"anthropic\":{{\"stopDetails\":{{\"explanation\":{f}}}}}}}}}\n\n",
     };
-    const wire = switch (smith.index(shapes.len)) {
+    const cats = [_][]const u8{ "\"cyber\"", "\"reasoning_extraction\"", "\"general_harms\"", "\"future_cat\"", "null", "42" };
+    const choice = smith.index(shapes.len + 1);
+    const wire = if (choice == shapes.len)
+        try arena.print("data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"content-filter\",\"raw\":\"refusal\"}},\"providerMetadata\":{{\"anthropic\":{{\"stopDetails\":{{\"category\":{s},\"explanation\":{f}}}}}}}}}\n\n", .{ cats[smith.index(cats.len)], std.json.fmt(text, .{}) })
+    else switch (choice) {
         inline 0...shapes.len - 1 => |shape| try arena.print(shapes[shape], .{std.json.fmt(text, .{})}),
         else => unreachable,
     };
@@ -8464,6 +8448,10 @@ test "a Gateway error event shows no piece of the held key, wherever the key fal
         fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 25 }, .{ .int = 0 }, .{ .int = 7 } }),
         // Spaces before the key, which the detail trims.
         fuzz_seed.encode(&.{ .{ .bytes = &@as([40]u8, @splat(0xc0)) }, .{ .int = 2 }, .{ .int = 40 }, .{ .int = 40 }, .{ .int = 1 }, .{ .int = 1 } }),
+        // A refusal explanation quotes the key across the display limit.
+        fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 4 }, .{ .int = 3 }, .{ .int = 7 } }),
+        // A categorized refusal explanation quotes the key across the display limit (4 bytes survive before "...").
+        fuzz_seed.encode(&.{ .{ .bytes = &@as([700]u8, @splat('x')) }, .{ .int = 1 }, .{ .int = provider_failure_detail_max_bytes - 7 }, .{ .int = 4 }, .{ .int = 1 }, .{ .int = 7 } }),
     };
     try fuzz_seed.expectSeedsReadWhole({}, fuzzGatewayErrorShowsNoKeyPiece, &seeds);
     try std.testing.fuzz({}, fuzzGatewayErrorShowsNoKeyPiece, .{
@@ -9146,6 +9134,46 @@ test "consumeSseStream lets a content filter or a classified code outrank a name
         var completion = try testStreamOutcome(case.payload);
         defer deinitGatewayCompletion(std.testing.allocator, &completion);
         try std.testing.expectEqual(case.cause, completion.provider_failure_cause);
+    }
+}
+
+test "consumeSseStream keeps only a refused finish's optional human explanation" {
+    const alloc = std.testing.allocator;
+    const prev_err = "data: {\"type\":\"error\",\"error\":\"earlier error\"}\n\n";
+    const cases = [_]struct { reason: []const u8, metadata: []const u8, previous: []const u8 = "", explanation: ?[]const u8 = null, detail: ?[]const u8 = null, fallback: types.RefusalFallback = .allow }{
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"  Example declined.  \"}}}", .previous = prev_err, .explanation = "Example declined." },
+        .{ .reason = "content-filter", .metadata = "{\"other\":{\"stopDetails\":{\"explanation\":\"not from Anthropic\"}}}" },
+        .{ .reason = "stop", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"general_harms\",\"explanation\":\"not an error\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"  \"}}}", .previous = prev_err, .detail = "provider_error: earlier error" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":42}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":null}}" },
+        .{ .reason = "content-filter", .metadata = "[]" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"cyber\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"bio\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"frontier_llm\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"cryptanalysis\"}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":null}}}" },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\" REASONING_EXTRACTION \"}}}", .fallback = .stop },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"general_harms\"}}}", .fallback = .stop },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"future_cat\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"CYBER\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\" cyber \"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"cyber\\u0000\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":\"" ++ @as([65]u8, @splat('a')) ++ "\"}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"category\":42}}}", .fallback = .no_fallback },
+        .{ .reason = "content-filter", .metadata = "{\"anthropic\":{\"stopDetails\":{\"explanation\":\"" ++ @as([65_537]u8, @splat('e')) ++ "\"}}}", .previous = prev_err, .detail = "provider_error: earlier error" },
+    };
+    for (cases) |case| {
+        const wire = try alloc.print("{s}data: {{\"type\":\"finish\",\"finishReason\":{{\"unified\":\"{s}\"}},\"providerMetadata\":{s}}}\n\n", .{ case.previous, case.reason, case.metadata });
+        defer alloc.free(wire);
+        var completion = try testStreamOutcome(wire);
+        defer deinitGatewayCompletion(alloc, &completion);
+        try std.testing.expectEqualStrings(case.reason, completion.finish_reason.?.label());
+        try std.testing.expectEqual(case.explanation != null, completion.has_refusal_explanation);
+        try std.testing.expectEqualStrings(case.explanation orelse case.detail orelse "", completion.provider_failure_detail orelse "");
+        try std.testing.expectEqual(case.fallback, completion.refusal_fallback);
+        try std.testing.expect(completion.content == null);
     }
 }
 
@@ -19099,4 +19127,551 @@ test "streaming repetition breaker: SSE error marks connection closing without r
     _ = pool.deinit();
     harness.fixture.deinit();
     if (harness.fixture.failure) |err| return err;
+}
+
+test "GatewayReplayBuilder deduplicates identical vertex thoughtSignature keeping googleVertex" {
+    const alloc = std.testing.allocator;
+    const Helper = struct {
+        fn expectJsonEq(expected: std.json.Value, actual: std.json.Value) anyerror!void {
+            try std.testing.expectEqual(std.meta.activeTag(expected), std.meta.activeTag(actual));
+            switch (expected) {
+                .null => {},
+                .bool => |b| try std.testing.expectEqual(b, actual.bool),
+                .integer => |n| try std.testing.expectEqual(n, actual.integer),
+                .float => |f| try std.testing.expectEqual(f, actual.float),
+                .number_string => |s| try std.testing.expectEqualStrings(s, actual.number_string),
+                .string => |s| try std.testing.expectEqualStrings(s, actual.string),
+                .array => |arr| {
+                    try std.testing.expectEqual(arr.items.len, actual.array.items.len);
+                    for (arr.items, actual.array.items) |ev, av| try expectJsonEq(ev, av);
+                },
+                .object => |obj| {
+                    try std.testing.expectEqual(obj.count(), actual.object.count());
+                    var it = obj.iterator();
+                    while (it.next()) |entry| {
+                        const got = actual.object.get(entry.key_ptr.*) orelse return error.TestExpectedEqual;
+                        try expectJsonEq(entry.value_ptr.*, got);
+                    }
+                },
+            }
+        }
+
+        fn snapshot(a: std.mem.Allocator, value: std.json.Value) ![]u8 {
+            var out: std.Io.Writer.Allocating = .init(a);
+            errdefer out.deinit();
+            try text_utils.writeJsonCompact(value, &out.writer);
+            return out.toOwnedSlice();
+        }
+
+        fn runEvents(
+            a: std.mem.Allocator,
+            events: []const []const u8,
+            content: []const u8,
+            calls: []const types.ToolCall,
+        ) ![]u8 {
+            var replay = GatewayReplayBuilder{ .alloc = a };
+            defer replay.deinit();
+            for (events) |event| {
+                const parsed = try std.json.parseFromSlice(std.json.Value, a, event, .{});
+                defer parsed.deinit();
+                const before = try snapshot(a, parsed.value);
+                defer a.free(before);
+                try replay.observe(parsed.value, 0, false);
+                const after = try snapshot(a, parsed.value);
+                defer a.free(after);
+                try std.testing.expectEqualStrings(before, after);
+            }
+            return (try replay.finish(content, calls, .keep)) orelse error.TestUnexpectedResult;
+        }
+
+        fn expectSingleOptions(
+            a: std.mem.Allocator,
+            events: []const []const u8,
+            content: []const u8,
+            calls: []const types.ToolCall,
+            expected_type: []const u8,
+            expected_opts_json: []const u8,
+        ) !void {
+            const raw = try runEvents(a, events, content, calls);
+            defer a.free(raw);
+            const parsed = try std.json.parseFromSlice(std.json.Value, a, raw, .{});
+            defer parsed.deinit();
+            try std.testing.expectEqual(@as(usize, 1), parsed.value.array.items.len);
+            const part = parsed.value.array.items[0].object;
+            try std.testing.expectEqualStrings(expected_type, part.get("type").?.string);
+            const opts = part.get("providerOptions") orelse return error.TestUnexpectedResult;
+            const expected = try std.json.parseFromSlice(std.json.Value, a, expected_opts_json, .{});
+            defer expected.deinit();
+            try expectJsonEq(expected.value, opts);
+        }
+    };
+
+    const call_c1 = [_]types.ToolCall{.{ .id = "c1", .name = "read_file", .arguments_json = "{}" }};
+    const call_c2 = [_]types.ToolCall{.{ .id = "c2", .name = "read_file", .arguments_json = "{}" }};
+    const call_prov = [_]types.ToolCall{.{ .id = "c1", .provisional_id = "p1", .name = "read_file", .arguments_json = "{}" }};
+    const dup = "{\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":{\"thoughtSignature\":\"SIG\"}}";
+    const rev = "{\"vertex\":{\"thoughtSignature\":\"SIG\"},\"googleVertex\":{\"thoughtSignature\":\"SIG\"}}";
+    const gv_only = "{\"googleVertex\":{\"thoughtSignature\":\"SIG\"}}";
+    const v_only = "{\"vertex\":{\"thoughtSignature\":\"SIG\"}}";
+
+    // (a) Same-event duplicate on reasoning, tool-call, tool-input-start, and text.
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ dup ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", gv_only);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"read_file\",\"input\":{},\"providerMetadata\":" ++ dup ++ "}",
+    }, "", &call_c1, "tool-call", gv_only);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"tool-input-start\",\"id\":\"c2\",\"toolName\":\"read_file\",\"providerMetadata\":" ++ dup ++ "}",
+    }, "", &call_c2, "tool-call", gv_only);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"text-start\",\"id\":\"t1\",\"providerMetadata\":" ++ dup ++ "}",
+        "{\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"hi\"}",
+        "{\"type\":\"text-end\",\"id\":\"t1\"}",
+    }, "hi", &.{}, "text", gv_only);
+
+    // (b) Reversed key order.
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ rev ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", gv_only);
+
+    // (c) Cross-event merge in both orders (reasoning, tool-input-start/tool-call, and provisional_id finish merge).
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ gv_only ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\",\"providerMetadata\":" ++ v_only ++ "}",
+    }, "", &.{}, "reasoning", gv_only);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ v_only ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\",\"providerMetadata\":" ++ gv_only ++ "}",
+    }, "", &.{}, "reasoning", gv_only);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"tool-input-start\",\"id\":\"c1\",\"toolName\":\"read_file\",\"providerMetadata\":" ++ gv_only ++ "}",
+        "{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"read_file\",\"input\":{},\"providerMetadata\":" ++ v_only ++ "}",
+    }, "", &call_c1, "tool-call", gv_only);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"tool-input-start\",\"id\":\"p1\",\"toolName\":\"read_file\",\"providerMetadata\":" ++ v_only ++ "}",
+        "{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"read_file\",\"input\":{},\"providerMetadata\":" ++ gv_only ++ "}",
+    }, "", &call_prov, "tool-call", gv_only);
+
+    // (d) Sibling keys on vertex: keep sibling, drop thoughtSignature, and never mutate caller ObjectMap.
+    const sib_expected = "{\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":{\"serverToolCallId\":\"x\"}}";
+    const sib_events = [_][]const u8{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":{\"thoughtSignature\":\"SIG\",\"serverToolCallId\":\"x\"}}}",
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"vertex\":{\"serverToolCallId\":\"x\",\"thoughtSignature\":\"SIG\"},\"googleVertex\":{\"thoughtSignature\":\"SIG\"}}}",
+    };
+    for (sib_events) |start_event| {
+        var replay = GatewayReplayBuilder{ .alloc = alloc };
+        defer replay.deinit();
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, start_event, .{});
+        defer parsed.deinit();
+        try replay.observe(parsed.value, 0, false);
+        const caller_vertex = parsed.value.object.get("providerMetadata").?.object.get("vertex").?.object;
+        try std.testing.expectEqual(@as(usize, 2), caller_vertex.count());
+        try std.testing.expectEqualStrings("SIG", caller_vertex.get("thoughtSignature").?.string);
+        try std.testing.expectEqualStrings("x", caller_vertex.get("serverToolCallId").?.string);
+        const end_ev = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}", .{});
+        defer end_ev.deinit();
+        try replay.observe(end_ev.value, 0, false);
+        const raw = (try replay.finish("", &.{}, .keep)).?;
+        defer alloc.free(raw);
+        const out_parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+        defer out_parsed.deinit();
+        const expected = try std.json.parseFromSlice(std.json.Value, alloc, sib_expected, .{});
+        defer expected.deinit();
+        try Helper.expectJsonEq(expected.value, out_parsed.value.array.items[0].object.get("providerOptions").?);
+    }
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ gv_only ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\",\"providerMetadata\":{\"vertex\":{\"thoughtSignature\":\"SIG\",\"serverToolCallId\":\"x\"}}}",
+    }, "", &.{}, "reasoning", sib_expected);
+
+    // (e) Sibling keys on googleVertex stay intact while duplicate vertex is removed.
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"googleVertex\":{\"thoughtSignature\":\"SIG\",\"extra\":1},\"vertex\":{\"thoughtSignature\":\"SIG\"}}}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", "{\"googleVertex\":{\"thoughtSignature\":\"SIG\",\"extra\":1}}");
+
+    // (f) Differing thoughtSignature kept; empty identical strings deduped; empty vs non-empty kept.
+    const diff_meta = "{\"googleVertex\":{\"thoughtSignature\":\"SIG_A\"},\"vertex\":{\"thoughtSignature\":\"SIG_B\"}}";
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ diff_meta ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", diff_meta);
+    const empty_vs_non = "{\"googleVertex\":{\"thoughtSignature\":\"\"},\"vertex\":{\"thoughtSignature\":\"SIG_B\"}}";
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ empty_vs_non ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", empty_vs_non);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"googleVertex\":{\"thoughtSignature\":\"\"},\"vertex\":{\"thoughtSignature\":\"\"}}}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", "{\"googleVertex\":{\"thoughtSignature\":\"\"}}");
+
+    // (g) Non-string/null thoughtSignature values are kept unchanged; non-object namespaces stay rejected.
+    for ([_][]const u8{
+        "{\"googleVertex\":{\"thoughtSignature\":null},\"vertex\":{\"thoughtSignature\":null}}",
+        "{\"googleVertex\":{\"thoughtSignature\":123},\"vertex\":{\"thoughtSignature\":123}}",
+        "{\"googleVertex\":{\"thoughtSignature\":\"123\"},\"vertex\":{\"thoughtSignature\":123}}",
+        "{\"googleVertex\":{\"thoughtSignature\":true},\"vertex\":{\"thoughtSignature\":true}}",
+        "{\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":{\"thoughtSignature\":null}}",
+    }) |meta| {
+        const start_ev = try alloc.print("{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{meta});
+        defer alloc.free(start_ev);
+        try Helper.expectSingleOptions(alloc, &.{ start_ev, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}" }, "", &.{}, "reasoning", meta);
+    }
+    for ([_][]const u8{
+        "{\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":null}",
+        "{\"googleVertex\":null,\"vertex\":{\"thoughtSignature\":\"SIG\"}}",
+    }) |invalid_meta| {
+        var replay = GatewayReplayBuilder{ .alloc = alloc };
+        defer replay.deinit();
+        const ev = try alloc.print("{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{invalid_meta});
+        defer alloc.free(ev);
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, ev, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidProviderState, replay.observe(parsed.value, 0, false));
+        const parsed_meta = try std.json.parseFromSlice(std.json.Value, alloc, invalid_meta, .{});
+        defer parsed_meta.deinit();
+        try std.testing.expectError(error.InvalidProviderState, mergeReplayMetadata(alloc, null, parsed_meta.value));
+    }
+
+    // (h) google namespace is untouched.
+    const google_pair = "{\"google\":{\"thoughtSignature\":\"SIG\"},\"googleVertex\":{\"thoughtSignature\":\"SIG\"}}";
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":" ++ google_pair ++ "}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", google_pair);
+    try Helper.expectSingleOptions(alloc, &.{
+        "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"google\":{\"thoughtSignature\":\"SIG\"},\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":{\"thoughtSignature\":\"SIG\"}}}",
+        "{\"type\":\"reasoning-end\",\"id\":\"r1\"}",
+    }, "", &.{}, "reasoning", google_pair);
+
+    // (i) 2.5 MiB duplicated thoughtSignature (5 MiB raw > 4 MiB cap) fits inside ProviderReplay.max_bytes.
+    const big_len: usize = 5 * 512 * 1024;
+    const big_sig = try alloc.alloc(u8, big_len);
+    defer alloc.free(big_sig);
+    @memset(big_sig, 'A');
+    const big_same = try alloc.print(
+        "{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{{\"googleVertex\":{{\"thoughtSignature\":\"{s}\"}},\"vertex\":{{\"thoughtSignature\":\"{s}\"}}}}}}",
+        .{ big_sig, big_sig },
+    );
+    defer alloc.free(big_same);
+    try std.testing.expect(big_same.len > types.ProviderReplay.max_bytes);
+    {
+        var replay = GatewayReplayBuilder{ .alloc = alloc };
+        defer replay.deinit();
+        const ev1 = try std.json.parseFromSlice(std.json.Value, alloc, big_same, .{});
+        defer ev1.deinit();
+        try replay.observe(ev1.value, 0, false);
+        const ev2 = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}", .{});
+        defer ev2.deinit();
+        try replay.observe(ev2.value, 0, false);
+        const raw = (try replay.finish("", &.{}, .keep)).?;
+        defer alloc.free(raw);
+        try std.testing.expect(raw.len <= types.ProviderReplay.max_bytes);
+        try std.testing.expect(replay.retained_bytes <= types.ProviderReplay.max_bytes);
+        const out_parsed = try std.json.parseFromSlice(std.json.Value, alloc, raw, .{});
+        defer out_parsed.deinit();
+        const opts = out_parsed.value.array.items[0].object.get("providerOptions").?.object;
+        try std.testing.expectEqual(big_len, opts.get("googleVertex").?.object.get("thoughtSignature").?.string.len);
+        try std.testing.expect(opts.get("vertex") == null);
+    }
+
+    // Allocation-failure safety on dedupe with sibling key (no leak, no caller mutation).
+    const OomCheck = struct {
+        fn run(a: std.mem.Allocator) !void {
+            var replay = GatewayReplayBuilder{ .alloc = a };
+            defer replay.deinit();
+            const parsed = try std.json.parseFromSlice(
+                std.json.Value,
+                a,
+                "{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{\"googleVertex\":{\"thoughtSignature\":\"SIG\"},\"vertex\":{\"thoughtSignature\":\"SIG\",\"serverToolCallId\":\"x\"}}}",
+                .{},
+            );
+            defer parsed.deinit();
+            try replay.observe(parsed.value, 0, false);
+            const end_ev = try std.json.parseFromSlice(std.json.Value, a, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}", .{});
+            defer end_ev.deinit();
+            try replay.observe(end_ev.value, 0, false);
+            const raw = (replay.finish("", &.{}, .keep) catch |err| switch (err) {
+                error.WriteFailed => return error.OutOfMemory,
+                else => return err,
+            }).?;
+            defer a.free(raw);
+            try std.testing.expect(parsed.value.object.get("providerMetadata").?.object.get("vertex").?.object.get("thoughtSignature") != null);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(testing_allocator.no_resize, OomCheck.run, .{});
+}
+
+test "GatewayReplayBuilder fuzz vertex thoughtSignature deduplication" {
+    const alloc = std.testing.allocator;
+    const Helper = struct {
+        const SigChoice = enum { missing, sig_a, sig_b, empty_str, null_val, int_val };
+        const ns_names = [_][]const u8{ "googleVertex", "vertex", "google", "other" };
+        const field_names = [_][]const u8{ "thoughtSignature", "serverToolCallId", "extra", "tag" };
+
+        fn writeEventWithMeta(
+            out: *std.Io.Writer,
+            kind: vercel_protocol.ReplayPartKind,
+            event_index: usize,
+            num_events: usize,
+            meta_json: []const u8,
+        ) !void {
+            switch (kind) {
+                .reasoning => {
+                    if (event_index == 0) {
+                        try out.print("{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{meta_json});
+                    } else if (event_index == 1 and num_events == 3) {
+                        try out.print("{{\"type\":\"reasoning-delta\",\"id\":\"r1\",\"delta\":\"\",\"providerMetadata\":{s}}}", .{meta_json});
+                    } else {
+                        try out.print("{{\"type\":\"reasoning-end\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{meta_json});
+                    }
+                },
+                .text => {
+                    if (event_index == 0) {
+                        try out.print("{{\"type\":\"text-start\",\"id\":\"t1\",\"providerMetadata\":{s}}}", .{meta_json});
+                    } else if (event_index == 1 and num_events == 3) {
+                        try out.print("{{\"type\":\"text-delta\",\"id\":\"t1\",\"delta\":\"\",\"providerMetadata\":{s}}}", .{meta_json});
+                    } else {
+                        try out.print("{{\"type\":\"text-end\",\"id\":\"t1\",\"providerMetadata\":{s}}}", .{meta_json});
+                    }
+                },
+                .tool_call => {
+                    if (event_index + 1 == num_events) {
+                        try out.print("{{\"type\":\"tool-call\",\"toolCallId\":\"c1\",\"toolName\":\"read_file\",\"input\":{{}},\"providerMetadata\":{s}}}", .{meta_json});
+                    } else if (event_index == 0) {
+                        try out.print("{{\"type\":\"tool-input-start\",\"id\":\"c1\",\"toolName\":\"read_file\",\"providerMetadata\":{s}}}", .{meta_json});
+                    } else {
+                        try out.print("{{\"type\":\"tool-input-delta\",\"id\":\"c1\",\"delta\":\"{{}}\",\"providerMetadata\":{s}}}", .{meta_json});
+                    }
+                },
+                .custom => unreachable,
+            }
+        }
+
+        fn jsonEq(a: std.json.Value, b: std.json.Value) bool {
+            if (std.meta.activeTag(a) != std.meta.activeTag(b)) return false;
+            return switch (a) {
+                .null => true,
+                .bool => |v| v == b.bool,
+                .integer => |v| v == b.integer,
+                .float => |v| v == b.float,
+                .number_string => |v| std.mem.eql(u8, v, b.number_string),
+                .string => |v| std.mem.eql(u8, v, b.string),
+                .array => |arr| blk: {
+                    if (arr.items.len != b.array.items.len) break :blk false;
+                    for (arr.items, b.array.items) |x, y| if (!jsonEq(x, y)) break :blk false;
+                    break :blk true;
+                },
+                .object => |obj| blk: {
+                    if (obj.count() != b.object.count()) break :blk false;
+                    var it = obj.iterator();
+                    while (it.next()) |entry| {
+                        const other = b.object.get(entry.key_ptr.*) orelse break :blk false;
+                        if (!jsonEq(entry.value_ptr.*, other)) break :blk false;
+                    }
+                    break :blk true;
+                },
+            };
+        }
+
+        fn snapshot(a: std.mem.Allocator, value: std.json.Value) ![]u8 {
+            var out: std.Io.Writer.Allocating = .init(a);
+            errdefer out.deinit();
+            try text_utils.writeJsonCompact(value, &out.writer);
+            return out.toOwnedSlice();
+        }
+    };
+
+    var prng = std.Random.DefaultPrng.init(0x2026_1234);
+    const rand = prng.random();
+    const kinds = [_]vercel_protocol.ReplayPartKind{ .reasoning, .text, .tool_call };
+    const calls = [_]types.ToolCall{.{ .id = "c1", .name = "read_file", .arguments_json = "{}" }};
+
+    for (0..500) |trial| {
+        var scratch = std.heap.ArenaAllocator.init(alloc);
+        defer scratch.deinit();
+        const arena = scratch.allocator();
+
+        const kind = kinds[rand.uintLessThan(usize, kinds.len)];
+        const num_events = rand.intRangeAtMost(usize, 1, 3);
+        const sig_a = if (trial % 17 == 0)
+            try arena.print("sig\\a\"{d}", .{trial})
+        else
+            try arena.print("sig-a-{d}", .{trial});
+        const sig_b = try arena.print("sig-b-{d}", .{trial});
+
+        var ns_sigs: [4]Helper.SigChoice = undefined;
+        for (&ns_sigs) |*choice| {
+            choice.* = switch (rand.intRangeAtMost(u8, 0, 7)) {
+                0, 1, 2 => .sig_a,
+                3 => .sig_b,
+                4 => .empty_str,
+                5 => .null_val,
+                6 => .int_val,
+                else => .missing,
+            };
+        }
+
+        var raw_merged: std.json.ObjectMap = .empty;
+        var replay = GatewayReplayBuilder{ .alloc = alloc };
+        defer replay.deinit();
+
+        var trace_events: std.Io.Writer.Allocating = .init(arena);
+        errdefer std.debug.print("fuzz trial {d} failed; events={s}\n", .{ trial, trace_events.written() });
+
+        for (0..num_events) |ev_idx| {
+            var meta_out: std.Io.Writer.Allocating = .init(arena);
+            try meta_out.writer.writeByte('{');
+            var wrote_ns = false;
+            var ns_order = [_]usize{ 0, 1, 2, 3 };
+            rand.shuffle(usize, &ns_order);
+            for (ns_order) |ni| {
+                if (rand.intRangeAtMost(u8, 0, 99) >= 65) continue;
+                const ns_name = Helper.ns_names[ni];
+                if (wrote_ns) try meta_out.writer.writeByte(',');
+                wrote_ns = true;
+                try text_utils.writeJsonCompact(ns_name, &meta_out.writer);
+                try meta_out.writer.writeAll(":{");
+                var wrote_field = false;
+                var field_order = [_]usize{ 0, 1, 2, 3 };
+                rand.shuffle(usize, &field_order);
+                for (field_order) |fi| {
+                    if (fi == 0) {
+                        if (ns_sigs[ni] == .missing or rand.intRangeAtMost(u8, 0, 99) >= 75) continue;
+                        if (wrote_field) try meta_out.writer.writeByte(',');
+                        wrote_field = true;
+                        try meta_out.writer.writeAll("\"thoughtSignature\":");
+                        const val: std.json.Value = switch (ns_sigs[ni]) {
+                            .sig_a => .{ .string = sig_a },
+                            .sig_b => .{ .string = sig_b },
+                            .empty_str => .{ .string = "" },
+                            .null_val => .null,
+                            .int_val => .{ .integer = @intCast(trial) },
+                            .missing => unreachable,
+                        };
+                        try text_utils.writeJsonCompact(val, &meta_out.writer);
+                    } else {
+                        if (rand.intRangeAtMost(u8, 0, 99) >= 30) continue;
+                        if (wrote_field) try meta_out.writer.writeByte(',');
+                        wrote_field = true;
+                        try text_utils.writeJsonCompact(Helper.field_names[fi], &meta_out.writer);
+                        try meta_out.writer.writeByte(':');
+                        const val: std.json.Value = switch (fi) {
+                            1 => .{ .string = try arena.print("srv-{d}-{d}", .{ trial, ev_idx }) },
+                            2 => .{ .integer = @intCast(ev_idx + 1) },
+                            3 => if (rand.boolean()) .{ .bool = rand.boolean() } else .null,
+                            else => unreachable,
+                        };
+                        try text_utils.writeJsonCompact(val, &meta_out.writer);
+                    }
+                }
+                try meta_out.writer.writeByte('}');
+            }
+            try meta_out.writer.writeByte('}');
+
+            const meta_parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, meta_out.written(), .{});
+            var ns_it = meta_parsed.object.iterator();
+            while (ns_it.next()) |ns_entry| {
+                const slot = try raw_merged.getOrPut(arena, ns_entry.key_ptr.*);
+                if (!slot.found_existing) slot.value_ptr.* = .{ .object = .empty };
+                var f_it = ns_entry.value_ptr.object.iterator();
+                while (f_it.next()) |f_entry| {
+                    try slot.value_ptr.object.put(arena, f_entry.key_ptr.*, f_entry.value_ptr.*);
+                }
+            }
+
+            var ev_out: std.Io.Writer.Allocating = .init(arena);
+            try Helper.writeEventWithMeta(&ev_out.writer, kind, ev_idx, num_events, meta_out.written());
+            try trace_events.writer.print("{s}\n", .{ev_out.written()});
+
+            const parsed = try std.json.parseFromSlice(std.json.Value, alloc, ev_out.written(), .{});
+            defer parsed.deinit();
+            const before = try Helper.snapshot(arena, parsed.value);
+            try replay.observe(parsed.value, 0, false);
+            const after = try Helper.snapshot(arena, parsed.value);
+            try std.testing.expectEqualStrings(before, after);
+        }
+
+        if (num_events == 1 and (kind == .reasoning or kind == .text)) {
+            const close_json = if (kind == .reasoning) "{\"type\":\"reasoning-end\",\"id\":\"r1\"}" else "{\"type\":\"text-end\",\"id\":\"t1\"}";
+            const close_parsed = try std.json.parseFromSlice(std.json.Value, alloc, close_json, .{});
+            defer close_parsed.deinit();
+            try replay.observe(close_parsed.value, 0, false);
+        }
+
+        const gv_raw = if (raw_merged.get("googleVertex")) |v| v.object else null;
+        const v_raw = if (raw_merged.get("vertex")) |v| v.object else null;
+        const gv_sig: ?[]const u8 = if (gv_raw) |obj| if (obj.get("thoughtSignature")) |val| if (val == .string) val.string else null else null else null;
+        const v_sig: ?[]const u8 = if (v_raw) |obj| if (obj.get("thoughtSignature")) |val| if (val == .string) val.string else null else null else null;
+        const should_dedupe = gv_sig != null and v_sig != null and std.mem.eql(u8, gv_sig.?, v_sig.?);
+        const vertex_had_only_sig = v_raw != null and v_raw.?.count() == 1 and v_raw.?.get("thoughtSignature") != null;
+
+        var expected_opts: std.json.ObjectMap = .empty;
+        var raw_it = raw_merged.iterator();
+        while (raw_it.next()) |ns_entry| {
+            const ns_name = ns_entry.key_ptr.*;
+            var dst: std.json.ObjectMap = .empty;
+            var f_it = ns_entry.value_ptr.object.iterator();
+            while (f_it.next()) |f_entry| {
+                if (should_dedupe and std.mem.eql(u8, ns_name, "vertex") and std.mem.eql(u8, f_entry.key_ptr.*, "thoughtSignature")) continue;
+                try dst.put(arena, f_entry.key_ptr.*, f_entry.value_ptr.*);
+            }
+            if (dst.count() > 0) try expected_opts.put(arena, ns_name, .{ .object = dst });
+        }
+
+        const finished = try replay.finish("", if (kind == .tool_call) &calls else &.{}, .keep);
+        defer if (finished) |buf| alloc.free(buf);
+
+        if (expected_opts.count() == 0) {
+            if (kind == .reasoning) {
+                const parsed = try std.json.parseFromSliceLeaky(std.json.Value, arena, finished.?, .{});
+                try std.testing.expectEqual(@as(usize, 1), parsed.array.items.len);
+                try std.testing.expect(parsed.array.items[0].object.get("providerOptions") == null);
+            } else {
+                try std.testing.expect(finished == null);
+            }
+            continue;
+        }
+
+        const parsed_out = try std.json.parseFromSliceLeaky(std.json.Value, arena, finished.?, .{});
+        try std.testing.expectEqual(@as(usize, 1), parsed_out.array.items.len);
+        const actual_val = parsed_out.array.items[0].object.get("providerOptions") orelse return error.TestUnexpectedResult;
+        const actual_opts = actual_val.object;
+        try std.testing.expect(Helper.jsonEq(.{ .object = expected_opts }, actual_val));
+
+        const actual_vertex = actual_opts.get("vertex");
+        if (should_dedupe) {
+            if (vertex_had_only_sig) {
+                try std.testing.expect(actual_vertex == null);
+            } else {
+                try std.testing.expect(actual_vertex != null);
+                try std.testing.expect(actual_vertex.?.object.get("thoughtSignature") == null);
+            }
+        } else if (v_raw != null and v_raw.?.get("thoughtSignature") != null) {
+            try std.testing.expect(actual_vertex != null);
+            try std.testing.expect(actual_vertex.?.object.get("thoughtSignature") != null);
+        }
+
+        // Idempotence: feeding the emitted providerOptions back through a fresh builder yields the same output.
+        const first_opts_json = try Helper.snapshot(arena, actual_val);
+        var replay2 = GatewayReplayBuilder{ .alloc = alloc };
+        defer replay2.deinit();
+        const rerun_start_json = try arena.print("{{\"type\":\"reasoning-start\",\"id\":\"r1\",\"providerMetadata\":{s}}}", .{first_opts_json});
+        const rerun_start = try std.json.parseFromSlice(std.json.Value, alloc, rerun_start_json, .{});
+        defer rerun_start.deinit();
+        try replay2.observe(rerun_start.value, 0, false);
+        const rerun_end = try std.json.parseFromSlice(std.json.Value, alloc, "{\"type\":\"reasoning-end\",\"id\":\"r1\"}", .{});
+        defer rerun_end.deinit();
+        try replay2.observe(rerun_end.value, 0, false);
+        const finished2 = (try replay2.finish("", &.{}, .keep)).?;
+        defer alloc.free(finished2);
+        const parsed2 = try std.json.parseFromSliceLeaky(std.json.Value, arena, finished2, .{});
+        const actual2 = parsed2.array.items[0].object.get("providerOptions") orelse return error.TestUnexpectedResult;
+        const second_opts_json = try Helper.snapshot(arena, actual2);
+        try std.testing.expectEqualStrings(first_opts_json, second_opts_json);
+    }
 }

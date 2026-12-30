@@ -257,6 +257,9 @@ pub const Status = struct {
     /// for would fail. Read from the file system after the first frame (`Runtime.checkCommands`); a start says how
     /// it went in its own words instead. The status line names it (`status_words.attention`).
     command_missing: bool = false,
+    fingerprint: u64 = 0,
+    approval_changed: bool = false,
+    meta: ?[]const u8 = null,
 };
 
 /// What a server's attempts since fx loaded its config did.
@@ -1042,6 +1045,7 @@ pub const Runtime = struct {
             if (s.tools_error) |t| o.tools_error = try alloc.dupe(u8, t);
             if (s.missing) |m| o.missing = try alloc.dupe(u8, m);
             if (s.instructions) |t| o.instructions = try alloc.dupe(u8, t);
+            if (s.meta) |m| o.meta = try alloc.dupe(u8, m);
             o.reason = try login_words.copy(alloc, s.reason);
         }
         return out;
@@ -3197,7 +3201,7 @@ pub const Runtime = struct {
         const a = next_arena.allocator();
         const out = try a.alloc(Status, r.resolved.servers.len);
         for (r.resolved.servers, out, 0..) |s, *o, i| {
-            o.* = .{ .name = s.name, .source = s.source, .transport = s.transport, .target = s.url orelse s.command, .state = .idle, .missing = s.missing };
+            o.* = .{ .name = s.name, .source = s.source, .transport = s.transport, .target = s.url orelse s.command, .state = .idle, .missing = s.missing, .fingerprint = s.fingerprint, .approval_changed = s.approval_changed, .meta = s.meta };
             if (s.held) |h| {
                 o.state = switch (h) {
                     .disabled => .disabled,
@@ -3353,7 +3357,16 @@ pub const Runtime = struct {
     /// A sign-in's end: kept for `/trace` first (`sign_in_events`), so what the shell then
     /// says is already in the report.
     fn signInEnded(r: *Runtime, notice: Notice, reason: sign_in_events.Reason) void {
-        if (signInEvent(notice)) |event| sign_in_events.record(event.server, event.kind, reason);
+        if (signInEvent(notice)) |event| {
+            sign_in_events.record(event.server, event.kind, reason);
+            debug_trace.eventf(
+                "mcp",
+                "mcp_sign_in_ended",
+                .{},
+                "v=1 server={s} kind={s} reason={s}",
+                .{ event.server, @tagName(event.kind), reason.name() },
+            );
+        }
         r.notify(notice);
     }
 
@@ -4479,6 +4492,7 @@ fn describeFailure(why: []const u8) []const u8 {
         .{ "AccessDenied", "its command could not be run (permission denied)" },
         .{ "SslCertFileUnusable", tls_roots.unusable_file_text },
         .{ "CertificateBundleLoadFailure", tls_roots.load_failed_text },
+        .{ "TlsCertificateKeyUsageNotAllowed", tls_roots.cert_key_usage_text },
     };
     for (known) |entry| if (std.mem.eql(u8, entry[0], why)) return entry[1];
     return why;

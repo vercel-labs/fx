@@ -10,7 +10,6 @@ const types = @import("../../shared/types.zig");
 const pathing = @import("../../workspace/pathing.zig");
 const debug_trace = @import("../../shared/debug_trace.zig");
 const json_depth = @import("../../shared/json_depth.zig");
-const sort_utils = @import("../../shared/sort_utils.zig");
 const file_mutation_contract = @import("../../tooling/file_mutation_contract.zig");
 const read_result_presentation = @import("../../tooling/read_tool_result_presentation.zig");
 const tooling_tool_admission = @import("../../tooling/tool_admission.zig");
@@ -247,34 +246,8 @@ fn writeParsedCall(
     try out.writeAll("json\x00");
     try out.writeAll(name);
     try out.writeAll("\x00");
-    try writeSortedJson(arena, out, arguments);
+    try text_utils.writeSortedJson(arena, out, arguments);
     try out.flush();
-}
-
-noinline fn writeSortedJson(arena: Allocator, out: *std.Io.Writer, value: std.json.Value) (Allocator.Error || std.Io.Writer.Error)!void {
-    switch (value) {
-        .object => |object| {
-            const keys = try arena.dupe([]const u8, object.keys());
-            sort_utils.sort([]const u8, keys, {}, sort_utils.lessThanBytes);
-            try out.writeByte('{');
-            for (keys, 0..) |key, index| {
-                if (index > 0) try out.writeByte(',');
-                try text_utils.writeJsonCompact(key, out);
-                try out.writeByte(':');
-                try writeSortedJson(arena, out, object.get(key).?);
-            }
-            try out.writeByte('}');
-        },
-        .array => |array| {
-            try out.writeByte('[');
-            for (array.items, 0..) |item, index| {
-                if (index > 0) try out.writeByte(',');
-                try writeSortedJson(arena, out, item);
-            }
-            try out.writeByte(']');
-        },
-        else => try text_utils.writeJsonCompact(value, out),
-    }
 }
 
 const TerminalValidationDigestDecision = struct {
@@ -540,7 +513,7 @@ fn writeShellErrorAllowlist(
         matched = true;
         try out.writeAll(field);
         try out.writeByte('=');
-        try writeSortedJson(arena, out, value);
+        try text_utils.writeSortedJson(arena, out, value);
         try out.writeByte(0);
     }
     if (!matched) return false;

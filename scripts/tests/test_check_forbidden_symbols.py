@@ -147,13 +147,57 @@ class MatchingRulesTests(unittest.TestCase):
             ],
         )
 
+    def test_linux_posix_errno_enum_variants_match(self) -> None:
+        entries = [
+            cfs.SymbolEntry("r", "__zig_tag_name_os.linux.E"),
+            cfs.SymbolEntry("r", "__zig_tag_name_os.linux.E__enum_42"),
+            cfs.SymbolEntry("r", "__zig_is_named_enum_value_os.linux.E"),
+            cfs.SymbolEntry("t", "__zig_is_named_enum_value_os.linux.E__enum_42"),
+            cfs.SymbolEntry("U", "__zig_tag_name_os.linux.E"),
+            cfs.SymbolEntry("U", "__zig_is_named_enum_value_os.linux.E__enum_42"),
+        ]
+        violations = cfs.check_symbols(entries, "linux.o")
+        self.assertEqual(
+            [(v.category, v.pattern, v.match) for v in violations],
+            [
+                (
+                    cfs.CATEGORY_DEFINED,
+                    "__zig_is_named_enum_value_os.linux.E",
+                    "__zig_is_named_enum_value_os.linux.E",
+                ),
+                (
+                    cfs.CATEGORY_DEFINED,
+                    "__zig_is_named_enum_value_os.linux.E",
+                    "__zig_is_named_enum_value_os.linux.E__enum_42",
+                ),
+                (
+                    cfs.CATEGORY_DEFINED,
+                    "__zig_tag_name_os.linux.E",
+                    "__zig_tag_name_os.linux.E",
+                ),
+                (
+                    cfs.CATEGORY_DEFINED,
+                    "__zig_tag_name_os.linux.E",
+                    "__zig_tag_name_os.linux.E__enum_42",
+                ),
+            ],
+        )
+
+    def test_check_symbols_handles_single_pass_generator(self) -> None:
+        gen = (entry for entry in [cfs.SymbolEntry("t", "l_ok.fn")])
+        self.assertEqual(cfs.check_symbols(gen, "gen.o"), [])
+
     def test_all_remaining_forbidden_patterns_and_markers_match(self) -> None:
-        self.assertEqual(len(cfs.FORBIDDEN_DEFINED_SUBSTRINGS), 16)
+        self.assertEqual(len(cfs.FORBIDDEN_DEFINED_SUBSTRINGS), 18)
         self.assertIn("crypto.aegis.", cfs.FORBIDDEN_DEFINED_SUBSTRINGS)
         self.assertIn("Sha224", cfs.FORBIDDEN_DEFINED_SUBSTRINGS)
+        self.assertIn("__zig_tag_name_os.linux.E", cfs.FORBIDDEN_DEFINED_SUBSTRINGS)
+        self.assertIn("__zig_is_named_enum_value_os.linux.E", cfs.FORBIDDEN_DEFINED_SUBSTRINGS)
         self.assertNotIn("json.static.innerParse", cfs.FORBIDDEN_DEFINED_SUBSTRINGS)
         self.assertEqual(len(cfs.FORBIDDEN_ANY_SYMBOLS), 15)
         self.assertEqual(len(cfs.FORBIDDEN_BINARY_MARKERS), 5)
+        self.assertEqual(len(cfs.SIMPLE_PANIC_MESSAGES), 27)
+        self.assertEqual(len(set(cfs.SIMPLE_PANIC_MESSAGES)), 27)
 
         defined_entries = [
             cfs.SymbolEntry("t", f"l_{pat}stub") for pat in cfs.FORBIDDEN_DEFINED_SUBSTRINGS
@@ -355,11 +399,348 @@ class CliTests(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertIn("llvm-nm", err)
 
-            # Failing nm tool.
+            # Failing nm tool (non-empty-symtab errors must remain exit 2).
             _write_fake_nm(root, "", exit_code=1, stderr="bad object")
             code, _, err = self._run_main(["--object", str(existing)], nm_dir=root)
             self.assertEqual(code, 2)
             self.assertIn("bad object", err)
+
+            # A path containing "no symbols" with a real error must remain exit 2.
+            _write_fake_nm(root, "", exit_code=1, stderr="/build/no symbols/fx.o: bad object")
+            code, _, err = self._run_main(["--object", str(existing)], nm_dir=root)
+            self.assertEqual(code, 2)
+            self.assertIn("bad object", err)
+
+            # Non-zero nm that still emitted a defined symbol must remain exit 2.
+            _write_fake_nm(
+                root,
+                "0000000000001000 t l_ok.fn\n",
+                exit_code=1,
+                stderr="fx.o: no symbols",
+            )
+            code, _, err = self._run_main(["--object", str(existing)], nm_dir=root)
+            self.assertEqual(code, 2)
+
+            # Missing or invalid --link-map.
+            code, _, err = self._run_main(["--link-map", str(root / "missing.map")])
+            self.assertEqual(code, 2)
+            self.assertIn("file not found", err)
+
+            bad_map = root / "bad.map"
+            bad_map.write_text("# Path: /build/fx\n# Symbols:\n", encoding="utf-8")
+            code, _, err = self._run_main(["--link-map", str(bad_map)])
+            self.assertEqual(code, 2)
+            self.assertIn("# Object files:", err)
+
+            # Out-of-range --min-simple-panic.
+            for bad_count in ("-1", "28"):
+                with self.subTest(bad_count=bad_count):
+                    code, _, err = self._run_main(
+                        ["--binary", str(existing), "--min-simple-panic", bad_count]
+                    )
+                    self.assertEqual(code, 2)
+                    self.assertIn("--min-simple-panic", err)
+
+    def test_require_symbols_rejects_stripped_and_empty_symtabs(self) -> None:
+        cases = [
+            ("empty stdout exit 0", "", 0, "", "0 defined symbols"),
+            (
+                "only undefined imports",
+                "                 U _malloc\n                 U _free\n",
+                0,
+                "",
+                "0 defined symbols",
+            ),
+            ("nm exit 0 no symbols stderr", "", 0, "fx: no symbols\n", "0 defined symbols"),
+            ("nm exit 1 no symbols stderr", "", 1, "nm: /build/fx: no symbols\n", "0 defined symbols"),
+            ("nm exit 1 no name list", "", 1, "nm: no name list.\n", "0 defined symbols"),
+            (
+                "strip -S -x globals only",
+                "\n".join(
+                    [
+                        "                 U _malloc",
+                        "0000000100000000 T __mh_execute_header",
+                        "0000000100001000 T _main",
+                        "0000000100002000 T ___pgso_inflate_once",
+                    ]
+                )
+                + "\n",
+                0,
+                "",
+                "0 local defined symbols (3 global/linker-only)",
+            ),
+            (
+                "zig macos -fstrip thunks and dyld_private only",
+                "\n".join(
+                    [
+                        "                 U _abort",
+                        "0000000100000000 T __mh_execute_header",
+                        "0000000100001000 T _main",
+                        "0000000100008000 D ___dso_handle",
+                        "0000000100008000 d dyld_private",
+                        "0000000100001200 t _abort__thunk",
+                    ]
+                )
+                + "\n",
+                0,
+                "",
+                "0 local defined symbols (5 global/linker-only)",
+            ),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = root / "fx"
+            artifact.write_bytes(b"clean")
+            for label, nm_out, exit_code, nm_err, expected_fragment in cases:
+                with self.subTest(case=label):
+                    _write_fake_nm(root, nm_out, exit_code=exit_code, stderr=nm_err)
+                    for base_argv in (
+                        ["--object", str(artifact)],
+                        ["--binary", str(artifact), "--check-binary-symbols"],
+                        ["--binary", str(artifact), "--check-binary-symbols", "--require-symbols"],
+                    ):
+                        code, out, err = self._run_main([*base_argv, "--json"], nm_dir=root)
+                        self.assertEqual(code, 1, f"{label}: {err}")
+                        self.assertEqual(err, "")
+                        payload = json.loads(out)
+                        self.assertFalse(payload["ok"])
+                        self.assertEqual(payload["counts_by_category"], {cfs.CATEGORY_EMPTY_SYMTAB: 1})
+                        self.assertIn(expected_fragment, payload["violations"][0]["match"])
+
+                    # Opt-out passes cleanly for both --object and --binary --check-binary-symbols.
+                    for opt_out_argv in (
+                        ["--object", str(artifact), "--no-require-symbols"],
+                        ["--binary", str(artifact), "--check-binary-symbols", "--no-require-symbols"],
+                    ):
+                        code, _, err = self._run_main(opt_out_argv, nm_dir=root)
+                        self.assertEqual(code, 0, f"{label}: {err}")
+
+                    # Without --check-binary-symbols, --binary skips nm and passes.
+                    code, _, err = self._run_main(["--binary", str(artifact)], nm_dir=None)
+                    self.assertEqual(code, 0, f"{label}: {err}")
+
+    def test_require_symbols_rejects_elf_synthetic_only_and_nontext_only(self) -> None:
+        synthetic_elf_nm = "\n".join(
+            [
+                "                 U malloc",
+                "0000000000000000 T main",
+                "0000000000000100 t OUTLINED_FUNCTION_0",
+                "0000000000000120 t _OUTLINED_FUNCTION_1",
+                "0000000000000140 t _pgso.merged.0",
+                "0000000000000160 t pgso.ensure_cold_rodata.0",
+                "0000000000000180 t .Ltmp0",
+                "00000000000001a0 t .LBB0_1",
+                "00000000000001c0 t .L__anon_42",
+                "00000000000001e0 t __anon_99",
+                "0000000000000200 r .LCPI0_0",
+                "0000000000000220 r .L.str.1",
+                "0000000000000240 r .LJTI0_0",
+            ]
+        ) + "\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            artifact = root / "fx.o"
+            artifact.write_bytes(b"clean")
+
+            # Synthetic ELF symbols alone must fail with ELF private-linkage hint.
+            _write_fake_nm(root, synthetic_elf_nm)
+            code, out, err = self._run_main(["--object", str(artifact), "--json"], nm_dir=root)
+            self.assertEqual(code, 1, err)
+            self.assertEqual(err, "")
+            payload = json.loads(out)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["counts_by_category"], {cfs.CATEGORY_EMPTY_SYMTAB: 1})
+            msg = payload["violations"][0]["match"]
+            self.assertIn("private", msg)
+            self.assertIn("ir_size.py name-functions", msg)
+
+            # Synthetic ELF symbols plus non-text local data (still 0 real `t`) must still fail.
+            _write_fake_nm(root, synthetic_elf_nm + "0000000000000300 b core.state.global\n")
+            code, out, err = self._run_main(["--object", str(artifact), "--json"], nm_dir=root)
+            self.assertEqual(code, 1, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["counts_by_category"], {cfs.CATEGORY_EMPTY_SYMTAB: 1})
+            self.assertIn("name-functions", payload["violations"][0]["match"])
+
+            # Non-synthetic local data without any `t` symbol must also fail empty_symtab.
+            _write_fake_nm(root, "0000000000000000 T main\n0000000000000300 r core.const_tbl\n")
+            code, out, err = self._run_main(["--object", str(artifact), "--json"], nm_dir=root)
+            self.assertEqual(code, 1, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["counts_by_category"], {cfs.CATEGORY_EMPTY_SYMTAB: 1})
+            self.assertIn("0 inspectable local text symbols", payload["violations"][0]["match"])
+
+            # Adding a real local `t` function passes.
+            _write_fake_nm(root, synthetic_elf_nm + "0000000000000400 t core.main.run\n")
+            code, _, err = self._run_main(["--object", str(artifact)], nm_dir=root)
+            self.assertEqual(code, 0, err)
+
+    def test_allow_musl_malloc_smp_flag(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            obj = root / "fx.o"
+            obj.write_bytes(b"clean")
+            _write_fake_nm(
+                root,
+                "\n".join(
+                    [
+                        "0000000000000100 t core.main.run",
+                        "0000000000000200 b .Lheap.SmpAllocator.thread_index",
+                        "0000000000000300 t heap.SmpAllocator.alloc",
+                    ]
+                )
+                + "\n",
+            )
+
+            # Default rejects heap.SmpAllocator.
+            code, out, err = self._run_main(["--object", str(obj), "--json"], nm_dir=root)
+            self.assertEqual(code, 1, err)
+            payload = json.loads(out)
+            self.assertEqual(
+                {v["pattern"] for v in payload["violations"]},
+                {"heap.SmpAllocator."},
+            )
+
+            # --allow-musl-malloc-smp allows heap.SmpAllocator.
+            code, _, err = self._run_main(
+                ["--object", str(obj), "--allow-musl-malloc-smp"], nm_dir=root
+            )
+            self.assertEqual(code, 0, err)
+
+            # --no-allow-musl-malloc-smp rejects it again.
+            code, _, err = self._run_main(
+                ["--object", str(obj), "--allow-musl-malloc-smp", "--no-allow-musl-malloc-smp"],
+                nm_dir=root,
+            )
+            self.assertEqual(code, 1, err)
+
+            # Other forbidden symbols stay rejected even with --allow-musl-malloc-smp.
+            _write_fake_nm(
+                root,
+                "\n".join(
+                    [
+                        "0000000000000100 t core.main.run",
+                        "0000000000000200 b .Lheap.SmpAllocator.thread_index",
+                        "0000000000000300 t crypto.Sha1.final",
+                    ]
+                )
+                + "\n",
+            )
+            code, out, err = self._run_main(
+                ["--object", str(obj), "--allow-musl-malloc-smp", "--json"], nm_dir=root
+            )
+            self.assertEqual(code, 1, err)
+            payload = json.loads(out)
+            self.assertEqual([v["pattern"] for v in payload["violations"]], ["Sha1."])
+
+    def test_require_symbols_still_reports_forbidden_undefined_symbol(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_fake_nm(root, "                 U ___divtf3\n", exit_code=1, stderr="fx: no symbols\n")
+            binary = root / "fx"
+            binary.write_bytes(b"clean")
+            code, out, err = self._run_main(
+                ["--binary", str(binary), "--check-binary-symbols", "--json"],
+                nm_dir=root,
+            )
+            self.assertEqual(code, 1, err)
+            payload = json.loads(out)
+            self.assertEqual(
+                payload["counts_by_category"],
+                {cfs.CATEGORY_ANY: 1, cfs.CATEGORY_EMPTY_SYMTAB: 1},
+            )
+
+    def test_link_map_rejects_static_compiler_rt_archive(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            clean_map = root / "clean.map"
+            clean_map.write_bytes(
+                b"# Path: /build/libcompiler_rt.a/fx\n"
+                b"# Arch: arm64\n"
+                b"# Object files:\n"
+                b"[  0] linker synthesized\n"
+                b"[  1] /build/fx.o\n"
+                b"[  2] /Library/Developer/SDKs/MacOSX.sdk/usr/lib/libSystem.tbd\n"
+                b"[  3] /Library/Developer/SDKs/MacOSX.sdk/usr/lib/system/libcompiler_rt.tbd\n"
+                b"# Sections:\n"
+                b"# Symbols:\n"
+                b"0x1000\t0x10\t[  1] l_str_libcompiler_rt.a_\xff\n"
+            )
+            code, out, err = self._run_main(["--link-map", str(clean_map)], nm_dir=None)
+            self.assertEqual(code, 0, err)
+            self.assertIn("passed", out)
+
+            bad_map = root / "bad.map"
+            bad_map.write_text(
+                "\n".join(
+                    [
+                        "# Path: /build/fx",
+                        "# Arch: arm64",
+                        "# Object files:",
+                        "[  0] linker synthesized",
+                        "[  1] /build/fx.o",
+                        "[  2] /opt/zig-cache/o/abc/libcompiler_rt.a(compiler_rt_zcu.o)",
+                        "[  3] /Library/Developer/SDKs/MacOSX.sdk/usr/lib/libSystem.tbd",
+                        "# Sections:",
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            code, out, err = self._run_main(["--link-map", str(bad_map), "--json"], nm_dir=None)
+            self.assertEqual(code, 1, err)
+            self.assertEqual(err, "")
+            payload = json.loads(out)
+            self.assertEqual(payload["counts_by_category"], {cfs.CATEGORY_LINK_MAP: 1})
+            self.assertEqual(payload["violations"][0]["pattern"], "libcompiler_rt.a")
+            self.assertIn("libcompiler_rt.a(compiler_rt_zcu.o)", payload["violations"][0]["match"])
+
+            code, _, err = self._run_main(
+                ["--link-map", str(bad_map), "--allow", "libcompiler_rt.a"],
+                nm_dir=None,
+            )
+            self.assertEqual(code, 0, err)
+
+    def test_min_simple_panic_threshold(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_fake_nm(root, "0000000000001000 t l_ok.fn\n")
+            obj = root / "fx.o"
+            obj.write_bytes(b"\x00")
+            empty_bin = root / "empty"
+            empty_bin.write_bytes(b"hello")
+            partial_bin = root / "partial"
+            partial_bin.write_bytes(b"\x00".join(cfs.SIMPLE_PANIC_MESSAGES[:21]))
+
+            # Omitted flag and minimum 0 allow zero panic strings.
+            code, _, err = self._run_main(["--binary", str(empty_bin)], nm_dir=None)
+            self.assertEqual(code, 0, err)
+            code, _, err = self._run_main(
+                ["--binary", str(empty_bin), "--min-simple-panic", "0"], nm_dir=None
+            )
+            self.assertEqual(code, 0, err)
+
+            # Without --binary, --min-simple-panic is not applied.
+            code, _, err = self._run_main(
+                ["--object", str(obj), "--min-simple-panic", "21"], nm_dir=root
+            )
+            self.assertEqual(code, 0, err)
+
+            # Exact threshold passes; threshold + 1 fails with CATEGORY_SAFETY_PANIC.
+            code, _, err = self._run_main(
+                ["--binary", str(partial_bin), "--min-simple-panic", "21"], nm_dir=None
+            )
+            self.assertEqual(code, 0, err)
+
+            code, out, err = self._run_main(
+                ["--binary", str(partial_bin), "--min-simple-panic", "22", "--json"],
+                nm_dir=None,
+            )
+            self.assertEqual(code, 1, err)
+            payload = json.loads(out)
+            self.assertEqual(payload["counts_by_category"], {cfs.CATEGORY_SAFETY_PANIC: 1})
+            self.assertEqual(payload["violations"][0]["pattern"], "min_simple_panic>=22")
+            self.assertIn("21/27", payload["violations"][0]["match"])
 
     def test_module_cli_subprocess_and_terminal_escaping(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

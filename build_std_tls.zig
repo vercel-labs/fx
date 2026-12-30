@@ -47,6 +47,26 @@ const certificate_replacements = [_]Replacement{
     },
     .{
         .old =
+        \\            const mod_bits = public_key.n.bits();
+        \\            const em_dec = try encrypt(modulus_len, sig, public_key);
+        \\
+        \\            try EMSA_PSS_VERIFY(msg, &em_dec, mod_bits - 1, Hash.digest_length, Hash);
+        \\
+        ,
+        .new =
+        \\            const mod_bits = public_key.n.bits();
+        \\            if (mod_bits < 2) return error.InvalidSignature;
+        \\            const em_len = (mod_bits - 2) / 8 + 1;
+        \\            if (em_len > modulus_len) return error.InvalidSignature;
+        \\            const em_dec = try encrypt(modulus_len, sig, public_key);
+        \\            if (!std.mem.allEqual(u8, em_dec[0 .. modulus_len - em_len], 0)) return error.InvalidSignature;
+        \\
+        \\            try EMSA_PSS_VERIFY(msg, em_dec[modulus_len - em_len ..], mod_bits - 1, Hash.digest_length, Hash);
+        \\
+        ,
+    },
+    .{
+        .old =
         \\        switch (parsed_subject.signature_algorithm) {
         \\            inline .sha1WithRSAEncryption,
         \\            .sha224WithRSAEncryption,
@@ -105,6 +125,32 @@ const certificate_replacements = [_]Replacement{
         \\    if (cert.buffer[elem.slice.start] != 0) return error.CertificateHasInvalidBitString;
         \\    return .{ .start = elem.slice.start + 1, .end = elem.slice.end };
         \\}
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\    switch (modulus.len) {
+        \\        inline 128, 256, 384, 512 => |modulus_len| {
+        \\
+        ,
+        .new =
+        \\    if (comptime builtin.is_test) rsa.emitKeySizeForTest(.rsa_key_size_check, .cert_sig, modulus, null);
+        \\    switch (modulus.len) {
+        \\        inline 256, 384, 512 => |modulus_len| {
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\        else => return error.CertificateSignatureUnsupportedBitCount,
+        \\
+        ,
+        .new =
+        \\        else => {
+        \\            if (comptime builtin.is_test) rsa.emitKeySizeForTest(.rsa_key_size_rejected, .cert_sig, modulus, null);
+        \\            return error.CertificateSignatureUnsupportedBitCount;
+        \\        },
         \\
         ,
     },
@@ -254,6 +300,53 @@ const certificate_replacements = [_]Replacement{
         \\
         ,
     },
+    .{
+        .old =
+        \\pub const rsa = struct {
+        \\
+        ,
+        .new =
+        \\pub const rsa = struct {
+        \\    const min_modulus_bits = 2048;
+        \\    pub const KeySizeTraceEvent = struct {
+        \\        pub const Kind = enum { rsa_key_size_check, rsa_key_size_rejected, rsa_key_size_ok };
+        \\        pub const Stage = enum { public_key, cert_sig, handshake_sig };
+        \\        v: u8 = 1, kind: Kind, stage: Stage, bits: usize, modulus_len: usize,
+        \\    };
+        \\    const KeySizeTraceHook = if (builtin.is_test) ?*const fn (KeySizeTraceEvent) void else void;
+        \\    threadlocal var key_size_trace_hook: KeySizeTraceHook = if (builtin.is_test) null else {};
+        \\    pub fn setKeySizeTraceHookForTest(hook: KeySizeTraceHook) KeySizeTraceHook {
+        \\        if (comptime !builtin.is_test) @compileError("setKeySizeTraceHookForTest is test-only");
+        \\        const prev = key_size_trace_hook;
+        \\        key_size_trace_hook = hook;
+        \\        return prev;
+        \\    }
+        \\    pub inline fn emitKeySizeForTest(kind: KeySizeTraceEvent.Kind, stage: KeySizeTraceEvent.Stage, m: []const u8, bits: ?usize) void {
+        \\        if (comptime !builtin.is_test) @compileError("emitKeySizeForTest is test-only");
+        \\        if (key_size_trace_hook) |h| {
+        \\            const trimmed = mem.trimStart(u8, m, &.{0});
+        \\            const b: usize = bits orelse if (trimmed.len == 0) 0 else (trimmed.len - 1) *| 8 +| (8 - @as(usize, @clz(trimmed[0])));
+        \\            h(.{ .kind = kind, .stage = stage, .bits = b, .modulus_len = m.len });
+        \\        }
+        \\    }
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\            if (_n.bits() < 512) return error.CertificatePublicKeyInvalid;
+        \\
+        ,
+        .new =
+        \\            if (comptime builtin.is_test) emitKeySizeForTest(.rsa_key_size_check, .public_key, modulus_bytes, _n.bits());
+        \\            if (_n.bits() < min_modulus_bits) {
+        \\                if (comptime builtin.is_test) emitKeySizeForTest(.rsa_key_size_rejected, .public_key, modulus_bytes, _n.bits());
+        \\                return error.CertificatePublicKeyInvalid;
+        \\            }
+        \\            if (comptime builtin.is_test) emitKeySizeForTest(.rsa_key_size_ok, .public_key, modulus_bytes, _n.bits());
+        \\
+        ,
+    },
 };
 
 const tls_replacements = [_]Replacement{
@@ -302,12 +395,46 @@ const tls_replacements = [_]Replacement{
 const tls_client_replacements = [_]Replacement{
     .{
         .old =
+        \\    TlsCertificateNotVerified,
+        \\    TlsBadSignatureScheme,
+        \\
+        ,
+        .new =
+        \\    TlsCertificateNotVerified,
+        \\    TlsCertificateKeyUsageNotAllowed,
+        \\    TlsBadSignatureScheme,
+        \\
+        ,
+    },
+    .{
+        .old =
         \\    var cert_index: usize = 0;
         \\
         ,
         .new =
         \\    var cert_index: usize = 0;
         \\    var non_self_issued_intermediates: usize = 0;
+        \\    var seen_certificate_msg: bool = false;
+        \\    var nc_subjects: [Certificate.chain_check.max_chain_certs][]const u8 = undefined;
+        \\    var nc_subject_count: usize = 0;
+        \\    var nc_budget: usize = Certificate.chain_check.max_name_constraint_checks;
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\                        if (cipher_state == .application) return error.TlsUnexpectedMessage;
+        \\                        switch (handshake_state) {
+        \\                            .certificate => {},
+        \\                            .trust_chain_established => break :cert,
+        \\                            else => return error.TlsUnexpectedMessage,
+        \\                        }
+        \\
+        ,
+        .new =
+        \\                        if (cipher_state == .application or seen_certificate_msg) return error.TlsUnexpectedMessage;
+        \\                        if (handshake_state != .certificate) return error.TlsUnexpectedMessage;
+        \\                        seen_certificate_msg = true;
         \\
         ,
     },
@@ -343,9 +470,9 @@ const tls_client_replacements = [_]Replacement{
         ,
         .new =
         \\                                if (options.ca == .bundle) {
-        \\                                    Certificate.chain_check.checkLeaf(subject_der, subject.pub_key_algo == .rsaEncryption) catch {
-        \\                                        return error.TlsCertificateNotVerified;
-        \\                                    };
+        \\                                    Certificate.chain_check.checkLeaf(subject_der) catch |err| return if (err == error.KeyUsageNotAllowed) error.TlsCertificateKeyUsageNotAllowed else error.TlsCertificateNotVerified;
+        \\                                    nc_subjects[0] = subject_der;
+        \\                                    nc_subject_count = 1;
         \\                                }
         \\
         \\                                // Keep track of the public key for the
@@ -354,10 +481,12 @@ const tls_client_replacements = [_]Replacement{
         \\                            } else {
         \\                                try prev_cert.verify(subject, now_sec);
         \\                                if (options.ca == .bundle) {
-        \\                                    Certificate.chain_check.checkIntermediate(subject_der, non_self_issued_intermediates) catch {
-        \\                                        return error.TlsCertificateNotVerified;
-        \\                                    };
+        \\                                    const verify_host: ?[]const u8 = if (options.host == .explicit) host else null;
+        \\                                    Certificate.chain_check.checkIntermediate(subject_der, non_self_issued_intermediates) catch return error.TlsCertificateNotVerified;
+        \\                                    Certificate.chain_check.checkNameConstraints(subject_der, nc_subjects[0..nc_subject_count], verify_host, &nc_budget) catch return error.TlsCertificateNotVerified;
         \\                                    if (!mem.eql(u8, subject.subject(), subject.issuer())) {
+        \\                                        nc_subjects[nc_subject_count] = subject_der;
+        \\                                        nc_subject_count += 1;
         \\                                        non_self_issued_intermediates += 1;
         \\                                    }
         \\                                }
@@ -382,9 +511,9 @@ const tls_client_replacements = [_]Replacement{
         \\                                        const anchor_index = ca.bundle.find(subject.issuer()) orelse break :blk error.TlsCertificateNotVerified;
         \\                                        const anchor_der = Certificate.chain_check.outerSlice(ca.bundle.bytes.items, anchor_index) orelse break :blk error.TlsCertificateNotVerified;
         \\                                        if (!(cert_index == 0 and mem.eql(u8, subject_der, anchor_der))) {
-        \\                                            Certificate.chain_check.checkTrustAnchor(anchor_der, non_self_issued_intermediates) catch {
-        \\                                                break :blk error.TlsCertificateNotVerified;
-        \\                                            };
+        \\                                            const verify_host: ?[]const u8 = if (options.host == .explicit) host else null;
+        \\                                            Certificate.chain_check.checkTrustAnchor(anchor_der, non_self_issued_intermediates) catch break :blk error.TlsCertificateNotVerified;
+        \\                                            Certificate.chain_check.checkNameConstraints(anchor_der, nc_subjects[0..nc_subject_count], verify_host, &nc_budget) catch break :blk error.TlsCertificateNotVerified;
         \\                                        }
         \\                                    } else |err| err;
         \\                                    break :verify res;
@@ -400,15 +529,21 @@ const tls_client_replacements = [_]Replacement{
         \\                        const sig = RsaSignature.fromBytes(modulus_len, encoded_sig);
         \\                        try RsaSignature.concatVerify(modulus_len, &sig, msg, key, Hash);
         \\                    },
+        \\                    else => return error.TlsBadRsaSignatureBitCount,
         \\
         ,
         .new =
+        \\                if (comptime builtin.is_test) Certificate.rsa.emitKeySizeForTest(.rsa_key_size_check, .handshake_sig, modulus, null);
         \\                switch (modulus.len) {
-        \\                    inline 128, 256, 384, 512 => |modulus_len| {
+        \\                    inline 256, 384, 512 => |modulus_len| {
         \\                        if (encoded_sig.len != modulus_len) return error.InvalidEncoding;
         \\                        const key: PublicKey = try .fromBytes(exponent, modulus);
         \\                        const sig = RsaSignature.fromBytes(modulus_len, encoded_sig);
         \\                        try RsaSignature.concatVerify(modulus_len, &sig, msg, key, Hash);
+        \\                    },
+        \\                    else => {
+        \\                        if (comptime builtin.is_test) Certificate.rsa.emitKeySizeForTest(.rsa_key_size_rejected, .handshake_sig, modulus, null);
+        \\                        return error.TlsBadRsaSignatureBitCount;
         \\                    },
         \\
         ,
@@ -579,6 +714,30 @@ const http_client_replacements = [_]Replacement{
         \\        try out.writeAll(encoder.encode(&enc, w.buffered()));
         \\    }
         \\};
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\pub const ConnectTcpError = error{
+        \\    TlsInitializationFailed,
+        \\
+        ,
+        .new =
+        \\pub const ConnectTcpError = error{
+        \\    TlsInitializationFailed,
+        \\    TlsCertificateKeyUsageNotAllowed,
+        \\
+        ,
+    },
+    .{
+        .old =
+        \\                else => return error.TlsInitializationFailed,
+        \\
+        ,
+        .new =
+        \\                error.TlsCertificateKeyUsageNotAllowed => |e| return e,
+        \\                else => return error.TlsInitializationFailed,
         \\
         ,
     },

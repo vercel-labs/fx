@@ -1034,17 +1034,18 @@ fn validateMutation(mutation: SettingsMutation) !void {
         .project_mcp => |project_mcp| {
             try validateWorkspaceRoot(project_mcp.workspace_root);
             switch (project_mcp.action) {
-                .approve, .reject => |name| {
-                    if (name.len == 0 or name.len > 1024 or
-                        !std.unicode.utf8ValidateSlice(name) or
-                        std.mem.findScalar(u8, name, 0) != null)
-                    {
-                        return error.InvalidDurableField;
-                    }
-                },
-                .approve_all, .revoke_all, .reset => {},
+                .approve, .reject => |entry| try validateProjectMcpEntry(entry, project_mcp.action == .approve),
+                .approve_all, .pin => |entries| for (entries) |entry| try validateProjectMcpEntry(entry, true),
+                .revoke_all, .reset => {},
             }
         },
+    }
+}
+
+noinline fn validateProjectMcpEntry(entry: []const u8, pinned: bool) !void {
+    const name = if (pinned) project_config.splitEntry(entry).name else entry;
+    if (name.len == 0 or name.len > 1024 or !std.unicode.utf8ValidateSlice(entry) or std.mem.findScalar(u8, entry, 0) != null) {
+        return error.InvalidDurableField;
     }
 }
 
@@ -2511,8 +2512,8 @@ fn validateCandidate(
         // An action that only takes choices away can leave the workspace entry empty, and an empty entry is removed
         // (removeWorkspaceIfEmpty), so its absence is the valid result.
         .project_mcp => |project_mcp| switch (project_mcp.action) {
-            .reset, .revoke_all => true,
-            .approve, .reject, .approve_all => false,
+            .reset, .revoke_all, .approve_all, .pin => true,
+            .approve, .reject => false,
         },
         else => false,
     };
@@ -4502,6 +4503,33 @@ test "indeterminate project MCP rejection may expose reduced settings" {
     defer alloc.free(bytes);
     try std.testing.expect(std.mem.find(u8, bytes, project_config.disabled_servers_key) != null);
     try std.testing.expect(std.mem.find(u8, bytes, project_config.enabled_servers_key) == null);
+}
+
+test "project MCP validation checks reject entries literally and allows tab-pinned 1024-byte approvals" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), "home");
+    try tmp.dir.createDirPath(io_mod.getIo(), "workspace");
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "home");
+    defer alloc.free(home);
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, "workspace");
+    defer alloc.free(workspace);
+    var store = try Store.initFromHome(alloc, home, .writable);
+    defer store.deinit(alloc);
+
+    const ok_reject = text_utils.repeat("r", 1007) ++ "@0123456789abcdef";
+    const long_at = text_utils.repeat("r", 1008) ++ "@0123456789abcdef";
+    const long_tab = text_utils.repeat("r", 1024) ++ "\t0123456789abcdef";
+    try std.testing.expectError(error.InvalidDurableField, store.applyProjectMcpMutation(alloc, .{ .workspace_root = workspace, .action = .{ .reject = long_at } }));
+    try std.testing.expectError(error.InvalidDurableField, store.applyProjectMcpMutation(alloc, .{ .workspace_root = workspace, .action = .{ .reject = long_tab } }));
+    try std.testing.expectError(error.InvalidDurableField, store.applyProjectMcpMutation(alloc, .{ .workspace_root = workspace, .action = .{ .reject = "a\x00b" } }));
+    var r_ok = try store.applyProjectMcpMutation(alloc, .{ .workspace_root = workspace, .action = .{ .reject = ok_reject } });
+    defer r_ok.deinit(alloc);
+    try std.testing.expect(r_ok == .committed);
+    var a_ok = try store.applyProjectMcpMutation(alloc, .{ .workspace_root = workspace, .action = .{ .approve = long_tab } });
+    defer a_ok.deinit(alloc);
+    try std.testing.expect(a_ok == .committed);
 }
 
 test "indeterminate migration retains recovery metadata for the caller" {

@@ -167,10 +167,7 @@ pub const Target = union(Channel) {
         if (self.channel() != current.channel) return true;
         return switch (self) {
             .stable => |stable| compareVersions(stable.version, current.version) == .gt,
-            .dev => |dev| if (dev.build > 0 and current.build > 0)
-                dev.build > current.build
-            else
-                !revisionsEqual(dev.revision, current.revision),
+            .dev => |dev| if (current.build > 0) dev.build > current.build else compareVersions(dev.version, current.version) != .lt and !revisionsEqual(dev.revision, current.revision),
         };
     }
 
@@ -379,13 +376,13 @@ test "a dev manifest installs only a higher build number when both builds carry 
     try std.testing.expectEqual(@as(u32, 101), newer.build());
 }
 
-test "a dev manifest without a build number, or a build that has none, keeps the commit rule" {
+test "a dev manifest without a build number cannot downgrade a numbered build, and unnumbered builds reject lower versions" {
     const alloc = std.testing.allocator;
     var unnumbered = try Target.parseDevManifest(alloc, "{\"version\":\"0.0.18\",\"commit\":\"1111111111111111111111111111111111111111\"}");
     defer unnumbered.deinit(alloc);
     try std.testing.expectEqual(@as(u32, 0), unnumbered.build());
     const numbered_build: CurrentBuild = .{ .channel = .dev, .version = "0.0.18", .revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .build = 100 };
-    try std.testing.expect(unnumbered.shouldInstall(numbered_build));
+    try std.testing.expect(!unnumbered.shouldInstall(numbered_build));
 
     var numbered = try Target.parseDevManifest(alloc, "{\"version\":\"0.0.18\",\"commit\":\"1111111111111111111111111111111111111111\",\"build\":7}");
     defer numbered.deinit(alloc);
@@ -393,6 +390,9 @@ test "a dev manifest without a build number, or a build that has none, keeps the
     try std.testing.expect(numbered.shouldInstall(unnumbered_build));
     const same_commit: CurrentBuild = .{ .channel = .dev, .version = "0.0.18", .revision = "1111111111111111111111111111111111111111" };
     try std.testing.expect(!numbered.shouldInstall(same_commit));
+    var lower = try Target.parseDevManifest(alloc, "{\"version\":\"0.0.17\",\"commit\":\"2222222222222222222222222222222222222222\",\"build\":7}");
+    defer lower.deinit(alloc);
+    try std.testing.expect(!lower.shouldInstall(unnumbered_build));
 }
 
 test "a dev manifest ignores a build number that is not a positive whole number" {

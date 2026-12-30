@@ -1135,8 +1135,9 @@ fn accentTrailingDiffStats(
     text: []const u8,
     ambient_style: []const u8,
 ) ![]u8 {
-    const added_style = ui_render.diff_added_marker_style;
-    const removed_style = ui_render.diff_removed_marker_style;
+    const markers = ui_render.currentStyles();
+    const added_style = markers.diff_added_marker_style;
+    const removed_style = markers.diff_removed_marker_style;
     if (added_style.len == 0 and removed_style.len == 0) return try alloc.dupe(u8, text);
     const reset = "\x1b[0m";
 
@@ -2609,8 +2610,9 @@ fn pluralWord(count: usize, singular: []const u8, plural_form: []const u8) []con
 /// Writes " +N -M" with the same accents the rows' diff counts use, then
 /// returns to the header's own style.
 fn writeDiffTotals(writer: *std.Io.Writer, diff: DiffTotals, style: SummaryStyle) !void {
-    if (diff.added > 0) try writeDiffCount(writer, "+", diff.added, ui_render.diff_added_marker_style, style);
-    if (diff.removed > 0) try writeDiffCount(writer, "-", diff.removed, ui_render.diff_removed_marker_style, style);
+    const markers = ui_render.currentStyles();
+    if (diff.added > 0) try writeDiffCount(writer, "+", diff.added, markers.diff_added_marker_style, style);
+    if (diff.removed > 0) try writeDiffCount(writer, "-", diff.removed, markers.diff_removed_marker_style, style);
 }
 
 /// " +2", or with an accent, " <accent>+2<reset><text style>".
@@ -5934,22 +5936,22 @@ test "a fetch row names its pages from the path the URL reader shows, so a URL i
     const docs = "https://example.com/docs";
     const Case = struct { entries: []const TranscriptEntry, details: []const ToolDetailRecord, rows: []const u8 };
     const cases = [_]Case{
-        // Two pages named "x" add the part of the shown path before it.
+        // Both nested URLs collapse to `[redacted]`, so neither adds a leaking path prefix.
         .{
             .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(first)), fetchEntryForTest(2, liveFetchStatusForTest(second)) },
             .details = &.{ fetchDetailForTest(1, first, .completed), fetchDetailForTest(2, second, .completed) },
-            .rows = "● Fetched [redacted]@other.com/x, [redacted]@third.com/x · example.com",
+            .rows = "● Fetched [redacted], [redacted] · example.com",
         },
         .{
             .entries = &.{fetchEntryForTest(1, liveFetchStatusForTest(last_part))},
             .details = &.{fetchDetailForTest(1, last_part, .completed)},
-            .rows = "● Fetched [redacted]@other.com · example.com",
+            .rows = "● Fetched [redacted] · example.com",
         },
         // A shared row names each page from its shown path too.
         .{
             .entries = &.{ fetchEntryForTest(1, liveFetchStatusForTest(last_part)), fetchEntryForTest(2, liveFetchStatusForTest(docs)) },
             .details = &.{ fetchDetailForTest(1, last_part, .completed), fetchDetailForTest(2, docs, .completed) },
-            .rows = "● Fetched [redacted]@other.com, docs · example.com",
+            .rows = "● Fetched [redacted], docs · example.com",
         },
     };
     for (cases) |case| {
