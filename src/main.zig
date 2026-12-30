@@ -206,7 +206,8 @@ const web_fetch_runtime = @import("core/tooling/web_fetch_runtime.zig");
 const web_search_runtime = @import("core/tooling/web_search_runtime.zig");
 const worker_runtime = @import("core/agent/worker_runtime.zig");
 const continuation = @import("core/continuation/continuation.zig");
-const wait_card = @import("core/agent/wait_card.zig");
+const gesture_state = @import("core/input/gesture_state.zig");
+const question_prompt = @import("core/agent/question_prompt.zig");
 const input_completion_runtime = @import("core/app/input_completion_runtime.zig");
 const gateway_client = @import("gateway/client.zig");
 const http_pool = @import("core/shared/http_pool.zig");
@@ -835,12 +836,16 @@ const App = struct {
     /// The subagent whose approval main's prompt holds, while main is on
     /// screen. Owned by `app_agents_runtime.zig`.
     approval_lender: ?*app_agents_runtime.ChildAgent = null,
-    /// The subagent whose wait only the person can continue, while a view
-    /// shows it as a card. Owned by `app_agents_runtime.zig`.
-    wait_card_lender: ?*app_agents_runtime.ChildAgent = null,
     /// The Enter that answers a card is followed by one more, which must not
     /// submit the draft the card hid. Owned by `app_input_runtime.zig`.
-    wait_card_enter_guard: wait_card.EnterGuard = .{},
+    wait_card_enter_guard: gesture_state.EnterGuard = .{},
+    /// Stamp of the lent `question_prompt` committed on the last frame, or 0.
+    /// Blocks `.submit` / `.select_ordinal` until a frame shows the prompt.
+    question_committed_stamp: u64 = 0,
+    /// Monotonic counter for lent `question_prompt` stamps (separate from `prompt_order`).
+    question_stamp_seq: u64 = 0,
+    /// True while a subagent prompt held behind typing was opened via Ctrl+X.
+    wait_held_opened_by_user: bool = false,
     /// The agent the open model picker changes, while a view opened it for a
     /// subagent's wait. Owned by `app_agents_runtime.zig`.
     model_choice_target: ?*agents.Agent = null,
@@ -982,9 +987,12 @@ const App = struct {
             app_secret_store,
             auth_mode,
         );
-        // Wired here rather than only in `run` so a resume prewarm started
-        // during init also wakes the loop when it finishes.
+        // Wired here rather than only in `run` so the resume prewarm, deferred
+        // startup credential load, and initial `FileIndex` load started during
+        // init also wake the loop when they finish.
         app.auth.wakeLoopOnPromptRefresh(shell_runtime.wakeLoop);
+        app.auth.wakeLoopOnStartupCredential(shell_runtime.wakeLoop);
+        app.file_index.wakeLoopOnLoad(shell_runtime.wakeLoop);
         app.usage_dashboard = usage.Dashboard.init(
             std.heap.c_allocator,
             usage_host.host(io_mod.homeDir() orelse ""),
@@ -2583,7 +2591,7 @@ const App = struct {
             .render_pending = render_pending,
             .animation_visible = self.shell.render_requests.animation_visible,
             .pacer_pending = self.pacer.hasPending(),
-            .agent_active = self.anyAgentLoopActive(),
+            .agent_active = self.anyAgentLoopActive() or AgentsAppRuntime.pendingSummaryAwaitsHost(self),
             .herdr_pending = self.herdr.hasQueuedReports(),
             .input_pending = self.terminal_input_runtime.hasPendingTerminalInput() or
                 self.terminal_input_runtime.native_clear_probe.active() or
@@ -3175,6 +3183,10 @@ const App = struct {
         user_prompt_already_presented: bool,
     ) !bool {
         // The user submitted it: `finalizePendingSubmission` is its only caller.
+        if (!agent.stream.active and agent == self.screenAgent()) {
+            // Best-effort: `begin_*` retries the flush before writing the prompt on OOM.
+            _ = self.shell.flushPendingTurnSummary(self.alloc) catch {};
+        }
         var queued = try self.snapshotPrompt(
             agent,
             prompt,
@@ -5461,12 +5473,12 @@ const App = struct {
         AgentsAppRuntime.noteFinishedTurns(self);
         self.releaseHeldNotifications();
         AgentsAppRuntime.settleChildRuns(self);
+        AgentsAppRuntime.reconcilePendingTurnSummaries(self);
         AgentsAppRuntime.settleLentQuestion(self);
         AgentsAppRuntime.settleModelChoiceTarget(self);
         AgentsAppRuntime.settleSignInTarget(self);
-        AgentsAppRuntime.settleLentWaitCard(self);
-        AgentsAppRuntime.lendPrompt(self);
         AgentsAppRuntime.announceUnansweredApprovals(self);
+        AgentsAppRuntime.lendPrompt(self);
         AgentsAppRuntime.reportSubagentStatus(self);
         HerdrAppRuntime.reconcile(self);
         self.herdr.advance();
@@ -5495,10 +5507,9 @@ const App = struct {
         return AgentsAppRuntime.agentRequestWaitsForUser(self, agent);
     }
 
-    /// Runs the choice the person pressed on the card, in the context of the
-    /// subagent that waits. False when no card shows.
-    pub fn answerWaitCard(self: *App, choice: wait_card.Choice) !bool {
-        return AgentsAppRuntime.answerWaitCard(self, choice);
+    /// Runs `choice` on the lent `need_user` wait shown in `question_prompt`.
+    pub fn answerLentWait(self: *App, choice: question_prompt.WaitChoice) !bool {
+        return AgentsAppRuntime.answerLentWait(self, choice);
     }
 
     /// Opens the model picker for `agent`, so a subagent's wait changes its
@@ -5773,9 +5784,9 @@ const App = struct {
         return AgentsAppRuntime.workingCount(self);
     }
 
-    /// The activity row while the agent on screen waits on its subagents.
-    pub fn subagentWaitStatus(self: *App) app_agents_runtime.SubagentWait {
-        return AgentsAppRuntime.subagentWaitStatus(self);
+    /// Idle wait snapshot while the agent on screen waits on its subagents or monitors.
+    pub fn subagentWaitAt(self: *App, now_ms: i64) @import("core/output/activity_status.zig").IdleWait {
+        return AgentsAppRuntime.subagentWaitAt(self, now_ms);
     }
 
     fn tickAgentWorkerOnce(
@@ -20950,7 +20961,10 @@ fn openTestAgentListOver(app: *App, prompt: TestPromptUnderList) !void {
     listed.name = try app.alloc.dupe(u8, "listed");
     switch (prompt) {
         .none => {},
-        .wait_card => app.main_agent.wait_card_prompt.active = true,
+        .wait_card => {
+            app.main_agent.question_prompt.active = true;
+            app.main_agent.question_prompt.wait = .{ .asked = 1, .kind = .rejected, .model_missing = false };
+        },
         .question => {
             const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
             const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
@@ -20963,7 +20977,7 @@ fn openTestAgentListOver(app: *App, prompt: TestPromptUnderList) !void {
 fn expectTestPromptShowing(app: *App, prompt: TestPromptUnderList) !void {
     try std.testing.expect(switch (prompt) {
         .none => true,
-        .wait_card => app.main_agent.wait_card_prompt.isActive(),
+        .wait_card => app.main_agent.question_prompt.isWait(),
         .question => app.main_agent.question_prompt.isActive(),
     });
 }
@@ -22338,7 +22352,10 @@ test "main's waiting row holds its place until the turn a subagent's message sta
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
     _ = try app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("previous answer\n", 12), .unknown_raw);
-    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  6m 25s (↑14 ↓30k)", .turn_summary);
+    try app.shell.holdTurnSummary(alloc, .{
+        .turn_duration_ms = (6 * 60 + 25) * std.time.ms_per_s,
+        .token_progress = .{ .input_tokens = 14, .output_tokens = 30_000 },
+    }, false);
 
     // Astra is main's own subagent and still works.
     const astra = try addTestChildAgent(&app, "astra");
@@ -27182,10 +27199,10 @@ test "wait card: a hidden subagent's wait is lent to the view that owns it, and 
     // Main's screen owns the subagent, so it shows the wait under its name,
     // and the card keeps the reason without the keys.
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
-    try std.testing.expectEqualStrings("writer", app.main_agent.wait_card_prompt.nameText());
-    try std.testing.expectEqualStrings("The provider rejected this request", app.main_agent.wait_card_prompt.reasonText());
+    try std.testing.expect(app.question_lender == writer);
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
+    try std.testing.expectEqualStrings("writer", app.main_agent.question_prompt.asker);
+    try std.testing.expectEqualStrings("The provider rejected this request. What should fx do?", app.main_agent.question_prompt.entries.items[0].question);
     // The card takes the keys, so the subagent's own prompt stays empty.
     try std.testing.expect(!writer.agent.question_prompt.isActive());
 
@@ -27197,18 +27214,18 @@ test "wait card: a hidden subagent's wait is lent to the view that owns it, and 
     // An instance's view holds its own tree, so the switch gives the card
     // back and that view shows nothing of it. The footer names it there.
     try App.AgentsAppRuntime.show(&app, instance);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!instance.agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!instance.agent.question_prompt.isWait());
     try std.testing.expectEqualStrings("writer needs you", app.hiddenAgentWaitingNote(&buf));
     try std.testing.expectEqual(app_agents_runtime.Busiest.needs_you, App.AgentsAppRuntime.busiest(&app));
 
     // Back on main's screen the same wait is lent again.
     try App.AgentsAppRuntime.show(&app, null);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 }
 
 test "wait card: a newer wait, or a wait that ended, returns the copy" {
@@ -27228,28 +27245,28 @@ test "wait card: a newer wait, or a wait that ended, returns the copy" {
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 
     // The subagent raises a newer wait before the view lets the old one go.
     // The copy no longer matches its stamp, so it goes back, and the next
     // lend shows the newer wait.
     testLiveWait(&app, writer, testWaitStatus(.content_filter, "Blocked by the content filter \u{b7} press Esc and rephrase"));
     try std.testing.expectEqual(@as(u64, 2), writer.wait_asked);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expectEqual(@as(u64, 2), app.main_agent.wait_card_prompt.asked);
-    try std.testing.expectEqualStrings("Blocked by the content filter", app.main_agent.wait_card_prompt.reasonText());
+    try std.testing.expect(app.question_lender == writer);
+    try std.testing.expectEqual(@as(u64, 2), app.main_agent.question_prompt.wait.?.asked);
+    try std.testing.expectEqualStrings("Blocked by the content filter. What should fx do?", app.main_agent.question_prompt.entries.items[0].question);
 
     // The wait ends by itself: the row clears and the card follows it.
     _ = writer.screen.transcript.notebook.worker_status.clear();
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
 }
 
 test "wait card: the view's own prompt and the alternate screen return the copy" {
@@ -27269,37 +27286,39 @@ test "wait card: the view's own prompt and the alternate screen return the copy"
     };
     testLiveWait(&app, writer, testWaitStatus(.sign_in, "Sign-in expired \u{b7} waiting 12s \u{b7} next try in 8s"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 
-    // The view gets a question of its own: the card yields the footer first.
+    // The view gets a question of its own: return any lent prompt first (as
+    // `app_worker_runtime` does before calling `syncFrom`).
+    app.returnLentQuestion();
     const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
     const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
     try app.main_agent.question_prompt.syncFrom(alloc, &entries);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     try std.testing.expect(app.main_agent.question_prompt.isActive());
     // Nothing is lent over the view's own prompt.
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
     app.main_agent.question_prompt.discard(alloc, "test");
 
     // The alternate screen takes the terminal: the card goes back, and
     // nothing is lent until it closes.
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
     app.terminal.alternate_screen_owner = .full_transcript;
     defer app.terminal.alternate_screen_owner = .none;
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
 
     // When it closes, the same wait is lent again with its countdown.
     app.terminal.alternate_screen_owner = .none;
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expectEqualStrings("waiting 12s \u{b7} next try in 8s", app.main_agent.wait_card_prompt.detailText());
+    try std.testing.expect(app.question_lender == writer);
+    try std.testing.expectEqualStrings("waiting 12s \u{b7} next try in 8s", app.main_agent.question_prompt.entries.items[0].options.items[0].description.?);
 }
 
 test "wait card: a row left by a finished turn never shows, and a live one does" {
@@ -27319,21 +27338,21 @@ test "wait card: a row left by a finished turn never shows, and a live one does"
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 
     // The turn ends and leaves its row behind: the card goes with the turn,
     // so a cancelled request never keeps a card in the view.
     writer.agent.worker.worker_processing = false;
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 
     // A turn that waits again is live again, so the card returns.
     writer.agent.worker.worker_processing = true;
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 }
 
 test "wait card: the view holds only what it was lent, and the footer asks for the rest" {
@@ -27359,14 +27378,14 @@ test "wait card: the view holds only what it was lent, and the footer asks for t
     // One item at a time: the older wait is shown, and the other is still
     // the footer's to name.
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
     try std.testing.expect(App.AgentsAppRuntime.viewShows(&app, writer));
     try std.testing.expect(!App.AgentsAppRuntime.viewShows(&app, reader));
     var buf: [128]u8 = undefined;
     try std.testing.expectEqualStrings("reader needs you", app.hiddenAgentWaitingNote(&buf));
 
     // A lent approval and a lent question are what the view holds too.
-    _ = App.AgentsAppRuntime.returnWaitCard(&app);
+    _ = App.AgentsAppRuntime.returnQuestion(&app);
     try std.testing.expect(!App.AgentsAppRuntime.viewShows(&app, writer));
     _ = try writer.agent.approval_prompt.syncRequest(alloc, .{ .id = 7, .label = "shell ls", .origin = .{ .subagent = "writer" } });
     App.AgentsAppRuntime.lendPrompt(&app);
@@ -27403,8 +27422,8 @@ test "wait card: deinit gives the card back before a child's screen is freed" {
     writer.name = try alloc.dupe(u8, "writer");
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expectEqualStrings("writer", app.main_agent.wait_card_prompt.nameText());
+    try std.testing.expect(app.question_lender == writer);
+    try std.testing.expectEqualStrings("writer", app.main_agent.question_prompt.asker);
 
     // The view's copy points at the child that is about to be freed, so the
     // deinit gives it back first.
@@ -27413,9 +27432,9 @@ test "wait card: deinit gives the card back before a child's screen is freed" {
         agent.question_prompt.deinit(alloc);
     }
     App.AgentsAppRuntime.deinitChildren(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
-    try std.testing.expectEqualStrings("", app.main_agent.wait_card_prompt.nameText());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
+    try std.testing.expectEqualStrings("", app.main_agent.question_prompt.asker);
 }
 
 test "wait card: each choice reaches the subagent that waits" {
@@ -27435,13 +27454,13 @@ test "wait card: each choice reaches the subagent that waits" {
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 
     // Retry asks that subagent's worker for another send, and no other.
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .retry));
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .retry));
     try std.testing.expect(writer.agent.worker.recovery_continue_requested.load(.seq_cst));
     try std.testing.expect(!app.main_agent.worker.recovery_continue_requested.load(.seq_cst));
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
     // The answer arms the Enter guard, so the draft the card hid is safe.
     try std.testing.expect(app.wait_card_enter_guard.armed);
 
@@ -27449,15 +27468,15 @@ test "wait card: each choice reaches the subagent that waits" {
     app.wait_card_enter_guard = .{};
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .cancel));
+    try std.testing.expect(app.question_lender == writer);
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .cancel));
     try std.testing.expect(writer.agent.worker.worker_cancel_requested.load(.seq_cst));
     try std.testing.expect(!app.main_agent.worker.worker_cancel_requested.load(.seq_cst));
 
     // Open puts that subagent's own screen on, as its row would.
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .open_screen));
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .open_screen));
     try std.testing.expect(app.agent_on_screen == writer);
     try App.AgentsAppRuntime.show(&app, null);
 
@@ -27466,9 +27485,9 @@ test "wait card: each choice reaches the subagent that waits" {
     // is what S5 exercises.
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .stop));
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .stop));
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 }
 
 test "wait card: a cancel of a subagent's failed request saves that its line asks nothing" {
@@ -27489,11 +27508,11 @@ test "wait card: a cancel of a subagent's failed request saves that its line ask
     writer.agent.worker.active_turn_id = 7;
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 
     // The card shows the subagent's failed request, so its turn's saved end
     // keeps the line its own screen's Esc would show, and a resume shows it.
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .cancel));
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .cancel));
     try std.testing.expect(writer.agent.worker.worker_cancel_requested.load(.seq_cst));
     try std.testing.expectEqual(types.CancelQuestion.none, writer.agent.worker.cancelQuestion(7));
 }
@@ -27980,10 +27999,10 @@ test "wait card: a model change from the card targets the subagent and keeps the
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == writer);
+    try std.testing.expect(app.question_lender == writer);
 
     // The picker opens for that subagent, and the composer holds its command.
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .change_model));
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .change_model));
     try std.testing.expect(app.model_choice_target == &writer.agent);
     try std.testing.expect(std.mem.startsWith(u8, app.input_runtime.edit_state.input.items, "/model "));
 
@@ -28017,17 +28036,17 @@ test "wait card: the picker opened for the subagent's wait keeps the card out of
     };
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == payer);
+    try std.testing.expect(app.question_lender == payer);
 
     // The picker opens for that subagent: it stands where the card would,
     // so the card yields the footer and is not lent over it.
     try app.openModelPickerFor(&payer.agent);
     try std.testing.expect(app.model_choice_target == &payer.agent);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
 }
 
 test "a card's model picker left without a choice gives the draft back and paints the footer with it" {
@@ -28109,7 +28128,7 @@ test "wait card: the card comes back with its choices once the picker closes wit
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
     try app.openModelPickerFor(&payer.agent);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
 
     // The picker still holds the composer, so its target stays.
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
@@ -28121,9 +28140,9 @@ test "wait card: the card comes back with its choices once the picker closes wit
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     try std.testing.expect(app.model_choice_target == null);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == payer);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
-    try std.testing.expectEqualStrings("payer", app.main_agent.wait_card_prompt.nameText());
+    try std.testing.expect(app.question_lender == payer);
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
+    try std.testing.expectEqualStrings("payer", app.main_agent.question_prompt.asker);
 }
 
 test "wait card: Ctrl+C over the card's model picker gives back a draft that reads /model and the card returns" {
@@ -28151,8 +28170,14 @@ test "wait card: Ctrl+C over the card's model picker gives back a draft that rea
     try std.testing.expect(app.input_runtime.modelPickerHoldingDraft() != .agent_choice);
     try std.testing.expectEqualStrings("/model claude", app.input_runtime.edit_state.input.items);
     try std.testing.expect(app.model_choice_target == null);
+    // With a restored non-empty draft, the card stays held behind typing until Ctrl+X opens it.
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == payer);
+    try std.testing.expect(app.question_lender == null);
+    var note_buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("payer asks", app.hiddenAgentWaitingNote(&note_buf));
+    try sendTerminalBytes(&app, "\x18");
+    try std.testing.expect(app.question_lender == payer);
+    try std.testing.expectEqualStrings("/model claude", app.input_runtime.edit_state.input.items);
 }
 
 test "Ctrl+X over main's card model picker gives the draft back before the agent list sets it aside" {
@@ -29230,7 +29255,10 @@ test "Ctrl+J, Ctrl+K, Ctrl+L, and a key paste on the sign-in picker over the age
             const listed = try addTestChildAgent(&app, "listed-id");
             listed.name = try alloc.dupe(u8, "listed");
             switch (prompt) {
-                .wait_card => app.main_agent.wait_card_prompt.active = true,
+                .wait_card => {
+                    app.main_agent.question_prompt.active = true;
+                    app.main_agent.question_prompt.wait = .{ .asked = 1, .kind = .rejected, .model_missing = false };
+                },
                 .question => {
                     const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
                     const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
@@ -29273,7 +29301,7 @@ test "Ctrl+J, Ctrl+K, Ctrl+L, and a key paste on the sign-in picker over the age
             try std.testing.expectEqualStrings("", app.input_runtime.edit_state.input.items);
             try std.testing.expect(app.instances.agents_menu.open);
             try std.testing.expect(switch (prompt) {
-                .wait_card => app.main_agent.wait_card_prompt.isActive(),
+                .wait_card => app.main_agent.question_prompt.isWait(),
                 .question => app.main_agent.question_prompt.isActive(),
                 .approval => app.main_agent.approval_prompt.isActive(),
             });
@@ -29305,7 +29333,10 @@ test "Esc on the sign-in picker over the agent list closes the picker, not the p
             const listed = try addTestChildAgent(&app, "listed-id");
             listed.name = try alloc.dupe(u8, "listed");
             switch (prompt) {
-                .wait_card => app.main_agent.wait_card_prompt.active = true,
+                .wait_card => {
+                    app.main_agent.question_prompt.active = true;
+                    app.main_agent.question_prompt.wait = .{ .asked = 1, .kind = .rejected, .model_missing = false };
+                },
                 .question => {
                     const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
                     const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
@@ -29330,7 +29361,7 @@ test "Esc on the sign-in picker over the agent list closes the picker, not the p
             // ends with it, as on the picker alone.
             if (!turn_waits) {
                 try std.testing.expect(switch (prompt) {
-                    .wait_card => app.main_agent.wait_card_prompt.isActive(),
+                    .wait_card => app.main_agent.question_prompt.isWait(),
                     .question => app.main_agent.question_prompt.isActive(),
                     .approval => app.main_agent.approval_prompt.isActive(),
                 });
@@ -30168,7 +30199,12 @@ test "Ctrl+X over a wait card that covers a key field closes the field with its 
         // of the keys.
         testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
         App.AgentsAppRuntime.lendPrompt(&app);
-        try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+        // The key field's `/provider ...` line holds the composer, so the card
+        // stays held until the first Ctrl+X opens it over the key field.
+        try std.testing.expect(!app.main_agent.question_prompt.isWait());
+        try sendTerminalBytes(&app, "\x18");
+        try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+        try std.testing.expect(app.main_agent.question_prompt.isWait());
 
         try sendTerminalBytes(&app, "\x18");
 
@@ -30205,27 +30241,27 @@ test "a subagent's card covers a sign-in main opened, and stays back while the s
     app.auth.picker_active = true;
     testLiveWait(&app, payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
 
     // The card's Sign in opens the sign-in for the subagent's wait: the card
     // goes back and is not lent again while that sign-in shows.
     App.AgentsAppRuntime.noteSignInTarget(&app, &payer.agent);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 
     // The sign-in closes: the view forgets the subagent, and the card is back.
     app.auth.picker_active = false;
     App.AgentsAppRuntime.settleSignInTarget(&app);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
     try std.testing.expectEqual(@as(?*agents.Agent, null), app.sign_in_target);
 
     // A sign-in for main remembers no subagent, so the card stays over it.
     app.auth.picker_active = true;
     App.AgentsAppRuntime.noteSignInTarget(&app, &app.main_agent);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
 }
 
 test "a card's Sign in that opens no sign-in leaves the card over main's picker, and main's sign-in that opens none keeps the subagent's" {
@@ -30249,15 +30285,15 @@ test "a card's Sign in that opens no sign-in leaves the card over main's picker,
     app.auth.picker_active = true;
     testLiveWait(&app, payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
 
     // The login in use takes no sign-in, so the card's Sign in opens none.
     // The open picker is still main's, and the card comes back over it.
-    try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .sign_in));
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .sign_in));
     try std.testing.expectEqual(@as(?*agents.Agent, null), app.sign_in_target);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
 
     // The open sign-in is the subagent's, and main's own sign-in opens none:
     // the open one stays the subagent's, so no card covers it.
@@ -30326,17 +30362,17 @@ test "a card's Sign in while main's own sign-in is open makes that sign-in the s
             openTestSignIn(&app, open, &teams);
             testLiveWait(&app, payer, card);
             App.AgentsAppRuntime.lendPrompt(&app);
-            try std.testing.expect(app.main_agent.wait_card_prompt.isActive());
+            try std.testing.expect(app.main_agent.question_prompt.isWait());
 
             // The card's Sign in starts no second sign-in: the open one
             // serves the subagent's wait, so the card goes back and stays
             // back while that sign-in shows, and its choices act for the
             // subagent.
-            try std.testing.expect(try App.AgentsAppRuntime.answerWaitCard(&app, .sign_in));
+            try std.testing.expect(try App.AgentsAppRuntime.answerLentWait(&app, .sign_in));
             try std.testing.expectEqual(@as(?*agents.Agent, &payer.agent), app.sign_in_target);
-            App.AgentsAppRuntime.settleLentWaitCard(&app);
+            App.AgentsAppRuntime.settleLentQuestion(&app);
             App.AgentsAppRuntime.lendPrompt(&app);
-            try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+            try std.testing.expect(!app.main_agent.question_prompt.isWait());
             try std.testing.expect(testSignInStillOpen(&app, open));
             try std.testing.expectEqual(&payer.agent, app.signInAgentFor(&app.main_agent));
 
@@ -32148,7 +32184,7 @@ test "wait card: the Enter after Change model reaches the /model picker the card
     // every repeat of a held key, is dropped so it cannot pick an unseen row.
     try app.openModelPickerFor(&refuser.agent);
     try std.testing.expect(app.input_runtime.picker.activeModelCommand(&app.input_runtime.edit_state) != null);
-    const window = wait_card.EnterGuard.picker_window_ms;
+    const window = gesture_state.EnterGuard.picker_window_ms;
     app.wait_card_enter_guard.arm(10_000);
     try std.testing.expectEqual(true, App.InputAppRuntime.dropEnterAfterCardAnswerAt(&app, &app.main_agent, '\r', 10_100));
     try std.testing.expectEqual(true, App.InputAppRuntime.dropEnterAfterCardAnswerAt(&app, &app.main_agent, '\r', 10_100 + window));
@@ -32176,7 +32212,7 @@ test "wait card: the Enter after Change model reaches the /model picker the card
 test "wait card: the Enter after Sign in is dropped by the sign-in picker or the key field the card opened" {
     const alloc = std.testing.allocator;
     const Opened = enum { sign_in_picker, key_field };
-    const window = wait_card.EnterGuard.picker_window_ms;
+    const window = gesture_state.EnterGuard.picker_window_ms;
     for (std.enums.values(Opened)) |opened| {
         errdefer std.debug.print("opened={t}\n", .{opened});
         var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
@@ -32357,7 +32393,7 @@ test "wait card: the view holds the subagent's item while its picker is open" {
     testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
     try app.openModelPickerFor(&payer.agent);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
 
     // The picker is the view's own: the footer does not ask the person to go
     // to it, and the row says waiting, exactly as the card would.
@@ -32366,31 +32402,459 @@ test "wait card: the view holds the subagent's item while its picker is open" {
     try std.testing.expectEqualStrings("", app.hiddenAgentWaitingNote(&buf));
 }
 
-test "wait card: the picker the subagent's own answer opened keeps the card back before it shows" {
+/// One pass of the loop for a view: the subagents' events, then what the view
+/// shows, in `loopCollectFacts`'s order.
+fn passTestView(app: *App) !void {
+    const runtime = App.AgentsAppRuntime;
+    try runtime.tickChildren(app, {}, App.tickAgentInContext);
+    runtime.settleLentQuestion(app);
+    runtime.settleModelChoiceTarget(app);
+    runtime.settleSignInTarget(app);
+    runtime.settleLentQuestion(app);
+    runtime.lendPrompt(app);
+}
+
+/// A subagent's turn that raises waits through its worker's own events. Its
+/// question runs as a task beside the test, as a turn's does, and `takeAnswer`
+/// awaits that task: from then on the worker holds the answer and has done
+/// nothing with it, so the test decides when the worker goes on.
+const TestAsker = struct {
+    child: *app_agents_runtime.ChildAgent,
+    asking: ?std.Io.Future(void) = null,
+    turn: u64 = 100,
+
+    const question = "Out of credits. What should fx do?";
+    const retry = "Try again";
+    const switch_model = "Switch to another model";
+    const cancel = "Cancel this turn";
+
+    fn waitFor(self: *TestAsker, status: types.RouteRecoveryStatus) !void {
+        const worker = &self.child.agent.worker;
+        if (!worker.isProcessing()) {
+            self.turn += 1;
+            try std.testing.expect(worker.beginDirectProcessing(self.turn));
+        }
+        try worker.pushEvent(std.heap.c_allocator, .{ .route_recovery_status = &status });
+    }
+
+    fn waitForCredits(self: *TestAsker) !void {
+        try self.waitFor(testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
+    }
+
+    fn ask(self: *TestAsker) !void {
+        try self.waitForCredits();
+        const worker = &self.child.agent.worker;
+        const io = io_mod.getIo();
+        var asked: std.Io.Event = .unset;
+        worker.test_entered_wait = &asked;
+        self.asking = try io.concurrent(run, .{worker});
+        asked.waitUncancelable(io);
+    }
+
+    fn run(worker: *worker_runtime.WorkerRuntime) void {
+        const alloc = std.heap.c_allocator;
+        const options = [_]types.QuestionOption{ .{ .label = retry, .description = null }, .{ .label = switch_model, .description = null }, .{ .label = cancel, .description = null } };
+        const answers = (worker.requestRouteRecoveryAnswerBlocking(alloc, &.{.{ .question = question, .options = &options }}) catch return) orelse return;
+        for (answers) |answer| alloc.free(answer);
+        alloc.free(answers);
+    }
+
+    fn takeAnswer(self: *TestAsker) void {
+        if (self.asking) |*task| task.await(io_mod.getIo());
+        self.asking = null;
+    }
+
+    fn push(self: *TestAsker, event: worker_runtime.WorkerEvent) !void {
+        try self.child.agent.worker.pushEvent(std.heap.c_allocator, event);
+    }
+
+    /// The person's stop of the turn, which also ends its question.
+    fn cancelTurn(self: *TestAsker) void {
+        self.child.agent.worker.requestCancel();
+        _ = self.child.agent.worker.cancelPendingQuestionBatch();
+        self.takeAnswer();
+    }
+
+    /// `cancelTurn`, and the turn's end with the events it leaves.
+    fn stop(self: *TestAsker, app: *App) !void {
+        self.cancelTurn();
+        try self.push(.clear_route_recovery_status);
+        try App.AgentsAppRuntime.tickChildren(app, {}, App.tickAgentInContext);
+        self.child.agent.worker.finishProcessing();
+    }
+};
+
+fn answerTestQuestion(app: *App, label: []const u8) !void {
+    const Questions = @import("core/app/input_question_runtime.zig").QuestionRuntime(App);
+    try std.testing.expect(try Questions.submitExternalAnswers(app, &app.main_agent, &.{label}));
+}
+
+/// Two subagents wait in main's view: `payer`, whose out-of-credits question
+/// the view shows, and `later`, whose refused request came after it.
+const AnsweredWaitFixture = struct {
+    app: App,
+    sink: std.Io.File,
+    payer: TestAsker,
+    later: TestAsker,
+
+    fn init(self: *AnsweredWaitFixture, alloc: Allocator) !void {
+        self.sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+        self.app = closingAppForTest(alloc, self.sink);
+        self.payer = .{ .child = try addTestChildAgent(&self.app, "payer-id") };
+        self.later = .{ .child = try addTestChildAgent(&self.app, "later-id") };
+        self.payer.child.name = try alloc.dupe(u8, "payer");
+        self.later.child.name = try alloc.dupe(u8, "later");
+        try self.payer.ask();
+        try passTestView(&self.app);
+        try self.later.waitFor(testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
+        try passTestView(&self.app);
+        try std.testing.expect(self.app.question_lender == self.payer.child);
+    }
+
+    fn deinit(self: *AnsweredWaitFixture) void {
+        for (self.app.child_agents.items) |child| {
+            child.agent.worker.requestCancel();
+            _ = child.agent.worker.cancelPendingQuestionBatch();
+        }
+        self.payer.takeAnswer();
+        for (self.app.child_agents.items) |child| freeTestQueuedEvents(&child.agent);
+        for (self.app.child_agents.items) |child| child.agent.question_prompt.deinit(self.app.alloc);
+        self.app.main_agent.question_prompt.deinit(self.app.alloc);
+        deinitClosingApp(&self.app);
+        self.sink.close(io_mod.getIo());
+    }
+
+    fn expectNothingLent(self: *AnsweredWaitFixture) !void {
+        try std.testing.expect(self.app.question_lender == null);
+        try std.testing.expect(!self.app.main_agent.question_prompt.isWait());
+        var buf: [128]u8 = undefined;
+        try std.testing.expect(std.mem.find(u8, self.app.hiddenAgentWaitingNote(&buf), "payer") == null);
+    }
+
+    fn expectCard(self: *AnsweredWaitFixture, asker: *const TestAsker) !void {
+        try passTestView(&self.app);
+        try std.testing.expect(self.app.question_lender == asker.child);
+    }
+};
+
+test "wait card: from the answer that opens a picker until the picker closes, the view lends no card" {
+    var fixture: AnsweredWaitFixture = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const app = &fixture.app;
+
+    // The person's answer is in, and the worker has not taken it further: the
+    // pass that takes the question away must not show the old wait's card, nor
+    // the other subagent's (`tests/tla/subagent/ViewWaits.tla`
+    // CardYieldsToPicker, OneAtATime).
+    try answerTestQuestion(app, TestAsker.switch_model);
+    try passTestView(app);
+    try fixture.expectNothingLent();
+    fixture.payer.takeAnswer();
+    try passTestView(app);
+    try fixture.expectNothingLent();
+
+    // Its picker is queued, and then open.
+    try fixture.payer.push(.open_model_picker);
+    App.AgentsAppRuntime.lendPrompt(app);
+    try fixture.expectNothingLent();
+    try passTestView(app);
+    try std.testing.expect(app.model_choice_target == &fixture.payer.child.agent);
+    try fixture.expectNothingLent();
+
+    // Closed without a choice: the wait is the person's again.
+    app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
+    try fixture.expectCard(&fixture.payer);
+}
+
+test "wait card: an answered wait whose picker never opens gives the view back" {
+    const Way = enum { another_picker_open, turn_ends_on_its_failure, turn_stopped, question_stopped, subagents_closed };
+    for (std.enums.values(Way)) |way| {
+        errdefer std.debug.print("way={t}\n", .{way});
+        var fixture: AnsweredWaitFixture = undefined;
+        try fixture.init(std.testing.allocator);
+        defer fixture.deinit();
+        const app = &fixture.app;
+        switch (way) {
+            .question_stopped => fixture.payer.cancelTurn(),
+            .turn_ends_on_its_failure => try answerTestQuestion(app, TestAsker.cancel),
+            else => try answerTestQuestion(app, TestAsker.switch_model),
+        }
+        fixture.payer.takeAnswer();
+        try passTestView(app);
+        try fixture.expectNothingLent();
+
+        switch (way) {
+            // The picker the view holds for `later` keeps the composer, so the
+            // one `payer`'s answer asked for does not open.
+            .another_picker_open => {
+                try app.openModelPickerFor(&fixture.later.child.agent);
+                try fixture.payer.push(.open_model_picker);
+                try passTestView(app);
+                try std.testing.expect(app.model_choice_target == &fixture.later.child.agent);
+                app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
+                try fixture.expectCard(&fixture.payer);
+            },
+            .turn_ends_on_its_failure => {
+                try fixture.payer.push(.{ .route_recovery_status = &.{ .kind = .failed } });
+                fixture.payer.child.agent.worker.finishProcessing();
+                try fixture.expectCard(&fixture.later);
+            },
+            // The stop comes with the picker already queued.
+            .turn_stopped => {
+                try fixture.payer.push(.open_model_picker);
+                try fixture.payer.stop(app);
+                try std.testing.expect(app.model_choice_target == null);
+                try fixture.expectCard(&fixture.later);
+            },
+            .question_stopped => {
+                try fixture.payer.stop(app);
+                try fixture.expectCard(&fixture.later);
+            },
+            .subagents_closed => {
+                _ = try App.AgentsAppRuntime.stopSubagentsForSwitch(app, &app.main_agent);
+                try passTestView(app);
+                try std.testing.expect(app.question_lender == null);
+                try std.testing.expect(app.model_choice_target == null);
+            },
+        }
+    }
+}
+
+test "wait card: an answer whose turn ended unseen does not hide the next turn's wait" {
+    const alloc = std.heap.c_allocator;
+    var fixture: AnsweredWaitFixture = undefined;
+    try fixture.init(std.testing.allocator);
+    defer fixture.deinit();
+    const app = &fixture.app;
+    const worker = &fixture.payer.child.agent.worker;
+    try answerTestQuestion(app, TestAsker.cancel);
+    fixture.payer.takeAnswer();
+    // A stop drops the status that would have said the wait ended.
+    worker.requestCancel();
+    _ = worker.cancelPendingQuestionBatch();
+    try fixture.payer.push(.{ .route_recovery_status = &.{ .kind = .failed } });
+    try App.AgentsAppRuntime.tickChildren(app, {}, App.tickAgentInContext);
+    worker.finishProcessing();
+    // The other subagent's card does not wait for a turn that is over.
+    try fixture.expectCard(&fixture.later);
+    try fixture.later.stop(app);
+
+    try queueTestPrompt(&fixture.payer.child.agent, "go on");
+    const work = (try worker.tryTakeNextWork(alloc)) orelse return error.TestExpectedEqual;
+    defer worker_runtime.freeQueuedPrompt(alloc, work.prompt);
+    try fixture.payer.waitForCredits();
+    try fixture.expectCard(&fixture.payer);
+}
+
+test "an instance's answer that asks for the provider picker leaves its wait to the footer once the view has handled it" {
     const alloc = std.testing.allocator;
     var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
     defer sink.close(io_mod.getIo());
-    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
-    defer app.shell.deinit(alloc);
-    defer app.pacer.deinit(alloc);
-    defer app.input_runtime.deinit(alloc);
-    defer App.AgentsAppRuntime.deinitChildren(&app);
-    const payer = try addTestChildAgent(&app, "payer-id");
-    payer.name = try alloc.dupe(u8, "payer");
-    defer for ([_]*agents.Agent{ &app.main_agent, &payer.agent }) |agent| {
-        agent.approval_prompt.deinit(alloc);
-        agent.question_prompt.deinit(alloc);
-    };
-    testLiveWait(&app, payer, testWaitStatus(.quota, "Out of credits \u{b7} press Esc to end this turn"));
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    var asker: TestAsker = .{ .child = try addTestInstanceAgent(&app, "second") };
+    defer {
+        asker.cancelTurn();
+        freeTestQueuedEvents(&asker.child.agent);
+        asker.child.agent.question_prompt.deinit(alloc);
+    }
+    try asker.ask();
+    try asker.child.agent.worker.submitQuestionBatchAnswer(std.heap.c_allocator, &.{"Switch provider"}, null);
+    asker.takeAnswer();
+    var buf: [128]u8 = undefined;
+    try passTestView(&app);
+    try std.testing.expectEqualStrings("", app.hiddenAgentWaitingNote(&buf));
 
-    // "Switch to another model" queued the picker, and its event waits for
-    // the main loop: the card is not lent in the pass before it opens, so it
-    // never flashes under the picker.
-    try payer.agent.worker.pushEvent(alloc, .open_model_picker);
-    defer freeTestQueuedEventsWith(alloc, &payer.agent);
-    App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    // A draft keeps the composer, so the picker does not open, and the request
+    // still waits for the person.
+    try app.input_runtime.textReplacementState().replace(alloc, "keep me");
+    try asker.push(.open_provider_picker);
+    try passTestView(&app);
+    try std.testing.expectEqualStrings("fx 2 needs you", app.hiddenAgentWaitingNote(&buf));
+}
+
+/// Where the test last left one subagent's request.
+const AnsweredWaitStage = enum { idle, waits, asks, answered, queued, ending, resent };
+const AnsweredWaitStages = [3]AnsweredWaitStage;
+
+/// The main loop took the events: a queued picker opened, unless the view
+/// already held one, and its wait is the person's again either way.
+fn openQueuedPickers(stages: *AnsweredWaitStages, picker: *?usize) void {
+    for (stages, 0..) |*stage, index| if (stage.* == .queued) {
+        stage.* = .waits;
+        if (picker.* == null) picker.* = index;
+    };
+}
+
+/// Where a random order was, for the test to print when it fails.
+const AnsweredWaitSpot = struct {
+    step: usize = 0,
+    op: u8 = 0,
+    at: usize = 0,
+    stages: AnsweredWaitStages = @splat(.idle),
+    picker: ?usize = null,
+    card: ?usize = null,
+    question: ?usize = null,
+};
+
+/// Runs one random order of answers, worker steps, pickers, stops and passes
+/// over three subagents, and checks each pass against the rules of
+/// `tests/tla/subagent/ViewWaits.tla`: nothing is lent from an answer until
+/// what it opens is over (CardYieldsToPicker, OneAtATime), the oldest item is
+/// lent otherwise (OldestFirst, ShownWhenFree), and the footer never asks for
+/// an answered wait (FooterQuietForShown).
+fn runAnsweredWaitOrder(seed: u64, spot: *AnsweredWaitSpot) !void {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app);
+    const names = [@typeInfo(AnsweredWaitStages).array.len][]const u8{ "ada", "bob", "cyd" };
+    var askers: [names.len]TestAsker = undefined;
+    for (&askers, names) |*asker, name| {
+        asker.* = .{ .child = try addTestChildAgent(&app, name) };
+        asker.child.name = try alloc.dupe(u8, name);
+    }
+    var closed = false;
+    defer {
+        if (!closed) for (&askers) |*asker| {
+            asker.cancelTurn();
+            freeTestQueuedEvents(&asker.child.agent);
+            asker.child.agent.question_prompt.deinit(alloc);
+        };
+        app.main_agent.question_prompt.deinit(alloc);
+    }
+    var stages: AnsweredWaitStages = @splat(.idle);
+    var picker: ?usize = null;
+
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rand = prng.random();
+    for (0..60) |step| {
+        const at = rand.uintLessThan(usize, names.len);
+        const asker = &askers[at];
+        const op = rand.uintLessThan(u8, 9);
+        spot.* = .{ .step = step, .op = op, .at = at, .stages = stages, .picker = picker };
+        switch (op) {
+            0 => if (stages[at] == .idle) {
+                if (rand.boolean()) {
+                    try asker.waitForCredits();
+                    stages[at] = .waits;
+                } else {
+                    try asker.ask();
+                    stages[at] = .asks;
+                }
+            },
+            // The countdown's next status, which can still be queued when the answer comes.
+            1 => if (stages[at] == .waits or stages[at] == .asks) try asker.waitForCredits(),
+            2, 3 => if (app.question_lender) |lender| {
+                const asked = for (&askers, 0..) |*one, index| {
+                    if (one.child == lender) break index;
+                } else unreachable;
+                if (app.main_agent.question_prompt.isWait()) {
+                    try std.testing.expect(try app.answerLentWait(.retry));
+                    stages[asked] = .resent;
+                } else {
+                    const label, const next: AnsweredWaitStage = switch (rand.uintLessThan(u8, 3)) {
+                        0 => .{ TestAsker.retry, .resent },
+                        1 => .{ TestAsker.switch_model, .answered },
+                        else => .{ TestAsker.cancel, .ending },
+                    };
+                    try answerTestQuestion(&app, label);
+                    askers[asked].takeAnswer();
+                    if (next == .resent) askers[asked].child.agent.worker.markBeganWork();
+                    stages[asked] = next;
+                }
+            },
+            4, 5 => switch (stages[at]) {
+                .answered => {
+                    try asker.push(.open_model_picker);
+                    stages[at] = .queued;
+                },
+                .ending, .resent => {
+                    try asker.push(.{ .route_recovery_status = &.{ .kind = if (stages[at] == .ending) .failed else .recovered } });
+                    try App.AgentsAppRuntime.tickChildren(&app, {}, App.tickAgentInContext);
+                    openQueuedPickers(&stages, &picker);
+                    asker.child.agent.worker.finishProcessing();
+                    stages[at] = .idle;
+                },
+                .idle, .waits, .asks, .queued => {},
+            },
+            // The person leaves the open picker, or opens another subagent's.
+            6 => if (picker != null) {
+                app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
+                picker = null;
+            } else if (stages[at] == .waits and std.mem.findScalar(AnsweredWaitStage, &stages, .answered) != null) {
+                try app.openModelPickerFor(&asker.child.agent);
+                picker = at;
+            },
+            7 => if (stages[at] != .idle) {
+                stages[at] = .idle;
+                try asker.stop(&app);
+                openQueuedPickers(&stages, &picker);
+            },
+            8 => if (step > 40) {
+                for (&askers) |*one| {
+                    one.cancelTurn();
+                    freeTestQueuedEvents(&one.child.agent);
+                }
+                closed = true;
+                _ = try App.AgentsAppRuntime.stopSubagentsForSwitch(&app, &app.main_agent);
+                try passTestView(&app);
+                try std.testing.expect(app.question_lender == null);
+                try std.testing.expect(app.model_choice_target == null);
+                return;
+            },
+            else => unreachable,
+        }
+
+        // Workers go on between passes too.
+        if (op < 2 or op == 4 or op == 5) if (rand.uintLessThan(u8, 3) == 0) continue;
+        try passTestView(&app);
+        openQueuedPickers(&stages, &picker);
+
+        var held = picker != null;
+        var oldest: ?struct { child: *app_agents_runtime.ChildAgent, asked: u64, asks: bool } = null;
+        var buf: [128]u8 = undefined;
+        const note = app.hiddenAgentWaitingNote(&buf);
+        for (&stages, 0..) |stage, index| {
+            const child = askers[index].child;
+            switch (stage) {
+                .answered, .queued, .ending => held = true,
+                .waits, .asks => {
+                    const asks = stage == .asks;
+                    const asked = if (asks) child.question_asked else child.wait_asked;
+                    if (oldest == null or asked < oldest.?.asked) oldest = .{ .child = child, .asked = asked, .asks = asks };
+                    continue;
+                },
+                .idle, .resent => {},
+            }
+            try std.testing.expect(std.mem.find(u8, note, names[index]) == null);
+        }
+        const item = if (held) null else oldest;
+        const card = if (item) |one| (if (one.asks) null else one.child) else null;
+        const question = if (item) |one| (if (one.asks) one.child else null) else null;
+        spot.stages = stages;
+        spot.picker = picker;
+        const is_wait = app.main_agent.question_prompt.isWait();
+        const lent_card = if (is_wait) app.question_lender else null;
+        const lent_question = if (!is_wait) app.question_lender else null;
+        for (&askers, 0..) |*one, index| {
+            if (lent_card == one.child) spot.card = index;
+            if (lent_question == one.child) spot.question = index;
+        }
+        try std.testing.expect(lent_card == card);
+        try std.testing.expect(lent_question == question);
+    }
+}
+
+test "wait card: in any order of answers, pickers, stops and passes, a card shows only for a wait that is the person's" {
+    for (0..300) |index| {
+        const seed = 0x5936_0000 + index;
+        var spot: AnsweredWaitSpot = .{};
+        errdefer std.debug.print("seed={x} {any}\n", .{ seed, spot });
+        try runAnsweredWaitOrder(seed, &spot);
+    }
 }
 
 test "wait card: a view's picker for one subagent lends no other item" {
@@ -32418,8 +32882,8 @@ test "wait card: a view's picker for one subagent lends no other item" {
     // OneAtATime).
     try app.openModelPickerFor(&payer.agent);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 }
 
 test "wait card: the view lends the oldest item again once the picker closes" {
@@ -32444,20 +32908,20 @@ test "wait card: the view lends the oldest item again once the picker closes" {
 
     // The older item's card is the view's one item.
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == payer);
+    try std.testing.expect(app.question_lender == payer);
 
     // A picker opens for the newer item: the card the view holds goes back,
     // because the picker is its one modal.
     try app.openModelPickerFor(&later.agent);
-    App.AgentsAppRuntime.settleLentWaitCard(&app);
-    try std.testing.expect(app.wait_card_lender == null);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
 
     // Closed without a choice: the oldest item is lent again.
     app.input_runtime.picker.dismissInlinePicker(&app.input_runtime.edit_state, .model);
     App.AgentsAppRuntime.settleModelChoiceTarget(&app);
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == payer);
-    try std.testing.expectEqualStrings("payer", app.main_agent.wait_card_prompt.nameText());
+    try std.testing.expect(app.question_lender == payer);
+    try std.testing.expectEqualStrings("payer", app.main_agent.question_prompt.asker);
 }
 
 test "wait card: a finished turn's row shows no card, and the footer names it" {
@@ -32481,8 +32945,8 @@ test "wait card: a finished turn's row shows no card, and the footer names it" {
     // person is never told nothing.
     payer.agent.worker.worker_processing = false;
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     var buf: [128]u8 = undefined;
     try std.testing.expectEqualStrings("payer needs you", app.hiddenAgentWaitingNote(&buf));
 }
@@ -32504,12 +32968,13 @@ test "wait card: the alternate screen holds the card back until it closes" {
     };
     testLiveWait(&app, writer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(&app);
-    try std.testing.expect(App.AgentsAppRuntime.waitCardFor(&app, &app.main_agent) != null);
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
 
-    // The full transcript takes the terminal: the card is not drawn over it.
+    // The full transcript takes the terminal: the card is returned while it owns the screen.
     app.terminal.alternate_screen_owner = .full_transcript;
     defer app.terminal.alternate_screen_owner = .none;
-    try std.testing.expect(App.AgentsAppRuntime.waitCardFor(&app, &app.main_agent) == null);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 }
 
 /// Points fx's own files at a temporary `home` for one test, as
@@ -32796,8 +33261,8 @@ test "an answered subagent wait card is not lent again before the worker's next 
     testLiveWait(app, helper, refused);
 
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == helper);
-    _ = try App.AgentsAppRuntime.answerWaitCard(app, .change_model);
+    try std.testing.expect(app.question_lender == helper);
+    _ = try App.AgentsAppRuntime.answerLentWait(app, .change_model);
     try @import("core/session/session_commands.zig").Commands(App).selectModelFromPicker(app, &helper.agent, "openai/gpt-5-mini", .auto, false, false);
     App.AgentsAppRuntime.settleModelChoiceTarget(app);
 
@@ -32805,22 +33270,22 @@ test "an answered subagent wait card is not lent again before the worker's next 
     // old wait, but the answered card must not be lent back onto the screen.
     try std.testing.expect(!app.requestWaitsForUser(&helper.agent));
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 
     // Once the worker's retry status drains and a later request fails again,
     // the new wait lends its card normally.
     helper.agent.worker.noteRecoveryStatusShown();
     testLiveWait(app, helper, refused);
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == helper);
+    try std.testing.expect(app.question_lender == helper);
 
     // Retry on the card hides it the same way until the worker's next status drains.
-    _ = try App.AgentsAppRuntime.answerWaitCard(app, .retry);
+    _ = try App.AgentsAppRuntime.answerLentWait(app, .retry);
     try std.testing.expect(!app.requestWaitsForUser(&helper.agent));
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
 }
 
 test "a subagent's worker model picker still changes that subagent's model, and the first instance's changes the app's selection" {
@@ -33474,10 +33939,10 @@ fn runHookHeldWait(alloc: Allocator, outcome: HookHeldOutcome) !void {
     testLiveWait(app, payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     testLiveWait(app, other, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == payer);
+    try std.testing.expect(app.question_lender == payer);
 
     try app.input_runtime.textReplacementState().replace(alloc, "keep my draft");
-    try std.testing.expect(try app.answerWaitCard(.change_model));
+    try std.testing.expect(try app.answerLentWait(.change_model));
     try std.testing.expect(app.model_choice_target == &payer.agent);
     app.input_runtime.inputResetState().clearCurrent(alloc);
     try fixture.submitPick();
@@ -33485,8 +33950,8 @@ fn runHookHeldWait(alloc: Allocator, outcome: HookHeldOutcome) !void {
 
     App.AgentsAppRuntime.lendPrompt(app);
     var buf: [128]u8 = undefined;
-    try std.testing.expect(app.wait_card_lender == null);
-    try std.testing.expect(!app.main_agent.wait_card_prompt.isActive());
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
     try std.testing.expect(!app.requestWaitsForUser(&payer.agent));
     try std.testing.expectEqualStrings("other needs you", app.hiddenAgentWaitingNote(&buf));
     // The keys stay with the composer and its draft.
@@ -33497,8 +33962,11 @@ fn runHookHeldWait(alloc: Allocator, outcome: HookHeldOutcome) !void {
     try std.testing.expectEqualStrings(if (outcome == .allow) "openai/gpt-5-mini" else "openai/gpt-5", fixture.payerModel());
     if (outcome != .allow) {
         try std.testing.expect(app.requestWaitsForUser(&payer.agent));
+        // "keep my draft" stays in the composer, so lendPrompt holds payer's card until Ctrl+X opens it.
         App.AgentsAppRuntime.lendPrompt(app);
-        try std.testing.expect(app.wait_card_lender == payer);
+        try std.testing.expect(app.question_lender == null);
+        try sendTerminalBytes(app, "\x18");
+        try std.testing.expect(app.question_lender == payer);
     }
 }
 
@@ -33520,18 +33988,18 @@ test "a card lent when main's own pick starts its hook check goes back until the
         errdefer std.debug.print("outcome={t}\n", .{outcome});
         testLiveWait(app, fixture.other, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
         App.AgentsAppRuntime.lendPrompt(app);
-        try std.testing.expect(app.wait_card_lender == fixture.other);
+        try std.testing.expect(app.question_lender == fixture.other);
 
         try fixture.submitPick();
         try std.testing.expect(app.hook_gate.pending != null);
         // The pass after the key: the held pick is the view's, so the card goes back.
-        App.AgentsAppRuntime.settleLentWaitCard(app);
+        App.AgentsAppRuntime.settleLentQuestion(app);
         App.AgentsAppRuntime.lendPrompt(app);
-        try std.testing.expect(app.wait_card_lender == null);
+        try std.testing.expect(app.question_lender == null);
 
         try fixture.answer(outcome);
         App.AgentsAppRuntime.lendPrompt(app);
-        try std.testing.expect(app.wait_card_lender == fixture.other);
+        try std.testing.expect(app.question_lender == fixture.other);
     }
 }
 
@@ -33545,24 +34013,24 @@ test "closing a subagent while a hook checks its card pick ends the check, and t
     testLiveWait(app, fixture.payer, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     testLiveWait(app, fixture.other, testWaitStatus(.rejected, "The provider rejected this request \u{b7} press Esc"));
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == fixture.payer);
-    try std.testing.expect(try app.answerWaitCard(.change_model));
+    try std.testing.expect(app.question_lender == fixture.payer);
+    try std.testing.expect(try app.answerLentWait(.change_model));
     app.input_runtime.inputResetState().clearCurrent(alloc);
     try fixture.submitPick();
     const job = app.hook_gate.gate.current orelse return error.HookGateNotStarted;
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == null);
+    try std.testing.expect(app.question_lender == null);
 
     // The check belongs to `payer`, so its close ends the check: no view
     // waits on it, and the next wait is lent where Esc reaches it.
     fixture.closePayer();
     try std.testing.expect(@import("core/shared/testing_listener.zig").waitFor(&job.done, 5_000));
     App.AgentsAppRuntime.lendPrompt(app);
-    try std.testing.expect(app.wait_card_lender == fixture.other);
+    try std.testing.expect(app.question_lender == fixture.other);
     try app_commands.Handlers(App).collectHookGateFacts(app);
     try std.testing.expect(app.hook_gate.pending == null);
     try std.testing.expectEqualStrings(fixture.main_model_before, provider_runtime.modelOf(app, &app.main_agent));
-    try std.testing.expect(app.wait_card_lender == fixture.other);
+    try std.testing.expect(app.question_lender == fixture.other);
 }
 
 /// Whether a notice on the screen on view says `text`.
@@ -33948,10 +34416,12 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     try app.shell.initBacking(alloc);
     try app.shell.enableShadowVt(alloc);
 
-    // 1. Reminder alone produces no waiting row and keeps "1 monitor" on the bottom status line.
+    // 1. Reminder alone produces no waiting row and keeps "1 reminder" on the bottom status line.
     const rem_id = try app.main_agent.monitors.start(alloc, .{ .label = "daily", .prompt = "Check CI", .every = "1d" }, .{ .reminder = "" }, 999_000 - 86_400_000);
     defer alloc.free(rem_id);
-    try std.testing.expectEqualStrings("", app.subagentWaitStatus().label);
+    const rem_wait = app.subagentWaitAt(io_mod.milliTimestamp());
+    try std.testing.expect(!rem_wait.active());
+    try std.testing.expectEqual(@as(usize, 1), rem_wait.reminders);
     try std.testing.expect(!app.runWorkBesidesScreen());
     try std.testing.expect(!app.monitorsRunning());
 
@@ -33975,21 +34445,26 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
         .execution = .{ .turn_summary = .{ .completed_at_ms = now_ms - 3 * std.time.ms_per_s } },
     } });
 
-    const single_wait = app.subagentWaitStatus();
-    try std.testing.expectEqual(1, single_wait.monitors.count);
-    try std.testing.expect(std.mem.startsWith(u8, single_wait.label, "• Waiting on 1 monitor (18m4"));
-    try std.testing.expect(std.mem.endsWith(u8, single_wait.label, ")"));
-    try std.testing.expect(std.mem.find(u8, single_wait.label, "to view") == null);
+    const single_wait = app.subagentWaitAt(now_ms);
+    try std.testing.expectEqual(@as(usize, 1), single_wait.monitors);
+    try std.testing.expectEqual(@as(usize, 0), single_wait.subagents);
+    try std.testing.expectEqual(app.main_agent.monitors.items.items[1].started_at_ms, single_wait.since_ms);
 
-    // Without a turn summary row yet, the monitor count falls back to the hint row.
+    // Even without a held turn summary, the live wait row renders in the activity band and clears the duplicate hint count.
     try flushFrameForTest(&app);
-    const fallback_screen = try screenRowsForTest(alloc, &app);
-    defer alloc.free(fallback_screen);
-    try std.testing.expect(std.mem.find(u8, fallback_screen, "Waiting on") == null);
-    try std.testing.expect(std.mem.find(u8, fallback_screen, "1 monitor") != null);
+    const bare_screen = try screenRowsForTest(alloc, &app);
+    defer alloc.free(bare_screen);
+    try std.testing.expect(std.mem.find(u8, bare_screen, "* Waiting on 1 monitor (18m4") != null);
+    const bare_hint_start = std.mem.find(u8, bare_screen, "run /login · ask").?;
+    const bare_hint_end = std.mem.findPos(u8, bare_screen, bare_hint_start, "\n") orelse bare_screen.len;
+    try std.testing.expect(std.mem.find(u8, bare_screen[bare_hint_start..bare_hint_end], "1 monitor") == null);
+    try std.testing.expect(std.mem.find(u8, bare_screen[bare_hint_start..bare_hint_end], "1 reminder") != null);
 
-    // With a turn summary row, the wait prefix is hosted inline and removes duplicate hint counts.
-    _ = try app.shell.appendRawTranscriptEntryClassified(alloc, "  3s (↑1 ↓2)", .turn_summary);
+    // With a held turn summary, the live row appends it dimmed and keeps the hint count cleared.
+    try app.shell.holdTurnSummary(alloc, .{
+        .turn_duration_ms = 3 * std.time.ms_per_s,
+        .token_progress = .{ .input_tokens = 1, .output_tokens = 2 },
+    }, false);
     try flushFrameForTest(&app);
     const mon_screen = try screenRowsForTest(alloc, &app);
     defer alloc.free(mon_screen);
@@ -34002,14 +34477,12 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     try std.testing.expect(std.mem.find(u8, mon_screen[mon_hint_start..mon_hint_end], "1 reminder") != null);
     try std.testing.expect(std.mem.endsWith(u8, mon_screen[mon_hint_start..mon_hint_end], "main ↓"));
 
-    // 3. Typing a draft keeps the wait label free of key hints while the footer shows ctrl+x.
+    // 3. Typing a draft keeps the wait snapshot active.
     try app.input_runtime.edit_state.input.appendSlice(alloc, "hello");
-    const draft_wait = app.subagentWaitStatus();
-    try std.testing.expect(std.mem.endsWith(u8, draft_wait.label, ")"));
-    try std.testing.expect(std.mem.find(u8, draft_wait.label, "to view") == null);
+    try std.testing.expectEqual(@as(usize, 1), app.subagentWaitAt(now_ms).monitors);
     app.input_runtime.edit_state.input.clearRetainingCapacity();
 
-    // 4. Mixed: working subagent + active monitor shows combined inline row and zeroes both hint counts.
+    // 4. Mixed: working subagent + active monitor shows combined live row and subtracts both hint counts.
     const astra = try addTestChildAgent(&app, "astra");
     defer astra.agent.session.agent.history.deinit(alloc);
     var owner_host = quietTestHost();
@@ -34022,11 +34495,9 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     astra.agent.worker.worker_processing = true;
     defer astra.agent.worker.worker_processing = false;
 
-    const mixed_wait = app.subagentWaitStatus();
-    try std.testing.expectEqual(1, mixed_wait.subagents);
-    try std.testing.expectEqual(1, mixed_wait.monitors.count);
-    try std.testing.expect(std.mem.startsWith(u8, mixed_wait.label, "• Waiting on 1 subagent and 1 monitor (18m4"));
-    try std.testing.expect(std.mem.endsWith(u8, mixed_wait.label, ")"));
+    const mixed_wait = app.subagentWaitAt(now_ms);
+    try std.testing.expectEqual(@as(usize, 1), mixed_wait.subagents);
+    try std.testing.expectEqual(@as(usize, 1), mixed_wait.monitors);
 
     try flushFrameForTest(&app);
     const mixed_screen = try screenRowsForTest(alloc, &app);
@@ -34063,7 +34534,7 @@ test "monitor activity: VT grid renders single and mixed wait rows, switchKey fo
     // 6. Clearing the stream monitor leaves only the reminder: wait row clears.
     try std.testing.expect(app.main_agent.monitors.remove(mon_id));
     astra.agent.worker.worker_processing = false;
-    try std.testing.expectEqualStrings("", app.subagentWaitStatus().label);
+    try std.testing.expect(!app.subagentWaitAt(now_ms).active());
     try std.testing.expect(!app.runWorkBesidesScreen());
     try std.testing.expect(!app.monitorsRunning());
 }
@@ -34126,7 +34597,7 @@ test "monitor activity: per-run routing for child view, multi-instance isolation
     try std.testing.expect(app.runWorkBesidesScreen());
     try std.testing.expect(app.runWorkGoing());
     try std.testing.expect(app.monitorsRunning());
-    try std.testing.expectEqualStrings("", app.subagentWaitStatus().label);
+    try std.testing.expect(!app.subagentWaitAt(io_mod.milliTimestamp()).active());
 
     // Switching to second top-level instance does NOT leak main's monitor state,
     // and main does NOT get marked finished_unseen prematurely while monitoring.
@@ -34139,7 +34610,7 @@ test "monitor activity: per-run routing for child view, multi-instance isolation
     try std.testing.expect(!app.runWorkBesidesScreen());
     try std.testing.expect(!app.runWorkGoing());
     try std.testing.expect(!app.monitorsRunning());
-    try std.testing.expectEqualStrings("", app.subagentWaitStatus().label);
+    try std.testing.expect(!app.subagentWaitAt(io_mod.milliTimestamp()).active());
     // Process-wide Herdr busiest still reflects fx 1 monitoring.
     try std.testing.expectEqual(app_agents_runtime.Busiest.working, App.AgentsAppRuntime.busiest(&app));
 
@@ -34792,8 +35263,9 @@ const InlineWaitFx = struct {
 
     fn deinit(self: *InlineWaitFx, alloc: Allocator) void {
         self.app.main_agent.stream.active = false;
-        self.app.main_agent.wait_card_prompt.active = false;
-        self.app.wait_card_lender = null;
+        self.app.main_agent.question_prompt.active = false;
+        self.app.main_agent.question_prompt.wait = null;
+        self.app.question_lender = null;
         for (self.app.child_agents.items) |c| {
             c.agent.worker.worker_processing = false;
             c.parent_host = null;
@@ -34844,6 +35316,17 @@ const InlineWaitFx = struct {
         self.app.main_agent.session.agent.history.clearRetainingCapacity();
         try self.app.main_agent.session.agent.history.append(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("run") }, .assistant = @constCast("ok"), .execution = .{ .turn_summary = .{ .completed_at_ms = io_mod.milliTimestamp() - elapsed_s * std.time.ms_per_s } } } });
     }
+    fn holdSummary(self: *InlineWaitFx, alloc: Allocator, summary: types.TurnSummary, recap: ?[]const u8) !void {
+        try self.app.shell.holdTurnSummary(alloc, summary, false);
+        if (recap) |text| {
+            var pending = &self.app.shell.pending_turn_summary.?;
+            if (pending.recap == .text) alloc.free(pending.recap.text);
+            pending.recap = .{ .text = try alloc.dupe(u8, text) };
+        }
+    }
+    fn activityRow(self: *InlineWaitFx) ?u16 {
+        return self.app.shell.committed_frame_layout.activity_row;
+    }
     fn summaryRow(self: *InlineWaitFx) ?u16 {
         const prov = self.app.shell.committedRowProvenance();
         var i = prov.len;
@@ -34852,9 +35335,7 @@ const InlineWaitFx = struct {
             if (r.row == 0 or r.row > self.app.shell.layout.content_bottom or r.source == .block_separator) continue;
             if (r.source != .entry) return null;
             const e = r.source.entry;
-            if (e.entry_class == .system_notice or e.entry_class == .error_notice or e.entry_class == .context_notice) continue;
             if (e.entry_class != .turn_summary) return null;
-            if ((i > 1 and prov[i - 2].source == .entry and prov[i - 2].source.entry.entry_id == e.entry_id) or (i < prov.len and prov[i].source == .entry and prov[i].source.entry.entry_id == e.entry_id)) return null;
             return r.row;
         }
         return null;
@@ -34893,53 +35374,66 @@ const InlineWaitFx = struct {
     }
 };
 
-test "inline idle wait hosts on turn summary across sizes, all approved texts, and zero scrollback clears" {
+test "inline idle wait hosts live row in activity band across sizes, holds summary, and writes zero scrollback clears" {
     const alloc = std.testing.allocator;
-    const summary = "  Ran 4 commands · 42s (↑11 ↓2.5k)";
+    const summary: types.TurnSummary = .{
+        .turn_duration_ms = 42 * std.time.ms_per_s,
+        .token_progress = .{ .input_tokens = 11, .output_tokens = 2_500 },
+    };
+    const recap = "Ran 4 commands · ";
+    const finished = "  Ran 4 commands · 42s (↑11 ↓2.5k)";
     for ([_]bool{ false, true }) |tall| for ([_][2]u16{ .{ 155, 79 }, .{ 80, 24 }, .{ 80, 10 } }) |sz| {
         var fx: InlineWaitFx = .{};
         try fx.init(alloc, sz[0], sz[1]);
         defer fx.deinit(alloc);
         if (tall) _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("reply\n", 90), .unknown_raw);
-        _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, summary, .turn_summary);
+        const a1 = try fx.addChild("a1", true);
         try fx.seedHistory(alloc, 30);
-        const a1 = try fx.addChild("a1", false);
+        try fx.holdSummary(alloc, summary, recap);
         try flushFrameForTest(&fx.app);
-        const base_row = fx.summaryRow() orelse return error.TestUnexpectedResult;
+        const act_row = fx.activityRow() orelse return error.TestUnexpectedResult;
         const base_footer = fx.app.shell.committed_frame_layout.footer_area;
         try std.testing.expectEqual(@as(u16, 3), base_footer.height());
+        try std.testing.expectEqual(@as(u16, 1), fx.app.shell.committed_frame_layout.activity_rows);
         if (tall) try std.testing.expectEqual(sz[1], base_footer.bottom) else try std.testing.expect(base_footer.bottom < sz[1]);
-        _ = try fx.drain3J();
-
-        a1.agent.worker.worker_processing = true;
-        try flushFrameForTest(&fx.app);
-        try fx.expectRow(base_row, "* Waiting on 1 subagent (30s) · Ran 4 commands · 42s (↑11 ↓2.5k)");
-        try std.testing.expect(std.mem.find(u8, fx.app.subagentWaitStatus().label, "to view") == null);
-        try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
-        try std.testing.expectEqual(base_footer, fx.app.shell.committed_frame_layout.footer_area);
+        try fx.expectRow(act_row, "* Waiting on 1 subagent (30s) · Ran 4 commands · 42s (↑11 ↓2.5k)");
+        if (tall) try std.testing.expectEqualStrings("", try fx.row(act_row - 1));
+        try std.testing.expectEqual(base_footer.top - 2, act_row);
+        try std.testing.expectEqualStrings("", try fx.row(base_footer.top - 1));
+        try std.testing.expect(fx.summaryRow() == null);
+        try std.testing.expect(fx.app.shell.live_row_beat_clock != null);
         const wait_hint = try fx.footerRow();
         try std.testing.expect(std.mem.endsWith(u8, wait_hint, "main ↓") and std.mem.find(u8, wait_hint, "subagent") == null);
-        try std.testing.expectEqualStrings("", try fx.row(base_footer.top - 1));
+        _ = try fx.drain3J();
+
         a1.agent.worker.worker_processing = false;
+        App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
         try flushFrameForTest(&fx.app);
-        try std.testing.expectEqualStrings(summary, try fx.row(base_row));
+        try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
+        try std.testing.expectEqual(@as(?u16, act_row), fx.summaryRow());
+        try std.testing.expectEqualStrings(finished, try fx.row(act_row));
         try std.testing.expectEqual(base_footer, fx.app.shell.committed_frame_layout.footer_area);
-        try std.testing.expect(!fx.app.shell.shimmer_is_overlay and std.mem.endsWith(u8, try fx.footerRow(), "main ↓"));
+        try std.testing.expect(fx.app.shell.live_row_beat_clock == null and fx.app.shell.pending_turn_summary == null);
+        try std.testing.expect(std.mem.endsWith(u8, try fx.footerRow(), "main ↓"));
         try std.testing.expectEqual(@as(usize, 0), try fx.drain3J());
+
         a1.agent.worker.worker_processing = true;
         if (sz[0] == 155 and tall) {
+            try fx.holdSummary(alloc, summary, recap);
             const a2 = try fx.addChild("a2", true);
             const mid = try fx.app.main_agent.monitors.start(alloc, .{ .label = "w", .command = "sleep 60", .until = null }, .{ .stream = "m1" }, 0);
             defer alloc.free(mid);
             fx.app.main_agent.monitors.items.items[0].started_at_ms = io_mod.milliTimestamp() - 30 * std.time.ms_per_s;
             try flushFrameForTest(&fx.app);
-            try fx.expectRow(base_row, "* Waiting on 2 subagents and 1 monitor (30s) · Ran 4 commands · 42s (↑11 ↓2.5k)");
+            try fx.expectRow(fx.activityRow() orelse return error.TestUnexpectedResult, "* Waiting on 2 subagents and 1 monitor (30s) · Ran 4 commands · 42s (↑11 ↓2.5k)");
             try std.testing.expectEqual(base_footer, fx.app.shell.committed_frame_layout.footer_area);
             const multi_hint = try fx.footerRow();
             try std.testing.expect(std.mem.endsWith(u8, multi_hint, "main ↓") and std.mem.find(u8, multi_hint, "subagent") == null and std.mem.find(u8, multi_hint, "monitor") == null);
-            try fx.resize(alloc, 40, 5);
+            try fx.resize(alloc, 80, 6);
             try flushFrameForTest(&fx.app);
-            try std.testing.expectEqual(fx.summaryRow() != null, try fx.hasWaiting(alloc));
+            try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
+            try std.testing.expect(!try fx.hasWaiting(alloc));
+            try std.testing.expect(std.mem.find(u8, try fx.footerRow(), "2 subagents working") != null);
             a2.agent.worker.worker_processing = false;
             _ = fx.app.main_agent.monitors.remove(mid);
             try fx.resize(alloc, sz[0], sz[1]);
@@ -34952,14 +35446,14 @@ test "inline idle wait hosts on turn summary across sizes, all approved texts, a
     var fx: InlineWaitFx = .{};
     try fx.init(alloc, 80, 12);
     defer fx.deinit(alloc);
-    _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, "  42s (↑11 ↓2.5k)", .turn_summary);
+    try fx.holdSummary(alloc, summary, null);
     try fx.seedHistory(alloc, 30);
     _ = try fx.addChild("a", true);
     try flushFrameForTest(&fx.app);
-    try fx.expectRow(fx.summaryRow() orelse return error.TestUnexpectedResult, "* Waiting on 1 subagent (30s) · 42s (↑11 ↓2.5k)");
+    try fx.expectRow(fx.activityRow() orelse return error.TestUnexpectedResult, "* Waiting on 1 subagent (30s) · 42s (↑11 ↓2.5k)");
 }
 
-test "inline idle wait truncates narrow rows, skips notices, stops at cancel, and yields to wait card" {
+test "inline idle wait truncates narrow rows, keeps live row below notices, yields to wait card, and handles exit flush and multi-instance count" {
     const alloc = std.testing.allocator;
     const act = @import("core/output/activity_status.zig");
     for ([_]struct { i64, []const u8 }{ .{ 0, "0s" }, .{ 9, "9s" }, .{ 10, "10s" }, .{ 59, "59s" }, .{ 60, "1m0s" }, .{ 3723, "1h2m3s" } }) |ec| {
@@ -34968,58 +35462,88 @@ test "inline idle wait truncates narrow rows, skips notices, stops at cancel, an
         try act.writeElapsed(&w, ec[0]);
         try std.testing.expectEqualStrings(ec[1], w.buffered());
     }
-    for ([_]struct { u16, []const u8, ?[]const u8 }{ .{ 60, "  Ran 4 commands · 42s (↑11 ↓2.5k)", "* Waiting on 1 subagent (30s) · Ran 4 commands · 42s (↑11 ↓…" }, .{ 40, "  Ran 4 commands · 42s (↑11 ↓2.5k)", "* Waiting on 1 subagent (30s) · Ran 4 c…" }, .{ 30, "  Ran 4 commands · 42s (↑11 ↓2.5k)", null }, .{ 30, "  42s (↑11 ↓2.5k)", "* Waiting on 1 subagent (30s)…" }, .{ 20, "  42s (↑11 ↓2.5k)", "* Waiting on 1 suba…" }, .{ 10, "  42s", "* Waiting…" } }) |nc| {
+    const summary: types.TurnSummary = .{
+        .turn_duration_ms = 42 * std.time.ms_per_s,
+        .token_progress = .{ .input_tokens = 11, .output_tokens = 2_500 },
+    };
+    const bare_summary: types.TurnSummary = .{ .turn_duration_ms = 42 * std.time.ms_per_s };
+    for ([_]struct { u16, types.TurnSummary, ?[]const u8, []const u8 }{
+        .{ 60, summary, "Ran 4 commands · ", "* Waiting on 1 subagent (30s) · Ran 4 commands · 42s (↑11 ↓…" },
+        .{ 40, summary, "Ran 4 commands · ", "* Waiting on 1 subagent (30s) · Ran 4 c…" },
+        .{ 30, summary, "Ran 4 commands · ", "* Waiting on 1 subagent (30s)…" },
+        .{ 30, summary, null, "* Waiting on 1 subagent (30s)…" },
+        .{ 20, summary, null, "* Waiting on 1 suba…" },
+        .{ 10, bare_summary, null, "* Waiting…" },
+    }) |nc| {
         var fx: InlineWaitFx = .{};
         try fx.init(alloc, nc[0], 12);
         defer fx.deinit(alloc);
-        _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, nc[1], .turn_summary);
+        try fx.holdSummary(alloc, nc[1], nc[2]);
         try fx.seedHistory(alloc, 30);
         _ = try fx.addChild("a", true);
         try flushFrameForTest(&fx.app);
-        if (nc[2]) |want| try fx.expectRow(fx.summaryRow() orelse return error.TestUnexpectedResult, want) else try std.testing.expect(!try fx.hasWaiting(alloc));
+        try fx.expectRow(fx.activityRow() orelse return error.TestUnexpectedResult, nc[3]);
     }
     var fx: InlineWaitFx = .{};
     try fx.init(alloc, 100, 14);
     defer fx.deinit(alloc);
+    defer fx.app.main_agent.question_prompt.deinit(alloc);
     const a1 = try fx.addChild("a1", true);
     _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, "hi\n", .unknown_raw);
-    try flushFrameForTest(&fx.app);
-    try std.testing.expectEqual(@as(u16, 3), fx.app.shell.committed_frame_layout.footer_area.height());
-    try std.testing.expect(std.mem.endsWith(u8, try fx.footerRow(), "1 subagent working · main ↓"));
-    a1.agent.worker.worker_processing = false;
-    const mid = try fx.app.main_agent.monitors.start(alloc, .{ .label = "w", .command = "sleep 60", .until = null }, .{ .stream = "m1" }, 0);
-    defer alloc.free(mid);
-    try flushFrameForTest(&fx.app);
-    try std.testing.expect(std.mem.endsWith(u8, try fx.footerRow(), "1 monitor · main ↓") and fx.app.main_agent.monitors.remove(mid));
-    a1.agent.worker.worker_processing = true;
-    _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, "  42s", .turn_summary);
+    try fx.holdSummary(alloc, bare_summary, null);
     try fx.app.writeDomainNotice(.{ .topic = "monitor", .tone = .neutral, .body = "paused" }, true);
     try fx.seedHistory(alloc, 30);
     try flushFrameForTest(&fx.app);
-    const srow = fx.summaryRow() orelse return error.TestUnexpectedResult;
-    try fx.expectRow(srow, "* Waiting on 1 subagent (30s) · 42s");
+    const act_row = fx.activityRow() orelse return error.TestUnexpectedResult;
+    try fx.expectRow(act_row, "* Waiting on 1 subagent (30s) · 42s");
+    // The mid-wait notice sits strictly above the live row.
+    const screen = try screenRowsForTest(alloc, &fx.app);
+    defer alloc.free(screen);
+    const notice_pos = std.mem.find(u8, screen, "paused") orelse return error.TestUnexpectedResult;
+    const wait_pos = std.mem.find(u8, screen, "Waiting on 1 subagent") orelse return error.TestUnexpectedResult;
+    try std.testing.expect(notice_pos < wait_pos);
     const notice_hint = try fx.footerRow();
     try std.testing.expect(std.mem.endsWith(u8, notice_hint, "main ↓") and std.mem.find(u8, notice_hint, "subagent") == null);
+
+    // Multi-instance: another instance's working subagent remains in the hint row while main's own is subtracted.
+    const second = try addTestInstanceAgent(&fx.app, "second");
+    var second_host = quietTestHost();
+    second.agent.session_persistence.subagent_host = &second_host;
+    const other_child = try addTestChildAgent(&fx.app, "other");
+    other_child.parent_host = &second_host;
+    other_child.agent.worker.worker_processing = true;
+    defer {
+        other_child.agent.worker.worker_processing = false;
+        other_child.parent_host = null;
+        second.agent.session_persistence.subagent_host = null;
+    }
+    try flushFrameForTest(&fx.app);
+    try std.testing.expect(std.mem.find(u8, try fx.footerRow(), "1 subagent working") != null);
+    other_child.agent.worker.worker_processing = false;
+
     const waiter = try fx.addChild("waiter", false);
     waiter.name = try alloc.dupe(u8, "waiter");
     testLiveWait(&fx.app, waiter, testWaitStatus(.rejected, "rejected"));
     App.AgentsAppRuntime.lendPrompt(&fx.app);
     try flushFrameForTest(&fx.app);
-    try std.testing.expect(std.mem.find(u8, try fx.row(srow), "Waiting on") == null);
+    try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
     const card_hint = try fx.footerRow();
-    // The card draws the question hint row in place of the status line, with
-    // the subagent that waits named on the right.
     try std.testing.expect(std.mem.startsWith(u8, card_hint, "1–5 choose now    ↑↓ options    enter answer    esc cancel"));
     try std.testing.expect(std.mem.endsWith(u8, card_hint, "waiter asks"));
     for (card_hint["1–5 choose now    ↑↓ options    enter answer    esc cancel".len .. card_hint.len - "waiter asks".len]) |byte| {
         try std.testing.expectEqual(@as(u8, ' '), byte);
     }
     _ = waiter.screen.transcript.notebook.worker_status.clear();
-    App.AgentsAppRuntime.settleLentWaitCard(&fx.app);
+    App.AgentsAppRuntime.settleLentQuestion(&fx.app);
     waiter.agent.worker.worker_processing = false;
-    _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, "  Cancelled", .turn_cancellation);
-    try flushFrameForTest(&fx.app);
-    try std.testing.expect(std.mem.find(u8, try fx.row(srow), "Waiting on") == null and std.mem.endsWith(u8, try fx.footerRow(), "1 subagent working · main ↓"));
+
+    // Exit flush writes the held summary and suppresses the live wait row even while a1 still works.
+    App.RenderAppRuntime.flushOwedTranscriptForExit(&fx.app, flushFrameForTest);
+    try std.testing.expect(fx.app.shell.pending_turn_summary == null);
+    try std.testing.expect(!fx.app.shell.suppress_idle_wait);
+    try std.testing.expect(!try fx.hasWaiting(alloc));
+    try std.testing.expect(fx.summaryRow() != null);
+
     var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
     var run = try testChildRun(alloc, &resolver, false, null);
     var comp: agents.ChildRunCompletion = .{};
@@ -35029,10 +35553,11 @@ test "inline idle wait truncates narrow rows, skips notices, stops at cancel, an
     try App.AgentsAppRuntime.installChildRun(&fx.app, a1, run);
     try flushFrameForTest(&fx.app);
     App.AgentsAppRuntime.settleChildRuns(&fx.app);
+    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
     try std.testing.expect(comp.result() == .completed and fx.app.shell.render_requests.hasReason(.footer));
 }
 
-test "inline idle wait fuzz: fixed seed preserves single-row width, constant height, and one-place hint" {
+test "inline idle wait fuzz: fixed seed preserves single-row width, one-place hint, and zero scrollback clears" {
     const alloc = std.testing.allocator;
     var prng = std.Random.DefaultPrng.init(20261228);
     const rand = prng.random();
@@ -35042,33 +35567,22 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         const subs: usize = if (ci == 0) 1 else rand.intRangeAtMost(usize, 0, 10);
         const mons: usize = if (ci == 0) 0 else rand.intRangeAtMost(usize, 0, 5);
         const elapsed_s: i64 = if (ci == 0) 30 else rand.intRangeAtMost(i64, 0, 7200);
-        const slen: usize = if (ci == 0) 3 else rand.intRangeAtMost(usize, 0, 200);
+        const has_summary = ci == 0 or rand.boolean();
         const busy = ci != 0 and rand.boolean();
         const card = ci != 0 and rand.boolean();
         var fx: InlineWaitFx = .{};
         try fx.init(alloc, cols, rows);
         defer fx.deinit(alloc);
-        if (ci == 0 or rand.boolean()) {
-            const body = try alloc.alloc(u8, 2 + slen);
-            defer alloc.free(body);
-            @memcpy(body[0..2], "  ");
-            @memset(body[2..], 'x');
-            _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, body, .turn_summary);
+        if (has_summary) {
+            try fx.holdSummary(alloc, .{ .turn_duration_ms = 42 * std.time.ms_per_s }, if (ci == 0) "Ran 1 command · " else null);
         }
         if (rand.boolean()) try fx.app.writeDomainNotice(.{ .topic = "t", .tone = .neutral, .body = "note" }, true);
         try fx.seedHistory(alloc, elapsed_s);
         var children: [10]*app_agents_runtime.ChildAgent = undefined;
         for (0..subs) |i| {
             var ib: [8]u8 = undefined;
-            children[i] = try fx.addChild(try std.mem.print(&ib, "s{d}", .{i}), false);
+            children[i] = try fx.addChild(try std.mem.print(&ib, "s{d}", .{i}), true);
         }
-        try flushFrameForTest(&fx.app);
-        const base_row = fx.summaryRow();
-        const base_footer = fx.app.shell.committed_frame_layout.footer_area;
-        const base_text = if (base_row) |r| try alloc.dupe(u8, try fx.row(r)) else null;
-        defer if (base_text) |t| alloc.free(t);
-        _ = try fx.drain3J();
-        for (0..subs) |i| children[i].agent.worker.worker_processing = true;
         var mids: [5][]u8 = undefined;
         for (0..mons) |i| {
             var ib: [8]u8 = undefined;
@@ -35077,35 +35591,486 @@ test "inline idle wait fuzz: fixed seed preserves single-row width, constant hei
         }
         defer for (0..mons) |i| alloc.free(mids[i]);
         fx.app.main_agent.stream.active = busy;
-        fx.app.main_agent.wait_card_prompt.active = card;
+        fx.app.main_agent.question_prompt.active = card;
+        fx.app.main_agent.question_prompt.wait = if (card) .{ .asked = 1, .kind = .rejected, .model_missing = false } else null;
         try flushFrameForTest(&fx.app);
-        const label = fx.app.subagentWaitStatus().label;
+        _ = try fx.drain3J();
         const hint = try alloc.dupe(u8, try fx.footerRow());
         defer alloc.free(hint);
         try std.testing.expect(display_width.visibleWidthIgnoringAnsi(hint) <= cols and std.mem.findScalar(u8, hint, '\n') == null);
         const hint_cnt = std.mem.find(u8, hint, "subagent") != null or std.mem.find(u8, hint, "monitor") != null;
-        if (subs + mons > 0 and !busy and !card and base_row != null) {
-            try std.testing.expectEqual(@as(u16, 0), fx.app.shell.committed_frame_layout.activity_rows);
-            try std.testing.expectEqual(base_footer, fx.app.shell.committed_frame_layout.footer_area);
-            if (ci == 0) try fx.expectRow(base_row.?, "* Waiting on 1 subagent (30s) · xxx");
-            const line = try fx.row(base_row.?);
-            try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols and !hint_cnt);
-            const full_w = display_width.visibleWidthIgnoringAnsi(label) + (if (slen > 0) 3 + slen else 0);
-            if (cols >= 2 and label.len > 0 and full_w > cols) try std.testing.expect(std.mem.endsWith(u8, line, "…"));
-            if (cols >= 32) try std.testing.expect(std.mem.endsWith(u8, hint, "main ↓"));
-        } else if (subs + mons > 0 and !card and cols >= 64) try std.testing.expect(hint_cnt);
-        try std.testing.expect(std.mem.find(u8, label, "to view") == null);
+        if (subs + mons > 0 and !busy and !card) {
+            if (fx.activityRow()) |ar| {
+                try std.testing.expectEqual(@as(u16, 1), fx.app.shell.committed_frame_layout.activity_rows);
+                try std.testing.expect(!hint_cnt);
+                try std.testing.expect(fx.app.shell.live_row_beat_clock != null);
+                const line = try fx.row(ar);
+                try std.testing.expect(display_width.visibleWidthIgnoringAnsi(line) <= cols);
+                if (ci == 0) try fx.expectRow(ar, "* Waiting on 1 subagent (30s) · Ran 1 command · 42s");
+                if (cols >= 32) try std.testing.expect(std.mem.endsWith(u8, hint, "main ↓"));
+            } else if (cols >= 64) {
+                try std.testing.expect(hint_cnt);
+            }
+        } else if (subs + mons > 0 and !card and cols >= 64) {
+            try std.testing.expect(hint_cnt);
+        }
         for (0..subs) |i| children[i].agent.worker.worker_processing = false;
         for (0..mons) |i| _ = fx.app.main_agent.monitors.remove(mids[i]);
         fx.app.main_agent.stream.active = false;
-        fx.app.main_agent.wait_card_prompt.active = false;
+        fx.app.main_agent.question_prompt.active = false;
+        fx.app.main_agent.question_prompt.wait = null;
+        App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
         try flushFrameForTest(&fx.app);
-        if (!busy and !card) {
-            if (base_row) |r| try std.testing.expectEqualStrings(base_text.?, try fx.row(r));
-            try std.testing.expectEqual(@as(usize, 0), try fx.drain3J());
-        }
-        try std.testing.expect(!fx.app.shell.shimmer_is_overlay);
+        try std.testing.expect(fx.app.shell.pending_turn_summary == null);
+        try std.testing.expect(fx.app.shell.live_row_beat_clock == null);
+        if (!busy and !card) try std.testing.expectEqual(@as(usize, 0), try fx.drain3J());
     }
+}
+
+test "inline idle wait holds summary while own subagent host is busy before takePosts and after settle, without stalling another instance" {
+    const alloc = std.testing.allocator;
+    var fx: InlineWaitFx = .{};
+    try fx.init(alloc, 80, 12);
+    defer fx.deinit(alloc);
+    _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, text_utils.repeat("reply\n", 40), .unknown_raw);
+    const summary: types.TurnSummary = .{ .turn_duration_ms = 5 * std.time.ms_per_s };
+    const second = try addTestInstanceAgent(&fx.app, "second");
+    var second_host = quietTestHost();
+    second.agent.session_persistence.subagent_host = &second_host;
+    defer second.agent.session_persistence.subagent_host = null;
+
+    // 1. Pre-takePosts: main's host already marked `helper` busy before any ChildAgent exists.
+    defer {
+        for (fx.host.busy.items) |id| alloc.free(id);
+        fx.host.busy.deinit(alloc);
+    }
+    try fx.host.busy.append(alloc, try alloc.dupe(u8, "helper"));
+    try std.testing.expectEqual(@as(usize, 0), App.AgentsAppRuntime.subagentWaitCount(&fx.app));
+    try std.testing.expect(App.AgentsAppRuntime.agentHasActiveWait(&fx.app, &fx.app.main_agent));
+    try std.testing.expect(!App.AgentsAppRuntime.agentHasActiveWait(&fx.app, &second.agent));
+    try std.testing.expect(app_callbacks.Bindings(App).finishPromptPresentation(&fx.app, .{ .summary = summary }) == .committed);
+    try std.testing.expect(fx.app.shell.pending_turn_summary != null);
+    try std.testing.expect(App.AgentsAppRuntime.pendingSummaryAwaitsHost(&fx.app));
+
+    // Reconciling before takePosts keeps the summary held; once the child starts working, the active-poll bridge drops off.
+    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+    try std.testing.expect(fx.app.shell.pending_turn_summary != null);
+    const helper = try fx.addChild("helper", true);
+    try std.testing.expect(!App.AgentsAppRuntime.pendingSummaryAwaitsHost(&fx.app));
+    // Post-settle, pre-clearBusyLocked gap: child worker stopped while host still marks `helper` busy.
+    helper.agent.worker.worker_processing = false;
+    try std.testing.expect(App.AgentsAppRuntime.pendingSummaryAwaitsHost(&fx.app));
+    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+    try std.testing.expect(fx.app.shell.pending_turn_summary != null);
+    try flushFrameForTest(&fx.app);
+    _ = try fx.drain3J();
+    try std.testing.expect(fx.summaryRow() == null);
+
+    // 2. Host settles with 0 running children (e.g. failed launch or post-settle teardown): flushes once with exact 1 blank line above composer.
+    alloc.free(fx.host.busy.pop().?);
+    try std.testing.expect(!App.AgentsAppRuntime.agentHasActiveWait(&fx.app, &fx.app.main_agent));
+    try std.testing.expect(!App.AgentsAppRuntime.pendingSummaryAwaitsHost(&fx.app));
+    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+    try std.testing.expect(fx.app.shell.pending_turn_summary == null);
+    try flushFrameForTest(&fx.app);
+    const srow = fx.summaryRow() orelse return error.TestUnexpectedResult;
+    const footer = fx.app.shell.committed_frame_layout.footer_area;
+    try std.testing.expectEqual(footer.top - 2, srow);
+    try std.testing.expectEqualStrings("", try fx.row(srow - 1));
+    try std.testing.expectEqualStrings("", try fx.row(footer.top - 1));
+    try std.testing.expectEqual(@as(usize, 0), try fx.drain3J());
+
+    // 3. Another instance's busy host does not stall main; scrollback handoff holds main's summary until cleared.
+    defer {
+        for (second_host.busy.items) |id| alloc.free(id);
+        second_host.busy.deinit(alloc);
+    }
+    try second_host.busy.append(alloc, try alloc.dupe(u8, "beta"));
+    try std.testing.expect(!App.AgentsAppRuntime.agentHasActiveWait(&fx.app, &fx.app.main_agent));
+    fx.app.shell.pending_session_scrollback_handoff = .{ .remaining_rows = 1, .total_rows = 1, .terminal_cols = 80, .terminal_rows = 12 };
+    defer fx.app.shell.pending_session_scrollback_handoff = null;
+    try std.testing.expect(app_callbacks.Bindings(App).finishPromptPresentation(&fx.app, .{ .summary = summary }) == .committed);
+    try std.testing.expect(fx.app.shell.pending_turn_summary != null);
+    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+    try std.testing.expect(fx.app.shell.pending_turn_summary != null);
+    fx.app.shell.pending_session_scrollback_handoff = null;
+    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+    try std.testing.expect(fx.app.shell.pending_turn_summary == null);
+}
+
+test "two-row live status fuzz: random lifecycle events preserve single live row and exact-once summary" {
+    const alloc = std.testing.allocator;
+    const transcript_blocks = @import("ui/render_engine/transcript_blocks.zig");
+    const resize_rt = @import("ui/resize_runtime.zig");
+    const term_mod = @import("ui/terminal/terminal.zig");
+    var prng = std.Random.DefaultPrng.init(20261229);
+    const rand = prng.random();
+    const rows_pool = [_]u16{ 4, 6, 7, 24 };
+    const cols_pool = [_]u16{ 20, 40, 80 };
+    const base_ms = io_mod.milliTimestamp();
+    var home_tmp = std.testing.tmpDir(.{});
+    defer home_tmp.cleanup();
+    const home = try home_tmp.dir.realPathFileAlloc(std.testing.io, ".", alloc);
+    defer alloc.free(home);
+    const mon_entries = [_]monitor_mod.saved.Entry{.{ .id = "mon-1", .kind = .stream, .label = "w", .command = "true" }};
+    const mon_approved = [_]bool{true};
+
+    const Expected = struct {
+        stamps: [64]i64 = undefined,
+        len: usize = 0,
+        fn push(self: *@This(), stamp: i64) void {
+            self.stamps[self.len] = stamp;
+            self.len += 1;
+        }
+        fn reset(self: *@This()) void {
+            self.len = 0;
+        }
+    };
+    const Checks = struct {
+        fn summaries(entries: []const transcript_blocks.TranscriptEntry, pending_stamp: ?i64, exp: *const Expected, settled: bool) !void {
+            var total_visible: usize = 0;
+            for (entries) |entry| {
+                if (entry == .raw_bytes and entry.raw_bytes.class == .turn_summary and !transcript_blocks.isTurnEndMark(entry.raw_bytes)) {
+                    total_visible += 1;
+                }
+            }
+            var matched_visible: usize = 0;
+            for (exp.stamps[0..exp.len]) |stamp| {
+                var in_chat: usize = 0;
+                for (entries) |entry| {
+                    if (entry == .raw_bytes and entry.raw_bytes.class == .turn_summary and !transcript_blocks.isTurnEndMark(entry.raw_bytes) and entry.raw_bytes.created_at_ms == stamp) {
+                        in_chat += 1;
+                    }
+                }
+                const in_pending: usize = if (pending_stamp != null and pending_stamp.? == stamp) 1 else 0;
+                try std.testing.expect(in_chat <= 1);
+                try std.testing.expectEqual(@as(usize, 1), in_chat + in_pending);
+                if (settled) try std.testing.expectEqual(@as(usize, 1), in_chat);
+                matched_visible += in_chat;
+            }
+            try std.testing.expectEqual(matched_visible, total_visible);
+            if (settled) try std.testing.expect(pending_stamp == null);
+        }
+        fn pendingStamp(rt: anytype) ?i64 {
+            return if (rt.pending_turn_summary) |p| p.summary.completed_at_ms else null;
+        }
+        fn setSize(fx_ptr: *InlineWaitFx, cols: u16, rows: u16) !void {
+            const next = try term_mod.layoutFromSize(rows, cols, 4);
+            if (next.cols == fx_ptr.app.shell.layout.cols and next.rows == fx_ptr.app.shell.layout.rows) return;
+            try fx_ptr.app.shell.shadow_vt.?.resize(next.cols, next.rows);
+            try resize_rt.applyResizeWithLayoutResolved(&fx_ptr.app.shell, &fx_ptr.app.metrics, next, true, null);
+            fx_ptr.app.shell.render_requests.request(.resize);
+        }
+    };
+
+    var next_turn: i64 = 1;
+    var saw_resume_rec = false;
+    var saw_ctrl_z = false;
+    var saw_exit_flush = false;
+    var saw_switch = false;
+    var saw_sub_minus = false;
+    var saw_cancel = false;
+    for (0..320) |seq_idx| {
+        var cur_rows: u16 = if (seq_idx == 0) 24 else rows_pool[rand.uintLessThan(usize, rows_pool.len)];
+        var cur_cols: u16 = if (seq_idx == 0) 80 else cols_pool[rand.uintLessThan(usize, cols_pool.len)];
+        var fx: InlineWaitFx = .{};
+        try fx.init(alloc, cur_cols, cur_rows);
+        fx.app.shell.layout = try term_mod.layoutFromSize(cur_rows, cur_cols, 4);
+        defer {
+            if (fx.app.agent_on_screen != null) App.AgentsAppRuntime.show(&fx.app, null) catch {};
+            fx.app.shell.pending_session_scrollback_handoff = null;
+            fx.app.shell.suppress_idle_wait = false;
+            for (fx.host.busy.items) |id| alloc.free(id);
+            fx.host.busy.deinit(alloc);
+            fx.deinit(alloc);
+        }
+        const second = try addTestInstanceAgent(&fx.app, "second");
+        second.session_attached = true;
+        second.view_built = true;
+        second.agent.monitors = .{ .alloc = alloc };
+        var second_host = quietTestHost();
+        second_host.alloc = alloc;
+        second.agent.session_persistence.subagent_host = &second_host;
+        const c_main = try fx.addChild("m-child", false);
+        const c_other = try addTestChildAgent(&fx.app, "s-child");
+        c_other.parent_host = &second_host;
+        defer {
+            c_other.agent.worker.worker_processing = false;
+            c_other.parent_host = null;
+            second.agent.session_persistence.subagent_host = null;
+            for (second_host.busy.items) |id| alloc.free(id);
+            second_host.busy.deinit(alloc);
+        }
+        var mon_id: ?[]u8 = null;
+        defer if (mon_id) |id| {
+            _ = fx.app.main_agent.monitors.remove(id);
+            alloc.free(id);
+        };
+        var exp = [2]Expected{ .{}, .{} };
+        var on_second = false;
+        var has_handoff = false;
+        var expect_reset = false;
+        try flushFrameForTest(&fx.app);
+        _ = try fx.drain3J();
+
+        const steps: usize = 8;
+        for (0..steps) |step| {
+            const cur_idx: usize = if (on_second) 1 else 0;
+            const cur_agent = if (on_second) &second.agent else &fx.app.main_agent;
+            const op: u8 = if (seq_idx == 0 and step == 0) 1 else rand.uintLessThan(u8, 12);
+            errdefer std.debug.print("two-row fuzz seq={d} step={d} op={d} rows={d} cols={d} on_second={} expect_reset={} reset_pend={} act={?d} tb={d}..{d} fb={d}..{d}\n", .{ seq_idx, step, op, cur_rows, cur_cols, on_second, expect_reset, fx.app.shell.terminal_reset_pending, fx.app.shell.committed_frame_layout.activity_row, fx.app.shell.committed_frame_layout.transcript_area.top, fx.app.shell.committed_frame_layout.transcript_area.bottom, fx.app.shell.committed_frame_layout.footer_area.top, fx.app.shell.committed_frame_layout.footer_area.bottom });
+            var resized = false;
+            switch (op) {
+                0 => {
+                    // Start turn (flush any held summary before new turn begins).
+                    _ = try fx.app.shell.flushPendingTurnSummary(alloc);
+                    cur_agent.stream.active = true;
+                },
+                1 => {
+                    // Finish turn with optional active subagent, monitor, or ownHostBusy.
+                    if (exp[cur_idx].len >= 60) continue;
+                    cur_agent.stream.active = false;
+                    if (seq_idx == 0 and step == 0) {
+                        c_main.agent.worker.worker_processing = true;
+                        c_other.agent.worker.worker_processing = true;
+                    } else if (cur_idx == 0) {
+                        if (rand.boolean()) c_main.agent.worker.worker_processing = rand.boolean();
+                        if (rand.boolean()) {
+                            if (fx.host.busy.items.len == 0) try fx.host.busy.append(alloc, try alloc.dupe(u8, "m-child")) else alloc.free(fx.host.busy.pop().?);
+                        }
+                        if (rand.uintLessThan(u8, 4) == 0 and fx.app.main_agent.monitors.activity().count == 0) {
+                            if (mon_id) |old| {
+                                _ = fx.app.main_agent.monitors.remove(old);
+                                alloc.free(old);
+                                mon_id = null;
+                            }
+                            mon_id = try fx.app.main_agent.monitors.start(alloc, .{ .label = "w", .command = "sleep 60", .until = null }, .{ .stream = "ms" }, 0);
+                            const m_items = fx.app.main_agent.monitors.items.items;
+                            m_items[m_items.len - 1].started_at_ms = base_ms - 15 * std.time.ms_per_s;
+                        }
+                    } else if (rand.boolean()) {
+                        c_other.agent.worker.worker_processing = rand.boolean();
+                    }
+                    const stamp = base_ms - 50_000 + next_turn;
+                    next_turn += 1;
+                    const want_hold = has_handoff or App.AgentsAppRuntime.agentHasActiveWait(&fx.app, cur_agent);
+                    if (cur_idx == 0) try fx.seedHistory(alloc, 10);
+                    _ = try fx.app.shell.appendRawTranscriptEntryClassified(alloc, "reply\n", .unknown_raw);
+                    try std.testing.expect(app_callbacks.Bindings(App).finishPromptPresentation(&fx.app, .{
+                        .summary = .{ .completed_at_ms = stamp, .turn_duration_ms = 2 * std.time.ms_per_s },
+                    }) == .committed);
+                    exp[cur_idx].push(stamp);
+                    if (want_hold) {
+                        try std.testing.expectEqual(@as(?i64, stamp), Checks.pendingStamp(&fx.app.shell));
+                    } else {
+                        try std.testing.expect(Checks.pendingStamp(&fx.app.shell) != stamp);
+                    }
+                },
+                2 => {
+                    // Post notice mid-wait or idle.
+                    try fx.app.writeDomainNotice(.{ .topic = "t", .tone = .neutral, .body = "note" }, true);
+                },
+                3 => {
+                    // Switch between main and second instance.
+                    if (has_handoff) continue;
+                    on_second = !on_second;
+                    try App.AgentsAppRuntime.show(&fx.app, if (on_second) second else null);
+                    saw_switch = true;
+                    resized = true;
+                },
+                4 => {
+                    // End subagent (report: "never" quiet reconcile, or "final" triggering follow-up turn) or stop monitor.
+                    var resolver: @import("core/subagent/authority.zig").Resolver = undefined;
+                    var comp: agents.ChildRunCompletion = .{};
+                    if (c_main.agent.child_run == null and c_main.agent.worker.worker_processing) {
+                        var run = try testChildRun(alloc, &resolver, false, null);
+                        run.completion = &comp;
+                        run.ended_as = .completed;
+                        c_main.agent.worker.worker_processing = false;
+                        try App.AgentsAppRuntime.installChildRun(&fx.app, c_main, run);
+                        App.AgentsAppRuntime.settleChildRuns(&fx.app);
+                        try std.testing.expect(comp.result() == .completed);
+                        if (rand.boolean()) {
+                            // report: "final" follow-up turn starts on main.
+                            if (!on_second) {
+                                _ = try fx.app.shell.flushPendingTurnSummary(alloc);
+                                fx.app.main_agent.stream.active = true;
+                            }
+                        }
+                    } else {
+                        c_main.agent.worker.worker_processing = false;
+                        c_other.agent.worker.worker_processing = false;
+                    }
+                    if (fx.host.busy.items.len > 0) alloc.free(fx.host.busy.pop().?);
+                    if (mon_id) |id| {
+                        if (rand.boolean()) {
+                            _ = fx.app.main_agent.monitors.remove(id);
+                            alloc.free(id);
+                            mon_id = null;
+                        }
+                    }
+                    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+                },
+                5 => {
+                    // Reconcile pending turn summaries + optional monitor tick.
+                    if (comptime monitor_mod.supported) {
+                        if (!fx.app.shell.render_requests.hasReason(.first_frame)) App.MonitorAppRuntime.tick(&fx.app);
+                    }
+                    App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+                },
+                6 => {
+                    // Clear transcript or toggle scrollback handoff.
+                    if (rand.boolean() and !has_handoff) {
+                        fx.app.shell.clearTranscript(alloc);
+                        exp[cur_idx].reset();
+                    } else {
+                        has_handoff = !has_handoff;
+                        fx.app.shell.pending_session_scrollback_handoff = if (has_handoff)
+                            .{ .remaining_rows = 1, .total_rows = 1, .terminal_cols = cur_cols, .terminal_rows = cur_rows }
+                        else
+                            null;
+                    }
+                },
+                7 => {
+                    // Resume with saved.hasRecord + awaiting_monitor_restore + clearAwaitingMonitorRestore.
+                    if (on_second or has_handoff) continue;
+                    const has_rec = rand.boolean();
+                    if (has_rec) {
+                        try monitor_mod.saved.save(alloc, home, "fuzz-s", 2, &mon_entries, &mon_approved);
+                        saw_resume_rec = true;
+                    } else {
+                        try monitor_mod.saved.save(alloc, home, "fuzz-s", 2, &.{}, &.{});
+                    }
+                    try std.testing.expectEqual(has_rec, monitor_mod.saved.hasRecord(alloc, home, "fuzz-s"));
+                    const stamp = base_ms - 50_000 + next_turn;
+                    next_turn += 1;
+                    var proj = try ResumeProjection.initEmpty(alloc, &fx.app.shell, stamp, 1);
+                    defer proj.deinit();
+                    _ = try proj.appendUserTurn(.{ .text = @constCast("r") });
+                    if (has_rec) {
+                        try proj.holdTurnSummary(.{ .completed_at_ms = stamp, .turn_duration_ms = 1_000 }, true);
+                    } else {
+                        try proj.appendTurnSummary(.{ .completed_at_ms = stamp, .turn_duration_ms = 1_000 });
+                    }
+                    try proj.finalize();
+                    try fx.app.installResumeProjection(&fx.app.main_agent, &proj, false);
+                    try fx.app.shell.requestTerminalReset(&fx.app.metrics);
+                    fx.app.shell.render_requests.request(.first_frame);
+                    exp[0].reset();
+                    exp[0].push(stamp);
+                    resized = true;
+                    if (has_rec and rand.boolean()) {
+                        App.AgentsAppRuntime.clearAwaitingMonitorRestore(&fx.app, &fx.app.main_agent);
+                    }
+                },
+                8 => {
+                    // Esc cancel (null summary) — must never fabricate a summary entry.
+                    cur_agent.stream.active = false;
+                    try std.testing.expect(app_callbacks.Bindings(App).finishPromptPresentation(&fx.app, .{ .summary = null }) == .committed);
+                    saw_cancel = true;
+                },
+                9 => {
+                    // Ctrl+Z suspend + reanchor resume without raising SIGTSTP.
+                    if (has_handoff) continue;
+                    _ = app_lifecycle.suspendTerminalForJobControlWithInput(&fx.app.terminal, &fx.app.shell, &fx.app.metrics, false);
+                    try fx.app.shell.reanchorAfterJobControlResume(&fx.app.metrics, cur_rows);
+                    fx.app.shell.render_requests.request(.first_frame);
+                    saw_ctrl_z = true;
+                    resized = true;
+                },
+                10 => {
+                    // Exit flush (suppress_idle_wait scoped and restored).
+                    if (has_handoff) continue;
+                    try flushFrameForTest(&fx.app);
+                    if (!fx.app.shell.terminal_reset_pending) {
+                        const had_pending = fx.app.shell.pending_turn_summary != null;
+                        App.RenderAppRuntime.flushOwedTranscriptForExit(&fx.app, flushFrameForTest);
+                        try std.testing.expectEqual(@as(?i64, null), Checks.pendingStamp(&fx.app.shell));
+                        try std.testing.expect(!fx.app.shell.suppress_idle_wait);
+                        if (had_pending) {
+                            try std.testing.expect(!try fx.hasWaiting(alloc));
+                            saw_exit_flush = true;
+                        }
+                    }
+                },
+                11 => {
+                    // Resize terminal across {4,6,7,24} x {20,40,80}.
+                    cur_rows = rows_pool[rand.uintLessThan(usize, rows_pool.len)];
+                    cur_cols = cols_pool[rand.uintLessThan(usize, cols_pool.len)];
+                    try Checks.setSize(&fx, cur_cols, cur_rows);
+                    resized = true;
+                },
+                else => unreachable,
+            }
+            if (resized) expect_reset = true;
+            if (!has_handoff) {
+                if (!expect_reset) try std.testing.expect(!fx.app.shell.terminal_reset_pending);
+                try flushFrameForTest(&fx.app);
+                if (!expect_reset) {
+                    try std.testing.expectEqual(@as(usize, 0), try fx.drain3J());
+                } else {
+                    _ = try fx.drain3J();
+                    expect_reset = false;
+                }
+                const lay = fx.app.shell.committed_frame_layout;
+                try std.testing.expect(lay.activity_rows <= 1);
+                if (lay.activity_row) |ar| {
+                    try std.testing.expect(ar >= 1 and ar <= cur_rows);
+                    if (lay.transcript_area.bottom > 0) try std.testing.expect(ar < lay.transcript_area.top or ar > lay.transcript_area.bottom);
+                    if (lay.footer_area.bottom > 0) try std.testing.expect(ar < lay.footer_area.top or ar > lay.footer_area.bottom);
+                }
+                if (cur_rows <= 4 and lay.footer_area.height() >= 3) try std.testing.expect(lay.activity_row == null);
+                if (cur_rows <= 6 and lay.transcript_area.bottom > 0 and lay.footer_area.height() >= 3) try std.testing.expect(lay.activity_row == null);
+                const post_idx: usize = if (on_second) 1 else 0;
+                const post_agent = if (on_second) &second.agent else &fx.app.main_agent;
+                const main_mons = fx.app.main_agent.monitors.activity().count;
+                const own_wait_count: usize = (if (post_idx == 0) (if (c_main.agent.worker.worker_processing) @as(usize, 1) else 0) + main_mons else (if (c_other.agent.worker.worker_processing) @as(usize, 1) else 0));
+                if (cur_rows >= 7 and !post_agent.stream.active and !post_agent.question_prompt.isActive() and own_wait_count > 0 and !fx.app.shell.suppress_idle_wait and lay.footer_area.height() == 3) {
+                    try std.testing.expect(lay.activity_row != null);
+                    const hint = try fx.footerRow();
+                    const other_busy = if (post_idx == 0) c_other.agent.worker.worker_processing else c_main.agent.worker.worker_processing;
+                    if (!other_busy) {
+                        try std.testing.expect(std.mem.find(u8, hint, "subagent") == null and std.mem.find(u8, hint, "monitor") == null);
+                    } else if (cur_cols >= 80) {
+                        try std.testing.expect(std.mem.find(u8, hint, "1 subagent working") != null);
+                        saw_sub_minus = true;
+                    }
+                }
+            }
+            const main_entries = if (!on_second) fx.app.shell.notebook.entries.items else fx.app.main_screen.transcript.notebook.entries.items;
+            const main_pending = if (!on_second) Checks.pendingStamp(&fx.app.shell) else Checks.pendingStamp(&fx.app.main_screen.transcript);
+            const sec_entries = if (on_second) fx.app.shell.notebook.entries.items else second.screen.transcript.notebook.entries.items;
+            const sec_pending = if (on_second) Checks.pendingStamp(&fx.app.shell) else Checks.pendingStamp(&second.screen.transcript);
+            try Checks.summaries(main_entries, main_pending, &exp[0], false);
+            try Checks.summaries(sec_entries, sec_pending, &exp[1], false);
+        }
+        // Settle everything and assert every completed turn summary is written into chat exactly once.
+        has_handoff = false;
+        fx.app.shell.pending_session_scrollback_handoff = null;
+        fx.app.main_agent.stream.active = false;
+        second.agent.stream.active = false;
+        c_main.agent.worker.worker_processing = false;
+        c_other.agent.worker.worker_processing = false;
+        while (fx.host.busy.items.len > 0) alloc.free(fx.host.busy.pop().?);
+        if (mon_id) |id| {
+            _ = fx.app.main_agent.monitors.remove(id);
+            alloc.free(id);
+            mon_id = null;
+        }
+        App.AgentsAppRuntime.clearAwaitingMonitorRestore(&fx.app, &fx.app.main_agent);
+        App.AgentsAppRuntime.clearAwaitingMonitorRestore(&fx.app, &second.agent);
+        App.AgentsAppRuntime.reconcilePendingTurnSummaries(&fx.app);
+        if (!expect_reset) try std.testing.expect(!fx.app.shell.terminal_reset_pending);
+        try flushFrameForTest(&fx.app);
+        if (!expect_reset) try std.testing.expectEqual(@as(usize, 0), try fx.drain3J()) else _ = try fx.drain3J();
+        const main_entries = if (!on_second) fx.app.shell.notebook.entries.items else fx.app.main_screen.transcript.notebook.entries.items;
+        const main_pending = if (!on_second) Checks.pendingStamp(&fx.app.shell) else Checks.pendingStamp(&fx.app.main_screen.transcript);
+        const sec_entries = if (on_second) fx.app.shell.notebook.entries.items else second.screen.transcript.notebook.entries.items;
+        const sec_pending = if (on_second) Checks.pendingStamp(&fx.app.shell) else Checks.pendingStamp(&second.screen.transcript);
+        try Checks.summaries(main_entries, main_pending, &exp[0], true);
+        try Checks.summaries(sec_entries, sec_pending, &exp[1], true);
+    }
+    try std.testing.expect(saw_resume_rec and saw_ctrl_z and saw_exit_flush and saw_switch and saw_sub_minus and saw_cancel);
 }
 
 const AuthorityFreeProbe = struct {
@@ -35321,4 +36286,140 @@ test "authority visibility: fixed-seed lifecycle stays consistent across reader"
         }
     }
     try std.testing.expect(!shared.bad.load(.acquire));
+}
+
+test "typing gate: holds wait as '<name> asks', Ctrl+X opens once then /agents, preserves draft, guards uncommitted frame and EnterGuard" {
+    const alloc = std.testing.allocator;
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io_mod.getIo());
+    var app = App{ .alloc = alloc, .shell = .{ .stdout_file = sink } };
+    defer app.shell.deinit(alloc);
+    defer app.pacer.deinit(alloc);
+    defer app.input_runtime.deinit(alloc);
+    defer App.AgentsAppRuntime.deinitChildren(&app);
+    defer app.instances.agents_menu.deinit(alloc);
+
+    const worker = try addTestChildAgent(&app, "worker-id");
+    worker.name = try alloc.dupe(u8, "worker");
+    defer for ([_]*agents.Agent{ &app.main_agent, &worker.agent }) |agent| {
+        agent.approval_prompt.deinit(alloc);
+        agent.question_prompt.deinit(alloc);
+    };
+
+    // 1. personTyping reflects draft, paste.active, and late_paste.active.
+    try std.testing.expect(!App.AgentsAppRuntime.personTyping(&app));
+    app.input_runtime.late_paste.begin(.composer, 0);
+    try std.testing.expect(App.AgentsAppRuntime.personTyping(&app));
+    _ = app.input_runtime.late_paste.end(.late_end_marker);
+    try std.testing.expect(!App.AgentsAppRuntime.personTyping(&app));
+
+    // 2. Non-empty draft holds worker's wait and shows "worker asks" in waitingNote.
+    try app.input_runtime.edit_state.setText(alloc, "draft 123");
+    try std.testing.expect(App.AgentsAppRuntime.personTyping(&app));
+    testLiveWait(&app, worker, testWaitStatus(.quota, "Out of credits"));
+    // Even while main is actively streaming, typing holds the prompt.
+    app.main_agent.stream.active = true;
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.main_agent.question_prompt.isWait());
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("worker asks", app.hiddenAgentWaitingNote(&buf));
+
+    // 3. First Ctrl+X opens the held wait card without touching the draft; settleLentQuestion keeps it.
+    try sendTerminalBytes(&app, "\x18");
+    try std.testing.expect(app.question_lender == worker);
+    try std.testing.expect(app.main_agent.question_prompt.isWait());
+    try std.testing.expect(app.wait_held_opened_by_user);
+    try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expectEqualStrings("draft 123", app.input_runtime.edit_state.input.items);
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == worker);
+
+    // 4. Uncommitted frame blocks .select_ordinal ('1') and .submit ('\r').
+    const stamp = app.main_agent.question_prompt.stamp;
+    try std.testing.expect(stamp != 0);
+    try std.testing.expectEqual(@as(u64, 0), app.question_committed_stamp);
+    try app.handleTerminalInputByte('1');
+    try std.testing.expect(app.question_lender == worker);
+    try app.handleTerminalInputByte('\r');
+    try std.testing.expect(app.question_lender == worker);
+    try std.testing.expectEqualStrings("draft 123", app.input_runtime.edit_state.input.items);
+
+    // 5. Second Ctrl+X opens /agents.
+    try sendTerminalBytes(&app, "\x18");
+    try std.testing.expect(App.AgentsAppRuntime.menuActive(&app));
+    try sendTerminalBytes(&app, "\x18");
+    try std.testing.expect(!App.AgentsAppRuntime.menuActive(&app));
+    try std.testing.expect(app.question_lender == worker);
+    try std.testing.expectEqualStrings("draft 123", app.input_runtime.edit_state.input.items);
+
+    // 6. Once committed frame records stamp, '1' (Retry) answers, arms EnterGuard, clears wait_held_opened_by_user, keeps draft.
+    app.question_committed_stamp = stamp;
+    try app.handleTerminalInputByte('1');
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expect(!app.wait_held_opened_by_user);
+    try std.testing.expectEqual(@as(u64, 0), app.question_committed_stamp);
+    try std.testing.expect(app.wait_card_enter_guard.armed);
+    try std.testing.expectEqualStrings("draft 123", app.input_runtime.edit_state.input.items);
+    app.wait_card_enter_guard.disarm();
+
+    // 7. Clearing the draft allows immediate lending even while main streams.
+    // Clear the first worker's pending retry answer state by using a second child.
+    worker.agent.worker.deinit(alloc);
+    worker.agent.worker = .{};
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+    try std.testing.expect(!App.AgentsAppRuntime.personTyping(&app));
+    testLiveWait(&app, worker, testWaitStatus(.rejected, "The provider rejected this request"));
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.question_lender == worker);
+
+    // 8. If person starts typing while a non-Ctrl+X wait is lent, settleLentQuestion returns it.
+    try app.input_runtime.edit_state.setText(alloc, "x");
+    App.AgentsAppRuntime.settleLentQuestion(&app);
+    try std.testing.expect(app.question_lender == null);
+    try std.testing.expectEqualStrings("worker asks", app.hiddenAgentWaitingNote(&buf));
+    app.main_agent.stream.active = false;
+    _ = worker.screen.transcript.notebook.worker_status.clear();
+    worker.agent.worker.worker_processing = false;
+
+    // 9. answerLentQuestion arms wait_card_enter_guard and preserves draft.
+    app.input_runtime.inputResetState().clearCurrent(alloc);
+    const opts = [_]types.QuestionOption{.{ .label = "Yes", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Proceed?", .options = &opts }};
+    try worker.agent.question_prompt.syncFrom(alloc, &entries);
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.question_lender == worker);
+    try std.testing.expect(app.main_agent.question_prompt.stamp > stamp);
+    const NoopBody = struct {
+        fn run(_: *App, _: *agents.Agent) anyerror!void {}
+    };
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentQuestion(&app, &app.main_agent, NoopBody.run));
+    try std.testing.expect(app.wait_card_enter_guard.armed);
+    try std.testing.expectEqual(@as(u64, 0), worker.agent.question_prompt.stamp);
+    worker.agent.question_prompt.discard(alloc, "done");
+    app.wait_card_enter_guard.disarm();
+
+    // 10. Unanswered parentRoutedApproval becomes lendable only after announced and !parentMayAnswer.
+    const subagent_authority = @import("core/subagent/authority.zig");
+    var resolver: subagent_authority.Resolver = undefined;
+    var child_id = "worker-id".*;
+    var work_id = "w-1".*;
+    var turn: @import("core/subagent/execution.zig").TurnContext = undefined;
+    worker.agent.child_run = .{
+        .child_id = &child_id,
+        .admission = undefined,
+        .authority_resolver = &resolver,
+        .work_id = &work_id,
+        .turn = &turn,
+    };
+    defer worker.agent.child_run = null;
+    App.AgentsAppRuntime.notePromptAsked(&app, &worker.agent, .approval);
+    _ = try worker.agent.approval_prompt.syncRequest(alloc, .{ .id = 9, .label = "shell ls", .origin = .{ .subagent = "worker" } });
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == null);
+    worker.announced_approval = worker.approval_asked;
+    App.AgentsAppRuntime.lendPrompt(&app);
+    try std.testing.expect(app.approval_lender == worker);
+    try std.testing.expect(try App.AgentsAppRuntime.answerLentApproval(&app, &app.main_agent, NoopBody.run));
+    try std.testing.expect(app.wait_card_enter_guard.armed);
 }

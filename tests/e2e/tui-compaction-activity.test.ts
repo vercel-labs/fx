@@ -90,7 +90,7 @@ function withoutCompactionCallLines(full: string): string {
 // notes in the transcript that their saved thinking can drop. It stays there
 // by design; nothing else may speak of compaction. It wraps at any width.
 const THINKING_NOTE = new RegExp(
-  `Compaction can drop the saved thinking of ${FAKE_GATEWAY_MODEL}, so the next reply may miss some context. Press Esc to cancel.`
+  `Compaction can drop the saved thinking of ${FAKE_GATEWAY_MODEL}, so the next reply may miss some context. Press esc to cancel.`
     .split(" ").map((word) => word.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("(?:\\s|\\x1b\\[[0-9;]*m)+"),
   "g",
 );
@@ -1485,7 +1485,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
     }
     await live.sendText(NOTICE_PROMPT);
     if (middle === "provider-error") {
-      await live.waitForPane((pane) => pane.includes(NOTICE_REJECTION) && pane.includes("press Esc"), 15_000);
+      await live.waitForPane((pane) => pane.includes(NOTICE_REJECTION) && pane.includes("press esc"), 15_000);
       await live.sendKeys("Enter");
     } else if (middle === "effort") {
       // The step after the first read keeps the row on Running.
