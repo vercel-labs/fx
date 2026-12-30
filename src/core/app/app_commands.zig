@@ -1377,7 +1377,7 @@ pub fn Handlers(comptime App: type) type {
             // The verbs run on their own thread, and the tick shows what they print (collectHookVerbFacts).
             if (app.hook_job.running()) {
                 const body = if (app.hook_job.cancelable())
-                    "/hook test is still running. Press Esc twice to stop it."
+                    "/hook test is still running. Press esc twice to stop it."
                 else
                     "A /hook command is still running. Wait for it to finish.";
                 try app.writeDomainNotice(.{ .topic = "hook", .tone = .warning, .body = body }, true);
@@ -4630,16 +4630,14 @@ test "trustFolder reloads host and writes neutral notice on success, and warning
     var app = FakeApp{ .alloc = std.testing.allocator };
     defer app.deinit();
 
-    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .outcome = .unchanged });
+    const ok_summary = "Trusted this folder. Approved its MCP servers: docs";
+    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .outcome = .unchanged }, ok_summary);
     try std.testing.expectEqual(@as(usize, 1), app.reloaded);
     try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
     try std.testing.expectEqual(types.NoticeTone.neutral, app.notice_tone.?);
-    try std.testing.expectEqualStrings(
-        "Trusted this folder. fx starts the servers in its .mcp.json now, and servers added later when fx next starts.",
-        app.notice_body.items,
-    );
+    try std.testing.expectEqualStrings(ok_summary, app.notice_body.items);
 
-    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .failure = .{ .err = error.AccessDenied } });
+    try app_mcp_runtime.trustFolderWithAttempt(&app, .{ .failure = .{ .err = error.AccessDenied } }, ok_summary);
     try std.testing.expectEqual(@as(usize, 1), app.reloaded);
     try std.testing.expectEqualStrings("mcp", app.notice_topic.?);
     try std.testing.expectEqual(types.NoticeTone.warning, app.notice_tone.?);

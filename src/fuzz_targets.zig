@@ -41,6 +41,7 @@ test {
     _ = @import("core/agent/runtime/tool_admission.zig");
     _ = @import("core/agent/runtime/parallel_execution.zig");
     _ = @import("core/agent/runtime/tests/authority_check_fuzz.zig");
+    _ = @import("core/agent/runtime/tests/deferred_shell_run_test.zig");
     _ = @import("core/agent/runtime/request_image_budget.zig");
     _ = @import("core/agent/runtime/recovery_fuzz.zig");
     _ = @import("core/agent/runtime/response_language.zig");
@@ -150,11 +151,11 @@ test {
     _ = @import("core/subagent/reports.zig");
     _ = @import("core/subagent/tool_host.zig");
     _ = @import("core/terminal/engine.zig");
+    _ = @import("core/terminal/managed_observer.zig");
     _ = @import("core/terminal/native_session.zig");
     _ = @import("core/terminal/shell_snapshot.zig");
     _ = @import("core/tooling/command_output_content.zig");
     _ = @import("core/tooling/command_policy.zig");
-    _ = @import("core/tooling/edit_range.zig");
     _ = @import("core/tooling/file_mutation.zig");
     _ = @import("core/tooling/tool_result_limits.zig");
     _ = @import("core/workspace/capture_retention.zig");
@@ -222,4 +223,6 @@ test {
     _ = @import("core/model_catalog_cache/model_catalog_cache.zig");
     _ = @import("core/terminal/shell_resolver.zig");
     _ = @import("core/execution/managed_execution.zig");
+    _ = @import("core/agent/question_prompt.zig");
+    _ = @import("core/input/gesture_state.zig");
 }
