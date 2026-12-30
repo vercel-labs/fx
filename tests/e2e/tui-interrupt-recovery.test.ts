@@ -2129,9 +2129,13 @@ while :; do sleep 1; done
         const scrollback = await s.captureFullScrollback();
         const marks = cancelMarkLines(scrollback);
         const trace = readTrace(tracePath);
+        const expectedMark =
+          c.kind === "subagent" && c.subagentCount === 1
+            ? "▪ Cancelled agent-0 · What can fx do differently?"
+            : "▪ Cancelled · What can fx do differently?";
         if (
           marks.length !== 1 ||
-          marks[0] !== "▪ Cancelled · What can fx do differently?" ||
+          marks[0] !== expectedMark ||
           scrollback.includes("Cancelling") ||
           trace.includes("cancel notice settled turn_id=1 reason=closed_by_later_turn")
         ) {
