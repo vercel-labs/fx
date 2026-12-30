@@ -4098,6 +4098,391 @@ if (durabilityKind === "queue") {
     await theirs.close();
     for (const { stored } of [acme, carl]) await stored.close();
   });
+
+  const makeRouteWorld = async (store, { onRequest, onResult, register } = {}) => {
+    const { createWorld } = await import(new URL("../durable/node_modules/@workflow/world-local/dist/index.js", import.meta.url).href);
+    const dir = await mkdtemp(join(tmpdir(), "libfx-core-wake-"));
+    dirs.push(dir);
+    const stored = createWorld({ dataDir: dir, recoverActiveRuns: false });
+    await stored.start();
+    const sent = [];
+    let registered = null;
+    const instance = {
+      ...stored,
+      registerHandler: register ? (_prefix, route) => { registered = route; } : undefined,
+      queue: async (queueName, payload) => { sent.push({ queueName, payload }); return { messageId: `msg_${sent.length}` }; },
+      createQueueHandler: (_prefix, handler) => async (request) => {
+        if (onRequest) return onRequest(request, handler);
+        const { payload, meta } = await request.json();
+        try {
+          const result = await handler(payload, meta);
+          onResult?.(result);
+          return Response.json({ ok: true, result: result ?? null });
+        } catch (error) {
+          return Response.json({ code: error?.code, agent: error?.agent }, { status: 500 });
+        }
+      },
+    };
+    return { stored, sent, instance, getRegistered: () => registered, durability: world(instance, { store, queueDurable: true }) };
+  };
+
+  const chunkedStream = (chunkCount, chunkBytes) => {
+    let pulled = 0;
+    let isCancelled = false;
+    let markCancelled;
+    const cancelled = new Promise((resolve) => { markCancelled = resolve; });
+    const stream = new ReadableStream({
+      pull(controller) {
+        if (pulled >= chunkCount) {
+          controller.close();
+          return;
+        }
+        pulled += 1;
+        controller.enqueue(new Uint8Array(chunkBytes).fill(65 + (pulled % 26)));
+      },
+      cancel() {
+        isCancelled = true;
+        markCancelled();
+      },
+    });
+    return { stream, cancelled, stats: () => ({ pulled, cancelled: isCancelled }) };
+  };
+
+  test("wake route rejects non-POST requests with 405 without invoking queueHandler", async () => {
+    let queueCalls = 0;
+    const rw = await makeRouteWorld("wake-method", {
+      onRequest: async () => { queueCalls += 1; return new Response("ok"); },
+    });
+    const agent = createTaggedAgent({ durability: rw.durability, name: "wake-method", tag: "wake-method" });
+    try {
+      await agent.newSessionId();
+      const shared = wakeHandler();
+      const own = agent.wakeHandler();
+      for (const method of ["GET", "PUT"]) {
+        for (const handler of [shared, own]) {
+          const res = await handler(new Request("https://app.example/wake", { method }));
+          assert.equal(res.status, 405, `${method} returns 405`);
+          assert.equal(res.headers.get("allow"), "POST", `${method} sets Allow: POST`);
+        }
+      }
+      assert.equal(queueCalls, 0, "queueHandler was not called for non-POST requests");
+      await agent.close();
+      await assert.rejects(own(new Request("https://app.example/wake", { method: "GET" })), /agent is closed/);
+    } finally {
+      await agent.close();
+      await rw.stored.close();
+    }
+  });
+
+  test("wake route enforces the 64 KiB body limit on content-length and streamed bodies", async () => {
+    const seen = [];
+    const rw = await makeRouteWorld("wake-size", {
+      onRequest: async (request) => {
+        const bytes = new Uint8Array(await request.arrayBuffer());
+        seen.push({
+          length: bytes.byteLength,
+          contentType: request.headers.get("content-type"),
+          ceType: request.headers.get("ce-type"),
+          vqsId: request.headers.get("x-vqs-message-id"),
+          vercelId: request.headers.get("x-vercel-id"),
+          first: bytes[0] ?? null,
+          last: bytes[bytes.byteLength - 1] ?? null,
+        });
+        return new Response("ok");
+      },
+    });
+    const agent = createTaggedAgent({ durability: rw.durability, name: "wake-size", tag: "wake-size" });
+    try {
+      await agent.newSessionId();
+      const shared = wakeHandler();
+      const own = agent.wakeHandler();
+      const limit = 64 * 1024;
+
+      for (const handler of [shared, own]) {
+        // Declared Content-Length over the limit cancels the body without draining it.
+        const declared = chunkedStream(16, 16 * 1024);
+        const resDeclared = await handler(new Request("https://app.example/wake", {
+          method: "POST",
+          headers: { "content-length": String(limit + 1) },
+          body: declared.stream,
+          duplex: "half",
+        }));
+        assert.equal(resDeclared.status, 413, "declared Content-Length > 64 KiB returns 413");
+        await declared.cancelled;
+        assert.equal(declared.stats().cancelled, true, "declared oversize stream was cancelled");
+        assert.ok(declared.stats().pulled <= 1, `declared oversize stream was not drained (pulled=${declared.stats().pulled})`);
+
+        // Streamed chunked body without Content-Length over the limit stops and cancels.
+        const streamed = chunkedStream(12, 16 * 1024);
+        const resStreamed = await handler(new Request("https://app.example/wake", {
+          method: "POST",
+          body: streamed.stream,
+          duplex: "half",
+        }));
+        assert.equal(resStreamed.status, 413, "streamed body > 64 KiB returns 413");
+        await streamed.cancelled;
+        assert.equal(streamed.stats().cancelled, true, "streamed oversize body was cancelled");
+        assert.ok(streamed.stats().pulled < 12, `streamed oversize body was not drained (pulled=${streamed.stats().pulled})`);
+
+        // Mismatched small Content-Length with a streamed body over the limit still returns 413.
+        const mismatched = chunkedStream(12, 16 * 1024);
+        const resMismatched = await handler(new Request("https://app.example/wake", {
+          method: "POST",
+          headers: { "content-length": "10" },
+          body: mismatched.stream,
+          duplex: "half",
+        }));
+        assert.equal(resMismatched.status, 413, "mismatched Content-Length with oversize stream returns 413");
+        await mismatched.cancelled;
+        assert.equal(mismatched.stats().cancelled, true, "mismatched oversize stream was cancelled");
+
+        // Non-Uint8Array chunk (whose byteLength is undefined) returns 400 and cancels.
+        let nonByteCancelled = false;
+        let markNonByteCancelled;
+        const waitNonByteCancelled = new Promise((resolve) => { markNonByteCancelled = resolve; });
+        const nonByteStream = new ReadableStream({
+          start(controller) {
+            controller.enqueue("");
+            controller.enqueue(new Uint8Array(200_000));
+            controller.close();
+          },
+          cancel() {
+            nonByteCancelled = true;
+            markNonByteCancelled();
+          },
+        });
+        const resNonByte = await handler(new Request("https://app.example/wake", {
+          method: "POST",
+          body: nonByteStream,
+          duplex: "half",
+        }));
+        assert.equal(resNonByte.status, 400, "non-Uint8Array chunk returns 400");
+        await waitNonByteCancelled;
+        assert.equal(nonByteCancelled, true, "non-Uint8Array stream was cancelled");
+      }
+      assert.equal(seen.length, 0, "oversize requests did not reach queueHandler");
+
+      // Exact 64 KiB single-chunk and multi-chunk streamed bodies succeed and preserve headers.
+      const exactSingle = new Uint8Array(limit).fill(90);
+      const resSingle = await shared(new Request("https://app.example/wake", {
+        method: "POST",
+        headers: { "content-type": "application/json", "ce-type": "wake", "x-vqs-message-id": "msg_1", "x-vercel-id": "iad1::1" },
+        body: exactSingle,
+      }));
+      assert.equal(resSingle.status, 200, "exact 64 KiB single-chunk body succeeds");
+      const exactStreamed = chunkedStream(4, 16 * 1024);
+      const resMulti = await own(new Request("https://app.example/wake", {
+        method: "POST",
+        headers: { "content-type": "application/json", "ce-type": "wake", "x-vqs-message-id": "msg_2", "x-vercel-id": "iad1::2" },
+        body: exactStreamed.stream,
+        duplex: "half",
+      }));
+      assert.equal(resMulti.status, 200, "exact 64 KiB streamed body succeeds");
+      const resEmpty = await shared(new Request("https://app.example/wake", { method: "POST" }));
+      assert.equal(resEmpty.status, 200, "POST with null body succeeds");
+      assert.deepEqual(seen, [
+        { length: limit, contentType: "application/json", ceType: "wake", vqsId: "msg_1", vercelId: "iad1::1", first: 90, last: 90 },
+        { length: limit, contentType: "application/json", ceType: "wake", vqsId: "msg_2", vercelId: "iad1::2", first: 66, last: 69 },
+        { length: 0, contentType: null, ceType: null, vqsId: null, vercelId: null, first: null, last: null },
+      ]);
+    } finally {
+      await agent.close();
+      await rw.stored.close();
+    }
+  });
+
+  test("wake route ignores prompt deliveries with a wrong queueName or mismatched runId", async () => {
+    const results = [];
+    const rw = await makeRouteWorld("wake-envelope", { onResult: (result) => results.push(result) });
+    const regResults = [];
+    const regWorld = await makeRouteWorld("wake-envelope-reg", { register: true, onResult: (result) => regResults.push(result) });
+    const support = createTaggedAgent({ durability: rw.durability, name: "wake-envelope", tag: "wake-envelope" });
+    const inProc = createTaggedAgent({ durability: regWorld.durability, name: "wake-envelope-reg", tag: "wake-envelope-reg" });
+    try {
+      const session = support.session();
+      const turn = session.prompt("valid-envelope");
+      await turn.accepted;
+      const [queued] = rw.sent.splice(0);
+      const otherSession = await support.newSessionId();
+      const openedBefore = openedBy.length;
+      const sendRaw = (route, payload, meta) => route(new Request("https://app.example/wake", {
+        method: "POST",
+        body: JSON.stringify({ payload, meta }),
+      }));
+
+      // Wrong queueName, missing queueName, mismatched runId, and missing runId/sessionId are all ignored
+      // without running a worker, returning timeoutSeconds, or throwing FX_NO_AGENT.
+      const badCases = [
+        [queued.payload, { queueName: "__libfx_wkf_workflow_other", messageId: "m1", attempt: 1 }],
+        [queued.payload, { queueName: undefined, messageId: "m2", attempt: 1 }],
+        [{ ...queued.payload, runId: otherSession }, { queueName: queued.queueName, messageId: "m3", attempt: 1 }],
+        [{ ...queued.payload, input: { ...queued.payload.input, agent: "ghost" }, runId: otherSession }, { queueName: queued.queueName, messageId: "m4", attempt: 1 }],
+        [{ input: { type: "prompt", messageId: "m5", agent: "ghost" } }, { queueName: queued.queueName, messageId: "m5", attempt: 1 }],
+      ];
+      for (const [payload, meta] of badCases) {
+        const res = await sendRaw(support.wakeHandler(), payload, meta);
+        assert.equal(res.status, 200, "invalid prompt envelope is acknowledged instead of throwing");
+        assert.deepEqual(await res.json(), { ok: true, result: null }, "invalid prompt envelope returns undefined");
+        assert.equal(openedBy.length, openedBefore, "ignored envelope did not open a harness");
+      }
+      // Valid recovery message without input on libfx/session still ACKs.
+      const recovery = await sendRaw(support.wakeHandler(), { runId: session.id }, { queueName: "__libfx_wkf_workflow_libfx/session", messageId: "m_rec", attempt: 1 });
+      assert.equal(recovery.status, 200);
+      assert.deepEqual(await recovery.json(), { ok: true, result: null });
+      assert.equal(openedBy.length, openedBefore, "ignored envelopes did not open a harness");
+      assert.deepEqual(rw.sent, [], "ignored envelopes did not enqueue anything");
+      assert.ok(results.every((value) => value === undefined), "every ignored envelope returned undefined");
+
+      // The valid envelope still executes the real prompt.
+      const ok = await sendRaw(support.wakeHandler(), queued.payload, { queueName: queued.queueName, messageId: "m_ok", attempt: 1 });
+      assert.equal(ok.status, 200);
+      assert.equal((await textOf(turn)).text, "valid-envelope-0 valid-envelope-1 valid-envelope-2");
+
+      // registerHandler enforces the same check for in-process Worlds.
+      await inProc.newSessionId();
+      const registeredRoute = regWorld.getRegistered();
+      assert.equal(typeof registeredRoute, "function");
+      for (const [payload, meta] of badCases) {
+        const res = await sendRaw(registeredRoute, payload, meta);
+        assert.equal(res.status, 200, "in-process handler acknowledges invalid envelope");
+        assert.deepEqual(await res.json(), { ok: true, result: null });
+      }
+      assert.ok(regResults.every((value) => value === undefined));
+    } finally {
+      await support.close();
+      await inProc.close();
+      await rw.stored.close();
+      await regWorld.stored.close();
+    }
+  });
+
+  test("wake route routing keeps visiting remaining live members when a member closes during open", async () => {
+    const rw = await makeRouteWorld("wake-splice");
+    const router = createTaggedAgent({ durability: rw.durability, name: "wake-splice-router", tag: "router" });
+    let enteredFirst;
+    let releaseFirst;
+    const firstEntered = new Promise((resolve) => { enteredFirst = resolve; });
+    const firstGate = new Promise((_resolve, reject) => { releaseFirst = reject; });
+    const slowDurability = world(async () => {
+      enteredFirst();
+      await firstGate;
+      return rw.instance;
+    }, { store: "wake-splice", queueDurable: true });
+    const first = createTaggedAgent({ durability: slowDurability, name: "wake-splice-pool", tag: "pool" });
+    const second = createTaggedAgent({ durability: rw.durability, name: "wake-splice-pool", tag: "pool" });
+    let closingFirst = null;
+    try {
+      await router.newSessionId();
+      await second.newSessionId();
+      const session = second.session();
+      const turn = session.prompt("after-splice");
+      await turn.accepted;
+      const [queued] = rw.sent.splice(0);
+      const pending = post(router.wakeHandler(), queued.payload);
+      await firstEntered;
+      closingFirst = first.close();
+      releaseFirst(new Error("boom"));
+      const res = await pending;
+      assert.equal(res.status, 200, `remaining live member handled delivery: ${await res.clone().text()}`);
+      assert.equal((await textOf(turn)).text, "after-splice-0 after-splice-1 after-splice-2");
+    } finally {
+      releaseFirst?.(new Error("cleanup"));
+      await closingFirst?.catch(() => {});
+      await first.close();
+      await second.close();
+      await router.close();
+      await rw.stored.close();
+    }
+  });
+
+  test("wake route routing skips a member that closes while opening", async () => {
+    const rw = await makeRouteWorld("wake-closing");
+    const makeSlow = (onDelivered) => {
+      let entered;
+      let release;
+      const isEntered = new Promise((resolve) => { entered = resolve; });
+      const gate = new Promise((resolve) => { release = resolve; });
+      const instance = {
+        ...rw.instance,
+        createQueueHandler: (prefix, handler) => {
+          const inner = rw.instance.createQueueHandler(prefix, handler);
+          return async (request) => {
+            onDelivered?.();
+            return inner(request);
+          };
+        },
+      };
+      const dur = world(async () => {
+        entered();
+        await gate;
+        return instance;
+      }, { store: "wake-closing", queueDurable: true });
+      return { dur, isEntered, release };
+    };
+    let firstRouteCalls = 0;
+    let secondRouteCalls = 0;
+    const firstEvents = [];
+    const slow = makeSlow(() => { firstRouteCalls += 1; });
+    const fastInstance = {
+      ...rw.instance,
+      createQueueHandler: (prefix, handler) => {
+        const inner = rw.instance.createQueueHandler(prefix, handler);
+        return async (request) => {
+          secondRouteCalls += 1;
+          return inner(request);
+        };
+      },
+    };
+    // Registered before the fast agent so wakeHandler() itself also encounters
+    // `first` closing while opening.
+    const first = createTaggedAgent({ durability: slow.dur, name: "wake-closing-pool", tag: "pool", onEvent: (event) => firstEvents.push(event) });
+    const second = createTaggedAgent({ durability: world(fastInstance, { store: "wake-closing", queueDurable: true }), name: "wake-closing-pool", tag: "pool" });
+    let closingFirst = null;
+    try {
+      await second.newSessionId();
+      const session = second.session();
+      const turn = session.prompt("skip-closing");
+      await turn.accepted;
+      const [queued] = rw.sent.splice(0);
+      const pending = post(wakeHandler(), queued.payload);
+      await slow.isEntered;
+      closingFirst = first.close();
+      slow.release();
+      const res = await pending;
+      await closingFirst;
+      assert.equal(res.status, 200, "second live member took delivery when first closed while opening");
+      assert.equal(firstRouteCalls, 0, "closing member's queueHandler was not called");
+      assert.equal(secondRouteCalls, 1, "live member's queueHandler served the request");
+      assert.deepEqual(firstEvents, [], "closing member emitted no events");
+      assert.equal((await textOf(turn)).text, "skip-closing-0 skip-closing-1 skip-closing-2");
+
+      // If no live member remains after the only member closes during open, return FX_NO_AGENT.
+      const only = makeSlow();
+      const lone = createTaggedAgent({ durability: only.dur, name: "wake-closing-lone", tag: "lone" });
+      let closingLone = null;
+      try {
+        const lonePayload = { ...queued.payload, input: { ...queued.payload.input, agent: "wake-closing-lone", messageId: "lone-1" } };
+        const lonePending = post(second.wakeHandler(), lonePayload);
+        await only.isEntered;
+        closingLone = lone.close();
+        only.release();
+        const loneRes = await lonePending;
+        await closingLone;
+        assert.equal(loneRes.status, 500, "no live member left yields 500 / FX_NO_AGENT");
+        assert.deepEqual(await loneRes.json(), { code: "FX_NO_AGENT", agent: "wake-closing-lone" });
+      } finally {
+        only.release?.();
+        await closingLone?.catch(() => {});
+        await lone.close();
+      }
+    } finally {
+      slow.release?.();
+      await closingFirst?.catch(() => {});
+      await first.close();
+      await second.close();
+      await rw.stored.close();
+    }
+  });
 }
 
 // A log of `count` slots as a World holds one: inputs, a chain of leases,

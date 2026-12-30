@@ -964,6 +964,7 @@ const agentNameRule = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 // The agent a queued message is for.
 const agentOf = (message) => (typeof message?.agent === "string" ? message.agent : defaultAgentName);
 const queueName = `${queuePrefix}session`;
+const validPrompt = (message, meta) => carriesPrompt(message) && meta?.queueName === queueName && typeof message.runId === "string" && message.runId === message.input.sessionId;
 const eventIdPattern = /^[a-z]+_(\d{26})$/;
 
 function ulid(now = Date.now()) {
@@ -1105,13 +1106,13 @@ const openMember = (member) => member.open().catch(() => null);
 async function agentNamed(name, matches) {
   const group = agentsByName.get(name);
   if (!group) return null;
-  const { members } = group;
+  const members = [...group.members];
   const first = group.turn++;
   for (let index = 0; index < members.length; index += 1) {
     const member = members[(first + index) % members.length];
-    if (!matches(await member.durability())) continue;
+    if (member.closed?.() || !matches(await member.durability()) || member.closed?.()) continue;
     const created = await openMember(member);
-    if (typeof created?.deliverHere === "function") return created;
+    if (!member.closed?.() && typeof created?.deliverHere === "function") return created;
   }
   return null;
 }
@@ -1135,6 +1136,29 @@ const storeOf = (durability) => (typeof durability?.create === "function" ? dura
 // (`tests/tla/sdk/TenantIsolation.tla` RunsInSenderStore).
 const agentOnStore = (name, store) => agentNamed(name, (other) => typeof other.world === "function" && other.create === undefined && worldStore(other) === store);
 
+const maxWakeBodyBytes = 64 * 1024;
+function rejectWakeBody(stream, status = 413, text = "payload too large") {
+  void stream?.cancel?.().catch(() => {});
+  return new Response(text, { status });
+}
+async function handleWakeRequest(request, dispatch) {
+  if (request.method !== "POST") return new Response("method not allowed", { status: 405, headers: { allow: "POST" } });
+  if (Number(request.headers.get("content-length")) > maxWakeBodyBytes) return rejectWakeBody(request.body);
+  if (!request.body) return dispatch(request);
+  const reader = request.body.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (!(value instanceof Uint8Array)) return rejectWakeBody(reader, 400, "invalid request body");
+    if ((total += value.byteLength) > maxWakeBodyBytes) return rejectWakeBody(reader);
+    chunks.push(value);
+  }
+  const body = chunks.length === 1 ? chunks[0] : new Uint8Array(await new Blob(chunks).arrayBuffer());
+  return dispatch(new Request(request.url, { method: "POST", headers: request.headers, body }));
+}
+
 /**
  * The request handler a deployment mounts for queue deliveries, for every
  * durable agent in the process: each delivery goes to the agent its message
@@ -1142,15 +1166,17 @@ const agentOnStore = (name, store) => agentNamed(name, (other) => typeof other.w
  * number of agents.
  */
 export function wakeHandler() {
-  return async (request) => {
-    for (const group of agentsByName.values()) {
-      for (const member of group.members) {
+  const dispatch = async (request) => {
+    for (const group of [...agentsByName.values()]) {
+      for (const member of [...group.members]) {
+        if (member.closed?.()) continue;
         const created = await openMember(member);
-        if (created?.viaRoute === true) return created.queueHandler(request);
+        if (created?.viaRoute === true && !member.closed?.()) return created.queueHandler(request);
       }
     }
     return new Response("no libfx agent in this process takes queue deliveries from a route", { status: 503 });
   };
+  return (request) => handleWakeRequest(request, dispatch);
 }
 
 const nameInUse = (name) => Object.assign(
@@ -1282,7 +1308,7 @@ function createWorldBackend(world, durability) {
   // message names, on the store it names, whichever agent's route it is. A
   // message from before stores were named is for this World's store.
   const queueHandler = world.createQueueHandler(queuePrefix, async (message, meta) => {
-    if (!carriesPrompt(message)) return undefined;
+    if (!validPrompt(message, meta)) return undefined;
     const named = agentOf(message?.input);
     const agent = await agentOnStore(named, typeof message?.input?.store === "string" ? message.input.store : store);
     if (!agent) throw noAgentNamed(named);
@@ -1739,7 +1765,7 @@ function createWorldBackend(world, durability) {
         listeners = new Map();
         listenersOf.set(world, listeners);
         world.registerHandler(queuePrefix, world.createQueueHandler(queuePrefix, async (message, meta) => {
-          if (!carriesPrompt(message)) return undefined;
+          if (!validPrompt(message, meta)) return undefined;
           const named = agentOf(message?.input);
           const group = listeners.get(named);
           if (group) return deliverTo(group.members[group.turn++ % group.members.length], message, meta);
@@ -3243,7 +3269,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
     // the store every such agent shares where the factory hands them all one
     // durability, and a store of its own where each gets its own.
     const unresolved = defaultShared ? defaultDurability : Symbol("default store");
-    const member = { open: backend, durability: durabilityOf, definition: definitionOf(harnessOptions), store: durability ? storeOf(durability) : unresolved, defaults: durability ? null : unresolved };
+    const member = { open: backend, durability: durabilityOf, closed: () => closed, definition: definitionOf(harnessOptions), store: durability ? storeOf(durability) : unresolved, defaults: durability ? null : unresolved };
     claimName(agentName, member);
     const registered = joinGroup(agentsByName, agentName, member);
     // The session's worker here, kept until as many letGo() calls.
@@ -3870,11 +3896,12 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
        * its World can deliver to this process itself.
        */
       wakeHandler() {
-        return async (request) => {
+        const dispatch = async (request) => {
           const created = await backend();
           if (typeof created.queueHandler !== "function") return new Response("this durability delivers in process", { status: 404 });
           return created.queueHandler(request);
         };
+        return (request) => (closed ? Promise.reject(new Error(`${label} is closed`)) : handleWakeRequest(request, dispatch));
       },
       /**
        * Stops every turn this process runs at its next safe point, so another
