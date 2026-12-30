@@ -273,6 +273,105 @@ try {
     });
   }
 
+  // 10. Durable resume reruns consult onPermission (deny, allow_once, cancel, omit)
+  const makeJournal = (initial = []) => {
+    const records = initial.map((r) => ({ cursor: r.cursor, data: new Uint8Array(r.data) }));
+    return {
+      records,
+      async load() { return { journal: records.map((r) => ({ cursor: r.cursor, data: new Uint8Array(r.data) })) }; },
+      async append({ data }) {
+        const events = JSON.parse(decoder.decode(data)).events;
+        const cursor = String(events.at(-1).seq);
+        records.push({ cursor, data: new Uint8Array(data) });
+        return { cursor };
+      },
+    };
+  };
+  const makeIdemTool = (name, calls) => ({
+    ...makeTool(name, calls), idempotent: true,
+    inputSchema: { type: "object", properties: { key: { type: "string" } }, additionalProperties: true },
+  });
+  const captureCutoff = async (callId) => {
+    const journal = makeJournal();
+    const calls = [];
+    const gw = makeGateway();
+    let asked = null;
+    const engine = await openEngine({
+      fetch: gw.fetch, persistence: journal, tools: [makeIdemTool("lookup", calls)],
+      onPermission() { const d = deferred(); asked.resolve(d); return d.promise; },
+    });
+    const hasIntent = () => journal.records.some((r) => JSON.parse(decoder.decode(r.data)).events.some((e) => e.type === "tool_intent"));
+    asked = deferred();
+    gw.set([{ id: callId, name: "lookup", input: { key: "alpha" } }]);
+    const turn = engine.prompt(`cutoff-${callId}`);
+    const drain = (async () => { for await (const _ of turn) {} })().catch(() => {});
+    turn.result.catch(() => {});
+    const held = await withTimeout(asked.promise, `${callId} asked`);
+    assert.equal(calls.length, 0);
+    await withTimeout((async () => { while (!hasIntent()) await flushTicks(); })(), `${callId} tool_intent`);
+    const snapshot = journal.records.map((r) => ({ cursor: r.cursor, data: new Uint8Array(r.data) }));
+    await withTimeout(engine.close(), `${callId} close`);
+    await withTimeout(drain, `${callId} drain`);
+    held.resolve("allow_once");
+    await flushTicks();
+    assert.equal(calls.length, 0);
+    return snapshot;
+  };
+  for (const mode of ["deny", "allow_once", "cancel", "omit"]) {
+    const callId = `rr-${mode}`;
+    const cutoff = await captureCutoff(callId);
+    const calls = [];
+    const gw = makeGateway();
+    const permSeen = [];
+    let cancelGate = null;
+    const engine = await openEngine({
+      fetch: gw.fetch, persistence: makeJournal(cutoff), tools: [makeIdemTool("lookup", calls)],
+      ...(mode === "omit" ? {} : {
+        onPermission(req, ctx) {
+          permSeen.push(structuredClone(req));
+          if (mode === "cancel") { const d = deferred(); cancelGate.resolve({ d, sig: ctx?.signal }); return d.promise; }
+          return mode;
+        },
+      }),
+    });
+    try {
+      cancelGate = mode === "cancel" ? deferred() : null;
+      const turn = engine.resume({ onAmbiguous: () => "rerun" });
+      assert.ok(turn, `resume ${mode} started`);
+      const done = runTurn(turn, `resume ${mode}`);
+      if (mode === "cancel") {
+        const held = await withTimeout(cancelGate.promise, "resume cancel asked");
+        turn.cancel();
+        assert.equal((await done).result.stopReason, "cancelled");
+        assert.equal(held.sig?.aborted, true);
+        held.d.resolve("allow_once");
+        await flushTicks();
+        assert.equal(calls.length, 0);
+        assert.equal(permSeen.length, 1);
+      } else {
+        const { result, events } = await done;
+        assert.equal(result.stopReason, "end_turn");
+        assert.equal(permSeen.length, mode === "omit" ? 0 : 1);
+        assert.equal(calls.length, mode === "deny" ? 0 : 1);
+        if (mode !== "omit") {
+          assert.deepEqual(permSeen[0], { toolName: "lookup", input: { key: "alpha" }, sessionId: engine.sessionId, toolCallId: callId, options: ["allow_once", "deny"] });
+        }
+        const ends = events.filter((e) => e.type === "tool_end" && e.id === callId);
+        assert.equal(ends.length, 1);
+        const res = toolResults(gw.bodies[0]).find((p) => p.toolCallId === callId);
+        assert.ok(res, `resume ${mode} sent tool result`);
+        if (mode === "deny") {
+          assert.equal(ends[0].isError, true);
+          assert.equal(ends[0].content, "Permission denied");
+          assert.match(JSON.stringify(res), /tool_permission_denied/);
+        } else {
+          assert.equal(ends[0].isError, false);
+          assert.doesNotMatch(JSON.stringify(res), /may have partly run/);
+        }
+      }
+    } finally { await withTimeout(engine.close().catch(() => {}), `resume ${mode} close`); }
+  }
+
   await flushTicks();
   assert.deepEqual(unhandled, []);
   console.log(`${backend} host tool permission tests passed`);
