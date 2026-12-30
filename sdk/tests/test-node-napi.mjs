@@ -27,6 +27,8 @@ const scripts = [
   "test-native-core-http-cleanup.mjs",
   "test-native-core-fetch-failure.mjs",
   "test-native-core-image-framing.mjs",
+  "test-native-core-frame-depth.mjs",
+  "test-native-core-blocked-tool-intent.mjs",
   "test-native-core-image-caps.mjs",
   "test-native-host-tool-frame-limit.mjs",
   "test-native-core-cancel-before-fetch.mjs",

@@ -34,6 +34,21 @@ const pinWorldVersion = {
   },
 };
 
+// world-vercel's logCurlRepro() writes request headers to console.error when
+// DEBUG is set and omits only authorization, leaving the OIDC header in place.
+const curlFilterMarker = ".filter(([key]) => key.toLowerCase() !== 'authorization')";
+const omitOidcDebugHeader = {
+  name: "omit-world-vercel-oidc-debug-header",
+  setup(build) {
+    build.onLoad({ filter: /[\\/]world-vercel[\\/]dist[\\/]http-core\.js$/ }, async ({ path }) => {
+      const source = await Bun.file(path).text();
+      if (source.split(curlFilterMarker).length !== 2) throw new Error("world-vercel's logCurlRepro() changed; update the header filter");
+      const filtered = ".filter(([key]) => { const lower = key.toLowerCase(); return lower !== 'authorization' && lower !== 'x-vercel-trusted-oidc-idp-token'; })";
+      return { contents: source.replace(curlFilterMarker, filtered), loader: "js" };
+    });
+  },
+};
+
 // `world` carries no World; `local` and `vercel` inline it.
 for (const name of ["local", "vercel", "world"]) {
   const result = await Bun.build({
@@ -49,7 +64,7 @@ for (const name of ["local", "vercel", "world"]) {
     sourcemap: "linked",
     // cbor-x prefers an optional native addon and falls back without it.
     external: ["cbor-extract"],
-    plugins: [pinWorldVersion],
+    plugins: [pinWorldVersion, omitOidcDebugHeader],
   });
   if (!result.success) {
     for (const log of result.logs) console.error(log);
