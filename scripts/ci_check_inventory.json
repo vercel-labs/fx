@@ -525,6 +525,20 @@
     },
     {
       "job": "static",
+      "step": "Check key spelling",
+      "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
+      "if": "",
+      "job_continue_on_error": "",
+      "continue_on_error": "",
+      "working_directory": "",
+      "shell": "",
+      "required_by": [
+        "CI"
+      ],
+      "run": "python3 -m scripts.check_key_spelling"
+    },
+    {
+      "job": "static",
       "step": "Check that every unit test is in exactly one shard",
       "job_if": "github.event_name != 'pull_request' || github.event.pull_request.state == 'open'",
       "if": "",

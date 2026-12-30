@@ -1648,7 +1648,7 @@ pub fn needsTrustLine(servers: []const mcp_config.Server) bool {
 
 const TrustSnapshot = struct { entries: [][]u8 = &.{}, summary: []const u8 = "Trusted this folder. fx starts the approved servers in its .mcp.json now." };
 
-/// Reads `.mcp.json` once into `arena` and returns the non-rejected `name@16hex` entries and a 1-line summary.
+/// Reads `.mcp.json` once into `arena` and returns the non-rejected `name\t16hex` entries and a 1-line summary.
 noinline fn prepareTrust(arena: Allocator, workspace_root: []const u8) !TrustSnapshot {
     const ws = workspace_config.load(arena, workspace_root, .workspace, .{}) catch |err| switch (err) {
         error.OutOfMemory => return error.OutOfMemory,
