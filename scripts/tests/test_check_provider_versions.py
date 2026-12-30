@@ -252,7 +252,7 @@ class ReleaseWorkflowTests(unittest.TestCase):
         self.assertNotEqual(-1, step_start(check_version, self.STEP_NAME), check_version)
         step = workflow_step(check_version, self.STEP_NAME)
         self.assertTrue(has_line(step, STRICT_CHECK, "        "), step)
-        self.assertTrue(has_line(step, "if: steps.check.outputs.publish == 'true'", "        "), step)
+        self.assertTrue(has_line(step, "if: steps.check.outputs.needed == 'true'", "        "), step)
         self.assertNotEqual(-1, step_start(check_version, self.CHECK_STEP_NAME), check_version)
         check_step = workflow_step(check_version, self.CHECK_STEP_NAME)
         self.assertTrue(has_line(check_step, "id: check", "        "), check_step)

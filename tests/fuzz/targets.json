@@ -1987,6 +1987,12 @@
       "iterations": 20000
     },
     {
+      "name": "step_wait_budget",
+      "module": "fx",
+      "test": "step_wait_budget preserves monotonicity, rollback safety, overflow safety, and yield clamping",
+      "iterations": 200000
+    },
+    {
       "name": "git_worktree_index_entry_match",
       "module": "fx",
       "test": "git worktree index matching treats mtime-only drift as unknown and keeps scanning for dirty entries on fuzzed metadata",

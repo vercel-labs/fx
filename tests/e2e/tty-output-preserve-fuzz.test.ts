@@ -24,10 +24,31 @@ const MAX_POLLS = 25;
 type ShellJson = {
   state?: string;
   session_id?: string;
+  exit_code?: number;
   output_delta?: string;
   output_truncated?: boolean;
   full_output_handle?: string;
+  error?: unknown;
+  failure?: unknown;
 };
+
+function summarizePolls(polls: readonly ShellJson[]): string {
+  return JSON.stringify(
+    polls.map((p, i) => {
+      const delta = p.output_delta ?? "";
+      return {
+        i,
+        state: p.state,
+        exit_code: p.exit_code,
+        output_truncated: p.output_truncated,
+        error: p.error,
+        failure: p.failure,
+        output_bytes: Buffer.byteLength(delta, "utf8"),
+        tail: delta.slice(-80),
+      };
+    }),
+  );
+}
 
 type CaseKind = "preserve_split" | "chaos_split" | "big_burst" | "multi_clear";
 
@@ -220,7 +241,7 @@ describe("tty output preservation fuzz", () => {
         "write_all(1, data[:cut])",
         "pathlib.Path(sys.argv[3]).write_text('1')",
         "go = pathlib.Path(sys.argv[4])",
-        "for _ in range(600):",
+        "for _ in range(3000):",
         "    if go.exists():",
         "        break",
         "    time.sleep(0.01)",
@@ -367,7 +388,7 @@ describe("tty output preservation fuzz", () => {
               {
                 id: nextId(`p2_${c.iter}`),
                 name: "shell",
-                input: { request: { action: "interact", session_id: activeSid, chars: "g", yield_time_ms: 2_000 } },
+                input: { request: { action: "interact", session_id: activeSid, yield_time_ms: 5_000 } },
               },
             ]);
           }
@@ -382,7 +403,7 @@ describe("tty output preservation fuzz", () => {
             {
               id: nextId(`p2_poll_${c.iter}`),
               name: "shell",
-              input: { request: { action: "interact", session_id: activeSid, chars: "g", yield_time_ms: 250 } },
+              input: { request: { action: "interact", session_id: activeSid, yield_time_ms: 5_000 } },
             },
           ]);
         }
@@ -412,14 +433,16 @@ describe("tty output preservation fuzz", () => {
       expect(outcomes.length, `incomplete outcomes: ${diag}`).toBe(count);
 
       for (const o of outcomes) {
-        const ctx = `baseSeed=0x${baseSeed.toString(16)} iter=${o.c.iter} seed=0x${o.c.seed.toString(16)} kind=${o.c.kind} split=${o.c.splitOffset}`;
-        expect(o.final.state, `${ctx}: did not finish`).not.toBe("running");
+        const ctx = `baseSeed=0x${baseSeed.toString(16)} iter=${o.c.iter} seed=0x${o.c.seed.toString(16)} kind=${o.c.kind} split=${o.c.splitOffset} polls=${summarizePolls(o.polls)}`;
 
         for (const [pi, p] of o.polls.entries()) {
+          expect(p.error, `${ctx} poll=${pi}: unexpected tool error`).toBeUndefined();
+          expect(p.failure, `${ctx} poll=${pi}: unexpected tool failure`).toBeUndefined();
           const delta = p.output_delta ?? "";
           const bad = FORBIDDEN_CTRL.exec(delta);
           expect(bad, `${ctx} poll=${pi}: leaked control byte 0x${bad ? bad[0].charCodeAt(0).toString(16) : ""}`).toBeNull();
         }
+        expect(o.final.state, `${ctx}: expected completed state`).toBe("completed");
 
         if (o.final.output_truncated === true) {
           expect(
