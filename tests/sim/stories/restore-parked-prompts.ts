@@ -46,7 +46,9 @@ async function parkAndRestore(fx: Fx, check: Check, prompt: string, logout: bool
   const cleared = await fx.until("trace.pending_prompt_cleared", 1, 30);
   const sawNotice = cleared && (await fx.shows(NOTICE_RE, 15));
   if (cleared) {
-    await fx.box.waitFor(`tmux capture-pane -p -t fx | grep '^┃' | tail -n 1 | grep -qF -- '┃ ${prompt}'`, 15);
+    for (const end = Date.now() + 15_000; Date.now() < end; await Bun.sleep(100)) {
+      if (composer(await fx.screen()) === `┃ ${prompt}`) break;
+    }
   }
   await fx.look();
 
