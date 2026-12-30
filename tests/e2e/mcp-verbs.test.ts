@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { processAlive as isRunning } from "./process-alive";
 import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { type AddressInfo, createServer } from "node:net";
@@ -940,7 +941,7 @@ describe("fx mcp", () => {
     expect(all.stdout).toBe("Approved docs, which runs: node 'docs server.js'\n");
     // `--all` approves the servers it shows, not a server added later.
     const settings = JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8"));
-    expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: [expect.stringMatching(/^docs@[0-9a-f]{16}$/)], disabledMcpjsonServers: ["web"] });
+    expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: [expect.stringMatching(/^docs\t[0-9a-f]{16}$/)], disabledMcpjsonServers: ["web"] });
 
     const list = JSON.parse((await mcp(root, "list", "--json")).stdout).servers;
     expect(list.map((s: { name: string; status: string }) => [s.name, s.status])).toEqual([
@@ -965,7 +966,7 @@ describe("fx mcp", () => {
     expect(all.code).toBe(0);
     expect(all.stdout).toBe("Approved a, which runs: node a.js\nApproved b, which connects to: https://b.example/mcp\n");
     const settings = JSON.parse(readFileSync(join(root.home, ".fx", "settings.json"), "utf8"));
-    expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: [expect.stringMatching(/^a@[0-9a-f]{16}$/), expect.stringMatching(/^b@[0-9a-f]{16}$/)] });
+    expect(settings.workspaces[root.workspace]).toEqual({ enabledMcpjsonServers: [expect.stringMatching(/^a\t[0-9a-f]{16}$/), expect.stringMatching(/^b\t[0-9a-f]{16}$/)] });
     writeFileSync(root.projectPath, JSON.stringify({ mcpServers: { a: { command: "node", args: ["a.js"] }, b: { type: "http", url: "https://b.example/mcp" }, c: { command: "node", args: ["c.js"] } } }));
     const list = JSON.parse((await mcp(root, "list", "--json")).stdout).servers;
     expect(list.map((s: { name: string; status: string }) => [s.name, s.status])).toEqual([
@@ -3411,7 +3412,7 @@ describe("fx mcp leading-dash and empty server names", () => {
     const statuses = Object.fromEntries(
       (JSON.parse(listJson.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status]),
     );
-    expect(readEnabledServers(c.settingsPath, c.workspace)).toEqual([expect.stringMatching(/^alpha@[0-9a-f]{16}$/)]);
+    expect(readEnabledServers(c.settingsPath, c.workspace)).toEqual([expect.stringMatching(/^alpha\t[0-9a-f]{16}$/)]);
     expect(existsSync(alpha.marker)).toBe(true);
     expect(existsSync(bystander.marker)).toBe(false);
     expect(statuses.alpha).not.toBe("waiting_for_approval");
@@ -3616,8 +3617,8 @@ describe("fx mcp leading-dash and empty server names", () => {
     expect(apprWeb.stdout).toContain("env: H_ENV, B_ENV · headers: X-T, X-H");
     expect(apprWeb.stdout).not.toContain(secret);
     expect(readEnabledServers(c.settingsPath, c.workspace)).toEqual([
-      expect.stringMatching(/^docs@[0-9a-f]{16}$/),
-      expect.stringMatching(/^web@[0-9a-f]{16}$/),
+      expect.stringMatching(/^docs\t[0-9a-f]{16}$/),
+      expect.stringMatching(/^web\t[0-9a-f]{16}$/),
     ]);
 
     const allCase = createIsolatedCase({
@@ -3635,8 +3636,8 @@ describe("fx mcp leading-dash and empty server names", () => {
     );
     expect(allRes.stdout + allRes.stderr).not.toContain(secret);
     expect(readEnabledServers(allCase.settingsPath, allCase.workspace)).toEqual([
-      expect.stringMatching(/^docs@[0-9a-f]{16}$/),
-      expect.stringMatching(/^web@[0-9a-f]{16}$/),
+      expect.stringMatching(/^docs\t[0-9a-f]{16}$/),
+      expect.stringMatching(/^web\t[0-9a-f]{16}$/),
     ]);
 
     // Refused inside agent shell env.
@@ -3691,7 +3692,7 @@ describe("fx mcp leading-dash and empty server names", () => {
     expect((JSON.parse(up.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status])).toEqual([["a", "idle"]]);
     const saved = JSON.parse(bytesOf(leg.settingsPath)!).workspaces[leg.workspace];
     expect(saved.enableAllProjectMcpServers).toBeUndefined();
-    expect(saved.enabledMcpjsonServers).toEqual([expect.stringMatching(/^a@[0-9a-f]{16}$/), expect.stringMatching(/^b@[0-9a-f]{16}$/)]);
+    expect(saved.enabledMcpjsonServers).toEqual([expect.stringMatching(/^a\t[0-9a-f]{16}$/), expect.stringMatching(/^b\t[0-9a-f]{16}$/)]);
   }, 60_000);
 
   test("seeded randomized approve/edit/reorder/add/reject sequence matches oracle", async () => {
@@ -4064,6 +4065,243 @@ describe("fx mcp leading-dash and empty server names", () => {
       const statuses = new Map((JSON.parse(list.stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status]));
       expect(statuses.get(entry.name), `name=${entry.name}`).toBe("idle");
       if (entry.sibling) expect(statuses.get(entry.sibling), `name=${entry.name}`).toBe("rejected");
+    }
+  }, 60_000);
+
+  function entryFingerprint(value: unknown): string {
+    const canon = (v: unknown): string => {
+      if (v === null || typeof v !== "object") return JSON.stringify(v);
+      if (Array.isArray(v)) return `[${v.map(canon).join(",")}]`;
+      const obj = v as Record<string, unknown>;
+      return `{${Object.keys(obj).sort().map((k) => `${JSON.stringify(k)}:${canon(obj[k])}`).join(",")}}`;
+    };
+    const digest = createHash("sha256").update(`fx-mcp-v1\0${canon(value)}`).digest();
+    return (digest.readBigUInt64BE(0) | 1n).toString(16).padStart(16, "0");
+  }
+
+  function readDisabledServers(settingsPath: string, workspace: string): string[] {
+    const parsed = JSON.parse(readFileSync(settingsPath, "utf8")) as {
+      workspaces?: Record<string, { disabledMcpjsonServers?: string[] }>;
+    };
+    return parsed.workspaces?.[workspace]?.disabledMcpjsonServers ?? [];
+  }
+
+  test("tab-separated pins keep legacy @-hex names isolated and preserve plain legacy upgrades", async () => {
+    const statusMap = (stdout: string) =>
+      Object.fromEntries((JSON.parse(stdout).servers as { name: string; status: string }[]).map((s) => [s.name, s.status]));
+
+    // Legacy docs@<fp> must not approve or start docs.
+    const c = createIsolatedCase();
+    const docs = makeMarkerServer(c, "docs");
+    const fp = entryFingerprint(docs.config);
+    writeFileSync(c.projectPath, JSON.stringify({ mcpServers: { docs: docs.config } }));
+    writeFileSync(c.settingsPath, JSON.stringify({ workspaces: { [c.workspace]: { enabledMcpjsonServers: [`docs@${fp}`] } } }));
+    const trace = join(c.home, "legacy-at.log");
+    const env = { ...c.env, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "mcp" };
+    const listed = await runFx(["mcp", "list", "--json"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(listed.code, `trace=${trace} stderr=${listed.stderr}`).toBe(0);
+    expect(statusMap(listed.stdout)).toEqual({ docs: "waiting_for_approval" });
+    await runFx(["mcp", "show", "docs"], { cwd: c.workspace, env, timeoutMs: 20_000 });
+    expect(existsSync(docs.marker), `trace=${trace}`).toBe(false);
+
+    // Unhashed legacy docs@<16-lower-hex> stays waiting_for_approval for both "docs" and literal "docs@<16-lower-hex>".
+    const legacyHex = "docs@0123456789abcdef";
+    const both = createIsolatedCase();
+    const plainSrv = makeMarkerServer(both, "plain");
+    const litSrv = makeMarkerServer(both, "lit");
+    const litFp = entryFingerprint(litSrv.config);
+    writeFileSync(both.projectPath, JSON.stringify({ mcpServers: { docs: plainSrv.config, [legacyHex]: litSrv.config } }));
+    writeFileSync(both.settingsPath, JSON.stringify({ workspaces: { [both.workspace]: { enabledMcpjsonServers: [legacyHex] } } }));
+    const bothTrace = join(both.home, "legacy-hex.log");
+    const bothEnv = { ...both.env, FX_TRACE_LOG: bothTrace, FX_TRACE_SCOPES: "mcp" };
+    const bothList = await runFx(["mcp", "list", "--json"], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    expect(bothList.code, `trace=${bothTrace} stderr=${bothList.stderr}`).toBe(0);
+    expect(statusMap(bothList.stdout), `trace=${bothTrace}`).toEqual({ docs: "waiting_for_approval", [legacyHex]: "waiting_for_approval" });
+    expect(readEnabledServers(both.settingsPath, both.workspace), `trace=${bothTrace}`).toEqual([legacyHex]);
+    await runFx(["mcp", "show", "docs"], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    await runFx(["mcp", "show", legacyHex], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    expect(existsSync(plainSrv.marker), `trace=${bothTrace}`).toBe(false);
+    expect(existsSync(litSrv.marker), `trace=${bothTrace}`).toBe(false);
+
+    // Explicitly approving the literal @-hex name writes a tab-separated pin and returns idle.
+    const approvedLit = await runFx(["mcp", "approve", legacyHex], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    expect(approvedLit.code, `trace=${bothTrace} stderr=${approvedLit.stderr}`).toBe(0);
+    expect(readEnabledServers(both.settingsPath, both.workspace), `trace=${bothTrace}`).toEqual([`${legacyHex}\t${litFp}`]);
+    const afterApprove = await runFx(["mcp", "list", "--json"], { cwd: both.workspace, env: bothEnv, timeoutMs: 20_000 });
+    expect(afterApprove.code, `trace=${bothTrace} stderr=${afterApprove.stderr}`).toBe(0);
+    expect(statusMap(afterApprove.stdout), `trace=${bothTrace}`).toEqual({ docs: "waiting_for_approval", [legacyHex]: "idle" });
+
+    // Tab without 16 lowercase hex digits does not approve docs, and a literal tab-named server is skipped.
+    const tabCase = createIsolatedCase({ project: { mcpServers: { docs: { command: "/usr/bin/true" }, "docs\tprod": { command: "/usr/bin/true" } } } });
+    writeFileSync(tabCase.settingsPath, JSON.stringify({ workspaces: { [tabCase.workspace]: { enabledMcpjsonServers: ["docs\tprod"] } } }));
+    const tabList = await runMcp(tabCase, "list", "--json");
+    expect(tabList.code, `stderr=${tabList.stderr}`).toBe(0);
+    expect(statusMap(tabList.stdout)).toEqual({ docs: "waiting_for_approval" });
+    expect(tabList.stderr).toContain("was skipped");
+    expect(readEnabledServers(tabCase.settingsPath, tabCase.workspace)).toEqual(["docs\tprod"]);
+
+    const twice = "docs@0123456789abcdef@0123456789abcdef";
+    const twiceCase = createIsolatedCase({ project: { mcpServers: { [twice]: { command: "/usr/bin/true", shared: false } } } });
+    writeFileSync(twiceCase.settingsPath, JSON.stringify({ workspaces: { [twiceCase.workspace]: { enabledMcpjsonServers: [twice] } } }));
+    const twiceList = await runMcp(twiceCase, "list", "--json");
+    expect(twiceList.code, `stderr=${twiceList.stderr}`).toBe(0);
+    expect(statusMap(twiceList.stdout)).toEqual({ [twice]: "waiting_for_approval" });
+    expect(readEnabledServers(twiceCase.settingsPath, twiceCase.workspace)).toEqual([twice]);
+
+    // Plain legacy entries and non-matching @ suffixes still upgrade silently to tab-separated pins.
+    for (const name of ["docs", "docs@0123456789ABCDEF", "docs@0123456789abcde", "docs@0123456789abcdef0"]) {
+      const cfg = { command: "/usr/bin/true", shared: false };
+      const upCase = createIsolatedCase({ project: { mcpServers: { [name]: cfg } } });
+      writeFileSync(upCase.settingsPath, JSON.stringify({ workspaces: { [upCase.workspace]: { enabledMcpjsonServers: [name] } } }));
+      const upList = await runMcp(upCase, "list", "--json");
+      expect(upList.code, `name=${name} stderr=${upList.stderr}`).toBe(0);
+      expect(statusMap(upList.stdout)).toEqual({ [name]: "idle" });
+      expect(readEnabledServers(upCase.settingsPath, upCase.workspace)).toEqual([`${name}\t${entryFingerprint(cfg)}`]);
+    }
+  }, 60_000);
+
+  test("literal rejected names stay isolated and approve --all preserves disabled rejected servers", async () => {
+    const suffixed = "docs@0123456789abcdef";
+    const c = createIsolatedCase({
+      project: { mcpServers: { docs: { command: "/usr/bin/true" }, [suffixed]: { command: "/usr/bin/true" } } },
+    });
+    expect((await runMcp(c, "reject", suffixed)).code).toBe(0);
+    expect((await runMcp(c, "approve", "docs")).code).toBe(0);
+    expect(readDisabledServers(c.settingsPath, c.workspace)).toEqual([suffixed]);
+    expect((await runMcp(c, "approve", "--all")).code).toBe(0);
+    expect(readDisabledServers(c.settingsPath, c.workspace)).toEqual([suffixed]);
+
+    // Rejecting the suffixed server leaves docs approved.
+    expect((await runMcp(c, "approve", suffixed)).code).toBe(0);
+    expect(readDisabledServers(c.settingsPath, c.workspace)).toEqual([]);
+    expect(readEnabledServers(c.settingsPath, c.workspace).length).toBe(2);
+    expect((await runMcp(c, "reject", suffixed)).code).toBe(0);
+    expect(readDisabledServers(c.settingsPath, c.workspace)).toEqual([suffixed]);
+    expect(readEnabledServers(c.settingsPath, c.workspace)).toEqual([expect.stringMatching(/^docs\t[0-9a-f]{16}$/)]);
+
+    // A disabled and rejected server is never un-rejected by approve --all.
+    const offCase = createIsolatedCase({
+      project: { mcpServers: { server_a: { command: "/usr/bin/true" }, server_b: { command: "/usr/bin/true" } } },
+    });
+    expect((await runMcp(offCase, "reject", "server_a")).code).toBe(0);
+    writeFileSync(
+      offCase.projectPath,
+      JSON.stringify({ mcpServers: { server_a: { command: "/usr/bin/true", enabled: false }, server_b: { command: "/usr/bin/true" } } }),
+    );
+    const allRes = await runMcp(offCase, "approve", "--all");
+    expect(allRes.code, `stderr=${allRes.stderr}`).toBe(0);
+    expect(allRes.stdout).toContain("Approved server_b");
+    expect(allRes.stdout).not.toContain("Approved server_a");
+    expect(readDisabledServers(offCase.settingsPath, offCase.workspace)).toEqual(["server_a"]);
+    expect(readEnabledServers(offCase.settingsPath, offCase.workspace)).toEqual([expect.stringMatching(/^server_b\t[0-9a-f]{16}$/)]);
+  }, 60_000);
+
+  test("fx ask omits the approval hint when the workspace path or server name is unsafe or too long", async () => {
+    const gw = startFakeGateway(
+      Array.from({ length: 8 }, () => fakeGatewayFinalText("OK_HINT")),
+      { models: [{ id: TUI_MODEL, type: "language", tags: ["tool-use"] }] },
+    );
+    const askEnv = (c: IsolatedCase, trace: string) => ({
+      ...c.env,
+      FX_TRACE_LOG: trace,
+      FX_TRACE_SCOPES: "mcp",
+      FX_GATEWAY_BASE_URL: gw.baseUrl,
+      FX_GATEWAY_CHAT_URL: gw.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gw.chatUrl,
+      FX_MODEL: TUI_MODEL,
+    });
+    try {
+      for (const [label, makeDir] of [
+        ["esc", (h: string) => join(h, "ws-\x1b[31m")],
+        ["newline", (h: string) => join(h, "ws-\nline")],
+        ["long", (h: string) => join(h, "d".repeat(180), "d".repeat(180), "d".repeat(180))],
+      ] as const) {
+        const c = createIsolatedCase();
+        const trace = join(c.home, `hint-${label}.log`);
+        const ws = makeDir(c.home);
+        const other = join(c.home, "other");
+        mkdirSync(ws, { recursive: true });
+        mkdirSync(other, { recursive: true });
+        writeFileSync(join(ws, ".mcp.json"), JSON.stringify({ mcpServers: { docs: { command: "/usr/bin/true" } } }));
+        const init = await runFx(["ask", "init"], { cwd: ws, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(init.code, `label=${label} trace=${trace} stderr=${init.stderr}`).toBe(0);
+        const sid = onlySessionId(c.home);
+        const resumed = await runFx(["ask", "--resume", sid, "next"], { cwd: other, env: askEnv(c, trace), timeoutMs: 30_000 });
+        expect(resumed.code, `label=${label} trace=${trace} stderr=${resumed.stderr}`).toBe(0);
+        expect(resumed.stderr, `label=${label} trace=${trace}`).toContain("fx ask: skipped unapproved project MCP servers: docs.\n");
+        expect(resumed.stderr, `label=${label} trace=${trace}`).not.toContain("Approve with:");
+      }
+
+      // Single pending server name longer than 240 bytes omits the approval hint.
+      const longName = "s".repeat(245);
+      const longCase = createIsolatedCase({ project: { mcpServers: { [longName]: { command: "/usr/bin/true" } } } });
+      const longTrace = join(longCase.home, "hint-long-name.log");
+      const askLong = await runFx(["ask", "--no-save", "hi"], { cwd: longCase.workspace, env: askEnv(longCase, longTrace), timeoutMs: 30_000 });
+      expect(askLong.code, `trace=${longTrace} stderr=${askLong.stderr}`).toBe(0);
+      expect(askLong.stderr, `trace=${longTrace}`).toContain(`fx ask: skipped unapproved project MCP servers: ${longName}.\n`);
+      expect(askLong.stderr, `trace=${longTrace}`).not.toContain("Approve with:");
+    } finally {
+      gw.stop();
+    }
+  }, 60_000);
+
+  test("concurrent two-process reject, approve --all, and legacy list never drop a rejection", async () => {
+    const names = ["docs", "docs@0123456789abcdef", "server_a", "server_b"] as const;
+    const project = { mcpServers: Object.fromEntries(names.map((n) => [n, { command: "/usr/bin/true" }])) };
+    let state = 0x20261230 >>> 0;
+    const next = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state;
+    };
+    const pace = (ms: number) => (ms === 0 ? Promise.resolve() : new Promise<void>((r) => setTimeout(r, ms)));
+
+    for (let round = 0; round < 20; round += 1) {
+      const c = createIsolatedCase({ project });
+      // Seed legacy plain entries on alternate rounds to exercise migration concurrently.
+      if (round % 2 === 0) {
+        writeFileSync(c.settingsPath, JSON.stringify({ workspaces: { [c.workspace]: { enabledMcpjsonServers: ["docs", "server_a"] } } }));
+      }
+      const mode = next() % 3;
+      const jitterA = next() % 16;
+      const jitterB = next() % 16;
+      let rejectedTarget: string;
+      let argsA: string[];
+      let argsB: string[];
+      if (mode === 0) {
+        rejectedTarget = "server_b";
+        argsA = ["reject", rejectedTarget];
+        argsB = ["approve", "--all"];
+      } else if (mode === 1) {
+        rejectedTarget = "docs@0123456789abcdef";
+        argsA = ["reject", rejectedTarget];
+        argsB = ["approve", "docs"];
+      } else {
+        rejectedTarget = "server_a";
+        argsA = ["reject", rejectedTarget];
+        argsB = ["list", "--json"];
+      }
+      const [resA, resB] = await Promise.all([
+        pace(jitterA).then(() => runMcp(c, ...argsA)),
+        pace(jitterB).then(() => runMcp(c, ...argsB)),
+      ]);
+      expect(resA.code, `round=${round} mode=${mode} A stderr=${resA.stderr}`).toBe(0);
+      expect(resB.code === 0 || resB.code === 1, `round=${round} mode=${mode} B code=${resB.code} stderr=${resB.stderr}`).toBe(true);
+
+      const raw = readFileSync(c.settingsPath, "utf8");
+      const parsed = JSON.parse(raw) as {
+        workspaces?: Record<string, { enabledMcpjsonServers?: string[]; disabledMcpjsonServers?: string[] }>;
+      };
+      const entry = parsed.workspaces?.[c.workspace] ?? {};
+      const approved = entry.enabledMcpjsonServers ?? [];
+      const rejected = entry.disabledMcpjsonServers ?? [];
+      const approvedNames = new Set(approved.map((e) => {
+        const idx = e.lastIndexOf("\t");
+        return idx > 0 && /^[0-9a-f]{16}$/.test(e.slice(idx + 1)) ? e.slice(0, idx) : e;
+      }));
+      for (const r of rejected) {
+        expect(approvedNames.has(r), `round=${round} overlap=${r} approved=${JSON.stringify(approved)} rejected=${JSON.stringify(rejected)}`).toBe(false);
+      }
+      expect(rejected.includes(rejectedTarget), `round=${round} mode=${mode} missing=${rejectedTarget} rejected=${JSON.stringify(rejected)}`).toBe(true);
     }
   }, 60_000);
 });

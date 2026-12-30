@@ -75,7 +75,6 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(
             [
                 ("sdk-package-guards", "Report code size per area"),
-                ("binary-size", "Estimate the PGSO size"),
                 ("binary-size", "Attribute Linux size growth"),
                 ("tsan", "Run the unit tests"),
             ],

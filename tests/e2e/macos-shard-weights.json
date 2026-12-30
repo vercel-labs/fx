@@ -64,6 +64,7 @@
   { "file": "tmux-helpers.test.ts", "weight": 77 },
   { "file": "toolbox.test.ts", "weight": 2 },
   { "file": "trace-report.test.ts", "weight": 1 },
+  { "file": "tty-observe-drain-fuzz.test.ts", "weight": 45 },
   { "file": "tty-output-preserve-fuzz.test.ts", "weight": 20 },
   { "file": "tty-output-preserve.test.ts", "weight": 15 },
   { "file": "tui-agent.test.ts", "weight": 1 },

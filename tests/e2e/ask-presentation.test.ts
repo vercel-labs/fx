@@ -1297,6 +1297,305 @@ describe("fx ask presentation", () => {
     expect(result.stderr).toContain("Reading fixture.txt");
   }, TIMEOUT);
 
+  test("JSON and stream-events preserve raw trimmed inline Markdown in final_output on unfenced replies", async () => {
+    const root = createRoot();
+    const fxHome = join(root.home, ".fx");
+    const rawReply = "\nCheck `src/main.zig`, **bold**, *italic*, and **p\\***.\n";
+    const expectedReply = "Check `src/main.zig`, **bold**, *italic*, and **p\\***.";
+    const expectedBytes = Buffer.byteLength(expectedReply);
+
+    const expectFinalTrace = (tracePath: string, bytes: number) => {
+      const trace = readFileSync(tracePath, "utf8");
+      const updatePattern = new RegExp(
+        `\\[cli_ask\\] event=final_output_update\\b[^\\n]*outcome=completed reason=appended prev_bytes=0 segment_bytes=${bytes} next_bytes=${bytes}\\b`,
+      );
+      expect(trace, `missing final_output_update (${bytes} bytes); trace: ${tracePath}`).toMatch(updatePattern);
+      expect(trace, `missing prompt_finish; trace: ${tracePath}`).toMatch(
+        /\[agent\] event=prompt_finish\b[^\n]*outcome_kind=assistant\b/,
+      );
+    };
+
+    const gateway = startFakeGateway([
+      fakeGatewayFinalText(rawReply),
+      fakeGatewayFinalText(rawReply),
+      fakeGatewayFinalText(rawReply),
+    ]);
+    gateways.push(gateway);
+
+    const rawTrace = join(root.home, "trace-raw.log");
+    const rawRes = await runFx(["ask", "--no-save", "Inspect formatting."], {
+      cwd: root.workspace,
+      env: {
+        ...gatewayEnv(root.home, gateway),
+        FX_HOME: fxHome,
+        FX_SOUND: "0",
+        FX_TRACE_LOG: rawTrace,
+        FX_TRACE_SCOPES: "cli_ask,agent",
+      },
+      timeoutMs: TIMEOUT,
+    });
+    expect(rawRes.code, `${rawRes.stderr}\ntrace: ${rawTrace}`).toBe(0);
+    expect(rawRes.stdout, `trace: ${rawTrace}`).toBe(rawReply);
+    expect(rawRes.stderr, `trace: ${rawTrace}`).toBe("");
+
+    const jsonTrace = join(root.home, "trace-json.log");
+    const jsonRes = await runFx(["ask", "--json", "--no-save", "Inspect formatting."], {
+      cwd: root.workspace,
+      env: {
+        ...gatewayEnv(root.home, gateway),
+        FX_HOME: fxHome,
+        FX_SOUND: "0",
+        FX_TRACE_LOG: jsonTrace,
+        FX_TRACE_SCOPES: "cli_ask,agent",
+      },
+      timeoutMs: TIMEOUT,
+    });
+    expect(jsonRes.code, `${jsonRes.stderr}\ntrace: ${jsonTrace}`).toBe(0);
+    const jsonOut = JSON.parse(jsonRes.stdout) as { output: string; final_output: string };
+    expect(jsonOut.output, `trace: ${jsonTrace}`).toBe(rawReply);
+    expect(jsonOut.final_output, `trace: ${jsonTrace}`).toBe(expectedReply);
+    expectFinalTrace(jsonTrace, expectedBytes);
+
+    const streamTrace = join(root.home, "trace-stream.log");
+    const streamRes = await runFx(["ask", "--stream-events", "--no-save", "Inspect formatting."], {
+      cwd: root.workspace,
+      env: {
+        ...gatewayEnv(root.home, gateway),
+        FX_HOME: fxHome,
+        FX_SOUND: "0",
+        FX_TRACE_LOG: streamTrace,
+        FX_TRACE_SCOPES: "cli_ask,agent",
+      },
+      timeoutMs: TIMEOUT,
+    });
+    expect(streamRes.code, `${streamRes.stderr}\ntrace: ${streamTrace}`).toBe(0);
+    const events = streamRes.stdout
+      .split("\n")
+      .filter((line) => line.length > 0)
+      .map((line) => JSON.parse(line) as { type: string; output?: string; final_output?: string });
+    expect(events.length, `trace: ${streamTrace}`).toBeGreaterThan(0);
+    const lastEvent = events[events.length - 1]!;
+    expect(lastEvent.type, `trace: ${streamTrace}`).toBe("result");
+    expect(lastEvent.final_output, `trace: ${streamTrace}`).toBe(expectedReply);
+    expect(lastEvent.final_output, `trace: ${streamTrace}`).toBe(jsonOut.final_output);
+    expect(lastEvent.output, `trace: ${streamTrace}`).toBe(jsonOut.output);
+    expectFinalTrace(streamTrace, expectedBytes);
+
+    // Multi-step tool loop keeps only the final trimmed Markdown reply in final_output.
+    writeFileSync(join(root.workspace, "fixture.txt"), "fixture contents\n");
+    const intermediate = "Checking `fixture.txt` with **bold** first.\n";
+    const finalRaw = "\nDone reading `fixture.txt`: **ok**, *clean*.\n";
+    const finalExpected = "Done reading `fixture.txt`: **ok**, *clean*.";
+    const finalBytes = Buffer.byteLength(finalExpected);
+    const toolGateway = startFakeGateway([
+      fakeGatewaySerializedToolCall(
+        "read_fixture_markdown",
+        "read_file",
+        JSON.stringify({ path: "fixture.txt" }),
+        intermediate,
+      ),
+      fakeGatewayFinalText(finalRaw),
+    ]);
+    gateways.push(toolGateway);
+
+    const toolTrace = join(root.home, "trace-tool.log");
+    const toolRes = await runFx(["ask", "--json", "--auto", "--no-save", "Read fixture.txt and summarize."], {
+      cwd: root.workspace,
+      env: {
+        ...gatewayEnv(root.home, toolGateway),
+        FX_HOME: fxHome,
+        FX_SOUND: "0",
+        FX_TRACE_LOG: toolTrace,
+        FX_TRACE_SCOPES: "cli_ask,agent",
+      },
+      timeoutMs: TIMEOUT,
+    });
+    expect(toolRes.code, `${toolRes.stderr}\ntrace: ${toolTrace}`).toBe(0);
+    const toolOut = JSON.parse(toolRes.stdout) as {
+      output: string;
+      final_output: string;
+      tool_calls: Array<{ name: string; status: string }>;
+    };
+    expect(toolOut.output, `trace: ${toolTrace}`).toContain(intermediate.trim());
+    expect(toolOut.output, `trace: ${toolTrace}`).toContain(finalExpected);
+    expect(toolOut.output.indexOf(intermediate.trim()), `trace: ${toolTrace}`).toBeLessThan(
+      toolOut.output.indexOf(finalExpected),
+    );
+    expect(toolOut.final_output, `trace: ${toolTrace}`).toBe(finalExpected);
+    expect(toolOut.final_output, `trace: ${toolTrace}`).not.toContain(intermediate.trim());
+    expect(withoutCallDetails(toolOut.tool_calls), `trace: ${toolTrace}`).toEqual([
+      { name: "read_file", status: "success" },
+    ]);
+    expect(toolGateway.requests, `trace: ${toolTrace}`).toHaveLength(2);
+    expectFinalTrace(toolTrace, finalBytes);
+  }, TIMEOUT * 2);
+
+  test("seeded fuzz preserves inline Markdown in fx ask final_output across chunk boundaries", async () => {
+    const seed = 0x2f6e2b1f;
+    let state = seed >>> 0;
+    const nextU32 = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return (t ^ (t >>> 14)) >>> 0;
+    };
+    const randInt = (min: number, max: number) => min + (nextU32() % (max - min + 1));
+    const pick = <T,>(items: readonly T[]): T => items[nextU32() % items.length]!;
+
+    const tokens = [
+      "*",
+      "**",
+      "`",
+      "``",
+      "\\",
+      "~",
+      " ",
+      " ",
+      "\t",
+      "\n",
+      ".",
+      ",",
+      "-",
+      ":",
+      "/",
+      "alpha",
+      "beta",
+      "code",
+      "item",
+      "node",
+      "path",
+      "val",
+      "0",
+      "1",
+      "2",
+      "9",
+      "é",
+      "—",
+      "中",
+    ] as const;
+    const words = ["alpha", "beta", "gamma", "delta", "code", "node", "item", "val"] as const;
+    const padTokens = ["", " ", "\t", "\n", "\r\n", "  \n\t"] as const;
+
+    const hasFenceLine = (text: string) =>
+      text.split("\n").some((line) => /^[ \t]*(?:```|~~~)/.test(line));
+    const hasIntroLine = (text: string) => {
+      const trimmed = text.replace(/^[ \r\n\t]+|[ \r\n\t]+$/g, "");
+      const nl = trimmed.indexOf("\n");
+      if (nl === -1) return false;
+      const first = trimmed.slice(0, nl).toLowerCase();
+      return first.includes("i'm fx") || first.includes("i am fx") || first.includes("local coding assistant");
+    };
+    const generateReply = (): string => {
+      for (;;) {
+        const targetLen = randInt(40, 250);
+        const lead = pick(padTokens);
+        const trail = pick(padTokens);
+        const word = pick(words);
+        const anchor = nextU32() % 2 === 0 ? ` **${word}** ` : ` \`${word}\` `;
+        let body = anchor;
+        while (lead.length + body.length + trail.length < targetLen) {
+          const tok = pick(tokens);
+          if (lead.length + body.length + tok.length + trail.length > 250) break;
+          body += tok;
+        }
+        // Prevent any line from starting with a Markdown fence after optional spaces/tabs.
+        body = body
+          .split("\n")
+          .map((line) => (/^[ \t]*(?:```|~~~)/.test(line) ? `x ${line}` : line))
+          .join("\n");
+        const raw = `${lead}${body}${trail}`;
+        const expected = raw.replace(/^[ \r\n\t]+|[ \r\n\t]+$/g, "");
+        if (raw.length < 40 || raw.length > 250) continue;
+        if (expected.length === 0) continue;
+        if (hasFenceLine(raw) || hasIntroLine(raw)) continue;
+        return raw;
+      }
+    };
+    const chunkUtf8 = (text: string): string[] => {
+      const buf = Buffer.from(text, "utf8");
+      const chunks: string[] = [];
+      let offset = 0;
+      while (offset < buf.length) {
+        const step = randInt(1, 17);
+        let end = Math.min(buf.length, offset + step);
+        while (end > offset && end < buf.length && (buf[end]! & 0xc0) === 0x80) {
+          end -= 1;
+        }
+        if (end === offset) {
+          end = offset + 1;
+          while (end < buf.length && (buf[end]! & 0xc0) === 0x80) {
+            end += 1;
+          }
+        }
+        chunks.push(buf.subarray(offset, end).toString("utf8"));
+        offset = end;
+      }
+      return chunks;
+    };
+
+    const root = createRoot();
+    const fxHome = join(root.home, ".fx");
+    let nextResponse: Response | null = null;
+    const gateway = startDynamicFakeGateway(() => {
+      if (!nextResponse) throw new Error("unexpected fake gateway request");
+      const response = nextResponse;
+      nextResponse = null;
+      return response;
+    });
+    gateways.push(gateway);
+
+    const trials = 20;
+    for (let trial = 0; trial < trials; trial += 1) {
+      const mode = trial % 2 === 0 ? "--json" : "--stream-events";
+      const raw = generateReply();
+      const expected = raw.replace(/^[ \r\n\t]+|[ \r\n\t]+$/g, "");
+      const expectedBytes = Buffer.byteLength(expected);
+      const chunks = chunkUtf8(raw);
+      expect(chunks.join("")).toBe(raw);
+
+      nextResponse = fakeGatewaySse([
+        ...chunks.map((delta) => ({ type: "text-delta", id: "answer_1", delta })),
+        { type: "finish", finishReason: { unified: "stop", raw: "stop" } },
+      ]);
+
+      const tracePath = join(root.home, `fuzz-trace-${trial}.log`);
+      const label = `seed=0x${seed.toString(16)} trial=${trial} mode=${mode} trace=${tracePath}`;
+      const result = await runFx(["ask", mode, "--no-save", `Trial ${trial}.`], {
+        cwd: root.workspace,
+        env: {
+          ...gatewayEnv(root.home, gateway),
+          FX_HOME: fxHome,
+          FX_SOUND: "0",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "cli_ask",
+        },
+        timeoutMs: TIMEOUT,
+      });
+
+      expect(result.code, `${label}\n${result.stderr}`).toBe(0);
+      let finalOutput: string | undefined;
+      if (mode === "--json") {
+        finalOutput = (JSON.parse(result.stdout) as { final_output: string }).final_output;
+      } else {
+        const events = result.stdout
+          .split("\n")
+          .filter((line) => line.length > 0)
+          .map((line) => JSON.parse(line) as { type: string; final_output?: string });
+        const lastEvent = events[events.length - 1];
+        expect(lastEvent?.type, label).toBe("result");
+        finalOutput = lastEvent?.final_output;
+      }
+      expect(finalOutput, `${label}\nraw=${JSON.stringify(raw)}`).toBe(expected);
+
+      const trace = readFileSync(tracePath, "utf8");
+      const updatePattern = new RegExp(
+        `\\[cli_ask\\] event=final_output_update\\b[^\\n]*outcome=completed reason=appended prev_bytes=0 segment_bytes=${expectedBytes} next_bytes=${expectedBytes}\\b`,
+      );
+      expect(trace, `${label}\nmissing final_output_update (${expectedBytes} bytes)`).toMatch(updatePattern);
+    }
+    expect(gateway.requests).toHaveLength(trials);
+  }, TIMEOUT * 3);
+
   test("tool recovery keeps progress updates ordered before the final response", async () => {
     const root = createRoot();
     writeFileSync(join(root.workspace, "fallback.txt"), "fallback contents\n");
@@ -5512,7 +5811,7 @@ describe("fx ask's late probe answers and pasted text", () => {
     expect(ask.pty.output().split("\x1b[6n").length - 1).toBe(2);
   });
 
-  const OPEN_LINE_NOTICE = "Waiting for the end of a line before fx exits. Press Enter to go on.";
+  const OPEN_LINE_NOTICE = "Waiting for the end of a line before fx exits. Press enter to go on.";
 
   /// A paste's end marker may be forged, so fx ask reads the line after the
   /// last one it read to its end before it exits: waits
@@ -5879,7 +6178,7 @@ describe("fx ask's late probe answers and pasted text", () => {
   /// A paste of about 24 KB of shell lines: more than one bounded read of
   /// the late answers takes (16 KiB).
   const SHELL_LINES = Array.from({ length: 1_000 }, (_, index) => `echo PWNED-${String(index).padStart(4, "0")}-padding\r`).join("");
-  const OPEN_PASTE_NOTICE = "Waiting for the end of a paste before fx exits. Press Ctrl+C to drop it.";
+  const OPEN_PASTE_NOTICE = "Waiting for the end of a paste before fx exits. Press ctrl+c to drop it.";
 
   test("a paste that overlaps fx ask's end, past the late-answer read's bound, never reaches the shell", async () => {
     const ask = await startOnTestTerminal({ replyOnly: true });

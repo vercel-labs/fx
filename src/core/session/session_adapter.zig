@@ -4436,6 +4436,7 @@ pub const Session = struct {
         } else {
             _ = try self.write(inputs.items);
         }
+        self.noteFinal(self.writer_turn.load(.seq_cst));
         self.next_input_id = accepted.id +| 1;
         return accepted.id;
     }
@@ -5329,11 +5330,13 @@ pub const Session = struct {
     fn dropOpenTurnLockedAfter(self: *Session, reason: []const u8, before: []const sm.Event) !void {
         std.debug.assert(self.turn_open);
         const token = self.turn_token;
+        const closed = self.open_owner;
         // The supersede marks the open turn's captures as not written, so they are counted first.
         const dropped = self.droppedCaptureCounts(token);
         // A continuation fx leaves out is given up: its close says where the history starts now.
         if (self.open_continued) self.given_up_start = self.givenUpStart();
         try self.supersedeOpenTurnAfter(reason, before);
+        self.noteFinal(closed);
         if (token != 0) {
             self.logDroppedCaptures("dropped_turn", dropped);
             self.clearCapturesOf(token);
@@ -19868,6 +19871,343 @@ test "a large prompt given back keeps its whole text in a blob, and with no open
     defer pending.deinit(testing.allocator);
     try testing.expectEqualSlices(u64, &.{unsent}, pending.ids);
     try testing.expectEqualStrings(large, pending.texts[0]);
+}
+
+test "giveBackOpenTurn with an open turn marks open owner final on success and stays unfinal on failure" {
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+
+    const taken1 = try s.recordInputAccepted("retry me");
+    s.turnBegins(1);
+    try s.appendProgressWithRecord(.{ .text = @constCast("retry me"), .input_id = taken1 }, .{}, null, .{}, .keep);
+    marks.request(1);
+    try testing.expect(!marks.isFinal(1));
+    _ = try s.giveBackOpenTurn("retry me", taken1);
+    try testing.expect(!s.turn_open);
+    try testing.expect(marks.isFinal(1));
+    try testing.expectEqual(@as(usize, 0), markCancelledTurns());
+    try testing.expectEqual(Session.MarkResult.none, s.markCancelled());
+    try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
+
+    const taken2 = try s.recordInputAccepted("held prompt");
+    s.turnBegins(2);
+    try s.appendProgressWithRecord(.{ .text = @constCast("held prompt"), .input_id = taken2 }, .{}, null, .{}, .keep);
+    marks.request(2);
+    {
+        close_latch.beginMarks();
+        defer close_latch.resetForTest();
+        try testing.expectError(error.TurnEndHeld, s.giveBackOpenTurn("held prompt", taken2));
+        try testing.expect(s.turn_open);
+        try testing.expectEqual(@as(u64, 2), s.open_owner);
+        try testing.expect(!marks.isFinal(2));
+    }
+    _ = try s.giveBackOpenTurn("held prompt", taken2);
+    try testing.expect(!s.turn_open);
+    try testing.expect(marks.isFinal(2));
+    try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
+
+    if (sm.reserve_supported_for_test) {
+        defer sm.testDiskFull(false);
+        const s2 = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+        defer s2.close();
+        var marks2: TurnMarks = .{};
+        s2.turn_marks.store(&marks2, .release);
+        s2.turnBegins(1);
+        try s2.appendProgressWithRecord(.{ .text = @constCast("work") }, .{}, null, .{}, .keep);
+        sm.testDiskFull(true);
+        var arena = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const large = try a.alloc(u8, 100 * 1024);
+        @memset(large, 'x');
+        const steps = try a.dupe(types.ToolExecutionStep, &.{.{ .assistant = large }});
+        try testing.expectError(error.NoSpaceLeft, s2.appendProgressWithRecord(.{ .text = @constCast("work") }, .{ .tool_steps = steps }, null, .{}, .keep));
+        try testing.expect(s2.handle.failedCause() != null);
+        try testing.expect(s2.turn_open);
+        try testing.expectError(error.NoSpaceLeft, s2.giveBackOpenTurn("work", null));
+        try testing.expect(s2.turn_open);
+        try testing.expect(!marks2.isFinal(1));
+    }
+}
+
+test "giveBackOpenTurn with no open turn marks writer turn final on success, skips zero, clears on unmarked reopen, and stays unfinal on failure" {
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+
+    // writer_turn == 0 is a no-op for finality.
+    _ = try s.giveBackOpenTurn("zero", null);
+    try testing.expect(!marks.isFinal(0));
+    try testing.expect(!marks.isFinal(1));
+
+    // Closed turn with pending cancel request becomes final without writing turn_cancelling.
+    s.turnBegins(3);
+    marks.request(3);
+    try testing.expect(!s.turn_open);
+    _ = try s.giveBackOpenTurn("three", null);
+    try testing.expect(!s.turn_open);
+    try testing.expect(marks.isFinal(3));
+    try testing.expectEqual(@as(usize, 0), markCancelledTurns());
+
+    // Closed turn marked final clears finality when a later unmarked write opens it.
+    s.turnBegins(4);
+    try testing.expect(!s.turn_open);
+    _ = try s.giveBackOpenTurn("four", null);
+    try testing.expect(marks.isFinal(4));
+    try s.appendProgressWithRecord(.{ .text = @constCast("four reopened") }, .{}, null, .{}, .keep);
+    try testing.expect(s.turn_open and s.open_owner == 4);
+    try testing.expect(!marks.isFinal(4));
+    try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
+
+    // Failed write on a poisoned store with no open turn leaves writer_turn unfinal.
+    const s2 = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s2.close();
+    try commitPlainTurn(s2, "seed");
+    const io = io_mod.getIo();
+    const log_path = try std.Io.Dir.path.join(testing.allocator, &.{ ".fx", "sessions", "v2", s2.id(), "log.jsonl" });
+    defer testing.allocator.free(log_path);
+    const log_bytes = (try t.tmp.dir.statFile(io, log_path, .{})).size;
+    const summary = try testing.allocator.alloc(u8, 16 * 1024);
+    defer testing.allocator.free(summary);
+    @memset(summary, 's');
+    {
+        var saved_action: std.posix.Sigaction = undefined;
+        std.posix.sigaction(std.posix.SIG.XFSZ, &.{ .handler = .{ .handler = std.posix.SIG.IGN }, .mask = std.posix.sigemptyset(), .flags = 0 }, &saved_action);
+        defer std.posix.sigaction(std.posix.SIG.XFSZ, &saved_action, null);
+        const saved_limit = try std.posix.getrlimit(.FSIZE);
+        try std.posix.setrlimit(.FSIZE, .{ .cur = log_bytes + 512, .max = saved_limit.max });
+        // Safe: restores the prior limit read above, which is within the hard limit.
+        defer std.posix.setrlimit(.FSIZE, saved_limit) catch {};
+        try testing.expectError(error.SessionPersistenceUncertain, s2.commitCompaction(.{ .summary = summary, .removed_turn_count = 1, .compaction_count = 1 }, false, .{ .turns = 1 }));
+    }
+    try testing.expect(!s2.turn_open);
+    try testing.expect(s2.handle.failedCause() != null);
+    var marks2: TurnMarks = .{};
+    s2.turn_marks.store(&marks2, .release);
+    s2.turnBegins(5);
+    try testing.expectError(error.FileTooBig, s2.giveBackOpenTurn("five", null));
+    try testing.expect(!marks2.isFinal(5));
+}
+
+test "dropOpenTurn marks open owner final on success and stays unfinal on TurnEndHeld" {
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+
+    s.turnBegins(1);
+    try s.appendProgressWithRecord(.{ .text = @constCast("drop me") }, .{}, null, .{}, .keep);
+    marks.request(1);
+    try testing.expect(!marks.isFinal(1));
+    {
+        close_latch.beginMarks();
+        defer close_latch.resetForTest();
+        try testing.expectError(error.TurnEndHeld, s.dropOpenTurn("dropped_failure"));
+        try testing.expect(s.turn_open and s.open_owner == 1);
+        try testing.expect(!marks.isFinal(1));
+    }
+    try s.dropOpenTurn("dropped_failure");
+    try testing.expect(!s.turn_open);
+    try testing.expect(marks.isFinal(1));
+    try testing.expectEqual(@as(usize, 0), try countKind(t.store.manager, s.id(), .turn_cancelling));
+
+    // With no open turn, dropOpenTurn is a no-op and leaves writer_turn unfinal.
+    s.turnBegins(2);
+    try s.dropOpenTurn("dropped_failure");
+    try testing.expect(!marks.isFinal(2));
+
+    // When open_owner differs from writer_turn, dropOpenTurn marks only open_owner final.
+    s.turnBegins(3);
+    try s.appendProgressWithRecord(.{ .text = @constCast("owner three") }, .{}, null, .{}, .keep);
+    s.turnBegins(4);
+    try s.dropOpenTurn("dropped_failure");
+    try testing.expect(marks.isFinal(3));
+    try testing.expect(!marks.isFinal(4));
+}
+
+test "fuzz turn final state matches reference model across giveBackOpenTurn and dropOpenTurn" {
+    cancel_marker.resetForTest();
+    defer cancel_marker.resetForTest();
+    close_latch.resetForTest();
+    defer close_latch.resetForTest();
+    defer test_cancel_mark_write_fails = false;
+    var t: TestHome = undefined;
+    try t.init();
+    defer t.deinit();
+    var model = "m".*;
+    const s = try Session.create(testing.allocator, &t.store, "/w", .app, testSeed(&model));
+    defer s.close();
+    var marks: TurnMarks = .{};
+    s.turn_marks.store(&marks, .release);
+
+    const num_turns = 8;
+    var model_final: [num_turns + 1]bool = @splat(false);
+    var model_requested: [num_turns + 1]bool = @splat(false);
+    var model_open = false;
+    var model_open_owner: u64 = 0;
+    var model_open_mark_asked = false;
+    var model_open_cancel_marked = false;
+    var model_writer: u64 = 0;
+    var model_held = false;
+    var prng = std.Random.DefaultPrng.init(0x5a17_d001);
+    const rand = prng.random();
+    const user: types.UserTurn = .{ .text = @constCast("work") };
+
+    for (0..150) |_| {
+        switch (rand.intRangeAtMost(u8, 0, 7)) {
+            0 => {
+                const turn = rand.intRangeAtMost(u64, 1, num_turns);
+                s.turnBegins(turn);
+                model_writer = turn;
+            },
+            1 => {
+                if (model_open and model_open_owner != 0 and model_requested[model_open_owner]) {
+                    model_open_mark_asked = true;
+                }
+                const writing_for = model_writer;
+                const res = s.appendProgressWithRecord(user, .{}, null, .{}, .keep);
+                const other_open = model_open and model_open_owner != 0 and writing_for != 0 and model_open_owner != writing_for;
+                if (other_open and model_held) {
+                    try testing.expectError(error.TurnEndHeld, res);
+                } else {
+                    try res;
+                    if (other_open) {
+                        if (turn_marks.closed_by_another_turn_is_final) model_final[model_open_owner] = true;
+                        model_open = false;
+                        model_open_owner = 0;
+                        model_open_mark_asked = false;
+                        model_open_cancel_marked = false;
+                    }
+                    if (!model_open) {
+                        const was_final = writing_for != 0 and model_final[writing_for];
+                        if (writing_for != 0) model_final[writing_for] = false;
+                        const marked = writing_for != 0 and model_requested[writing_for];
+                        if (marked and was_final) model_final[writing_for] = true;
+                        model_open = true;
+                        model_open_owner = writing_for;
+                        model_open_cancel_marked = marked;
+                        model_open_mark_asked = marked or (writing_for != 0 and model_requested[writing_for]);
+                        if (marked) model_final[writing_for] = true;
+                    }
+                }
+            },
+            2 => {
+                const turn = rand.intRangeAtMost(u64, 1, num_turns);
+                marks.request(turn);
+                model_requested[turn] = true;
+            },
+            3 => {
+                const fail_write = rand.boolean();
+                test_cancel_mark_write_fails = fail_write;
+                defer test_cancel_mark_write_fails = false;
+                try testing.expectEqual(Session.MarkResult.none, s.markCancelled());
+                if (model_open and !model_open_cancel_marked) {
+                    if (model_open_owner != 0 and model_requested[model_open_owner]) {
+                        model_open_mark_asked = true;
+                    }
+                    if (model_open_mark_asked and !fail_write) {
+                        model_open_cancel_marked = true;
+                        if (model_open_owner != 0) model_final[model_open_owner] = true;
+                    }
+                }
+            },
+            4 => {
+                const res = s.giveBackOpenTurn("gb", null);
+                if (model_open and model_held) {
+                    try testing.expectError(error.TurnEndHeld, res);
+                } else {
+                    _ = try res;
+                    if (model_open) {
+                        if (model_open_owner != 0) model_final[model_open_owner] = true;
+                        model_open = false;
+                        model_open_owner = 0;
+                        model_open_mark_asked = false;
+                        model_open_cancel_marked = false;
+                    }
+                    if (model_writer != 0) model_final[model_writer] = true;
+                }
+            },
+            5 => {
+                const res = s.dropOpenTurn("dropped_failure");
+                if (!model_open) {
+                    try res;
+                } else if (model_held) {
+                    try testing.expectError(error.TurnEndHeld, res);
+                } else {
+                    try res;
+                    if (model_open_owner != 0) model_final[model_open_owner] = true;
+                    model_open = false;
+                    model_open_owner = 0;
+                    model_open_mark_asked = false;
+                    model_open_cancel_marked = false;
+                }
+            },
+            6 => {
+                const turn = rand.intRangeAtMost(u64, 1, num_turns);
+                const completes = rand.boolean();
+                const history_turn: types.HistoryTurn = if (completes)
+                    .{ .assistant = .{ .user = user, .assistant = @constCast("done") } }
+                else
+                    .{ .interrupted = .{ .user = user, .terminal_reason = .cancelled } };
+                if (model_open and model_open_owner != 0 and model_requested[model_open_owner]) {
+                    model_open_mark_asked = true;
+                }
+                const other_open = model_open and model_open_owner != 0 and model_open_owner != turn;
+                const res = s.commitTurnOf(turn, history_turn, types.ConversationLanguage.default(), null);
+                if (model_held and !completes) {
+                    try testing.expectError(error.TurnEndHeld, res);
+                } else {
+                    try res;
+                    if (other_open and turn_marks.closed_by_another_turn_is_final) {
+                        model_final[model_open_owner] = true;
+                    }
+                    const noted = if (!other_open and model_open and model_open_owner != 0) model_open_owner else turn;
+                    model_final[noted] = true;
+                    model_open = false;
+                    model_open_owner = 0;
+                    model_open_mark_asked = false;
+                    model_open_cancel_marked = false;
+                }
+            },
+            7 => {
+                model_held = !model_held;
+                if (model_held) close_latch.beginMarks() else close_latch.resetForTest();
+            },
+            else => unreachable,
+        }
+        try testing.expectEqual(model_open, s.turn_open);
+        try testing.expectEqual(model_open_owner, s.open_owner);
+        try testing.expect(!marks.isFinal(0));
+        for (1..num_turns + 1) |turn| {
+            try testing.expectEqual(model_final[turn], marks.isFinal(turn));
+        }
+    }
+    close_latch.resetForTest();
 }
 
 test "a dropped open turn discards its held workspace captures, so the next turn writes none of them" {

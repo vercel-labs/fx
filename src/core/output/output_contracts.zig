@@ -3601,6 +3601,55 @@ test "session detail text shows saved control bytes as escapes and keeps lines a
     }
 }
 
+test "session detail text shows saved bidirectional formatting controls as escapes and keeps directional marks and emoji joiners" {
+    const alloc = std.testing.allocator;
+    var summary_text = "sum \u{202e}x".*;
+    var user_text = "ask \u{202e}txt \u{1f469}\u{200d}\u{1f4bb}".*;
+    var assistant_text = "reply \u{2066}iso\u{2069} \u{061c} \u{200f} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{05e9}\u{05dc}\u{05d5}\u{05dd}".*;
+    var step_text = "step \u{202e}s".*;
+    var call_id = "call1".*;
+    var tool_name = "shell".*;
+    var output = "out \u{200e}x\u{202e}y".*;
+    var path = "dir/name".*;
+    var calls = [_]types.ToolCall{.{ .id = &call_id, .name = &tool_name, .arguments_json = "{\"x\":\"\u{202e}\"}" }};
+    var results = [_]types.PersistedToolResult{.{ .tool_call_id = &call_id, .tool_name = &tool_name, .status = .success, .output = &output, .output_bytes = output.len, .stored_output_bytes = output.len }};
+    var steps = [_]types.ToolExecutionStep{.{ .assistant = &step_text, .tool_calls = &calls, .tool_results = &results }};
+    var files = [_]types.FileEvidence{.{ .path = &path, .tool_call_id = &call_id, .tool_name = &tool_name }};
+    var history = [_]types.HistoryTurn{
+        .{ .compacted_summary = .{ .summary = &summary_text, .removed_turn_count = 1, .compaction_count = 1 } },
+        .{ .assistant = .{ .user = .{ .text = &user_text }, .assistant = &assistant_text, .execution = .{ .tool_steps = &steps, .files = &files } } },
+    };
+    var model = "m".*;
+    const snapshot: SessionDetailSnapshot = .{ .state = .{
+        .id = @constCast("s1"),
+        .origin_workspace_root = @constCast("/Users/example/w"),
+        .workspace_root = @constCast("/Users/example/w"),
+        .created_at_ms = 1,
+        .updated_at_ms = 2,
+        .conversation_language = types.ConversationLanguage.default(),
+        .preferences = .{ .model = &model, .effort = .auto, .fast_mode = false },
+        .history = &history,
+        .total_input_tokens = 0,
+        .total_output_tokens = 0,
+    } };
+    const text = try snapshot.renderText(alloc);
+    defer alloc.free(text);
+    try std.testing.expect(text_utils.isTerminalSafeText(text));
+    for ([_][]const u8{ "\u{202e}", "\u{2066}", "\u{2069}" }) |raw| {
+        try std.testing.expect(std.mem.find(u8, text, raw) == null);
+    }
+    for ([_][]const u8{
+        "sum \\u{202e}x\n",
+        "ask \\u{202e}txt \u{1f469}\u{200d}\u{1f4bb}\n",
+        "step \\u{202e}s\n",
+        "{\"x\":\"\\u{202e}\"}\n",
+        "out \u{200e}x\\u{202e}y\n",
+        "reply \\u{2066}iso\\u{2069} \u{061c} \u{200f} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{05e9}\u{05dc}\u{05d5}\u{05dd}\n",
+    }) |expected| {
+        try std.testing.expect(std.mem.find(u8, text, expected) != null);
+    }
+}
+
 /// `fx sessions --live`: each session an fx process has open now, with its
 /// subagents, nested under the subagent that started them.
 pub const LiveSessionListSnapshot = struct {
@@ -4705,7 +4754,7 @@ fn writeOlderAliasWarning(writer: *std.Io.Writer, article: []const u8, rule: typ
 /// an allow must use: the rows name the tool in words, and `fx mcp show` and
 /// `/mcp` give its own name, so only the agent's search results, which Ctrl+O
 /// shows, and `fx mcp call list` in a command fx's shell tool runs, give it.
-const where_agent_name = "Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.";
+const where_agent_name = "Press ctrl+o to see that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.";
 
 /// What `/permissions` and `fx permissions` say of an exact allow of a
 /// permission name more than one MCP tool could have. Terminal-safe.
@@ -4937,8 +4986,9 @@ fn writeSessionUserTurnText(writer: *std.Io.Writer, alloc: Allocator, user: type
 }
 
 /// Saved text as a terminal can show it: lines and tabs stay, and every
-/// other control byte becomes a visible escape, so a model's or a tool's
-/// own sequences never reach the terminal.
+/// other control byte, C1 control, and bidirectional formatting control
+/// becomes a visible escape, so a model's or a tool's own sequences never
+/// reach the terminal.
 fn writeTextBlock(writer: *std.Io.Writer, alloc: Allocator, text: []const u8) !void {
     if (text.len == 0) {
         try writer.writeAll("(empty)\n");
@@ -5740,8 +5790,8 @@ test "a rule that names an MCP tool the way an older fx did, or an exact allow o
     try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule ask mcp_a_b_c_3" ++ older ++ "fx still asks before it runs each tool an older fx could have given that name. To ask only for the tool you mean," ++ in_full) != null);
     // A short numbered name holds only the tool whose permission name is what it kept, so no word claims more.
     try std.testing.expect(std.mem.find(u8, text, "starts the same way") == null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
-    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_* has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name the agent calls it by keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name the agent calls it by. Ctrl+O shows that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_fixture_get_item names an MCP tool by its permission name, not by the name the agent calls it by, so fx now asks before it runs that tool. To allow it without asking, add the rule again with the name the agent calls it by. Press ctrl+o to see that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
+    try std.testing.expect(std.mem.find(u8, text, "[permissions] warning: the rule allow mcp_tttttttttttttttttttt-long-server-name-for-the-gate-check-xyz_* has more than 47 characters before its first *. When an MCP tool's full name is too long, or has a character a name can't have, the name the agent calls it by keeps only its first 47 characters and ends in a hash, so this rule can't match that name, and fx now asks before it runs such a tool. To allow one without asking, add a rule with the name the agent calls it by. Press ctrl+o to see that name in the agent's search results, and fx mcp call list <server> prints it in a command fx's shell tool runs.\n") != null);
     try std.testing.expectEqual(@as(usize, 6), std.mem.count(u8, text, "[permissions] warning:"));
     const rows = try snapshot.panelRows(arena);
     var warned: usize = 0;
