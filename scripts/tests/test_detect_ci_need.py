@@ -243,6 +243,7 @@ class DetectCiNeedTests(unittest.TestCase):
             "tests/tla/drivers/sdk/recovery-process.mjs",
             "src/napi_core_main.zig",
             "src/napi_fetch_state.zig",
+            "src/napi_buffer.zig",
             "src/wasm_core_main.zig",
             "src/core/hosts/host.zig",
             "src/core/session_manager/api.zig",

@@ -241,7 +241,8 @@
     "macos-sdk-native": {
       "covers": [
         "src/napi_core_main.zig",
-        "src/napi_fetch_state.zig"
+        "src/napi_fetch_state.zig",
+        "src/napi_buffer.zig"
       ],
       "own": [
         "sdk/node.cjs",

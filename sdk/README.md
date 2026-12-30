@@ -580,6 +580,14 @@ In a browser build, `createFxAgent` and `createFxEngine` load `fx-core.wasm`, an
 
 If a CDN serves the `.wasm` files, for example through Next.js's `assetPrefix`, it must send `Content-Type: application/wasm` so the browser can compile while it downloads. Otherwise libfx downloads the whole file before compiling it. When the files come from a different origin than the page, the response also needs CORS headers, such as `Access-Control-Allow-Origin`, or the browser blocks the request.
 
+### Crash isolation
+
+`backend: "native"` (`libfx.node`) runs in-process, is built with `ReleaseSafe` and no unwind tables, and uses Zig's default panic handler. A native panic cannot be caught by JavaScript `try`/`catch` and aborts the entire host process (Node.js or Bun, including `worker_threads`), stopping every open agent and turn in that process.
+
+For per-agent crash isolation inside one process, pass `backend: "wasm"`. Each engine runs in its own `WebAssembly.Instance` with private linear memory, so a trap or failure in one instance does not corrupt or terminate sibling agents in the same process.
+
+For native performance with crash isolation, run agents in separate OS processes with `createFxAgent()` durable sessions (`local()`, `vercel()`, or `world()`), or `createFxEngine()` with a `persistence` journal and `resume()`.
+
 ## The fx terminal in a browser
 
 ```js

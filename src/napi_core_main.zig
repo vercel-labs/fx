@@ -14,6 +14,7 @@ const agent_checkpoint = @import("core/agent/runtime/checkpoint.zig");
 const io_mod = @import("core/shared/io.zig");
 const cond_wait = @import("core/shared/cond_wait.zig");
 const fetch_state = @import("napi_fetch_state.zig");
+const napi_buffer = @import("napi_buffer.zig");
 const http_config = @import("core/mcp/http_config.zig");
 const host_stream_provider = @import("gateway/host_stream_provider.zig");
 const host_openai_codex = @import("gateway/host_openai_codex.zig");
@@ -1300,15 +1301,38 @@ fn fetch_operation_value(env: c.napi_env, result: FetchOperationResult) c.napi_v
     return value;
 }
 
+const AllocatedBuffer = struct {
+    value: c.napi_value,
+    bytes: []u8,
+};
+
+fn bufferArg(env: c.napi_env, value: c.napi_value, message: [*:0]const u8) ?[]const u8 {
+    var data: ?*anyopaque = null;
+    var len: usize = 0;
+    if (!statusOk(env, c.napi_get_buffer_info(env, value, &data, &len), message)) return null;
+    return napi_buffer.slice(data, len) catch {
+        _ = throw(env, "LIBFX_NATIVE_IO", "Buffer data is unavailable");
+        return null;
+    };
+}
+
+fn allocBuffer(env: c.napi_env, len: usize, message: [*:0]const u8) ?AllocatedBuffer {
+    var value: c.napi_value = undefined;
+    var data: ?*anyopaque = null;
+    if (!statusOk(env, c.napi_create_buffer(env, len, &data, &value), message)) return null;
+    const bytes = napi_buffer.slice(data, len) catch {
+        _ = throw(env, "LIBFX_NATIVE_IO", "Buffer data is unavailable");
+        return null;
+    };
+    return .{ .value = value, .bytes = bytes };
+}
+
 fn writeCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
     var argv: [2]c.napi_value = undefined;
     const handle = runtimeHandleArg(env, info, &argv) orelse return null;
     const runtime = lockRuntime(env, handle) orelse return null;
     defer unlockRuntime(handle);
-    var data: ?*anyopaque = null;
-    var len: usize = 0;
-    if (!statusOk(env, c.napi_get_buffer_info(env, argv[1], &data, &len), "write() requires a Buffer")) return null;
-    const bytes = if (len == 0) &.{} else @as([*]const u8, @ptrCast(data orelse return throw(env, "LIBFX_NATIVE_IO", "Buffer data is unavailable")))[0..len];
+    const bytes = bufferArg(env, argv[1], "write() requires a Buffer") orelse return null;
     runtime.input.write(runtime.alloc, bytes) catch |err| return switch (err) {
         error.InputClosed => throw(env, "LIBFX_NATIVE_CLOSED", "native runtime input is closed"),
         error.InputQueueFull => throw(env, "LIBFX_NATIVE_BACKPRESSURE", "native runtime input queue is full"),
@@ -1338,13 +1362,11 @@ fn drainCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_va
     const available = runtime.output.available() catch
         return throw(env, "LIBFX_NATIVE_IO", "native output delivery failed");
     const len = @min(available, max_drain_bytes);
-    var value: c.napi_value = undefined;
-    var data: ?*anyopaque = null;
-    if (!statusOk(env, c.napi_create_buffer(env, len, &data, &value), "could not allocate output Buffer")) return null;
-    if (len == 0) return value;
-    const written = runtime.output.drain(@as([*]u8, @ptrCast(data.?))[0..len]);
+    const out = allocBuffer(env, len, "could not allocate output Buffer") orelse return null;
+    if (len == 0) return out.value;
+    const written = runtime.output.drain(out.bytes);
     if (written != len) return throw(env, "LIBFX_NATIVE_IO", "native output changed while draining");
-    return value;
+    return out.value;
 }
 
 fn takeCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
@@ -1383,11 +1405,9 @@ fn undefinedValue(env: c.napi_env) c.napi_value {
 
 /// Copies `bytes` into a new Node Buffer. Returns null after throwing.
 fn bufferFromBytes(env: c.napi_env, bytes: []const u8, message: [*:0]const u8) c.napi_value {
-    var value: c.napi_value = undefined;
-    var data: ?*anyopaque = null;
-    if (!statusOk(env, c.napi_create_buffer(env, bytes.len, &data, &value), message)) return null;
-    if (bytes.len > 0) @memcpy(@as([*]u8, @ptrCast(data.?))[0..bytes.len], bytes);
-    return value;
+    const out = allocBuffer(env, bytes.len, message) orelse return null;
+    if (bytes.len > 0) @memcpy(out.bytes, bytes);
+    return out.value;
 }
 
 fn attachmentIdArg(env: c.napi_env, value: c.napi_value) ?host_attachments.Id {
@@ -1400,10 +1420,7 @@ fn writeCoreAttachment(env: c.napi_env, info: c.napi_callback_info) callconv(.c)
     const id = attachmentIdArg(env, argv[1]) orelse return null;
     const runtime = lockRuntime(env, handle) orelse return null;
     defer unlockRuntime(handle);
-    var data: ?*anyopaque = null;
-    var len: usize = 0;
-    if (!statusOk(env, c.napi_get_buffer_info(env, argv[2], &data, &len), "writeCoreAttachment() requires a Buffer")) return null;
-    const bytes = if (len == 0) &.{} else @as([*]const u8, @ptrCast(data orelse return throw(env, "LIBFX_NATIVE_IO", "Buffer data is unavailable")))[0..len];
+    const bytes = bufferArg(env, argv[2], "writeCoreAttachment() requires a Buffer") orelse return null;
     runtime.attachments.write(id, bytes) catch |err| return switch (err) {
         error.AttachmentExists => throw(env, "LIBFX_INVALID_ARGUMENT", "attachment id is already pending"),
         error.AttachmentTooLarge => throw(env, "LIBFX_INVALID_ARGUMENT", "attachment exceeds the native attachment limit"),
@@ -1504,10 +1521,7 @@ fn pushCoreFetchResponse(env: c.napi_env, info: c.napi_callback_info) callconv(.
     const fetch_handle = fetch_handle_arg(env, argv[1]) orelse return null;
     const runtime = lockRuntime(env, runtime_handle) orelse return null;
     defer unlockRuntime(runtime_handle);
-    var data: ?*anyopaque = null;
-    var len: usize = 0;
-    if (!statusOk(env, c.napi_get_buffer_info(env, argv[2], &data, &len), "fetch response chunk requires a Buffer")) return null;
-    const bytes = if (len == 0) &.{} else @as([*]const u8, @ptrCast(data.?))[0..len];
+    const bytes = bufferArg(env, argv[2], "fetch response chunk requires a Buffer") orelse return null;
     const result = runtime.fetch.pushResponse(fetch_handle, bytes) catch
         return throw(env, "LIBFX_NATIVE_OOM", "could not queue fetch response");
     return fetch_operation_value(env, result);

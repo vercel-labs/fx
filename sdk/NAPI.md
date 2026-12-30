@@ -263,6 +263,25 @@ fails or when `backend: "wasm"` is requested, so a process on the native
 backend never parses WebAssembly host code or reads a `.wasm` file. Explicit `nativeAddon` objects, paths, and URLs remain separate from
 packaged discovery.
 
+## Crash isolation
+
+`libfx.node` runs in-process, is compiled with `ReleaseSafe` (`.safe` in `build.zig`),
+`.unwind_tables = .none`, and no custom `pub const panic` handler (unlike `fx-core.wasm`,
+which wires `src/core/hosts/wasm_panic.zig` to write the message to stderr and call `@trap()`).
+A native panic, such as a failed safety check, aborts the entire host process (Node.js or Bun,
+including `worker_threads`) via Zig's default panic handler and cannot be caught by JavaScript
+`try`/`catch`, stopping every open runtime and turn in that process.
+
+Recoverable boundary failures throw a `LIBFX_*` error instead of panicking; for example, a
+Node-API buffer with non-zero length and a null backing pointer throws `LIBFX_NATIVE_IO`
+(`Buffer data is unavailable`), while a zero-length buffer is treated as empty.
+
+For per-agent crash isolation, use `backend: "wasm"` (each engine receives its own
+`WebAssembly.Instance` and private linear memory while sharing the compiled
+`WebAssembly.Module` when loading the same module) or isolate native runtimes in separate
+OS processes with `createFxAgent()` durable sessions, or `createFxEngine()` with a
+`persistence` journal and `resume()`.
+
 ## Build and packaging
 
 Linux package builds pin `x86_64-linux-gnu.2.34` or
