@@ -856,7 +856,7 @@ fn streamAgentCompletion(
         try buildAgentRequest(alloc, request.data());
     defer if (request.prepared_request_body == null) alloc.free(payload);
     var events = request.events;
-    const file = gateway_endpoint.requestFile();
+    const file = if (credential_source != .host_managed) gateway_endpoint.requestFile() else null;
     const fresh = if (file) |name| try gateway_endpoint.loadKeyFile(alloc, name) else null;
     defer if (fresh) |key| secret.zeroAndFree(alloc, key);
     const stream_request = gateway_client.StreamRequest{
@@ -1271,7 +1271,8 @@ fn fetchCredits(
         return creditsErrorSnapshot(alloc, gateway_endpoint.inUseNote().?);
     }
     var local_cancel = std.atomic.Value(bool).init(false);
-    const fresh = if (gateway_endpoint.requestFile()) |name| gateway_endpoint.loadKeyFile(alloc, name) catch |err|
+    const file = if (input.credential_source != .host_managed) gateway_endpoint.requestFile() else null;
+    const fresh = if (file) |name| gateway_endpoint.loadKeyFile(alloc, name) catch |err|
         return creditsErrorSnapshot(alloc, gateway_endpoint.failureText(err) orelse "Could not read the bearer token file.") else null;
     defer if (fresh) |key| secret.zeroAndFree(alloc, key);
     return fetchCreditsWithFetch(
@@ -3486,7 +3487,7 @@ fn fetchModelCatalogResponse(
     );
     defer alloc.free(model_catalog_url);
 
-    const file = gateway_endpoint.requestFile();
+    const file = if (access != .host_managed) gateway_endpoint.requestFile() else null;
     const fresh = if (file) |name| try gateway_endpoint.loadKeyFile(alloc, name) else null;
     defer if (fresh) |key| secret.zeroAndFree(alloc, key);
     const api_key = fresh orelse access.authorizationCredential();
@@ -5074,6 +5075,221 @@ test "with the gateway endpoint setting on, every Gateway address is the endpoin
 
     gateway_endpoint.resetForTest();
     try std.testing.expectEqualStrings(default_chat_url, resolveChatUrl(default_chat_url, null));
+}
+
+const BearerFileTestEnv = struct {
+    tmp: std.testing.TmpDir,
+    home: []u8,
+    env: *raw_answer_testing.Env,
+
+    fn init(alloc: Allocator, write_key: bool) !BearerFileTestEnv {
+        var tmp = std.testing.tmpDir(.{ .iterate = true });
+        errdefer tmp.cleanup();
+        const io = io_mod.getIo();
+        try tmp.dir.setPermissions(std.testing.io, .fromMode(0o700));
+        try tmp.dir.createDirPath(io, ".fx");
+        if (write_key) {
+            const key_file = try tmp.dir.createFile(io, ".fx/a.key", .{ .permissions = .fromMode(0o600) });
+            defer key_file.close(io);
+            try key_file.writeStreamingAll(io, "vck_file_token\n");
+            try key_file.setPermissions(io, .fromMode(0o600));
+        }
+        const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+        errdefer alloc.free(home);
+        const env = try raw_answer_testing.Env.install(alloc, &.{.{ "HOME", home }});
+        return .{ .tmp = tmp, .home = home, .env = env };
+    }
+
+    fn deinit(self: *BearerFileTestEnv, alloc: Allocator) void {
+        gateway_endpoint.resetForTest();
+        self.env.deinit();
+        alloc.free(self.home);
+        self.tmp.cleanup();
+    }
+
+    fn setEndpoint(server: raw_answer_testing.AnswerServer, alloc: Allocator, key_name: []const u8) !void {
+        const origin = try server.url(alloc, "");
+        defer alloc.free(origin);
+        gateway_endpoint.setForTest(origin, key_name);
+        gateway_endpoint.test_setting.on.config.source = .bearer_file;
+    }
+
+    fn authorizationHeader(head: []const u8) ?[]const u8 {
+        var lines = std.mem.splitSequence(u8, head, "\r\n");
+        while (lines.next()) |line| {
+            const prefix = "authorization:";
+            if (line.len >= prefix.len and std.ascii.eqlIgnoreCase(line[0..prefix.len], prefix)) {
+                return std.mem.trim(u8, line[prefix.len..], " \t");
+            }
+        }
+        return null;
+    }
+    fn expectAuth(head: []const u8, expected: ?[]const u8) !void {
+        const actual = authorizationHeader(head);
+        if (expected) |want| {
+            try std.testing.expectEqualStrings(want, actual orelse return error.TestExpectedEqual);
+        } else {
+            try std.testing.expectEqual(@as(?[]const u8, null), actual);
+        }
+    }
+};
+
+test "host-managed stream skips configured bearer_file while endpoint stream loads it" {
+    if (comptime @import("builtin").single_threaded or @import("build_options").libfx) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const Ignore = struct {
+        fn event(_: *anyopaque, _: agent_stream_provider_contract.Event) void {}
+        fn admit(_: *anyopaque) anyerror!void {}
+    };
+    const sse =
+        "data: {\"type\":\"text-delta\",\"id\":\"a\",\"delta\":\"ok\"}\n\n" ++
+        "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"stop\",\"raw\":\"stop\"}}\n\ndata: [DONE]\n\n";
+    const ok_answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", sse);
+    defer alloc.free(ok_answer);
+    const unauth_answer = try raw_answer_testing.httpAnswer(alloc, "401 Unauthorized", "{\"error\":\"nope\"}");
+    defer alloc.free(unauth_answer);
+
+    const Case = struct {
+        write_key: bool,
+        credential: agent_stream_provider_contract.CredentialLease,
+        answer: []const u8,
+        expected_auth: ?[]const u8,
+        expect_completed: bool,
+    };
+    const cases = [_]Case{
+        .{ .write_key = true, .credential = .host_managed, .answer = ok_answer, .expected_auth = null, .expect_completed = true },
+        .{ .write_key = false, .credential = .host_managed, .answer = ok_answer, .expected_auth = null, .expect_completed = true },
+        .{ .write_key = false, .credential = .host_managed, .answer = unauth_answer, .expected_auth = null, .expect_completed = false },
+        .{ .write_key = true, .credential = .{ .direct = .{ .secret_bytes = "caller-key", .source = credentials.gateway_endpoint_source } }, .answer = ok_answer, .expected_auth = "Bearer vck_file_token", .expect_completed = true },
+    };
+    for (cases) |case| {
+        var fixture = try BearerFileTestEnv.init(alloc, case.write_key);
+        defer fixture.deinit(alloc);
+        var head: raw_answer_testing.AnswerServer.RequestHead = .{};
+        const server = try raw_answer_testing.AnswerServer.startCapturing(alloc, case.answer, &head);
+        try BearerFileTestEnv.setEndpoint(server, alloc, "a.key");
+        var cancelled: std.atomic.Value(bool) = .init(false);
+        var delivery: agent_stream_provider_contract.DeliveryCertainty = .{};
+        var evidence: agent_stream_provider_contract.AttemptEvidence = .{};
+        const streamed = streamAgentCompletion(null, alloc, .{
+            .credential = case.credential,
+            .model = "test/model",
+            .retry_count = 1,
+            .messages = &.{},
+            .tool_choice = .auto,
+            .provider_options = .{},
+            .prepared_request_body = "{}",
+            .trace_ctx = .{},
+            .content_capture_limit = null,
+            .delivery = &delivery,
+            .attempt_evidence = &evidence,
+            .events = .{ .context = &cancelled, .emit_fn = Ignore.event },
+            .admission = .{ .context = &cancelled, .admit_fn = Ignore.admit },
+            .cancel_flag = &cancelled,
+        });
+        if (streamed) |_| try server.finish() else |_| server.abandon();
+        var result = try streamed;
+        defer result.deinit(alloc);
+        if (case.expect_completed) {
+            try std.testing.expect(result == .completed);
+        } else {
+            try std.testing.expect(result == .failed);
+            try std.testing.expect(!result.failed.renews_credential_on_replay);
+        }
+        try BearerFileTestEnv.expectAuth(head.bytes(), case.expected_auth);
+    }
+}
+
+test "host-managed credits skip configured bearer_file while endpoint credits load it" {
+    if (comptime @import("builtin").single_threaded or @import("build_options").libfx) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const ok_answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", "{\"balance\":\"7\",\"token_pass\":null}");
+    defer alloc.free(ok_answer);
+    const unauth_answer = try raw_answer_testing.httpAnswer(alloc, "401 Unauthorized", "{\"error\":\"nope\"}");
+    defer alloc.free(unauth_answer);
+
+    const Case = struct {
+        write_key: bool,
+        credential: ?[]const u8,
+        source: ?credentials.Source,
+        answer: []const u8,
+        expected_auth: ?[]const u8,
+        expect_ok: bool,
+    };
+    const cases = [_]Case{
+        .{ .write_key = true, .credential = null, .source = .host_managed, .answer = ok_answer, .expected_auth = null, .expect_ok = true },
+        .{ .write_key = false, .credential = null, .source = .host_managed, .answer = ok_answer, .expected_auth = null, .expect_ok = true },
+        .{ .write_key = false, .credential = null, .source = .host_managed, .answer = unauth_answer, .expected_auth = null, .expect_ok = false },
+        .{ .write_key = true, .credential = "caller-key", .source = credentials.gateway_endpoint_source, .answer = ok_answer, .expected_auth = "Bearer vck_file_token", .expect_ok = true },
+    };
+    const missing_text = gateway_endpoint.failureText(error.BearerFileMissing).?;
+    for (cases) |case| {
+        var fixture = try BearerFileTestEnv.init(alloc, case.write_key);
+        defer fixture.deinit(alloc);
+        var head: raw_answer_testing.AnswerServer.RequestHead = .{};
+        const server = try raw_answer_testing.AnswerServer.startCapturing(alloc, case.answer, &head);
+        try BearerFileTestEnv.setEndpoint(server, alloc, "a.key");
+        var snapshot = fetchCredits(null, alloc, .{
+            .credential = case.credential,
+            .credential_source = case.source,
+            .tenant = null,
+        });
+        defer snapshot.deinit(alloc);
+        const failed_missing = if (snapshot.err_message) |msg| std.mem.eql(u8, msg, missing_text) else false;
+        if (failed_missing) server.abandon() else try server.finish();
+        if (case.expect_ok) {
+            try std.testing.expectEqual(@as(?[]const u8, null), snapshot.err_message);
+            try std.testing.expectEqualStrings("7", snapshot.balance.?);
+        } else {
+            try std.testing.expect(snapshot.err_message != null);
+            try std.testing.expect(!failed_missing);
+        }
+        try BearerFileTestEnv.expectAuth(head.bytes(), case.expected_auth);
+    }
+}
+
+test "host-managed catalog skips configured bearer_file while endpoint catalog loads it" {
+    if (comptime @import("builtin").single_threaded or @import("build_options").libfx) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const ok_answer = try raw_answer_testing.httpAnswer(alloc, "200 OK", loaded_catalog_json);
+    defer alloc.free(ok_answer);
+    const unauth_answer = try raw_answer_testing.httpAnswer(alloc, "401 Unauthorized", "{\"error\":\"nope\"}");
+    defer alloc.free(unauth_answer);
+
+    const Case = struct {
+        write_key: bool,
+        access: credentials.CatalogAccess,
+        answer: []const u8,
+        expected_auth: ?[]const u8,
+        expect_ok: bool,
+    };
+    const cases = [_]Case{
+        .{ .write_key = true, .access = .host_managed, .answer = ok_answer, .expected_auth = null, .expect_ok = true },
+        .{ .write_key = false, .access = .host_managed, .answer = ok_answer, .expected_auth = null, .expect_ok = true },
+        .{ .write_key = false, .access = .host_managed, .answer = unauth_answer, .expected_auth = null, .expect_ok = false },
+        .{ .write_key = true, .access = credentials.catalogAccessForCredentialAndAccount(credentials.gateway_endpoint_source, "caller-key", null, null), .answer = ok_answer, .expected_auth = "Bearer vck_file_token", .expect_ok = true },
+    };
+    for (cases) |case| {
+        var fixture = try BearerFileTestEnv.init(alloc, case.write_key);
+        defer fixture.deinit(alloc);
+        var head: raw_answer_testing.AnswerServer.RequestHead = .{};
+        const server = try raw_answer_testing.AnswerServer.startCapturing(alloc, case.answer, &head);
+        try BearerFileTestEnv.setEndpoint(server, alloc, "a.key");
+        const fetched = fetchModelCatalogResponse(alloc, case.access, models_path, null, null);
+        if (fetched) |_| try server.finish() else |_| server.abandon();
+        const reply = try fetched;
+        switch (reply) {
+            .success => |body| {
+                defer alloc.free(body);
+                try std.testing.expect(case.expect_ok);
+            },
+            .http_status => |status| {
+                try std.testing.expect(!case.expect_ok);
+                try std.testing.expectEqual(std.http.Status.unauthorized, status);
+            },
+        }
+        try BearerFileTestEnv.expectAuth(head.bytes(), case.expected_auth);
+    }
 }
 
 test "streamAgentCompletion routes title requests to side_call and agent requests to foreground" {
