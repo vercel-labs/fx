@@ -6936,8 +6936,8 @@ test "jwt_mask: seeded fuzz preserves masking invariants for JWT-like strings" {
                 const s1 = fill(rng, b64url, s1_buf[0..rng.intRangeAtMost(usize, 4, 20)]);
                 const s2 = fill(rng, b64url, s2_buf[0..rng.intRangeAtMost(usize, 4, 20)]);
                 const s3 = fill(rng, b64url, s3_buf[0..rng.intRangeAtMost(usize, 8, 28)]);
-                const raw = try std.fmt.allocPrint(arena, "{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1, s2, s3, post });
-                const want = try std.fmt.allocPrint(arena, "{s}[redacted]{s}", .{ pre, post });
+                const raw = try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1, s2, s3, post });
+                const want = try arena.print("{s}[redacted]{s}", .{ pre, post });
                 const masked = try maskSecrets(arena, raw);
                 try std.testing.expectEqualStrings(want, masked);
                 try std.testing.expectEqualStrings(want, try maskSecretsCutShort(arena, raw));
@@ -6950,14 +6950,14 @@ test "jwt_mask: seeded fuzz preserves masking invariants for JWT-like strings" {
                 const post_cut = if (post.len > 0 and post[0] == '.') " " else post;
                 const raw = if (rng.boolean()) blk: {
                     const s2 = fill(rng, b64url, s2_buf[0..rng.intRangeAtMost(usize, 0, 16)]);
-                    break :blk try std.fmt.allocPrint(arena, "{s}eyJ{s}.eyJ{s}{s}{s}", .{ pre, s1, s2, marker, post_cut });
+                    break :blk try arena.print("{s}eyJ{s}.eyJ{s}{s}{s}", .{ pre, s1, s2, marker, post_cut });
                 } else blk: {
                     const s2 = fill(rng, b64url, s2_buf[0..rng.intRangeAtMost(usize, 4, 16)]);
                     const s3_min: usize = if (marker[0] == '.') 1 else 0;
                     const s3 = fill(rng, b64url, s3_buf[0..rng.intRangeAtMost(usize, s3_min, 7)]);
-                    break :blk try std.fmt.allocPrint(arena, "{s}eyJ{s}.eyJ{s}.{s}{s}{s}", .{ pre, s1, s2, s3, marker, post_cut });
+                    break :blk try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}{s}", .{ pre, s1, s2, s3, marker, post_cut });
                 };
-                const want = try std.fmt.allocPrint(arena, "{s}[redacted]{s}{s}", .{ pre, marker, post_cut });
+                const want = try arena.print("{s}[redacted]{s}{s}", .{ pre, marker, post_cut });
                 try std.testing.expectEqualStrings(raw, try maskSecrets(arena, raw));
                 try std.testing.expectEqualStrings(want, try maskSecretsCutShort(arena, raw));
                 try expectCutShortIntoWithin(arena, raw);
@@ -6968,12 +6968,12 @@ test "jwt_mask: seeded fuzz preserves masking invariants for JWT-like strings" {
                 const s3 = fill(rng, b64url, s3_buf[0..rng.intRangeAtMost(usize, 8, 16)]);
                 const s4 = fill(rng, b64url, s4_buf[0..rng.intRangeAtMost(usize, 1, 8)]);
                 const raw = switch (rng.uintLessThan(u8, 6)) {
-                    0 => try std.fmt.allocPrint(arena, "{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1[0..rng.intRangeAtMost(usize, 0, 3)], s2, s3, post }),
-                    1 => try std.fmt.allocPrint(arena, "{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1, s2[0..rng.intRangeAtMost(usize, 0, 3)], s3, post }),
-                    2 => try std.fmt.allocPrint(arena, "{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1, s2, s3[0..rng.intRangeAtMost(usize, 0, 7)], post }),
-                    3 => try std.fmt.allocPrint(arena, "{s}eyJ{s}.eyJ{s}.{s}.{s}{s}", .{ pre, s1, s2, s3, s4, if (rng.boolean()) "..." else post }),
-                    4 => try std.fmt.allocPrint(arena, "{s}eyJ{s}{s}{s}", .{ pre, s1, markers[rng.uintLessThan(usize, markers.len)], if (post.len > 0 and post[0] == '.') " " else post }),
-                    else => try std.fmt.allocPrint(arena, "{s}x{c}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, joiners[rng.uintLessThan(usize, joiners.len)], s1, s2, s3, post }),
+                    0 => try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1[0..rng.intRangeAtMost(usize, 0, 3)], s2, s3, post }),
+                    1 => try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1, s2[0..rng.intRangeAtMost(usize, 0, 3)], s3, post }),
+                    2 => try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1, s2, s3[0..rng.intRangeAtMost(usize, 0, 7)], post }),
+                    3 => try arena.print("{s}eyJ{s}.eyJ{s}.{s}.{s}{s}", .{ pre, s1, s2, s3, s4, if (rng.boolean()) "..." else post }),
+                    4 => try arena.print("{s}eyJ{s}{s}{s}", .{ pre, s1, markers[rng.uintLessThan(usize, markers.len)], if (post.len > 0 and post[0] == '.') " " else post }),
+                    else => try arena.print("{s}x{c}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, joiners[rng.uintLessThan(usize, joiners.len)], s1, s2, s3, post }),
                 };
                 try std.testing.expectEqualStrings(raw, try maskSecrets(arena, raw));
                 try std.testing.expectEqualStrings(raw, try maskSecretsCutShort(arena, raw));
