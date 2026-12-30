@@ -2259,7 +2259,14 @@ test "direct executor notifies process start and exit around child collection on
                         .after_spawn = ProcessObserverProbe.afterSpawn,
                     }),
                 );
-                if (probe.started_count == 0) return false;
+                // Only a run that spawned no child goes again, and then no
+                // callback may have run. A spawned child whose callbacks are
+                // missing or early fails here at once (FXC-4450).
+                if (probe.spawned_pid == null) {
+                    try std.testing.expectEqual(@as(usize, 0), probe.started_count);
+                    try std.testing.expectEqual(@as(usize, 0), probe.exited_count);
+                    return false;
+                }
                 try probe.assertVerified();
                 return true;
             }
