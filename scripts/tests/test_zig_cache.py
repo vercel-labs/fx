@@ -119,8 +119,6 @@ def zig_cache_problems(workflows: dict[str, str]) -> list[str]:
 MACOS = "pr.yml"
 MACOS_JOBS = frozenset({"macos-build"})
 MACOS_FILL = "maintenance.yml"
-RUN_BLOCK = re.compile(r"(?m)^        run: \|\n((?:(?:          .*)?\n)*)")
-RUN_LINE = re.compile(r"(?m)^(?:        )?run:[ \t]+(?!\|)(.+?)[ \t]*$")
 SHARDS = re.compile(r'(?m)^          - shard: (\d+)\n            label: "([^"]*)"$')
 SHARD_ENV = re.compile(r"(?m)^      (UNIT_SHARD\w*: .*)$")
 # pr.yml passes -Dupgrade-test-pubkey so macOS E2E can verify signed upgrades,
@@ -131,14 +129,43 @@ SHARD_ENV = re.compile(r"(?m)^      (UNIT_SHARD\w*: .*)$")
 UPGRADE_TEST_PUBKEY_FLAG = re.compile(r" -Dupgrade-test-pubkey=[0-9a-f]{64}(?:,[0-9a-f]{64})?(?=[ \t\n]|$)")
 
 
+DELETE_OLDER_CACHES = "scripts/delete-older-caches.sh"
+DELETE_OLDER_CACHES_CALL = re.compile(r'(?:^|[\s;&|("\'])(?:\./)?scripts/delete-older-caches\.sh["\']?[ \t]+(?!#)\S')
+STATUS_CHECK_FN = re.compile(r"\b(?:always|cancelled|failure|success)\s*\(", re.IGNORECASE)
+
+
+def step_scalar(step: str, key: str) -> str | None:
+    """One-line or multiline scalar of `key:` in `step`, via `workflow_text.key_value`."""
+    lines = ("        " + step).splitlines()
+    head = key_value("\n".join(lines), "        ", key)
+    if head is None:
+        return None
+    body = []
+    for ln in lines[next(i for i, ln in enumerate(lines) if ln.startswith(f"        {key}:")) + 1 :]:
+        if ln.strip() and not ln.startswith("         "):
+            break
+        body.append(ln)
+    if head[:1] in ("|", ">"):
+        return "\n".join(body).rstrip("\n")
+    return " ".join(p for p in (head, *(re.sub(r"[ \t]+#.*$", "", ln).strip() for ln in body if ln.strip() and not ln.lstrip().startswith("#"))) if p)
+
+
 def build_runs(job_text: str) -> list[str]:
     """The body of each run step in `job_text` that runs zig build."""
+    return [b for s in job_steps(job_text) if "zig build" in (b := step_scalar(s, "run") or "")]
+
+
+def cache_save_condition_problems(workflows: dict[str, str]) -> list[str]:
+    """Every save-zig-cache or delete-older-caches.sh call whose `if:` names a status-check function."""
     found = []
-    for step in job_steps(job_text):
-        block = RUN_BLOCK.search(step)
-        body = block.group(1) if block else (RUN_LINE.search(step).group(1) + "\n" if RUN_LINE.search(step) else "")
-        if "zig build" in body:
-            found.append(body)
+    for name, text in workflows.items():
+        for job_name, job_text in workflow_jobs(text).items():
+            for s in job_steps(job_text):
+                save = step_key(s, "uses") == SAVE_ZIG_CACHE
+                delete = any(DELETE_OLDER_CACHES_CALL.search(ln) for ln in (step_scalar(s, "run") or "").splitlines() if not ln.lstrip().startswith("#"))
+                if (save or delete) and (cond := step_scalar(s, "if")) and STATUS_CHECK_FN.search(cond):
+                    label = step_key(s, "name") or (SAVE_ZIG_CACHE if save else DELETE_OLDER_CACHES)
+                    found.append(f"{name}: {job_name}: {label} uses a status check in if: ({' '.join(cond.split())}); drop it (including explicit success()) to rely on implicit success()")
     return found
 
 
@@ -824,6 +851,24 @@ class ZigCacheTests(unittest.TestCase):
                 lines.insert(0 if fault == "act-cm" else len(lines), rng.choice(adds[fault]))
             res = release_cache_problems({name: rng.choice(("\n", "\r\n")).join(lines)})
             self.assertEqual(fault == "ok", not res, (trial, name, fault, res, lines))
+
+    def test_zig_cache_save_and_prune_steps_run_only_on_success(self) -> None:
+        wfs = {p.name: p.read_text(encoding="utf-8") for p in workflow_files()}
+        self.assertEqual([], cache_save_condition_problems(wfs))
+        steps = {step_key(s, "name"): s for s in job_steps(workflow_jobs(wfs[MACOS_FILL])["macos-build"])}
+        self.assertEqual((SAVE_ZIG_CACHE, None), (step_key(steps["Save Zig cache"], "uses"), step_scalar(steps["Save Zig cache"], "if")))
+        self.assertEqual("steps.zig.outputs.cache-hit != 'true'", step_scalar(steps["Delete older entries"], "if"))
+        check = lambda body: cache_save_condition_problems({"ci.yml": ON_PUSH + job(body, "b")})
+        save_if = lambda line: SAVE.replace("        uses:", f"{line}        uses:", 1)
+        for c in ("${{ !cancelled() }}", "always()", "failure()", "ALWAYS()", "${{ !success() }}", "success()", '"a # b && always()"', ">-\n         !cancelled()", "vars.X == 'true' &&\n         !cancelled()"):
+            self.assertEqual(2, len(check(save_if(f"        if: {c}\n") + f'      - if: {c}\n        run: |-\n         ./{DELETE_OLDER_CACHES} "$KEY"')), c)
+        for cmd in (f"bash -e {DELETE_OLDER_CACHES} k", f'GH_TOKEN=x "{DELETE_OLDER_CACHES}" k', f"if true; then exec {DELETE_OLDER_CACHES} k; fi", f"({DELETE_OLDER_CACHES} k)"):
+            self.assertEqual(1, len(check(f"      - if: always()\n        run: {cmd}")), cmd)
+        for c in ("# always()", "# always()\n         vars.X == 'true'", "vars.X == 'true' # always()", "steps.zig.outputs.cache-hit != 'true'"):
+            self.assertEqual([], check(save_if(f"        if: {c}\n")), c)
+        for bad in ("        if:always()\n", "        if: vars.X == 'true'\n        if: !cancelled()\n"):
+            self.assertRaises(AssertionError, check, save_if(bad))
+        self.assertEqual([], check(f'      - if: always()\n        run: |\n          scripts=(\n            {DELETE_OLDER_CACHES}\n          )\n          # {DELETE_OLDER_CACHES} "$KEY"\n'))
 
     def test_a_save_step_without_setup_zig_id_zig_fails(self) -> None:
         no_id = SETUP.format(key="ci-build").replace("        id: zig\n", "")
