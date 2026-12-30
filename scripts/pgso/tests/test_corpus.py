@@ -180,6 +180,7 @@ PR_CI_ONLY_E2E_TESTS = (
     "tty-output-preserve.test.ts",
     "tty-output-preserve-fuzz.test.ts",
     "tui-mail-yield-shell-wait.test.ts",
+    "tty-observe-drain-fuzz.test.ts",
 )
 
 EXCLUDED_E2E_TESTS = (
