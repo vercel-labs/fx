@@ -150,6 +150,29 @@ function deferred() {
   return { promise, resolve };
 }
 
+/// Polls `traceLog` until `needle` appears, throwing with the trace tail and
+/// stderr if `fx acp` exits early or `timeoutMs` elapses.
+async function waitForTraceLine(acp: Acp, traceLog: string, needle: string, what: string, timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  let exitCode: number | null = null;
+  void acp.exited.then((code) => { exitCode = code; });
+  const tail = () => {
+    if (!existsSync(traceLog)) return "<missing>";
+    return readFileSync(traceLog, "utf8").trimEnd().split("\n").slice(-20).join("\n");
+  };
+  for (;;) {
+    if (existsSync(traceLog) && readFileSync(traceLog, "utf8").includes(needle)) return;
+    if (exitCode !== null) {
+      throw new Error(`fx acp exited (${exitCode}) while waiting for ${what}\ntrace:\n${tail()}\nstderr:\n${acp.stderr}`);
+    }
+    const left = deadline - Date.now();
+    if (left <= 0) {
+      throw new Error(`timed out waiting for ${what}\ntrace:\n${tail()}\nstderr:\n${acp.stderr}`);
+    }
+    await Promise.race([acp.exited, Bun.sleep(Math.min(10, left))]);
+  }
+}
+
 // ----------------------------------------------------------- stop reasons --
 
 /// One shell call that runs at once, for a model reply that asks for it.
@@ -350,14 +373,22 @@ async function stopReasons(fxBin: string, helpers: Helpers, readers: { complete:
       },
       ...seconds,
     ]);
-    const acp = spawnAcp(fxBin, run, gateway, steps === undefined ? {} : { FX_MAX_AGENT_STEPS: String(steps) });
+    const traceLog = join(run.root, "fx-trace.log");
+    const acp = spawnAcp(fxBin, run, gateway, {
+      FX_TRACE_LOG: traceLog,
+      FX_TRACE_SCOPES: "acp",
+      ...(steps === undefined ? {} : { FX_MAX_AGENT_STEPS: String(steps) }),
+    });
     try {
       const { sessionId } = await startSession(acp, run, "full-access");
       const first = acp.allocateId();
       acp.send(first, "session/prompt", { sessionId, prompt: [{ type: "text", text: "First question." }] });
       await asked.promise;
       const steer = acp.allocateId();
-      acp.send(steer, "session/prompt", { sessionId, prompt: [{ type: "text", text: "Second question too." }], _meta: { fx: { steer: true } } });
+      const steerText = "Second question too.";
+      acp.send(steer, "session/prompt", { sessionId, prompt: [{ type: "text", text: steerText }], _meta: { fx: { steer: true } } });
+      // Steering sends no wire reply until the turn ends; wait for enqueue before releasing the first reply.
+      await waitForTraceLine(acp, traceLog, `queued steering prompt bytes=${Buffer.byteLength(steerText)}`, `${name}: steering prompt queued`);
       release.resolve();
       const answers = await acp.responses([first, steer]);
       const original = answers.get(first);
