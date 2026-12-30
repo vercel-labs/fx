@@ -19,6 +19,7 @@ const codexClientVersion = pins.match(/pub const codex_client_version = "(\d+\.\
 
 const HEADER_BYTES = 4 + 2 + 2 + 4 + 32;
 const MAX_DEPTH = 64;
+const GATEWAY_MAX_REPLAY_DEPTH = MAX_DEPTH + 1;
 
 function makeJwt() {
   const part = (value) => Buffer.from(JSON.stringify(value)).toString("base64url");
@@ -94,19 +95,19 @@ function codexOptions(home, workspace, onPost, checkpoint) {
   };
 }
 
-function gatewayOptions(home, workspace, onPost, checkpoint) {
+function gatewayOptions(home, workspace, onPost, checkpoint, reasoningEndMetaJson = '{"openai":{"encryptedContent":"enc"}}') {
   const model = "native/replay-depth-model";
   const reply = [
-    { type: "reasoning-start", id: "r1" },
-    { type: "reasoning-delta", id: "r1", delta: "plan" },
-    { type: "reasoning-end", id: "r1", providerMetadata: { openai: { encryptedContent: "enc" } } },
-    { type: "text-delta", id: "t1", delta: "ok" },
-    { type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 5 }, outputTokens: { total: 2 } } },
-  ].map((frame) => `data: ${JSON.stringify(frame)}\n\n`).join("") + "data: [DONE]\n\n";
+    JSON.stringify({ type: "reasoning-start", id: "r1" }),
+    JSON.stringify({ type: "reasoning-delta", id: "r1", delta: "plan" }),
+    `{"type":"reasoning-end","id":"r1","providerMetadata":${reasoningEndMetaJson}}`,
+    JSON.stringify({ type: "text-delta", id: "t1", delta: "ok" }),
+    JSON.stringify({ type: "finish", finishReason: { unified: "stop", raw: "stop" }, usage: { inputTokens: { total: 5 }, outputTokens: { total: 2 } } }),
+  ].map((frame) => `data: ${frame}\n\n`).join("") + "data: [DONE]\n\n";
   const fetch = async (_input, init = {}) => {
     const method = (init.method ?? "GET").toUpperCase();
     if (method === "GET") return Response.json({ object: "list", data: [{ id: model, type: "language", tags: ["reasoning"] }] });
-    onPost();
+    onPost(init.body);
     return new Response(reply, { status: 200, headers: { "content-type": "text/event-stream" } });
   };
   return {
@@ -180,7 +181,7 @@ try {
   const { checkpoint: gwBase } = await runTurn(gatewayOptions(home, workspace, () => { gwSeedPosts += 1; }), "hello");
   assert.equal(gwSeedPosts, 1);
 
-  for (const depth of [300, MAX_DEPTH + 1]) {
+  for (const depth of [300, GATEWAY_MAX_REPLAY_DEPTH + 1]) {
     let posts = 0;
     const parts = `[{"type":"reasoning","text":"plan","providerOptions":{"openai":{"nested":${nestedArrays(depth - 4)}}}}]`;
     const mutated = rewriteCheckpointReplay(gwBase, parts);
@@ -189,7 +190,7 @@ try {
   }
 
   for (const [label, parts] of [
-    ["gateway at limit", `[{"type":"reasoning","text":"plan","providerOptions":{"openai":{"nested":${nestedArrays(MAX_DEPTH - 4)}}}}]`],
+    ["gateway at limit", `[{"type":"reasoning","text":"plan","providerOptions":{"openai":{"nested":${nestedArrays(GATEWAY_MAX_REPLAY_DEPTH - 4)}}}}]`],
     ["gateway quoted brackets", JSON.stringify([{ type: "reasoning", text: "plan", providerOptions: { openai: { encryptedContent: "[".repeat(300) + "]".repeat(300) } } }])],
   ]) {
     let posts = 0;
@@ -198,6 +199,25 @@ try {
     assert.equal(result.stopReason, "end_turn", `${label}: expected end_turn`);
     assert.equal(posts, 1, `${label}: expected one request`);
   }
+
+  // 3. Gateway 2-turn round-trip: a depth-64 SSE reasoning-end event wraps to depth-65 replay and still replays.
+  let posts = 0;
+  let replayedDeepValue = false;
+  const deepValue = nestedArrays(MAX_DEPTH - 3);
+  const deepMeta = `{"openai":{"v":${deepValue}}}`;
+  const onRoundTripPost = (body) => {
+    posts += 1;
+    if (posts === 2 && body != null) {
+      const text = typeof body === "string" ? body : Buffer.from(body).toString("utf8");
+      replayedDeepValue = text.includes(deepValue);
+    }
+  };
+  const turn1 = await runTurn(gatewayOptions(home, workspace, onRoundTripPost, undefined, deepMeta), "hello");
+  assert.equal(turn1.result.stopReason, "end_turn", "gateway sse depth-64 turn 1: expected end_turn");
+  const turn2 = await runTurn(gatewayOptions(home, workspace, onRoundTripPost, turn1.checkpoint, deepMeta), "follow up");
+  assert.equal(turn2.result.stopReason, "end_turn", "gateway sse depth-64 turn 2: expected end_turn");
+  assert.equal(posts, 2, "gateway sse depth-64 round-trip: expected two requests");
+  assert.equal(replayedDeepValue, true, "gateway sse depth-64 round-trip: turn 2 must replay saved metadata");
 } finally {
   rmSync(home, { recursive: true, force: true });
   rmSync(workspace, { recursive: true, force: true });
