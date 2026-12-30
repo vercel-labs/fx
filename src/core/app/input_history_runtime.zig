@@ -102,7 +102,9 @@ pub fn HistoryRuntime(comptime App: type) type {
         }
 
         /// Loads and installs prompt history scoped to `session_id`, backfilling
-        /// earlier saved user turns from `history` when needed.
+        /// earlier saved user turns from `history` when needed. When the resumed
+        /// session has no text prompts or commands of its own (for example, an
+        /// image-only session), falls back to the workspace's recent history.
         pub fn loadAndInstallSessionPromptHistory(
             app: *App,
             session_id: []const u8,
@@ -118,7 +120,13 @@ pub fn HistoryRuntime(comptime App: type) type {
                 max_loaded_entries,
             );
             defer prompt_history_store.freeLoadedEntries(app.alloc, entries);
-            try installMergedSessionHistory(app, history, entries);
+            const texts = try mergeResumedTexts(app.alloc, history, entries, max_loaded_entries);
+            defer app.alloc.free(texts);
+            if (texts.len == 0) {
+                try loadAndInstallPromptHistory(app);
+                return;
+            }
+            try app.input_runtime.composer_history.installTextEntries(app.alloc, texts);
         }
 
         /// Fallback installer when the durable store cannot be read: installs
@@ -131,15 +139,7 @@ pub fn HistoryRuntime(comptime App: type) type {
                 app.input_runtime.composer_history.clear(app.alloc);
                 return;
             }
-            try installMergedSessionHistory(app, history, &.{});
-        }
-
-        fn installMergedSessionHistory(
-            app: *App,
-            history: []const types.HistoryTurn,
-            durable: []const prompt_history_store.LoadedPromptHistoryEntry,
-        ) !void {
-            const texts = try mergeResumedTexts(app.alloc, history, durable, max_loaded_entries);
+            const texts = try mergeResumedTexts(app.alloc, history, &.{}, max_loaded_entries);
             defer app.alloc.free(texts);
             try app.input_runtime.composer_history.installTextEntries(app.alloc, texts);
         }
@@ -322,6 +322,13 @@ test "HistoryRuntime.loadAndInstallSessionPromptHistory isolates sessions and re
     try std.testing.expectEqual(@as(usize, 2), app.input_runtime.composer_history.count());
     try std.testing.expectEqualStrings("prompt A", app.input_runtime.composer_history.entryText(0).?);
     try std.testing.expectEqualStrings("/help", app.input_runtime.composer_history.entryText(1).?);
+
+    // A resumed session with no text prompts of its own (for example, an
+    // image-only turn) falls back to the workspace's recent history.
+    const image_only_turns = [_]types.HistoryTurn{testUserTurn("   ", .user, 130)};
+    try History.loadAndInstallSessionPromptHistory(&app, "sess-image-only", &image_only_turns);
+    try std.testing.expectEqual(@as(usize, 3), app.input_runtime.composer_history.count());
+    try std.testing.expectEqualStrings("prompt B", app.input_runtime.composer_history.entryText(2).?);
 
     // Fallback installs only the session's own saved user turns.
     const turns_legacy = [_]types.HistoryTurn{
