@@ -185,27 +185,35 @@ try {
     assert.equal(opened.result.turns, 2);
   }));
 
-  // 2. One 512 KiB staged image referenced 200 times is rejected without large RSS growth.
-  await check("repeated inline_ref cap", () => withSession(home, workspace, "repeat-images", async (fx) => {
-    const blob = makePng(512 * 1024, 7);
+  // 2a. Reusing the same 3 MiB PNG across 9 normal turns (27 MiB, within the 518 MiB cap) reopens cleanly.
+  await check("repeated inline_ref within window reopens", () => withSession(home, workspace, "repeat-ok", async (fx) => {
+    const blob = makePng(3 * 1024 * 1024, 9);
     const digest = sha256(blob);
-    const events = Array.from({ length: 25 }, (_, turnIndex) =>
-      committedTurn(
-        turnIndex + 1,
-        Array.from({ length: 8 }, (_, imgIndex) => namedImage(turnIndex * 8 + imgIndex + 1, digest, blob.length)),
-      ),
+    const events = Array.from({ length: 9 }, (_, turnIndex) =>
+      committedTurn(turnIndex + 1, [namedImage(turnIndex + 1, digest, blob.length)]),
+    );
+    const staged = await fx.stageBatch("repeat-ok", [{ name: digest, bytes: blob }]);
+    assert.equal(staged.error, undefined, JSON.stringify(staged.error));
+    const opened = await fx.openJournal("repeat-ok", events, { imageStore: true });
+    assert.equal(opened.error, undefined, JSON.stringify(opened.error));
+    assert.equal(opened.result.turns, 9);
+  }));
+
+  // 2b. One 4 MiB staged image referenced 130 times (520 MiB > 518 MiB cap) is rejected cleanly.
+  await check("repeated inline_ref total cap", () => withSession(home, workspace, "repeat-images", async (fx) => {
+    const blob = makePng(4 * 1024 * 1024, 7);
+    const digest = sha256(blob);
+    const events = Array.from({ length: 130 }, (_, turnIndex) =>
+      committedTurn(turnIndex + 1, [namedImage(turnIndex + 1, digest, blob.length)]),
     );
     const staged = await fx.stageBatch("repeat-images", [{ name: digest, bytes: blob }]);
     assert.equal(staged.error, undefined, JSON.stringify(staged.error));
-    const rssBefore = process.memoryUsage().rss;
     const opened = await fx.openJournal("repeat-images", events, { imageStore: true });
-    const rssDeltaMiB = (process.memoryUsage().rss - rssBefore) / (1024 * 1024);
     assert.equal(
       opened.error?.message,
       "Invalid libfx journal",
-      `expected rejection, got ${JSON.stringify(opened)} (rssDelta=${rssDeltaMiB.toFixed(1)} MiB)`,
+      `expected rejection past 518 MiB, got ${JSON.stringify(opened)}`,
     );
-    assert.ok(rssDeltaMiB < 128, `expected bounded RSS delta, got ${rssDeltaMiB.toFixed(1)} MiB`);
   }));
 
   // 3. 4,200 un-staged distinct inline_refs do not let 4,160 unrelated blobs stage past 4,104.

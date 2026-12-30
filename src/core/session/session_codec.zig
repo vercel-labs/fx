@@ -2164,9 +2164,7 @@ pub const ImageResolver = struct {
     /// The names it resolved, which the store therefore holds.
     resolved: std.array_hash_map.Auto(ImageName, void) = .empty,
     resolved_bytes: usize = 0,
-    duplicate_bytes: usize = 0,
     max_resolved_bytes: usize = max_staged_image_bytes,
-    max_duplicate_bytes: usize = image_attachments.max_image_bytes,
 
     pub fn deinit(self: *ImageResolver) void {
         self.missing.deinit(self.alloc);
@@ -2181,14 +2179,11 @@ pub const ImageResolver = struct {
             try self.missing.put(self.alloc, name, size);
             return null;
         };
-        const repeated = self.resolved.contains(name);
         if (bytes.len > self.max_resolved_bytes - self.resolved_bytes) return error.InvalidSessionFormat;
-        if (repeated and bytes.len > self.max_duplicate_bytes - self.duplicate_bytes) return error.InvalidSessionFormat;
         const copy = try alloc.dupe(u8, bytes);
         errdefer alloc.free(copy);
-        if (!repeated) try self.resolved.put(self.alloc, name, {});
+        try self.resolved.put(self.alloc, name, {});
         self.resolved_bytes += bytes.len;
-        if (repeated) self.duplicate_bytes += bytes.len;
         return copy;
     }
 };
@@ -9557,7 +9552,7 @@ test "parseRecoveryCheckpointWithImages frees route_model when v1 route_provider
     }
 }
 
-test "ImageResolver enforces duplicate and total resolved byte caps" {
+test "ImageResolver enforces total resolved byte cap including repeats" {
     const alloc = std.testing.allocator;
     const png_header = "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x04\x00\x00\x00\xb5\x1c\x0c\x02\x00\x00\x00\x0b\x49\x44\x41\x54\x78\xda\x63\xfc\xff\x1f\x00\x03\x03\x02\x00\xef\xa3\x3f\x47\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
     var staged: StagedImages = .{};
@@ -9565,7 +9560,6 @@ test "ImageResolver enforces duplicate and total resolved byte caps" {
 
     const defaults: ImageResolver = .{ .alloc = alloc, .staged = &staged };
     try std.testing.expectEqual(max_staged_image_bytes, defaults.max_resolved_bytes);
-    try std.testing.expectEqual(image_attachments.max_image_bytes, defaults.max_duplicate_bytes);
 
     const a_buf = try alloc.alloc(u8, 100);
     @memset(a_buf, 1);
@@ -9589,8 +9583,7 @@ test "ImageResolver enforces duplicate and total resolved byte caps" {
     var resolver: ImageResolver = .{
         .alloc = alloc,
         .staged = &staged,
-        .max_resolved_bytes = 350,
-        .max_duplicate_bytes = 100,
+        .max_resolved_bytes = 400,
     };
     defer resolver.deinit();
 
@@ -9601,20 +9594,16 @@ test "ImageResolver enforces duplicate and total resolved byte caps" {
     try std.testing.expectEqual(@as(?[]u8, null), try resolver.resolve(alloc, missing_name, 50));
     try std.testing.expectEqual(@as(?usize, 50), resolver.missing.get(missing_name));
     try std.testing.expectEqual(@as(usize, 200), resolver.resolved_bytes);
-    try std.testing.expectEqual(@as(usize, 0), resolver.duplicate_bytes);
 
-    // Exact duplicate cap succeeds; one more repeated resolve fails without updating totals.
+    // Repeated resolves succeed up to the total cap; exceeding it fails without updating totals.
     const r3 = (try resolver.resolve(alloc, a_name, 100)).?;
     defer alloc.free(r3);
-    try std.testing.expectEqual(@as(usize, 300), resolver.resolved_bytes);
-    try std.testing.expectEqual(@as(usize, 100), resolver.duplicate_bytes);
+    const r4 = (try resolver.resolve(alloc, a_name, 100)).?;
+    defer alloc.free(r4);
+    try std.testing.expectEqual(@as(usize, 400), resolver.resolved_bytes);
     try std.testing.expectError(error.InvalidSessionFormat, resolver.resolve(alloc, a_name, 100));
-    try std.testing.expectEqual(@as(usize, 300), resolver.resolved_bytes);
-    try std.testing.expectEqual(@as(usize, 100), resolver.duplicate_bytes);
-
-    // Total resolved cap stops even a distinct image from pushing past the bound.
     try std.testing.expectError(error.InvalidSessionFormat, resolver.resolve(alloc, c_name, 70));
-    try std.testing.expectEqual(@as(usize, 300), resolver.resolved_bytes);
+    try std.testing.expectEqual(@as(usize, 400), resolver.resolved_bytes);
 
     // Both user and tool image parsers propagate the cap failure without leaking earlier items.
     const user_json = try alloc.print(
@@ -9624,7 +9613,7 @@ test "ImageResolver enforces duplicate and total resolved byte caps" {
     defer alloc.free(user_json);
     var parsed_user = try std.json.parseFromSlice(std.json.Value, alloc, user_json, .{});
     defer parsed_user.deinit();
-    var user_resolver: ImageResolver = .{ .alloc = alloc, .staged = &staged, .max_duplicate_bytes = 50 };
+    var user_resolver: ImageResolver = .{ .alloc = alloc, .staged = &staged, .max_resolved_bytes = 150 };
     defer user_resolver.deinit();
     try std.testing.expectError(error.InvalidSessionFormat, parseUserTurn(alloc, parsed_user.value, .{ .names = &user_resolver }));
 
@@ -9635,7 +9624,7 @@ test "ImageResolver enforces duplicate and total resolved byte caps" {
     defer alloc.free(tool_json);
     var parsed_tools = try std.json.parseFromSlice(std.json.Value, alloc, tool_json, .{});
     defer parsed_tools.deinit();
-    var tool_resolver: ImageResolver = .{ .alloc = alloc, .staged = &staged, .max_duplicate_bytes = 50 };
+    var tool_resolver: ImageResolver = .{ .alloc = alloc, .staged = &staged, .max_resolved_bytes = 150 };
     defer tool_resolver.deinit();
     try std.testing.expectError(error.InvalidSessionFormat, parseToolImages(alloc, parsed_tools.value.array.items, .{ .names = &tool_resolver }));
 }
