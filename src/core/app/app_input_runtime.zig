@@ -1756,7 +1756,7 @@ pub fn Runtime(comptime App: type) type {
             first: input_action.TerminalInputIngress,
             input_limits: paste_framing.InputLimits,
             max_prompt_history: usize,
-        ) !void {
+        ) anyerror!void {
             defer syncOrphanDiscardHint(app);
             var ingress = first;
             while (true) {
@@ -1767,6 +1767,9 @@ pub fn Runtime(comptime App: type) type {
                     input_limits,
                     max_prompt_history,
                 ) orelse return;
+                if (comptime agents.hasAgentField(App, "session_persistence")) if (replay.byte == '\r' and !replay.untrusted and !app.input_runtime.paste.active() and app_session_runtime.Runtime(App).isWaitingOnWorker(agents.screenAgentOf(app))) {
+                    return handleTerminalByteAcrossSessionTransitionAt(app, '\r', replay.arrival_ms, input_limits, max_prompt_history);
+                };
                 var context = try prepareTerminalDecodeAt(app, agents.screenAgentOf(app), replay.arrival_ms) orelse return;
                 context.from_reply_hold = replay.untrusted;
                 ingress = app.terminal_input_runtime.decodeReplayedTerminalByte(replay.byte, context);
@@ -1783,10 +1786,7 @@ pub fn Runtime(comptime App: type) type {
             const session_rt = app_session_runtime.Runtime(App);
             defer session_rt.finishDeferredSessionInputReplay(app, agents.screenAgentOf(app));
             const defer_enter = byte == '\r' and !app.input_runtime.paste.active();
-            if (session_rt.isWaitingOnWorker(agents.screenAgentOf(app)) and !defer_enter and (byte == ctrl_c_byte or byte == 0x1b or app.terminal_input_runtime.hasPendingTerminalAction() or !app.terminal_input_runtime.hasDeferredSessionInput())) {
-                try handleTerminalByteWithLimitsAt(app, byte, arrival_ms, input_limits, max_prompt_history);
-                return;
-            }
+            if (session_rt.isWaitingOnWorker(agents.screenAgentOf(app)) and !defer_enter and (byte == ctrl_c_byte or byte == 0x1b or app.terminal_input_runtime.hasPendingTerminalAction() or !app.terminal_input_runtime.hasDeferredSessionInput())) return handleTerminalByteWithLimitsAt(app, byte, arrival_ms, input_limits, max_prompt_history);
             while (true) {
                 if (agents.screenAgentOf(app).session_persistence.pending_live_session_policy != null or
                     app.terminal_input_runtime.hasDeferredSessionInput())
