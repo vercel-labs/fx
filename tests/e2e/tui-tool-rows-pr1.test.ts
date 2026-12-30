@@ -31,7 +31,7 @@ import {
 
 const TIMEOUT = 20_000;
 const ROWS = 30;
-const TRACE_SCOPES = "sse,gateway,tool,render,agent";
+const TRACE_SCOPES = "sse,gateway,tool,render,agent,input";
 const VIEWS = ["full", "collapsed"] as const;
 type View = (typeof VIEWS)[number];
 

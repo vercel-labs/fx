@@ -158,8 +158,9 @@ Seen == << ${seen.map((view) => view.lines).join(", ")} >>
 Act(k) == IF Acts[k][1] = "Start" THEN Start(Acts[k][2]) ELSE Facts(Acts[k][2])
 
 \\* The steps fx takes on its own, which the driver does not mark.
+\\* Calls do not run until every Start/Facts action precedes the step's finish.
 Own ==
-  \\/ \\E c \\in Calls : Pending(c) \\/ Named(c) \\/ Run(c) \\/ End(c)
+  \\/ \\E c \\in Calls : Pending(c) \\/ Named(c) \\/ (a > Len(Acts) /\\ (Run(c) \\/ End(c)))
   \\/ Paint
   \\/ Finish
 
