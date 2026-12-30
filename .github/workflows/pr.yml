@@ -926,6 +926,7 @@ jobs:
             ./agent-quality-ab.test.ts \
             ./agent-quality-matrix.test.ts \
             ./auto-permission-reliability.test.ts \
+            ./base-prompt-cases.test.ts \
             ./eval-helpers.test.ts \
             ./length-resend.test.ts \
             ./prompt-cache-ab.test.ts \

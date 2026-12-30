@@ -837,5 +837,32 @@ class MacosCoverageSelfCheckTests(unittest.TestCase):
             self.assertIn(path, own)
 
 
+class SdkCoverageSelfCheckTests(unittest.TestCase):
+    def test_sdk_covers_wasm_term_main_and_every_extern_fx_file_with_populated_map(self) -> None:
+        groups = select_checks.read_groups_dir(select_checks.REPO_ROOT / select_checks.GROUPS)
+        coverage = {f"group:{group.name}": set() for group in groups if group.measure is not None}
+        expected_paths = (
+            "src/wasm_term_main.zig",
+            "src/core/config/js_host_config_store.zig",
+            "src/core/session/js_host_prompt_history.zig",
+            "src/core/session/js_host_session_store.zig",
+            "src/gateway/js_host_model_catalog.zig",
+            "src/gateway/js_host_stream_provider.zig",
+        )
+        for path in expected_paths:
+            with self.subTest(path=path):
+                chosen = select_checks.select_groups([path], groups, own_files={}, coverage=coverage)
+                self.assertIn("sdk", chosen)
+                self.assertEqual(chosen["sdk"], [f"it covers {path}"])
+        sdk_covers = next(group.covers for group in groups if group.name == "sdk")
+        extern_fx_files = sorted(
+            path.relative_to(select_checks.REPO_ROOT).as_posix()
+            for path in (select_checks.REPO_ROOT / "src").rglob("*.zig")
+            if re.search(r'^\s*(?:pub\s+)?extern\s+"fx"\s+', path.read_text(encoding="utf-8"), re.M)
+        )
+        uncovered = [path for path in extern_fx_files if not select_checks.starts_with(path, sdk_covers)]
+        self.assertEqual(uncovered, [], f'extern "fx" files missing from sdk.covers: {uncovered}')
+
+
 if __name__ == "__main__":
     unittest.main()

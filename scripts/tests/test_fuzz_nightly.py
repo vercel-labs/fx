@@ -318,6 +318,40 @@ class ClassifyTests(unittest.TestCase):
         other = CLEAN_ROUND.replace("provider framing fuzzes chunk-invariant event data", "another fuzz test")
         self.assertEqual("missing-test", classify(Outcome(other, 0), TARGET.test, ran=True))
 
+    def test_residual_zig_zero_exit_errors_are_not_classified_ok(self) -> None:
+        failure_lines = (
+            "error: test process unexpectedly exited with code 1\n",
+            "error: failed to open file '.zig-cache/f/in0': AccessDenied\n",
+            "error: failed to read file '.zig-cache/f/in0': InputOutput\n",
+            "error: failed to create file '.zig-cache/f/crash': NoSpaceLeft\n",
+            "error: failed to write file '.zig-cache/f/crash': NoSpaceLeft\n",
+        )
+        for line in failure_lines:
+            for report_text in (CLEAN_ROUND, EMPTY_REPORT, ""):
+                for ran in (True, False):
+                    with self.subTest(line=line.strip(), has_report=bool(report_text), ran=ran):
+                        self.assertEqual("failure", classify(Outcome(line + report_text, 0), TARGET.test, ran=ran))
+        step_lines = (
+            "error: step run test fuzz: failed to rerun in fuzz mode: BrokenPipe\n",
+            "error: step test: failed to rebuild in fuzz mode: OutOfMemory\n",
+        )
+        for line in step_lines:
+            for ran in (True, False):
+                with self.subTest(line=line.strip(), ran=ran):
+                    self.assertEqual("build-error", classify(Outcome(line + CLEAN_ROUND, 0), TARGET.test, ran=ran))
+        # Failure prefix wins over step worker error; nonzero exit stays build-error.
+        self.assertEqual("failure", classify(Outcome(step_lines[0] + failure_lines[0], 0), TARGET.test, ran=True))
+        self.assertEqual("build-error", classify(Outcome(failure_lines[1], 1), TARGET.test, ran=True))
+
+    def test_benign_midline_error_text_does_not_fail_clean_round(self) -> None:
+        benign = (
+            "info: error: test process output\n"
+            "  error: failed to parse indented note\n"
+            "note: error: step summary\n"
+            "error: failed to reach optional cache\n"
+        )
+        self.assertEqual("ok", classify(Outcome(benign + CLEAN_ROUND, 0), TARGET.test, ran=True))
+
 
 class RunCountTests(unittest.TestCase):
     def test_reads_the_run_count_of_each_coverage_file(self) -> None:
@@ -1142,6 +1176,14 @@ class WorkflowPathTests(unittest.TestCase):
             with self.subTest(workflow=workflow):
                 runs = scripts_run_by(workflow)
                 self.assertIn("scripts/fuzz_nightly.py", runs)
+
+    def test_every_registered_fuzz_target_has_a_ci_check_group(self) -> None:
+        from scripts import select_checks
+        repo_root = pathlib.Path(__file__).resolve().parents[2]
+        groups = select_checks.read_groups_dir(repo_root / "scripts" / "ci_checks")
+        fuzz_groups = {group.name.removeprefix("fuzz:") for group in groups if group.name.startswith("fuzz:")}
+        missing = sorted(target.name for target in load_targets() if target.name not in fuzz_groups)
+        self.assertEqual([], missing, f"tests/fuzz/targets.json entries missing fuzz:<name> CI group: {missing}")
 
     def test_fuzz_jobs_run_in_pr_and_nightly_without_reusable_fuzz_targets(self) -> None:
         workflows = pathlib.Path(__file__).resolve().parents[2] / ".github" / "workflows"

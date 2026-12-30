@@ -4,6 +4,7 @@
     "sdk": {
       "covers": [
         "src/wasm_core_main.zig",
+        "src/wasm_term_main.zig",
         "src/napi_core_main.zig",
         "src/napi_fetch_state.zig",
         "src/acp/",
@@ -11,6 +12,11 @@
         "src/core/hosts/",
         "src/core/session_manager/",
         "src/core/auth/js_host_auth.zig",
+        "src/core/config/js_host_config_store.zig",
+        "src/core/session/js_host_prompt_history.zig",
+        "src/core/session/js_host_session_store.zig",
+        "src/gateway/js_host_model_catalog.zig",
+        "src/gateway/js_host_stream_provider.zig",
         "src/tools/shell/browser_shell.zig",
         "src/ui/terminal/wasm_terminal.zig"
       ],

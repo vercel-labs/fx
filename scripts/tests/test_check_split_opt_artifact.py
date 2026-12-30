@@ -507,6 +507,53 @@ class BaselineRatchetTests(unittest.TestCase):
                 problems = csa.compare_baselines(old, new)
                 self.assertTrue(problems, f"expected regression for {label}")
 
+    def test_non_finite_numbers_rejected_by_is_number_read_baseline_and_compare(self) -> None:
+        for bad in (float("nan"), float("inf"), float("-inf"), True, False, "1"):
+            with self.subTest(is_number=bad):
+                self.assertFalse(csa._is_number(bad))
+        for good in (0, 1, -1, 1.5, 10**400):
+            with self.subTest(is_number=good):
+                self.assertTrue(csa._is_number(good))
+
+        with tempfile.TemporaryDirectory() as td:
+            for token in ("NaN", "Infinity", "-Infinity", "1e309", "-1e309"):
+                path = Path(td) / f"bad-{token}.json"
+                path.write_text(f'{{"aarch64-macos": {{"max_hot_pct": {token}}}}}\n', encoding="utf-8")
+                with self.subTest(token=token), self.assertRaisesRegex(csa.ArtifactError, "non-(?:standard JSON constant|finite JSON float)"):
+                    csa.read_baseline(path)
+            bin_path = Path(td) / "fx"
+            bin_path.write_bytes(b"\xcf\xfa\xed\xfe" + b"\x00" * 28)
+            for token in ("NaN", "1e309", "-1e309"):
+                sum_path = Path(td) / f"summary-{token}.json"
+                sum_path.write_text(f'{{"annotation": {{"hot_pct": {token}}}}}\n', encoding="utf-8")
+                with self.subTest(summary_token=token), self.assertRaisesRegex(csa.ArtifactError, "non-(?:standard JSON constant|finite JSON float)"):
+                    csa.measure(target="aarch64-macos", binary=bin_path, summary_path=sum_path)
+        with self.assertRaisesRegex(csa.ArtifactError, "overflows float"):
+            csa._extract_summary_fields({"annotation": {"hot_pct": 10**400}})
+
+        map_fields = (
+            ("allowed_zero_blobs", "pgso.overlaid_constants"),
+            ("large_functions", "foo.bar"),
+            ("large_stack_frames", "foo.big"),
+            ("monomorphization_max", "array_list"),
+        )
+        for bad in (float("nan"), float("inf"), float("-inf")):
+            for field, key in map_fields:
+                with self.subTest(field=field, bad=bad):
+                    old = self._base()
+                    new = copy.deepcopy(old)
+                    new["aarch64-macos"][field][key] = bad  # type: ignore[index]
+                    self.assertTrue(csa.compare_baselines(old, new))
+                    bad_old = copy.deepcopy(old)
+                    bad_old["aarch64-macos"][field][key] = bad  # type: ignore[index]
+                    self.assertTrue(csa.compare_baselines(bad_old, old))
+            for scalar in ("max_binary_bytes", "max_hot_pct", "min_simple_panic"):
+                with self.subTest(scalar=scalar, bad=bad):
+                    old = self._base()
+                    new = copy.deepcopy(old)
+                    new["aarch64-macos"][scalar] = bad  # type: ignore[index]
+                    self.assertTrue(csa.compare_baselines(old, new))
+
 
 class EndToEndMachoAndCliTests(unittest.TestCase):
     def _setup_fixture(

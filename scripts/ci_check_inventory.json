@@ -927,7 +927,7 @@
       "required_by": [
         "CI"
       ],
-      "run": "bun test \\\n  ./agent-quality-ab.test.ts \\\n  ./agent-quality-matrix.test.ts \\\n  ./auto-permission-reliability.test.ts \\\n  ./eval-helpers.test.ts \\\n  ./length-resend.test.ts \\\n  ./prompt-cache-ab.test.ts \\\n  ./shell-path-ab.test.ts \\\n  ./tool-schema-ab.test.ts \\\n  ./toolbox-ab.test.ts"
+      "run": "bun test \\\n  ./agent-quality-ab.test.ts \\\n  ./agent-quality-matrix.test.ts \\\n  ./auto-permission-reliability.test.ts \\\n  ./base-prompt-cases.test.ts \\\n  ./eval-helpers.test.ts \\\n  ./length-resend.test.ts \\\n  ./prompt-cache-ab.test.ts \\\n  ./shell-path-ab.test.ts \\\n  ./tool-schema-ab.test.ts \\\n  ./toolbox-ab.test.ts"
     },
     {
       "job": "tla-recovery-model",
