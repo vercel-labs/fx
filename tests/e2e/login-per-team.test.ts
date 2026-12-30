@@ -17,6 +17,7 @@ import { anyFxLoginStored, signInKeyedFxLogin } from "./fx-login-store";
 import {
   FAKE_GATEWAY_MODEL,
   fakeGatewayFinalText,
+  fakeGatewayToolCall,
   shellQuote,
   startDynamicFakeGateway,
   TmuxSession,
@@ -1312,3 +1313,92 @@ for (const [label, bytes, why] of [
     TEST_TIMEOUT,
   );
 }
+
+tmuxTest(
+  "a signed-out chat on account A does not resend its token after account B's refresh is rejected",
+  async () => {
+    const world = startWorld([TEAM_A, TEAM_B]);
+    await withReport(world, async () => {
+      const loginB = world.issuer.seed("b1", "acct_b");
+      const loginA = world.issuer.seed("a1", "acct_a");
+      const base = {
+        issuer: world.issuer.url,
+        client_id: CLIENT_ID,
+        expires_at_ms: Date.now() + 60 * 60 * 1000,
+        scope: "openid offline_access use:ai-gateway",
+        token_type: "Bearer",
+      };
+      signInKeyedFxLogin(world.home, {
+        ...base,
+        access_token: loginB.access,
+        refresh_token: loginB.refresh,
+        team_id: TEAM_B.id,
+        team_slug: TEAM_B.slug,
+        account_id: "acct_b",
+      });
+      signInKeyedFxLogin(world.home, {
+        ...base,
+        access_token: loginA.access,
+        refresh_token: loginA.refresh,
+        team_id: TEAM_A.id,
+        team_slug: TEAM_A.slug,
+        account_id: "acct_a",
+      });
+      // Remote revocation fails and tok-a1-1 stays accepted; tok-b1-1 is rejected
+      // with 401 and invalid_grant so another process retires account B.
+      world.acceptedLogins.add("a1");
+      world.issuer.failRevocations();
+      world.issuer.refuseRenewals();
+
+      const doneFile = join(world.home, "mid-turn-done");
+      const retiredMarker = join(world.home, ".fx", "fx-refresh-retired");
+      const envPrefix = Object.entries({ ...fxEnv(world, "other"), FX_SOUND: "0", FX_TRACE_SCOPES: "auth,gateway" })
+        .filter(([, value]) => value !== undefined)
+        .map(([key, value]) => `${key}=${shellQuote(value!)}`)
+        .concat(["AI_GATEWAY_API_KEY=", "VERCEL_OIDC_TOKEN="]);
+      const midTurnCmd = [
+        ["env", ...envPrefix, shellQuote(FX_BIN), "logout", "vercel"].join(" "),
+        `(${["env", ...envPrefix, shellQuote(FX_BIN), "ask", "--no-save", shellQuote("retire account B.")].join(" ")} || true)`,
+        `test -f ${shellQuote(retiredMarker)}`,
+        `touch ${shellQuote(doneFile)}`,
+      ].join(" && ");
+
+      let aCalls = 0;
+      world.script.respond = (body) => {
+        if (!body.includes("Q-c1-1")) return undefined;
+        aCalls += 1;
+        if (aCalls === 1) {
+          return fakeGatewayToolCall("c_retire_b", "shell", {
+            request: { action: "run", command: midTurnCmd, yield_time_ms: 30_000 },
+          });
+        }
+        return fakeGatewayFinalText("MUST_NOT_RESEND_ACCOUNT_A");
+      };
+
+      const chat = await startChat(world, "chat-a", ["--yolo"], {
+        FX_SOUND: "0",
+        FX_TRACE_SCOPES: "auth,gateway,prompt",
+      });
+      await chat.sendText("Q-c1-1 run mid-turn logout and retire B.");
+      await chat.waitForPane(() => existsSync(doneFile), TIMEOUT);
+      const pane = await chat.waitForPane(
+        (p) =>
+          p.includes("credential refresh unavailable") ||
+          p.includes("MUST_NOT_RESEND_ACCOUNT_A") ||
+          p.includes("Request failed"),
+        TIMEOUT,
+      );
+      expect(world.issuer.refreshes).toContain("b1");
+      expect(existsSync(retiredMarker)).toBe(true);
+      expect(pane).toContain("credential refresh unavailable");
+      expect(pane).not.toContain("MUST_NOT_RESEND_ACCOUNT_A");
+      expect(world.sent.map((entry) => `${entry.prompt} ${entry.token} ${entry.team}`)).toEqual([
+        `Q-c1-1 tok-a1-1 ${TEAM_A.id}`,
+        `? tok-b1-1 ${TEAM_B.id}`,
+      ]);
+      expect(sentFor(world, "Q-c1-1").map((entry) => entry.token)).toEqual(["tok-a1-1"]);
+      expect(anyFxLoginStored(world.home)).toBe(false);
+    });
+  },
+  TEST_TIMEOUT,
+);
