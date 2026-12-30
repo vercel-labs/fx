@@ -396,7 +396,9 @@ function createNativeCoreRuntime(addon, options) {
   let exitedResolve;
   let lineHandler = null;
   const output = new CoreOutput((message, size) => lineHandler(message, size));
+  const controlOutput = new CoreOutput((message, size) => lineHandler(message, size));
   let draining = false;
+  let paused = false;
   let outputError;
   let settled = false;
   let fetchState = null;
@@ -446,6 +448,7 @@ function createNativeCoreRuntime(addon, options) {
     }
     settled = true;
     outputError = error;
+    controlOutput.close();
     output.close();
     const destroy = () => {
       try { addon.destroyCore(core); } catch {}
@@ -558,6 +561,7 @@ function createNativeCoreRuntime(addon, options) {
       if (fetchState === state) { fetchState = null; queueMicrotask(drainReady); }
     }
   };
+  const drainControl = () => { for (let chunk; !settled && typeof addon.drainCoreControl === "function" && (chunk = addon.drainCoreControl(core)).length;) controlOutput.write(chunk); };
   function drainReady() {
     if (settled) return;
     try {
@@ -575,6 +579,7 @@ function createNativeCoreRuntime(addon, options) {
         finish(1, new Error("native output delivery failed"));
         return;
       }
+      if (paused || controlOutput.bytes) drainControl();
       void drainOutput();
     } catch (error) {
       finish(1, error);
@@ -585,12 +590,14 @@ function createNativeCoreRuntime(addon, options) {
     draining = true;
     try {
       while (!settled) {
+        if (controlOutput.bytes) { drainControl(); if (controlOutput.bytes) { if (!addon.coreExited(core)) return; drainControl(); if (controlOutput.bytes) break; } }
         const chunk = addon.drainCore(core);
         if (!chunk.length) break;
         const pending = output.write(chunk);
-        if (pending) await pending;
+        if (pending) { paused = true; drainControl(); await pending; paused = false; }
       }
       if (!settled && addon.coreExited(core)) {
+        controlOutput.finish();
         output.finish();
         finish(addon.coreExitCode(core));
       }

@@ -193,16 +193,20 @@ const InputQueue = struct {
 };
 
 const OutputQueue = struct {
+    write_mutex: std.Io.Mutex = .init,
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
     bytes: std.ArrayList(u8) = .empty,
     offset: usize = 0,
+    mid_frame: bool = false,
     ready: ?*ReadyNotifier = null,
     closed: bool = false,
     failed: bool = false,
 
     fn write(self: *OutputQueue, alloc: Allocator, data: []const u8) !void {
         const io = io_mod.getIo();
+        self.write_mutex.lockUncancelable(io);
+        defer self.write_mutex.unlock(io);
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         self.writeLocked(alloc, data) catch |err| {
@@ -257,16 +261,9 @@ const OutputQueue = struct {
             self.bytes.clearRetainingCapacity();
             self.offset = 0;
         }
+        self.mid_frame = destination[len - 1] != '\n';
         self.wake.broadcast(io);
         return len;
-    }
-
-    fn available(self: *OutputQueue) !usize {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        if (self.failed) return error.OutputFailed;
-        return self.bytes.items.len - self.offset;
     }
 
     fn close(self: *OutputQueue) void {
@@ -698,7 +695,9 @@ const Runtime = struct {
     workspace_root: []u8,
     gateway_chat_url: []u8,
     ready: ReadyNotifier,
+    control: OutputQueue = .{},
     thread: std.Thread,
+    reader_thread: std.Thread.Id = undefined,
     exited: std.atomic.Value(bool) = .init(false),
     exit_code: std.atomic.Value(u8) = .init(0),
 
@@ -709,7 +708,14 @@ const Runtime = struct {
 
     fn writeOutput(context: ?*anyopaque, bytes: []const u8) !void {
         const self: *Runtime = @ptrCast(@alignCast(context.?));
-        self.output.write(self.alloc, bytes) catch |err| {
+        const p = "{\"jsonrpc\":\"2.0\",";
+        var ctrl = std.Thread.getCurrentId() == self.reader_thread;
+        inline for (.{ "libfx/journal_append", "libfx/hook", "$/cancel_request" }) |m| ctrl = ctrl or std.mem.startsWith(u8, bytes, p ++ "\"method\":\"" ++ m ++ "\",");
+        if (!ctrl and std.mem.startsWith(u8, bytes, p ++ "\"id\":")) {
+            const tail = std.mem.trimStart(u8, bytes[p.len + 5 ..], "0123456789");
+            ctrl = tail.ptr != bytes.ptr + p.len + 5 and std.mem.startsWith(u8, tail, ",\"method\":\"libfx/journal_flush\",");
+        }
+        (if (ctrl and !std.mem.startsWith(u8, bytes, p ++ "\"method\":\"session/update\",")) &self.control else &self.output).write(self.alloc, bytes) catch |err| {
             if (err != error.OutputClosed) {
                 self.exit_code.store(1, .seq_cst);
                 self.input.close();
@@ -721,6 +727,7 @@ const Runtime = struct {
     }
 
     fn run(self: *Runtime) void {
+        self.reader_thread = std.Thread.getCurrentId();
         const provider = gateway_provider.Provider{
             .oauth_transport = oauth_transport.unavailable_provider,
             .chat_url = builtin_gateway.provider.chat_url,
@@ -753,6 +760,8 @@ const Runtime = struct {
             providers.configured_fn = configuredBridgeBundle;
             providers.configured_context = context;
         }
+        var writer = jsonrpc.Writer.initCallback(self, Runtime.writeOutput);
+        writer.serialized = false;
         acp_server.runWithTransport(
             self.alloc,
             .{
@@ -789,7 +798,7 @@ const Runtime = struct {
                 .host_fetch_abort = .{ .context = &self.fetch, .abort_fn = FetchBridge.abortForCore },
             },
             jsonrpc.Reader.initCallback(self, Runtime.readInput),
-            jsonrpc.Writer.initCallback(self, Runtime.writeOutput),
+            writer,
         ) catch {
             self.exit_code.store(1, .seq_cst);
         };
@@ -799,8 +808,23 @@ const Runtime = struct {
     }
 
     fn closeInput(self: *Runtime) void {
+        self.control.close();
         self.output.close();
         self.input.close();
+    }
+
+    fn pickDrain(self: *Runtime, control_only: bool) !struct { *OutputQueue, usize } {
+        const io = io_mod.getIo();
+        self.control.mutex.lockUncancelable(io);
+        defer self.control.mutex.unlock(io);
+        if (self.control.failed) return error.OutputFailed;
+        const ctrl = self.control.bytes.items.len - self.control.offset;
+        if (control_only or self.control.mid_frame or (ctrl > 0 and !self.output.mid_frame)) return .{ &self.control, @min(ctrl, max_drain_bytes) };
+        self.output.mutex.lockUncancelable(io);
+        defer self.output.mutex.unlock(io);
+        if (self.output.failed) return error.OutputFailed;
+        const avail = self.output.bytes.items[self.output.offset..][0..@min(self.output.bytes.items.len - self.output.offset, max_drain_bytes)];
+        return .{ &self.output, if (ctrl > 0 and avail.len > 0) (std.mem.findScalar(u8, avail, '\n') orelse avail.len - 1) + 1 else avail.len };
     }
 
     fn abortHostEffects(self: *Runtime) void {
@@ -815,6 +839,7 @@ const Runtime = struct {
         self.fetch.deinit();
         self.attachments.deinit();
         self.input.deinit(self.alloc);
+        self.control.deinit(self.alloc);
         self.output.deinit(self.alloc);
         if (self.credential) |value| secret.zeroAndFree(self.alloc, value);
         if (self.custom_context) |*context| context.deinit(self.alloc);
@@ -1122,6 +1147,7 @@ fn createRuntime(env: c.napi_env, options: c.napi_value) CreateError!*Runtime {
         .thread = undefined,
     };
     runtime.fetch.ready = &runtime.ready;
+    runtime.control.ready = &runtime.ready;
     runtime.output.ready = &runtime.ready;
     runtime.stream_context = host_stream_provider.initContext(builtin_gateway.buildAgentRequest, .{ .fixed = runtime.gateway_chat_url }, .{
         .context = &runtime.fetch,
@@ -1330,18 +1356,25 @@ fn closeCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_va
 }
 
 fn drainCore(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    return drainCoreImpl(env, info, false);
+}
+
+fn drainCoreControl(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
+    return drainCoreImpl(env, info, true);
+}
+
+fn drainCoreImpl(env: c.napi_env, info: c.napi_callback_info, control_only: bool) c.napi_value {
     var argv: [1]c.napi_value = undefined;
     const handle = runtimeHandleArg(env, info, &argv) orelse return null;
     const runtime = lockRuntime(env, handle) orelse return null;
     defer unlockRuntime(handle);
-    const available = runtime.output.available() catch
+    const queue, const len = runtime.pickDrain(control_only) catch
         return throw(env, "LIBFX_NATIVE_IO", "native output delivery failed");
-    const len = @min(available, max_drain_bytes);
     var value: c.napi_value = undefined;
     var data: ?*anyopaque = null;
     if (!statusOk(env, c.napi_create_buffer(env, len, &data, &value), "could not allocate output Buffer")) return null;
     if (len == 0) return value;
-    const written = runtime.output.drain(@as([*]u8, @ptrCast(data.?))[0..len]);
+    const written = queue.drain(@as([*]u8, @ptrCast(data.?))[0..len]);
     if (written != len) return throw(env, "LIBFX_NATIVE_IO", "native output changed while draining");
     return value;
 }
@@ -1625,6 +1658,7 @@ export fn napi_register_module_v1(env: c.napi_env, exports: c.napi_value) callco
     if (!exportFunction(env, exports, "writeCore", writeCore)) return null;
     if (!exportFunction(env, exports, "closeCore", closeCore)) return null;
     if (!exportFunction(env, exports, "drainCore", drainCore)) return null;
+    if (!exportFunction(env, exports, "drainCoreControl", drainCoreControl)) return null;
     if (!exportFunction(env, exports, "writeCoreAttachment", writeCoreAttachment)) return null;
     if (!exportFunction(env, exports, "takeCoreAttachment", takeCoreAttachment)) return null;
     if (!exportFunction(env, exports, "discardCoreAttachments", discardCoreAttachments)) return null;
