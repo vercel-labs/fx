@@ -7173,7 +7173,7 @@ noinline fn formatCliPermissionPrompt(
             const trimmed = std.mem.trimEnd(u8, row.text, " \t\r");
             const open_pos = std.mem.findLast(u8, trimmed, "-----BEGIN ") orelse trimmed.len;
             const opens_pem = if (text_utils.findPemPrivateKeyTag(trimmed[open_pos..], "-----BEGIN ")) |m| m.end == trimmed.len - open_pos else false;
-            const closes_pem = text_utils.findPemPrivateKeyTag(trimmed, "-----END ") != null;
+            const closes_pem = if (text_utils.findPemPrivateKeyTag(std.mem.trimStart(u8, trimmed, " \t"), "-----END ")) |m| m.start == 0 else false;
             var elision_buf: [48]u8 = undefined;
             const body = if (row.op == .elision and row.elision_count > 0) blk: {
                 var fb = std.Io.Writer.fixed(&elision_buf);
@@ -17805,6 +17805,29 @@ test "interactive CLI permission prompt masks secrets in file diffs and tool pre
     }) |s| {
         try std.testing.expect(std.mem.find(u8, cap.bytes.items, s) != null);
     }
+
+    // Non-leading END tags inside an open PGP block keep subsequent body lines masked; leading END (even with trailing suffix) closes it.
+    cap.bytes.clearRetainingCapacity();
+    const pgp_end_lines = [_]diff_mod.PreviewLine{
+        .{ .op = .addition, .new_line = 1, .text = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----" },
+        .{ .op = .addition, .new_line = 2, .text = "Comment: ends at " ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----" },
+        .{ .op = .addition, .new_line = 3, .text = "" },
+        .{ .op = .addition, .new_line = 4, .text = "lQOYFakePgpDiff18" },
+        .{ .op = .addition, .new_line = 5, .text = "  " ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----\";" },
+        .{ .op = .addition, .new_line = 6, .text = "after_pgp_end_keep19" },
+    };
+    const pgp_end_req: permission_request.PermissionRequest = .{
+        .label = "write_file key.asc",
+        .file = .{
+            .kind = .write,
+            .intent = .mutation,
+            .scope = .workspace_files,
+            .preview = .{ .path = "key.asc", .lines = &pgp_end_lines, .additions = pgp_end_lines.len, .deletions = 0, .truncated = false },
+        },
+    };
+    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &pgp_end_req, null, null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "lQOYFakePgpDiff18") == null);
+    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "after_pgp_end_keep19") != null);
 
     // Canonical FileReview must remain unmodified.
     var vp = try rev.viewport(alloc, 0, 10);

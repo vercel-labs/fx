@@ -5040,12 +5040,12 @@ noinline fn matchesPemPrivateKey(text: []const u8, start: usize) ?SecretSpan {
         const body_start = i;
         while (i < slice.len) : (i += 1) {
             const c = slice[i];
-            if (is_hdr and (c < 0x20 or c >= 0x7f or c == '"' or c == '\'' or c == '\\' or c == '}')) break;
+            if (is_hdr and ((c < 0x20 and c != '\t') or c == 0x7f or (c == '\\' and skipPemBreak(slice, i) != null))) break;
             if (!is_hdr and !(std.ascii.isAlphanumeric(c) or c == '+' or c == '/' or c == '=')) break;
         }
         if (i == body_start) break;
         state = if (is_hdr) .hdr else .body;
-        end = i;
+        if (!is_hdr) end = i;
     }
     return if (end > header_end) .{ .prefix_end = start, .value_len = end - start, .kind = "pem_private_key" } else null;
 }
@@ -10502,6 +10502,14 @@ test "maskSecrets redacts PEM private keys while keeping public blocks and prose
     try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, pgp_blank));
     const pgp_hdr = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\nComment: test\n\nlQOYFakePgp222+/=\n=abcd\n" ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----";
     try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, pgp_hdr));
+    const pgp_rich = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\nComment: Bob's key\nComment: café\nComment: \"prod\"\nComment:\ta\\b\n\nlQOYFakePgpRich1==\n" ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----";
+    try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, pgp_rich));
+    const pgp_rich_json = "{\"k\":\"" ++ beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\\nComment: Bob's key\\n\\nlQOYFake123\\n" ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----\"}";
+    try std.testing.expectEqualStrings("{\"k\":\"[redacted]\"}", try maskSecrets(arena, pgp_rich_json));
+    const pgp_rich_json_trunc = "{\"k\":\"" ++ beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\\nComment: Bob's key\\n\\nlQOYFake124\",\"ok\":true}";
+    try std.testing.expectEqualStrings("{\"k\":\"[redacted]\",\"ok\":true}", try maskSecrets(arena, pgp_rich_json_trunc));
+    const hdr_only = beg ++ "PRIVATE KEY-----\nNote: see docs\nstatus: invalid";
+    try std.testing.expectEqualStrings(hdr_only, try maskSecrets(arena, hdr_only));
     const pgp_trunc = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYFakePgpTrunc333";
     try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, pgp_trunc));
     const pgp_trunc_prose = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYFakePgp555\n\nhello world";
