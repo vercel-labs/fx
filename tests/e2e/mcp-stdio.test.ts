@@ -7185,6 +7185,54 @@ sys.stdout.write("status=%s reason=%s" % (header["status"], header.get("reason")
     expect(rawLines[5]).toContain("9007199254740993");
   }, 90_000);
 
+  test("frames 25 fixed-seed multiline JSON objects cleanly over stdin and argv", async () => {
+    const root = createRoot("bridge-multiline-fuzz", MODERN_FIXTURE);
+    writeFileSync(
+      join(root.workspace, "fuzz-cases.py"),
+      [
+        "import json, pathlib, random, subprocess, sys",
+        "fx, tool = sys.argv[1], sys.argv[2]",
+        "rng = random.Random(0x77590022)",
+        "ws_chars = [' ', '\\t', '\\n', '\\r', '\\r\\n']",
+        "def ws(): return ''.join(rng.choice(ws_chars) for _ in range(rng.randint(1, 4)))",
+        "expected = []",
+        "for i in range(25):",
+        "    val = f'v{i}_' + ''.join(rng.choice('ab \\\\ \"\\n\\r\\t{}[]09') for _ in range(rng.randint(1, 10)))",
+        "    obj = {'text': val, 'n': rng.choice([0, 1, -1, 9007199254740993])}",
+        "    payload = ws() + '{' + ws() + '\"text\"' + ws() + ':' + ws() + json.dumps(val) + ws() + ',' + ws() + '\"n\"' + ws() + ':' + ws() + str(obj['n']) + ws() + '}' + rng.choice(['\\n', '\\r\\n', '\\r', ''])",
+        "    if '\\n' not in payload and '\\r' not in payload: payload += '\\n'",
+        "    use_stdin = (i % 2 == 0)",
+        "    args = [fx, 'mcp', 'call', tool, '-'] if use_stdin else [fx, 'mcp', 'call', tool, payload]",
+        "    p = subprocess.run(args, input=payload.encode() if use_stdin else None, capture_output=True)",
+        "    assert p.returncode == 0, f'case {i} stdin={use_stdin} rc={p.returncode} err={p.stderr!r}'",
+        "    expected.append(obj)",
+        "pathlib.Path('expected.json').write_text(json.dumps(expected))",
+      ].join("\n"),
+    );
+    gateway = startFakeGateway([
+      fakeGatewayToolCall("run_fuzz", "shell", {
+        action: "run",
+        command: `python3 fuzz-cases.py ${shellQuote(FX_BIN)} ${TOOL_NAME}`,
+      }),
+      () => fakeGatewayFinalText("FUZZ_DONE"),
+    ], {
+      models: [{ id: MODEL, type: "language", tags: ["tool-use"] }],
+    });
+    const result = await runFx(["ask", "--json", "--full-access", "--no-save", "Run fuzz."], {
+      cwd: root.workspace,
+      env: { ...fixtureEnv(root, gateway), FX_TRACE_SCOPES: "mcp,mcp-call" },
+      timeoutMs: 80_000,
+    });
+    const diag = `trace=${root.traceLogPath}\nstderr=${result.stderr}`;
+    expect(result.code, diag).toBe(0);
+    const expected = JSON.parse(readFileSync(join(root.workspace, "expected.json"), "utf8")) as Array<{ text: string; n: number }>;
+    const calls = toolCalls(root);
+    expect(calls, diag).toHaveLength(25);
+    for (let i = 0; i < 25; i++) {
+      expect(calls[i]!.message.params?.arguments, `case ${i}\n${diag}`).toEqual(expected[i]);
+    }
+  }, 90_000);
+
   // A root whose server answers with a short result: at once, or, with
   // `hold`, only after the file `release` exists. Then it writes one line to
   // `started` for each call it gets, so a test sees how many run at once.

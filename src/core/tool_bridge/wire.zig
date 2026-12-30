@@ -460,7 +460,90 @@ test "writeRequest frames CR/LF arguments on one line while preserving length, e
         try std.testing.expectEqualStrings(case.expected, raw_args);
         const body = line[0 .. line.len - 1];
         try std.testing.expect(std.mem.findAny(u8, body, "\r\n") == null);
-        try std.testing.expect((try parseRequest(arena, body)).operation == .call);
+        try std.testing.expect((try parseRequestForBuild(arena, body, true)).operation == .call);
+    }
+}
+
+test "seeded fuzz writeRequest frames arbitrary whitespace around valid JSON objects" {
+    var prng = std.Random.DefaultPrng.init(0x7759_f022);
+    const rng = prng.random();
+    const token: mcp_call.Token = @splat(0x5a);
+    const ws_alphabet = " \t\r\n";
+    const key_alphabet = "abcXYZ019_-";
+    const val_alphabet = "ab \"\\\n\r\t\x00{}[]09";
+
+    for (0..500) |_| {
+        var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+
+        var compact: std.ArrayList(u8) = .empty;
+        var spaced: std.ArrayList(u8) = .empty;
+        const appendWs = struct {
+            fn push(r: std.Random, a: Allocator, out: *std.ArrayList(u8)) !void {
+                const n = r.intRangeAtMost(usize, 0, 5);
+                for (0..n) |_| try out.append(a, ws_alphabet[r.uintLessThan(usize, ws_alphabet.len)]);
+            }
+        }.push;
+        try appendWs(rng, arena, &spaced);
+        try compact.append(arena, '{');
+        try spaced.append(arena, '{');
+        const fields = rng.intRangeAtMost(usize, 0, 6);
+        for (0..fields) |f| {
+            if (f > 0) {
+                try appendWs(rng, arena, &spaced);
+                try compact.append(arena, ',');
+                try spaced.append(arena, ',');
+            }
+            try appendWs(rng, arena, &spaced);
+            var key_buf: [12]u8 = undefined;
+            const klen = rng.intRangeAtMost(usize, 1, 8);
+            for (0..klen) |i| key_buf[i] = key_alphabet[rng.uintLessThan(usize, key_alphabet.len)];
+            var key_with_idx: [20]u8 = undefined;
+            const key = std.fmt.bufPrint(&key_with_idx, "{s}{d}", .{ key_buf[0..klen], f }) catch unreachable;
+            try compact.appendSlice(arena, "\"");
+            try compact.appendSlice(arena, key);
+            try compact.appendSlice(arena, "\":");
+            try spaced.appendSlice(arena, "\"");
+            try spaced.appendSlice(arena, key);
+            try spaced.appendSlice(arena, "\"");
+            try appendWs(rng, arena, &spaced);
+            try spaced.append(arena, ':');
+            try appendWs(rng, arena, &spaced);
+
+            var raw_val: [16]u8 = undefined;
+            const vlen = rng.intRangeAtMost(usize, 0, 12);
+            for (0..vlen) |i| raw_val[i] = val_alphabet[rng.uintLessThan(usize, val_alphabet.len)];
+            var enc: std.Io.Writer.Allocating = .init(arena);
+            try text_utils.writeJsonString(&enc.writer, raw_val[0..vlen]);
+            try compact.appendSlice(arena, enc.written());
+            try spaced.appendSlice(arena, enc.written());
+        }
+        try appendWs(rng, arena, &spaced);
+        try compact.append(arena, '}');
+        try spaced.append(arena, '}');
+        try appendWs(rng, arena, &spaced);
+        // Ensure at least one newline/CR on half the cases.
+        if (rng.boolean()) try spaced.append(arena, if (rng.boolean()) '\n' else '\r');
+
+        var out: std.Io.Writer.Allocating = .init(arena);
+        try writeRequest(&out.writer, token, .{ .call = .{ .tool = "t", .arguments_json = spaced.items } });
+        const line = out.written();
+        try std.testing.expect(std.mem.endsWith(u8, line, "}\n"));
+        const body = line[0 .. line.len - 1];
+        try std.testing.expect(std.mem.findAny(u8, body, "\r\n") == null);
+        const parsed = try parseRequestForBuild(arena, body, true);
+        const args_marker = "\"arguments\":";
+        const args_start = std.mem.find(u8, body, args_marker).? + args_marker.len;
+        const raw_args = body[args_start .. body.len - 1];
+        try std.testing.expectEqual(spaced.items.len, raw_args.len);
+        const want = try std.json.parseFromSliceLeaky(std.json.Value, arena, compact.items, .{});
+        const got = try std.json.parseFromSliceLeaky(std.json.Value, arena, parsed.operation.call.arguments_json, .{});
+        var w_sorted: std.Io.Writer.Allocating = .init(arena);
+        var g_sorted: std.Io.Writer.Allocating = .init(arena);
+        try text_utils.writeSortedJson(arena, &w_sorted.writer, want);
+        try text_utils.writeSortedJson(arena, &g_sorted.writer, got);
+        try std.testing.expectEqualStrings(w_sorted.written(), g_sorted.written());
     }
 }
 
