@@ -102,16 +102,7 @@ pub const Team = struct {
     }
 };
 
-const SelectedTeam = struct {
-    id: []u8,
-    slug: []u8,
-
-    pub fn deinit(self: *SelectedTeam, alloc: Allocator) void {
-        alloc.free(self.id);
-        alloc.free(self.slug);
-        self.* = undefined;
-    }
-};
+pub const CommitState = enum(u8) { open, cancelled, saving };
 
 pub const TeamSelection = struct {
     session: ?oauth_session.Session = null,
@@ -159,10 +150,16 @@ pub const TeamSelection = struct {
         };
     }
 
-    pub fn select(self: *const TeamSelection, alloc: Allocator, selected_index: usize) !SelectedTeam {
+    pub fn select(self: *const TeamSelection, alloc: Allocator, selected_index: usize) !void {
         const session = self.session orelse return LoginError.NoSession;
         if (selected_index >= self.teams.items.len) return LoginError.InvalidTeamSelection;
         const selected = self.teams.items[selected_index];
+        return selectSessionTeam(alloc, session, selected.id, selected.slug, null);
+    }
+
+    pub fn selectSessionTeam(alloc: Allocator, session: oauth_session.Session, team_id: []const u8, team_slug: []const u8, commit: ?*std.atomic.Value(CommitState)) !void {
+        if (commit) |s| if (s.load(.acquire) == .cancelled) return error.Cancelled;
+        const selected = .{ .id = team_id, .slug = team_slug };
 
         // The pick changes the login this list came from, by its own key.
         var mutation = (try oauth_session.beginSessionMutation(alloc, session)) orelse return LoginError.SessionChanged;
@@ -181,13 +178,8 @@ pub const TeamSelection = struct {
         current.team_id = selected_team_id;
         current.team_slug = selected_team_slug;
 
+        if (commit) |s| if (s.cmpxchgStrong(.open, .saving, .acq_rel, .acquire) != null) return error.Cancelled;
         try mutation.save(alloc, current);
-        current.team_id = null;
-        current.team_slug = null;
-        return .{
-            .id = selected_team_id,
-            .slug = selected_team_slug,
-        };
     }
 };
 
@@ -562,7 +554,7 @@ fn validateAndSelectTeam(
     selection: *const TeamSelection,
     selected_index: usize,
     validator: TeamValidator,
-) !SelectedTeam {
+) !void {
     var candidate = try selection.validationCredential(alloc, selected_index);
     defer candidate.deinit(alloc);
     switch (try validator.validate(candidate)) {
@@ -2384,8 +2376,7 @@ pub fn runTeams(
         .show_refusal => return error.TeamValidationFailed,
         .switch_now, .switch_with_warning, .check_first => {},
     }
-    var changed_team = try validateAndSelectTeam(alloc, &selection, selected_index, validator);
-    defer changed_team.deinit(alloc);
+    try validateAndSelectTeam(alloc, &selection, selected_index, validator);
     const line = try selectedTeamText(alloc, selected);
     defer alloc.free(line);
     try writeStdout(line);
@@ -7172,4 +7163,64 @@ test "picker_close_signals action mask blocks SIGTERM, SIGHUP, and SIGINT" {
     try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.TERM));
     try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.HUP));
     try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.INT));
+}
+
+test "selectSessionTeam cancels before locking and while waiting on a held lock without mutating disk" {
+    if (builtin.single_threaded) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const leased_lock = @import("../shared/leased_lock.zig");
+    const slt = @import("stored_login_testing.zig");
+    var home: slt.StoredLoginHome = undefined;
+    try home.install(alloc);
+    defer home.deinit();
+    try home.store("tok", "team_old", slt.far_future_ms);
+    var saved = (try oauth_session.load(alloc)).?;
+    defer saved.deinit(alloc);
+
+    var held = (try oauth_session.beginSessionMutation(alloc, saved)).?;
+    var held_open = true;
+    defer if (held_open) held.deinit();
+    var commit: std.atomic.Value(CommitState) = .init(.cancelled);
+    try std.testing.expectError(error.Cancelled, TeamSelection.selectSessionTeam(alloc, saved, "team_new", "new-slug", &commit));
+    try std.testing.expectEqual(CommitState.cancelled, commit.load(.acquire));
+
+    commit.store(.open, .release);
+    var waits: std.Io.Event = .unset;
+    leased_lock.test_busy_event.store(&waits, .release);
+    defer leased_lock.test_busy_event.store(null, .release);
+    const Worker = struct {
+        saved: oauth_session.Session,
+        commit: *std.atomic.Value(CommitState),
+        err: ?anyerror = null,
+        fn run(self: *@This()) void {
+            TeamSelection.selectSessionTeam(std.testing.allocator, self.saved, "team_new", "new-slug", self.commit) catch |e| {
+                self.err = e;
+            };
+        }
+    };
+    var worker: Worker = .{ .saved = saved, .commit = &commit };
+    const thread = try std.Thread.spawn(.{}, Worker.run, .{&worker});
+    {
+        defer thread.join();
+        defer if (held_open) {
+            held.deinit();
+            held_open = false;
+        };
+        try std.testing.expect(testing_event.setInTime(&waits));
+        try std.testing.expectEqual(@as(?CommitState, null), commit.cmpxchgStrong(.open, .cancelled, .acq_rel, .acquire));
+    }
+    try std.testing.expectEqual(@as(?anyerror, error.Cancelled), worker.err);
+    try std.testing.expectEqual(CommitState.cancelled, commit.load(.acquire));
+    var after_cancel = (try oauth_session.load(alloc)).?;
+    defer after_cancel.deinit(alloc);
+    try std.testing.expectEqualStrings("team_old", after_cancel.team_id.?);
+    try std.testing.expectError(error.FileNotFound, home.tmp.dir.statFile(io_mod.getIo(), ".fx/logins/team_new.json", .{ .follow_symlinks = false }));
+
+    commit.store(.open, .release);
+    try TeamSelection.selectSessionTeam(alloc, saved, "team_new", "new-slug", &commit);
+    try std.testing.expectEqual(CommitState.saving, commit.load(.acquire));
+    var after_save = (try oauth_session.load(alloc)).?;
+    defer after_save.deinit(alloc);
+    try std.testing.expectEqualStrings("team_new", after_save.team_id.?);
+    try std.testing.expectEqualStrings("new-slug", after_save.team_slug.?);
 }
