@@ -6,6 +6,7 @@ const gateway = @import("../agent/runtime/gateway_step.zig");
 const provider = @import("../agent/stream_provider.zig");
 const capabilities = @import("../config/model_capabilities.zig");
 const io = @import("../shared/io.zig");
+const input_loop_guard = @import("../shared/input_loop_guard.zig");
 const mem_utils = @import("../shared/mem_utils.zig");
 const fmt_rt = @import("../shared/fmt_rt.zig");
 const types = @import("../shared/types.zig");
@@ -497,7 +498,12 @@ pub const Job = struct {
 
     pub fn destroy(self: *Job) void {
         self.cancel();
-        self.future.await(io.getIo());
+        {
+            // The tick destroys only a finished job, so this wait returns at once.
+            const finished = input_loop_guard.beginFinishedWait(self.done());
+            defer finished.end();
+            self.future.await(io.getIo());
+        }
         wipeCredential(self.credential);
         mem_utils.deinit_arena_ref(&self.arena);
         alloc.destroy(self);
