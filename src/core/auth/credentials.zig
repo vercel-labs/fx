@@ -29,7 +29,7 @@ const sign_in_trace = @import("sign_in_trace.zig");
 const types = @import("../shared/types.zig");
 
 pub const Source = types.CredentialSource;
-pub const fxLoginSignedOutSinceVerified = session_presence.fxLoginSignedOutSinceVerified;
+pub const fxLoginRetiredByRefresh = session_presence.fxLoginRetiredByRefresh;
 
 pub const AuthMode = enum {
     local,
@@ -1795,6 +1795,7 @@ fn settleFailedFxRefresh(
     switch (saved_login) {
         .clear => {
             try retire_fx_session(alloc, mutation, session);
+            session_presence.bumpAuthStamp(session.access_token);
             progress.login_deleted = true;
         },
         .keep => {},
