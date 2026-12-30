@@ -1242,6 +1242,49 @@ test "terminal-safe text escapes bidirectional formatting controls and keeps dir
     try std.testing.expectEqualStrings(kept, kept_text);
 }
 
+test "seeded fuzz appendTerminalSafeText escapes all bidi formatting controls and preserves directional marks" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7460_f022);
+    const rng = prng.random();
+    const tokens = [_][]const u8{
+        "a",        "Z",        "0",        " ",        "\t",        "\n",
+        "\r\n",     "\r",       "\x1b",     "\u{009b}", "\u{061c}",  "\u{200b}",
+        "\u{200c}", "\u{200d}", "\u{200e}", "\u{200f}", "\u{202a}",  "\u{202b}",
+        "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}",  "\u{2068}",
+        "\u{2069}", "\u{0645}", "\u{05e9}", "\u{65e5}", "\u{1f469}", "&#x202e;",
+        "\xff",
+    };
+    const forbidden = [_][]const u8{
+        "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}",
+        "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}",
+    };
+
+    for (0..1000) |_| {
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(alloc);
+        var has_forbidden = false;
+        const n = rng.intRangeAtMost(usize, 0, 24);
+        for (0..n) |_| {
+            const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+            try raw.appendSlice(alloc, tok);
+            for (forbidden) |f| {
+                if (std.mem.eql(u8, tok, f)) has_forbidden = true;
+            }
+        }
+        if (has_forbidden) try std.testing.expect(!isTerminalSafeText(raw.items));
+        const safe = try dupeTerminalSafeText(alloc, raw.items);
+        defer alloc.free(safe);
+        try std.testing.expect(isTerminalSafeText(safe));
+        for (forbidden) |f| {
+            try std.testing.expect(std.mem.find(u8, safe, f) == null);
+        }
+        // Idempotent: encoding an already terminal-safe string returns it unchanged.
+        const again = try dupeTerminalSafeText(alloc, safe);
+        defer alloc.free(again);
+        try std.testing.expectEqualStrings(safe, again);
+    }
+}
+
 /// Returns true when `url` can be an OSC 8 link target as it is: printable
 /// ASCII with no space, so nothing in it can end the sequence. Show any other
 /// address as text instead.

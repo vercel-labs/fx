@@ -21402,3 +21402,58 @@ describe.skipIf(process.platform !== "linux")("fx ask hang-up ends the turn, Lin
     }
   }, 60_000);
 });
+
+describe("fx session --id bidi escaping", () => {
+  test("escapes bidi formatting controls while keeping directional marks and emoji joiners across fixed-seed messages", async () => {
+    const home = createIsolatedTestHome("session-bidi");
+    const ws = mkdtempSync(join(tmpdir(), "fx-session-bidi-ws-"));
+    const traceLog = join(home, "trace.log");
+    const forbidden = ["\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2066", "\u2067", "\u2068", "\u2069"];
+    const replies: string[] = [
+      "safe \u202etxet\u202c \u2066iso\u2069 mark\u200f emoji\u{1f469}\u200d\u{1f4bb} \u0645\u0631\u062d\u0628\u0627 \u05e9\u05dc\u05d5\u05dd",
+    ];
+    let seed = 0x74600022;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    const parts = [...forbidden, "\u061c", "\u200e", "\u200f", "\u{1f469}\u200d\u{1f4bb}", "ok", "123"];
+    for (let i = 0; i < 19; i++) {
+      let s = `m${i}_`;
+      for (let j = 0; j < 8; j++) s += parts[next() % parts.length]!;
+      s += forbidden[i % forbidden.length]!;
+      replies.push(s);
+    }
+    const gateway = startFakeGateway(replies.map((r) => fakeGatewayFinalText(r)));
+    try {
+      const env = {
+        HOME: home,
+        FX_SOUND: "0",
+        FX_TRACE_LOG: traceLog,
+        AI_GATEWAY_API_KEY: "test-bidi-key",
+        VERCEL_OIDC_TOKEN: undefined,
+        FX_GATEWAY_BASE_URL: gateway.baseUrl,
+        FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+        FX_MODEL: gateway.model,
+      };
+      for (let i = 0; i < replies.length; i++) {
+        const ask = await runFx(["ask", "--json", `p${i} \u202ex`], { cwd: ws, env });
+        expect(ask.code, `i=${i} stderr=${ask.stderr} trace=${traceLog}`).toBe(0);
+        const sid = JSON.parse(ask.stdout).session_id as string;
+        const sess = await runFx(["session", "--id", sid], { cwd: ws, env });
+        expect(sess.code, `i=${i} stderr=${sess.stderr}`).toBe(0);
+        for (const ch of forbidden) {
+          expect(sess.stdout.includes(ch), `i=${i} leaked U+${ch.codePointAt(0)!.toString(16)}`).toBe(false);
+        }
+        expect(sess.stdout, `i=${i}`).toContain("\\u{202e}");
+        if (i === 0) {
+          expect(sess.stdout).toContain("safe \\u{202e}txet\\u{202c} \\u{2066}iso\\u{2069} mark\u200f emoji\u{1f469}\u200d\u{1f4bb}");
+        }
+      }
+    } finally {
+      gateway.stop();
+      rmSync(ws, { recursive: true, force: true });
+      cleanupIsolatedTestHome(home);
+    }
+  }, 60_000);
+});
