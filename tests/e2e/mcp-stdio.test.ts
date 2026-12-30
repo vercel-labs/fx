@@ -4915,6 +4915,12 @@ exec "$FX_MCP_FIXTURE_RUNTIME" "$FX_MCP_FIXTURE_PATH"`,
         { cwd: root.workspace, env: fixtureEnv(root, activeGateway), timeoutMs: 75_000 },
       );
       expect(result.code).toBe(0);
+      expect(result.signal).toBeNull();
+      expect(JSON.parse(result.stdout).output).toContain("Deep round complete.");
+      expect(rawLinesOf(root)).toHaveLength(1);
+      expect(activeGateway.requests[2]?.body).toContain("the server asked for input fx can't give");
+      expect(readFileSync(root.traceLogPath, "utf8")).toContain("MCP input request declined server=fixture reason=no question UI");
+      await expectFixtureProcessesExited(readWire(root.wireLogPath));
     } finally {
       activeGateway.stop();
       rmSync(root.root, { recursive: true, force: true });

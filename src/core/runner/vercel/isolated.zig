@@ -277,6 +277,8 @@ test "a sweep that cannot list the sandboxes says so in the trace, and deletes n
     const text = try io_mod.readFileToEnd(alloc, &file, 8192);
     defer alloc.free(text);
     try testing.expect(std.mem.find(u8, text, "event=sweep_skipped what=isolated reason=list_refused status=500") != null);
+    try testing.expectEqual(@as(usize, 1), server.servedCount());
+    try testing.expectEqualStrings("GET /v2/sandboxes?project=prj_1&sortBy=name&namePrefix=fx-&teamId=team_1 HTTP/1.1", server.line(0));
 }
 
 test "a sweep asks for the next page with cursor=, the field the sandbox list reads (I1)" {
