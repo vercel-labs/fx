@@ -1205,10 +1205,10 @@ pub noinline fn applyAction(
         .approve => |entry| {
             try appendNamesExcept(alloc, &approved, current.approved, null);
             try setApproved(alloc, &approved, entry);
-            try appendNamesExcept(alloc, &rejected, current.rejected, splitEntry(entry).name);
+            try appendNamesExcept(alloc, &rejected, current.rejected, .{ .value = splitEntry(entry).name, .strip_hash = false });
         },
         .reject => |name| {
-            try appendNamesExcept(alloc, &approved, current.approved, splitEntry(name).name);
+            try appendNamesExcept(alloc, &approved, current.approved, .{ .value = name, .strip_hash = true });
             try appendNamesExcept(alloc, &rejected, current.rejected, null);
             if (!containsName(rejected.items, name)) try appendOwnedName(alloc, &rejected, name);
         },
@@ -1244,7 +1244,11 @@ pub noinline fn applyAction(
 pub const Admission = enum { pending, approved, legacy, changed, rejected };
 
 pub noinline fn splitEntry(entry: []const u8) struct { name: []const u8, hash: u64 } {
-    const at = std.mem.findScalarLast(u8, entry, '@') orelse return .{ .name = entry, .hash = 0 };
+    return splitAt(entry, '\t');
+}
+
+noinline fn splitAt(entry: []const u8, sep: u8) @TypeOf(splitEntry("")) {
+    const at = std.mem.findScalarLast(u8, entry, sep) orelse return .{ .name = entry, .hash = 0 };
     if (at == 0 or entry.len - at != 17) return .{ .name = entry, .hash = 0 };
     var h: u64 = 0;
     for (entry[at + 1 ..]) |b| {
@@ -1255,7 +1259,7 @@ pub noinline fn splitEntry(entry: []const u8) struct { name: []const u8, hash: u
 }
 
 pub noinline fn formatEntry(alloc: Allocator, name: []const u8, hash: u64) Allocator.Error![]u8 {
-    return fmt_rt.allocPrint(alloc, "{s}@{x:0>16}", .{ name, hash });
+    return fmt_rt.allocPrint(alloc, "{s}\t{x:0>16}", .{ name, hash });
 }
 
 pub noinline fn formatEntries(alloc: Allocator, configs: []const McpServerConfig, only_needs_pin: bool) Allocator.Error![][]u8 {
@@ -1310,7 +1314,7 @@ pub noinline fn resolveAdmission(
         if (parts.hash != 0) {
             if (parts.hash != fp) return .changed;
             state = .approved;
-        } else if (state == .pending) {
+        } else if (state == .pending and splitAt(entry, '@').hash == 0 and text_utils.isTerminalSafe(entry)) {
             state = .legacy;
         }
     }
@@ -1987,10 +1991,10 @@ noinline fn appendNamesExcept(
     alloc: Allocator,
     output: *std.ArrayList([]u8),
     input: []const []const u8,
-    excluded: ?[]const u8,
+    excluded: ?struct { value: []const u8, strip_hash: bool },
 ) !void {
     for (input) |name| {
-        if (excluded) |value| if (std.mem.eql(u8, splitEntry(name).name, value)) continue;
+        if (excluded) |ex| if (std.mem.eql(u8, if (ex.strip_hash) splitEntry(name).name else name, ex.value)) continue;
         if (!containsName(output.items, name)) try appendOwnedName(alloc, output, name);
     }
 }
@@ -2520,7 +2524,7 @@ test "choice transitions are normalized and reject precedence is stable" {
     try std.testing.expectEqual(Admission.rejected, resolveAdmission("alpha", 1, rejected.choices));
     try std.testing.expectEqual(Admission.legacy, resolveAdmission("beta", 1, rejected.choices));
 
-    var approved = try applyAction(alloc, rejected.choices, .{ .approve = "alpha@0000000000000001" });
+    var approved = try applyAction(alloc, rejected.choices, .{ .approve = "alpha\t0000000000000001" });
     defer approved.choices.deinit(alloc);
     try std.testing.expectEqual(Admission.approved, resolveAdmission("alpha", 1, approved.choices));
 }
@@ -2855,11 +2859,14 @@ test "inline hash parsing, admission, meta names, and transitions" {
     const alloc = std.testing.allocator;
     const cases = [_]struct { in: []const u8, name: []const u8, hash: u64 }{
         .{ .in = "docs", .name = "docs", .hash = 0 },
+        .{ .in = "docs@0123456789abcdef", .name = "docs@0123456789abcdef", .hash = 0 },
+        .{ .in = "docs\tprod", .name = "docs\tprod", .hash = 0 },
+        .{ .in = "docs\t123", .name = "docs\t123", .hash = 0 },
+        .{ .in = "\t0123456789abcdef", .name = "\t0123456789abcdef", .hash = 0 },
+        .{ .in = "docs\t0123456789ABCDEF", .name = "docs\t0123456789ABCDEF", .hash = 0 },
         .{ .in = "@scope/docs", .name = "@scope/docs", .hash = 0 },
-        .{ .in = "@scope/docs@000000000000000f", .name = "@scope/docs", .hash = 0xf },
-        .{ .in = "docs@000000000000000F", .name = "docs@000000000000000F", .hash = 0 },
-        .{ .in = "docs@0000000000000000", .name = "docs", .hash = 2 },
-        .{ .in = "@0000000000000001", .name = "@0000000000000001", .hash = 0 },
+        .{ .in = "@scope/docs\t000000000000000f", .name = "@scope/docs", .hash = 0xf },
+        .{ .in = "docs\t0000000000000000", .name = "docs", .hash = 2 },
     };
     for (cases) |c| {
         const s = splitEntry(c.in);
@@ -2868,7 +2875,7 @@ test "inline hash parsing, admission, meta names, and transitions" {
     }
     const fmt = try formatEntry(alloc, "@scope/docs", 0xf);
     defer alloc.free(fmt);
-    try std.testing.expectEqualStrings("@scope/docs@000000000000000f", fmt);
+    try std.testing.expectEqualStrings("@scope/docs\t000000000000000f", fmt);
     const msg = try formatChangedServer(alloc, "d\x1b[2J");
     defer alloc.free(msg);
     try std.testing.expectEqualStrings("The MCP server \"d\\x1b[2J\" has changed since you approved it.", msg);
@@ -2887,7 +2894,7 @@ test "inline hash parsing, admission, meta names, and transitions" {
     const pinned = try formatEntry(alloc, "d", fp);
     defer alloc.free(pinned);
     var ok_list = [_][]u8{pinned};
-    var conflict = [_][]u8{ pinned, @constCast("d@0000000000000003") };
+    var conflict = [_][]u8{ pinned, @constCast("d\t0000000000000003") };
     var bare = [_][]u8{@constCast("d")};
     var rej = [_][]u8{@constCast("d")};
     try std.testing.expectEqual(Admission.approved, resolveAdmission("d", fp, .{ .approved = &ok_list }));
@@ -2922,10 +2929,10 @@ test "inline hash parsing, admission, meta names, and transitions" {
     defer pin_ok.choices.deinit(alloc);
     try std.testing.expect(!pin_ok.choices.enable_all);
     try std.testing.expectEqualStrings(pinned, pin_ok.choices.approved[0]);
-    var all_res = try applyAction(alloc, .{ .rejected = &rej }, .{ .approve_all = &.{ pinned, "other@0000000000000005" } });
+    var all_res = try applyAction(alloc, .{ .rejected = &rej }, .{ .approve_all = &.{ pinned, "other\t0000000000000005" } });
     defer all_res.choices.deinit(alloc);
     try std.testing.expectEqual(@as(usize, 1), all_res.choices.approved.len);
-    try std.testing.expectEqualStrings("other@0000000000000005", all_res.choices.approved[0]);
+    try std.testing.expectEqualStrings("other\t0000000000000005", all_res.choices.approved[0]);
 }
 
 test "parseWorkspaceJson enforces json_depth.max_depth per server entry" {
@@ -2975,7 +2982,7 @@ test "inline hash fixed-seed property fuzz" {
     const alloc = std.testing.allocator;
     var prng: std.Random.DefaultPrng = .init(0x2026_1228);
     const rand = prng.random();
-    const alphabet = "abcdef0123456789@/_-ABCDEFg!";
+    const alphabet = "abcdef0123456789@\t/_-ABCDEFg!";
     for (0..320) |i| {
         var buf: [40]u8 = undefined;
         const n = rand.intRangeAtMost(usize, 0, buf.len);
@@ -3097,13 +3104,14 @@ test "inline hash fixed-seed property fuzz" {
             .approved = approved.items,
             .rejected = rejected.items,
         };
+        const legacy_ok = has_legacy and text_utils.isTerminalSafe(name);
         const want: Admission = if (has_rejected)
             .rejected
         else if (has_mismatch)
             .changed
         else if (has_match)
             .approved
-        else if (has_legacy or enable_all)
+        else if (legacy_ok or enable_all)
             .legacy
         else
             .pending;
@@ -3115,7 +3123,7 @@ test "inline hash fixed-seed property fuzz" {
             .changed
         else if (has_mismatch)
             .approved
-        else if (has_legacy or enable_all)
+        else if (legacy_ok or enable_all)
             .legacy
         else
             .pending;
@@ -3175,5 +3183,228 @@ test "inline hash fixed-seed property fuzz" {
         try std.testing.expectEqual(has_rejected, containsName(t_revoke.choices.rejected, name));
         try std.testing.expectEqual(if (has_rejected) Admission.rejected else Admission.pending, resolveAdmission(name, fp, t_revoke.choices));
         try std.testing.expectEqual(if (other_rejected) Admission.rejected else Admission.pending, resolveAdmission(other_name, other_fp, t_revoke.choices));
+    }
+
+    // Literal rejection isolation and tab-separated legacy pin invariants (512+ steps).
+    const long_245 = text_utils.repeat("a", 245);
+    const long_1024 = text_utils.repeat("b", 1007) ++ "@0123456789abcdef";
+    const long_1041 = text_utils.repeat("c", 1024) ++ "\t0123456789abcdef";
+    const pool = [_][]const u8{
+        "docs",
+        "docs@0123456789abcdef",
+        "docs@0000000000000000",
+        "docs\tprod",
+        "docs\t0123456789ABCDEF",
+        "docs\t0123456789abcdef",
+        "server\x00a",
+        long_245,
+        long_1024,
+        long_1041,
+    };
+    for ([_][]const u8{ "docs@0123456789abcdef", "docs\tprod" }) |legacy_entry| {
+        var app = [_][]u8{@constCast(legacy_entry)};
+        try std.testing.expectEqual(Admission.pending, resolveAdmission("docs", 0x0123456789abcdef, .{ .approved = &app }));
+        try std.testing.expectEqual(Admission.pending, resolveAdmission("docs", 1, .{ .approved = &app }));
+    }
+    var plain_docs = [_][]u8{@constCast("docs")};
+    try std.testing.expectEqual(Admission.legacy, resolveAdmission("docs", 0x11, .{ .approved = &plain_docs }));
+    var pinned_docs = try applyAction(alloc, .{ .approved = &plain_docs }, .{ .pin = &.{"docs\t0000000000000011"} });
+    defer pinned_docs.choices.deinit(alloc);
+    try std.testing.expectEqualStrings("docs\t0000000000000011", pinned_docs.choices.approved[0]);
+
+    var cur: ProjectMcpChoices = .{};
+    defer cur.deinit(alloc);
+    for (0..540) |step| {
+        if (step % 45 == 0) {
+            cur.deinit(alloc);
+            cur = .{};
+        }
+        const pick = pool[rand.uintLessThan(usize, pool.len)];
+        const h: u64 = rand.int(u64) | 1;
+        const pin = try formatEntry(alloc, pick, h);
+        defer alloc.free(pin);
+        const pick2 = pool[rand.uintLessThan(usize, pool.len)];
+        const pin2 = try formatEntry(alloc, pick2, rand.int(u64) | 1);
+        defer alloc.free(pin2);
+        const action: ProjectMcpAction = switch (rand.uintLessThan(u8, 6)) {
+            0 => .{ .approve = pin },
+            1 => .{ .reject = pick },
+            2 => .{ .approve_all = &.{ pin, pin2 } },
+            3 => .{ .pin = &.{pin} },
+            4 => .revoke_all,
+            else => .reset,
+        };
+        var next = try applyAction(alloc, cur, action);
+        errdefer next.choices.deinit(alloc);
+
+        // Invariant 1: a rejected entry disappears only on .reset or exact .approve of its literal name.
+        for (cur.rejected) |r| {
+            const may_drop = switch (action) {
+                .reset => true,
+                .approve => |e| std.mem.eql(u8, splitEntry(e).name, r),
+                else => false,
+            };
+            if (!may_drop) try std.testing.expect(containsName(next.choices.rejected, r));
+        }
+        // Invariant 2: .reject removes only entries whose splitEntry(entry).name equals literal name, and removes all such entries.
+        if (action == .reject) {
+            for (next.choices.approved) |e| try std.testing.expect(!std.mem.eql(u8, splitEntry(e).name, pick));
+            for (cur.approved) |e| {
+                if (!std.mem.eql(u8, splitEntry(e).name, pick)) try std.testing.expect(containsName(next.choices.approved, e));
+            }
+            try std.testing.expect(containsName(next.choices.rejected, pick));
+        }
+        cur.deinit(alloc);
+        cur = next.choices;
+    }
+}
+
+test "saved choice forms only admit exact pinned entries or plain legacy names" {
+    const Ref = struct {
+        fn parseTrailingHex(entry: []const u8, sep: u8) ?struct { prefix: []const u8, hash: u64 } {
+            if (entry.len < 18 or entry[entry.len - 17] != sep) return null;
+            const at = entry.len - 17;
+            var h: u64 = 0;
+            for (entry[at + 1 ..]) |b| {
+                const d: u8 = switch (b) {
+                    '0'...'9' => b - '0',
+                    'a'...'f' => b - 'a' + 10,
+                    else => return null,
+                };
+                h = (h << 4) | d;
+            }
+            return .{ .prefix = entry[0..at], .hash = if (h == 0) 2 else h };
+        }
+
+        fn model(name: []const u8, fp: u64, choices: ProjectMcpChoices) Admission {
+            for (choices.rejected) |r| {
+                if (std.mem.eql(u8, r, name)) return .rejected;
+            }
+            var has_match = false;
+            var has_legacy = false;
+            for (choices.approved) |e| {
+                if (parseTrailingHex(e, '\t')) |p| {
+                    if (std.mem.eql(u8, p.prefix, name)) {
+                        if (p.hash != fp) return .changed;
+                        has_match = true;
+                    }
+                    continue;
+                }
+                if (std.mem.eql(u8, e, name) and parseTrailingHex(e, '@') == null and text_utils.isTerminalSafe(e)) {
+                    has_legacy = true;
+                }
+            }
+            if (has_match) return .approved;
+            if (choices.enable_all or has_legacy) return .legacy;
+            return .pending;
+        }
+    };
+
+    const alloc = std.testing.allocator;
+    const h_hex = "0123456789abcdef";
+    const h_val: u64 = 0x0123456789abcdef;
+    const z_hex = "0000000000000000";
+
+    // Explicit check: .pin must not convert "docs@0123456789abcdef" for either name, while plain "docs" upgrades.
+    {
+        var legacy_at = [_][]u8{@constCast("docs@" ++ h_hex)};
+        const choices: ProjectMcpChoices = .{ .approved = &legacy_at };
+        try std.testing.expectEqual(Admission.pending, resolveAdmission("docs", h_val, choices));
+        try std.testing.expectEqual(Admission.pending, resolveAdmission("docs@" ++ h_hex, h_val, choices));
+        var pin_attempt = try applyAction(alloc, choices, .{
+            .pin = &.{ "docs\t" ++ h_hex, "docs@" ++ h_hex ++ "\t" ++ h_hex },
+        });
+        defer pin_attempt.choices.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), pin_attempt.choices.approved.len);
+        try std.testing.expectEqualStrings("docs@" ++ h_hex, pin_attempt.choices.approved[0]);
+        try std.testing.expectEqual(Admission.pending, resolveAdmission("docs", h_val, pin_attempt.choices));
+        try std.testing.expectEqual(Admission.pending, resolveAdmission("docs@" ++ h_hex, h_val, pin_attempt.choices));
+
+        var plain = [_][]u8{@constCast("docs")};
+        var pin_plain = try applyAction(alloc, .{ .approved = &plain }, .{ .pin = &.{"docs\t" ++ h_hex} });
+        defer pin_plain.choices.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 1), pin_plain.choices.approved.len);
+        try std.testing.expectEqualStrings("docs\t" ++ h_hex, pin_plain.choices.approved[0]);
+    }
+
+    const forms = [_][]const u8{
+        "docs",
+        "docs@" ++ h_hex,
+        "docs@" ++ z_hex,
+        "@" ++ h_hex,
+        "docs\t" ++ h_hex,
+        "docs\t" ++ z_hex,
+        "\t" ++ h_hex,
+        "docs@" ++ h_hex ++ "\t" ++ h_hex,
+        "docs\t" ++ h_hex ++ "@" ++ h_hex,
+        "docs@" ++ h_hex ++ "@" ++ h_hex,
+        "docs\t" ++ h_hex ++ "\t" ++ h_hex,
+        "docs@0123456789ABCDEF",
+        "docs@0123456789AbCdEf",
+        "docs@0123456789abcde",
+        "docs@0123456789abcdef0",
+        "docs\tprod",
+        "docs\nprod",
+        "docs\x00prod",
+        "",
+    };
+
+    const fps = [_]u64{ 0, 1, 2, h_val, h_val ^ 2, 0xffff_ffff_ffff_ffff };
+    for (forms) |name| {
+        for (forms) |entry| {
+            var app = [_][]u8{@constCast(entry)};
+            for (fps) |fp| {
+                for ([_]bool{ false, true }) |enable_all| {
+                    const ch: ProjectMcpChoices = .{ .enable_all = enable_all, .approved = &app };
+                    try std.testing.expectEqual(Ref.model(name, fp, ch), resolveAdmission(name, fp, ch));
+                }
+            }
+        }
+    }
+
+    var prng: std.Random.DefaultPrng = .init(0x2026_1230);
+    const rand = prng.random();
+    const alphabet = "ab019fF@\t\n";
+    var rand_bufs: [8][48]u8 = undefined;
+    for (0..1200) |iter| {
+        var rand_slices: [8][]u8 = undefined;
+        for (0..rand_bufs.len) |k| {
+            const len = rand.intRangeAtMost(usize, 0, rand_bufs[k].len);
+            for (rand_bufs[k][0..len]) |*b| b.* = alphabet[rand.uintLessThan(usize, alphabet.len)];
+            rand_slices[k] = rand_bufs[k][0..len];
+        }
+        var approved: std.ArrayList([]u8) = .empty;
+        defer approved.deinit(alloc);
+        var rejected: std.ArrayList([]u8) = .empty;
+        defer rejected.deinit(alloc);
+        const n_app = rand.intRangeAtMost(usize, 0, 6);
+        for (0..n_app) |_| {
+            const item: []u8 = if (rand.boolean())
+                @constCast(forms[rand.uintLessThan(usize, forms.len)])
+            else
+                rand_slices[rand.uintLessThan(usize, rand_slices.len)];
+            try approved.append(alloc, item);
+        }
+        const n_rej = rand.intRangeAtMost(usize, 0, 4);
+        for (0..n_rej) |_| {
+            const item: []u8 = if (rand.boolean())
+                @constCast(forms[rand.uintLessThan(usize, forms.len)])
+            else
+                rand_slices[rand.uintLessThan(usize, rand_slices.len)];
+            try rejected.append(alloc, item);
+        }
+        const query: []const u8 = if (iter % 3 == 0)
+            forms[rand.uintLessThan(usize, forms.len)]
+        else if (iter % 3 == 1 and approved.items.len > 0)
+            approved.items[rand.uintLessThan(usize, approved.items.len)]
+        else
+            rand_slices[rand.uintLessThan(usize, rand_slices.len)];
+        const fp: u64 = if (rand.boolean()) fps[rand.uintLessThan(usize, fps.len)] else (rand.int(u64) | 1);
+        const choices: ProjectMcpChoices = .{
+            .enable_all = rand.boolean(),
+            .approved = approved.items,
+            .rejected = rejected.items,
+        };
+        try std.testing.expectEqual(Ref.model(query, fp, choices), resolveAdmission(query, fp, choices));
     }
 }

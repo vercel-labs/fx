@@ -1,19 +1,22 @@
 // The fake outside world, inside the box: the model, and the sign-in service.
 // It answers from /box/run/answers.json and writes each thing it sees to
 // /box/run/seen, one JSON object on each line.
-import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";
 
 // On a Mac the clock of the box is a file (mac/clock.ts).
 const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CODE!)).Clock(process.env.SIM_CLOCK) : { now: Date.now, pause: (seconds: number) => Bun.sleep(seconds * 1000), hold: (seconds: number) => Bun.sleep(seconds * 1000) };
 
 type ToolSpec = { tool: string; input: object; id?: string };
-type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; chat?: string; status?: number; body?: object; finish?: string };
-const { answers, pingSeconds, reviewerQuotes, models: listedModels, recordResults, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: string[]; recordResults?: boolean; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
+type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; after?: string; chat?: string; status?: number; body?: object; finish?: string; inputTokens?: number; encryptedReasoningBytes?: number };
+type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
+const { answers, pingSeconds, reviewerQuotes, models: listedModels, recordResults, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: ModelSpec[]; recordResults?: boolean; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
+const usageOf = (a?: Answer) => a?.inputTokens === undefined ? usage : { inputTokens: { total: a.inputTokens, noCache: a.inputTokens, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
 const sse = (...events: object[]) => new Response(events.map((e) => `data: ${JSON.stringify(e)}\n\n`).join("") + "data: [DONE]\n\n", { headers: { "content-type": "text/event-stream" } });
-const end = (raw: string) => ({ type: "finish", finishReason: { unified: raw, raw }, usage });
-const call = (toolCallId: string, toolName: string, input: object, providerMetadata?: Record<string, unknown>) => sse({ type: "tool-call", toolCallId, toolName, input, ...(providerMetadata ? { providerMetadata } : {}) }, end("tool-calls"));
+const end = (raw: string, a?: Answer) => ({ type: "finish", finishReason: { unified: raw, raw }, usage: usageOf(a) });
+const reasoningOf = (a: Answer, id: string) => a.encryptedReasoningBytes ? [{ type: "reasoning-start", id }, { type: "reasoning-end", id, providerMetadata: { openai: { reasoningEncryptedContent: "Q".repeat(a.encryptedReasoningBytes) } } }] : [];
+const call = (toolCallId: string, toolName: string, input: object, a?: Answer) => sse(...(a ? reasoningOf(a, `r_${toolCallId}`) : []), { type: "tool-call", toolCallId, toolName, input, ...(a?.providerMetadata ? { providerMetadata: a.providerMetadata } : {}) }, end("tool-calls", a));
 const defaultModels = ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5"].map((id) => ({
   id, type: "language", owned_by: "anthropic", tags: ["explicit-caching", "reasoning", "tool-use", "vision", "file-input"], context_window: 1_000_000, max_tokens: 64_000,
   reasoning_options: [{ type: "effort", values: ["low", "medium", "high"] }],
@@ -21,7 +24,10 @@ const defaultModels = ["anthropic/claude-opus-5.5", "anthropic/claude-sonnet-5.5
 // A story that lists its own models gets plain ones, so picking one needs no
 // effort or speed choice after it.
 const models = listedModels
-  ? listedModels.map((id) => ({ id, type: "language", owned_by: "anthropic", tags: ["tool-use"], context_window: 1_000_000, max_tokens: 64_000 }))
+  ? listedModels.map((item) => {
+      const m = typeof item === "string" ? { id: item } : item;
+      return { id: m.id, type: "language", owned_by: m.id.includes("/") ? m.id.split("/")[0] : "anthropic", tags: m.tags ?? ["tool-use"], context_window: m.contextWindow ?? 1_000_000, max_tokens: m.maxTokens ?? 64_000 };
+    })
   : defaultModels;
 
 // The answer limit, and a hash of all the other bytes.
@@ -69,23 +75,31 @@ const summarizeResults = (body: string) => {
   }
   return { toolResults, imageParts };
 };
-// The tool-result outputs a request carries, bounded per entry so large chats stay small in `seen`.
-const toolResultsOf = (body: string): string[] | undefined => {
-  if (!body.includes('"tool-result"')) return undefined;
+// The tool-result outputs and user-message texts a request carries, bounded per entry so large chats stay small in `seen`.
+const promptPartsOf = (body: string): { toolResults?: string[]; userTexts?: string[] } => {
+  if (!body.includes('"tool-result"') && !body.includes('"user"')) return {};
   try {
-    const prompt = (JSON.parse(body) as { prompt?: Array<{ content?: unknown }> }).prompt;
-    if (!Array.isArray(prompt)) return undefined;
-    const out: string[] = [];
+    const prompt = (JSON.parse(body) as { prompt?: Array<{ role?: string; content?: unknown }> }).prompt;
+    if (!Array.isArray(prompt)) return {};
+    const toolResults: string[] = [];
+    const userTexts: string[] = [];
     for (const msg of prompt) {
+      if (msg.role === "user" && typeof msg.content === "string") {
+        userTexts.push(msg.content.slice(0, 4096));
+        continue;
+      }
       if (!Array.isArray(msg.content)) continue;
       for (const part of msg.content as Array<Record<string, unknown>>) {
-        if (part.type !== "tool-result") continue;
-        const text = typeof part.output === "string" ? part.output : JSON.stringify(part.output ?? "");
-        out.push(text.slice(0, 4096));
+        if (part.type === "tool-result") {
+          const text = typeof part.output === "string" ? part.output : JSON.stringify(part.output ?? "");
+          toolResults.push(text.slice(0, 4096));
+        } else if (msg.role === "user" && part.type === "text" && typeof part.text === "string") {
+          userTexts.push(part.text.slice(0, 4096));
+        }
       }
     }
-    return out.length ? out : undefined;
-  } catch { return undefined; }
+    return { ...(toolResults.length ? { toolResults } : {}), ...(userTexts.length ? { userTexts } : {}) };
+  } catch { return {}; }
 };
 const requests: { rest: string; headers: Record<string, string> }[] = [];
 let calls = 0;
@@ -120,9 +134,15 @@ Bun.serve({
     if (saveRequests) writeFileSync(`/box/run/req-${requests.length}.json`, body);
     const at = answers.findIndex((a) => (a.chat ?? "main") === chat);
     const answer: Answer = at < 0 ? { say: "NO MORE ANSWERS" } : answers.splice(at, 1)[0]!;
-    const toolResults = recordResults ? undefined : toolResultsOf(body);
-    const resultData = recordResults ? (body.length < (2 << 20) ? summarizeResults(body) : {}) : (toolResults ? { toolResults } : {});
-    seen("request", { n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"], ...resultData });
+    const resultData = recordResults ? (body.length < (2 << 20) ? summarizeResults(body) : {}) : promptPartsOf(body);
+    seen("request", {
+      n: requests.length, chat, team: headers["x-vercel-ai-gateway-team"], limit, bytes: body.length, model: headers["ai-language-model-id"],
+      compacted: body.includes("<compacted_conversation>"),
+      summary: body.includes("You write compaction notes") || body.includes("Write the compaction notes"),
+      opaque: body.includes("reasoningEncryptedContent"),
+      ...resultData,
+    });
+    if (answer.after) while (!existsSync(answer.after)) await Bun.sleep(20);
     if (answer.seconds) await clock.hold(answer.seconds);
     if (answer.status) {
       seen("refused", { status: answer.status, chat });
@@ -130,7 +150,9 @@ Bun.serve({
     }
     if (answer.finish === "content_filter") return sse({ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } });
     if (answer.calls) return sse(...answer.calls.map((c) => ({ type: "tool-call", toolCallId: c.id ?? `call_${++calls}`, toolName: c.tool, input: c.input })), end("tool-calls"));
-    return answer.tool ? call(`call_${++calls}`, answer.tool, answer.input!, answer.providerMetadata) : sse({ type: "text-delta", id: "a", delta: answer.say }, end("stop"));
+    return answer.tool
+      ? call(`call_${++calls}`, answer.tool, answer.input!, answer)
+      : sse(...reasoningOf(answer, `r_${requests.length}`), { type: "text-delta", id: "a", delta: answer.say }, end("stop", answer));
   },
 });
 seen("ready");
