@@ -2116,6 +2116,10 @@ const ImageNames = struct {
     blobs: ?ImageBlobs = null,
 };
 
+/// The most staged image bytes one open keeps in memory: the largest image
+/// window plus one prompt's images.
+pub const max_staged_image_bytes: usize = (ImageWindow{}).max_bytes + image_attachments.max_libfx_prompt_images_bytes;
+
 /// Images a libfx host staged from its store for an open, by name. Owns the
 /// bytes.
 pub const StagedImages = struct {
@@ -2160,6 +2164,8 @@ pub const ImageResolver = struct {
     missing: std.array_hash_map.Auto(ImageName, usize) = .empty,
     /// The names it resolved, which the store therefore holds.
     resolved: std.array_hash_map.Auto(ImageName, void) = .empty,
+    resolved_bytes: usize = 0,
+    max_resolved_bytes: usize = max_staged_image_bytes,
 
     pub fn deinit(self: *ImageResolver) void {
         self.missing.deinit(self.alloc);
@@ -2169,13 +2175,17 @@ pub const ImageResolver = struct {
 
     /// A copy of the bytes named `name`, owned by `alloc`, or null when none
     /// were staged. `size` is the image's size as its record gives it.
-    fn resolve(self: *ImageResolver, alloc: Allocator, name: ImageName, size: usize) Allocator.Error!?[]u8 {
+    fn resolve(self: *ImageResolver, alloc: Allocator, name: ImageName, size: usize) error{ OutOfMemory, InvalidSessionFormat }!?[]u8 {
         const bytes = self.staged.images.get(name) orelse {
             try self.missing.put(self.alloc, name, size);
             return null;
         };
+        if (bytes.len > self.max_resolved_bytes - self.resolved_bytes) return error.InvalidSessionFormat;
+        const copy = try alloc.dupe(u8, bytes);
+        errdefer alloc.free(copy);
         try self.resolved.put(self.alloc, name, {});
-        return try alloc.dupe(u8, bytes);
+        self.resolved_bytes += bytes.len;
+        return copy;
     }
 };
 
@@ -3080,6 +3090,7 @@ pub fn parseRecoveryCheckpointWithImages(alloc: Allocator, value: std.json.Value
         .model = try parseDurableBytes(alloc, object.get("route_model") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat)),
     } else if (version == 1) legacy: {
         const model = try parseDurableBytes(alloc, object.get("route_model") orelse return failRecoveryCheckpoint(error.InvalidSessionFormat));
+        errdefer alloc.free(model);
         break :legacy TurnAuthority{
             .provider = if (object.get("route_provider")) |provider_value| blk: {
                 if (provider_value != .string) return failRecoveryCheckpoint(error.InvalidDurableField);
@@ -9545,4 +9556,94 @@ test "ultrafast durable preference requires a bool when present" {
     } else |err| {
         try std.testing.expect(err == error.InvalidSessionFormat or err == error.InvalidDurableField);
     }
+}
+
+test "parseRecoveryCheckpointWithImages frees route_model when v1 route_provider is invalid" {
+    const alloc = std.testing.allocator;
+    const base = "{\"version\":1,\"turn_id\":1,\"user\":{\"text\":\"hi\",\"images\":[]},\"assistant_source\":\"\",\"execution\":{\"schema_version\":3,\"tool_steps\":[],\"files\":[]},\"cause\":\"response_interrupted\",\"action\":\"continuing_response\",\"tool_state\":\"uncertain\",\"route_model\":\"test/model\",\"route_provider\":";
+    const tail = ",\"requested_fast_mode\":false,\"fast_mode\":false,\"max_provider_attempts\":3,\"consumed_provider_attempts\":0,\"outstanding_reservation\":false}";
+    for ([_][]const u8{ "\"\"", "\"bad provider\"", "123" }) |provider_json| {
+        const json = try alloc.print("{s}{s}{s}", .{ base, provider_json, tail });
+        defer alloc.free(json);
+        var parsed = try std.json.parseFromSlice(std.json.Value, alloc, json, .{});
+        defer parsed.deinit();
+        try std.testing.expectError(error.InvalidDurableField, parseRecoveryCheckpointWithImages(alloc, parsed.value, .{}));
+    }
+}
+
+test "ImageResolver enforces total resolved byte cap including repeats" {
+    const alloc = std.testing.allocator;
+    const png_header = "\x89\x50\x4e\x47\x0d\x0a\x1a\x0a\x00\x00\x00\x0d\x49\x48\x44\x52\x00\x00\x00\x01\x00\x00\x00\x01\x08\x04\x00\x00\x00\xb5\x1c\x0c\x02\x00\x00\x00\x0b\x49\x44\x41\x54\x78\xda\x63\xfc\xff\x1f\x00\x03\x03\x02\x00\xef\xa3\x3f\x47\x00\x00\x00\x00\x49\x45\x4e\x44\xae\x42\x60\x82";
+    var staged: StagedImages = .{};
+    defer staged.deinit(alloc);
+
+    const defaults: ImageResolver = .{ .alloc = alloc, .staged = &staged };
+    try std.testing.expectEqual(max_staged_image_bytes, defaults.max_resolved_bytes);
+
+    const a_buf = try alloc.alloc(u8, 100);
+    @memset(a_buf, 1);
+    @memcpy(a_buf[0..png_header.len], png_header);
+    const a_name = imageNameOf(a_buf);
+    try staged.add(alloc, a_name, a_buf);
+
+    const b_buf = try alloc.alloc(u8, 100);
+    @memset(b_buf, 2);
+    @memcpy(b_buf[0..png_header.len], png_header);
+    const b_name = imageNameOf(b_buf);
+    try staged.add(alloc, b_name, b_buf);
+
+    const c_buf = try alloc.alloc(u8, 70);
+    @memset(c_buf, 3);
+    @memcpy(c_buf[0..png_header.len], png_header);
+    const c_name = imageNameOf(c_buf);
+    try staged.add(alloc, c_name, c_buf);
+
+    const missing_name = imageNameOf("missing");
+    var resolver: ImageResolver = .{
+        .alloc = alloc,
+        .staged = &staged,
+        .max_resolved_bytes = 400,
+    };
+    defer resolver.deinit();
+
+    const r1 = (try resolver.resolve(alloc, a_name, 100)).?;
+    defer alloc.free(r1);
+    const r2 = (try resolver.resolve(alloc, b_name, 100)).?;
+    defer alloc.free(r2);
+    try std.testing.expectEqual(@as(?[]u8, null), try resolver.resolve(alloc, missing_name, 50));
+    try std.testing.expectEqual(@as(?usize, 50), resolver.missing.get(missing_name));
+    try std.testing.expectEqual(@as(usize, 200), resolver.resolved_bytes);
+
+    // Repeated resolves succeed up to the total cap; exceeding it fails without updating totals.
+    const r3 = (try resolver.resolve(alloc, a_name, 100)).?;
+    defer alloc.free(r3);
+    const r4 = (try resolver.resolve(alloc, a_name, 100)).?;
+    defer alloc.free(r4);
+    try std.testing.expectEqual(@as(usize, 400), resolver.resolved_bytes);
+    try std.testing.expectError(error.InvalidSessionFormat, resolver.resolve(alloc, a_name, 100));
+    try std.testing.expectError(error.InvalidSessionFormat, resolver.resolve(alloc, c_name, 70));
+    try std.testing.expectEqual(@as(usize, 400), resolver.resolved_bytes);
+
+    // Both user and tool image parsers propagate the cap failure without leaking earlier items.
+    const user_json = try alloc.print(
+        "{{\"text\":\"hi\",\"images\":[{{\"id\":1,\"path\":\"inline://1\",\"media_type\":\"image/png\",\"snapshot_path\":null,\"snapshot_sha256\":\"{s}\",\"inline_ref\":\"{s}\",\"inline_size\":100}},{{\"id\":2,\"path\":\"inline://2\",\"media_type\":\"image/png\",\"snapshot_path\":null,\"snapshot_sha256\":\"{s}\",\"inline_ref\":\"{s}\",\"inline_size\":100}}]}}",
+        .{ &a_name, &a_name, &a_name, &a_name },
+    );
+    defer alloc.free(user_json);
+    var parsed_user = try std.json.parseFromSlice(std.json.Value, alloc, user_json, .{});
+    defer parsed_user.deinit();
+    var user_resolver: ImageResolver = .{ .alloc = alloc, .staged = &staged, .max_resolved_bytes = 150 };
+    defer user_resolver.deinit();
+    try std.testing.expectError(error.InvalidSessionFormat, parseUserTurn(alloc, parsed_user.value, .{ .names = &user_resolver }));
+
+    const tool_json = try alloc.print(
+        "[{{\"type\":\"image\",\"mimeType\":\"image/png\",\"inline_ref\":\"{s}\",\"inline_size\":100}},{{\"type\":\"image\",\"mimeType\":\"image/png\",\"inline_ref\":\"{s}\",\"inline_size\":100}}]",
+        .{ &a_name, &a_name },
+    );
+    defer alloc.free(tool_json);
+    var parsed_tools = try std.json.parseFromSlice(std.json.Value, alloc, tool_json, .{});
+    defer parsed_tools.deinit();
+    var tool_resolver: ImageResolver = .{ .alloc = alloc, .staged = &staged, .max_resolved_bytes = 150 };
+    defer tool_resolver.deinit();
+    try std.testing.expectError(error.InvalidSessionFormat, parseToolImages(alloc, parsed_tools.value.array.items, .{ .names = &tool_resolver }));
 }
