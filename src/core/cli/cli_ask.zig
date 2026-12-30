@@ -7190,28 +7190,18 @@ noinline fn formatCliPermissionPrompt(
         var shown_rows: usize = 0;
         const total_rows = if (vp) |v| v.total_rows else file.preview.lines.len;
         const line_count = if (vp) |v| v.lines.len else file.preview.lines.len;
-        var in_old = false;
-        var in_new = false;
         for (0..line_count) |i| {
             if (rem <= 5) break;
             const row: diff_mod.ReviewLine = if (vp) |v|
                 v.lines[i]
             else
                 .{ .op = file.preview.lines[i].op, .text = file.preview.lines[i].text };
-            const is_old = row.op == .context or row.op == .deletion;
-            const is_new = row.op == .context or row.op == .addition;
-            const trimmed = std.mem.trimEnd(u8, row.text, " \t\r");
-            const open_pos = std.mem.findLast(u8, trimmed, "-----BEGIN ") orelse trimmed.len;
-            const opens_pem = if (text_utils.findPemPrivateKeyTag(trimmed[open_pos..], "-----BEGIN ")) |m| m.end == trimmed.len - open_pos else false;
-            const closes_pem = if (text_utils.findPemPrivateKeyTag(std.mem.trimStart(u8, trimmed, " \t"), "-----END ")) |m| m.start == 0 else false;
             var elision_buf: [48]u8 = undefined;
             const body = if (row.op == .elision and row.elision_count > 0) blk: {
                 var fb = std.Io.Writer.fixed(&elision_buf);
                 writeCount(&fb, "... ", row.elision_count, " unchanged lines") catch break :blk "...";
                 break :blk fb.buffered();
-            } else if ((is_old and in_old) or (is_new and in_new) or opens_pem) text_utils.redaction_marker else try url_reader.maskForDisplay(mask_arena, row.text);
-            if ((opens_pem or closes_pem) and is_old) in_old = opens_pem;
-            if ((opens_pem or closes_pem) and is_new) in_new = opens_pem;
+            } else try url_reader.maskForDisplay(mask_arena, row.text);
             var enc = try text_utils.encodeTerminalSafe(alloc, body, @min(diff_mod.max_encoded_line_bytes, rem - 5));
             defer enc.deinit(alloc);
             const prefix: []const u8 = switch (row.op) {
@@ -18159,136 +18149,6 @@ test "interactive CLI permission prompt masks secrets in file diffs and tool pre
         try std.testing.expect(std.mem.find(u8, cap.bytes.items, secret_val) == null);
     }
     try std.testing.expect(std.mem.find(u8, cap.bytes.items, "[redacted]") != null);
-
-    // Multi-line PEM private key in diff preview must hide body lines while keeping certificates and trailing lines.
-    cap.bytes.clearRetainingCapacity();
-    const beg = "-----" ++ "BEGIN ";
-    const end_tag = "-----" ++ "END ";
-    const pem_lines = [_]diff_mod.PreviewLine{
-        .{ .op = .addition, .new_line = 1, .text = beg ++ "CERTIFICATE-----" },
-        .{ .op = .addition, .new_line = 2, .text = "MIICertKeepDiff1" },
-        .{ .op = .addition, .new_line = 3, .text = end_tag ++ "CERTIFICATE-----" },
-        .{ .op = .addition, .new_line = 4, .text = beg ++ "RSA " ++ "PRIVATE KEY-----" },
-        .{ .op = .addition, .new_line = 5, .text = "MIIFakeDiffBody2" },
-        .{ .op = .addition, .new_line = 6, .text = "MIIFakeDiffBody3" },
-        .{ .op = .addition, .new_line = 7, .text = end_tag ++ "RSA " ++ "PRIVATE KEY-----" },
-        .{ .op = .addition, .new_line = 8, .text = "after_pem_keep4" },
-    };
-    const pem_req: permission_request.PermissionRequest = .{
-        .label = "write_file key.pem",
-        .file = .{
-            .kind = .write,
-            .intent = .mutation,
-            .scope = .workspace_files,
-            .preview = .{ .path = "key.pem", .lines = &pem_lines, .additions = pem_lines.len, .deletions = 0, .truncated = false },
-        },
-    };
-    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &pem_req, null, null);
-    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "MIICertKeepDiff1") != null);
-    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "MIIFakeDiffBody2") == null);
-    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "MIIFakeDiffBody3") == null);
-    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "after_pem_keep4") != null);
-
-    // Split old/new PEM diff state keeps added/context bodies masked across deleted or inserted END lines and preserves elision state.
-    cap.bytes.clearRetainingCapacity();
-    const split_lines = [_]diff_mod.PreviewLine{
-        .{ .op = .context, .old_line = 1, .new_line = 1, .text = beg ++ "RSA " ++ "PRIVATE KEY-----" },
-        .{ .op = .deletion, .old_line = 2, .text = "MIIOldDiffBody1" },
-        .{ .op = .deletion, .old_line = 3, .text = end_tag ++ "RSA " ++ "PRIVATE KEY-----" },
-        .{ .op = .addition, .new_line = 2, .text = "MIINewDiffBody2" },
-        .{ .op = .addition, .new_line = 3, .text = end_tag ++ "RSA " ++ "PRIVATE KEY-----" },
-        .{ .op = .context, .old_line = 4, .new_line = 4, .text = "after_split_keep5" },
-        .{ .op = .context, .old_line = 5, .new_line = 5, .text = beg ++ "EC " ++ "PRIVATE KEY-----" },
-        .{ .op = .addition, .new_line = 6, .text = end_tag ++ "EC " ++ "PRIVATE KEY-----" },
-        .{ .op = .context, .old_line = 6, .new_line = 7, .text = "MIICtxDiffBody6" },
-        .{ .op = .elision, .text = "... 2 unchanged lines" },
-        .{ .op = .context, .old_line = 9, .new_line = 10, .text = "MIIAfterElision8" },
-        .{ .op = .context, .old_line = 10, .new_line = 11, .text = end_tag ++ "EC " ++ "PRIVATE KEY-----" },
-        .{ .op = .context, .old_line = 11, .new_line = 12, .text = "after_add_end_keep7" },
-    };
-    const split_req: permission_request.PermissionRequest = .{
-        .label = "edit_file key.pem",
-        .file = .{
-            .kind = .edit,
-            .intent = .mutation,
-            .scope = .workspace_files,
-            .preview = .{ .path = "key.pem", .lines = &split_lines, .additions = 3, .deletions = 2, .truncated = false },
-        },
-    };
-    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &split_req, null, null);
-    for ([_][]const u8{ "MIIOldDiffBody1", "MIINewDiffBody2", "MIICtxDiffBody6", "MIIAfterElision8" }) |s| {
-        try std.testing.expect(std.mem.find(u8, cap.bytes.items, s) == null);
-    }
-    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "after_split_keep5") != null);
-    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "after_add_end_keep7") != null);
-
-    // Inline PEM headers do not black out following diff lines, while reversed END/BEGIN and double BEGIN at EOL stay masked.
-    cap.bytes.clearRetainingCapacity();
-    const inline_lines = [_]diff_mod.PreviewLine{
-        .{ .op = .addition, .new_line = 1, .text = "// matches '" ++ beg ++ "PRIVATE KEY-----' headers" },
-        .{ .op = .addition, .new_line = 2, .text = "const after_prose_keep9 = 1;" },
-        .{ .op = .addition, .new_line = 3, .text = "const s = \"" ++ beg ++ "PRIVATE KEY-----\";" },
-        .{ .op = .addition, .new_line = 4, .text = "const k = \"" ++ beg ++ "PRIVATE KEY-----\\nMIIInlineEsc10\\n" ++ end_tag ++ "PRIVATE KEY-----\";" },
-        .{ .op = .addition, .new_line = 5, .text = "const after_inline_keep11 = 2;" },
-        .{ .op = .addition, .new_line = 6, .text = beg ++ "RSA " ++ "PRIVATE KEY-----   \t" },
-        .{ .op = .addition, .new_line = 7, .text = "MIIRevBody12" },
-        .{ .op = .addition, .new_line = 8, .text = end_tag ++ "RSA " ++ "PRIVATE KEY----- " ++ beg ++ "RSA " ++ "PRIVATE KEY-----  " },
-        .{ .op = .addition, .new_line = 9, .text = "MIIRevBody13" },
-        .{ .op = .addition, .new_line = 10, .text = end_tag ++ "RSA " ++ "PRIVATE KEY-----" },
-        .{ .op = .addition, .new_line = 11, .text = "after_rev_keep14" },
-        .{ .op = .addition, .new_line = 12, .text = "// " ++ beg ++ "PRIVATE KEY----- and " ++ beg ++ "PRIVATE KEY-----" },
-        .{ .op = .addition, .new_line = 13, .text = "MIIDblBeginBody15" },
-        .{ .op = .addition, .new_line = 14, .text = end_tag ++ "PRIVATE KEY-----" },
-        .{ .op = .addition, .new_line = 15, .text = "after_dbl_begin_keep16" },
-        .{ .op = .addition, .new_line = 16, .text = "// " ++ beg ++ "PRIVATE KEY----- " ++ end_tag ++ "PRIVATE KEY-----" },
-        .{ .op = .addition, .new_line = 17, .text = "after_one_line_keep17" },
-    };
-    const inline_req: permission_request.PermissionRequest = .{
-        .label = "write_file parser.zig",
-        .file = .{
-            .kind = .write,
-            .intent = .mutation,
-            .scope = .workspace_files,
-            .preview = .{ .path = "parser.zig", .lines = &inline_lines, .additions = inline_lines.len, .deletions = 0, .truncated = false },
-        },
-    };
-    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &inline_req, null, null);
-    for ([_][]const u8{ "MIIInlineEsc10", "MIIRevBody12", "MIIRevBody13", "MIIDblBeginBody15" }) |s| {
-        try std.testing.expect(std.mem.find(u8, cap.bytes.items, s) == null);
-    }
-    for ([_][]const u8{
-        "' headers",
-        "after_prose_keep9",
-        "after_inline_keep11",
-        "after_rev_keep14",
-        "after_dbl_begin_keep16",
-        "after_one_line_keep17",
-    }) |s| {
-        try std.testing.expect(std.mem.find(u8, cap.bytes.items, s) != null);
-    }
-
-    // Non-leading END tags inside an open PGP block keep subsequent body lines masked; leading END (even with trailing suffix) closes it.
-    cap.bytes.clearRetainingCapacity();
-    const pgp_end_lines = [_]diff_mod.PreviewLine{
-        .{ .op = .addition, .new_line = 1, .text = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----" },
-        .{ .op = .addition, .new_line = 2, .text = "Comment: ends at " ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----" },
-        .{ .op = .addition, .new_line = 3, .text = "" },
-        .{ .op = .addition, .new_line = 4, .text = "lQOYFakePgpDiff18" },
-        .{ .op = .addition, .new_line = 5, .text = "  " ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----\";" },
-        .{ .op = .addition, .new_line = 6, .text = "after_pgp_end_keep19" },
-    };
-    const pgp_end_req: permission_request.PermissionRequest = .{
-        .label = "write_file key.asc",
-        .file = .{
-            .kind = .write,
-            .intent = .mutation,
-            .scope = .workspace_files,
-            .preview = .{ .path = "key.asc", .lines = &pgp_end_lines, .additions = pgp_end_lines.len, .deletions = 0, .truncated = false },
-        },
-    };
-    try writeCliPermissionPrompt(alloc, @ptrCast(&cap), TestCapture.write, &pgp_end_req, null, null);
-    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "lQOYFakePgpDiff18") == null);
-    try std.testing.expect(std.mem.find(u8, cap.bytes.items, "after_pgp_end_keep19") != null);
 
     // Canonical FileReview must remain unmodified.
     var vp = try rev.viewport(alloc, 0, 10);
