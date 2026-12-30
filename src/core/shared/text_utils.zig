@@ -10909,3 +10909,46 @@ test "writeJsonString replaces invalid UTF-8 bytes with \\ufffd" {
         }
     }
 }
+
+test "seeded fuzz writeJsonString always emits valid UTF-8 JSON matching std for valid UTF-8" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7461_f022);
+    const rng = prng.random();
+    const interesting = [_]u8{ 0x00, 0x08, 0x0a, 0x0d, 0x1f, '"', '\\', '/', 0x7f, 0x80, 0xbf, 0xc0, 0xc2, 0xc3, 0xa9, 0xe0, 0xe2, 0x82, 0xac, 0xed, 0xa0, 0xf0, 0x9f, 0x98, 0x80, 0xf4, 0x90, 0xfe, 0xff };
+    var buf: [64]u8 = undefined;
+
+    for (0..2000) |_| {
+        const len = rng.intRangeAtMost(usize, 0, buf.len);
+        for (buf[0..len]) |*b| {
+            b.* = if (rng.boolean()) interesting[rng.uintLessThan(usize, interesting.len)] else rng.int(u8);
+        }
+        const input = buf[0..len];
+        var actual: std.Io.Writer.Allocating = .init(alloc);
+        defer actual.deinit();
+        try writeJsonString(&actual.writer, input);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(actual.written()));
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, actual.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value == .string);
+
+        var expected_decoded: std.ArrayList(u8) = .empty;
+        defer expected_decoded.deinit(alloc);
+        var i: usize = 0;
+        while (i < input.len) {
+            if (validUtf8SequenceLength(input, i)) |seq_len| {
+                try expected_decoded.appendSlice(alloc, input[i .. i + seq_len]);
+                i += seq_len;
+            } else {
+                try expected_decoded.appendSlice(alloc, "\u{fffd}");
+                i += 1;
+            }
+        }
+        try std.testing.expectEqualStrings(expected_decoded.items, parsed.value.string);
+        if (std.unicode.utf8ValidateSlice(input)) {
+            var expected: std.Io.Writer.Allocating = .init(alloc);
+            defer expected.deinit();
+            try std.json.Stringify.encodeJsonString(input, .{}, &expected.writer);
+            try std.testing.expectEqualStrings(expected.written(), actual.written());
+        }
+    }
+}
