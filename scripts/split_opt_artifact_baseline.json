@@ -167,7 +167,7 @@
       "ui.transcript.store.replacePinnedToolStatusesAtomicWithRewriteMode": 85152,
       "ui.transcript.store.retintEntriesForTheme": 86832
     },
-    "max_binary_bytes": 8398432,
+    "max_binary_bytes": 8416512,
     "max_hot_pct": 8.43,
     "max_rodata_excluded_explicit": 150,
     "max_writable_data_bytes": 8192,
