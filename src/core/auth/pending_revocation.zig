@@ -102,6 +102,8 @@ const schema_version: i64 = 1;
 /// The lock is held for one read and one write, a Keychain call at most each,
 /// and its holder stamps it before each (`leased_lock`).
 const lock_wait_ms: i64 = native_keychain.keychain_call_ms + leased_lock.slack_ms;
+/// Caps how far ahead of `now_ms` a persisted lease may extend.
+const max_persisted_lease_ms: i64 = 5 * std.time.ms_per_min;
 
 /// The tokens of one sign-out, and what sending its revocation again takes.
 /// Borrowed. A field its source does not use is empty.
@@ -156,7 +158,7 @@ pub const Lease = struct {
 
     /// Whether a live fx, this one included, holds it now.
     fn live(self: Lease, alloc: Allocator, now_ms: i64) bool {
-        return self.until_ms > now_ms and processAlive(alloc, self.pid);
+        return self.until_ms > now_ms and self.until_ms <= now_ms +| max_persisted_lease_ms and processAlive(alloc, self.pid);
     }
 };
 
@@ -727,7 +729,12 @@ const Mutation = struct {
         const bytes = (keychain.load_fn(keychain.context, alloc) catch |err| switch (err) {
             error.StreamTooLong => return self.dropUnreadable(err),
             else => return err,
-        }) orelse return .{};
+        }) orelse {
+            const marker = self.place.source.files().keychain_marker;
+            if (marker.len != 0) self.deleteFile(marker) catch |err|
+                debug_trace.logf("auth", "stale pending revocation marker not removed source={t} err={t}", .{ self.place.source, err });
+            return .{};
+        };
         defer secret.zeroAndFree(alloc, bytes);
         return parse(alloc, bytes) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -782,12 +789,18 @@ const Mutation = struct {
         const text = try fittedText(alloc, self.place.source, list);
         defer secret.zeroAndFree(alloc, text);
         if (self.place.keychain) |keychain| {
+            const marker = self.place.source.files().keychain_marker;
+            const had_marker = fileExistsInDir(self.fx_dir.dir, marker) catch true;
+            var stored = false;
+            try io_mod.durableReplaceVerified(alloc, &self.fx_dir, marker, "1\n");
+            errdefer if (!had_marker and !stored) self.deleteFile(marker) catch |err|
+                debug_trace.logf("auth", "pending revocation marker cleanup failed source={t} err={t}", .{ self.place.source, err });
             self.restamp();
             try keychain.store_fn(keychain.context, text);
             if (self.legacy_file_present) {
                 try self.verifyKeychainWrite(alloc, keychain, text);
             }
-            try io_mod.durableReplaceVerified(alloc, &self.fx_dir, self.place.source.files().keychain_marker, "1\n");
+            stored = true;
             if (self.legacy_file_present) {
                 try self.deleteFile(self.place.source.files().record);
                 self.legacy_file_present = false;
@@ -2384,6 +2397,302 @@ test "a Keychain that refuses the write keeps nothing and leaves no marker" {
     const place: Place = .{ .source = .fx_login, .keychain = keychain.backend(), .parent = tmp.dir };
     try testing.expectError(error.KeychainWriteFailed, keepAt(testing.allocator, place, .{ .refresh_token = "r" }, 1, null));
     try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, keychain_marker));
+}
+
+const FakeOrderedKeychain = struct {
+    value: ?[]u8 = null,
+    loads: usize = 0,
+    store_calls: usize = 0,
+    fail_store: bool = false,
+    tmp: ?*testing.TmpDir = null,
+    marker_name: []const u8 = keychain_marker,
+    marker_mode_on_store: ?u32 = null,
+    store_saw_marker_check: bool = false,
+
+    fn backend(self: *FakeOrderedKeychain) KeychainBackend {
+        return .{ .context = self, .load_fn = load, .store_fn = store, .delete_fn = delete };
+    }
+
+    fn deinit(self: *FakeOrderedKeychain) void {
+        if (self.value) |value| testing.allocator.free(value);
+    }
+
+    fn load(context: ?*anyopaque, alloc: Allocator) anyerror!?[]u8 {
+        const self: *FakeOrderedKeychain = @ptrCast(@alignCast(context.?));
+        self.loads += 1;
+        const value = self.value orelse return null;
+        return try alloc.dupe(u8, value);
+    }
+
+    fn store(context: ?*anyopaque, value: []const u8) anyerror!void {
+        const self: *FakeOrderedKeychain = @ptrCast(@alignCast(context.?));
+        self.store_calls += 1;
+        if (self.tmp) |tmp| {
+            self.marker_mode_on_store = recordMode(tmp, self.marker_name) catch null;
+            self.store_saw_marker_check = true;
+        }
+        if (self.fail_store) return error.KeychainWriteFailed;
+        if (self.value) |old| testing.allocator.free(old);
+        self.value = try testing.allocator.dupe(u8, value);
+    }
+
+    fn delete(context: ?*anyopaque, alloc: Allocator) anyerror!void {
+        _ = alloc;
+        const self: *FakeOrderedKeychain = @ptrCast(@alignCast(context.?));
+        if (self.value) |old| testing.allocator.free(old);
+        self.value = null;
+    }
+};
+
+test "pending revocation writes Keychain marker durably before storing Keychain item" {
+    for ([_]Source{ .fx_login, .google, .mcp }) |source| {
+        const marker = source.files().keychain_marker;
+        // Fresh write directly to Keychain.
+        {
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            var kc: FakeOrderedKeychain = .{ .tmp = &tmp, .marker_name = marker };
+            defer kc.deinit();
+            const place: Place = .{ .source = source, .keychain = kc.backend(), .parent = tmp.dir };
+            try keepAt(testing.allocator, place, .{ .refresh_token = "tok-order-1" }, 100, null);
+            try testing.expectEqual(@as(usize, 1), kc.store_calls);
+            try testing.expect(kc.store_saw_marker_check);
+            try testing.expectEqual(@as(?u32, 0o600), kc.marker_mode_on_store);
+            try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, marker));
+
+            // Subsequent update keeps marker present before store_fn executes.
+            kc.marker_mode_on_store = null;
+            kc.store_saw_marker_check = false;
+            try keepAt(testing.allocator, place, .{ .refresh_token = "tok-order-2" }, 110, null);
+            try testing.expectEqual(@as(usize, 2), kc.store_calls);
+            try testing.expect(kc.store_saw_marker_check);
+            try testing.expectEqual(@as(?u32, 0o600), kc.marker_mode_on_store);
+        }
+        // Migration from plaintext file also writes marker before store_fn.
+        {
+            var tmp = testing.tmpDir(.{ .iterate = true });
+            defer tmp.cleanup();
+            try keepAt(testing.allocator, testPlace(&tmp, source), .{ .refresh_token = "tok-legacy" }, 50, null);
+            var kc: FakeOrderedKeychain = .{ .tmp = &tmp, .marker_name = marker };
+            defer kc.deinit();
+            const place: Place = .{ .source = source, .keychain = kc.backend(), .parent = tmp.dir };
+            try keepAt(testing.allocator, place, .{ .refresh_token = "tok-next" }, 60, null);
+            try testing.expectEqual(@as(?u32, 0o600), kc.marker_mode_on_store);
+            try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, marker));
+            try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, source.files().record));
+        }
+    }
+}
+
+test "pending revocation removes stale Keychain marker when item is absent" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var kc: FakeOrderedKeychain = .{};
+    defer kc.deinit();
+    const place: Place = .{ .source = .fx_login, .keychain = kc.backend(), .parent = tmp.dir };
+    try writeRecord(&tmp, keychain_marker, "1\n", 0o600);
+
+    var fake: FakeRevoker = .{};
+    defer fake.deinit();
+    const first = try retryAt(testing.allocator, place, 10, fake.revoker(), null);
+    try testing.expectEqual(@as(usize, 0), first.revoked);
+    try testing.expect(!first.failed);
+    try testing.expectEqual(@as(u32, 0), first.dropped);
+    try testing.expectEqual(@as(usize, 1), kc.loads);
+    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, keychain_marker));
+
+    const second = try retryAt(testing.allocator, place, 20, fake.revoker(), null);
+    try testing.expectEqual(@as(usize, 0), second.revoked);
+    try testing.expect(!second.failed);
+    try testing.expectEqual(@as(usize, 1), kc.loads);
+}
+
+test "pending revocation preserves existing Keychain marker when updating fails" {
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var kc: FakeOrderedKeychain = .{};
+    defer kc.deinit();
+    const place: Place = .{ .source = .fx_login, .keychain = kc.backend(), .parent = tmp.dir };
+
+    try keepAt(testing.allocator, place, .{ .refresh_token = "first" }, 1, null);
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, keychain_marker));
+
+    kc.fail_store = true;
+    try testing.expectError(error.KeychainWriteFailed, keepAt(testing.allocator, place, .{ .refresh_token = "second" }, 2, null));
+    try testing.expectEqual(@as(?u32, 0o600), try recordMode(&tmp, keychain_marker));
+
+    kc.fail_store = false;
+    var fake: FakeRevoker = .{};
+    defer fake.deinit();
+    const outcome = try retryAt(testing.allocator, place, 3, fake.revoker(), null);
+    try testing.expectEqual(@as(usize, 1), outcome.revoked);
+    try testing.expectEqual(@as(usize, 1), fake.sent.items.len);
+    try testing.expectEqualStrings("first", fake.sent.items[0]);
+    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, keychain_marker));
+    try testing.expect(kc.value == null);
+
+    // A stale marker with an empty Keychain is cleared even if the subsequent store fails.
+    try writeRecord(&tmp, keychain_marker, "1\n", 0o600);
+    kc.fail_store = true;
+    try testing.expectError(error.KeychainWriteFailed, keepAt(testing.allocator, place, .{ .refresh_token = "third" }, 4, null));
+    try testing.expectEqual(@as(?u32, null), try recordMode(&tmp, keychain_marker));
+}
+
+test "pending revocation caps persisted lease lifetime against future timestamps" {
+    const cap_ms: i64 = 5 * std.time.ms_per_min;
+    const now: i64 = 1_000_000;
+    const pid = processId();
+
+    var tmp = testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const place = testPlace(&tmp, .fx_login);
+
+    try keepAt(testing.allocator, place, .{ .refresh_token = "within-budget" }, now, .{ .pid = pid, .until_ms = now + sendBudgetMs(.fx_login) });
+    try keepAt(testing.allocator, place, .{ .refresh_token = "at-cap" }, now, .{ .pid = pid, .until_ms = now + cap_ms });
+    try keepAt(testing.allocator, place, .{ .refresh_token = "past-cap" }, now, .{ .pid = pid, .until_ms = now + cap_ms + 1 });
+    try keepAt(testing.allocator, place, .{ .refresh_token = "hour-ahead" }, now, .{ .pid = pid, .until_ms = now + 60 * 60 * 1000 });
+    try keepAt(testing.allocator, place, .{ .refresh_token = "max-int" }, now, .{ .pid = pid, .until_ms = std.math.maxInt(i64) });
+
+    var fake: FakeRevoker = .{};
+    defer fake.deinit();
+    const outcome = try retryAt(testing.allocator, place, now, fake.revoker(), null);
+    try testing.expectEqual(@as(usize, 3), outcome.revoked);
+    try expectKept(place, &.{ "within-budget", "at-cap" });
+
+    // A future-pinned dropped-count hold is also reclaimed immediately.
+    try saveDropped(place, 2, .{ .count = 2, .lease = .{ .pid = pid, .until_ms = std.math.maxInt(i64) } });
+    const dropped = try retryAt(testing.allocator, place, now, fake.revoker(), null);
+    try testing.expectEqual(@as(u32, 2), dropped.dropped);
+    endDroppedIn(testing.allocator, place, dropped, .told);
+
+    // Overflow guard at maxInt(i64).
+    const edge: Lease = .{ .pid = pid, .until_ms = std.math.maxInt(i64) };
+    try testing.expect(!edge.live(testing.allocator, std.math.maxInt(i64)));
+}
+
+test "pending revocation Keychain marker and lease invariants hold over randomized operations" {
+    const seed: u64 = 0x7065_6e64_2026;
+    const cap_ms: i64 = 5 * std.time.ms_per_min;
+    const pid = processId();
+    const all_tokens = [_][]const u8{ "ka", "kb", "kc", "kd", "ke", "kf", "kg", "kh" };
+    var prng: std.Random.DefaultPrng = .init(seed);
+    const random = prng.random();
+
+    for (0..40) |trial| {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        var kc: FakeOrderedKeychain = .{ .tmp = &tmp, .marker_name = keychain_marker };
+        defer kc.deinit();
+        const place: Place = .{ .source = .fx_login, .keychain = kc.backend(), .parent = tmp.dir };
+        var model: std.ArrayList(struct { token: u8, saved: i64, lease_until: ?i64 }) = .empty;
+        defer model.deinit(testing.allocator);
+        var now: i64 = 100 * day_ms;
+
+        for (0..30) |step| {
+            now += random.intRangeAtMost(i64, 1, 20_000);
+            const tok_idx = random.intRangeAtMost(u8, 0, all_tokens.len - 1);
+            const tok = all_tokens[tok_idx];
+            const op = random.intRangeAtMost(u8, 0, 5);
+            kc.fail_store = false;
+            switch (op) {
+                0, 1 => {
+                    const fail = op == 1;
+                    const lease_kind = random.intRangeAtMost(u8, 0, 4);
+                    const lease: ?Lease = switch (lease_kind) {
+                        0 => null,
+                        1 => .{ .pid = pid, .until_ms = now + 10_000 },
+                        2 => .{ .pid = pid, .until_ms = now - 1 },
+                        3 => .{ .pid = pid, .until_ms = now + 60 * 60 * 1000 },
+                        else => .{ .pid = pid, .until_ms = std.math.maxInt(i64) },
+                    };
+                    kc.fail_store = fail;
+                    const res = keepAt(testing.allocator, place, .{ .refresh_token = tok }, now, lease);
+                    if (fail) {
+                        try testing.expectError(error.KeychainWriteFailed, res);
+                    } else {
+                        try res;
+                        var found: ?usize = null;
+                        for (model.items, 0..) |item, i| if (item.token == tok_idx) {
+                            found = i;
+                            break;
+                        };
+                        if (found) |i| {
+                            if (lease) |l| model.items[i].lease_until = l.until_ms;
+                        } else {
+                            try model.append(testing.allocator, .{
+                                .token = tok_idx,
+                                .saved = now,
+                                .lease_until = if (lease) |l| l.until_ms else null,
+                            });
+                        }
+                    }
+                },
+                2 => {
+                    // Simulate crash after writing marker and before storing Keychain item.
+                    try writeRecord(&tmp, keychain_marker, "1\n", 0o600);
+                },
+                3 => {
+                    const refuse_all = random.boolean();
+                    var fake: FakeRevoker = .{ .refuse = if (refuse_all) &all_tokens else &.{} };
+                    defer fake.deinit();
+                    const outcome = try retryAt(testing.allocator, place, now, fake.revoker(), null);
+                    var expected_revoked: usize = 0;
+                    var i: usize = 0;
+                    while (i < model.items.len) {
+                        const live = if (model.items[i].lease_until) |u| u > now and u <= now +| cap_ms else false;
+                        if (!live) {
+                            if (refuse_all) {
+                                model.items[i].lease_until = null;
+                                i += 1;
+                            } else {
+                                _ = model.orderedRemove(i);
+                                expected_revoked += 1;
+                            }
+                        } else i += 1;
+                    }
+                    if (!refuse_all and outcome.revoked != expected_revoked) {
+                        std.debug.print("fuzz seed=0x{x} trial={d} step={d} revoked={d} want={d}\n", .{ seed, trial, step, outcome.revoked, expected_revoked });
+                        return error.TestUnexpectedResult;
+                    }
+                    if (model.items.len == 0) {
+                        if (try recordMode(&tmp, keychain_marker) != null) {
+                            std.debug.print("fuzz seed=0x{x} trial={d} step={d} stale marker left after retry\n", .{ seed, trial, step });
+                            return error.TestUnexpectedResult;
+                        }
+                        const loads_before = kc.loads;
+                        _ = try retryAt(testing.allocator, place, now, fake.revoker(), null);
+                        try testing.expectEqual(loads_before, kc.loads);
+                    }
+                },
+                4 => {
+                    try forgetAt(testing.allocator, place, tok);
+                    for (model.items, 0..) |item, i| if (item.token == tok_idx) {
+                        _ = model.orderedRemove(i);
+                        break;
+                    };
+                },
+                else => {
+                    for (model.items) |item| try forgetAt(testing.allocator, place, all_tokens[item.token]);
+                    model.clearRetainingCapacity();
+                },
+            }
+            const has_item = kc.value != null;
+            if (has_item != (model.items.len > 0)) {
+                std.debug.print("fuzz seed=0x{x} trial={d} step={d} op={d} has_item={} model_len={d}\n", .{ seed, trial, step, op, has_item, model.items.len });
+                return error.TestUnexpectedResult;
+            }
+            if (has_item) {
+                if (try recordMode(&tmp, keychain_marker) != @as(?u32, 0o600)) {
+                    std.debug.print("fuzz seed=0x{x} trial={d} step={d} op={d} orphaned Keychain item\n", .{ seed, trial, step, op });
+                    return error.TestUnexpectedResult;
+                }
+                if (kc.store_saw_marker_check and kc.marker_mode_on_store != @as(?u32, 0o600)) {
+                    std.debug.print("fuzz seed=0x{x} trial={d} step={d} op={d} stored without marker\n", .{ seed, trial, step, op });
+                    return error.TestUnexpectedResult;
+                }
+            }
+        }
+    }
 }
 
 test "a record that cannot be written keeps nothing and leaves what is there" {
