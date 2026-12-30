@@ -59,7 +59,9 @@
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Limits, MaxRequests, ReplyKinds, Bug
+CONSTANTS Limits, MaxRequests, ReplyKinds, Bug, EarlyStart
+
+ASSUME EarlyStart \in BOOLEAN
 
 Kinds == {"tool", "text", "cut_complete", "cut_only", "cut_closed", "cut_bad_id", "cut_text", "cut_empty"}
 Cuts == {"cut_complete", "cut_only", "cut_closed", "cut_bad_id", "cut_text", "cut_empty"}
@@ -85,11 +87,12 @@ VARIABLES
     replies,  \* each reply, in order; replies[i] answers sent[i]
     over,     \* whether each reply's observed output exceeded fx's fallback
     ran,      \* whether fx ran calls of each reply
+    carried,  \* whether a complete prefix call started early and was carried
     parts,    \* cut replies' texts since the last tool activity
     answer,   \* the replies whose text the final answer holds, 0 until it ends
     outcome   \* how the turn ended
 
-vars == <<phase, limit, steps, cuts, sent, big, replies, over, ran, parts, answer, outcome>>
+vars == <<phase, limit, steps, cuts, sent, big, replies, over, ran, carried, parts, answer, outcome>>
 
 InitWith(l) ==
     /\ phase = "waiting"
@@ -101,6 +104,7 @@ InitWith(l) ==
     /\ replies = <<>>
     /\ over = <<>>
     /\ ran = <<>>
+    /\ carried = <<>>
     /\ parts = 0
     /\ answer = 0
     /\ outcome = "none"
@@ -118,6 +122,7 @@ Reset(l) ==
     /\ replies' = <<>>
     /\ over' = <<>>
     /\ ran' = <<>>
+    /\ carried' = <<>>
     /\ parts' = 0
     /\ answer' = 0
     /\ outcome' = "none"
@@ -206,6 +211,11 @@ Runs(k) ==
     \/ k = "cut_complete" /\ Bug # "today" /\ (cuts < MaxNotes \/ Bug = "no_cap")
     \/ k \in NothingToRun /\ Bug = "run_cut"
 
+\* Whether a complete prefix call may have started early and been carried
+\* before the cut (only when EarlyStart is TRUE and a later call started).
+CarriedChoices(k) ==
+    IF EarlyStart /\ k = "cut_complete" /\ Bug # "today" THEN {FALSE, TRUE} ELSE {FALSE}
+
 \* The texts an answer holds after reply k: a cut reply's text joins the
 \* answer, and tool activity ends the answer before it.
 PartsAfter(k) ==
@@ -217,7 +227,9 @@ Reply(k, o) ==
     /\ phase = "waiting"
     /\ replies' = Append(replies, k)
     /\ over' = Append(over, o)
-    /\ ran' = Append(ran, Runs(k))
+    /\ \E c \in CarriedChoices(k) :
+         /\ carried' = Append(carried, c)
+         /\ ran' = Append(ran, Runs(k) \/ c)
     /\ parts' = PartsAfter(k)
     /\ UNCHANGED limit
     /\ CASE k = "text" ->
@@ -251,6 +263,8 @@ TypeOK ==
     /\ replies \in Seq(Kinds)
     /\ over \in Seq(BOOLEAN) /\ Len(over) = Len(replies)
     /\ ran \in Seq(BOOLEAN) /\ Len(ran) = Len(replies)
+    /\ carried \in Seq(BOOLEAN) /\ Len(carried) = Len(replies)
+    /\ ~EarlyStart => \A i \in 1..Len(carried) : ~carried[i]
     /\ parts \in 0..MaxRequests
     /\ answer \in 0..MaxRequests
     /\ outcome \in Outcomes
@@ -293,12 +307,18 @@ NoNeedlessFailure ==
         \/ CutsInARow(last) > MaxNotes
         \/ replies[last] \in NothingToRun /\ limit # 0 /\ steps >= limit
 
-\* The third cut reply in a row ends the turn as failed, with nothing run:
+\* The third cut reply in a row ends the turn as failed, with nothing run
+\* (unless EarlyStart is TRUE and a complete prefix call was already carried):
 \* fx never sends a third note in a row.
 EndsAfterThird ==
     \A i \in 1..Len(replies) :
         (replies[i] \in Cuts /\ CutsInARow(i) > MaxNotes)
-            => (Len(sent) = i /\ outcome = "failed_cut" /\ ~ran[i])
+            => (Len(sent) = i /\ outcome = "failed_cut" /\ (ran[i] => (EarlyStart /\ carried[i])))
+
+\* Only a cut_complete reply (a whole prefix call followed by another call
+\* start) may carry an early-started call, and never when EarlyStart is FALSE.
+CarriedOnlyCutComplete ==
+    \A i \in 1..Len(replies) : carried[i] => (EarlyStart /\ replies[i] = "cut_complete")
 
 FirstOf(S) == CHOOSE j \in S : \A x \in S : j <= x
 

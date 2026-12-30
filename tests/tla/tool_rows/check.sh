@@ -32,4 +32,6 @@ ToolRows mutant-b-first-row LinesNeverShrink
 ToolRows mutant-b-fold-painted LinesNeverShrink
 ToolRows simulate-ideal simulate $sim
 ToolRows simulate-nonideal simulate $sim
+ToolRows tool-rows-early-start -
+ToolRows tool-rows-early-start-mutant-unsettled-row LinesNeverShrink
 EOT

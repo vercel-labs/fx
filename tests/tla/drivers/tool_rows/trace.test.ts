@@ -200,6 +200,7 @@ function traceConfig(name: ScenarioName, upto: number, invariant: string): strin
     `  Keys <- ${name}`,
     "  Fails = {}",
     '  Class = "nonideal"',
+    "  EarlyStart = FALSE",
     `  Upto = ${upto}`,
     `INVARIANT ${invariant}`,
     "CHECK_DEADLOCK FALSE",

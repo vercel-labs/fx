@@ -49,11 +49,12 @@
 EXTENDS Naturals, Sequences, FiniteSets, TLC
 
 CONSTANTS
-  Design,  \* "current" | "a" | "b"
-  Mutant,  \* "none" | "unsettled_row" | "first_row" | "fold_painted"
-  Keys,    \* the row key each call ends on, in stream order
-  Fails,   \* the calls that end in failure
-  Class    \* "ideal" | "nonideal"
+  Design,     \* "current" | "a" | "b"
+  Mutant,     \* "none" | "unsettled_row" | "first_row" | "fold_painted"
+  Keys,       \* the row key each call ends on, in stream order
+  Fails,      \* the calls that end in failure
+  Class,      \* "ideal" | "nonideal"
+  EarlyStart  \* BOOLEAN: whether a settled command may run once the next call starts
 
 \* Call lists the configs pick with `Keys <- ...`.
 \* Skill reads before and after a command, as in the reported group.
@@ -70,6 +71,7 @@ RepeatKeys == {"open1"}
 ASSUME Design \in {"current", "a", "b"}
 ASSUME Mutant \in {"none", "unsettled_row", "first_row", "fold_painted"}
 ASSUME Class \in {"ideal", "nonideal"}
+ASSUME EarlyStart \in BOOLEAN
 
 N == Len(Keys)
 Calls == 1..N
@@ -199,11 +201,12 @@ Named(c) ==
   /\ label' = [label EXCEPT ![c] = "named"]
   /\ UNCHANGED <<stage, outcome, painted, pinned, over>>
 
-\* Calls run once the stream ends, in any order.
+\* Calls run once the stream ends, in any order; when EarlyStart is TRUE, a
+\* settled command may also run once the next call has started.
 Run(c) ==
   /\ stage[c] = 2
   /\ label[c] = "named"
-  /\ StreamDone
+  /\ StreamDone \/ (EarlyStart /\ c < N /\ stage[c + 1] >= 1 /\ Kind(Keys[c]) = "command")
   /\ stage' = [stage EXCEPT ![c] = 3]
   /\ UNCHANGED <<label, outcome, painted, pinned, over>>
 

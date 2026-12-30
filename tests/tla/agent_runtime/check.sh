@@ -105,6 +105,13 @@
 # pending-cancel-witness-reordered.cfg checks non-vacuity by reaching a cancel
 # of [running, finished, running] plus an unstarted call (NoReorderedWitness).
 #
+# EarlyStart.tla specifies the dev-only early-start design (code not landed yet)
+# for tool calls that begin while the model is still streaming. The
+# early-start-today-late, early-start-carry-next*, and early-start-simulate-next
+# configs must pass (with no CHECK_DEADLOCK FALSE). The baseline failure configs
+# (today-esc, naive-resend, claude-code) and each early-start-mutation-*.cfg
+# plant one defect that its named rule must catch.
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # Usage:
@@ -140,6 +147,8 @@ MalformedToolCall malformed-tool-call-mutation-no-reset EveryStallGetsFeedback
 MalformedToolCall malformed-tool-call-mutation-run-call MalformedNeverRuns
 MalformedToolCall malformed-tool-call-mutation-reconcile-loop ReconcileMalformedStops
 MalformedToolCall malformed-tool-call-mutation-search-reconcile SearchKeepsTools
+MalformedToolCall malformed-tool-call-early-start -
+MalformedToolCall malformed-tool-call-early-start-mutation-run-call MalformedNeverRuns
 OutputLimit output-limit -
 OutputLimit output-limit-deep -
 OutputLimit output-limit-today NoNeedlessFailure
@@ -151,12 +160,16 @@ OutputLimit output-limit-mutation-ignore-limit StepsBounded
 OutputLimit output-limit-mutation-no-raise RaisedAfterCut
 OutputLimit output-limit-mutation-lower-below-observed NeverLowerBelowObserved
 OutputLimit output-limit-mutation-drop-parts AnswerHasEveryPart
+OutputLimit output-limit-early-start -
+OutputLimit output-limit-early-start-mutation-run-cut CutCallNeverRuns
 ImitatedTurn imitated-turn -
 ImitatedTurn imitated-turn-today ImitatedCallNeverRuns
 ImitatedTurn imitated-turn-mutation-no-cap EndsAfterThird
 ImitatedTurn imitated-turn-mutation-no-reset GoesOnByItself
 ImitatedTurn imitated-turn-mutation-run-call ImitatedCallNeverRuns
 ImitatedTurn imitated-turn-mutation-ignore-limit StepsBounded
+ImitatedTurn imitated-turn-early-start -
+ImitatedTurn imitated-turn-early-start-mutation-run-call ImitatedCallNeverRuns
 ResponseLanguage response-language -
 ResponseLanguage response-language-today RequestedLanguageAccepted
 ResponseLanguage response-language-limit RequestedLanguageAccepted
@@ -184,5 +197,33 @@ PendingCancel pending-cancel-bug-drop-tail-cancelled EveryStartedHasExactlyOneOu
 PendingCancel pending-cancel-bug-skip-poll-terminal FinishedPreservedAsCompleted
 PendingCancel pending-cancel-bug-conflict-overwrite FinishedPreservedAsCompleted
 PendingCancel pending-cancel-witness-reordered NoReorderedWitness
+EarlyStart early-start-today-late -
+EarlyStart early-start-today-esc OneOutcome
+EarlyStart early-start-naive-resend StartedAtMostOnce
+EarlyStart early-start-claude-code StartedAtMostOnce
+EarlyStart early-start-carry-next -
+EarlyStart early-start-carry-next-3-calls -
+EarlyStart early-start-carry-next-ends -
+EarlyStart early-start-carry-next-hooks -
+EarlyStart early-start-mutation-break-checks-running-only StartedAtMostOnce
+EarlyStart early-start-mutation-start-before-save SavedFirst
+EarlyStart early-start-mutation-esc-drops-siblings OneOutcome
+EarlyStart early-start-mutation-says-not-run TrueOutcome
+EarlyStart early-start-mutation-resume-reruns OneOutcome
+EarlyStart early-start-mutation-pick-drops-step OneOutcome
+EarlyStart early-start-mutation-summary-forgets OneOutcome
+EarlyStart early-start-mutation-compact-while-running OneOutcome
+EarlyStart early-start-mutation-start-after-stop StopsStarting
+EarlyStart early-start-mutation-late-answer-starts StopsStarting
+EarlyStart early-start-mutation-reject-drops StartedAtMostOnce
+EarlyStart early-start-mutation-intent-wins DoneStays
+EarlyStart early-start-mutation-exit-skips-gate OneOutcome
+EarlyStart early-start-mutation-limit-drops-last OneOutcome
+EarlyStart early-start-mutation-refusals-forgotten RefusalsEnd
+EarlyStart early-start-mutation-skips-ineligible StartedIsPrefix
+EarlyStart early-start-mutation-ignores-blocked StartedIsPrefix
+EarlyStart early-start-mutation-early-asks NoPromptOrReviewEarly
+EarlyStart early-start-mutation-hooks-starts-early HooksSkipEarly
+EarlyStart early-start-simulate-next simulate -simulate num=60000 -depth 120 -seed 7
 
 VERDICTS

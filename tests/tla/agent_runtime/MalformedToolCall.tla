@@ -19,8 +19,11 @@
 (* A reply is one of:                                                      *)
 (*   "tool"            a valid local tool call, which fx runs              *)
 (*   "text"            a final answer                                      *)
-(*   "malformed"       a local tool call, then MALFORMED_FUNCTION_CALL     *)
-(*   "malformed_bare"  MALFORMED_FUNCTION_CALL with no call and no text    *)
+(*   "malformed"          a local tool call, then MALFORMED_FUNCTION_CALL  *)
+(*   "malformed_bare"     MALFORMED_FUNCTION_CALL with no call and no text *)
+(*   "malformed_carried"  only when EarlyStart is TRUE: a valid prefix call*)
+(*                        started early and was carried before a later     *)
+(*                        call triggered MALFORMED_FUNCTION_CALL           *)
 (*   "search_failed"   a provider search start, then a provider error      *)
 (*   "transient"       a provider error with no call: a server failure     *)
 (*   "unsafe_failed"   a provider error after a provider tool start that   *)
@@ -52,13 +55,15 @@
 (***************************************************************************)
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Limits, MaxRequests, ReplyKinds, Bug
+CONSTANTS Limits, MaxRequests, ReplyKinds, Bug, EarlyStart
 
-Kinds == {"tool", "text", "malformed", "malformed_bare", "search_failed", "transient", "unsafe_failed"}
-Malformed == {"malformed", "malformed_bare"}
+ASSUME EarlyStart \in BOOLEAN
+
+Kinds == {"tool", "text", "malformed", "malformed_bare", "malformed_carried", "search_failed", "transient", "unsafe_failed"}
+Malformed == {"malformed", "malformed_bare", "malformed_carried"}
 ServerFailures == {"transient", "search_failed", "unsafe_failed"}
 \* Replies that stream a tool call or a tool start before they end.
-ToolStarts == {"tool", "malformed", "search_failed", "unsafe_failed"}
+ToolStarts == {"tool", "malformed", "malformed_carried", "search_failed", "unsafe_failed"}
 Carries == {"prompt", "tools", "feedback1", "feedback2", "resend", "regenerate", "search", "reconcile"}
 Feedback == {"feedback1", "feedback2"}
 StepStarts == {"prompt", "tools"}
@@ -78,9 +83,10 @@ VARIABLES
     waited,    \* whether fx waited the backoff before each request
     replies,   \* each reply, in order; replies[i] answers sent[i]
     ran,       \* whether fx ran each reply's tool calls
+    carried,   \* whether a valid prefix call started early and was carried
     outcome    \* how the turn ended
 
-vars == <<phase, limit, steps, count, evidence, sent, tools, waited, replies, ran, outcome>>
+vars == <<phase, limit, steps, count, evidence, sent, tools, waited, replies, ran, carried, outcome>>
 
 InitWith(l) ==
     /\ phase = "waiting"
@@ -93,6 +99,7 @@ InitWith(l) ==
     /\ waited = <<FALSE>>
     /\ replies = <<>>
     /\ ran = <<>>
+    /\ carried = <<>>
     /\ outcome = "none"
 
 Init == \E l \in Limits : InitWith(l)
@@ -109,6 +116,7 @@ Reset(l) ==
     /\ waited' = <<FALSE>>
     /\ replies' = <<>>
     /\ ran' = <<>>
+    /\ carried' = <<>>
     /\ outcome' = "none"
 
 \* The request the current reply answers.
@@ -178,7 +186,7 @@ MalformedReply(k) ==
        ELSE IF Bug = "run_call" /\ k = "malformed"
          THEN RunTools
        ELSE /\ count' = count + 1
-            /\ evidence' = IF k = "malformed" THEN "unexecuted" ELSE evidence
+            /\ evidence' = IF k \in {"malformed", "malformed_carried"} THEN "unexecuted" ELSE evidence
             /\ IF count + 1 <= 2 \/ Bug = "no_cap"
                  THEN SendFeedback(IF count + 1 > 2 THEN 2 ELSE count + 1)
                  ELSE Finish("failed_malformed")
@@ -190,17 +198,24 @@ ServerFailure(k) ==
                      [] k = "unsafe_failed" -> "uncertain"
     /\ Resend(evidence')
 
+\* Whether a valid prefix call started early and was carried before a later
+\* call failed as malformed (never when EarlyStart is FALSE or during reconcile).
+Carried(k) ==
+    EarlyStart /\ k = "malformed_carried" /\ Answered # "reconcile" /\ Bug # "today"
+
 \* fx runs the calls of a valid tool reply that does not answer a request
 \* with tools off, also when no step is left after it. run_call: it runs a
 \* malformed reply's streamed call too.
 Runs(k) ==
     /\ ~(Answered = "reconcile" /\ k \in ToolStarts)
-    /\ k = "tool" \/ (k = "malformed" /\ Bug = "run_call")
+    /\ (k = "tool" \/ (k = "malformed" /\ Bug = "run_call") \/ Carried(k))
 
 Reply(k) ==
     /\ phase = "waiting"
+    /\ k = "malformed_carried" => EarlyStart
     /\ replies' = Append(replies, k)
     /\ ran' = Append(ran, Runs(k))
+    /\ carried' = Append(carried, Carried(k))
     /\ UNCHANGED limit
     /\ IF Answered = "reconcile" /\ k \in ToolStarts
          \* A tool call or start while tools are off ends the turn for
@@ -237,6 +252,8 @@ TypeOK ==
     /\ Len(tools) = Len(sent) /\ Len(waited) = Len(sent)
     /\ replies \in Seq(Kinds)
     /\ ran \in Seq(BOOLEAN) /\ Len(ran) = Len(replies)
+    /\ carried \in Seq(BOOLEAN) /\ Len(carried) = Len(replies)
+    /\ ~EarlyStart => \A i \in 1..Len(carried) : ~carried[i]
     /\ outcome \in Outcomes
 
 \* Where the step that holds request i starts.
@@ -249,9 +266,15 @@ StepStart(i) ==
 MalformedInStep(i) ==
     Cardinality({j \in StepStart(i)..i : replies[j] \in Malformed})
 
-\* A malformed reply's call never runs.
+\* A malformed reply's call never runs. When EarlyStart is TRUE, a valid prefix
+\* call that started before a later malformed call may be carried.
 MalformedNeverRuns ==
-    \A i \in 1..Len(replies) : replies[i] \in Malformed => ~ran[i]
+    \A i \in 1..Len(replies) : replies[i] \in Malformed => (ran[i] => (EarlyStart /\ carried[i]))
+
+\* Only a valid prefix call carried before a malformed call (never during
+\* reconcile, and never when EarlyStart is FALSE) sets carried.
+CarriedOnlyValidPrefix ==
+    \A i \in 1..Len(replies) : carried[i] => (EarlyStart /\ replies[i] = "malformed_carried" /\ sent[i] # "reconcile")
 
 \* Feedback follows only a malformed reply.
 FeedbackOnlyAfterMalformed ==

@@ -315,6 +315,7 @@ async function runTrace(observations: Observation[], bug: string, parent: string
     "  MaxRequests = 1000",
     `  ReplyKinds = {${MODEL_KINDS.map(str).join(", ")}}`,
     `  Bug = ${str(bug)}`,
+    "  EarlyStart = FALSE",
     "INVARIANT NotAllMatched",
     "CHECK_DEADLOCK FALSE",
     "",
