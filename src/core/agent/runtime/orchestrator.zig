@@ -15312,8 +15312,10 @@ const StepExitScope = struct {
     /// Set when steering joins the step and the loop runs it again: the
     /// host's step goes on, so it does not end here.
     step_continues: ?*const bool = null,
+    prior_api_key: ?[]u8 = null,
 
     noinline fn release(self: *const StepExitScope) void {
+        if (self.prior_api_key) |key| secret.zeroAndFree(std.heap.c_allocator, key);
         if (self.settled_vision_ids) |list| mem_utils.deinitList(self.arena, list);
         if (self.preparation_batch) |batch| batch.deinit(self.arena, self.arena);
         if (self.stream_result_set) |set| {
@@ -17906,6 +17908,9 @@ fn processQueuedPromptLoop(
                     .already_replayed = auth_retry_used,
                 });
                 if (auth_replay == .refresh_and_replay) {
+                    // `auth_retry_used` allows at most one refresh replay per `send:` loop.
+                    if (!renews_on_replay and job.credential_source != .host_managed and active_api_key.len > 0)
+                        step_scope.prior_api_key = try std.heap.c_allocator.dupe(u8, active_api_key);
                     const renewed = renews_on_replay or try renewRejectedCredentialForJob(
                         deps,
                         std.heap.c_allocator,
@@ -17926,6 +17931,7 @@ fn processQueuedPromptLoop(
                             },
                             .host_managed => {},
                         }
+                        model_request.prior_api_key = step_scope.prior_api_key;
                         stream_result.deinit(arena);
                         stream_result_set = false;
                         const gate = gateway_delivery.gate;
@@ -17949,6 +17955,8 @@ fn processQueuedPromptLoop(
                 }
                 break :send;
             }
+            if (step_scope.prior_api_key) |key| secret.zeroAndFree(std.heap.c_allocator, key);
+            step_scope.prior_api_key = null;
             if (comptime !build_options.libfx) {
                 if (provider_events.saved_running_search) step_saved_running_search = true;
             }
