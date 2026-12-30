@@ -1694,6 +1694,55 @@ jobs:
           tests/tla/configured_provider/check.sh
           bun tests/tla/drivers/configured_provider/driver.ts --self-check
 
+  tla-additional-models:
+    name: TLA+ additional models
+    if: >-
+      (github.event_name == 'schedule' && github.event.schedule == '7 2 * * *') ||
+      (github.event_name == 'workflow_dispatch' && ((inputs.suite == 'all' && inputs.target == '') || inputs.suite == 'tla'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      AI_GATEWAY_API_KEY: ""
+      VERCEL_OIDC_TOKEN: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Model-check additional TLA+ models
+        run: |
+          set -euo pipefail
+          jar="$RUNNER_TEMP/tla2tools.jar"
+          scripts/download-tla2tools.sh "$jar"
+          export TLA2TOOLS_JAR="$jar"
+          export TMPDIR="$RUNNER_TEMP"
+          tests/tla/activity_row/check.sh
+          tests/tla/agents_menu/check.sh
+          tests/tla/ask_presentation/check.sh
+          tests/tla/auto_classifier/check.sh
+          tests/tla/cache_warming/check.sh
+          tests/tla/cancel_notice/check.sh
+          tests/tla/chat_completions/check.sh
+          tests/tla/cli/check.sh
+          tests/tla/durable/check.sh
+          tests/tla/fast_talker/check.sh
+          tests/tla/full_detail/check.sh
+          tests/tla/grok_oauth/check.sh
+          tests/tla/herdr/check.sh
+          tests/tla/loop_wake/check.sh
+          tests/tla/resize_runtime/check.sh
+          tests/tla/rex_rename/check.sh
+          tests/tla/rex_rule/check.sh
+          tests/tla/sandbox/check.sh
+          tests/tla/saved_turn/check.sh
+          tests/tla/secret/check.sh
+          tests/tla/shell_eval_error/check.sh
+          tests/tla/skills/check.sh
+          tests/tla/terminal_cancel/check.sh
+          tests/tla/tool_admission/check.sh
+          tests/tla/tool_bridge/check.sh
+          tests/tla/tool_rows/check.sh
+          tests/tla/web/check.sh
+          tests/tla/worker_queue/check.sh
+
   # ============================================================================
   # macOS binary size
   # ============================================================================

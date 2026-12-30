@@ -7220,4 +7220,360 @@ await withHost(grantRuns(new Set(), true), { env: { FX_PERMISSION_MODE: "ask" } 
       await Promise.all(selected.slice(i, i + 4).map(runSeed));
     }
   }, isNightly ? 480_000 : 180_000);
+
+  type PermMode = "ask" | "auto" | "full-access";
+  const permFooter = (mode: PermMode) => (mode === "full-access" ? "full access ·" : `${mode} ·`);
+  const nextPermMode = (mode: PermMode): PermMode => (mode === "ask" ? "auto" : mode === "auto" ? "full-access" : "ask");
+  const readTrace = (path: string) => (existsSync(path) ? readFileSync(path, "utf8") : "");
+  const readSettingsMode = (home: string) =>
+    (JSON.parse(readFileSync(join(home, ".fx", "settings.json"), "utf8")) as { permission_mode?: string }).permission_mode;
+
+  const spawnIdleAlpha = (body: string): Response => {
+    const texts = userTexts(body);
+    if ((texts[0] ?? "").includes("ALPHA_PERM_TASK")) return text("alpha_perm_ok", "ALPHA_PERM_READY");
+    if (reportTurn(body)) return text("main_perm_done", "MAIN_PERM_REPORT");
+    if (!answered(body)) {
+      return call("spawn_alpha_perm", "subagent", {
+        request: { action: "message", agent: "alpha", message: "ALPHA_PERM_TASK" },
+      });
+    }
+    return text("main_perm_sent", "MAIN_PERM_SENT");
+  };
+
+  async function waitPermTrace(trace: string, mark: number, needle: string, session: TmuxSession, label: string) {
+    await waitUntil(
+      `${label} (${needle})`,
+      () => readTrace(trace).slice(mark).includes(needle),
+      15_000,
+      session,
+      () => `trace_tail=${JSON.stringify(readTrace(trace).slice(mark))}`,
+    );
+    return readTrace(trace).slice(mark);
+  }
+
+  async function waitFooterMode(session: TmuxSession, mode: PermMode, label: string) {
+    const prefix = permFooter(mode);
+    return await waitShows(
+      session,
+      `${label} footer ${prefix}`,
+      (pane) => pane.split("\n").some((line) => line.startsWith(prefix)),
+      15_000,
+    );
+  }
+
+  async function switchPermAgent(session: TmuxSession, target: "main" | "alpha") {
+    await showNamedAgent(session, target);
+    const marker = target === "alpha" ? "ALPHA_PERM_READY" : "MAIN_PERM_SENT";
+    await waitShows(session, `${target} screen`, (pane) => pane.includes(marker), 15_000);
+    await session.waitForComposer(15_000);
+  }
+
+  async function startWithIdleAlpha(run: (host: Host & { trace: string }) => Promise<void>) {
+    const trace = join(tmpdir(), `fx-subagent-perm-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.log`);
+    try {
+      await withHost(
+        spawnIdleAlpha,
+        {
+          settings: { permission_mode: "auto", yolo_acknowledged: true },
+          env: { FX_PERMISSION_MODE: undefined, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "permission,host" },
+        },
+        async (host) => {
+          await waitFooterMode(host.session, "auto", "initial main");
+          await host.session.sendText("SPAWN_ALPHA_PERM");
+          await waitShows(
+            host.session,
+            "alpha started and reported",
+            (pane) => sentRow("alpha").test(pane) && pane.includes("MAIN_PERM_REPORT"),
+            30_000,
+          );
+          await host.session.waitForComposer(15_000);
+          await run({ ...host, trace });
+        },
+      );
+    } finally {
+      rmSync(trace, { force: true });
+    }
+  }
+
+  test(
+    "subagent permission reset clears override and persists owner ask without persisting subagent override",
+    async () => {
+      await startWithIdleAlpha(async ({ home, session, trace }) => {
+        await switchPermAgent(session, "alpha");
+        await waitFooterMode(session, "auto", "alpha initial");
+
+        // Subagent override to full-access must stay out of settings.json.
+        let mark = readTrace(trace).length;
+        await session.sendText("/permissions full-access");
+        await waitFooterMode(session, "full-access", "alpha full-access");
+        let slice = await waitPermTrace(trace, mark, "interactive_permission_mode_selected mode=full-access", session, "alpha select");
+        expect(slice).not.toContain("interactive_permission_mode_persisted");
+        expect(readSettingsMode(home)).toBe("auto");
+        expect(readTrace(trace)).not.toContain("interactive_permission_mode_persisted mode=full-access");
+
+        // Confirm main stays auto and alpha keeps its override across switches.
+        await switchPermAgent(session, "main");
+        await waitFooterMode(session, "auto", "main still auto");
+        mark = readTrace(trace).length;
+        await session.sendText("/permissions auto");
+        await waitPermTrace(trace, mark, "interactive_permission_mode_persisted mode=auto", session, "main auto");
+        expect(readSettingsMode(home)).toBe("auto");
+
+        await switchPermAgent(session, "alpha");
+        await waitFooterMode(session, "full-access", "alpha kept full-access");
+
+        // Reset on alpha clears its override, resets main to ask, and persists ask.
+        mark = readTrace(trace).length;
+        await session.sendText("/permissions reset");
+        await waitShows(
+          session,
+          "reset notice and ask footer on alpha",
+          (pane) =>
+            pane.includes("permissions reset to ask, session grants cleared") &&
+            pane.split("\n").some((line) => line.startsWith("ask ·")),
+          15_000,
+        );
+        slice = await waitPermTrace(trace, mark, "interactive_permission_mode_selected mode=ask", session, "alpha reset");
+        const resetIdx = slice.indexOf("permission_reset");
+        const persistIdx = slice.indexOf("interactive_permission_mode_persisted mode=ask");
+        expect(resetIdx).toBeGreaterThanOrEqual(0);
+        expect(slice).toContain("subagent=true override_cleared=true");
+        expect(persistIdx).toBeGreaterThan(resetIdx);
+        expect(readSettingsMode(home)).toBe("ask");
+        expect(readTrace(trace)).not.toContain("interactive_permission_mode_persisted mode=full-access");
+
+        // Shift+Tab on alpha also stays out of settings.json.
+        mark = readTrace(trace).length;
+        await session.sendKeys("BTab");
+        await waitFooterMode(session, "auto", "alpha BTab");
+        slice = await waitPermTrace(trace, mark, "interactive_permission_mode_selected mode=auto", session, "alpha BTab");
+        expect(slice).not.toContain("interactive_permission_mode_persisted");
+        expect(readSettingsMode(home)).toBe("ask");
+
+        // Main reflects the reset to ask.
+        await switchPermAgent(session, "main");
+        await waitFooterMode(session, "ask", "main after alpha reset");
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "subagent permission transitions keep settings and footers consistent under seeded fuzz",
+    async () => {
+      await startWithIdleAlpha(async ({ home, session, trace }) => {
+        let seed = 0x5a17c3e1 >>> 0;
+        const next = (n: number) => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % n);
+        let screen: "main" | "alpha" = "main";
+        let ownerMode: PermMode = "auto";
+        let alphaOverride: PermMode | null = null;
+        let persisted: PermMode = "auto";
+        const effective = () => (screen === "main" ? ownerMode : (alphaOverride ?? ownerMode));
+        const modes: PermMode[] = ["ask", "auto", "full-access"];
+        const history: string[] = [];
+
+        try {
+          for (let step = 0; step < 24; step += 1) {
+            const op = next(6);
+            if (op === 0) {
+              const target = screen === "main" ? "alpha" : "main";
+              history.push(`${step}:switch:${target}`);
+              await switchPermAgent(session, target);
+              screen = target;
+              await waitFooterMode(session, effective(), history.at(-1)!);
+            } else if (op <= 3) {
+              const target = modes[op - 1]!;
+              history.push(`${step}:${screen}:select:${target}`);
+              const mark = readTrace(trace).length;
+              await session.sendText(`/permissions ${target}`);
+              if (screen === "main") {
+                ownerMode = target;
+                persisted = target;
+              } else {
+                alphaOverride = target;
+              }
+              const slice = await waitPermTrace(trace, mark, `interactive_permission_mode_selected mode=${target}`, session, history.at(-1)!);
+              if (screen === "main") {
+                expect(slice).toContain(`interactive_permission_mode_persisted mode=${target}`);
+              } else {
+                expect(slice).not.toContain("interactive_permission_mode_persisted");
+              }
+              await waitFooterMode(session, effective(), history.at(-1)!);
+            } else if (op === 4) {
+              const target = nextPermMode(effective());
+              history.push(`${step}:${screen}:btab:${target}`);
+              const mark = readTrace(trace).length;
+              await session.sendKeys("BTab");
+              if (screen === "main") {
+                ownerMode = target;
+                persisted = target;
+              } else {
+                alphaOverride = target;
+              }
+              const slice = await waitPermTrace(trace, mark, `interactive_permission_mode_selected mode=${target}`, session, history.at(-1)!);
+              if (screen === "main") {
+                expect(slice).toContain(`interactive_permission_mode_persisted mode=${target}`);
+              } else {
+                expect(slice).not.toContain("interactive_permission_mode_persisted");
+              }
+              await waitFooterMode(session, effective(), history.at(-1)!);
+            } else {
+              const wasSub = screen === "alpha";
+              const hadOverride = alphaOverride !== null;
+              history.push(`${step}:${screen}:reset`);
+              const mark = readTrace(trace).length;
+              await session.sendText("/permissions reset");
+              ownerMode = "ask";
+              persisted = "ask";
+              alphaOverride = null;
+              const slice = await waitPermTrace(trace, mark, "interactive_permission_mode_selected mode=ask", session, history.at(-1)!);
+              const resetIdx = slice.indexOf("permission_reset");
+              const persistIdx = slice.indexOf("interactive_permission_mode_persisted mode=ask");
+              expect(resetIdx).toBeGreaterThanOrEqual(0);
+              expect(slice).toContain(`subagent=${wasSub} override_cleared=${hadOverride}`);
+              expect(persistIdx).toBeGreaterThan(resetIdx);
+              await waitFooterMode(session, effective(), history.at(-1)!);
+            }
+            expect(readSettingsMode(home)).toBe(persisted);
+          }
+        } catch (err) {
+          throw new Error(
+            `history=${JSON.stringify(history)}\ntrace=${readTrace(trace)}\n${err instanceof Error ? err.message : String(err)}`,
+            { cause: err },
+          );
+        }
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "subagent permission reset on main clears override and persists ask",
+    async () => {
+      await startWithIdleAlpha(async ({ home, session, trace }) => {
+        await switchPermAgent(session, "alpha");
+        await waitFooterMode(session, "auto", "alpha initial");
+        await session.sendText("/permissions full-access");
+        await waitFooterMode(session, "full-access", "alpha full-access");
+        expect(readSettingsMode(home)).toBe("auto");
+
+        await switchPermAgent(session, "main");
+        await waitFooterMode(session, "auto", "main before reset");
+
+        const mark = readTrace(trace).length;
+        await session.sendText("/permissions reset");
+        await waitShows(
+          session,
+          "reset notice and ask footer on main",
+          (pane) =>
+            pane.includes("permissions reset to ask, session grants cleared") &&
+            pane.split("\n").some((line) => line.startsWith("ask ·")),
+          15_000,
+        );
+        const slice = await waitPermTrace(trace, mark, "interactive_permission_mode_selected mode=ask", session, "main reset");
+        const resetIdx = slice.indexOf("permission_reset");
+        const persistIdx = slice.indexOf("interactive_permission_mode_persisted mode=ask");
+        expect(resetIdx).toBeGreaterThanOrEqual(0);
+        expect(slice).toContain("subagent=false override_cleared=true");
+        expect(persistIdx).toBeGreaterThan(resetIdx);
+        expect(readSettingsMode(home)).toBe("ask");
+
+        await switchPermAgent(session, "alpha");
+        await waitFooterMode(session, "ask", "alpha after main reset");
+      });
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "subagent permission reset on nested child clears ancestor override without escalating",
+    async () => {
+      const trace = join(tmpdir(), `fx-nested-perm-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2)}.log`);
+      const spawnNested = (body: string): Response => {
+        const latest = userTexts(body).at(-1) ?? "";
+        if (latest.includes("BETA_PERM_TASK")) return text("beta_perm_ok", "BETA_PERM_READY");
+        if (reportTurn(body)) return text("nest_report_ok", "NEST_REPORT_DONE");
+        if (latest.includes("ALPHA_NEST_TASK")) {
+          if (answered(body)) return text("alpha_nest_sent", "ALPHA_NEST_SENT");
+          return call("spawn_beta_perm", "subagent", {
+            request: { action: "message", agent: "beta", message: "BETA_PERM_TASK" },
+          });
+        }
+        if (latest.includes("SPAWN_NESTED_PERM")) {
+          if (answered(body)) return text("main_nest_sent", "MAIN_NEST_SENT");
+          return call("spawn_alpha_lead", "subagent", {
+            request: { action: "message", agent: "alpha", profile: "lead", message: "ALPHA_NEST_TASK" },
+          });
+        }
+        return text("nest_idle", "NEST_IDLE");
+      };
+      try {
+        await withHost(
+          spawnNested,
+          {
+            settings: { permission_mode: "ask", yolo_acknowledged: true },
+            env: { FX_PERMISSION_MODE: undefined, FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "permission,host" },
+          },
+          async ({ home, session }) => {
+            writeProfile(home, "lead", { description: "Starts a nested subagent", tools: ["shell", "subagent"] });
+            await waitFooterMode(session, "ask", "initial main");
+            await session.sendText("SPAWN_NESTED_PERM");
+            await waitShows(
+              session,
+              "alpha started by main",
+              (pane) => sentRow("alpha").test(pane) && pane.includes("MAIN_NEST_SENT"),
+              30_000,
+            );
+
+            await showNamedAgent(session, "alpha");
+            await waitShows(
+              session,
+              "beta started by alpha",
+              (pane) => sentRow("beta").test(pane) && pane.includes("ALPHA_NEST_SENT"),
+              30_000,
+            );
+            await session.waitForComposer(15_000);
+
+            await session.sendText("/permissions full-access");
+            await waitFooterMode(session, "full-access", "alpha full-access");
+            expect(readSettingsMode(home)).toBe("ask");
+
+            await showNamedAgent(session, "beta");
+            await waitShows(session, "beta screen", (pane) => pane.includes("BETA_PERM_READY"), 30_000);
+            await session.waitForComposer(15_000);
+            await waitFooterMode(session, "full-access", "beta inherited full-access");
+
+            await session.sendText("/permissions ask");
+            await waitFooterMode(session, "ask", "beta override ask");
+
+            const mark = readTrace(trace).length;
+            await session.sendText("/permissions reset");
+            await waitShows(
+              session,
+              "reset notice and ask footer on beta",
+              (pane) =>
+                pane.includes("permissions reset to ask, session grants cleared") &&
+                pane.split("\n").some((line) => line.startsWith("ask ·")),
+              15_000,
+            );
+            const slice = await waitPermTrace(trace, mark, "interactive_permission_mode_selected mode=ask", session, "beta reset");
+            expect(slice).toContain("subagent=true override_cleared=true");
+            expect(readSettingsMode(home)).toBe("ask");
+            await waitFooterMode(session, "ask", "beta remains ask after reset");
+
+            await showNamedAgent(session, "alpha");
+            await waitShows(session, "alpha screen after reset", (pane) => pane.includes("ALPHA_NEST_SENT"), 15_000);
+            await waitFooterMode(session, "ask", "alpha dropped to ask");
+
+            await showNamedAgent(session, "main");
+            await waitShows(session, "main screen after reset", (pane) => pane.includes("MAIN_NEST_SENT"), 15_000);
+            await waitFooterMode(session, "ask", "main ask");
+          },
+        );
+      } finally {
+        rmSync(trace, { force: true });
+      }
+    },
+    TIMEOUT,
+  );
 });
