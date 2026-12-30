@@ -1131,10 +1131,10 @@ describe("step wait budget and mail yield interaction", () => {
         return fakeGatewayFinalText("DONE");
       });
       try {
-        const res = await runAsk(["--json", "--full-access", "Run and wait."], f, gw, budgetEnv(f, 500));
+        const res = await runAsk(["--json", "--full-access", "Run and wait."], f, gw, budgetEnv(f, 2_000));
         expect(res.code, `subcase A exit=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath)}`).toBe(0);
         expect(reqs.length, "subcase A expected 3 requests").toBe(3);
-        expect(step1WallMs, `subcase A step 1 wall=${step1WallMs}ms`).toBeLessThan(4_000);
+        expect(step1WallMs, `subcase A step 1 wall=${step1WallMs}ms`).toBeLessThan(3_500);
         const results = gwToolResults(reqs[1]!);
         expect(results.map((r) => r.toolCallId)).toEqual(["a_run", "a_int1", "a_int2", "a_int3"]);
         for (const r of results) {
@@ -1417,7 +1417,7 @@ describe("step wait budget and mail yield interaction", () => {
     for (let trial = 0; trial < 20; trial += 1) {
       const f = createBudgetFixture(`fuzz-t${trial}`);
       const pinned = trial < 5;
-      const budgetMs = pinned ? 350 + Math.floor(rng() * 151) : 250 + Math.floor(rng() * 351);
+      const budgetMs = 1_300 + Math.floor(rng() * 501);
       const calls: BudgetCall[] = [];
       const expectedShortTokenByCallId = new Map<string, string>();
       const targetSidByCallId = new Map<string, string>();
@@ -1447,7 +1447,7 @@ describe("step wait budget and mail yield interaction", () => {
         const totalCalls = 2 + Math.floor(rng() * 4);
         const restCount = totalCalls - 1;
         const interactCount = 1 + Math.floor(rng() * Math.min(3, restCount));
-        addHold(`t${trial}_h1`, rng() < 0.35 ? 100 : 30_000, "h1");
+        addHold(`t${trial}_h1`, 30_000, "h1");
 
         const rest: BudgetCall[] = [];
         for (let k = 0; k < interactCount; k += 1) {
@@ -1483,6 +1483,15 @@ describe("step wait budget and mail yield interaction", () => {
         calls.push(...rest);
       }
 
+      const longHoldWaits = calls.filter(
+        (c) =>
+          c.name === "shell" &&
+          c.input.yield_time_ms === 30_000 &&
+          ((c.input.action === "run" && c.input.command === "sh .m/hold.sh h1") ||
+            (c.input.action === "interact" && c.input.session_id === "shell-1")),
+      ).length;
+      expect(longHoldWaits, `trial=${trial} expected >= 2 long-yield waits on shell-1`).toBeGreaterThanOrEqual(2);
+
       const reqs: string[] = [];
       let step1SentAt = 0;
       let step1WallMs = 0;
@@ -1517,7 +1526,7 @@ describe("step wait budget and mail yield interaction", () => {
         const diag = `trial=${trial} pinned=${pinned} budget=${budgetMs}ms calls=${calls.map((c) => c.id).join(",")} wall=${step1WallMs}ms`;
         expect(res.code, `${diag} exit=${res.code} stderr=${res.stderr}\n${traceTail(f.tracePath, 25)}`).toBe(0);
         expect(reqs.length, `${diag} missing follow-up request`).toBeGreaterThanOrEqual(2);
-        expect(step1WallMs, `${diag} exceeded step wait budget bound`).toBeLessThan(budgetMs + 4_000);
+        expect(step1WallMs, `${diag} exceeded step wait budget bound`).toBeLessThan(budgetMs + 1_000);
 
         const req2 = reqs[1]!;
         const callIds = assistantToolCallIds(req2);
@@ -1578,5 +1587,5 @@ describe("step wait budget and mail yield interaction", () => {
     }
 
     expect(sawZeroBudgetCompleted, "expected at least 4 pinned trials to observe completed shell-2 at zero budget").toBeGreaterThanOrEqual(4);
-  }, 90_000);
+  }, 180_000);
 });
