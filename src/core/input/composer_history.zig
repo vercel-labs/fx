@@ -472,7 +472,60 @@ pub const State = struct {
         self.resetNavigation(alloc);
     }
 
-    pub fn resetNavigation(self: *State, alloc: Allocator) void {
+    /// Moves or inserts `texts` (oldest-first, keeping each prompt's newest
+    /// position) to the newest end of `self.entries`, dropping exact-text
+    /// duplicates from older entries and trimming oldest entries past
+    /// `max_entries`. Preserves existing `Snapshot` metadata and image-snapshot
+    /// ownership, resets navigation on success, and leaves `self` untouched on
+    /// allocation failure.
+    pub fn promoteTexts(self: *State, alloc: Allocator, texts: []const []const u8, max_entries: usize) !void {
+        if (texts.len == 0) return;
+        if (max_entries == 0) return self.clear(alloc);
+        const old = self.entries.items;
+        const total_cap = @min(max_entries, old.len +| texts.len);
+        var stack_origins: [100]usize = undefined;
+        const origins = if (total_cap <= stack_origins.len) stack_origins[0..total_cap] else try alloc.alloc(usize, total_cap);
+        defer if (total_cap > stack_origins.len) alloc.free(origins);
+        var next: std.ArrayList(Snapshot) = .empty;
+        try next.ensureTotalCapacity(alloc, total_cap);
+        errdefer {
+            for (next.items, 0..) |*entry, idx| if (origins[idx] == old.len) entry.deinit(alloc);
+            next.deinit(alloc);
+        }
+
+        var ti = texts.len;
+        while (ti > 0 and next.items.len < max_entries) : (ti -= 1) {
+            const text = texts[ti - 1];
+            if (findEntryText(next.items, text) != null) continue;
+            const origin = findEntryText(old, text) orelse old.len;
+            origins[next.items.len] = origin;
+            next.appendAssumeCapacity(if (origin < old.len) old[origin] else try Snapshot.initCopy(alloc, text, &.{}, &.{}, &.{}, &.{}));
+        }
+        const promoted_len = next.items.len;
+        var oi = old.len;
+        while (oi > 0 and next.items.len < max_entries) : (oi -= 1) {
+            const text = old[oi - 1].text.items;
+            if (findEntryText(next.items[0..promoted_len], text) != null or (next.items.len > promoted_len and std.mem.eql(u8, next.items[next.items.len - 1].text.items, text))) continue;
+            origins[next.items.len] = oi - 1;
+            next.appendAssumeCapacity(old[oi - 1]);
+        }
+
+        for (origins[0..next.items.len]) |origin| {
+            if (origin < old.len) old[origin] = .{};
+        }
+        self.clear(alloc);
+        std.mem.reverse(Snapshot, next.items);
+        self.entries.deinit(alloc);
+        self.entries = next;
+    }
+
+    fn findEntryText(items: []const Snapshot, text: []const u8) ?usize {
+        var i = items.len;
+        while (i > 0) : (i -= 1) if (std.mem.eql(u8, items[i - 1].text.items, text)) return i - 1;
+        return null;
+    }
+
+    pub noinline fn resetNavigation(self: *State, alloc: Allocator) void {
         self.index = null;
         self.recall_revision = 0;
         if (self.draft) |*draft| {
@@ -522,7 +575,7 @@ pub const State = struct {
         nav.* = .{};
     }
 
-    pub fn clear(self: *State, alloc: Allocator) void {
+    pub noinline fn clear(self: *State, alloc: Allocator) void {
         for (self.entries.items) |*entry| entry.deinit(alloc);
         self.entries.clearRetainingCapacity();
         self.resetNavigation(alloc);
@@ -940,4 +993,309 @@ test "oversized recall leaves active composer and history position unchanged" {
     try std.testing.expectEqual(@as(?usize, null), state.activeIndex());
     try std.testing.expect(state.draftText() == null);
     try std.testing.expectEqual(@as(?usize, 2), vertical_intent.preferredColumn());
+}
+
+fn expectPromoteOrder(state: *const State, expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, state.count());
+    for (expected, 0..) |want, idx| {
+        try std.testing.expectEqualStrings(want, state.entryText(idx).?);
+    }
+}
+
+test "composer_history promoteTexts orders, deduplicates, truncates, and handles round-trips" {
+    const alloc = std.testing.allocator;
+    var state: State = .{};
+    defer state.deinit(alloc);
+
+    // Empty texts leaves an empty or populated state (and active navigation) untouched.
+    try state.promoteTexts(alloc, &.{}, 100);
+    try expectPromoteOrder(&state, &.{});
+    try state.installTextEntries(alloc, &.{ "old1", "old2" });
+    state.index = 1;
+    state.draft = try Snapshot.initCopy(alloc, "draft", &.{}, &.{}, &.{}, &.{});
+    try state.promoteTexts(alloc, &.{}, 100);
+    try expectPromoteOrder(&state, &.{ "old1", "old2" });
+    try std.testing.expectEqual(@as(?usize, 1), state.activeIndex());
+    try std.testing.expectEqualStrings("draft", state.draftText().?);
+    // Empty texts also leaves entries untouched when max_entries is zero.
+    try state.promoteTexts(alloc, &.{}, 0);
+    try expectPromoteOrder(&state, &.{ "old1", "old2" });
+
+    // Non-empty texts with max_entries == 0 clears entries and resets navigation.
+    try state.promoteTexts(alloc, &.{"A1"}, 0);
+    try expectPromoteOrder(&state, &.{});
+    try std.testing.expectEqual(@as(?usize, null), state.activeIndex());
+    try std.testing.expect(state.draftText() == null);
+
+    // Empty entries inserts deduplicated texts oldest-first (newest occurrence wins).
+    try state.promoteTexts(alloc, &.{ "status", "fix", "status" }, 100);
+    try expectPromoteOrder(&state, &.{ "fix", "status" });
+
+    // Promoting removes exact-text duplicates from the older folder prefix and
+    // keeps unpromoted older entries in their relative order.
+    try state.installTextEntries(alloc, &.{ "old1", "status", "old2", "fix", "old3" });
+    try state.promoteTexts(alloc, &.{ "status", "fix", "status" }, 100);
+    try expectPromoteOrder(&state, &.{ "old1", "old2", "old3", "fix", "status" });
+
+    // Identical promote does not duplicate entries.
+    try state.installTextEntries(alloc, &.{ "A1", "A2" });
+    try state.promoteTexts(alloc, &.{ "A1", "A2" }, 100);
+    try expectPromoteOrder(&state, &.{ "A1", "A2" });
+
+    // Truncation keeps all promoted newest prompts first, then newest older entries.
+    try state.installTextEntries(alloc, &.{ "old1", "old2", "old3" });
+    try state.promoteTexts(alloc, &.{ "A1", "A2" }, 3);
+    try expectPromoteOrder(&state, &.{ "old3", "A1", "A2" });
+
+    // When promoted texts exceed max_entries, keep their newest unique entries.
+    try state.installTextEntries(alloc, &.{"old1"});
+    try state.promoteTexts(alloc, &.{ "A1", "A2", "A3", "A2" }, 2);
+    try expectPromoteOrder(&state, &.{ "A3", "A2" });
+
+    // Large max_entries does not overflow or over-allocate.
+    try state.promoteTexts(alloc, &.{"A1"}, std.math.maxInt(usize));
+    try expectPromoteOrder(&state, &.{ "A3", "A2", "A1" });
+
+    // A -> B -> A resume round-trip brings A back to the newest end without duplicates.
+    try state.installTextEntries(alloc, &.{ "A1", "A2", "B1", "B2" });
+    try state.promoteTexts(alloc, &.{ "A1", "A2" }, 100);
+    try expectPromoteOrder(&state, &.{ "B1", "B2", "A1", "A2" });
+    try state.promoteTexts(alloc, &.{ "B1", "B2" }, 100);
+    try expectPromoteOrder(&state, &.{ "A1", "A2", "B1", "B2" });
+    try state.promoteTexts(alloc, &.{ "A1", "A2" }, 100);
+    try expectPromoteOrder(&state, &.{ "B1", "B2", "A1", "A2" });
+
+    // Removing promoted entries collapses newly-adjacent duplicates in the older prefix.
+    try state.installTextEntries(alloc, &.{ "/quit", "A1", "/quit", "B1", "/quit" });
+    try state.promoteTexts(alloc, &.{"A1"}, 100);
+    try expectPromoteOrder(&state, &.{ "/quit", "B1", "/quit", "A1" });
+
+    // Self-aliasing slices pointing into existing entries stay valid.
+    try state.installTextEntries(alloc, &.{ "B1", "B2", "A1", "A2" });
+    const aliased = [_][]const u8{state.entryText(0).?};
+    try state.promoteTexts(alloc, &aliased, 100);
+    try expectPromoteOrder(&state, &.{ "B2", "A1", "A2", "B1" });
+
+    // More than 100 entries exercises the heap-backed origins buffer cleanly.
+    var many_texts: [110][]const u8 = undefined;
+    for (&many_texts, 0..) |*slot, idx| slot.* = if (idx == 0) "first" else "mid";
+    many_texts[109] = "last";
+    try state.promoteTexts(alloc, &many_texts, 200);
+    try expectPromoteOrder(&state, &.{ "B2", "A1", "A2", "B1", "first", "mid", "last" });
+}
+
+test "composer_history promoteTexts preserves newest snapshot metadata, owns image files, and resets navigation" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var old_file = try tmp.dir.createFile(std.testing.io, "old.snapshot", .{});
+    old_file.close(std.testing.io);
+    var new_file = try tmp.dir.createFile(std.testing.io, "new.snapshot", .{});
+    new_file.close(std.testing.io);
+    const old_path = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "old.snapshot");
+    defer alloc.free(old_path);
+    const new_path = try @import("../shared/io.zig").dirRealpathAlloc(alloc, tmp.dir, "new.snapshot");
+    defer alloc.free(new_path);
+
+    const old_img: types.ImageAttachment = .{
+        .id = 1,
+        .path = @constCast("old.png"),
+        .media_type = @constCast("image/png"),
+        .snapshot_path = old_path,
+    };
+    const new_img: types.ImageAttachment = .{
+        .id = 2,
+        .path = @constCast("new.png"),
+        .media_type = @constCast("image/png"),
+        .snapshot_path = new_path,
+    };
+    const paste: paste_blocks.PastedBlock = .{
+        .id = 7,
+        .text = @constCast("line1\nline2"),
+        .line_count = 2,
+        .span = .{ .raw_start = 0, .raw_end = 10 },
+    };
+
+    {
+        var state: State = .{};
+        defer state.deinit(alloc);
+        try state.record(alloc, 10, "[Image #1]", &.{}, &.{old_img}, &.{.{ .id = 1, .span = .{ .raw_start = 0, .raw_end = 10 } }}, &.{});
+        try std.testing.expect(state.claimImageSnapshots(&.{old_img}));
+        try state.record(alloc, 10, "middle", &.{}, &.{}, &.{}, &.{});
+        try state.record(alloc, 10, "[Image #1]", &.{paste}, &.{new_img}, &.{.{ .id = 2, .span = .{ .raw_start = 0, .raw_end = 10 } }}, &.{});
+        try std.testing.expect(state.claimImageSnapshots(&.{new_img}));
+        try state.record(alloc, 10, "tail", &.{}, &.{}, &.{}, &.{});
+        state.index = 2;
+        state.recall_revision = 9;
+        state.draft = try Snapshot.initCopy(alloc, "unsent", &.{}, &.{}, &.{}, &.{});
+
+        try state.promoteTexts(alloc, &.{"[Image #1]"}, 10);
+
+        try expectPromoteOrder(&state, &.{ "middle", "tail", "[Image #1]" });
+        try std.testing.expectEqual(@as(?usize, null), state.activeIndex());
+        try std.testing.expectEqual(@as(u64, 0), state.recall_revision);
+        try std.testing.expect(state.draftText() == null);
+        const promoted = state.viewEntry(2).?;
+        try std.testing.expectEqual(@as(usize, 1), promoted.pasted_blocks.len);
+        try std.testing.expectEqual(@as(usize, 7), promoted.pasted_blocks[0].id);
+        try std.testing.expectEqualStrings("line1\nline2", promoted.pasted_blocks[0].text);
+        try std.testing.expectEqual(@as(usize, 1), promoted.images.len);
+        try std.testing.expectEqual(@as(usize, 2), promoted.images[0].id);
+        try std.testing.expect(state.entries.items[2].owns_image_snapshots);
+        // Superseded older duplicate snapshot is discarded; promoted snapshot file survives.
+        try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(std.testing.io, "old.snapshot", .{}));
+        var kept = try tmp.dir.openFile(std.testing.io, "new.snapshot", .{});
+        kept.close(std.testing.io);
+    }
+    try std.testing.expectError(error.FileNotFound, tmp.dir.openFile(std.testing.io, "new.snapshot", .{}));
+}
+
+test "composer_history promoteTexts is OOM-safe with zero leaks and preserves state on failure" {
+    const base = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(std.testing.io, "keep.snapshot", .{});
+    file.close(std.testing.io);
+    const snap_path = try @import("../shared/io.zig").dirRealpathAlloc(base, tmp.dir, "keep.snapshot");
+    defer base.free(snap_path);
+    const img: types.ImageAttachment = .{
+        .id = 1,
+        .path = @constCast("keep.png"),
+        .media_type = @constCast("image/png"),
+        .snapshot_path = snap_path,
+    };
+
+    const Setup = struct {
+        fn init(alloc: Allocator, attachment: types.ImageAttachment) !State {
+            var state: State = .{};
+            errdefer state.deinit(alloc);
+            try state.record(alloc, 10, "[Image #1]", &.{}, &.{attachment}, &.{.{ .id = 1, .span = .{ .raw_start = 0, .raw_end = 10 } }}, &.{});
+            try state.record(alloc, 10, "older", &.{}, &.{}, &.{}, &.{});
+            try state.record(alloc, 10, "newest", &.{}, &.{}, &.{}, &.{});
+            state.index = 1;
+            state.recall_revision = 4;
+            state.draft = try Snapshot.initCopy(alloc, "draft", &.{}, &.{}, &.{}, &.{});
+            return state;
+        }
+    };
+    const texts = [_][]const u8{ "[Image #1]", "fresh-one", "fresh-two", "fresh-one" };
+
+    var probe = std.testing.FailingAllocator.init(base, .{});
+    {
+        var state = try Setup.init(base, img);
+        defer state.deinit(base);
+        try state.promoteTexts(probe.allocator(), &texts, 10);
+        try expectPromoteOrder(&state, &.{ "older", "newest", "[Image #1]", "fresh-two", "fresh-one" });
+    }
+    try std.testing.expect(probe.alloc_index > 0);
+
+    for (0..probe.alloc_index) |fail_index| {
+        var state = try Setup.init(base, img);
+        state.entries.items[0].owns_image_snapshots = true;
+        // Relinquish disk ownership before deinit so the next sweep iteration reuses keep.snapshot.
+        defer {
+            state.entries.items[0].owns_image_snapshots = false;
+            state.deinit(base);
+        }
+        var failing = std.testing.FailingAllocator.init(base, .{ .fail_index = fail_index });
+        try std.testing.expectError(error.OutOfMemory, state.promoteTexts(failing.allocator(), &texts, 10));
+        try expectPromoteOrder(&state, &.{ "[Image #1]", "older", "newest" });
+        try std.testing.expectEqual(@as(?usize, 1), state.activeIndex());
+        try std.testing.expectEqual(@as(u64, 4), state.recall_revision);
+        try std.testing.expectEqualStrings("draft", state.draftText().?);
+        var kept = try tmp.dir.openFile(std.testing.io, "keep.snapshot", .{});
+        kept.close(std.testing.io);
+    }
+}
+
+test "composer_history promoteTexts fuzz matches reference model across four seeds" {
+    const alloc = std.testing.allocator;
+    const pool = [_][]const u8{ "alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta", "iota", "kappa", "lambda", "mu" };
+    const caps = [_]usize{ 0, 1, 2, 5, 16, 100 };
+    const seeds = [_]u64{ 0x51a7_0001, 0x51a7_0002, 0x51a7_0003, 0x51a7_0004 };
+    const Ref = struct {
+        fn has(items: []const []const u8, needle: []const u8) bool {
+            for (items) |item| if (std.mem.eql(u8, item, needle)) return true;
+            return false;
+        }
+        fn apply(out: *std.ArrayList([]const u8), a: Allocator, texts: []const []const u8, cap: usize) !void {
+            if (texts.len == 0) return;
+            var next: std.ArrayList([]const u8) = .empty;
+            defer next.deinit(a);
+            if (cap == 0) {
+                out.clearRetainingCapacity();
+                return;
+            }
+            var ti = texts.len;
+            while (ti > 0 and next.items.len < cap) {
+                ti -= 1;
+                if (!has(next.items, texts[ti])) try next.append(a, texts[ti]);
+            }
+            const promoted_len = next.items.len;
+            var oi = out.items.len;
+            while (oi > 0 and next.items.len < cap) {
+                oi -= 1;
+                const text = out.items[oi];
+                if (has(next.items[0..promoted_len], text)) continue;
+                if (next.items.len > promoted_len and std.mem.eql(u8, next.items[next.items.len - 1], text)) continue;
+                try next.append(a, text);
+            }
+            std.mem.reverse([]const u8, next.items);
+            out.clearRetainingCapacity();
+            try out.appendSlice(a, next.items);
+        }
+    };
+
+    var initial: std.ArrayList([]const u8) = .empty;
+    defer initial.deinit(alloc);
+    var chat_a: std.ArrayList([]const u8) = .empty;
+    defer chat_a.deinit(alloc);
+    var chat_b: std.ArrayList([]const u8) = .empty;
+    defer chat_b.deinit(alloc);
+    var model: std.ArrayList([]const u8) = .empty;
+    defer model.deinit(alloc);
+
+    for (seeds) |seed| {
+        var prng = std.Random.DefaultPrng.init(seed);
+        const rng = prng.random();
+        for (0..80) |_| {
+            const cap = caps[rng.uintLessThan(usize, caps.len)];
+            initial.clearRetainingCapacity();
+            chat_a.clearRetainingCapacity();
+            chat_b.clearRetainingCapacity();
+            model.clearRetainingCapacity();
+            const init_len = rng.uintLessThan(usize, @min(cap, 24) + 1);
+            const a_len = rng.uintLessThan(usize, 24);
+            const b_len = rng.uintLessThan(usize, 24);
+            for (0..init_len) |_| try initial.append(alloc, pool[rng.uintLessThan(usize, pool.len)]);
+            for (0..a_len) |_| try chat_a.append(alloc, pool[rng.uintLessThan(usize, pool.len)]);
+            for (0..b_len) |_| try chat_b.append(alloc, pool[rng.uintLessThan(usize, pool.len)]);
+            try model.appendSlice(alloc, initial.items);
+
+            var state: State = .{};
+            defer state.deinit(alloc);
+            try state.installTextEntries(alloc, initial.items);
+
+            // A -> B -> A sequence against pure reference model.
+            for ([_][]const []const u8{ chat_a.items, chat_b.items, chat_a.items }) |seq| {
+                try state.promoteTexts(alloc, seq, cap);
+                try Ref.apply(&model, alloc, seq, cap);
+                try std.testing.expect(state.count() <= cap);
+                try expectPromoteOrder(&state, model.items);
+                // Every promoted text appears at most once and no two adjacent entries match.
+                for (seq) |word| {
+                    var seen: usize = 0;
+                    for (state.entries.items) |entry| if (std.mem.eql(u8, entry.text.items, word)) {
+                        seen += 1;
+                    };
+                    try std.testing.expect(seen <= 1);
+                }
+                if (seq.len > 0 and state.count() > 1) {
+                    for (1..state.count()) |idx| {
+                        try std.testing.expect(!std.mem.eql(u8, state.entryText(idx - 1).?, state.entryText(idx).?));
+                    }
+                }
+            }
+        }
+    }
 }

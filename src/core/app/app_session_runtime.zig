@@ -3207,6 +3207,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "restoreSessionCredential")) {
                 try app.restoreSessionCredential(previous_provider);
             }
+            if (pickedNotice(task) != .fork) promoteResumedPromptHistory(app, agent, resumed.state.history);
             enableSessionStores(app, agent);
             syncTranscriptArchiveAvailable(app, agent);
             noteInterruptedRequest(agent, v2);
@@ -4349,6 +4350,30 @@ pub fn Runtime(comptime App: type) type {
             };
         }
 
+        /// Moves the resumed main conversation's user prompts to the newest end
+        /// of ↑ recall so they appear before older prompts from the same folder.
+        noinline fn promoteResumedPromptHistory(app: *App, agent: *AppAgent, history: []const types.HistoryTurn) void {
+            if (comptime !@hasField(App, "input_runtime") or !@hasField(@FieldType(App, "input_runtime"), "composer_history") or !@hasField(App, "main_agent")) return;
+            if (agent != &app.main_agent) return;
+            if (comptime @hasField(App, "prompt_history")) if (!app.prompt_history.enabled) return;
+            var buf: [100][]const u8 = undefined;
+            var start: usize = buf.len;
+            var i = history.len;
+            turns: while (i > 0 and start > 0) : (i -= 1) {
+                const user = switch (history[i - 1]) {
+                    inline .assistant, .interrupted => |*entry| &entry.user,
+                    .compacted_summary => continue,
+                };
+                if (!recallsContinuedPrompt(true, user.author) or std.mem.trim(u8, user.text, " \t\r\n").len == 0) continue;
+                for (buf[start..]) |seen| if (std.mem.eql(u8, seen, user.text)) continue :turns;
+                start -= 1;
+                buf[start] = user.text;
+            }
+            if (start == buf.len) return;
+            app.input_runtime.composer_history.promoteTexts(app.alloc, buf[start..], buf.len) catch |err|
+                debug_trace.logf("session", "event=resumed_prompt_history_skipped err={t}", .{err});
+        }
+
         /// Saves the row of a call a command made through `fx mcp call` in
         /// the open turn, so a resume shows it in its shell call's group
         /// (D99). A session that is not saved keeps nothing.
@@ -4547,6 +4572,7 @@ pub fn Runtime(comptime App: type) type {
             if (comptime @hasDecl(App, "restoreSessionCredential")) {
                 try app.restoreSessionCredential(previous_provider);
             }
+            if (notice != .fork) promoteResumedPromptHistory(app, agent, state.history);
         }
 
         /// The picker lists from the backend this process runs on.
@@ -22457,4 +22483,130 @@ test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same 
     var distinct = base;
     distinct.assistant = @constCast("Next step prose.");
     try std.testing.expect(!Runtime(TestApp).isDuplicatedInterruptedStepAssistant(distinct, no_calls));
+}
+
+fn expectSessionRecallOrder(recall: *const @FieldType(core_input_runtime.Runtime, "composer_history"), expected: []const []const u8) !void {
+    try std.testing.expectEqual(expected.len, recall.count());
+    for (expected, 0..) |want, idx| {
+        try std.testing.expectEqualStrings(want, recall.entryText(idx).?);
+    }
+}
+
+test "app_session_runtime promoteResumedPromptHistory filters authors, blanks, secondary agents, disabled flag, and caps at 100" {
+    const alloc = std.testing.allocator;
+    const LocalApp = struct {
+        alloc: Allocator,
+        main_agent: u8 = 0,
+        secondary: u8 = 0,
+        input_runtime: core_input_runtime.Runtime = .{},
+        prompt_history: struct { enabled: bool } = .{ .enabled = true },
+    };
+    var app: LocalApp = .{ .alloc = alloc };
+    defer app.input_runtime.deinit(alloc);
+
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{ "folder-1", "keep-a", "folder-2" });
+    const history = [_]types.HistoryTurn{
+        .{ .compacted_summary = .{ .summary = @constCast("summary"), .removed_turn_count = 1, .compaction_count = 1 } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("keep-a") }, .assistant = @constCast("ok") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("parent-task"), .author = .parent }, .assistant = @constCast("ok") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("child-report"), .author = .child }, .assistant = @constCast("ok") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast(" \t\r\n") }, .assistant = @constCast("ok") } },
+        .{ .interrupted = .{ .user = .{ .text = @constCast("keep-b") } } },
+    };
+
+    // Secondary instance / subagent (agent != &app.main_agent) does not promote.
+    Runtime(LocalApp).promoteResumedPromptHistory(&app, &app.secondary, &history);
+    try expectSessionRecallOrder(&app.input_runtime.composer_history, &.{ "folder-1", "keep-a", "folder-2" });
+
+    // Disabled prompt history does not promote.
+    app.prompt_history.enabled = false;
+    Runtime(LocalApp).promoteResumedPromptHistory(&app, &app.main_agent, &history);
+    try expectSessionRecallOrder(&app.input_runtime.composer_history, &.{ "folder-1", "keep-a", "folder-2" });
+    app.prompt_history.enabled = true;
+
+    // Empty / non-user-only history leaves recall untouched.
+    Runtime(LocalApp).promoteResumedPromptHistory(&app, &app.main_agent, &.{
+        .{ .assistant = .{ .user = .{ .text = @constCast("   ") }, .assistant = @constCast("ok") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("child"), .author = .child }, .assistant = @constCast("ok") } },
+    });
+    try expectSessionRecallOrder(&app.input_runtime.composer_history, &.{ "folder-1", "keep-a", "folder-2" });
+
+    // Allocation failure leaves recall untouched without leaking or crashing.
+    var failing = std.testing.FailingAllocator.init(alloc, .{ .fail_index = 0 });
+    var oom_app: LocalApp = .{ .alloc = failing.allocator() };
+    defer oom_app.input_runtime.deinit(alloc);
+    try oom_app.input_runtime.composer_history.installTextEntries(alloc, &.{"folder-1"});
+    Runtime(LocalApp).promoteResumedPromptHistory(&oom_app, &oom_app.main_agent, &history);
+    try expectSessionRecallOrder(&oom_app.input_runtime.composer_history, &.{"folder-1"});
+
+    // Main agent promotes only non-blank .user prompts (assistant + interrupted).
+    Runtime(LocalApp).promoteResumedPromptHistory(&app, &app.main_agent, &history);
+    try expectSessionRecallOrder(&app.input_runtime.composer_history, &.{ "folder-1", "folder-2", "keep-a", "keep-b" });
+
+    // More than 100 turns with repeated tail prompts still collects 100 distinct newest prompts.
+    var labels: [105][16]u8 = undefined;
+    var many: [120]types.HistoryTurn = undefined;
+    for (0..105) |idx| {
+        const text = try std.mem.print(&labels[idx], "prompt-{d:0>3}", .{idx});
+        many[idx] = .{ .assistant = .{ .user = .{ .text = text }, .assistant = @constCast("ok") } };
+    }
+    const repeat = labels[104][0..10];
+    for (105..120) |idx| {
+        many[idx] = .{ .assistant = .{ .user = .{ .text = repeat }, .assistant = @constCast("ok") } };
+    }
+    Runtime(LocalApp).promoteResumedPromptHistory(&app, &app.main_agent, &many);
+    try std.testing.expectEqual(@as(usize, 100), app.input_runtime.composer_history.count());
+    try std.testing.expectEqualStrings("prompt-005", app.input_runtime.composer_history.entryText(0).?);
+    try std.testing.expectEqualStrings("prompt-104", app.input_runtime.composer_history.entryText(99).?);
+}
+
+test "app_session_runtime promote runs on resume and picker switch, and skips fork" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const paths = try testPaths(alloc, &tmp);
+    defer {
+        alloc.free(paths.home);
+        alloc.free(paths.workspace);
+    }
+    const home = try TestHome.install(alloc, paths.home);
+    defer home.deinit();
+
+    var app = try TestApp.init(alloc, paths.workspace);
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    try Runtime(TestApp).initializePersistence(&app, (&app).agent(), true);
+
+    const history_a = [_]types.HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = @constCast("chat-a-1") }, .assistant = @constCast("ok") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("chat-a-2") }, .assistant = @constCast("ok") } },
+    };
+    const history_b = [_]types.HistoryTurn{
+        .{ .assistant = .{ .user = .{ .text = @constCast("chat-b-1") }, .assistant = @constCast("ok") } },
+        .{ .assistant = .{ .user = .{ .text = @constCast("chat-b-2") }, .assistant = @constCast("ok") } },
+    };
+    const sid_a = try writeSessionFixture(&app, &history_a);
+    defer alloc.free(sid_a);
+    const sid_b = try writeSessionFixture(&app, &history_b);
+    defer alloc.free(sid_b);
+
+    try app.input_runtime.composer_history.installTextEntries(alloc, &.{ "chat-a-1", "chat-a-2", "chat-b-1", "chat-b-2" });
+
+    // Direct startup resume (.session) promotes chat A ahead of chat B.
+    const store = app.agent().session_persistence.v2_store.?;
+    const reopened_a = try session_adapter.Session.resumeSession(alloc, store, .{ .id = sid_a }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened_a, .session);
+    try expectSessionRecallOrder(&app.input_runtime.composer_history, &.{ "chat-b-1", "chat-b-2", "chat-a-1", "chat-a-2" });
+
+    // In-session picker resume switches to chat B (the only inactive session) and promotes chat B.
+    try Runtime(TestApp).openSessionPicker(&app, (&app).agent());
+    try waitForSessionPickerLoad(&app);
+    try std.testing.expect(try Runtime(TestApp).resumeSelectedSession(&app, (&app).agent()));
+    try waitForSessionPickerOpen(&app);
+    try expectSessionRecallOrder(&app.input_runtime.composer_history, &.{ "chat-a-1", "chat-a-2", "chat-b-1", "chat-b-2" });
+
+    // Fork notice leaves composer recall order unchanged.
+    const reopened_fork = try session_adapter.Session.resumeSession(alloc, store, .{ .id = sid_a }, paths.workspace, .app);
+    try Runtime(TestApp).installResumedV2Session(&app, (&app).agent(), reopened_fork, .{ .fork = sid_b });
+    try expectSessionRecallOrder(&app.input_runtime.composer_history, &.{ "chat-a-1", "chat-a-2", "chat-b-1", "chat-b-2" });
 }
