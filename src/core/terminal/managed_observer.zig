@@ -222,8 +222,10 @@ pub noinline fn observe(
             if (result.raw_range == null or std.meta.eql(result.raw_range.?.end, result.session.output_cursor)) in_alt_end = result.session.alternate_screen;
             const n = result.output.len;
             seg_len = if (result.raw_range) |r| if (r.end.segment == r.start.segment and r.end.offset -| r.start.offset == n) (if (std.meta.eql(r.start, cursor)) seg_len else 0) + n else 0 else 0;
+            const page_state = snapshotState(result.session, null);
+            if (page_state != .running and contracts.compare_raw_cursors(result.session.output_cursor, target) == .gt) target = result.session.output_cursor;
             break :blk .{
-                .state = snapshotState(result.session, null),
+                .state = page_state,
                 .timed_out = result.session.timed_out,
                 .next = if (result.raw_range) |range|
                     range.end
@@ -540,6 +542,7 @@ fn renderScreenText(
 }
 
 noinline fn execute(ctx: Context, request: contracts.ActionRequest) !contracts.OwnedResult {
+    if (comptime @import("builtin").is_test) if (MockObserve.active != null) return MockObserve.run(ctx.alloc, request);
     return action_executor.execute(.{
         .alloc = ctx.alloc,
         .lifecycle_allocator = ctx.lifecycle_allocator,
@@ -552,6 +555,7 @@ fn reloadAuthority(
     ctx: Context,
     session_id: []const u8,
 ) !operation.OwnedAuthorityClaim {
+    if (comptime @import("builtin").is_test) if (MockObserve.active != null) return MockObserve.makeAuth(ctx.alloc);
     var profile_user_buffer: [64]u8 = undefined;
     const profile_user = identity.profileUser(&profile_user_buffer) orelse
         return error.TerminalAuthorityUnavailable;
@@ -1165,4 +1169,465 @@ test "finalizeObservedState never leaves a timed-out session running" {
     try std.testing.expectEqual(S{ .completed = .{ .signal = 9 } }, finalizeObservedState(.{ .completed = .{ .signal = 9 } }, .{ .completed = .finished }, true));
     try std.testing.expectEqual(S.lost, finalizeObservedState(.lost, .{ .completed = .{ .exit_code = 0 } }, true));
     try std.testing.expectEqual(S{ .stopped = null }, finalizeObservedState(.{ .stopped = null }, .{ .completed = .{ .exit_code = 0 } }, true));
+}
+
+const MockObserve = struct {
+    const Page = struct {
+        start: contracts.RawCursor,
+        end: contracts.RawCursor,
+        output: []const u8,
+        lifecycle: contracts.Lifecycle,
+        output_cursor: contracts.RawCursor,
+        alt: bool = false,
+        raw_range_null: bool = false,
+    };
+
+    const Script = struct {
+        inspect_lifecycle: contracts.Lifecycle = .running,
+        inspect_cursor: contracts.RawCursor,
+        inspect_alt: bool = false,
+        inspect_unread: ?contracts.RawRange = null,
+        pages: []const Page,
+        wait_outcome: contracts.ReturnOutcome = .{ .exited = 0 },
+    };
+
+    var active: ?*const Script = null;
+    var read_calls: usize = 0;
+    var screen_calls: usize = 0;
+    var wait_calls: usize = 0;
+
+    fn install(script: *const Script) void {
+        active = script;
+        read_calls = 0;
+        screen_calls = 0;
+        wait_calls = 0;
+    }
+
+    fn clear() void {
+        active = null;
+    }
+
+    fn ctx(alloc: Allocator) Context {
+        return .{
+            .alloc = alloc,
+            .lifecycle_allocator = alloc,
+            .terminal_client = @ptrFromInt(@alignOf(client.Runtime)),
+            .managed_runtime = @ptrFromInt(@alignOf(managed_execution.Runtime)),
+            .owner = @ptrFromInt(@alignOf(session_child_store.SessionChildCapability)),
+            .durable_session_id = "sess-1",
+            .workspace_root = "/workspace",
+            .transport_role = .headless,
+            .max_output_bytes = 64 * 1024,
+        };
+    }
+
+    fn makeAuth(alloc: Allocator) !operation.OwnedAuthorityClaim {
+        return operation.ownAuthorityClaim(alloc, .{
+            .principal = .{
+                .profile_user = "test-user",
+                .durable_session_id = "sess-1",
+                .workspace_root = "/workspace",
+                .cwd = "/workspace",
+                .transport_role = .headless,
+                .backend = .native,
+            },
+            .actor = .agent,
+            .generation = .{ .value = 1 },
+            .proof = .{ .bytes = @splat(1) },
+        }, .full());
+    }
+
+    fn facts(
+        lifecycle: contracts.Lifecycle,
+        cursor: contracts.RawCursor,
+        alt: bool,
+        unread: ?contracts.RawRange,
+    ) contracts.SessionFacts {
+        return .{
+            .session_id = "term-1",
+            .lifecycle = lifecycle,
+            .attention = .{},
+            .backend = .native,
+            .alternate_screen = alt,
+            .output_cursor = cursor,
+            .unread_range = unread,
+            .screen_recovery = .{ .unavailable = .missing },
+        };
+    }
+
+    fn lastFacts(s: *const Script) contracts.SessionFacts {
+        if (read_calls > 0) {
+            const p = s.pages[read_calls - 1];
+            return facts(p.lifecycle, p.output_cursor, p.alt, null);
+        }
+        return facts(s.inspect_lifecycle, s.inspect_cursor, s.inspect_alt, s.inspect_unread);
+    }
+
+    fn run(alloc: Allocator, request: contracts.ActionRequest) !contracts.OwnedResult {
+        const s = active.?;
+        return switch (request) {
+            .inspect => contracts.OwnedResult.init(alloc, .{ .success = .{ .inspect = .{
+                .session = facts(s.inspect_lifecycle, s.inspect_cursor, s.inspect_alt, s.inspect_unread),
+                .shell = "/bin/sh",
+                .cwd = "/workspace",
+                .command = "cmd",
+            } } }),
+            .read => blk: {
+                if (read_calls >= s.pages.len) return error.TestUnexpectedResult;
+                const p = s.pages[read_calls];
+                const res = try contracts.OwnedResult.init(alloc, .{ .success = .{ .read = .{
+                    .session = facts(p.lifecycle, p.output_cursor, p.alt, null),
+                    .output = p.output,
+                    .raw_range = if (p.raw_range_null) null else .{ .start = p.start, .end = p.end },
+                } } });
+                read_calls += 1;
+                break :blk res;
+            },
+            .wait => blk: {
+                const res = try contracts.OwnedResult.init(alloc, .{ .success = .{ .wait = .{
+                    .session = lastFacts(s),
+                    .outcome = s.wait_outcome,
+                } } });
+                wait_calls += 1;
+                break :blk res;
+            },
+            .screen => blk: {
+                const cells = [_]contracts.RenderCell{.{ .kind = .single, .text = "S" }};
+                const res = try contracts.OwnedResult.init(alloc, .{ .success = .{ .screen = .{
+                    .session = lastFacts(s),
+                    .snapshot = .{
+                        .dimensions = .{ .rows = 1, .columns = 1 },
+                        .cursor = .{ .row = 0, .column = 0 },
+                        .cells = &cells,
+                    },
+                } } });
+                screen_calls += 1;
+                break :blk res;
+            },
+            else => error.TestUnexpectedResult,
+        };
+    }
+};
+
+test "observe drains full multi-page exit burst past frozen inspect target and tracks final alt screen" {
+    const alloc = std.testing.allocator;
+    defer MockObserve.clear();
+    const total: usize = 150 * 1024;
+    const p1_end: usize = 64 * 1024;
+    const p2_end: usize = 128 * 1024;
+    const payload = try alloc.alloc(u8, total);
+    defer alloc.free(payload);
+    for (payload, 0..) |*b, i| b.* = 'A' + @as(u8, @intCast((i * 7 + 3) % 26));
+
+    // Final page alternate_screen = false after inspect/intermediate true.
+    const pages_normal = [_]MockObserve.Page{
+        .{ .start = .{ .segment = 1, .offset = 0 }, .end = .{ .segment = 1, .offset = p1_end }, .output = payload[0..p1_end], .lifecycle = .exited, .output_cursor = .{ .segment = 1, .offset = total }, .alt = true },
+        .{ .start = .{ .segment = 1, .offset = p1_end }, .end = .{ .segment = 1, .offset = p2_end }, .output = payload[p1_end..p2_end], .lifecycle = .exited, .output_cursor = .{ .segment = 1, .offset = total }, .alt = true },
+        .{ .start = .{ .segment = 1, .offset = p2_end }, .end = .{ .segment = 1, .offset = total }, .output = payload[p2_end..total], .lifecycle = .exited, .output_cursor = .{ .segment = 1, .offset = total }, .alt = false },
+    };
+    const script_normal: MockObserve.Script = .{
+        .inspect_lifecycle = .running,
+        .inspect_cursor = .{ .segment = 1, .offset = 100 },
+        .inspect_alt = true,
+        .pages = &pages_normal,
+    };
+    MockObserve.install(&script_normal);
+    var obs = try observe(MockObserve.ctx(alloc), "term-1", .running, .{ .segment = 1, .offset = 0 });
+    defer obs.deinit(alloc);
+    try std.testing.expectEqual(total, obs.replay_output.len);
+    try std.testing.expectEqualSlices(u8, payload, obs.replay_output);
+    try std.testing.expectEqualSlices(u8, payload, obs.output);
+    try std.testing.expectEqual(managed_execution.TtyCursor{ .segment = 1, .offset = total }, obs.next_cursor);
+    try std.testing.expectEqual(managed_execution.SnapshotState{ .completed = .{ .exit_code = 0 } }, obs.state);
+    try std.testing.expectEqual(@as(usize, 3), MockObserve.read_calls);
+    try std.testing.expectEqual(@as(usize, 0), MockObserve.screen_calls);
+    try std.testing.expect(!obs.output_truncated);
+
+    // Final page alternate_screen = true after inspect/intermediate false.
+    const pages_alt = [_]MockObserve.Page{
+        .{ .start = .{ .segment = 1, .offset = 0 }, .end = .{ .segment = 1, .offset = p1_end }, .output = payload[0..p1_end], .lifecycle = .exited, .output_cursor = .{ .segment = 1, .offset = total }, .alt = false },
+        .{ .start = .{ .segment = 1, .offset = p1_end }, .end = .{ .segment = 1, .offset = p2_end }, .output = payload[p1_end..p2_end], .lifecycle = .exited, .output_cursor = .{ .segment = 1, .offset = total }, .alt = false },
+        .{ .start = .{ .segment = 1, .offset = p2_end }, .end = .{ .segment = 1, .offset = total }, .output = payload[p2_end..total], .lifecycle = .exited, .output_cursor = .{ .segment = 1, .offset = total }, .alt = true },
+    };
+    const script_alt: MockObserve.Script = .{
+        .inspect_lifecycle = .running,
+        .inspect_cursor = .{ .segment = 1, .offset = 100 },
+        .inspect_alt = false,
+        .pages = &pages_alt,
+    };
+    MockObserve.install(&script_alt);
+    var obs_alt = try observe(MockObserve.ctx(alloc), "term-1", .running, .{ .segment = 1, .offset = 0 });
+    defer obs_alt.deinit(alloc);
+    try std.testing.expectEqual(total, obs_alt.replay_output.len);
+    try std.testing.expectEqual(managed_execution.TtyCursor{ .segment = 1, .offset = total }, obs_alt.next_cursor);
+    try std.testing.expectEqual(@as(usize, 1), MockObserve.screen_calls);
+    try std.testing.expect(obs_alt.output_truncated);
+    try std.testing.expectEqualStrings("S", obs_alt.output);
+}
+
+test "observe drains cross-segment exit burst and stopped or lost transitions" {
+    const alloc = std.testing.allocator;
+    defer MockObserve.clear();
+
+    var seg1: [1000]u8 = undefined;
+    @memset(&seg1, 'x');
+    var seg2: [500]u8 = undefined;
+    @memset(&seg2, 'y');
+    const cross_pages = [_]MockObserve.Page{
+        .{ .start = .{ .segment = 1, .offset = 0 }, .end = .{ .segment = 1, .offset = 1000 }, .output = &seg1, .lifecycle = .exited, .output_cursor = .{ .segment = 2, .offset = 500 } },
+        .{ .start = .{ .segment = 2, .offset = 0 }, .end = .{ .segment = 2, .offset = 500 }, .output = &seg2, .lifecycle = .exited, .output_cursor = .{ .segment = 2, .offset = 500 } },
+    };
+    const cross_script: MockObserve.Script = .{
+        .inspect_cursor = .{ .segment = 1, .offset = 100 },
+        .pages = &cross_pages,
+    };
+    MockObserve.install(&cross_script);
+    var cross = try observe(MockObserve.ctx(alloc), "term-1", .running, .{ .segment = 1, .offset = 0 });
+    defer cross.deinit(alloc);
+    try std.testing.expectEqual(@as(usize, 1500), cross.replay_output.len);
+    try std.testing.expectEqualSlices(u8, &seg1, cross.replay_output[0..1000]);
+    try std.testing.expectEqualSlices(u8, &seg2, cross.replay_output[1000..1500]);
+    try std.testing.expectEqual(managed_execution.TtyCursor{ .segment = 2, .offset = 500 }, cross.next_cursor);
+    try std.testing.expectEqual(@as(usize, 2), MockObserve.read_calls);
+
+    const cases = [_]struct { lc: contracts.Lifecycle, state: managed_execution.SnapshotState }{
+        .{ .lc = .closed, .state = .{ .stopped = null } },
+        .{ .lc = .lost, .state = .lost },
+    };
+    for (cases) |c| {
+        const pages = [_]MockObserve.Page{
+            .{ .start = .{ .segment = 1, .offset = 0 }, .end = .{ .segment = 1, .offset = 100 }, .output = seg1[0..100], .lifecycle = c.lc, .output_cursor = .{ .segment = 1, .offset = 250 } },
+            .{ .start = .{ .segment = 1, .offset = 100 }, .end = .{ .segment = 1, .offset = 250 }, .output = seg2[0..150], .lifecycle = c.lc, .output_cursor = .{ .segment = 1, .offset = 250 } },
+        };
+        const script: MockObserve.Script = .{
+            .inspect_cursor = .{ .segment = 1, .offset = 50 },
+            .pages = &pages,
+        };
+        MockObserve.install(&script);
+        var obs = try observe(MockObserve.ctx(alloc), "term-1", .running, .{ .segment = 1, .offset = 0 });
+        defer obs.deinit(alloc);
+        try std.testing.expectEqual(@as(usize, 250), obs.replay_output.len);
+        try std.testing.expectEqual(managed_execution.TtyCursor{ .segment = 1, .offset = 250 }, obs.next_cursor);
+        try std.testing.expectEqual(c.state, obs.state);
+        try std.testing.expectEqual(@as(usize, 2), MockObserve.read_calls);
+        try std.testing.expectEqual(@as(usize, 0), MockObserve.wait_calls);
+    }
+
+    // Mid-drain gap skip (raw_range == null) advances directly to output_cursor without looping.
+    const gap_pages = [_]MockObserve.Page{
+        .{ .start = .{ .segment = 1, .offset = 0 }, .end = .{ .segment = 1, .offset = 100 }, .output = seg1[0..100], .lifecycle = .exited, .output_cursor = .{ .segment = 1, .offset = 500 } },
+        .{ .start = .{ .segment = 1, .offset = 500 }, .end = .{ .segment = 1, .offset = 500 }, .output = "", .lifecycle = .exited, .output_cursor = .{ .segment = 1, .offset = 500 }, .raw_range_null = true },
+    };
+    const gap_script: MockObserve.Script = .{ .inspect_cursor = .{ .segment = 1, .offset = 50 }, .pages = &gap_pages };
+    MockObserve.install(&gap_script);
+    var gap_obs = try observe(MockObserve.ctx(alloc), "term-1", .running, .{ .segment = 1, .offset = 0 });
+    defer gap_obs.deinit(alloc);
+    try std.testing.expectEqual(managed_execution.TtyCursor{ .segment = 1, .offset = 500 }, gap_obs.next_cursor);
+    try std.testing.expectEqual(@as(usize, 2), MockObserve.read_calls);
+}
+
+test "observe keeps target frozen for a live running producer" {
+    const alloc = std.testing.allocator;
+    defer MockObserve.clear();
+    const page_len: usize = 64 * 1024;
+    const page = try alloc.alloc(u8, page_len);
+    defer alloc.free(page);
+    @memset(page, 'z');
+
+    const pages = [_]MockObserve.Page{
+        .{ .start = .{ .segment = 1, .offset = 0 }, .end = .{ .segment = 1, .offset = page_len }, .output = page, .lifecycle = .running, .output_cursor = .{ .segment = 1, .offset = 200 * 1024 } },
+        .{ .start = .{ .segment = 1, .offset = page_len }, .end = .{ .segment = 1, .offset = 2 * page_len }, .output = page, .lifecycle = .running, .output_cursor = .{ .segment = 1, .offset = 200 * 1024 } },
+    };
+    const script: MockObserve.Script = .{
+        .inspect_lifecycle = .running,
+        .inspect_cursor = .{ .segment = 1, .offset = 100 },
+        .pages = &pages,
+    };
+    MockObserve.install(&script);
+    var obs = try observe(MockObserve.ctx(alloc), "term-1", .running, .{ .segment = 1, .offset = 0 });
+    defer obs.deinit(alloc);
+    try std.testing.expectEqual(page_len, obs.replay_output.len);
+    try std.testing.expectEqual(managed_execution.TtyCursor{ .segment = 1, .offset = page_len }, obs.next_cursor);
+    try std.testing.expectEqual(managed_execution.SnapshotState.running, obs.state);
+    try std.testing.expectEqual(@as(usize, 1), MockObserve.read_calls);
+    try std.testing.expectEqual(@as(usize, 0), MockObserve.wait_calls);
+}
+
+test "observe does not leak on allocation failure during extra drain pages" {
+    defer MockObserve.clear();
+    const H = struct {
+        fn run(a: Allocator, final_alt: bool) !void {
+            const a64: [64]u8 = @splat('a');
+            const b64: [64]u8 = @splat('b');
+            const c64: [64]u8 = @splat('c');
+            const pages = [_]MockObserve.Page{
+                .{ .start = .{ .segment = 1, .offset = 0 }, .end = .{ .segment = 1, .offset = 64 }, .output = &a64, .lifecycle = .exited, .output_cursor = .{ .segment = 1, .offset = 192 }, .alt = false },
+                .{ .start = .{ .segment = 1, .offset = 64 }, .end = .{ .segment = 1, .offset = 128 }, .output = &b64, .lifecycle = .exited, .output_cursor = .{ .segment = 1, .offset = 192 }, .alt = false },
+                .{ .start = .{ .segment = 1, .offset = 128 }, .end = .{ .segment = 1, .offset = 192 }, .output = &c64, .lifecycle = .exited, .output_cursor = .{ .segment = 1, .offset = 192 }, .alt = final_alt },
+            };
+            const script: MockObserve.Script = .{
+                .inspect_cursor = .{ .segment = 1, .offset = 16 },
+                .pages = &pages,
+            };
+            MockObserve.install(&script);
+            var obs = observe(MockObserve.ctx(a), "term-1", .running, .{ .segment = 1, .offset = 0 }) catch |err| {
+                // `renderScreenText` uses `std.Io.Writer.Allocating`, which surfaces OOM as `WriteFailed`.
+                return if (final_alt and err == error.WriteFailed) error.OutOfMemory else err;
+            };
+            obs.deinit(a);
+        }
+    };
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, H.run, .{false});
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, H.run, .{true});
+}
+
+test "tty_observe_drain drains remaining pages on terminal transition without chasing live output" {
+    const buffer_bytes: usize = 256;
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").tty_observe_drain, buffer_bytes);
+    const H = struct {
+        const max_pages = 8;
+        const max_page_len = 64;
+        const stream_buf: [max_pages * max_page_len]u8 = blk: {
+            var b: [max_pages * max_page_len]u8 = undefined;
+            for (&b, 0..) |*c, i| c.* = 'A' + @as(u8, @intCast(i % 26));
+            break :blk b;
+        };
+
+        fn next(data: []const u8, pos: *usize) u8 {
+            if (pos.* >= data.len) return 0;
+            const v = data[pos.*];
+            pos.* += 1;
+            return v;
+        }
+
+        fn fuzz(_: void, smith: *std.testing.Smith) !void {
+            const alloc = std.testing.allocator;
+            defer MockObserve.clear();
+            var buf: [buffer_bytes]u8 = undefined;
+            const len: usize = @intCast(smith.slice(&buf));
+            const data = buf[0..len];
+            var pos: usize = 0;
+
+            const page_count: usize = next(data, &pos) % (max_pages + 1);
+            const init_seg: u64 = 1 + (next(data, &pos) % 2);
+            const init_off: u64 = next(data, &pos) % 16;
+            const flags = next(data, &pos);
+            const inspect_alt = (flags & 1) != 0;
+            const exit_mode = next(data, &pos) % 4;
+            const term_lc: contracts.Lifecycle = switch (exit_mode) {
+                0 => .running,
+                1 => .exited,
+                2 => .closed,
+                else => .lost,
+            };
+            const exit_at: usize = if (exit_mode == 0) page_count + 1 else next(data, &pos) % (page_count + 1);
+
+            const start_cursor: contracts.RawCursor = .{ .segment = init_seg, .offset = init_off };
+            var pages: [max_pages]MockObserve.Page = undefined;
+            var seg = init_seg;
+            var off = init_off;
+            var total: usize = 0;
+            for (0..page_count) |i| {
+                const pb = next(data, &pos);
+                if (i > 0 and (pb & 1) != 0) {
+                    seg += 1;
+                    off = 0;
+                }
+                const plen: usize = 1 + (next(data, &pos) % max_page_len);
+                pages[i] = .{
+                    .start = .{ .segment = seg, .offset = off },
+                    .end = .{ .segment = seg, .offset = off + plen },
+                    .output = stream_buf[total .. total + plen],
+                    .lifecycle = .running,
+                    .output_cursor = .{ .segment = seg, .offset = off + plen },
+                    .alt = (pb & 2) != 0,
+                };
+                off += plen;
+                total += plen;
+            }
+            const final_cursor = if (page_count == 0) start_cursor else pages[page_count - 1].end;
+
+            var initial_target = start_cursor;
+            if (page_count > 0) {
+                if (exit_at == 0) {
+                    initial_target = final_cursor;
+                } else if ((flags & 2) == 0) {
+                    const tp = next(data, &pos) % page_count;
+                    const span = pages[tp].end.offset - pages[tp].start.offset;
+                    initial_target = .{
+                        .segment = pages[tp].start.segment,
+                        .offset = pages[tp].start.offset + 1 + (next(data, &pos) % span),
+                    };
+                }
+            }
+
+            var pub_cursor = initial_target;
+            for (0..page_count) |i| {
+                const is_term = (i + 1) >= exit_at;
+                pages[i].lifecycle = if (is_term) term_lc else .running;
+                if (is_term) {
+                    pub_cursor = final_cursor;
+                } else {
+                    if (contracts.compare_raw_cursors(pages[i].end, pub_cursor) == .gt) pub_cursor = pages[i].end;
+                    const extra_idx = i + (next(data, &pos) % (page_count - i));
+                    if (contracts.compare_raw_cursors(pages[extra_idx].end, pub_cursor) == .gt) pub_cursor = pages[extra_idx].end;
+                }
+                pages[i].output_cursor = pub_cursor;
+            }
+
+            const script: MockObserve.Script = .{
+                .inspect_lifecycle = if (exit_at == 0) term_lc else .running,
+                .inspect_cursor = initial_target,
+                .inspect_alt = inspect_alt,
+                .pages = pages[0..page_count],
+            };
+            MockObserve.install(&script);
+            var obs = try observe(MockObserve.ctx(alloc), "term-1", .running, .{ .segment = init_seg, .offset = init_off });
+            defer obs.deinit(alloc);
+
+            const nc: contracts.RawCursor = .{ .segment = obs.next_cursor.segment, .offset = obs.next_cursor.offset };
+            if (obs.state != .running) {
+                try std.testing.expectEqual(final_cursor, nc);
+                try std.testing.expectEqualSlices(u8, stream_buf[0..total], obs.replay_output);
+                try std.testing.expectEqual(page_count, MockObserve.read_calls);
+                if (total > 0) {
+                    const exp_alt = pages[page_count - 1].alt;
+                    try std.testing.expectEqual(exp_alt, MockObserve.screen_calls == 1);
+                    try std.testing.expectEqual(exp_alt, obs.output_truncated);
+                } else {
+                    try std.testing.expectEqual(@as(usize, 0), MockObserve.screen_calls);
+                    try std.testing.expect(!obs.output_truncated);
+                }
+            } else {
+                try std.testing.expect(contracts.compare_raw_cursors(nc, initial_target) != .lt);
+                var exp_reads: usize = 0;
+                var exp_len: usize = 0;
+                var exp_alt = inspect_alt;
+                var cur = start_cursor;
+                while (exp_reads < page_count and contracts.compare_raw_cursors(cur, initial_target) == .lt) : (exp_reads += 1) {
+                    exp_len += pages[exp_reads].output.len;
+                    cur = pages[exp_reads].end;
+                    if (std.meta.eql(pages[exp_reads].end, pages[exp_reads].output_cursor)) exp_alt = pages[exp_reads].alt;
+                }
+                try std.testing.expectEqual(exp_reads, MockObserve.read_calls);
+                try std.testing.expectEqual(cur, nc);
+                try std.testing.expectEqualSlices(u8, stream_buf[0..exp_len], obs.replay_output);
+                if (exp_len > 0) {
+                    try std.testing.expectEqual(exp_alt, MockObserve.screen_calls == 1);
+                    try std.testing.expectEqual(exp_alt, obs.output_truncated);
+                } else {
+                    try std.testing.expectEqual(@as(usize, 0), MockObserve.screen_calls);
+                    try std.testing.expect(!obs.output_truncated);
+                }
+            }
+        }
+    };
+    try std.testing.fuzz({}, H.fuzz, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x03\x00\x00\x00\x01\x01\x02\x20\x01\x20\x00\x20\x00\x00",
+            "\x04\x01\x05\x01\x02\x02\x00\x10\x03\x10\x01\x10\x00\x10\x01\x00",
+            "\x03\x00\x00\x00\x00\x00\x00\x3f\x00\x3f\x00\x3f\x00\x00",
+        }) ++ @import("fuzz_corpus").tty_observe_drain.*),
+    });
 }

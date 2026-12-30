@@ -1,9 +1,9 @@
 // TTY shell interact failure parity and timeout settlement:
 //
 //   model runs an interactive TTY shell and sends "exit 124\n" via interact
-//   └── interact exits 124 -> error-text result, result_kind=error        TTY-2
+//   └── interact exits 124 -> error-text result, result_kind=error        TTY-3
 //   model runs a TTY shell ("sleep 30") with timeout_ms=200
-//   └── timeout settles without pairing state="running" + TimeoutExpired  TTY-2
+//   └── timeout settles without pairing state="running" + TimeoutExpired  TTY-3
 import type { Story } from "../run";
 
 type ToolResultSummary = { callId: string; toolName: string; outputType: string; value: string };
@@ -15,7 +15,7 @@ const parseJson = (raw: string | undefined): Record<string, unknown> | null => {
 
 export default [
   {
-    name: "TTY-2: TTY interact with chars reports failure on exit 124 and settles timeout without running error",
+    name: "TTY-3: TTY interact with chars reports failure on exit 124 and settles timeout without running error",
     setup: { mode: "auto", recordResults: true },
     async run(fx, check) {
       fx.model.calls("shell", { request: { action: "run", command: "sh", tty: true, profile: "clean", yield_time_ms: 500, timeout_ms: 10_000 } });

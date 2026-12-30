@@ -12,6 +12,7 @@
 #   ./check.sh PinTop NeverSaved  # selected configs
 set -eu
 CDPATH='' cd -- "$(dirname -- "$0")/."
+# shellcheck source-path=SCRIPTDIR source=../lib/tlc.sh
 . ../lib/tlc.sh
 tlc_find
 tlc_verdicts "$@" <<'CHECKS'

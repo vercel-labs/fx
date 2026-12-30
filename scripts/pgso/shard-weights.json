@@ -72,6 +72,7 @@
     "verify-subagent-retry-budget": 45,
     "verify-theme-cli": 4,
     "verify-toolbox": 4,
+    "verify-tty-observe-drain-fuzz": 45,
     "verify-tty-output-preserve": 15,
     "verify-tty-output-preserve-fuzz": 20,
     "verify-tui-auth-source-selection": 821,
