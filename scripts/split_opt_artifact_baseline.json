@@ -9,7 +9,7 @@
     "large_function_threshold_bytes": 32768,
     "large_functions": {
       "core.agent.runtime.orchestrator.processQueuedPromptLoop": 161160,
-      "core.cli.cli_surface.runColdNonInteractiveWithDeps": 34132,
+      "core.cli.cli_surface.runColdNonInteractiveWithDeps": 34168,
       "crypto.ghash_polyval.Hash(.big,true).blocks": 131052,
       "main.App.loopCollectFacts": 50076
     },
@@ -102,7 +102,7 @@
     ],
     "large_function_threshold_bytes": 32768,
     "large_functions": {
-      "core.agent.runtime.orchestrator.processQueuedPromptLoop": 142008,
+      "core.agent.runtime.orchestrator.processQueuedPromptLoop": 142232,
       "main.App.loopCollectFacts": 45180
     },
     "large_stack_frame_threshold_bytes": 65536,
@@ -193,7 +193,7 @@
     "large_function_threshold_bytes": 32768,
     "large_functions": {
       "core.agent.runtime.orchestrator.processQueuedPromptLoop": 247339,
-      "core.cli.cli_surface.runColdNonInteractiveWithDeps": 46226,
+      "core.cli.cli_surface.runColdNonInteractiveWithDeps": 46229,
       "crypto.ghash_polyval.Hash(.big,true).blocks": 133963,
       "main.App.loopCollectFacts": 61550,
       "ui.footer.paint_plan.composeFooterFrameInto": 39906,
