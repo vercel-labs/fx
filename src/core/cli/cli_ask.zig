@@ -5224,6 +5224,7 @@ fn writeRawAssistantBytes(ctx: *AskContext, text: []const u8) !void {
 
 fn pushToolLifecycle(raw_ctx: *anyopaque, event: types.ToolLifecycleEvent) !void {
     const ctx: *AskContext = @ptrCast(@alignCast(raw_ctx));
+    ctx.worker.noteToolLifecycle(std.heap.c_allocator, event);
     if (ctx.output_mode.isTerminal()) {
         var scratch = std.heap.ArenaAllocator.init(ctx.alloc);
         defer mem_utils.deinit_arena_ref(&scratch);
@@ -6055,10 +6056,12 @@ noinline fn reportUnapprovedMcpServers(ctx: *AskContext, h: *mcp_host.Host, laun
     }
     if (count == 0) return;
     const cwd = launch_folder orelse (io_mod.realpathAlloc(aa, ".") catch null);
+    const need_cd = cwd == null or !std.mem.eql(u8, cwd.?, ctx.workspace_root);
+    if (need_cd and (!text_utils.isTerminalSafe(ctx.workspace_root) or ctx.workspace_root.len > 512)) return ctx.writeStderr(".\n");
+    if (count == 1 and (!text_utils.isTerminalSafe(first) or first.len > 240)) return ctx.writeStderr(".\n");
     try ctx.writeStderr(". Approve with: ");
-    if (cwd == null or !std.mem.eql(u8, cwd.?, ctx.workspace_root)) {
-        const root = try text_utils.encodeTerminalSafe(aa, ctx.workspace_root, 512);
-        try ctx.writeStderr(try mcp_verbs.commandLine(aa, "cd", &.{root.bytes}));
+    if (need_cd) {
+        try ctx.writeStderr(try mcp_verbs.commandLine(aa, "cd", &.{ctx.workspace_root}));
         try ctx.writeStderr(" && ");
     }
     try ctx.writeStderr(try mcp_verbs.commandLine(aa, "fx", &.{ "mcp", "approve", if (count == 1) first else "--all" }));

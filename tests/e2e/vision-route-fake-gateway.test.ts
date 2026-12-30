@@ -1760,7 +1760,7 @@ describe("Vision route fake Gateway", () => {
           await session.pasteText(droppedPath(imagePath));
           await session.waitForText("[Image 1]", TIMEOUT);
           await session.sendText(" Describe the attached image.");
-          await session.waitForAllText([`Model '${refused}' not found`, "press Esc"], TIMEOUT);
+          await session.waitForAllText([`Model '${refused}' not found`, "press esc"], TIMEOUT);
           await session.sendText(`/model ${picked}`);
           await session.waitForReplyAndTurnEnd("PICKED_MODEL_IMAGE_ANSWER", TIMEOUT);
 

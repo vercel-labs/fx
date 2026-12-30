@@ -100,7 +100,7 @@ pub fn holdConfigChange(app: anytype, agent: anytype, change: setting_change.Set
     const session_id = app_session_runtime.Runtime(@TypeOf(app.*)).activeSessionId(agent);
     const started = app.hook_gate.begin(lifecycle, .{ .setting = change }, @intFromPtr(agent), session_id) catch |err| {
         switch (err) {
-            error.HookGateBusy => app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "A hook check is still running. Press Esc twice to stop it."),
+            error.HookGateBusy => app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "A hook check is still running. Press esc twice to stop it."),
             else => {
                 debug_trace.logf("hooks", "refused the setting change: its hook check could not start: {t}", .{err});
                 app_permission_runtime.Runtime(@TypeOf(app.*)).writeChangeNotice(app, "The setting change was refused: its hook check could not start.");
