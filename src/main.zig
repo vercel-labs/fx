@@ -19907,6 +19907,184 @@ test "while a scrollback handoff is pending, a control dir that cannot be opened
     try std.testing.expect(app.control.dirs != null);
 }
 
+test "refused control inbox files preserve a prior ack" {
+    const HmacSha256 = std.crypto.auth.hmac.sha2.HmacSha256;
+    const envelope = struct {
+        fn seal(alloc: Allocator, key: *const [32]u8, label: []const u8, session_id: []const u8, payload: []const u8) ![]u8 {
+            var mac: [HmacSha256.mac_length]u8 = undefined;
+            var hmac = HmacSha256.init(key);
+            hmac.update(label);
+            hmac.update("\x00");
+            hmac.update(session_id);
+            hmac.update("\x00");
+            hmac.update(payload);
+            hmac.final(&mac);
+            const hex = std.fmt.bytesToHex(mac, .lower);
+            var buf: [512]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            try w.writeAll("{\"payload\":");
+            try text_utils.writeJsonCompact(payload, &w);
+            try w.writeAll(",\"mac\":\"");
+            try w.writeAll(&hex);
+            try w.writeAll("\"}\n");
+            return alloc.dupe(u8, w.buffered());
+        }
+    };
+    const alloc = std.testing.allocator;
+    const io = io_mod.getIo();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+    var store = try @import("core/session/session_adapter.zig").Store.open(alloc, home);
+    defer store.deinit(alloc);
+    var sink = try std.Io.Dir.openFileAbsolute(std.testing.io, "/dev/null", .{ .mode = .write_only });
+    defer sink.close(io);
+    const key1: [32]u8 = @splat(0x11);
+    const key2: [32]u8 = @splat(0x22);
+    const options = [_]types.QuestionOption{.{ .label = "Alpha", .description = null }};
+    const entries = [_]types.QuestionBatchEntry{.{ .question = "Pick one?", .options = &options }};
+    const Control = App.ControlAppRuntime;
+
+    var session_opt: ?*@import("core/session/session_adapter.zig").Session = try testExitSession(alloc, &store, home, false);
+    defer if (session_opt) |s| s.close();
+
+    var session_id_owned: []u8 = undefined;
+    var prior_ack_owned: []u8 = undefined;
+    {
+        var app = closingAppForTest(alloc, sink);
+        defer deinitClosingApp(&app);
+        defer app.main_agent.question_prompt.deinit(alloc);
+        app.main_agent.session_persistence.v2 = session_opt;
+        defer {
+            session_opt = app.main_agent.session_persistence.v2;
+            app.main_agent.session_persistence.v2 = null;
+        }
+        try app.main_agent.question_prompt.syncFrom(alloc, &entries);
+        app.control.root_dir = try std.Io.Dir.path.join(alloc, &.{ home, "control" });
+        app.control.key = key1;
+        defer app.control.deinit(alloc);
+
+        Control.tick(&app);
+        const dirs = app.control.dirs orelse return error.TestExpectedControlDirs;
+        const sid = app.control.session_id orelse return error.TestExpectedControlSession;
+        session_id_owned = try alloc.dupe(u8, sid);
+        errdefer alloc.free(session_id_owned);
+
+        const signed_seen = try envelope.seal(alloc, &key1, "fx-control-command-v1", sid, "{\"id\":\"cmd-seen\",\"op\":\"send_prompt\",\"text\":\"hello\"}");
+        defer alloc.free(signed_seen);
+        const expected_seen_ack = try envelope.seal(alloc, &key1, "fx-control-ack-v1", sid, "{\"id\":\"cmd-seen\",\"op\":\"send_prompt\",\"status\":\"busy\",\"reason\":\"prompt_open\"}\n");
+        defer alloc.free(expected_seen_ack);
+        try dirs.inbox.writeFile(io, .{ .sub_path = "cmd-seen.json", .data = signed_seen });
+        app.control.next_poll_ms = 0;
+        Control.tick(&app);
+        const first_ack = try dirs.acks.readFileAlloc(io, "cmd-seen.json", alloc, .limited(64 * 1024));
+        defer alloc.free(first_ack);
+        try std.testing.expectEqualStrings(expected_seen_ack, first_ack);
+
+        // Unsigned, mismatched-id, and symlink inbox files leave the prior ack intact.
+        try dirs.inbox.writeFile(io, .{ .sub_path = "cmd-seen.json", .data = "not a signed command" });
+        app.control.next_poll_ms = 0;
+        Control.tick(&app);
+        try std.testing.expectError(error.FileNotFound, dirs.inbox.access(io, "cmd-seen.json", .{}));
+        try dirs.rejected.access(io, "cmd-seen.json", .{});
+        const after_unsigned = try dirs.acks.readFileAlloc(io, "cmd-seen.json", alloc, .limited(64 * 1024));
+        defer alloc.free(after_unsigned);
+        try std.testing.expectEqualStrings(expected_seen_ack, after_unsigned);
+
+        const mismatched = try envelope.seal(alloc, &key1, "fx-control-command-v1", sid, "{\"id\":\"cmd-other\",\"op\":\"send_prompt\",\"text\":\"hello\"}");
+        defer alloc.free(mismatched);
+        try dirs.inbox.writeFile(io, .{ .sub_path = "cmd-seen.json", .data = mismatched });
+        app.control.next_poll_ms = 0;
+        Control.tick(&app);
+        const after_mismatch = try dirs.acks.readFileAlloc(io, "cmd-seen.json", alloc, .limited(64 * 1024));
+        defer alloc.free(after_mismatch);
+        try std.testing.expectEqualStrings(expected_seen_ack, after_mismatch);
+
+        try tmp.dir.writeFile(io, .{ .sub_path = "outside.json", .data = "outside" });
+        const outside = try std.Io.Dir.path.join(alloc, &.{ home, "outside.json" });
+        defer alloc.free(outside);
+        try dirs.inbox.symLink(io, outside, "cmd-seen.json", .{});
+        app.control.next_poll_ms = 0;
+        Control.tick(&app);
+        const after_symlink = try dirs.acks.readFileAlloc(io, "cmd-seen.json", alloc, .limited(64 * 1024));
+        defer alloc.free(after_symlink);
+        try std.testing.expectEqualStrings(expected_seen_ack, after_symlink);
+
+        // Once seen in this process, removing the ack file still prevents minting a replacement rejected ack.
+        try dirs.acks.deleteFile(io, "cmd-seen.json");
+        try dirs.inbox.writeFile(io, .{ .sub_path = "cmd-seen.json", .data = "not a signed command" });
+        app.control.next_poll_ms = 0;
+        Control.tick(&app);
+        try std.testing.expectError(error.FileNotFound, dirs.acks.access(io, "cmd-seen.json", .{}));
+
+        prior_ack_owned = try envelope.seal(alloc, &key1, "fx-control-ack-v1", sid, "{\"id\":\"cmd-prior\",\"op\":\"send_prompt\",\"status\":\"applied\",\"reason\":null}\n");
+        errdefer alloc.free(prior_ack_owned);
+        try dirs.acks.writeFile(io, .{ .sub_path = "cmd-prior.json", .data = prior_ack_owned, .flags = .{ .permissions = .fromMode(0o600) } });
+    }
+    defer alloc.free(session_id_owned);
+    defer alloc.free(prior_ack_owned);
+
+    // Reload with empty seen set and a fresh key: an existing ack file still stands.
+    var app2 = closingAppForTest(alloc, sink);
+    defer deinitClosingApp(&app2);
+    defer app2.main_agent.question_prompt.deinit(alloc);
+    app2.main_agent.session_persistence.v2 = session_opt;
+    defer {
+        session_opt = app2.main_agent.session_persistence.v2;
+        app2.main_agent.session_persistence.v2 = null;
+    }
+    try app2.main_agent.question_prompt.syncFrom(alloc, &entries);
+    app2.control.root_dir = try std.Io.Dir.path.join(alloc, &.{ home, "control" });
+    app2.control.key = key2;
+    defer app2.control.deinit(alloc);
+    Control.tick(&app2);
+    const dirs2 = app2.control.dirs orelse return error.TestExpectedControlDirs;
+
+    try dirs2.inbox.writeFile(io, .{ .sub_path = "cmd-prior.json", .data = "not a signed command" });
+    app2.control.next_poll_ms = 0;
+    Control.tick(&app2);
+    try std.testing.expectError(error.FileNotFound, dirs2.inbox.access(io, "cmd-prior.json", .{}));
+    const after_reload_unsigned = try dirs2.acks.readFileAlloc(io, "cmd-prior.json", alloc, .limited(64 * 1024));
+    defer alloc.free(after_reload_unsigned);
+    try std.testing.expectEqualStrings(prior_ack_owned, after_reload_unsigned);
+
+    const old_key_cmd = try envelope.seal(alloc, &key1, "fx-control-command-v1", session_id_owned, "{\"id\":\"cmd-prior\",\"op\":\"send_prompt\",\"text\":\"hello\"}");
+    defer alloc.free(old_key_cmd);
+    try dirs2.inbox.writeFile(io, .{ .sub_path = "cmd-prior.json", .data = old_key_cmd });
+    app2.control.next_poll_ms = 0;
+    Control.tick(&app2);
+    const after_reload_old_key = try dirs2.acks.readFileAlloc(io, "cmd-prior.json", alloc, .limited(64 * 1024));
+    defer alloc.free(after_reload_old_key);
+    try std.testing.expectEqualStrings(prior_ack_owned, after_reload_old_key);
+
+    // A fresh refused id with no prior ack still receives a signed rejected ack.
+    try dirs2.inbox.writeFile(io, .{ .sub_path = "cmd-fresh.json", .data = "not a signed command" });
+    app2.control.next_poll_ms = 0;
+    Control.tick(&app2);
+    try dirs2.rejected.access(io, "cmd-fresh.json", .{});
+    const fresh_ack = try dirs2.acks.readFileAlloc(io, "cmd-fresh.json", alloc, .limited(64 * 1024));
+    defer alloc.free(fresh_ack);
+    const expected_fresh_ack = try envelope.seal(alloc, &key2, "fx-control-ack-v1", session_id_owned, "{\"id\":\"cmd-fresh\",\"op\":\"unknown\",\"status\":\"rejected\",\"reason\":\"bad_signature\"}\n");
+    defer alloc.free(expected_fresh_ack);
+    try std.testing.expectEqualStrings(expected_fresh_ack, fresh_ack);
+
+    // A later valid signed command with the same id still writes its real ack.
+    try dirs2.inbox.writeFile(io, .{ .sub_path = "cmd-later.json", .data = "not a signed command" });
+    app2.control.next_poll_ms = 0;
+    Control.tick(&app2);
+    const later_cmd = try envelope.seal(alloc, &key2, "fx-control-command-v1", session_id_owned, "{\"id\":\"cmd-later\",\"op\":\"send_prompt\",\"text\":\"hello\"}");
+    defer alloc.free(later_cmd);
+    try dirs2.inbox.writeFile(io, .{ .sub_path = "cmd-later.json", .data = later_cmd });
+    app2.control.next_poll_ms = 0;
+    Control.tick(&app2);
+    const later_ack = try dirs2.acks.readFileAlloc(io, "cmd-later.json", alloc, .limited(64 * 1024));
+    defer alloc.free(later_ack);
+    const expected_later_ack = try envelope.seal(alloc, &key2, "fx-control-ack-v1", session_id_owned, "{\"id\":\"cmd-later\",\"op\":\"send_prompt\",\"status\":\"busy\",\"reason\":\"prompt_open\"}\n");
+    defer alloc.free(expected_later_ack);
+    try std.testing.expectEqualStrings(expected_later_ack, later_ack);
+}
+
 /// A scrollback handoff that still has rows to write, for tests.
 const test_pending_handoff: @FieldType(TranscriptRuntime, "pending_session_scrollback_handoff") = .{
     .remaining_rows = 1,

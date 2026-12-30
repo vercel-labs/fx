@@ -9706,6 +9706,296 @@ describe("cli: logout", () => {
     },
     60_000,
   );
+
+  test(
+    "pending revocation retries 500 then 200, unblocks future-pinned lease, and keeps 0.0.21 files",
+    async () => {
+      // 1. 500 then 200 retry preserves 0.0.21 api-key and settings.json.
+      {
+        const home = createIsolatedTestHome();
+        const realHome = realpathSync(home);
+        const fxDir = join(realHome, ".fx");
+        const apiKeyPath = join(fxDir, "api-key");
+        const settingsPath = join(fxDir, "settings.json");
+        const keptPath = join(fxDir, "auth-revocations.json");
+        const tracePath = join(realHome, "pending-retry.log");
+        const apiKeyValue = "vck_saved_0021_key";
+        const settingsValue = JSON.stringify({ provider: "gateway" }) + "\n";
+        const server = startRevokeServer(
+          (attempt) => ({ status: attempt < 2 ? 500 : 200 }),
+          join(fxDir, "auth.json"),
+        );
+        try {
+          writeSeededFxAuth(realHome, undefined, server.issuerUrl);
+          writeFileSync(apiKeyPath, apiKeyValue, { mode: 0o600 });
+          chmodSync(apiKeyPath, 0o600);
+          writeFileSync(settingsPath, settingsValue, { mode: 0o600 });
+          chmodSync(settingsPath, 0o600);
+
+          const r1 = await runFx(["logout"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, {}),
+            timeoutMs: TIMEOUT,
+          });
+          const ctx1 = `r1 trace=${tracePath} stderr=${JSON.stringify(r1.stderr)}`;
+          expect(r1.code, ctx1).toBe(0);
+          expect(anyFxLoginStored(realHome), ctx1).toBe(false);
+          expect(existsSync(keptPath), ctx1).toBe(true);
+          expect(lstatSync(keptPath).mode & 0o777, ctx1).toBe(0o600);
+          expect(readFileSync(keptPath, "utf8"), ctx1).toContain("seeded-refresh-token");
+          expect(readFileSync(apiKeyPath, "utf8"), ctx1).toBe(apiKeyValue);
+          expect(readFileSync(settingsPath, "utf8"), ctx1).toBe(settingsValue);
+
+          const r2 = await runFx(["logout"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, {}),
+            timeoutMs: TIMEOUT,
+          });
+          const ctx2 = `r2 trace=${tracePath} stderr=${JSON.stringify(r2.stderr)}`;
+          expect(r2.code, ctx2).toBe(0);
+          expect(existsSync(keptPath), ctx2).toBe(false);
+          expect(server.posts.length, ctx2).toBe(4);
+          expect(readFileSync(apiKeyPath, "utf8"), ctx2).toBe(apiKeyValue);
+          expect(readFileSync(settingsPath, "utf8"), ctx2).toBe(settingsValue);
+        } finally {
+          server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      // 2. Unrelated pending revocation leaves a 0.0.21 saved login untouched.
+      {
+        const home = createIsolatedTestHome();
+        const realHome = realpathSync(home);
+        const fxDir = join(realHome, ".fx");
+        const apiKeyPath = join(fxDir, "api-key");
+        const settingsPath = join(fxDir, "settings.json");
+        const authKeptPath = join(fxDir, "auth-revocations.json");
+        const googleKeptPath = join(fxDir, "google-revocations.json");
+        const tracePath = join(realHome, "pending-unrelated.log");
+        const server = startRevokeServer(() => ({ status: 200 }), join(fxDir, "google-auth.json"));
+        try {
+          writeSeededFxAuth(realHome, "team_saved_0021", server.issuerUrl);
+          writeFileSync(apiKeyPath, "vck_unrelated_key", { mode: 0o600 });
+          chmodSync(apiKeyPath, 0o600);
+          writeFileSync(settingsPath, "{}\n", { mode: 0o600 });
+          chmodSync(settingsPath, 0o600);
+          writeFileSync(
+            authKeptPath,
+            JSON.stringify({
+              version: 1,
+              entries: [{
+                saved_at_ms: Date.now() - 60_000,
+                refresh_token: "other-account-refresh",
+                access_token: "other-account-access",
+                issuer: server.issuerUrl,
+                client_id: "test-client",
+              }],
+            }) + "\n",
+            { mode: 0o600 },
+          );
+          chmodSync(authKeptPath, 0o600);
+          writeFileSync(
+            googleKeptPath,
+            JSON.stringify({
+              version: 1,
+              entries: [{ saved_at_ms: Date.now() - 60_000, refresh_token: "1//other-google-refresh" }],
+            }) + "\n",
+            { mode: 0o600 },
+          );
+          chmodSync(googleKeptPath, 0o600);
+
+          const status = await runFx(["status", "--json"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, {}),
+            timeoutMs: TIMEOUT,
+          });
+          expect(status.code, `status trace=${tracePath}`).toBe(0);
+          expect(anyFxLoginStored(realHome)).toBe(true);
+
+          const gLogout = await runFx(["logout", "google"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, { FX_TEST_GOOGLE_REVOKE_URL: server.revokeUrl }),
+            timeoutMs: TIMEOUT,
+          });
+          const gCtx = `google-logout trace=${tracePath} stderr=${JSON.stringify(gLogout.stderr)}`;
+          expect(gLogout.code, gCtx).toBe(0);
+          expect(existsSync(googleKeptPath), gCtx).toBe(false);
+          expect(server.posts.map((p) => p.token), gCtx).toEqual(["1//other-google-refresh"]);
+          expect(anyFxLoginStored(realHome), gCtx).toBe(true);
+          expect(readFileSync(apiKeyPath, "utf8"), gCtx).toBe("vck_unrelated_key");
+          expect(readFileSync(settingsPath, "utf8"), gCtx).toBe("{}\n");
+          expect(existsSync(authKeptPath), gCtx).toBe(true);
+        } finally {
+          server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+
+      // 3. Future-pinned lease is retried immediately while an in-cap lease is respected.
+      {
+        const home = createIsolatedTestHome();
+        const realHome = realpathSync(home);
+        const fxDir = join(realHome, ".fx");
+        mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+        chmodSync(fxDir, 0o700);
+        const keptPath = join(fxDir, "auth-revocations.json");
+        const apiKeyPath = join(fxDir, "api-key");
+        const tracePath = join(realHome, "pending-lease-cap.log");
+        const server = startRevokeServer(() => ({ status: 200 }), join(fxDir, "auth.json"));
+        try {
+          const now = Date.now();
+          writeFileSync(apiKeyPath, "vck_lease_key", { mode: 0o600 });
+          chmodSync(apiKeyPath, 0o600);
+          writeFileSync(
+            keptPath,
+            JSON.stringify({
+              version: 1,
+              entries: [
+                {
+                  saved_at_ms: now - 10_000,
+                  refresh_token: "pinned-refresh",
+                  access_token: "pinned-access",
+                  issuer: server.issuerUrl,
+                  client_id: "test-client",
+                  sender_pid: process.pid,
+                  sending_until_ms: now + 3_600_000,
+                },
+                {
+                  saved_at_ms: now - 5_000,
+                  refresh_token: "active-refresh",
+                  access_token: "active-access",
+                  issuer: server.issuerUrl,
+                  client_id: "test-client",
+                  sender_pid: process.pid,
+                  sending_until_ms: now + 60_000,
+                },
+              ],
+            }) + "\n",
+            { mode: 0o600 },
+          );
+          chmodSync(keptPath, 0o600);
+
+          const res = await runFx(["logout"], {
+            cwd: realHome,
+            env: logoutEnv(realHome, tracePath, {}),
+            timeoutMs: TIMEOUT,
+          });
+          const ctx = `lease-cap trace=${tracePath} posts=${JSON.stringify(server.posts)} stderr=${JSON.stringify(res.stderr)}`;
+          expect(res.code, ctx).toBe(0);
+          expect(server.posts.map((p) => p.token), ctx).toEqual(["pinned-refresh", "pinned-access"]);
+          expect(existsSync(keptPath), ctx).toBe(true);
+          expect(readFileSync(keptPath, "utf8"), ctx).toContain("active-refresh");
+          expect(readFileSync(keptPath, "utf8"), ctx).not.toContain("pinned-refresh");
+          expect(readFileSync(apiKeyPath, "utf8"), ctx).toBe("vck_lease_key");
+        } finally {
+          server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "pending revocation fuzz retry and lease cap across 20 trials",
+    async () => {
+      const seed = 0x4b45_5054;
+      const rng = new SeededRng(seed);
+      const leaseKinds = ["none", "expired", "within_cap", "future_pinned", "huge"] as const;
+      for (let trial = 0; trial < 20; trial += 1) {
+        const home = createIsolatedTestHome();
+        const realHome = realpathSync(home);
+        const fxDir = join(realHome, ".fx");
+        mkdirSync(fxDir, { recursive: true, mode: 0o700 });
+        chmodSync(fxDir, 0o700);
+        const keptPath = join(fxDir, "auth-revocations.json");
+        const markerPath = join(fxDir, "auth-revocations.keychain");
+        const apiKeyPath = join(fxDir, "api-key");
+        const tracePath = join(realHome, `pending-fuzz-${trial}.log`);
+        const leaseKind = leaseKinds[trial < leaseKinds.length ? trial : rng.int(0, leaseKinds.length - 1)]!;
+        const failFirst = rng.chance(0.5);
+        const writeStaleMarker = rng.chance(0.5);
+        const writeApiKey = rng.chance(0.5);
+        const steps = [
+          `trial=${trial}`,
+          `lease=${leaseKind}`,
+          `failFirst=${failFirst}`,
+          `marker=${writeStaleMarker}`,
+          `apiKey=${writeApiKey}`,
+        ];
+        let failOnce = failFirst;
+        const server = startRevokeServer(() => {
+          if (failOnce) {
+            failOnce = false;
+            return { status: 500 };
+          }
+          return { status: 200 };
+        }, join(fxDir, "auth.json"));
+        try {
+          const now = Date.now();
+          const entry: Record<string, unknown> = {
+            saved_at_ms: now - 10_000,
+            refresh_token: `fuzz-refresh-${trial}`,
+            access_token: `fuzz-access-${trial}`,
+            issuer: server.issuerUrl,
+            client_id: "test-client",
+          };
+          if (leaseKind === "expired") {
+            entry.sender_pid = process.pid;
+            entry.sending_until_ms = now - 5_000;
+          } else if (leaseKind === "within_cap") {
+            entry.sender_pid = process.pid;
+            entry.sending_until_ms = now + 60_000;
+          } else if (leaseKind === "future_pinned") {
+            entry.sender_pid = process.pid;
+            entry.sending_until_ms = now + 3_600_000;
+          } else if (leaseKind === "huge") {
+            entry.sender_pid = process.pid;
+            entry.sending_until_ms = Number.MAX_SAFE_INTEGER;
+          }
+          writeFileSync(keptPath, JSON.stringify({ version: 1, entries: [entry] }) + "\n", { mode: 0o600 });
+          chmodSync(keptPath, 0o600);
+          if (writeStaleMarker) {
+            writeFileSync(markerPath, "1\n", { mode: 0o600 });
+            chmodSync(markerPath, 0o600);
+          }
+          const keyVal = `vck_fuzz_key_${trial}`;
+          if (writeApiKey) {
+            writeFileSync(apiKeyPath, keyVal, { mode: 0o600 });
+            chmodSync(apiKeyPath, 0o600);
+          }
+
+          const env = logoutEnv(realHome, tracePath, {});
+          const r1 = await runFx(["logout"], { cwd: realHome, env, timeoutMs: TIMEOUT });
+          steps.push(`r1.code=${r1.code}`, `posts1=${server.posts.length}`);
+          const ctx = `seed=0x${seed.toString(16)} steps=${JSON.stringify(steps)} trace=${tracePath}`;
+          expect(r1.code, ctx).toBe(0);
+          if (leaseKind === "within_cap") {
+            expect(server.posts.length, ctx).toBe(0);
+            expect(existsSync(keptPath), ctx).toBe(true);
+          } else if (failFirst) {
+            expect(server.posts.length, ctx).toBe(2);
+            expect(existsSync(keptPath), ctx).toBe(true);
+            const r2 = await runFx(["logout"], { cwd: realHome, env, timeoutMs: TIMEOUT });
+            steps.push(`r2.code=${r2.code}`, `posts2=${server.posts.length}`);
+            const ctx2 = `seed=0x${seed.toString(16)} steps=${JSON.stringify(steps)} trace=${tracePath}`;
+            expect(r2.code, ctx2).toBe(0);
+            expect(server.posts.length, ctx2).toBe(4);
+            expect(existsSync(keptPath), ctx2).toBe(false);
+          } else {
+            expect(server.posts.length, ctx).toBe(2);
+            expect(existsSync(keptPath), ctx).toBe(false);
+          }
+          if (writeApiKey) expect(readFileSync(apiKeyPath, "utf8"), ctx).toBe(keyVal);
+        } finally {
+          server.stop();
+          cleanupIsolatedTestHome(home);
+        }
+      }
+    },
+    60_000,
+  );
 });
 
 describe("cli: setup", () => {

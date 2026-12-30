@@ -510,13 +510,71 @@ jobs:
           fi
           verify_manifest() {
             local archive=$1 extra=$2
-            if ! tar -tzf "$archive" | awk '$0 == "package/package.json" { e++ } tolower($0) ~ /(^|\/)package\.json(\/|$)/ { a++ } END { exit !(e == 1 && a == 1) }'; then
-              echo "::error::${archive} must contain exactly one package/package.json entry"
-              return 1
-            fi
             local common='length == 1 and (.[0] | $v != "" and .version == $v and .tag == null and .publishConfig == {"access":"public","registry":"https://registry.npmjs.org/"} and .dependencies == null and .devDependencies == null and .peerDependencies == null and .bin == null)'
-            if ! tar -xzOf "$archive" package/package.json | jq -se --arg v "$LIBFX_VERSION" "${common} and (.[0] | ${extra})" >/dev/null; then
-              echo "::error::${archive} manifest failed validation"
+            if ! python3 -I - "$archive" <<'PY' | jq -se --arg v "$LIBFX_VERSION" "${common} and (.[0] | ${extra})" >/dev/null
+          import json, os, re, stat, sys, zlib
+          cap, zblk, path = 128 * 1024 * 1024, b"\x00" * 512, sys.argv[1]
+          oct8 = re.compile(rb"[0-7]{1,7}(?:\x00[ \x00]*| \x00+)")
+          oct12 = re.compile(rb"[0-7]{1,11}(?:\x00[ \x00]*| \x00+)")
+          name_re = re.compile(rb"package/[A-Za-z0-9._/@-]+")
+          def fail(msg): raise SystemExit(f"{path}: {msg}")
+          try:
+              flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+              with os.fdopen(os.open(path, flags), "rb") as fh:
+                  st = os.fstat(fh.fileno())
+                  if not stat.S_ISREG(st.st_mode) or st.st_size > cap: fail("not a regular file")
+                  raw = fh.read(cap + 1)
+          except OSError: fail("cannot open archive")
+          if len(raw) > cap: fail("archive too large")
+          try:
+              dec = zlib.decompressobj(16 + zlib.MAX_WBITS)
+              data = dec.decompress(raw, cap + 1)
+          except zlib.error: fail("invalid gzip stream")
+          if len(data) > cap or not dec.eof or dec.unconsumed_tail or dec.unused_data: fail("invalid gzip framing")
+          if len(data) < 1024 or len(data) % 512: fail("invalid tar length")
+          pos, eof, seen, manifest = 0, False, set(), None
+          while pos < len(data):
+              blk = data[pos : pos + 512]
+              if blk == zblk:
+                  rem = len(data) - pos
+                  if rem < 1024 or data.count(0, pos) != rem: fail("invalid end-of-archive blocks")
+                  eof = True; break
+              if max(blk) >= 128 or blk[257:265] != b"ustar\x0000" or blk[156:157] != b"0": fail("unsupported header")
+              if blk.count(0, 157, 257) != 100 or blk.count(0, 345, 512) != 167: fail("unexpected header fields")
+              chk_f, sz_f = blk[148:156], blk[124:136]
+              if not oct8.fullmatch(chk_f) or not oct12.fullmatch(sz_f): fail("invalid octal field")
+              if int(chk_f.split(b"\x00", 1)[0].strip(), 8) != sum(blk[:148]) + 256 + sum(blk[156:]): fail("bad checksum")
+              if b"\x00" not in blk[:100]: fail("unterminated name")
+              raw_name, tail = blk[:100].split(b"\x00", 1)
+              if tail.count(0) != len(tail) or not name_re.fullmatch(raw_name): fail("invalid entry name")
+              name = raw_name.decode("ascii")
+              parts = name.split("/")
+              if any(p in ("", ".", "..") for p in parts): fail("invalid path segment")
+              size = int(sz_f.split(b"\x00", 1)[0].strip(), 8)
+              end, padded = pos + 512 + size, pos + 512 + ((size + 511) // 512) * 512
+              if padded > len(data) or data.count(0, end, padded) != padded - end: fail("invalid entry padding")
+              low = name.lower()
+              if low in seen: fail("duplicate entry")
+              seen.add(low)
+              if "package.json" in low.split("/"):
+                  if name != "package/package.json" or manifest is not None or size > 65536: fail("unexpected package.json")
+                  manifest = data[pos + 512 : end]
+              pos = padded
+          if not eof or manifest is None or manifest.startswith(b"\xef\xbb\xbf"): fail("missing manifest or eof")
+          def no_dups(pairs):
+              obj = {}
+              for k, v in pairs:
+                  if k in obj: fail("duplicate JSON key")
+                  obj[k] = v
+              return obj
+          try:
+              obj = json.loads(manifest.decode("utf-8"), object_pairs_hook=no_dups, parse_constant=lambda _: fail("invalid JSON constant"))
+              if not isinstance(obj, dict): fail("manifest must be an object")
+              sys.stdout.write(json.dumps(obj, allow_nan=False))
+          except (UnicodeDecodeError, ValueError, RecursionError): fail("invalid manifest JSON")
+          PY
+            then
+              echo "::error::${archive} archive or manifest failed validation"
               return 1
             fi
           }

@@ -7498,21 +7498,30 @@ fn persistTurnSoFar(
     });
 }
 
-/// Hands the model's tool calls to `append_turn_piece` before any of them
-/// runs (D28). Execution memory holds only finished exchanges, so the calls
-/// travel apart, in the form a finished step saves them, with the text of
+/// Hands the model's ready local tool calls to `append_turn_piece` before any
+/// of them runs (D28). Blocked and provider-executed calls never run locally,
+/// so they are omitted. Execution memory holds only finished exchanges, so the
+/// calls travel apart, in the form a finished step saves them, with the text of
 /// the message that issued them, the newest one (D51).
 fn appendRunningToolCalls(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
     job: *const QueuedPrompt,
     current_turn_messages: []const ChatMessage,
-    calls: []const types.ToolCall,
+    arena: Allocator,
+    prepared: []const PreparedToolCall,
 ) !void {
-    if (deps.append_turn_piece == null or calls.len == 0) return;
+    if (deps.append_turn_piece == null or prepared.len == 0) return;
     const issuing = current_turn_messages[current_turn_messages.len - 1];
-    std.debug.assert(issuing.role == .assistant and issuing.tool_calls.len == calls.len);
-    try saveRunningCalls(deps, finalization, job, current_turn_messages, calls, issuing.content);
+    std.debug.assert(issuing.role == .assistant and issuing.tool_calls.len == prepared.len);
+    const running = try arena.alloc(types.ToolCall, prepared.len);
+    defer arena.free(running);
+    var count: usize = 0;
+    for (prepared) |item| if (item == .ready and item.ready.argument_integrity == .valid and item.ready.executionProvenance() == .fx_local) {
+        running[count] = item.ready;
+        count += 1;
+    };
+    if (count > 0) try saveRunningCalls(deps, finalization, job, current_turn_messages, running[0..count], issuing.content);
 }
 
 fn saveRunningCalls(
@@ -8052,6 +8061,7 @@ test "running tool calls reach append_turn_piece before they run" {
         .{ .id = "run_1", .name = "shell", .arguments_json = "{\"command\":\"sleep 9\"}" },
         .{ .id = "run_2", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" },
     };
+    const prepared_running = [_]PreparedToolCall{ .{ .ready = running[0] }, .{ .ready = running[1] } };
     const messages = [_]ChatMessage{
         .{ .role = .assistant, .content = "Reading b first.", .tool_calls = &finished },
         .{ .role = .tool, .tool_call_id = "read_0", .tool_name = "read_file", .tool_result_status = .success, .content = "done" },
@@ -8059,12 +8069,12 @@ test "running tool calls reach append_turn_piece before they run" {
     };
 
     // Without the hook, as on v1, nothing is built or sent.
-    try appendRunningToolCalls(&deps, &finalization, &job, &messages, &running);
+    try appendRunningToolCalls(&deps, &finalization, &job, &messages, std.testing.allocator, &prepared_running);
     try std.testing.expectEqual(@as(usize, 0), sink.appends);
 
     deps.ctx = &sink;
     deps.append_turn_piece = Sink.append;
-    try appendRunningToolCalls(&deps, &finalization, &job, &messages, &running);
+    try appendRunningToolCalls(&deps, &finalization, &job, &messages, std.testing.allocator, &prepared_running);
     try std.testing.expectEqual(@as(usize, 1), sink.appends);
     // The finished step travels as execution memory, the running calls beside it.
     try std.testing.expectEqual(@as(usize, 1), sink.finished_steps);
@@ -8075,8 +8085,76 @@ test "running tool calls reach append_turn_piece before they run" {
     try std.testing.expectEqualStrings("Running both now.", sink.running_text.?);
 
     // A step with no calls sends nothing.
-    try appendRunningToolCalls(&deps, &finalization, &job, &messages, &.{});
+    try appendRunningToolCalls(&deps, &finalization, &job, &messages, std.testing.allocator, &.{});
     try std.testing.expectEqual(@as(usize, 1), sink.appends);
+}
+
+test "appendRunningToolCalls skips blocked, provider-executed, invalid, and non-local calls" {
+    const support = @import("tests/support.zig");
+    const Sink = struct {
+        appends: usize = 0,
+        running: std.ArrayList([]u8) = .empty,
+
+        fn append(raw: *anyopaque, progress: runtime_deps.TurnProgress) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.appends += 1;
+            for (progress.running_calls) |call| {
+                try self.running.append(std.testing.allocator, try std.testing.allocator.dupe(u8, call.id));
+            }
+        }
+    };
+    var sink: Sink = .{};
+    defer {
+        for (sink.running.items) |id| std.testing.allocator.free(id);
+        sink.running.deinit(std.testing.allocator);
+    }
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    var deps = fake.deps();
+    deps.ctx = &sink;
+    deps.append_turn_piece = Sink.append;
+    var fixture: support.PromptFixture = .{};
+    const job = fixture.job();
+    var finalization = TurnFinalizationGuard.init(&deps, 1, support.testLifecycleContext(
+        hooks.RuntimeView.empty(),
+        std.testing.allocator,
+        fixture.workspace_root,
+    ));
+    defer finalization.deinit();
+
+    const blocked_malformed: ToolCall = .{ .id = "bad_json", .name = "lookup", .arguments_json = "{}", .argument_integrity = .malformed_json };
+    const blocked_hook: ToolCall = .{ .id = "hook_denied", .name = "lookup", .arguments_json = "{}" };
+    const provider_exec: ToolCall = .{ .id = "prov_1", .name = "exa_search", .arguments_json = "{}", .provenance = .provider_executed, .provider_result = "{}" };
+    const ready_non_object: ToolCall = .{ .id = "bad_ready", .name = "lookup", .arguments_json = "{}", .argument_integrity = .non_object_json };
+    const ready_unknown_prov: ToolCall = .{ .id = "legacy_ready", .name = "lookup", .arguments_json = "{}", .provenance_known = false };
+    const ready_with_result: ToolCall = .{ .id = "prov_result_ready", .name = "lookup", .arguments_json = "{}", .provider_result = "{}" };
+    const ready_local: ToolCall = .{ .id = "hold_1", .name = "hold", .arguments_json = "{}" };
+
+    const only_skipped_calls = [_]ToolCall{ blocked_malformed, blocked_hook, provider_exec };
+    const only_skipped_prepared = [_]PreparedToolCall{
+        .{ .blocked = .{ .call = blocked_malformed, .model_output = null, .kind = .malformed_arguments } },
+        .{ .blocked = .{ .call = blocked_hook, .model_output = null, .kind = .lifecycle_block } },
+        .{ .provider_executed = provider_exec },
+    };
+    const skipped_msgs = [_]ChatMessage{.{ .role = .assistant, .tool_calls = &only_skipped_calls }};
+    try appendRunningToolCalls(&deps, &finalization, &job, &skipped_msgs, std.testing.allocator, &only_skipped_prepared);
+    try std.testing.expectEqual(@as(usize, 0), sink.appends);
+
+    const mixed_calls = [_]ToolCall{ blocked_malformed, blocked_hook, provider_exec, ready_non_object, ready_unknown_prov, ready_with_result, ready_local };
+    const mixed_prepared = [_]PreparedToolCall{
+        .{ .blocked = .{ .call = blocked_malformed, .model_output = null, .kind = .malformed_arguments } },
+        .{ .blocked = .{ .call = blocked_hook, .model_output = null, .kind = .lifecycle_block } },
+        .{ .provider_executed = provider_exec },
+        .{ .ready = ready_non_object },
+        .{ .ready = ready_unknown_prov },
+        .{ .ready = ready_with_result },
+        .{ .ready = ready_local },
+    };
+    const mixed_msgs = [_]ChatMessage{.{ .role = .assistant, .tool_calls = &mixed_calls }};
+    try appendRunningToolCalls(&deps, &finalization, &job, &mixed_msgs, std.testing.allocator, &mixed_prepared);
+    try std.testing.expectEqual(@as(usize, 1), sink.appends);
+    try std.testing.expectEqual(@as(usize, 1), sink.running.items.len);
+    try std.testing.expectEqualStrings("hold_1", sink.running.items[0]);
 }
 
 test "each write of a turn's pieces to a session log marks the turn saved" {
@@ -8093,6 +8171,7 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
     var fixture: support.PromptFixture = .{};
     const job = fixture.job();
     var running = [_]ToolCall{.{ .id = "run_1", .name = "read_file", .arguments_json = "{\"path\":\"a\"}" }};
+    const prepared_running = [_]PreparedToolCall{.{ .ready = running[0] }};
     const messages = [_]ChatMessage{.{ .role = .assistant, .content = "Reading a.", .tool_calls = &running }};
     const Writer = enum { prompt_at_start, running_tool_calls };
 
@@ -8107,7 +8186,7 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
             defer finalization.deinit();
             switch (writer) {
                 .prompt_at_start => persistPromptAtStart(&deps, &finalization, &job, &.{}),
-                .running_tool_calls => try appendRunningToolCalls(&deps, &finalization, &job, &messages, &running),
+                .running_tool_calls => try appendRunningToolCalls(&deps, &finalization, &job, &messages, std.testing.allocator, &prepared_running),
             }
             // A host whose journal ends a failed turn itself (libfx) never counts the turn as saved.
             try std.testing.expectEqual(session_log_turns, finalization.turn_saved);
@@ -8131,7 +8210,7 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
         ));
         defer finalization.deinit();
         persistPromptAtStart(&deps, &finalization, &job, &.{});
-        try std.testing.expectError(error.SessionCommitFailed, appendRunningToolCalls(&deps, &finalization, &job, &messages, &running));
+        try std.testing.expectError(error.SessionCommitFailed, appendRunningToolCalls(&deps, &finalization, &job, &messages, std.testing.allocator, &prepared_running));
         try std.testing.expect(!finalization.turn_saved);
     }
 }
@@ -13323,6 +13402,10 @@ fn processQueuedPromptInner(
 
     // A resumed turn's images must still be the ones its earlier run sent.
     if (job.resumed.checkpoint) |checkpoint| for (checkpoint.user.images) |attachment| {
+        // Host-referenced images without bytes, a file, or a digest have no snapshot to verify.
+        if (attachment.source_ref != null and attachment.inline_data == null and
+            attachment.snapshot_path == null and attachment.blob_path == null and
+            attachment.snapshot_sha256 == null) continue;
         verify: while (true) {
             var verified = image_attachments.loadVerifiedSnapshot(
                 std.heap.c_allocator,
@@ -15312,8 +15395,10 @@ const StepExitScope = struct {
     /// Set when steering joins the step and the loop runs it again: the
     /// host's step goes on, so it does not end here.
     step_continues: ?*const bool = null,
+    prior_api_key: ?[]u8 = null,
 
     noinline fn release(self: *const StepExitScope) void {
+        if (self.prior_api_key) |key| secret.zeroAndFree(std.heap.c_allocator, key);
         if (self.settled_vision_ids) |list| mem_utils.deinitList(self.arena, list);
         if (self.preparation_batch) |batch| batch.deinit(self.arena, self.arena);
         if (self.stream_result_set) |set| {
@@ -17382,7 +17467,7 @@ fn processQueuedPromptLoop(
             runtime_assistant_stream.pushTokenProgressUpdate(&stream_ctx, .changed) catch |progress_err| {
                 debug_trace.logf("agent", "token progress publication failed source=gateway_prepare err={t}", .{progress_err});
             };
-            if (job.provider == .gateway) {
+            if (job.provider == .gateway or ((comptime builtin.is_test or build_options.libfx_kernel) and deps.recovery_checkpoint != null)) {
                 try persistRecoveryCheckpoint(
                     deps,
                     finalization,
@@ -17906,6 +17991,9 @@ fn processQueuedPromptLoop(
                     .already_replayed = auth_retry_used,
                 });
                 if (auth_replay == .refresh_and_replay) {
+                    // `auth_retry_used` allows at most one refresh replay per `send:` loop.
+                    if (!renews_on_replay and job.credential_source != .host_managed and active_api_key.len > 0)
+                        step_scope.prior_api_key = try std.heap.c_allocator.dupe(u8, active_api_key);
                     const renewed = renews_on_replay or try renewRejectedCredentialForJob(
                         deps,
                         std.heap.c_allocator,
@@ -17926,6 +18014,7 @@ fn processQueuedPromptLoop(
                             },
                             .host_managed => {},
                         }
+                        model_request.prior_api_key = step_scope.prior_api_key;
                         stream_result.deinit(arena);
                         stream_result_set = false;
                         const gate = gateway_delivery.gate;
@@ -17949,6 +18038,8 @@ fn processQueuedPromptLoop(
                 }
                 break :send;
             }
+            if (step_scope.prior_api_key) |key| secret.zeroAndFree(std.heap.c_allocator, key);
+            step_scope.prior_api_key = null;
             if (comptime !build_options.libfx) {
                 if (provider_events.saved_running_search) step_saved_running_search = true;
             }
@@ -20497,7 +20588,7 @@ fn processQueuedPromptLoop(
             else
                 provider_replay,
         );
-        try appendRunningToolCalls(deps, finalization, &job, within_turn_suffix.items, effective_tool_calls);
+        try appendRunningToolCalls(deps, finalization, &job, within_turn_suffix.items, arena, prepared_tool_calls);
         if (effective_tool_calls.len > 0) try syncBefore(deps, step_ctx, .tools);
 
         const step_has_content = !terminal_provider_completion and completion.content != null and completion.content.?.len > 0;
@@ -23375,7 +23466,7 @@ test "eb03: UserTurn carries job.input_id in turn-piece writes, checkpoints, and
     const msgs = [_]ChatMessage{.{ .role = .assistant, .tool_calls = &.{call} }};
 
     persistPromptAtStart(&test_deps, &guard, &job, &.{});
-    try appendRunningToolCalls(&test_deps, &guard, &job, &msgs, &.{call});
+    try appendRunningToolCalls(&test_deps, &guard, &job, &msgs, alloc, &.{.{ .ready = call }});
     try persistRecoveryCheckpointWithAction(
         &test_deps,
         &guard,
