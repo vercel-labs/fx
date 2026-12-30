@@ -119,8 +119,9 @@ pub const Agent = struct {
     learned_context_window: ?LearnedContextWindowState = null,
     /// The images this conversation's model took and the ones a provider
     /// refused, which later requests leave out. Kept through a compaction,
-    /// since a refused image can stay in the turns it keeps. Plain value
-    /// state.
+    /// since a refused image can stay in the turns it keeps. Owned by the agent
+    /// and freed with its allocator in `clearHistory`, `restoreHistory`, and
+    /// `deinit`.
     image_refusals: request_image_budget.ImageRefusals = .{},
     /// The toolbox menu this conversation sent first. Later requests send the
     /// same bytes until the conversation is cleared, compactions included,
@@ -133,6 +134,31 @@ pub const Agent = struct {
     /// requests keep and each turn checks for changes. Owned by the agent and
     /// freed with its allocator in `dropHistory` and `deinit`.
     sent_rules: sent_rules.SentRules = .{},
+
+    /// Initializes every field to its declared default in place so callers do
+    /// not materialize a full `Agent` aggregate or copy `image_refusals`'s
+    /// undefined `route` and `refused` buffers.
+    pub fn initInto(self: *Agent) void {
+        const agent_info = @typeInfo(Agent).@"struct";
+        inline for (agent_info.field_names, agent_info.field_types, agent_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "request_token_calibration") or
+                std.mem.eql(u8, field_name, "request_fixed_tokens") or
+                std.mem.eql(u8, field_name, "request_byte_limit") or
+                std.mem.eql(u8, field_name, "learned_context_window") or
+                std.mem.eql(u8, field_name, "image_refusals")) continue;
+            @field(self.*, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+        self.request_token_calibration = null;
+        self.request_fixed_tokens = null;
+        self.request_byte_limit = null;
+        self.learned_context_window = null;
+        const refusals_info = @typeInfo(request_image_budget.ImageRefusals).@"struct";
+        inline for (refusals_info.field_names, refusals_info.field_types, refusals_info.field_attrs) |field_name, field_type, field_attrs| {
+            if (comptime std.mem.eql(u8, field_name, "route") or
+                std.mem.eql(u8, field_name, "refused")) continue;
+            @field(self.image_refusals, field_name) = field_attrs.defaultValue(field_type).?;
+        }
+    }
 
     pub fn deinit(self: *Agent, alloc: Allocator) void {
         self.clearHistory(alloc);
@@ -192,17 +218,6 @@ pub const Agent = struct {
         self.turn_usage.add(usage);
     }
 
-    pub fn appendHistoryEntry(
-        self: *Agent,
-        alloc: Allocator,
-        turn: types.HistoryTurn,
-    ) Allocator.Error!void {
-        const copy = try types.dupeHistoryTurn(alloc, turn);
-        errdefer types.freeHistoryTurn(alloc, copy);
-        try self.history.append(alloc, copy);
-        self.fresh = false;
-    }
-
     pub fn clearHistory(self: *Agent, alloc: Allocator) void {
         self.dropHistory(alloc);
         // A new conversation lists what the toolbox holds now.
@@ -210,7 +225,7 @@ pub const Agent = struct {
         // The new conversation's instructions and tools can differ, so its
         // first request measures its own fixed part.
         self.request_fixed_tokens = null;
-        self.image_refusals = .{};
+        self.image_refusals.clear(alloc);
     }
 
     /// Frees every saved turn so a compaction can put its checkpoint in their
@@ -600,7 +615,7 @@ pub const Agent = struct {
         // Replaced history no longer resembles the calibrated request.
         self.request_token_calibration = null;
         self.request_byte_limit = null;
-        self.image_refusals = .{};
+        self.image_refusals.clear(alloc);
         // The rules belonged to the history replaced here; the next request
         // restores the ones `history` saved, or gathers them (D93).
         self.sent_rules.clear(alloc);
@@ -1656,10 +1671,10 @@ test "Agent history restore is transactional" {
     var agent: Agent = .{};
     defer agent.deinit(alloc);
 
-    try agent.appendHistoryEntry(alloc, .{ .assistant = .{
+    try agent.restoreHistory(alloc, &.{.{ .assistant = .{
         .user = .{ .text = @constCast("old") },
         .assistant = @constCast("answer"),
-    } });
+    } }});
     const replacement = [_]types.HistoryTurn{.{ .assistant = .{
         .user = .{ .text = @constCast("new") },
         .assistant = @constCast("response"),
@@ -1684,10 +1699,10 @@ test "Agent checkpoint restores only into a fresh owner" {
     const alloc = std.testing.allocator;
     var source: Agent = .{};
     defer source.deinit(alloc);
-    try source.appendHistoryEntry(alloc, .{ .assistant = .{
+    try source.restoreHistory(alloc, &.{.{ .assistant = .{
         .user = .{ .text = @constCast("before") },
         .assistant = @constCast("after"),
-    } });
+    } }});
     const bytes = try source.checkpoint(alloc, .{});
     defer alloc.free(bytes);
 

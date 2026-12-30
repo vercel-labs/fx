@@ -2,7 +2,6 @@ const std = @import("std");
 const build_options = @import("build_options");
 const builtin = @import("builtin");
 const io_mod = @import("../shared/io.zig");
-const config_runtime = @import("../config/config_runtime.zig");
 const credentials = @import("../auth/credentials.zig");
 const host = @import("../hosts/host.zig");
 const model_provider = @import("../config/model_provider.zig");
@@ -22,6 +21,7 @@ const types = @import("../shared/types.zig");
 const startup_state = @import("../config/startup_state.zig");
 const ui_render = @import("../../ui/render.zig");
 const transcript_presentation = @import("../output/transcript_presentation.zig");
+const resize_runtime = @import("../../ui/resize_runtime.zig");
 const shell_runtime = @import("../../ui/shell_runtime.zig");
 const test_pty = @import("../shared/test_pty.zig");
 const ui_terminal = @import("../../ui/terminal/terminal.zig");
@@ -33,14 +33,12 @@ const transcript_runtime = @import("../../ui/transcript/runtime.zig");
 pub const CloseTrace = @import("../session/session_adapter.zig").CloseTrace;
 const Allocator = std.mem.Allocator;
 const Metrics = types.Metrics;
-const PermissionMode = types.PermissionMode;
 const CursorPosition = shell_runtime.CursorPosition;
 const TerminalState = shell_runtime.TerminalState;
 const launch_cursor = shell_runtime.launch_cursor;
 const LaunchCursor = launch_cursor.LaunchCursor;
 const TranscriptRuntime = transcript_runtime.TranscriptRuntime;
 pub const ResizeHandler = shell_runtime.ResizeHandler;
-pub const default_permission_mode = config_runtime.default_permission_mode;
 
 /// Compile-time terminal restoration for one async-signal-safe `write(2)` call
 /// (used only when the main event loop cannot run normal exit presentation).
@@ -151,7 +149,7 @@ fn restoreFoundTty(fd: std.posix.fd_t) void {
 /// among them, restores terminal state, installs the default disposition,
 /// and re-raises. A terminal is left to its launcher's watchdog, which ends
 /// the shell's group once fx's end closes its pipe. The closer reaches this
-/// too, so the TUI's close path stops hook groups as well (R3.9). Must remain
+/// too, so the TUI's close path stops hook groups as well (RULES D7). Must remain
 /// async-signal-safe: only `kill(2)`, `tcsetattr(3)`, `write(2)`,
 /// `sigaction(2)`, and `raise(3)`.
 fn abnormalExitHandlerWithRestore(comptime restore: []const u8, sig: std.posix.SIG) void {
@@ -242,10 +240,6 @@ pub fn closeOnHangup(turn_running: bool) void {
 /// here comes from outside. Called before raw mode turns on, with the tty
 /// mode fx found at startup. A signal that fx's parent ignored stays ignored
 /// (`signal_disposition.zig`).
-fn installAbnormalExitHandlers(tmux: ?[]const u8, found: std.posix.termios) void {
-    installAbnormalExitHandlersWithProgress(tmux, false, found);
-}
-
 fn installAbnormalExitHandlersWithProgress(
     tmux: ?[]const u8,
     progress_enabled: bool,
@@ -308,7 +302,7 @@ pub fn noteExitSaveFailure() void {
 const ExitLastWords = struct {
     /// The notices no frame showed yet, one a line (`OwedNotices.take`).
     owed_notices: []const u8 = "",
-    /// The prompts the exit drops that no session keeps (R3.8).
+    /// The prompts the exit drops that no session keeps (RULES D9).
     dropped_prompts: ExitPrompts,
     /// The resume line the exit's close prints, in fx's own theme, or null
     /// when it prints none.
@@ -342,7 +336,7 @@ const owed_left_out_room = 64;
 /// another agent before a frame leaves them owed. An agent that closes leaves its own for the exit (`closed`): no frame
 /// can show them any more, and a session log keeps no such notice, so the exit is the one place left to show them. The
 /// exit writes the ones left first among its last words, so an input pass that writes a notice and then ends fx, such
-/// as a second `/close` right after the first, does not lose it (R3.8).
+/// as a second `/close` right after the first, does not lose it (RULES D9).
 pub const OwedNotices = struct {
     const max_entries = 64;
     /// The closing reset for a body with a style of its own, so none reaches the lines after it.
@@ -551,7 +545,7 @@ fn writeExitScreen(bytes: []const u8) void {
     _ = std.c.write(std.posix.STDOUT_FILENO, bytes.ptr, bytes.len);
 }
 
-/// The prompts the person typed that the exit drops, by where they were, counted when the exit begins (R3.8). A
+/// The prompts the person typed that the exit drops, by where they were, counted when the exit begins (RULES D9). A
 /// queued prompt the session log keeps is not here: it comes back when its session is reopened.
 pub const ExitPrompts = struct {
     /// Prompts that had not started, which no worker had.
@@ -575,7 +569,7 @@ pub const ExitPrompts = struct {
 pub const exit_prompts_line_max_bytes = 512;
 
 /// The line that says which prompts the exit drops, one sentence for each group, written into `buffer`, or null
-/// for none (R3.8). Each sentence says what happens to its prompts, and only what is true for them.
+/// for none (RULES D9). Each sentence says what happens to its prompts, and only what is true for them.
 pub fn unsentPromptsLine(buffer: []u8, prompts: ExitPrompts) ?[]const u8 {
     if (!prompts.any()) return null;
     var w = std.Io.Writer.fixed(buffer);
@@ -635,7 +629,7 @@ pub fn writeSubagentUnconfirmedSentence(w: *std.Io.Writer, count: usize) std.Io.
 }
 
 /// Formats and writes the resume handoff line once for a close-signal exit
-/// handled by the main event loop (`presentCloseSignalExit`, R1.8, UI-7.1).
+/// handled by the main event loop (`presentCloseSignalExit`, RULES A4, UI-7.1).
 /// Best-effort: a terminal that already hung up (`SIGHUP`) ignores write errors
 /// and never blocks.
 pub fn emitCloseSignalResumeLine(resume_line: ?[]const u8) void {
@@ -766,7 +760,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
         cfg.shell.layout.rows,
         cfg.fx_version,
     ) catch |err| {
-        debug_trace.logf("record", "startup recording failed err={s}", .{@errorName(err)});
+        debug_trace.logf("record", "startup recording failed err={t}", .{err});
         return record_tape.startFailure(err);
     };
 
@@ -785,7 +779,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
     // Asked before theme detection and the session load, so the terminal
     // answers while fx does them; `finishLaunchViewport` reads the answer.
     if (cfg.launch_cursor) |launch| cfg.terminal.askLaunchCursor(launch) catch |err| {
-        debug_trace.logf("render", "launch_cursor_query_failed err={s}", .{@errorName(err)});
+        debug_trace.logf("render", "launch_cursor_query_failed err={t}", .{err});
     };
 
     const truecolor = ui_render.truecolorSupportedForValues(
@@ -817,7 +811,7 @@ pub fn bootstrapInteractiveApp(cfg: BootstrapConfig) !startup_state.StartupState
             state.theme_background_probe_write_uncertain = probe.probe_write_uncertain;
             if (detected.known) ui_render.noteTerminalMode(detected.light);
             const resolved = state.theme_source.resolve(cfg.alloc, cfg.alloc, name, detected.light, .{ .truecolor = truecolor }) catch |err| blk: {
-                debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={s}", .{ name, @errorName(err) });
+                debug_trace.logf("theme", "custom_theme_resolve_failed name={s} err={t}", .{ name, err });
                 break :blk null;
             };
             if (if (resolved) |result| result.loaded() else null) |theme| {
@@ -860,7 +854,7 @@ const LaunchViewportConfig = struct {
 };
 
 /// Places fx's first row, right before the first frame, without waiting on
-/// any terminal reply (`RULES.md` R2.1). If the terminal already answered the
+/// any terminal reply (`RULES.md` H3). If the terminal already answered the
 /// launch cursor query during startup work, fx places its first row directly
 /// below the shell's text. Otherwise fx opens a provisional viewport without
 /// scrolling the shell, and the event loop corrects the layout if a late reply
@@ -1141,13 +1135,13 @@ fn shutdownInteractiveShellWithOptions(
 /// memory and persisted at exit, so the next session's /trace report shows
 /// the last shutdown breakdown without any flag.
 pub const ShutdownStageTrace = struct {
-    pub const max_recorded_stages = 24;
+    const max_recorded_stages = 24;
     // Includes the final prompt saves, child sessions, and main session.
     const max_close_steps = 64;
     const max_session_id_bytes = 128;
     const CloseStep = struct { stage: usize, name: []const u8, step_ms: i64 };
 
-    pub const Stage = struct {
+    const Stage = struct {
         name: []const u8,
         step_ms: i64,
         total_ms: i64,
@@ -1257,11 +1251,11 @@ pub const ShutdownStageTrace = struct {
         }
     }
 
-    pub fn recordedStages(self: *const ShutdownStageTrace) []const Stage {
+    fn recordedStages(self: *const ShutdownStageTrace) []const Stage {
         return self.stages[0..self.stages_len];
     }
 
-    pub fn totalMs(self: *const ShutdownStageTrace) i64 {
+    fn totalMs(self: *const ShutdownStageTrace) i64 {
         return self.last_ms - self.started_ms;
     }
 };
@@ -1276,7 +1270,7 @@ pub fn writeLastShutdownReport(alloc: Allocator, trace: *ShutdownStageTrace) voi
     debug_trace.logf("shutdown", "stage_begin name=shutdown_report_write total_ms={d}", .{io_mod.awakeMilliTimestamp() - trace.started_ms});
     const write_started_ms = io_mod.awakeMilliTimestamp();
     writeLastShutdownReportInner(alloc, trace) catch |err| {
-        debug_trace.logf("shutdown", "last shutdown report write failed err={s}", .{@errorName(err)});
+        debug_trace.logf("shutdown", "last shutdown report write failed err={t}", .{err});
     };
     const now_ms = io_mod.awakeMilliTimestamp();
     debug_trace.logf("shutdown", "stage name=shutdown_report_write step_ms={d} total_ms={d}", .{ now_ms - write_started_ms, now_ms - trace.started_ms });
@@ -1542,7 +1536,7 @@ test "the last shutdown report write traces its start, its failure, and its end 
 
     var trace = ShutdownStageTrace.init();
     trace.begin("session_close");
-    // Best effort: a write that fails never fails exit (R7.1).
+    // Best effort: a write that fails never fails exit (RULES V2).
     writeLastShutdownReport(alloc, &trace);
 
     const trace_text = switch (io_mod.readRegularFile(alloc, trace_path, 64 * 1024)) {
@@ -1576,11 +1570,12 @@ const SuspendedAlternateScreen = struct {
 /// Cooked-mode handoff for Ctrl-Z / SIGTSTP. Same terminal restore as
 /// shutdown, but keeps signal handlers, title, and recording so resume can
 /// continue the same session. Returns the alternate screen that was active so
-/// `resumeTerminalAfterJobControl` can restore the exact view (R1.6).
-pub fn suspendTerminalForJobControl(
+/// `resumeTerminalAfterJobControl` can restore the exact view (RULES D7).
+pub fn suspendTerminalForJobControlWithInput(
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
     metrics: *Metrics,
+    keep_input: bool,
 ) SuspendedAlternateScreen {
     const suspended: SuspendedAlternateScreen = .{
         .owner = terminal.alternate_screen_owner,
@@ -1603,26 +1598,27 @@ pub fn suspendTerminalForJobControl(
         metrics,
         normalExitRestoreSequenceWithProgress(io_mod.getenv("TMUX"), terminal_progress.supported()),
     );
-    finishLeavingInteractiveModeForSuspend(terminal, shell, metrics, suspend_cleanup);
+    finishLeavingInteractiveModeForSuspend(terminal, shell, metrics, suspend_cleanup, keep_input);
     return suspended;
 }
 
 /// Raise SIGTSTP after restoring cooked mode; on SIGCONT rebuild interactive
 /// terminal state, reanchor inline below the shell cursor without clearing
-/// scrollback, and restore any alternate screen that was open (R1.6).
+/// scrollback, and restore any alternate screen that was open (RULES D7).
 /// Platforms without job-control signals (same set as `supports_resize_signal`)
 /// are a no-op.
-pub fn suspendToJobControl(
+pub fn suspendToJobControlWithInput(
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
     metrics: *Metrics,
     footer_rows: u16,
     paste_events_enabled: bool,
     resume_cursor: ?*LaunchCursor,
+    keep_input: bool,
 ) !void {
     if (!shell_runtime.supports_resize_signal) return;
 
-    const suspended_screen = suspendTerminalForJobControl(terminal, shell, metrics);
+    const suspended_screen = suspendTerminalForJobControlWithInput(terminal, shell, metrics, keep_input);
     stopForJobControl();
     try resumeTerminalAfterJobControl(
         terminal,
@@ -1637,7 +1633,7 @@ pub fn suspendToJobControl(
 
 /// Stops fx for Ctrl+Z. A stop the kernel discards still leads to the
 /// resume's redraw, so the person's key does nothing: before the raise, fx
-/// traces that this is likely and why (R3.8). The raise happens in every
+/// traces that this is likely and why (RULES D9). The raise happens in every
 /// case, so the trace never changes what Ctrl+Z does.
 fn stopForJobControl() void {
     if (job_stop.forecast()) |reason| job_stop.trace("app", reason);
@@ -1654,7 +1650,7 @@ fn leaveAlternateScreens(terminal: *TerminalState, shell: *TranscriptRuntime, me
 }
 
 fn finishLeavingInteractiveMode(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) void {
-    shell.footer_viewport.eraseCurrentFrame(shell, metrics) catch {};
+    shell.footer_viewport.eraseCurrentFrame(shell) catch {};
     terminal.disableRawMode();
     emitShutdownCleanupAndResume(shell, metrics);
 }
@@ -1664,16 +1660,21 @@ fn finishLeavingInteractiveModeForSuspend(
     shell: *TranscriptRuntime,
     metrics: *Metrics,
     suspend_cleanup: transcript_runtime.SuspendPrimaryCleanup,
+    keep_input: bool,
 ) void {
     const erase_top = switch (suspend_cleanup) {
         .keep_committed => {
-            finishLeavingInteractiveMode(terminal, shell, metrics);
+            // Best-effort footer erase on suspend; if the terminal already closed,
+            // we still restore cooked mode and emit cleanup bytes.
+            shell.footer_viewport.eraseCurrentFrame(shell) catch {};
+            if (keep_input) terminal.disableRawModeKeepingInput() else terminal.disableRawMode();
+            emitShutdownCleanupAndResume(shell, metrics);
             return;
         },
         .erase_from_row => |row| row,
     };
-    shell.footer_viewport.eraseCurrentFrame(shell, metrics) catch {};
-    terminal.disableRawMode();
+    shell.footer_viewport.eraseCurrentFrame(shell) catch {};
+    if (keep_input) terminal.disableRawModeKeepingInput() else terminal.disableRawMode();
     if (shell.sync_updates_enabled) {
         _ = writeLifecycleTerminalBytes(shell, metrics, "\x1b[?2026l") catch {};
     }
@@ -1684,7 +1685,7 @@ fn finishLeavingInteractiveModeForSuspend(
             // kept the terminal cursor at `state.cursor_rel_row` inside the relative band.
             // Move relatively to `erase_top -| 1` and erase uncommitted rows line-by-line
             // with `EL 2` so committed rows above stay readable and tmux never pushes
-            // erased rows into scrollback (`RULES.md` R1.8).
+            // erased rows into scrollback (`RULES.md` A4).
             if (state.band_rows > 0 and primaryScreenGeometryValid(shell)) {
                 var rel_buf: [32]u8 = undefined;
                 const target_rel: u16 = erase_top -| 1;
@@ -1720,7 +1721,7 @@ fn finishLeavingInteractiveModeForSuspend(
     // tail or an out-of-order mid-drain preview) line-by-line with `EL 2`
     // (`\x1b[2K`) instead of `ED 0` from `(1,1)` (which tmux treats like `ED 2`
     // and pushes into scrollback), leaving every committed row above `erase_top`
-    // readable in the shell (`RULES.md` R1.8).
+    // readable in the shell (`RULES.md` A4).
     var cursor_buf: [32]u8 = undefined;
     const top_row = @max(erase_top, 1);
     const bottom_row = @max(shell.layout.rows, top_row);
@@ -1740,7 +1741,7 @@ fn finishLeavingInteractiveModeForSuspend(
 /// Re-arm raw mode after a job-control continue, re-query layout in case the
 /// terminal was resized while stopped, anchor the inline primary viewport below
 /// the shell cursor without wiping shell output above fx, restore any alternate
-/// screen that was open, and request a full repaint (R1.6).
+/// screen that was open, and request a full repaint (RULES D7).
 fn resumeTerminalAfterJobControl(
     terminal: *TerminalState,
     shell: *TranscriptRuntime,
@@ -1784,7 +1785,7 @@ fn resumeStartRow(
     launch.prepareRequery();
     const prior_held_len = launch.heldBytes().len;
     terminal.askLaunchCursor(launch) catch |err| {
-        debug_trace.logf("render", "resume_cursor_query_failed err={s} fallback_row={d}", .{ @errorName(err), fallback_row });
+        debug_trace.logf("render", "resume_cursor_query_failed err={t} fallback_row={d}", .{ err, fallback_row });
         return fallback_row;
     };
     if (launch.waiting()) terminal.awaitLaunchCursorAnswer(launch);
@@ -1841,7 +1842,7 @@ fn adoptResumedLayout(shell: *TranscriptRuntime, read: anyerror!types.Layout) vo
     const layout = read catch |err| {
         if (!ui_terminal.isInvalidLayoutError(err)) return;
         shell.terminal_dimensions_invalid = true;
-        debug_trace.logf("resize", "invalid_dimensions err={s} prior_layout={d}x{d} after=job_control_resume", .{ @errorName(err), shell.layout.cols, shell.layout.rows });
+        debug_trace.logf("resize", "invalid_dimensions err={t} prior_layout={d}x{d} after=job_control_resume", .{ err, shell.layout.cols, shell.layout.rows });
         return;
     };
     // A tape replays its frames at the size its last resize frame names, so
@@ -1858,10 +1859,6 @@ fn enableInteractiveTerminalModes(shell: *TranscriptRuntime, metrics: *Metrics, 
         metrics,
         ui_terminal.interactiveModeEnableSequenceWithPasteEvents(io_mod.getenv("TMUX"), paste_events_enabled),
     );
-}
-
-fn normalExitRestoreSequence(tmux: ?[]const u8) []const u8 {
-    return normalExitRestoreSequenceWithProgress(tmux, false);
 }
 
 fn normalExitRestoreSequenceWithProgress(tmux: ?[]const u8, progress_enabled: bool) []const u8 {
@@ -2031,12 +2028,12 @@ pub fn openFullTranscript(
         return error.AlternateScreenAlreadyOwned;
     }
 
-    try setFullTranscriptProjection(alloc, shell, .full);
+    setFullTranscriptProjection(alloc, shell, .full);
     errdefer {
         if (terminal.fullTranscriptScreenActive()) {
             leaveFullTranscriptScreen(terminal, shell, metrics) catch {};
         }
-        setFullTranscriptProjection(alloc, shell, .inline_mode) catch {};
+        setFullTranscriptProjection(alloc, shell, .inline_mode);
     }
 
     try enterFullTranscriptScreen(terminal, shell, metrics);
@@ -2057,7 +2054,7 @@ pub fn closeFullTranscript(
     if (terminal.fullTranscriptScreenActive()) {
         try leaveFullTranscriptScreen(terminal, shell, metrics);
     }
-    try setFullTranscriptProjection(alloc, shell, .inline_mode);
+    setFullTranscriptProjection(alloc, shell, .inline_mode);
     shell.adoptPendingLaunchCursor();
     switch (primary_restore) {
         .changed => if (!shell.footer_viewport.has_frame) {
@@ -2079,7 +2076,7 @@ fn handoffFullTranscriptToApproval(
     }
     try setFullTranscriptScreenMouseTracking(terminal, shell, metrics, true);
     const from = shell.transcriptPresentationDepth();
-    try setFullTranscriptProjection(alloc, shell, .inline_mode);
+    setFullTranscriptProjection(alloc, shell, .inline_mode);
     debug_trace.logf(
         "full_transcript",
         "depth_transition from={s} to=inline route=root trigger=approval_handoff",
@@ -2092,11 +2089,11 @@ fn handoffFullTranscriptToApproval(
 }
 
 fn setFullTranscriptProjection(
-    alloc: Allocator,
+    _: Allocator,
     shell: *TranscriptRuntime,
     depth: transcript_presentation.Depth,
-) !void {
-    _ = try shell.setTranscriptPresentationDepth(alloc, depth);
+) void {
+    _ = shell.setTranscriptPresentationDepth(depth);
 }
 
 fn enterFullTranscriptScreen(terminal: *TerminalState, shell: *TranscriptRuntime, metrics: *Metrics) !void {
@@ -2269,7 +2266,7 @@ fn emitShutdownCleanupAndResume(shell: *TranscriptRuntime, metrics: *Metrics) vo
         // up by the committed transient-row offset above that cursor
         // (`• Generating`, `• Working`, `• Running`, tool-activity row, or
         // footer top) before `\r\x1b[J` so stale activity rows are erased
-        // without touching completed conversation lines above (UI-7.1, R1.8).
+        // without touching completed conversation lines above (UI-7.1, RULES A4).
         const up_rows = unanchoredCleanupRowsAboveCursor(shell);
         if (up_rows > 0) {
             var move_buf: [24]u8 = undefined;
@@ -2329,8 +2326,8 @@ pub fn feedLifecycleShadow(shell: *TranscriptRuntime, bytes: []const u8) void {
     if (shell.shadow_vt) |grid| {
         grid.feed(bytes) catch |err| debug_trace.logf(
             "render",
-            "lifecycle_shadow_feed_drop bytes={d} err={s}",
-            .{ bytes.len, @errorName(err) },
+            "lifecycle_shadow_feed_drop bytes={d} err={t}",
+            .{ bytes.len, err },
         );
     }
 }
@@ -2345,15 +2342,12 @@ fn rawShutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
         // Erase transient activity rows (`• Generating`, `• Running`,
         // `• Thinking`, `• Working`) and any transient tool-activity row
         // painted above the footer band, while preserving every conversation
-        // line on screen that `fx --resume` will show (UI-7.1, R1.8, R3.8).
+        // line on screen that `fx --resume` will show (UI-7.1, RULES A4, RULES D9).
         if (shell.footer_viewport.geometry.activity_row) |act_row| {
             if (act_row > 0) row = @min(row, act_row);
         }
         if (shell.committed_frame_layout.activity_row) |act_row| {
             if (act_row > 0) row = @min(row, act_row);
-        }
-        if (shell.committed_frame_layout.tool_activity_row) |tool_row| {
-            if (tool_row > 0) row = @min(row, tool_row);
         }
     }
 
@@ -2361,7 +2355,7 @@ fn rawShutdownCleanupRow(shell: *const TranscriptRuntime) u16 {
 }
 
 /// Number of rows from the last committed primary frame's cursor row up to its
-/// earliest transient row (`activity_row`, `tool_activity_row`, or footer top),
+/// earliest transient row (`activity_row` or footer top),
 /// computed strictly in the committed frame's coordinate space (never clamped
 /// to a newly resized `shell.layout.rows`).
 fn unanchoredCleanupRowsAboveCursor(shell: *const TranscriptRuntime) u16 {
@@ -2385,8 +2379,6 @@ fn minimalLayout() types.Layout {
         .content_bottom = 1,
         .divider_top_row = 1,
         .input_row = 1,
-        .divider_bottom_row = 1,
-        .hint_row = 1,
     };
 }
 
@@ -2406,8 +2398,6 @@ test "shutdownCleanupRow erases stale activity rows while preserving streamed co
             .content_bottom = 20,
             .divider_top_row = 22,
             .input_row = 23,
-            .divider_bottom_row = 24,
-            .hint_row = 25,
         },
         .owned_top_row = 1,
         .has_committed_frame = true,
@@ -2426,11 +2416,6 @@ test "shutdownCleanupRow erases stale activity rows while preserving streamed co
     shell.last_visible_transcript_last_row = 18;
     shell.footer_viewport.geometry.activity_row = 20;
     try std.testing.expectEqual(@as(u16, 20), shutdownCleanupRow(&shell));
-
-    // 3. Transient tool-activity row above activity_row: erases from tool row (row 19).
-    shell.committed_frame_layout.tool_activity_row = 19;
-    try std.testing.expectEqual(@as(u16, 19), shutdownCleanupRow(&shell));
-    shell.committed_frame_layout.tool_activity_row = null;
 
     // 4. Async-signal-safe fallback restore pops Kitty keyboard stack BEFORE
     //    leaving alternate screen and wraps DECOM reset in DECSC/DECRC.
@@ -2451,7 +2436,7 @@ test "shutdownCleanupRow erases stale activity rows while preserving streamed co
     shell.layout.cols = 54;
     shell.footer_viewport.geometry.activity_row = 20;
     shell.footer_viewport.geometry.top = 22;
-    shell.footer_viewport.setCursor(22, 3);
+    shell.footer_viewport.cursor = .{ .row = 22, .col = 3 };
     shell.recordCommittedPrimaryCleanupOffset();
     try std.testing.expect(!primaryScreenCleanupAnchorValid(&shell));
     try std.testing.expectEqual(@as(u16, 2), unanchoredCleanupRowsAboveCursor(&shell));
@@ -2477,8 +2462,6 @@ test "lifecycle terminal writer updates bytes metrics and shadow" {
             .content_bottom = 1,
             .divider_top_row = 1,
             .input_row = 2,
-            .divider_bottom_row = 3,
-            .hint_row = 4,
         },
     };
     defer shell.deinit(alloc);
@@ -2513,8 +2496,6 @@ test "approval alternate screen lifecycle restores the shadow terminal once" {
             .content_bottom = 1,
             .divider_top_row = 1,
             .input_row = 2,
-            .divider_bottom_row = 3,
-            .hint_row = 4,
         },
     };
     defer shell.deinit(alloc);
@@ -2621,8 +2602,6 @@ test "full transcript alternate screen preserves native selection and restores t
             .content_bottom = 1,
             .divider_top_row = 1,
             .input_row = 2,
-            .divider_bottom_row = 3,
-            .hint_row = 4,
         },
     };
     defer shell.deinit(alloc);
@@ -2672,8 +2651,6 @@ test "skills menu alternate screen lifecycle restores the shadow terminal once" 
             .content_bottom = 1,
             .divider_top_row = 1,
             .input_row = 2,
-            .divider_bottom_row = 3,
-            .hint_row = 4,
         },
     };
     defer shell.deinit(alloc);
@@ -2714,8 +2691,6 @@ test "full transcript handoff to approval reuses the alternate screen" {
             .content_bottom = 1,
             .divider_top_row = 1,
             .input_row = 2,
-            .divider_bottom_row = 3,
-            .hint_row = 4,
         },
     };
     defer shell.deinit(alloc);
@@ -2768,8 +2743,6 @@ test "full transcript transitions own terminal and projection together" {
             .content_bottom = 1,
             .divider_top_row = 1,
             .input_row = 2,
-            .divider_bottom_row = 3,
-            .hint_row = 4,
         },
     };
     defer shell.deinit(alloc);
@@ -2863,8 +2836,6 @@ test "full transcript drift recovery is explicit and scoped to lifecycle" {
             .content_bottom = 1,
             .divider_top_row = 1,
             .input_row = 2,
-            .divider_bottom_row = 3,
-            .hint_row = 4,
         },
     };
     defer terminal_only_shell.deinit(alloc);
@@ -2908,7 +2879,7 @@ test "full transcript drift recovery is explicit and scoped to lifecycle" {
         .layout = terminal_only_shell.layout,
     };
     defer projection_only_shell.deinit(alloc);
-    try setFullTranscriptProjection(alloc, &projection_only_shell, .full);
+    setFullTranscriptProjection(alloc, &projection_only_shell, .full);
 
     var projection_only = TerminalState{};
     try std.testing.expectEqual(
@@ -2986,7 +2957,7 @@ test "installed close handlers cover SIGINT as they cover SIGTERM" {
     // so a later test starts from neither.
     defer closer.resetForTest();
 
-    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    installAbnormalExitHandlersWithProgress(null, false, std.mem.zeroes(std.posix.termios));
     defer uninstallAbnormalExitHandlers();
 
     var int_action: std.posix.Sigaction = undefined;
@@ -3000,7 +2971,7 @@ test "uninstalling the close handlers keeps SIGINT's close handler" {
     defer restoreCloseSignalsForTest(saved);
     defer closer.resetForTest();
 
-    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    installAbnormalExitHandlersWithProgress(null, false, std.mem.zeroes(std.posix.termios));
     uninstallAbnormalExitHandlers();
 
     var int_action: std.posix.Sigaction = undefined;
@@ -3015,7 +2986,7 @@ fn uninstallWaitsAfterCloseForTest(sig: std.posix.SIG) !bool {
     closer.resetForTest();
     defer closer.resetForTest();
     closer.handler(sig);
-    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    installAbnormalExitHandlersWithProgress(null, false, std.mem.zeroes(std.posix.termios));
     const Uninstaller = struct {
         returned: std.atomic.Value(bool) = .init(false),
         fn run(self: *@This()) void {
@@ -3024,7 +2995,7 @@ fn uninstallWaitsAfterCloseForTest(sig: std.posix.SIG) !bool {
         }
     };
     var uninstaller = Uninstaller{};
-    // An owned task, awaited below (RULES.md R3.9).
+    // An owned task, awaited below (RULES.md D7).
     var task = try std.testing.io.concurrent(Uninstaller.run, .{&uninstaller});
     while (closer.heldClaimsForTest() == 0 and !uninstaller.returned.load(.seq_cst)) {
         // A failed yield only makes this wait look again sooner.
@@ -3052,7 +3023,7 @@ test "the close handlers leave each close signal that fx's parent ignored, and t
     defer restoreCloseSignalsForTest(saved);
     defer closer.resetForTest();
 
-    installAbnormalExitHandlers(null, std.mem.zeroes(std.posix.termios));
+    installAbnormalExitHandlersWithProgress(null, false, std.mem.zeroes(std.posix.termios));
     var during: [test_close_signals.len]std.posix.Sigaction = undefined;
     for (test_close_signals, &during) |sig, *now| std.posix.sigaction(sig, null, now);
     uninstallAbnormalExitHandlers();
@@ -3103,6 +3074,15 @@ test "shutdown release test controls require both absolute paths" {
     try std.testing.expect(shutdownReleaseControls("/tmp/held", "/tmp/release") != null);
 }
 
+const noop_terminal_title: host.TerminalTitle = .{
+    .set_fn = struct {
+        fn ignore(_: ?*anyopaque, _: []const u8) void {}
+    }.ignore,
+    .clear_fn = struct {
+        fn ignore(_: ?*anyopaque) void {}
+    }.ignore,
+};
+
 test "shutdownInteractiveShell keeps TERM and HUP close handlers until after disableRawMode" {
     if (!shell_runtime.supports_resize_signal or !test_pty.supports_test_pty) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -3115,7 +3095,7 @@ test "shutdownInteractiveShell keeps TERM and HUP close handlers until after dis
 
     const found = try io_mod.tcgetattr(pty.slave);
     defer closer.resetForTest();
-    installAbnormalExitHandlers(null, found);
+    installAbnormalExitHandlersWithProgress(null, false, found);
     defer uninstallAbnormalExitHandlers();
     defer found_termios = null;
 
@@ -3154,7 +3134,7 @@ test "shutdownInteractiveShell keeps TERM and HUP close handlers until after dis
     before_disable_raw_test_hook = Probe.check;
     defer before_disable_raw_test_hook = null;
 
-    shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+    shutdownInteractiveShell(&terminal, &shell, &metrics, noop_terminal_title);
     shell.stdout_file.close(io_mod.getIo());
 
     try std.testing.expect(Probe.saw_term_during_raw);
@@ -3188,7 +3168,7 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
 
     const found = try io_mod.tcgetattr(pty.slave);
     defer closer.resetForTest();
-    installAbnormalExitHandlers(null, found);
+    installAbnormalExitHandlersWithProgress(null, false, found);
     defer uninstallAbnormalExitHandlers();
     defer found_termios = null;
 
@@ -3204,7 +3184,7 @@ test "shutdownInteractiveShellForProcessExit keeps TERM and HUP close handlers u
         .raw_enabled = true,
     };
 
-    shutdownInteractiveShellForProcessExit(&terminal, &shell, &metrics, host.unavailable_terminal_title, .clear_all);
+    shutdownInteractiveShellForProcessExit(&terminal, &shell, &metrics, noop_terminal_title, .clear_all);
     shell.stdout_file.close(io_mod.getIo());
     try std.testing.expect(!terminal.raw_enabled);
 
@@ -3276,7 +3256,7 @@ test "a suspend gives the terminal its own colors back and the shadow forgets th
     defer out_file.close(io_mod.getIo());
     var shell = TranscriptRuntime{
         .stdout_file = out_file,
-        .layout = .{ .rows = 4, .cols = 16, .content_bottom = 1, .divider_top_row = 1, .input_row = 2, .divider_bottom_row = 3, .hint_row = 4 },
+        .layout = .{ .rows = 4, .cols = 16, .content_bottom = 1, .divider_top_row = 1, .input_row = 2 },
     };
     defer shell.deinit(alloc);
     try shell.enableShadowVt(alloc);
@@ -3285,7 +3265,7 @@ test "a suspend gives the terminal its own colors back and the shadow forgets th
     var terminal = TerminalState{};
     var metrics = Metrics{};
 
-    _ = suspendTerminalForJobControl(&terminal, &shell, &metrics);
+    _ = suspendTerminalForJobControlWithInput(&terminal, &shell, &metrics, true);
 
     var bytes: [4096]u8 = undefined;
     const written = bytes[0..try out_file.readPositionalAll(io_mod.getIo(), &bytes, 0)];
@@ -3346,7 +3326,7 @@ test "a resume into another size records it on the tape, and one fx keeps or ref
 
     record_tape.shutdown();
     defer record_tape.shutdown();
-    try record_tape.configure(alloc, tape_path, 120, 30, "vtest");
+    try record_tape.configureWithOptions(alloc, tape_path, 120, 30, "vtest", false, false, true);
 
     const footer_rows: u16 = 4;
     var shell = TranscriptRuntime{ .stdout_file = out_file, .layout = try ui_terminal.layoutFromSize(30, 120, footer_rows) };
@@ -3417,7 +3397,7 @@ test "an update restart's exit gives the terminal back with the root status reco
         var metrics = Metrics{};
         var terminal = TerminalState{ .stdin_fd = pty.slave, .original_termios = found, .raw_enabled = true };
 
-        shutdownInteractiveShellForProcessExit(&terminal, &shell, &metrics, host.unavailable_terminal_title, records);
+        shutdownInteractiveShellForProcessExit(&terminal, &shell, &metrics, noop_terminal_title, records);
         shell.stdout_file.close(io_mod.getIo());
 
         var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
@@ -3449,12 +3429,12 @@ test "exit restoration clears OSC 9;4 only when progress reporting is enabled ou
 }
 
 test "terminal keyboard stack restore stays paired with enable policy" {
-    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequence(null), "\x1b[<u") != null);
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress(null, false), "\x1b[<u") != null);
     try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[<u") != null);
-    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequence(null), "\x1b[?5522l") != null);
+    try std.testing.expect(std.mem.find(u8, normalExitRestoreSequenceWithProgress(null, false), "\x1b[?5522l") != null);
     try std.testing.expect(std.mem.find(u8, abnormal_exit_restore, "\x1b[?5522l") != null);
 
-    const tmux_restore = normalExitRestoreSequence("");
+    const tmux_restore = normalExitRestoreSequenceWithProgress("", false);
     try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[<u") == null);
     try std.testing.expect(std.mem.find(u8, tmux_abnormal_exit_restore, "\x1b[<u") == null);
     try std.testing.expect(std.mem.find(u8, tmux_restore, "\x1b[?5522l") == null);
@@ -3465,8 +3445,8 @@ test "terminal keyboard stack restore stays paired with enable policy" {
 
 test "every exit returns the default text color a theme set" {
     for ([_][]const u8{
-        normalExitRestoreSequence(null),
-        normalExitRestoreSequence(""),
+        normalExitRestoreSequenceWithProgress(null, false),
+        normalExitRestoreSequenceWithProgress("", false),
         abnormal_exit_restore,
         tmux_abnormal_exit_restore,
     }) |restore| {
@@ -3489,8 +3469,6 @@ test "launch scrollback push creates top-of-viewport space" {
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
     };
     defer shell.deinit(alloc);
@@ -3522,8 +3500,6 @@ test "prepare startup viewport scrolls only the rows that do not fit" {
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
     };
     defer fits_shell.deinit(alloc);
@@ -3579,8 +3555,6 @@ test "prepare startup viewport with welcome reservation does not push ten blank 
             .content_bottom = 45,
             .divider_top_row = 46,
             .input_row = 47,
-            .divider_bottom_row = 48,
-            .hint_row = 49,
         },
     };
     defer shell.deinit(alloc);
@@ -3621,8 +3595,6 @@ test "finishLaunchViewport does not wait for a silent terminal before the first 
             .content_bottom = 45,
             .divider_top_row = 46,
             .input_row = 47,
-            .divider_bottom_row = 48,
-            .hint_row = 49,
         },
     };
     defer shell.deinit(alloc);
@@ -3678,8 +3650,6 @@ test "finishLaunchViewport leaves pending terminal bytes in wire order for the e
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
     };
     defer shell.deinit(alloc);
@@ -3724,8 +3694,6 @@ test "shutdown cleanup erases from footer frame top after frame commit" {
             .content_bottom = 20,
             .divider_top_row = 21,
             .input_row = 22,
-            .divider_bottom_row = 23,
-            .hint_row = 24,
         },
         .cursor_row = 6,
         .cursor_col = 1,
@@ -3737,7 +3705,6 @@ test "shutdown cleanup erases from footer frame top after frame commit" {
         .top = 21,
         .top_divider = 21,
         .input_base = 22,
-        .bottom_divider = 23,
         .hint = 24,
     };
 
@@ -3770,8 +3737,6 @@ test "shutdown cleanup before first frame leaves existing screen untouched" {
             .content_bottom = 45,
             .divider_top_row = 46,
             .input_row = 47,
-            .divider_bottom_row = 48,
-            .hint_row = 49,
         },
         .cursor_row = 35,
         .cursor_col = 1,
@@ -3795,8 +3760,6 @@ test "shutdown cleanup before first frame leaves existing screen untouched" {
 }
 
 fn layoutForShutdownTest(cols: u16, rows: u16) types.Layout {
-    const hint_row = rows;
-    const divider_bottom_row = if (rows > 1) rows - 1 else 1;
     const input_row = if (rows > 2) rows - 2 else 1;
     const divider_top_row = if (rows > 3) rows - 3 else 1;
     const content_bottom = if (divider_top_row > 1) divider_top_row - 1 else 1;
@@ -3806,8 +3769,6 @@ fn layoutForShutdownTest(cols: u16, rows: u16) types.Layout {
         .content_bottom = content_bottom,
         .divider_top_row = divider_top_row,
         .input_row = input_row,
-        .divider_bottom_row = divider_bottom_row,
-        .hint_row = hint_row,
     };
 }
 
@@ -3842,7 +3803,6 @@ fn seedPrimaryScreenForLeaveTest(
         .top = footer_top,
         .top_divider = footer_top,
         .input_base = 8,
-        .bottom_divider = 9,
         .hint = 10,
     };
 }
@@ -3869,13 +3829,13 @@ test "shutdown from resized full transcript after debounce keeps primary convers
 
     const next_layout = layoutForShutdownTest(54, 12);
     try shell.shadow_vt.?.resize(next_layout.cols, next_layout.rows);
-    try shell_runtime.applyResizeWithLayout(&shell, &metrics, next_layout, false);
-    try shell_runtime.applyResizeWithLayout(&shell, &metrics, next_layout, true);
+    try resize_runtime.applyResizeWithLayoutResolved(&shell, &metrics, next_layout, false, null);
+    try resize_runtime.applyResizeWithLayoutResolved(&shell, &metrics, next_layout, true, null);
     try std.testing.expect(shell.terminal_reset_pending);
     try std.testing.expect(!shell.footer_viewport.has_frame);
     try std.testing.expectEqual(@as(u16, 1), shell.cursor_row);
 
-    shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+    shutdownInteractiveShell(&terminal, &shell, &metrics, noop_terminal_title);
     try writeLifecycleTerminalBytes(&shell, &metrics, "Resume this session with:\r\nfx --resume test-session\r\n");
     shell.stdout_file.close(io_mod.getIo());
 
@@ -3926,11 +3886,11 @@ test "shutdown from resized full transcript during debounce does not erase conve
 
     const next_layout = layoutForShutdownTest(54, 12);
     try shell.shadow_vt.?.resize(next_layout.cols, next_layout.rows);
-    try shell_runtime.applyResizeWithLayout(&shell, &metrics, next_layout, false);
+    try resize_runtime.applyResizeWithLayoutResolved(&shell, &metrics, next_layout, false, null);
     try std.testing.expect(!shell.terminal_reset_pending);
     try std.testing.expect(shell.footer_viewport.has_frame);
 
-    shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+    shutdownInteractiveShell(&terminal, &shell, &metrics, noop_terminal_title);
     shell.stdout_file.close(io_mod.getIo());
 
     var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
@@ -3979,10 +3939,10 @@ test "suspend from resized full transcript and resized file approval preserves p
 
         const next_layout = layoutForShutdownTest(54, 12);
         try shell.shadow_vt.?.resize(next_layout.cols, next_layout.rows);
-        try shell_runtime.applyResizeWithLayout(&shell, &metrics, next_layout, false);
-        try shell_runtime.applyResizeWithLayout(&shell, &metrics, next_layout, true);
+        try resize_runtime.applyResizeWithLayoutResolved(&shell, &metrics, next_layout, false, null);
+        try resize_runtime.applyResizeWithLayoutResolved(&shell, &metrics, next_layout, true, null);
 
-        const suspended = suspendTerminalForJobControl(&terminal, &shell, &metrics);
+        const suspended = suspendTerminalForJobControlWithInput(&terminal, &shell, &metrics, true);
         try std.testing.expectEqual(owner, suspended.owner);
         try std.testing.expectEqual(owner == .file_approval, suspended.mouse_tracking);
         shell.stdout_file.close(io_mod.getIo());
@@ -4026,7 +3986,7 @@ test "shutdown from unresized full transcript still erases from committed footer
     try openFullTranscript(alloc, &terminal, &shell, &metrics);
     try writeLifecycleTerminalBytes(&shell, &metrics, "\x1b[2J\x1b[1;1HFull transcript view");
 
-    shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+    shutdownInteractiveShell(&terminal, &shell, &metrics, noop_terminal_title);
     shell.stdout_file.close(io_mod.getIo());
 
     var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
@@ -4065,7 +4025,7 @@ test "shutdown with pending inline terminal reset preserves primary conversation
     try shell.requestTerminalReset(&metrics);
     try std.testing.expect(shell.terminal_reset_pending);
 
-    shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+    shutdownInteractiveShell(&terminal, &shell, &metrics, noop_terminal_title);
     shell.stdout_file.close(io_mod.getIo());
 
     var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
@@ -4127,7 +4087,6 @@ test "shutdown and suspend while launch is provisional preserve shell lines and 
             .top = 7,
             .top_divider = 7,
             .input_base = 8,
-            .bottom_divider = 9,
             .hint = 10,
         };
         shell.provisional_launch = .{
@@ -4137,9 +4096,9 @@ test "shutdown and suspend while launch is provisional preserve shell lines and 
         };
 
         if (is_suspend) {
-            _ = suspendTerminalForJobControl(&terminal, &shell, &metrics);
+            _ = suspendTerminalForJobControlWithInput(&terminal, &shell, &metrics, true);
         } else {
-            shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+            shutdownInteractiveShell(&terminal, &shell, &metrics, noop_terminal_title);
         }
         shell.stdout_file.close(io_mod.getIo());
 
@@ -4221,7 +4180,6 @@ test "late launch cursor reply arriving during an alt screen defers until close 
             .top = 7,
             .top_divider = 7,
             .input_base = 8,
-            .bottom_divider = 9,
             .hint = 10,
         };
         shell.provisional_launch = .{
@@ -4250,7 +4208,7 @@ test "late launch cursor reply arriving during an alt screen defers until close 
         try std.testing.expectEqual(@as(u16, 12), shell.footer_viewport.geometry.top);
 
         // Immediate exit with no intermediate frame must erase from physical row 12, never row 7 or 6.
-        shutdownInteractiveShell(&terminal, &shell, &metrics, host.unavailable_terminal_title);
+        shutdownInteractiveShell(&terminal, &shell, &metrics, noop_terminal_title);
         shell.stdout_file.close(io_mod.getIo());
 
         var read_file = try tmp.dir.openFile(io_mod.getIo(), out_path, .{});
@@ -4290,7 +4248,6 @@ test "settleProvisionalLaunchWithRow shifts footer cursor row so native clear pr
         .top = 2,
         .top_divider = 2,
         .input_base = 3,
-        .bottom_divider = 4,
         .hint = 5,
     };
     shell.footer_viewport.cursor = .{ .row = 3, .col = 3 };
@@ -4390,7 +4347,7 @@ test "job-control suspend and resume restores inline anchor, full transcript, an
             .catalog_menu => unreachable,
         }
 
-        try suspendToJobControl(&terminal, &shell, &metrics, footer_rows, true, null);
+        try suspendToJobControlWithInput(&terminal, &shell, &metrics, footer_rows, true, null, true);
 
         try std.testing.expect(!shell.terminal_reset_pending);
         try std.testing.expect(shell.owned_top_row > 1);
@@ -4498,13 +4455,13 @@ test "job-control resume queries shell cursor row, preserves unread held input, 
             .catalog_menu => unreachable,
         }
 
-        const suspended = suspendTerminalForJobControl(&terminal, &shell, &metrics);
+        const suspended = suspendTerminalForJobControlWithInput(&terminal, &shell, &metrics, true);
         try std.testing.expectEqual(owner, suspended.owner);
         try std.testing.expectEqual(shell_runtime.AlternateScreenOwner.none, terminal.alternate_screen_owner);
         try std.testing.expect(!terminal.alternate_mouse_tracking_active);
 
         // Resize while stopped and arm the DSR reply for row 19 followed by 'z',
-        // while keeping an earlier unread held byte 'a' in exact order (R3.8).
+        // while keeping an earlier unread held byte 'a' in exact order (RULES D9).
         try native_session.resizeFd(pty.master, .{ .columns = 100, .rows = 30 });
         var launch: LaunchCursor = .{};
         launch.feed('a');
@@ -4565,8 +4522,6 @@ test "every change of the alternate screen's owner drops a kept paint" {
             .content_bottom = 1,
             .divider_top_row = 1,
             .input_row = 2,
-            .divider_bottom_row = 3,
-            .hint_row = 4,
         },
     };
     defer shell.deinit(alloc);

@@ -103,7 +103,7 @@ pub const Target = enum { composer, search };
 
 /// What Ctrl+V's text read checks in its task right before it reads, so no
 /// read of the clipboard, which may hold a key, starts once a secret entry
-/// opened since the press (`RULES.md` R4.8; `ClipboardRead.tla`
+/// opened since the press (`RULES.md` S3; `ClipboardRead.tla`
 /// NoTextReadAfterSecretEntryOpened). `opened` counts the secret entries
 /// that have opened, which the loop bumps the moment one opens
 /// (`auth_runtime.Runtime.secretEntriesCounter`); `at_press` is its value
@@ -281,7 +281,7 @@ pub const Runtime = struct {
             self.on_no_image = .notice;
             self.text_only = false;
             self.guard = .none;
-            debug_trace.logf("images", "event=clipboard_read_spawn_failed err={s}", .{@errorName(err)});
+            debug_trace.logf("images", "event=clipboard_read_spawn_failed err={t}", .{err});
             return err;
         };
         self.requester = requester;

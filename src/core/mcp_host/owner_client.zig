@@ -172,7 +172,7 @@ pub const Client = struct {
         if (c.isConnected()) return;
         c.connect_done.store(false, .release);
         c.connecting = c.io.concurrent(connectTask, .{ c, startup_timeout_ms }) catch |err| {
-            debug_trace.logf("mcp-owner", "owner connect task not started err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner connect task not started err={t}", .{err});
             c.inline_outcome = if (c.findOrStart(startup_timeout_ms)) .connected else |_| .unavailable;
             return;
         };
@@ -272,7 +272,7 @@ pub const Client = struct {
             // In slices, so a cancel of the connect task is seen between them.
             const slice = @min(left, cancel_check_ms);
             const outcome = poll_once.pollOnce(&fds, slice) catch |err| {
-                debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=poll err={s}", .{@errorName(err)});
+                debug_trace.logf("mcp-owner", "event=owner_ready_dropped reason=poll err={t}", .{err});
                 return .eof;
             };
             switch (outcome) {
@@ -330,7 +330,7 @@ pub const Client = struct {
             }
         }
         const exe = self_exe.pathForPeerReexec(c.gpa) catch |err| {
-            debug_trace.logf("mcp-owner", "owner not started reason=self path err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner not started reason=self path err={t}", .{err});
             return null;
         };
         defer c.gpa.free(exe);
@@ -345,7 +345,7 @@ pub const Client = struct {
             .stderr = .ignore,
             .pgid = 0,
         }, .mcp_owner) catch |err| {
-            debug_trace.logf("mcp-owner", "owner not started err={s}", .{@errorName(err)});
+            debug_trace.logf("mcp-owner", "owner not started err={t}", .{err});
             return null;
         };
         const pid = child.id orelse {
@@ -389,7 +389,7 @@ pub const Client = struct {
         }
         var client = c;
         c.write_mutex.lockUncancelable(c.io);
-        const sent = client.sendOn(stream, .{ .hello = .{ .pid = @intCast(std.c.getpid()) } });
+        const sent = client.sendOn(stream, .hello);
         c.write_mutex.unlock(c.io);
         try sent;
         // The welcome names the owner, and its version must match ours.
@@ -408,7 +408,7 @@ pub const Client = struct {
         c.reader = c.io.concurrent(readerTask, .{ c, stream }) catch |err| {
             // A connection with no reader could only wait for frames that
             // never come: say so, and let the session run every server itself.
-            debug_trace.logf("mcp-owner", "owner reader not started socket={s} err={s}", .{ c.socket_path, @errorName(err) });
+            debug_trace.logf("mcp-owner", "owner reader not started socket={s} err={t}", .{ c.socket_path, err });
             c.mutex.lockUncancelable(c.io);
             c.stream = null;
             c.closed = true;
@@ -445,7 +445,7 @@ pub const Client = struct {
     fn sendOn(c: *Client, stream: std.Io.net.Stream, message: wire.ClientMessage) (Error || std.Io.Cancelable)!void {
         // A registration's frame holds the server's environment and client
         // secret: each block its encoding grows through, and the frame once
-        // written, goes back wiped (`RULES.md` R4.8).
+        // written, goes back wiped (`RULES.md` S3).
         var wiping: secret.Wiping = .init(c.gpa);
         const frame = wire.encode(wiping.allocator(), message) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
@@ -563,7 +563,7 @@ fn readerTask(c: *Client, stream: std.Io.net.Stream) std.Io.Cancelable!void {
             c.gpa.free(payload);
             // What this frame carried (a call's end, a tool page) is gone with
             // it, and the session hears nothing more for it.
-            debug_trace.logf("mcp-owner", "owner frame dropped reason=queue append bytes={d} err={s}", .{ length, @errorName(err) });
+            debug_trace.logf("mcp-owner", "owner frame dropped reason=queue append bytes={d} err={t}", .{ length, err });
             return c.markClosed();
         };
         c.queued_bytes += payload.len;
@@ -604,7 +604,7 @@ pub fn peek(io: std.Io, arena: Allocator, fx_home: []const u8, keys: []const sha
         process_group.releaseConnection(slot);
         stream.close(io);
     }
-    try sendMessage(io, arena, stream, .{ .hello = .{ .pid = @intCast(std.c.getpid()) } });
+    try sendMessage(io, arena, stream, .hello);
     switch (try readOwnerFrame(io, arena, stream, deadline)) {
         .welcome => {},
         else => return error.SharingUnavailable,
@@ -673,7 +673,7 @@ fn readOwnerFrame(io: std.Io, arena: Allocator, stream: std.Io.net.Stream, deadl
 
 /// Fills `buffer` from an owner's reply. Each chunk waits first, as
 /// `waitReadable` does, so a peer that sends part of a frame and stalls ends
-/// at `deadline` like one that sends nothing (`RULES.md` R2.3). A cancel
+/// at `deadline` like one that sends nothing (`RULES.md` D10). A cancel
 /// stays a cancel, and any other end of the read means the peer is no owner
 /// to talk to.
 fn readReply(io: std.Io, stream: std.Io.net.Stream, buffer: []u8, deadline: i64) (Error || std.Io.Cancelable)!void {
@@ -859,10 +859,11 @@ fn wakeEvent(context: *anyopaque) void {
     event.set(testing.io);
 }
 
-/// Waits for `client.isClosed()` using its `Wake` event. `markClosed` sets
+/// Test only: waits for `client.isClosed()` using its `Wake` event. `markClosed` sets
 /// `closed` under `client.mutex` before calling `wake`, and we reset `woken`
-/// before calling `isClosed`, so a wake can never be lost (RULES.md R7.3).
-fn waitClosed(client: *Client, woken: *std.Io.Event, limit_ms: i64, err: anyerror) !void {
+/// before calling `isClosed`, so a wake can never be lost (RULES.md V6).
+pub fn waitClosed(client: *Client, woken: *std.Io.Event, limit_ms: i64, err: anyerror) !void {
+    if (!builtin.is_test) @compileError("waitClosed is for tests");
     const deadline = std.Io.Clock.awake.now(testing.io).toMilliseconds() + limit_ms;
     while (true) {
         woken.reset();

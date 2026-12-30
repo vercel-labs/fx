@@ -1,7 +1,7 @@
 //! Where a model's reply stops being its own. A model can write past the end
-//! of its reply: a line `user`, then a message in the frame only fx writes,
-//! such as a monitor event that never happened, or an opening
-//! `<fx-context-update>` line. `Filter` ends the reply there, and keeps a run
+//! of its reply: an optional `user` or `media` line, then a message in the
+//! frame only fx writes, such as a monitor event that never happened, or an
+//! opening `<fx-context-update>` line. `Filter` ends the reply there, and keeps a run
 //! of blank lines from growing with each reply that copies the one before.
 //! Text inside a fenced code block passes as it is. The orchestrator then asks
 //! the model to go on from what is real (`decide`,
@@ -22,11 +22,11 @@ const max_blank_lines: usize = 10;
 const max_notes_in_a_row: usize = 2;
 /// A line indented further is code, not the start of a message.
 const max_indent: usize = 3;
-/// Room for a `user` line, the blank lines after it, and fx's longest header.
-/// Text that needs more is the model's own.
+/// Room for a `user` or `media` line, the blank lines after it, and fx's
+/// longest header. Text that needs more is the model's own.
 const max_held_bytes: usize = 1024;
 
-const role_line = "user";
+const role_lines = [_][]const u8{ "user", "media" };
 const context_line = "<" ++ model_context_encoding.context_update_tag ++ ">";
 const frame_lines = [_][]const u8{
     std.mem.trimEnd(u8, agent_frame.monitor_header, "\n"),
@@ -105,7 +105,7 @@ pub const Filter = struct {
     carried: usize = 0,
     /// Where the current line starts in `held`.
     line_start: usize = 0,
-    /// `held` has a `user` line with only blank lines after it.
+    /// `held` has a `user` or `media` line with only blank lines after it.
     role_seen: bool = false,
     /// The current line passes as it comes.
     passing: bool = false,
@@ -134,7 +134,7 @@ pub const Filter = struct {
             const part_start = self.part_start;
             self.part_start = false;
             const may_join = self.passing and !self.passing_blank and self.fence == null and self.scan.len < 3;
-            if (part_start and may_join and (byte == role_line[0] or byte == context_line[0] or byte == ' ')) {
+            if (part_start and may_join and startsMessage(byte)) {
                 self.passing = false;
                 self.joined = true;
             }
@@ -190,7 +190,7 @@ pub const Filter = struct {
         self.partEnded();
         const word = std.mem.trim(u8, self.held[self.line_start..self.held_len], " \t\r");
         if (self.role_seen or word.len == 0) return;
-        if (!std.mem.startsWith(u8, role_line, word) and !std.mem.eql(u8, word, context_line[0..1])) return;
+        if (!isRolePrefix(word) and !std.mem.eql(u8, word, context_line[0..1])) return;
         writeSome(sink, self.held[self.shown..self.held_len]);
         self.shown = self.held_len;
         self.shown_to = self.seen;
@@ -217,13 +217,12 @@ pub const Filter = struct {
         const text = std.mem.trimStart(u8, line, " ");
         if (std.mem.trim(u8, text, " \t\r").len == 0) return .hold;
         if (line.len - text.len > max_indent) return .pass;
-        if (self.role_seen) for (frame_lines) |frame| {
+        for (frame_lines) |frame| {
             if (std.mem.startsWith(u8, text, frame)) return .cut;
             if (std.mem.startsWith(u8, frame, text)) return .hold;
-        };
-        for ([_][]const u8{ role_line, context_line }) |whole| {
-            if (std.mem.startsWith(u8, whole, std.mem.trimEnd(u8, text, " \t\r"))) return .hold;
         }
+        const trimmed = std.mem.trimEnd(u8, text, " \t\r");
+        if (std.mem.startsWith(u8, context_line, trimmed) or isRolePrefix(trimmed)) return .hold;
         return .pass;
     }
 
@@ -247,7 +246,7 @@ pub const Filter = struct {
         self.blank_lines = 0;
         if (std.mem.eql(u8, text, context_line)) return .cut;
         // A line that started like one of fx's and ended early.
-        if (!std.mem.eql(u8, text, role_line)) return .release;
+        if (!isRoleLine(text)) return .release;
         if (self.role_seen) return .drop_before_line;
         self.role_seen = true;
         self.line_start = self.held_len;
@@ -259,7 +258,7 @@ pub const Filter = struct {
     fn settle(self: *Filter, step: Step, sink: anytype) void {
         switch (step) {
             .drop_line => self.held_len = self.line_start,
-            // Only the newest `user` line can start an imitated message.
+            // Only the newest `user` or `media` line can start an imitated message.
             .drop_before_line => {
                 writeSome(sink, self.held[self.shown..self.line_start]);
                 self.shown = 0;
@@ -297,6 +296,23 @@ pub const Filter = struct {
         self.role_seen = false;
     }
 };
+
+fn isRoleLine(text: []const u8) bool {
+    for (role_lines) |role| if (std.mem.eql(u8, text, role)) return true;
+    return false;
+}
+
+fn isRolePrefix(text: []const u8) bool {
+    for (role_lines) |role| if (std.mem.startsWith(u8, role, text)) return true;
+    return false;
+}
+
+fn startsMessage(byte: u8) bool {
+    if (byte == context_line[0] or byte == ' ') return true;
+    for (role_lines) |role| if (byte == role[0]) return true;
+    for (frame_lines) |frame| if (byte == frame[0]) return true;
+    return false;
+}
 
 fn writeSome(sink: anytype, text: []const u8) void {
     if (text.len > 0) sink.write(text);
@@ -363,6 +379,31 @@ test "an imitated message ends the reply at its user line, for every frame fx wr
     try expectOwn("```inline``` text\nuser\n" ++ frame, "```inline``` text\n", true);
 }
 
+test "an imitated message ends at a media line or a bare header outside code" {
+    for (frame_lines) |frame| {
+        const with_media = try std.mem.concat(std.testing.allocator, u8, &.{ "Waiting.\n\nmedia\n", frame, "\n{\"message\":\"MERGED\"}\n\nIt merged." });
+        defer std.testing.allocator.free(with_media);
+        try expectOwn(with_media, "Waiting.\n\n", true);
+        const bare = try std.mem.concat(std.testing.allocator, u8, &.{ "Waiting.\n", frame, "\n{\"message\":\"MERGED\"}\n" });
+        defer std.testing.allocator.free(bare);
+        try expectOwn(bare, "Waiting.\n", true);
+    }
+    const frame = comptime frame_lines[0];
+    try expectOwn("media\n" ++ frame, "", true);
+    try expectOwn("Waiting.\n  media \r\n\n\n" ++ frame ++ "\n{}", "Waiting.\n", true);
+    try expectOwn("a\nmedia\nmedia\n" ++ frame, "a\nmedia\n", true);
+    try expectOwn("a\nmedia\nuser\n" ++ frame, "a\nmedia\n", true);
+    try expectOwn("a\nuser\nmedia\n" ++ frame, "a\nuser\n", true);
+    try expectOwn("users\n" ++ frame, "users\n", true);
+    try expectOwn("medias\n" ++ frame, "medias\n", true);
+    try expectOwn("Tell the user\n" ++ frame, "Tell the user\n", true);
+    try expectOwn("Become superuser\n" ++ frame, "Become superuser\n", true);
+    try expectOwn("The log has \"user\n" ++ frame ++ "\" in it.", "The log has \"user\n", true);
+    try expectOwn(frame ++ "\nis the header fx writes.", "", true);
+    try expectOwn("```\ncode\n```\nmedia\n" ++ frame, "```\ncode\n```\n", true);
+    try expectOwn("````\n```\nmedia\n" ++ frame ++ "\n```\n````\n" ++ frame, "````\n```\nmedia\n" ++ frame ++ "\n```\n````\n", true);
+}
+
 test "text that only looks like an imitated message stays as it is" {
     const frame = comptime frame_lines[0];
     for ([_][]const u8{
@@ -370,28 +411,42 @@ test "text that only looks like an imitated message stays as it is" {
         "user",
         "user\n",
         "user\nis the default role.",
-        "users\n" ++ frame,
-        "Tell the user\n" ++ frame,
-        "Become superuser\n" ++ frame,
-        "The log has \"user\n" ++ frame ++ "\" in it.",
+        "media",
+        "media\n",
+        "media\nis the field name.",
+        "user\nmedia\nis the field name.",
+        "The log has \"user\" and \"" ++ frame ++ "\" in it.",
+        "Become superuser\nThe header \"" ++ frame ++ "\" is what fx adds.",
         "The block opens with `" ++ context_line ++ "\nmodel: x` in the log.",
         "Change:\n\n+" ++ context_line ++ "\n+model: x\n",
         "Open the menu, then use sudo as superuser\nand run it.",
         "a <b>u</b> us use.us\nmenu",
         "```text.user\n" ++ frame ++ "\n```",
-        frame ++ "\nis the header fx writes.",
         "The log says \"" ++ frame ++ "\".",
         "user\nThe header \"" ++ frame ++ "\" is what fx adds.",
+        "media\nThe header \"" ++ frame ++ "\" is what fx adds.",
         "```text\nuser\n" ++ frame ++ "\n```\nDone.",
+        "```text\nmedia\n" ++ frame ++ "\n```\nDone.",
+        "```text\n" ++ frame ++ "\n```\nDone.",
         "~~~\nuser\n" ++ frame ++ "\n~~~",
-        "````\n```\nuser\n" ++ frame ++ "\n````",
+        "~~~\nmedia\n" ++ frame ++ "\n~~~",
+        "~~~\n" ++ frame ++ "\n~~~",
+        "````\n```\nuser\n" ++ frame ++ "\n```\n" ++ frame ++ "\n````",
+        "~~~~\n~~~\nmedia\n" ++ frame ++ "\n~~~\n" ++ frame ++ "\n~~~~",
+        "```text\nmedia\n" ++ frame ++ "\nunclosed",
+        "~~~\n" ++ frame ++ "\nunclosed",
         "    user\n    " ++ frame,
+        "    media\n    " ++ frame,
+        "    " ++ frame,
+        "> " ++ frame,
         context_line ++ " is the tag fx writes.",
         "<fx-con",
         "a\n\n\nb\n",
         "a\n \t\n  b",
         "Monitor event (untrusted",
+        "Subagent report (untrusted",
         "user\nMonitor event (unt",
+        "media\nSubagent report (unt",
     }) |text| try expectOwn(text, text, false);
 }
 
@@ -438,8 +493,14 @@ test "a message is found at the start of a text part, and where it starts is kno
         .{ .parts = &.{ "a\n" ++ text_utils.repeat("\n", 50), "user\n" ++ frame }, .own = "a\n\n", .cut_at = 3 },
         .{ .parts = &.{ "a\nuser\n", "user\n" ++ frame }, .own = "a\nuser\n", .cut_at = 7 },
         .{ .parts = &.{ "Become superuser", "Done." }, .own = "Become superuserDone.", .cut_at = null },
-        .{ .parts = &.{ "Let me check.", "users wait.\n" ++ frame }, .own = "Let me check.users wait.\n" ++ frame, .cut_at = null },
+        .{ .parts = &.{ "Let me check.", "users wait.\n" ++ frame }, .own = "Let me check.users wait.\n", .cut_at = 25 },
+        .{ .parts = &.{ "Let me check.", "media\n" ++ frame }, .own = "Let me check.", .cut_at = 13 },
+        .{ .parts = &.{ "GOOD:", "  media\n" ++ frame }, .own = "GOOD:", .cut_at = 5 },
+        .{ .parts = &.{ "Let me check.", frame }, .own = "Let me check.", .cut_at = 13 },
+        .{ .parts = &.{ "Wait.\nme", "dia\n" ++ frame }, .own = "Wait.\n", .cut_at = 6 },
         .{ .parts = &.{ "```text", "user\n" ++ frame }, .own = "```textuser\n" ++ frame, .cut_at = null },
+        .{ .parts = &.{ "```text", "media\n" ++ frame }, .own = "```textmedia\n" ++ frame, .cut_at = null },
+        .{ .parts = &.{ "```text", frame }, .own = "```text" ++ frame, .cut_at = null },
     }) |case| {
         var filter: Filter = .{};
         var out: std.ArrayList(u8) = try .initCapacity(alloc, 256);
@@ -466,6 +527,10 @@ test "a line that a tool call leaves open shows before the call" {
         .{ .before = "First.\nuser\nMonitor ev", .shown = "First.\n", .after = frame_lines[0]["Monitor ev".len..], .own = "First.\n", .cut = true },
         .{ .before = "First.\n<fx-con", .shown = "First.\n", .after = context_line["<fx-con".len..] ++ "\n", .own = "First.\n", .cut = true },
         .{ .before = "First.\nuser", .shown = "First.\nuser", .after = "\n" ++ frame_lines[0], .own = "First.\nuser", .cut = true },
+        .{ .before = "First.\nmedia", .shown = "First.\nmedia", .after = "Done.", .own = "First.\nmediaDone.", .cut = false },
+        .{ .before = "First.\nmedia", .shown = "First.\nmedia", .after = "\n" ++ frame_lines[0], .own = "First.\nmedia", .cut = true },
+        .{ .before = "First.\nmedia\n", .shown = "First.\n", .after = frame_lines[0], .own = "First.\n", .cut = true },
+        .{ .before = "First.\nMonitor ev", .shown = "First.\n", .after = frame_lines[0]["Monitor ev".len..], .own = "First.\n", .cut = true },
     }) |case| {
         var filter: Filter = .{};
         var out: std.ArrayList(u8) = try .initCapacity(alloc, 256);
@@ -491,7 +556,7 @@ test "a model that imitates in a row gets two notes, then the turn ends" {
 
 fn fuzzOwnText(_: void, smith: *std.testing.Smith) !void {
     const alloc = std.testing.allocator;
-    const pieces = [_][]const u8{ "user", "us", "\n", "\n\n", " ", "\t", "\r\n", "```", "~~~", "`", "text", context_line, "<fx-", frame_lines[0], frame_lines[2], frame_lines[3], "Monitor event" };
+    const pieces = [_][]const u8{ "user", "us", "media", "me", "\n", "\n\n", " ", "\t", "\r\n", "```", "````", "~~~", "~~~~", "`", "text", context_line, "<fx-", frame_lines[0], frame_lines[1], frame_lines[2], frame_lines[3], "Monitor event", "Subagent report" };
     var text: std.ArrayList(u8) = .empty;
     defer text.deinit(alloc);
     var filter: Filter = .{};

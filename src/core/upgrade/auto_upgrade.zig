@@ -27,6 +27,7 @@ pub const State = enum(u8) {
     downloading = 3,
     ready = 4,
     failed = 5,
+    signature_failed = 6,
 };
 
 pub const RelaunchRequest = struct {
@@ -128,7 +129,7 @@ pub const RestartWait = enum {
     releasing,
 };
 
-const restart_wait_label = "restart pending · ctrl+g to cancel";
+const restart_wait_label = "Restart pending · ctrl+g to cancel";
 
 pub const AutoUpgrade = struct {
     state: std.atomic.Value(u8) = std.atomic.Value(u8).init(@backingInt(State.idle)),
@@ -276,16 +277,17 @@ pub const AutoUpgrade = struct {
 
     pub fn statusLabel(self: *AutoUpgrade, buf: []u8) []const u8 {
         if (self.restart == .waiting) return restart_wait_label;
-        if (self.restart == .when_idle) return "update ready · restarts when idle · ctrl+g to cancel";
+        if (self.restart == .when_idle) return "Update ready · restarts when idle · ctrl+g to cancel";
         const state = self.getState();
         switch (state) {
             .downloading => {
                 var ver_buf: [32]u8 = undefined;
                 const ver = self.getLatestVersion(&ver_buf);
-                return fmt_rt.bufPrint(buf, "updating to {s}...", .{ver}) catch "";
+                return fmt_rt.bufPrint(buf, "Updating to {s}...", .{ver}) catch "";
             },
-            .ready => return "update ready: ctrl+g to reload",
-            .failed => return "update failed",
+            .ready => return "Update ready: ctrl+g to reload",
+            .failed => return "Update failed",
+            .signature_failed => return "Update signature check failed",
             else => return "",
         }
     }
@@ -346,9 +348,10 @@ pub const AutoUpgrade = struct {
         self.sleepInterruptible(initial_delay_ms);
 
         while (!self.should_stop.load(.acquire)) {
+            const prev = self.getState();
             if (!staged.installed) self.setState(.checking);
             self.runOnce(alloc, current, &staged);
-            if (!staged.installed and self.getState() != .failed) self.setState(.waiting);
+            if (!staged.installed and self.getState() == .checking) self.setState(if (prev == .signature_failed) .signature_failed else .waiting);
             self.sleepInterruptible(interval_ms);
         }
     }
@@ -363,32 +366,24 @@ pub const AutoUpgrade = struct {
         if (helpers.cancelRequested(&self.should_stop)) return;
         // Run steady-state update checks in a short-lived owned subprocess while
         // the current binary is still on disk, so DNS/TLS/keychain pages are
-        // reclaimed by the OS on exit instead of growing idle RSS (`RULES.md` R3.9, R6.3).
+        // reclaimed by the OS on exit instead of growing idle RSS (`RULES.md` D7, RULES A7).
         var target = (if (!staged.installed and !@import("builtin").is_test)
             helpers.fetchTargetInSubprocess(alloc, self.selected_channel, self.transferControl())
         else
             helpers.fetchTarget(alloc, self.selected_channel, cdn_base, self.transferControl())) catch return;
         defer target.deinit(alloc);
 
-        if (!target.shouldInstall(staged.baseline(current))) return;
+        if (!target.shouldInstall(staged.baseline(current))) return if (!staged.installed) self.setState(.waiting);
 
         var label_buf: [64]u8 = undefined;
         const label = target.writeDisplayLabel(&label_buf) catch return;
-        // With an update already waiting, the later one downloads behind it:
-        // the footer keeps offering Ctrl+G, and a failed download leaves the
-        // waiting update in place, since only a finished install replaces it.
-        if (!staged.installed) {
-            self.setLatestVersion(label);
-            self.setState(.downloading);
-        }
-
-        self.downloadAndInstall(alloc, target, cdn_base) catch |err| {
+        self.downloadAndInstall(alloc, target, cdn_base, if (staged.installed) null else label) catch |err| {
             if (staged.installed) {
-                debug_trace.logf("upgrade", "event=later_download_dropped target={s} err={s} kept=waiting_update", .{ label, @errorName(err) });
+                debug_trace.logf("upgrade", "event=later_download_dropped target={s} err={t} kept=waiting_update", .{ label, err });
                 return;
             }
             if (!failureToShow(err)) return;
-            self.setState(.failed);
+            self.setState(if (err == error.SignatureInvalid) .signature_failed else .failed);
             return;
         };
         staged.record(target);
@@ -397,7 +392,7 @@ pub const AutoUpgrade = struct {
     }
 
     /// Whether a failed install is worth showing: a cancel the person made ends
-    /// the update without a failure to show (RULES.md R2.4).
+    /// the update without a failure to show (RULES.md D6).
     fn failureToShow(err: anyerror) bool {
         return err != error.Cancelled;
     }
@@ -406,6 +401,7 @@ pub const AutoUpgrade = struct {
         AllocFailed,
         DownloadFailed,
         ChecksumFailed,
+        SignatureInvalid,
         ExtractionFailed,
         SelfExeNotFound,
         InstallFailed,
@@ -417,9 +413,15 @@ pub const AutoUpgrade = struct {
         alloc: Allocator,
         target: update_target.Target,
         cdn_base: []const u8,
+        label: ?[]const u8,
     ) InstallError!void {
-        var client = net_proxy.newClient(alloc);
+        var client, var expected = .{ net_proxy.newClient(alloc), @as([64]u8, undefined) };
         defer client.deinit();
+        helpers.fetchVerifiedDigest(&client, cdn_base, &target, self.transferControl(), &expected) catch |err| return if (err == error.Cancelled) error.Cancelled else if (err == error.SignatureInvalid) error.SignatureInvalid else if (err == error.OutOfMemory) error.AllocFailed else error.ChecksumFailed;
+        if (label) |l| {
+            self.setLatestVersion(l);
+            self.setState(.downloading);
+        }
 
         const tmp_base: []const u8 = io_mod.getenv("TMPDIR") orelse "/tmp";
         sweepStaleDownloadDirs(tmp_base, io_mod.nanoTimestamp());
@@ -430,7 +432,7 @@ pub const AutoUpgrade = struct {
         defer alloc.free(tmp_dir);
         defer std.Io.Dir.cwd().deleteTree(io_mod.getIo(), tmp_dir) catch {};
 
-        std.Io.Dir.createDirAbsolute(io_mod.getIo(), tmp_dir, .default_dir) catch return error.ExtractionFailed;
+        std.Io.Dir.createDirAbsolute(io_mod.getIo(), tmp_dir, std.Io.File.Permissions.fromMode(0o700)) catch return error.ExtractionFailed;
 
         const archive_path = fmt_rt.allocPrint(alloc, "{s}/fx.tar.gz", .{tmp_dir}) catch return error.AllocFailed;
         defer alloc.free(archive_path);
@@ -445,13 +447,7 @@ pub const AutoUpgrade = struct {
 
         if (self.should_stop.load(.acquire)) return error.Cancelled;
 
-        const checksum_url = fmt_rt.allocPrint(alloc, "{s}/{s}/fx-{s}.tar.gz.sha256", .{ cdn_base, target.artifactRef(), helpers.platform }) catch return error.AllocFailed;
-        defer alloc.free(checksum_url);
-
-        helpers.verifyChecksum(&client, archive_path, checksum_url, self.transferControl()) catch |err| return switch (err) {
-            error.Cancelled => error.Cancelled,
-            else => error.ChecksumFailed,
-        };
+        helpers.verifyFileSha256(archive_path, &expected) catch return error.ChecksumFailed;
 
         if (self.should_stop.load(.acquire)) return error.Cancelled;
 
@@ -477,7 +473,9 @@ pub const AutoUpgrade = struct {
         self.install_mutex.lockUncancelable(io_mod.getIo());
         defer self.install_mutex.unlock(io_mod.getIo());
         if (self.should_stop.load(.acquire)) return error.Cancelled;
+        helpers.traceVerify("upgrade.install.start", "replace");
         io_mod.copyFileAtomic(alloc, extracted_bin, self_exe) catch return error.InstallFailed;
+        helpers.traceVerify("upgrade.install.ok", "replace");
     }
 
     fn sleepInterruptible(self: *AutoUpgrade, total_ms: u64) void {
@@ -504,7 +502,7 @@ fn sweepStaleDownloadDirs(tmp_base: []const u8, now_ns: i128) void {
         const stat = dir.statFile(zio, entry.name, .{ .follow_symlinks = false }) catch continue;
         if (now_ns - stat.mtime.nanoseconds < stale_download_dir_ns) continue;
         dir.deleteTree(zio, entry.name) catch |err| {
-            debug_trace.logf("upgrade", "stale download dir not removed err={s}", .{@errorName(err)});
+            debug_trace.logf("upgrade", "stale download dir not removed err={t}", .{err});
             continue;
         };
         debug_trace.logf("upgrade", "removed stale download dir", .{});
@@ -707,7 +705,7 @@ test "statusLabel downloading shows ellipsis" {
     au.setState(.downloading);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("updating to 0.3.0...", label);
+    try std.testing.expectEqualStrings("Updating to 0.3.0...", label);
 }
 
 test "statusLabel ready explains ctrl+g reload" {
@@ -715,7 +713,7 @@ test "statusLabel ready explains ctrl+g reload" {
     au.setState(.ready);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("update ready: ctrl+g to reload", label);
+    try std.testing.expectEqualStrings("Update ready: ctrl+g to reload", label);
 }
 
 test "setLatestVersion stores normalized version" {
@@ -770,9 +768,9 @@ test "a waiting restart says how to cancel it" {
     var au = AutoUpgrade{};
     var buf: [64]u8 = undefined;
     au.restart = .waiting;
-    try std.testing.expectEqualStrings("restart pending · ctrl+g to cancel", au.statusLabel(&buf));
+    try std.testing.expectEqualStrings("Restart pending · ctrl+g to cancel", au.statusLabel(&buf));
     au.restart = .none;
-    try std.testing.expect(!std.mem.eql(u8, "restart pending · ctrl+g to cancel", au.statusLabel(&buf)));
+    try std.testing.expect(!std.mem.eql(u8, "Restart pending · ctrl+g to cancel", au.statusLabel(&buf)));
 }
 
 test "statusLabel waiting returns empty" {
@@ -788,7 +786,7 @@ test "a restart a prompt put off until idle says so, and an exit before it drops
     var buf: [64]u8 = undefined;
     try au.requestRelaunch("/tmp/fx-upgraded");
     au.restart = .when_idle;
-    try std.testing.expectEqualStrings("update ready · restarts when idle · ctrl+g to cancel", au.statusLabel(&buf));
+    try std.testing.expectEqualStrings("Update ready · restarts when idle · ctrl+g to cancel", au.statusLabel(&buf));
     try std.testing.expect(au.takeRelaunchRequest() == null);
 }
 
@@ -811,7 +809,7 @@ test "statusLabel failed shows update failed" {
     au.setState(.failed);
     var buf: [64]u8 = undefined;
     const label = au.statusLabel(&buf);
-    try std.testing.expectEqualStrings("update failed", label);
+    try std.testing.expectEqualStrings("Update failed", label);
 }
 
 test "footer statuses for downloading, ready and failed all say update" {
@@ -821,7 +819,7 @@ test "footer statuses for downloading, ready and failed all say update" {
     for ([_]State{ .downloading, .ready, .failed }) |state| {
         au.setState(state);
         const label = au.statusLabel(&buf);
-        try std.testing.expect(std.mem.find(u8, label, "updat") != null);
+        try std.testing.expect(std.mem.find(u8, label, "Updat") != null);
     }
 }
 
@@ -845,4 +843,72 @@ test "setLatestVersion truncates to stored capacity" {
     const latest = au.getLatestVersion(&buf);
     try std.testing.expectEqual(@as(usize, 32), latest.len);
     try std.testing.expectEqualStrings("12345678901234567890123456789012", latest);
+}
+
+test "signature_failed label and canceled poll preservation stay distinct from failed" {
+    var au = AutoUpgrade{};
+    var buf: [64]u8 = undefined;
+    au.setState(.failed);
+    try std.testing.expectEqualStrings("Update failed", au.statusLabel(&buf));
+    au.setState(.signature_failed);
+    try std.testing.expectEqualStrings("Update signature check failed", au.statusLabel(&buf));
+    try std.testing.expect(AutoUpgrade.failureToShow(error.SignatureInvalid));
+    const prev = au.getState();
+    au.setState(.checking);
+    au.should_stop.store(true, .release);
+    var staged: StagedBuild = .{};
+    au.runOnce(std.testing.allocator, .{ .channel = .dev, .version = "0.0.21", .revision = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", .build = 1 }, &staged);
+    if (!staged.installed and au.getState() == .checking) au.setState(if (prev == .signature_failed) .signature_failed else .waiting);
+    try std.testing.expectEqual(State.signature_failed, au.getState());
+
+    const builtin = @import("builtin");
+    if (builtin.target.os.tag != .windows and builtin.target.os.tag != .wasi) {
+        const alloc = std.testing.allocator;
+        const testing_listener = @import("../shared/testing_listener.zig");
+        const Srv = struct {
+            server: std.Io.net.Server = undefined,
+            serving: testing_listener.ServerThread = .{},
+            fn run(self: *@This()) void {
+                defer self.serving.done.store(true, .seq_cst);
+                const z = io_mod.getIo();
+                const conn = (self.serving.accept(&self.server, z) catch return) orelse return;
+                defer self.serving.close(z, conn);
+                var rbuf: [256]u8 = undefined;
+                var reader = conn.reader(z, &rbuf);
+                while (true) {
+                    const line = reader.interface.takeDelimiterInclusive('\n') catch return;
+                    if (std.mem.eql(u8, line, "\r\n")) break;
+                }
+                var wbuf: [128]u8 = undefined;
+                var writer = conn.writer(z, &wbuf);
+                writer.interface.writeAll("HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nv0.0.21\n") catch return;
+                writer.interface.flush() catch return;
+            }
+            fn start(self: *@This()) !void {
+                const addr = try std.Io.net.IpAddress.parseIp4("127.0.0.1", 0);
+                self.server = try addr.listen(io_mod.getIo(), .{});
+                errdefer self.server.deinit(io_mod.getIo());
+                self.serving.thread = try std.Thread.spawn(.{}, run, .{self});
+            }
+            fn deinit(self: *@This()) void {
+                self.serving.stop(&self.server, 5_000) catch {};
+                self.server.deinit(io_mod.getIo());
+            }
+        };
+        var srv: Srv = .{};
+        try srv.start();
+        defer srv.deinit();
+        const url = try alloc.print("http://127.0.0.1:{d}", .{srv.server.socket.address.getPort()});
+        defer alloc.free(url);
+        var env = std.process.Environ.Map.init(alloc);
+        defer env.deinit();
+        try env.put("FX_TEST_UPGRADE_BASE_URL", url);
+        io_mod.setEnvironMap(&env);
+        defer io_mod.resetEnvironForTest();
+        au.selected_channel = .stable;
+        au.should_stop.store(false, .release);
+        au.setState(.signature_failed);
+        au.runOnce(alloc, .{ .channel = .stable, .version = "0.0.21", .revision = "" }, &staged);
+        try std.testing.expectEqual(State.waiting, au.getState());
+    }
 }

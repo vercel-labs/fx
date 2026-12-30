@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const testing_allocator = @import("../../shared/testing_allocator.zig");
 const command_admission = @import("../../permissions/command_admission.zig");
 const permission_auto_classifier = @import("../../permissions/auto_classifier.zig");
@@ -12,7 +13,7 @@ const io_mod = @import("../../shared/io.zig");
 const file_mutation = @import("../../tooling/file_mutation.zig");
 const tool_dispatch = @import("../../tooling/tool_dispatch.zig");
 const worker_runtime = @import("../worker_runtime.zig");
-const test_builtin_tools = if (@import("builtin").is_test)
+const test_builtin_tools = if (builtin.is_test)
     @import("../../../builtins/tools.zig")
 else
     struct {};
@@ -33,7 +34,6 @@ const ToolCall = types.ToolCall;
 const WorkerEvent = worker_runtime.WorkerEvent;
 const sanitizeAssistantText = text_utils.sanitizeAssistantText;
 const AgentRuntimeDeps = runtime_deps.AgentRuntimeDeps;
-const DiffEntryPayload = runtime_tool_contracts.DiffEntryPayload;
 const SecondaryPublicationReport = runtime_tool_contracts.SecondaryPublicationReport;
 const ToolExecutionResult = runtime_tool_contracts.ToolExecutionResult;
 const TablePayload = assistant_presentation.TablePayload;
@@ -90,11 +90,7 @@ pub const StreamedToolStarts = struct {
         return std.hash.Wyhash.hash(0, id);
     }
 
-    pub fn record(self: *StreamedToolStarts, id: []const u8, name: []const u8) void {
-        _ = self.recordOrdinal(id, name);
-    }
-
-    pub fn recordOrdinal(self: *StreamedToolStarts, id: []const u8, name: []const u8) u32 {
+    fn recordOrdinal(self: *StreamedToolStarts, id: []const u8, name: []const u8) u32 {
         const id_hash = hash(id);
         for (self.starts[0..self.kept], 0..) |start, idx| {
             if (start.id_hash == id_hash) return @intCast(idx);
@@ -110,12 +106,12 @@ pub const StreamedToolStarts = struct {
         return ordinal;
     }
 
-    pub fn clear(self: *StreamedToolStarts) void {
+    fn clear(self: *StreamedToolStarts) void {
         self.kept = 0;
         self.next_ordinal = 0;
     }
 
-    pub const Unfinished = struct {
+    const Unfinished = struct {
         count: usize = 0,
         /// Borrowed from the record until the next `clear`.
         first_tool: ?[]const u8 = null,
@@ -155,10 +151,10 @@ pub const StreamedToolStarts = struct {
 
 test "streamed tool starts tell which calls a cut reply never finished" {
     var starts: StreamedToolStarts = .{};
-    starts.record("read_a", "read_file");
-    starts.record("cut_1", "edit_file");
-    starts.record("cut_1", "edit_file");
-    starts.record("cut_2", "write_file");
+    _ = starts.recordOrdinal("read_a", "read_file");
+    _ = starts.recordOrdinal("cut_1", "edit_file");
+    _ = starts.recordOrdinal("cut_1", "edit_file");
+    _ = starts.recordOrdinal("cut_2", "write_file");
     const finished = [_]ToolCall{
         .{ .id = "read_a", .name = "read_file", .arguments_json = "{}" },
         .{ .id = "fx_call_1", .name = "write_file", .arguments_json = "{}", .provisional_id = "cut_2" },
@@ -197,6 +193,8 @@ pub const StreamChunkContext = struct {
     /// A started tool may run at the provider and does more than read, so a
     /// failed attempt cannot run it again without checking.
     saw_unrepeatable_provider_tool_start: bool = false,
+    /// Monotone per-attempt latch: true once any non-interruptible tool start or orphan delta arrives.
+    saw_blocking_tool_start: bool = false,
     saw_visible_text_after_tool_start: bool = false,
     last_byte_was_newline: bool = false,
     trailing_newline_count: u8 = 0,
@@ -211,13 +209,10 @@ pub const StreamChunkContext = struct {
     raw_text: std.ArrayList(u8) = .empty,
     /// Ends the reply where the model starts to write the next message itself.
     own_reply: imitated_turn.Filter = .{},
-    /// Every streamed byte counts as progress for the stall detector: text,
-    /// reasoning, and tool-input chunks alike. A turn composing one large
-    /// tool call must not read as zero progress.
-    streamed_output_bytes: usize = 0,
     interrupted_source: std.ArrayList(u8) = .empty,
     response_started: bool = false,
     published_phase: ?types.TurnPhase = null,
+    published_blocks_steering: bool = false,
     published_held_block: ?types.HeldBlockProgress = null,
     held_block_sent_bytes: usize = 0,
     held_block_open_line_len: usize = 0,
@@ -237,7 +232,7 @@ pub const StreamChunkContext = struct {
     /// `sent_tail` must be sent again.
     committed_since_tail: bool = false,
     /// Tail previews this stream has rendered. A test reads it to see that a sink with no tail builds none.
-    tail_previews_built: usize = 0,
+    tail_previews_built: if (builtin.is_test) usize else void = if (builtin.is_test) 0 else {},
 
     fn markModelOutput(self: *StreamChunkContext) void {
         if (self.first_model_output_at_ms == null) self.first_model_output_at_ms = io_mod.milliTimestamp();
@@ -376,10 +371,11 @@ pub const StreamChunkContext = struct {
         self.tool_starts.clear();
         self.saw_provider_tool_start = false;
         self.saw_unrepeatable_provider_tool_start = false;
+        self.saw_blocking_tool_start = false;
         self.saw_visible_text_after_tool_start = false;
         self.first_model_output_at_ms = null;
-        self.streamed_output_bytes = 0;
         self.published_phase = null;
+        self.published_blocks_steering = false;
         publishHeldBlockProgress(self, null);
         try sendAssistantTail(self);
     }
@@ -489,11 +485,10 @@ pub fn onStreamContentChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     if (chunk.len == 0) return stream_ctx.own_reply.partEnded();
     stream_ctx.markModelOutput();
-    stream_ctx.streamed_output_bytes += chunk.len;
     publishTurnPhase(stream_ctx, .generating);
     if (stream_ctx.token_progress) |progress| {
         pushTokenProgressUpdate(stream_ctx, progress.consumeContent(chunk)) catch |err| {
-            debug_trace.logf("agent", "token progress publication failed source=content err={s}", .{@errorName(err)});
+            debug_trace.logf("agent", "token progress publication failed source=content err={t}", .{err});
         };
     }
     stream_ctx.own_reply.push(chunk, OwnTextSink{ .stream_ctx = stream_ctx });
@@ -525,16 +520,15 @@ const OwnTextSink = struct {
 pub fn onStreamReasoningChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     stream_ctx.markModelOutput();
-    stream_ctx.streamed_output_bytes += chunk.len;
     publishTurnPhase(stream_ctx, .thinking);
     if (stream_ctx.token_progress) |progress| {
         pushTokenProgressUpdate(stream_ctx, progress.consumeReasoning(chunk)) catch |err| {
-            debug_trace.logf("agent", "token progress publication failed source=reasoning err={s}", .{@errorName(err)});
+            debug_trace.logf("agent", "token progress publication failed source=reasoning err={t}", .{err});
         };
     }
     if (stream_ctx.hooks.push_reasoning_delta) |push| {
         push(stream_ctx.hooks.ctx, chunk) catch |err| {
-            debug_trace.logf("agent", "reasoning publication failed err={s}", .{@errorName(err)});
+            debug_trace.logf("agent", "reasoning publication failed err={t}", .{err});
         };
     }
 }
@@ -552,11 +546,11 @@ fn publishHeldBlockProgress(stream_ctx: *StreamChunkContext, next: ?types.HeldBl
     if (next == null) {
         if (stream_ctx.published_held_block == null and stream_ctx.held_block_sent_bytes == 0 and stream_ctx.held_block_open_line_len == 0) return;
         const boxed = worker_runtime.box(std.heap.c_allocator, types.HeldBlockUpdate{}) catch |err| {
-            debug_trace.logf("agent", "held block progress allocation failed err={s}", .{@errorName(err)});
+            debug_trace.logf("agent", "held block progress allocation failed err={t}", .{err});
             return;
         };
         stream_ctx.hooks.push_event(stream_ctx.hooks.ctx, .{ .turn_held_block_update = boxed }) catch |err| {
-            debug_trace.logf("agent", "held block progress publication failed err={s}", .{@errorName(err)});
+            debug_trace.logf("agent", "held block progress publication failed err={t}", .{err});
             return;
         };
         stream_ctx.published_held_block = null;
@@ -566,7 +560,7 @@ fn publishHeldBlockProgress(stream_ctx: *StreamChunkContext, next: ?types.HeldBl
     }
     const processor = &stream_ctx.markdown;
     var raw = processor.heldBlockRaw(stream_ctx.alloc) catch |err| {
-        debug_trace.logf("agent", "held block snapshot failed err={s}", .{@errorName(err)});
+        debug_trace.logf("agent", "held block snapshot failed err={t}", .{err});
         return;
     };
     defer if (raw) |*r| r.deinit(stream_ctx.alloc);
@@ -586,16 +580,16 @@ fn publishHeldBlockProgress(stream_ctx: *StreamChunkContext, next: ?types.HeldBl
         .committed_delta = committed_delta,
         .open_line = open_line,
     }) catch |err| {
-        debug_trace.logf("agent", "held block progress allocation failed err={s}", .{@errorName(err)});
+        debug_trace.logf("agent", "held block progress allocation failed err={t}", .{err});
         return;
     };
     const boxed = worker_runtime.box(std.heap.c_allocator, update) catch |err| {
         worker_runtime.freeHeldBlockUpdate(std.heap.c_allocator, update);
-        debug_trace.logf("agent", "held block progress box allocation failed err={s}", .{@errorName(err)});
+        debug_trace.logf("agent", "held block progress box allocation failed err={t}", .{err});
         return;
     };
     stream_ctx.hooks.push_event(stream_ctx.hooks.ctx, .{ .turn_held_block_update = boxed }) catch |err| {
-        debug_trace.logf("agent", "held block progress publication failed err={s}", .{@errorName(err)});
+        debug_trace.logf("agent", "held block progress publication failed err={t}", .{err});
         return;
     };
     stream_ctx.published_held_block = next;
@@ -608,21 +602,48 @@ fn syncHeldBlockProgress(stream_ctx: *StreamChunkContext) void {
     publishHeldBlockProgress(stream_ctx, stream_ctx.markdown.heldBlockProgress());
 }
 
+fn streamToolStartIsInterruptible(
+    registry: tool_dispatch.Registry,
+    tool_name: []const u8,
+    provider_executed: ?bool,
+) bool {
+    if (tool_name.len == 0 or provider_executed == false) return false;
+    if (provider_executed == null and !runtime_tool_presentation.isProviderSearchAlias(tool_name)) return false;
+    return runtime_tool_presentation.providerToolOnlyReads(registry, tool_name);
+}
+
+/// Latches `saw_blocking_tool_start` fail-closed without mutating `saw_tool_start` or ordinals.
+pub fn noteStreamToolStartForSteering(
+    stream_ctx: *StreamChunkContext,
+    tool_name: []const u8,
+    provider_executed: ?bool,
+) bool {
+    if (!streamToolStartIsInterruptible(stream_ctx.hooks.tool_registry, tool_name, provider_executed)) {
+        stream_ctx.saw_blocking_tool_start = true;
+    }
+    return stream_ctx.saw_blocking_tool_start;
+}
+
 pub fn publishTurnPhase(stream_ctx: *StreamChunkContext, phase: types.TurnPhase) void {
-    if (stream_ctx.published_phase == phase) return;
+    const blocks_steering = phase == .running and stream_ctx.saw_blocking_tool_start;
+    if (stream_ctx.published_phase == phase and stream_ctx.published_blocks_steering == blocks_steering) return;
     stream_ctx.hooks.push_event(stream_ctx.hooks.ctx, .{ .turn_phase_update = .{
         .turn_id = stream_ctx.turn_id,
         .step_id = stream_ctx.step_id,
         .phase = phase,
+        .blocks_steering = blocks_steering,
     } }) catch |err| {
-        debug_trace.logf("agent", "turn phase publication failed phase={s} err={s}", .{ @tagName(phase), @errorName(err) });
+        debug_trace.logf("agent", "turn phase publication failed phase={s} err={t}", .{ @tagName(phase), err });
         return;
     };
     stream_ctx.published_phase = phase;
+    stream_ctx.published_blocks_steering = blocks_steering;
     switch (phase) {
-        .running => stream_ctx.holds_tools_phase = true,
+        .running => if (blocks_steering) {
+            stream_ctx.holds_tools_phase = true;
+        },
         .working => stream_ctx.holds_tools_phase = false,
-        .thinking, .generating, .waiting_for_subagent => {},
+        .thinking, .generating => {},
     }
 }
 
@@ -637,11 +658,11 @@ pub fn endToolsPhase(stream_ctx: *StreamChunkContext) void {
 
 pub fn onStreamToolInputChunk(ctx: *anyopaque, chunk: []const u8) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
-    stream_ctx.streamed_output_bytes += chunk.len;
+    if (!stream_ctx.saw_tool_start) stream_ctx.saw_blocking_tool_start = true;
     publishTurnPhase(stream_ctx, .running);
     if (stream_ctx.token_progress) |progress| {
         pushTokenProgressUpdate(stream_ctx, progress.consumeToolInput(chunk)) catch |err| {
-            debug_trace.logf("agent", "token progress publication failed source=tool_input err={s}", .{@errorName(err)});
+            debug_trace.logf("agent", "token progress publication failed source=tool_input err={t}", .{err});
         };
     }
 }
@@ -657,7 +678,7 @@ pub fn onStreamToolInputProgress(ctx: *anyopaque, tool_id: []const u8, arguments
         tool_id,
         arguments,
     ) catch |err| {
-        debug_trace.logf("ui_activity", "streamed tool row not named call_id={s} err={s}", .{ tool_id, @errorName(err) });
+        debug_trace.logf("ui_activity", "streamed tool row not named call_id={s} err={t}", .{ tool_id, err });
     };
 }
 
@@ -678,7 +699,7 @@ pub fn pushTokenProgressUpdate(stream_ctx: *StreamChunkContext, update: runtime_
 fn startAnswerAfterTool(stream_ctx: *StreamChunkContext) void {
     if (!stream_ctx.saw_visible_text) return;
     stream_ctx.hooks.push_text(stream_ctx.hooks.ctx, .answer_break) catch |err| {
-        debug_trace.logf("agent", "dropped the answer break after a tool start: {s}", .{@errorName(err)});
+        debug_trace.logf("agent", "dropped the answer break after a tool start: {t}", .{err});
     };
 }
 
@@ -724,8 +745,13 @@ pub fn beforeToolRow(stream_ctx: *StreamChunkContext, first_tool_in_step: bool) 
 }
 
 pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8) void {
+    onStreamToolStartWithProvenance(ctx, tool_id, tool_name, label_value, arguments_json, null);
+}
+
+pub fn onStreamToolStartWithProvenance(ctx: *anyopaque, tool_id: []const u8, tool_name: []const u8, label_value: ?[]const u8, arguments_json: ?[]const u8, provider_executed: ?bool) void {
     const stream_ctx: *StreamChunkContext = @ptrCast(@alignCast(ctx));
     const first_tool_in_step = !stream_ctx.saw_tool_start;
+    _ = noteStreamToolStartForSteering(stream_ctx, tool_name, provider_executed);
     const ordinal = recordStreamToolStartOrdinal(ctx, tool_id, tool_name);
     const preflight = runtime_tool_presentation.ProvisionalToolStatuses.preflight(
         stream_ctx.hooks.tool_registry,
@@ -757,8 +783,9 @@ pub fn onStreamToolStart(ctx: *anyopaque, tool_id: []const u8, tool_name: []cons
             label_value,
             arguments_json,
             step_order,
+            stream_ctx.saw_blocking_tool_start,
         ) catch |err| {
-            debug_trace.logf("agent", "dropped provisional tool status publish: {s}", .{@errorName(err)});
+            debug_trace.logf("agent", "dropped provisional tool status publish: {t}", .{err});
         };
     }
 }
@@ -996,7 +1023,6 @@ fn eventsEqual(a: assistant_presentation.Event, b: assistant_presentation.Event)
         .assistant_tail => |tail| eventSlicesEqual(tail.events, b.assistant_tail.events),
         .staged_assistant_tail => |staged| staged.mode == b.staged_assistant_tail.mode and
             std.mem.eql(u8, staged.committed_text, b.staged_assistant_tail.committed_text) and
-            std.mem.eql(u8, staged.prefix_delta, b.staged_assistant_tail.prefix_delta) and
             eventSlicesEqual(staged.events, b.staged_assistant_tail.events),
     };
 }
@@ -1014,7 +1040,7 @@ fn emitCommittedTextAndTail(stream_ctx: *StreamChunkContext, out: *std.ArrayList
                     const alloc = stream_ctx.alloc;
                     var tail: std.ArrayList(assistant_presentation.Event) = .empty;
                     defer deinitEventList(alloc, &tail);
-                    stream_ctx.tail_previews_built += 1;
+                    if (comptime builtin.is_test) stream_ctx.tail_previews_built += 1;
                     _ = try stream_ctx.markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
                     if (tail.items.len > 0) {
                         try deliverCommittedTextWithAssistantTail(
@@ -1115,7 +1141,7 @@ fn sendAssistantTail(stream_ctx: *StreamChunkContext) !void {
     const alloc = stream_ctx.alloc;
     var tail: std.ArrayList(assistant_presentation.Event) = .empty;
     defer deinitEventList(alloc, &tail);
-    stream_ctx.tail_previews_built += 1;
+    if (comptime builtin.is_test) stream_ctx.tail_previews_built += 1;
     _ = try stream_ctx.markdown.renderProvisionalWithPolicy(alloc, &tail, sink.open_line_preview);
     if (tailAlreadyShown(stream_ctx, tail.items)) return;
     try deliverAssistantTail(sink, stream_ctx, .{ .events = try tail.toOwnedSlice(alloc) });
@@ -1603,7 +1629,7 @@ test "completed presentation preserves fenced code while ordinary text stays nor
 test "a cut reply that streamed no text shows the escapes it holds as text, as streamed text does" {
     // A reply cut at its output limit that streamed nothing goes to the screen
     // here and not through `MarkdownProcessor`, so an escape the model wrote,
-    // an OSC 8 link, or a C1 control would reach the terminal (RULES.md R4.6).
+    // an OSC 8 link, or a C1 control would reach the terminal (RULES.md S8).
     const alloc = std.testing.allocator;
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
@@ -1661,7 +1687,6 @@ const NoticeCapture = struct {
             .propagate_grant = propagateGrant,
             .push_event = pushEvent,
             .push_text = pushText,
-            .push_diff_block = pushDiff,
             .push_system_notice = systemNotice,
             .push_command_output_complete = commandOutputComplete,
             .push_http_error = httpError,
@@ -1708,7 +1733,6 @@ const NoticeCapture = struct {
     fn propagateGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
     fn pushEvent(_: *anyopaque, _: WorkerEvent) !void {}
     fn pushText(_: *anyopaque, _: runtime_deps.TextEmission) !void {}
-    fn pushDiff(_: *anyopaque, _: DiffEntryPayload) !void {}
 
     fn systemNotice(raw: *anyopaque, text: []const u8) !void {
         const self: *@This() = @ptrCast(@alignCast(raw));
@@ -1778,7 +1802,6 @@ const StreamCapture = struct {
             .push_text = captureText,
             .push_tool_lifecycle = captureToolLifecycle,
             .pending_tool_headers = true,
-            .push_diff_block = noopPushDiff,
             .push_system_notice = noopSystemNotice,
             .push_command_output_complete = noopCommandOutputComplete,
             .push_http_error = noopHttpError,
@@ -1821,7 +1844,6 @@ const StreamCapture = struct {
     }
     fn noopPropagateHistory(_: *anyopaque, _: HistoryTurn) !void {}
     fn noopPropagateGrant(_: *anyopaque, _: []const u8, _: []const u8, _: u64) !void {}
-    fn noopPushDiff(_: *anyopaque, _: DiffEntryPayload) !void {}
     fn noopSystemNotice(_: *anyopaque, _: []const u8) !void {}
     fn noopCommandOutputComplete(_: *anyopaque, _: ?types.ToolLifecycleId) !void {}
     fn noopHttpError(_: *anyopaque, _: std.http.Status, _: []const u8, _: ?types.CredentialSource) !void {}
@@ -1977,7 +1999,6 @@ test "a reasoning start says Thinking once and is the first output, with no thou
 
     try std.testing.expectEqualSlices(types.TurnPhase, &.{ .working, .thinking, .generating }, capture.phase_updates.items);
     try std.testing.expectEqual(@as(usize, 1), Thoughts.count);
-    try std.testing.expectEqual(@as(usize, "reasoning".len + "answer\n".len), stream_ctx.streamed_output_bytes);
 
     // The same stream with no start counts the same tokens, in the same updates.
     var plain_capture = StreamCapture{};
@@ -3594,7 +3615,6 @@ const StagedTailCapture = struct {
     alloc: Allocator,
     calls: usize = 0,
     last_events: usize = 0,
-    last_delta_bytes: usize = 0,
     max_call_bytes: usize = 0,
     staged_prefix: std.ArrayList(u8) = .empty,
     last_text: std.ArrayList(u8) = .empty,
@@ -3607,16 +3627,8 @@ const StagedTailCapture = struct {
     fn push(raw: *anyopaque, a: Allocator, update: AssistantTailUpdate) anyerror!void {
         const self: *StagedTailCapture = @ptrCast(@alignCast(raw));
         self.calls += 1;
-        self.last_delta_bytes = update.prefix_delta.len;
-        var call_bytes: usize = update.prefix_delta.len;
-        switch (update.mode) {
-            .replace => self.staged_prefix.clearRetainingCapacity(),
-            .staged_start => {
-                self.staged_prefix.clearRetainingCapacity();
-                try self.staged_prefix.appendSlice(self.alloc, update.prefix_delta);
-            },
-            .staged_extend => try self.staged_prefix.appendSlice(self.alloc, update.prefix_delta),
-        }
+        var call_bytes: usize = 0;
+        self.staged_prefix.clearRetainingCapacity();
         self.last_events = update.events.len + @intFromBool(self.staged_prefix.items.len > 0);
         self.last_text.clearRetainingCapacity();
         try self.last_text.appendSlice(self.alloc, self.staged_prefix.items);
@@ -4267,6 +4279,141 @@ test "streaming a code block publishes held block progress, keeps tail clear, an
         beforeToolRow(&stream_ctx, true);
         try std.testing.expectEqual(@as(usize, 1), capture.tables.items.len);
         try std.testing.expectEqual(@as(?types.HeldBlockProgress, null), stream_ctx.published_held_block);
+    }
+}
+
+test "streamToolStartIsInterruptible predicate matrix and monotone steering latch" {
+    const alloc = std.testing.allocator;
+    const tools = test_tools ++ .{test_builtin_tools.web_search};
+    const registry = tool_dispatch.Registry{ .tools = &tools };
+
+    const Case = struct { name: []const u8, pe: ?bool, expected: bool };
+    const cases = [_]Case{
+        .{ .name = "", .pe = true, .expected = false },
+        .{ .name = "", .pe = null, .expected = false },
+        .{ .name = "", .pe = false, .expected = false },
+        .{ .name = "exa_search", .pe = true, .expected = true },
+        .{ .name = "exa_search", .pe = null, .expected = true },
+        .{ .name = "exa_search", .pe = false, .expected = false },
+        .{ .name = "perplexity_search", .pe = true, .expected = true },
+        .{ .name = "perplexity_search", .pe = null, .expected = true },
+        .{ .name = "perplexity_search", .pe = false, .expected = false },
+        .{ .name = "parallel_search", .pe = true, .expected = true },
+        .{ .name = "parallel_search", .pe = null, .expected = true },
+        .{ .name = "parallel_search", .pe = false, .expected = false },
+        .{ .name = "web_search", .pe = true, .expected = true },
+        .{ .name = "web_search", .pe = null, .expected = false },
+        .{ .name = "web_search", .pe = false, .expected = false },
+        .{ .name = "code_execution", .pe = true, .expected = false },
+        .{ .name = "code_execution", .pe = null, .expected = false },
+        .{ .name = "code_execution", .pe = false, .expected = false },
+        .{ .name = "write_file", .pe = true, .expected = false },
+        .{ .name = "write_file", .pe = null, .expected = false },
+        .{ .name = "read_file", .pe = null, .expected = false },
+        .{ .name = "shell", .pe = true, .expected = false },
+        .{ .name = "unknown_tool", .pe = true, .expected = false },
+    };
+    for (cases) |c| {
+        try std.testing.expectEqual(c.expected, streamToolStartIsInterruptible(registry, c.name, c.pe));
+    }
+
+    const Recorder = struct {
+        inner: StreamCapture = .{},
+        phases: std.ArrayList(types.TurnPhaseUpdate) = .empty,
+        provisional_blocks: std.ArrayList(bool) = .empty,
+
+        fn deinit(self: *@This(), a: Allocator) void {
+            self.inner.deinit(a);
+            self.phases.deinit(a);
+            self.provisional_blocks.deinit(a);
+        }
+
+        fn pushEvent(raw: *anyopaque, event: WorkerEvent) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .turn_phase_update) try self.phases.append(std.testing.allocator, event.turn_phase_update);
+            worker_runtime.freeWorkerEvent(std.heap.c_allocator, event);
+        }
+
+        fn pushLifecycle(raw: *anyopaque, event: types.ToolLifecycleEvent) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (event == .provisional) try self.provisional_blocks.append(std.testing.allocator, event.provisional.blocks_steering);
+        }
+
+        fn makeHooks(self: *@This(), reg: tool_dispatch.Registry) AgentRuntimeDeps {
+            var h = self.inner.hooks();
+            h.ctx = self;
+            h.tool_registry = reg;
+            h.push_event = pushEvent;
+            h.push_tool_lifecycle = pushLifecycle;
+            return h;
+        }
+    };
+
+    // Mixed step: web_search(true) -> progress delta -> write_file -> recovery reset.
+    {
+        var rec: Recorder = .{};
+        defer rec.deinit(alloc);
+        var h = rec.makeHooks(registry);
+        var ctx = StreamChunkContext{ .hooks = &h, .turn_id = 1, .step_id = 2, .alloc = alloc };
+        defer ctx.deinit();
+
+        onStreamToolStartWithProvenance(&ctx, "ws_1", "web_search", null, null, true);
+        try std.testing.expect(!ctx.saw_blocking_tool_start);
+        try std.testing.expect(!ctx.holds_tools_phase);
+        try std.testing.expectEqual(@as(usize, 1), rec.phases.items.len);
+        try std.testing.expectEqual(types.TurnPhase.running, rec.phases.items[0].phase);
+        try std.testing.expect(!rec.phases.items[0].blocks_steering);
+        try std.testing.expectEqualSlices(bool, &.{false}, rec.provisional_blocks.items);
+
+        // Delta and argument progress keep non-blocking steering intact.
+        onStreamToolInputChunk(&ctx, "{\"query\":\"zig\"}");
+        onStreamToolInputProgress(&ctx, "ws_1", "{\"query\":\"zig\"}");
+        try std.testing.expect(!ctx.saw_blocking_tool_start);
+        try std.testing.expectEqual(@as(usize, 1), rec.phases.items.len);
+        try std.testing.expectEqualSlices(bool, &.{ false, false }, rec.provisional_blocks.items);
+
+        // Local tool in the same step re-emits (.running, true) and latches holds_tools_phase.
+        onStreamToolStartWithProvenance(&ctx, "wf_1", "write_file", null, null, false);
+        try std.testing.expect(ctx.saw_blocking_tool_start);
+        try std.testing.expect(ctx.holds_tools_phase);
+        try std.testing.expectEqual(@as(usize, 2), rec.phases.items.len);
+        try std.testing.expect(rec.phases.items[1].blocks_steering);
+        try std.testing.expect(rec.provisional_blocks.items[rec.provisional_blocks.items.len - 1]);
+
+        // Recovery resets latch and dedup state.
+        try ctx.beginRecoveryAttempt();
+        try std.testing.expect(!ctx.saw_blocking_tool_start);
+        try std.testing.expect(!ctx.published_blocks_steering);
+        onStreamToolStartWithProvenance(&ctx, "ex_1", "exa_search", null, null, null);
+        try std.testing.expectEqual(@as(usize, 3), rec.phases.items.len);
+        try std.testing.expect(!rec.phases.items[2].blocks_steering);
+    }
+
+    // Empty name latches without flipping saw_tool_start.
+    {
+        var rec: Recorder = .{};
+        defer rec.deinit(alloc);
+        var h = rec.makeHooks(registry);
+        var ctx = StreamChunkContext{ .hooks = &h, .turn_id = 1, .step_id = 1, .alloc = alloc };
+        defer ctx.deinit();
+
+        try std.testing.expect(noteStreamToolStartForSteering(&ctx, "", true));
+        try std.testing.expect(ctx.saw_blocking_tool_start);
+        try std.testing.expect(!ctx.saw_tool_start);
+    }
+
+    // Orphan tool-input delta without a prior start latches blocking.
+    {
+        var rec: Recorder = .{};
+        defer rec.deinit(alloc);
+        var h = rec.makeHooks(registry);
+        var ctx = StreamChunkContext{ .hooks = &h, .turn_id = 1, .step_id = 1, .alloc = alloc };
+        defer ctx.deinit();
+
+        onStreamToolInputChunk(&ctx, "{\"partial\":");
+        try std.testing.expect(ctx.saw_blocking_tool_start);
+        try std.testing.expectEqual(@as(usize, 1), rec.phases.items.len);
+        try std.testing.expect(rec.phases.items[0].blocks_steering);
     }
 }
 

@@ -736,10 +736,10 @@ describe("fx ask with hooks", () => {
 
     expect(result.code).toBe(0);
     expect(existsSync(root.marker)).toBe(false);
-    // The person's stderr shows the sequence as text, with no raw ESC byte (R4.6).
+    // The person's stderr shows the sequence as text, with no raw ESC byte (RULES S8).
     expect(result.stderr).toContain(`\\x1b[31m${DENY_REASON}\\x1b[0m`);
     expect(result.stderr).not.toContain("\x1b");
-    // The model's request carries the reason with its raw bytes, JSON-escaped as \u001b (R4.6: model text is not escaped).
+    // The model's request carries the reason with its raw bytes, JSON-escaped as \u001b (RULES S8: model text is not escaped).
     expect(bodies[1]).toContain(`\\u001b[31m${DENY_REASON}`);
   });
 
@@ -757,7 +757,7 @@ describe("fx ask with hooks", () => {
     ]);
 
     expect(result.code).toBe(0);
-    // The deny notice names the tool with its escape sequence shown as text, and no raw ESC byte reaches stderr (R4.6).
+    // The deny notice names the tool with its escape sequence shown as text, and no raw ESC byte reaches stderr (RULES S8).
     expect(result.stderr).toContain(`Hook guard blocked evil\\x1b[31mtool: ${DENY_REASON}`);
     expect(result.stderr).not.toContain("\x1b");
   });
@@ -1476,7 +1476,7 @@ describe("fx ask with a deep updatedInput", () => {
 
   // read_file has no field "a", so its refusal of the hook's deep "a" shows
   // that the hook's input, and not the model's, reached the tool.
-  const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count, for_edit";
+  const HOOK_INPUT_REFUSED = "read_file has no field \"a\"; its fields are path, start_line, line_count";
 
   test("a toolbox run whose hook input nests 255 levels reaches read_file with the hook's input", async () => {
     const root = rootWithNoteAndOther(FITS_CARRIED);
@@ -2156,7 +2156,7 @@ describe("fx ask hooks report the mode the turn runs under", () => {
 });
 
 // A provider's error can quote the key it refused. A StopFailure hook is a program fx does not own,
-// so it gets the error with each key masked, whole or cut short (RULES.md R4.8).
+// so it gets the error with each key masked, whole or cut short (RULES.md S3).
 describe("fx ask StopFailure hooks and provider keys", () => {
   test("a StopFailure hook gets the provider's error with every key it quotes masked", async () => {
     const root = createRoot({ experimental: { hooks: true } });

@@ -1,6 +1,6 @@
 //! The app's side of monitors (`src/core/monitor/`): once a second the main
 //! loop looks at each open TUI instance's monitors, passes new output through
-//! `Registry.ingest`, writes every read to `mon-N.log`, and posts each event
+//! `Registry.ingestRead`, writes every read to `mon-N.log`, and posts each event
 //! directly to that instance's worker queue like a subagent message. An idle
 //! agent starts a turn; a busy one takes waiting messages together at its next
 //! step. A quiet monitor costs a read of one counter, no model call.
@@ -56,6 +56,18 @@ fn menuTimeRefreshDue(active: bool, row_count: usize, now_ms: i64, last_refresh_
     return monitor.event.pollDue(now_ms, last_refresh_ms, monitor.menu.live_refresh_interval_ms);
 }
 
+noinline fn traceSchedulePermissionCheck(
+    environment: command_environment.Environment,
+    framed: bool,
+    decision: permissions.RuleDecision,
+) void {
+    debug_trace.logf(
+        "permission",
+        "event=perm_identity.schedule_check v=1 env={t} framed={} decision={t}",
+        .{ environment, framed, decision },
+    );
+}
+
 pub fn Runtime(comptime App: type) type {
     return struct {
         const AppAgent = @FieldType(App, "main_agent");
@@ -90,7 +102,7 @@ pub fn Runtime(comptime App: type) type {
                     return;
                 },
                 .unsupported_version => |ver| {
-                    // R3.5: open newer format read-only and never rewrite it.
+                    // RULES H2: open newer format read-only and never rewrite it.
                     registry.setReadOnlyRecord(true);
                     const msg = fmt_rt.allocPrint(app.alloc, "saved monitor snapshot uses newer format v{d}; opened read-only without restoring", .{ver}) catch return;
                     defer mem_utils.free(app.alloc, msg);
@@ -128,7 +140,7 @@ pub fn Runtime(comptime App: type) type {
                     for (loaded.entries) |entry| {
                         batch.restoreOne(app, agent, entry) catch |err| {
                             batch.failed = true;
-                            debug_trace.logf("monitor", "event=restore_failed id={s} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
+                            debug_trace.logf("monitor", "event=restore_failed id={s} err={t}", .{ monitor.traceId(entry.id), err });
                         };
                     }
                     batch.finish(app, agent, home, id);
@@ -227,7 +239,7 @@ pub fn Runtime(comptime App: type) type {
                     const entry = pending.entry;
                     var exec_id_buf: [64]u8 = undefined;
                     const exec_id = monitor.launchCommand(runtime, app.alloc, &exec_id_buf, entry.command, pending.config.toInput(), .{ .output = .{ .registry = registry, .id = entry.id, .until = entry.until } }) catch |err| {
-                        debug_trace.logf("monitor", "event=stream_restore_launch_failed id={s} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
+                        debug_trace.logf("monitor", "event=stream_restore_launch_failed id={s} err={t}", .{ monitor.traceId(entry.id), err });
                         registry.pauseItem(entry.id, "command failed to restart");
                         self.notePause("command failed to restart");
                         launch_failed = true;
@@ -261,7 +273,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Flushes any unsaved monitor record change for `agent`'s `session_id`
         /// right before `closeV2Session` releases its exclusive writer lock
-        /// (R3.6). Synchronously stops active commands, draining final output
+        /// (RULES D2). Synchronously stops active commands, draining final output
         /// to `mon-N.log`; every monitor starts again on reopen.
         pub fn flushForClose(app: *App, agent: *AppAgent, session_id: []const u8) void {
             if (comptime !monitor.supported) return;
@@ -283,7 +295,7 @@ pub fn Runtime(comptime App: type) type {
                     syncLog(app, agent, entry.id, &stopped.snapshot);
                     commitRead(runtime, entry.exec_id, stopped.reservation_id);
                 } else |err| {
-                    debug_trace.logf("monitor", "event=close_stop_failed id={s} err={s}", .{ monitor.traceId(entry.id), @errorName(err) });
+                    debug_trace.logf("monitor", "event=close_stop_failed id={s} err={t}", .{ monitor.traceId(entry.id), err });
                 }
                 registry.clearExecForClose(entry.id);
             }
@@ -293,7 +305,7 @@ pub fn Runtime(comptime App: type) type {
                     .saved => |count| debug_trace.logf("monitor", "event=record_flushed count={d}", .{count}),
                     .unsaved_session, .read_only, .skipped => {},
                     .failed => |err| {
-                        debug_trace.logf("monitor", "event=record_flush_failed err={s}", .{@errorName(err)});
+                        debug_trace.logf("monitor", "event=record_flush_failed err={t}", .{err});
                         if (registry.noteSaveFailed()) reportSaveFailure(app, agent, err);
                         return;
                     },
@@ -343,7 +355,7 @@ pub fn Runtime(comptime App: type) type {
                 .failed => |err| err,
             };
             if (failure) |err| {
-                debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=record_save_failed err={t}", .{err});
                 _ = registry.noteSaveFailed();
             }
             const msg = if (failure) |err|
@@ -357,7 +369,7 @@ pub fn Runtime(comptime App: type) type {
 
         /// Saves records when monitors changed, and posts restart notes and
         /// due events for every open top-level TUI instance. Runs on the main
-        /// loop each pass, only after the first frame has painted (R2.2).
+        /// loop each pass, only after the first frame has painted (RULES P1).
         pub fn tick(app: *App) void {
             if (comptime !monitor.supported) return;
             if (firstFramePending(app)) return;
@@ -409,14 +421,14 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !has_menu) return;
             if (agent != agents.screenAgentOf(app) or !menuActive(app)) return;
             refreshMenuRows(app, agent) catch |err|
-                debug_trace.logf("monitor", "event=menu_refresh_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=menu_refresh_failed err={t}", .{err});
             if (app.monitor_menu.open_id) |open_id| {
                 if (std.mem.eql(u8, open_id, mon_id)) {
                     if (sync_action) |preferred| {
                         if (app.monitor_menu.openRow()) |row| app.monitor_menu.syncOpenSelection(row, preferred);
                     }
                     setDetailFeedback(app, msg, is_error) catch |err|
-                        debug_trace.logf("monitor", "event=control_feedback_failed id={s} err={s}", .{ monitor.traceId(mon_id), @errorName(err) });
+                        debug_trace.logf("monitor", "event=control_feedback_failed id={s} err={t}", .{ monitor.traceId(mon_id), err });
                 }
             }
             requestFooter(app);
@@ -444,7 +456,7 @@ pub fn Runtime(comptime App: type) type {
                     if (app.monitor_menu.open_id) |open_id| {
                         if (std.mem.eql(u8, open_id, o.id)) {
                             app.monitor_menu.setFeedback(app.alloc, msg, is_err) catch |err|
-                                debug_trace.logf("monitor", "event=pause_feedback_failed id={s} err={s}", .{ monitor.traceId(o.id), @errorName(err) });
+                                debug_trace.logf("monitor", "event=pause_feedback_failed id={s} err={t}", .{ monitor.traceId(o.id), err });
                         }
                     }
                 }
@@ -468,7 +480,7 @@ pub fn Runtime(comptime App: type) type {
             defer notices.deinit(agent.monitors.alloc);
             for (notices.items()) |notice| {
                 const body = monitor.formatNoticeBody(app.alloc, notice) catch |err| {
-                    debug_trace.logf("monitor", "event=notice_format_failed id={s} err={s}", .{ monitor.traceId(notice.monitor_id), @errorName(err) });
+                    debug_trace.logf("monitor", "event=notice_format_failed id={s} err={t}", .{ monitor.traceId(notice.monitor_id), err });
                     continue;
                 };
                 defer mem_utils.free(app.alloc, body);
@@ -506,8 +518,8 @@ pub fn Runtime(comptime App: type) type {
             if (comptime !has_menu) return false;
             const shown = agents.screenAgentOf(app);
             if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return false;
-            const home = logHomeDir(app);
-            const session_id = logSessionId(app, shown);
+            const home = logHomeDir();
+            const session_id = logSessionId(shown);
             const rows = try shown.monitors.snapshotMenuRows(app.alloc, home, session_id);
             const found_idx: ?usize = for (rows, 0..) |row, idx| {
                 if (std.mem.eql(u8, row.id, id)) break idx;
@@ -550,19 +562,19 @@ pub fn Runtime(comptime App: type) type {
             Agents.returnFromMonitorDetail(app);
         }
 
-        pub fn refreshMenuIfOpen(app: *App) void {
+        fn refreshMenuIfOpen(app: *App) void {
             if (comptime !has_menu) return;
             if (!app.monitor_menu.active) return;
             const shown = agents.screenAgentOf(app);
             if (comptime !@hasField(@TypeOf(shown.*), "monitors")) return;
             refreshMenuRows(app, shown) catch |err|
-                debug_trace.logf("monitor", "event=menu_refresh_failed err={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=menu_refresh_failed err={t}", .{err});
         }
 
         fn refreshMenuRows(app: *App, agent: *AppAgent) !void {
             const now_ms = io_mod.milliTimestamp();
-            const home = logHomeDir(app);
-            const session_id = logSessionId(app, agent);
+            const home = logHomeDir();
+            const session_id = logSessionId(agent);
             const rows = try agent.monitors.snapshotMenuRows(app.alloc, home, session_id);
             app.monitor_menu.replaceRows(app.alloc, rows, menuFilterText(app));
             app.monitor_menu.now_ms = now_ms;
@@ -698,7 +710,7 @@ pub fn Runtime(comptime App: type) type {
             return true;
         }
 
-        pub fn enterMenuItem(app: *App) !bool {
+        fn enterMenuItem(app: *App) !bool {
             if (comptime !has_menu) return false;
             if (!app.monitor_menu.active or app.monitor_menu.screen != .list) return false;
             var buf: [monitor.max_monitors]monitor.menu.Row = undefined;
@@ -793,13 +805,11 @@ pub fn Runtime(comptime App: type) type {
             }
         }
 
-        fn logHomeDir(app: *App) ?[]const u8 {
-            if (comptime @hasField(App, "test_home")) return app.test_home;
+        fn logHomeDir() ?[]const u8 {
             return io_mod.homeDir();
         }
 
-        fn logSessionId(app: *App, agent: *AppAgent) ?[]const u8 {
-            if (comptime @hasField(App, "test_session_id")) return app.test_session_id;
+        fn logSessionId(agent: *AppAgent) ?[]const u8 {
             if (comptime @hasField(@TypeOf(agent.*), "session_persistence")) return Session.activeSessionId(agent);
             return null;
         }
@@ -900,7 +910,7 @@ pub fn Runtime(comptime App: type) type {
             saveChange(app, agent, registry, now_ms);
             if (!registry.takePoll(now_ms)) return;
             const seen = registry.seen(app.alloc) catch |err| {
-                debug_trace.logf("monitor", "event=poll_dropped reason={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=poll_dropped reason={t}", .{err});
                 return;
             };
             defer {
@@ -929,9 +939,10 @@ pub fn Runtime(comptime App: type) type {
         /// and the newly opened session restores only its own monitors.
         fn followOpenSession(app: *App, agent: *AppAgent, registry: *monitor.Registry) bool {
             const followed = registry.followSession(Session.activeSessionId(agent), agent.session_persistence.conversation) catch |err| {
-                debug_trace.logf("monitor", "event=session_follow_deferred err={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=session_follow_deferred err={t}", .{err});
                 return false;
             };
+            defer Agents.clearAwaitingMonitorRestore(app, agent);
             if (followed.departed) |departed| stopDeparted(app, agent, registry, departed);
             if (followed.opened) restoreSession(app, agent);
             return true;
@@ -940,10 +951,9 @@ pub fn Runtime(comptime App: type) type {
         /// Stops the monitors of a session that is no longer open, in the
         /// background so the loop never waits on a command. The departed
         /// session's record was already flushed before its writer lock closed,
-        /// so this path never modifies disk after unlock (R3.6).
+        /// so this path never modifies disk after unlock (RULES D2).
         fn stopDeparted(app: *App, agent: *AppAgent, registry: *monitor.Registry, departed: monitor.Registry.Departed) void {
             debug_trace.logf("monitor", "event=session_changed count={d}", .{departed.exec_ids.len});
-            if (departed.session) |session| mem_utils.free(registry.alloc, session);
             const runtime = &agent.managed_executions;
             startBackgroundStops(runtime, registry.alloc, departed.exec_ids, "session_changed");
             writeNotice(app, agent, .{
@@ -956,7 +966,7 @@ pub fn Runtime(comptime App: type) type {
         fn startBackgroundStops(runtime: *managed_execution.Runtime, alloc: std.mem.Allocator, exec_ids: [][]u8, reason: []const u8) void {
             runtime.startBackground(stopAll, .{ runtime, alloc, exec_ids, reason }) catch |err| {
                 // No thread to stop them on: stop them here, once.
-                debug_trace.logf("monitor", "event=stop_inline reason={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=stop_inline reason={t}", .{err});
                 stopAll(runtime, alloc, exec_ids, reason);
             };
         }
@@ -973,7 +983,7 @@ pub fn Runtime(comptime App: type) type {
                 return;
             };
             runtime.startBackground(stopOneForPauseTask, .{ runtime, registry, alloc, owned_mon, owned_exec }) catch |err| {
-                debug_trace.logf("monitor", "event=pause_stop_inline reason={s}", .{@errorName(err)});
+                debug_trace.logf("monitor", "event=pause_stop_inline reason={t}", .{err});
                 stopOneForPauseTask(runtime, registry, alloc, owned_mon, owned_exec);
             };
         }
@@ -990,7 +1000,7 @@ pub fn Runtime(comptime App: type) type {
             var stopped = runtime.stop(alloc, exec_id, false) catch |err| {
                 const still_running = if (runtime.stateFor(exec_id)) |state| state == .running else false;
                 if (still_running) {
-                    debug_trace.logf("monitor", "event=pause_stop_failed id={s} exec_id={s} err={s}", .{ monitor.traceId(mon_id), monitor.traceId(exec_id), @errorName(err) });
+                    debug_trace.logf("monitor", "event=pause_stop_failed id={s} exec_id={s} err={t}", .{ monitor.traceId(mon_id), monitor.traceId(exec_id), err });
                     registry.finishPauseStop(mon_id, exec_id, @errorName(err));
                     return;
                 }
@@ -1017,7 +1027,7 @@ pub fn Runtime(comptime App: type) type {
 
         fn stopOneInline(runtime: *managed_execution.Runtime, alloc: std.mem.Allocator, exec_id: []const u8, reason: []const u8) void {
             var stopped = runtime.stop(alloc, exec_id, false) catch |err| {
-                debug_trace.logf("monitor", "event=stop_failed exec_id={s} reason={s} err={s}", .{ monitor.traceId(exec_id), reason, @errorName(err) });
+                debug_trace.logf("monitor", "event=stop_failed exec_id={s} reason={s} err={t}", .{ monitor.traceId(exec_id), reason, err });
                 return;
             };
             defer stopped.deinit(alloc);
@@ -1032,7 +1042,7 @@ pub fn Runtime(comptime App: type) type {
             }
             for (exec_ids) |exec_id| {
                 var stopped = runtime.stop(alloc, exec_id, false) catch |err| {
-                    debug_trace.logf("monitor", "event=stop_failed exec_id={s} reason={s} err={s}", .{ monitor.traceId(exec_id), reason, @errorName(err) });
+                    debug_trace.logf("monitor", "event=stop_failed exec_id={s} reason={s} err={t}", .{ monitor.traceId(exec_id), reason, err });
                     continue;
                 };
                 defer stopped.deinit(alloc);
@@ -1048,7 +1058,7 @@ pub fn Runtime(comptime App: type) type {
                 .saved => |count| debug_trace.logf("monitor", "event=record_saved count={d}", .{count}),
                 .unsaved_session, .read_only, .skipped => {},
                 .failed => |err| {
-                    debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("monitor", "event=record_save_failed err={t}", .{err});
                     if (registry.notePeriodicSaveFailed()) reportSaveFailure(app, agent, err);
                 },
             }
@@ -1079,11 +1089,11 @@ pub fn Runtime(comptime App: type) type {
             switch (noticeTarget(agent == agents.screenAgentOf(app), scrollbackHandoffPending(app))) {
                 .visible_direct => if (comptime @hasDecl(App, "writeDomainNotice")) {
                     app.writeDomainNotice(notice, true) catch |err|
-                        debug_trace.logf("monitor", "event={s} err={s}", .{ err_event, @errorName(err) });
+                        debug_trace.logf("monitor", "event={s} err={t}", .{ err_event, err });
                 },
                 .hidden_visit => if (comptime @hasField(App, "child_agents")) {
                     Agents.writeNoticeForAgent(app, agent, notice, true) catch |err|
-                        debug_trace.logf("monitor", "event={s} err={s}", .{ err_event, @errorName(err) });
+                        debug_trace.logf("monitor", "event={s} err={t}", .{ err_event, err });
                 },
                 .defer_handoff => debug_trace.logf("monitor", "event=notice_deferred reason=scrollback_handoff", .{}),
             }
@@ -1132,7 +1142,7 @@ pub fn Runtime(comptime App: type) type {
                 .timeout_ms = monitor.runTimeoutMs(),
                 .output = .{ .registry = registry, .id = mon_id, .until = until },
             }) catch |err| {
-                debug_trace.logf("monitor", "event=scheduled_launch_failed id={s} err={s}", .{ monitor.traceId(mon_id), @errorName(err) });
+                debug_trace.logf("monitor", "event=scheduled_launch_failed id={s} err={t}", .{ monitor.traceId(mon_id), err });
                 registry.cancelScheduledInFlight(mon_id);
                 return false;
             };
@@ -1154,7 +1164,7 @@ pub fn Runtime(comptime App: type) type {
                 };
                 if (state != .running) {
                     var prepared = runtime.wait(app.alloc, item.exec_id, 0, null) catch |err| {
-                        debug_trace.logf("monitor", "event=scheduled_read_deferred id={s} reason={s}", .{ monitor.traceId(item.id), @errorName(err) });
+                        debug_trace.logf("monitor", "event=scheduled_read_deferred id={s} reason={t}", .{ monitor.traceId(item.id), err });
                         return;
                     };
                     defer prepared.deinit(app.alloc);
@@ -1198,7 +1208,7 @@ pub fn Runtime(comptime App: type) type {
             defer if (reserved) agent.worker.releaseAgentMessage();
 
             var outcome = registry.completeScheduledRead(app.alloc, mon_id, output, exit_code, timed_out, now_ms, reserved) catch |err| {
-                debug_trace.logf("monitor", "event=scheduled_complete_failed id={s} err={s}", .{ monitor.traceId(mon_id), @errorName(err) });
+                debug_trace.logf("monitor", "event=scheduled_complete_failed id={s} err={t}", .{ monitor.traceId(mon_id), err });
                 return;
             };
             defer outcome.deinit(app.alloc);
@@ -1206,7 +1216,7 @@ pub fn Runtime(comptime App: type) type {
             switch (registry.persistNow(app.alloc, io_mod.homeDir(), Session.activeSessionId(agent), 1)) {
                 .saved, .unsaved_session, .read_only, .skipped => {},
                 .failed => |err| {
-                    debug_trace.logf("monitor", "event=record_save_failed err={s}", .{@errorName(err)});
+                    debug_trace.logf("monitor", "event=record_save_failed err={t}", .{err});
                     if (registry.noteSaveFailed()) reportSaveFailure(app, agent, err);
                 },
             }
@@ -1225,7 +1235,7 @@ pub fn Runtime(comptime App: type) type {
             defer if (reserved) agent.worker.releaseAgentMessage();
 
             var outcome = registry.fireReminder(app.alloc, item.id, now_ms, reserved) catch |err| {
-                debug_trace.logf("monitor", "event=reminder_failed id={s} err={s}", .{ monitor.traceId(item.id), @errorName(err) });
+                debug_trace.logf("monitor", "event=reminder_failed id={s} err={t}", .{ monitor.traceId(item.id), err });
                 return;
             };
             defer outcome.deinit(app.alloc);
@@ -1270,7 +1280,7 @@ pub fn Runtime(comptime App: type) type {
             const file = if (with_log) outputFile(app, agent, mon_id) else null;
             defer if (file) |path| mem_utils.free(app.alloc, path);
             const framed = event.frame(app.alloc, post.label, mon_id, post.body, file) catch |err| {
-                debug_trace.logf("monitor", "event=post_failed id={s} reason={s}", .{ monitor.traceId(mon_id), @errorName(err) });
+                debug_trace.logf("monitor", "event=post_failed id={s} reason={t}", .{ monitor.traceId(mon_id), err });
                 return;
             };
             defer mem_utils.free(app.alloc, framed);
@@ -1279,7 +1289,7 @@ pub fn Runtime(comptime App: type) type {
             const ended = post.reason != null;
             if (!ended) reserved.* = false;
             app.postAgentMessage(agent, framed, .child, if (ended) .report else .message) catch |err| {
-                debug_trace.logf("monitor", "event=post_failed id={s} reason={s}", .{ monitor.traceId(mon_id), @errorName(err) });
+                debug_trace.logf("monitor", "event=post_failed id={s} reason={t}", .{ monitor.traceId(mon_id), err });
                 if (!ended) return;
             };
             debug_trace.logf("monitor", "event=event id={s} bytes={d} more_lines={d} ended={}", .{ monitor.traceId(mon_id), post.body.len, post.more_lines, ended });
@@ -1311,7 +1321,7 @@ pub fn Runtime(comptime App: type) type {
             }
             if (start_args_json) |args_json| {
                 if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
-                    // Rules fx cannot read may deny this reminder, so it stops (`RULES.md` R4.2).
+                    // Rules fx cannot read may deny this reminder, so it stops (`RULES.md` S1).
                     var state = agent.session.snapshotPermissionState(app.alloc) catch
                         return "could not check saved permission rules";
                     defer state.deinit(app.alloc);
@@ -1338,10 +1348,28 @@ pub fn Runtime(comptime App: type) type {
             const fp = managed_execution.admittedFingerprint(run_cfg.authority);
             if (comptime @hasField(App, "permission_engine")) {
                 if (app_permission_runtime.Runtime(App).modeOf(app, agent) != .yolo) {
-                    // Configured rules fx cannot check may deny this run, so it stops (`RULES.md` R4.2).
-                    const target = permissions.commandTarget(app.alloc, fp.resolved_cwd, command) catch
+                    var check_arena_state = std.heap.ArenaAllocator.init(app.alloc);
+                    defer check_arena_state.deinit();
+                    const check_arena = check_arena_state.allocator();
+                    const scheduled_ctx: command_admission.CommandContext = .{
+                        .command = fp.command,
+                        .resolved_cwd = fp.resolved_cwd,
+                        .target_os = fp.target_os,
+                        .environment = fp.environment,
+                        .execution_mode = fp.execution_mode,
+                        .placement = fp.placement,
+                        .placement_profile = fp.placement_profile,
+                        .sandbox = if (run_cfg.sandbox) |*sb| sb else null,
+                        .monitor_kind = fp.monitor_kind,
+                        .monitor_every = fp.monitor_every,
+                    };
+                    var rule_ctx = scheduled_ctx;
+                    rule_ctx.command = command;
+                    // Configured rules fx cannot check may deny this run, so it stops (`RULES.md` S1).
+                    const identity = tool_admission.commandStateIdentity(check_arena, rule_ctx) catch
                         return "could not check permission rules";
-                    defer mem_utils.free(app.alloc, target);
+                    const target = permissions.commandTarget(check_arena, fp.resolved_cwd, identity) catch
+                        return "could not check permission rules";
                     const decision = permissions.ruleDecisionFor(
                         app.alloc,
                         app.permission_engine.rules,
@@ -1350,32 +1378,26 @@ pub fn Runtime(comptime App: type) type {
                         target,
                         .command_cwd,
                     ) catch return "could not check permission rules";
+                    traceSchedulePermissionCheck(
+                        fp.environment,
+                        (rule_ctx.environment != .legacy or
+                            rule_ctx.execution_mode == .tty or
+                            rule_ctx.placement != .local) and
+                            command_environment.isExplicitPermissionCommandIdentity(identity),
+                        decision,
+                    );
                     if (decision == .deny) return "permission rule now denies this monitor";
                     if (comptime @hasDecl(@TypeOf(agent.session), "snapshotPermissionState")) {
-                        // Rules fx cannot read may deny this run, so it stops (`RULES.md` R4.2).
+                        // Rules fx cannot read may deny this run, so it stops (`RULES.md` S1).
                         var state = agent.session.snapshotPermissionState(app.alloc) catch
                             return "could not check saved permission rules";
                         defer state.deinit(app.alloc);
                         if (state.rules.items.len > 0) {
-                            var key_arena_state = std.heap.ArenaAllocator.init(app.alloc);
-                            defer key_arena_state.deinit();
-                            const scheduled_ctx: command_admission.CommandContext = .{
-                                .command = fp.command,
-                                .resolved_cwd = fp.resolved_cwd,
-                                .target_os = fp.target_os,
-                                .environment = fp.environment,
-                                .execution_mode = fp.execution_mode,
-                                .placement = fp.placement,
-                                .placement_profile = fp.placement_profile,
-                                .sandbox = if (run_cfg.sandbox) |*sb| sb else null,
-                                .monitor_kind = fp.monitor_kind,
-                                .monitor_every = fp.monitor_every,
-                            };
                             // The same deny check as admission: the schedule's key and the plain
                             // run's key, so either `/permissions remember deny monitor ...` or
                             // `/permissions remember deny shell ...` stops the schedule, also when
                             // the deny was saved before keys named the shell profile.
-                            const denied = tool_admission.savedRunDeny(key_arena_state.allocator(), state, scheduled_ctx) catch
+                            const denied = tool_admission.savedRunDeny(check_arena, state, scheduled_ctx) catch
                                 return "could not check saved permission rules";
                             if (denied) return "permission rule now denies this monitor";
                         }
@@ -1411,12 +1433,12 @@ pub fn Runtime(comptime App: type) type {
             return null;
         }
 
-        /// Reads new command output, logs it to `mon-N.log`, runs `Registry.ingest`,
+        /// Reads new command output, logs it to `mon-N.log`, runs `Registry.ingestRead`,
         /// and posts any resulting event directly to the worker's mail queue.
         fn read(app: *App, agent: anytype, registry: *monitor.Registry, item: monitor.Seen, now_ms: i64, due: bool) void {
             const runtime = &agent.managed_executions;
             var prepared = runtime.wait(app.alloc, item.exec_id, 0, null) catch |err| {
-                debug_trace.logf("monitor", "event=read_deferred id={s} reason={s}", .{ monitor.traceId(item.id), @errorName(err) });
+                debug_trace.logf("monitor", "event=read_deferred id={s} reason={t}", .{ monitor.traceId(item.id), err });
                 return;
             };
             defer prepared.deinit(app.alloc);
@@ -1439,7 +1461,7 @@ pub fn Runtime(comptime App: type) type {
                 reserved,
             ) catch |err| {
                 cancelRead(runtime, item.exec_id, prepared.reservation_id);
-                debug_trace.logf("monitor", "event=read_deferred id={s} reason={s}", .{ monitor.traceId(item.id), @errorName(err) });
+                debug_trace.logf("monitor", "event=read_deferred id={s} reason={t}", .{ monitor.traceId(item.id), err });
                 return;
             };
             defer outcome.deinit(app.alloc);
@@ -1458,18 +1480,10 @@ pub fn Runtime(comptime App: type) type {
             return output_log.filePath(app.alloc, home, session, id) catch null;
         }
 
-        fn logOutput(app: *App, agent: *AppAgent, id: []const u8, output: []const u8) void {
-            if (output.len == 0) return;
-            const home = logHomeDir(app) orelse return;
-            const session = logSessionId(app, agent) orelse return;
-            output_log.appendForRegistry(app.alloc, home, session, id, output, &agent.monitors) catch |err|
-                debug_trace.logf("monitor", "event=log_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
-        }
-
         /// Gives a read's output back to the entry, so a later read carries it.
         fn cancelRead(runtime: *managed_execution.Runtime, exec_id: []const u8, reservation_id: u64) void {
             runtime.cancelDelivery(exec_id, reservation_id) catch |err|
-                debug_trace.logf("monitor", "event=cancel_failed exec_id={s} err={s}", .{ monitor.traceId(exec_id), @errorName(err) });
+                debug_trace.logf("monitor", "event=cancel_failed exec_id={s} err={t}", .{ monitor.traceId(exec_id), err });
         }
 
         // A delivery can be canceled and retried. The worker already wrote the
@@ -1481,7 +1495,7 @@ pub fn Runtime(comptime App: type) type {
                 .written => agent.monitors.noteLogWritten(id),
                 .failed => |err| {
                     if (!agent.monitors.noteLogFailure(id)) return;
-                    debug_trace.logf("monitor", "event=log_failed id={s} err={s}", .{ monitor.traceId(id), @errorName(err) });
+                    debug_trace.logf("monitor", "event=log_failed id={s} err={t}", .{ monitor.traceId(id), err });
                     var buf: [192]u8 = undefined;
                     const msg = std.mem.print(&buf, "Could not write the log for {s} ({s}). Monitoring continues, but the log is incomplete.", .{ id, @errorName(err) }) catch "Could not write the monitor log.";
                     writeNotice(app, agent, .{ .topic = "monitor", .tone = .warning, .body = msg }, "log_notice_failed");
@@ -1492,7 +1506,7 @@ pub fn Runtime(comptime App: type) type {
         /// Takes a read's output off the entry once kept.
         fn commitRead(runtime: *managed_execution.Runtime, exec_id: []const u8, reservation_id: u64) void {
             runtime.commitDelivery(exec_id, reservation_id) catch |err|
-                debug_trace.logf("monitor", "event=commit_failed exec_id={s} err={s}", .{ monitor.traceId(exec_id), @errorName(err) });
+                debug_trace.logf("monitor", "event=commit_failed exec_id={s} err={t}", .{ monitor.traceId(exec_id), err });
         }
     };
 }
@@ -1533,15 +1547,15 @@ test "monitor final events use report delivery when no message slot is available
     defer app.main_agent.managed_executions.deinit();
     var registry: monitor.Registry = .{ .alloc = app.alloc };
     defer registry.deinit();
-    const id = try registry.add(app.alloc, "shell-1", "build", "echo status", null);
+    const id = try registry.start(app.alloc, .{ .label = "build", .command = "echo status", .until = null }, .{ .stream = "shell-1" }, 0);
     defer app.alloc.free(id);
     var reserved = true;
-    const update = try registry.ingest(app.alloc, id, "first\n", .running, 100, true, reserved);
+    const update = try registry.ingestRead(app.alloc, id, .{ .bytes = "first\n" }, .running, 100, true, reserved);
     defer update.deinit(app.alloc);
     Runtime(App).postOutcome(&app, &app.main_agent, &registry, id, update, true, &reserved);
     try std.testing.expectEqual(Mail.message, app.last);
     try std.testing.expect(!reserved);
-    const done = try registry.ingest(app.alloc, id, "last\n", .{ .completed = .{ .exit_code = 0 } }, 200, true, reserved);
+    const done = try registry.ingestRead(app.alloc, id, .{ .bytes = "last\n" }, .{ .completed = .{ .exit_code = 0 } }, 200, true, reserved);
     defer done.deinit(app.alloc);
     Runtime(App).postOutcome(&app, &app.main_agent, &registry, id, done, true, &reserved);
     try std.testing.expectEqual(Mail.report, app.last);
@@ -1811,9 +1825,10 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
     defer app.deinit();
 
     _ = try app.main_agent.monitors.followSession("sess-1", 1);
-    const sched_id = try app.main_agent.monitors.addScheduledCommand(alloc, "", "ci", "echo ok", "5m", 300_000, 900_000, null, testScheduleConfig());
+    const sched_id = try app.main_agent.monitors.start(alloc, .{ .label = "ci", .command = "echo ok", .every = "5m" }, .{ .scheduled_command = testScheduleConfig() }, 600_000);
     defer alloc.free(sched_id);
-    const stream_id = try app.main_agent.monitors.add(alloc, "shell-2", "logs", "tail -f log", null);
+    app.main_agent.monitors.cancelScheduledInFlight(sched_id);
+    const stream_id = try app.main_agent.monitors.start(alloc, .{ .label = "logs", .command = "tail -f log", .until = null }, .{ .stream = "shell-2" }, 0);
     defer alloc.free(stream_id);
 
     const Rt = Runtime(MenuControlTestApp);
@@ -1834,7 +1849,10 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
     try std.testing.expect(Rt.moveMenu(&app, -1));
     try std.testing.expectEqual(@as(?monitor.menu.Action, .pause), app.monitor_menu.selected_action);
     try std.testing.expect(try Rt.submitMenu(&app));
-    try std.testing.expectEqual(@as(usize, 1), app.main_agent.monitors.count());
+    try std.testing.expectEqual(@as(usize, 1), blk: {
+        const act = app.main_agent.monitors.activity();
+        break :blk act.count + act.reminders;
+    });
     try std.testing.expectEqual(@as(?monitor.menu.Action, .@"resume"), app.monitor_menu.selected_action);
     try std.testing.expect(try Rt.submitMenu(&app));
     try std.testing.expect(!app.monitor_menu.feedback_is_error);
@@ -1890,7 +1908,10 @@ test "monitor controls: menu enqueues real deferred requests, enforces stopping/
     try std.testing.expectEqualStrings(stream_id, queued[0].admission.monitor_id);
     try std.testing.expectEqualStrings(stream_id, queued[0].monitorId());
     const switched = try app.main_agent.monitors.followSession("sess-2", 2);
-    if (switched.departed) |departed| app.main_agent.monitors.freeDeparted(departed);
+    if (switched.departed) |departed| {
+        for (departed.exec_ids) |exec_id| mem_utils.free(app.main_agent.monitors.alloc, exec_id);
+        mem_utils.free(app.main_agent.monitors.alloc, departed.exec_ids);
+    }
     var after_switch = app.main_agent.monitors.drainDeferredActions();
     defer after_switch.deinit();
     try std.testing.expectEqual(@as(usize, 0), after_switch.items().len);
@@ -1949,8 +1970,9 @@ test "short monitor: 80x12 syncs action visibility and until-end goes back to th
     defer app.deinit();
 
     try app.input_runtime.saveDraft(alloc, "original user draft");
-    const id = try app.main_agent.monitors.addScheduledCommand(alloc, "", "ci", "echo ok", "5m", 300_000, 900_000, "DONE", testScheduleConfig());
+    const id = try app.main_agent.monitors.start(alloc, .{ .label = "ci", .command = "echo ok", .every = "5m", .until = "DONE" }, .{ .scheduled_command = testScheduleConfig() }, 600_000);
     defer alloc.free(id);
+    app.main_agent.monitors.cancelScheduledInFlight(id);
 
     const Rt = Runtime(App);
     try Rt.openMenu(&app);
@@ -1975,7 +1997,7 @@ test "short monitor: 80x12 syncs action visibility and until-end goes back to th
     Rt.refreshMenuIfOpen(&app);
     try std.testing.expect(app.monitor_menu.detail_action_visible);
 
-    const res = try app.main_agent.monitors.completeScheduledRun(alloc, id, "DONE\n", 0, false, 100_000, true);
+    const res = try app.main_agent.monitors.completeScheduledRead(alloc, id, .{ .bytes = "DONE\n" }, 0, false, 100_000, true);
     defer res.deinit(alloc);
     try std.testing.expect(res == .post_final);
 
@@ -1988,69 +2010,192 @@ test "short monitor: 80x12 syncs action visibility and until-end goes back to th
     try std.testing.expectEqualStrings("original user draft", app.input_runtime.saved_draft.?);
 }
 
-test "log eviction: logOutput evicts a stopped monitor's log instead of active, paused, or stopping monitors" {
+const perm_id_prefixes = [_][]const u8{
+    "",
+    "@fx-placement:remote:prj_1:",
+    "@fx-terminal-env:user:8:/bin/zsh::",
+    "@fx-shell-mode:tty:",
+    "@fx-workspace-clean:",
+    "@fx-terminal-env:clean:9:/bin/bash::",
+    "@fx-placement:isolated/media:prj_1:",
+    "@fx-any-env:",
+};
+
+fn permIdBashRule(pattern: []const u8, action: types.PermissionAction) types.PermissionRule {
+    return .{ .permission = @constCast("bash"), .pattern = @constCast(pattern), .action = action };
+}
+
+fn permIdScheduleConfig(
+    alloc: std.mem.Allocator,
+    cmd: []const u8,
+    env: command_environment.Environment,
+    remote: bool,
+) !monitor.StoredRunConfig {
+    var cfg = testScheduleConfig();
+    cfg.environment = env;
+    cfg.sandbox = if (remote) &.{
+        .provider = &.{},
+        .state_dir = "/fx/state",
+        .workspace_root = "/tmp",
+        .grace_ms = 700,
+        .builtin = .{
+            .team_id = "t",
+            .team_slug = "a",
+            .project_id = "prj_1",
+            .project_name = "r",
+            .user_id = "u",
+            .token_sha256 = "00",
+        },
+    } else null;
+    cfg.authority.shell_allowed.fingerprint = .{
+        .command = cmd,
+        .resolved_cwd = "/tmp",
+        .target_os = .linux,
+        .environment = env,
+        .placement = if (remote) .remote else .local,
+        .monitor_kind = .scheduled,
+        .monitor_every = "5m",
+    };
+    return monitor.StoredRunConfig.cloneFrom(alloc, cfg);
+}
+
+fn permIdExpectRuleParity(
+    arena: std.mem.Allocator,
+    rules: types.PermissionRuleSet,
+    cmd: []const u8,
+    cfg: *const monitor.StoredRunConfig,
+    want: bool,
+) !void {
+    const fp = managed_execution.admittedFingerprint(cfg.authority);
+    const id = try tool_admission.commandStateIdentity(arena, .{
+        .command = cmd,
+        .resolved_cwd = fp.resolved_cwd,
+        .target_os = fp.target_os,
+        .environment = fp.environment,
+        .execution_mode = fp.execution_mode,
+        .placement = fp.placement,
+        .placement_profile = fp.placement_profile,
+        .sandbox = if (cfg.sandbox) |*sb| sb else null,
+        .monitor_kind = fp.monitor_kind,
+        .monitor_every = fp.monitor_every,
+    });
+    const target = try permissions.commandTarget(arena, fp.resolved_cwd, id);
+    const direct = try permissions.ruleDecisionFor(arena, rules, fp.resolved_cwd, "run_command", target, .command_cwd);
+    try std.testing.expectEqual(want, direct == .deny);
+    var app: RecheckTestApp = .{ .permission_engine = .{ .rules = rules } };
+    const got = Runtime(RecheckTestApp).schedulePolicyDenialReason(&app, &app.main_agent, cmd, cfg);
+    try std.testing.expectEqual(want, got != null);
+}
+
+test "permission identity: schedulePolicyDenialReason frames monitor commands without stripping" {
     const alloc = std.testing.allocator;
-    var tmp = std.testing.tmpDir(.{});
-    defer tmp.cleanup();
-    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
-    defer alloc.free(home);
-    const io = io_mod.getIo();
+    const Rt = Runtime(RecheckTestApp);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var trace = try debug_trace.TestTraceFile.start(alloc, "perm-id-mon.log", "permission");
+    defer trace.deinit(alloc);
 
-    const Agent = struct { monitors: monitor.Registry };
-    const App = struct { alloc: std.mem.Allocator, main_agent: Agent, test_home: ?[]const u8 = null, test_session_id: ?[]const u8 = null };
-    var app: App = .{ .alloc = alloc, .main_agent = .{ .monitors = .{ .alloc = alloc } }, .test_home = home, .test_session_id = "sess-evict" };
-    defer app.main_agent.monitors.deinit();
-    const Rt = Runtime(App);
-
-    var ids: [output_log.max_session_logs][]u8 = undefined;
-    var started: usize = 0;
-    defer for (ids[0..started]) |id| alloc.free(id);
-    for (0..output_log.max_session_logs) |idx| {
-        ids[idx] = try app.main_agent.monitors.add(alloc, if (idx == 2) "" else "shell-1", "w", "tail -f x", null);
-        started += 1;
-        Rt.logOutput(&app, &app.main_agent, ids[idx], "sample\n");
+    const envs = [_]command_environment.Environment{
+        .{ .user = "/bin/zsh" },
+        .{ .clean = "/bin/zsh" },
+        .workspace_clean,
+    };
+    var deny_fx = [_]types.PermissionRule{permIdBashRule("@fx-*", .deny)};
+    var deny_echo = [_]types.PermissionRule{permIdBashRule("echo safe", .deny)};
+    var last_wins = [_]types.PermissionRule{ permIdBashRule("*", .deny), permIdBashRule("echo safe", .allow) };
+    for (envs) |env| {
+        for ([_]bool{ false, true }) |remote| {
+            for (perm_id_prefixes[0..5], 0..) |pfx, idx| {
+                const cmd = try std.mem.concat(arena, u8, &.{ pfx, "echo safe" });
+                var cfg = try permIdScheduleConfig(alloc, cmd, env, remote);
+                defer cfg.deinit();
+                try permIdExpectRuleParity(arena, .{ .rules = &deny_fx }, cmd, &cfg, idx > 0);
+                try permIdExpectRuleParity(arena, .{ .rules = &deny_echo }, cmd, &cfg, idx == 0);
+                try permIdExpectRuleParity(arena, .{ .rules = &last_wins }, cmd, &cfg, idx > 0);
+            }
+        }
     }
-    for ([_][]const u8{ ids[0], ids[1] }) |id| {
-        const p = try output_log.filePath(alloc, home, "sess-evict", id);
-        defer alloc.free(p);
-        const rolled = try alloc.print("{s}.1", .{p});
-        defer alloc.free(rolled);
-        try std.Io.Dir.cwd().writeFile(io, .{ .sub_path = rolled, .data = "old\n" });
+    // Divergent fp.command vs launch command uses launch command for rule framing.
+    var diff_cfg = try permIdScheduleConfig(alloc, "echo safe", .{ .user = "/bin/zsh" }, false);
+    defer diff_cfg.deinit();
+    const spoof = "@fx-placement:remote:prj_1:echo safe";
+    try permIdExpectRuleParity(arena, .{ .rules = &deny_fx }, spoof, &diff_cfg, true);
+    try permIdExpectRuleParity(arena, .{ .rules = &deny_echo }, spoof, &diff_cfg, false);
+
+    const text = try trace.finish(alloc, 64 * 1024);
+    defer alloc.free(text);
+    const ev_none = "event=perm_identity.schedule_check v=1 env=user framed=true decision=none";
+    const ev_deny = "event=perm_identity.schedule_check v=1 env=user framed=true decision=deny";
+    try std.testing.expect(std.mem.find(u8, text, ev_none) != null);
+    try std.testing.expect(std.mem.find(u8, text, ev_deny) != null);
+    try std.testing.expect(std.mem.find(u8, text, "framed=false") == null);
+
+    var leg_trace = try debug_trace.TestTraceFile.start(alloc, "perm-id-mon-leg.log", "permission");
+    defer leg_trace.deinit(alloc);
+    var leg_cfg = try permIdScheduleConfig(alloc, spoof, .legacy, false);
+    defer leg_cfg.deinit();
+    try permIdExpectRuleParity(arena, .{ .rules = &deny_fx }, spoof, &leg_cfg, false);
+    const leg_text = try leg_trace.finish(alloc, 16 * 1024);
+    defer alloc.free(leg_text);
+    const ev_leg = "event=perm_identity.schedule_check v=1 env=legacy framed=false decision=none";
+    try std.testing.expect(std.mem.find(u8, leg_text, ev_leg) != null);
+
+    var remote_cfg = try permIdScheduleConfig(alloc, "echo safe", .{ .clean = "/bin/zsh" }, true);
+    defer remote_cfg.deinit();
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: testing_allocator.OneShotFailure = .{
+            .child = testing_allocator.no_resize,
+            .fail_index = fail_index,
+        };
+        var app: RecheckTestApp = .{
+            .alloc = failing.allocator(),
+            .permission_engine = .{ .rules = .{ .rules = &deny_fx } },
+        };
+        const reason = Rt.schedulePolicyDenialReason(&app, &app.main_agent, "echo safe", &remote_cfg);
+        if (!failing.induced) {
+            try std.testing.expectEqual(@as(?[]const u8, null), reason);
+            break;
+        }
+        try std.testing.expect(std.mem.startsWith(u8, reason orelse "", "could not check"));
     }
+    try std.testing.expect(fail_index > 0);
+}
 
-    const p3 = try app.main_agent.monitors.pause(alloc, ids[2]);
-    defer p3.deinit(alloc);
-    const p4 = try app.main_agent.monitors.pause(alloc, ids[3]);
-    defer p4.deinit(alloc);
-    try std.testing.expect(p3 == .paused and p4 == .stopping);
-    try std.testing.expect(app.main_agent.monitors.remove(ids[1]));
-
-    const id17 = try app.main_agent.monitors.add(alloc, "shell-17", "w", "tail -f x", null);
-    defer alloc.free(id17);
-    Rt.logOutput(&app, &app.main_agent, id17, "sample-17\n");
-
-    const p2 = try output_log.filePath(alloc, home, "sess-evict", ids[1]);
-    defer alloc.free(p2);
-    const p2_rolled = try alloc.print("{s}.1", .{p2});
-    defer alloc.free(p2_rolled);
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p2, .{}));
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p2_rolled, .{}));
-
-    // Late write for ended mon-2 when all 16 others are protected must evict mon-2 itself and keep every protected log.
-    Rt.logOutput(&app, &app.main_agent, ids[1], "late-2\n");
-    try std.testing.expectError(error.FileNotFound, std.Io.Dir.cwd().statFile(io, p2, .{}));
-    for ([_][]const u8{ ids[0], ids[2], ids[3], id17 }) |id| {
-        const p = try output_log.filePath(alloc, home, "sess-evict", id);
-        defer alloc.free(p);
-        _ = try std.Io.Dir.cwd().statFile(io, p, .{});
-    }
-    const rows = try app.main_agent.monitors.snapshotMenuRows(alloc, home, "sess-evict");
-    defer {
-        for (rows) |row| row.deinit(alloc);
-        alloc.free(rows);
-    }
-    for (rows) |row| {
-        try std.testing.expect(!std.mem.eql(u8, row.id, ids[1]));
-        try std.testing.expect(row.has_log_file and row.log_path != null);
+test "permission identity: seeded fuzz of schedulePolicyDenialReason parity" {
+    const alloc = std.testing.allocator;
+    const Rt = Runtime(RecheckTestApp);
+    var prng: std.Random.DefaultPrng = .init(0x7a31_4c02);
+    const rng = prng.random();
+    const tails = [_][]const u8{ "echo safe", "echo a::b", "rm -rf /tmp/x", "true" };
+    const patterns = [_][]const u8{
+        "@fx-*",
+        "@fx-terminal-env:*",
+        "@fx-placement:*",
+        "@fx-shell-mode:*",
+        "echo safe*",
+        "rm *",
+    };
+    for (0..512) |iter| {
+        errdefer std.debug.print("seed=0x7a314c02 iter={d}\n", .{iter});
+        const p1 = perm_id_prefixes[rng.uintLessThan(usize, perm_id_prefixes.len)];
+        const p2 = perm_id_prefixes[rng.uintLessThan(usize, perm_id_prefixes.len)];
+        const cmd = try std.mem.concat(alloc, u8, &.{ p1, p2, tails[rng.uintLessThan(usize, tails.len)] });
+        defer alloc.free(cmd);
+        const pat = if (rng.uintLessThan(u8, 4) == 0) cmd else patterns[rng.uintLessThan(usize, patterns.len)];
+        const env: command_environment.Environment = switch (rng.uintLessThan(u8, 3)) {
+            0 => .{ .clean = "/bin/zsh" },
+            1 => .{ .user = "/bin/bash" },
+            else => .workspace_clean,
+        };
+        var cfg = try permIdScheduleConfig(alloc, cmd, env, rng.boolean());
+        defer cfg.deinit();
+        var rule_buf = [_]types.PermissionRule{permIdBashRule(pat, .deny)};
+        const rules: types.PermissionRuleSet = .{ .rules = &rule_buf };
+        var app: RecheckTestApp = .{ .permission_engine = .{ .rules = rules } };
+        const want = permissions.ruleDecisionForPermissionPattern(rules, "bash", cmd, .none) == .deny;
+        const got = Rt.schedulePolicyDenialReason(&app, &app.main_agent, cmd, &cfg);
+        try std.testing.expectEqual(want, got != null);
     }
 }

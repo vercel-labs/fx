@@ -24,7 +24,7 @@ const default_ttl_ms: i64 = 30_000;
 const default_deinit_budget_ms: i64 = 500;
 const deinit_poll_ms: i64 = 10;
 /// `std.http.Client.ConnectionPool.free_size` defaults to 32; 64 keeps
-/// per-socket idle stamps inline with headroom and zero heap allocation (R3.7).
+/// per-socket idle stamps inline with headroom and zero heap allocation (RULES D8).
 const max_tracked_idle: usize = 64;
 const max_tls_clock_staleness_ms: i64 = 1 * 60 * 60 * 1_000;
 
@@ -47,7 +47,7 @@ pub const HttpPool = struct {
     /// head, with its `Authorization` key, until `endPooledRequest` wipes it
     /// before releasing the connection back to `pool.free`; one closed sooner
     /// still holds it, so every block is wiped before it goes back to the
-    /// allocator `init` was given (RULES.md R4.8,
+    /// allocator `init` was given (RULES.md S3,
     /// `tests/tla/secret/SecretWipe.tla` NoSecretReleased). It only reads its
     /// child after `init`, so the threads that share the pool share it safely.
     wiping: secret.Wiping,
@@ -105,14 +105,14 @@ pub const HttpPool = struct {
     /// Tears the pool down, sharing one `default_deinit_budget_ms` awake-clock
     /// deadline across `warm_done` and `open_jobs`. When a flight is still
     /// running past the deadline, abandons rather than freeing memory the
-    /// thread is using (only reachable on process-abandon paths, RULES.md R2.5).
+    /// thread is using (only reachable on process-abandon paths, RULES.md P2).
     pub fn deinit(self: *HttpPool) DestroyDisposition {
         return self.deinitByDeadline(io_mod.awakeMilliTimestamp() +| default_deinit_budget_ms);
     }
 
     /// Tears the pool down, waiting at most until `deadline_ms` on the awake
     /// clock across both `warm_done` and `open_jobs`.
-    pub fn deinitByDeadline(self: *HttpPool, deadline_ms: i64) DestroyDisposition {
+    fn deinitByDeadline(self: *HttpPool, deadline_ms: i64) DestroyDisposition {
         if (self.deinitialized) return .destroyed;
         self.deinitialized = true;
         if (self.warm_started.load(.acquire) and !waitUntil(self, deadline_ms, warmFlightDone)) {
@@ -233,7 +233,7 @@ pub const HttpPool = struct {
         // Client.connect skips the TLS preamble that Client.request performs;
         // Tls.create requires the roots loaded and now set.
         tls_roots.prepareClient(&self.client, uri) catch |err| {
-            debug_trace.logf("gateway", "pool_warm result=error stage=tls_init err={s}", .{@errorName(err)});
+            debug_trace.logf("gateway", "pool_warm result=error stage=tls_init err={t}", .{err});
             return;
         };
         self.seedTlsClockStampIfLoaded();
@@ -245,7 +245,7 @@ pub const HttpPool = struct {
             if (needs_tls_lock) self.setup_lock.lockSharedUncancelable(io);
             defer if (needs_tls_lock) self.setup_lock.unlockShared(io);
             break :conn net_proxy.connect(&self.client, to.host, to.port, to.protocol) catch |err| {
-                debug_trace.logf("gateway", "pool_warm result=error err={s}", .{@errorName(err)});
+                debug_trace.logf("gateway", "pool_warm result=error err={t}", .{err});
                 return;
             };
         };
@@ -665,7 +665,7 @@ pub const HttpPool = struct {
 
 /// Separates foreground model streams from side calls (safety reviews, session
 /// titles) so side traffic never steals foreground's pre-warmed socket, while
-/// both pools share one `default_deinit_budget_ms` exit deadline (RULES.md R2.5).
+/// both pools share one `default_deinit_budget_ms` exit deadline (RULES.md P2).
 /// Like `HttpPool`, each pool holds an internal `secret.Wiping` pointer, so a
 /// `PoolPair` must stay in place after `init`.
 pub const PoolPair = struct {
@@ -690,7 +690,7 @@ pub const PoolPair = struct {
     /// Tears both pools down by `deadline_ms` on the awake clock, returning
     /// `.destroyed` only when both freed cleanly so the caller never destroys a
     /// `PoolPair` while either pool still has an in-flight warm or open job.
-    pub fn deinitByDeadline(self: *PoolPair, deadline_ms: i64) HttpPool.DestroyDisposition {
+    fn deinitByDeadline(self: *PoolPair, deadline_ms: i64) HttpPool.DestroyDisposition {
         const fg = self.foreground.deinitByDeadline(deadline_ms);
         const side = self.side_call.deinitByDeadline(deadline_ms);
         return if (fg != .destroyed) fg else side;
@@ -703,19 +703,13 @@ const PooledRequest = struct {
     reused: bool,
 };
 
-/// Ends `request` without stamping a pooled idle time. Callers backed by an
-/// `HttpPool` should call `endPooledRequest` so per-socket idle TTL stays updated.
-pub fn endRequest(request: *std.http.Client.Request) void {
-    endPooledRequest(null, request);
-}
-
 /// Ends `request` using Zig 0.17 `std.http.Client.Request.deinit`'s `closing`
 /// and drain check, then wipes its connection's spent buffers and stamps its
 /// monotonic idle time while the connection is still exclusively owned on
 /// `connection_pool.used` — before `connection_pool.release` exposes it on
 /// `connection_pool.free`. This closes the TOCTOU window where another thread
 /// could borrow a socket before its `Authorization` header is wiped
-/// (RULES.md R4.8, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
+/// (RULES.md S3, `tests/tla/secret/SecretWipe.tla` NoSecretReleased).
 pub fn endPooledRequest(pool: ?*HttpPool, request: *std.http.Client.Request) void {
     const client = request.client;
     const io = client.io;
@@ -986,7 +980,7 @@ test "a kept connection waits in the pool holding none of its last request or an
     var first_body_read: std.Io.Writer = .fixed(&body);
     _ = try first_response.reader(&.{}).streamRemaining(&first_body_read);
     try std.testing.expectEqualStrings(first_body, first_body_read.buffered());
-    endRequest(&first.request);
+    endPooledRequest(null, &first.request);
 
     // The connection waits cleanly with nothing of the first request or its answer.
     try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
@@ -999,7 +993,7 @@ test "a kept connection waits in the pool holding none of its last request or an
     var second_body_read: std.Io.Writer = .fixed(&body);
     _ = try second_response.reader(&.{}).streamRemaining(&second_body_read);
     try std.testing.expectEqualStrings("ok", second_body_read.buffered());
-    endRequest(&second.request);
+    endPooledRequest(null, &second.request);
     try std.testing.expectEqual(@as(usize, 1), pool.freeConnectionCount());
     if (server.failure) |err| return err;
 }
@@ -1454,7 +1448,7 @@ test "openRequest evicts an idle connection closed by its peer via poll" {
     try std.testing.expectEqual(@as(usize, 0), pool.freeConnectionCount());
 }
 
-test "openRequest evicts an idle connection with unread buffered bytes while endRequest preserves them" {
+test "openRequest evicts an idle connection with unread buffered bytes while endPooledRequest preserves them" {
     const zio = io_mod.getIo();
     var address = try std.Io.net.IpAddress.parse("127.0.0.1", 0);
     var server = try address.listen(zio, .{ .reuse_address = true });
@@ -1472,7 +1466,7 @@ test "openRequest evicts an idle connection with unread buffered bytes while end
     @memcpy(conn.stream_reader.interface.buffer[0..4], "HTTP");
     conn.stream_reader.interface.seek = 0;
     conn.stream_reader.interface.end = 4;
-    endRequest(&first.request);
+    endPooledRequest(null, &first.request);
     try std.testing.expectEqualStrings("HTTP", conn.stream_reader.interface.buffered());
 
     var second = try pool.openRequest(.POST, uri, .{ .keep_alive = true });

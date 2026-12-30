@@ -41,6 +41,10 @@ pub fn bundle(definition: *const definitions.Definition) provider_set.Bundle {
             .project_replay_fn = replay_projection(definition.protocol),
             .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
             .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+            .image_limits_fn = switch (definition.protocol) {
+                .@"anthropic-messages" => vercel_model_policy.configuredAnthropicImageLimits,
+                .@"openai-chat-completions", .@"openai-responses" => vercel_model_policy.configuredOpenAIImageLimits,
+            },
             .fixed_efforts_fn = declared_efforts,
         },
         .model_catalog = model_catalog_provider(definition),
@@ -620,7 +624,7 @@ test "a custom connection's review send ends like the other reviewers' sends" {
         kind: ?classifier.TransportFailure.Kind = null,
     }{
         .{ .name = "a cancel", .sent = error.Cancelled, .outcome = .cancelled },
-        // The proxy tunnel spells a cancel `Canceled` (`typesafe_permission_reviewer.zig`).
+        // The proxy tunnel spells a cancel `Canceled`.
         .{ .name = "a cancel spelled Canceled", .sent = error.Canceled, .outcome = .cancelled },
         // An Esc that lands while the send fails is a cancel, never a failure the person is asked about.
         .{ .name = "an Esc while a proxy refuses", .sent = error.ProxyAuthenticationRequired, .cancelled = true, .outcome = .cancelled },

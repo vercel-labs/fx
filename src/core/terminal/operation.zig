@@ -45,7 +45,6 @@ pub const PreparedAuthority = struct {
 pub const OwnedAuthorityClaim = struct {
     alloc: Allocator,
     value: contracts.AuthorityClaim,
-    controls: contracts.AllowedControls,
 
     pub fn view(self: *const OwnedAuthorityClaim) contracts.AuthorityClaim {
         return self.value;
@@ -183,7 +182,6 @@ pub fn ownAuthorityClaim(
             .proof = authority_claim.proof,
             .process_owner = authority_claim.process_owner,
         },
-        .controls = controls,
     };
 }
 
@@ -279,7 +277,6 @@ pub fn validate(request: contracts.ActionRequest) ValidationError!void {
                 return error.MissingTerminalAuthority;
             owner_authority.validate() catch return error.InvalidAuthorityClaim;
         },
-        .resize => |value| try require_claim(value.authority),
         .signal => |value| try require_claim(value.authority),
         .close => |value| try require_claim(value.authority),
     }
@@ -299,7 +296,6 @@ pub fn claim(request: contracts.ActionRequest) ?contracts.AuthorityClaim {
         .wait => |value| value.authority,
         .inspect => |value| value.authority,
         .list => null,
-        .resize => |value| value.authority,
         .signal => |value| value.authority,
         .close => |value| value.authority,
     };
@@ -326,7 +322,6 @@ pub fn authoritySessionId(request: contracts.ActionRequest) ?[]const u8 {
         .wait => |value| value.session_id,
         .inspect => |value| value.session_id,
         .list => null,
-        .resize => |value| value.session_id,
         .signal => |value| value.session_id,
         .close => |value| value.session_id,
     };
@@ -334,7 +329,7 @@ pub fn authoritySessionId(request: contracts.ActionRequest) ?[]const u8 {
 
 pub fn requiresOrderedMutation(request: contracts.ActionRequest) bool {
     return switch (request) {
-        .write, .resize, .signal, .close => true,
+        .write, .signal, .close => true,
         .start, .read, .screen, .wait, .inspect, .list => false,
     };
 }
@@ -345,9 +340,10 @@ pub fn execute(
     backend: anytype,
     request: contracts.ActionRequest,
     cancelled: *const std.atomic.Value(bool),
+    partial_write: anytype,
 ) !contracts.OwnedResult {
     try validate(request);
-    return backend.executeAuthorized(request, cancelled);
+    return backend.executeAuthorized(request, cancelled, partial_write);
 }
 
 test "private operation validation requires durable authority on every action" {

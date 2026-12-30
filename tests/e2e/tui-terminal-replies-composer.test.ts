@@ -497,10 +497,20 @@ test(
   "bare Esc followed by /quit across a SIGSTOP stall exits instead of pairing as Meta-/",
   async () => {
     await startFx(40, ["ok"]);
-    write("\x1b");
-    // Give fx a short moment (< 30 ms) to read 0x1b before stopping it so 0x1b
-    // is held in-process across the 500 ms stall while /quit waits unread.
-    await Bun.sleep(10);
+    write(MARKER);
+    await waitFor(() => {
+      const markerAt = ptyOutput.indexOf(MARKER);
+      return markerAt !== -1 && ptyOutput.includes("\x1b[?25h", markerAt);
+    }, "composer marker before bare Esc");
+    const afterMarker = ptyOutput.length;
+    // Send Ctrl+U and bare Esc in one write and wait for the cleared composer
+    // frame so 0x1b is guaranteed to have been read into fx (not left unread in
+    // the PTY to coalesce with /quit as atomic Meta-/) before SIGSTOP.
+    write("\x15\x1b");
+    await waitFor(() => {
+      const cleared = ptyOutput.slice(afterMarker);
+      return cleared.includes("\x1b[?2026h") && cleared.includes("\x1b[K") && cleared.includes("\x1b[?25h") && !cleared.includes(MARKER);
+    }, "cleared composer after bare Esc");
     const pid = ptyFx!.pid;
     process.kill(pid, "SIGSTOP");
     try {
@@ -1134,3 +1144,49 @@ describe.skipIf(typeof Bun.Terminal !== "function")("expected DECXCPR after resi
     TIMEOUT * 2,
   );
 });
+
+test(
+  "empty BEL-terminated OSC never injects stray bytes into the composer",
+  async () => {
+    await startFx(40, ["ok"]);
+    // Exercise a prior non-empty OSC before the empty one so any reused buffer byte would surface.
+    write("1\x1b]Q\x072\x1b]\x073");
+    expect(await submitMarker(1), `trace=${tracePath}`).toBe(`1Q23${MARKER}`);
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);
+
+test(
+  "outside fuzz (fixed seed): random interleaved empty BEL-terminated OSC sequences never inject stray bytes",
+  async () => {
+    const SEED = 16012026;
+    let state = SEED;
+    const next = (): number => {
+      state = (state + 0x6d2b79f5) | 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+    const tokens = [
+      "\x1b]\x07",
+      "\x1b]11;rgb:1111/2222/3333\x1b\\",
+      "\x1b]0;title\x07",
+    ] as const;
+    const cases = 8;
+    await startFx(40, Array.from({ length: cases }, () => "ok"));
+    for (let i = 0; i < cases; i += 1) {
+      const count = 1 + Math.floor(next() * 4);
+      let payload = i === 0 ? "\x1b]\x07" : "";
+      for (let k = payload ? 1 : 0; k < count; k += 1) {
+        payload += tokens[Math.floor(next() * tokens.length)]!;
+      }
+      // Write each burst atomically so a scheduler stall >= 30 ms cannot flush a partial OSC.
+      write(payload);
+      expect(await submitMarker(i + 1), `seed=${SEED} case=${i} trace=${tracePath}`).toBe(MARKER);
+      await waitFor(() => turnsFinished() > i, "the end of the turn");
+    }
+    expect(ptyFx!.exitCode).toBeNull();
+  },
+  TIMEOUT,
+);

@@ -599,7 +599,7 @@ NoWriteAfterKeyFieldOpened == ~leaked
 NoTextReadUnderKeyEntry == ~heldText
 \* No clipboard text read starts once a secret entry opened since the
 \* press, even one that opened after the loop's own check (`RULES.md`
-\* R4.8).
+\* RULES S3).
 NoTextReadAfterSecretEntryOpened == ~lateText
 \* No hidden agent's transcript goes onto the screen a scrollback handoff
 \* still owns (src/ui/transcript/runtime.zig swapSlot).

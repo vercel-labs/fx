@@ -12,7 +12,7 @@ const std = @import("std");
 
 const token_env_name = "OSC7577_TOKEN";
 
-pub const max_sequence_bytes: usize = 2048;
+const max_sequence_bytes: usize = 2048;
 const max_argv_elements: usize = 64;
 const min_token_bytes = 22;
 const max_token_bytes = 64;

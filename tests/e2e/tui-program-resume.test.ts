@@ -30,7 +30,7 @@ const SIGHUP_EXIT_STATUS = 128 + 1;
 const SIGTERM_EXIT_STATUS = 128 + 15;
 const RESUME_TRACE = "report kind=resume";
 const CLEAR_TRACE = "report kind=clear";
-const UPDATE_READY_TEXT = "update ready: ctrl+g to reload";
+const UPDATE_READY_TEXT = "Update ready: ctrl+g to reload";
 const CLOCK_TOLERANCE_SECONDS = 600;
 const FIRST_PROMPT = "program resume first prompt";
 const SECOND_PROMPT = "program resume second prompt";

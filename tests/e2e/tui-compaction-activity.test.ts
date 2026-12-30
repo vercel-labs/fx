@@ -90,7 +90,7 @@ function withoutCompactionCallLines(full: string): string {
 // notes in the transcript that their saved thinking can drop. It stays there
 // by design; nothing else may speak of compaction. It wraps at any width.
 const THINKING_NOTE = new RegExp(
-  `Compaction can drop the saved thinking of ${FAKE_GATEWAY_MODEL}, so the next reply may miss some context. Press Esc to cancel.`
+  `Compaction can drop the saved thinking of ${FAKE_GATEWAY_MODEL}, so the next reply may miss some context. Press esc to cancel.`
     .split(" ").map((word) => word.replace(/[.*+?^${}()|[\]\\/]/g, "\\$&")).join("(?:\\s|\\x1b\\[[0-9;]*m)+"),
   "g",
 );
@@ -1485,7 +1485,7 @@ async function readAroundNotice(middle: NoticeMiddle) {
     }
     await live.sendText(NOTICE_PROMPT);
     if (middle === "provider-error") {
-      await live.waitForPane((pane) => pane.includes(NOTICE_REJECTION) && pane.includes("press Esc"), 15_000);
+      await live.waitForPane((pane) => pane.includes(NOTICE_REJECTION) && pane.includes("press esc"), 15_000);
       await live.sendKeys("Enter");
     } else if (middle === "effort") {
       // The step after the first read keeps the row on Running.
@@ -1893,7 +1893,7 @@ const REOPEN_LARGE_ROWS: ReopenScenario = {
 
 // MCP tool names whose part after `mcp_<server>_` holds a color change and
 // a link, and a provider's own web search. The rows name each, and show the
-// escapes as text (RULES.md R4.6).
+// escapes as text (RULES.md S8).
 const COLORED_MCP_TOOL = "mcp_s_\x1b[31mboom";
 const LINKED_MCP_TOOL = "mcp_s_\x1b]8;;https://evil.example\x07click\x1b]8;;\x07";
 const HOSTILE_SEED: ReopenTurn = {
@@ -2007,7 +2007,7 @@ async function reopenSavedCalls(cols: number, scenario: ReopenScenario = REOPEN_
     PATH: process.env.PATH ?? "/usr/bin:/bin", HOME: home, TMPDIR: root,
     TERM: "xterm-256color", AI_GATEWAY_API_KEY: "synthetic-reopen-key",
     FX_DISABLE_KEYCHAIN: "1", FX_E2E_DISABLE_DOTENV: "1", FX_TEST_SKIP_ONBOARDING: "1",
-    FX_TEST_SKIP_WORKSPACE_TRUST: "1", FX_PERMISSION_MODE: "full-access",
+    FX_PERMISSION_MODE: "full-access",
     FX_SOUND: "0", FX_AUTO_UPGRADE: "0", FX_MODEL: FAKE_GATEWAY_MODEL,
     FX_GATEWAY_BASE_URL: gateway.baseUrl, FX_GATEWAY_CHAT_URL: gateway.chatUrl,
     FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,

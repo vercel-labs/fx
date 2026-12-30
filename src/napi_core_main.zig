@@ -129,9 +129,6 @@ const ReadyNotifier = struct {
 };
 
 comptime {
-    if (build_options.napi_surface != .core) {
-        @compileError("libfx N-API core requires -Dnapi-surface=core");
-    }
     if (!build_options.libfx_kernel) {
         @compileError("the Node addon runs libfx's kernel; build it with libfx_kernel true");
     }
@@ -615,22 +612,11 @@ const FetchBridge = struct {
         return .applied;
     }
 
-    fn finishResponse(self: *FetchBridge, handle: fetch_state.Handle) FetchOperationResult {
+    fn completeResponse(self: *FetchBridge, event: fetch_state.Event) FetchOperationResult {
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
-        const decision = fetch_state.decide(self.phase, .{ .finish = handle });
-        if (decision.action == .stale) return .stale;
-        self.phase = decision.phase;
-        self.wake.broadcast(io);
-        return .applied;
-    }
-
-    fn failResponse(self: *FetchBridge, handle: fetch_state.Handle) FetchOperationResult {
-        const io = io_mod.getIo();
-        self.mutex.lockUncancelable(io);
-        defer self.mutex.unlock(io);
-        const decision = fetch_state.decide(self.phase, .{ .fail = handle });
+        const decision = fetch_state.decide(self.phase, event);
         if (decision.action == .stale) return .stale;
         self.phase = decision.phase;
         self.wake.broadcast(io);
@@ -742,7 +728,6 @@ const Runtime = struct {
         var providers = provider_set.gateway_only(.{
             .capabilities = .{ .gateway_prompt_caching = true, .authoritative_model_catalog = true },
             .presentation = builtin_gateway.provider_bundle.presentation,
-            .auth_strategy = .vercel,
             .fallback_model_capabilities_fn = builtin_gateway.provider_bundle.fallback_model_capabilities_fn,
             .agent_stream = bridgeBound(host_stream_provider.provider(&self.stream_context)),
             .model_catalog = @import("gateway/host_model_catalog.zig").provider(&self.stream_context.transport),
@@ -750,13 +735,11 @@ const Runtime = struct {
         providers.codex = .{
             .capabilities = openai_codex.bundle_capabilities,
             .presentation = provider_catalog.find(.codex),
-            .auth_strategy = .chatgpt,
             .agent_stream = bridgeBound(host_openai_codex.provider(&self.codex_context)),
             .model_catalog = host_openai_codex.modelCatalogProvider(&self.codex_context),
         };
         providers.grok = .{
             .presentation = provider_catalog.find(.grok),
-            .auth_strategy = .grok,
             .agent_stream = bridgeBound(host_xai_grok.provider(&self.grok_context)),
             .model_catalog = host_xai_grok.modelCatalogProvider(&self.grok_context),
         };
@@ -784,7 +767,6 @@ const Runtime = struct {
                 .prompt_policy = .{ .system_prompt = "" },
                 .ignored_list_entries = &.{},
                 .max_list_entries = 0,
-                .max_read_file_bytes = 0,
                 .max_read_file_lines = 0,
                 .max_read_file_line_len = 0,
                 .max_command_output_bytes = 0,
@@ -1294,18 +1276,22 @@ fn takeCoreReadyFd(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.n
     return value;
 }
 
-fn fetch_handle_arg(env: c.napi_env, value: c.napi_value) ?fetch_state.Handle {
+fn positiveIntArg(comptime T: type, env: c.napi_env, value: c.napi_value, message: [*:0]const u8) ?T {
     var number: f64 = 0;
     if (c.napi_get_value_double(env, value, &number) != c.napi_ok or
         !std.math.isFinite(number) or
         number < 1 or
-        number > @as(f64, @floatFromInt(std.math.maxInt(fetch_state.Handle))) or
+        number > @as(f64, @floatFromInt(std.math.maxInt(T))) or
         @floor(number) != number)
     {
-        _ = c.napi_throw_type_error(env, "LIBFX_INVALID_ARGUMENT", "fetch handle must be a positive int32");
+        _ = c.napi_throw_type_error(env, "LIBFX_INVALID_ARGUMENT", message);
         return null;
     }
     return @intFromFloat(number);
+}
+
+fn fetch_handle_arg(env: c.napi_env, value: c.napi_value) ?fetch_state.Handle {
+    return positiveIntArg(fetch_state.Handle, env, value, "fetch handle must be a positive int32");
 }
 
 fn fetch_operation_value(env: c.napi_env, result: FetchOperationResult) c.napi_value {
@@ -1405,17 +1391,7 @@ fn bufferFromBytes(env: c.napi_env, bytes: []const u8, message: [*:0]const u8) c
 }
 
 fn attachmentIdArg(env: c.napi_env, value: c.napi_value) ?host_attachments.Id {
-    var number: f64 = 0;
-    if (c.napi_get_value_double(env, value, &number) != c.napi_ok or
-        !std.math.isFinite(number) or
-        number < 1 or
-        number > @as(f64, @floatFromInt(std.math.maxInt(host_attachments.Id))) or
-        @floor(number) != number)
-    {
-        _ = c.napi_throw_type_error(env, "LIBFX_INVALID_ARGUMENT", "attachment id must be a positive uint32");
-        return null;
-    }
-    return @intFromFloat(number);
+    return positiveIntArg(host_attachments.Id, env, value, "attachment id must be a positive uint32");
 }
 
 fn writeCoreAttachment(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
@@ -1543,7 +1519,7 @@ fn finishCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.n
     const fetch_handle = fetch_handle_arg(env, argv[1]) orelse return null;
     const runtime = lockRuntime(env, runtime_handle) orelse return null;
     defer unlockRuntime(runtime_handle);
-    return fetch_operation_value(env, runtime.fetch.finishResponse(fetch_handle));
+    return fetch_operation_value(env, runtime.fetch.completeResponse(.{ .finish = fetch_handle }));
 }
 
 fn failCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {
@@ -1552,7 +1528,7 @@ fn failCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.nap
     const fetch_handle = fetch_handle_arg(env, argv[1]) orelse return null;
     const runtime = lockRuntime(env, runtime_handle) orelse return null;
     defer unlockRuntime(runtime_handle);
-    return fetch_operation_value(env, runtime.fetch.failResponse(fetch_handle));
+    return fetch_operation_value(env, runtime.fetch.completeResponse(.{ .fail = fetch_handle }));
 }
 
 fn abortCoreFetch(env: c.napi_env, info: c.napi_callback_info) callconv(.c) c.napi_value {

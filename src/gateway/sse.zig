@@ -143,7 +143,7 @@ pub const Reader = struct {
     }
 };
 
-/// Linear-time streaming repetition detector (`RULES.md` R1.3, R1.5, R3.7).
+/// Linear-time streaming repetition detector (`RULES.md` A1, RULES A2, RULES D8).
 /// Reports repetition only after `min_channel_bytes` on a channel and at least
 /// `min_repeat_bytes` (and two full copies) of a consecutive pattern of period
 /// `1..max_period_bytes`. Allocates `last_pos` lazily at `min_channel_bytes`.
@@ -204,10 +204,6 @@ pub const RepetitionDetector = struct {
     /// Scans `full[prev_len..]` directly against `full` without copying.
     /// Leaves `last_pos` unallocated below `min_channel_bytes`, priming
     /// `full[0..prev_len]` when the slice first crosses `min_channel_bytes`.
-    pub fn feedSlice(self: *RepetitionDetector, alloc: std.mem.Allocator, full: []const u8, prev_len: usize) std.mem.Allocator.Error!bool {
-        return self.feedSliceWithLimit(alloc, full, prev_len, min_repeat_bytes);
-    }
-
     pub noinline fn feedSliceWithLimit(self: *RepetitionDetector, alloc: std.mem.Allocator, full: []const u8, prev_len: usize, repeat_limit: u32) std.mem.Allocator.Error!bool {
         std.debug.assert(prev_len <= full.len);
         if (full.len < min_channel_bytes) return false;
@@ -275,7 +271,6 @@ pub const RepetitionDetector = struct {
         const bucket: usize = @intCast((self.hash ^ (self.hash >> 24) ^ (self.hash >> 48)) & table_mask);
         const prev = table[bucket];
         const tag: u32 = @truncate(end_pos);
-        table[bucket] = tag;
 
         if (self.active_period != 0) {
             if (comptime builtin.is_test) self.comparisons += 1;
@@ -308,6 +303,11 @@ pub const RepetitionDetector = struct {
                     self.active_run = @intCast(dist + matched);
                 }
             }
+        }
+        // Keep a fresh entry while not tracking an active run until it ages past
+        // max_period_bytes so colliding rotations cannot overwrite each other.
+        if (prev == 0 or tag == 0 or tag -% prev > max_period_bytes or self.active_period != 0) {
+            table[bucket] = tag;
         }
         return end_pos >= min_channel_bytes and
             self.active_period != 0 and
@@ -693,17 +693,17 @@ test "streaming repetition breaker: stays linear on pathological input and alloc
     }
     try std.testing.expect(pad_ch.detector.comparisons <= pad_total * 10);
 
-    // Lazy allocation: zero allocations in feedSlice below 16_384 B, freed on deinit.
+    // Lazy allocation: zero allocations in feedSliceWithLimit below 16_384 B, freed on deinit.
     var failing = std.testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = 0 });
     var slice_det = RepetitionDetector{};
     defer slice_det.deinit(alloc);
     const small = text_utils.repeat("a", RepetitionDetector.min_channel_bytes - 1);
-    try std.testing.expect(!(try slice_det.feedSlice(failing.allocator(), small, 0)));
+    try std.testing.expect(!(try slice_det.feedSliceWithLimit(failing.allocator(), small, 0, RepetitionDetector.min_repeat_bytes)));
     try std.testing.expect(slice_det.last_pos == null);
     try std.testing.expectEqual(@as(usize, 0), failing.alloc_index);
 
     const exact = text_utils.repeat("a", RepetitionDetector.min_channel_bytes);
-    try std.testing.expect(try slice_det.feedSlice(alloc, exact, small.len));
+    try std.testing.expect(try slice_det.feedSliceWithLimit(alloc, exact, small.len, RepetitionDetector.min_repeat_bytes));
     try std.testing.expect(slice_det.last_pos != null);
     slice_det.deinit(alloc);
     try std.testing.expect(slice_det.last_pos == null);
@@ -750,7 +750,7 @@ test "streaming repetition breaker: fuzzes chunk-invariant repetition detection"
             while (off < data.len) : (off += step_size) {
                 const end = @min(off + step_size, data.len);
                 if (!got_ch and try chunked.feed(alloc, data[off..end])) got_ch = true;
-                if (!got_sl and try sliced.feedSlice(alloc, data[0..end], off)) got_sl = true;
+                if (!got_sl and try sliced.feedSliceWithLimit(alloc, data[0..end], off, RepetitionDetector.min_repeat_bytes)) got_sl = true;
                 if (got_ch and got_sl) break;
             }
             try std.testing.expectEqual(expected, got_ch);
@@ -773,7 +773,7 @@ test "streaming repetition breaker: extended 64 KiB limit allows 20 KiB zeros an
 
     var strict: RepetitionDetector = .{};
     defer strict.deinit(alloc);
-    try std.testing.expect(try strict.feedSlice(alloc, zeros_20k, 0));
+    try std.testing.expect(try strict.feedSliceWithLimit(alloc, zeros_20k, 0, RepetitionDetector.min_repeat_bytes));
     try std.testing.expectEqual(@as(u64, RepetitionDetector.min_channel_bytes), strict.total_bytes);
 
     var relaxed: RepetitionDetector = .{};
@@ -808,4 +808,306 @@ test "streaming repetition breaker: extended 64 KiB limit allows 20 KiB zeros an
     try std.testing.expectEqualSlices(u8, &fp_a, &fp_b);
     try std.testing.expectEqualSlices(u8, &fp_a, &fp_slice);
     try std.testing.expect(!std.mem.eql(u8, &fp_a, &fp_tool));
+}
+
+fn testRepetitionBucket(hash: u64) usize {
+    return @intCast((hash ^ (hash >> 24) ^ (hash >> 48)) & RepetitionDetector.table_mask);
+}
+
+fn testRepetitionWindowBucket(window: []const u8) usize {
+    var h: u64 = 0;
+    for (window) |byte| h = h *% RepetitionDetector.hash_base +% byte;
+    return testRepetitionBucket(h);
+}
+
+test "streaming repetition breaker: detects all 65,280 2-byte pairs and keeps colliding pairs chunk-invariant" {
+    const alloc = std.testing.allocator;
+    const win = RepetitionDetector.hash_window_bytes;
+    const sample_len = win + 2;
+    const min_ch = RepetitionDetector.min_channel_bytes;
+    const min_rep = RepetitionDetector.min_repeat_bytes;
+
+    var det: RepetitionDetector = .{};
+    defer det.deinit(alloc);
+    try det.allocTable(alloc);
+    const table = det.last_pos.?;
+
+    var sample: [sample_len]u8 = undefined;
+    var colliding: [64][2]u8 = undefined;
+    var colliding_count: usize = 0;
+
+    for (0..256) |ai| {
+        const a: u8 = @intCast(ai);
+        for (0..256) |bi| {
+            if (ai == bi) continue;
+            const b: u8 = @intCast(bi);
+            for (0..sample_len) |i| sample[i] = if ((i & 1) == 0) a else b;
+
+            det.total_bytes = 0;
+            det.hash = 0;
+            det.active_run = 0;
+            det.scan_budget = 0;
+            det.active_period = 0;
+
+            var b0: usize = 0;
+            var b1: usize = 0;
+            for (sample, 0..) |byte, idx| {
+                _ = det.step(byte, &sample, RepetitionDetector.slice_index_mask, min_rep);
+                if (idx == win - 1) b0 = testRepetitionBucket(det.hash);
+                if (idx == win) b1 = testRepetitionBucket(det.hash);
+            }
+            const got_period = det.active_period;
+            const got_run = det.active_run;
+            table[b0] = 0;
+            table[b1] = 0;
+
+            if (b0 == b1) {
+                try std.testing.expect(colliding_count < colliding.len);
+                colliding[colliding_count] = .{ a, b };
+                colliding_count += 1;
+            }
+            try std.testing.expectEqual(@as(u16, 2), got_period);
+            try std.testing.expectEqual(@as(u32, sample_len), got_run);
+        }
+    }
+    for (table.*) |slot| try std.testing.expectEqual(@as(u32, 0), slot);
+    try std.testing.expectEqual(@as(usize, 18), colliding_count);
+
+    const data = try alloc.alloc(u8, min_ch + 128);
+    defer alloc.free(data);
+    for (colliding[0..colliding_count]) |pair| {
+        for (data, 0..) |*byte, i| byte.* = pair[i & 1];
+
+        var whole: RepetitionChannel = .{};
+        defer whole.deinit(alloc);
+        try std.testing.expect(try whole.feed(alloc, data));
+        try std.testing.expectEqual(@as(u64, min_ch), whole.detector.total_bytes);
+        const whole_fp = whole.cutFingerprint('t');
+
+        for ([_]usize{ 1, 7, 14, 64 }) |step_size| {
+            var ch: RepetitionChannel = .{};
+            defer ch.deinit(alloc);
+            var sl: RepetitionDetector = .{};
+            defer sl.deinit(alloc);
+            var got_ch = false;
+            var got_sl = false;
+            var off: usize = 0;
+            while (off < data.len) : (off += step_size) {
+                const end = @min(off + step_size, data.len);
+                if (!got_ch and try ch.feed(alloc, data[off..end])) got_ch = true;
+                if (!got_sl and try sl.feedSliceWithLimit(alloc, data[0..end], off, min_rep)) got_sl = true;
+                if (got_ch and got_sl) break;
+            }
+            try std.testing.expect(got_ch);
+            try std.testing.expect(got_sl);
+            try std.testing.expectEqual(@as(u64, min_ch), ch.detector.total_bytes);
+            try std.testing.expectEqual(@as(u64, min_ch), sl.total_bytes);
+            try std.testing.expectEqualSlices(u8, &whole_fp, &ch.cutFingerprint('t'));
+            try std.testing.expectEqualSlices(u8, &whole_fp, &sl.cutFingerprint('t', "", data, false));
+        }
+    }
+}
+
+test "streaming repetition breaker: stale bucket entry expires and still detects colliding 2-byte repeat" {
+    const alloc = std.testing.allocator;
+    const min_ch = RepetitionDetector.min_channel_bytes;
+    const min_rep = RepetitionDetector.min_repeat_bytes;
+    const max_p = RepetitionDetector.max_period_bytes;
+    const win = RepetitionDetector.hash_window_bytes;
+
+    // Both 32-byte rotations of "/I" hash to bucket 2923.
+    const pair = "/I";
+    var rot0: [win]u8 = undefined;
+    var rot1: [win]u8 = undefined;
+    for (0..win) |i| {
+        rot0[i] = pair[i & 1];
+        rot1[i] = pair[(i + 1) & 1];
+    }
+    const target_bucket = testRepetitionWindowBucket(&rot0);
+    try std.testing.expectEqual(@as(usize, 2923), target_bucket);
+    try std.testing.expectEqual(target_bucket, testRepetitionWindowBucket(&rot1));
+
+    const data = try alloc.alloc(u8, min_ch + min_rep + 16);
+    defer alloc.free(data);
+    const prefix = data[0..min_ch];
+
+    // Pick a unique ASCII prefix whose prior max_period_bytes-1 windows leave
+    // target_bucket untouched, then tweak its final 4 bytes so the window
+    // ending at min_channel_bytes stores a stale entry in target_bucket.
+    var seed: usize = 1;
+    find_seed: while (true) : (seed += 1) {
+        fillUniqueAscii(prefix, seed * 4099 + 17);
+        var h: u64 = 0;
+        var clear = true;
+        for (0..min_ch - 4) |pos| {
+            if (pos >= win) h -%= @as(u64, prefix[pos - win]) *% RepetitionDetector.hash_base_pow;
+            h = h *% RepetitionDetector.hash_base +% prefix[pos];
+            if (pos + 1 >= min_ch - max_p and testRepetitionBucket(h) == target_bucket) {
+                clear = false;
+                break;
+            }
+        }
+        if (!clear) continue;
+
+        var tweak: u32 = 0;
+        while (tweak < 26 * 26 * 26 * 26) : (tweak += 1) {
+            var v = tweak;
+            inline for (0..4) |k| {
+                prefix[min_ch - 4 + k] = @intCast('a' + (v % 26));
+                v /= 26;
+            }
+            var th = h;
+            var hit_early = false;
+            inline for (0..3) |k| {
+                const pos = min_ch - 4 + k;
+                th -%= @as(u64, prefix[pos - win]) *% RepetitionDetector.hash_base_pow;
+                th = th *% RepetitionDetector.hash_base +% prefix[pos];
+                if (testRepetitionBucket(th) == target_bucket) hit_early = true;
+            }
+            if (hit_early) continue;
+            const final_pos = min_ch - 1;
+            th -%= @as(u64, prefix[final_pos - win]) *% RepetitionDetector.hash_base_pow;
+            th = th *% RepetitionDetector.hash_base +% prefix[final_pos];
+            if (testRepetitionBucket(th) == target_bucket) break :find_seed;
+        }
+    }
+
+    for (data[min_ch..], 0..) |*byte, i| byte.* = pair[i & 1];
+
+    // Unique prefix alone does not trigger and plants the stale tag right at min_channel_bytes.
+    var whole: RepetitionChannel = .{};
+    defer whole.deinit(alloc);
+    try std.testing.expect(!try whole.feed(alloc, prefix));
+    try std.testing.expectEqual(@as(u32, min_ch), whole.detector.last_pos.?[target_bucket]);
+
+    // Once repeated "/I" ages the stale entry past max_period_bytes, it triggers promptly.
+    try std.testing.expect(try whole.feed(alloc, data[min_ch..]));
+    try std.testing.expect(whole.detector.total_bytes >= min_ch + min_rep);
+    try std.testing.expect(whole.detector.total_bytes <= min_ch + min_rep + 4);
+    const whole_fp = whole.cutFingerprint('t');
+    const whole_total = whole.detector.total_bytes;
+
+    for ([_]usize{ 1, 7, 14, 64 }) |step_size| {
+        var ch: RepetitionChannel = .{};
+        defer ch.deinit(alloc);
+        var sl: RepetitionDetector = .{};
+        defer sl.deinit(alloc);
+        var got_ch = false;
+        var got_sl = false;
+        var off: usize = 0;
+        while (off < data.len) : (off += step_size) {
+            const end = @min(off + step_size, data.len);
+            if (!got_ch and try ch.feed(alloc, data[off..end])) got_ch = true;
+            if (!got_sl and try sl.feedSliceWithLimit(alloc, data[0..end], off, min_rep)) got_sl = true;
+            if (got_ch and got_sl) break;
+        }
+        try std.testing.expect(got_ch);
+        try std.testing.expect(got_sl);
+        try std.testing.expectEqual(whole_total, ch.detector.total_bytes);
+        try std.testing.expectEqual(whole_total, sl.total_bytes);
+        try std.testing.expectEqualSlices(u8, &whole_fp, &ch.cutFingerprint('t'));
+        try std.testing.expectEqualSlices(u8, &whole_fp, &sl.cutFingerprint('t', "", data, false));
+    }
+}
+
+test "streaming repetition breaker: fixed-seed fuzz covers periods 3..512 with unique prefixes" {
+    const alloc = std.testing.allocator;
+    const min_ch = RepetitionDetector.min_channel_bytes;
+    const min_rep = RepetitionDetector.min_repeat_bytes;
+    var prng = std.Random.DefaultPrng.init(0x20261230);
+    const rand = prng.random();
+
+    const max_prefix = min_ch + 2048;
+    const max_total = max_prefix + min_rep + 512 + 256;
+    const data = try alloc.alloc(u8, max_total);
+    defer alloc.free(data);
+    var unit: [512]u8 = undefined;
+
+    for (0..100) |case_idx| {
+        const period = rand.intRangeAtMost(usize, 3, 512);
+        const prefix_len = rand.intRangeAtMost(usize, min_ch, max_prefix);
+        const total_len = prefix_len + min_rep + period + 256;
+        const prefix = data[0..prefix_len];
+        const full = data[0..total_len];
+
+        fillUniqueAscii(prefix, case_idx * 997 + 13);
+        prefix[prefix_len - 1] = 0xff;
+        rand.bytes(unit[0..period]);
+        for (full[prefix_len..], 0..) |*byte, i| byte.* = unit[i % period];
+
+        var whole: RepetitionChannel = .{};
+        defer whole.deinit(alloc);
+        try std.testing.expect(!try whole.feed(alloc, prefix));
+        try std.testing.expect(try whole.feed(alloc, full[prefix_len..]));
+        try std.testing.expect(whole.detector.comparisons <= whole.detector.total_bytes * 10);
+        const whole_total = whole.detector.total_bytes;
+        const whole_fp = whole.cutFingerprint('t');
+
+        const step_size = rand.intRangeAtMost(usize, 1, 512);
+        var ch: RepetitionChannel = .{};
+        defer ch.deinit(alloc);
+        var sl: RepetitionDetector = .{};
+        defer sl.deinit(alloc);
+        var got_ch = false;
+        var got_sl = false;
+        var off: usize = 0;
+        while (off < full.len) : (off += step_size) {
+            const end = @min(off + step_size, full.len);
+            if (!got_ch and try ch.feed(alloc, full[off..end])) got_ch = true;
+            if (!got_sl and try sl.feedSliceWithLimit(alloc, full[0..end], off, min_rep)) got_sl = true;
+            if (got_ch and got_sl) break;
+        }
+        try std.testing.expect(got_ch);
+        try std.testing.expect(got_sl);
+        try std.testing.expectEqual(whole_total, ch.detector.total_bytes);
+        try std.testing.expectEqual(whole_total, sl.total_bytes);
+        try std.testing.expectEqualSlices(u8, &whole_fp, &ch.cutFingerprint('t'));
+        try std.testing.expectEqualSlices(u8, &whole_fp, &sl.cutFingerprint('t', "", full, false));
+        try std.testing.expect(ch.detector.comparisons <= ch.detector.total_bytes * 10);
+        try std.testing.expect(sl.comparisons <= sl.total_bytes * 10);
+    }
+}
+
+test "streaming repetition breaker: sub-limit repeat resumes at exact limit after 1-byte break" {
+    const alloc = std.testing.allocator;
+    const min_ch = RepetitionDetector.min_channel_bytes;
+    const min_rep = RepetitionDetector.min_repeat_bytes;
+
+    const Case = struct {
+        pattern: []const u8,
+        run1_bytes: usize,
+        brk: u8,
+        expected_period: u16,
+    };
+    const cases = [_]Case{
+        .{ .pattern = "a", .run1_bytes = 8_000, .brk = 'b', .expected_period = 1 },
+        .{ .pattern = "a", .run1_bytes = 8_191, .brk = 'b', .expected_period = 1 },
+        .{ .pattern = "/I", .run1_bytes = 8_000, .brk = '!', .expected_period = 2 },
+        .{ .pattern = "/I", .run1_bytes = 7_999, .brk = '!', .expected_period = 2 },
+    };
+
+    var prefix: [min_ch]u8 = undefined;
+    fillUniqueAscii(&prefix, 4242);
+    prefix[min_ch - 1] = 0xff;
+
+    const buf = try alloc.alloc(u8, min_rep);
+    defer alloc.free(buf);
+
+    for (cases) |c| {
+        const expected_offset: u64 = min_ch + c.run1_bytes + 1 + min_rep;
+        var ch: RepetitionChannel = .{};
+        defer ch.deinit(alloc);
+
+        try std.testing.expect(!try ch.feed(alloc, &prefix));
+        for (buf[0..c.run1_bytes], 0..) |*byte, i| byte.* = c.pattern[i % c.pattern.len];
+        try std.testing.expect(!try ch.feed(alloc, buf[0..c.run1_bytes]));
+        const brk_slice = [_]u8{c.brk};
+        try std.testing.expect(!try ch.feed(alloc, &brk_slice));
+
+        for (buf, 0..) |*byte, i| byte.* = c.pattern[i % c.pattern.len];
+        try std.testing.expect(!try ch.feed(alloc, buf[0 .. min_rep - 1]));
+        try std.testing.expect(try ch.feed(alloc, buf[min_rep - 1 .. min_rep]));
+        try std.testing.expectEqual(expected_offset, ch.detector.total_bytes);
+        try std.testing.expectEqual(c.expected_period, ch.detector.active_period);
+    }
 }

@@ -285,7 +285,7 @@ pub const Task = struct {
         // One checkpoint for the whole build, from the projection on: a
         // close, a resize, or a newer page stops the build at its next
         // checkpoint, also in the wrap of a retained command block of up to
-        // 1 MiB, so neither Task.deinit nor the next page waits for it (R2.1).
+        // 1 MiB, so neither Task.deinit nor the next page waits for it (RULES H3).
         var checkpoint = build_checkpoint.BuildCheckpoint.init(
             self,
             Task.cancelled,
@@ -403,7 +403,6 @@ pub fn cloneCommandBlockForPageSnapshot(
             .visible = line.visible,
         });
     }
-    try clone.pruned_ranges.appendSlice(alloc, source.pruned_ranges.items);
     return clone;
 }
 
@@ -448,59 +447,40 @@ test "installed projection retains saved output and fallback after source dispos
         .bytes = @constCast("Read fixture.txt\n"),
         .class = .tool_status,
     } }};
-    var projection = try full_transcript_screen.buildProjection(
-        alloc,
-        &entries,
-        task.source.details.items,
-        &.{},
-        .{},
-        80,
-        null,
-    );
+    var projection = try full_transcript_screen.buildProjectionWithDiffResolverAndTailInterruptible(alloc, &entries, task.source.details.items, &.{}, .{}, 80, null, null, .{}, null);
     var installed = task.takeInstalledSource();
     defer installed.deinit(alloc);
     defer projection.deinit(alloc);
     task.source.deinit(alloc);
     source_owned = false;
 
-    const rendered = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
-        alloc,
-        &projection,
-        &installed.capability.?,
-        80,
-        20,
-        0,
-        null,
-    );
+    const rendered = try full_transcript_screen.renderProjectionViewportSourceBoundedInterruptible(alloc, &projection, &installed.capability.?, 80, 20, 0, std.math.maxInt(usize), null);
     defer alloc.free(rendered);
     try std.testing.expect(std.mem.find(u8, rendered, "SAVED_HEAD") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "SAVED_TAIL") != null);
     try std.testing.expect(std.mem.find(u8, rendered, "Full saved result unavailable.") == null);
 
     // A newly built view must still have a readable preview if the file disappears.
-    try result_store.deleteManaged(&installed.capability.?, installed.details.items[0].result_handle.?);
-    var missing = try full_transcript_screen.buildProjection(
-        alloc,
-        &entries,
-        installed.details.items,
-        &.{},
-        .{},
-        80,
-        null,
-    );
+    try installed.capability.?.delete(.tool_results, installed.details.items[0].result_handle.?);
+    var missing = try full_transcript_screen.buildProjectionWithDiffResolverAndTailInterruptible(alloc, &entries, installed.details.items, &.{}, .{}, 80, null, null, .{}, null);
     defer missing.deinit(alloc);
-    const fallback = try full_transcript_screen.renderProjectionViewportSourceInterruptible(
-        alloc,
-        &missing,
-        &installed.capability.?,
-        80,
-        20,
-        0,
-        null,
-    );
+    const fallback = try full_transcript_screen.renderProjectionViewportSourceBoundedInterruptible(alloc, &missing, &installed.capability.?, 80, 20, 0, std.math.maxInt(usize), null);
     defer alloc.free(fallback);
     try std.testing.expect(std.mem.find(u8, fallback, "retained preview") != null);
     try std.testing.expect(std.mem.find(u8, fallback, "Full saved result unavailable.") != null);
+}
+
+fn takeCompletedTask(comptime T: type, slot: *?*T) ?*T {
+    const task = slot.* orelse return null;
+    if (!task.done.load(.acquire)) return null;
+    slot.* = null;
+    if (task.future) |*future| {
+        const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
+        future.await(io_mod.getIo());
+        finished_wait.end();
+        task.future = null;
+    }
+    return task;
 }
 
 pub const Load = struct {
@@ -526,16 +506,7 @@ pub const Load = struct {
     }
 
     pub fn takeCompleted(self: *Load) ?*Task {
-        const task = self.task orelse return null;
-        if (!task.done.load(.acquire)) return null;
-        self.task = null;
-        if (task.future) |*future| {
-            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
-            future.await(io_mod.getIo());
-            finished_wait.end();
-            task.future = null;
-        }
-        return task;
+        return takeCompletedTask(Task, &self.task);
     }
 
     pub fn hasRequest(self: *const Load, request: full_transcript_page.Request) bool {
@@ -556,7 +527,7 @@ pub const Load = struct {
     }
 
     /// Starts a build. A test asks for its stop at once with `stopped`, so the
-    /// build ends at its first checkpoint however fast the machine is (R7.3).
+    /// build ends at its first checkpoint however fast the machine is (RULES V6).
     fn start(self: *Load, source: Source, stopped: bool) !void {
         const task = try std.heap.c_allocator.create(Task);
         task.* = .{ .source = source, .cancel_requested = .init(stopped) };
@@ -566,7 +537,7 @@ pub const Load = struct {
             return;
         }
         // An Io task reuses a worker of the process Io instead of starting a
-        // thread for each page build (R3.9).
+        // thread for each page build (RULES D7).
         task.future = io_mod.getIo().concurrent(Task.run, .{task}) catch |err| {
             task.source.deinit(std.heap.c_allocator);
             std.heap.c_allocator.destroy(task);
@@ -725,16 +696,7 @@ pub const WindowLoad = struct {
     }
 
     pub fn takeCompleted(self: *WindowLoad) ?*WindowTask {
-        const task = self.task orelse return null;
-        if (!task.done.load(.acquire)) return null;
-        self.task = null;
-        if (task.future) |*future| {
-            const finished_wait = input_loop_guard.beginFinishedWait(task.done.load(.acquire));
-            future.await(io_mod.getIo());
-            finished_wait.end();
-            task.future = null;
-        }
-        return task;
+        return takeCompletedTask(WindowTask, &self.task);
     }
 };
 
@@ -842,7 +804,7 @@ test "a window build asked to stop ends at its next checkpoint with no window" {
     const alloc = std.heap.c_allocator;
     var source = try longSourceForTest(4_000);
     defer source.deinit(alloc);
-    var projection = try full_transcript_screen.buildProjection(alloc, source.entries.items, &.{}, &.{}, .{}, 80, null);
+    var projection = try full_transcript_screen.buildProjectionWithDiffResolverAndTailInterruptible(alloc, source.entries.items, &.{}, &.{}, .{}, 80, null, null, .{}, null);
     defer projection.deinit(alloc);
 
     var load: WindowLoad = .{};

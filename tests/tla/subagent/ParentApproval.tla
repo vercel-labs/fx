@@ -35,7 +35,7 @@
 (* was cancelled saves the call as cancelled, with no result.              *)
 (*                                                                         *)
 (* The rules are that an action runs only when main's own check allowed    *)
-(* it (RULES.md R4.3), that main's approve always finds the request its    *)
+(* it (RULES.md S7), that main's approve always finds the request its    *)
 (* note named, and that the fallback refuses only requests main had a turn *)
 (* to answer, and that a subagent main stopped saves its call as          *)
 (* cancelled (`StopSavesCancelled`). TLC reports a waiting request that    *)
@@ -469,10 +469,10 @@ TypeOK ==
   /\ reloadWaiting \subseteq Kids
   /\ stopping \in [Kids -> {"no", "cancelled", "refused", "done"}]
 
-\* An action runs only when main's own check allowed it (RULES.md R4.3).
+\* An action runs only when main's own check allowed it (RULES.md S7).
 Authority == \A k \in Kids : kid[k] = "ran" => k \in authorized
 
-\* A subagent main stopped ends its turn as a cancel does (RULES.md R2.4): its
+\* A subagent main stopped ends its turn as a cancel does (RULES.md D6): its
 \* call never runs and is never saved as refused.
 StopSavesCancelled == \A k \in Kids : stopping[k] # "no" => kid[k] \notin {"ran", "refused"}
 

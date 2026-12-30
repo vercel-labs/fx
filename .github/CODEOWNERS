@@ -1,13 +1,39 @@
 # Review changes to the README, the contributor guide, and the libfx npm
 # README. Feature docs belong in --help and fx.sh/docs; see Documentation
-# in AGENTS.md.
+# in docs/reference.md.
 /README.md @fazxes
 /CONTRIBUTING.md @fazxes
 /sdk/README.md @fazxes
 
-# Changes to the repository rules need the maintainer's approval (RULES.md R0.1).
+# Changes to the repository rules need the maintainer's approval (RULES.md M1).
 /RULES.md @fazxes
 
 # Review changes to gateway transport and request recovery policy.
 /src/gateway/ @fazxes
 /src/core/recovery/ @fazxes
+
+# Review changes to workflows, scripts, the version file, upgrade code, and the SDK.
+/.github/ @fazxes
+/scripts/ @fazxes
+/src/version.zig @fazxes
+/src/core/upgrade/ @fazxes
+/sdk/ @fazxes
+
+# Review changes to binary-size enforcement, split-opt rules, and the std TLS overlay.
+/build_std_tls.zig @fazxes
+/scripts/binary_size.py @fazxes
+/scripts/binary-size-ceilings.json @fazxes
+/scripts/binary_size_hygiene_baseline.json @fazxes
+/scripts/check_binary_size_hygiene.py @fazxes
+/scripts/check_forbidden_symbols.py @fazxes
+/scripts/check_split_opt_artifact.py @fazxes
+/scripts/release_guard.py @fazxes
+/scripts/split_opt/ @fazxes
+/scripts/split_opt_artifact_baseline.json @fazxes
+/scripts/split_opt_build.py @fazxes
+/scripts/split_opt_hot_prefixes.txt @fazxes
+/scripts/split_opt_rodata_exclude_prefixes.txt @fazxes
+/scripts/split_opt_std_neutral.txt @fazxes
+/.github/actions/binary-size-report/action.yml @fazxes
+/.github/workflows/_release-build.yml @fazxes
+/.fx/skills/fx-binary-size/ @fazxes

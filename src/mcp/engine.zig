@@ -153,7 +153,7 @@ pub const Engine = struct {
     gpa: std.mem.Allocator,
     /// `gpa` for each slot's copy of its server's config, wiping each block
     /// before it goes back: its headers, client secret, and saved login can
-    /// be credentials (`RULES.md` R4.8).
+    /// be credentials (`RULES.md` S3).
     wiping: Wiping,
     host: Host,
     options: Options,
@@ -629,7 +629,6 @@ pub const Engine = struct {
             .progress => |p| for (slot.calls.items) |x| if (x.sent != null and x.sent.? == p.handle) {
                 return e.emit(slot, .{ .progress = .{ .call = x.handle, .progress = p.progress, .total = p.total, .message = p.message } });
             },
-            .timeout => unreachable, // `poll` never says it
             else => e.emit(slot, .{ .server = event }),
         }
     }

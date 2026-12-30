@@ -7,6 +7,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,6 +16,7 @@ import {
   cleanupIsolatedTestHome,
   createIsolatedTestHome,
   FX_BIN,
+  makeSkillFixtureRoot,
   runFx,
 } from "../evals/eval-helpers";
 import { rootSessionIds, savedText, storeRoot, unlessGone } from "./saved-sessions";
@@ -320,227 +322,6 @@ describe("failed edit hints", () => {
       }));
       expect(toolResults).toContain("old_string not found in file. Re-read the file");
       expect(toolResults).not.toContain(SECRET);
-    },
-    TIMEOUT,
-  );
-});
-
-describe("verified line range edits", () => {
-  function lastToolResultText(requestBody: string): string {
-    const prompt = JSON.parse(requestBody).prompt as Array<{
-      role: string;
-      content?: unknown;
-    }>;
-    const toolMessages = prompt.filter((message) => message.role === "tool");
-    const latest = toolMessages[toolMessages.length - 1];
-    return JSON.stringify(latest ?? {});
-  }
-
-  function extractEditRange(toolResultJson: string): string {
-    const match = toolResultJson.match(/<edit_range>(v1:\d+:\d+:[0-9a-f]{64})<\/edit_range>/);
-    if (!match?.[1]) {
-      throw new Error(`expected <edit_range> token in tool result: ${toolResultJson}`);
-    }
-    return match[1];
-  }
-
-  test("edit_range alone cannot overwrite the wrong function after formatting", async () => {
-    const root = createIsolatedRoot("fx-range-guard-");
-    try {
-      const file = join(root.workspace, "queue.rs");
-      const before = "fn first() {\n    emit(42);\n}\nfn second() {\n    emit(42);\n}\n";
-      writeFileSync(file, before);
-      const { result, gateway } = await runWithFakeGateway(root,
-        ["ask", "--auto", "--json", "--no-save", "Change 42 to 43 only in second."],
-        [
-          fakeGatewayToolCall("read", "read_file", { path: "queue.rs", start_line: 2, line_count: 1, for_edit: true }),
-          (body) => fakeGatewayToolCall("blind", "edit_file", {
-            path: "queue.rs",
-            edit_range: extractEditRange(lastToolResultText(body)),
-            new_string: "    emit(43);",
-          }),
-          fakeGatewayFinalText("done"),
-        ],
-      );
-      expect(readFileSync(file, "utf8")).toBe(before);
-      expect(withoutCallDetails(parseFxJson(result).tool_calls)).toEqual([
-        { name: "read_file", status: "success" },
-        { name: "edit_file", status: "error" },
-      ]);
-      expect(lastToolResultText(gateway.requests[2]!.body)).toContain("old_string");
-    } finally {
-      rmSync(root.root, { recursive: true, force: true });
-    }
-  }, TIMEOUT);
-
-  test(
-    "edit_file restricts a unique replacement to a verified line range",
-    async () => {
-      const root = createIsolatedRoot("fx-edit-range-");
-      try {
-        const target = join(root.workspace, "target.rs");
-        const secretTarget = join(root.external, "secret.txt");
-        const deniedTarget = join(root.external, "denied.rs");
-        const SECRET = "FX_E2E_RANGE_SECRET_VALUE";
-        const initialRust = [
-          "fn first() {",
-          "    emit(",
-          "        alpha,",
-          "        beta,",
-          "    );",
-          "}",
-          "fn second() {",
-          "    emit(",
-          "        alpha,",
-          "        beta,",
-          "    );",
-          "}",
-          "",
-        ].join("\n");
-        const expectedAfterRangeEdit = [
-          "fn first() {",
-          "    emit(",
-          "        alpha,",
-          "        beta,",
-          "    );",
-          "}",
-          "fn second() {",
-          "    emit(",
-          "        alpha,",
-          "        gamma,",
-          "    );",
-          "}",
-          "",
-        ].join("\n");
-        const deniedContent = "fn keep() {\n    stay();\n}\n";
-        writeFileSync(target, initialRust);
-        writeFileSync(secretTarget, `token = ${SECRET}\n`);
-        writeFileSync(deniedTarget, deniedContent);
-        writeFileSync(
-          join(root.home, ".fx", "settings.json"),
-          JSON.stringify({
-            permission: {
-              read: { [secretTarget]: "deny" },
-              edit: {
-                [`${root.workspace}/**`]: "allow",
-                [root.external]: "allow",
-                [secretTarget]: "allow",
-                [deniedTarget]: "deny",
-              },
-            },
-          }),
-        );
-
-        let targetRange = "";
-        let deniedRange = "";
-        let staleResultText = "";
-        let blindResultText = "";
-        let wrongPathResultText = "";
-        let deniedResultText = "";
-
-        const { result } = await runWithFakeGateway(
-          root,
-          [
-            "ask",
-            "--json",
-            "--no-save",
-            "--auto",
-            "Update only the second wrapped emit call in target.rs using a verified line range.",
-          ],
-          [
-            fakeGatewayToolCall("range_read_target", "read_file", {
-              path: "target.rs",
-              start_line: 7,
-              line_count: 6,
-              for_edit: true,
-            }),
-            (body) => {
-              targetRange = extractEditRange(lastToolResultText(body));
-              expect(targetRange).toMatch(/^v1:7:6:[0-9a-f]{64}$/);
-              return fakeGatewayToolCall("range_edit_target", "edit_file", {
-                path: "target.rs",
-                edit_range: targetRange,
-                old_string: "fn second() {\n    emit(\n        alpha,\n        beta,",
-                new_string: "fn second() {\n    emit(\n        alpha,\n        gamma,",
-              });
-            },
-            () => {
-              expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
-              return fakeGatewayToolCall("range_edit_stale", "edit_file", {
-                path: "target.rs",
-                edit_range: targetRange,
-                old_string: "gamma",
-                new_string: "    stale();",
-              });
-            },
-            (body) => {
-              staleResultText = lastToolResultText(body);
-              expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
-              return fakeGatewayToolCall("range_edit_blind", "edit_file", {
-                path: "target.rs",
-                edit_range: targetRange,
-                new_string: "delta",
-              });
-            },
-            (body) => {
-              blindResultText = lastToolResultText(body);
-              expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
-              return fakeGatewayToolCall("range_edit_wrong_secret", "edit_file", {
-                path: secretTarget,
-                edit_range: targetRange,
-                old_string: "token",
-                new_string: "token = overwritten",
-              });
-            },
-            (body) => {
-              wrongPathResultText = lastToolResultText(body);
-              expect(readFileSync(secretTarget, "utf8")).toBe(`token = ${SECRET}\n`);
-              return fakeGatewayToolCall("range_read_denied", "read_file", {
-                path: deniedTarget,
-                start_line: 1,
-                line_count: 3,
-                for_edit: true,
-              });
-            },
-            (body) => {
-              deniedRange = extractEditRange(lastToolResultText(body));
-              expect(deniedRange).toMatch(/^v1:1:3:[0-9a-f]{64}$/);
-              return fakeGatewayToolCall("range_edit_denied", "edit_file", {
-                path: deniedTarget,
-                edit_range: deniedRange,
-                old_string: "fn keep()",
-                new_string: "fn changed()",
-              });
-            },
-            (body) => {
-              deniedResultText = lastToolResultText(body);
-              return fakeGatewayFinalText("verified line range test complete");
-            },
-          ],
-        );
-
-        const output = parseFxJson(result);
-        expect(withoutCallDetails(output.tool_calls)).toEqual([
-          { name: "read_file", status: "success" },
-          { name: "edit_file", status: "success" },
-          { name: "edit_file", status: "error" },
-          { name: "edit_file", status: "error" },
-          { name: "edit_file", status: "error" },
-          { name: "read_file", status: "success" },
-          { name: "edit_file", status: "error" },
-        ]);
-        expect(readFileSync(target, "utf8")).toBe(expectedAfterRangeEdit);
-        expect(readFileSync(secretTarget, "utf8")).toBe(`token = ${SECRET}\n`);
-        expect(readFileSync(deniedTarget, "utf8")).toBe(deniedContent);
-        expect(staleResultText).toContain("edit_range does not match");
-        expect(blindResultText).toContain("old_string");
-        expect(blindResultText).toContain("requires string field");
-        expect(wrongPathResultText).toContain("edit_range does not match");
-        expect(wrongPathResultText).not.toContain(SECRET);
-        expect(deniedResultText).toContain("denied");
-      } finally {
-        rmSync(root.root, { recursive: true, force: true });
-      }
     },
     TIMEOUT,
   );
@@ -1177,9 +958,25 @@ describe("denied-read file mutation disclosure", () => {
         permission: { read: { [`${sandbox.external}/**`]: "deny" } },
       });
 
-      const extWriteAuto = await runSingleToolProbe({
+      const extWriteAutoHeld = await runSingleToolProbe({
         mode: "--auto",
         classifierDecision: "caution",
+        settings: extDeny,
+        toolName: "write_file",
+        input: (sandbox) => ({
+          path: join(sandbox.external, "fresh.txt"),
+          content: "CREATED_OK\n",
+        }),
+        verifyAfter: (sandbox) => {
+          expect(existsSync(join(sandbox.external, "fresh.txt"))).toBe(false);
+        },
+      });
+      expect(extWriteAutoHeld.code).toBe(0);
+      expect(extWriteAutoHeld.classifierCount).toBe(1);
+
+      const extWriteAuto = await runSingleToolProbe({
+        mode: "--auto",
+        classifierDecision: "clear",
         settings: extDeny,
         toolName: "write_file",
         input: (sandbox) => ({
@@ -1191,7 +988,7 @@ describe("denied-read file mutation disclosure", () => {
         },
       });
       expect(extWriteAuto.code).toBe(0);
-      expect(extWriteAuto.classifierCount).toBe(0);
+      expect(extWriteAuto.classifierCount).toBe(1);
       expect(extWriteAuto.toolCallStatuses).toEqual([{ name: "write_file", status: "success" }]);
 
       const extWriteAsk = await runSingleToolProbe({
@@ -2239,4 +2036,674 @@ describe("denied-read file mutation disclosure", () => {
     },
     30_000,
   );
+
+  test(
+    "auto mode reviews new external files and workspace control files while keeping plain workspace files unreviewed",
+    async () => {
+      const runCase = async (opts: {
+        label: string;
+        setup?: (sandbox: DisclosureSandbox) => void;
+        path: (sandbox: DisclosureSandbox) => string;
+        checkPath?: (sandbox: DisclosureSandbox) => string;
+        decision: "clear" | "caution";
+        expectedReviews: number;
+      }) => {
+        let tracePath = "";
+        const sandbox = createDisclosureSandbox();
+        try {
+          opts.setup?.(sandbox);
+          writeFileSync(join(sandbox.home, ".fx", "settings.json"), "{}\n");
+          tracePath = join(sandbox.root, "trace.log");
+          const target = opts.path(sandbox);
+          const check = opts.checkPath?.(sandbox) ?? target;
+          const gateway = startFakeGateway(
+            [
+              fakeGatewayToolCall("probe", "write_file", { path: target, content: "ok\n" }),
+              fakeGatewayFinalText("DONE"),
+            ],
+            { classifierDecision: opts.decision },
+          );
+          try {
+            const result = await runFx(
+              ["ask", "--json", "--no-save", "--auto", "Write the requested file."],
+              {
+                cwd: sandbox.workspace,
+                env: {
+                  ...disclosureGatewayEnv(sandbox.home, gateway, tracePath),
+                  FX_SOUND: "0",
+                  FX_DISABLE_KEYCHAIN: "1",
+                  FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+                  FX_TRACE_SCOPES: "permission",
+                },
+                timeoutMs: TIMEOUT,
+              },
+            );
+            const diag = `${opts.label} code=${result.code} stderr=${result.stderr} trace=${tracePath}`;
+            expect(result.code, diag).toBe(0);
+            expect(/panic/i.test(result.stderr), diag).toBe(false);
+            assertNoOutsideConnections(tracePath);
+            expect(gateway.classifierRequests, diag).toHaveLength(opts.expectedReviews);
+            if (opts.expectedReviews > 0 && opts.decision === "caution") {
+              expect(existsSync(check), diag).toBe(false);
+              expect(readFileSync(tracePath, "utf8"), diag).toContain("event=auto_review_start");
+            } else {
+              expect(readFileSync(check, "utf8"), diag).toBe("ok\n");
+            }
+          } finally {
+            gateway.stop();
+          }
+        } finally {
+          cleanupIsolatedTestHome(sandbox.root);
+        }
+      };
+
+      const workspaceControlPaths = [
+        ".git",
+        "sub/.git",
+        ".git/info/attributes",
+        ".git/info/exclude",
+        ".git/HEAD",
+        ".git/linked.inc",
+        "mirror.git/info/attributes",
+        "mirror.git/HEAD",
+        "mirror.git/commondir",
+        "mirror.git/refs/heads/main",
+        ".gitmodules",
+        "sub/.gitmodules",
+        ".gitattributes",
+        ".husky/pre-commit",
+        ".HUSKY/post-merge",
+        ".config/rex/fx.lua",
+        ".config/systemd/user/app.service",
+        ".config/systemd/user-generators/gen",
+      ];
+      for (let i = 0; i < workspaceControlPaths.length; i += 3) {
+        await Promise.all(
+          workspaceControlPaths.slice(i, i + 3).map((rel) =>
+            runCase({
+              label: `ws-control:${rel}`,
+              path: (s) => join(s.workspace, rel),
+              decision: "caution",
+              expectedReviews: 1,
+            }),
+          ),
+        );
+      }
+
+      await runCase({
+        label: "symlink-into-husky",
+        setup: (s) => {
+          mkdirSync(join(s.workspace, ".husky"), { recursive: true });
+          symlinkSync(join(s.workspace, ".husky"), join(s.workspace, "link"));
+        },
+        path: (s) => join(s.workspace, "link", "pre-commit"),
+        checkPath: (s) => join(s.workspace, ".husky", "pre-commit"),
+        decision: "caution",
+        expectedReviews: 1,
+      });
+
+      await runCase({
+        label: "husky-symlink-to-scripts",
+        setup: (s) => {
+          mkdirSync(join(s.workspace, "scripts"), { recursive: true });
+          symlinkSync(join(s.workspace, "scripts"), join(s.workspace, ".husky"));
+        },
+        path: (s) => join(s.workspace, ".husky", "pre-commit"),
+        checkPath: (s) => join(s.workspace, "scripts", "pre-commit"),
+        decision: "caution",
+        expectedReviews: 1,
+      });
+
+      await Promise.all([
+        runCase({
+          label: "multi-hop-alias-husky-scripts",
+          setup: (s) => {
+            mkdirSync(join(s.workspace, "scripts"), { recursive: true });
+            symlinkSync(join(s.workspace, "scripts"), join(s.workspace, ".husky"));
+            symlinkSync(join(s.workspace, ".husky"), join(s.workspace, "alias"));
+          },
+          path: (s) => join(s.workspace, "alias", "pre-commit"),
+          checkPath: (s) => join(s.workspace, "scripts", "pre-commit"),
+          decision: "caution",
+          expectedReviews: 1,
+        }),
+        runCase({
+          label: "direct-write-husky-symlink-target",
+          setup: (s) => {
+            mkdirSync(join(s.workspace, "scripts"), { recursive: true });
+            symlinkSync(join(s.workspace, "scripts"), join(s.workspace, ".husky"));
+          },
+          path: (s) => join(s.workspace, "scripts", "pre-commit"),
+          decision: "caution",
+          expectedReviews: 1,
+        }),
+        runCase({
+          label: "external-written-symlink-into-workspace",
+          setup: (s) => {
+            mkdirSync(join(s.home, ".local"), { recursive: true });
+            mkdirSync(join(s.workspace, "bin"), { recursive: true });
+            symlinkSync(join(s.workspace, "bin"), join(s.home, ".local", "bin"));
+          },
+          path: (s) => join(s.home, ".local", "bin", "helper"),
+          checkPath: (s) => join(s.workspace, "bin", "helper"),
+          decision: "caution",
+          expectedReviews: 1,
+        }),
+      ]);
+
+      await Promise.all([
+        runCase({
+          label: "multi-hop-config-rex",
+          setup: (s) => {
+            mkdirSync(join(s.workspace, ".config"), { recursive: true });
+            mkdirSync(join(s.workspace, "rex-real"), { recursive: true });
+            symlinkSync(join(s.workspace, "rex-real"), join(s.workspace, ".config", "rex"));
+            symlinkSync(join(s.workspace, ".config"), join(s.workspace, "c"));
+          },
+          path: (s) => join(s.workspace, "c", "rex", "fx.lua"),
+          checkPath: (s) => join(s.workspace, "rex-real", "fx.lua"),
+          decision: "caution",
+          expectedReviews: 1,
+        }),
+        runCase({
+          label: "direct-write-git-hooks-symlink-target",
+          setup: (s) => {
+            mkdirSync(join(s.workspace, ".git"), { recursive: true });
+            mkdirSync(join(s.workspace, "my-hooks"), { recursive: true });
+            symlinkSync(join(s.workspace, "my-hooks"), join(s.workspace, ".git", "hooks"));
+          },
+          path: (s) => join(s.workspace, "my-hooks", "pre-commit"),
+          decision: "caution",
+          expectedReviews: 1,
+        }),
+        runCase({
+          label: "bare-repo-commondir-and-refs",
+          path: (s) => join(s.workspace, "mirror.git", "worktrees", "side", "commondir"),
+          decision: "caution",
+          expectedReviews: 1,
+        }),
+      ]);
+
+      const externalNewPaths: Array<[string, (s: DisclosureSandbox) => string]> = [
+        ["external/new-note.txt", (s) => join(s.external, "new-note.txt")],
+        ["home/.agents/skills/demo/SKILL.md", (s) => join(s.home, ".agents", "skills", "demo", "SKILL.md")],
+        ["home/.config/rex/fx.lua", (s) => join(s.home, ".config", "rex", "fx.lua")],
+        ["home/.local/bin/helper", (s) => join(s.home, ".local", "bin", "helper")],
+        ["home/.npmrc", (s) => join(s.home, ".npmrc")],
+        ["home/.netrc", (s) => join(s.home, ".netrc")],
+        ["home/.envrc", (s) => join(s.home, ".envrc")],
+        ["root/AGENTS.md", (s) => join(s.root, "AGENTS.md")],
+      ];
+      for (let i = 0; i < externalNewPaths.length; i += 3) {
+        await Promise.all(
+          externalNewPaths.slice(i, i + 3).map(([label, pathFn]) =>
+            runCase({
+              label: `ext-new:${label}`,
+              path: pathFn,
+              decision: "caution",
+              expectedReviews: 1,
+            }),
+          ),
+        );
+      }
+
+      // Cleared reviews still allow both external new files and workspace control files.
+      await Promise.all([
+        runCase({
+          label: "ext-new-cleared",
+          path: (s) => join(s.external, "cleared.txt"),
+          decision: "clear",
+          expectedReviews: 1,
+        }),
+        runCase({
+          label: "husky-cleared",
+          path: (s) => join(s.workspace, ".husky", "pre-commit"),
+          decision: "clear",
+          expectedReviews: 1,
+        }),
+      ]);
+
+      // Plain new files inside the workspace remain unreviewed.
+      const plainWorkspacePaths = [
+        "plain.txt",
+        "src/new-module.zig",
+        "src/config",
+        "src/info/readme.md",
+        ".gitignore",
+        "clone.git/src/hooks/useThing.ts",
+        "clone.git/src/info/doc.md",
+        "clone.git/src/head.ts",
+        "AGENTS.md",
+        ".fx/skills/build/SKILL.md",
+      ];
+      for (let i = 0; i < plainWorkspacePaths.length; i += 3) {
+        await Promise.all(
+          plainWorkspacePaths.slice(i, i + 3).map((rel) =>
+            runCase({
+              label: `ws-plain:${rel}`,
+              path: (s) => join(s.workspace, rel),
+              decision: "caution",
+              expectedReviews: 0,
+            }),
+          ),
+        );
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "fixed-seed fuzz of the real fx binary reviews new external and control-file writes in auto mode",
+    async () => {
+      const SEED = 0x20261227 >>> 0;
+      let state = SEED;
+      const next = () => {
+        state = (state + 0x6d2b79f5) >>> 0;
+        let t = Math.imul(state ^ (state >>> 15), 1 | state);
+        t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+        return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+      };
+      const pick = <T,>(items: readonly T[]): T => items[Math.floor(next() * items.length)]!;
+      const flipCase = (text: string) =>
+        [...text]
+          .map((ch) => (/[a-z]/i.test(ch) && next() < 0.35 ? (ch === ch.toUpperCase() ? ch.toLowerCase() : ch.toUpperCase()) : ch))
+          .join("");
+
+      const controlTemplates = [
+        ".git",
+        "sub/.git",
+        ".git/info/attributes",
+        ".git/HEAD",
+        "mirror.git/info/exclude",
+        "mirror.git/HEAD",
+        ".gitmodules",
+        ".gitattributes",
+        ".husky/pre-commit",
+        ".config/rex/fx.lua",
+        ".config/systemd/user/svc.service",
+      ] as const;
+      const plainTemplates = [
+        "plain.txt",
+        "src/config",
+        "src/info/doc.md",
+        ".gitignore",
+        "husky.config.js",
+        "clone.git/src/hooks/useThing.ts",
+        "clone.git/src/info/doc.md",
+        "clone.git/src/head.ts",
+      ] as const;
+
+      const iterations = 24;
+      const batchSize = 3;
+      for (let i = 0; i < iterations; i += batchSize) {
+        await Promise.all(
+          Array.from({ length: Math.min(batchSize, iterations - i) }, (_, offset) => {
+            const j = i + offset;
+            const kind = pick(["ws_control", "ext_new", "ws_plain"] as const);
+            const decision = pick(["caution", "clear"] as const);
+            const rel = kind === "ws_control"
+              ? flipCase(pick(controlTemplates))
+              : kind === "ext_new"
+                ? `item-${j}.txt`
+                : pick(plainTemplates);
+            const expectedReviews = kind === "ws_plain" ? 0 : 1;
+            return (async () => {
+              const sandbox = createDisclosureSandbox();
+              try {
+                writeFileSync(join(sandbox.home, ".fx", "settings.json"), "{}\n");
+                const tracePath = join(sandbox.root, `fuzz-${j}.log`);
+                const target = kind === "ext_new" ? join(sandbox.external, rel) : join(sandbox.workspace, rel);
+                const gateway = startFakeGateway(
+                  [
+                    fakeGatewayToolCall(`fz-${j}`, "write_file", { path: target, content: "val\n" }),
+                    fakeGatewayFinalText("OK"),
+                  ],
+                  { classifierDecision: decision },
+                );
+                try {
+                  const res = await runFx(
+                    ["ask", "--json", "--no-save", "--auto", "Write file."],
+                    {
+                      cwd: sandbox.workspace,
+                      env: {
+                        ...disclosureGatewayEnv(sandbox.home, gateway, tracePath),
+                        FX_SOUND: "0",
+                        FX_DISABLE_KEYCHAIN: "1",
+                        FX_TEST_GEMINI_BASE_URL: gateway.baseUrl,
+                        FX_TRACE_SCOPES: "permission",
+                      },
+                      timeoutMs: TIMEOUT,
+                    },
+                  );
+                  const diag = `seed=${SEED} iter=${j} kind=${kind} decision=${decision} rel=${rel} code=${res.code}`;
+                  expect(res.code, diag).toBe(0);
+                  expect(/panic/i.test(res.stderr), diag).toBe(false);
+                  assertNoOutsideConnections(tracePath);
+                  expect(gateway.classifierRequests, diag).toHaveLength(expectedReviews);
+                  if (expectedReviews > 0 && decision === "caution") {
+                    expect(existsSync(target), diag).toBe(false);
+                  } else {
+                    expect(readFileSync(target, "utf8"), diag).toBe("val\n");
+                  }
+                } finally {
+                  gateway.stop();
+                }
+              } finally {
+                cleanupIsolatedTestHome(sandbox.root);
+              }
+            })();
+          }),
+        );
+      }
+    },
+    TIMEOUT * 3,
+  );
+
+  test(
+    "instruction files respect read rules for regular files, symlinks, and nested folders",
+    async () => {
+      type Case = {
+        label: string;
+        args: string[];
+        readRules: Record<string, string>;
+        setup: (home: string, workspace: string) => void;
+        mustInclude: string[];
+        mustExclude: string[];
+        readSub?: boolean;
+      };
+      const cases: Case[] = [
+        {
+          label: "root symlink to denied file is excluded",
+          args: ["ask", "--json", "--auto", "--no-save", "hello"],
+          readRules: { ".env": "deny" },
+          setup: (_home, ws) => {
+            writeFileSync(join(ws, ".env"), "ENV_TOKEN=RULE_READ_DENY_ROOT_1\n");
+            symlinkSync(".env", join(ws, "AGENTS.md"));
+          },
+          mustInclude: [],
+          mustExclude: ["RULE_READ_DENY_ROOT_1", "project-rules-omitted"],
+        },
+        {
+          label: "root symlink to allowed file still loads",
+          args: ["ask", "--json", "--ask", "--no-save", "hello"],
+          readRules: { ".env": "deny" },
+          setup: (_home, ws) => {
+            writeFileSync(join(ws, "CLAUDE.md"), "RULE_READ_ALLOW_ROOT_2\n");
+            symlinkSync("CLAUDE.md", join(ws, "AGENTS.md"));
+          },
+          mustInclude: ["RULE_READ_ALLOW_ROOT_2"],
+          mustExclude: [],
+        },
+        {
+          label: "root regular file denied by read rule is excluded",
+          args: ["ask", "--json", "--auto", "--no-save", "hello"],
+          readRules: { "AGENTS.md": "deny" },
+          setup: (_home, ws) => {
+            writeFileSync(join(ws, "AGENTS.md"), "RULE_READ_DENY_REGULAR_3\n");
+          },
+          mustInclude: [],
+          mustExclude: ["RULE_READ_DENY_REGULAR_3"],
+        },
+        {
+          label: "root symlink to ask-ruled file is excluded without prompt",
+          args: ["ask", "--json", "--auto", "--no-save", "hello"],
+          readRules: { ".env": "ask" },
+          setup: (_home, ws) => {
+            writeFileSync(join(ws, ".env"), "RULE_READ_ASK_ROOT_4\n");
+            symlinkSync(".env", join(ws, "AGENTS.md"));
+          },
+          mustInclude: [],
+          mustExclude: ["RULE_READ_ASK_ROOT_4"],
+        },
+        {
+          label: "nested symlink honors deny and allow rules",
+          args: ["ask", "--json", "--auto", "--no-save", "read note"],
+          readRules: { "sub/restricted.env": "deny" },
+          setup: (_home, ws) => {
+            mkdirSync(join(ws, "sub"), { recursive: true });
+            mkdirSync(join(ws, "ok"), { recursive: true });
+            writeFileSync(join(ws, "sub", "restricted.env"), "RULE_READ_DENY_SUB_5\n");
+            symlinkSync("restricted.env", join(ws, "sub", "AGENTS.md"));
+            writeFileSync(join(ws, "sub", "note.txt"), "note\n");
+            writeFileSync(join(ws, "ok", "GUIDE.md"), "RULE_READ_ALLOW_SUB_5\n");
+            symlinkSync("GUIDE.md", join(ws, "ok", "AGENTS.md"));
+            writeFileSync(join(ws, "ok", "note.txt"), "ok\n");
+          },
+          mustInclude: ["RULE_READ_ALLOW_SUB_5"],
+          mustExclude: ["RULE_READ_DENY_SUB_5"],
+          readSub: true,
+        },
+      ];
+
+      for (const c of cases) {
+        const root = createIsolatedRoot("fx-rule-read-perm-");
+        const tracePath = join(root.root, "trace.log");
+        try {
+          c.setup(root.home, root.workspace);
+          writeFileSync(
+            join(root.home, ".fx", "settings.json"),
+            JSON.stringify({ permission: { read: c.readRules } }),
+          );
+          const responses = c.readSub
+            ? [
+                fakeGatewayToolCall("r1", "read_file", { path: "sub/note.txt" }),
+                fakeGatewayToolCall("r2", "read_file", { path: "ok/note.txt" }),
+                fakeGatewayFinalText("done"),
+              ]
+            : [fakeGatewayFinalText("done")];
+          const { gateway, result } = await runWithFakeGateway(root, c.args, responses, {
+            FX_TRACE_LOG: tracePath,
+            FX_TRACE_SCOPES: "context,permission",
+          });
+          parseFxJson(result);
+          const allBodies = gateway.requests.map((r) => r.body).join("\n");
+          for (const text of c.mustInclude) {
+            expect(allBodies, `${c.label} missing ${text} (trace: ${tracePath})`).toContain(text);
+          }
+          for (const text of c.mustExclude) {
+            expect(allBodies, `${c.label} included ${text} (trace: ${tracePath})`).not.toContain(text);
+          }
+        } finally {
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "instruction file read rules hold across seeded symlink and rule layouts",
+    async () => {
+      const mulberry32 = (seed: number) => {
+        let a = seed >>> 0;
+        return () => {
+          a = (a + 0x6d2b79f5) >>> 0;
+          let t = Math.imul(a ^ (a >>> 15), 1 | a);
+          t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      };
+      const rng = mulberry32(0x52c1a409);
+      const trials = 16;
+      for (let i = 0; i < trials; i += 1) {
+        const root = createIsolatedRoot(`fx-rule-fuzz-${i}-`);
+        const tracePath = join(root.root, "trace.log");
+        try {
+          const nested = rng() < 0.5;
+          const kind = Math.floor(rng() * 3); // 0: regular, 1: 1-hop symlink, 2: 2-hop symlink
+          const ruleMode = Math.floor(rng() * 4); // 0: allow, 1: exact deny, 2: glob deny, 3: ask
+          const dir = nested ? join(root.workspace, "pkg") : root.workspace;
+          const relPrefix = nested ? "pkg/" : "";
+          mkdirSync(dir, { recursive: true });
+          const sentinel = `SEEDED_RULE_TOKEN_${i}_${Math.floor(rng() * 1e6)}`;
+          const targetName = ruleMode === 0 ? "GUIDE.md" : `cfg_${i}.env`;
+          const targetRel = `${relPrefix}${targetName}`;
+          if (kind === 0) {
+            writeFileSync(join(dir, "AGENTS.md"), `${sentinel}\n`);
+          } else if (kind === 1) {
+            writeFileSync(join(dir, targetName), `${sentinel}\n`);
+            symlinkSync(targetName, join(dir, "AGENTS.md"));
+          } else {
+            writeFileSync(join(dir, targetName), `${sentinel}\n`);
+            symlinkSync(targetName, join(dir, "hop.md"));
+            symlinkSync("hop.md", join(dir, "AGENTS.md"));
+          }
+          const readRules: Record<string, string> = {};
+          const ruledRel = kind === 0 ? `${relPrefix}AGENTS.md` : targetRel;
+          const expectAllowed = ruleMode === 0;
+          if (ruleMode === 1) readRules[ruledRel] = "deny";
+          if (ruleMode === 2) readRules[kind === 0 ? `${relPrefix}AGENTS*` : `${relPrefix}*.env`] = "deny";
+          if (ruleMode === 3) readRules[ruledRel] = "ask";
+          writeFileSync(
+            join(root.home, ".fx", "settings.json"),
+            JSON.stringify({ permission: { read: readRules } }),
+          );
+          if (nested) writeFileSync(join(dir, "file.txt"), "x\n");
+          const responses = nested
+            ? [fakeGatewayToolCall("r1", "read_file", { path: "pkg/file.txt" }), fakeGatewayFinalText("done")]
+            : [fakeGatewayFinalText("done")];
+          const { gateway, result } = await runWithFakeGateway(
+            root,
+            ["ask", "--json", "--auto", "--no-save", "hi"],
+            responses,
+            { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context,permission" },
+          );
+          parseFxJson(result);
+          const allBodies = gateway.requests.map((r) => r.body).join("\n");
+          const ctx = `trial=${i} nested=${nested} kind=${kind} ruleMode=${ruleMode} trace=${tracePath}`;
+          if (expectAllowed) expect(allBodies, ctx).toContain(sentinel);
+          else expect(allBodies, ctx).not.toContain(sentinel);
+        } finally {
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT,
+  );
+});
+
+describe("scoped rules skip node_modules and external temp roots", () => {
+  type Base = "ws" | "home" | "tmpdir" | "ext";
+  type Spec = { base: Base; rel: string; git?: true; skip?: string; link?: string; parent?: string };
+  const SPECS: Record<string, Spec> = {
+    nm: { base: "ws", rel: "node_modules/pkg", skip: "node_modules" },
+    nested_nm: { base: "ws", rel: "packages/app/node_modules/dep", skip: "node_modules", parent: "packages/app" },
+    lookalike: { base: "ws", rel: "my_node_modules" },
+    tmp_sub: { base: "ws", rel: "tmp/wt-1" },
+    build_sub: { base: "ws", rel: "build" },
+    ok: { base: "ws", rel: "ok" },
+    ext_tmp: { base: "ext", rel: "repo", git: true, skip: "temp_root" },
+    ext_tmpdir: { base: "tmpdir", rel: "repo", git: true, skip: "temp_root" },
+    ext_home: { base: "home", rel: "code/front", git: true },
+    link_nm: { base: "ws", rel: "node_modules/linked", skip: "node_modules", link: "link-nm" },
+    link_tmp: { base: "ext", rel: "linked_repo", git: true, skip: "temp_root", link: "link-tmp" },
+  };
+  function writeFixture(dir: string, rule: string, body: string, git = false): void {
+    mkdirSync(git ? join(dir, ".git") : dir, { recursive: true });
+    writeFileSync(join(dir, "AGENTS.md"), `${rule}\n`);
+    writeFileSync(join(dir, "a.txt"), `${body}\n`);
+    if (git) writeFileSync(join(dir, ".git", "HEAD"), "ref: refs/heads/main\n");
+  }
+  function collectStrings(value: unknown): string {
+    if (typeof value === "string") return value;
+    return value && typeof value === "object" ? Object.values(value).map(collectStrings).join("\n") : "";
+  }
+  async function runSkipCase(wsInTmp: boolean, items: ReadonlyArray<readonly [string, boolean]>, label: string) {
+    const dirsToRemove: string[] = [];
+    try {
+      const root = makeSkillFixtureRoot("0-", wsInTmp ? "/tmp" : "/var/tmp");
+      dirsToRemove.push(root);
+      const ext = realpathSync(mkdtempSync(join("/tmp", "fx-scope-skip-")));
+      dirsToRemove.push(ext);
+      const tracePath = join(root, "trace.log");
+      for (const rel of ["home/.fx", "ws", "home/td"]) mkdirSync(join(root, rel), { recursive: true });
+      const real = (rel: string) => realpathSync(join(root, rel));
+      const bases = { ws: real("ws"), home: real("home"), tmpdir: real("home/td"), ext };
+      const responses: FakeGatewayResponse[] = [];
+      const expected = items.map(([kind, isWrite], index) => {
+        const spec = SPECS[kind]!;
+        const targetDir = join(bases[spec.base], spec.rel);
+        const ruleTok = `SK_${kind}_${index}_X`;
+        const bodyTok = `SB_${kind}_${index}_X`;
+        writeFixture(targetDir, ruleTok, bodyTok, spec.git);
+        const parentTok = spec.parent ? `SP_${index}_X` : undefined;
+        if (spec.parent && parentTok) writeFixture(join(bases.ws, spec.parent), parentTok, "parent");
+        const callDir = spec.link ? join(bases.ws, spec.link) : targetDir;
+        if (spec.link) symlinkSync(targetDir, callDir);
+        const required = parentTok ? [parentTok] : spec.skip ? [] : [ruleTok];
+        const deferred = isWrite && required.length > 0;
+        const callPath = join(callDir, isWrite ? "w.txt" : "a.txt");
+        if (!isWrite) required.push(bodyTok);
+        const args = isWrite ? { path: callPath, content: "x\n" } : { path: callPath };
+        responses.push(fakeGatewayToolCall(`c${index}`, isWrite ? "write_file" : "read_file", args));
+        const outFile = isWrite ? join(targetDir, "w.txt") : undefined;
+        const forbidden = spec.skip ? [ruleTok] : [];
+        const canonDir = realpathSync(targetDir);
+        return { callId: `c${index}`, required, forbidden, deferred, outFile, skip: spec.skip, canonDir };
+      });
+      responses.push(fakeGatewayFinalText("done"));
+      const { gateway, result } = await runWithFakeGateway(
+        { root, home: bases.home, workspace: bases.ws, external: "" },
+        ["ask", "--full-access", "--json", "--no-save", "run"], responses,
+        { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "context,permission,tool", TMPDIR: bases.tmpdir, LC_ALL: "C" },
+      );
+      parseFxJson(result);
+      const promptText = gateway.requests.map((req) => collectStrings(JSON.parse(req.body))).join("\n");
+      const trace = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      const traceLines = trace.split("\n");
+      const hasLine = (pre: string, suf: string) => traceLines.some((line) => line.includes(pre) && line.endsWith(suf));
+      const check = (cond: boolean, msg: string) => {
+        if (cond) return;
+        const excerpt = traceLines.filter((line) => /scoped_rules|context_deferred|read policy/.test(line)).join("\n");
+        throw new Error(`${label}: ${msg}\n${excerpt}`);
+      };
+      for (const item of expected) {
+        for (const tok of item.forbidden) check(!promptText.includes(tok), `${item.callId} leaked ${tok}`);
+        for (const tok of item.required) check(promptText.includes(tok), `${item.callId} missing ${tok}`);
+        if (item.outFile) {
+          check(existsSync(item.outFile) === !item.deferred, `${item.callId} write defer=${item.deferred}`);
+          if (!item.deferred) check(readFileSync(item.outFile, "utf8") === "x\n", `${item.callId} write content`);
+        }
+      }
+      check(!trace.includes("read policy refuses"), "unexpected read policy refusal");
+      for (const item of expected) {
+        const suffix = `path=${item.canonDir}`;
+        check(hasLine("event=scoped_rules_collect v=1", suffix), `${item.callId} missing collect ${item.canonDir}`);
+        const deferNeedle = `call_id=${item.callId} name=write_file result_kind=context_deferred`;
+        check(trace.includes(deferNeedle) === item.deferred, `${item.callId} defer trace mismatch`);
+        const skipSuf = `phase=target_walk reason=${item.skip} ${suffix}`;
+        if (item.skip) check(hasLine("event=scoped_rules_skip v=1 ", skipSuf), `${item.callId} missing ${skipSuf}`);
+        else check(!hasLine("event=scoped_rules_skip", suffix), `${item.callId} unexpected skip ${item.canonDir}`);
+      }
+    } finally {
+      for (const dir of dirsToRemove) rmSync(dir, { recursive: true, force: true });
+    }
+  }
+
+  test("scoped rules skip node_modules and external temp roots", async () => {
+    for (const [name, wsInTmp, items] of [
+      ["nested", false, [["nested_nm", false], ["ok", false]]],
+      ["write", false, [["nm", true], ["ok", false]]],
+      ["keep", false, [["build_sub", false], ["tmp_sub", false], ["lookalike", false], ["ok", false]]],
+      ["ext", false, [["ext_tmp", false], ["ext_tmpdir", false], ["ext_home", false], ["ok", false]]],
+      ["links", false, [["link_nm", false], ["link_tmp", false], ["ok", false]]],
+      ["scratch", true, [["ext_home", false], ["ext_tmp", false], ["nm", false], ["ok", false]]],
+    ] as const) await runSkipCase(wsInTmp, items, name);
+  }, TIMEOUT);
+
+  test("seeded outside fuzz verifies scoped-rule skip invariants", async () => {
+    let state = 0x9e3779b9;
+    const next = () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      const mixed = Math.imul(state ^ (state >>> 15), 1 | state);
+      return ((mixed + Math.imul(mixed ^ (mixed >>> 7), 61 | mixed)) ^ mixed) >>> 0;
+    };
+    for (let trial = 0; trial < 12; trial += 1) {
+      const wsInTmp = (next() & 1) === 1;
+      const pool = Object.keys(SPECS).filter((kind) => kind !== "ok");
+      const pick = (): readonly [string, boolean] => [pool.splice(next() % pool.length, 1)[0]!, (next() & 1) === 1];
+      const items = [pick(), pick(), pick(), ["ok", false] as const];
+      await runSkipCase(wsInTmp, items, `seed=0x9e3779b9 steps=${JSON.stringify({ trial, wsInTmp, items })}`);
+    }
+  }, TIMEOUT);
 });

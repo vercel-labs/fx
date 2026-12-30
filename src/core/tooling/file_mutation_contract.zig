@@ -5,6 +5,14 @@ const types = @import("../shared/types.zig");
 pub const max_file_target_components: usize = 256;
 pub const max_file_target_proof_bytes: usize = 32 * 1024;
 pub const max_external_scope_tail_bytes: usize = 4 * 1024;
+/// Per-field preparation cap for built-in `write_file` and `edit_file` inputs,
+/// also used as the size threshold for bounding rejected oversized tool-call
+/// arguments in history, saved logs, and subsequent requests.
+pub const max_preparation_bytes: usize = 4 * 1024 * 1024;
+pub const path_limit_failure = "file mutation preparation failed: path exceeds the preparation limit";
+pub const write_content_limit_failure = "write_file failed: content exceeds the 4 MiB preparation limit";
+pub const edit_old_string_limit_failure = "edit_file failed: old_string exceeds the 4 MiB preparation limit";
+pub const edit_new_string_limit_failure = "edit_file failed: new_string exceeds the 4 MiB preparation limit";
 
 pub const PermissionTargetKind = enum {
     target,
@@ -111,23 +119,8 @@ pub const ResolvedFileMutationTargets = struct {
         return self.canonical_target_path[span.start..span.end];
     }
 
-    pub fn permissionPath(self: ResolvedFileMutationTargets, item: ResolvedPermissionTarget) []const u8 {
-        return self.canonical_target_path[0..item.path_end];
-    }
-
     pub fn proofValid(self: ResolvedFileMutationTargets) bool {
-        const canonical = self.canonical_target_path;
-        const components = self.anchor.relative_components;
-        const items = self.items;
-        if (!targetPathShapeValid(self, canonical, components)) return false;
-        if (!permissionTargetsValid(self, components, items)) return false;
-        const charge = proofCharge(
-            canonical.len,
-            components.len,
-            self.traversal_directories.len,
-            items.len,
-        ) orelse return false;
-        return charge <= max_file_target_proof_bytes;
+        return targetsProofValid(self);
     }
 };
 
@@ -194,20 +187,24 @@ pub const PolicyEvaluatedFileTargets = struct {
     }
 
     pub fn proofValid(self: PolicyEvaluatedFileTargets) bool {
-        const canonical = self.canonical_target_path;
-        const components = self.anchor.relative_components;
-        const items = self.items;
-        if (!targetPathShapeValid(self, canonical, components)) return false;
-        if (!permissionTargetsValid(self, components, items)) return false;
-        const charge = proofCharge(
-            canonical.len,
-            components.len,
-            self.traversal_directories.len,
-            items.len,
-        ) orelse return false;
-        return charge <= max_file_target_proof_bytes;
+        return targetsProofValid(self);
     }
 };
+
+fn targetsProofValid(targets: anytype) bool {
+    const canonical = targets.canonical_target_path;
+    const components = targets.anchor.relative_components;
+    const items = targets.items;
+    if (!targetPathShapeValid(targets, canonical, components)) return false;
+    if (!permissionTargetsValid(targets, components, items)) return false;
+    const charge = proofCharge(
+        canonical.len,
+        components.len,
+        targets.traversal_directories.len,
+        items.len,
+    ) orelse return false;
+    return charge <= max_file_target_proof_bytes;
+}
 
 pub fn proofCharge(
     canonical_path_len: usize,
@@ -525,6 +522,14 @@ pub fn isToolName(tool_name: []const u8) bool {
         std.mem.eql(u8, tool_name, "edit_file");
 }
 
+/// Whether `failure` is a built-in file-mutation preparation size rejection.
+pub fn isPreparationSizeFailure(failure: []const u8) bool {
+    return std.mem.eql(u8, failure, path_limit_failure) or
+        std.mem.eql(u8, failure, write_content_limit_failure) or
+        std.mem.eql(u8, failure, edit_old_string_limit_failure) or
+        std.mem.eql(u8, failure, edit_new_string_limit_failure);
+}
+
 /// A file tool's failure after the label its tool puts first, such as
 /// "write_file failed: ", which is for the model. Null for another tool or a
 /// failure with no such label.
@@ -564,13 +569,11 @@ pub const WriteInput = struct {
 pub const EditInput = struct {
     path: []u8,
     old_string: []u8,
-    edit_range: ?[]u8 = null,
     new_string: []u8,
 
     pub fn deinit(self: EditInput, alloc: std.mem.Allocator) void {
         alloc.free(self.path);
         alloc.free(self.old_string);
-        if (self.edit_range) |range| alloc.free(range);
         alloc.free(self.new_string);
     }
 };
@@ -625,18 +628,6 @@ test "file mutation input owns write and edit fields" {
     try std.testing.expect(edit_input.edit.old_string.ptr != old_string.ptr);
     try std.testing.expect(edit_input.edit.new_string.ptr != new_string.ptr);
     edit_input.deinit(std.testing.allocator);
-
-    const edit_range_text = "v1:1:1:0000000000000000000000000000000000000000000000000000000000000000";
-    var range_input: FileMutationInput = .{ .edit = .{
-        .path = try std.testing.allocator.dupe(u8, edit_path),
-        .old_string = try std.testing.allocator.dupe(u8, old_string),
-        .edit_range = try std.testing.allocator.dupe(u8, edit_range_text),
-        .new_string = try std.testing.allocator.dupe(u8, new_string),
-    } };
-    try std.testing.expectEqualStrings(edit_path, range_input.path());
-    try std.testing.expectEqualStrings(edit_range_text, range_input.edit.edit_range.?);
-    try std.testing.expect(range_input.edit.edit_range.?.ptr != edit_range_text.ptr);
-    range_input.deinit(std.testing.allocator);
 }
 
 pub const Preimage = union(enum) {

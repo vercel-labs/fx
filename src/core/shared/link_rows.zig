@@ -20,7 +20,7 @@ const LinkSequence = union(enum) { open: []const u8, close };
 /// What `sequence`, one whole escape sequence, does to the link, or null
 /// when it is no OSC 8 sequence or one that the terminal reads as no link,
 /// with no terminator or no second `;`. The one parser of OSC 8 for every
-/// writer (R1.8).
+/// writer (RULES A4).
 pub fn linkSequence(sequence: []const u8) ?LinkSequence {
     const address = linkAddress(sequence) orelse return null;
     return if (address.len == 0) .close else .{ .open = sequence };
@@ -78,7 +78,7 @@ pub fn rowFirstCell(text: []const u8, start: usize, end: usize) usize {
 
 /// `rowFirstCell` that hands the bytes of each escape sequence and display
 /// unit it reads past to `work.consume(bytes)`, which can end the scan with an
-/// error, so a caller can stop a long run of them (R2.1).
+/// error, so a caller can stop a long run of them (RULES H3).
 pub fn countedRowFirstCell(text: []const u8, start: usize, end: usize, work: anytype) !usize {
     var index = start;
     while (index < end) {

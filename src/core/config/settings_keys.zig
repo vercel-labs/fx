@@ -13,7 +13,7 @@ const Allocator = std.mem.Allocator;
 pub const sandbox_team_key = "sandbox_team";
 pub const sandbox_project_key = "sandbox_project";
 
-pub const Where = enum {
+const Where = enum {
     /// Profile `settings.json` and its workspace overrides. A project
     /// `.fx.json` that sets it is ignored with a warning.
     profile,
@@ -27,7 +27,7 @@ pub const Where = enum {
 };
 
 /// What a string key's text must look like, beyond its kind.
-pub const Text = enum {
+const Text = enum {
     /// Any text.
     any,
     /// A Vercel team slug or project name: 1 to `max_resource_name_bytes`
@@ -134,7 +134,7 @@ pub const Key = struct {
         return if (self.extra) |e| e.fields else &.{};
     }
 
-    pub fn fieldNames(self: Key) []const []const u8 {
+    fn fieldNames(self: Key) []const []const u8 {
         return if (self.extra) |e| e.field_names else &.{};
     }
 
@@ -292,8 +292,8 @@ const all_keys = [_]Key{
     .{ .name = "permission_mode", .where = .profile, .kind = .string, .extra = &.{ .values = &.{ "ask", "auto", "full-access", "yolo" } }, .description = "How fx handles tool calls that need permission; yolo is an older name for full-access" },
     .{ .name = "prompt_history", .where = .profile, .kind = .switches, .extra = &.{ .children = &.{"enabled"}, .child_descriptions = &.{"Save prompts and slash commands for input history"} }, .description = "Input history" },
     .{ .name = "provider", .where = .profile, .kind = .string, .description = "The service for model requests: gateway, google, codex, grok, or a name under providers" },
-    .{ .name = "provider_order", .where = .project_safe, .kind = .strings, .extra = &.{ .max_items = provider_order.max_entries }, .description = "Preferred AI Gateway providers, in order" },
-    .{ .name = "provider_strict", .where = .project_safe, .kind = .boolean, .description = "Send AI Gateway model requests only to the providers in provider_order; web search backends are search engines, not providers, so it does not limit them" },
+    .{ .name = "provider_order", .where = .profile, .kind = .strings, .extra = &.{ .max_items = provider_order.max_entries }, .description = "Preferred AI Gateway providers, in order" },
+    .{ .name = "provider_strict", .where = .profile, .kind = .boolean, .description = "Send AI Gateway model requests only to the providers in provider_order; web search backends are search engines, not providers, so it does not limit them" },
     .{ .name = "providers", .where = .profile, .kind = .object, .map = true, .top_level_only = true, .description = "Named custom model connections" },
     .{ .name = "review_model", .where = .profile, .kind = .string, .description = "The AI Gateway model that reviews actions in auto mode" },
     .{ .name = "rex_resume_rule", .where = .profile, .kind = .boolean, .description = "Add fx's resume command to Rex's config, so Rex reopens sessions after a restart" },
@@ -365,8 +365,6 @@ fn namesFor(comptime include_experiments: bool) [nameCount(include_experiments)]
     }
     return list;
 }
-
-const names = namesFor(experiment_build.included);
 
 pub fn find(name: []const u8) ?Key {
     return findIn(&keys, name);
@@ -698,7 +696,8 @@ test "project files ignore profile keys but not project-safe or retired ones" {
     try std.testing.expect(ignoredInProject("experimental"));
     try std.testing.expect(ignoredInProject("shortcuts"));
     try std.testing.expect(!ignoredInProject("max_agent_steps"));
-    try std.testing.expect(!ignoredInProject("provider_order"));
+    try std.testing.expect(ignoredInProject("provider_order"));
+    try std.testing.expect(ignoredInProject("provider_strict"));
     try std.testing.expect(!ignoredInProject("maxxing_mode"));
     try std.testing.expect(!ignoredInProject("not_a_setting"));
 }
@@ -834,7 +833,7 @@ fn liveKeyCount() usize {
 }
 
 test "a retired key is never a did-you-mean suggestion" {
-    for (names) |name| {
+    for (comptime namesFor(experiment_build.included)) |name| {
         try std.testing.expect(find(name).?.where != .retired);
     }
     const typo = unknownPart("sandbax").?;

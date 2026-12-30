@@ -292,7 +292,22 @@ class TrainingTests(unittest.TestCase):
     def test_a_training_profile_folder_that_cannot_be_listed_is_named(self) -> None:
         # A folder that cannot be listed is named, not skipped: Path.glob would
         # say the scenario wrote no profile, and rglob would leave it out.
-        from scripts.pgso.tests.test_unreadable_paths import mode_holds, unlistable_folder
+        def unlistable_folder(folder: pathlib.Path) -> contextlib.AbstractContextManager:
+            real_scandir = os.scandir
+
+            def fake(path=".", *args, **kwargs):
+                if isinstance(path, (str, os.PathLike)) and pathlib.Path(path) == folder:
+                    raise PermissionError(13, "Permission denied", os.fspath(path))
+                return real_scandir(path, *args, **kwargs)
+
+            return mock.patch.object(os, "scandir", fake)
+
+        def mode_holds(attempt) -> bool:
+            try:
+                attempt()
+            except PermissionError:
+                return True
+            return False
 
         with tempfile.TemporaryDirectory(prefix="fx-pgso-addon-train-") as temporary:
             root = pathlib.Path(temporary).resolve()
@@ -345,7 +360,7 @@ class TrainingTests(unittest.TestCase):
         self.assertFalse([flag for flag in addon.USE_FLAGS if "outliner" in flag])
 
     def test_the_size_passes_are_ones_ir_size_has(self) -> None:
-        source = (addon.REPO_ROOT / "scripts" / "pgso" / "ir_size.py").read_text(encoding="utf-8")
+        source = (addon.REPO_ROOT / "scripts" / "split_opt" / "ir_size.py").read_text(encoding="utf-8")
         for step in addon.SIZE_PASSES:
             self.assertIn(f'"{step}"', source)
 
@@ -942,7 +957,7 @@ class AddonRunTests(unittest.TestCase):
 
     def assert_error_on_stderr(self, stdout: str, stderr: str, text: str) -> None:
         """The run's error, which names `text`, is a diagnostic, so it is on
-        stderr and not on stdout (RULES.md R5.2)."""
+        stderr and not on stdout (RULES.md H2)."""
         self.assertIn("[pgso] error: ", stderr, stdout + stderr)
         self.assertIn(text, stderr)
         self.assertNotIn("[pgso] error: ", stdout)

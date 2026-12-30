@@ -238,7 +238,7 @@ class LabScriptClient {
     const existing = this.lines.shift();
     if (existing !== undefined) return Promise.resolve(existing);
     return new Promise((resolve, reject) => {
-      // R2.3: a deadline, so a lab that stops answering fails the test instead of hanging it.
+      // RULES D10: a deadline, so a lab that stops answering fails the test instead of hanging it.
       const timer = setTimeout(() => reject(new Error("lab script timed out waiting for stdout")), 15_000);
       this.waiters.push((line) => {
         clearTimeout(timer);

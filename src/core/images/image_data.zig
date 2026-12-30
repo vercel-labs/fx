@@ -8,7 +8,7 @@ pub const max_encoded_image_bytes: usize = 5 * 1024 * 1024;
 pub const max_result_frame_bytes: usize = 8 * 1024 * 1024;
 pub const max_tool_images: usize = 8;
 const max_source_ref_bytes: usize = 512;
-pub const Error = Allocator.Error || error{ InvalidImage, ImageLimitExceeded, UnsupportedImageType };
+const Error = Allocator.Error || error{ InvalidImage, ImageLimitExceeded, UnsupportedImageType };
 
 pub fn validSourceRef(source_ref: []const u8) bool {
     if (source_ref.len == 0 or source_ref.len > max_source_ref_bytes or !std.unicode.utf8ValidateSlice(source_ref)) return false;
@@ -145,7 +145,7 @@ pub fn detectMediaTypeFromBytes(bytes: []const u8) ?[]const u8 {
     };
 }
 
-pub const Still = still_image.Still;
+const Still = still_image.Still;
 
 /// The first frame of an animated GIF, PNG, or WebP, so that every image fx
 /// sends is a still image. JPEG has no animation.
@@ -174,14 +174,32 @@ pub const max_image_dimension: u32 = 2000;
 pub const max_single_image_dimension: u32 = 8000;
 const strict_image_count: usize = 20;
 
+/// Dimension limit enforced once a request carries more than
+/// `max_full_res_images` images.
+const DimensionCliff = struct {
+    max_full_res_images: usize,
+    max_dimension_px: u32,
+};
+
+/// Per-provider image count and dimension limits for one request.
+/// Byte caps stay in `request_image_budget` (30 MiB default).
+pub const ImageLimits = struct {
+    max_images: usize = 100,
+    max_dimension_px: u32 = max_single_image_dimension,
+    cliff: ?DimensionCliff = .{
+        .max_full_res_images = strict_image_count,
+        .max_dimension_px = max_image_dimension,
+    },
+    /// Whether a tool result can hold a GIF.
+    tool_gifs: bool = true,
+
+    pub const conservative: ImageLimits = .{};
+};
+
 pub fn writeHostImageRecoveryNotice(writer: *std.Io.Writer, source_ref: []const u8, max_dimension: u32) std.Io.Writer.Error!void {
     try writer.writeAll("Host source reference: ");
     try text_utils.writeJsonCompact(source_ref, writer);
     try writer.print(". Use an available host-provided tool that accepts this reference to make a new copy at most {d} pixels per side and 5 MiB encoded, then return the copy as image data. If no suitable host tool or source is available, ask the user for a smaller image.]\n", .{max_dimension});
-}
-
-pub fn requestMaxDimension(image_count: usize) u32 {
-    return if (image_count > strict_image_count) max_image_dimension else max_single_image_dimension;
 }
 
 pub fn countRequestImages(messages: []const types.ChatMessage) usize {
@@ -424,7 +442,7 @@ pub fn testJpeg(width: u16, height: u16) [test_jpeg_template.len]u8 {
 
 /// Test fixture: a JPEG whose frame header follows six maximum-size APP1
 /// segments, beyond the first 256 KiB of the file. The caller owns the result.
-pub fn testJpegBehindMetadata(alloc: Allocator, width: u16, height: u16) ![]u8 {
+fn testJpegBehindMetadata(alloc: Allocator, width: u16, height: u16) ![]u8 {
     const segment_count = 6;
     const segment_len: usize = 2 + 65535;
     const frame = testJpeg(width, height);
@@ -492,14 +510,15 @@ test "image dimensions read every supported header" {
 }
 
 test "request image limit follows the count and byte boundaries" {
-    try std.testing.expectEqual(@as(u32, 8000), requestMaxDimension(1));
-    try std.testing.expectEqual(@as(u32, 8000), requestMaxDimension(20));
-    try std.testing.expectEqual(@as(u32, 2000), requestMaxDimension(21));
+    const conservative = ImageLimits.conservative;
+    try std.testing.expectEqual(@as(usize, 100), conservative.max_images);
+    try std.testing.expectEqual(@as(u32, 8000), conservative.max_dimension_px);
+    try std.testing.expectEqual(@as(?DimensionCliff, .{ .max_full_res_images = 20, .max_dimension_px = 2000 }), conservative.cliff);
     const wide = Dimensions{ .width = 3420, .height = 2224 };
-    try std.testing.expect(!wide.exceeds(requestMaxDimension(20)));
-    try std.testing.expect(wide.exceeds(requestMaxDimension(21)));
-    try std.testing.expect(!(Dimensions{ .width = 8000, .height = 1 }).exceeds(requestMaxDimension(1)));
-    try std.testing.expect((Dimensions{ .width = 8001, .height = 1 }).exceeds(requestMaxDimension(1)));
+    try std.testing.expect(!wide.exceeds(conservative.max_dimension_px));
+    try std.testing.expect(wide.exceeds(conservative.cliff.?.max_dimension_px));
+    try std.testing.expect(!(Dimensions{ .width = 8000, .height = 1 }).exceeds(conservative.max_dimension_px));
+    try std.testing.expect((Dimensions{ .width = 8001, .height = 1 }).exceeds(conservative.max_dimension_px));
     const max_raw = max_encoded_image_bytes / 4 * 3;
     try std.testing.expect(fitsEncodedImageLimit(max_raw));
     try std.testing.expect(!fitsEncodedImageLimit(max_raw + 1));

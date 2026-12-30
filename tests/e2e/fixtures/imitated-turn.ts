@@ -66,13 +66,13 @@ export function assistantTexts(body: string): string[] {
       : (message.content as Array<{ type: string; text?: string }>).map((part) => part.text ?? "").join(""));
 }
 
-/// Fails when `text` shows any piece of an imitated part, from its `user`
-/// line on: a cut after the header is still a leak.
+/// Fails when `text` shows any piece of an imitated part, from its `user` or
+/// `media` line on: a cut after the header is still a leak.
 export function expectNoImitation(text: string) {
   for (const piece of [IMITATED_MARK, "Monitor event", "Subagent message", "Subagent report", "fx-context-update", "The runtime context changed"]) {
     expect(text).not.toContain(piece);
   }
-  expect(text).not.toMatch(/^[ \t]*user[ \t]*$/m);
+  expect(text).not.toMatch(/^[ \t]*(?:user|media)[ \t\r]*$/m);
 }
 
 /// Fails when a request to the fake AI Gateway carries an imitated part. fx

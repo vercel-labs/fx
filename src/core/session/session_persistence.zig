@@ -116,7 +116,7 @@ pub const SessionPicker = struct {
     selection_failure: ?session_catalog.ResumeFailure = null,
     /// Enter arrived before a selectable session row loaded; clears when the
     /// list is ready, fails, or closes so the hint row explains why Enter did
-    /// not open a session without a fixed timer (R3.8).
+    /// not open a session without a fixed timer (RULES D9).
     enter_while_loading: bool = false,
     /// The session a launch named, which works in another folder (D112):
     /// the listing that shows its row selects it, and the picker opens it
@@ -730,7 +730,7 @@ pub const SessionPickerLoad = struct {
     /// The owner's end, such as an agent's close on the input loop: stops
     /// the listing, frees it if its worker ended, and otherwise hands it to
     /// `handed_off` with the store it lists through. The end never waits for
-    /// the worker (R2.1).
+    /// the worker (RULES H3).
     pub fn deinit(self: *SessionPickerLoad) void {
         self.requestStop();
         if (self.task) |task| {
@@ -922,7 +922,7 @@ pub const SessionPickerLoad = struct {
             page.limit,
             task.request.active_id,
         ) catch |err| {
-            debug_trace.logf("core", "session picker first page not read err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "session picker first page not read err={t}", .{err});
             return;
         } orelse {
             debug_trace.logf("core", "session picker first page unknown", .{});
@@ -951,12 +951,12 @@ pub const SessionPickerLoad = struct {
                 var part: session_catalog_cache.ActionableSessionCatalog = .{};
                 part.summaries.ensureTotalCapacity(alloc, listed.len) catch |err| {
                     // The rows then show with the whole listing.
-                    debug_trace.logf("core", "session picker first part dropped err={s}", .{@errorName(err)});
+                    debug_trace.logf("core", "session picker first part dropped err={t}", .{err});
                     return;
                 };
                 for (listed) |summary| {
                     part.summaries.appendAssumeCapacity(session_summary_codec.cloneSessionSummary(alloc, summary) catch |err| {
-                        debug_trace.logf("core", "session picker first part dropped err={s}", .{@errorName(err)});
+                        debug_trace.logf("core", "session picker first part dropped err={t}", .{err});
                         part.deinit(alloc);
                         return;
                     });
@@ -974,7 +974,7 @@ pub const SessionPickerLoad = struct {
             &task.cancel_requested,
             FirstPart{ .task = task },
         ) catch |err| {
-            debug_trace.logf("core", "session picker catalog stopped err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "session picker catalog stopped err={t}", .{err});
             task.failure = err;
             return;
         };
@@ -1005,7 +1005,7 @@ pub fn prepareHistoryLinks(targets: *presentation.FileTargets, allocator: std.me
 }
 
 /// Opens the session the picker chose without the UI thread waiting on it
-/// (R2.1): a worker opens it, converting a v1 session first, decodes its
+/// (RULES H3): a worker opens it, converting a v1 session first, decodes its
 /// state, and reads its newest compaction cycle; the UI thread replays that
 /// cycle into a detached transcript a slice per loop turn; the worker
 /// finalizes the transcript; the UI thread installs it all in one step.
@@ -1160,7 +1160,7 @@ pub const SessionPickerOpen = struct {
 
         /// The session the read opens: the fork a `fork` request made, or
         /// the one the picker chose. Only the worker calls it before `done`.
-        pub fn openId(self: *const Task) []const u8 {
+        fn openId(self: *const Task) []const u8 {
             return self.forked_id orelse self.request.session_id;
         }
 
@@ -1218,7 +1218,7 @@ pub const SessionPickerOpen = struct {
                 error.OutOfMemory => return err,
                 else => {
                     // The open reports a session it cannot read.
-                    debug_trace.logf("session", "event=picker_open_folder_unread err={s}", .{@errorName(err)});
+                    debug_trace.logf("session", "event=picker_open_folder_unread err={t}", .{err});
                     return false;
                 },
             };
@@ -1249,7 +1249,7 @@ pub const SessionPickerOpen = struct {
         fn keepNotice(context: ?*anyopaque, text: []const u8) void {
             const self: *Task = @ptrCast(@alignCast(context.?));
             if (std.mem.eql(u8, text, session_adapter.slow_conversion_text)) return;
-            // It names files of the v1 folder, which is outside text (R4.6).
+            // It names files of the v1 folder, which is outside text (RULES S8).
             const owned = text_utils.dupeTerminalSafeText(alloc, text) catch {
                 debug_trace.logf("session", "event=picker_open_notice_dropped reason=out_of_memory bytes={d}", .{text.len});
                 return;
@@ -1281,7 +1281,7 @@ pub const SessionPickerOpen = struct {
         }
 
         /// Frees the task and all it still owns. Closing the session gives
-        /// its writer lock back (R3.9).
+        /// its writer lock back (RULES D7).
         pub fn destroy(self: *Task) void {
             std.debug.assert(self.future == null);
             if (self.notices.items.len > 0) {
@@ -1355,7 +1355,7 @@ pub const SessionPickerOpen = struct {
     task: ?*Task = null,
     /// An open Enter asked for while an abandoned one still ran: it starts
     /// once that one is freed, so the process never opens a session twice
-    /// at once (R3.6).
+    /// at once (RULES D2).
     pending: ?Request = null,
     question: ?Question = null,
 
@@ -1566,7 +1566,7 @@ pub const SessionPickerOpen = struct {
     /// the open, frees it if its worker ended, and otherwise hands it to
     /// `handed_off` with the store it reads through, since its last step may
     /// be one it cannot stop midway, such as a v1 conversion. The end never
-    /// waits for the worker (R2.1).
+    /// waits for the worker (RULES H3).
     pub fn deinit(self: *SessionPickerOpen) void {
         self.cancel("shutdown");
         if (self.task) |task| {
@@ -1821,7 +1821,7 @@ pub const TitleGenerationLoad = struct {
 
     /// Frees a request whose answer no one takes: at once when it ended or
     /// never started, and otherwise it is cancelled and goes to `handed_off`,
-    /// so the input loop never waits for its model call (R2.1).
+    /// so the input loop never waits for its model call (RULES H3).
     fn dropTask(task: *session_title_generation.Task) void {
         if (task.thread == null or task.isDone()) return task.destroy();
         task.cancel();
@@ -1961,6 +1961,14 @@ pub fn resumePageLimitForRows(rows: u16) usize {
     return @max(@as(usize, rows -| 7), session_store.default_resume_page_limit);
 }
 
+inline fn failLoaded(err: anytype) @TypeOf(err)!?js_host_session_store.Loaded {
+    return @errorCast(failLoadedDynamic(err));
+}
+
+noinline fn failLoadedDynamic(err: anyerror) anyerror!?js_host_session_store.Loaded {
+    return err;
+}
+
 pub const JsHostSessionStore = struct {
     ctx: ?*anyopaque = null,
     // A store made with its defaults reaches no host on any target: the
@@ -1988,7 +1996,7 @@ pub const JsHostSessionStore = struct {
     }
 
     fn loadUnavailable(_: ?*anyopaque, _: Allocator, _: []const u8) !?js_host_session_store.Loaded {
-        return error.SessionStoreUnavailable;
+        return failLoaded(error.SessionStoreUnavailable);
     }
 
     fn commitUnavailable(
@@ -2077,7 +2085,7 @@ pub const PendingCancelledCommand = struct {
 
 /// The boundaries of the older compaction cycles, found walking back from
 /// the held one as Ctrl+O reads older, so each cycle is found once.
-pub const TranscriptArchiveBoundaries = struct {
+const TranscriptArchiveBoundaries = struct {
     /// The newest compaction, and whether the transcript window held the
     /// cycle before it, when the walk started: a change starts it over.
     key: ?struct { newest: session_adapter.LogCursor, holds_previous: bool } = null,
@@ -2116,7 +2124,7 @@ pub const TranscriptArchiveRead = struct {
     task: ?*Task = null,
     /// Reads a newer load or a drop asked to stop, which may still run. The
     /// main thread frees each once it ended (`reapRetired`), and `deinit`
-    /// awaits the rest, so a cancel never waits on the input loop (R2.1).
+    /// awaits the rest, so a cancel never waits on the input loop (RULES H3).
     retired_head: ?*Task = null,
 
     /// What a read is for, which the main thread checks when it finishes.
@@ -2311,7 +2319,7 @@ pub const TranscriptArchiveRead = struct {
     /// are dropped, the log keeps them, and the task goes on `retired_head`
     /// until it ended. Nothing reads its result: `completed` sees only the
     /// newer read.
-    pub fn cancel(self: *TranscriptArchiveRead) void {
+    fn cancel(self: *TranscriptArchiveRead) void {
         const task = self.task orelse return;
         self.task = null;
         task.cancel_requested.store(true, .release);
@@ -2327,7 +2335,7 @@ pub const TranscriptArchiveRead = struct {
     }
 
     /// Frees each retired read that ended. The await finds its task done.
-    pub fn reapRetired(self: *TranscriptArchiveRead) void {
+    fn reapRetired(self: *TranscriptArchiveRead) void {
         var prev: ?*Task = null;
         var curr = self.retired_head;
         while (curr) |task| {
@@ -2351,7 +2359,7 @@ pub const TranscriptArchiveRead = struct {
     /// The owner's end, such as an agent's close on the input loop: stops
     /// every read, frees each that ended, and hands each that still runs to
     /// `handed_off` with the store it reads through, so the end never waits
-    /// for one (R2.1).
+    /// for one (RULES H3).
     pub fn deinit(self: *TranscriptArchiveRead) void {
         self.cancel();
         self.reapRetired();
@@ -2372,7 +2380,7 @@ const OwnedStore = hand_off.OwnedStore;
 /// freed, and goes with the last. The input loop frees the tasks that ended
 /// (`reapHandedOffTasks`), each of whose awaits finds its task done, and the
 /// exit awaits the rest (`awaitHandedOffTasks`), so no task is detached
-/// (R3.9). The process has one list, as it has one list of retired MCP
+/// (RULES D7). The process has one list, as it has one list of retired MCP
 /// hosts, since a closed agent's tasks outlive their owner.
 const HandedOffTasks = struct {
     mutex: std.Io.Mutex = .init,
@@ -2651,11 +2659,6 @@ pub const PendingInputRestore = struct {
 
     const alloc = std.heap.c_allocator;
 
-    pub fn isActive(self: *const PendingInputRestore) bool {
-        if (comptime !runtime_profile.host.durable_sessions) return false;
-        return self.state != .idle;
-    }
-
     pub fn needsFastPoll(self: *const PendingInputRestore) bool {
         if (comptime !runtime_profile.host.durable_sessions) return false;
         return switch (self.state) {
@@ -2723,7 +2726,7 @@ pub const PendingInputRestore = struct {
         }
     }
 
-    pub fn abandonActive(self: *PendingInputRestore, reason: []const u8) void {
+    fn abandonActive(self: *PendingInputRestore, reason: []const u8) void {
         if (comptime !runtime_profile.host.durable_sessions) return;
         switch (self.state) {
             .idle => return,
@@ -2796,7 +2799,7 @@ pub const PendingInputRestore = struct {
     }
 
     /// For the owner's end, which never waits for a task that still runs
-    /// (R2.1): frees an ended one, and hands a running one to `handed_off`
+    /// (RULES H3): frees an ended one, and hands a running one to `handed_off`
     /// with the store its reader reads through.
     fn endOrHandOff(task: *Task) void {
         task.cancel_requested.store(true, .release);
@@ -2907,8 +2910,10 @@ pub const Persistence = struct {
     launch_pair_choice: ?session_codec.ProviderModel = null,
     /// Whether the person chose the provider and model in a session of this
     /// launch (`personChose`), so `FX_PROVIDER` no longer moves a session
-    /// it resumes (R4.7).
+    /// it resumes (RULES H7).
     chose_pair: bool = false,
+    /// Newline-joined visible startup config warnings to re-show after a picker replaces the transcript.
+    startup_config_warnings: []u8 = &.{},
     session_picker: SessionPicker = .{},
     session_picker_load: SessionPickerLoad = .{},
     /// The picker's open of the session Enter chose, off the UI thread.
@@ -3007,7 +3012,7 @@ pub const Persistence = struct {
     /// in a static release-binary template.
     pub fn initInto(storage: *Persistence) void {
         comptime {
-            if (@typeInfo(Persistence).@"struct".field_names.len != 61) {
+            if (@typeInfo(Persistence).@"struct".field_names.len != 62) {
                 @compileError("update Persistence.initInto for the changed field set");
             }
         }
@@ -3034,6 +3039,7 @@ pub const Persistence = struct {
         storage.launch_effort_choice = null;
         storage.launch_pair_choice = null;
         storage.chose_pair = false;
+        storage.startup_config_warnings = &.{};
         storage.session_picker = .{};
         storage.session_picker_load = .{};
         storage.session_picker_open = .{};
@@ -3088,7 +3094,7 @@ pub const Persistence = struct {
     /// every session this launch opens later. A launch pair that still waits
     /// for its catalog is dropped too, so it never moves the session back to
     /// the launch's provider, and `FX_PROVIDER` no longer moves a session
-    /// this launch resumes (R4.7).
+    /// this launch resumes (RULES H7).
     pub fn personChose(self: *Persistence, alloc: Allocator, choice: PersonChoice) void {
         switch (choice) {
             .pair => {
@@ -3133,7 +3139,7 @@ pub const Persistence = struct {
         self.fork_copies.shrinkRetainingCapacity(kept);
         const task = turn_capture.ForkCopy.start(home, source_id, fork, copies) orelse return;
         self.fork_copies.append(alloc, task) catch |err| {
-            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_left err={s}", .{@errorName(err)});
+            debug_trace.logf("workspace", "event=workspace_capture_fork_refs_left err={t}", .{err});
             task.leave();
         };
     }
@@ -3184,6 +3190,7 @@ pub const Persistence = struct {
         if (self.process_model_override) |model| alloc.free(model);
         if (self.launch_choices.pair) |pair| alloc.free(pair.model);
         if (self.launch_pair_choice) |pair| alloc.free(pair.model);
+        if (self.startup_config_warnings.len > 0) alloc.free(self.startup_config_warnings);
         self.session_picker.deinit(alloc);
         self.session_picker_load.deinit();
         self.session_picker_open.deinit();
@@ -3197,7 +3204,7 @@ pub const Persistence = struct {
         // Only the main conversation keeps a draft. At exit `flushDraftForExit`
         // already ended its task; on `/close` of the first instance this runs on
         // the input loop, so a draft task still in flight goes to `handed_off`
-        // instead of awaiting here (R2.1, R3.9).
+        // instead of awaiting here (RULES H3, RULES D7).
         self.held_inputs.deinit(self.draft.alloc);
         if (self.draft.takeRunningTaskForHandOff()) |task| {
             handed_off.takeTask(&task.hand_off, null, &draft_saver.Task.hand_off_ops);
@@ -4981,7 +4988,7 @@ test "ending Persistence on the input loop while a draft open task still runs ha
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 }
 
-test "a handed-off draft save task keeps draft.lock until it ends so another window cannot collide (R3.6)" {
+test "a handed-off draft save task keeps draft.lock until it ends so another window cannot collide (RULES D2)" {
     if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -5110,7 +5117,7 @@ test "a handed-off draft save task keeps draft.lock until it ends so another win
         try std.testing.expectEqualStrings("stale from closed", kept.text);
 
         // Even before reapHandedOffTasks, the resumed window saves new work without overwrite.
-        resumed.flushForExit("new window draft", &.{}, &.{}, 64 * 1024, 4_000);
+        resumed.flushForExitBefore("new window draft", &.{}, &.{}, 64 * 1024, 4_000, null);
         awaitHandedOffTasks(null);
         try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 
@@ -5122,7 +5129,7 @@ test "a handed-off draft save task keeps draft.lock until it ends so another win
     }
 }
 
-test "resuming a saved session right after /close before reap restores the draft and saves later drafts (R3.4, R3.8)" {
+test "resuming a saved session right after /close before reap restores the draft and saves later drafts (RULES H1, RULES D9)" {
     if (comptime builtin.single_threaded or host_target.is_wasm) return error.SkipZigTest;
     const alloc = std.testing.allocator;
     const io = io_mod.getIo();
@@ -5184,7 +5191,7 @@ test "resuming a saved session right after /close before reap restores the draft
     reapHandedOffTasks();
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 
-    resumed.flushForExit("new work in window 2", &.{}, &.{}, 64 * 1024, 4_000);
+    resumed.flushForExitBefore("new work in window 2", &.{}, &.{}, 64 * 1024, 4_000, null);
     resumed.deinit();
 
     var verify: draft_saver.DraftSaver = .{ .alloc = alloc };
@@ -5318,7 +5325,7 @@ test "a new title request drops the running one at once, and that request goes o
     try std.testing.expectEqual(@as(usize, 0), handedOffTasksForTest());
 }
 
-test "applySessionPickerCatalogPage clears enter_while_loading when the list becomes ready (R3.8)" {
+test "applySessionPickerCatalogPage clears enter_while_loading when the list becomes ready (RULES D9)" {
     const alloc = std.testing.allocator;
     const catalog_alloc = std.heap.c_allocator;
     var cache: SessionPickerCatalogCache = .{};
@@ -5378,7 +5385,7 @@ test "title generation cancel drops an already-done turn 1 task, keeps attempted
     titles.markFirstTurnCompleted();
     titles.cancelForTurn();
     try std.testing.expect(!second.isCancelled());
-    // Shutdown (`requestStop`) still cancels unconditionally (RULES.md R3.9).
+    // Shutdown (`requestStop`) still cancels unconditionally (RULES.md D7).
     titles.requestStop();
     try std.testing.expect(second.isCancelled());
 }

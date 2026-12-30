@@ -13,7 +13,7 @@ const mrtr = @import("mrtr.zig");
 const elicitation_url = @import("elicitation_url.zig");
 const core = @import("../core/elicitation.zig");
 
-pub const Mode = core.Mode;
+const Mode = core.Mode;
 pub const Action = core.Action;
 
 /// Properties in one form.
@@ -29,11 +29,6 @@ pub const Field = struct {
     key: []const u8,
     kind: Kind,
     required: bool = false,
-    /// Raw JSON string tokens, for the host to show.
-    title: ?[]const u8 = null,
-    description: ?[]const u8 = null,
-    /// The raw JSON default, for the host to pre-fill.
-    default: ?[]const u8 = null,
     format: Format = .none,
     /// Bounds: the value for numbers, the length in code points for
     /// strings, the number of items for `choices`.
@@ -54,10 +49,6 @@ pub const Form = struct {
 
 pub const Request = struct {
     mode: Mode,
-    /// A raw JSON string token.
-    message: []const u8,
-    /// URL mode: the URL, written without escapes.
-    url: []const u8 = "",
     /// 2025 URL mode: a raw JSON string token.
     elicitation_id: ?[]const u8 = null,
 };
@@ -84,12 +75,12 @@ pub fn parse(params: []const u8, form: *Form) Error!Request {
         .form;
     if (mode == .form) {
         try readSchema(f[2] orelse return error.Unreadable, form);
-        return .{ .mode = .form, .message = message };
+        return .{ .mode = .form };
     }
     const url = wire.plainString(f[3] orelse return error.Unreadable) orelse return error.Unreadable;
     if (elicitation_url.classify(url) == .unreadable) return error.Unreadable;
     if (f[4]) |id| if (id[0] != '"') return error.Unreadable;
-    return .{ .mode = .url, .message = message, .url = url, .elicitation_id = f[4] };
+    return .{ .mode = .url, .elicitation_id = f[4] };
 }
 
 /// The modes `capabilities` (the client's, a JSON object) declares, read as
@@ -134,9 +125,9 @@ const property_fields = [_][]const u8{ "type", "title", "description", "default"
 fn readField(key: []const u8, schema: []const u8) Error!Field {
     var p: [property_fields.len]?[]const u8 = undefined;
     wire.objectFields(schema, &property_fields, &p) catch return error.Unreadable;
-    var field: Field = .{ .key = key, .kind = .string, .title = p[1], .description = p[2], .default = p[3] };
-    if (field.title) |t| if (t[0] != '"') return error.Unreadable;
-    if (field.description) |d| if (d[0] != '"') return error.Unreadable;
+    if (p[1]) |t| if (t[0] != '"') return error.Unreadable;
+    if (p[2]) |d| if (d[0] != '"') return error.Unreadable;
+    var field: Field = .{ .key = key, .kind = .string };
     const t = wire.plainString(p[0] orelse return error.Unreadable) orelse return error.Unreadable;
     if (std.mem.eql(u8, t, "string")) {
         if (p[4] orelse p[5]) |options| {
@@ -202,7 +193,6 @@ fn bound(raw: ?[]const u8, count: bool) Error!?f64 {
 const Option = struct {
     /// A raw JSON string token: what an answer holds.
     value: []const u8,
-    title: ?[]const u8,
 };
 
 /// Walks a choice's options. Stays in place between `init` and the last `next`.
@@ -215,27 +205,12 @@ pub const Options = struct {
 
     pub fn next(o: *Options) ?Option {
         const e = (o.elements.next() catch return null) orelse return null;
-        if (e[0] == '"') return .{ .value = e, .title = null };
-        var f: [2]?[]const u8 = undefined;
-        wire.objectFields(e, &.{ "const", "title" }, &f) catch return null;
-        return .{ .value = f[0].?, .title = f[1] };
+        if (e[0] == '"') return .{ .value = e };
+        var f: [1]?[]const u8 = undefined;
+        wire.objectFields(e, &.{"const"}, &f) catch return null;
+        return .{ .value = f[0].? };
     }
 };
-
-/// The form's defaults as content, `{}` when it has none: what the host
-/// pre-fills.
-fn writeDefaults(form: *const Form, out: *std.Io.Writer) std.Io.Writer.Error!void {
-    try out.writeByte('{');
-    var first = true;
-    for (form.slice()) |f| if (f.default) |d| {
-        if (!first) try out.writeByte(',');
-        first = false;
-        try out.writeAll(f.key);
-        try out.writeByte(':');
-        try out.writeAll(d);
-    };
-    try out.writeByte('}');
-}
 
 /// The host's answer: an action, and content exactly when a form is
 /// accepted.
@@ -266,16 +241,6 @@ pub fn readAnswer(mode: Mode, form: *const Form, raw: []const u8) AnswerError!An
     const answer: Answer = .{ .action = std.meta.stringToEnum(Action, name) orelse return error.InvalidAnswer, .content = f[1] };
     try check(mode, form, answer);
     return answer;
-}
-
-/// Writes an answer as JSON: `{"action":...}` and the content, if any.
-pub fn writeAnswer(out: *std.Io.Writer, answer: Answer) std.Io.Writer.Error!void {
-    try out.print("{{\"action\":\"{s}\"", .{@tagName(answer.action)});
-    if (answer.content) |content| {
-        try out.writeAll(",\"content\":");
-        try out.writeAll(content);
-    }
-    try out.writeByte('}');
 }
 
 fn validContent(form: *const Form, content: []const u8) bool {
@@ -432,7 +397,6 @@ test "reads the spec's form and URL examples" {
         \\{"mode":"url","url":"https://mcp.example.com/ui/set_api_key","message":"Please provide your API key to continue.","elicitationId":"550e8400"}
     , &form);
     try testing.expectEqual(Mode.url, url.mode);
-    try testing.expectEqualStrings("https://mcp.example.com/ui/set_api_key", url.url);
     try testing.expectEqualStrings("\"550e8400\"", url.elicitation_id.?);
 }
 
@@ -453,7 +417,6 @@ test "reads every field kind the spec allows" {
     try options.init(&form.fields[5]);
     const o = options.next().?;
     try testing.expectEqualStrings("\"#F00\"", o.value);
-    try testing.expectEqualStrings("\"Red\"", o.title.?);
     try testing.expect(options.next() == null);
 }
 
@@ -497,7 +460,6 @@ test "an unsafe URL is read, so that the host declines it and says why; only an 
         const text = try std.mem.print(&params, "{{\"mode\":\"url\",\"message\":\"m\",\"url\":\"{s}\"}}", .{url});
         const request = try parse(text, &form);
         try testing.expectEqual(Mode.url, request.mode);
-        try testing.expectEqualStrings(url, request.url);
     }
     for ([_][]const u8{ "https://example.com/x ", " https://example.com/x", "https://u@example.com/x", "not a url", "https://example.com\\n", "https://[::1]\xc2\xa0" }) |url| {
         var params: [128]u8 = undefined;
@@ -513,20 +475,6 @@ test "a Punycode or non-ASCII host is read like any other: the host warns about 
         \\{"mode":"url","message":"m","url":"https://www.xn--pple-43d.com/login"}
     , &form);
     _ = try parse("{\"mode\":\"url\",\"message\":\"m\",\"url\":\"https://\xc3\xa9x.com/\"}", &form);
-}
-
-test "writes the defaults the suite's SEP-1034 scenario asks for" {
-    var form: Form = .{};
-    _ = try parse(
-        \\{"message":"m","requestedSchema":{"type":"object","properties":{"name":{"type":"string","default":"John Doe"},"age":{"type":"integer","default":30},"score":{"type":"number","default":95.5},"status":{"type":"string","enum":["active","inactive","pending"],"default":"active"},"verified":{"type":"boolean","default":true},"note":{"type":"string"}},"required":[]}}
-    , &form);
-    var buffer: [256]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&buffer);
-    try writeDefaults(&form, &out);
-    try testing.expectEqualStrings(
-        \\{"name":"John Doe","age":30,"score":95.5,"status":"active","verified":true}
-    , out.buffered());
-    try check(.form, &form, .{ .action = .accept, .content = out.buffered() });
 }
 
 test "checks form content against the schema" {
@@ -605,12 +553,6 @@ test "content goes only with a form accept" {
     try testing.expectError(error.InvalidAnswer, readAnswer(.form, &form,
         \\{"action":"maybe"}
     ));
-    var buffer: [64]u8 = undefined;
-    var out: std.Io.Writer = .fixed(&buffer);
-    try writeAnswer(&out, read);
-    try testing.expectEqualStrings(
-        \\{"action":"accept","content":{}}
-    , out.buffered());
 }
 
 test "the declared modes are read as multi round-trip requests read them" {

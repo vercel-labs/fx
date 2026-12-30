@@ -52,7 +52,7 @@ pub const Size = struct {
 
     /// The provider counted `measured` tokens for a request estimated at
     /// `estimated`.
-    pub const Correction = struct { estimated: usize, measured: usize };
+    const Correction = struct { estimated: usize, measured: usize };
 
     /// `tokens` as the provider counts them, in fx's estimate.
     fn estimate(self: Size, tokens: usize) usize {
@@ -196,7 +196,7 @@ const max_no_progress_compactions: usize = 3;
 
 /// What the turn does about compaction at a request
 /// (`tests/tla/compaction/CompactionHold.tla`).
-pub const Next = enum {
+const Next = enum {
     /// Send the request as it is.
     send,
     compact,

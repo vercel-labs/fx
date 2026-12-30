@@ -48,6 +48,7 @@ pub const agent_stream_provider = stream_provider.Provider{
     // keep it only after the exact messages it was written after.
     .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
     .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+    .image_limits_fn = vercel_model_policy.openaiImageLimits,
 };
 
 fn validateModel(model: []const u8) !void {
@@ -259,7 +260,7 @@ pub fn extraHeaders(
     return buf[0..count];
 }
 
-pub const RequestAuthHeaders = struct {
+const RequestAuthHeaders = struct {
     authorization: ?[]u8 = null,
     account_id: ?[]u8 = null,
 
@@ -392,25 +393,42 @@ pub fn completeFromStream(
     reader: *std.Io.Reader,
     progress: ?sse_stream.Progress,
 ) !stream_provider.Result {
+    return completeFromStreamWith(alloc, request, reader, progress, consumeDefaultSseCallbacks);
+}
+
+/// Parses one successful Responses event stream with `consume` and masks the
+/// request credential in any completion failure detail. The result owns the
+/// completion.
+pub fn completeFromStreamWith(
+    alloc: Allocator,
+    request: stream_provider.ModelRequest,
+    reader: *std.Io.Reader,
+    progress: ?sse_stream.Progress,
+    comptime consume: anytype,
+) !stream_provider.Result {
     var events = request.events;
     var key_slot: [1][]const u8 = undefined;
-    var completion = try consumeSseCallbacks(
+    const callbacks: responses_protocol.StreamCallbacks = .{
+        .context = &events,
+        .on_content = stream_provider.EventSink.onContentChunk,
+        .on_tool_start = stream_provider.EventSink.onToolStart,
+        .on_reasoning = stream_provider.EventSink.onReasoningChunk,
+        .on_reasoning_start = stream_provider.EventSink.onReasoningStart,
+        .on_tool_input = stream_provider.EventSink.onToolInputChunk,
+        .on_tool_input_progress = stream_provider.EventSink.onToolInputProgress,
+    };
+    const conversation: tool_call_ids.Conversation = .{
+        .messages = request.messages,
+        .current_turn_messages = request.current_turn_messages,
+    };
+    var completion = try consume(
         alloc,
         reader,
-        .{
-            .context = &events,
-            .on_content = stream_provider.EventSink.onContentChunk,
-            .on_tool_start = stream_provider.EventSink.onToolStart,
-            .on_reasoning = stream_provider.EventSink.onReasoningChunk,
-            .on_reasoning_start = stream_provider.EventSink.onReasoningStart,
-            .on_tool_input = stream_provider.EventSink.onToolInputChunk,
-            .on_tool_input_progress = stream_provider.EventSink.onToolInputProgress,
-        },
+        callbacks,
         request.cancel_flag,
         request.content_capture_limit,
-        .{},
         progress,
-        .{ .messages = request.messages, .current_turn_messages = request.current_turn_messages },
+        conversation,
         chat_completions_protocol.secretList(&key_slot, request.credential.secret()),
     );
     errdefer {
@@ -428,41 +446,17 @@ pub fn completeFromStream(
     } };
 }
 
-fn consumeSse(
+fn consumeDefaultSseCallbacks(
     alloc: Allocator,
     reader: *std.Io.Reader,
-    callback_ctx: *anyopaque,
-    on_content_chunk: stream_provider.StreamCallback,
-    on_tool_start: ?stream_provider.ToolStartCallback,
-    on_reasoning_chunk: ?stream_provider.StreamCallback,
-    on_reasoning_start: ?stream_provider.ReasoningStartCallback,
-    on_tool_input_chunk: ?stream_provider.StreamCallback,
+    callbacks: responses_protocol.StreamCallbacks,
     cancel_flag: *std.atomic.Value(bool),
     content_capture_limit: ?usize,
-    limits: CodexLimits,
     progress: ?sse_stream.Progress,
     conversation: tool_call_ids.Conversation,
-    /// The token the request sent, which the failure detail masks.
     secrets: []const []const u8,
 ) !types.ModelCompletion {
-    return consumeSseCallbacks(
-        alloc,
-        reader,
-        .{
-            .context = callback_ctx,
-            .on_content = on_content_chunk,
-            .on_tool_start = on_tool_start,
-            .on_reasoning = on_reasoning_chunk,
-            .on_reasoning_start = on_reasoning_start,
-            .on_tool_input = on_tool_input_chunk,
-        },
-        cancel_flag,
-        content_capture_limit,
-        limits,
-        progress,
-        conversation,
-        secrets,
-    );
+    return consumeSseCallbacks(alloc, reader, callbacks, cancel_flag, content_capture_limit, .{}, progress, conversation, secrets);
 }
 
 fn consumeSseCallbacks(
@@ -587,6 +581,49 @@ test "OpenAI Codex omits reasoning when effort is auto" {
     defer std.testing.allocator.free(auto_body);
     try std.testing.expectEqualStrings(omitted, auto_body);
     try std.testing.expect(std.mem.find(u8, auto_body, "\"reasoning\"") == null);
+}
+
+test "codex request ignores omit reasoning summary" {
+    const alloc = std.testing.allocator;
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const base_default = try buildRequest(alloc, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .omit_reasoning_summary = false },
+    });
+    defer alloc.free(base_default);
+    const omit_default = try buildRequest(alloc, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .omit_reasoning_summary = true },
+    });
+    defer alloc.free(omit_default);
+    try std.testing.expectEqualStrings(base_default, omit_default);
+    try std.testing.expect(std.mem.find(u8, omit_default, "reasoningSummary") == null);
+
+    const base_reasoning = try buildRequest(alloc, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .auto,
+        .provider_options = .{ .reasoning = types.ReasoningEffort.literal("high"), .fast = true, .omit_reasoning_summary = false },
+    });
+    defer alloc.free(base_reasoning);
+    const omit_reasoning = try buildRequest(alloc, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .auto,
+        .provider_options = .{ .reasoning = types.ReasoningEffort.literal("high"), .fast = true, .omit_reasoning_summary = true },
+    });
+    defer alloc.free(omit_reasoning);
+    try std.testing.expectEqualStrings(base_reasoning, omit_reasoning);
+    try std.testing.expect(std.mem.find(u8, omit_reasoning, "\"summary\":\"auto\"") != null);
+    try std.testing.expect(std.mem.find(u8, omit_reasoning, "reasoningSummary") == null);
 }
 
 test "OpenAI Codex sends the instructions as one developer item first in input" {
@@ -1159,15 +1196,15 @@ test "OpenAI Codex SSE maps text reasoning tools and usage" {
     var capture: Capture = .{};
     defer capture.content.deinit(std.testing.allocator);
     defer capture.reasoning.deinit(std.testing.allocator);
-    const completion = try consumeSse(
+    const completion = try consumeSseCallbacks(
         std.testing.allocator,
         &reader,
-        &capture,
-        Capture.contentChunk,
-        Capture.toolStart,
-        Capture.reasoningChunk,
-        null,
-        null,
+        .{
+            .context = &capture,
+            .on_content = Capture.contentChunk,
+            .on_tool_start = Capture.toolStart,
+            .on_reasoning = Capture.reasoningChunk,
+        },
         &cancelled,
         null,
         .{},
@@ -1239,17 +1276,15 @@ fn consumeOpenAICodexTestSse(sse_text: []const u8, limits: CodexLimits) !types.M
     var reader: std.Io.Reader = .fixed(sse_text);
     var cancelled = std.atomic.Value(bool).init(false);
     var callback_context: u8 = 0;
-    return consumeSse(
+    return consumeSseCallbacks(
         std.testing.allocator,
         &reader,
-        &callback_context,
-        struct {
-            fn ignore(_: *anyopaque, _: []const u8) void {}
-        }.ignore,
-        null,
-        null,
-        null,
-        null,
+        .{
+            .context = &callback_context,
+            .on_content = struct {
+                fn ignore(_: *anyopaque, _: []const u8) void {}
+            }.ignore,
+        },
         &cancelled,
         null,
         limits,
@@ -1447,7 +1482,21 @@ fn fuzzResponsesChunkedStream(_: void, smith: *std.testing.Smith) !void {
     var source = fixed.limited(.unlimited, read_buffer);
     var deltas: stream_fuzz.Deltas = .{ .alloc = arena };
     var cancelled = std.atomic.Value(bool).init(false);
-    const completion = try consumeSse(std.testing.allocator, &source.interface, &deltas, stream_fuzz.Deltas.onContent, null, stream_fuzz.Deltas.onReasoning, null, null, &cancelled, null, .{}, null, .{}, &.{stream_fuzz.held_key});
+    const completion = try consumeSseCallbacks(
+        std.testing.allocator,
+        &source.interface,
+        .{
+            .context = &deltas,
+            .on_content = stream_fuzz.Deltas.onContent,
+            .on_reasoning = stream_fuzz.Deltas.onReasoning,
+        },
+        &cancelled,
+        null,
+        .{},
+        null,
+        .{},
+        &.{stream_fuzz.held_key},
+    );
     defer {
         if (completion.content) |value| std.testing.allocator.free(@constCast(value));
         types.freeToolCallSlice(std.testing.allocator, @constCast(completion.tool_calls));
@@ -1473,7 +1522,7 @@ fn consumeCodexTestSseSending(reader: *std.Io.Reader, secrets: []const []const u
     const ignore = struct {
         fn chunk(_: *anyopaque, _: []const u8) void {}
     }.chunk;
-    return consumeSse(std.testing.allocator, reader, &callback_context, ignore, null, null, null, null, &cancelled, null, .{}, null, .{}, secrets);
+    return consumeSseCallbacks(std.testing.allocator, reader, .{ .context = &callback_context, .on_content = ignore }, &cancelled, null, .{}, null, .{}, secrets);
 }
 
 fn freeCodexFailedCompletion(completion: types.ModelCompletion) void {

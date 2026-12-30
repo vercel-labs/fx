@@ -32,7 +32,9 @@ pub fn provider(context: *Context) stream_provider.Provider {
         .project_replay_fn = gemini_interactions_protocol.project_replay,
         .binds_reasoning_fn = vercel_model_policy.bindsReasoningAnyForm,
         .from_openai_or_anthropic_fn = vercel_model_policy.fromOpenAIOrAnthropic,
+        .image_limits_fn = vercel_model_policy.geminiStudioImageLimits,
         .fixed_efforts_fn = google_gemini.fixedEfforts,
+        .max_request_bytes = gemini_interactions_protocol.max_request_bytes,
     };
 }
 
@@ -145,6 +147,7 @@ fn mapHttpError(
         .detail = detail,
         .retry_after_seconds = plan.retry_after_seconds,
         .resend_waits_ms = plan.resend_waits_ms,
+        .image_refusal = plan.image_refusal,
         .ownership = .owned,
     } };
 }

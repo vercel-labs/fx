@@ -132,7 +132,6 @@ function fakeGatewayEnv(
     FX_FAST: undefined,
     FX_ULTRAFAST: undefined,
     FX_PERMISSION_MODE: undefined,
-    FX_FIRST_CALL_TOOL_CHOICE: undefined,
     ...extra,
   };
 }
@@ -1568,7 +1567,7 @@ describe("ultrafast fake Gateway", () => {
           await waitForGatewayModelCatalog(gateway);
           await session.sendKeys("C-p");
           const catalog = await session.waitForPane(
-            (pane) => /^models\s/m.test(pane) && pane.includes(ULTRA_MODEL),
+            (pane) => /^Models\s/m.test(pane) && pane.includes(ULTRA_MODEL),
             TIMEOUT,
           );
           expect(catalog).toContain(ULTRA_MODEL);
@@ -2183,7 +2182,6 @@ function subscriptionEnv(root: IsolatedRoot, gateway: SubscriptionGateway) {
     FX_FAST: undefined,
     FX_ULTRAFAST: undefined,
     FX_PERMISSION_MODE: undefined,
-    FX_FIRST_CALL_TOOL_CHOICE: undefined,
     ...gateway.env,
   };
 }

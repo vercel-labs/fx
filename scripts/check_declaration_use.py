@@ -2,7 +2,7 @@
 
 Both are dead weight that agents copy: an unused declaration is dead code, and
 a needless `pub` says that other files depend on a name that they never use
-(AGENTS.md: use `pub` only for declarations used outside the file).
+(docs/reference.md: use `pub` only for declarations used outside the file).
 
 scripts/zig_facts.py reads every tracked Zig file with Zig's own parser, so a
 name in a comment never counts as a use. A name inside a string literal counts

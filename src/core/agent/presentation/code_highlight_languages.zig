@@ -1,4 +1,5 @@
 const std = @import("std");
+const packed_words = @import("../../shared/packed_words.zig");
 
 const Allocator = std.mem.Allocator;
 
@@ -49,7 +50,7 @@ const BlockCommentKind = enum(u8) {
     }
 };
 
-pub const Detection = enum(u8) {
+const Detection = enum(u8) {
     none,
     typescript_assertion,
     json,
@@ -155,28 +156,7 @@ const double_quote = &[_]u8{'"'};
 const double_single_quotes = &[_]u8{ '"', '\'' };
 const shell_quotes = &[_]u8{ '"', '\'', '`' };
 
-fn packedWordsLen(comptime words: anytype) usize {
-    @setEvalBranchQuota(10_000);
-    comptime var len: usize = 0;
-    inline for (words) |word| {
-        if (word.len > std.math.maxInt(u8)) @compileError("syntax word is too long");
-        len += 1 + word.len;
-    }
-    return len;
-}
-
-pub fn packWords(comptime words: anytype) [packedWordsLen(words)]u8 {
-    @setEvalBranchQuota(100_000);
-    var result: [packedWordsLen(words)]u8 = undefined;
-    comptime var offset: usize = 0;
-    inline for (words) |word| {
-        result[offset] = word.len;
-        offset += 1;
-        @memcpy(result[offset..][0..word.len], word);
-        offset += word.len;
-    }
-    return result;
-}
+const packWords = packed_words.pack;
 
 test "packed syntax words retain exact boundaries" {
     for (profiles) |profile| {
@@ -861,20 +841,8 @@ test "infer detects diff patches without a fence label" {
     try std.testing.expect(infer(alloc, "plain prose about --- things") == null);
 }
 
-fn typeContainsPointer(comptime T: type) bool {
-    return switch (@typeInfo(T)) {
-        .pointer => true,
-        .optional => |opt| typeContainsPointer(opt.child),
-        .@"struct" => |info| inline for (info.field_types) |field_type| {
-            if (typeContainsPointer(field_type)) break true;
-        } else false,
-        .array => |arr| typeContainsPointer(arr.child),
-        else => false,
-    };
-}
-
 test "Profile holds no pointers or slices" {
-    try std.testing.expect(!typeContainsPointer(Profile));
+    try std.testing.expect(!packed_words.typeContainsPointer(Profile));
 }
 
 test "packed profiles match source specs entry by entry" {

@@ -39,6 +39,8 @@ type FixtureOptions = {
   script?: string | null;
   status?: string;
   sessionLabel?: string;
+  /// Opens fx in the home folder, with rex installed inside it.
+  openInHome?: boolean;
 };
 
 /// A fake `rex` that keeps the session label in `label` and Rex's rename
@@ -71,8 +73,8 @@ function createFixture(options: FixtureOptions = {}): Fixture {
   const root = realpathSync(createIsolatedTestHome());
   try {
     const home = join(root, "home");
-    const workspace = join(root, "workspace");
-    const rexBin = join(root, "rexbin");
+    const workspace = options.openInHome ? home : join(root, "workspace");
+    const rexBin = options.openInHome ? join(home, "Library", "rex", "bin") : join(root, "rexbin");
     mkdirSync(join(home, ".fx"), { recursive: true });
     mkdirSync(workspace, { recursive: true });
     mkdirSync(rexBin, { recursive: true });
@@ -250,6 +252,17 @@ test.skipIf(!tmuxAvailable())(
         await session.kill();
         gateway.stop();
       }
+    }),
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "names the Rex session when fx is opened in the home folder that holds rex",
+  () =>
+    withFixture({ openInHome: true }, async (fixture) => {
+      await runChat(fixture, () => waitForTrace(fixture, RENAMED).then(() => {}));
+      expect(sessionLabel(fixture)).toBe(PROMPT);
+      expect(readText(fixture.stderr)).toBe("");
     }),
   TEST_TIMEOUT,
 );

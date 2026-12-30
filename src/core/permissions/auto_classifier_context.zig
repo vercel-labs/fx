@@ -90,7 +90,7 @@ fn canonicalCountLine(line: []const u8, label: []const u8) bool {
 
 /// The message that opened a turn, with who wrote it. A caller names both:
 /// the author decides whether the text is a request of the user's.
-pub const Opener = struct {
+const Opener = struct {
     author: types.MessageAuthor,
     text: []const u8,
 };
@@ -99,7 +99,7 @@ pub const Opener = struct {
 /// as the user's intent: the user's requests in `history`, then `opener` as
 /// the current request when the user wrote it. A turn an agent's message
 /// opened, such as a subagent's report, trusts the user's last request, or
-/// none; its text never stands as the user's (R4.4). A null `opener` reads
+/// none; its text never stands as the user's (RULES S2). A null `opener` reads
 /// the history alone, as a check between turns does. The turn builds it once,
 /// when it starts, so a turn queued behind another reads that one too
 /// (`tests/tla/auto_classifier/TrustedContext.tla` TrustOnlyUser). Compacted

@@ -12,6 +12,9 @@ const json_depth = @import("../shared/json_depth.zig");
 const profile_paths = @import("../shared/profile_paths.zig");
 const config_runtime = @import("../config/config_runtime.zig");
 const project_config = @import("../mcp/project_config.zig");
+const workspace_config = @import("../mcp/workspace_config.zig");
+pub const formatChangedServer = project_config.formatChangedServer;
+pub const commandLine = @import("config.zig").commandLine;
 const config_file = @import("config_file.zig");
 const credentials = @import("credentials.zig");
 const kept_sign_outs = @import("kept_sign_outs.zig");
@@ -37,7 +40,6 @@ const cli_flags = @import("../cli/cli_flags.zig");
 const command_specs = @import("../slash_commands/command_specs.zig");
 const builtin_commands = @import("../../builtins/commands.zig");
 const settings_messages = @import("../cli/settings_messages.zig");
-const OptionDoc = command_specs.OptionDoc;
 const Status = runtime_mod.Status;
 pub const Notify = runtime_mod.Notify;
 
@@ -79,7 +81,7 @@ pub const Command = union(enum) {
     login: struct { name: []const u8, browser: bool },
     logout: []const u8,
     /// Null approves every project server.
-    approve: ?[]const u8,
+    approve: struct { name: ?[]const u8, expected: u64 = 0 },
     reject: []const u8,
     call: mcp_call_client.Command,
 };
@@ -151,8 +153,7 @@ pub fn parse(arena: Allocator, surface: Surface, args: []const []const u8) Alloc
             .json => json = true,
             .project => project = true,
             .global => profile = true,
-            // The flag parser refuses a removed `--profile` before it gets here.
-            .profile => return usage(arena, verb, "{s} {s}: --profile was removed; use --global", .{ p, @tagName(verb) }),
+            .profile => unreachable,
             .all => all = true,
             .no_browser => no_browser = true,
             .no_login => no_login = true,
@@ -177,8 +178,11 @@ pub fn parse(arena: Allocator, surface: Surface, args: []const []const u8) Alloc
         .add => {
             if (n.len == 0) return usage(arena, verb, "{s} add needs a NAME.", .{p});
             const name = n[0];
-            if (!isValidServerName(name))
+            if (!isValidServerName(name)) {
+                if (project_config.serverNameReadsAsOption(name))
+                    return usage(arena, verb, "'{s}' can't be a server name: it can't start with '-'.", .{name});
                 return usage(arena, verb, "'{s}' can't be a server name: use letters, digits, '-' and '_'.", .{name});
+            }
             if (project and profile) return usage(arena, verb, "Use --project or --global, not both.", .{});
             const file: config_file.File = if (project) .project else .profile;
             if (dash < rest.len) {
@@ -219,7 +223,7 @@ pub fn parse(arena: Allocator, surface: Surface, args: []const []const u8) Alloc
         },
         .approve => {
             if (all and n.len > 0) return usage(arena, verb, "{s} approve takes a NAME or --all, not both.", .{p});
-            if (all) return .{ .command = .{ .approve = null } };
+            if (all) return .{ .command = .{ .approve = .{ .name = null } } };
         },
         else => {},
     }
@@ -233,7 +237,7 @@ pub fn parse(arena: Allocator, surface: Surface, args: []const []const u8) Alloc
         },
         .login => .{ .login = .{ .name = name, .browser = !no_browser } },
         .logout => .{ .logout = name },
-        .approve => .{ .approve = name },
+        .approve => .{ .approve = .{ .name = name } },
         .reject => .{ .reject = name },
         .list, .add, .call => unreachable,
     } };
@@ -338,22 +342,22 @@ const JsonOut = struct {
 };
 
 const overview = [_][2][]const u8{
-    .{ "list", "configured servers; starts none" },
-    .{ "show NAME", "connect to NAME: status, version, tools" },
-    .{ "add NAME URL", "add an HTTP server" },
-    .{ "add NAME -- CMD [ARGS...]", "add a stdio server" },
-    .{ "add slack", "add Slack's server" },
-    .{ "remove NAME", "remove a server and its login" },
-    .{ "login NAME", "sign in to an HTTP server" },
-    .{ "logout NAME", "sign out and delete the login" },
-    .{ "approve NAME | --all", "approve project servers from .mcp.json" },
-    .{ "reject NAME", "reject a project server" },
-    .{ "call TOOL [JSON | -]", "run an MCP tool from a command fx runs" },
-    .{ "call list | search | help", "find MCP tools and their arguments" },
+    .{ "list", "Configured servers; starts none" },
+    .{ "show NAME", "Connect to NAME: status, version, tools" },
+    .{ "add NAME URL", "Add an HTTP server" },
+    .{ "add NAME -- CMD [ARGS...]", "Add a stdio server" },
+    .{ "add slack", "Add Slack's server" },
+    .{ "remove NAME", "Remove a server and its login" },
+    .{ "login NAME", "Sign in to an HTTP server" },
+    .{ "logout NAME", "Sign out and delete the login" },
+    .{ "approve NAME | --all", "Approve project servers from .mcp.json" },
+    .{ "reject NAME", "Reject a project server" },
+    .{ "call TOOL [JSON | -]", "Run an MCP tool from a command fx runs" },
+    .{ "call list | search | help", "Find MCP tools and their arguments" },
 };
 
 /// The usage of one verb, or of every verb.
-pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
+fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
     const p = surface.prog();
     const json = if (surface == .cli) " [--json]" else "";
     const v = verb orelse {
@@ -372,13 +376,13 @@ pub fn writeUsage(w: *Writer, surface: Surface, verb: ?Verb) Writer.Error!void {
             \\usage: {s} add [--global | --project] [--no-login] [--header K=V]... NAME URL
             \\       {s} add [--global | --project] [--env K=V]... NAME -- COMMAND [ARGS...]
             \\       {s} add [--global | --project] [--no-login] slack
-            \\  --global    write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default
-            \\  --project   write ./.mcp.json
-            \\  --no-login  don't sign in to an HTTP server that needs a login
+            \\  --global    Write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default
+            \\  --project   Write ./.mcp.json
+            \\  --no-login  Don't sign in to an HTTP server that needs a login
             \\
         , .{ p, p, p }),
         .remove => try fmt_rt.print(w, "usage: {s} remove [--global | --project] NAME\n", .{p}),
-        .login => try fmt_rt.print(w, "usage: {s} login [--no-browser] NAME\n  --no-browser  print the address instead of opening it\n", .{p}),
+        .login => try fmt_rt.print(w, "usage: {s} login [--no-browser] NAME\n  --no-browser  Print the address instead of opening it\n", .{p}),
         .logout => try fmt_rt.print(w, "usage: {s} logout NAME\n", .{p}),
         .approve => try fmt_rt.print(w, "usage: {s} approve NAME | --all\n", .{p}),
         .reject => try fmt_rt.print(w, "usage: {s} reject NAME\n", .{p}),
@@ -517,7 +521,7 @@ const KeptSignOutRetry = struct {
     }
 
     fn notTold(dropped: u32, write_err: anyerror) error{NotTold} {
-        debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported, kept for the next retry count={d} err={s}", .{ dropped, @errorName(write_err) });
+        debug_trace.logf("mcp", "dropped MCP kept sign-outs not reported, kept for the next retry count={d} err={t}", .{ dropped, write_err });
         return error.NotTold;
     }
 };
@@ -591,20 +595,55 @@ test "a dropped MCP sign-outs line that a hang-up drops at its flush is not told
     try testing.expect(terminal.gone);
 }
 
+/// Converts a typed `/mcp` menu selection into a `Command` without re-parsing
+/// the server name as command-line arguments.
+pub fn menuCommand(item: menu.Run) Command {
+    return switch (item.choice) {
+        .login => .{ .login = .{ .name = item.server, .browser = true } },
+        .logout => .{ .logout = item.server },
+        .approve => .{ .approve = .{ .name = item.server, .expected = item.expected } },
+        .reject => .{ .reject = item.server },
+        .remove => .{ .remove = .{
+            .name = item.server,
+            .file = switch (item.source) {
+                .profile => .profile,
+                .workspace => .project,
+                .acp => null,
+            },
+        } },
+    };
+}
+
 /// Runs `fx mcp ARGS` or `/mcp ARGS` and returns the exit code: 0 for
 /// success, 1 for a failure, 2 for a usage mistake. `call` has more; see
 /// `mcp_call_client.exit`.
 pub fn run(c: Context, args: []const []const u8) u8 {
     var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
     defer arena_state.deinit();
-    const arena = arena_state.allocator();
-    const code = runParsed(c, arena, args) catch |err| code: {
-        debug_trace.logf("mcp", "MCP verb failed args0={s} err={s}", .{ if (args.len > 0) args[0] else "", @errorName(err) });
+    const code = runParsed(c, arena_state.allocator(), args) catch |err| code: {
+        debug_trace.logf("mcp", "MCP verb failed args0={s} err={t}", .{ if (args.len > 0) args[0] else "", err });
         break :code reportFailure(c.err, c.surface, err);
     };
+    flush(c);
+    return code;
+}
+
+/// Runs a pre-typed `Command` without parsing argument words.
+pub fn runCommand(c: Context, command: Command) u8 {
+    var arena_state: std.heap.ArenaAllocator = .init(c.gpa);
+    defer arena_state.deinit();
+    const code = executeCommand(c, arena_state.allocator(), command) catch |err| code: {
+        debug_trace.logf("mcp", "MCP verb failed cmd={s} err={t}", .{ @tagName(command), err });
+        break :code reportFailure(c.err, c.surface, err);
+    };
+    flush(c);
+    return code;
+}
+
+fn flush(c: Context) void {
+    // Best-effort flush before returning exit code; callers inspect stream hang-up separately.
     c.out.flush() catch {};
     c.err.flush() catch {};
-    return code;
 }
 
 /// The exit code for a verb that failed, after saying why on `err_writer`. A
@@ -663,6 +702,11 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
             return 2;
         },
     };
+    return executeCommand(c, arena, command);
+}
+
+fn executeCommand(c: Context, arena: Allocator, command: Command) !u8 {
+    @branchHint(.cold);
     // Trust comes only from the person, so fx's own agent cannot approve a project server, by name or with --all.
     // This is the one check for `fx mcp approve`, `/mcp approve`, and the /mcp menu's Approve, and it comes before any
     // file is read. Rejecting a server only takes trust away, so the agent may.
@@ -689,8 +733,8 @@ fn runParsed(c: Context, arena: Allocator, args: []const []const u8) !u8 {
         .remove => |r| remove(c, arena, r.name, r.file),
         .login => |l| login(c, arena, l.name, l.browser),
         .logout => |name| logout(c, arena, name),
-        .approve => |name| trust(c, arena, if (name) |n| .{ .approve = n } else .approve_all),
-        .reject => |name| trust(c, arena, .{ .reject = name }),
+        .approve => |a| trust(c, arena, a.name, false, a.expected),
+        .reject => |name| trust(c, arena, name, true, 0),
         .call => |asked| mcp_call_client.run(arena, io_mod.getIo(), c.out, c.err, asked),
     };
 }
@@ -807,9 +851,9 @@ fn list(c: Context, arena: Allocator, json: bool) !u8 {
     defer if (host) |h| c.hosts.release(c.hosts.context, h);
     // A command that names no program shows as the terminal's list shows it. The owner answers the login pick-up
     // after it, so the statuses read below hold its result.
-    if (host) |h| h.runtime.checkCommands() catch |err| debug_trace.logf("mcp", "MCP commands not checked err={s}", .{@errorName(err)});
+    if (host) |h| h.runtime.checkCommands() catch |err| debug_trace.logf("mcp", "MCP commands not checked err={t}", .{err});
     // A login another fx saved since counts before statuses are read.
-    if (host) |h| h.runtime.pickUpLogins() catch |err| debug_trace.logf("mcp", "MCP saved logins not checked err={s}", .{@errorName(err)});
+    if (host) |h| h.runtime.pickUpLogins() catch |err| debug_trace.logf("mcp", "MCP saved logins not checked err={t}", .{err});
     const statuses: []Status = if (host) |h| try h.runtime.statuses(arena) else try arena.alloc(Status, 0);
     if (host) |h| if (h.runtime.shareHome()) |share_home| peekOwner(arena, share_home, statuses, c.surface);
     if (host) |h| try writeNotes(c, arena, h);
@@ -839,7 +883,7 @@ fn peekOwner(arena: Allocator, share_home: []const u8, statuses: []Status, surfa
     for (statuses) |s| if (s.share_key) |key| if (takesPeek(surface, s)) keys.append(arena, key) catch return;
     if (keys.items.len == 0) return;
     const answers = owner_client.peek(io_mod.getIo(), arena, share_home, keys.items, owner_peek_ms) catch |err| {
-        debug_trace.logf("mcp", "MCP owner not asked what it runs reason={s}", .{@errorName(err)});
+        debug_trace.logf("mcp", "MCP owner not asked what it runs reason={t}", .{err});
         return;
     };
     putPeeked(statuses, answers, surface);
@@ -1067,7 +1111,7 @@ fn show(c: Context, arena: Allocator, name: []const u8, json: bool) !u8 {
         try fmt_rt.print(w, "  source     {s}\n", .{fileLabel(sourceFile(status))});
         if (status.last_error) |e| try fmt_rt.print(w, "  error      {s}\n", .{try safe(arena, e)});
         if (status.needs_login) try fmt_rt.print(w, "  next       {s} login {s}\n", .{ c.surface.prog(), try safe(arena, name) });
-        if (status.state == .waiting_for_approval) try fmt_rt.print(w, "  next       {s} approve {s}\n", .{ c.surface.prog(), try safe(arena, name) });
+        if (status.state == .waiting_for_approval and text_utils.isTerminalSafe(name) and name.len <= 240) try fmt_rt.print(w, "  next       {s} {s}\n", .{ c.surface.prog(), try commandLine(arena, "approve", &.{name}) });
         if (tools.len > 0) {
             try fmt_rt.print(w, "  tools      {d}\n", .{tools.len});
             var width: usize = 0;
@@ -1132,7 +1176,7 @@ fn add(c: Context, arena: Allocator, name: []const u8, file: config_file.File, e
     c.hosts.changed(c.hosts.context);
     try fmt_rt.print(c.out, "Added {s} to {s}.\n", .{ name, fileLabel(file) });
     const other: config_file.File = if (file == .project) .profile else .project;
-    if (try defines(c, arena, other, if (other == .project) p.project else p.profile, name)) {
+    if (try defines(arena, other, if (other == .project) p.project else p.profile, name)) {
         try fmt_rt.print(c.out, "{s} is also in {s}; the one in {s}/mcp.json is used.\n", .{ name, fileLabel(other), profile_paths.displayRoot() });
     }
     // A project server waits for approval before it can ask for a login.
@@ -1142,7 +1186,7 @@ fn add(c: Context, arena: Allocator, name: []const u8, file: config_file.File, e
             return 0;
         }
         signInAfterAdd(c, arena, name) catch |err| {
-            debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={s}", .{ name, @errorName(err) });
+            debug_trace.logf("mcp", "MCP sign-in after add failed server={s} err={t}", .{ name, err });
             // A hung-up terminal ends the command quietly, as it does for `login`.
             if (err == error.TerminalHungUp) return err;
             try fmt_rt.print(c.err, "Couldn't check whether {s} needs a login: {s}. {s} login {s} signs in.\n", .{ name, describe(err), c.surface.prog(), name });
@@ -1183,8 +1227,7 @@ fn signInAfterAdd(c: Context, arena: Allocator, name: []const u8) !void {
     if (code != 0) try fmt_rt.print(c.err, "{s} is added. Sign in later with: {s} login {s}\n", .{ name, c.surface.prog(), name });
 }
 
-fn defines(c: Context, arena: Allocator, file: config_file.File, path: []const u8, name: []const u8) !bool {
-    _ = c;
+fn defines(arena: Allocator, file: config_file.File, path: []const u8, name: []const u8) !bool {
     const text = (try config_file.read(arena, path)) orelse return false;
     return config_file.has(arena, file, text, name);
 }
@@ -1199,8 +1242,8 @@ fn misspelledKeyHint(arena: Allocator, text: []const u8, name: []const u8) !?[]c
 
 fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.File) !u8 {
     const p = try paths(c, arena);
-    const in_profile = (only == null or only == .profile) and try defines(c, arena, .profile, p.profile, name);
-    const in_project = (only == null or only == .project) and try defines(c, arena, .project, p.project, name);
+    const in_profile = (only == null or only == .profile) and try defines(arena, .profile, p.profile, name);
+    const in_project = (only == null or only == .project) and try defines(arena, .project, p.project, name);
     if (in_profile and in_project) {
         try fmt_rt.print(c.err, "{s} is in both {s}/mcp.json and .mcp.json. Add --global or --project.\n", .{ try safe(arena, name), profile_paths.displayRoot() });
         return 2;
@@ -1241,7 +1284,7 @@ fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.Fil
         forgot = store.remove(arena, .{ .name = name, .url = u, .workspace = if (file == .project) c.workspace_root else null }) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             else => no: {
-                debug_trace.logf("mcp", "MCP credential not removed server={s} err={s}", .{ name, @errorName(err) });
+                debug_trace.logf("mcp", "MCP credential not removed server={s} err={t}", .{ name, err });
                 kept = .{ .store = store, .err = err };
                 break :no false;
             },
@@ -1262,7 +1305,7 @@ fn remove(c: Context, arena: Allocator, name: []const u8, only: ?config_file.Fil
     return 0;
 }
 
-fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) !u8 {
+noinline fn trust(c: Context, arena: Allocator, only: ?[]const u8, reject: bool, expected: u64) !u8 {
     const host = try c.hosts.get(c.hosts.context, null);
     defer if (host) |h| c.hosts.release(c.hosts.context, h);
     const servers: []const @import("config.zig").Server = if (host) |h| h.runtime.servers() else &.{};
@@ -1270,23 +1313,39 @@ fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) 
     var targets: std.ArrayList(@import("config.zig").Server) = .empty;
     for (servers) |s| {
         if (s.source != .workspace) continue;
-        switch (action) {
-            .approve, .reject => |name| if (std.mem.eql(u8, s.name, name)) try targets.append(arena, s),
-            .approve_all => if (s.held != .rejected) try targets.append(arena, s),
-            .revoke_all, .reset => {},
-        }
+        if (only) |name| {
+            if (std.mem.eql(u8, s.name, name)) try targets.append(arena, s);
+        } else if (s.held != .rejected) try targets.append(arena, s);
     }
     if (targets.items.len == 0) {
-        switch (action) {
-            .approve, .reject => |name| try fmt_rt.print(c.err, "No project server named {s} in .mcp.json.\n", .{try safe(arena, name)}),
-            else => try fmt_rt.print(c.err, "No project servers are waiting for approval.\n", .{}),
-        }
+        if (host) |h| try writeNotes(c, arena, h);
+        if (only) |name| {
+            try fmt_rt.print(c.err, "No project server named {s} in .mcp.json.\n", .{try safe(arena, name)});
+        } else try fmt_rt.print(c.err, "No project servers are waiting for approval.\n", .{});
         return 1;
     }
     // `--all` approves each server shown here, so a server added later still
     // waits for approval.
-    for (0..if (action == .approve_all) targets.items.len else 1) |i| {
-        const one: project_config.ProjectMcpAction = if (action == .approve_all) .{ .approve = targets.items[i].name } else action;
+    const entries = try arena.alloc([]u8, targets.items.len);
+    for (targets.items, 0..) |s, i| {
+        if (!reject and expected != 0) {
+            var live: u64 = 0;
+            if (workspace_config.load(arena, c.workspace_root, .workspace, .{})) |ws| {
+                for (ws.configs.items) |cfg| if (std.mem.eql(u8, cfg.name, s.name)) {
+                    live = cfg.fingerprint;
+                };
+            } else |_| {}
+            if (s.fingerprint != expected or live != expected) {
+                try fmt_rt.print(c.err, "{s}\n", .{try project_config.formatChangedServer(arena, s.name)});
+                return 1;
+            }
+        }
+        const one: project_config.ProjectMcpAction = if (reject) .{ .reject = s.name } else blk: {
+            if (s.fingerprint == 0) return 1;
+            entries[i] = try project_config.formatEntry(arena, s.name, s.fingerprint);
+            if (only == null and i + 1 < targets.items.len) continue;
+            break :blk if (only == null) .{ .approve_all = entries } else .{ .approve = entries[i] };
+        };
         var attempt = config_runtime.attemptProjectMcpMutation(arena, c.workspace_root, one);
         defer attempt.deinit(arena);
         switch (attempt) {
@@ -1298,14 +1357,15 @@ fn trust(c: Context, arena: Allocator, action: project_config.ProjectMcpAction) 
         }
     }
     c.hosts.changed(c.hosts.context);
+    const after: project_config.ProjectMcpChoices = if (only == null) if (config_runtime.loadProjectMcpChoices(arena, c.workspace_root)) |l| l.choices else |_| .{} else .{};
     for (targets.items) |s| {
-        const verb = if (action == .reject) "Rejected" else "Approved";
-        const target = s.command orelse s.url orelse "";
-        const how = if (s.command != null) "runs" else "connects to";
-        if (action == .reject) {
-            try fmt_rt.print(c.out, "{s} {s}. fx won't start it in this project.\n", .{ verb, try safe(arena, s.name) });
-        } else {
-            try fmt_rt.print(c.out, "{s} {s}, which {s}: {s}\n", .{ verb, try safe(arena, s.name), how, try safe(arena, target) });
+        if (reject) {
+            try fmt_rt.print(c.out, "Rejected {s}. fx won't start it in this project.\n", .{try safe(arena, s.name)});
+        } else if (only != null or project_config.resolveAdmission(s.name, s.fingerprint, after) == .approved) {
+            const target = s.command orelse s.url orelse "";
+            const how = if (s.command != null) "runs" else "connects to";
+            try fmt_rt.print(c.out, "Approved {s}, which {s}: {s}\n", .{ try safe(arena, s.name), how, try safe(arena, target) });
+            if (s.meta) |m| try fmt_rt.print(c.out, "  {s}\n", .{try safe(arena, m)});
         }
     }
     return 0;
@@ -1488,7 +1548,7 @@ fn beginLogin(c: Context, arena: Allocator, host: *Host, server: @import("config
         error.Held => {
             const status = findStatus(try host.runtime.statuses(arena), name) orelse return try missing(c, arena, name);
             try fmt_rt.print(c.err, "{s} is {s}", .{ try safe(arena, name), try status_words.row(arena, status) });
-            if (status.state == .waiting_for_approval) try fmt_rt.print(c.err, ": {s} approve {s}", .{ c.surface.prog(), try safe(arena, name) });
+            if (status.state == .waiting_for_approval and text_utils.isTerminalSafe(name) and name.len <= 240) try fmt_rt.print(c.err, ": {s} {s}", .{ c.surface.prog(), try commandLine(arena, "approve", &.{name}) });
             try c.err.writeAll(".\n");
             return 1;
         },
@@ -1686,9 +1746,9 @@ fn parseCli(arena: Allocator, args: []const []const u8) !Parsed {
 }
 
 /// A server name is letters, digits, `_`, and `-`, as `mcp_SERVER_TOOL`
-/// names need.
+/// names need, and cannot start with `-`.
 pub fn isValidServerName(name: []const u8) bool {
-    if (name.len == 0) return false;
+    if (name.len == 0 or project_config.serverNameReadsAsOption(name)) return false;
     for (name) |byte| {
         if (std.ascii.isAlphanumeric(byte) or byte == '_' or byte == '-') continue;
         return false;
@@ -1736,6 +1796,192 @@ test "a server name is letters, digits, underscores, and hyphens" {
     for ([_][]const u8{ "", "bad/name", "bad name", "bad.name" }) |name| try testing.expect(!isValidServerName(name));
 }
 
+test "isValidServerName and parse add reject empty and leading-dash server names" {
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const a = arena_state.allocator();
+
+    for ([_][]const u8{ "", "-", "--all", "-h", "-x", "--no-browser" }) |name| {
+        try testing.expect(!isValidServerName(name));
+    }
+    try testing.expect(isValidServerName("a-b_1"));
+
+    const dash_cases = [_][]const []const u8{
+        &.{ "add", "-", "https://example.com/mcp" },
+        &.{ "add", "-", "--", "true" },
+        &.{ "add", "--project", "-", "https://example.com/mcp" },
+    };
+    for (dash_cases) |args| {
+        const parsed = try parseCli(a, args);
+        try testing.expectEqualStrings("'-' can't be a server name: it can't start with '-'.", parsed.usage.message);
+    }
+    const other_cases = [_][]const []const u8{
+        &.{ "add", "", "https://example.com/mcp" },
+        &.{ "add", "--all", "https://example.com/mcp" },
+        &.{ "add", "-x", "https://example.com/mcp" },
+        &.{ "add", "--", "--all" },
+    };
+    for (other_cases) |args| {
+        try testing.expect((try parseCli(a, args)) == .usage);
+    }
+}
+
+test "menuCommand and runCommand dispatch leading-dash names without re-parsing" {
+    const NoHosts = struct {
+        fn get(_: *anyopaque, _: ?runtime_mod.Notify) anyerror!?*Host {
+            return null;
+        }
+        fn release(_: *anyopaque, _: *Host) void {}
+        fn changed(_: *anyopaque) void {}
+    };
+    const names = [_][]const u8{ "--all", "-h", "--help", "--no-browser", "--global", "--project", "--json" };
+    for (names) |name| {
+        const login_cmd = menuCommand(.{ .choice = .login, .server = name, .source = .profile });
+        try testing.expectEqualStrings(name, login_cmd.login.name);
+        try testing.expect(login_cmd.login.browser);
+
+        const logout_cmd = menuCommand(.{ .choice = .logout, .server = name, .source = .profile });
+        try testing.expectEqualStrings(name, logout_cmd.logout);
+
+        const approve_cmd = menuCommand(.{ .choice = .approve, .server = name, .source = .workspace });
+        try testing.expectEqualStrings(name, approve_cmd.approve.name.?);
+
+        const reject_cmd = menuCommand(.{ .choice = .reject, .server = name, .source = .workspace });
+        try testing.expectEqualStrings(name, reject_cmd.reject);
+
+        const rm_profile = menuCommand(.{ .choice = .remove, .server = name, .source = .profile });
+        try testing.expectEqualStrings(name, rm_profile.remove.name);
+        try testing.expectEqual(@as(?config_file.File, .profile), rm_profile.remove.file);
+
+        const rm_project = menuCommand(.{ .choice = .remove, .server = name, .source = .workspace });
+        try testing.expectEqualStrings(name, rm_project.remove.name);
+        try testing.expectEqual(@as(?config_file.File, .project), rm_project.remove.file);
+
+        const rm_acp = menuCommand(.{ .choice = .remove, .server = name, .source = .acp });
+        try testing.expectEqualStrings(name, rm_acp.remove.name);
+        try testing.expectEqual(@as(?config_file.File, null), rm_acp.remove.file);
+    }
+
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const io = std.testing.io;
+    try tmp.dir.createDirPath(io, "home/.fx");
+    try tmp.dir.createDirPath(io, "workspace");
+    const root = try io_mod.dirRealpathAlloc(testing.allocator, tmp.dir, ".");
+    defer testing.allocator.free(root);
+    const home = try std.Io.Dir.path.join(testing.allocator, &.{ root, "home" });
+    defer testing.allocator.free(home);
+    const workspace = try std.Io.Dir.path.join(testing.allocator, &.{ root, "workspace" });
+    defer testing.allocator.free(workspace);
+
+    var env = std.process.Environ.Map.init(testing.allocator);
+    defer env.deinit();
+    try env.put("HOME", home);
+    io_mod.setEnvironMap(&env);
+    defer io_mod.resetEnvironForTest();
+
+    var unused: u8 = 0;
+    const hosts: Hosts = .{ .context = &unused, .get = NoHosts.get, .release = NoHosts.release, .changed = NoHosts.changed };
+
+    for (names) |name| {
+        const checks = [_]struct { item: menu.Run, prefix: []const u8, suffix: []const u8 }{
+            .{ .item = .{ .choice = .login, .server = name, .source = .profile }, .prefix = "No MCP server named ", .suffix = ". /mcp list shows them.\n" },
+            .{ .item = .{ .choice = .logout, .server = name, .source = .profile }, .prefix = "No MCP server named ", .suffix = ". /mcp list shows them.\n" },
+            .{ .item = .{ .choice = .approve, .server = name, .source = .workspace }, .prefix = "No project server named ", .suffix = " in .mcp.json.\n" },
+            .{ .item = .{ .choice = .reject, .server = name, .source = .workspace }, .prefix = "No project server named ", .suffix = " in .mcp.json.\n" },
+            .{ .item = .{ .choice = .remove, .server = name, .source = .workspace }, .prefix = "No MCP server named ", .suffix = " in .mcp.json.\n" },
+        };
+        for (checks) |check| {
+            const want_err = try testing.allocator.print("{s}{s}{s}", .{ check.prefix, name, check.suffix });
+            defer testing.allocator.free(want_err);
+            var out: Writer.Allocating = .init(testing.allocator);
+            defer out.deinit();
+            var err: Writer.Allocating = .init(testing.allocator);
+            defer err.deinit();
+            const code = runCommand(.{
+                .gpa = testing.allocator,
+                .out = &out.writer,
+                .err = &err.writer,
+                .surface = .shell,
+                .home = home,
+                .workspace_root = workspace,
+                .hosts = hosts,
+                .agent_is_fx = false,
+            }, menuCommand(check.item));
+            try testing.expectEqual(@as(u8, 1), code);
+            try testing.expectEqualStrings("", out.written());
+            try testing.expectEqualStrings(want_err, err.written());
+        }
+    }
+
+    // Remove deletes only the named entry even when it starts with `-`.
+    try tmp.dir.writeFile(io, .{
+        .sub_path = "workspace/.mcp.json",
+        .data = "{\"mcpServers\":{\"-h\":{\"command\":\"true\"},\"keep\":{\"command\":\"true\"}}}\n",
+    });
+    {
+        var out: Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var err: Writer.Allocating = .init(testing.allocator);
+        defer err.deinit();
+        const code = runCommand(.{
+            .gpa = testing.allocator,
+            .out = &out.writer,
+            .err = &err.writer,
+            .surface = .shell,
+            .home = home,
+            .workspace_root = workspace,
+            .hosts = hosts,
+            .agent_is_fx = false,
+        }, menuCommand(.{ .choice = .remove, .server = "-h", .source = .workspace }));
+        try testing.expectEqual(@as(u8, 0), code);
+        try testing.expectEqualStrings("Removed -h from .mcp.json.\n", out.written());
+        try testing.expectEqualStrings("", err.written());
+        const remaining = try tmp.dir.readFileAlloc(io, "workspace/.mcp.json", testing.allocator, .limited(4096));
+        defer testing.allocator.free(remaining);
+        try testing.expect(std.mem.find(u8, remaining, "\"-h\"") == null);
+        try testing.expect(std.mem.find(u8, remaining, "\"keep\"") != null);
+    }
+
+    // Typed dispatch keeps the agent_is_fx and absolute-home guards.
+    {
+        var out: Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var err: Writer.Allocating = .init(testing.allocator);
+        defer err.deinit();
+        try testing.expectEqual(@as(u8, 1), runCommand(.{
+            .gpa = testing.allocator,
+            .out = &out.writer,
+            .err = &err.writer,
+            .surface = .shell,
+            .home = home,
+            .workspace_root = workspace,
+            .hosts = hosts,
+            .agent_is_fx = true,
+        }, menuCommand(.{ .choice = .approve, .server = "--all", .source = .workspace })));
+        try testing.expectEqualStrings("", out.written());
+        try testing.expectEqualStrings("/mcp approve needs a person, so it does not run inside fx's own agent.\n", err.written());
+    }
+    {
+        var out: Writer.Allocating = .init(testing.allocator);
+        defer out.deinit();
+        var err: Writer.Allocating = .init(testing.allocator);
+        defer err.deinit();
+        try testing.expectEqual(@as(u8, 1), runCommand(.{
+            .gpa = testing.allocator,
+            .out = &out.writer,
+            .err = &err.writer,
+            .surface = .shell,
+            .home = "",
+            .workspace_root = workspace,
+            .hosts = hosts,
+            .agent_is_fx = false,
+        }, menuCommand(.{ .choice = .approve, .server = "--all", .source = .workspace })));
+        try testing.expectEqualStrings("", out.written());
+        try testing.expectEqualStrings("/mcp: HOME is not set to an absolute path\n", err.written());
+    }
+}
+
 test "parse reads every verb, with flags before --" {
     var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena_state.deinit();
@@ -1780,7 +2026,7 @@ test "parse reads every verb, with flags before --" {
     try testing.expectEqual(@as(?config_file.File, null), (try parseCli(a, &.{ "remove", "x" })).command.remove.file);
     try testing.expect(!(try parseCli(a, &.{ "login", "--no-browser", "x" })).command.login.browser);
     try testing.expectEqualStrings("x", (try parseCli(a, &.{ "logout", "x" })).command.logout);
-    try testing.expect((try parseCli(a, &.{ "approve", "--all" })).command.approve == null);
+    try testing.expect((try parseCli(a, &.{ "approve", "--all" })).command.approve.name == null);
     try testing.expectEqualStrings("x", (try parseCli(a, &.{ "reject", "x" })).command.reject);
     try testing.expectEqual(@as(?Verb, .add), (try parseCli(a, &.{ "add", "-h" })).command.help);
     try testing.expectEqual(@as(?Verb, null), (try parseCli(a, &.{})).command.help);
@@ -1865,7 +2111,7 @@ test "fx mcp add help names the profile folder that FX_HOME can move" {
     var out: Writer.Allocating = .init(alloc);
     defer out.deinit();
     try writeUsage(&out.writer, .cli, .add);
-    try std.testing.expect(std.mem.find(u8, out.written(), "  --global    write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default\n") != null);
+    try std.testing.expect(std.mem.find(u8, out.written(), "  --global    Write mcp.json in the fx profile (~/.fx, or $FX_HOME), the default\n") != null);
 }
 
 test "every verb that uses ~/.fx needs an absolute home" {
@@ -2189,7 +2435,7 @@ test "golden byte-exact mcp_host verbs usage, JSON, and status formatting" {
     }
     var h: u64 = 0xcbf29ce484222325;
     for (u_out.written()) |b| h = (h ^ b) *% 0x100000001b3;
-    try testing.expectEqual(@as(u64, 15268701721315517181), h);
+    try testing.expectEqual(@as(u64, 11108683426486067517), h);
 
     var bad_utf8: Writer.Allocating = .init(a);
     try writeJsonUsage(&bad_utf8.writer, "usage", "fx mcp", "bad\xff");
@@ -2222,4 +2468,175 @@ test "safeUrl draws a sign-in address whole up to the sign-in limit, then cuts i
     try std.testing.expect(std.mem.find(u8, hostile, "\u{202e}") == null);
     try std.testing.expect(std.mem.findScalar(u8, hostile, 0x1b) == null);
     try std.testing.expect(std.mem.find(u8, hostile, "\\u{202e}") != null);
+}
+
+const mcp_server_name_and_menu_dispatch_buffer_bytes = 512;
+
+fn fuzzMcpServerNameAndMenuDispatch(_: void, smith: *std.testing.Smith) !void {
+    var buffer: [mcp_server_name_and_menu_dispatch_buffer_bytes]u8 = undefined;
+    const raw = buffer[0..smith.slice(&buffer)];
+    const selector: u8 = if (raw.len > 0) raw[0] else 0;
+    const body = if (raw.len > 1) raw[1..] else &[_]u8{};
+    const split = if (body.len > 0) @as(usize, selector) % (body.len + 1) else 0;
+    const name = body[0..split];
+    const arg_query = body[split..];
+
+    const is_empty = name.len == 0;
+    const starts_dash = name.len > 0 and name[0] == '-';
+    try testing.expectEqual(starts_dash, project_config.serverNameReadsAsOption(name));
+    if (is_empty or starts_dash) {
+        try testing.expect(!isValidServerName(name));
+    }
+
+    const Source = @FieldType(Status, "source");
+    for (std.enums.values(menu.Choice)) |choice| {
+        for (std.enums.values(Source)) |source| {
+            const cmd = menuCommand(.{ .choice = choice, .server = name, .source = source });
+            try testing.expect(cmd != .help);
+            switch (choice) {
+                .login => {
+                    try testing.expectEqualStrings(name, cmd.login.name);
+                    try testing.expect(cmd.login.browser);
+                },
+                .logout => try testing.expectEqualStrings(name, cmd.logout),
+                .approve => {
+                    const target = cmd.approve.name orelse return error.TestExpectedEqual;
+                    try testing.expectEqualStrings(name, target);
+                },
+                .reject => try testing.expectEqualStrings(name, cmd.reject),
+                .remove => {
+                    try testing.expectEqualStrings(name, cmd.remove.name);
+                    const want_file: ?config_file.File = switch (source) {
+                        .profile => .profile,
+                        .workspace => .project,
+                        .acp => null,
+                    };
+                    try testing.expectEqual(want_file, cmd.remove.file);
+                },
+            }
+        }
+    }
+
+    var arena_state: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    // `parse` must never turn an empty or leading-dash name into `.add`.
+    if (is_empty or starts_dash) {
+        const parsed = try parse(arena, .cli, &.{ "add", "--no-login", name, "https://example.com/mcp" });
+        switch (parsed) {
+            .command => |c| try testing.expect(c != .add),
+            .usage, .moved => {},
+        }
+        if (std.mem.eql(u8, name, "-")) try testing.expect(parsed == .usage);
+    }
+
+    // Config parsers skip empty and leading-dash entries with a diagnostic while keeping a sibling.
+    const sibling = if (std.mem.eql(u8, name, "helper")) "sibling" else "helper";
+    var ws_json: std.ArrayList(u8) = .empty;
+    try ws_json.appendSlice(arena, "{\"mcpServers\":{");
+    try text_utils.appendJsonAsciiEscapedForTest(arena, &ws_json, name);
+    try ws_json.appendSlice(arena, ":{\"command\":\"/usr/bin/true\"},\"");
+    try ws_json.appendSlice(arena, sibling);
+    try ws_json.appendSlice(arena, "\":{\"command\":\"/usr/bin/true\"}}}");
+
+    const ws = try project_config.parseWorkspaceJson(arena, ws_json.items, .workspace, .{});
+    var ws_has_sibling = false;
+    for (ws.configs.items) |cfg| {
+        try testing.expect(cfg.name.len > 0 and cfg.name[0] != '-');
+        if (std.mem.eql(u8, cfg.name, sibling)) ws_has_sibling = true;
+    }
+    try testing.expect(ws_has_sibling);
+    if (is_empty or starts_dash) {
+        const want_problem: project_config.EntryProblem = if (is_empty) .name_empty else .name_leading_dash;
+        const want_phrase = if (is_empty) "was skipped: its name is empty." else "was skipped: its name starts with \"-\".";
+        try testing.expectEqual(@as(usize, 1), ws.configs.items.len);
+        try testing.expectEqual(@as(usize, 1), ws.diagnostics.items.len);
+        const diag = ws.diagnostics.items[0];
+        try testing.expectEqual(want_problem, diag.problem.?);
+        const rendered = try project_config.renderWorkspaceDiagnostic(arena, diag);
+        try testing.expect(std.mem.find(u8, rendered, want_phrase) != null);
+        const decoded_key = diag.server_name orelse return error.TestExpectedEqual;
+        if (is_empty) try testing.expectEqual(@as(usize, 0), decoded_key.len);
+        try testing.expectEqual(want_problem, (try project_config.entryProblemIn(arena, false, ws_json.items, decoded_key)).?);
+    }
+
+    var prof_json: std.ArrayList(u8) = .empty;
+    try prof_json.appendSlice(arena, "{\"mcp\":{");
+    try text_utils.appendJsonAsciiEscapedForTest(arena, &prof_json, name);
+    try prof_json.appendSlice(arena, ":{\"command\":[\"/usr/bin/true\"]},\"");
+    try prof_json.appendSlice(arena, sibling);
+    try prof_json.appendSlice(arena, "\":{\"command\":[\"/usr/bin/true\"]}}}");
+
+    var notes: std.ArrayList(project_config.WorkspaceDiagnostic) = .empty;
+    const prof_configs = try project_config.parseProfileServers(arena, prof_json.items, &notes);
+    var prof_has_sibling = false;
+    for (prof_configs.items) |cfg| {
+        try testing.expect(cfg.name.len > 0 and cfg.name[0] != '-');
+        if (std.mem.eql(u8, cfg.name, sibling)) prof_has_sibling = true;
+    }
+    try testing.expect(prof_has_sibling);
+    if (is_empty) {
+        try testing.expectEqual(@as(usize, 1), prof_configs.items.len);
+        try testing.expectEqual(@as(usize, 1), notes.items.len);
+        try testing.expectEqual(project_config.EntryProblem.name_empty, notes.items[0].problem.?);
+        try testing.expectError(error.McpConfigEmptyName, project_config.parseProfileServers(arena, prof_json.items, null));
+    } else if (starts_dash) {
+        try testing.expectEqual(@as(usize, 1), prof_configs.items.len);
+        try testing.expectEqual(@as(usize, 1), notes.items.len);
+        try testing.expectEqual(project_config.EntryProblem.name_leading_dash, notes.items[0].problem.?);
+        try testing.expectError(error.McpConfigLeadingDashName, project_config.parseProfileServers(arena, prof_json.items, null));
+    }
+
+    // `/mcp` runtime argument completion returns 0 matches whenever any token starts with `-`.
+    const group = [_]command_specs.ArgumentCompletion{
+        .{ .full = "/mcp approve --all" },
+        .{ .full = "/mcp approve all" },
+        .{ .full = "/mcp approve ops--all" },
+        .{ .full = "/mcp approve helper" },
+        .{ .full = "/mcp remove global" },
+        .{ .full = "/mcp reject all" },
+        .{ .full = "/mcp login browser" },
+        .{ .full = "/mcp logout all" },
+        .{ .full = "/mcp show helper" },
+    };
+    var registry: command_specs.SlashRegistry = .{};
+    registry.argument_groups = .{ &group, &.{}, &.{} };
+    const verbs = [_][]const u8{ "approve", "reject", "remove", "login", "logout", "show" };
+    const verb = verbs[selector % verbs.len];
+    var qbuf: [mcp_server_name_and_menu_dispatch_buffer_bytes + 32]u8 = undefined;
+    const input = try std.mem.print(&qbuf, "/mcp {s} {s}", .{ verb, arg_query });
+    var has_option = false;
+    var tokens = std.mem.tokenizeAny(u8, arg_query, " \t\r\n");
+    while (tokens.next()) |token| {
+        const first = std.mem.trimStart(u8, token, "'\"\\");
+        if (first.len > 0 and first[0] == '-') {
+            has_option = true;
+            break;
+        }
+    }
+    const count = command_specs.slashCompletionCount(registry, input);
+    try testing.expect(count <= group.len);
+    if (has_option) {
+        try testing.expectEqual(@as(usize, 0), count);
+        try testing.expectEqualStrings(input, command_specs.resolveSlashSubmission(registry, input, 0));
+    }
+}
+
+test "MCP server names and menu dispatch reject empty or leading-dash names and never re-parse menu targets on fuzzed bytes" {
+    try std.testing.fuzz({}, fuzzMcpServerNameAndMenuDispatch, .{
+        .corpus = &(@import("fuzz_seed").slices(.{
+            "",
+            "\x00-- --all",
+            "\x01--all\x00-h",
+            "\x02-h--global",
+            "\x05--all-- --all",
+            "\x06helperal",
+            "\x07my--srv'--' --all",
+        }) ++ @import("fuzz_corpus").mcp_server_name_and_menu_dispatch.*),
+    });
+}
+
+test "every saved input of the mcp_server_name_and_menu_dispatch fuzz target starts with the length of the bytes it holds, within its buffer" {
+    try @import("fuzz_seed").expectSavedSlicesWithin(@import("fuzz_corpus").mcp_server_name_and_menu_dispatch, mcp_server_name_and_menu_dispatch_buffer_bytes);
 }

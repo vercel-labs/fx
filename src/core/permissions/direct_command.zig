@@ -270,7 +270,7 @@ fn runDirectReadOnly(
     }
 
     var scratch_state = std.heap.ArenaAllocator.init(alloc);
-    defer mem_utils.deinit_arena(scratch_state);
+    defer mem_utils.deinit_arena_ref(&scratch_state);
     const scratch = scratch_state.allocator();
 
     var children = try scratch.alloc(std.process.Child, plan.stages.len);
@@ -451,8 +451,8 @@ fn runDirectReadOnly(
         if (shared.cause == .timed_out) {
             output.flushCallbacks() catch |err| debug_trace.logf(
                 "core",
-                "direct command timeout callback flush failed err={s}",
-                .{@errorName(err)},
+                "direct command timeout callback flush failed err={t}",
+                .{err},
             );
         }
         debug_trace.logf(
@@ -878,7 +878,7 @@ fn checkControl(cfg: command_runner.Config, started_stages: usize) !void {
 fn deadlineExpired(cfg: command_runner.Config) bool {
     const timeout_ms = cfg.timeout_ms orelse return false;
     const started_ms = cfg.timeout_started_ms orelse return false;
-    return io_mod.milliTimestamp() - started_ms >= @as(i64, @intCast(timeout_ms));
+    return elapsedMs(started_ms, io_mod.milliTimestamp()) >= timeout_ms;
 }
 
 fn signalGroup(group_id: ?std.posix.pid_t, force: bool) void {
@@ -886,7 +886,7 @@ fn signalGroup(group_id: ?std.posix.pid_t, force: bool) void {
     const pid = group_id orelse return;
     std.posix.kill(-pid, if (force) std.posix.SIG.KILL else std.posix.SIG.TERM) catch |err| switch (err) {
         error.ProcessNotFound => {},
-        else => debug_trace.logf("core", "direct command signal failed err={s}", .{@errorName(err)}),
+        else => debug_trace.logf("core", "direct command signal failed err={t}", .{err}),
     };
 }
 
@@ -917,14 +917,14 @@ fn waitChildren(children: []std.process.Child, slots: []const process_group.Slot
     for (children, slots) |*child, slot| {
         process_group.release(slot);
         _ = child.wait(io_mod.getIo()) catch |err| {
-            debug_trace.logf("core", "direct command cleanup wait failed err={s}", .{@errorName(err)});
+            debug_trace.logf("core", "direct command cleanup wait failed err={t}", .{err});
         };
     }
 }
 
 fn elapsedMs(started_ms: i64, finished_ms: i64) u64 {
     if (finished_ms <= started_ms) return 0;
-    return @intCast(finished_ms - started_ms);
+    return @as(u64, @bitCast(finished_ms)) -% @as(u64, @bitCast(started_ms));
 }
 
 fn formatDirectResult(
@@ -2266,5 +2266,61 @@ test "direct executor notifies process start and exit around child collection on
         };
         var run: Run = .{ .stages = &stages };
         _ = try testing_timeout.doubleUntilStarted(25, 3200, &run, Run.attempt);
+    }
+}
+
+test "deadlineExpired handles timeouts above maxInt(i64) without overflowing" {
+    const now_ms = io_mod.milliTimestamp();
+    if (comptime std.math.maxInt(usize) > std.math.maxInt(i64)) {
+        const over_i64: usize = @as(usize, std.math.maxInt(i64)) + 1;
+        for ([_]usize{ over_i64, std.math.maxInt(usize) }) |timeout_ms| {
+            try std.testing.expect(!deadlineExpired(.{
+                .max_command_output_bytes = 1024,
+                .timeout_ms = timeout_ms,
+                .timeout_started_ms = now_ms,
+            }));
+            try std.testing.expect(!deadlineExpired(.{
+                .max_command_output_bytes = 1024,
+                .timeout_ms = timeout_ms,
+                .timeout_started_ms = now_ms - 5_000,
+            }));
+        }
+    }
+    try std.testing.expect(deadlineExpired(.{
+        .max_command_output_bytes = 1024,
+        .timeout_ms = 0,
+        .timeout_started_ms = now_ms,
+    }));
+    try std.testing.expect(deadlineExpired(.{
+        .max_command_output_bytes = 1024,
+        .timeout_ms = 1,
+        .timeout_started_ms = now_ms - 10,
+    }));
+    try std.testing.expectEqual(@as(u64, std.math.maxInt(u64)), elapsedMs(std.math.minInt(i64), std.math.maxInt(i64)));
+    try std.testing.expectEqual(@as(u64, 0), elapsedMs(10, 5));
+}
+
+test "elapsedMs and deadlineExpired stay overflow-free on random timestamps and timeouts" {
+    var prng = std.Random.DefaultPrng.init(0x5eed_0628);
+    const rand = prng.random();
+    const edge_ts = [_]i64{ std.math.minInt(i64), -1_000_000, -1, 0, 1, 1_000_000, std.math.maxInt(i64) };
+    for (edge_ts) |started| {
+        for (edge_ts) |finished| {
+            const expected: u64 = if (finished <= started) 0 else @intCast(@as(i128, finished) - @as(i128, started));
+            try std.testing.expectEqual(expected, elapsedMs(started, finished));
+        }
+    }
+    const now_ms = io_mod.milliTimestamp();
+    for (0..4096) |_| {
+        const started = rand.int(i64);
+        const finished = rand.int(i64);
+        const expected: u64 = if (finished <= started) 0 else @intCast(@as(i128, finished) - @as(i128, started));
+        try std.testing.expectEqual(expected, elapsedMs(started, finished));
+        const timeout_ms = rand.int(usize);
+        _ = deadlineExpired(.{
+            .max_command_output_bytes = 1024,
+            .timeout_ms = timeout_ms,
+            .timeout_started_ms = if (rand.boolean()) started else now_ms,
+        });
     }
 }

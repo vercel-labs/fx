@@ -73,6 +73,7 @@ const faultMessage = "ünïcode 😀 中 failed";
 const opened = { count: 0 };
 const closed = { count: 0 };
 const closeDelay = { ms: 0 };
+const settledDelay = { ms: 0 };
 const openHold = { until: null };
 const harnessStopped = (message) => Object.assign(new Error(message), { code: "FX_HARNESS_STOPPED" });
 // Steps that wait until a test lets them go, by text.
@@ -143,6 +144,11 @@ function scriptedHarness({ steps = 3 } = {}) {
         for (let step = turnOf(turnId).length; step < steps; step += 1) {
           if (!first && (asked.yield || (yieldAt !== undefined && Date.now() >= yieldAt))) {
             await append({ turnId, yield: true }, [{ yield: true }]);
+            const yieldHold = holds.get(`${input}-yield`);
+            if (yieldHold) {
+              yieldHold.started();
+              await yieldHold.released;
+            }
             return { stopReason: "yielded" };
           }
           first = false;
@@ -214,7 +220,9 @@ function scriptedHarness({ steps = 3 } = {}) {
           const open = openTurn();
           return open && { id: open.id };
         },
-        settled: async () => {},
+        settled: async () => {
+          if (settledDelay.ms > 0) await sleep(settledDelay.ms);
+        },
         saveCheckpoint: async () => {},
         exportCheckpoint: async () => encoder.encode(JSON.stringify(records.filter((record) => record.word !== undefined).map((record) => record.word))),
         // Closing waits for the records still landing, as fx's engine does,
@@ -538,6 +546,98 @@ if (durabilityKind !== "local") {
     await second.close();
   });
 
+  test("a hand-off bound that expires while a yielded turn closes its harness does not mark it cut off", async () => {
+    const durability = await durabilityFor();
+    const events = [];
+    const first = createAgent({ durability, onEvent: (event) => { if (event.type === "session.handoff" || event.type === "session.deadline") events.push(event.type); } });
+    const second = createAgent({ durability });
+    const session = first.session();
+    let started;
+    let release;
+    const holding = new Promise((resolve) => { started = resolve; });
+    holds.set("kappa-teardown-1", { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
+    let yieldReady;
+    let releaseYield;
+    const yielding = new Promise((resolve) => { yieldReady = resolve; });
+    holds.set("kappa-teardown-yield", { started: () => yieldReady(), released: new Promise((resolve) => { releaseYield = resolve; }) });
+    const before = ran.length;
+    await first.newSessionId();
+    await second.newSessionId();
+    const turn = session.prompt("kappa-teardown", { messageId: "turn-kt" });
+    await holding;
+    const handedOff = first.handOff();
+    release();
+    await yielding;
+    closeDelay.ms = 120;
+    try {
+      const bounded = first.handOff({ within: 30 });
+      releaseYield();
+      await Promise.all([handedOff, bounded]);
+    } finally {
+      closeDelay.ms = 0;
+    }
+    holds.delete("kappa-teardown-1");
+    holds.delete("kappa-teardown-yield");
+    const { text, result } = await textOf(turn);
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(text, "kappa-teardown-0 kappa-teardown-1 kappa-teardown-2");
+    assert.deepEqual(ran.slice(before), ["turn-kt:0", "turn-kt:1", "turn-kt:2"], "each step ran once");
+    const log = await first[Symbol.for("libfx.durableInternals")].openLog(session.id);
+    const releases = (await log.read()).map(({ entry }) => entry).filter((entry) => entry?.k === "release");
+    assert.ok(releases.length > 0);
+    assert.ok(releases.every((entry) => entry.cutoff === undefined), "a clean yield whose teardown outlasts within is not a cut-off");
+    assert.deepEqual(events, [], "no hand-off cut-off fires after a clean yield");
+    await first.close();
+    await second.close();
+  });
+
+  test("a hand-off bound that expires during harness.settled() or ui.settle() after a clean yield emits no session.handoff", async () => {
+    const durability = await durabilityFor();
+    const events = [];
+    const first = createAgent({ durability, onEvent: (event) => { if (event.type === "session.handoff" || event.type === "session.deadline") events.push(event.type); } });
+    const second = createAgent({ durability });
+    const session = first.session();
+    let started;
+    let release;
+    const holding = new Promise((resolve) => { started = resolve; });
+    holds.set("kappa-settle-1", { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
+    let yieldReady;
+    let releaseYield;
+    const yielding = new Promise((resolve) => { yieldReady = resolve; });
+    holds.set("kappa-settle-yield", { started: () => yieldReady(), released: new Promise((resolve) => { releaseYield = resolve; }) });
+    const before = ran.length;
+    await first.newSessionId();
+    await second.newSessionId();
+    const turn = session.prompt("kappa-settle", { messageId: "turn-ks" });
+    await holding;
+    const handedOff = first.handOff();
+    release();
+    await yielding;
+    const slow = slowChunkWrites((text) => (text.includes('"type":"turn_yield"') ? 80 : 0));
+    settledDelay.ms = 80;
+    try {
+      const bounded = first.handOff({ within: 30 });
+      releaseYield();
+      await Promise.all([handedOff, bounded]);
+    } finally {
+      settledDelay.ms = 0;
+      slow.restore();
+    }
+    holds.delete("kappa-settle-1");
+    holds.delete("kappa-settle-yield");
+    const { text, result } = await textOf(turn);
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(text, "kappa-settle-0 kappa-settle-1 kappa-settle-2");
+    assert.deepEqual(ran.slice(before), ["turn-ks:0", "turn-ks:1", "turn-ks:2"], "each step ran once");
+    const log = await first[Symbol.for("libfx.durableInternals")].openLog(session.id);
+    const releases = (await log.read()).map(({ entry }) => entry).filter((entry) => entry?.k === "release");
+    assert.ok(releases.length > 0);
+    assert.ok(releases.every((entry) => entry.cutoff === undefined), "a clean yield whose settle outlasts within is not a cut-off");
+    assert.deepEqual(events, [], "no hand-off event fires while settling a yielded turn");
+    await first.close();
+    await second.close();
+  });
+
   test("a hand-off cuts off a step that outlasts its bound, as the deadline does, and the next delivery runs it once", async () => {
     const durability = await durabilityFor();
     const events = [];
@@ -627,6 +727,96 @@ if (durabilityKind === "local") {
     const log = await first[Symbol.for("libfx.durableInternals")].openLog(session.id);
     const releases = (await log.read()).map(({ entry }) => entry).filter((entry) => entry?.k === "release");
     assert.ok(releases.every((entry) => entry.cutoff === undefined), "a yield is not a cut-off");
+    await first.close();
+    await second.close();
+  });
+
+  test("a hand-off bound that expires while a yielded turn closes its harness does not mark it cut off", async () => {
+    const durability = await durabilityFor();
+    const events = [];
+    const first = createAgent({ durability, onEvent: (event) => { if (event.type === "session.handoff" || event.type === "session.deadline") events.push(event.type); } });
+    const second = createAgent({ durability });
+    const session = first.session();
+    let started;
+    let release;
+    const holding = new Promise((resolve) => { started = resolve; });
+    holds.set("nu-teardown-1", { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
+    let yieldReady;
+    let releaseYield;
+    const yielding = new Promise((resolve) => { yieldReady = resolve; });
+    holds.set("nu-teardown-yield", { started: () => yieldReady(), released: new Promise((resolve) => { releaseYield = resolve; }) });
+    const before = ran.length;
+    const turn = session.prompt("nu-teardown", { messageId: "turn-nt" });
+    await holding;
+    const handedOff = first.handOff();
+    release();
+    await yielding;
+    closeDelay.ms = 120;
+    try {
+      const bounded = first.handOff({ within: 30 });
+      releaseYield();
+      await Promise.all([handedOff, bounded]);
+    } finally {
+      closeDelay.ms = 0;
+    }
+    holds.delete("nu-teardown-1");
+    holds.delete("nu-teardown-yield");
+    void second.session(session.id).resume().result.catch(() => {});
+    const { text, result } = await textOf(turn);
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(text, "nu-teardown-0 nu-teardown-1 nu-teardown-2");
+    assert.deepEqual(ran.slice(before), ["turn-nt:0", "turn-nt:1", "turn-nt:2"], "each step ran once");
+    const log = await first[Symbol.for("libfx.durableInternals")].openLog(session.id);
+    const releases = (await log.read()).map(({ entry }) => entry).filter((entry) => entry?.k === "release");
+    assert.ok(releases.length > 0);
+    assert.ok(releases.every((entry) => entry.cutoff === undefined), "a clean yield whose teardown outlasts within is not a cut-off");
+    assert.deepEqual(events, [], "no hand-off cut-off fires after a clean yield");
+    await first.close();
+    await second.close();
+  });
+
+  test("a hand-off bound that expires during harness.settled() or ui.settle() after a clean yield emits no session.handoff", async () => {
+    const durability = await durabilityFor();
+    const events = [];
+    const first = createAgent({ durability, onEvent: (event) => { if (event.type === "session.handoff" || event.type === "session.deadline") events.push(event.type); } });
+    const second = createAgent({ durability });
+    const session = first.session();
+    let started;
+    let release;
+    const holding = new Promise((resolve) => { started = resolve; });
+    holds.set("nu-settle-1", { started: () => started(), released: new Promise((resolve) => { release = resolve; }) });
+    let yieldReady;
+    let releaseYield;
+    const yielding = new Promise((resolve) => { yieldReady = resolve; });
+    holds.set("nu-settle-yield", { started: () => yieldReady(), released: new Promise((resolve) => { releaseYield = resolve; }) });
+    const before = ran.length;
+    const turn = session.prompt("nu-settle", { messageId: "turn-ns" });
+    await holding;
+    const handedOff = first.handOff();
+    release();
+    await yielding;
+    const slow = slowChunkWrites((text) => (text.includes('"type":"turn_yield"') ? 80 : 0));
+    settledDelay.ms = 80;
+    try {
+      const bounded = first.handOff({ within: 30 });
+      releaseYield();
+      await Promise.all([handedOff, bounded]);
+    } finally {
+      settledDelay.ms = 0;
+      slow.restore();
+    }
+    holds.delete("nu-settle-1");
+    holds.delete("nu-settle-yield");
+    void second.session(session.id).resume().result.catch(() => {});
+    const { text, result } = await textOf(turn);
+    assert.equal(result.stopReason, "end_turn");
+    assert.equal(text, "nu-settle-0 nu-settle-1 nu-settle-2");
+    assert.deepEqual(ran.slice(before), ["turn-ns:0", "turn-ns:1", "turn-ns:2"], "each step ran once");
+    const log = await first[Symbol.for("libfx.durableInternals")].openLog(session.id);
+    const releases = (await log.read()).map(({ entry }) => entry).filter((entry) => entry?.k === "release");
+    assert.ok(releases.length > 0);
+    assert.ok(releases.every((entry) => entry.cutoff === undefined), "a clean yield whose settle outlasts within is not a cut-off");
+    assert.deepEqual(events, [], "no hand-off event fires while settling a yielded turn");
     await first.close();
     await second.close();
   });

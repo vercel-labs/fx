@@ -25,7 +25,7 @@ const format_version: u32 = 1;
 pub const default_ttl_ms: i64 = 24 * std.time.ms_per_hour;
 /// Copies whose `mtime` is further ahead of the wall clock than this are ignored.
 const max_future_skew_ms: i64 = 60_000;
-/// Maximum `.json` catalog copies retained in `<fx folder>/model-catalog/` (RULES.md R3.7).
+/// Maximum `.json` catalog copies retained in `<fx folder>/model-catalog/` (RULES.md D8).
 const max_cached_catalogs: usize = 64;
 
 pub const ReadError = error{InvalidCopy};
@@ -90,7 +90,7 @@ fn scopeDigest(scope: []const u8, access: model_catalog.AccessMetadata) [Sha256.
 /// Writes `entries` as a copy. An entry with an alternate id comes from an
 /// adapter's own table, which a copy cannot point at, so such a catalog is
 /// not stored.
-pub fn encode(alloc: Allocator, writer: *std.Io.Writer, entries: []const Entry) (Allocator.Error || WriteError || std.Io.Writer.Error)!void {
+fn encode(alloc: Allocator, writer: *std.Io.Writer, entries: []const Entry) (Allocator.Error || WriteError || std.Io.Writer.Error)!void {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -197,7 +197,7 @@ fn ownedEntry(alloc: Allocator, stored: StoredEntry) (Allocator.Error || ReadErr
 const TextRule = enum { required, optional };
 
 /// Catalog text reaches the model picker, so a copy holds only text the
-/// screen can show as it is (`RULES.md` R4.6).
+/// screen can show as it is (`RULES.md` S8).
 fn checkText(text: []const u8, rule: TextRule) ReadError!void {
     if (rule == .required and text.len == 0) return error.InvalidCopy;
     if (text.len > max_text_bytes or !text_utils.isTerminalSafe(text)) return error.InvalidCopy;
@@ -252,19 +252,11 @@ pub fn encodeAlloc(alloc: Allocator, entries: []const Entry) ![]u8 {
     return out.toOwnedSlice();
 }
 
-/// Replaces the copy named `name` under `home`, as `read` finds it, with
-/// `entries`.
-pub fn write(alloc: Allocator, home: []const u8, name: []const u8, entries: []const Entry) !void {
-    const bytes = try encodeAlloc(alloc, entries);
-    defer alloc.free(bytes);
-    try writeBytes(alloc, home, name, bytes);
-}
-
 /// Replaces the copy named `name` under `home` with `bytes` that
 /// `encodeAlloc` returned. The fx folder and its copy folder are made
 /// private, and neither is followed through a symlink. It renames a synced
 /// file into place, so a crash leaves the old copy or the new one, never part
-/// of one (`RULES.md` R3.4).
+/// of one (`RULES.md` H1).
 pub fn writeBytes(alloc: Allocator, home: []const u8, name: []const u8, bytes: []const u8) !void {
     const io = io_mod.getIo();
     // `.iterate` matters on Linux: without it the descriptor is O_PATH and
@@ -493,7 +485,9 @@ const TestHome = struct {
     fn writeCopy(self: *const TestHome, alloc: Allocator) !void {
         var entries = try fullCatalog(alloc);
         defer model_catalog.freeModelCatalog(alloc, &entries);
-        try write(alloc, self.path, copy_name, entries.items);
+        const bytes = try encodeAlloc(alloc, entries.items);
+        defer alloc.free(bytes);
+        try writeBytes(alloc, self.path, copy_name, bytes);
     }
 
     fn mode(self: *const TestHome, sub_path: []const u8) !u32 {
@@ -510,7 +504,9 @@ test "a written catalog copy is private and reads back, and a copy others can re
     try testing.expect((try read(alloc, home.path, TestHome.copy_name)) == null);
     var entries = try fullCatalog(alloc);
     defer model_catalog.freeModelCatalog(alloc, &entries);
-    try write(alloc, home.path, TestHome.copy_name, entries.items);
+    const bytes = try encodeAlloc(alloc, entries.items);
+    defer alloc.free(bytes);
+    try writeBytes(alloc, home.path, TestHome.copy_name, bytes);
     var again = (try read(alloc, home.path, TestHome.copy_name)).?;
     defer model_catalog.freeModelCatalog(alloc, &again);
     try expectSameCatalog(entries.items, again.items);
@@ -528,7 +524,7 @@ test "a written catalog copy is private and reads back, and a copy others can re
 }
 
 test "a FIFO at a catalog copy's name is refused at once, never waited on" {
-    if (comptime @import("builtin").target.os.tag == .windows or @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
+    if (comptime @import("builtin").target.os.tag == .wasi) return error.SkipZigTest;
     const alloc = testing.allocator;
     var home = try TestHome.init(alloc);
     defer home.deinit(alloc);

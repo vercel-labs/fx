@@ -43,7 +43,7 @@ def summarize(values):
     }
 
 
-# How long `ps` may take to list the processes (RULES.md R2.3).
+# How long `ps` may take to list the processes (RULES.md D10).
 PS_TIMEOUT_SECONDS = 10
 
 
