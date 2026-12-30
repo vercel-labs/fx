@@ -13,11 +13,12 @@ import {
 const TIMEOUT = 30_000;
 const MODEL = "openai/gpt-5";
 const EXECUTED_MARKER = "REVIEW_OVERRIDE_EXECUTED";
+const REVIEWED_CMD = `sh -c 'printf "%s" "${EXECUTED_MARKER}"'`;
 const JEV_NOTICE = "Jev is no longer available. fx uses its default safety check now.";
 function expectFallback(r: { stdout: string; stderr: string }, g: ReturnType<typeof startFakeGateway>, n = 1) {
   expect(withoutToolArguments(r.stdout)).toContain(EXECUTED_MARKER);
   expect(g.classifierRequests).toHaveLength(n);
-  expect(g.classifierRequests[0].headers.get("ai-language-model-id")).toBe("openai/gpt-5.6-luna");
+  expect(g.classifierRequests[0].headers.get("ai-language-model-id")).toBe("openai/gpt-6-luna-fast");
   expect(r.stderr.split(JEV_NOTICE), r.stderr).toHaveLength(2);
   expect(JSON.stringify(g.classifierRequests.map((x) => [x.body, ...x.headers]))).not.toContain("e2e-ignored-key");
 }
@@ -127,7 +128,7 @@ describe("review model override", () => {
       const root = createIsolatedRoot({ review_model: "openai/test-review-model" });
       const stub = startRecordingStub();
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Ran the command."),
       ]);
       gateways.push(gateway);
@@ -162,7 +163,7 @@ describe("review model override", () => {
       const root = createIsolatedRoot();
       const stub = startRecordingStub();
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Ran the command."),
       ]);
       gateways.push(gateway);
@@ -184,7 +185,7 @@ describe("review model override", () => {
       expect(gateway.classifierRequests, failureContext(root)).toHaveLength(1);
       expect(
         gateway.classifierRequests[0].headers.get("ai-language-model-id"),
-      ).toBe("openai/gpt-5.6-luna");
+      ).toBe("openai/gpt-6-luna-fast");
       expect(stub.requests, failureContext(root)).toHaveLength(0);
       expect(gateway.evaluationRequests, failureContext(root)).toHaveLength(0);
     },
@@ -197,8 +198,8 @@ describe("review model override", () => {
       const root = createIsolatedRoot();
       const stub = startRecordingStub();
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
-        fakeShellRun("cmd_2", "printf second"),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
+        fakeShellRun("cmd_2", "sh -c 'printf second'"),
         fakeGatewayFinalText("Review unavailable, holding."),
       ]);
       gateways.push(gateway);
@@ -228,7 +229,7 @@ describe("review model override", () => {
     async () => {
       const root = createIsolatedRoot();
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Review unavailable, holding."),
       ]);
       gateways.push(gateway);
@@ -257,7 +258,7 @@ describe("review model override", () => {
       const root = createIsolatedRoot({ review_model: "typesafeai/jev" });
       const before = readFileSync(join(root.home, ".fx", "settings.json"), "utf8");
       const gateway = startFakeGateway([
-        fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`),
+        fakeShellRun("cmd_1", REVIEWED_CMD),
         fakeGatewayFinalText("Review unavailable, holding."),
       ]);
       gateways.push(gateway);
@@ -315,7 +316,7 @@ describe("review model override", () => {
     const next = (n: number) => ((seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0) % n);
     const prefixes = ["typesafeai/", "typesafe-ai/", "openai/", "typesafeai"];
     const ws = " \t";
-    const replies = () => [fakeShellRun("cmd_1", `printf '%s' "${EXECUTED_MARKER}"`), fakeGatewayFinalText("ok")];
+    const replies = () => [fakeShellRun("cmd_1", REVIEWED_CMD), fakeGatewayFinalText("ok")];
     for (let i = 0; i < 8; i++) {
       const removed = i % 4 < 2;
       const base = [...prefixes[i % 4]].map((c) => (next(2) ? c.toUpperCase() : c)).join("");

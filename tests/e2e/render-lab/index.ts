@@ -130,7 +130,6 @@ function permissionDecisionResponse(): Response {
       toolCallId: "render_lab_permission_decision_1",
       toolName: "permission_decision",
       input: {
-        risk: "low",
         decision: "clear",
         rationale: "deterministic render-lab decision",
       },

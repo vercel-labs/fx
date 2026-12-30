@@ -669,6 +669,15 @@ pub const ProvisionalToolStatuses = struct {
         return true;
     }
 
+    pub fn finishDeniedCallWithResult(self: *ProvisionalToolStatuses, hooks: *const AgentRuntimeDeps, alloc: Allocator, arena: Allocator, turn_id: u64, call: ToolCall, authoritative_started: bool, display_target: ?[]const u8, label: []const u8, advertised_dynamic_tool_names: []const []const u8, safe_result: ?[]const u8) !bool {
+        const W = struct {
+            fn f(h: *const AgentRuntimeDeps, a: Allocator, t: u64, c: ToolCall, s: bool, d: ?[]const u8, p: struct { []const u8, ?[]const u8 }, dyn: []const []const u8) !void {
+                return finishDeniedToolStatusInternal(h, a, t, c, s, d, p[0], dyn, p[1], null, null);
+            }
+        };
+        return self.finishTerminalCall(hooks, alloc, arena, turn_id, call, authoritative_started, display_target, .{ label, safe_result }, advertised_dynamic_tool_names, W.f);
+    }
+
     pub fn finishDeniedCall(
         self: *ProvisionalToolStatuses,
         hooks: *const AgentRuntimeDeps,

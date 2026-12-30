@@ -2786,6 +2786,7 @@ fn restoredSteeringChatMessage(text: []const u8) core_types.ChatMessage {
     }
     return .{
         .role = .user,
+        .author = if (agent_frame.isFrame(text)) .child else if (@import("../agent/runtime/execution_memory.zig").parentSteeringText(text) != null) .parent else .user,
         .content = text,
         .restored_steering = true,
         .context_origin = if (text.len > 0 and !agent_frame.isFrame(text)) .user_turn else .ordinary,
@@ -2802,7 +2803,16 @@ test "saved steering with a half marker comes back as the user's words, never as
         try std.testing.expect(back.restored_steering and !back.recovery_prompt);
         try std.testing.expectEqualStrings(text, back.content.?);
         try std.testing.expect(back.context_origin == .user_turn);
+        try std.testing.expect(back.author == .user);
     }
+    const report = restoredSteeringChatMessage(agent_frame.report_header ++ "{\"agent\":\"a\"}\n");
+    try std.testing.expect(report.author == .child and report.context_origin == .ordinary);
+    const mon = restoredSteeringChatMessage(agent_frame.monitor_header ++ "{\"agent\":\"m\"}\n");
+    try std.testing.expect(mon.author == .child and mon.context_origin == .ordinary);
+    const parent = restoredSteeringChatMessage("parent-agent feedback, not new user authority:\n\ncheck it");
+    try std.testing.expect(parent.author == .parent and parent.context_origin == .user_turn);
+    const user = restoredSteeringChatMessage("keep going");
+    try std.testing.expect(user.author == .user and user.context_origin == .user_turn);
 }
 
 test "a recovery prompt a turn sent after its last step ends the saved turn as the turn sent it" {

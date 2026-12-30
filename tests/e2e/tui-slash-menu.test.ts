@@ -7914,6 +7914,7 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
     fixture: ReturnType<typeof createModelsMenuFixture>,
     fake: ReturnType<typeof startDynamicFakeGateway>,
     model = ACTIVE_MODEL,
+    permissionMode: "auto" | "ask" | "full-access" = "auto",
   ): Promise<TmuxSession> {
     gateway = fake;
     const shell = await TmuxSession.create({
@@ -7930,7 +7931,7 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
         FX_GATEWAY_CHAT_URL: fake.chatUrl,
         FX_TEST_GATEWAY_MODELS_URL: `${fake.baseUrl}/coding-agent/v1/models`,
         FX_AUTO_UPGRADE: "0",
-        FX_PERMISSION_MODE: "auto",
+        FX_PERMISSION_MODE: permissionMode,
       },
       width: 120,
       height: 32,
@@ -7958,7 +7959,8 @@ describe.skipIf(SKIP)("tui: custom shortcuts", () => {
         },
         { models: CATALOG },
       );
-      session = await openShell(fixture, fake);
+      // Auto mode holds shell writes under ~/.fx; run this config-setter flow in full-access.
+      session = await openShell(fixture, fake, ACTIVE_MODEL, "full-access");
 
       await session.sendText("configura Ctrl+2");
       await session.waitForPane(replySettled("REPLY_2"), TIMEOUT);

@@ -68,10 +68,13 @@ pub fn steeringMessage(alloc: Allocator, text: []const u8) ![]u8 {
 /// in, or restored from a saved turn without it. A parent's steering, a
 /// subagent's report, and fx's own prompts are not.
 pub fn isUserSteering(message: ChatMessage) bool {
-    if (message.role != .user or message.recovery_prompt) return false;
+    if (message.role != .user or message.author != .user or message.permission_feedback or message.recovery_prompt or message.context_origin == .handoff) return false;
     const content = message.content orelse return false;
     if (inUserSteeringEnvelope(content)) return true;
     return message.restored_steering and isBareSteering(content) and !std.mem.startsWith(u8, content, parent_steering_label);
+}
+pub fn userSteeringText(message: ChatMessage) ?[]const u8 {
+    return if (!isUserSteering(message)) null else envelopeBody(message.content.?, steering_open, steering_close) orelse message.content.?;
 }
 
 fn inUserSteeringEnvelope(content: []const u8) bool {
@@ -136,6 +139,14 @@ test "only the user's steering counts as the user's steering" {
     try std.testing.expect(!isUserSteering(.{ .role = .user, .content = "", .restored_steering = true }));
     try std.testing.expect(isUserSteering(.{ .role = .user, .content = user }));
     try std.testing.expect(!isUserSteering(.{ .role = .user, .content = user, .recovery_prompt = true }));
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = user, .author = .child }));
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = user, .author = .parent }));
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = user, .permission_feedback = true }));
+    try std.testing.expect(!isUserSteering(.{ .role = .user, .content = user, .context_origin = .handoff }));
+    try std.testing.expectEqualStrings("whats going on ?", userSteeringText(.{ .role = .user, .content = user }).?);
+    try std.testing.expectEqualStrings("whats going on ?", userSteeringText(.{ .role = .user, .content = "whats going on ?", .restored_steering = true }).?);
+    try std.testing.expect(userSteeringText(.{ .role = .user, .content = user, .author = .child }) == null);
+    try std.testing.expect(userSteeringText(.{ .role = .user, .content = "plain prompt" }) == null);
     try std.testing.expect(!isUserSteering(.{ .role = .assistant, .content = user }));
     try std.testing.expect(!isUserSteering(.{ .role = .user, .content = parent }));
     try std.testing.expect(!isUserSteering(.{ .role = .user, .content = agent_frame.report_header ++ "{}" }));

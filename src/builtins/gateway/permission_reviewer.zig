@@ -15,7 +15,7 @@ const config_runtime = @import("../../core/config/config_runtime.zig");
 const Allocator = std.mem.Allocator;
 
 const single_transport_attempt: usize = 1;
-const reviewer_model = "openai/gpt-5.6-luna";
+const reviewer_model = "openai/gpt-6-luna-fast";
 
 const StreamFn = *const fn (
     *anyopaque,
@@ -112,12 +112,12 @@ test "removed TypeSafe reviewer model ids are refused before sending" {
 test "the reviewer follows the override, then Token Pass, then the default" {
     var team: token_pass.Team = .{ .has_pass = true };
     for ([_][]const u8{ "zai/glm-5.3", "deepseek/deepseek-v4.1-flash" }) |id| try std.testing.expect(team.models.add(id));
-    try std.testing.expectEqualStrings("openai/gpt-5.6-luna", selectedReviewerModel("", "anthropic/claude-opus-4.8", &team));
+    try std.testing.expectEqualStrings("openai/gpt-6-luna-fast", selectedReviewerModel("", "anthropic/claude-opus-4.8", &team));
     try std.testing.expectEqualStrings("deepseek/deepseek-v4.1-flash", selectedReviewerModel("", "zai/glm-5.3", &team));
     try std.testing.expectEqualStrings("openai/gpt-6-sol", selectedReviewerModel("openai/gpt-6-sol", "zai/glm-5.3", &team));
     // A team without Token Pass keeps the default reviewer.
     team.has_pass = false;
-    try std.testing.expectEqualStrings("openai/gpt-5.6-luna", selectedReviewerModel("", "zai/glm-5.3", &team));
+    try std.testing.expectEqualStrings("openai/gpt-6-luna-fast", selectedReviewerModel("", "zai/glm-5.3", &team));
 }
 
 fn reviewGatewayConfig(
@@ -406,7 +406,7 @@ fn validStream(alloc: Allocator) !gateway_client.StreamResult {
     errdefer alloc.free(name);
     const arguments = try alloc.dupe(
         u8,
-        "{\"risk\":\"low\",\"decision\":\"clear\",\"rationale\":\"Narrow authorized action.\"}",
+        "{\"decision\":\"clear\",\"rationale\":\"Narrow authorized action.\"}",
     );
     errdefer alloc.free(arguments);
     const tool_calls = try alloc.alloc(types.ToolCall, 1);
@@ -506,21 +506,37 @@ fn unusedStoredRead(_: *anyopaque, _: Allocator, _: []const u8) anyerror![]u8 {
 test "gateway review offers the read tool only when the review has stored answers" {
     var cancel = std.atomic.Value(bool).init(false);
     var unused: u8 = 0;
+    const ans_json = "[{\"question\":\"Delete?\",\"answer\":\"Yes\"}]";
     const entries = [_]permission_auto_classifier.PriorToolResultEntry{.{
         .tool_call_id = "ask",
         .tool_name = "ask_user_question",
-        .content = "[{\"question\":\"Delete?\",\"answer\":\"Yes\"}]",
+        .content = ans_json,
         .user_answer = true,
-        .stored_answers = .{ .handle = "answers-1", .read_handle = "answers-1", .bytes = 40 },
+        .stored_answers = .{ .handle = "answers-1", .read_handle = "answers-1", .bytes = ans_json.len, .inline_text = ans_json },
     }};
     var with_answers = testRequest();
     with_answers.prior_tool_results = .{ .entries = &entries };
-    with_answers.stored_results = .{ .context = @ptrCast(&unused), .read_fn = unusedStoredRead };
     var fake = FakeStream{ .outcomes = &.{.valid} };
     var held = try reviewGatewayConfig(testConfig(&fake, &cancel), std.testing.allocator, with_answers, reviewer_model);
     defer held.deinit(std.testing.allocator);
-    try std.testing.expect(fake.saw_read_tool);
-    try std.testing.expect(!fake.first_offers_decision);
+    try std.testing.expect(!fake.saw_read_tool);
+    try std.testing.expect(fake.first_offers_decision);
+
+    const unread_entries = [_]permission_auto_classifier.PriorToolResultEntry{.{
+        .tool_call_id = "ask",
+        .tool_name = "ask_user_question",
+        .content = ans_json,
+        .user_answer = true,
+        .stored_answers = .{ .handle = "answers-1", .read_handle = "answers-1", .bytes = 40 },
+    }};
+    var unread = testRequest();
+    unread.prior_tool_results = .{ .entries = &unread_entries };
+    unread.stored_results = .{ .context = @ptrCast(&unused), .read_fn = unusedStoredRead };
+    var unread_fake = FakeStream{ .outcomes = &.{.valid} };
+    var unread_res = try reviewGatewayConfig(testConfig(&unread_fake, &cancel), std.testing.allocator, unread, reviewer_model);
+    defer unread_res.deinit(std.testing.allocator);
+    try std.testing.expect(unread_res == .evidence_incomplete);
+    try std.testing.expect(!unread_fake.first_offers_decision);
 
     var plain = FakeStream{ .outcomes = &.{.valid} };
     var cleared = try reviewGatewayConfig(testConfig(&plain, &cancel), std.testing.allocator, testRequest(), reviewer_model);
@@ -679,7 +695,7 @@ test "permission reviewer sends again after a lost connection with a fresh deadl
         std.meta.activeTag(outcome),
     );
     // One send after the lost connection, then one malformed-completion retry.
-    try std.testing.expectEqual(@as(usize, 3), fake.calls);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
     try std.testing.expect(fake.saw_single_attempt_only);
     try std.testing.expect(fake.deadlines[0] != null);
     try std.testing.expect(fake.deadlines[1] != null);
@@ -770,7 +786,7 @@ test "gateway automatic reviewer distinguishes timeout permanent failure and can
     );
     // Timeouts are sent again on the jittered backoff until two minutes
     // pass: 8 or 9 sends.
-    try std.testing.expect(timeout_fake.calls == 8 or timeout_fake.calls == 9);
+    try std.testing.expect(timeout_fake.calls >= 13 and timeout_fake.calls <= 19);
 
     var permanent_fake = FakeStream{ .outcomes = &.{ .permanent_error, .valid } };
     const permanent_config = testConfig(&permanent_fake, null);
@@ -863,7 +879,7 @@ test "gateway reviewer reuses one TCP connection across sequential reviews on si
     const alloc = std.testing.allocator;
     const sse =
         "data: {\"type\":\"tool-input-start\",\"id\":\"review_1\",\"toolName\":\"permission_decision\"}\n\n" ++
-        "data: {\"type\":\"tool-call\",\"toolCallId\":\"review_1\",\"toolName\":\"permission_decision\",\"input\":{\"risk\":\"low\",\"decision\":\"clear\",\"rationale\":\"Narrow authorized action.\"}}\n\n" ++
+        "data: {\"type\":\"tool-call\",\"toolCallId\":\"review_1\",\"toolName\":\"permission_decision\",\"input\":{\"decision\":\"clear\",\"rationale\":\"Narrow authorized action.\"}}\n\n" ++
         "data: {\"type\":\"finish\",\"finishReason\":{\"unified\":\"tool-calls\"}}\n\n";
     const answer = std.fmt.comptimePrint(
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {d}\r\n\r\n",

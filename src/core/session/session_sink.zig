@@ -1364,11 +1364,15 @@ pub const SessionSink = union(enum) {
     }
 
     /// The session as a reopen restores it.
-    pub fn durableState(self: SessionSink, alloc: Allocator, workspace: []const u8) !session_adapter.Resumed {
+    pub fn durableState(self: SessionSink, alloc: Allocator, workspace: []const u8, collect_verified_turns: bool) !session_adapter.Resumed {
         switch (self) {
             .none, .snapshot_store, .journal => return failResumed(error.SessionPersistenceUnavailable),
-            .v2 => |log| return log.durableState(alloc, workspace),
+            .v2 => |log| return log.durableStateWithVerified(alloc, workspace, collect_verified_turns),
         }
+    }
+
+    pub fn fillDeferredVerifiedUserTurns(self: SessionSink, alloc: Allocator, out: *types.CompactedSummaryHistoryTurn) !void {
+        if (self == .v2) try self.v2.fillDeferredVerifiedUserTurns(alloc, out);
     }
 
     /// The capability that lets the session's children and artifacts reach

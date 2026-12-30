@@ -200,7 +200,7 @@ test "Google reviewer uses the reviewer_model override when one is given" {
         ) anyerror!stream_provider.Result {
             try request.admission.admit();
             model = request.model;
-            return decisionCompletion("{\"decision\":\"clear\"}");
+            return decisionCompletion("{\"decision\":\"clear\",\"rationale\":\"ok\"}");
         }
     };
     var outcome = try reviewWithSend(std.testing.allocator, testInput("gemini-4-carbon"), testRequest(), Fake.send);

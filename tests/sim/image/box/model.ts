@@ -9,7 +9,8 @@ const clock = process.env.SIM_CLOCK ? new (await import(process.env.SIM_CLOCK_CO
 type ToolSpec = { tool: string; input: object; id?: string };
 type Answer = { say?: string; tool?: string; input?: object; calls?: ToolSpec[]; providerMetadata?: Record<string, unknown>; seconds?: number; after?: string; chat?: string; status?: number; body?: object; finish?: string; inputTokens?: number; encryptedReasoningBytes?: number };
 type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
-const { answers, pingSeconds, reviewerQuotes, models: listedModels, recordResults, saveRequests }: { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; models?: ModelSpec[]; recordResults?: boolean; saveRequests?: boolean } = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
+type Config = { answers: Answer[]; pingSeconds: number; reviewerQuotes?: string; reviewerRationale?: string; reviewerStatus?: number; reviewerRetryAfter?: number; models?: ModelSpec[]; recordResults?: boolean; saveRequests?: boolean };
+const { answers, pingSeconds, reviewerQuotes, reviewerRationale, reviewerStatus, reviewerRetryAfter, models: listedModels, recordResults, saveRequests }: Config = JSON.parse(readFileSync("/box/run/answers.json", "utf8"));
 const usage = { inputTokens: { total: 9000, noCache: 0, cacheRead: 4242, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const usageOf = (a?: Answer) => a?.inputTokens === undefined ? usage : { inputTokens: { total: a.inputTokens, noCache: a.inputTokens, cacheRead: 0, cacheWrite: 0 }, outputTokens: { total: 1 } };
 const seen = (name: string, data: object = {}) => appendFileSync("/box/run/seen", JSON.stringify({ at: clock.now(), room: "model", name, ...data }) + "\n");
@@ -114,7 +115,20 @@ Bun.serve({
     if (path.endsWith("/credits")) return Response.json({ balance: "100.00", total_used: "0.00" });
     if (req.method !== "POST") return new Response("not found", { status: 404 });
     const body = await req.text();
-    if (body.includes('"permission_decision"')) { seen("review"); return call("review", "permission_decision", reviewerQuotes ? { decision: "caution", category: "system_harm", evidence: reviewerQuotes } : { decision: "clear" }); }
+    if (body.includes('"permission_decision"')) {
+      seen("review", { controlsFx: body.includes('\\"controls_fx\\":true') || body.includes('"controls_fx":true') });
+      if (reviewerStatus !== undefined) {
+        const headers: Record<string, string> = { "content-type": "application/json" };
+        if (reviewerRetryAfter !== undefined) headers["retry-after"] = String(reviewerRetryAfter);
+        return Response.json({ error: { message: `reviewer status ${reviewerStatus}` } }, { status: reviewerStatus, headers });
+      }
+      const twoKey = !body.includes('"evidence":') && !body.includes('"category":');
+      const caution = Boolean(reviewerQuotes);
+      const verdict = twoKey
+        ? { decision: caution ? "caution" : "clear", rationale: reviewerRationale ?? (caution ? "Unrequested action." : "Matches user request.") }
+        : (caution ? { decision: "caution", category: "system_harm", evidence: reviewerQuotes } : { decision: "clear" });
+      return call("review", "permission_decision", verdict);
+    }
     if (body.includes("Generate a short title")) return sse(end("stop"));
     const { limit, rest } = limitOf(body), headers = headersOf(req.headers), chat = headers["x-ai-trace-kind"] === "subagent" ? "subagent" : "main";
     if (limit === 1) {

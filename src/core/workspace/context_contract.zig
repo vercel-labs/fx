@@ -636,6 +636,8 @@ pub const TransientContextInput = struct {
     turn_selection: ?TurnSelectionNames = null,
 };
 
+pub const ReviewInstructions = struct { global: ?[]const u8 = null, project: ?[]const u8 = null, incomplete: bool = false };
+
 pub const Provider = struct {
     id: []const u8,
     gather_project_context_fn: *const fn (Allocator, InitialContextInput) ProviderError!ProviderContext,
@@ -643,6 +645,7 @@ pub const Provider = struct {
     append_static_fn: *const fn (StaticContextInput, Allocator, *std.ArrayList(types.ChatMessage)) ProviderError!void,
     append_transient_fn: *const fn (TransientContextInput, Allocator, *std.ArrayList(types.ChatMessage)) ProviderError!void,
     select_rule_updates_fn: *const fn (Allocator, RuleUpdateInput) ProviderError!RuleUpdates = selectNoRuleUpdates,
+    load_review_instructions_fn: *const fn (Allocator, []const u8, bool, usize, ?InstructionReadPolicy, ?InstructionFilter) ProviderError!ReviewInstructions = loadNoReviewInstructions,
 
     pub fn gatherProjectContext(self: Provider, alloc: Allocator, input: InitialContextInput) ProviderError!ProviderContext {
         return self.gather_project_context_fn(alloc, input);
@@ -682,6 +685,10 @@ pub fn selectNoApplicableProjectContext(_: Allocator, _: LaterContextInput) Prov
 }
 
 fn selectNoRuleUpdates(_: Allocator, _: RuleUpdateInput) ProviderError!RuleUpdates {
+    return .{};
+}
+
+fn loadNoReviewInstructions(_: Allocator, _: []const u8, _: bool, _: usize, _: ?InstructionReadPolicy, _: ?InstructionFilter) ProviderError!ReviewInstructions {
     return .{};
 }
 

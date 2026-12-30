@@ -1997,6 +1997,12 @@
       "module": "fx",
       "test": "step_wait_budget preserves monotonicity, rollback safety, overflow safety, and yield clamping",
       "iterations": 200000
+    },
+    {
+      "name": "auto_review_v4",
+      "module": "fx",
+      "test": "auto_review classifies, matches, formats, and parses or refuses fuzzed bytes cleanly",
+      "iterations": 400000
     }
   ]
 }

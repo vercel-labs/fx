@@ -111,7 +111,7 @@ function createWorkspace() {
 async function start(gateway, workspace, { cols = 100, env = {}, onStderr } = {}) {
   let text = "";
   let afterNextWrite = null;
-  const config = new Map([["model", "test/prompt-model"], ["mode", "auto"]]);
+  const config = new Map([["model", "test/prompt-model"], ["mode", "ask"]]);
   const runtime = await createFxTerminal({
     backend: "wasm",
     wasm: await readFile(wasmPath),

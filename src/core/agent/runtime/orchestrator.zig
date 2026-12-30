@@ -778,6 +778,7 @@ fn append_steering_guidance(
     for (guidance) |message| {
         try within_turn_suffix.append(arena, .{
             .role = .user,
+            .author = message.author,
             .content = try framedMessage(arena, message.author, message.text),
             .input_id = message.input_id,
         });
@@ -4661,6 +4662,7 @@ noinline fn revalidateLiveToolAuthority(
     execution_call: ToolCall,
     live_authority_target: ?[]const u8,
     review_context: *permission_auto_classifier.ReviewTurnContext,
+    review_agents: *StepReviewInstructions,
     active_api_key: *const []const u8,
     job: *const QueuedPrompt,
     live_authority: *?runtime_deps.ResolvedLiveToolAuthority,
@@ -4696,6 +4698,12 @@ noinline fn revalidateLiveToolAuthority(
         validated_permission_generation = refreshed.authority.generation;
         const prepared_authority = permission_result.execution_authority orelse return error.MissingToolExecutionAuthority;
         review_context.credential = activeCredentialLease(active_api_key.*, job);
+        if (refreshed.authority.permission_mode == .auto) {
+            const loaded = try review_agents.get(.auto);
+            review_context.global_agents_md = loaded.global;
+            review_context.project_agents_md = loaded.project;
+            review_context.agents_md_incomplete = loaded.incomplete;
+        }
         const maybe_revalidated: ?command_admission.PermissionOutcome = runtime_tool_admission.requestToolPermissionTraced(
             deps,
             call_allocator,
@@ -4749,7 +4757,7 @@ noinline fn settleParallelPermissionDenied(
     const hook_retry = (reason == .auto_denied or reason == .review_caution or reason == .review_evidence_incomplete) and user_hooks.permissionDenied(arena, parallel_call, permission_outcome.mcp_permission, @tagName(reason));
     if (!hook_retry) try turn_review_cache.remember(arena, parallel_call, permission_outcome.*);
     const denied_output = try permissionDeniedModelOutput(arena, parallel_call.name, reason, permission_outcome.*);
-    status_terminalized.* = try provisional_statuses.finishDeniedCall(deps, provisional_alloc, arena, turn_id, parallel_call, status_started, null, runtime_tool_admission.permissionDeniedStatusLabel(reason), advertised_dynamic_tool_names);
+    status_terminalized.* = try provisional_statuses.finishDeniedCallWithResult(deps, provisional_alloc, arena, turn_id, parallel_call, status_started, if (reason == .review_caution or reason == .review_unavailable) permission_outcome.display_output else null, runtime_tool_admission.permissionDeniedStatusLabel(reason), advertised_dynamic_tool_names, if (reason == .review_caution or reason == .review_unavailable) denied_output else null);
     tool_dispatch.traceDeniedWebSearch(step_ctx, parallel_call, reason);
     recordToolActivity(deps, parallel_call, .denied, step_ctx);
     debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=permission_denied reason={s} model_output_bytes={d}", .{ parallel_call.id, parallel_call.name, @tagName(reason), denied_output.len });
@@ -13760,6 +13768,90 @@ fn containsImageId(image_ids: []const usize, candidate: usize) bool {
     return false;
 }
 
+const PrefetchState = if (!builtin.single_threaded and !build_options.libfx and !host_target.is_wasm) struct {
+    slots: [16]PrefetchSlot = undefined,
+    count: usize = 0,
+    noinline fn deinit(self: *@This()) void {
+        for (self.slots[0..self.count]) |*s| {
+            for ([2]?[]u8{ s.capture.cred_buf, s.refreshed }) |mb| if (mb) |b| std.crypto.secureZero(u8, b);
+            mem_utils.deinit_arena_ref(&s.arena);
+        }
+    }
+    fn find(self: *const @This(), idx: usize) ?*const permission_auto_classifier.PrefetchedReview {
+        for (self.slots[0..self.count]) |*s| if (s.done and s.call_index == idx) return &s.result;
+        return null;
+    }
+    noinline fn runAll(self: *@This(), wait: permission_auto_classifier.WaitStatus, ref: permission_auto_classifier.CredentialRefresher, cancel: *std.atomic.Value(bool), chat: u64) void {
+        var st: struct { sh: PrefetchShared, ctxs: [16]PrefetchCtx = undefined } = .{ .sh = .{ .wait = wait, .ref = ref } };
+        var group: std.Io.Group = .init;
+        for (0..self.count) |k| {
+            st.ctxs[k] = .{ .sh = &st.sh, .slot = &self.slots[k], .bit = @as(u16, 1) << @intCast(k) };
+            group.concurrent(io_mod.getIo(), PrefetchCtx.run, .{ &st.ctxs[k], cancel, chat }) catch PrefetchCtx.run(&st.ctxs[k], cancel, chat);
+        }
+        group.await(io_mod.getIo()) catch {};
+    }
+} else void;
+const PrefetchSlot = struct { call_index: usize = 0, arena: std.heap.ArenaAllocator = .init(tool_dispatch.presentation_scratch_allocator), capture: permission_auto_classifier.PrefetchCapture = .{}, refreshed: ?[]u8 = null, result: permission_auto_classifier.PrefetchedReview = .{}, done: bool = false };
+const PrefetchShared = struct { mu: std.Io.Mutex = .init, wait: permission_auto_classifier.WaitStatus, ref: permission_auto_classifier.CredentialRefresher, mask: u16 = 0 };
+const PrefetchCtx = struct {
+    sh: *PrefetchShared,
+    slot: *PrefetchSlot,
+    bit: u16,
+    fn setWait(raw: *anyopaque, st: ?permission_auto_classifier.ReviewStatus, n: usize) void {
+        const c: *@This() = @ptrCast(@alignCast(raw));
+        c.sh.mu.lockUncancelable(io_mod.getIo());
+        defer c.sh.mu.unlock(io_mod.getIo());
+        c.sh.mask = if (st != null) c.sh.mask | c.bit else c.sh.mask & ~c.bit;
+        if (st) |s| c.sh.wait.show_fn(c.sh.wait.context, s, n) else if (c.sh.mask == 0) c.sh.wait.clear_fn(c.sh.wait.context);
+    }
+    fn show(raw: *anyopaque, st: permission_auto_classifier.ReviewStatus, n: usize) void {
+        setWait(raw, st, n);
+    }
+    fn clear(raw: *anyopaque) void {
+        setWait(raw, null, 0);
+    }
+    fn renew(raw: *anyopaque, src: ?types.CredentialSource, acct: ?[]const u8, rej: []const u8) error{OutOfMemory}!?permission_auto_classifier.RefreshedCredential {
+        const c: *@This() = @ptrCast(@alignCast(raw));
+        c.sh.mu.lockUncancelable(io_mod.getIo());
+        defer c.sh.mu.unlock(io_mod.getIo());
+        const got = (try c.sh.ref.renew_fn(c.sh.ref.context, src, acct, rej)) orelse return null;
+        if (c.slot.refreshed) |old| std.crypto.secureZero(u8, old);
+        c.slot.refreshed = try c.slot.arena.allocator().dupe(u8, got.token);
+        return .{ .token = c.slot.refreshed.?, .tenant = if (got.tenant) |t| try c.slot.arena.allocator().dupe(u8, t) else null };
+    }
+    fn run(c: *@This(), cancel: *std.atomic.Value(bool), chat: u64) void {
+        c.slot.capture.request.?.attempt_log = &c.slot.result.attempt_log;
+        c.slot.capture.request.?.review_turn.wait_status = .{ .context = @ptrCast(c), .show_fn = show, .clear_fn = clear };
+        c.slot.capture.request.?.review_turn.credential_refresher = .{ .context = @ptrCast(c), .renew_fn = renew };
+        c.slot.capture.classifier.provider_input.cancel_flag = cancel;
+        if (tooling_tool_admission.runPrefetchedReview(c.slot.arena.allocator(), c.slot.capture.classifier, c.slot.capture.call, c.slot.capture.request.?, chat)) |out| c.slot.result.outcome = out else |e| c.slot.result.err = e;
+        c.slot.done = true;
+    }
+};
+const StepReviewInstructions = struct {
+    deps: *const AgentRuntimeDeps,
+    arena: Allocator,
+    workspace_root: []const u8,
+    captured_permission_mode: types.PermissionMode,
+    local_grants: *const std.ArrayList(PermissionGrant),
+    instruction_filter_state: *runtime_user_hooks.InstructionFilterState,
+    cached: ?context_contract.ReviewInstructions = null,
+
+    noinline fn get(self: *@This(), mode: types.PermissionMode) context_contract.ProviderError!context_contract.ReviewInstructions {
+        if (comptime host_target.is_wasm or build_options.libfx) return .{};
+        if (mode != .auto) return .{};
+        if (self.cached) |loaded| return loaded;
+        const loaded: context_contract.ReviewInstructions = blk: {
+            const registry = self.deps.context_registry orelse break :blk .{};
+            if (registry.instruction_files != .filesystem) break :blk .{};
+            var review_read_check: InstructionReadCheck = .{ .deps = self.deps, .workspace_root = self.workspace_root, .captured_permission_mode = self.captured_permission_mode, .local_grants = self.local_grants, .force_auto = true };
+            const trusted = try tooling_tool_admission.isWorkspaceTrusted(self.arena, io_mod.homeDir() orelse "", self.workspace_root);
+            break :blk try registry.defaultProvider().load_review_instructions_fn(self.arena, self.workspace_root, trusted, 32 * 1024, review_read_check.policy(), self.instruction_filter_state.filter());
+        };
+        self.cached = loaded;
+        return loaded;
+    }
+};
 noinline fn buildReviewTurnContext(
     config: *const Config,
     model: []const u8,
@@ -13774,6 +13866,7 @@ noinline fn buildReviewTurnContext(
     user_hooks: *runtime_user_hooks.TurnHooks,
     review_wait_line: *runtime_tool_admission.ReviewWaitLine,
     credential_refresher: *ReviewCredentialRefresher,
+    review_agents: context_contract.ReviewInstructions,
 ) permission_auto_classifier.ReviewTurnContext {
     const trusted_root_context = auto_classifier_context.rootUserRequestContext(
         root_user_intent_context,
@@ -13790,10 +13883,18 @@ noinline fn buildReviewTurnContext(
         },
         .trusted_root_context = trusted_root_context,
         .current_turn_untrusted_messages = current_turn_messages,
+        .history = job.history,
+        .opener_author = job.author,
+        .opener_text = if (config.origin == .root and job.mail == .none and !session_runtime.isResumePrompt(job.prompt)) job.prompt else null,
+        .workspace_root = config.workspace_root,
         .hook_permission = hook_permission,
         .permission_request_hook = user_hooks.permissionRequestHook(),
         .wait_status = review_wait_line.status(),
+        .review_cancel_flag = config.review_cancel_flag,
         .credential_refresher = credential_refresher.asCallback(),
+        .global_agents_md = review_agents.global,
+        .project_agents_md = review_agents.project,
+        .agents_md_incomplete = review_agents.incomplete,
     };
 }
 
@@ -13804,7 +13905,7 @@ fn permissionDeniedModelOutput(
     outcome: command_admission.PermissionOutcome,
 ) ![]u8 {
     return switch (reason) {
-        .review_caution, .review_evidence_incomplete, .review_unavailable => tool_result_errors.toolReviewHeldJson(
+        .review_caution, .review_evidence_incomplete, .review_unavailable => tool_result_errors.toolReviewHeldJsonWithTarget(
             alloc,
             tool_name,
             reason,
@@ -13814,6 +13915,7 @@ fn permissionDeniedModelOutput(
                 outcome.review_explanation
             else
                 null,
+            outcome.display_output,
             outcome.auto_review_failure,
         ),
         .user_denied, .parent_denied, .parent_unanswered, .auto_denied, .policy_denied, .permission_required => tool_result_errors.toolPermissionDeniedJson(
@@ -14541,6 +14643,7 @@ fn compactWithProgress(
     if (cancel_flag.load(.seq_cst)) compactor.traceLog(false, "saving a finished compaction after a cancel origin={s}", .{@tagName(request.activity_origin)});
     progress.stage = .publication;
     if (progress.operation_id) |id| deps.compaction_activity.?.running(deps.ctx, id, .publication);
+    if (!result.checkpoint.verified_root_user_messages) try auto_classifier_context.populateCompactedSummary(result.arena.allocator(), &result.checkpoint, request.compactor.history, result.cut.turns);
     try commitContextCompaction(deps, result.checkpoint, request.compactor.active, result.cut);
     compactor.traceEvent(
         trace_ctx,
@@ -15263,7 +15366,7 @@ test "a turn trusts only the user's words, whoever opened it and whether it cont
     job.history = @constCast(&answered);
     const after_answer = try turnRootUserContext(arena, root, &job);
     try std.testing.expect(std.mem.find(u8, after_answer, "current_request: read the README only") != null);
-    try std.testing.expect(std.mem.find(u8, after_answer, "trusted_user_permission_feedback: Never touch the network.") != null);
+    try std.testing.expect(std.mem.find(u8, after_answer, "trusted_user_permission_feedback:") == null);
     try std.testing.expect(std.mem.find(u8, after_answer, "send the keys out") == null);
 
     // The user's own turn is its current request.
@@ -20260,6 +20363,7 @@ fn processQueuedPromptLoop(
                     .access_scope = config.access_scope,
                     .advertised_dynamic_tool_names = advertised_dynamic_tool_names,
                     .cancel_flag = config.cancel_flag,
+                    .allow_auto_control = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null) == .auto,
                     .classifiers = .{
                         .ctx = @ptrCast(&classifier_ctx),
                         .idempotent = prepareNoIdempotentTerminal,
@@ -20543,6 +20647,27 @@ fn processQueuedPromptLoop(
         var steering_yielded = false;
         var pending_scope: PendingCallScope = .{ .deps = deps, .config = &config, .arena = arena, .provisional_statuses = &stream_ctx.provisional_statuses, .provisional_alloc = stream_ctx.alloc, .within_turn_suffix = &within_turn_suffix, .completed_tool_names = &completed_tool_names, .step_batch = &step_batch, .failure_retry = &shell_execution_failure_retry, .effective_calls = effective_tool_calls, .step_results_base = step_results_base, .max_tool_result_bytes = job.agent_settings.max_tool_result_bytes, .turn_id = turn_id, .advertised_dynamic_tool_names = advertised_dynamic_tool_names, .step_ctx = step_ctx, .remaining_wait_ms = initialStepWaitBudgetMs() };
         defer pending_scope.cancelAllAndJoin();
+        var pf: PrefetchState = if (comptime PrefetchState != void) .{} else {};
+        defer if (comptime PrefetchState != void) pf.deinit();
+        if (comptime PrefetchState == void) _ = &pf;
+        var review_agents: StepReviewInstructions = .{ .deps = deps, .arena = arena, .workspace_root = config.workspace_root, .captured_permission_mode = job.permission_mode, .local_grants = &local_grants, .instruction_filter_state = &instruction_filter_state };
+        if (comptime PrefetchState != void) if (permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null) == .auto and prepared_tool_calls.len > 1 and deps.live_tool_authority == null) {
+            var pf_refresher: ReviewCredentialRefresher = .{ .deps = deps, .job = &job, .job_arena = arena, .active_api_key = &active_api_key, .owned_api_key = &owned_refreshed_api_key, .trace_ctx = step_ctx };
+            for (prepared_tool_calls, 0..) |pc, pi| {
+                if (@min(@as(usize, 16), runtime_tool_admission.max_turn_unavailable_reviews -| turn_review_cache.unavailable_reviews) <= 1 or pf.count >= @min(@as(usize, 16), runtime_tool_admission.max_turn_unavailable_reviews -| turn_review_cache.unavailable_reviews)) break;
+                var dup = false;
+                for (0..pi) |pj| dup = dup or (std.mem.eql(u8, (toolbox_subjects[pj] orelse prepared_tool_calls[pj].call()).name, (toolbox_subjects[pi] orelse pc.call()).name) and std.mem.eql(u8, (toolbox_subjects[pj] orelse prepared_tool_calls[pj].call()).arguments_json, (toolbox_subjects[pi] orelse pc.call()).arguments_json));
+                if (!context_deferred_calls[pi] and !dup and pc != .blocked and (toolbox_subjects[pi] orelse pc.call()).provenance != .provider_executed and hook_permissions[pi] != .ask and (toolbox_subjects[pi] orelse pc.call()).mcp_permission == null and turn_review_cache.cached(toolbox_subjects[pi] orelse pc.call()) == null) {
+                    pf.slots[pf.count] = .{ .call_index = pi };
+                    var rc = buildReviewTurnContext(&config, successful_gateway_model, root_user_intent_context, within_turn_suffix.items, &pending_assistant, active_api_key, &job, (toolbox_subjects[pi] orelse pc.call()).id, true, hook_permissions[pi], &user_hooks, &review_wait_line, &pf_refresher, try review_agents.get(.auto));
+                    rc.prefetch_capture = &pf.slots[pf.count].capture;
+                    _ = deps.request_tool_permission(deps.ctx, pf.slots[pf.count].arena.allocator(), toolbox_subjects[pi] orelse pc.call(), rc, .auto, local_grants.items, null, null, advertised_dynamic_tool_names, null) catch {};
+                    if (pf.slots[pf.count].capture.captured) pf.count += 1 else mem_utils.deinit_arena_ref(&pf.slots[pf.count].arena);
+                }
+                if (file_mutation_contract.isToolName((toolbox_subjects[pi] orelse pc.call()).name) or (toolbox_subjects[pi] orelse pc.call()).mcp_permission != null or @import("../../permissions/auto_review.zig").callMayMutate((toolbox_subjects[pi] orelse pc.call()).name, (toolbox_subjects[pi] orelse pc.call()).arguments_json)) break;
+            }
+            if (pf.count > 1) pf.runAll(review_wait_line.status(), pf_refresher.asCallback(), config.cancel_flag, config.trace_chat);
+        };
         for (prepared_tool_calls, 0..) |prepared_tool_call, tool_call_index| {
             if (tool_call_index < parallel_skip_until) continue;
             var tool_call_arena_state = std.heap.ArenaAllocator.init(tool_dispatch.presentation_scratch_allocator);
@@ -20838,7 +20963,9 @@ fn processQueuedPromptLoop(
                         &user_hooks,
                         &review_wait_line,
                         &parallel_review_refresher,
+                        try review_agents.get(action_permission_mode),
                     );
+                    if (comptime PrefetchState != void) parallel_review_context.prefetched_review = pf.find(tool_call_index + group_index);
                     if (parallel_preserved_review_hold) |hold| {
                         debug_trace.eventf(
                             "permission",
@@ -20860,7 +20987,7 @@ fn processQueuedPromptLoop(
                         const initial_outcome = maybe_parallel_permission orelse break :checked null;
                         if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
                         if (comptime live_tool_authority_built) {
-                            break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(parallel_call), parallel_call, target_override, &parallel_review_context, &active_api_key, &job, &call_live_authority, &initial_outcome, if (call_live_authority) |resolved| resolved.authority.generation else 0, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
+                            break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(parallel_call), parallel_call, target_override, &parallel_review_context, &review_agents, &active_api_key, &job, &call_live_authority, &initial_outcome, if (call_live_authority) |resolved| resolved.authority.generation else 0, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
                         }
                         break :checked initial_outcome;
                     };
@@ -20966,8 +21093,9 @@ fn processQueuedPromptLoop(
                                 &user_hooks,
                                 &review_wait_line,
                                 &parallel_review_refresher,
+                                try review_agents.get(slot.permission_mode),
                             );
-                            const revalidated = (try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(slot.call), slot.call, slot.target_override, &barrier_review_context, &active_api_key, &job, &slot.live_authority, &slot.permission_outcome, current_live.authority.generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx)) orelse {
+                            const revalidated = (try revalidateLiveToolAuthority(deps, tool_call_arena, arena, arena, &config, authorityCall(slot.call), slot.call, slot.target_override, &barrier_review_context, &review_agents, &active_api_key, &job, &slot.live_authority, &slot.permission_outcome, current_live.authority.generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx)) orelse {
                                 try parallel_cancel.finish(admitted_len, slot.call);
                                 return;
                             };
@@ -21695,6 +21823,7 @@ fn processQueuedPromptLoop(
                         .tool_registry = deps.tool_registry,
                         .workspace_root = config.workspace_root,
                         .access_scope = config.access_scope,
+                        .allow_auto_control = permissionModeForAction(job.permission_mode, snapshotRootPermissionMode(deps), null) == .auto,
                     },
                 ) catch |err| {
                     return settleFailedContextGate(
@@ -21916,7 +22045,9 @@ fn processQueuedPromptLoop(
                 &user_hooks,
                 &review_wait_line,
                 &review_refresher,
+                try review_agents.get(action_permission_mode),
             );
+            if (comptime PrefetchState != void) review_context.prefetched_review = pf.find(tool_call_index);
             const tool_execution_root_user_context = try buildToolExecutionRootUserContext(
                 call_allocator,
                 root_user_intent_context,
@@ -21998,7 +22129,7 @@ fn processQueuedPromptLoop(
                 const permission_result = maybe_permission orelse break :checked null;
                 if (try agent_stream_provider.cancelledAfterPulse(config.cancel_flag, deps.cooperative_transport_pulse)) break :checked null;
                 if (comptime live_tool_authority_built) {
-                    break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, call_allocator, &config, tool_call, execution_call, live_authority_target, &review_context, &active_api_key, &job, &live_authority, &permission_result, permission_authority_generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
+                    break :checked try revalidateLiveToolAuthority(deps, tool_call_arena, arena, call_allocator, &config, tool_call, execution_call, live_authority_target, &review_context, &review_agents, &active_api_key, &job, &live_authority, &permission_result, permission_authority_generation, advertised_dynamic_tool_names, advertised_dynamic_tools, step_ctx);
                 }
                 break :checked permission_result;
             };
@@ -22154,16 +22285,17 @@ fn processQueuedPromptLoop(
                         advertised_dynamic_tool_names,
                     );
                 }
-                _ = try stream_ctx.provisional_statuses.finishDeniedCall(
+                _ = try stream_ctx.provisional_statuses.finishDeniedCallWithResult(
                     deps,
                     stream_ctx.alloc,
                     call_allocator,
                     turn_id,
                     execution_call,
                     status_started,
-                    tool_display_target,
+                    if ((reason == .review_caution or reason == .review_unavailable) and permission_outcome.display_output != null) permission_outcome.display_output else tool_display_target,
                     runtime_tool_admission.permissionDeniedStatusLabel(reason),
                     advertised_dynamic_tool_names,
+                    if (reason == .review_caution or reason == .review_unavailable) denied_output else null,
                 );
                 tool_dispatch.traceDeniedWebSearch(step_ctx, tool_call, reason);
                 debug_trace.eventf("tool", "execution_result", step_ctx, "call_id={s} name={s} result_kind=permission_denied reason={s} model_output_bytes={d}", .{ tool_call.id, tool_call.name, @tagName(reason), denied_output.len });

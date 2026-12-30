@@ -810,7 +810,7 @@ test.skipIf(!tmuxAvailable())(
       expect(await session.capturePane()).toContain("Subagent worker needs permission");
     }, {
       permissionMode: "auto",
-      gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
+      settings: { permission: { bash: { "curl *": "ask" } } },
     });
   },
   TIMEOUT * 4,
@@ -843,7 +843,7 @@ test.skipIf(!tmuxAvailable())(
       expect(attention(final)).toBe(2);
     }, {
       permissionMode: "auto",
-      gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
+      settings: { permission: { bash: { "curl *": "ask" } } },
     });
   },
   TIMEOUT * 4,
@@ -887,7 +887,7 @@ test.skipIf(!tmuxAvailable())(
       expect(traceLines(final, "sound play kind=attention_required")).toEqual([]);
     }, {
       permissionMode: "auto",
-      gateway: { classifierResponses: Array.from({ length: 8 }, () => () => reviewerRefuses()) },
+      settings: { permission: { bash: { "curl *": "ask" } } },
     });
   },
   TIMEOUT * 4,

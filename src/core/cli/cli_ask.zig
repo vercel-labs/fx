@@ -4054,6 +4054,7 @@ fn finishCliPermissionOutcome(
     permission_mode: PermissionMode,
     outcome: command_admission.PermissionOutcome,
 ) !command_admission.PermissionOutcome {
+    if (tool_ctx.permission_review_turn) |t| if (t.prefetch_capture != null) return outcome;
     if (outcome.decision != .permission_required) return outcome;
     if (outcome.warning) |warning| try pushSystemNotice(@ptrCast(ctx), warning);
     const label = try tool_presentation.formatPlainAction(arena, .{
@@ -8097,6 +8098,18 @@ fn requestPermissionForTest(ctx: *AskContext, arena: Allocator, call: ToolCall, 
     return requestToolPermissionOutcomeWithRequest(ctx, arena, call, review_turn.context(), permission_mode, &.{}, null, null, &.{}, null);
 }
 
+/// A snapshot whose startup files define no alias or function, so auto-mode
+/// admission tests do not spawn a login shell or leak a pending fallback notice
+/// into later `fx ask` tests.
+fn testNoNamesSnapshotCapture(request: shell_snapshot.CaptureRequest) shell_snapshot.CaptureOutcome {
+    const generation = shell_snapshot.Generation.create() catch return .{ .failed = .out_of_memory };
+    generation.shell_path = generation.arena.allocator().dupe(u8, request.shell_path) catch {
+        generation.destroy();
+        return .{ .failed = .out_of_memory };
+    };
+    return .{ .ready = generation };
+}
+
 fn testPermissionRuleSet(alloc: Allocator, permission: []const u8, pattern: []const u8, action: types.PermissionAction) !types.PermissionRuleSet {
     var rules = types.PermissionRuleSet{
         .rules = try alloc.alloc(types.PermissionRule, 1),
@@ -9656,6 +9669,8 @@ test "cli ask admits default-safe web_search without a rule" {
 
 test "fx ask default user commands require configured authority or review" {
     const alloc = std.testing.allocator;
+    shell_snapshot.resetProcessOwnerForTest(testNoNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
@@ -9716,6 +9731,8 @@ test "fx ask automatic review observes worker cancellation" {
     };
 
     const alloc = std.testing.allocator;
+    shell_snapshot.resetProcessOwnerForTest(testNoNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     var stdout_capture: TestCapture = .{};
@@ -10441,6 +10458,15 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
     defer stdout_capture.deinit(alloc);
     var stderr_capture: TestCapture = .{};
     defer stderr_capture.deinit(alloc);
+    const profile_paths = @import("../shared/profile_paths.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io_mod.getIo(), ".fx");
+    const fx_home = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".fx");
+    try profile_paths.useFxHome(fx_home, null);
+    defer profile_paths.resetFxHomeForTest();
+    shell_snapshot.resetProcessOwnerForTest(testNoNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     var ctx = AskContext.init(alloc, testConfig(), testPromptRunDeps(&stdout_capture, &stderr_capture, testPresentKeyStartup), "/tmp/workspace");
     defer ctx.deinit();
     var fake = FakeClassifier{ .decision = .clear };
@@ -10452,15 +10478,12 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
     const direct_call: ToolCall = .{
         .id = "direct",
         .name = "shell",
-        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\"}",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"pwd\",\"profile\":\"clean\"}",
     };
     var direct_review = TestReviewTurn.init("Inspect the workspace.", direct_call);
     const direct = try requestToolPermissionOutcomeWithRequest(&ctx, arena, direct_call, direct_review.context(), .auto, &.{}, null, null, &.{}, null);
-    try std.testing.expectEqual(
-        command_admission.ShellAuthorizationSource.auto_classifier,
-        direct.execution_authority.?.run_command.shell_allowed.source,
-    );
-    try std.testing.expectEqual(@as(usize, 1), fake.calls);
+    try std.testing.expect(direct.execution_authority.?.run_command == .direct_only);
+    try std.testing.expectEqual(@as(usize, 0), fake.calls);
 
     const accepted_call: ToolCall = .{
         .id = "accepted",
@@ -10476,7 +10499,7 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
             authority.source,
         ),
     }
-    try std.testing.expectEqual(@as(usize, 2), fake.calls);
+    try std.testing.expectEqual(@as(usize, 1), fake.calls);
 
     fake.decision = .caution;
     const check_call: ToolCall = .{
@@ -10488,7 +10511,7 @@ test "fx ask auto mode applies automatic clear and caution without a prompt" {
     const blocked = try requestToolPermissionOutcomeWithRequest(&ctx, arena, check_call, check_review.context(), .auto, &.{}, null, null, &.{}, null);
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, blocked.decision);
     try std.testing.expectEqual(types.ToolPermissionDenialReason.review_caution, blocked.denial_reason.?);
-    try std.testing.expectEqual(@as(usize, 3), fake.calls);
+    try std.testing.expectEqual(@as(usize, 2), fake.calls);
     try std.testing.expectEqualStrings("", stderr_capture.bytes.items);
 }
 
@@ -10544,6 +10567,18 @@ test "git config null byte prints explanation on CLI permission prompt" {
     var arena_state = std.heap.ArenaAllocator.init(alloc);
     defer arena_state.deinit();
     const warning = "Git config contains a null byte and cannot be verified automatically.";
+    // Prefetch capture skips rejection recording and stderr/notice output.
+    var pf_cap: permission_auto_classifier.PrefetchCapture = .{};
+    var pf_turn = TestReviewTurn.init("check", call);
+    var pf_rc = pf_turn.context();
+    pf_rc.prefetch_capture = &pf_cap;
+    const pf_out = try finishCliPermissionOutcome(&ctx, cliAdmissionContext(&ctx, &.{}, pf_rc), arena_state.allocator(), call, .auto, .{
+        .decision = .permission_required,
+        .warning = warning,
+    });
+    try std.testing.expectEqual(types.ToolPermissionDecision.permission_required, pf_out.decision);
+    try std.testing.expectEqual(@as(usize, 0), stderr_capture.bytes.items.len);
+    try std.testing.expectEqual(@as(usize, 0), ctx.notice_log.items.items.len);
     try std.testing.expectError(
         error.NonInteractivePermissionRequired,
         finishCliPermissionOutcome(&ctx, cliAdmissionContext(&ctx, &.{}, null), arena_state.allocator(), call, .ask, .{
@@ -11217,6 +11252,8 @@ test "fx ask auto mode uses automatic allow for external prepared file mutation"
 
 test "fx ask preserves CLI headless blocker diagnostics" {
     const alloc = std.testing.allocator;
+    shell_snapshot.resetProcessOwnerForTest(testNoNamesSnapshotCapture);
+    defer shell_snapshot.resetProcessOwnerForTest(shell_snapshot.real_capture_fn);
     var tmp = std.testing.tmpDir(.{});
     defer tmp.cleanup();
     try tmp.dir.createDirPath(io_mod.getIo(), "workspace");

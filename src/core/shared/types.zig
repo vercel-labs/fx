@@ -4377,6 +4377,9 @@ pub const CompactedSummaryHistoryTurn = struct {
     summary: []u8,
     removed_turn_count: usize,
     compaction_count: usize,
+    root_user_messages: [][]u8 = &.{},
+    root_user_messages_complete: bool = true,
+    verified_root_user_messages: bool = false,
     /// Legacy compacted feedback retained for storage compatibility. It is not
     /// permission authority.
     permission_feedback: [][]u8 = &.{},
@@ -4741,6 +4744,7 @@ pub fn freeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) void {
     switch (turn) {
         .compacted_summary => |entry| {
             alloc.free(entry.summary);
+            freeCompletedToolNames(alloc, entry.root_user_messages);
             freePermissionFeedback(alloc, entry.permission_feedback);
         },
         .assistant => |entry| {
@@ -4815,6 +4819,8 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
         .compacted_summary => |entry| blk: {
             const summary = try alloc.dupe(u8, entry.summary);
             errdefer alloc.free(summary);
+            const root_user_messages = try dupeCompletedToolNames(alloc, entry.root_user_messages);
+            errdefer freeCompletedToolNames(alloc, root_user_messages);
             const permission_feedback = try dupePermissionFeedback(
                 alloc,
                 entry.permission_feedback,
@@ -4823,6 +4829,9 @@ pub fn dupeHistoryTurn(alloc: std.mem.Allocator, turn: HistoryTurn) !HistoryTurn
                 .summary = summary,
                 .removed_turn_count = entry.removed_turn_count,
                 .compaction_count = entry.compaction_count,
+                .root_user_messages = root_user_messages,
+                .root_user_messages_complete = entry.root_user_messages_complete,
+                .verified_root_user_messages = entry.verified_root_user_messages,
                 .permission_feedback = permission_feedback,
                 .kept_turns = entry.kept_turns,
                 .kept_without_reasoning = entry.kept_without_reasoning,

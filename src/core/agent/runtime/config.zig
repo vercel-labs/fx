@@ -47,6 +47,7 @@ pub const Config = struct {
     custom_tool_guidance: []const u8 = "",
     agent_step_limit: usize,
     cancel_flag: *std.atomic.Value(bool),
+    review_cancel_flag: ?*std.atomic.Value(bool) = null,
     /// Set by a host that can ask the user, which only the TUI does: a
     /// request that needs the user then waits for this flag or the cancel
     /// flag. Without it, such a request ends the turn.

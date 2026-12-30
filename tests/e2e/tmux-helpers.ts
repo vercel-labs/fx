@@ -564,11 +564,10 @@ export function fakeGatewayPermissionDecision(
   evidence?: string,
   category: "prompt_injection" | "system_harm" = "system_harm",
 ) {
+  void category;
   const response = fakeGatewayToolCall(toolCallId, "permission_decision", {
-    risk: decision === "clear" ? "low" : "high",
     decision,
     rationale,
-    ...(evidence === undefined ? {} : { category, evidence }),
   });
   if (decision === "caution" && evidence !== undefined) response.headers.set(HELD_REVIEW_HEADER, "1");
   return response;
@@ -614,7 +613,17 @@ export function reviewedActionEvidence(body: string): string {
   };
   collect(JSON.parse(body));
   const reviewData = texts.find((text) => text.includes("<review_data"));
-  if (!reviewData) throw new Error("review request has no review_data block");
+  if (!reviewData) {
+    const v4 = texts.find((text) => text.startsWith("{\"action\":"));
+    if (v4) {
+      try {
+        const parsed = JSON.parse(v4) as { action?: { cmd?: unknown } };
+        if (typeof parsed.action?.cmd === "string") return parsed.action.cmd.slice(0, 160);
+      } catch {}
+      return v4.slice(0, 160);
+    }
+    throw new Error("review request has no review_data block");
+  }
   const action = reviewData.slice(reviewData.lastIndexOf("\naction: "));
   const line = action.split("\n").find((entry) => /^(command|arguments_json|path): /.test(entry));
   if (!line) throw new Error("review request has no reviewed action line");

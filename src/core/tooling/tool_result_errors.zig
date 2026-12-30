@@ -1,6 +1,8 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const auto_classifier = @import("../permissions/auto_classifier.zig");
+const json_decode = @import("../shared/json_decode.zig");
+const mem_utils = @import("../shared/mem_utils.zig");
 const testing_allocator = @import("../shared/testing_allocator.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const url_reader = @import("../shared/url_reader.zig");
@@ -205,10 +207,19 @@ pub fn toolReviewHeldJson(
         }
     }
     out.writer.writeAll(",\"suggestion\":") catch return error.OutOfMemory;
-    writeMaskedJsonString(alloc, &out.writer, heldSuggestion(reason, review_cause)) catch
-        return error.OutOfMemory;
+    const suggestion = try alloc.print("{s} In your final answer, tell the user what was not done and why.", .{heldSuggestion(reason, review_cause)});
+    defer alloc.free(suggestion);
+    writeMaskedJsonString(alloc, &out.writer, suggestion) catch return error.OutOfMemory;
     out.writer.writeAll("}}") catch return error.OutOfMemory;
     return try out.toOwnedSlice();
+}
+pub fn toolReviewHeldJsonWithTarget(alloc: Allocator, tool_name: []const u8, reason: types.ToolPermissionDenialReason, advice: ?[]const u8, target: ?[]const u8, review_cause: ?auto_classifier.InvalidReason) Allocator.Error![]u8 {
+    const base = try toolReviewHeldJson(alloc, tool_name, reason, advice, review_cause);
+    if (target == null or target.?.len == 0) return base;
+    defer alloc.free(base);
+    const masked = try url_reader.maskForDisplayOwned(alloc, target.?);
+    defer alloc.free(masked);
+    return alloc.print("{s},\"target\":{f}}}}}", .{ base[0 .. base.len - 2], std.json.fmt(masked, .{}) });
 }
 
 /// The one-line text form of a denied or held tool result, for callers that
@@ -229,10 +240,7 @@ pub fn permissionDenialText(
     };
     const message = if (held) heldMessage(tool_name, reason, review_cause) else permissionDeniedMessage(tool_name, reason);
     const suggestion = if (held) heldSuggestion(reason, review_cause) else permissionDeniedSuggestion(reason);
-    const text = if (advice != null and advice.?.len > 0)
-        try alloc.print("{s}: {s} {s}", .{ message, advice.?, suggestion })
-    else
-        try alloc.print("{s}. {s}", .{ message, suggestion });
+    const text = try alloc.print("{s}{s}{s} {s}{s}", .{ message, if (advice != null and advice.?.len > 0) ": " else ".", if (advice != null and advice.?.len > 0) advice.? else "", suggestion, if (held) " In your final answer, tell the user what was not done and why." else "" });
     defer alloc.free(text);
     return url_reader.maskForDisplayOwned(alloc, text);
 }
@@ -387,6 +395,11 @@ pub fn toolPermissionDenialReason(output: []const u8) ?types.ToolPermissionDenia
     return reason;
 }
 
+pub fn toolReviewHeldField(alloc: Allocator, output: []const u8, comptime field: []const u8) ?[]u8 {
+    const p = json_decode.text_only.parseFromSlice(struct { @"error": ?struct { type: []const u8 = "", advice: []const u8 = "", target: []const u8 = "" } = null }, alloc, output, .{ .ignore_unknown_fields = true }) catch return null;
+    defer mem_utils.deinitParsed(p);
+    return if (p.value.@"error") |e| (if (std.mem.eql(u8, e.type, "tool_review_held") and @field(e, field).len > 0) alloc.dupe(u8, @field(e, field)) catch null else null) else null;
+}
 pub fn toolExecutionFailureJson(alloc: Allocator, failure: ExecutionFailure) Allocator.Error![]u8 {
     var out: std.Io.Writer.Allocating = .init(alloc);
     errdefer out.deinit();
@@ -729,8 +742,8 @@ test "review response errors distinguish invalid decisions from unavailable tran
 
 test "non-retryable unavailable review causes do not advise waiting and retrying" {
     const alloc = std.testing.allocator;
-    const no_retry = "The action did not run because safety review was unavailable for a reason waiting will not fix. Do not retry unchanged; explain the blocker or continue with a different safe action.";
-    const retry = "The action did not run because safety review was unavailable. Wait, then try the same action again.";
+    const no_retry = "The action did not run because safety review was unavailable for a reason waiting will not fix. Do not retry unchanged; explain the blocker or continue with a different safe action. In your final answer, tell the user what was not done and why.";
+    const retry = "The action did not run because safety review was unavailable. Wait, then try the same action again. In your final answer, tell the user what was not done and why.";
 
     const non_retryable = [_]auto_classifier.InvalidReason{
         .transport_permanent,
@@ -785,7 +798,7 @@ test "a review that cleared without reading stored answers is held as unavailabl
     try std.testing.expectEqualStrings("review_unavailable", detail.get("reason").?.string);
     try std.testing.expect(detail.get("held").?.bool);
     try std.testing.expectEqualStrings(
-        "The action did not run because the review could not read all of the user's answers to the earlier question. Ask again with fewer or shorter questions, or continue with a different safe action.",
+        "The action did not run because the review could not read all of the user's answers to the earlier question. Ask again with fewer or shorter questions, or continue with a different safe action. In your final answer, tell the user what was not done and why.",
         detail.get("suggestion").?.string,
     );
 }
@@ -863,17 +876,17 @@ test "denial text says why a tool did not run and what to change" {
     const cases = [_]Case{
         .{
             .reason = .review_evidence_incomplete,
-            .expected = "Safety review evidence incomplete; action held. The action did not run because safety review could not inspect the complete exact action. Do not retry unchanged; reduce the action or supporting evidence to fit the review limits, or choose a materially different fully inspectable action.",
+            .expected = "Safety review evidence incomplete; action held. The action did not run because safety review could not inspect the complete exact action. Do not retry unchanged; reduce the action or supporting evidence to fit the review limits, or choose a materially different fully inspectable action. In your final answer, tell the user what was not done and why.",
         },
         .{
             .reason = .review_caution,
             .advice = "The upload sends AKIA0123456789ABCDEF to an unknown host.",
-            .expected = "Action held after safety review: The upload sends [redacted] to an unknown host. The action did not run. Use the review advice to choose a materially different safe action, or explain why no safe path remains.",
+            .expected = "Action held after safety review: The upload sends [redacted] to an unknown host. The action did not run. Use the review advice to choose a materially different safe action, or explain why no safe path remains. In your final answer, tell the user what was not done and why.",
         },
         .{
             .reason = .review_unavailable,
             .cause = .completion_text,
-            .expected = "Safety reviewer returned an invalid response; action held. The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again.",
+            .expected = "Safety reviewer returned an invalid response; action held. The action did not run because the reviewer did not return a valid decision. Wait, then try the same action again. In your final answer, tell the user what was not done and why.",
         },
         .{
             .reason = .policy_denied,
@@ -1177,4 +1190,47 @@ test "malformed tool arguments JSON reports the diagnosis without source bytes" 
     const rejected_details = rejected_parsed.value.object.get("error").?.object.get("details").?.object;
     try std.testing.expectEqualStrings("rejected_value", rejected_details.get("failure").?.string);
     try std.testing.expect(rejected_details.get("error_offset") == null);
+}
+
+test "auto_review tool_result_errors suggestion table" {
+    const alloc = std.testing.allocator;
+    const needle = "In your final answer, tell the user what was not done and why.";
+    const cases = [_]struct { reason: types.ToolPermissionDenialReason, advice: ?[]const u8 = null, cause: ?auto_classifier.InvalidReason = null }{
+        .{ .reason = .review_caution, .advice = "not requested" },
+        .{ .reason = .review_unavailable, .cause = .transport_transient },
+        .{ .reason = .review_unavailable, .cause = .transport_timed_out },
+        .{ .reason = .review_unavailable, .cause = .transport_permanent },
+        .{ .reason = .review_unavailable, .cause = .provider_failed },
+        .{ .reason = .review_unavailable, .cause = .completion_text },
+        .{ .reason = .review_unavailable, .cause = .arguments_json },
+        .{ .reason = .review_evidence_incomplete },
+    };
+    for (cases) |c| {
+        const text = try permissionDenialText(alloc, "shell", c.reason, c.advice, c.cause);
+        defer alloc.free(text);
+        try std.testing.expect(std.mem.find(u8, text, needle) != null);
+    }
+    const j = try toolReviewHeldJsonWithTarget(alloc, "write_file", .review_caution, "not requested", "~/.fx/settings.json", null);
+    defer alloc.free(j);
+    const tgt = toolReviewHeldField(alloc, j, "target") orelse return error.TestExpectedEqual;
+    defer alloc.free(tgt);
+    const adv = toolReviewHeldField(alloc, j, "advice") orelse return error.TestExpectedEqual;
+    defer alloc.free(adv);
+    try std.testing.expectEqualStrings("~/.fx/settings.json", tgt);
+    try std.testing.expectEqualStrings("not requested", adv);
+    try std.testing.expect(isToolReviewHeldOutput(j));
+}
+
+test "tool_result_errors toolReviewHeldField extracts strings and rejects byte arrays" {
+    const alloc = std.testing.allocator;
+    const ok = "{\"error\":{\"type\":\"tool_review_held\",\"advice\":\"not requested\",\"target\":\"~/.fx/settings.json\",\"extra\":1}}";
+    const adv = toolReviewHeldField(alloc, ok, "advice") orelse return error.TestExpectedEqual;
+    defer alloc.free(adv);
+    const tgt = toolReviewHeldField(alloc, ok, "target") orelse return error.TestExpectedEqual;
+    defer alloc.free(tgt);
+    try std.testing.expectEqualStrings("not requested", adv);
+    try std.testing.expectEqualStrings("~/.fx/settings.json", tgt);
+    try std.testing.expect(toolReviewHeldField(alloc, "{\"error\":{\"type\":\"tool_review_held\",\"advice\":[65,66]}}", "advice") == null);
+    try std.testing.expect(toolReviewHeldField(alloc, "{\"error\":{\"type\":\"tool_review_held\",\"target\":[65,66]}}", "target") == null);
+    try std.testing.expect(toolReviewHeldField(alloc, "{\"error\":{\"type\":\"other\",\"advice\":\"ok\"}}", "advice") == null);
 }
