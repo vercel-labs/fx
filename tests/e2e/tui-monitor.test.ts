@@ -10,7 +10,8 @@ import { ignoresFileModes } from "./file-modes";
 import { SeededRng } from "./net-sandbox/prng";
 import { pidWrittenTo, processAlive, signalProcess } from "./process-alive";
 import { readTapeFrames } from "./render-lab/tape";
-import { Profile } from "./shell-sessions";
+import { monitorProfile, onSubagent, SEAT_NAME, showSubagent } from "./monitor-seat";
+import { type Profile } from "./shell-sessions";
 import { fakeGatewayFinalText, fakeGatewayToolCall, fakeShellRun, heldFakeGatewayFinalText, startUpgradeServer, tmuxAvailable } from "./tmux-helpers";
 
 const TIMEOUT = 120_000;
@@ -30,7 +31,7 @@ function openGate(profile: Profile) {
 
 function scenario(name: string, body: (profile: Profile) => Promise<void>, bin: string = FX_BIN) {
   test.skipIf(!tmuxAvailable())(name, async () => {
-    const profile = new Profile(name.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 32), bin);
+    const profile = monitorProfile(name.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 32), bin);
     let passed = false;
     try {
       profile.settings(ON);
@@ -41,6 +42,21 @@ function scenario(name: string, body: (profile: Profile) => Promise<void>, bin: 
     }
   }, TIMEOUT);
 }
+
+/// The name the footer gives the agent on screen.
+const SEAT = onSubagent() ? SEAT_NAME : "main";
+/// The combined list's title: from a subagent's screen it also counts main.
+const agentsAndMonitors = (count: number, monitors: number) => `Agents ${count + (onSubagent() ? 1 : 0)} · Monitors ${monitors}`;
+/// For main's screen alone: a subagent's takes no `/resume`, `/new`, or
+/// `/fork`, fx starts no subagent while it saves no session, a subagent's
+/// saved rules are its instance's, a configured deny holds for it in full
+/// access too, and the idle wait row's own checks are not about monitors.
+const mainScenario: typeof scenario = (...args) => {
+  if (!onSubagent()) scenario(...args);
+};
+const mainTest = (name: string, body: () => Promise<void>, timeout?: number) => {
+  if (!onSubagent()) test.skipIf(!tmuxAvailable())(name, body, timeout);
+};
 
 const TRACED = { FX_TRACE_SCOPES: "wiring,monitor" };
 // The monitor tool is an experiment, off unless the profile turns it on.
@@ -122,7 +138,7 @@ const MONITOR_MENU_LINE = "- monitor: Watch CI, PRs, logs, or deploys, run a com
 
 for (const enabled of [false, true]) {
   test.skipIf(!tmuxAvailable())(`the monitor tool is ${enabled ? "listed behind toolbox by default with" : "absent without"} experimental.monitor`, async () => {
-    const profile = new Profile(`flag-${enabled ? "on" : "off"}`, FX_BIN);
+    const profile = monitorProfile(`flag-${enabled ? "on" : "off"}`, FX_BIN);
     let passed = false;
     try {
       // A fresh profile has no setting at all: that is the default.
@@ -150,7 +166,7 @@ for (const enabled of [false, true]) {
 }
 
 test.skipIf(!tmuxAvailable())("with default settings toolbox run monitor starts mon-1, delivers events, and returns until guidance", async () => {
-  const profile = new Profile("default-toolbox-run", FX_BIN);
+  const profile = monitorProfile("default-toolbox-run", FX_BIN);
   let passed = false;
   try {
     profile.settings(ON);
@@ -179,7 +195,7 @@ test.skipIf(!tmuxAvailable())("with default settings toolbox run monitor starts 
 }, TIMEOUT);
 
 test.skipIf(!tmuxAvailable())("tool_placement.monitor always restores the monitor tool to every request", async () => {
-  const profile = new Profile("direct-override", FX_BIN);
+  const profile = monitorProfile("direct-override", FX_BIN);
   let passed = false;
   try {
     profile.settings({ ...ON, tool_placement: { monitor: "always" } });
@@ -206,7 +222,7 @@ scenario("a monitor's output wakes an idle agent, at most once every ten seconds
   await shell.session.sendText("Watch the poller.");
   await shell.session.waitForReplyAndTurnEnd("WATCHING_STARTED", 30_000);
   const started = await shell.session.waitForPane((pane) =>
-    /Waiting on 1 monitor \([^)]+\)/.test(pane) && /^full access · gpt-5 {2,}main ↓$/.test(footerRow(pane)), 10_000);
+    /Waiting on 1 monitor \([^)]+\)/.test(pane) && new RegExp(`^full access · gpt-5 {2,}${SEAT} ↓$`).test(footerRow(pane)), 10_000);
   expect(started.match(/\b1 monitor\b/g)).toHaveLength(1);
   expect(started).toContain("Started monitor");
   // No one typed again: the first line starts a turn by itself.
@@ -260,12 +276,12 @@ scenario("the footer shows a running monitor beside a working subagent, and a sh
     const shell = await profile.launch({ env: TRACED });
     await shell.session.sendText(prompt);
     await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
-    const wide = await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && /^full access · gpt-5 {2,}main ↓$/.test(footerRow(pane)), 15_000);
-    expect(footerRow(wide)).toMatch(/^full access · gpt-5 {2,}main ↓$/);
+    const wide = await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && new RegExp(`^full access · gpt-5 {2,}${SEAT} ↓$`).test(footerRow(pane)), 15_000);
+    expect(footerRow(wide)).toMatch(new RegExp(`^full access · gpt-5 {2,}${SEAT} ↓$`));
     expect(wide).not.toContain("↓ to view");
     await shell.session.resizeWindow(44, 48);
-    const short = await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("main ↓"), 15_000);
-    expect(footerRow(short)).toMatch(/^full access · gpt-5 +main ↓$/);
+    const short = await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith(`${SEAT} ↓`), 15_000);
+    expect(footerRow(short)).toMatch(new RegExp(`^full access · gpt-5 +${SEAT} ↓$`));
     expect(short).not.toContain("↓ to view");
     expect(short.match(/\b1 monitor\b/g)).toHaveLength(1);
     expect(shell.stderrText()).toBe("");
@@ -288,10 +304,10 @@ scenario("the mixed wait row keeps both counts and a long model name", async (pr
     const shell = await profile.launch({ env: { ...TRACED, FX_MODEL: "openai/gpt-6-astra" } });
     await shell.session.sendText(prompt);
     await shell.session.waitForReplyAndTurnEnd("BOTH_STARTED", 30_000);
-    await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("main ↓") && !footerRow(pane).includes("1 subagent working"), 15_000);
+    await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith(`${SEAT} ↓`) && !footerRow(pane).includes("1 subagent working"), 15_000);
     // The mixed inline row truncates on one line without cutting the model name.
     await shell.session.resizeWindow(50, 48);
-    const short = await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("main ↓") && !footerRow(pane).includes("1 subagent working"), 15_000);
+    const short = await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith(`${SEAT} ↓`) && !footerRow(pane).includes("1 subagent working"), 15_000);
     expect(footerRow(short)).toContain("gpt-6-astra");
     expect(short).not.toContain("↓ to view");
     expect(short.match(/\b1 monitor\b/g)).toHaveLength(1);
@@ -497,7 +513,7 @@ scenario("a snapshot whose monitors all ended opens without a warning, and a new
   await third.quit();
 });
 
-scenario("a crashed v2 session opened from /resume picker restarts its monitor, and a legacy record opened there starts nothing and stays untouched", async (profile) => {
+mainScenario("a crashed v2 session opened from /resume picker restarts its monitor, and a legacy record opened there starts nothing and stays untouched", async (profile) => {
   profile.script("Watch the quiet job.", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quiet" }),
     () => fakeGatewayFinalText("QUIET_STARTED"),
@@ -866,7 +882,7 @@ scenario("a monitor stopped before quit leaves no record and does not start agai
   await second.quit();
 });
 
-scenario("/resume to another session and back stops the monitors and restores the v2 snapshot on return", async (profile) => {
+mainScenario("/resume to another session and back stops the monitors and restores the v2 snapshot on return", async (profile) => {
   const shell = await profile.launch({ env: TRACED });
   await shell.prompt("Session Alpha.", "ALPHA_OK");
   const alphaId = shell.current()!;
@@ -900,7 +916,7 @@ scenario("/resume to another session and back stops the monitors and restores th
   expect(processAlive(newPid)).toBe(false);
 });
 
-scenario("/fork starts with no monitors and no note while the source session keeps its record", async (profile) => {
+mainScenario("/fork starts with no monitors and no note while the source session keeps its record", async (profile) => {
   const shell = await profile.launch({ env: TRACED });
   await shell.prompt("Source turn.", "SOURCE_OK");
   const sourceId = shell.current()!;
@@ -930,7 +946,7 @@ for (const [name, settings, listed] of [
   ["with the experiment on", ON, true],
 ] as const) {
   test.skipIf(!tmuxAvailable())(`toolbox placement lists the monitor tool only where it is offered: ${name}`, async () => {
-    const profile = new Profile(`toolbox-${listed ? "on" : name.length}`, FX_BIN);
+    const profile = monitorProfile(`toolbox-${listed ? "on" : name.length}`, FX_BIN);
     let passed = false;
     try {
       profile.settings(settings);
@@ -957,7 +973,8 @@ for (const [name, settings, listed] of [
         // so the interactive TUI omits the menu and promotes install_skill.
         expect(menu).toBe("");
         expect(offeredTools(profile)).not.toContain("toolbox");
-        expect(offeredTools(profile)).toContain("install_skill");
+        // A subagent is offered no install_skill.
+        expect(offeredTools(profile).includes("install_skill")).toBe(!onSubagent());
       }
       expect(offeredTools(profile)).not.toContain("monitor");
       // Open gives its definition and run lists the monitors only where the
@@ -972,7 +989,7 @@ for (const [name, settings, listed] of [
 }
 
 test.skipIf(!tmuxAvailable())("a monitor start through toolbox is refused by a bash deny rule, as a shell run is", async () => {
-  const profile = new Profile("toolbox-bash-deny", FX_BIN);
+  const profile = monitorProfile("toolbox-bash-deny", FX_BIN);
   let passed = false;
   try {
     profile.settings({ ...ON, permission: { bash: "deny" } });
@@ -1020,7 +1037,7 @@ scenario("a monitor start asks like a shell run, and a refused start runs nothin
   expect(processAlive(await pidOf(profile))).toBe(false);
 });
 
-scenario("a new conversation stops the monitors of the old one, keeps their v2 snapshot, and resuming back restores them", async (profile) => {
+mainScenario("a new conversation stops the monitors of the old one, keeps their v2 snapshot, and resuming back restores them", async (profile) => {
   profile.script("Watch the quiet job.", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quiet" }),
     () => fakeGatewayFinalText("QUIET_STARTED"),
@@ -1050,7 +1067,7 @@ scenario("a new conversation stops the monitors of the old one, keeps their v2 s
   expect(processAlive(newPid)).toBe(false);
 });
 
-scenario("a new conversation that saves no session stops the monitors of the one before", async (profile) => {
+mainScenario("a new conversation that saves no session stops the monitors of the one before", async (profile) => {
   profile.blockStore();
   profile.script("Watch the unsaved job.", [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quiet" }),
@@ -1069,7 +1086,7 @@ scenario("a new conversation that saves no session stops the monitors of the one
   expect(await shell.session.capturePane()).toContain("monitors of the earlier conversation were stopped");
 });
 
-scenario("monitors started with no saved session stop when a saved session is resumed", async (profile) => {
+mainScenario("monitors started with no saved session stop when a saved session is resumed", async (profile) => {
   const shell = await profile.launch({ env: TRACED });
   const saved = shell.current()!;
   await shell.prompt("Saved session prompt.", "SAVED_ANSWER");
@@ -1094,7 +1111,7 @@ scenario("monitors started with no saved session stop when a saved session is re
 });
 
 for (const store of ["unusable", "usable again"] as const) {
-  scenario(`an Esc on the /resume picker keeps a conversation that saves no session and its monitors (store ${store})`, async (profile) => {
+  mainScenario(`an Esc on the /resume picker keeps a conversation that saves no session and its monitors (store ${store})`, async (profile) => {
     profile.blockStore();
     profile.script("Watch the unsaved job.", [
       () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: QUIET, label: "quiet" }),
@@ -1375,6 +1392,10 @@ async function waitPastUpgradeWindow(session: { waitForPane: (test: (pane: strin
   }, 15_000);
 }
 
+/// Whether the relaunched fx repainted `text`: it opens on main's screen, so a
+/// subagent's own words are not there.
+const repainted = (scrollback: string, text: string) => onSubagent() || scrollback.includes(text);
+
 function upgradeScenario(
   name: string,
   body: (ctx: { profile: Profile; argvLog: string; release: ReturnType<typeof startUpgradeServer> }) => Promise<void>,
@@ -1384,7 +1405,7 @@ function upgradeScenario(
     const installedFx = join(installDir, "fx");
     copyFileSync(FX_BIN, installedFx);
     chmodSync(installedFx, 0o755);
-    const profile = new Profile(name.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 32), installedFx);
+    const profile = monitorProfile(name.replace(/[^A-Za-z0-9]+/g, "-").slice(0, 32), installedFx);
     const argvLog = join(profile.root, "upgrade-argv.log");
     const release = startUpgradeServer(profile.root, argvLog, { revision: "1111111111111111111111111111111111111111" });
     let passed = false;
@@ -1424,7 +1445,7 @@ upgradeScenario("Ctrl+G upgrade cleanly stops a stream monitor and restores it s
   const requestsBefore = profile.gateway.requests.length;
 
   await shell.session.sendHexBytes(["07"]);
-  await shell.session.waitForStableScrollback((s) => s.includes("fx has been updated") && s.includes("QUIET_STARTED"), UPGRADE_TIMEOUT, 250);
+  await shell.session.waitForStableScrollback((s) => s.includes("fx has been updated") && repainted(s, "QUIET_STARTED"), UPGRADE_TIMEOUT, 250);
   expect(readFileSync(argvLog, "utf8")).toContain("--upgrade-relaunch");
   // The clean close confirmed the old command stopped, and v2 restored mon-1 silently with a new PID.
   expect(processAlive(oldPid)).toBe(false);
@@ -1473,7 +1494,7 @@ upgradeScenario("monitor auto-update relaunches on a clean quiet schedule and pr
   expect(initial.next_run_ms).toBeGreaterThan(Date.now());
   const requestsBefore = profile.gateway.requests.length;
 
-  await shell.session.waitForStableScrollback((s) => s.includes("fx has been updated") && s.includes("WATCH_READY"), UPGRADE_TIMEOUT, 250);
+  await shell.session.waitForStableScrollback((s) => s.includes("fx has been updated") && repainted(s, "WATCH_READY"), UPGRADE_TIMEOUT, 250);
   expect(readFileSync(argvLog, "utf8")).toContain("--upgrade-relaunch");
   await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=scheduled_command").length >= 1, "schedule restored after auto-update", 30_000);
   expect(profile.gateway.requests.length).toBe(requestsBefore);
@@ -1481,6 +1502,7 @@ upgradeScenario("monitor auto-update relaunches on a clean quiet schedule and pr
   expect(restored.id).toBe(initial.id);
   expect(restored.next_run_ms).toBe(initial.next_run_ms);
   await shell.session.waitForStableComposer(30_000);
+  if (onSubagent()) await showSubagent(shell.session);
   await shell.session.sendText("/monitor");
   await shell.session.waitForText("test-build", 15_000);
   await shell.session.sendKeys("Escape");
@@ -1516,7 +1538,7 @@ upgradeScenario("monitor auto-update waits while a scheduled check is in flight 
   const requestsBefore = profile.gateway.requests.length;
   // Open the gate so the scheduled check completes and settles; auto-update then fires cleanly.
   writeFileSync(gate, "");
-  await shell.session.waitForStableScrollback((s) => s.includes("fx has been updated") && s.includes("GATED_SCHED_STARTED"), UPGRADE_TIMEOUT, 250);
+  await shell.session.waitForStableScrollback((s) => s.includes("fx has been updated") && repainted(s, "GATED_SCHED_STARTED"), UPGRADE_TIMEOUT, 250);
   expect(readFileSync(argvLog, "utf8")).toContain("--upgrade-relaunch");
   await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=scheduled_command").length >= 1, "schedule restored after settling", 30_000);
   expect(profile.gateway.requests.length).toBe(requestsBefore);
@@ -1553,7 +1575,7 @@ upgradeScenario("monitor auto-update stays blocked while a continuous watch runs
   // The person's Ctrl+G reloads at once and the watch starts again.
   const requestsBefore = profile.gateway.requests.length;
   await shell.session.sendHexBytes(["07"]);
-  await shell.session.waitForStableScrollback((s) => s.includes("fx has been updated") && s.includes("STREAM_STARTED"), UPGRADE_TIMEOUT, 250);
+  await shell.session.waitForStableScrollback((s) => s.includes("fx has been updated") && repainted(s, "STREAM_STARTED"), UPGRADE_TIMEOUT, 250);
   expect(readFileSync(argvLog, "utf8")).toContain("--upgrade-relaunch");
   expect(processAlive(oldPid)).toBe(false);
   await waitFor(() => monitorTrace(profile, "event=restored id=mon-1 kind=stream").length >= 1, "continuous stream restored", 30_000);
@@ -1776,7 +1798,7 @@ scenario("placeholder reminders and a call with no action never count as command
 
 // A configured `bash: allow` never lets a reminder past `monitor: ask`.
 test.skipIf(!tmuxAvailable())("a reminder with a null placeholder command still meets a configured monitor ask", async () => {
-  const profile = new Profile("placeholder-monitor-ask", FX_BIN);
+  const profile = monitorProfile("placeholder-monitor-ask", FX_BIN);
   let passed = false;
   try {
     profile.settings({ ...ON, permission: { bash: "allow", monitor: "ask" } });
@@ -1806,7 +1828,7 @@ for (const [denyName, perm] of [
   ["monitor deny", { monitor: "deny" }],
 ] as const) {
   test.skipIf(!tmuxAvailable())(`${denyName} refuses both scheduled commands and reminders`, async () => {
-    const profile = new Profile(`sched-${denyName.replace(" ", "-")}`, FX_BIN);
+    const profile = monitorProfile(`sched-${denyName.replace(" ", "-")}`, FX_BIN);
     let passed = false;
     try {
       profile.settings({ ...ON, permission: perm });
@@ -2023,7 +2045,7 @@ scenario("/monitor menu refreshes event counts live in both list and detail view
 });
 
 test.skipIf(!tmuxAvailable())("/monitor with experimental.monitor off prints the enable hint", async () => {
-  const profile = new Profile("slash-monitor-off", FX_BIN);
+  const profile = monitorProfile("slash-monitor-off", FX_BIN);
   let passed = false;
   try {
     profile.settings({ experimental: { monitor: false } });
@@ -2108,7 +2130,7 @@ scenario("quit and resume restores v2 scheduled command and reminder in place, a
   expect(readFileSync(file, "utf8")).toBe(legacyText);
 });
 
-scenario("a saved-session /permissions remember deny stops a running scheduled command on its next tick", async (profile) => {
+mainScenario("a saved-session /permissions remember deny stops a running scheduled command on its next tick", async (profile) => {
   const cmd = "echo tick_ok";
   profile.script("Watch tick every minute.", [
     () => fakeGatewayToolCall("s1", "monitor", { action: "start", every: "1m", command: cmd, label: "ticker" }),
@@ -2134,7 +2156,7 @@ scenario("a saved-session /permissions remember deny stops a running scheduled c
 });
 
 test.skipIf(!tmuxAvailable())("switching from full-access to auto enforces a configured deny rule on a running scheduled command", async () => {
-  const profile = new Profile("sched-mode-deny", FX_BIN);
+  const profile = monitorProfile("sched-mode-deny", FX_BIN);
   let passed = false;
   try {
     profile.settings({ ...ON, permission: { bash: "deny" } });
@@ -2162,7 +2184,7 @@ test.skipIf(!tmuxAvailable())("switching from full-access to auto enforces a con
   }
 }, TIMEOUT);
 
-scenario("a saved-session /permissions remember deny stops a running reminder on its next firing", async (profile) => {
+mainScenario("a saved-session /permissions remember deny stops a running reminder on its next firing", async (profile) => {
   const args = { action: "start", every: "1d", prompt: "Triage CVEs", label: "cves" };
   profile.script("Remind me daily.", [
     () => fakeGatewayToolCall("r1", "monitor", args),
@@ -2193,8 +2215,8 @@ scenario("a saved-session /permissions remember deny stops a running reminder on
   await shell.quit();
 });
 
-test.skipIf(!tmuxAvailable())("switching from full-access to auto enforces a configured monitor deny rule on a running reminder", async () => {
-  const profile = new Profile("rem-mode-deny", FX_BIN);
+mainTest("switching from full-access to auto enforces a configured monitor deny rule on a running reminder", async () => {
+  const profile = monitorProfile("rem-mode-deny", FX_BIN);
   let passed = false;
   try {
     profile.settings({ ...ON, permission: { monitor: "deny" } });
@@ -2267,7 +2289,7 @@ scenario("auto mode safety review receives monitor kind, every interval, and sto
   await shell.quit();
 });
 
-scenario("a saved deny on the plain shell command overrides an earlier scheduled monitor allow and runs nothing", async (profile) => {
+mainScenario("a saved deny on the plain shell command overrides an earlier scheduled monitor allow and runs nothing", async (profile) => {
   const marker = join(profile.workspace, "must-not-run.txt");
   const cmd = `touch '${marker}'; echo sched_ran`;
   profile.script("Start the first schedule.", [
@@ -2309,7 +2331,7 @@ scenario("a saved deny on the plain shell command overrides an earlier scheduled
   await shell.quit();
 });
 
-scenario("a resumed session with a saved deny in origin/main foreground format refuses plain runs, stream monitors, scheduled monitors, and stops a running schedule", async (profile) => {
+mainScenario("a resumed session with a saved deny in origin/main foreground format refuses plain runs, stream monitors, scheduled monitors, and stops a running schedule", async (profile) => {
   const marker = join(profile.workspace, "resumed-deny-marker.txt");
   const cmd = `touch '${marker}'; echo denied_ran; sleep 30`;
   profile.script("Save session.", [() => fakeGatewayFinalText("SESSION_SAVED")]);
@@ -2385,7 +2407,7 @@ scenario("monitor switcher opens on Down with active monitors alone, preserves C
 
   // 1. Empty composer Down opens the combined list even with no other agents.
   await shell.session.sendKeys("Down");
-  await shell.session.waitForText("Agents 1 · Monitors 2", 15_000);
+  await shell.session.waitForText(agentsAndMonitors(1, 2), 15_000);
   const openPane = await shell.session.capturePane();
   expect(openPane).toContain("main");
   expect(openPane).toContain("mon-1");
@@ -2411,18 +2433,18 @@ scenario("monitor switcher opens on Down with active monitors alone, preserves C
   expect(detailPane).toContain("echo ci_ok");
 
   await shell.session.sendKeys("Escape");
-  await shell.session.waitForText("Agents 1 · Monitors 2", 15_000);
+  await shell.session.waitForText(agentsAndMonitors(1, 2), 15_000);
   await shell.session.sendKeys("Escape");
-  await shell.session.waitForPane((pane) => !pane.includes("Agents 1 · Monitors 2"), 15_000);
+  await shell.session.waitForPane((pane) => !pane.includes(agentsAndMonitors(1, 2)), 15_000);
 
   // 4. Ctrl+X with a draft opens the combined picker, supports filtering and detail, and restores the draft on Esc back.
   await shell.session.sendLiteral("keep this draft");
   await shell.session.waitForText("keep this draft", 10_000);
   await shell.session.sendKeys("Down");
-  expect(await shell.session.capturePane()).not.toContain("Agents 1 · Monitors 2");
+  expect(await shell.session.capturePane()).not.toContain(agentsAndMonitors(1, 2));
 
   await shell.session.sendKeys("C-x");
-  await shell.session.waitForText("Agents 1 · Monitors 2", 15_000);
+  await shell.session.waitForText(agentsAndMonitors(1, 2), 15_000);
   await shell.session.sendLiteral("daily");
   await shell.session.waitForText("Monitors 1", 15_000);
   await shell.session.sendKeys("Enter");
@@ -2432,7 +2454,7 @@ scenario("monitor switcher opens on Down with active monitors alone, preserves C
   expect(remDetail).toContain("Review open PRs");
 
   await shell.session.sendKeys("Escape");
-  await shell.session.waitForText("Agents 1 · Monitors 2", 15_000);
+  await shell.session.waitForText(agentsAndMonitors(1, 2), 15_000);
   await shell.session.sendKeys("Escape");
   await shell.session.waitForText("keep this draft", 15_000);
 
@@ -2459,11 +2481,11 @@ scenario("monitor switcher lists monitor rows alongside subagents without accide
     await shell.session.resizeWindow(100, 24, 150);
     await shell.session.sendText(prompt);
     await shell.session.waitForReplyAndTurnEnd("SWITCHER_BOTH_LIVE", 30_000);
-    await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("main ↓") && !footerRow(pane).includes("1 subagent working"), 15_000);
+    await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith(`${SEAT} ↓`) && !footerRow(pane).includes("1 subagent working"), 15_000);
 
     // Open combined picker with Down: main, helper, and mon-1 all appear.
     await shell.session.sendKeys("Down");
-    await shell.session.waitForText("Agents 2 · Monitors 1", 15_000);
+    await shell.session.waitForText(agentsAndMonitors(2, 1), 15_000);
     const combinedPane = await shell.session.capturePane();
     expect(combinedPane).toContain("main");
     expect(combinedPane).toContain("helper");
@@ -2487,9 +2509,9 @@ scenario("monitor switcher lists monitor rows alongside subagents without accide
     await shell.session.waitForText("Stop monitor", 15_000);
     expect(await shell.session.capturePane()).toContain("bg-watch");
     await shell.session.sendKeys("Escape");
-    await shell.session.waitForText("Agents 2 · Monitors 1", 15_000);
+    await shell.session.waitForText(agentsAndMonitors(2, 1), 15_000);
     await shell.session.sendKeys("Escape");
-    await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith("main ↓") && !footerRow(pane).includes("1 subagent working"), 15_000);
+    await shell.session.waitForPane((pane) => pane.includes("Waiting on 1 subagent and 1 monitor") && footerRow(pane).endsWith(`${SEAT} ↓`) && !footerRow(pane).includes("1 subagent working"), 15_000);
     expect(shell.stderrText()).toBe("");
     await shell.quit();
   } finally {
@@ -2537,7 +2559,7 @@ scenario("monitor activity: active stream and scheduled command show wait row, s
   const streamWaitRow = streamGrid.find((row) => /Waiting on 1 monitor \(\d+s\)/.test(row));
   expect(streamWaitRow).toBeDefined();
   expect(streamWaitRow).not.toContain("to view");
-  expect(footerRow(streamGrid.join("\n"))).toEndWith("main ↓");
+  expect(footerRow(streamGrid.join("\n"))).toEndWith(`${SEAT} ↓`);
   expect(footerRow(streamGrid.join("\n"))).not.toContain("1 monitor");
   const statusAfterStart = programStatusTrace(profile);
   expect(statusAfterStart.length).toBeGreaterThan(0);
@@ -2545,7 +2567,7 @@ scenario("monitor activity: active stream and scheduled command show wait row, s
 
   // 2. Draft in composer switches the footer key hint to ctrl+x, and 40-col grid stays on one row.
   await shell.session.sendKeys("d", "r", "a", "f", "t");
-  await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\)/.test(pane) && footerRow(pane).endsWith("main · ctrl+x"), 10_000);
+  await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\)/.test(pane) && footerRow(pane).endsWith(`${SEAT} · ctrl+x`), 10_000);
   await shell.session.resizeWindow(40, 28, 150);
   await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\)/.test(pane) && !pane.includes("to view"), 10_000);
   const narrowGrid = await shell.session.capturePaneGrid();
@@ -2553,9 +2575,9 @@ scenario("monitor activity: active stream and scheduled command show wait row, s
   expect(narrowRow).toBeDefined();
   expect(narrowRow!.trimEnd().length).toBeLessThanOrEqual(40);
   expect(narrowRow).not.toContain("to view");
-  expect(footerRow(narrowGrid.join("\n"))).toEndWith("main · ctrl+x");
+  expect(footerRow(narrowGrid.join("\n"))).toEndWith(`${SEAT} · ctrl+x`);
   await shell.session.sendKeys("C-u");
-  await shell.session.waitForPane((pane) => footerRow(pane).endsWith("main ↓"), 10_000);
+  await shell.session.waitForPane((pane) => footerRow(pane).endsWith(`${SEAT} ↓`), 10_000);
   await shell.session.resizeWindow(100, 28, 150);
   await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\)/.test(pane), 10_000);
 
@@ -2579,7 +2601,7 @@ scenario("monitor activity: active stream and scheduled command show wait row, s
   await shell.session.waitForReplyAndTurnEnd("SCHED_STARTED", 30_000);
   await shell.session.waitForPane((pane) => /Waiting on 1 monitor \([^)]+\)/.test(pane), 15_000);
   const schedGrid = await shell.session.capturePaneGrid();
-  expect(footerRow(schedGrid.join("\n"))).toEndWith("main ↓");
+  expect(footerRow(schedGrid.join("\n"))).toEndWith(`${SEAT} ↓`);
   expect(footerRow(schedGrid.join("\n"))).not.toContain("1 monitor");
   expect(programStatusTrace(profile).at(-1)).toContain("activity=working");
 
@@ -2587,7 +2609,7 @@ scenario("monitor activity: active stream and scheduled command show wait row, s
   await shell.session.waitForText("Monitor mon-2 stopped.", 30_000);
   await shell.session.waitForPane((pane) => !pane.includes("Waiting on 1 monitor"), 10_000);
   await waitFor(() => programStatusTrace(profile).at(-1)?.includes("activity=settled") ?? false, "program_status settled after scheduled stop", 10_000);
-  expect(footerRow(await shell.session.capturePane())).not.toContain("main ↓");
+  expect(footerRow(await shell.session.capturePane())).not.toContain(`${SEAT} ↓`);
   await shell.quit();
 });
 
@@ -2608,13 +2630,13 @@ scenario("monitor activity: mixed subagent and monitor shows combined row, fits 
     await shell.session.waitForReplyAndTurnEnd("MIXED_STARTED", 30_000);
 
     await shell.session.waitForPane(
-      (pane) => /Waiting on 1 subagent and 1 monitor \([^)]+\)/.test(pane) && footerRow(pane).endsWith("main ↓") && !footerRow(pane).includes("1 subagent working"),
+      (pane) => /Waiting on 1 subagent and 1 monitor \([^)]+\)/.test(pane) && footerRow(pane).endsWith(`${SEAT} ↓`) && !footerRow(pane).includes("1 subagent working"),
       15_000,
     );
     const wideGrid = await shell.session.capturePaneGrid();
     expect(footerRow(wideGrid.join("\n"))).not.toContain("1 subagent working");
     expect(footerRow(wideGrid.join("\n"))).not.toContain("1 monitor");
-    expect(footerRow(wideGrid.join("\n"))).toEndWith("main ↓");
+    expect(footerRow(wideGrid.join("\n"))).toEndWith(`${SEAT} ↓`);
     expect(programStatusTrace(profile).at(-1)).toContain("activity=working");
 
     // 40 cols right-truncates the inline mixed wait row with an ellipsis on one line.
@@ -2678,7 +2700,7 @@ scenario("monitor activity: reminder-only settles without waiting row and keeps 
   await shell.quit();
 });
 
-scenario("monitor activity: child view inherits parent monitor working state while another instance stays settled and sees monitoring in list", async (profile) => {
+mainScenario("monitor activity: child view inherits parent monitor working state while another instance stays settled and sees monitoring in list", async (profile) => {
   const prompt = "Start monitor and quick child.";
   profile.script(prompt, [
     () => fakeGatewayToolCall("m1", "monitor", { action: "start", command: "sleep 600", label: "watch" }),
@@ -3853,8 +3875,8 @@ scenario("monitor recovery keeps a legacy record untouched and preserves malform
   await oversizedShell.quit();
 });
 
-test.skipIf(!tmuxAvailable())("monitor recovery restarts in auto mode with no rule, and a configured or saved deny keeps the reminder paused", async () => {
-  const profile = new Profile("recovery-spike-policy-write", FX_BIN);
+mainTest("monitor recovery restarts in auto mode with no rule, and a configured or saved deny keeps the reminder paused", async () => {
+  const profile = monitorProfile("recovery-spike-policy-write", FX_BIN);
   let passed = false;
   try {
     profile.settings(ON);
@@ -4051,7 +4073,7 @@ if (tmuxAvailable() && ignoresFileModes()) {
   console.log("tui-monitor: this process ignores file permissions, so the read-only snapshot stop test skips");
 }
 test.skipIf(!tmuxAvailable() || ignoresFileModes())("monitor recovery refuses false stop success on read-only snapshot with two reminders across slash, menu, and tool stops", async () => {
-  const profile = new Profile("monitor-recovery-ro-stop", FX_BIN);
+  const profile = monitorProfile("monitor-recovery-ro-stop", FX_BIN);
   let passed = false;
   let readOnlyFile: string | null = null;
   try {
@@ -4314,7 +4336,7 @@ scenario("monitor recovery handles overdue single check, ask-mode restart, a per
 });
 
 test.skipIf(!tmuxAvailable())("monitor recovery restores stream first, schedule second, and reminder third without losing later entries across repeated reopens, and warns on unsaved start", async () => {
-  const profile = new Profile("monitor-recovery-order-start", FX_BIN);
+  const profile = monitorProfile("monitor-recovery-order-start", FX_BIN);
   let passed = false;
   let readOnlyFile: string | null = null;
   try {
@@ -4436,7 +4458,7 @@ scenario("short monitor: 80x12 detail pins action with feedback, detail consumes
   await shell.session.sendLiteral("keep this draft");
   await shell.session.waitForText("keep this draft", 10_000);
   await shell.session.sendKeys("C-x");
-  await shell.session.waitForText("Agents 1 · Monitors 1", 15_000);
+  await shell.session.waitForText(agentsAndMonitors(1, 1), 15_000);
   await shell.session.sendKeys("Down");
   await shell.session.sendKeys("Enter");
   await shell.session.waitForText("Check now", 10_000);
@@ -4538,11 +4560,11 @@ const traceSince = (p: string, off: number) => (existsSync(p) ? readFileSync(p, 
 const traceLen = (p: string) => (existsSync(p) ? readFileSync(p, "utf8").length : 0);
 const subCall = (id: string, agent: string, task: string) => fakeGatewayToolCall(id, "subagent", { request: { action: "message", agent, message: task, report: "never" } });
 function waitEnv(label: string) {
-  const profile = new Profile(label, FX_BIN); profile.settings({ yolo_acknowledged: true });
+  const profile = monitorProfile(label, FX_BIN); profile.settings({ yolo_acknowledged: true });
   const obsDir = join(profile.root, "obs"); mkdirSync(obsDir, { recursive: true });
   return { profile, obsDir, env: { FX_SOUND: "0", FX_TRACE_SCOPES: WAIT_SCOPES, FX_UI_OBSERVE_DIR: obsDir } };
 }
-test.skipIf(!tmuxAvailable())("inline idle wait: full-screen transitions keep constant row height and one-place hint", async () => {
+mainTest("inline idle wait: full-screen transitions keep constant row height and one-place hint", async () => {
   const { profile, obsDir, env } = waitEnv("inline-wait-full");
   const one = heldFakeGatewayFinalText(), two = heldFakeGatewayFinalText(), mainFin = heldFakeGatewayFinalText();
   let oneSeen = false, passed = false;
@@ -4553,7 +4575,7 @@ test.skipIf(!tmuxAvailable())("inline idle wait: full-screen transitions keep co
     const sh = await profile.launch({ width: 155, height: 79, env });
     await sh.session.sendText("FILL_TRANSCRIPT"); await sh.session.waitForReplyAndTurnEnd("fill-row-85", 30_000);
     await sh.session.sendText("RUN_DELEGATE");
-    expect(await sh.session.waitForPane((p) => oneSeen && footerRow(p).endsWith("1 subagent working · main ↓"), 20_000)).not.toContain("Waiting on");
+    expect(await sh.session.waitForPane((p) => oneSeen && footerRow(p).endsWith(`1 subagent working · ${SEAT} ↓`), 20_000)).not.toContain("Waiting on");
     mainFin.release("MAIN_IDLE_1");
     const waiting = await sh.session.waitForPane((p) => {
       if (!p.includes("MAIN_IDLE_1") || !p.includes("Waiting on 1 subagent")) return false;
@@ -4565,7 +4587,7 @@ test.skipIf(!tmuxAvailable())("inline idle wait: full-screen transitions keep co
     expect(row75).toMatch(/^[• ] Waiting on 1 subagent \(\d+s\) · Ran 4 commands · /);
     expect(waiting).not.toContain("↓ to view");
     expect(blanksAboveComposer(wLines)).toBe(1);
-    expect(footerRow(waiting).endsWith("main ↓") && !footerRow(waiting).includes("1 subagent working")).toBe(true);
+    expect(footerRow(waiting).endsWith(`${SEAT} ↓`) && !footerRow(waiting).includes("1 subagent working")).toBe(true);
     const wf = readObs(obsDir).at(-1)!;
     expect(wf.bands).toEqual({ transcript: [1, 73], activity: [75, 75], footer: [77, 79] });
     expect(wf.visible_rows?.find((r) => r.row === 75)?.owner).toBe("activity");
@@ -4579,7 +4601,7 @@ test.skipIf(!tmuxAvailable())("inline idle wait: full-screen transitions keep co
     }, 20_000), doneLines = paneLines(done);
     expect(doneLines[74]).toBe(plain);
     expect(blanksAboveComposer(doneLines)).toBe(1);
-    expect(footerRow(done).endsWith("main ↓") && !footerRow(done).includes("subagent working")).toBe(true);
+    expect(footerRow(done).endsWith(`${SEAT} ↓`) && !footerRow(done).includes("subagent working")).toBe(true);
     for (const l of traceSince(profile.wiring, tr0).filter((x) => x.includes("[frame_diff] attempt_result"))) expect(l).toContain("planned_scroll_rows=0");
     for (const l of traceSince(profile.wiring, tr0).filter((x) => x.includes("[frame_commit] wire_frame"))) expect(l).toContain("reset=none");
     expect(countEsc3J(sh.tape, t0)).toBe(0);
@@ -4594,12 +4616,12 @@ test.skipIf(!tmuxAvailable())("inline idle wait: full-screen transitions keep co
     const w2 = await sh.session.waitForPane((p) => p.includes("MAIN_IDLE_2") && IDLE_WAIT_RE.test(paneLines(p)[74] ?? ""), 20_000);
     const plain2 = paneLines(w2)[74]!.replace(/^[• ] Waiting on 1 subagent \(\d+s\) · /, "  ").trim();
     await sh.session.sendText("NEXT_TURN");
-    const busy2 = await sh.session.waitForPane((p) => p.includes("NEXT_TURN") && footerRow(p).endsWith("1 subagent working · main ↓"), 20_000);
+    const busy2 = await sh.session.waitForPane((p) => p.includes("NEXT_TURN") && footerRow(p).endsWith(`1 subagent working · ${SEAT} ↓`), 20_000);
     expect(busy2).not.toContain("Waiting on"); expect(busy2).toContain(plain2);
     nextTurn.release("NEXT_DONE"); two.release("CHILD_TWO_DONE"); await sh.quit(); passed = true;
   } finally { one.release("X"); two.release("X"); mainFin.release("X"); await profile.close(!passed); }
 }, TIMEOUT);
-test.skipIf(!tmuxAvailable())("inline idle wait: narrow truncation, notice below, Ctrl+O, resize, clock tick, no-summary fallback, and resume", async () => {
+mainTest("inline idle wait: narrow truncation, notice below, Ctrl+O, resize, clock tick, no-summary fallback, and resume", async () => {
   const { profile, obsDir, env } = waitEnv("inline-wait-edges");
   const one = heldFakeGatewayFinalText(), two = heldFakeGatewayFinalText(), heldMain = heldFakeGatewayFinalText();
   let passed = false;
@@ -4668,7 +4690,7 @@ test.skipIf(!tmuxAvailable())("inline idle wait: narrow truncation, notice below
     await resumed.quit(); passed = true;
   } finally { one.release("X"); two.release("X"); heldMain.release("X"); await profile.close(!passed); }
 }, TIMEOUT);
-test.skipIf(!tmuxAvailable())("outside fuzz (fixed seed): idle wait keeps transcript row height and one-place hint", async () => {
+mainTest("outside fuzz (fixed seed): idle wait keeps transcript row height and one-place hint", async () => {
   const { profile, obsDir, env } = waitEnv("inline-wait-fuzz");
   const rng = new SeededRng(20261228), held: Array<ReturnType<typeof heldFakeGatewayFinalText>> = [];
   let passed = false;
@@ -4716,7 +4738,7 @@ test.skipIf(!tmuxAvailable())("outside fuzz (fixed seed): idle wait keeps transc
     await sh.quit(); passed = true;
   } finally { for (const h of held) h.release("X"); await profile.close(!passed); }
 }, TIMEOUT);
-test.skipIf(!tmuxAvailable())("outside fuzz (20 fixed seeds): live band placement across sizes", async () => {
+mainTest("outside fuzz (20 fixed seeds): live band placement across sizes", async () => {
   const { profile, obsDir, env } = waitEnv("live-band-fuzz");
   const held: Array<ReturnType<typeof heldFakeGatewayFinalText>> = [];
   const buckets = [[4, 5, 6], [7, 8, 10], [20, 24, 40]] as const, colsPool = [35, 50, 80, 120] as const;
@@ -4801,7 +4823,7 @@ test.skipIf(!tmuxAvailable())("outside fuzz (20 fixed seeds): live band placemen
     await sh.quit(); passed = true;
   } finally { for (const h of held) h.release("X"); await profile.close(!passed); }
 }, TIMEOUT);
-test.skipIf(!tmuxAvailable())("outside fuzz (20 fixed seeds): live row builder and drawer", async () => {
+mainTest("outside fuzz (20 fixed seeds): live row builder and drawer", async () => {
   const { profile, obsDir, env } = waitEnv("live-row-fuzz");
   const held: Array<ReturnType<typeof heldFakeGatewayFinalText>> = [];
   const gates: string[] = [];
@@ -4926,7 +4948,7 @@ test.skipIf(!tmuxAvailable())("outside fuzz (20 fixed seeds): live row builder a
     await profile.close(!passed);
   }
 }, TIMEOUT);
-test.skipIf(!tmuxAvailable())("two-row live status: notices stay above wait row, wait-end writes once in place, no-wait stays above, and Ctrl+O skips hidden mark", async () => {
+mainTest("two-row live status: notices stay above wait row, wait-end writes once in place, no-wait stays above, and Ctrl+O skips hidden mark", async () => {
   const { profile, obsDir, env } = waitEnv("two-row-live-status");
   const worker1 = heldFakeGatewayFinalText(), worker2 = heldFakeGatewayFinalText(), mainFin1 = heldFakeGatewayFinalText(), turn3 = heldFakeGatewayFinalText();
   let worker1Seen = false, passed = false;
@@ -5037,7 +5059,7 @@ test.skipIf(!tmuxAvailable())("two-row live status: notices stay above wait row,
     await sh.quit(); passed = true;
   } finally { worker1.release("X"); worker2.release("X"); mainFin1.release("X"); turn3.release("X"); await profile.close(!passed); }
 }, 120_000);
-test.skipIf(!tmuxAvailable())("outside fuzz (20 fixed seeds): two-row live status and wait-end placement", async () => {
+mainTest("outside fuzz (20 fixed seeds): two-row live status and wait-end placement", async () => {
   const { profile, obsDir, env } = waitEnv("two-row-fuzz-20");
   const held: Array<ReturnType<typeof heldFakeGatewayFinalText>> = [];
   const colsPool = [35, 50, 80, 120] as const, rowsPool = [4, 5, 6, 7, 10, 24] as const;
@@ -5206,7 +5228,7 @@ function tickCmd(head: string, tag: "LEAKED" | "RAN"): string {
 }
 
 async function runScheduledPrefixCase(tc: ScheduledPrefixCase): Promise<void> {
-  const profile = new Profile(`sched-id-${tc.label}`, FX_BIN);
+  const profile = monitorProfile(`sched-id-${tc.label}`, FX_BIN);
   let passed = false;
   try {
     profile.settings({ ...ON, permission: { bash: tc.bashRules } });
@@ -5253,7 +5275,7 @@ async function runScheduledPrefixCase(tc: ScheduledPrefixCase): Promise<void> {
   }
 }
 
-test.skipIf(!tmuxAvailable())(
+mainTest(
   "permission identity: scheduled monitor recheck enforces deny rules without stripping",
   async () => {
     const rows: Array<[string, string, string, boolean]> = [
@@ -5275,7 +5297,7 @@ test.skipIf(!tmuxAvailable())(
   180_000,
 );
 
-test.skipIf(!tmuxAvailable())(
+mainTest(
   "permission identity: seeded fuzz of scheduled monitor prefix recheck",
   async () => {
     const rng = new SeededRng(0x7a314c12);

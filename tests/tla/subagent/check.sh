@@ -293,6 +293,26 @@
 #
 # QuestionRouteTrace.tla checks runs of the built fx against it;
 # tests/tla/drivers/subagent/question-route.test.ts runs them.
+#
+# The MonitorWake configs:
+#
+# MonitorWake models a subagent's own monitors: which agent an event wakes,
+# when the parent hears of it (reports.reportable), and what the parent's
+# stop, a close, and a restart leave (app_monitor_runtime.zig).
+# monitor-wake.cfg is the design and must pass. Each
+# monitor-wake-mutation-*.cfg plants one defect, and the rule it names must
+# catch it:
+#
+#   report-each      every event's turn reports to the parent    QuietWhileWatching
+#   opener-decides   the report is ruled out as the turn starts  EndNotLost
+#   user-keeps-end   an end that joined the person's turn        EndNotLost
+#   kid-swallowed    an event's turn hides a joined report       KidPassedOn
+#   quiet-failure    a failed silent turn is not reported        FailureReported
+#   stop-keeps-mon   the parent's stop leaves the monitors       StopEndsWatching
+#   stop-keeps-mail  it leaves their waiting events              StopEndsWatching
+#   mark-once        the mark clears while the turn still ends   StoppedTurnLeavesNone
+#   close-keeps-rec  a close leaves the saved record             ClosedWatchesNothing
+#   resume-forgets   a restart starts none of them again         RecordMatches
 
 set -eu
 
@@ -518,4 +538,15 @@ ViewWaits view-waits-mutant-stale-pick OnceForTheWait
 ViewWaits view-waits-mutant-own-model-keeps-pick LatestChoiceWins
 ViewWaits view-waits-simulate-ideal simulate -simulate num=20000 -depth 20 -seed 1
 ViewWaits view-waits-simulate-nonideal simulate -simulate num=20000 -depth 20 -seed 1
+MonitorWake monitor-wake -
+MonitorWake monitor-wake-mutation-report-each QuietWhileWatching
+MonitorWake monitor-wake-mutation-opener-decides EndNotLost
+MonitorWake monitor-wake-mutation-user-keeps-end EndNotLost
+MonitorWake monitor-wake-mutation-kid-swallowed KidPassedOn
+MonitorWake monitor-wake-mutation-quiet-failure FailureReported
+MonitorWake monitor-wake-mutation-stop-keeps-mon StopEndsWatching
+MonitorWake monitor-wake-mutation-stop-keeps-mail StopEndsWatching
+MonitorWake monitor-wake-mutation-mark-once StoppedTurnLeavesNone
+MonitorWake monitor-wake-mutation-close-keeps-rec ClosedWatchesNothing
+MonitorWake monitor-wake-mutation-resume-forgets RecordMatches
 VERDICTS

@@ -348,6 +348,9 @@ const ReportSink = struct {
     /// the agent that owns the host, called on that agent's thread. Null
     /// when `post_fn` queues mail on the worker before it returns.
     mail_waiting_fn: ?*const fn (?*anyopaque, *Runtime) bool = null,
+    /// The owner stopped child `child_id`, so its monitors end too. Called on
+    /// the owner's thread.
+    child_stopped_fn: ?*const fn (?*anyopaque, []const u8) void = null,
 
     pub fn post(self: ReportSink, host: *Runtime, delivery: Delivery) PostReportError!void {
         return self.post_fn(self.context, host, delivery);
@@ -2716,6 +2719,13 @@ pub const Runtime = struct {
         return self.turn_works.items[index].started_by;
     }
 
+    /// The turn that ends on `child_id` answers `by`, not who opened it.
+    pub fn noteTurnAnswers(self: *Runtime, child_id: []const u8, by: reports.StartedBy) void {
+        self.admission_mutex.lockUncancelable(io_mod.getIo());
+        defer self.admission_mutex.unlock(io_mod.getIo());
+        if (self.findTurnWorkLocked(child_id)) |index| self.turn_works.items[index].started_by = by;
+    }
+
     fn openTurnWorkLocked(
         self: *Runtime,
         alloc: Allocator,
@@ -3435,6 +3445,7 @@ pub const Runtime = struct {
             break :blk .{ waiting + self.managed.takeDropped(child_id), self.stopTurnWorkLocked(child_id) };
         };
         self.refuseAfterCancel(child_id, stopped_approval_feedback);
+        if (self.report_sink) |sink| if (sink.child_stopped_fn) |note| note(sink.context, child_id);
         debug_trace.eventf("mailbox", "stop", .{}, "target={s} by=parent running={} dropped={d}", .{ child_id, stopped, dropped });
         const dropped_text = switch (dropped) {
             0 => "",
@@ -7176,6 +7187,104 @@ test "a turn the user starts on an idle subagent is a work, and reports its repl
     // The parent learns the user started it, not the parent.
     try std.testing.expectEqual(reports.StartedBy.parent, fixture.ends.items[0].started_by);
     try std.testing.expectEqual(child_state.EndFacts{ .started_by = .user }, fixture.ends.items[1]);
+}
+
+test "a turn a monitor's event started tells the parent nothing while the subagent watches, unless it failed or every turn reports" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{ "final", "every_turn" }) |rule| {
+        var arena_state = std.heap.ArenaAllocator.init(alloc);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var parent: child_state.TestParent = undefined;
+        try parent.init(alloc);
+        defer parent.deinit();
+        var fixture = MailboxFixture{};
+        defer fixture.deinit();
+        const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+        defer runtime.deinit();
+        _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "watch", .report = rule } }, "call-1", null);
+        try waitUntilQuiet(runtime);
+        const child_id = try reviewerId(runtime, arena);
+        var reported: usize = 1;
+        // Whether it still watches is read as the turn ends, so the last
+        // monitor's end inside a turn an earlier event started still reports.
+        for ([_]struct { watching: bool, outcome: child_state.Outcome }{
+            .{ .watching = true, .outcome = .completed },
+            .{ .watching = true, .outcome = .failed },
+            .{ .watching = false, .outcome = .completed },
+        }) |turn| {
+            const work_id = runtime.beginTurnWork(alloc, child_id, .child, null, null).?;
+            defer alloc.free(work_id);
+            if (turn.watching) runtime.noteTurnAnswers(child_id, .monitor);
+            runtime.endUserWorkWithDetails(child_id, work_id, turn.outcome, "EVENT_REPLY", null, false);
+            if (!turn.watching or turn.outcome == .failed or std.mem.eql(u8, rule, "every_turn")) reported += 1;
+            try std.testing.expectEqual(reported, fixture.reportCount());
+        }
+        runtime.noteTurnAnswers(child_id, .monitor);
+        try std.testing.expect(!runtime.anyWorking());
+    }
+}
+
+test "seeded fuzz: over any order of turns the parent hears exactly the ones the rule owes, each once" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "watch" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    const child_id = try reviewerId(runtime, arena);
+    var prng = std.Random.DefaultPrng.init(0x5eed);
+    const random = prng.random();
+    var owed: usize = 1;
+    for (0..300) |step| {
+        const starter = random.enumValue(enum { user, child });
+        const work_id = runtime.beginTurnWork(alloc, child_id, if (starter == .user) .user else .child, null, null).?;
+        defer alloc.free(work_id);
+        // The app asks only for a turn an event started; a stop owes nothing.
+        const watching = starter == .child and random.boolean();
+        const stopped = random.uintLessThan(u8, 8) == 0;
+        // The ends the app gives a turn (`workOutcome`); fx's quit gives the others.
+        const outcome = ([_]child_state.Outcome{ .completed, .failed, .cancelled })[random.uintLessThan(usize, 3)];
+        if (stopped) _ = try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, try fmt_rt.allocPrint(arena, "stop-{d}", .{step}), null);
+        if (watching) runtime.noteTurnAnswers(child_id, .monitor);
+        runtime.endUserWorkWithDetails(child_id, work_id, outcome, "REPLY", null, false);
+        if (!stopped and (outcome == .failed or (starter == .child and !watching))) owed += 1;
+        try std.testing.expectEqual(owed, fixture.reportCount());
+    }
+}
+
+test "the parent's stop tells the app which subagent it stopped, also one with no turn" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var parent: child_state.TestParent = undefined;
+    try parent.init(alloc);
+    defer parent.deinit();
+    var fixture = MailboxFixture{};
+    defer fixture.deinit();
+    const runtime = try mailboxRuntime(alloc, &fixture, &parent);
+    defer runtime.deinit();
+    const Stopped = struct {
+        var id_buf: [64]u8 = undefined;
+        var id: []const u8 = "";
+        fn note(_: ?*anyopaque, child_id: []const u8) void {
+            id = std.mem.print(&id_buf, "{s}", .{child_id}) catch unreachable;
+        }
+    };
+    runtime.report_sink.?.child_stopped_fn = Stopped.note;
+    _ = try callTool(runtime, arena, .{ .message = .{ .agent = "reviewer", .message = "watch" } }, "call-1", null);
+    try waitUntilQuiet(runtime);
+    try std.testing.expectEqualStrings("", Stopped.id);
+    try expectHas(try callTool(runtime, arena, .{ .stop = .{ .agent = "reviewer" } }, "call-2", null), "reviewer was not working");
+    try std.testing.expectEqualStrings(try reviewerId(runtime, arena), Stopped.id);
 }
 
 test "a parent's message that joined a turn that failed runs as the child's next work" {

@@ -1313,7 +1313,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
   );
 
   test(
-    "a subagent started by a launched instance still gets no monitor tool",
+    "a subagent started by a launched instance is offered the monitor tool behind toolbox, as its instance is",
     async () => {
       // The helper's turn answers only once fx 2 has saved the turn that sent
       // its task, so its report starts a turn of its own.
@@ -1354,7 +1354,7 @@ describe.skipIf(!tmuxAvailable())("[dev-experiment:monitor] monitors and host in
       const subReq = bodies.find((b) => toolNames(b).length > 0 && b.includes("SUBAGENT_CHECK_MON") && !b.includes("LAUNCH_SUB_FROM_2"));
       expect(subReq).toBeDefined();
       expect(toolNames(subReq!)).not.toContain("monitor");
-      expect(subReq!).not.toContain("- monitor:");
+      expect(subReq!).toContain("- monitor:");
     },
     120_000,
   );

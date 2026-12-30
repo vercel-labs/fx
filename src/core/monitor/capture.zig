@@ -28,7 +28,8 @@ pub const Capture = struct {
         const self = try arena.create(Capture);
         self.* = .{};
         if (config.until) |pattern| self.matcher = try Matcher.init(arena, pattern);
-        const sid = session orelse return self;
+        // The folder of the agent whose monitor it is: `session` names the chat, also for a subagent.
+        const sid = try config.registry.sessionId(arena) orelse session orelse return self;
         const home = io_mod.homeDir() orelse return self;
         self.writer = output_log.Writer.init(arena, home, sid, config.id, config.registry) catch |err| {
             self.result.log = .{ .failed = err };
