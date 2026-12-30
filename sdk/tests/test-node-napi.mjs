@@ -32,6 +32,7 @@ const scripts = [
   "test-native-core-take-fetch-props.mjs",
   "test-native-core-image-framing.mjs",
   "test-native-core-frame-depth.mjs",
+  "test-native-core-blocked-tool-intent.mjs",
   "test-native-host-tool-frame-limit.mjs",
   "test-native-core-host-tools-bounds.mjs",
   "test-native-core-cancel-before-fetch.mjs",
