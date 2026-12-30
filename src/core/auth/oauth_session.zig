@@ -1232,7 +1232,7 @@ const LoginStore = struct {
     fn readIndexBytes(self: *LoginStore, alloc: Allocator) !?[]u8 {
         var current = (try session_presence.openCurrent(self.fx_dir.dir, login_index_file_name)) orelse return null;
         defer current.file.close(io_mod.getIo());
-        if (current.stat.kind != .file or current.stat.nlink != 1) return error.InsecureAuthFile;
+        if (current.stat.kind != .file or current.stat.nlink != 1 or current.stat.permissions.toMode() & 0o077 != 0) return error.InsecureAuthFile;
         if (current.stat.size > login_store.max_index_bytes) return error.LoginIndexTooLarge;
         // `readFileToEnd` refuses a file of exactly its limit.
         return try io_mod.readFileToEnd(alloc, &current.file, login_store.max_index_bytes + 1);
@@ -1323,8 +1323,8 @@ const LoginStore = struct {
         const name = StoreName.of(key, json_suffix);
         var current = (try session_presence.openCurrent(self.logins_dir.dir, name.slice())) orelse return null;
         defer current.file.close(io_mod.getIo());
-        if (current.stat.kind != .file or current.stat.nlink != 1) return error.InsecureAuthFile;
-        const bytes = try io_mod.readFileToEnd(alloc, &current.file, login_store.max_entry_bytes);
+        if (current.stat.kind != .file or current.stat.nlink != 1 or current.stat.permissions.toMode() & 0o077 != 0) return error.InsecureAuthFile;
+        const bytes = try io_mod.readFileToEnd(alloc, &current.file, login_store.max_entry_bytes + 1);
         defer alloc.free(bytes);
         return login_store.parseEntry(alloc, bytes) catch |err| switch (err) {
             error.OutOfMemory => return err,
@@ -1432,7 +1432,10 @@ const LoginStore = struct {
         }
     }
 
-    fn applyEntryMetadata(alloc: Allocator, session: *Session, entry: login_store.Entry) Allocator.Error!void {
+    fn applyEntryMetadata(alloc: Allocator, session: *Session, entry: login_store.Entry) error{ OutOfMemory, InvalidAuthSession }!void {
+        if (entry.account_id) |entry_account| if (session.account_id) |session_account| {
+            if (!std.mem.eql(u8, entry_account, session_account)) return error.InvalidAuthSession;
+        };
         const team_id = if (entry.team_id) |value| try alloc.dupe(u8, value) else null;
         errdefer if (team_id) |value| alloc.free(value);
         const team_slug = if (entry.team_slug) |value| try alloc.dupe(u8, value) else null;
@@ -1813,9 +1816,9 @@ fn dropEmptyOldRecord(alloc: Allocator) void {
 
 /// Why a sign-in is refused for the login index, with the file's place and
 /// what to do, held in `buffer`, at least `store_file.fix_text_bytes`: a
-/// newer fx's index (RULES H2), one larger than fx reads, or one that is not a
-/// plain file of one link. Null when the index reads, is missing, or is one
-/// a sign-in rebuilds (`LoginStore.readIndexForChange`).
+/// newer fx's index (RULES H2), one larger than fx reads, one that is not a
+/// plain file of one link, or one open to group or other users. Null when the
+/// index reads, is missing, or is one a sign-in rebuilds (`LoginStore.readIndexForChange`).
 pub fn loginIndexRefusalText(buffer: []u8) ?[]const u8 {
     if (comptime host_target.is_wasm or without_login_store) return null;
     const home = io_mod.homeDir() orelse return null;
@@ -1830,7 +1833,7 @@ pub fn loginIndexRefusalText(buffer: []u8) ?[]const u8 {
         return switch (err) {
             error.NewerLoginIndex => std.mem.print(buffer, "{s} was saved by a newer fx, so this fx does not change it. Sign in with the newer fx, or move the file away, then try again.", .{place}) catch null,
             error.LoginIndexTooLarge => std.mem.print(buffer, "{s} is larger than fx reads, so fx does not change it. Move the file away, then try again.", .{place}) catch null,
-            error.InsecureAuthFile => store_file.refusalTextIn(buffer, home, login_index_file_name, .record),
+            error.InsecureAuthFile => store_file.refusalTextIn(buffer, home, login_index_file_name, .secret),
             else => null,
         };
     };
@@ -5746,6 +5749,129 @@ test "a kept team file of exactly max_kept_team_file_bytes loads, and one byte m
 
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = kept_team_file_name, .data = full, .flags = .{ .permissions = .fromMode(0o600) } });
     try std.testing.expectError(error.StreamTooLong, readKeptTeamIn(alloc, tmp.dir));
+}
+
+test "login store: index and entry reject group or world permissions and accept 0o600" {
+    if (comptime builtin.target.os.tag == .windows or builtin.target.os.tag == .wasi) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var login = try testLogin(alloc, "token-a", "team_a", null, "user_x");
+    defer login.deinit(alloc);
+    try signInAsAnotherFx(alloc, login);
+    var store = (try LoginStore.open(false)).?;
+    defer store.close();
+
+    const index_path = ".fx/" ++ login_index_file_name;
+    const entry_path = ".fx/" ++ logins_dir_name ++ "/user_x.team_a.json";
+    for ([_]std.posix.mode_t{ 0o644, 0o640, 0o604 }) |mode| {
+        {
+            var file = try home.tmp.dir.openFile(std.testing.io, index_path, .{});
+            defer file.close(std.testing.io);
+            try file.setPermissions(std.testing.io, .fromMode(mode));
+        }
+        try std.testing.expectError(error.InsecureAuthFile, store.readIndexBytes(alloc));
+        var refusal_buf: [store_file.fix_text_bytes]u8 = undefined;
+        const why = loginIndexRefusalText(&refusal_buf) orelse return error.TestExpectedRefusal;
+        try std.testing.expect(std.mem.find(u8, why, "chmod 600") != null);
+    }
+    {
+        var file = try home.tmp.dir.openFile(std.testing.io, index_path, .{});
+        defer file.close(std.testing.io);
+        try file.setPermissions(std.testing.io, .fromMode(0o600));
+    }
+    const index_bytes = (try store.readIndexBytes(alloc)) orelse return error.TestUnexpectedResult;
+    alloc.free(index_bytes);
+
+    for ([_]std.posix.mode_t{ 0o644, 0o640, 0o604 }) |mode| {
+        {
+            var file = try home.tmp.dir.openFile(std.testing.io, entry_path, .{});
+            defer file.close(std.testing.io);
+            try file.setPermissions(std.testing.io, .fromMode(mode));
+        }
+        try std.testing.expectError(error.InsecureAuthFile, store.readEntry(alloc, "user_x.team_a"));
+    }
+    {
+        var file = try home.tmp.dir.openFile(std.testing.io, entry_path, .{});
+        defer file.close(std.testing.io);
+        try file.setPermissions(std.testing.io, .fromMode(0o600));
+    }
+    var entry = (try store.readEntry(alloc, "user_x.team_a")) orelse return error.TestUnexpectedResult;
+    entry.deinit(alloc);
+}
+
+test "login store: entry of exact max_entry_bytes loads and one byte more is rejected" {
+    const alloc = std.testing.allocator;
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var store = (try LoginStore.open(true)).?;
+    defer store.close();
+
+    const head = "{\"version\":2,\"account_id\":\"user_x\",\"team_id\":\"team_a\",\"credential\":\"user_x\"}";
+    const full = try alloc.alloc(u8, login_store.max_entry_bytes + 1);
+    defer alloc.free(full);
+    @memcpy(full[0..head.len], head);
+    @memset(full[head.len..], ' ');
+    const entry_path = ".fx/" ++ logins_dir_name ++ "/user_x.team_a.json";
+
+    try home.tmp.dir.writeFile(std.testing.io, .{ .sub_path = entry_path, .data = full[0..login_store.max_entry_bytes], .flags = .{ .permissions = .fromMode(0o600) } });
+    var entry = (try store.readEntry(alloc, "user_x.team_a")) orelse return error.TestUnexpectedResult;
+    defer entry.deinit(alloc);
+    try std.testing.expectEqualStrings("user_x", entry.account_id.?);
+    try std.testing.expectEqualStrings("team_a", entry.team_id.?);
+
+    try home.tmp.dir.writeFile(std.testing.io, .{ .sub_path = entry_path, .data = full, .flags = .{ .permissions = .fromMode(0o600) } });
+    try std.testing.expectError(error.StreamTooLong, store.readEntry(alloc, "user_x.team_a"));
+}
+
+test "login store: applyEntryMetadata rejects mismatched account_id and accepts matching or null" {
+    const alloc = std.testing.allocator;
+    const mismatch: login_store.Entry = .{
+        .team_id = @constCast("team_new"),
+        .team_slug = @constCast("slug-new"),
+        .account_id = @constCast("user_y"),
+        .credential = @constCast("user_x"),
+    };
+    {
+        var session = try testLogin(alloc, "token-a", "team_old", "slug-old", "user_x");
+        defer session.deinit(alloc);
+        try std.testing.expectError(error.InvalidAuthSession, LoginStore.applyEntryMetadata(alloc, &session, mismatch));
+        try std.testing.expectEqualStrings("user_x", session.account_id.?);
+        try std.testing.expectEqualStrings("team_old", session.team_id.?);
+    }
+    const Case = struct { session_account: ?[]const u8, entry_account: ?[]const u8, expected: ?[]const u8 };
+    for ([_]Case{
+        .{ .session_account = "user_x", .entry_account = "user_x", .expected = "user_x" },
+        .{ .session_account = "user_x", .entry_account = null, .expected = "user_x" },
+        .{ .session_account = null, .entry_account = "user_y", .expected = "user_y" },
+        .{ .session_account = null, .entry_account = null, .expected = null },
+    }) |case| {
+        var session = try testLogin(alloc, "token-a", "team_old", null, case.session_account);
+        defer session.deinit(alloc);
+        try LoginStore.applyEntryMetadata(alloc, &session, .{
+            .team_id = @constCast("team_new"),
+            .team_slug = @constCast("slug-new"),
+            .account_id = if (case.entry_account) |v| @constCast(v) else null,
+            .credential = @constCast("cred_a"),
+        });
+        try std.testing.expectEqualStrings("team_new", session.team_id.?);
+        try std.testing.expectEqualStrings("slug-new", session.team_slug.?);
+        try std.testing.expect(optionalBytesEqual(case.expected, session.account_id));
+    }
+
+    var home = try StoreTestHome.init(alloc);
+    defer home.deinit(alloc);
+    home.install();
+    var login = try testLogin(alloc, "token-a", "team_a", null, "user_x");
+    defer login.deinit(alloc);
+    try signInAsAnotherFx(alloc, login);
+    var store = (try LoginStore.open(false)).?;
+    defer store.close();
+    try store.writeEntry(alloc, "user_y.team_a", mismatch);
+    try std.testing.expectError(error.InvalidAuthSession, store.readLoginWithRawTeam(alloc, "user_y.team_a", null));
+    try std.testing.expectError(error.InvalidAuthSession, store.readLoginChecked(alloc, "user_y.team_a"));
 }
 
 test "an old login is used, checked, or held by the account fx checked and the team it names" {
