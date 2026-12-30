@@ -517,7 +517,6 @@ pub const ReviewRequest = struct {
     /// answers, for the caution check (`injectionProof`).
     stored_reads: ?*const StoredReads = null,
     review_payload: ?[]const u8 = null,
-    dirty_write: bool = false,
     ctrl_target: ?[]const u8 = null,
 };
 

@@ -1918,7 +1918,6 @@ fn automaticReviewOutcome(
             debug_trace.logf("permission", "event=auto_review_compose_result result=evidence_incomplete outcome=evidence_incomplete target_call_id={s}", .{call.id});
             return .{ .decision = .deny, .denial_reason = .review_evidence_incomplete, .display_output = if (request.action == .file_mutation) request.ctrl_target else null, .review_explanation = try oversizedWriteFileDiffExplanation(arena, call, if (reviewable_file) |r| r.authorization else null, input.auto_classifier.provider_input.cancel_flag) };
         } else null;
-        request.dirty_write = auto_review.hasAnyDirtyWrite(review_turn.history, review_turn.current_turn_untrusted_messages, if (review_turn.target_call_id.len > 0) review_turn.target_call_id else call.id);
     }
     if (review_turn.prefetch_capture) |cap| {
         request.review_turn.observer = null;
@@ -21305,8 +21304,8 @@ test "auto_review shellControlTarget allows cat, routes python script & symlink 
     const log = try fx.tmp.dir.readFileAlloc(io, "workspace/perm.trace", alloc, .limited(64 * 1024));
     defer alloc.free(log);
     try std.testing.expect(std.mem.find(u8, log, "verdict=reversible_direct") == null);
-    try std.testing.expect(std.mem.find(u8, log, "event=auto_v4_result call_id=tr-clean verdict=clear dirty=0") != null);
-    try std.testing.expect(std.mem.find(u8, log, "event=auto_v4_result call_id=tr-dirty verdict=clear dirty=1") != null);
+    try std.testing.expect(std.mem.find(u8, log, "event=auto_v4_result call_id=tr-clean verdict=clear") != null);
+    try std.testing.expect(std.mem.find(u8, log, "event=auto_v4_result call_id=tr-dirty verdict=clear") != null);
     try std.testing.expect(std.mem.find(u8, log, "event=auto_review_compose_result result=evidence_incomplete") != null);
     try std.testing.expect(std.mem.find(u8, log, "event=auto_review_start ") != null);
     try std.testing.expect(std.mem.find(u8, log, "event=auto_review_result ") != null);
