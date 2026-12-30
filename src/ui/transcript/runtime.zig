@@ -16997,6 +16997,12 @@ pub const TranscriptRuntime = struct {
 
     pub const cancelling_label = "Cancelling\u{2026}";
 
+    /// Whether the transcript already shows that turn `turn_id` was cancelled
+    /// (`ToolActivityState.cancelShown`).
+    pub fn cancelShown(self: *const TranscriptRuntime, turn_id: u64) bool {
+        return self.notebook.lifecycle_state.cancelShown(turn_id);
+    }
+
     /// Says "Cancelled" for a cancel whose turn's running rows said
     /// "Cancelling…", once the cancel is kept: on each row that still runs,
     /// or, when each ended on its own first, on the turn's own line after
