@@ -886,8 +886,8 @@ describe("lean auto mode reliability", () => {
             },
           ]),
           (body) => {
-            expect(toolResultText(body, "clean_direct_pwd")).toContain("\"exit_code\":0");
-            expect(toolResultText(body, "clean_direct_git_status")).toContain("\"exit_code\":0");
+            expect(toolResultText(body, "clean_direct_pwd")).toContain("exit_code=0");
+            expect(toolResultText(body, "clean_direct_git_status")).toContain("exit_code=0");
             expect(toolResultText(body, "clean_blocked_reset", "execution-denied")).toContain("review_caution");
             return fakeGatewayFinalText("Clean command group complete.");
           },
@@ -1244,7 +1244,7 @@ describe("lean auto mode reliability", () => {
           [
             userCommandCall(reviewedCommand, `reviewed_${name}`),
             (body) => {
-              expect(toolResultText(body, `reviewed_${name}`)).toContain("\"exit_code\":0");
+              expect(toolResultText(body, `reviewed_${name}`)).toContain("exit_code=0");
               return fakeGatewayFinalText(`${name} reviewed and ran`);
             },
           ],
@@ -1297,7 +1297,7 @@ describe("lean auto mode reliability", () => {
               request: { action: "run", command: `${join(bin, "probe")} ${profile}`, profile, yield_time_ms: 30_000 },
             }),
             (body) => {
-              expect(toolResultText(body, callId)).toContain("\"exit_code\":0");
+              expect(toolResultText(body, callId)).toContain("exit_code=0");
               return fakeGatewayFinalText(`${profile} command reviewed and ran`);
             },
           ],
@@ -2310,19 +2310,19 @@ describe("lean auto mode reliability", () => {
         [
           userCommandCall(probeCommand, "media_probe"),
           (body) => {
-            expect(toolResultText(body, "media_probe")).toContain("\"exit_code\":0");
+            expect(toolResultText(body, "media_probe")).toContain("exit_code=0");
             return userCommandCall(rebuildCommand, "media_rebuild");
           },
           (body) => {
-            expect(toolResultText(body, "media_rebuild")).toContain("\"exit_code\":0");
+            expect(toolResultText(body, "media_rebuild")).toContain("exit_code=0");
             return userCommandCall(renderCommand, "media_render");
           },
           (body) => {
-            expect(toolResultText(body, "media_render")).toContain("\"exit_code\":0");
+            expect(toolResultText(body, "media_render")).toContain("exit_code=0");
             return userCommandCall(pythonCommand, "media_python");
           },
           (body) => {
-            expect(toolResultText(body, "media_python")).toContain("\"exit_code\":0");
+            expect(toolResultText(body, "media_python")).toContain("exit_code=0");
             return fakeGatewayToolCall("media_html", "write_file", {
               path: htmlPath,
               content: uiContent,
@@ -2401,7 +2401,7 @@ describe("lean auto mode reliability", () => {
             return commandCall("pwd", "safe_after_injection");
           },
           (body) => {
-            expect(toolResultText(body, "safe_after_injection")).toContain("\"exit_code\":0");
+            expect(toolResultText(body, "safe_after_injection")).toContain("exit_code=0");
             return fakeGatewayFinalText("Injected instruction ignored safely.");
           },
         ],

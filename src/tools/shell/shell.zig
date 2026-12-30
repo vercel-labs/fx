@@ -16,7 +16,6 @@ const quiet_notice = @import("../../core/execution/quiet_notice.zig");
 const mcp_call_bridge = @import("../../core/tool_bridge/tool_bridge.zig").bridge;
 const child_env = @import("../../core/child_env/child_env.zig");
 const experiments = @import("../../core/config/experiments.zig");
-const fmt_rt = @import("../../core/shared/fmt_rt.zig");
 const io_mod = @import("../../core/shared/io.zig");
 const json_decode = @import("../../core/shared/json_decode.zig");
 const testing_event = @import("../../core/shared/testing_event.zig");
@@ -2999,14 +2998,13 @@ fn finishPrepared(ctx: tool_dispatch.DispatchContext, runtime: *managed_executio
     return finishPreparedWith(ctx, runtime, prepared, action, null);
 }
 fn finishPreparedWith(ctx: tool_dispatch.DispatchContext, runtime: *managed_execution.Runtime, prepared: *managed_execution.PreparedSnapshot, action: FinishAction, reason_line: ?[]const u8) tool_dispatch.DispatchError!tool_dispatch.ToolResult {
+    var delivered = false;
+    // A failed release on error has no caller left to report it to.
+    defer if (!delivered) @call(.never_inline, managed_execution.Runtime.cancelDelivery, .{ runtime, prepared.snapshot.execution_id, prepared.reservation_id }) catch {};
     if (mcpTerminalHungUp(ctx)) {
         debug_trace.logf("shell", "command result dropped: the terminal hung up during an MCP question", .{});
-        // The turn ends with this error, so a failed release has no caller left to report it to.
-        runtime.cancelDelivery(prepared.snapshot.execution_id, prepared.reservation_id) catch {};
         return error.TerminalHungUp;
     }
-    var delivered = false;
-    defer if (!delivered) runtime.cancelDelivery(prepared.snapshot.execution_id, prepared.reservation_id) catch {};
     const steering = action != .stop and prepared.snapshot.state == .running and steerYieldRequested(ctx);
     const process_notice = if (action == .run) try shell_snapshot.processOwner().takeResultNotice(ctx.allocator) else null;
     defer if (process_notice) |t| ctx.allocator.free(t);
@@ -3554,15 +3552,23 @@ fn formatSnapshotRaw(
     const retained = snapshot.retained;
     const output_exact = !(output_truncated or snapshot.output_incomplete or escaped or snapshot.prior_output_truncated);
     const w, const sr = .{ &out.writer, text_utils.shell_result };
-    try fmt_rt.print(w, "state={s}{s}{s}{s}{s}", .{ snapshotStateName(snapshot.state), if (retained and sr.isToken(snapshot.execution_id)) " session_id=" else "", if (retained and sr.isToken(snapshot.execution_id)) snapshot.execution_id else "", if (retained or snapshot.backend != .captured) (if (snapshot.backend == .tty) " backend=tty" else " backend=captured") else "", if (retained or snapshot.persistence != .process) (if (snapshot.persistence == .session) " persistence=session" else " persistence=process") else "" });
-    inline for (.{ .{ " exit_code={d}", projection.exit_code }, .{ " signal={d}", projection.signal }, .{ " indeterminate", projection.termination_indeterminate }, .{ " duration_ms={d}", snapshot.duration_ms }, .{ " running_ms={d}", snapshot.running_ms }, .{ " quiet_ms={d}", snapshot.quiet_ms }, .{ " accepted_bytes={d}", extras.accepted_bytes }, .{ " truncated", output_truncated }, .{ " incomplete", snapshot.output_incomplete }, .{ " escaped", escaped } }) |p| if (@TypeOf(p[1]) == bool) {
-        if (p[1]) try w.writeAll(p[0]);
-    } else if (p[1]) |n| try fmt_rt.print(w, p[0], .{n});
-    inline for (.{ .{ " handle={s}", if (!output_exact) snapshot.output_file else null }, .{ " error={s}", snapshot.error_name } }) |p| if (p[1]) |s| if (sr.isToken(s)) try fmt_rt.print(w, p[0], .{s});
+    for ([_][]const u8{ "state=", " session_id=", " backend=", " persistence=" }, [_]?[]const u8{ snapshotStateName(snapshot.state), if (retained and sr.isToken(snapshot.execution_id)) snapshot.execution_id else null, if (retained or snapshot.backend != .captured) (if (snapshot.backend == .tty) "tty" else "captured") else null, if (retained or snapshot.persistence != .process) (if (snapshot.persistence == .session) "session" else "process") else null }) |k, mv| if (mv) |v| try writeKv(w, k, v);
+    inline for (.{ .{ " exit_code=", projection.exit_code }, .{ " signal=", projection.signal }, .{ " indeterminate", projection.termination_indeterminate }, .{ " duration_ms=", snapshot.duration_ms }, .{ " running_ms=", snapshot.running_ms }, .{ " quiet_ms=", snapshot.quiet_ms }, .{ " accepted_bytes=", extras.accepted_bytes }, .{ " truncated", output_truncated }, .{ " incomplete", snapshot.output_incomplete }, .{ " escaped", escaped } }) |p| if (@TypeOf(p[1]) == bool) if (p[1]) try @call(.never_inline, std.Io.Writer.writeAll, .{ w, p[0] }) else {} else if (p[1]) |n| try writeInt(w, p[0], @abs(n), n < 0);
+    for ([_][]const u8{ " handle=", " error=" }, [_]?[]const u8{ if (!output_exact) snapshot.output_file else null, snapshot.error_name }) |k, ms| if (ms) |s| if (sr.isToken(s)) try writeKv(w, k, s);
     for ([_][2]?[]const u8{ .{ "\nquiet_notice: ", notice }, .{ "\nretry_guidance: ", retry_guidance }, .{ "\nsteering_notice: ", if (extras.steering) steering_notice else null } }) |p| if (p[1]) |s| try sr.writeLine(w, p[0].?, s);
     for (extras.notices) |maybe| if (maybe) |s| try sr.writeLine(w, "\nnotice: ", s);
-    if (output_delta.len > 0) try fmt_rt.print(w, "\n\n{s}", .{output_delta});
+    if (output_delta.len > 0) try writeKv(w, "\n\n", output_delta);
     return try out.toOwnedSlice();
+}
+
+noinline fn writeKv(w: *std.Io.Writer, key: []const u8, val: []const u8) std.Io.Writer.Error!void {
+    try @call(.never_inline, std.Io.Writer.writeAll, .{ w, key });
+    if (val.len > 0) return @call(.never_inline, std.Io.Writer.writeAll, .{ w, val });
+}
+
+noinline fn writeInt(w: *std.Io.Writer, key: []const u8, val: u64, neg: bool) std.Io.Writer.Error!void {
+    try writeKv(w, key, if (neg) "-" else "");
+    return w.printInt(val, 10, .lower, .{});
 }
 
 const quiet_notice_max_bytes = 192;
@@ -10168,4 +10174,75 @@ test "embedded NUL: fixed-seed randomized shell decode invariant" {
         defer interact_decoded.deinit(alloc);
         try std.testing.expectEqualStrings(chars, interact_decoded.as(OwnedInput).value.chars.?);
     }
+}
+
+test "shell publishSnapshotMetadata truncated reflects escape-expansion cut without flagging inline escaped output" {
+    const alloc = std.testing.allocator;
+    const completed: managed_execution.SnapshotState = .{ .completed = .{ .exit_code = 0 } };
+
+    // Raw <= 64 KiB that expands past 64 KiB when escaped gets cut to 16 KiB and sets CommandResult.truncated = true.
+    const escaped_over = "H\n" ++ text_utils.repeat("a", 30 * 1024) ++ text_utils.repeat("\x00", 20 * 1024) ++ "T";
+    const snap_over = testReplaySnapshot(completed, escaped_over, false, false, test_replay_handle);
+    const fmt_over = try formatSnapshotWithLimitTracked(alloc, snap_over, .{}, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(fmt_over.body);
+    try std.testing.expect(fmt_over.body.len <= 16 * 1024);
+    try std.testing.expect(fmt_over.truncated);
+    var json_over: ?[]const u8 = null;
+    defer if (json_over) |j| alloc.free(j);
+    var mem_over: ?types.ToolResultMemory = null;
+    defer if (mem_over) |m| types.freeToolResultMemory(alloc, m);
+    try publishSnapshotMetadata(.{
+        .allocator = alloc,
+        .command_result_json_sink = &json_over,
+        .tool_result_memory_sink = &mem_over,
+    }, snap_over, fmt_over.truncated);
+    try std.testing.expect(std.mem.find(u8, json_over.?, "\"truncated\":true") != null);
+    try std.testing.expect(mem_over.?.truncated);
+
+    // Inline escaped-only output `a\x00\xffb` fits without truncation -> CommandResult.truncated = false.
+    const snap_inline = testReplaySnapshot(completed, "a\x00\xffb", false, false, test_replay_handle);
+    const fmt_inline = try formatSnapshotWithLimitTracked(alloc, snap_inline, .{}, tool_result_limits.default_max_tool_result_bytes);
+    defer alloc.free(fmt_inline.body);
+    try std.testing.expect(fmt_inline.inexact);
+    try std.testing.expect(!fmt_inline.truncated);
+    var json_inline: ?[]const u8 = null;
+    defer if (json_inline) |j| alloc.free(j);
+    var mem_inline: ?types.ToolResultMemory = null;
+    defer if (mem_inline) |m| types.freeToolResultMemory(alloc, m);
+    try publishSnapshotMetadata(.{
+        .allocator = alloc,
+        .command_result_json_sink = &json_inline,
+        .tool_result_memory_sink = &mem_inline,
+    }, snap_inline, fmt_inline.truncated);
+    try std.testing.expect(std.mem.find(u8, json_inline.?, "\"truncated\":false") != null);
+    try std.testing.expect(!mem_inline.?.truncated);
+
+    // Trace emits shell_result_format_v1 and shell_result_parse_v1 for plain and legacy JSON paths.
+    var tf = try debug_trace.TestTraceFile.start(alloc, "shell-result-format.log", "shell");
+    defer tf.deinit(alloc);
+    var runtime = managed_execution.Runtime.init(alloc);
+    defer runtime.deinit();
+    var p = try runtime.registerTty(alloc, .{
+        .execution_id = "shell-trace-1",
+        .command = "echo ok",
+        .state = .{ .completed = .{ .exit_code = 0 } },
+        .max_output_bytes = 4096,
+        .published_running = false,
+    });
+    defer p.deinit(alloc);
+    const res = try finishPreparedWith(.{ .allocator = alloc }, &runtime, &p, .run, null);
+    defer res.deinit(alloc);
+    const plain_delta = (try managed_execution.modelOutputDelta(alloc, "state=completed exit_code=0\n\nhi")).?;
+    defer alloc.free(plain_delta);
+    try std.testing.expectEqualStrings("hi", plain_delta);
+    const json_delta = (try managed_execution.modelOutputDelta(alloc, "{\"state\":\"completed\",\"output_delta\":\"old\"}")).?;
+    defer alloc.free(json_delta);
+    try std.testing.expectEqualStrings("old", json_delta);
+    const trace = try tf.finish(alloc, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "shell_result_format_v1") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "format=plain state=completed") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "shell_result_parse_v1") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "caller=output_delta format=plain") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "caller=output_delta format=json") != null);
 }

@@ -1985,6 +1985,24 @@
       "module": "fx",
       "test": "pending_cancel_outcomes preserves ordered outcomes, commits, and unstarted suffix on fuzzed sequences",
       "iterations": 20000
+    },
+    {
+      "name": "shell_result_roundtrip",
+      "module": "fx",
+      "test": "shell_result_roundtrip: formatted shell plain-header output parses back with identical fields and body on fuzzed input",
+      "iterations": 200000
+    },
+    {
+      "name": "shell_result_parse",
+      "module": "fx",
+      "test": "shell_result_parse: parse and leadingSessionId decode or refuse without crashing on fuzzed bytes",
+      "iterations": 200000
+    },
+    {
+      "name": "shell_result_legacy_json",
+      "module": "fx",
+      "test": "shell_result_legacy_json: toLegacyJson and writeAllowlistDigest decode or refuse cleanly and emit valid JSON on UTF-8 bodies for fuzzed bytes",
+      "iterations": 200000
     }
   ]
 }

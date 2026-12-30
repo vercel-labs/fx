@@ -7877,7 +7877,7 @@ describe("gateway stream lifecycle", () => {
       const liveBytes = Buffer.byteLength(liveRaw, "utf8");
       expect(liveBytes, `trace=${tracePath}`).toBeGreaterThan(48 * 1024);
       expect(liveBytes, `trace=${tracePath}`).toBeLessThanOrEqual(64 * 1024);
-      const parsed = JSON.parse(liveRaw) as ShellResult;
+      const parsed = parseShellResult(liveRaw);
       expect(parsed.exit_code).toBe(0);
       expect(parsed.output_truncated).toBeUndefined();
       expect(parsed.full_output_handle).toBeUndefined();
@@ -7973,7 +7973,7 @@ describe("gateway stream lifecycle", () => {
       const plainBytes = Buffer.byteLength(plainRaw, "utf8");
       expect(plainBytes).toBeGreaterThan(12 * 1024);
       expect(plainBytes).toBeLessThanOrEqual(16 * 1024);
-      expect((JSON.parse(plainRaw) as ShellResult).output_truncated).toBe(true);
+      expect(parseShellResult(plainRaw).output_truncated).toBe(true);
       expect(plainHandle).toMatch(handleRe);
       expect(Buffer.byteLength(plainPage, "utf8")).toBeLessThanOrEqual(64 * 1024);
       expect(plainPage).toContain("P90_HEAD");
@@ -7984,7 +7984,7 @@ describe("gateway stream lifecycle", () => {
 
       const escBytes = Buffer.byteLength(escRaw, "utf8");
       expect(escBytes).toBeLessThanOrEqual(64 * 1024);
-      const escParsed = JSON.parse(escRaw) as ShellResult;
+      const escParsed = parseShellResult(escRaw);
       expect(escParsed.output_truncated).toBeUndefined();
       expect(escParsed.output_terminal_safe).toBe(true);
       expect(escHandle).toMatch(handleRe);
@@ -8144,11 +8144,9 @@ describe("gateway stream lifecycle", () => {
                 continue;
               }
               const bytes = Buffer.byteLength(raw, "utf8");
-              let parsed: ShellResult;
-              try {
-                parsed = JSON.parse(raw) as ShellResult;
-              } catch {
-                failures.push(`${trial.label} noSave=${noSave}: invalid JSON bytes=${bytes}`);
+              const parsed = tryParseShellResult(raw);
+              if (!parsed) {
+                failures.push(`${trial.label} noSave=${noSave}: invalid shell result bytes=${bytes}`);
                 continue;
               }
               const truncated = parsed.output_truncated === true;

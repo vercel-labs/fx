@@ -22616,3 +22616,72 @@ test "isDuplicatedInterruptedStepAssistant skips legacy duplicate prose on same 
     distinct.assistant = @constCast("Next step prose.");
     try std.testing.expect(!Runtime(TestApp).isDuplicatedInterruptedStepAssistant(distinct, no_calls));
 }
+
+test "historicalSessionIdFromOutput unwraps preview without fallthrough and writeReplayResultFallback escapes ESC while ignoring shell stdout tags" {
+    const alloc = std.testing.allocator;
+    var buf: [128]u8 = undefined;
+    const R = Runtime(TestApp);
+
+    // Plain-header inside <tool_result_preview> unwraps and reads leading session_id.
+    const wrapped_plain =
+        "<tool_result_preview handle=\"h1\" stored_bytes=\"99\">\n" ++
+        "state=running session_id=shell-55 backend=tty persistence=session\n\nbody" ++
+        "\n</tool_result_preview>\n<tool_result_handle>h1</tool_result_handle>";
+    try std.testing.expectEqualStrings("shell-55", R.historicalSessionIdFromOutput(alloc, wrapped_plain, &buf).?);
+
+    // Plain-header without leading session_id does NOT fall through to JSON scan in body.
+    const wrapped_no_id =
+        "<tool_result_preview handle=\"h2\" stored_bytes=\"99\">\n" ++
+        "state=completed exit_code=0\n\n{\"session_id\":\"shell-999\"}" ++
+        "\n</tool_result_preview>\n<tool_result_handle>h2</tool_result_handle>";
+    try std.testing.expect(R.historicalSessionIdFromOutput(alloc, wrapped_no_id, &buf) == null);
+
+    // Non-JSON, non-plain text does NOT fall through to JSON scan either.
+    try std.testing.expect(R.historicalSessionIdFromOutput(alloc, "plain text \"session_id\":\"shell-999\"", &buf) == null);
+
+    // Legacy JSON inside preview still works.
+    const wrapped_json =
+        "<tool_result_preview handle=\"h3\" stored_bytes=\"40\">\n" ++
+        "{\"session_id\":\"shell-12\",\"state\":\"running\"}" ++
+        "\n</tool_result_preview>\n<tool_result_handle>h3</tool_result_handle>";
+    try std.testing.expectEqualStrings("shell-12", R.historicalSessionIdFromOutput(alloc, wrapped_json, &buf).?);
+
+    // writeReplayResultFallback escapes 0x1b and appends trailing newline.
+    const FakeSink = struct {
+        raw: std.ArrayList(u8) = .empty,
+        alloc: std.mem.Allocator,
+        fn appendRaw(self: *@This(), bytes: []const u8) !void {
+            try self.raw.appendSlice(self.alloc, bytes);
+        }
+    };
+    var sink = FakeSink{ .alloc = alloc };
+    defer sink.raw.deinit(alloc);
+    try R.writeReplayResultFallback(alloc, &sink, "hi\x1b[31mred");
+    try std.testing.expect(std.mem.findScalar(u8, sink.raw.items, 0x1b) == null);
+    try std.testing.expect(std.mem.endsWith(u8, sink.raw.items, "\n"));
+
+    // Execution replay for tool_name="shell" ignores <stdout> tag in plain output (no writeSavedCommandOutput).
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    const shell_out = "state=completed exit_code=0\n\n<stdout>\nSHOULD_NOT_PARSE_TAG\n</stdout>\n";
+    var calls = [_]types.ToolCall{.{
+        .id = "call_shell_tag",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"cat x\"}",
+    }};
+    var results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call_shell_tag"),
+        .tool_name = @constCast("shell"),
+        .status = .success,
+        .output = @constCast(shell_out),
+        .output_bytes = shell_out.len,
+        .stored_output_bytes = shell_out.len,
+    }};
+    var steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = calls[0..],
+        .tool_results = results[0..],
+    }};
+    try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
+    try std.testing.expectEqual(@as(usize, 0), app.command_stdout.items.len);
+    try std.testing.expect(std.mem.find(u8, app.transcript.items, "SHOULD_NOT_PARSE_TAG") != null);
+}

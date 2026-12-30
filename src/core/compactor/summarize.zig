@@ -4944,3 +4944,12 @@ test "the earlier summary is clipped only when the turns alone cannot make the r
     try testing.expectEqualStrings(previous, result.compacted.earlier);
     try testing.expect(std.mem.find(u8, result.text, "In short:\n" ++ previous ++ "\n") != null);
 }
+
+test "summarize exitCode reads plain shell headers and ignores non-shell plain-header text" {
+    try testing.expectEqual(@as(?i64, 1), exitCode("shell", "state=completed exit_code=1 duration_ms=5\n\nfail"));
+    try testing.expectEqual(@as(?i64, 0), exitCode("shell", "state=completed exit_code=0"));
+    try testing.expectEqual(@as(?i64, null), exitCode("shell", "state=running"));
+    try testing.expectEqual(@as(?i64, null), exitCode("read_file", "state=completed exit_code=1"));
+    try testing.expectEqual(@as(?i64, null), exitCode("shell", "state=completed exit_code=01"));
+    try testing.expectEqual(@as(?i64, 7), exitCode("shell", "{\"state\":\"completed\",\"exit_code\":7}"));
+}

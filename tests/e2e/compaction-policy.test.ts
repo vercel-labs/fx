@@ -2226,7 +2226,7 @@ test("small context windows keep shell requests within context_window and honor 
         const out = findShellToolResult(request, "sh_00");
         if (out !== null) {
           firstResultBytes = Buffer.byteLength(out, "utf8");
-          const parsed = JSON.parse(out) as { output_truncated?: boolean; full_output_handle?: string };
+          const parsed = parseShellResult(out);
           firstResultTruncated = parsed.output_truncated === true;
           firstResultHandle = parsed.full_output_handle !== undefined;
         }

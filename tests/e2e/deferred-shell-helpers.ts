@@ -9,7 +9,7 @@ import { LineQueue } from "./line-queue";
 import { processAlive } from "./process-alive";
 import { endedLogLines, onlySessionId, rootSessionIds, savedSession, savedToolCallIds, savedToolResults } from "./saved-sessions";
 import { FAKE_GATEWAY_MODEL, TmuxSession, fakeGatewayFinalText, fakeGatewaySse, heldFakeGatewayFinalText, shellQuote, startDynamicFakeGateway, type startFakeGateway } from "./tmux-helpers";
-import { contentText, stripCarriedContextNotes } from "./tool-result-json";
+import { contentText, parseShellResult, stripCarriedContextNotes } from "./tool-result-json";
 
 export const TIMEOUT = 30_000;
 const TRACE_SCOPES = "agent,tool,worker,shell,managed-execution,interrupt,permission,session,subagent,input,mailbox";
@@ -240,7 +240,7 @@ export async function runSubagentCancelScenario(opts: SubagentCancelOptions): Pr
   const handleChild = async (byId: Map<string, GwResult>, name: "worker" | "peer", prefix: string, yieldMs: number) => {
     if (!byId.has(`${prefix}_1`)) return shellCalls(prefix, name, yieldMs);
     try {
-      expect(byId.get(`${prefix}_1`)!.outputText, `${opts.tag}: ${name} shell not running`).toContain('"running"');
+      expect(parseShellResult(byId.get(`${prefix}_1`)!.outputText).state, `${opts.tag}: ${name} shell not running`).toBe("running");
       const pid = await waitPid(name);
       if (name === "worker") workerPid = pid; else siblingPid = pid;
     } catch (err) { fail ??= err; }

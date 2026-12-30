@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { parseShellResult } from "./tool-result-json";
+import { parseShellResult, tryParseShellResult } from "./tool-result-json";
 import { execFileSync } from "node:child_process";
 import {
   chmodSync,
@@ -742,12 +742,8 @@ function expectDirectReadOnly(
 }
 
 function shellSucceeded(text: string): boolean {
-  try {
-    const parsed = JSON.parse(text) as { state?: unknown; exit_code?: unknown };
-    return parsed.state === "completed" && parsed.exit_code === 0;
-  } catch {
-    return false;
-  }
+  const parsed = tryParseShellResult(text);
+  return parsed !== null && parsed.state === "completed" && parsed.exit_code === 0;
 }
 
 function headerWithZero(prefix: string, body: string): Buffer {
@@ -1965,12 +1961,8 @@ describe("auto-mode git routing hardening", () => {
   }
 
   function parseGitExitCode(outputText: string): number | null {
-    try {
-      const parsed = JSON.parse(outputText) as { exit_code?: unknown };
-      return typeof parsed.exit_code === "number" ? parsed.exit_code : null;
-    } catch {
-      return null;
-    }
+    const parsed = tryParseShellResult(outputText);
+    return typeof parsed?.exit_code === "number" ? parsed.exit_code : null;
   }
 
   function sliceTraceForCall(trace: string, callId: string): string | null {

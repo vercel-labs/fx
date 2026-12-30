@@ -239,17 +239,19 @@ describe("shell plain-header output (outside E2E)", () => {
     // fx ask --json keeps command_result structured JSON while result.text is plain text.
     const askJson = JSON.parse(res.stdout) as {
       tool_calls: Array<{
+        call_id?: string;
         name: string;
         command_result?: Record<string, unknown>;
         result?: { text?: string };
       }>;
     };
-    const quoteCall = askJson.tool_calls[0]!;
-    expect(quoteCall.name).toBe("shell");
-    expect(quoteCall.command_result).toMatchObject({ exit_code: 0 });
-    expect(typeof quoteCall.result?.text).toBe("string");
-    expect(quoteCall.result!.text!.startsWith("state=completed ")).toBe(true);
-    expect(parseShellResult(quoteCall.result!.text!).output_delta).toBe(expectedBody);
+    const quoteCall = askJson.tool_calls.find((c) => c.call_id === "sh_quote");
+    expect(quoteCall).toBeDefined();
+    expect(quoteCall!.name).toBe("shell");
+    expect(quoteCall!.command_result).toMatchObject({ exit_code: 0 });
+    expect(typeof quoteCall!.result?.text).toBe("string");
+    expect(quoteCall!.result!.text!.startsWith("state=completed ")).toBe(true);
+    expect(parseShellResult(quoteCall!.result!.text!).output_delta).toBe(expectedBody);
 
     expectFormatTraces(f.tracePath, ["completed", "completed"], "basic");
   }, TIMEOUT);
@@ -485,13 +487,19 @@ describe("shell plain-header output (outside E2E)", () => {
         const results = gwToolResults(body);
         if (phase === "seed") {
           if (!results.some((r) => r.toolCallId === "mix_old")) {
-            return sseCalls([{ id: "mix_old", name: "shell", input: { action: "run", profile: "clean", command: "printf 'old\\n'", yield_time_ms: 10_000 } }]);
+            return fakeGatewaySse([
+              { type: "tool-call", toolCallId: "mix_old", toolName: "shell", input: { action: "run", profile: "clean", command: "printf 'old\\n'", yield_time_ms: 10_000 } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]);
           }
           return finalTextWithoutUsage("SEED_SMALL_OK");
         }
         if (phase === "new") {
           if (!results.some((r) => r.toolCallId === "mix_new")) {
-            return sseCalls([{ id: "mix_new", name: "shell", input: { action: "run", profile: "clean", command: "printf 'new\\n'", yield_time_ms: 10_000 } }]);
+            return fakeGatewaySse([
+              { type: "tool-call", toolCallId: "mix_new", toolName: "shell", input: { action: "run", profile: "clean", command: "printf 'new\\n'", yield_time_ms: 10_000 } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+            ]);
           }
           const parsedNew = parseShellResult(rawToolOutput(body, "mix_new"));
           expect(parsedNew).toMatchObject({ state: "completed", exit_code: 0, output_delta: "new\n" });

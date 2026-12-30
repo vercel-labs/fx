@@ -316,9 +316,10 @@ describe(`shell plain-header output fixed-seed fuzz (seed=0x${SEED.toString(16)}
         const results = gwToolResults(body);
         if (phase === "seed") {
           if (!results.some((r) => r.toolCallId === "m_old_done")) {
-            return sseCalls([
-              { id: "m_old_done", name: "shell", input: { action: "run", profile: "clean", command: "true", yield_time_ms: 10_000 } },
-              { id: "m_old_run", name: "shell", input: { action: "run", profile: "clean", command: "true", yield_time_ms: 10_000 } },
+            return fakeGatewaySse([
+              { type: "tool-call", toolCallId: "m_old_done", toolName: "shell", input: { action: "run", profile: "clean", command: "true", yield_time_ms: 10_000 } },
+              { type: "tool-call", toolCallId: "m_old_run", toolName: "shell", input: { action: "run", profile: "clean", command: "true", yield_time_ms: 10_000 } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
             ]);
           }
           return fakeGatewaySse([
@@ -331,8 +332,9 @@ describe(`shell plain-header output fixed-seed fuzz (seed=0x${SEED.toString(16)}
             expect(rawToolOutput(body, "m_old_done")).toBe(legacyDone);
             expect(rawToolOutput(body, "m_old_run")).toBe(legacyRun);
             expect(body).toContain(STALE_HANDLES_SNIPPET);
-            return sseCalls([
-              { id: "m_new", name: "shell", input: { action: "run", profile: "clean", command: "cat mix_new.bin; exit 5", yield_time_ms: 10_000 } },
+            return fakeGatewaySse([
+              { type: "tool-call", toolCallId: "m_new", toolName: "shell", input: { action: "run", profile: "clean", command: "cat mix_new.bin; exit 5", yield_time_ms: 10_000 } },
+              { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
             ]);
           }
           const parsed = parseShellResult(rawToolOutput(body, "m_new"));

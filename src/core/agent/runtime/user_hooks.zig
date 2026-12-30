@@ -4438,3 +4438,74 @@ test "a turn reads hook and trust files with the caller's policy and a deny hook
     try std.testing.expectEqual(@as(usize, 1), capture.hook_count);
     try std.testing.expect(std.mem.endsWith(u8, capture.hook_texts[0], "blocked shell: no rm"));
 }
+
+test "PostToolUse shellToolResponse sends byte-for-byte legacy JSON only for local shell and keeps others as string" {
+    if (comptime !file_hooks_included) return error.SkipZigTest;
+    const alloc = std.testing.allocator;
+    const H = struct {
+        fn readPayload(a: std.mem.Allocator, f: *HookFixtures, rel: []const u8) ![]u8 {
+            var file = try f.tmp.dir.openFile(io_mod.getIo(), rel, .{});
+            defer file.close(io_mod.getIo());
+            return io_mod.readFileToEnd(a, &file, 65536);
+        }
+    };
+    var fixture = try HookFixtures.init(alloc);
+    defer fixture.deinit(alloc);
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const captured_path = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "post.json" });
+    const hook_cfg = try arena.print(
+        "{{\"hooks\":{{\"PostToolUse\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"cat > '{s}'; printf '{{}}'\"}}]}}]}}}}",
+        .{captured_path},
+    );
+    var runtime = try startRuntime(alloc, &fixture);
+    defer runtime.deinit();
+    try writeHookFile(alloc, &fixture, hook_cfg);
+    runtime.refresh();
+    var turn = hookTurn(&runtime, fixture.workspace, arena);
+
+    const plain =
+        "state=completed session_id=shell-7 backend=captured persistence=session exit_code=-1 signal=9 indeterminate " ++
+        "duration_ms=12 running_ms=34 quiet_ms=56 accepted_bytes=7 truncated incomplete escaped handle=h1 error=Err\n" ++
+        "quiet_notice: qn\nretry_guidance: rg\nsteering_notice: sn\nnotice: n1\nnotice: n2\n\nhello";
+    const expected_legacy =
+        "{\"session_id\":\"shell-7\",\"state\":\"completed\",\"backend\":\"captured\",\"persistence\":\"session\"," ++
+        "\"output_truncated\":true,\"output_incomplete\":true,\"output_terminal_safe\":true," ++
+        "\"full_output_handle\":\"h1\",\"exit_code\":-1,\"signal\":9,\"termination_indeterminate\":true," ++
+        "\"duration_ms\":12,\"running_ms\":34,\"quiet_ms\":56,\"quiet_notice\":\"qn\",\"accepted_bytes\":7," ++
+        "\"error\":\"Err\",\"retry_guidance\":\"rg\",\"output_delta\":\"hello\",\"steering_notice\":\"sn\",\"notice\":\"n1\\nn2\"}";
+
+    var tf = try debug_trace.TestTraceFile.start(alloc, "shell-hook.log", "shell");
+    defer tf.deinit(alloc);
+
+    var batch = runtime_tool_batch.StepBatchState{};
+    // Local shell gets reconstructed legacy JSON object with exact key order.
+    _ = turn.postToolResult(arena, &batch, .{ .id = "c1", .name = "shell", .arguments_json = "{}" }, plain, true);
+    const local_payload = try H.readPayload(alloc, &fixture, "workspace/post.json");
+    defer alloc.free(local_payload);
+    const want_obj = try arena.print("\"tool_response\":{s}", .{expected_legacy});
+    try std.testing.expect(std.mem.find(u8, local_payload, want_obj) != null);
+
+    // Local shell with <tool_result_preview> stays a JSON string.
+    const preview = "<tool_result_preview handle=\"h\" stored_bytes=\"99\">\nstate=completed exit_code=0\n</tool_result_preview>\n<tool_result_handle>h</tool_result_handle>";
+    _ = turn.postToolResult(arena, &batch, .{ .id = "c2", .name = "shell", .arguments_json = "{}" }, preview, true);
+    const preview_payload = try H.readPayload(alloc, &fixture, "workspace/post.json");
+    defer alloc.free(preview_payload);
+    try std.testing.expect(std.mem.find(u8, preview_payload, "\"tool_response\":\"<tool_result_preview ") != null);
+
+    // Non-shell tool (read_file) and browser_shell stay JSON strings even when output starts with state=.
+    for ([_][]const u8{ "read_file", "browser_shell" }) |tool_name| {
+        _ = turn.postToolResult(arena, &batch, .{ .id = "c3", .name = tool_name, .arguments_json = "{}" }, "state=completed exit_code=0\n\nok", true);
+        const other_payload = try H.readPayload(alloc, &fixture, "workspace/post.json");
+        defer alloc.free(other_payload);
+        try std.testing.expect(std.mem.find(u8, other_payload, "\"tool_response\":\"state=completed ") != null);
+    }
+
+    const trace = try tf.finish(alloc, 64 * 1024);
+    defer alloc.free(trace);
+    try std.testing.expect(std.mem.find(u8, trace, "shell_hook_response_v1") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "reconstructed=true") != null);
+    try std.testing.expect(std.mem.find(u8, trace, "reconstructed=false") != null);
+}

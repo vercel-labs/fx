@@ -6007,7 +6007,9 @@ fn assignmentValueSpan(
 
     const open_quote: ?QuoteAt = if (text[value_start] == '"' or text[value_start] == '\'') .{ .char = text[value_start], .escapes = 0, .end = value_start + 1 } else escapedQuoteAt(text, value_start) orelse if (assignment_start >= 1 and text[assignment_start - 1] == '"') .{ .char = '"', .escapes = assignment_start - 1 - std.mem.trimEnd(u8, text[0 .. assignment_start - 1], "\\").len, .end = value_start } else null;
     if (open_quote) |quote| {
-        const end = quotedValueEnd(.plain(text), quote);
+        var i = quote.end;
+        if (quote.escapes == 0) while (i < text.len and text[i] != '\n' and text[i] != '\r' and text[i] != quote.char) : (i += 1) {};
+        const end: ValueEnd = if (quote.escapes == 0 and (i == text.len or text[i] == quote.char)) .{ .end = i } else quotedValueEnd(.plain(text), quote);
         if (end.end == quote.end) return null;
         return .{ .prefix_end = quote.end, .value_len = end.end - quote.end, .quote = quote.char, .inexact = end.inexact };
     }
@@ -10815,4 +10817,37 @@ test "writeJsonCompact matches std.json.Stringify.value across string and value 
     );
     defer parsed.deinit();
     try expectSame(alloc, parsed.value);
+}
+
+test "assignmentValueSpan handles multiline quoted values, trailing backslash, bare CR, and SegmentReader stays plain on state=" {
+    // Multiline double-quoted value.
+    const dq = "API_KEY=\"abc\ndef ghi\"";
+    const dq_span = assignmentValueSpan(dq, 0, "API_KEY=".len).?;
+    try std.testing.expectEqualStrings("abc\ndef ghi", dq[dq_span.prefix_end .. dq_span.prefix_end + dq_span.value_len]);
+
+    // Multiline single-quoted value.
+    const sq = "API_KEY='abc\ndef'";
+    const sq_span = assignmentValueSpan(sq, 0, "API_KEY=".len).?;
+    try std.testing.expectEqualStrings("abc\ndef", sq[sq_span.prefix_end .. sq_span.prefix_end + sq_span.value_len]);
+
+    // Assignment opened inside a double quote.
+    const iq = "\"API_KEY=abc\ndef\"";
+    const iq_span = assignmentValueSpan(iq, 1, "\"API_KEY=".len).?;
+    try std.testing.expectEqualStrings("abc\ndef", iq[iq_span.prefix_end .. iq_span.prefix_end + iq_span.value_len]);
+
+    // Escaped trailing backslash before closing quote closes the value at the quote.
+    const bs = "API_KEY=\"foo\\\\\" tail";
+    const bs_span = assignmentValueSpan(bs, 0, "API_KEY=".len).?;
+    try std.testing.expectEqualStrings("foo\\\\", bs[bs_span.prefix_end .. bs_span.prefix_end + bs_span.value_len]);
+
+    // Bare CR ends line and unquoted assignment value.
+    const cr = "API_KEY=abc\rdef";
+    try std.testing.expectEqual(@as(usize, 11), realLineEnd(cr, 0));
+    try std.testing.expectEqual(@as(usize, 1), lineBreakLen(cr, 11));
+    const cr_span = assignmentValueSpan(cr, 0, "API_KEY=".len).?;
+    try std.testing.expectEqualStrings("abc", cr[cr_span.prefix_end .. cr_span.prefix_end + cr_span.value_len]);
+
+    // SegmentReader treats state=... plain shell results as non-JSON even when body holds JSON.
+    const reader = SegmentReader.init("state=completed exit_code=0\n\n{\"API_KEY\":\"secret\"}");
+    try std.testing.expect(!reader.json);
 }
