@@ -7883,7 +7883,8 @@ describe("gateway stream lifecycle", () => {
       const parsed = parseShellResult(liveRaw);
       expect(parsed.exit_code).toBe(0);
       if (large) {
-        expect(liveBytes, `trace=${tracePath}`).toBeGreaterThan(3.9 * 1024);
+        // Each part ends at a line break, and a line has 128 bytes.
+        expect(liveBytes, `trace=${tracePath}`).toBeGreaterThan(4 * 1024 - 2 * 128 - 64);
         expect(liveBytes, `trace=${tracePath}`).toBeLessThanOrEqual(4 * 1024);
         expect(parsed.output_truncated).toBe(true);
         expect(parsed.full_output_handle).toMatch(MODEL_REPLAY_HANDLE);
