@@ -77,7 +77,7 @@
       "ui.transcript.store.replacePinnedToolStatusesAtomicWithRewriteMode": 85792,
       "ui.transcript.store.retintEntriesForTheme": 87472
     },
-    "max_binary_bytes": 8894200,
+    "max_binary_bytes": 8549472,
     "max_hot_pct": 8.45,
     "max_rodata_excluded_explicit": 150,
     "max_writable_data_bytes": 8192,
@@ -102,7 +102,7 @@
     ],
     "large_function_threshold_bytes": 32768,
     "large_functions": {
-      "core.agent.runtime.orchestrator.processQueuedPromptLoop": 144020,
+      "core.agent.runtime.orchestrator.processQueuedPromptLoop": 142428,
       "main.App.loopCollectFacts": 45180
     },
     "large_stack_frame_threshold_bytes": 65536,
@@ -111,7 +111,7 @@
       "acp.server.run": 65552,
       "acp.server.serve": 198832,
       "acp.server.takeQueuedReportContinuations": 110272,
-      "core.agent.runtime.orchestrator.processQueuedPromptLoop": 313568,
+      "core.agent.runtime.orchestrator.processQueuedPromptLoop": 313536,
       "core.app.app_callbacks.Bindings(main.App).workerBridgeCommandOutputComplete": 201376,
       "core.app.app_session_runtime.Runtime(main.App).rebuildChildView": 94224,
       "core.app.app_worker_runtime.Runtime(main.App).drainEvents": 102336,
@@ -167,7 +167,7 @@
       "ui.transcript.store.replacePinnedToolStatusesAtomicWithRewriteMode": 85152,
       "ui.transcript.store.retintEntriesForTheme": 86832
     },
-    "max_binary_bytes": 8416512,
+    "max_binary_bytes": 8367312,
     "max_hot_pct": 8.43,
     "max_rodata_excluded_explicit": 150,
     "max_writable_data_bytes": 8192,
@@ -201,7 +201,7 @@
     },
     "large_stack_frame_threshold_bytes": 65536,
     "large_stack_frames": {},
-    "max_binary_bytes": 11820344,
+    "max_binary_bytes": 10421640,
     "max_hot_pct": 8.44,
     "max_rodata_excluded_explicit": 150,
     "max_writable_data_bytes": 8192,
