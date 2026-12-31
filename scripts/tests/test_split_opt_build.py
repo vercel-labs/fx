@@ -338,28 +338,28 @@ class ClassifyFunctionTests(unittest.TestCase):
 
 
 class CliValidationAndArgvTests(unittest.TestCase):
-    def test_rejects_cold_machine_outliner_on_non_aarch64(self) -> None:
-        for target in ("x86_64-linux", "x86_64-macos"):
+    def test_rejects_cold_machine_outliner_on_unsupported_arch(self) -> None:
+        for target in ("riscv64-linux", "ppc64le-linux"):
             with self.subTest(target=target):
                 stderr = io.StringIO()
                 with redirect_stderr(stderr), self.assertRaises(SystemExit) as ctx:
                     sob.parse_args(["--target", target, "--cold-machine-outliner"])
                 self.assertEqual(2, ctx.exception.code)
-                self.assertIn("aarch64", stderr.getvalue())
+                self.assertIn("aarch64 and x86_64", stderr.getvalue())
 
-    def test_subprocess_rejects_cold_machine_outliner_on_x86_64_linux(self) -> None:
+    def test_subprocess_rejects_cold_machine_outliner_on_unsupported_arch(self) -> None:
         res = subprocess.run(
-            [sys.executable, "-B", str(SCRIPT_PATH), "--target", "x86_64-linux", "--cold-machine-outliner"],
+            [sys.executable, "-B", str(SCRIPT_PATH), "--target", "riscv64-linux", "--cold-machine-outliner"],
             cwd=REPO_ROOT,
             capture_output=True,
             text=True,
             check=False,
         )
         self.assertEqual(2, res.returncode)
-        self.assertIn("aarch64", res.stderr)
+        self.assertIn("aarch64 and x86_64", res.stderr)
 
-    def test_accepts_cold_machine_outliner_on_aarch64(self) -> None:
-        for target in ("aarch64-macos", "aarch64-linux"):
+    def test_accepts_cold_machine_outliner_on_aarch64_and_x86_64(self) -> None:
+        for target in ("aarch64-macos", "aarch64-linux", "x86_64-linux", "x86_64-macos"):
             with self.subTest(target=target):
                 args = sob.parse_args(["--target", target, "--cold-machine-outliner"])
                 self.assertTrue(args.cold_machine_outliner)
@@ -411,20 +411,14 @@ class CliValidationAndArgvTests(unittest.TestCase):
         self.assertIn("aarch64", res.stderr)
 
     def test_cold_machine_outliner_defaults_and_opt_out(self) -> None:
-        for target in ("aarch64-macos", "aarch64-linux"):
+        for target in ("aarch64-macos", "aarch64-linux", "x86_64-linux", "x86_64-macos"):
             with self.subTest(default_target=target):
                 self.assertTrue(sob.parse_args(["--target", target]).cold_machine_outliner)
             with self.subTest(disabled_target=target):
                 self.assertFalse(
                     sob.parse_args(["--target", target, "--no-cold-machine-outliner"]).cold_machine_outliner
                 )
-        for target in ("x86_64-linux", "x86_64-macos"):
-            with self.subTest(default_target=target):
-                self.assertFalse(sob.parse_args(["--target", target]).cold_machine_outliner)
-            with self.subTest(disabled_target=target):
-                self.assertFalse(
-                    sob.parse_args(["--target", target, "--no-cold-machine-outliner"]).cold_machine_outliner
-                )
+        self.assertFalse(sob.parse_args(["--target", "riscv64-linux"]).cold_machine_outliner)
 
     def test_data_size_pass_flags_defaults_and_overrides(self) -> None:
         defaults = sob.parse_args([])
@@ -523,8 +517,10 @@ class CliValidationAndArgvTests(unittest.TestCase):
             cold_machine_outliner=False,
         )
         self.assertIn("-aarch64-min-jump-table-entries=10", llc_plain)
+        self.assertNotIn("-min-jump-table-entries=10", llc_plain)
         self.assertNotIn("-enable-machine-outliner", llc_plain)
         self.assertNotIn("-function-sections", llc_plain)
+        self.assertNotIn("--addrsig", llc_plain)
 
         llc_out = sob.build_llc_argv(
             "llc",
@@ -550,17 +546,41 @@ class CliValidationAndArgvTests(unittest.TestCase):
             cold_machine_outliner=False,
         )
         self.assertNotIn("-aarch64-min-jump-table-entries=10", llc_linux)
+        self.assertIn("-min-jump-table-entries=10", llc_linux)
+        self.assertNotIn("-relocation-model=pic", llc_linux)
+        self.assertNotIn("-enable-machine-outliner=conservative-pgo", llc_linux)
         self.assertIn("-function-sections", llc_linux)
         self.assertIn("-data-sections", llc_linux)
+        self.assertIn("--addrsig", llc_linux)
+
+        for target, triple, cpu, is_linux in (
+            ("x86_64-linux", "x86_64-unknown-linux-musl", "x86-64", True),
+            ("x86_64-macos", "x86_64-apple-macosx15.0.0", "core2", False),
+        ):
+            llc_x64_out = sob.build_llc_argv(
+                "llc",
+                pathlib.Path("b.bc"),
+                pathlib.Path("b.o"),
+                triple=triple,
+                cpu=cpu,
+                target=target,
+                cold_machine_outliner=True,
+            )
+            self.assertIn("-min-jump-table-entries=10", llc_x64_out)
+            self.assertIn("-enable-machine-outliner=conservative-pgo", llc_x64_out)
+            self.assertIn("-machine-outliner-reruns=1", llc_x64_out)
+            self.assertNotIn("-homogeneous-prolog-epilog", llc_x64_out)
+            self.assertNotIn("-relocation-model=pic", llc_x64_out)
+            self.assertEqual(is_linux, "--addrsig" in llc_x64_out)
 
         with self.assertRaises(sob.SplitOptError):
             sob.build_llc_argv(
                 "llc",
                 pathlib.Path("b.bc"),
                 pathlib.Path("b.o"),
-                triple="x86_64-unknown-linux-musl",
-                cpu="x86-64",
-                target="x86_64-linux",
+                triple="riscv64-unknown-linux-musl",
+                cpu="generic",
+                target="riscv64-linux",
                 cold_machine_outliner=True,
             )
 
@@ -625,6 +645,7 @@ class CliValidationAndArgvTests(unittest.TestCase):
         self.assertNotIn("-enable-machine-outliner", llc_asm_no_mo)
         self.assertIn("-function-sections", llc_asm_no_mo)
         self.assertIn("-data-sections", llc_asm_no_mo)
+        self.assertIn("--addrsig", llc_asm_no_mo)
 
         with self.assertRaises(sob.SplitOptError):
             sob.build_llc_argv(
@@ -966,13 +987,15 @@ class DataSizePipelineTests(unittest.TestCase):
             ],
             names,
         )
+        self.assertEqual("constmerge,globaldce,mergefunc", sob.OPT_CLEANUP_PASSES)
+        self.assertEqual(1048576, sob.COLD_RODATA_MAX_CHUNK_BYTES)
         # Verify exact module invocation, libllvm flag, and chained work_dir outputs.
         prev = in_bc
         for name, argv, out_bc in steps:
             self.assertEqual(work, out_bc.parent)
             if name == "opt-globaldce":
                 self.assertEqual(
-                    ["/llvm/bin/opt", "-passes=globaldce", str(prev), "-o", str(out_bc)],
+                    ["/llvm/bin/opt", f"-passes={sob.OPT_CLEANUP_PASSES}", str(prev), "-o", str(out_bc)],
                     argv,
                 )
             elif name == "merge-similar-cold":
@@ -983,6 +1006,22 @@ class DataSizePipelineTests(unittest.TestCase):
                         "scripts.split_opt.ir_merge_similar",
                         "--libllvm",
                         "/llvm/lib/libLLVM.dylib",
+                        str(prev),
+                        str(out_bc),
+                    ],
+                    argv,
+                )
+            elif name == "compress-cold-rodata":
+                self.assertEqual(
+                    [
+                        "/usr/bin/python3",
+                        "-m",
+                        "scripts.split_opt.ir_size",
+                        "--libllvm",
+                        "/llvm/lib/libLLVM.dylib",
+                        "--max-chunk-bytes",
+                        "1048576",
+                        "compress-cold-rodata",
                         str(prev),
                         str(out_bc),
                     ],
@@ -1044,6 +1083,8 @@ class DataSizePipelineTests(unittest.TestCase):
         ccr_argv = dict((name, argv) for name, argv, _out in with_ccr)["compress-cold-rodata"]
         idx = ccr_argv.index("--exclude-functions")
         self.assertEqual(str(excl), ccr_argv[idx + 1])
+        chunk_idx = ccr_argv.index("--max-chunk-bytes")
+        self.assertEqual("1048576", ccr_argv[chunk_idx + 1])
 
         without_ccr = [
             name
@@ -1078,6 +1119,39 @@ class DataSizePipelineTests(unittest.TestCase):
                 self.assertNotIn("compress-cold-rodata", bench_names)
                 self.assertIn("cold-frame-pointer", bench_names)
 
+    def test_plan_target_specific_passes(self) -> None:
+        work = pathlib.Path("work-dir")
+        for target in ("x86_64-linux", "x86_64-macos"):
+            with self.subTest(target=target):
+                steps = sob.plan_data_size_passes(
+                    work / "fx.opt.bc", work, artifact="fx", opt_path="opt",
+                    libllvm_path="libLLVM.dylib", cold_machine_outliner=True, target=target,
+                )
+                by_name = {name: argv for name, argv, _out in steps}
+                memops = by_name["cold-memops"]
+                self.assertIn("--fixed-helpers", memops)
+                self.assertLess(memops.index("--fixed-helpers"), memops.index("cold-memops"))
+                self.assertNotIn("cold-arm64-scheduling", by_name)
+                self.assertIn("cold-frame-pointer", by_name)
+        for target, artifact, exp_fixed, exp_sched in (
+            ("aarch64-linux", "fx", False, True),
+            ("aarch64-macos", "fx", False, False),
+            ("x86_64-linux", "grep", False, False),
+            ("aarch64-linux", "grep", False, False),
+        ):
+            with self.subTest(target=target, artifact=artifact):
+                steps = sob.plan_data_size_passes(
+                    work / f"{artifact}.opt.bc", work, artifact=artifact, opt_path="opt",
+                    libllvm_path="libLLVM.dylib", cold_machine_outliner=True, target=target,
+                )
+                names = [name for name, _argv, _out in steps]
+                by_name = {name: argv for name, argv, _out in steps}
+                self.assertEqual(exp_fixed, "--fixed-helpers" in by_name["cold-memops"])
+                self.assertEqual(exp_sched, "cold-arm64-scheduling" in names)
+                if exp_sched:
+                    self.assertLess(names.index("overlay-pointer-constants"), names.index("cold-arm64-scheduling"))
+                    self.assertLess(names.index("cold-arm64-scheduling"), names.index("cold-frame-pointer"))
+
     def test_run_data_size_passes_uses_scratch_env_and_records_sizes(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-split-opt-passes-") as tmp:
             work = pathlib.Path(tmp) / "work"
@@ -1091,7 +1165,11 @@ class DataSizePipelineTests(unittest.TestCase):
                 calls.append((list(cmd), cwd, env))
                 out_bc = pathlib.Path(cmd[-1])
                 out_bc.write_bytes(b"x" * (100 + len(calls)))
-                payload = "" if "-passes=globaldce" in cmd else json.dumps({"ok": len(calls)}) + "\n"
+                payload = (
+                    ""
+                    if f"-passes={sob.OPT_CLEANUP_PASSES}" in cmd
+                    else json.dumps({"ok": len(calls)}) + "\n"
+                )
                 return subprocess.CompletedProcess(cmd, 0, stdout=payload, stderr="")
 
             with mock.patch.object(sob.child_process, "run", side_effect=fake_run), redirect_stdout(io.StringIO()):
@@ -1338,6 +1416,8 @@ class DataSizePipelineTests(unittest.TestCase):
             )
             idx = ccr_cmd.index("--exclude-functions")
             self.assertEqual(str(merged_file), ccr_cmd[idx + 1])
+            chunk_idx = ccr_cmd.index("--max-chunk-bytes")
+            self.assertEqual(str(sob.COLD_RODATA_MAX_CHUNK_BYTES), ccr_cmd[chunk_idx + 1])
             ccr_rec = next(r for r in records if r["name"] == "compress-cold-rodata")
             self.assertEqual(2, ccr_rec["rodata_exclude_count"])
 
@@ -2237,6 +2317,8 @@ class EnforceArtifactHookTests(unittest.TestCase):
                 strip=True,
             )
             self.assertIn("-s", argv_stripped)
+            self.assertIn("-fno-unwind-tables", argv_stripped)
+            self.assertIn("-Wl,--no-eh-frame-hdr", argv_stripped)
             argv_unstripped = sob.build_linux_zig_cc_argv(
                 zig,
                 target="x86_64-linux",
@@ -2247,6 +2329,8 @@ class EnforceArtifactHookTests(unittest.TestCase):
             )
             self.assertNotIn("-s", argv_unstripped)
             self.assertIn("-Wl,--gc-sections", argv_unstripped)
+            self.assertIn("-fno-unwind-tables", argv_unstripped)
+            self.assertIn("-Wl,--no-eh-frame-hdr", argv_unstripped)
 
             for has_llvm_strip, has_path_llvm_strip, expected_strip in (
                 (True, True, str(llvm_strip)),
@@ -2264,13 +2348,25 @@ class EnforceArtifactHookTests(unittest.TestCase):
                     seen_cmds: list[list[str]] = []
 
                     def fake_run(cmd, **_k):
-                        seen_cmds.append(list(cmd))
-                        if cmd[0] == str(zig):
-                            out_idx = cmd.index("-o") + 1
-                            pathlib.Path(cmd[out_idx]).write_bytes(b"unstripped-elf-bytes")
+                        cmd_list = list(cmd)
+                        seen_cmds.append(cmd_list)
+                        if cmd_list[0] == str(zig) and cmd_list[1] == "cc" and "-###" in cmd_list:
+                            probe_out = cmd_list[cmd_list.index("-o") + 1]
+                            probe_o = cmd_list[cmd_list.index("-o") - 1]
+                            pathlib.Path(probe_out).write_bytes(b"probe-elf")
+                            stderr = (
+                                "ld.lld -r -o /cache/crt1.o /cache/crt1_a.o\n"
+                                "ar rcs /cache/libc.a /cache/a.o\n"
+                                f"ld.lld --gc-sections -s -m elf_x86_64 -o {probe_out} /cache/crt1.o {probe_o} /cache/libc.a\n"
+                            )
+                            return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr=stderr)
+                        if cmd_list[0] == str(zig) and cmd_list[1] == "cc":
+                            pathlib.Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"probe-o")
+                        elif cmd_list[0] == str(zig) and cmd_list[1] == "ld.lld":
+                            pathlib.Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"unstripped-elf-bytes")
                         else:
-                            pathlib.Path(cmd[-1]).write_bytes(b"stripped")
-                        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+                            pathlib.Path(cmd_list[-1]).write_bytes(b"stripped")
+                        return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
 
                     def fake_which(name: str) -> str | None:
                         if has_path_llvm_strip and name == "llvm-strip":
@@ -2294,16 +2390,29 @@ class EnforceArtifactHookTests(unittest.TestCase):
                             llvm_bin=llvm_bin if has_llvm_strip else root / "empty-llvm",
                             keep_pre_strip=pre_strip,
                         )
-                    self.assertEqual(2, len(seen_cmds))
-                    self.assertNotIn("-s", seen_cmds[0])
-                    self.assertEqual(str(pre_strip), seen_cmds[0][seen_cmds[0].index("-o") + 1])
-                    self.assertEqual([expected_strip, "--strip-all", str(out_bin)], seen_cmds[1])
+                    self.assertEqual(4, len(seen_cmds))
+                    probe_compile, probe_link, lld_cmd, strip_cmd = seen_cmds
+                    self.assertIn("-fno-unwind-tables", probe_compile)
+                    self.assertNotIn("-s", probe_link)
+                    self.assertIn("-fno-unwind-tables", probe_link)
+                    self.assertIn("-Wl,--no-eh-frame-hdr", probe_link)
+                    self.assertEqual([str(zig), "ld.lld"], lld_cmd[:2])
+                    self.assertNotIn("-s", lld_cmd)
+                    self.assertIn("--icf=safe", lld_cmd)
+                    self.assertIn("--gc-sections", lld_cmd)
+                    self.assertIn("--no-eh-frame-hdr", lld_cmd)
+                    self.assertIn(str(obj), lld_cmd)
+                    self.assertEqual(str(pre_strip), lld_cmd[lld_cmd.index("-o") + 1])
+                    self.assertEqual([expected_strip, "--strip-all", str(out_bin)], strip_cmd)
                     self.assertEqual(b"unstripped-elf-bytes", pre_strip.read_bytes())
                     self.assertEqual(b"stripped", out_bin.read_bytes())
+                    for suffix in (".c", ".o", ".out"):
+                        self.assertFalse((work / f"{sob._LINUX_ICF_PROBE_STEM}{suffix}").exists())
+                    self.assertIn("probe_linux_ld", timings)
                     self.assertIn("link", timings)
                     self.assertIn("strip", timings)
-                    self.assertIn("link", cmds)
-                    self.assertIn("strip", cmds)
+                    self.assertEqual(lld_cmd, cmds["link"])
+                    self.assertEqual(strip_cmd, cmds["strip"])
                     self.assertEqual(len(b"unstripped-elf-bytes"), sizes["pre_strip_binary"])
 
     def test_run_build_linux_name_functions_enforce_and_keep_pre_strip(self) -> None:
@@ -2928,7 +3037,7 @@ class ReleaseHardeningTests(unittest.TestCase):
             self.assertEqual(platform.machine(), skip_summary["host_arch"])
             self.assertIsNone(skip_summary["output_sha256"])
 
-    def test_link_linux_without_keep_pre_strip_uses_zig_cc_and_env(self) -> None:
+    def test_link_linux_without_keep_pre_strip_uses_zig_lld_and_env(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-split-opt-linux-unify-") as tmp:
             root = pathlib.Path(tmp)
             obj = root / "fx.o"
@@ -2939,11 +3048,17 @@ class ReleaseHardeningTests(unittest.TestCase):
             work.mkdir()
             out_bin = work / "fx"
             sentinel_env = {"TMPDIR": str(work), "SENTINEL": "1"}
-            captured: list[tuple[list[str], dict[str, str] | None]] = []
+            captured: list[tuple[list[str], object, dict[str, str] | None]] = []
 
-            def fake_run(cmd, *, env=None, **_k):
+            def fake_run(cmd, *, cwd=None, env=None, **_k):
                 cmd_list = list(cmd)
-                captured.append((cmd_list, env))
+                captured.append((cmd_list, cwd, env))
+                if cmd_list[1] == "cc" and "-###" in cmd_list:
+                    probe_out = cmd_list[cmd_list.index("-o") + 1]
+                    probe_o = cmd_list[cmd_list.index("-o") - 1]
+                    pathlib.Path(probe_out).write_bytes(b"probe")
+                    stderr = f"ld.lld --gc-sections -s -m elf_x86_64 -o {probe_out} /c/crt1.o {probe_o} /c/libc.a\n"
+                    return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr=stderr)
                 pathlib.Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"elf")
                 return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
 
@@ -2962,18 +3077,90 @@ class ReleaseHardeningTests(unittest.TestCase):
                     keep_pre_strip=None,
                 )
 
-            expected_cmd = sob.build_linux_zig_cc_argv(
-                zig,
-                target="x86_64-linux",
-                obj_path=obj,
-                output_path=out_bin,
-                link_flags=sob.ZIG_CC_LINK_FLAGS,
-                strip=True,
-            )
-            self.assertEqual([(expected_cmd, sentinel_env)], captured)
+            self.assertEqual(3, len(captured))
+            for _cmd, cwd, env in captured:
+                self.assertEqual(work, cwd)
+                self.assertEqual(sentinel_env, env)
+            self.assertIn("-s", captured[1][0])
+            expected_lld = [
+                str(zig), "ld.lld", "--gc-sections", "-s", "-m", "elf_x86_64",
+                "-o", str(out_bin), "/c/crt1.o", str(obj), "/c/libc.a",
+                "--no-eh-frame-hdr", "--icf=safe",
+            ]
+            self.assertEqual(expected_lld, captured[2][0])
+            self.assertIn("probe_linux_ld", timings)
             self.assertIn("link", timings)
-            self.assertEqual({"link": expected_cmd}, cmds)
+            self.assertEqual({"link": expected_lld}, cmds)
             self.assertEqual({}, sizes)
+            for suffix in (".c", ".o", ".out"):
+                self.assertFalse((work / f"{sob._LINUX_ICF_PROBE_STEM}{suffix}").exists())
+
+    def test_rewrite_linux_lld_argv_and_failures(self) -> None:
+        probe_o = "/w/_split_opt_icf_probe.o"
+        probe_out = "/w/_split_opt_icf_probe.out"
+        sample = (
+            "ld.lld -r -o /c/crt1.o /c/crt1_a.o\n"
+            "ar rcs /c/libc.a /c/a.o\n"
+            f"/opt/zig/ld.lld --gc-sections --eh-frame-hdr --icf=none -s -o {probe_out} /c/crt1.o {probe_o}\n"
+            "ld.lld: warning: /c/crt1.o: don't fail on unmatched apostrophe\n"
+        )
+        stripped = sob.rewrite_linux_lld_argv(
+            sample, probe_obj=probe_o, probe_out=probe_out, obj_path="/w/fx.o", output_path="/w/fx", strip=True,
+        )
+        self.assertEqual(
+            ["--gc-sections", "-s", "-o", "/w/fx", "/c/crt1.o", "/w/fx.o", "--no-eh-frame-hdr", "--icf=safe"],
+            stripped,
+        )
+        unstripped = sob.rewrite_linux_lld_argv(
+            f"ld.lld --gc-sections --no-eh-frame-hdr --icf=safe --strip-all -s -o {probe_out} {probe_o}\n",
+            probe_obj=probe_o, probe_out=probe_out, obj_path="/w/fx.o", output_path="/w/fx.pre", strip=False,
+        )
+        self.assertEqual(
+            ["--gc-sections", "--no-eh-frame-hdr", "--icf=safe", "-o", "/w/fx.pre", "/w/fx.o"],
+            unstripped,
+        )
+        for bad_output in (
+            "",
+            "ar rcs /c/libc.a /c/a.o\n",
+            f"ld.lld -r -o {probe_out} {probe_o}\n",
+            f"ld.lld -o /w/other {probe_o}\n",
+            f"ld.lld -o {probe_out} /w/other.o\n",
+            f"ld.lld -o {probe_out} {probe_o} {probe_o}\n",
+            f"ld.lld -o {probe_o} {probe_out}\n",
+        ):
+            with self.subTest(bad_output=bad_output), self.assertRaises(sob.SplitOptError):
+                sob.rewrite_linux_lld_argv(
+                    bad_output, probe_obj=probe_o, probe_out=probe_out,
+                    obj_path="/w/fx.o", output_path="/w/fx", strip=True,
+                )
+        with self.assertRaises(sob.SplitOptError):
+            sob.rewrite_linux_lld_argv(
+                f"ld.lld -o {probe_o} {probe_o}\n", probe_obj=probe_o, probe_out=probe_o,
+                obj_path="/w/fx.o", output_path="/w/fx", strip=True,
+            )
+
+        with tempfile.TemporaryDirectory(prefix="fx-split-opt-linux-fail-") as tmp:
+            work = pathlib.Path(tmp) / "work"
+            work.mkdir()
+            def fake_bad_probe(cmd, **_k):
+                cmd_list = list(cmd)
+                if "-###" in cmd_list:
+                    pathlib.Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"p")
+                    return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="ar rcs only\n")
+                pathlib.Path(cmd_list[cmd_list.index("-o") + 1]).write_bytes(b"o")
+                return subprocess.CompletedProcess(cmd_list, 0, stdout="", stderr="")
+            with (
+                mock.patch.object(sob.sys, "platform", "linux"),
+                mock.patch.object(sob.child_process, "run", side_effect=fake_bad_probe),
+                redirect_stdout(io.StringIO()),
+                self.assertRaises(sob.SplitOptError),
+            ):
+                sob._link_linux(
+                    pathlib.Path(tmp) / "zig", target="x86_64-linux", obj_path=pathlib.Path(tmp) / "fx.o",
+                    output_path=work / "fx", work_dir=work,
+                )
+            for suffix in (".c", ".o", ".out"):
+                self.assertFalse((work / f"{sob._LINUX_ICF_PROBE_STEM}{suffix}").exists())
 
     def test_resolve_linux_strip_tool_order(self) -> None:
         with tempfile.TemporaryDirectory(prefix="fx-split-opt-strip-") as tmp:

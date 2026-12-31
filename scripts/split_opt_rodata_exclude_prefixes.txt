@@ -96,6 +96,10 @@ core.session.session_discovery.classifySchemaV3Candidate
 core.session.session_display_metadata.readSidecarOrFallback
 core.session.session_log.openManagedFile
 
+# Ninth-wave startup functions (from p7 verify lldb ensure_cold_rodata trace)
+main.needsLocalToolSet
+core.auth.session_presence.authStamp
+
 # Linux status (when ~/.fx exists)
 core.shared.io.handlePathAlloc
 core.shared.io.dirRealpathAlloc
