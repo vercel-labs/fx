@@ -597,6 +597,22 @@ class CliValidationAndArgvTests(unittest.TestCase):
         )
         self.assertLess(ld_cmd.index("/tmp/fx.o"), ld_cmd.index("-lSystem"))
         self.assertLess(ld_cmd.index("-lSystem"), ld_cmd.index("/cache/libcompiler_rt.a"))
+        self.assertIn("-no_function_starts", ld_cmd)
+        self.assertIn("-no_compact_unwind", ld_cmd)
+
+        ld_x64 = sob.build_macos_ld_argv(
+            "/usr/bin/ld",
+            arch="x86_64",
+            min_macos="15.0.0",
+            sdk_ver="27.3",
+            sdk="/SDK",
+            map_path=pathlib.Path("/tmp/fx.link.map"),
+            obj_path=pathlib.Path("/tmp/fx.o"),
+            compiler_rt=pathlib.Path("/cache/libcompiler_rt.a"),
+            output_path=pathlib.Path("/tmp/fx"),
+        )
+        self.assertNotIn("-no_function_starts", ld_x64)
+        self.assertIn("-no_compact_unwind", ld_x64)
 
     def test_outliner_suffix_argv_builders(self) -> None:
         dis_cmd = sob.build_llvm_dis_argv(
@@ -988,7 +1004,7 @@ class DataSizePipelineTests(unittest.TestCase):
             names,
         )
         self.assertEqual("constmerge,globaldce,mergefunc", sob.OPT_CLEANUP_PASSES)
-        self.assertEqual(1048576, sob.COLD_RODATA_MAX_CHUNK_BYTES)
+        self.assertEqual(65536, sob.COLD_RODATA_MAX_CHUNK_BYTES)
         # Verify exact module invocation, libllvm flag, and chained work_dir outputs.
         prev = in_bc
         for name, argv, out_bc in steps:
@@ -1020,7 +1036,7 @@ class DataSizePipelineTests(unittest.TestCase):
                         "--libllvm",
                         "/llvm/lib/libLLVM.dylib",
                         "--max-chunk-bytes",
-                        "1048576",
+                        "65536",
                         "compress-cold-rodata",
                         str(prev),
                         str(out_bc),
@@ -1084,7 +1100,7 @@ class DataSizePipelineTests(unittest.TestCase):
         idx = ccr_argv.index("--exclude-functions")
         self.assertEqual(str(excl), ccr_argv[idx + 1])
         chunk_idx = ccr_argv.index("--max-chunk-bytes")
-        self.assertEqual("1048576", ccr_argv[chunk_idx + 1])
+        self.assertEqual("65536", ccr_argv[chunk_idx + 1])
 
         without_ccr = [
             name

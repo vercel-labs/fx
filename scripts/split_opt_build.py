@@ -79,7 +79,7 @@ UPDATE_CHANNELS: tuple[str, ...] = ("stable", "dev")
 COLD_MODES: tuple[str, ...] = ("oz", "os")
 OPT_PASSES = "default<O3>,mergefunc,constmerge"
 OPT_CLEANUP_PASSES = "constmerge,globaldce,mergefunc"
-COLD_RODATA_MAX_CHUNK_BYTES = 1048576
+COLD_RODATA_MAX_CHUNK_BYTES = 65536
 # Leaves hot -O3/-O2 functions at 10 while raising minsize from 4 to 10 so small
 # cold switches emit compare/branch chains instead of 4-9 entry jump tables.
 AARCH64_CODEGEN_FLAGS: tuple[str, ...] = (
@@ -1639,7 +1639,10 @@ def build_macos_ld_argv(
         "-e",
         "_main",
         "-deduplicate",
-        "-no_function_starts",
+        # Rosetta 2's AOT translator (oahd) relies on LC_FUNCTION_STARTS to map
+        # entry points for x86_64 binaries; stripping it drops indirect targets
+        # and outlined stubs back to per-launch JIT (~6x slower `fx ask`).
+        *(("-no_function_starts",) if arch != "x86_64" else ()),
         "-no_compact_unwind",
         "-no_adhoc_codesign",
         "-map",

@@ -99,6 +99,7 @@ core.session.session_log.openManagedFile
 # Ninth-wave startup functions (from p7 verify lldb ensure_cold_rodata trace)
 main.needsLocalToolSet
 core.auth.session_presence.authStamp
+core.gateway_endpoint.gateway_endpoint.seedFromProfileValue
 
 # Linux status (when ~/.fx exists)
 core.shared.io.handlePathAlloc
