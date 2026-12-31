@@ -58,6 +58,7 @@ test {
     _ = @import("core/config/config_runtime.zig");
     _ = @import("core/config/configured_provider.zig");
     _ = @import("core/config/fast_talker.zig");
+    _ = @import("core/config/settings_store.zig");
     _ = @import("core/execution/command_environment.zig");
     _ = @import("core/execution/process_tree.zig");
     _ = @import("core/shortcuts/shortcut_map.zig");

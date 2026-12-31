@@ -2793,25 +2793,25 @@ noinline fn runColdNonInteractiveWithDeps(
                     return .handled_failure;
                 },
             };
+            // Also runs when `session_deleted` is false so a dangling `fx_login`
+            // selection is cleared after an earlier removal; `.read_only` pre-check
+            // leaves unmatched profiles untouched and `error.OutOfMemory` propagates.
             if (!result.local_durability_failed) {
-                var preference = config_runtime.attemptUserPreferences(
-                    alloc,
-                    .{ .clear_credential_source = true },
-                );
-                defer preference.deinit(alloc);
-                switch (preference) {
-                    .outcome => {},
-                    .failure => |failure| {
-                        debug_trace.logf(
-                            "auth",
-                            "logout credential preference clear failed err={t}",
-                            .{failure.err},
-                        );
-                        if (hangup_watch.hungUp()) return error.TerminalHungUp;
-                        try writeStderr(deps, "fx logout: signed out, but failed to clear the saved fx login selection\n");
-                        return .handled_failure;
-                    },
-                }
+                const workspace_root: ?[]u8 = io_mod.realpathAlloc(alloc, ".") catch |err| switch (err) {
+                    error.OutOfMemory => return error.OutOfMemory,
+                    else => null,
+                };
+                defer if (workspace_root) |path| alloc.free(path);
+                _ = config_runtime.clearSavedGatewayFxLoginSourceForWorkspace(alloc, workspace_root) catch |err| {
+                    if (err == error.OutOfMemory) return error.OutOfMemory;
+                    debug_trace.logf("auth", "logout credential preference clear failed err={t}", .{err});
+                    if (hangup_watch.hungUp()) return error.TerminalHungUp;
+                    try writeStderr(deps, if (result.session_deleted)
+                        "fx logout: signed out, but failed to clear the saved fx login selection\n"
+                    else
+                        "fx logout: failed to clear the saved fx login selection\n");
+                    return .handled_failure;
+                };
             }
             // A hang-up during the revocation still lets the local sign-out
             // finish above: the login is gone, so its selection goes too.
