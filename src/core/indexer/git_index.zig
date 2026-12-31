@@ -50,6 +50,22 @@ pub fn readBounded(arena: Allocator, data_alloc: Allocator, path: []const u8, ha
         .missing => return .missing,
         .unavailable => |reason| return .{ .unavailable = reason },
     };
+    return parseOwned(arena, data_alloc, data, hash);
+}
+
+/// Reads `index` directly inside `git_dir` without following symlinks, up to
+/// `max_bytes` (capped at `max_index_bytes`). Ownership matches `readBounded`.
+pub fn readContained(arena: Allocator, data_alloc: Allocator, git_dir: std.Io.Dir, hash: HashFormat, max_bytes: usize) Allocator.Error!Outcome {
+    const limit = @min(max_bytes, max_index_bytes);
+    const data = switch (try bounded_read.readContainedRel(data_alloc, git_dir, "index", limit)) {
+        .content => |bytes| bytes,
+        .missing => return .missing,
+        .unavailable => |reason| return .{ .unavailable = reason },
+    };
+    return parseOwned(arena, data_alloc, data, hash);
+}
+
+fn parseOwned(arena: Allocator, data_alloc: Allocator, data: []const u8, hash: HashFormat) Allocator.Error!Outcome {
     const outcome = parse(arena, data, hash) catch |err| {
         data_alloc.free(data);
         return err;

@@ -641,6 +641,7 @@ fn runIsolated(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.
             return pushRefusal(arena, stderr, failure);
         },
     };
+    notePushScan(stderr, false, pushed.scan_complete, pushed.new_files_omitted, pushed.cut_short_note_needed);
     if (extendBeforeExec(&context, &pushed.session, stderr)) |code| return code;
     const request: vercel.ExecRequest = .{
         .root = command.root,
@@ -757,6 +758,7 @@ const sandbox_steps = [_][]const u8{ "create", "resume", "size", "user", "setup"
 
 /// The note for a cut file list (V5): the push ran, but its scan stopped short. N20.
 const cut_short_note = "fx: the file list was cut short, so nothing was deleted in the sandbox\n";
+const new_files_not_sent_note = "fx: new files aren't in the sandbox yet. To include them, run git add\n";
 
 /// Remote mode, V2 to V6: the push (which holds the lock only while it runs), the extend
 /// before exec (V12), then the exec (V6 to V10). The lock is released before the exec runs.
@@ -803,7 +805,7 @@ fn runRemote(arena: Allocator, run: Run, stdout: *std.Io.Writer, stderr: *std.Io
         },
     };
     noteSize(arena, stderr, pushed.size_note);
-    noteCutShort(stderr, pushed.scan_complete);
+    notePushScan(stderr, true, pushed.scan_complete, pushed.new_files_omitted, pushed.cut_short_note_needed);
     noteMissingIncludes(arena, stderr, pushed.missing_include);
     if (extendBeforeExec(&context, &pushed.session, stderr)) |code| return code;
 
@@ -872,9 +874,18 @@ test "N31 is printed when push set a damaged journal aside, and never otherwise 
     try std.testing.expectEqualStrings(journal_set_aside_note, out.written());
 }
 
-/// N20: the one note for a cut file list (V5). The push still ran, and nothing was deleted.
-fn noteCutShort(stderr: *std.Io.Writer, scan_complete: bool) void {
-    if (!scan_complete) writeNote(stderr, cut_short_note);
+/// N20: the single post-push scan notice, if any. Omitted untracked files take
+/// precedence in both remote and isolated runs; otherwise only remote runs print
+/// `cut_short_note` when the listing was cut short for another reason or when ignore
+/// rules were unavailable and the git index could not be read.
+fn pushScanNotice(remote: bool, scan_complete: bool, new_files_omitted: bool, cut_short_note_needed: bool) ?[]const u8 {
+    if (new_files_omitted) return new_files_not_sent_note;
+    if (remote and !scan_complete and cut_short_note_needed) return cut_short_note;
+    return null;
+}
+
+fn notePushScan(stderr: *std.Io.Writer, remote: bool, scan_complete: bool, new_files_omitted: bool, cut_short_note_needed: bool) void {
+    if (pushScanNotice(remote, scan_complete, new_files_omitted, cut_short_note_needed)) |line| writeNote(stderr, line);
 }
 
 /// N17: one line for each `include` path that was missing or unsafe, in the order the config lists
@@ -1334,15 +1345,44 @@ test "V1: a login changed after the user check gives N10, and nothing runs" {
     try std.testing.expectEqualStrings("fx: did not run: the Vercel login changed during the call\n", try refusalLine(arena, decision.refused));
 }
 
-test "N20: a cut file list writes exactly one note, and a complete one writes none (V5)" {
+test "N20: push scan notice truth table for remote and isolated pushes (V5)" {
+    const Row = struct {
+        remote: bool,
+        complete: bool,
+        omitted: bool,
+        cut_needed: bool,
+        want: []const u8,
+    };
+    const rows = [_]Row{
+        // Remote: complete -> nothing.
+        .{ .remote = true, .complete = true, .omitted = false, .cut_needed = false, .want = "" },
+        // Remote: other cut-short -> cut_short_note.
+        .{ .remote = true, .complete = false, .omitted = false, .cut_needed = true, .want = cut_short_note },
+        // Remote: ignore unavailable, index readable, >=1 omitted -> new_files_not_sent_note only.
+        .{ .remote = true, .complete = false, .omitted = true, .cut_needed = false, .want = new_files_not_sent_note },
+        // Remote: ignore unavailable, >=1 omitted, AND other cut-short -> new_files_not_sent_note only (1 line).
+        .{ .remote = true, .complete = false, .omitted = true, .cut_needed = true, .want = new_files_not_sent_note },
+        // Remote: ignore unavailable, index readable, 0 omitted, no other cut-short -> nothing.
+        .{ .remote = true, .complete = false, .omitted = false, .cut_needed = false, .want = "" },
+        // Isolated: complete -> nothing.
+        .{ .remote = false, .complete = true, .omitted = false, .cut_needed = false, .want = "" },
+        // Isolated: other cut-short / unreadable index -> nothing.
+        .{ .remote = false, .complete = false, .omitted = false, .cut_needed = true, .want = "" },
+        // Isolated: ignore unavailable, index readable, >=1 omitted -> new_files_not_sent_note.
+        .{ .remote = false, .complete = false, .omitted = true, .cut_needed = false, .want = new_files_not_sent_note },
+        // Isolated: ignore unavailable, >=1 omitted, AND other cut-short -> new_files_not_sent_note only.
+        .{ .remote = false, .complete = false, .omitted = true, .cut_needed = true, .want = new_files_not_sent_note },
+        // Isolated: ignore unavailable, index readable, 0 omitted -> nothing.
+        .{ .remote = false, .complete = false, .omitted = false, .cut_needed = false, .want = "" },
+    };
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    var out: std.Io.Writer.Allocating = .init(arena);
-    noteCutShort(&out.writer, true);
-    try std.testing.expectEqualStrings("", out.written());
-    noteCutShort(&out.writer, false);
-    try std.testing.expectEqualStrings(cut_short_note, out.written());
+    for (rows) |row| {
+        var out: std.Io.Writer.Allocating = .init(arena);
+        notePushScan(&out.writer, row.remote, row.complete, row.omitted, row.cut_needed);
+        try std.testing.expectEqualStrings(row.want, out.written());
+    }
 }
 
 test "N22: an unopened state folder names its error (L1)" {

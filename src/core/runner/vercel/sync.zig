@@ -7,6 +7,7 @@ const std = @import("std");
 const fmt_rt = @import("../../shared/fmt_rt.zig");
 const collections = @import("../../shared/collections.zig");
 const io_mod = @import("../../shared/io.zig");
+const debug_trace = @import("../../shared/debug_trace.zig");
 const indexer = @import("../../indexer/indexer.zig");
 const config_write = @import("../config_write.zig");
 const no_follow = @import("../no_follow.zig");
@@ -48,6 +49,12 @@ const Options = struct {
 const Result = struct {
     /// False when a listing was cut short. A short listing deletes nothing remotely (V5).
     scan_complete: bool,
+    /// True when unreadable ignore rules caused at least one untracked file to be omitted.
+    new_files_omitted: bool,
+    /// True when a remote push should print the cut-short notice (unless `new_files_omitted`
+    /// is set): the scan or include walk stopped short, or ignore rules were unavailable and
+    /// the git index could not be read.
+    cut_short_note_needed: bool,
     /// `include` paths that were missing or unsafe (N17).
     missing_include: []const []const u8,
     /// The session the push ran in, after any recovery (V3). The exec that follows uses it (V6, V12).
@@ -224,6 +231,8 @@ fn refuseUnreadableRecord(ctx: *sandbox.Context, manifest: *const sandbox.Manife
 fn resultOf(listing: *const Listing, session: *const sandbox.Session) Result {
     return .{
         .scan_complete = listing.complete,
+        .new_files_omitted = listing.new_files_omitted,
+        .cut_short_note_needed = listing.cut_short_note_needed,
         .missing_include = listing.missing,
         .session = session.*,
         .size_note = session.size_note,
@@ -250,9 +259,18 @@ const Listing = struct {
     nodes: NodeMap,
     missing: []const []const u8,
     complete: bool,
+    new_files_omitted: bool = false,
+    cut_short_note_needed: bool = false,
     /// The ignore sources outside the tree, read as data (V5).
     excludes: indexer.IgnoreFiles,
 };
+
+const IgnoreUnavailableSource = enum { excludes, scan, both };
+
+fn ignoreSourceKind(excludes: bool, scan: bool) IgnoreUnavailableSource {
+    if (excludes and scan) return .both;
+    return if (excludes) .excludes else .scan;
+}
 
 const Candidate = struct {
     rel: []const u8,
@@ -280,13 +298,53 @@ fn listTree(repo: Repo, options: Options) sandbox.Error!Listing {
     var listing: Listing = .{
         .nodes = .empty,
         .missing = &.{},
-        .complete = !(scanned.tree.incomplete or scanned.tree.cap_reached),
+        .complete = true,
         .excludes = try indexer.ignoreFiles(ctx.alloc, ctx.repo_root),
     };
-    listing.complete = listing.complete and !listing.excludes.unavailable;
-    for (scanned.tree.entries) |entry| {
-        if (entry.kind != .file) continue;
-        try addPath(repo, &listing.nodes, entry.path);
+    const ignore_unavailable = listing.excludes.unavailable or scanned.tree.ignore_unavailable;
+    var index_readable = false;
+    if (ignore_unavailable) {
+        const src = ignoreSourceKind(listing.excludes.unavailable, scanned.tree.ignore_unavailable);
+        var omitted_untracked: usize = 0;
+        switch (try indexer.trackedFiles(ctx.alloc, ctx.repo_root)) {
+            .readable => |tracked| {
+                index_readable = true;
+                for (scanned.tree.entries) |entry| {
+                    if (entry.kind != .file) continue;
+                    if (!tracked.contains(entry.path)) {
+                        omitted_untracked += 1;
+                        continue;
+                    }
+                    try addPath(repo, &listing.nodes, entry.path);
+                }
+                debug_trace.eventf(
+                    "remote run",
+                    "push_ignore_unavailable",
+                    .{},
+                    "schema=1 source={t} index=readable omitted={d}",
+                    .{ src, omitted_untracked },
+                );
+            },
+            .unreadable => |reason| {
+                for (scanned.tree.entries) |entry| {
+                    if (entry.kind != .file) continue;
+                    try addPath(repo, &listing.nodes, entry.path);
+                }
+                debug_trace.eventf(
+                    "remote run",
+                    "push_ignore_unavailable",
+                    .{},
+                    "schema=1 source={t} index=unreadable reason={t}",
+                    .{ src, reason },
+                );
+            },
+        }
+        listing.new_files_omitted = omitted_untracked > 0;
+    } else {
+        for (scanned.tree.entries) |entry| {
+            if (entry.kind != .file) continue;
+            try addPath(repo, &listing.nodes, entry.path);
+        }
     }
     var missing: std.ArrayList([]const u8) = .empty;
     var walk: Walk = .{
@@ -296,7 +354,9 @@ fn listTree(repo: Repo, options: Options) sandbox.Error!Listing {
     };
     for (options.include) |path| try addInclude(repo, &listing.nodes, &missing, &walk, path);
     listing.missing = try missing.toOwnedSlice(ctx.alloc);
-    listing.complete = listing.complete and !walk.incomplete;
+    const other_cut_short = scanned.tree.cap_reached or scanned.tree.other_incomplete or walk.incomplete;
+    listing.complete = !ignore_unavailable and !other_cut_short;
+    listing.cut_short_note_needed = other_cut_short or (ignore_unavailable and !index_readable);
     return listing;
 }
 
@@ -1882,4 +1942,214 @@ test "a run id that is not a plain name is refused before the lock (V5)" {
 
     const failure = try expectFailed(push(&ctx, .{ .run_id = "../x" }));
     try testing.expectEqualStrings("the run id is not valid", failure.detail);
+}
+
+fn writeTestIndex(alloc: Allocator, tmp: *testing.TmpDir, sub_path: []const u8, paths: []const []const u8) !void {
+    var out: std.ArrayList(u8) = .empty;
+    defer out.deinit(alloc);
+    try out.appendSlice(alloc, "DIRC");
+    var be4: [4]u8 = undefined;
+    std.mem.writeInt(u32, &be4, 2, .big);
+    try out.appendSlice(alloc, &be4);
+    std.mem.writeInt(u32, &be4, @intCast(paths.len), .big);
+    try out.appendSlice(alloc, &be4);
+    for (paths) |p| {
+        const start = out.items.len;
+        try out.appendNTimes(alloc, 0, 24);
+        std.mem.writeInt(u32, &be4, 0o100644, .big);
+        try out.appendSlice(alloc, &be4);
+        try out.appendNTimes(alloc, 0, 32);
+        var be2: [2]u8 = undefined;
+        std.mem.writeInt(u16, &be2, @intCast(@min(p.len, 0xfff)), .big);
+        try out.appendSlice(alloc, &be2);
+        try out.appendSlice(alloc, p);
+        const size = (out.items.len - start + 8) & ~@as(usize, 7);
+        try out.appendNTimes(alloc, 0, size - (out.items.len - start));
+    }
+    try out.appendNTimes(alloc, 0xab, 20);
+    try writeRepoFile(tmp, sub_path, out.items);
+}
+
+test "unreadable ignore rules filter to tracked files when index is readable and keep existing behavior otherwise" {
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const io = io_mod.getIo();
+
+    // Case 1: uncontained excludesFile, readable index, 1 tracked + 1 untracked -> omits untracked.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try makeGitDir(&tmp, "");
+        try writeRepoFile(&tmp, "repo/.git/config", "[core]\nexcludesfile = ../outside\n");
+        try writeRepoFile(&tmp, "repo/tracked.txt", "ok");
+        try writeRepoFile(&tmp, "repo/.env", "secret");
+        try writeTestIndex(arena, &tmp, "repo/.git/index", &.{"tracked.txt"});
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+        defer state_dir.close();
+        try seedSandbox(&state_dir);
+        const repo_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, repo_name);
+        var server: test_server.Server = .{ .replies = &.{.{ .body = write_ok }}, .keep_body = true };
+        try server.listen();
+        try server.start();
+        defer server.close();
+        var buf: [64]u8 = undefined;
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var ctx = contextFor(arena, &cancel, try baseFor(&buf, server.port()), &capture, &state_dir, repo_root);
+        const res = try expectPushed(push(&ctx, .{ .run_id = "r1" }));
+        try testing.expect(!res.scan_complete);
+        try testing.expect(res.new_files_omitted);
+        try testing.expect(!res.cut_short_note_needed);
+        server.close();
+        const entries = try archiveEntries(arena, server.kept[0..server.kept_len]);
+        try testing.expectEqualStrings("ok", findEntry(entries, "tracked.txt").?.content);
+        try testing.expect(findEntry(entries, ".env") == null);
+    }
+
+    // Case 2: uncontained excludesFile, readable index, 0 untracked -> no new_files_omitted, no cut_short_note_needed.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try makeGitDir(&tmp, "");
+        try writeRepoFile(&tmp, "repo/.git/config", "[core]\nexcludesfile = ../outside\n");
+        try writeRepoFile(&tmp, "repo/tracked.txt", "ok");
+        try writeTestIndex(arena, &tmp, "repo/.git/index", &.{"tracked.txt"});
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+        defer state_dir.close();
+        try seedSandbox(&state_dir);
+        const repo_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, repo_name);
+        var server: test_server.Server = .{ .replies = &.{.{ .body = write_ok }}, .keep_body = true };
+        try server.listen();
+        try server.start();
+        defer server.close();
+        var buf: [64]u8 = undefined;
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var ctx = contextFor(arena, &cancel, try baseFor(&buf, server.port()), &capture, &state_dir, repo_root);
+        const res = try expectPushed(push(&ctx, .{ .run_id = "r2" }));
+        try testing.expect(!res.scan_complete);
+        try testing.expect(!res.new_files_omitted);
+        try testing.expect(!res.cut_short_note_needed);
+    }
+
+    // Case 3: unreadable ignore rules + corrupt .git/index -> keeps untracked, cut_short_note_needed = true.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try makeGitDir(&tmp, "");
+        try writeRepoFile(&tmp, "repo/.git/config", "[core]\nexcludesfile = ../outside\n");
+        try writeRepoFile(&tmp, "repo/.git/index", "corrupt");
+        try writeRepoFile(&tmp, "repo/tracked.txt", "ok");
+        try writeRepoFile(&tmp, "repo/.env", "secret");
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+        defer state_dir.close();
+        try seedSandbox(&state_dir);
+        const repo_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, repo_name);
+        var server: test_server.Server = .{ .replies = &.{.{ .body = write_ok }}, .keep_body = true };
+        try server.listen();
+        try server.start();
+        defer server.close();
+        var buf: [64]u8 = undefined;
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var ctx = contextFor(arena, &cancel, try baseFor(&buf, server.port()), &capture, &state_dir, repo_root);
+        const res = try expectPushed(push(&ctx, .{ .run_id = "r3" }));
+        try testing.expect(!res.scan_complete);
+        try testing.expect(!res.new_files_omitted);
+        try testing.expect(res.cut_short_note_needed);
+        server.close();
+        const entries = try archiveEntries(arena, server.kept[0..server.kept_len]);
+        try testing.expectEqualStrings("ok", findEntry(entries, "tracked.txt").?.content);
+        try testing.expectEqualStrings("secret", findEntry(entries, ".env").?.content);
+    }
+
+    // Case 4: unreadable ignore rules + 0 untracked + cut include walk -> cut_short_note_needed = true.
+    {
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try makeGitDir(&tmp, "");
+        try tmp.dir.createDirPath(io, "repo/inc");
+        try writeRepoFile(&tmp, "repo/.gitignore", "inc/\n");
+        try writeRepoFile(&tmp, "repo/.git/config", "[core]\nexcludesfile = ../outside\n");
+        try writeRepoFile(&tmp, "repo/tracked.txt", "ok");
+        try writeRepoFile(&tmp, "repo/inc/1.txt", "1");
+        try writeRepoFile(&tmp, "repo/inc/2.txt", "2");
+        try writeRepoFile(&tmp, "repo/inc/3.txt", "3");
+        try writeTestIndex(arena, &tmp, "repo/.git/index", &.{ ".gitignore", "tracked.txt" });
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+        defer state_dir.close();
+        try seedSandbox(&state_dir);
+        const repo_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, repo_name);
+        var server: test_server.Server = .{ .replies = &.{.{ .body = write_ok }}, .keep_body = true };
+        try server.listen();
+        try server.start();
+        defer server.close();
+        var buf: [64]u8 = undefined;
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var ctx = contextFor(arena, &cancel, try baseFor(&buf, server.port()), &capture, &state_dir, repo_root);
+        const include = [_][]const u8{"inc"};
+        const res = try expectPushed(push(&ctx, .{ .run_id = "r4", .include = &include, .include_entries = 1 }));
+        try testing.expect(!res.scan_complete);
+        try testing.expect(!res.new_files_omitted);
+        try testing.expect(res.cut_short_note_needed);
+    }
+}
+
+test "listTree fixed-seed randomized ignore and index states match oracle" {
+    const seed: u64 = 0x9e3779b97f4a7c15;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    const io = io_mod.getIo();
+    for (0..48) |trial| {
+        var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+        defer arena_state.deinit();
+        const arena = arena_state.allocator();
+        var tmp = testing.tmpDir(.{ .iterate = true });
+        defer tmp.cleanup();
+        try makeGitDir(&tmp, "");
+        try writeRepoFile(&tmp, "outside", "*.log\n");
+        const ignore_state = rng.uintLessThan(u8, 3); // 0=ok, 1=bad_excludes, 2=bad_gitignore
+        const index_state = rng.uintLessThan(u8, 3); // 0=readable, 1=missing, 2=corrupt
+        const has_untracked = rng.boolean();
+        const is_isolated = rng.boolean();
+        if (ignore_state == 1) try writeRepoFile(&tmp, "repo/.git/config", "[core]\nexcludesfile = ../outside\n");
+        if (ignore_state == 2) try tmp.dir.symLink(io, "../outside", "repo/.gitignore", .{});
+        try writeRepoFile(&tmp, "repo/tracked.txt", "t");
+        if (has_untracked) try writeRepoFile(&tmp, "repo/.env", "s");
+        if (index_state == 0) {
+            const idx_paths: []const []const u8 = if (ignore_state == 2) &.{ ".gitignore", "tracked.txt" } else &.{"tracked.txt"};
+            try writeTestIndex(arena, &tmp, "repo/.git/index", idx_paths);
+        } else if (index_state == 2) {
+            try writeRepoFile(&tmp, "repo/.git/index", "DIRC nope");
+        }
+        var state_dir = try io_mod.openOrCreateVerifiedPrivateDirFromDir(tmp.dir, "state");
+        defer state_dir.close();
+        const repo_root = try io_mod.dirRealpathAlloc(arena, tmp.dir, repo_name);
+        var root_dir = try io_mod.openDirAbsoluteNoFollow(repo_root, .{ .iterate = true });
+        defer root_dir.close(io);
+        var buf: [64]u8 = undefined;
+        var cancel = std.atomic.Value(bool).init(false);
+        var capture: credentials.CaptureTrace = .{};
+        var ctx = contextFor(arena, &cancel, try baseFor(&buf, 1), &capture, &state_dir, repo_root);
+        if (is_isolated) ctx.mode = .isolated;
+        const listing = try listTree(.{ .ctx = &ctx, .root = root_dir }, .{ .run_id = "fuzz" });
+        const ignore_bad = ignore_state != 0;
+        const idx_readable = index_state != 2;
+        const want_tracked = !ignore_bad or !idx_readable or index_state == 0;
+        const want_env = has_untracked and (!ignore_bad or !idx_readable);
+        const want_omitted = ignore_bad and idx_readable and (has_untracked or index_state == 1);
+        const want_cut = (index_state == 2) or (ignore_bad and !idx_readable);
+        const want_complete = !ignore_bad and index_state != 2;
+        errdefer std.debug.print(
+            "seed=0x{x} trial={d} ig={d} idx={d} env={} iso={}\n",
+            .{ seed, trial, ignore_state, index_state, has_untracked, is_isolated },
+        );
+        try testing.expectEqual(want_tracked, listing.nodes.contains("tracked.txt"));
+        try testing.expectEqual(want_env, listing.nodes.contains(".env"));
+        try testing.expectEqual(want_omitted, listing.new_files_omitted);
+        try testing.expectEqual(want_cut, listing.cut_short_note_needed);
+        try testing.expectEqual(want_complete, listing.complete);
+    }
 }

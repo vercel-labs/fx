@@ -255,6 +255,7 @@ const Shared = struct {
     collected: std.atomic.Value(usize) = .init(0),
     visited: std.atomic.Value(usize) = .init(0),
     incomplete: std.atomic.Value(bool) = .init(false),
+    ignore_unavailable: std.atomic.Value(bool) = .init(false),
     limit_reached: std.atomic.Value(bool) = .init(false),
     visit_limit_reached: std.atomic.Value(bool) = .init(false),
     overlong: std.atomic.Value(usize) = .init(0),
@@ -390,9 +391,10 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
         .max_path_bytes = options.max_path_bytes,
     };
     defer alloc.free(rules.index_bytes);
-    var incomplete = false;
+    var rules_other_incomplete = false;
+    var rules_ignore_unavailable = false;
     var root_lists: []const *const ignore.PatternList = &.{};
-    if (try repositoryRules(scratch, alloc, root, &rules, &incomplete)) |lists| root_lists = lists;
+    if (try repositoryRules(scratch, alloc, root, &rules, &rules_other_incomplete, &rules_ignore_unavailable)) |lists| root_lists = lists;
 
     var shared: Shared = .{
         .alloc = alloc,
@@ -459,7 +461,9 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
     }
     if (shared.limit_reached.load(.acquire)) cap_reached = true;
     const visit_limit_reached = shared.visit_limit_reached.load(.acquire);
-    incomplete = incomplete or shared.limit_reached.load(.acquire) or shared.incomplete.load(.acquire) or visit_limit_reached;
+    const ignore_unavailable = rules_ignore_unavailable or shared.ignore_unavailable.load(.acquire);
+    const other_incomplete = rules_other_incomplete or shared.limit_reached.load(.acquire) or shared.incomplete.load(.acquire) or visit_limit_reached;
+    const incomplete = ignore_unavailable or other_incomplete;
 
     var folders: std.ArrayList(tree_mod.FolderStamp) = .empty;
     try folders.ensureTotalCapacityPrecise(arena, listings.len);
@@ -496,6 +500,8 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
             .scan_started_ns = scan_started_ns,
             .repository = rules.repository,
             .incomplete = incomplete,
+            .ignore_unavailable = ignore_unavailable,
+            .other_incomplete = other_incomplete,
             .cap_reached = cap_reached,
             .visit_limit_reached = visit_limit_reached,
             .dir_filtered = options.dir_filter != null,
@@ -512,8 +518,8 @@ pub fn scan(alloc: Allocator, root: []const u8, options: Options, stop: ?*const 
 /// Fills in repository rules when `root` is inside a repository and is not
 /// itself ignored, and returns the ignore lists that apply above the root.
 /// The index's bytes come from `index_alloc` and are left in `rules`.
-fn repositoryRules(arena: Allocator, index_alloc: Allocator, root: []const u8, rules: *Rules, incomplete: *bool) Allocator.Error!?[]const *const ignore.PatternList {
-    return repositoryRulesWithLimit(arena, index_alloc, root, rules, incomplete, git_index.max_index_bytes, false);
+fn repositoryRules(arena: Allocator, index_alloc: Allocator, root: []const u8, rules: *Rules, other_incomplete: *bool, ignore_unavailable: *bool) Allocator.Error!?[]const *const ignore.PatternList {
+    return repositoryRulesWithLimit(arena, index_alloc, root, rules, other_incomplete, ignore_unavailable, git_index.max_index_bytes, false);
 }
 
 fn repositoryRulesWithLimit(
@@ -521,7 +527,8 @@ fn repositoryRulesWithLimit(
     index_alloc: Allocator,
     root: []const u8,
     rules: *Rules,
-    incomplete: *bool,
+    other_incomplete: *bool,
+    ignore_unavailable: *bool,
     max_index_bytes: usize,
     fail_closed_invalid_git: bool,
 ) Allocator.Error!?[]const *const ignore.PatternList {
@@ -529,7 +536,7 @@ fn repositoryRulesWithLimit(
         error.OutOfMemory => return error.OutOfMemory,
         error.InvalidGitFile => blk: {
             debug_trace.logf("indexer", "scan uses plain rules reason=invalid_git_file root={s}", .{root});
-            if (fail_closed_invalid_git) incomplete.* = true;
+            if (fail_closed_invalid_git) other_incomplete.* = true;
             break :blk null;
         },
     };
@@ -546,9 +553,9 @@ fn repositoryRulesWithLimit(
     const context = try git_config.Context.fromEnvironment(arena, found);
     const loaded = try git_config.loadAll(arena, &context);
     const settings = try git_config.ignoreSettings(arena, loaded, &context);
-    if (loaded.unavailable.len > 0 or settings.invalid.len > 0) incomplete.* = true;
+    if (loaded.unavailable.len > 0 or settings.invalid.len > 0) ignore_unavailable.* = true;
     const wide = try sources.loadRepositoryWide(arena, found, settings);
-    if (wide.unavailable.len > 0) incomplete.* = true;
+    if (wide.unavailable.len > 0) ignore_unavailable.* = true;
     for (loaded.paths) |read| try rules.sources.append(arena, .{ .path = read.path, .identity_only = false, .follow_symlinks = read.follow_symlinks });
     if (settings.excludes_file) |path| try rules.sources.append(arena, .{ .path = path, .identity_only = false, .follow_symlinks = settings.excludes_file_follows_symlinks });
     try rules.sources.append(arena, .{ .path = try sources.infoExcludePath(arena, found.common_dir), .identity_only = false });
@@ -568,7 +575,7 @@ fn repositoryRulesWithLimit(
         for (ancestors.items) |rule_dir| {
             const absolute = if (rule_dir.len == 0) found.worktree_root else try std.Io.Dir.path.join(arena, &.{ found.worktree_root, rule_dir });
             var dir = std.Io.Dir.openDirAbsolute(io_mod.getIo(), absolute, .{}) catch {
-                incomplete.* = true;
+                ignore_unavailable.* = true;
                 continue;
             };
             defer dir.close(io_mod.getIo());
@@ -576,7 +583,7 @@ fn repositoryRulesWithLimit(
             switch (try sources.loadDirectory(arena, dir, rule_dir)) {
                 .list => |list| try lists.append(arena, list),
                 .absent => {},
-                .unavailable => incomplete.* = true,
+                .unavailable => ignore_unavailable.* = true,
             }
         }
         // Below an ignored root, plain rules apply.
@@ -595,7 +602,7 @@ fn repositoryRulesWithLimit(
         .missing => {},
         .unavailable => |reason| {
             debug_trace.logf("indexer", "scan index unavailable reason={s} root={s}", .{ reason, root });
-            incomplete.* = true;
+            other_incomplete.* = true;
         },
         .index => |index| {
             rules.index_bytes = index.data;
@@ -694,7 +701,7 @@ fn listDirectory(shared: *Shared, worker: *Worker, job: Job, children: *std.Arra
             .absent => {},
             .unavailable => |reason| {
                 debug_trace.logf("indexer", "scan ignore file unavailable reason={s} bytes={d}", .{ reason, job.rel.len });
-                shared.incomplete.store(true, .release);
+                shared.ignore_unavailable.store(true, .release);
             },
         }
     }
@@ -1028,12 +1035,13 @@ fn listImmediateFilesBudgeted(
     };
     defer scratch_alloc.free(rules.index_bytes);
 
-    var incomplete = false;
+    var other_incomplete = false;
+    var ignore_unavailable = false;
     var lists: std.ArrayList(*const ignore.PatternList) = .empty;
-    if (try repositoryRulesWithLimit(scratch, scratch_alloc, workspace_root, &rules, &incomplete, options.max_index_bytes, true)) |root_lists| {
+    if (try repositoryRulesWithLimit(scratch, scratch_alloc, workspace_root, &rules, &other_incomplete, &ignore_unavailable, options.max_index_bytes, true)) |root_lists| {
         try lists.appendSlice(scratch, root_lists);
     }
-    if (incomplete) return .{ .incomplete = true };
+    if (other_incomplete or ignore_unavailable) return .{ .incomplete = true };
 
     const io = io_mod.getIo();
     var current_dir = std.Io.Dir.openDirAbsolute(io, workspace_root, .{ .iterate = parent_rel.len == 0 }) catch {
@@ -2449,4 +2457,77 @@ test "file_filter preserves nested repository boundary when max_visited_files st
     try std.testing.expect(!outside_res.tree.repository);
     try std.testing.expect(outside_res.tree.incomplete and outside_res.tree.visit_limit_reached);
     try std.testing.expectEqual(@as(usize, 1), testFileCount(outside_res.tree.entries));
+}
+
+test "scan sets ignore_unavailable only for unreadable ignore or config sources" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    var tree = try TestTree.init(arena);
+    defer tree.tmp.cleanup();
+    const pjoin = std.Io.Dir.path.join;
+
+    // Symlinked .gitignore in repo root -> ignore_unavailable only.
+    try tree.repo(arena, "bad_gi", &.{});
+    try tree.file("target", "*.log\n");
+    try tree.file("bad_gi/a.txt", "a");
+    try tree.tmp.dir.symLink(std.testing.io, "../target", "bad_gi/.gitignore", .{});
+    var r1 = try scan(std.testing.allocator, try pjoin(arena, &.{ tree.root, "bad_gi" }), .{}, null);
+    defer r1.deinit();
+    try std.testing.expect(r1.tree.incomplete and r1.tree.ignore_unavailable and !r1.tree.other_incomplete);
+
+    // Unreadable repo config -> ignore_unavailable only.
+    try tree.repo(arena, "bad_cfg", &.{});
+    try tree.file("bad_cfg/.git/config", "[broken\n");
+    try tree.file("bad_cfg/a.txt", "a");
+    var r2 = try scan(std.testing.allocator, try pjoin(arena, &.{ tree.root, "bad_cfg" }), .{}, null);
+    defer r2.deinit();
+    try std.testing.expect(r2.tree.incomplete and r2.tree.ignore_unavailable and !r2.tree.other_incomplete);
+
+    // Symlinked info/exclude (wide.unavailable) -> ignore_unavailable only.
+    try tree.repo(arena, "bad_wide", &.{});
+    try tree.dir("bad_wide/.git/info");
+    try tree.tmp.dir.symLink(std.testing.io, "../../../target", "bad_wide/.git/info/exclude", .{});
+    try tree.file("bad_wide/a.txt", "a");
+    var r3 = try scan(std.testing.allocator, try pjoin(arena, &.{ tree.root, "bad_wide" }), .{}, null);
+    defer r3.deinit();
+    try std.testing.expect(r3.tree.incomplete and r3.tree.ignore_unavailable and !r3.tree.other_incomplete);
+
+    // Ancestor symlinked .gitignore when scanning a subdirectory -> ignore_unavailable only.
+    try tree.repo(arena, "anc", &.{});
+    try tree.tmp.dir.symLink(std.testing.io, "../target", "anc/.gitignore", .{});
+    try tree.file("anc/sub/a.txt", "a");
+    var r4 = try scan(std.testing.allocator, try pjoin(arena, &.{ tree.root, "anc/sub" }), .{}, null);
+    defer r4.deinit();
+    try std.testing.expect(r4.tree.incomplete and r4.tree.ignore_unavailable and !r4.tree.other_incomplete);
+
+    // Corrupt .git/index alone -> other_incomplete only (NOT ignore_unavailable).
+    try tree.repo(arena, "bad_idx", &.{});
+    try tree.file("bad_idx/.git/index", "DIRC garbage");
+    try tree.file("bad_idx/a.txt", "a");
+    var r5 = try scan(std.testing.allocator, try pjoin(arena, &.{ tree.root, "bad_idx" }), .{}, null);
+    defer r5.deinit();
+    try std.testing.expect(r5.tree.incomplete and !r5.tree.ignore_unavailable and r5.tree.other_incomplete);
+
+    // Both symlinked .gitignore AND corrupt .git/index -> both flags set.
+    try tree.tmp.dir.symLink(std.testing.io, "../target", "bad_idx/.gitignore", .{});
+    var r6 = try scan(std.testing.allocator, try pjoin(arena, &.{ tree.root, "bad_idx" }), .{}, null);
+    defer r6.deinit();
+    try std.testing.expect(r6.tree.incomplete and r6.tree.ignore_unavailable and r6.tree.other_incomplete);
+
+    // cap_reached and visit_limit_reached alone -> NOT ignore_unavailable.
+    try tree.repo(arena, "cap", &.{});
+    for (0..10) |i| try tree.file(try arena.print("cap/f{d}.txt", .{i}), "x");
+    var r7 = try scan(std.testing.allocator, try pjoin(arena, &.{ tree.root, "cap" }), .{ .candidate_cap = 1 }, null);
+    defer r7.deinit();
+    try std.testing.expect(r7.tree.cap_reached and !r7.tree.ignore_unavailable and r7.tree.other_incomplete);
+
+    const all_filter: FileFilter = .{ .matches = struct {
+        fn m(_: ?*const anyopaque, _: []const u8) bool {
+            return true;
+        }
+    }.m };
+    var r8 = try scan(std.testing.allocator, try pjoin(arena, &.{ tree.root, "cap" }), .{ .file_filter = all_filter, .max_visited_files = 1, .max_workers = 1 }, null);
+    defer r8.deinit();
+    try std.testing.expect(r8.tree.visit_limit_reached and !r8.tree.ignore_unavailable and r8.tree.other_incomplete);
 }
