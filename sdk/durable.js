@@ -2900,9 +2900,10 @@ class SessionWorker {
       onLeaveStep?.();
     }
     // Viewers hear a turn ended only once the log says so too, so a retry
-    // that reads the log finds it ended.
+    // that reads the log finds it ended. An async checkpoint save only needs
+    // to finish before release() (line 2765), not before turn_end.
     try {
-      await harness.settled();
+      await harness.settled({ checkpoints: false });
     } catch (error) {
       if (isFenced(error)) return "fenced";
       throw error;

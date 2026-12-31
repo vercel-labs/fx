@@ -172,7 +172,7 @@ function fxSession(engine, idempotent) {
     get openTurn() {
       return internals.openTurn;
     },
-    settled: () => internals.settled().catch((error) => { throw unwrapFence(error); }),
+    settled: (options) => internals.settled(options).catch((error) => { throw unwrapFence(error); }),
     saveCheckpoint: () => internals.checkpoint(),
     exportCheckpoint: () => engine.checkpoint(),
     close: () => engine.close(),
