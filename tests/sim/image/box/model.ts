@@ -60,6 +60,13 @@ const signIn = async (req: Request, path: string) => {
     return Response.json({ error: "invalid_grant", error_description: "The refresh token was rejected." }, { status: 400 });
   }
 };
+const fillSession = (input: object, body: string): object => {
+  const text = JSON.stringify(input);
+  if (!text.includes("{{last_session_id}}")) return input;
+  const sid = [...body.matchAll(/\\"session_id\\":\\"([^"\\]+)\\"/g)].at(-1)?.[1];
+  if (!sid) throw new Error("no prior session_id in request body");
+  return JSON.parse(text.replaceAll("{{last_session_id}}", sid));
+};
 const summarizeResults = (body: string) => {
   const toolResults: { callId: string; toolName: string; outputType: string; value: string }[] = [];
   let imageParts = 0;
@@ -145,7 +152,7 @@ Bun.serve({
     if (answer.finish === "content_filter") return sse({ type: "finish", finishReason: { unified: "content-filter", raw: "content_filter" } });
     if (answer.calls) return sse(...answer.calls.map((c) => ({ type: "tool-call", toolCallId: c.id ?? `call_${++calls}`, toolName: c.tool, input: c.input })), end("tool-calls"));
     return answer.tool
-      ? call(`call_${++calls}`, answer.tool, answer.input!, answer)
+      ? call(`call_${++calls}`, answer.tool, fillSession(answer.input!, body), answer)
       : sse(...reasoningOf(answer, `r_${requests.length}`), { type: "text-delta", id: "a", delta: answer.say }, end("stop", answer));
   },
 });

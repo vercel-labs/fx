@@ -2015,6 +2015,12 @@
       "module": "fx",
       "test": "stale_read_stamp preserves equality and priority invariants on fuzzed bytes",
       "iterations": 200000
+    },
+    {
+      "name": "tty_timeout_observe",
+      "module": "fx",
+      "test": "tty_timeout_observe preserves timed-out terminal state and failure parity on fuzzed sequences",
+      "iterations": 200000
     }
   ]
 }

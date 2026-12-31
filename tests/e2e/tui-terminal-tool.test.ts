@@ -3396,3 +3396,501 @@ describe("terminal checkpoint combining suffix bounds", () => {
     expect(sawOversized).toBe(true);
   }, TIMEOUT * 3);
 });
+
+describe("shell TTY interact exit and timeout reporting", () => {
+  type TtyPermissionMode = "auto" | "full-access";
+
+  type IsolatedTtyEnv = {
+    home: string;
+    fxHome: string;
+    workspace: string;
+    tracePath: string;
+  };
+
+  type GatewayToolResultOutput = {
+    type?: unknown;
+    value?: unknown;
+  };
+
+  type StreamToolEndEvent = {
+    type: "tool_end";
+    call_id?: string;
+    name?: string;
+    status?: string;
+  };
+
+  type StreamToolCallEntry = {
+    call_id?: string;
+    name?: string;
+    status?: string;
+    error?: { category?: string; code?: string };
+    command_result?: { exit_code?: number | null; timed_out?: boolean };
+  };
+
+  type StreamResultEvent = {
+    type: "result";
+    exit_code?: number;
+    final_output?: string;
+    tool_calls?: StreamToolCallEntry[];
+  };
+
+  function mulberry32(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(state ^ (state >>> 15), 1 | state);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  function createIsolatedTtyEnv(mode: TtyPermissionMode): IsolatedTtyEnv {
+    const home = realpathSync(createIsolatedTestHome());
+    const fxHome = join(home, ".fx");
+    const workspace = join(home, "workspace");
+    const tracePath = join(home, "trace.log");
+    mkdirSync(fxHome, { recursive: true });
+    mkdirSync(workspace, { recursive: true });
+    writeFileSync(
+      join(fxHome, "settings.json"),
+      `${JSON.stringify({
+        permission_mode: mode === "full-access" ? "yolo" : "auto",
+        sandbox: "os",
+        yolo_acknowledged: true,
+        permission: {},
+      })}\n`,
+    );
+    writeFileSync(tracePath, "");
+    return { home, fxHome, workspace, tracePath };
+  }
+
+  function ttyAskEnv(
+    env: IsolatedTtyEnv,
+    gateway: ReturnType<typeof startDynamicFakeGateway>,
+    mode: TtyPermissionMode,
+  ): Record<string, string | undefined> {
+    return {
+      HOME: env.home,
+      FX_HOME: env.fxHome,
+      SHELL: terminalFixtureShell(),
+      AI_GATEWAY_API_KEY: "fake-shell-tool-key",
+      VERCEL_OIDC_TOKEN: undefined,
+      FX_DISABLE_KEYCHAIN: "1",
+      FX_TEST_SKIP_ONBOARDING: "1",
+      FX_AUTO_UPGRADE: "0",
+      FX_SOUND: "0",
+      FX_E2E_BUILD_CHANNEL: "dev",
+      FX_PERMISSION_MODE: mode,
+      FX_MODEL: FAKE_GATEWAY_MODEL,
+      FX_GATEWAY_BASE_URL: gateway.baseUrl,
+      FX_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_CHAT_URL: gateway.chatUrl,
+      FX_TEST_GATEWAY_MODELS_URL: `${gateway.baseUrl}/coding-agent/v1/models`,
+      FX_TEST_GATEWAY_CREDITS_URL: "http://127.0.0.1:9/coding-agent/v1/credits",
+      FX_TEST_GEMINI_BASE_URL: "http://127.0.0.1:9",
+      FX_TRACE_LOG: env.tracePath,
+      FX_TRACE_SCOPES: "shell,terminal,terminal_client,terminal_host,terminal_store,shutdown,tool,agent",
+    };
+  }
+
+  function findToolResultOutput(body: string, callId: string): GatewayToolResultOutput | undefined {
+    const parsed = JSON.parse(body) as {
+      prompt?: Array<{ role?: string; content?: Array<Record<string, unknown>> }>;
+    };
+    for (const message of parsed.prompt ?? []) {
+      if (message.role !== "tool" || !Array.isArray(message.content)) continue;
+      for (const part of message.content) {
+        if (part.type === "tool-result" && (part.toolCallId ?? part.tool_call_id) === callId) {
+          const output = part.output;
+          if (output && typeof output === "object" && !Array.isArray(output)) {
+            return output as GatewayToolResultOutput;
+          }
+        }
+      }
+    }
+    return undefined;
+  }
+
+  function parseStreamEvents(stdout: string): {
+    toolEnds: StreamToolEndEvent[];
+    resultEvent: StreamResultEvent | undefined;
+  } {
+    const toolEnds: StreamToolEndEvent[] = [];
+    let resultEvent: StreamResultEvent | undefined;
+    for (const rawLine of stdout.split("\n")) {
+      const line = rawLine.trim();
+      if (line.length === 0) continue;
+      const event = JSON.parse(line) as Record<string, unknown>;
+      if (event.type === "tool_end") {
+        toolEnds.push(event as StreamToolEndEvent);
+      } else if (event.type === "result") {
+        resultEvent = event as StreamResultEvent;
+      }
+    }
+    return { toolEnds, resultEvent };
+  }
+
+  function afterToolExecutionKinds(trace: string, callId: string): string[] {
+    const kinds: string[] = [];
+    const wantCall = `call_id=${callId}`;
+    for (const rawLine of trace.split("\n")) {
+      const line = rawLine.trim();
+      if (line.length === 0) continue;
+      const tokens = line.split(/\s+/);
+      if (!tokens.includes("event=after_tool_execution")) continue;
+      if (!tokens.includes(wantCall)) continue;
+      for (const token of tokens) {
+        if (token.startsWith("result_kind=")) {
+          kinds.push(token.slice("result_kind=".length));
+        }
+      }
+    }
+    return kinds;
+  }
+
+  function traceLinesForCall(trace: string, callId: string): string {
+    const wantCall = `call_id=${callId}`;
+    return trace
+      .split("\n")
+      .filter((line) => line.includes(wantCall) || line.includes("event=tty_timeout_settle"))
+      .join(" | ");
+  }
+
+  function ttyTimeoutSettleStates(trace: string): string[] {
+    const states: string[] = [];
+    for (const rawLine of trace.split("\n")) {
+      const line = rawLine.trim();
+      if (line.length === 0) continue;
+      const tokens = line.split(/\s+/);
+      if (!tokens.includes("event=tty_timeout_settle")) continue;
+      for (const token of tokens) {
+        if (token.startsWith("state=")) {
+          states.push(token.slice("state=".length));
+        }
+      }
+    }
+    return states;
+  }
+
+  test("shell TTY interact with chars reports error on exit 124 and non-zero exit", async () => {
+    const cases = [
+      {
+        label: "exit-124",
+        runId: "tty_interact_run_124",
+        interactId: "tty_interact_124",
+        chars: "exit 124\n",
+        expectedExitCode: 124,
+        expectedStreamStatus: "failed",
+        expectedCallStatus: "error",
+        expectedOutputType: "error-text",
+        expectedTraceKind: "error",
+      },
+      {
+        label: "exit-0",
+        runId: "tty_interact_run_0",
+        interactId: "tty_interact_0",
+        chars: "exit 0\n",
+        expectedExitCode: 0,
+        expectedStreamStatus: "completed",
+        expectedCallStatus: "success",
+        expectedOutputType: "text",
+        expectedTraceKind: "model_output",
+      },
+      {
+        label: "exit-7",
+        runId: "tty_interact_run_7",
+        interactId: "tty_interact_7",
+        chars: "exit 7\n",
+        expectedExitCode: 7,
+        expectedStreamStatus: "failed",
+        expectedCallStatus: "error",
+        expectedOutputType: "error-text",
+        expectedTraceKind: "error",
+      },
+    ] as const;
+
+    const env = createIsolatedTtyEnv("auto");
+    const runOutputs = new Map<string, GatewayToolResultOutput | undefined>();
+    const interactNextBodies = new Map<string, string>();
+    let step = 0;
+
+    let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+    let bodyFailed = false;
+    try {
+      gateway = startDynamicFakeGateway((body) => {
+        const current = step;
+        step += 1;
+        if (current >= 2 && current % 2 === 0) {
+          const previous = cases[current / 2 - 1];
+          if (previous) interactNextBodies.set(previous.interactId, body);
+        }
+        if (current === cases.length * 2) {
+          return fakeGatewayFinalText("TTY_INTERACT_EXITS_DONE");
+        }
+        const entry = cases[Math.floor(current / 2)];
+        if (!entry) {
+          return fakeGatewayFinalText("TTY_INTERACT_UNEXPECTED_STEP");
+        }
+        if (current % 2 === 0) {
+          return ttyRun(entry.runId, "sh", { yield_time_ms: 200 });
+        }
+        const runOutput = findToolResultOutput(body, entry.runId);
+        runOutputs.set(entry.runId, runOutput);
+        let sessionId = "";
+        try {
+          const parsed = runOutput ? parseToolResultJson<Record<string, unknown>>(runOutput.value) : null;
+          if (typeof parsed?.session_id === "string") sessionId = parsed.session_id;
+        } catch {
+          sessionId = "";
+        }
+        if (sessionId.length === 0) {
+          return fakeGatewayFinalText(`TTY_INTERACT_MISSING_SESSION_${entry.label}`);
+        }
+        return fakeGatewayToolCall(entry.interactId, "shell", {
+          request: {
+            action: "interact",
+            session_id: sessionId,
+            chars: entry.chars,
+            yield_time_ms: 2_000,
+          },
+        });
+      }, { classifierDecision: "clear" });
+
+      const ask = await runFx(
+        [
+          "ask",
+          "--permission-mode",
+          "auto",
+          "--stream-events",
+          "Run the interactive TTY exit cases.",
+        ],
+        {
+          cwd: env.workspace,
+          env: ttyAskEnv(env, gateway, "auto"),
+          timeoutMs: TIMEOUT,
+        },
+      );
+      const trace = existsSync(env.tracePath) ? readFileSync(env.tracePath, "utf8") : "";
+      const baseDiag = `trace=${env.tracePath} stderr=${ask.stderr}`;
+      expect(ask.code, baseDiag).toBe(0);
+      expect(ask.signal, baseDiag).toBeNull();
+
+      const { toolEnds, resultEvent } = parseStreamEvents(ask.stdout);
+      expect(resultEvent, `${baseDiag} missing result event stdout=${ask.stdout}`).toBeDefined();
+      expect(resultEvent!.final_output, `${baseDiag} stdout=${ask.stdout}`).toBe("TTY_INTERACT_EXITS_DONE");
+      expect(Array.isArray(resultEvent!.tool_calls), `${baseDiag} stdout=${ask.stdout}`).toBe(true);
+
+      for (const entry of cases) {
+        const nextBody = interactNextBodies.get(entry.interactId);
+        const runOutput = runOutputs.get(entry.runId);
+        const output = nextBody ? findToolResultOutput(nextBody, entry.interactId) : undefined;
+        const toolEnd = toolEnds.find((event) => event.call_id === entry.interactId);
+        const toolCall = resultEvent!.tool_calls!.find((call) => call.call_id === entry.interactId);
+        const diag =
+          `case=${entry.label} ${baseDiag} run_output=${JSON.stringify(runOutput)} ` +
+          `output=${JSON.stringify(output)} tool_end=${JSON.stringify(toolEnd)} ` +
+          `tool_call=${JSON.stringify(toolCall)} trace_lines=${traceLinesForCall(trace, entry.interactId)}`;
+
+        expect(nextBody, `${diag} missing next gateway request`).toBeDefined();
+        expect(output, `${diag} missing tool-result output`).toBeDefined();
+        expect(toolEnd, `${diag} missing tool_end event`).toBeDefined();
+        expect(toolCall, `${diag} missing result.tool_calls entry`).toBeDefined();
+
+        const parsed = parseToolResultJson<Record<string, unknown>>(output!.value);
+        expect(parsed.state, `${diag} parsed=${JSON.stringify(parsed)}`).toBe("completed");
+        expect(parsed.accepted_bytes, diag).toBe(entry.chars.length);
+        expect(toolEnd!.status, diag).toBe(entry.expectedStreamStatus);
+        expect(toolCall!.status, diag).toBe(entry.expectedCallStatus);
+        expect(output!.type, diag).toBe(entry.expectedOutputType);
+        expect(toolCall!.command_result?.exit_code, diag).toBe(entry.expectedExitCode);
+        if (entry.expectedExitCode !== 0) {
+          expect(toolCall!.error?.category, diag).toBe("command_failed");
+          expect(toolCall!.error?.code, diag).toBe("nonzero_exit");
+        } else {
+          expect(toolCall!.error, diag).toBeUndefined();
+        }
+        expect(afterToolExecutionKinds(trace, entry.interactId), diag).toEqual([entry.expectedTraceKind]);
+      }
+    } catch (error) {
+      bodyFailed = true;
+      throw error;
+    } finally {
+      await runTeardown(
+        [
+          ["stop gateway", () => gateway?.stop()],
+          ["cleanup isolated home", () => cleanupIsolatedTestHome(env.home)],
+        ],
+        bodyFailed,
+      );
+    }
+  }, TIMEOUT);
+
+  test("shell TTY timeout never returns running with TimeoutExpired across fuzzed yields", async () => {
+    const next = mulberry32(0x24681357);
+    const randInt = (min: number, max: number) => min + Math.floor(next() * (max - min + 1));
+    const trialCount = 20;
+    const trials = Array.from({ length: trialCount }, (_, index) => {
+      const mode: TtyPermissionMode = index % 2 === 0 ? "full-access" : "auto";
+      let timeoutMs: number;
+      let yieldTimeMs: number;
+      if (index < 6) {
+        timeoutMs = index < 4 ? randInt(180, 220) : randInt(100, 250);
+        yieldTimeMs = timeoutMs;
+      } else if (index < 14) {
+        timeoutMs = randInt(180, 220);
+        yieldTimeMs = Math.max(0, timeoutMs + randInt(-25, 20));
+      } else {
+        timeoutMs = randInt(100, 250);
+        yieldTimeMs = Math.max(0, timeoutMs + randInt(-25, 20));
+      }
+      return { index, mode, timeoutMs, yieldTimeMs };
+    });
+
+    let timedOutCount = 0;
+
+    async function runTrial(trial: (typeof trials)[number]): Promise<void> {
+      const env = createIsolatedTtyEnv(trial.mode);
+      const runCallId = `tty_timeout_fuzz_run_${trial.index}`;
+      const stopCallId = `tty_timeout_fuzz_stop_${trial.index}`;
+      let step = 0;
+      let step1Body = "";
+      let stoppedSession = false;
+
+      let gateway: ReturnType<typeof startDynamicFakeGateway> | undefined;
+      let bodyFailed = false;
+      try {
+        gateway = startDynamicFakeGateway((body) => {
+          const current = step;
+          step += 1;
+          if (current === 0) {
+            return ttyRun(runCallId, "sleep 30", {
+              timeout_ms: trial.timeoutMs,
+              yield_time_ms: trial.yieldTimeMs,
+            });
+          }
+          if (current === 1) {
+            step1Body = body;
+            let parsedStep1: Record<string, unknown> | null = null;
+            try {
+              const output = findToolResultOutput(body, runCallId);
+              if (output) parsedStep1 = parseToolResultJson<Record<string, unknown>>(output.value);
+            } catch {
+              parsedStep1 = null;
+            }
+            if (
+              parsedStep1?.state === "running" &&
+              typeof parsedStep1.session_id === "string" &&
+              parsedStep1.session_id.length > 0
+            ) {
+              stoppedSession = true;
+              return fakeGatewayToolCall(stopCallId, "shell", {
+                request: {
+                  action: "stop",
+                  session_id: parsedStep1.session_id,
+                  force: true,
+                },
+              });
+            }
+            return fakeGatewayFinalText("TTY_TIMEOUT_FUZZ_DONE");
+          }
+          return fakeGatewayFinalText("TTY_TIMEOUT_FUZZ_DONE");
+        }, { classifierDecision: "clear" });
+
+        const ask = await runFx(
+          [
+            "ask",
+            "--permission-mode",
+            trial.mode,
+            "--stream-events",
+            "Run the timed TTY command.",
+          ],
+          {
+            cwd: env.workspace,
+            env: ttyAskEnv(env, gateway, trial.mode),
+            timeoutMs: TIMEOUT,
+          },
+        );
+        const trace = existsSync(env.tracePath) ? readFileSync(env.tracePath, "utf8") : "";
+        const tag =
+          `trial=${trial.index} mode=${trial.mode} timeout_ms=${trial.timeoutMs} ` +
+          `yield_time_ms=${trial.yieldTimeMs} trace=${env.tracePath}`;
+        expect(ask.code, `${tag} stderr=${ask.stderr}`).toBe(0);
+        expect(ask.signal, tag).toBeNull();
+        expect(step1Body.length, `${tag} missing step 1 request`).toBeGreaterThan(0);
+
+        const output = findToolResultOutput(step1Body, runCallId);
+        expect(output, `${tag} missing tool-result for ${runCallId}`).toBeDefined();
+        const parsed = parseToolResultJson<Record<string, unknown>>(output!.value);
+        const { resultEvent } = parseStreamEvents(ask.stdout);
+        expect(resultEvent, `${tag} missing result event stdout=${ask.stdout}`).toBeDefined();
+        expect(Array.isArray(resultEvent!.tool_calls), `${tag} stdout=${ask.stdout}`).toBe(true);
+        const toolCall = resultEvent!.tool_calls!.find((entry) => entry.call_id === runCallId);
+        expect(toolCall, `${tag} missing tool_call entry stdout=${ask.stdout}`).toBeDefined();
+
+        const diag =
+          `${tag} output=${JSON.stringify(output)} parsed=${JSON.stringify(parsed)} ` +
+          `tool_call=${JSON.stringify(toolCall)} trace_lines=${traceLinesForCall(trace, runCallId)}`;
+
+        expect(["running", "completed", "stopped", "lost"], diag).toContain(parsed.state);
+        expect(!(parsed.state === "running" && parsed.error === "TimeoutExpired"), diag).toBe(true);
+
+        if (parsed.error === "TimeoutExpired") {
+          timedOutCount += 1;
+          expect(toolCall!.status, diag).toBe("error");
+          expect(output!.type, diag).toBe("error-text");
+          expect(["completed", "stopped", "lost"], diag).toContain(parsed.state);
+          expect(parsed.session_id, diag).toBeUndefined();
+          expect(toolCall!.command_result?.timed_out, diag).toBe(true);
+          expect(afterToolExecutionKinds(trace, runCallId), diag).toEqual(["error"]);
+        } else if (parsed.state === "running") {
+          expect(parsed.error, diag).toBeUndefined();
+          expect(typeof parsed.session_id, diag).toBe("string");
+          expect(stoppedSession, `${diag} expected stop follow-up for running TTY`).toBe(true);
+        } else {
+          expect(parsed.error, diag).toBe("TimeoutExpired");
+        }
+
+        const expectedRunKind = toolCall!.status === "error" ? "error" : "model_output";
+        expect(afterToolExecutionKinds(trace, runCallId), diag).toEqual([expectedRunKind]);
+
+        for (const settleState of ttyTimeoutSettleStates(trace)) {
+          expect(settleState, `${diag} unexpected running state in tty_timeout_settle`).not.toBe("running");
+        }
+      } catch (error) {
+        bodyFailed = true;
+        throw error;
+      } finally {
+        await runTeardown(
+          [
+            ["stop gateway", () => gateway?.stop()],
+            ["cleanup isolated home", () => cleanupIsolatedTestHome(env.home)],
+          ],
+          bodyFailed,
+        );
+      }
+    }
+
+    const concurrency = 5;
+    let cursor = 0;
+    let firstError: unknown = null;
+    let hasError = false;
+    const workers = Array.from({ length: Math.min(concurrency, trials.length) }, async () => {
+      while (!hasError && cursor < trials.length) {
+        const trial = trials[cursor]!;
+        cursor += 1;
+        try {
+          await runTrial(trial);
+        } catch (error) {
+          if (!hasError) {
+            firstError = error;
+            hasError = true;
+          }
+          break;
+        }
+      }
+    });
+    await Promise.allSettled(workers);
+    if (hasError) throw firstError;
+    expect(timedOutCount).toBeGreaterThan(0);
+  }, TIMEOUT * 2);
+});
