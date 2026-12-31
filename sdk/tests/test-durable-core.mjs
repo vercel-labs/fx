@@ -1854,6 +1854,67 @@ test("an outage while a cancel waits does not halt the session", async () => {
   await agent.close();
 });
 
+test("a prompt after a failed open turn uses its own context and closes the failed turn cancelled", async () => {
+  const opens = [];
+  const resumed = [];
+  let openCount = 0;
+  let stoppedOnce = false;
+  const create = createDurableAgentFactory({
+    harness: () => {
+      const base = scriptedHarness()();
+      return {
+        open: async (options) => {
+          openCount += 1;
+          opens.push(options.context);
+          if (openCount === 2) throw new Error("no engine");
+          const session = await base.open(options);
+          return {
+            ...session,
+            prompt: (input, opts) => {
+              if (input === "open-fail" && !stoppedOnce) {
+                stoppedOnce = true;
+                return chain(
+                  options.store.append({ idempotencyKey: `open-fail:${opts.turnId}`, data: encoder.encode(JSON.stringify({ turnId: opts.turnId, start: true, input })), marks: [{ start: opts.turnId }] }),
+                  () => scriptedTurn(async () => { throw harnessStopped("the engine exited mid-turn"); }, () => {}),
+                );
+              }
+              return session.prompt(input, opts);
+            },
+            resume: (opts) => {
+              resumed.push({ id: session.openTurn?.id ?? null, cancelled: opts?.cancelled === true });
+              return session.resume(opts);
+            },
+            get openTurn() { return session.openTurn; },
+          };
+        },
+      };
+    },
+    defaultDurability: async () => memory(),
+    name: "createOpenFailedAgent",
+  });
+  const agent = create({ durability: await durabilityFor() });
+  try {
+    const first = agent.session(undefined, { context: { user: "first" } });
+    const failedTurn = await first.prompt("open-fail", { messageId: "turn-open-fail" }).result;
+    assert.equal(failedTurn.stopReason, "error");
+    assert.match(failedTurn.error?.message ?? "", /no engine/);
+    const second = agent.session(first.id, { context: { user: "second" } });
+    const next = await second.prompt("after-fail", { messageId: "turn-after-fail" }).result;
+    assert.equal(next.stopReason, "end_turn");
+    assert.deepEqual(opens[2], { user: "second" }, "the engine reopened with the next prompt's context");
+    assert.deepEqual(resumed, [{ id: "turn-open-fail", cancelled: true }], "the failed open turn was closed once as cancelled");
+    const lines = await readLines(first.stream(0), 64, 100);
+    assert.deepEqual(lines.filter((line) => line.type === "turn_resume" && line.messageId === "turn-open-fail"), [], "no turn_resume emitted for the failed open turn");
+    assert.deepEqual(
+      lines.filter((line) => line.type === "turn_end" && line.messageId === "turn-open-fail").map((line) => line.stopReason),
+      ["error"],
+      "no duplicate turn_end emitted for the failed open turn",
+    );
+  } finally {
+    await agent.close();
+  }
+});
+
 // `tests/tla/sdk/CancelMark.tla` `Resume` with the log's cancel: planted bug
 // resume_then_cancel, where the worker resumed the turn and only then
 // cancelled it, so one model request could go out first.
@@ -4059,6 +4120,622 @@ if (durabilityKind !== "memory") {
     } finally {
       held.release();
       await agent.close();
+    }
+  });
+}
+
+if (durabilityKind === "memory") {
+  // Appends a rival lease continuing the current chain head and marks it live
+  // so no retry reclaims the session during the test.
+  async function rivalTakeOver(log, holder = "wkr-rival") {
+    const state = foldSessionLog(await log.read());
+    globalThis[Symbol.for("libfx.liveHolders")].add(holder);
+    await log.append({ k: "lease", a: state.head, holder, epoch: state.lastEpoch + 1, expiresAt: Date.now() + 60_000 });
+  }
+
+  test("a replaced worker whose turn finishes without a fenced write emits no ended or turn_end", async () => {
+    const holders = globalThis[Symbol.for("libfx.liveHolders")];
+    for (const viaRenewal of [false, true]) {
+      const rival = `wkr-rival-end-${viaRenewal}`;
+      const appended = [];
+      const uiLines = [];
+      let rawLog = null;
+      const { durability, backend } = changedMemory((log) => {
+        rawLog = log;
+        return {
+          ...log,
+          async append(entry) {
+            appended.push(entry);
+            return log.append(entry);
+          },
+          ui: {
+            ...log.ui,
+            async write(lines) {
+              for (const line of lines) {
+                try { uiLines.push(JSON.parse(line)); } catch {}
+              }
+              return log.ui.write(lines);
+            },
+          },
+        };
+      });
+      if (viaRenewal) {
+        backend.livenessKnown = false;
+        backend.leaseMs = 15;
+      }
+      let turnStarted;
+      const started = new Promise((resolve) => { turnStarted = resolve; });
+      let finishTurn;
+      const done = new Promise((resolve) => { finishTurn = resolve; });
+      let claimReady;
+      const create = createDurableAgentFactory({
+        harness: () => ({
+          open: async ({ ready }) => {
+            claimReady = ready;
+            return {
+              prompt: () => scriptedTurn(async (_push, signal) => {
+                turnStarted();
+                await Promise.race([done, new Promise((resolve) => signal.addEventListener("abort", resolve, { once: true }))]);
+                return { stopReason: "cancelled" };
+              }, () => {}),
+              resume: () => null,
+              openTurn: null,
+              settled: async () => {},
+              saveCheckpoint: async () => {},
+              exportCheckpoint: async () => new Uint8Array(),
+              close: async () => {},
+            };
+          },
+        }),
+        defaultDurability: async () => memory(),
+      });
+      let fencedNow;
+      const fenced = new Promise((resolve) => { fencedNow = resolve; });
+      const agent = create({ durability, onEvent: (event) => { if (event.type === "session.fenced") fencedNow(); } });
+      try {
+        const messageId = `turn-fenced-${viaRenewal}`;
+        await agent.session().prompt("alpha", { messageId }).accepted;
+        await started;
+        assert.equal(await claimReady, true, "the first worker claimed the session");
+        await rivalTakeOver(rawLog, rival);
+        if (!viaRenewal) finishTurn();
+        await Promise.race([fenced, sleep(5000).then(() => { throw new Error(`timed out waiting for session.fenced (viaRenewal=${viaRenewal})`); })]);
+        assert.deepEqual(appended.filter((entry) => entry.k === "ended" && entry.messageId === messageId), [], `no ended entry written (viaRenewal=${viaRenewal})`);
+        assert.deepEqual(uiLines.filter((line) => line.type === "turn_end" && line.messageId === messageId), [], `no turn_end emitted (viaRenewal=${viaRenewal})`);
+      } finally {
+        finishTurn?.();
+        holders.delete(rival);
+        await agent.close();
+      }
+    }
+  });
+
+  test("a stale log.read() after a failed lease renewal emits no ended, turn_end, or stopped", async () => {
+    const holders = globalThis[Symbol.for("libfx.liveHolders")];
+    for (const kind of ["normal", "stopped"]) {
+      const rival = `wkr-rival-stale-read-${kind}`;
+      const appended = [];
+      const uiLines = [];
+      let rawLog = null;
+      let armDefer = false;
+      let deferred = false;
+      let readEntered;
+      const onReadEntered = new Promise((resolve) => { readEntered = resolve; });
+      let releaseRead;
+      const onReleaseRead = new Promise((resolve) => { releaseRead = resolve; });
+      let renewalFailed;
+      const onRenewalFailed = new Promise((resolve) => { renewalFailed = resolve; });
+      const { durability, backend } = changedMemory((log) => {
+        rawLog = log;
+        return {
+          ...log,
+          async read() {
+            if (armDefer && !deferred) {
+              deferred = true;
+              const staleSnapshot = await log.read();
+              readEntered();
+              await onReleaseRead;
+              return staleSnapshot;
+            }
+            return log.read();
+          },
+          async append(entry) {
+            appended.push(entry);
+            try {
+              return await log.append(entry);
+            } catch (error) {
+              if (entry.k === "lease" && deferred) renewalFailed();
+              throw error;
+            }
+          },
+          ui: {
+            ...log.ui,
+            async write(lines) {
+              for (const line of lines) {
+                try { uiLines.push(JSON.parse(line)); } catch {}
+              }
+              return log.ui.write(lines);
+            },
+          },
+        };
+      });
+      backend.livenessKnown = false;
+      backend.leaseMs = 15;
+      let turnStarted;
+      const started = new Promise((resolve) => { turnStarted = resolve; });
+      let finishTurn;
+      const done = new Promise((resolve) => { finishTurn = resolve; });
+      let claimReady;
+      const create = createDurableAgentFactory({
+        harness: () => ({
+          open: async ({ ready }) => {
+            claimReady = ready;
+            return {
+              prompt: () => scriptedTurn(async () => {
+                turnStarted();
+                await done;
+                if (kind === "stopped") throw harnessStopped("engine stopped");
+                return { stopReason: "end_turn" };
+              }, () => {}),
+              resume: () => null,
+              openTurn: null,
+              settled: async () => {},
+              saveCheckpoint: async () => {},
+              exportCheckpoint: async () => new Uint8Array(),
+              close: async () => {},
+            };
+          },
+        }),
+        defaultDurability: async () => memory(),
+      });
+      let fencedNow;
+      const fenced = new Promise((resolve) => { fencedNow = resolve; });
+      const agent = create({ durability, onEvent: (event) => { if (event.type === "session.fenced") fencedNow(); } });
+      try {
+        const messageId = `turn-stale-read-${kind}`;
+        await agent.session().prompt("alpha", { messageId }).accepted;
+        await started;
+        assert.equal(await claimReady, true, `worker claimed the session (${kind})`);
+        armDefer = true;
+        finishTurn();
+        await Promise.race([onReadEntered, sleep(5000).then(() => { throw new Error(`timed out waiting for log.read() (${kind})`); })]);
+        await rivalTakeOver(rawLog, rival);
+        await Promise.race([onRenewalFailed, sleep(5000).then(() => { throw new Error(`timed out waiting for lease renewal failure (${kind})`); })]);
+        await sleep(0);
+        releaseRead();
+        await Promise.race([fenced, sleep(5000).then(() => { throw new Error(`timed out waiting for session.fenced (${kind})`); })]);
+        assert.deepEqual(appended.filter((entry) => entry.k === "ended" && entry.messageId === messageId), [], `no ended entry written (${kind})`);
+        assert.deepEqual(appended.filter((entry) => entry.k === "stopped" && entry.messageId === messageId), [], `no stopped entry written (${kind})`);
+        assert.deepEqual(uiLines.filter((line) => line.type === "turn_end" && line.messageId === messageId), [], `no turn_end emitted (${kind})`);
+      } finally {
+        finishTurn?.();
+        releaseRead?.();
+        holders.delete(rival);
+        await agent.close();
+      }
+    }
+  });
+
+  test("a replaced worker stops on skipped pending prompts instead of running the next prompt", async () => {
+    const holders = globalThis[Symbol.for("libfx.liveHolders")];
+    for (const kind of ["cancelled", "stopped-out", "missing-image"]) {
+      const rival = `wkr-rival-skip-${kind}`;
+      const appended = [];
+      const uiLines = [];
+      const ranPrompts = [];
+      let rawLog = null;
+      const { durability, backend } = changedMemory((log) => {
+        rawLog = log;
+        return {
+          ...log,
+          async append(entry) {
+            appended.push(entry);
+            return log.append(entry);
+          },
+          ui: {
+            ...log.ui,
+            async write(lines) {
+              for (const line of lines) {
+                try { uiLines.push(JSON.parse(line)); } catch {}
+              }
+              return log.ui.write(lines);
+            },
+          },
+        };
+      });
+      const create = createDurableAgentFactory({
+        harness: () => ({
+          open: async ({ ready }) => {
+            await ready;
+            await rivalTakeOver(rawLog, rival);
+            return {
+              prompt: (_input, { turnId }) => {
+                ranPrompts.push(turnId);
+                return scriptedTurn(async () => ({ stopReason: "end_turn" }), () => {});
+              },
+              resume: () => null,
+              openTurn: null,
+              settled: async () => {},
+              saveCheckpoint: async () => {},
+              exportCheckpoint: async () => new Uint8Array(),
+              close: async () => {},
+            };
+          },
+        }),
+        defaultDurability: async () => memory(),
+      });
+      let fencedNow;
+      const fenced = new Promise((resolve) => { fencedNow = resolve; });
+      const agent = create({ durability, onEvent: (event) => { if (event.type === "session.fenced") fencedNow(); } });
+      try {
+        const id = await agent.newSessionId();
+        const log = await backend.session(id);
+        const input = kind === "missing-image" ? [{ type: "image", data: { sha256: "missing-image-sha" } }] : "first";
+        await log.append({ k: "input", key: "prompt:p1", type: "prompt", messageId: "p1", input });
+        if (kind === "cancelled") {
+          await log.append({ k: "input", key: "cancel:c1", type: "cancel", messageId: "c1", target: "p1" });
+        } else if (kind === "stopped-out") {
+          for (let i = 0; i < 3; i += 1) await log.append({ k: "stopped", messageId: "p1" });
+        }
+        await log.append({ k: "input", key: "prompt:p2", type: "prompt", messageId: "p2", input: "second" });
+        appended.length = 0;
+        await agent.session(id).resume().accepted;
+        await Promise.race([fenced, sleep(5000).then(() => { throw new Error(`timed out waiting for session.fenced (${kind})`); })]);
+        assert.deepEqual(ranPrompts, [], `p2 did not run after ${kind} under a lost lease`);
+        assert.deepEqual(appended.filter((entry) => entry.k === "ended" && entry.messageId === "p1"), [], `no ended entry written for ${kind}`);
+        assert.deepEqual(uiLines.filter((line) => line.type === "turn_end" && line.messageId === "p1"), [], `no turn_end emitted for ${kind}`);
+      } finally {
+        holders.delete(rival);
+        await agent.close();
+      }
+    }
+  });
+
+  test("closing a failed open turn keeps held steers, stays quiet, and does not end the next turn early", async () => {
+    for (const { withCancel, withSteer } of [
+      { withCancel: false, withSteer: true },
+      { withCancel: true, withSteer: true },
+      { withCancel: false, withSteer: false },
+    ]) {
+      const tag = `cancel=${withCancel},steer=${withSteer}`;
+      const uiLines = [];
+      const marks = [];
+      const resumed = [];
+      const routedSteers = [];
+      let rawLog = null;
+      const { durability } = changedMemory((log) => {
+        rawLog = log;
+        return {
+          ...log,
+          async append(entry) {
+            const cursor = await log.append(entry);
+            if (entry.k === "record" && entry.marks?.length) marks.push(...entry.marks);
+            return cursor;
+          },
+          ui: {
+            ...log.ui,
+            async write(lines) {
+              for (const line of lines) {
+                try { uiLines.push(JSON.parse(line)); } catch {}
+              }
+              return log.ui.write(lines);
+            },
+          },
+        };
+      });
+      let p2YieldedOnce = false;
+      let key = 0;
+      const create = createDurableAgentFactory({
+        harness: () => ({
+          open: async ({ store }) => {
+            const loaded = await store.load();
+            let openId = null;
+            for (const record of loaded.journal) {
+              const parsed = JSON.parse(decoder.decode(record.data));
+              if (parsed.start) openId = parsed.turnId;
+              if (parsed.end) openId = null;
+            }
+            const write = (data, m) => store.append({ idempotencyKey: `k:${key++}`, data: encoder.encode(JSON.stringify(data)), marks: m });
+            return {
+              get openTurn() { return openId ? { id: openId } : null; },
+              resume: (opts) => {
+                const targetId = openId;
+                resumed.push({ id: targetId, cancelled: opts?.cancelled === true });
+                const turn = scriptedTurn(async (push) => {
+                  if (opts?.cancelled) {
+                    push({ type: "text_delta", delta: "must-stay-hidden" });
+                    if (withSteer) await write({ turnId: targetId, withdrawn: "s1" }, [{ withdrawn: "s1" }]);
+                    await write({ turnId: targetId, end: true }, [{ end: true }]);
+                    openId = null;
+                    return { stopReason: "cancelled" };
+                  }
+                  await write({ turnId: targetId, end: true }, [{ end: true }]);
+                  openId = null;
+                  return { stopReason: "end_turn" };
+                }, () => {});
+                turn.steer = async (input, id) => { if (targetId === "p1") routedSteers.push({ input, id }); };
+                return turn;
+              },
+              prompt: (_input, { turnId }) => scriptedTurn(async () => {
+                // Simulate a harness that closes an unclosed prior turn when
+                // prompt() runs directly over it (without withdrawing s1).
+                if (openId) {
+                  await write({ turnId: openId, end: true }, [{ end: true }]);
+                  openId = null;
+                }
+                await write({ turnId, start: true }, [{ start: turnId }]);
+                if (turnId === "p2" && !p2YieldedOnce) {
+                  p2YieldedOnce = true;
+                  await write({ turnId, yield: true }, [{ yield: true }]);
+                  return { stopReason: "yielded" };
+                }
+                await write({ turnId, end: true }, [{ end: true }]);
+                return { stopReason: "end_turn" };
+              }, () => {}),
+              settled: async () => {},
+              saveCheckpoint: async () => {},
+              exportCheckpoint: async () => new Uint8Array(),
+              close: async () => {},
+            };
+          },
+        }),
+        defaultDurability: async () => memory(),
+      });
+      const agent = create({ durability });
+      try {
+        const id = await agent.newSessionId();
+        const log = await agent[Symbol.for("libfx.durableInternals")].openLog(id);
+        let head = await log.append({ k: "lease", a: null, holder: "wkr-old", epoch: 1, expiresAt: Date.now() - 1000 });
+        await log.append({ k: "input", key: "prompt:p1", type: "prompt", messageId: "p1", input: "first" });
+        head = await log.append({ k: "record", a: head, key: "r1", data: Buffer.from(JSON.stringify({ turnId: "p1", start: true })).toString("base64"), marks: [{ start: "p1" }] });
+        if (withSteer) {
+          await log.append({ k: "input", key: "steer:s1", type: "steer", messageId: "s1", input: "held-steer" });
+          head = await log.append({ k: "record", a: head, key: "r2", data: Buffer.from(JSON.stringify({ turnId: "p1", accepted: "s1" })).toString("base64"), marks: [{ accepted: "s1" }] });
+        }
+        await log.append({ k: "release", a: head, holder: "wkr-old" });
+        await log.append({ k: "failed", messageId: "p1", error: { name: "Error", message: "no engine" } });
+        await log.ui.write([JSON.stringify({ type: "turn_end", messageId: "p1", stopReason: "error", usage: {}, error: { name: "Error", message: "no engine" }, epoch: 1 })]);
+        if (withCancel) {
+          await log.append({ k: "input", key: "cancel:c1", type: "cancel", messageId: "c1", target: "p1" });
+        }
+        marks.length = 0;
+        uiLines.length = 0;
+        const result = await agent.session(id).prompt("second", { messageId: "p2" }).result;
+        assert.equal(result.stopReason, "end_turn", `p2 finished cleanly (${tag})`);
+        assert.deepEqual(resumed.filter((call) => call.id === "p1"), [{ id: "p1", cancelled: true }], `p1 closed once as cancelled (${tag})`);
+        assert.deepEqual(resumed.filter((call) => call.id === "p2"), [{ id: "p2", cancelled: false }], `p2 resumed after yield (${tag})`);
+        assert.deepEqual(routedSteers, [], `no steers routed to closing p1 (${tag})`);
+        assert.deepEqual(uiLines.filter((line) => line.messageId === "p1"), [], `no UI lines emitted while closing p1 (${tag})`);
+        if (withSteer) {
+          assert.ok(marks.some((mark) => mark.withdrawn === "s1"), `s1 was withdrawn (${tag})`);
+          assert.deepEqual(uiLines.filter((line) => line.type === "turn_end" && line.messageId === "s1").map((line) => line.stopReason), ["end_turn"], `s1 ran as its own turn (${tag})`);
+        }
+        assert.deepEqual(uiLines.filter((line) => line.type === "turn_yield" && line.messageId === "p2").length, 1, `p2 yielded once without early turn_end (${tag})`);
+        assert.deepEqual(uiLines.filter((line) => line.type === "turn_end" && line.messageId === "p2").map((line) => line.stopReason), ["end_turn"], `p2 ended only once (${tag})`);
+        assert.equal(foldSessionLog(await rawLog.read()).openTurn, null, `no turn left open (${tag})`);
+      } finally {
+        await agent.close();
+      }
+    }
+  });
+
+  test("endTurn re-reads the log after ui.settle even without a chained end record", async () => {
+    const holders = globalThis[Symbol.for("libfx.liveHolders")];
+    for (const mode of ["rival", "rival-with-p2", "new-prompt"]) {
+      const rival = `wkr-rival-settle-${mode}`;
+      let rawLog = null;
+      let heldUi = false;
+      let uiReleased = false;
+      let readsAfterUi = 0;
+      let opens = 0;
+      let uiEntered;
+      const onUiEntered = new Promise((resolve) => { uiEntered = resolve; });
+      let releaseUi;
+      const onReleaseUi = new Promise((resolve) => { releaseUi = resolve; });
+      const { durability } = changedMemory((log) => {
+        rawLog = log;
+        return {
+          ...log,
+          async read() {
+            const entries = await log.read();
+            if (uiReleased) readsAfterUi += 1;
+            return entries;
+          },
+          ui: {
+            ...log.ui,
+            async write(lines) {
+              const parsed = lines.map((line) => JSON.parse(line));
+              if (!heldUi && parsed.some((line) => line.type === "turn_end" && line.messageId === "p1")) {
+                heldUi = true;
+                uiEntered();
+                await onReleaseUi;
+                uiReleased = true;
+                // Keep the line off the stream in rival modes so only tellEnded
+                // could drop the prompt's abort listener.
+                if (mode.startsWith("rival")) return;
+              }
+              return log.ui.write(lines);
+            },
+          },
+        };
+      });
+      const ranPrompts = [];
+      const create = createDurableAgentFactory({
+        harness: () => ({
+          open: async () => {
+            opens += 1;
+            return {
+              prompt: (_input, { turnId }) => {
+                ranPrompts.push(turnId);
+                return scriptedTurn(async () => ({ stopReason: "error", error: { name: "Error", message: "refused" } }), () => {});
+              },
+              resume: () => null,
+              openTurn: null,
+              settled: async () => {},
+              saveCheckpoint: async () => {},
+              exportCheckpoint: async () => new Uint8Array(),
+              close: async () => {},
+            };
+          },
+        }),
+        defaultDurability: async () => memory(),
+      });
+      let fencedNow;
+      const fenced = new Promise((resolve) => { fencedNow = resolve; });
+      const agent = create({ durability, onEvent: (event) => { if (event.type === "session.fenced") fencedNow(); } });
+      try {
+        const controller = new AbortController();
+        if (mode === "rival-with-p2") {
+          const id = await agent.newSessionId();
+          const log = await agent[Symbol.for("libfx.durableInternals")].openLog(id);
+          await log.append({ k: "input", key: "prompt:p1", type: "prompt", messageId: "p1", input: "first" });
+          await log.append({ k: "input", key: "cancel:c1", type: "cancel", messageId: "c1", target: "p1" });
+          await log.append({ k: "input", key: "prompt:p2", type: "prompt", messageId: "p2", input: "second" });
+          await agent.session(id).resume().accepted;
+        } else {
+          const turn = agent.session().prompt("refuse", { messageId: "p1", signal: controller.signal });
+          turn.result.catch(() => {});
+        }
+        await Promise.race([onUiEntered, sleep(5000).then(() => { throw new Error(`timed out waiting for ui.write (${mode})`); })]);
+        if (mode.startsWith("rival")) {
+          if (mode === "rival") assert.equal(getEventListeners(controller.signal, "abort").length, 1);
+          await rivalTakeOver(rawLog, rival);
+          releaseUi();
+          await Promise.race([fenced, sleep(5000).then(() => { throw new Error(`timed out waiting for session.fenced (${mode})`); })]);
+          assert.ok(readsAfterUi >= 1, `re-read log after ui.settle (${mode})`);
+          if (mode === "rival") {
+            assert.equal(getEventListeners(controller.signal, "abort").length, 1, "did not drop abort listener after losing lease during ui.settle");
+          } else {
+            assert.deepEqual(ranPrompts, [], "did not start p2 after losing lease during ui.settle");
+          }
+        } else {
+          await rawLog.append({ k: "input", key: "prompt:p2", type: "prompt", messageId: "p2", input: "second" });
+          releaseUi();
+          const deadline = Date.now() + 5000;
+          while (!ranPrompts.includes("p2") && Date.now() < deadline) await sleep(10);
+          assert.deepEqual(ranPrompts, ["p1", "p2"], "ran p2 arriving during ui.settle");
+          assert.equal(opens, 1, "saw p2 without releasing and reopening the harness");
+        }
+      } finally {
+        releaseUi?.();
+        holders.delete(rival);
+        await agent.close();
+      }
+    }
+  });
+
+  test("endTurn still emits turn_end after an end record lands even if the lease later fails", async () => {
+    const holders = globalThis[Symbol.for("libfx.liveHolders")];
+    for (const kind of ["mark-end-transient", "mark-end-fenced", "ended-then-rival"]) {
+      const rival = `wkr-rival-after-end-${kind}`;
+      const uiLines = [];
+      let rawLog = null;
+      let failRenew = false;
+      let endSeen = false;
+      let endLanded;
+      const onEndLanded = new Promise((resolve) => { endLanded = resolve; });
+      let renewFailed;
+      const onRenewFailed = new Promise((resolve) => { renewFailed = resolve; });
+      let settledEntered;
+      const onSettledEntered = new Promise((resolve) => { settledEntered = resolve; });
+      let releaseSettled;
+      const onReleaseSettled = new Promise((resolve) => { releaseSettled = resolve; });
+      const { durability, backend } = changedMemory((log) => {
+        rawLog = log;
+        return {
+          ...log,
+          async append(entry) {
+            if (entry.k === "lease" && failRenew) {
+              failRenew = false;
+              setTimeout(() => renewFailed(), 0);
+              throw new Error("transient lease error");
+            }
+            try {
+              const cursor = await log.append(entry);
+              if (entry.k === "record" && entry.marks?.some((mark) => mark.end === true)) {
+                endSeen = true;
+                endLanded();
+              }
+              if (kind === "ended-then-rival" && entry.k === "ended" && entry.messageId === "p1") {
+                await rivalTakeOver(log, rival);
+              }
+              return cursor;
+            } catch (error) {
+              if (entry.k === "lease" && endSeen) renewFailed();
+              throw error;
+            }
+          },
+          ui: {
+            ...log.ui,
+            async write(lines) {
+              for (const line of lines) {
+                try { uiLines.push(JSON.parse(line)); } catch {}
+              }
+              return log.ui.write(lines);
+            },
+          },
+        };
+      });
+      if (kind.startsWith("mark-end-")) {
+        backend.livenessKnown = false;
+        backend.leaseMs = 15;
+      }
+      const create = createDurableAgentFactory({
+        harness: () => ({
+          open: async ({ store }) => ({
+            prompt: (_input, { turnId }) => scriptedTurn(async () => {
+              if (kind.startsWith("mark-end-")) {
+                await store.append({ idempotencyKey: `s:${turnId}`, data: encoder.encode("{}"), marks: [{ start: turnId }] });
+                await store.append({ idempotencyKey: `e:${turnId}`, data: encoder.encode("{}"), marks: [{ end: true }] });
+                return { stopReason: "end_turn" };
+              }
+              return { stopReason: "error", error: { name: "Error", message: "refused" } };
+            }, () => {}),
+            resume: () => null,
+            openTurn: null,
+            settled: async () => {
+              if (kind.startsWith("mark-end-")) {
+                settledEntered();
+                await onReleaseSettled;
+              }
+            },
+            saveCheckpoint: async () => {},
+            exportCheckpoint: async () => new Uint8Array(),
+            close: async () => {},
+          }),
+        }),
+        defaultDurability: async () => memory(),
+      });
+      let fencedNow;
+      const fenced = new Promise((resolve) => { fencedNow = resolve; });
+      const agent = create({ durability, onEvent: (event) => { if (event.type === "session.fenced") fencedNow(); } });
+      try {
+        const turn = agent.session().prompt(kind === "ended-then-rival" ? "refuse" : "alpha", { messageId: "p1" });
+        turn.result.catch(() => {});
+        if (kind.startsWith("mark-end-")) {
+          await Promise.all([onSettledEntered, onEndLanded]);
+          if (kind === "mark-end-transient") failRenew = true;
+          else await rivalTakeOver(rawLog, rival);
+          await Promise.race([onRenewFailed, sleep(5000).then(() => { throw new Error(`timed out waiting for renewal failure (${kind})`); })]);
+          await sleep(0);
+          releaseSettled();
+        }
+        if (kind !== "mark-end-transient") {
+          await Promise.race([fenced, sleep(5000).then(() => { throw new Error(`timed out waiting for session.fenced (${kind})`); })]);
+        } else {
+          const deadline = Date.now() + 5000;
+          while (!uiLines.some((line) => line.type === "turn_end" && line.messageId === "p1") && Date.now() < deadline) {
+            if (agent[Symbol.for("libfx.durableInternals")].liveWorkers() === 0) break;
+            await sleep(10);
+          }
+          await sleep(50);
+        }
+        assert.equal(uiLines.filter((line) => line.type === "turn_end" && line.messageId === "p1").length, 1, `turn_end emitted once after end record landed (${kind})`);
+      } finally {
+        releaseSettled?.();
+        holders.delete(rival);
+        await agent.close();
+      }
     }
   });
 }
@@ -8768,6 +9445,233 @@ if (durabilityKind === "memory") {
     }
   });
 }
+
+test("post-write fence falls back on hasMore, lazy payloads, and slot gaps", async () => {
+  const ev = (n) => `evnt_${String(n).padStart(26, "0")}`;
+  const logEv = (n, entry) => ({ eventId: ev(n), eventType: "step_created", eventData: { stepName: "fx.log", input: encoder.encode(JSON.stringify(entry)) } });
+  const rival = (a = "3") => ({ k: "lease", a, holder: "wkr_rival", epoch: 1, expiresAt: Date.now() + 60_000 });
+  const note = (n) => ({ k: "note", n });
+  const ours = (a = "3") => ({ k: "lease", a, holder: "wkr_ours", epoch: 1, expiresAt: Date.now() + 60_000 });
+  let caseId = 0;
+  const runCase = async ({ a = "3", createResult, listEvents }) => {
+    let listCalls = 0;
+    let lastParams = null;
+    const fakeWorld = {
+      events: {
+        async create(_runId, event) {
+          if (event.eventType === "run_created") return { event: { eventId: ev(1) } };
+          if (event.eventType === "run_started") return { event: { eventId: ev(2) } };
+          return createResult;
+        },
+        async list(params) {
+          listCalls += 1;
+          lastParams = params;
+          return { data: listEvents, hasMore: false, cursor: null };
+        },
+      },
+      streams: {},
+      createQueueHandler: (_prefix, fn) => fn,
+      registerHandler: () => {},
+    };
+    const agent = createAgent({ durability: world(() => fakeWorld, { name: "fence", store: `fence-case-${++caseId}` }) });
+    try {
+      const log = await agent[Symbol.for("libfx.durableInternals")].openLog("wrun_0123456789");
+      try {
+        return { value: await log.append(ours(a)), error: null, listCalls, lastParams };
+      } catch (error) {
+        return { value: null, error, listCalls, lastParams };
+      }
+    } finally {
+      await agent.close();
+    }
+  };
+
+  // Truncated page (hasMore: true) hides a rival.
+  const truncated = await runCase({
+    createResult: { event: { eventId: ev(5) }, events: [], hasMore: true },
+    listEvents: [logEv(5, ours()), logEv(4, rival())],
+  });
+  assert.equal(truncated.error?.code, "FX_FENCED", "hasMore with empty events must fall back and fence");
+  assert.equal(truncated.listCalls, 1);
+  assert.equal(truncated.lastParams?.resolveData, "all");
+
+  // hasMore: true still falls back even when a slot count matches.
+  const truncatedFull = await runCase({
+    createResult: { event: { eventId: ev(5) }, events: [logEv(4, note(1))], hasMore: true },
+    listEvents: [logEv(5, ours()), logEv(4, rival())],
+  });
+  assert.equal(truncatedFull.error?.code, "FX_FENCED", "hasMore must not trust reported events");
+  assert.equal(truncatedFull.listCalls, 1);
+
+  // Lazy/unresolved fx.log payload hides a rival.
+  const lazy = await runCase({
+    createResult: {
+      event: { eventId: ev(5) },
+      events: [{ eventId: ev(4), eventType: "step_created", eventData: { stepName: "fx.log", input: { $ref: "blob_4" } } }],
+      hasMore: false,
+    },
+    listEvents: [logEv(5, ours()), logEv(4, rival())],
+  });
+  assert.equal(lazy.error?.code, "FX_FENCED", "lazy payload must fall back and fence");
+  assert.equal(lazy.listCalls, 1);
+  assert.equal(lazy.lastParams?.resolveData, "all");
+
+  // Slot gap (missing slot 4 between after=3 and slot=6).
+  const gap = await runCase({
+    createResult: { event: { eventId: ev(6) }, events: [logEv(5, note(1))], hasMore: false },
+    listEvents: [logEv(6, ours()), logEv(5, note(1)), logEv(4, rival())],
+  });
+  assert.equal(gap.error?.code, "FX_FENCED", "missing slot must fall back and fence");
+  assert.equal(gap.listCalls, 1);
+
+  // Duplicate slot cannot mask a missing slot.
+  const dup = await runCase({
+    createResult: { event: { eventId: ev(6) }, events: [logEv(5, note(1)), logEv(5, note(1))], hasMore: false },
+    listEvents: [logEv(6, ours()), logEv(5, note(1)), logEv(4, rival())],
+  });
+  assert.equal(dup.error?.code, "FX_FENCED", "duplicate slot must not mask a gap");
+  assert.equal(dup.listCalls, 1);
+
+  // Out-of-range slots (after and slot itself) cannot mask a missing slot.
+  const edges = await runCase({
+    createResult: { event: { eventId: ev(5) }, events: [logEv(3, note(0)), logEv(5, ours())], hasMore: false },
+    listEvents: [logEv(5, ours()), logEv(4, rival())],
+  });
+  assert.equal(edges.error?.code, "FX_FENCED", "boundary slots must not mask a gap");
+  assert.equal(edges.listCalls, 1);
+
+  // Complete, resolved events avoid an extra events.list call.
+  const complete = await runCase({
+    createResult: { event: { eventId: ev(6) }, events: [{ eventId: ev(4), eventType: "run_started" }, logEv(5, note(1))] },
+    listEvents: [],
+  });
+  assert.equal(complete.error, null);
+  assert.equal(complete.value, "6");
+  assert.equal(complete.listCalls, 0, "complete resolved events must not trigger events.list");
+
+  // Rival already present alongside hasMore: true throws without listing.
+  const rivalFirst = await runCase({
+    createResult: { event: { eventId: ev(5) }, events: [logEv(4, rival())], hasMore: true },
+    listEvents: [],
+  });
+  assert.equal(rivalFirst.error?.code, "FX_FENCED");
+  assert.equal(rivalFirst.listCalls, 0, "visible rival with hasMore must fence immediately");
+});
+
+test("a closed owned World rejects a late delivery when its queue is durable", async () => {
+  for (const queueDurable of [true, false]) {
+    let registered = null;
+    const fakeWorld = {
+      events: { create: async () => ({}), list: async () => ({ data: [], hasMore: false }) },
+      streams: {},
+      createQueueHandler: (_prefix, fn) => fn,
+      registerHandler: (_prefix, fn) => { registered = fn; },
+    };
+    const agent = createAgent({ durability: world(() => fakeWorld, { name: "owned-close", store: `owned-close-${queueDurable}`, queueDurable }) });
+    const sid = await agent.newSessionId();
+    await agent.close();
+    const payload = { runId: sid, input: { type: "prompt", messageId: "m-late", sessionId: sid, agent: "default" } };
+    const meta = { queueName: "__libfx_wkf_workflow_session", messageId: "q-late", attempt: 1 };
+    if (queueDurable) {
+      await assert.rejects(() => registered(payload, meta), /no libfx agent is listening/);
+    } else {
+      assert.equal(await registered(payload, meta), undefined);
+    }
+  }
+});
+
+test("agent.close() unlistens before draining active work and refuses late deliveries", async () => {
+  for (const { queueDurable, owned, rejects } of [
+    { queueDurable: true, owned: true, rejects: true },
+    { queueDurable: false, owned: true, rejects: false },
+    { queueDurable: false, owned: false, rejects: true },
+  ]) {
+    const base = memory();
+    let unlistened = 0;
+    let lateSessionOpens = 0;
+    let savedListener = null;
+    const durability = {
+      ...base,
+      create: () => {
+        const backend = base.create();
+        const origListen = backend.listen.bind(backend);
+        const origSession = backend.session.bind(backend);
+        return {
+          ...backend,
+          queueDurable,
+          durability: { owned },
+          session(id) {
+            if (id === "other-session") lateSessionOpens += 1;
+            return origSession(id);
+          },
+          listen(fn, name) {
+            savedListener = fn;
+            const stop = origListen(fn, name);
+            return () => {
+              unlistened += 1;
+              stop();
+            };
+          },
+        };
+      },
+    };
+    const agent = createAgent({ durability });
+    const held = holdStep("closewait-1");
+    const turn = textOf(agent.session().prompt("closewait", { messageId: "m-active" }));
+    await held.holding;
+    const closing = agent.close();
+    assert.equal(unlistened, 1, `unlisten must run before draining active work (queueDurable=${queueDurable}, owned=${owned})`);
+    const beforePrompted = prompted.length;
+    const late = { type: "prompt", messageId: "m-late", sessionId: "other-session", agent: "default" };
+    if (rejects) {
+      await assert.rejects(() => savedListener(late, { messageId: "q-late", attempt: 1 }), /agent is closed/);
+    } else {
+      assert.equal(await savedListener(late, { messageId: "q-late", attempt: 1 }), undefined);
+    }
+    assert.equal(lateSessionOpens, 0, "late delivery must not open a worker session on a closing agent");
+    assert.equal(prompted.length, beforePrompted, "late delivery must not run against a closing agent");
+    held.release();
+    await closing;
+    assert.equal((await turn).result.stopReason, "end_turn");
+  }
+
+  // Closing while backend.start() is pending skips listen() and still closes.
+  const base = memory();
+  let releaseStart;
+  let startEntered;
+  const started = new Promise((resolve) => { startEntered = resolve; });
+  let listenCalls = 0;
+  let closeCalls = 0;
+  const pendingDurability = {
+    ...base,
+    create: () => {
+      const backend = base.create();
+      return {
+        ...backend,
+        async start() {
+          startEntered();
+          await new Promise((resolve) => { releaseStart = resolve; });
+        },
+        listen(...args) {
+          listenCalls += 1;
+          return backend.listen(...args);
+        },
+        async close() {
+          closeCalls += 1;
+        },
+      };
+    },
+  };
+  const agent = createAgent({ durability: pendingDurability });
+  const init = agent.newSessionId().catch(() => {});
+  await started;
+  const closing = agent.close();
+  releaseStart();
+  await closing;
+  await init;
+  assert.equal(listenCalls, 0, "listen must not attach after close() began");
+  assert.equal(closeCalls, 1, "backend must still close once start() resolves");
+});
 
 // LIBFX_TEST_ONLY runs only the tests whose names contain it.
 const only = process.env.LIBFX_TEST_ONLY;

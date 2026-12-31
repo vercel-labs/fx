@@ -1319,9 +1319,10 @@ function createWorldBackend(world, durability) {
     if (!carriesPrompt(message)) return undefined;
     const input = message.input;
     if (!handle) {
-      // A World libfx created closes with its agent. The app's own World
-      // outlives it, so its queue keeps the message for the next agent.
-      if (owned) return undefined;
+      // A World libfx created whose queue is in memory closes with its agent.
+      // An app's World or a durable queue outlives it, so the message stays for
+      // another agent to deliver.
+      if (owned && !queueDurable) return undefined;
       throw new Error("no libfx agent is listening; the queue delivers this again");
     }
     const result = await handle(input, meta);
@@ -1640,18 +1641,24 @@ function createWorldBackend(world, durability) {
           if (expected !== undefined) (result.allocated !== undefined ? noteInBand(chained ? String(slot) : continues, expected + result.allocated) : !chained && inBandAt.delete(continues));
           changed(runId);
           if (!fenced || slot === after + 1) return String(slot);
-          const reported = Array.isArray(result.events) ? result.events : (await newestFirst(after, false)).events.map((item) => ({ eventId: `evnt_${String(item.cursor).padStart(26, "0")}`, ...item }));
-          for (const event of reported) {
-            const other = event.entry ?? logEntryOf(event);
-            const otherSlot = event.entry ? Number(event.cursor) : slotOf(event);
-            if (!other || otherSlot <= after || otherSlot >= slot) continue;
-            const otherChained = chainedKind(other.k);
-            if (!otherChained || (other.a ?? null) !== (entry.a ?? null)) continue;
-            // Our own earlier write of this entry landed first.
-            if (other.key !== undefined && other.key === entry.key && other.k === entry.k) return String(otherSlot);
-            throw new FencedError(`another worker continued session ${runId}`);
+          let incomplete = !Array.isArray(result.events) || Boolean(result.hasMore);
+          let reported = Array.isArray(result.events) ? result.events : [];
+          for (let raw = true; ; raw = false) {
+            const seenSlots = new Set();
+            for (const event of reported) {
+              const otherSlot = raw ? slotOf(event) : Number(event.cursor);
+              if (otherSlot <= after || otherSlot >= slot) continue;
+              seenSlots.add(otherSlot);
+              if (raw && event?.eventType === "step_created" && event.eventData?.stepName === logStep && !(event.eventData.input instanceof Uint8Array)) incomplete = true;
+              const other = raw ? logEntryOf(event) : event.entry;
+              if (!other || !chainedKind(other.k) || (other.a ?? null) !== (entry.a ?? null)) continue;
+              // Our own earlier write of this entry landed first.
+              if (other.key !== undefined && other.key === entry.key && other.k === entry.k) return String(otherSlot);
+              throw new FencedError(`another worker continued session ${runId}`);
+            }
+            if (!raw || (!incomplete && seenSlots.size >= slot - after - 1)) return String(slot);
+            reported = (await newestFirst(after, false)).events;
           }
-          return String(slot);
         },
         watch(fn) {
           let set = watchers.get(runId);
@@ -2397,8 +2404,9 @@ class SessionWorker {
     // held the session: then no other worker runs them, whether or not their
     // end lines reached the stream. A replaced worker's end, which readers
     // never see, lets no prompt's signal go.
+    const ownsLease = (read) => read.lastLease?.holder === lease.holder && read.lastLease?.epoch === lease.epoch;
     const tellEnded = (read, ended = ui.takeEnds()) => {
-      if (failed || read.lastLease?.holder !== this.holder) return;
+      if (failed || !ownsLease(read)) return;
       for (const messageId of ended) turnEnded(this.backend, this.sessionId, messageId);
     };
     // When the lease runs out, as this worker last renewed it.
@@ -2552,7 +2560,7 @@ class SessionWorker {
       try {
         // What the turn it runs first runs with: the open turn's context and
         // settings, or the next prompt's.
-        harnessRun = runOf(state.openTurn ?? state.pending[0]);
+        harnessRun = runOf(state.openTurn && !state.openFailed ? state.openTurn : state.pending[0]);
         const opening = agent.openHarness(this.sessionId, store, harnessRun, ready);
         // A failed backstop does not wait out a slow open: its sender fails
         // the prompt once this worker stops. The late engine closes in the
@@ -2588,6 +2596,23 @@ class SessionWorker {
         return broken();
       }
       const yieldAt = deadline === null ? undefined : Math.max(1, deadline - this.backend.reserveMs);
+      const owns = async () => {
+        if (!(await ready) || failed) return false;
+        state = this.fold(await log.read());
+        return !failed && ownsLease(state);
+      };
+      const endTurn = async (messageId, event, unstarted = true, recorded = false) => {
+        if (!recorded) {
+          if (!(await owns())) return false;
+          if (unstarted && !state.taken(messageId)) await fenced({ k: "ended", messageId });
+        }
+        ui.push(event);
+        await ui.settle();
+        const owned = await owns();
+        if (owned) tellEnded(state);
+        else ui.takeEnds();
+        return owned;
+      };
       for (;;) {
         if (failed) return broken();
         if (this.stopping || this.handingOff || yieldedOut) {
@@ -2604,27 +2629,28 @@ class SessionWorker {
         let messageId = null;
         let fresh = false;
         let spent = false;
+        const closing = Boolean(open?.id && state.openFailed && state.openTurn?.id === open.id);
         if (open?.id) {
           // A call left running reruns only when running it twice is safe.
           // Any other call is never run again: the model is told it may have
           // partly run, and the turn goes on.
           messageId = open.id;
-          ui.push({ type: "turn_resume", messageId, sessionId: this.sessionId });
+          if (!closing) ui.push({ type: "turn_resume", messageId, sessionId: this.sessionId });
           // It lands before the turn goes on, so any line the replaced
           // worker writes after it ranks below it and stays hidden.
-          await ui.settle();
+          if (!closing) await ui.settle();
           // A step the deadline cut off maxCutoffs times in a row would be
           // cut off forever. A cut-off call is not run again, so the model
           // hears it may have partly run; a model request ends the turn,
           // cancelled, as a turn whose engine keeps stopping does.
-          spent = state.openTurn?.id === messageId && state.cutoffs >= maxCutoffs;
+          spent = !closing && state.openTurn?.id === messageId && state.cutoffs >= maxCutoffs;
           try {
             // A previous worker cut this turn off at its deadline: a close, not a crash.
-            const cutOff = state.previousCutoff === messageId;
+            const cutOff = !closing && state.previousCutoff === messageId;
             // A cancel the log holds ends the turn as cancelled, with no
             // model request: a resume and then a cancel would let one go out
             // (`tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`).
-            const cancelled = state.cancelOpen && state.openTurn?.id === messageId;
+            const cancelled = closing || (state.cancelOpen && state.openTurn?.id === messageId);
             turn = harness.resume({ yieldAt, ...(spent ? { rerun: false } : {}), ...(cutOff ? { afterCutoff: true } : {}), ...(cancelled ? { cancelled: true } : {}) });
           } catch (error) {
             await fenced({ k: "stopped", messageId });
@@ -2638,20 +2664,13 @@ class SessionWorker {
           if ((state.stops.get(messageId) ?? 0) >= maxHarnessStops) {
             // An engine that stops each time it starts this turn would hold
             // the session forever; the turn ends with an error instead.
-            await fenced({ k: "ended", messageId });
-            ui.push({ type: "turn_end", messageId, stopReason: "error", usage: {}, error: { name: "Error", message: `the engine stopped each of the ${maxHarnessStops} times it started this turn` } });
-            await ui.settle();
-            state = this.fold(await log.read());
-            tellEnded(state);
+            const event = { type: "turn_end", messageId, stopReason: "error", usage: {}, error: { name: "Error", message: `the engine stopped each of the ${maxHarnessStops} times it started this turn` } };
+            if (!(await endTurn(messageId, event))) return failed ? broken() : "fenced";
             continue;
           }
           if (next.cancelled) {
             // Its own cancel came before it started, so it never runs.
-            await fenced({ k: "ended", messageId });
-            ui.push({ type: "turn_end", messageId, stopReason: "cancelled", usage: {} });
-            await ui.settle();
-            state = this.fold(await log.read());
-            tellEnded(state);
+            if (!(await endTurn(messageId, { type: "turn_end", messageId, stopReason: "cancelled", usage: {} }))) return failed ? broken() : "fenced";
             continue;
           }
           // Each prompt runs with the context its caller gave and its session
@@ -2667,14 +2686,10 @@ class SessionWorker {
           const withImages = await resolvePromptImages(log.images, next.input);
           if (withImages.missing) {
             // A history without the image is not the one its caller sent.
-            await fenced({ k: "ended", messageId });
             const message = withImages.corrupt
               ? `the session's image store holds other bytes under image ${withImages.missing}`
               : `the session's image store does not hold image ${withImages.missing}`;
-            ui.push({ type: "turn_end", messageId, stopReason: "error", usage: {}, error: { name: "Error", message } });
-            await ui.settle();
-            state = this.fold(await log.read());
-            tellEnded(state);
+            if (!(await endTurn(messageId, { type: "turn_end", messageId, stopReason: "error", usage: {}, error: { name: "Error", message } }))) return failed ? broken() : "fenced";
             continue;
           }
           try {
@@ -2691,8 +2706,8 @@ class SessionWorker {
         else if (spent && !(open.calls?.length > 0)) turn.cancel();
         else if (this.handingOff) this.yielding = askToYield(turn);
         // A new turn takes the steers sent while it waited to start.
-        const joining = fresh ? { ...state, steers: state.pending[0]?.joiners ?? [], endOpen: state.pending[0]?.ends === true } : state;
-        const outcome = await this.drive(log, harness, turn, messageId, joining, ui, () => endsStored > endsBefore, disarm);
+        const joining = closing ? { inputKeys: [], maxCursor: 0, steers: [] } : fresh ? { ...state, steers: state.pending[0]?.joiners ?? [], endOpen: state.pending[0]?.ends === true } : state;
+        const outcome = await this.drive(log, harness, turn, messageId, joining, closing ? null : ui, () => endsStored > endsBefore, disarm);
         turnNow = null;
         if (outcome === "fenced") return "fenced";
         if (outcome === "yielded" || outcome === "cutoff") {
@@ -2714,9 +2729,9 @@ class SessionWorker {
           await harness.close().catch(() => {});
           harness = null;
           await chain;
-          if (failed) return broken();
-          state = this.fold(await log.read());
+          if (!(await owns())) return failed ? broken() : "fenced";
           if (state.openTurn?.id !== messageId && state.taken(messageId)) {
+            if (closing) return unusable(outcome.stopped);
             // Its end landed before its engine stopped, so it ended, though
             // how is unknown.
             ui.push({ type: "turn_end", messageId, stopReason: "unknown", usage: {} });
@@ -2727,27 +2742,15 @@ class SessionWorker {
           return unusable(outcome.stopped);
         }
         const { result } = outcome;
-        if (fresh && !failed && !started.has(messageId)) {
-          // A turn that ended before writing a record, such as a prompt the
-          // harness refused or one a cancel stopped first, is done too. The
-          // log says so before its viewers hear it ended, so a retry that
-          // reads the log finds it ended.
-          state = this.fold(await log.read());
-          if (!state.taken(messageId)) await fenced({ k: "ended", messageId });
-        }
-        // The turn's records have landed, so its viewers hear it ended now;
-        // the log is read after, for what comes next.
-        ui.push({ type: "turn_end", messageId, stopReason: result.stopReason, usage: result.usage ?? {}, ...(result.error ? { error: result.error } : {}) });
-        await ui.settle();
-        state = this.fold(await log.read());
-        tellEnded(state);
+        const event = { type: "turn_end", messageId, stopReason: result.stopReason, usage: result.usage ?? {}, ...(result.error ? { error: result.error } : {}) };
+        const unstarted = fresh && !started.has(messageId);
+        if (closing ? !(await owns()) : !(await endTurn(messageId, event, unstarted, !unstarted && endsStored > endsBefore))) return failed ? broken() : "fenced";
         if (!fresh && !failed && harness.openTurn?.id === messageId) {
           // A harness that leaves a turn open after it ended would run it
           // again forever; the worker stops instead.
           agent.emit("session.error", { sessionId: this.sessionId, error: { name: "Error", message: `turn ${messageId} ended but stayed open` } });
           break;
         }
-        if (state.lastLease?.holder !== this.holder && !failed) return "fenced";
       }
       if (failed) {
         await harness.close();
@@ -2870,13 +2873,13 @@ class SessionWorker {
     // An open turn whose engine kept stopping is cancelled the way a user
     // would, so the prompts behind it can run.
     if (state.cancelOpen || (state.stuck && state.openTurn?.id === messageId)) turn.cancel();
-    const unregisterReader = registerSteerReader(this.backend, this.sessionId, apply);
-    const unwatch = log.watch?.(() => { void apply(); });
-    const timer = this.backend.pollMs ? setInterval(() => { void apply(); }, this.backend.pollMs) : null;
-    void apply();
+    const unregisterReader = ui ? registerSteerReader(this.backend, this.sessionId, apply) : () => {};
+    const unwatch = ui ? log.watch?.(() => { void apply(); }) : undefined;
+    const timer = ui && this.backend.pollMs ? setInterval(() => { void apply(); }, this.backend.pollMs) : null;
+    if (ui) void apply();
     let result;
     try {
-      for await (const event of turn) ui.push({ ...event, messageId });
+      for await (const event of turn) ui?.push({ ...event, messageId });
       result = await turn.result;
     } catch (error) {
       if (isFenced(error)) return "fenced";
@@ -2907,8 +2910,8 @@ class SessionWorker {
     // A turn handed back at the deadline continues in the next delivery,
     // like one that yielded, unless its end already landed in the log.
     if (!endedInLog() && (result.stopReason === "yielded" || (this.stopping && result.stopReason === "cancelled"))) {
-      ui.push({ type: "turn_yield", messageId });
-      await ui.settle();
+      ui?.push({ type: "turn_yield", messageId });
+      await ui?.settle();
       return result.stopReason === "yielded" ? "yielded" : "cutoff";
     }
     return { result };
@@ -3308,6 +3311,7 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         chosenDurability = chosen;
         const created = await createBackend(chosen);
         await created.start?.();
+        if (closed) return created;
         unlisten = created.listen((delivered, meta) => {
           // Only which input a delivery names is read from it: the rest of
           // its body, which a forged delivery would choose, is ignored.
@@ -3352,6 +3356,10 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
     // queue, with `delivery` naming the queue's message and attempt, or with
     // `inRequest` from the request that took the prompt.
     const receive = (created, message, delivery, { inRequest = false, handoff = null, backstop = null } = {}) => {
+      if (closed) {
+        void backstop?.catch(() => {});
+        return created.queueDurable || created.durability?.owned === false ? Promise.reject(new Error(`${label} is closed`)) : Promise.resolve(undefined);
+      }
       const worker = hold(created, message.sessionId);
       // A process handing off takes no new work: the queue delivers the message
       // again, to another process (tests/tla/sdk/DurableHandOff.tla HStart).
@@ -3985,6 +3993,8 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
         if (closed) return;
         closed = true;
         leaveGroup(agentsByName, agentName, registered, member);
+        unlisten?.();
+        unlisten = null;
         while (active.size > 0) await Promise.allSettled([...active]);
         if (backendPromise) {
           const created = await backendPromise.catch(() => null);

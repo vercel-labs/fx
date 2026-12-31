@@ -624,7 +624,7 @@ function createNativeCoreRuntime(addon, options) {
     },
     takeAttachment(id) { return addon.takeCoreAttachment(core, id); },
     discardAttachments() { addon.discardCoreAttachments(core); },
-    closeStdin() { addon.closeCore(core); },
+    closeStdin() { if (settled) return; addon.closeCore(core); },
     abortHostEffects,
     abort(error) {
       if (error) finish(1, error);

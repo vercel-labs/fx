@@ -43,6 +43,9 @@ pub const std_options: std.Options = if (build_options.coverage) .{
 } else .{};
 const max_drain_bytes = 1024 * 1024;
 const max_input_bytes = 8 * 1024 * 1024;
+// Extra FIFO headroom above max_input_bytes for single control frames (covers a
+// worst-case JSON-escaped 64 KiB steer plus trailing cancel/yield frames).
+const max_control_input_bytes = 512 * 1024;
 const max_output_bytes = 8 * 1024 * 1024;
 const max_output_message_bytes = 64 * 1024 * 1024;
 const max_fetch_request_bytes = 8 * 1024 * 1024;
@@ -131,6 +134,26 @@ comptime {
     }
 }
 
+const control_input_methods = [_][]const u8{
+    "session/cancel",
+    "$/cancel_request",
+    "libfx/steer",
+    "libfx/withdraw",
+    "libfx/yield",
+    "libfx/handoff",
+    "libfx/snapshot",
+};
+
+noinline fn isControlFrame(alloc: Allocator, data: []const u8) !bool {
+    if (std.mem.findScalar(u8, data, '\n') != data.len - 1) return false;
+    var msg = jsonrpc.parseMessage(alloc, data[0 .. data.len - 1]) catch |err| {
+        return if (err == error.OutOfMemory) error.OutOfMemory else false;
+    };
+    defer jsonrpc.freeMessage(alloc, &msg);
+    for (control_input_methods) |method| if (std.mem.eql(u8, msg.method, method)) return true;
+    return false;
+}
+
 const InputQueue = struct {
     mutex: std.Io.Mutex = .init,
     wake: std.Io.Condition = .init,
@@ -165,8 +188,14 @@ const InputQueue = struct {
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);
         if (self.closed) return error.InputClosed;
+        if (data.len == 0) return;
         const queued = self.bytes.items.len - self.offset;
-        if (data.len > max_input_bytes or queued > max_input_bytes - data.len) return error.InputQueueFull;
+        if (data.len > max_input_bytes or queued > max_input_bytes - data.len) {
+            const limit = max_input_bytes + max_control_input_bytes;
+            if (data.len > max_control_input_bytes or queued > limit - data.len or !try isControlFrame(alloc, data)) {
+                return error.InputQueueFull;
+            }
+        }
         if (self.offset > 0) {
             @memmove(self.bytes.items[0..queued], self.bytes.items[self.offset..]);
             self.bytes.items.len = queued;

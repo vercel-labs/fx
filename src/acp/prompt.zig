@@ -3063,7 +3063,7 @@ pub fn handlePromptWithInputId(
     var prior_image_catalog_opt: ?[]types.ImageAttachment = try session.session_rt.snapshotImageCatalog(alloc, &.{});
     scope.prior_image_catalog = &prior_image_catalog_opt;
     // The turn a stop left open carries the images it was given.
-    if (session.sink.leftTurn()) |left| {
+    if (leftTurnEnded(session)) |left| {
         const merged = try session_runtime.merge_image_catalog_history_turn(alloc, prior_image_catalog_opt.?, left);
         types.freeImageAttachmentSlice(alloc, prior_image_catalog_opt.?);
         prior_image_catalog_opt = merged;
@@ -3192,11 +3192,11 @@ pub fn handlePromptWithInputId(
     }
     if (prompt_input.continue_recovery and session.sink.keeps(.checkpoints)) {
         // A session whose host keeps checkpoints resumes the turn a stop left.
-        if (session.sink.leftTurn() == null) return noInterruptedTurn();
+        const left_turn = leftTurnEnded(session) orelse return noInterruptedTurn();
         // A turn its host cancelled ends as cancelled, with no rerun and no
         // model request, whether the store holds the cancel or the host
         // does (D108, `tests/tla/sdk/CancelMark.tla` `CancelledTurnNeverSent`).
-        if (session.sink.leftTurnCancelled() or prompt_input.resume_cancelled) {
+        if (left_turn.interrupted.terminal_reason == .cancelled or prompt_input.resume_cancelled) {
             try endCancelledResume(alloc, state.alloc, session);
             return .{ .stop_reason = .cancelled };
         }
@@ -3241,7 +3241,7 @@ pub fn handlePromptWithInputId(
             session.sink.resumeStoreRefused();
             break :stored false;
         };
-        session.sink.dropLeftTurn();
+        dropLeftTurn(session);
         recovery_resume = .{ .crashes = crashes };
         continued_turn = if (yielded_turn) .yielded else .interrupted;
         // At the crash-loop guard the turn ends with no rerun and no send.
@@ -3289,11 +3289,11 @@ pub fn handlePromptWithInputId(
                 .message = "This session does not support durable recovery",
             },
         };
-    } else if (session.sink.leftTurnEnded()) |turn| {
+    } else if (leftTurnEnded(session)) |turn| {
         // A new prompt instead of a resume ends the turn a stop left as
         // interrupted, and one its host cancelled as cancelled.
         try persistAcpHistoryTurn(alloc, session, turn, null, null);
-        session.sink.dropLeftTurn();
+        dropLeftTurn(session);
         session.steering.allowAccepting(state.alloc);
     }
 
@@ -6247,22 +6247,35 @@ fn endJournalTurn(alloc: Allocator, session_alloc: Allocator, session: *server.A
     try session.sink.turnEndedUncommitted(alloc);
 }
 
+noinline fn leftTurnEnded(session: *server.ActiveSessionState) ?HistoryTurn {
+    if (!session.sink.keeps(.checkpoints)) return null;
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    return session.sink.leftTurnEnded();
+}
+
+noinline fn dropLeftTurn(session: *server.ActiveSessionState) void {
+    session.session_write_mutex.lockUncancelable(io_mod.getIo());
+    defer session.session_write_mutex.unlock(io_mod.getIo());
+    session.sink.dropLeftTurn();
+}
+
 /// Ends the turn a stop left that its host cancelled, as a cancel ends a
 /// running turn: the steers it accepted and never placed, before the stop and
 /// during this resume, go back to the host as withdrawn, and it commits as
 /// interrupted. Nothing reruns and no model request goes out. `session_alloc`
 /// owns the queued steering.
 fn endCancelledResume(alloc: Allocator, session_alloc: Allocator, session: *server.ActiveSessionState) !void {
-    {
+    var turn = turn: {
         session.session_write_mutex.lockUncancelable(io_mod.getIo());
         defer session.session_write_mutex.unlock(io_mod.getIo());
         const withdrawn = try session.sink.withdrawLeftInputs();
         if (withdrawn > 0) debug_trace.logf("acp", "handed back unplaced libfx steers count={d} reason=cancelled_resume", .{withdrawn});
-    }
-    var turn = session.sink.leftTurn().?;
+        break :turn session.sink.leftTurn().?;
+    };
     turn.interrupted.terminal_reason = .cancelled;
     try persistAcpHistoryTurn(alloc, session, turn, null, session_alloc);
-    session.sink.dropLeftTurn();
+    dropLeftTurn(session);
     debug_trace.logf("session", "event=libfx_journal_cancelled_turn_ended session={s} sent=none", .{session.session_id});
 }
 
@@ -14217,5 +14230,380 @@ test "ACP randomized bridge capability and same-session reload sequence stays us
                 }
             },
         }
+    }
+}
+
+test "leftTurn journal drops hold session_write_mutex across endCancelledResume, resume, and abandon" {
+    const alloc = std.testing.allocator;
+    const LockProbe = struct {
+        child: Allocator,
+        mutex: *std.Io.Mutex,
+        armed: std.atomic.Value(bool) = .init(false),
+        frees_checked: std.atomic.Value(usize) = .init(0),
+        unlocked_frees: std.atomic.Value(usize) = .init(0),
+
+        fn allocator(self: *@This()) Allocator {
+            return .{ .ptr = self, .vtable = &vtable };
+        }
+
+        const vtable: Allocator.VTable = .{
+            .alloc = allocFn,
+            .resize = resizeFn,
+            .remap = remapFn,
+            .free = freeFn,
+        };
+
+        fn allocFn(raw: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.child.rawAlloc(len, alignment, ret_addr);
+        }
+
+        fn resizeFn(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.child.rawResize(memory, alignment, new_len, ret_addr);
+        }
+
+        fn remapFn(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            return self.child.rawRemap(memory, alignment, new_len, ret_addr);
+        }
+
+        fn freeFn(raw: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            if (self.armed.load(.acquire)) {
+                _ = self.frees_checked.fetchAdd(1, .acq_rel);
+                if (self.mutex.tryLock()) {
+                    self.mutex.unlock(io_mod.getIo());
+                    _ = self.unlocked_frees.fetchAdd(1, .acq_rel);
+                }
+            }
+            self.child.rawFree(memory, alignment, ret_addr);
+        }
+    };
+    const CancellingWire = struct {
+        session: *server.ActiveSessionState,
+
+        fn append(_: *anyopaque, _: Allocator, _: []const u8) anyerror!void {}
+        fn flush(raw: *anyopaque, _: Allocator, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.session.cancel_flag.store(true, .seq_cst);
+            self.session.turn_cancel.store(true, .seq_cst);
+            return error.Cancelled;
+        }
+    };
+    const makeCheckpoint = struct {
+        fn build(a: Allocator) !session_codec.RecoveryCheckpoint {
+            return .{
+                .turn_id = 1,
+                .user = .{ .text = try a.dupe(u8, "left prompt") },
+                .assistant_source = try a.dupe(u8, "partial reply"),
+                .cause = .network_interrupted,
+                .action = .retrying_request,
+                .authority = .{ .provider = .gateway, .model = try a.dupe(u8, "fake/model") },
+                .requested_fast_mode = false,
+                .fast_mode = false,
+                .max_provider_attempts = 3,
+                .consumed_provider_attempts = 0,
+                .outstanding_reservation = true,
+            };
+        }
+    }.build;
+
+    AcpContextRegistryFixture.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var state = try initTestAcpState(alloc, workspace, .ask);
+    defer state.deinit();
+    state.cfg.minimal_kernel = true;
+    state.cfg.allow_acp_mcp = false;
+    state.cfg.allow_native_tools = false;
+    state.cfg.auth_mode = .host_managed;
+    state.credential_source = .host_managed;
+    state.cfg.provider_set.gateway.model_catalog = null;
+    state.cfg.home_override = workspace;
+    state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    var wire_ctx = CancellingWire{ .session = session };
+    var probe = LockProbe{ .child = alloc, .mutex = &session.session_write_mutex };
+    try session.sink.openJournalForTest(probe.allocator(), session.session_id, .{
+        .context = &wire_ctx,
+        .append_fn = CancellingWire.append,
+        .flush_fn = CancellingWire.flush,
+    }, false);
+    defer {
+        probe.armed.store(false, .release);
+        session.sink.close();
+        session.sink = .none;
+    }
+
+    // 1. endCancelledResume drops pending_resume while holding session_write_mutex.
+    var cp1 = try makeCheckpoint(alloc);
+    defer cp1.deinit(alloc);
+    session.sink.openProgressForTest();
+    try session.sink.turnYielded(cp1);
+    probe.armed.store(true, .release);
+    try endCancelledResume(alloc, alloc, session);
+    probe.armed.store(false, .release);
+    try std.testing.expect(probe.frees_checked.load(.acquire) > 0);
+    try std.testing.expectEqual(@as(usize, 0), probe.unlocked_frees.load(.acquire));
+
+    // 2. handlePromptWithInputId (cancelled resume path) drops pending_resume under lock.
+    probe.frees_checked.store(0, .release);
+    probe.unlocked_frees.store(0, .release);
+    var cp2 = try makeCheckpoint(alloc);
+    defer cp2.deinit(alloc);
+    session.sink.openProgressForTest();
+    try session.sink.turnYielded(cp2);
+    server.markCancelling(session);
+    var usage: types.Usage = .{};
+    var msg_resume = jsonrpc.Message{
+        .id = .{ .integer = 1 },
+        .method = "session/prompt",
+        .params_raw = "{\"sessionId\":\"session_1\",\"prompt\":[],\"_meta\":{\"fx\":{\"continueRecovery\":true}}}",
+    };
+    probe.armed.store(true, .release);
+    const resume_outcome = try handlePromptWithInputId(&state, alloc, &msg_resume, "code", .ask, &usage, null, .turn, null);
+    probe.armed.store(false, .release);
+    try std.testing.expectEqual(TerminalOutcome{ .stop_reason = .cancelled }, resume_outcome);
+    try std.testing.expect(probe.frees_checked.load(.acquire) > 0);
+    try std.testing.expectEqual(@as(usize, 0), probe.unlocked_frees.load(.acquire));
+
+    // 3. handlePromptWithInputId (resumed path whose flush returns Cancelled) drops pending_resume under lock.
+    probe.frees_checked.store(0, .release);
+    probe.unlocked_frees.store(0, .release);
+    session.cancel_flag.store(false, .seq_cst);
+    session.turn_cancel.store(false, .seq_cst);
+    var cp3 = try makeCheckpoint(alloc);
+    defer cp3.deinit(alloc);
+    session.sink.openProgressForTest();
+    try session.sink.turnYielded(cp3);
+    probe.armed.store(true, .release);
+    const flush_cancelled_outcome = try handlePromptWithInputId(&state, alloc, &msg_resume, "code", .ask, &usage, null, .turn, null);
+    probe.armed.store(false, .release);
+    try std.testing.expectEqual(TerminalOutcome{ .stop_reason = .cancelled }, flush_cancelled_outcome);
+    try std.testing.expect(probe.frees_checked.load(.acquire) > 0);
+    try std.testing.expectEqual(@as(usize, 0), probe.unlocked_frees.load(.acquire));
+
+    // 4. handlePromptWithInputId (new prompt abandoning leftTurn) drops pending_resume under lock.
+    probe.frees_checked.store(0, .release);
+    probe.unlocked_frees.store(0, .release);
+    session.cancel_flag.store(true, .seq_cst);
+    session.turn_cancel.store(true, .seq_cst);
+    var cp4 = try makeCheckpoint(alloc);
+    defer cp4.deinit(alloc);
+    session.sink.openProgressForTest();
+    try session.sink.turnYielded(cp4);
+    var msg_abandon = jsonrpc.Message{
+        .id = .{ .integer = 2 },
+        .method = "session/prompt",
+        .params_raw = "{\"sessionId\":\"session_1\",\"prompt\":[{\"type\":\"text\",\"text\":\"new prompt\"}]}",
+    };
+    probe.armed.store(true, .release);
+    const abandon_outcome = try handlePromptWithInputId(&state, alloc, &msg_abandon, "code", .ask, &usage, null, .turn, null);
+    probe.armed.store(false, .release);
+    try std.testing.expectEqual(TerminalOutcome{ .stop_reason = .cancelled }, abandon_outcome);
+    try std.testing.expect(probe.frees_checked.load(.acquire) > 0);
+    try std.testing.expectEqual(@as(usize, 0), probe.unlocked_frees.load(.acquire));
+}
+
+test "leftTurnEnded and dropLeftTurn wait on session_write_mutex and never deadlock with concurrent cancel or snapshot" {
+    const alloc = std.testing.allocator;
+    const Wire = struct {
+        session: *server.ActiveSessionState,
+        fn append(_: *anyopaque, _: Allocator, _: []const u8) anyerror!void {}
+        fn flush(raw: *anyopaque, _: Allocator, _: []const u8) anyerror!void {
+            const self: *@This() = @ptrCast(@alignCast(raw));
+            self.session.cancel_flag.store(true, .seq_cst);
+            self.session.turn_cancel.store(true, .seq_cst);
+            return error.Cancelled;
+        }
+    };
+    const makeCheckpoint = struct {
+        fn build(a: Allocator) !session_codec.RecoveryCheckpoint {
+            return .{
+                .turn_id = 1,
+                .user = .{ .text = try a.dupe(u8, "left prompt") },
+                .assistant_source = try a.dupe(u8, "partial reply"),
+                .cause = .network_interrupted,
+                .action = .retrying_request,
+                .authority = .{ .provider = .gateway, .model = try a.dupe(u8, "fake/model") },
+                .requested_fast_mode = false,
+                .fast_mode = false,
+                .max_provider_attempts = 3,
+                .consumed_provider_attempts = 0,
+                .outstanding_reservation = true,
+            };
+        }
+    }.build;
+
+    AcpContextRegistryFixture.reset();
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const workspace = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(workspace);
+    var state = try initTestAcpState(alloc, workspace, .ask);
+    defer state.deinit();
+    state.cfg.minimal_kernel = true;
+    state.cfg.allow_acp_mcp = false;
+    state.cfg.allow_native_tools = false;
+    state.cfg.auth_mode = .host_managed;
+    state.credential_source = .host_managed;
+    state.cfg.provider_set.gateway.model_catalog = null;
+    state.cfg.home_override = workspace;
+    state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    var wire = Wire{ .session = session };
+    try session.sink.openJournalForTest(alloc, session.session_id, .{
+        .context = &wire,
+        .append_fn = Wire.append,
+        .flush_fn = Wire.flush,
+    }, false);
+    defer {
+        session.sink.close();
+        session.sink = .none;
+    }
+
+    // Holding session_write_mutex blocks leftTurnEnded until released, so it
+    // observes cancel_marked written while the lock was held.
+    var cp = try makeCheckpoint(alloc);
+    defer cp.deinit(alloc);
+    session.sink.openProgressForTest();
+    try session.sink.turnYielded(cp);
+
+    const Reader = struct {
+        session: *server.ActiveSessionState,
+        entered: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+        saw_cancelled: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.entered.store(true, .release);
+            const found = leftTurnEnded(self.session);
+            self.saw_cancelled.store(found != null and found.?.interrupted.terminal_reason == .cancelled, .release);
+            self.done.store(true, .release);
+        }
+    };
+    const io = io_mod.getIo();
+    session.session_write_mutex.lockUncancelable(io);
+    var reader = Reader{ .session = session };
+    const reader_thread = try std.Thread.spawn(.{}, Reader.run, .{&reader});
+    while (!reader.entered.load(.acquire)) std.atomic.spinLoopHint();
+    for (0..256) |_| {
+        std.atomic.spinLoopHint();
+        try std.testing.expect(!reader.done.load(.acquire));
+    }
+    try session.sink.turnCancelling();
+    session.session_write_mutex.unlock(io);
+    reader_thread.join();
+    try std.testing.expect(reader.saw_cancelled.load(.acquire));
+
+    // Holding session_write_mutex also blocks dropLeftTurn until released.
+    const Dropper = struct {
+        session: *server.ActiveSessionState,
+        entered: std.atomic.Value(bool) = .init(false),
+        done: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            self.entered.store(true, .release);
+            dropLeftTurn(self.session);
+            self.done.store(true, .release);
+        }
+    };
+    session.session_write_mutex.lockUncancelable(io);
+    var dropper = Dropper{ .session = session };
+    const dropper_thread = try std.Thread.spawn(.{}, Dropper.run, .{&dropper});
+    while (!dropper.entered.load(.acquire)) std.atomic.spinLoopHint();
+    for (0..256) |_| {
+        std.atomic.spinLoopHint();
+        try std.testing.expect(!dropper.done.load(.acquire));
+        try std.testing.expect(session.sink.leftTurn() != null);
+    }
+    session.session_write_mutex.unlock(io);
+    dropper_thread.join();
+    try std.testing.expect(session.sink.leftTurn() == null);
+
+    // Concurrent markCancelling + locked snapshot racing with handlePromptWithInputId
+    // across 64 seeded iterations (both resume and abandon) finishes without deadlock.
+    var prng = std.Random.DefaultPrng.init(0x5eed_1e47);
+    const rng = prng.random();
+    const Racer = struct {
+        session: *server.ActiveSessionState,
+        alloc: Allocator,
+        go: std.atomic.Value(bool) = .init(false),
+        stop: std.atomic.Value(bool) = .init(false),
+        failed: std.atomic.Value(bool) = .init(false),
+
+        fn run(self: *@This()) void {
+            while (!self.go.load(.acquire)) std.atomic.spinLoopHint();
+            var scratch = std.heap.ArenaAllocator.init(self.alloc);
+            defer scratch.deinit();
+            while (!self.stop.load(.acquire)) {
+                server.markCancelling(self.session);
+                self.session.session_write_mutex.lockUncancelable(io_mod.getIo());
+                _ = self.session.sink.snapshot(scratch.allocator(), &self.session.session_rt, .{}) catch {
+                    self.failed.store(true, .release);
+                };
+                self.session.session_write_mutex.unlock(io_mod.getIo());
+                _ = scratch.reset(.retain_capacity);
+                std.atomic.spinLoopHint();
+            }
+        }
+    };
+    for (0..64) |iter| {
+        var iter_state = try initTestAcpState(alloc, workspace, .ask);
+        defer iter_state.deinit();
+        iter_state.cfg.minimal_kernel = true;
+        iter_state.cfg.allow_acp_mcp = false;
+        iter_state.cfg.allow_native_tools = false;
+        iter_state.cfg.auth_mode = .host_managed;
+        iter_state.credential_source = .host_managed;
+        iter_state.cfg.provider_set.gateway.model_catalog = null;
+        iter_state.cfg.home_override = workspace;
+        iter_state.writer = jsonrpc.Writer.initCallback(null, discardFrameForTest);
+        const iter_session = &iter_state.active_session.?;
+        iter_session.steering.open(alloc);
+        var iter_wire = Wire{ .session = iter_session };
+        try iter_session.sink.openJournalForTest(alloc, iter_session.session_id, .{
+            .context = &iter_wire,
+            .append_fn = Wire.append,
+            .flush_fn = Wire.flush,
+        }, false);
+        defer {
+            iter_session.sink.close();
+            iter_session.sink = .none;
+        }
+        var iter_cp = try makeCheckpoint(alloc);
+        defer iter_cp.deinit(alloc);
+        iter_session.sink.openProgressForTest();
+        try iter_session.sink.turnYielded(iter_cp);
+        const is_resume = rng.boolean();
+        if (rng.boolean()) {
+            iter_session.cancel_flag.store(true, .seq_cst);
+            iter_session.turn_cancel.store(true, .seq_cst);
+        } else if (!is_resume) {
+            iter_session.cancel_flag.store(true, .seq_cst);
+            iter_session.turn_cancel.store(true, .seq_cst);
+        }
+        var racer = Racer{ .session = iter_session, .alloc = alloc };
+        const thread = try std.Thread.spawn(.{}, Racer.run, .{&racer});
+        racer.go.store(true, .release);
+        var msg = jsonrpc.Message{
+            .id = .{ .integer = @intCast(iter + 1) },
+            .method = "session/prompt",
+            .params_raw = if (is_resume)
+                "{\"sessionId\":\"session_1\",\"prompt\":[],\"_meta\":{\"fx\":{\"continueRecovery\":true}}}"
+            else
+                "{\"sessionId\":\"session_1\",\"prompt\":[{\"type\":\"text\",\"text\":\"abandon\"}]}",
+        };
+        var usage: types.Usage = .{};
+        const outcome = try handlePromptWithInputId(&iter_state, alloc, &msg, "code", .ask, &usage, null, .turn, null);
+        racer.stop.store(true, .release);
+        thread.join();
+        try std.testing.expect(!racer.failed.load(.acquire));
+        try std.testing.expectEqual(TerminalOutcome{ .stop_reason = .cancelled }, outcome);
     }
 }

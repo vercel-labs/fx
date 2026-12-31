@@ -1071,3 +1071,474 @@ raise SystemExit(0)
             self.assertEqual(call["proxy"], {}, call)
         for call in publishes:
             self._assert_publish_flags(call["args"][1:])
+
+
+import gzip as _gzip
+import http.server as _http_server
+import threading as _threading
+
+
+def _pad512(data: bytes) -> bytes:
+    rem = len(data) % 512
+    return data if rem == 0 else data + b"\x00" * (512 - rem)
+
+
+def _ustar_header(
+    name: bytes,
+    size: int,
+    *,
+    typeflag: bytes = b"0",
+    magic_version: bytes = b"ustar\x0000",
+    node_tar_octal: bool = True,
+    linkname: bytes = b"",
+    prefix: bytes = b"",
+    pad: bytes = b"",
+    uname: bytes = b"",
+    name_tail: bytes = b"",
+    size_raw: bytes | None = None,
+    chksum_raw: bytes | None = None,
+    bad_chksum: bool = False,
+) -> bytes:
+    buf = bytearray(512)
+    buf[0 : len(name)] = name
+    if name_tail:
+        buf[len(name) + 1 : len(name) + 1 + len(name_tail)] = name_tail
+    buf[100:108] = b"000644 \x00" if node_tar_octal else b"0000644\x00"
+    if size_raw is not None:
+        buf[124:136] = size_raw
+    else:
+        buf[124:136] = (f"{size:010o} \x00" if node_tar_octal else f"{size:011o}\x00").encode("ascii")
+    buf[136:148] = b"3560116604 \x00" if node_tar_octal else b"00000000000\x00"
+    buf[148:156] = b"        "
+    buf[156:157] = typeflag
+    buf[157 : 157 + len(linkname)] = linkname
+    buf[257 : 257 + len(magic_version)] = magic_version
+    buf[265 : 265 + len(uname)] = uname
+    if node_tar_octal:
+        buf[329:337] = b"000000 \x00"
+        buf[337:345] = b"000000 \x00"
+    buf[345 : 345 + len(prefix)] = prefix
+    buf[500 : 500 + len(pad)] = pad
+    chk = sum(buf) + (1 if bad_chksum else 0)
+    if chksum_raw is not None:
+        buf[148:156] = chksum_raw
+    else:
+        buf[148:156] = (f"{chk:06o} \x00" if node_tar_octal else f"{chk:06o}\x00 ").encode("ascii")
+    return bytes(buf)
+
+
+def _ustar_entry(name: bytes, body: bytes, **kwargs) -> bytes:
+    return _ustar_header(name, len(body), **kwargs) + _pad512(body)
+
+
+def _pax_record(key: bytes, value: bytes) -> bytes:
+    rest = b" " + key + b"=" + value + b"\n"
+    total = len(rest) + 1
+    while len(str(total).encode("ascii")) + len(rest) != total:
+        total = len(str(total).encode("ascii")) + len(rest)
+    return str(total).encode("ascii") + rest
+
+
+def _raw_tgz(tar_body: bytes, *, eof_blocks: int = 2) -> bytes:
+    return _gzip.compress(tar_body + b"\x00" * (512 * eof_blocks), mtime=0)
+
+
+def _pax_multiline_comment_tarball(first_manifest: dict[str, object], second_manifest: dict[str, object]) -> bytes:
+    first = json.dumps(first_manifest).encode("utf-8")
+    second = json.dumps(second_manifest).encode("utf-8")
+    embedded = _pax_record(b"path", b"package/package.json")[:-1]
+    pax = _pax_record(b"comment", b"x\n" + embedded)
+    return _raw_tgz(
+        _ustar_entry(b"package/package.json", first)
+        + _ustar_entry(b"PaxHeader/extra.txt", pax, typeflag=b"x")
+        + _ustar_entry(b"package/extra.txt", second)
+    )
+
+
+class PublishArchiveHeaderValidationTests(unittest.TestCase):
+    setUp = PublishStepManifestCheckTests.setUp
+    _run_guard = PublishStepManifestCheckTests._run_guard
+    PUBLISH_STEP = PublishStepManifestCheckTests.PUBLISH_STEP
+    FAKE_NPM_PROBE = PublishStepManifestCheckTests.FAKE_NPM_PROBE
+
+    def _clean_manifest_bytes(self, name: str = "libfx", version: str = VERSION) -> bytes:
+        return json.dumps(_valid_manifest(name, version)).encode("utf-8")
+
+    def _clean_entry(self, name: str = "libfx", version: str = VERSION, **kwargs) -> bytes:
+        return _ustar_entry(b"package/package.json", self._clean_manifest_bytes(name, version), **kwargs)
+
+    def _write_node_tar_bundle(self, version: str = VERSION) -> None:
+        if self.artifacts.exists():
+            shutil.rmtree(self.artifacts)
+        (self.artifacts / "libfx-native").mkdir(parents=True)
+        for pkg in PACKAGES:
+            rel = "libfx-package.tgz" if pkg == "libfx" else f"libfx-native/{pkg[len('@libfx/'):]}.tgz"
+            extra = (
+                _ustar_entry(b"package/durable/local.mjs.map", b"{}")
+                + _ustar_entry(b"package/types/node.d.ts", b"export {};\n")
+                + _ustar_entry(b"package/LICENSE", b"Apache-2.0\n")
+                + _ustar_entry(b"package/empty.txt", b"")
+                if pkg == "libfx"
+                else _ustar_entry(b"package/index.js", b"export default 1;\n")
+                + _ustar_entry(b"package/libfx.node", b"\x00\x01\x02\x03")
+            )
+            (self.artifacts / rel).write_bytes(_raw_tgz(self._clean_entry(pkg, version) + extra))
+
+    def _assert_rejected(self, raw_bytes: bytes, label: str, *, rel: str = "libfx-package.tgz") -> None:
+        _write_valid_bundle(self.artifacts)
+        (self.artifacts / rel).write_bytes(raw_bytes)
+        res, calls = self._run_guard()
+        self.assertNotEqual(res.returncode, 0, f"{label} should fail; stdout={res.stdout!r} stderr={res.stderr!r}")
+        self.assertEqual(calls, [], f"{label} must fail before calling npm: {calls}")
+
+    def test_valid_ustar_and_npm_pack_archives_pass(self) -> None:
+        with self.subTest("node_tar_style_five_archives"):
+            self._write_node_tar_bundle()
+            res, calls = self._run_guard()
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(len(calls), 1, calls)
+
+        with self.subTest("tarfile_octal_style"):
+            _write_valid_bundle(self.artifacts)
+            (self.artifacts / "libfx-package.tgz").write_bytes(_raw_tgz(self._clean_entry(node_tar_octal=False)))
+            res, calls = self._run_guard()
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(len(calls), 1, calls)
+
+        with self.subTest("manifest_exact_64kib_limit"):
+            _write_valid_bundle(self.artifacts)
+            manifest = _valid_manifest("libfx")
+            manifest["description"] = ""
+            base = json.dumps(manifest).encode("utf-8")
+            manifest["description"] = "a" * (65536 - len(base))
+            body = json.dumps(manifest).encode("utf-8")
+            self.assertEqual(len(body), 65536)
+            (self.artifacts / "libfx-package.tgz").write_bytes(_raw_tgz(_ustar_entry(b"package/package.json", body)))
+            res, calls = self._run_guard()
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertEqual(len(calls), 1, calls)
+
+        npm_bin = shutil.which("npm")
+        if npm_bin is not None:
+            with self.subTest("real_npm_pack_output"):
+                _write_valid_bundle(self.artifacts)
+                pkg_dir = self.root / "pack-src"
+                out_dir = self.root / "pack-out"
+                pkg_dir.mkdir()
+                out_dir.mkdir()
+                (pkg_dir / "package.json").write_text(json.dumps(_valid_manifest("libfx"), indent=2) + "\n", encoding="utf-8")
+                (pkg_dir / "index.js").write_text("export const ok = true;\n", encoding="utf-8")
+                (pkg_dir / "README.md").write_text("# libfx\n", encoding="utf-8")
+                pack_npmrc = self.root / "pack.npmrc"
+                pack_npmrc.write_text("", encoding="utf-8")
+                pack_env = {
+                    "PATH": os.environ["PATH"],
+                    "HOME": str(self.root / "pack-home"),
+                    "NPM_CONFIG_CACHE": str(self.root / "pack-cache"),
+                    "NPM_CONFIG_USERCONFIG": str(pack_npmrc),
+                    "NPM_CONFIG_GLOBALCONFIG": "/dev/null",
+                }
+                pathlib.Path(pack_env["HOME"]).mkdir()
+                pack = subprocess.run(
+                    [npm_bin, "pack", str(pkg_dir), "--ignore-scripts", "--pack-destination", str(out_dir), "--quiet"],
+                    env=pack_env,
+                    cwd=self.root,
+                    capture_output=True,
+                    text=True,
+                    timeout=60,
+                )
+                self.assertEqual(pack.returncode, 0, pack.stdout + pack.stderr)
+                packed = list(out_dir.glob("*.tgz"))
+                self.assertEqual(len(packed), 1, packed)
+                shutil.copyfile(packed[0], self.artifacts / "libfx-package.tgz")
+                res, calls = self._run_guard()
+                self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+                self.assertEqual(len(calls), 1, calls)
+
+    def test_rejects_extended_and_non_regular_typeflags(self) -> None:
+        clean = self._clean_entry()
+        alt = json.dumps({**_valid_manifest("libfx"), "tag": "latest"}).encode("utf-8")
+        hidden_entry = _ustar_entry(b"package/package.json", alt)
+        pax_size = _pax_record(b"size", str(len(hidden_entry)).encode("ascii"))
+        pax_dup_path = _pax_record(b"path", b"package/a.txt") + _pax_record(b"path", b"package/package.json")
+        pax_rename = _pax_record(b"path", b"package/package.json")
+        cases: dict[str, bytes] = {
+            "pax_benign_comment": _raw_tgz(clean + _ustar_entry(b"PaxHeader/a.js", _pax_record(b"comment", b"note"), typeflag=b"x") + _ustar_entry(b"package/a.js", b"1")),
+            "pax_multiline_comment_path": _pax_multiline_comment_tarball(_valid_manifest("libfx"), {**_valid_manifest("libfx"), "tag": "latest"}),
+            "pax_size_override": _raw_tgz(clean + _ustar_entry(b"PaxHeader/a.bin", pax_size, typeflag=b"x") + _ustar_header(b"package/a.bin", 0) + hidden_entry),
+            "pax_duplicate_path": _raw_tgz(clean + _ustar_entry(b"PaxHeader/a.txt", pax_dup_path, typeflag=b"x") + _ustar_entry(b"package/a.txt", alt)),
+            "pax_rename_package_json": _raw_tgz(_ustar_entry(b"PaxHeader/a.txt", pax_rename, typeflag=b"x") + _ustar_entry(b"package/a.txt", alt)),
+            "pax_global_g": _raw_tgz(_ustar_entry(b"pax_global_header", _pax_record(b"comment", b"g"), typeflag=b"g") + clean),
+            "solaris_extended_X": _raw_tgz(clean + _ustar_entry(b"PaxHeader/a.js", _pax_record(b"comment", b"s"), typeflag=b"X") + _ustar_entry(b"package/a.js", b"1")),
+            "gnu_longname_L": _raw_tgz(clean + _ustar_entry(b"././@LongLink", b"package/long.js\x00", typeflag=b"L") + _ustar_entry(b"package/short.js", b"1")),
+            "gnu_longlink_K": _raw_tgz(clean + _ustar_entry(b"././@LongLink", b"package/a.js\x00", typeflag=b"K") + _ustar_entry(b"package/b.js", b"1")),
+            "gnu_sparse_S": _raw_tgz(clean + _ustar_entry(b"package/sparse.bin", b"", typeflag=b"S")),
+            "hardlink_1": _raw_tgz(clean + _ustar_header(b"package/hl.js", 0, typeflag=b"1", linkname=b"package/package.json")),
+            "symlink_2": _raw_tgz(clean + _ustar_header(b"package/sl.js", 0, typeflag=b"2", linkname=b"package.json")),
+            "char_device_3": _raw_tgz(clean + _ustar_header(b"package/chr", 0, typeflag=b"3")),
+            "block_device_4": _raw_tgz(clean + _ustar_header(b"package/blk", 0, typeflag=b"4")),
+            "directory_5": _raw_tgz(_ustar_header(b"package/", 0, typeflag=b"5") + clean),
+            "fifo_6": _raw_tgz(clean + _ustar_header(b"package/pipe", 0, typeflag=b"6")),
+            "old_nul_typeflag": _raw_tgz(clean + _ustar_entry(b"package/old.js", b"1", typeflag=b"\x00")),
+            "vendor_uppercase_A": _raw_tgz(clean + _ustar_entry(b"package/v.js", b"1", typeflag=b"A")),
+        }
+        for label, data in cases.items():
+            with self.subTest(case=label):
+                self._assert_rejected(data, label)
+
+    def test_rejects_malformed_headers_and_gzip_framing(self) -> None:
+        clean = self._clean_entry()
+        valid_tar = clean + b"\x00" * 1024
+        valid_gz = _gzip.compress(valid_tar, mtime=0)
+        second_gz = _gzip.compress(_ustar_entry(b"package/extra.js", b"1") + b"\x00" * 1024, mtime=0)
+        nonzero_pad = _ustar_header(b"package/a.js", 1) + b"x" + b"\x00" * 510 + b"\x01"
+        long_100 = b"package/" + b"a" * 92
+        self.assertEqual(len(long_100), 100)
+        base256_size = b"\x80" + b"\x00" * 10 + b"\x01"
+        ref_hdr = bytearray(_ustar_header(b"package/a.js", 1))
+        ref_hdr[148:156] = b"        "
+        ref_chk = sum(ref_hdr)
+        cases: dict[str, bytes] = {
+            "non_empty_prefix": _raw_tgz(clean + _ustar_entry(b"a.js", b"1", prefix=b"package")),
+            "non_nul_header_pad": _raw_tgz(clean + _ustar_entry(b"package/a.js", b"1", pad=b"\x00\x01")),
+            "non_nul_linkname": _raw_tgz(clean + _ustar_entry(b"package/a.js", b"1", linkname=b"package/b.js")),
+            "non_ascii_header_byte": _raw_tgz(clean + _ustar_entry(b"package/a.js", b"1", uname=b"\x80")),
+            "bytes_after_nul_in_name": _raw_tgz(clean + _ustar_entry(b"package/a.js", b"1", name_tail=b"extra")),
+            "unterminated_100_byte_name": _raw_tgz(clean + _ustar_entry(long_100, b"1")),
+            "bad_checksum": _raw_tgz(clean + _ustar_entry(b"package/a.js", b"1", bad_chksum=True)),
+            "oldgnu_magic": _raw_tgz(clean + _ustar_entry(b"package/a.js", b"1", magic_version=b"ustar  \x00")),
+            "wrong_ustar_version": _raw_tgz(clean + _ustar_entry(b"package/a.js", b"1", magic_version=b"ustar\x0001")),
+            "empty_magic": _raw_tgz(clean + _ustar_entry(b"package/a.js", b"1", magic_version=b"\x00" * 8)),
+            "gnu_base256_size": _raw_tgz(clean + _ustar_header(b"package/a.js", 1, size_raw=base256_size) + _pad512(b"1")),
+            "leading_space_size": _raw_tgz(clean + _ustar_header(b"package/a.js", 1, size_raw=b" 000000001 \x00") + _pad512(b"1")),
+            "size_without_nul": _raw_tgz(clean + _ustar_header(b"package/a.js", 1, size_raw=b"00000000001 ") + _pad512(b"1")),
+            "leading_space_chksum": _raw_tgz(clean + _ustar_header(b"package/a.js", 1, chksum_raw=f" {ref_chk:05o} \x00".encode("ascii")) + _pad512(b"1")),
+            "chksum_without_nul": _raw_tgz(clean + _ustar_header(b"package/a.js", 1, chksum_raw=f"{ref_chk:06o}  ".encode("ascii")) + _pad512(b"1")),
+            "nonzero_data_padding": _raw_tgz(clean + nonzero_pad),
+            "truncated_entry_body": _raw_tgz(clean + _ustar_header(b"package/a.js", 2048) + b"x" * 512, eof_blocks=0),
+            "entry_after_single_zero_block": _raw_tgz(clean + b"\x00" * 512 + _ustar_entry(b"package/a.js", b"1")),
+            "entry_after_eof_zero_blocks": _raw_tgz(clean + b"\x00" * 1024 + _ustar_entry(b"package/a.js", b"1")),
+            "missing_eof_zero_blocks": _raw_tgz(clean, eof_blocks=0),
+            "single_eof_zero_block": _raw_tgz(clean, eof_blocks=1),
+            "truncated_gzip": valid_gz[:-3],
+            "concatenated_gzip_members": valid_gz + second_gz,
+            "trailing_garbage_after_gzip": valid_gz + b"\x00",
+            "non_512_multiple_tar": _gzip.compress(valid_tar + b"\x00", mtime=0),
+            "uncompressed_tar": valid_tar,
+            "zstd_magic_bytes": b"\x28\xb5\x2f\xfd" + valid_tar,
+            "empty_zero_only_tar": _gzip.compress(b"\x00" * 1024, mtime=0),
+            "missing_manifest_entry": _raw_tgz(_ustar_entry(b"package/index.js", b"1")),
+        }
+        for label, data in cases.items():
+            with self.subTest(case=label):
+                self._assert_rejected(data, label)
+
+    def test_rejects_disallowed_paths_symlinks_and_manifest_json(self) -> None:
+        clean = self._clean_entry()
+        clean_body = self._clean_manifest_bytes()
+        base_str = clean_body.decode("utf-8")
+        self.assertIn('"access": "public"', base_str)
+        over_manifest = _valid_manifest("libfx")
+        over_manifest["description"] = "a" * 66000
+        bad_paths: dict[str, bytes] = {
+            "non_package_prefix_manifest": _raw_tgz(_ustar_entry(b"foo/package.json", clean_body)),
+            "non_package_prefix_file": _raw_tgz(clean + _ustar_entry(b"foo/index.js", b"1")),
+            "dotslash_package_json": _raw_tgz(clean + _ustar_entry(b"./package/package.json", clean_body)),
+            "double_slash_package_json": _raw_tgz(_ustar_entry(b"package//package.json", clean_body)),
+            "double_slash_file": _raw_tgz(clean + _ustar_entry(b"package//index.js", b"1")),
+            "dotdot_package_json": _raw_tgz(_ustar_entry(b"package/../package/package.json", clean_body)),
+            "dotdot_file": _raw_tgz(clean + _ustar_entry(b"package/../index.js", b"1")),
+            "dot_segment_file": _raw_tgz(clean + _ustar_entry(b"package/./index.js", b"1")),
+            "mixed_case_package_json": _raw_tgz(clean + _ustar_entry(b"package/Package.json", clean_body)),
+            "nested_package_json": _raw_tgz(clean + _ustar_entry(b"package/sub/package.json", clean_body)),
+            "package_json_as_dir_segment": _raw_tgz(clean + _ustar_entry(b"package/package.json/x", b"1")),
+            "backslash_package_json": _raw_tgz(_ustar_entry(b"package\\package.json", clean_body)),
+            "duplicate_regular_file": _raw_tgz(clean + _ustar_entry(b"package/index.js", b"1") + _ustar_entry(b"package/index.js", b"2")),
+            "case_colliding_regular_file": _raw_tgz(clean + _ustar_entry(b"package/a.js", b"1") + _ustar_entry(b"package/A.js", b"2")),
+            "duplicate_json_key_top": _raw_tgz(_ustar_entry(b"package/package.json", (base_str[:-1] + ',"tag":"latest","tag":null}').encode("utf-8"))),
+            "duplicate_json_key_escaped": _raw_tgz(_ustar_entry(b"package/package.json", (base_str[:-1] + ',"tag":null,"\\u0074ag":"latest"}').encode("utf-8"))),
+            "duplicate_json_key_nested": _raw_tgz(_ustar_entry(b"package/package.json", base_str.replace('"access": "public"', '"access": "public", "access": "public"', 1).encode("utf-8"))),
+            "utf8_bom_manifest": _raw_tgz(_ustar_entry(b"package/package.json", b"\xef\xbb\xbf" + clean_body)),
+            "manifest_over_64kib": _raw_tgz(_ustar_entry(b"package/package.json", json.dumps(over_manifest).encode("utf-8"))),
+            "json_nan": _raw_tgz(_ustar_entry(b"package/package.json", (base_str[:-1] + ',"x":NaN}').encode("utf-8"))),
+            "json_infinity": _raw_tgz(_ustar_entry(b"package/package.json", (base_str[:-1] + ',"x":Infinity}').encode("utf-8"))),
+            "json_neg_infinity": _raw_tgz(_ustar_entry(b"package/package.json", (base_str[:-1] + ',"x":-Infinity}').encode("utf-8"))),
+            "json_overflow_float": _raw_tgz(_ustar_entry(b"package/package.json", (base_str[:-1] + ',"x":1e999}').encode("utf-8"))),
+            "json_array_root": _raw_tgz(_ustar_entry(b"package/package.json", b"[" + clean_body + b"]")),
+            "json_trailing_tokens": _raw_tgz(_ustar_entry(b"package/package.json", clean_body + b"{}")),
+            "json_deep_nesting": _raw_tgz(_ustar_entry(b"package/package.json", b"[" * 1200 + b"]" * 1200)),
+            "json_invalid_utf8": _raw_tgz(_ustar_entry(b"package/package.json", b'{"name":"\xff"}')),
+        }
+        for label, data in bad_paths.items():
+            with self.subTest(case=label):
+                self._assert_rejected(data, label)
+
+        for rel in ("libfx-package.tgz", "libfx-native/libfx-linux-x64-gnu.tgz"):
+            with self.subTest(case=f"symlink_archive_{rel}"):
+                _write_valid_bundle(self.artifacts)
+                target = self.root / "symlink-target.tgz"
+                target.write_bytes((self.artifacts / rel).read_bytes())
+                (self.artifacts / rel).unlink()
+                (self.artifacts / rel).symlink_to(target)
+                res, calls = self._run_guard()
+                self.assertNotEqual(res.returncode, 0, f"symlink {rel} should fail")
+                self.assertEqual(calls, [], f"symlink {rel} called npm: {calls}")
+
+    def test_fuzz_20_seeded_tar_header_and_framing_mutations_rejected(self) -> None:
+        match = re.search(r"python3[^\n]*<<'PY'[^\n]*\n(.*?)\nPY\n", self.guard_script, re.S)
+        self.assertIsNotNone(match, "verify_manifest must contain the inline python3 tar parser")
+        parser_code = match.group(1)
+        rng = random.Random(20261231)
+        kinds = (
+            "pax_x", "pax_g", "gnu_L", "symlink", "dir", "prefix", "pad", "name_tail",
+            "bad_magic", "leading_space_size", "nonzero_data_pad", "one_eof", "no_eof",
+            "after_eof", "concat_gz", "trailing_gz", "dup_file", "case_dup", "dup_json", "bom",
+        )
+        for trial in range(20):
+            target = rng.choice(PACKAGES)
+            rel = "libfx-package.tgz" if target == "libfx" else f"libfx-native/{target[len('@libfx/'):]}.tgz"
+            kind = kinds[trial] if trial < len(kinds) else rng.choice(kinds)
+            clean_bytes = self._clean_manifest_bytes(target)
+            clean = _ustar_entry(b"package/package.json", clean_bytes)
+            fname = f"package/f{rng.randrange(1000)}.js".encode("ascii")
+            payload = rng.randbytes(rng.randint(1, 300))
+            if kind == "pax_x":
+                raw = _raw_tgz(clean + _ustar_entry(b"PaxHeader/x", _pax_record(b"comment", b"x"), typeflag=b"x") + _ustar_entry(fname, payload))
+            elif kind == "pax_g":
+                raw = _raw_tgz(_ustar_entry(b"pax_global_header", _pax_record(b"comment", b"g"), typeflag=b"g") + clean)
+            elif kind == "gnu_L":
+                raw = _raw_tgz(clean + _ustar_entry(b"././@LongLink", fname + b"\x00", typeflag=b"L") + _ustar_entry(fname, payload))
+            elif kind == "symlink":
+                raw = _raw_tgz(clean + _ustar_header(fname, 0, typeflag=b"2", linkname=b"package.json"))
+            elif kind == "dir":
+                raw = _raw_tgz(_ustar_header(b"package/", 0, typeflag=b"5") + clean)
+            elif kind == "prefix":
+                raw = _raw_tgz(clean + _ustar_entry(b"x.js", payload, prefix=b"package"))
+            elif kind == "pad":
+                raw = _raw_tgz(clean + _ustar_entry(fname, payload, pad=bytes([rng.randint(1, 127)])))
+            elif kind == "name_tail":
+                raw = _raw_tgz(clean + _ustar_entry(fname, payload, name_tail=b"z"))
+            elif kind == "bad_magic":
+                raw = _raw_tgz(clean + _ustar_entry(fname, payload, magic_version=b"ustar  \x00"))
+            elif kind == "leading_space_size":
+                raw = _raw_tgz(clean + _ustar_header(fname, 1, size_raw=b" 000000001 \x00") + _pad512(b"x"))
+            elif kind == "nonzero_data_pad":
+                raw = _raw_tgz(clean + _ustar_header(fname, 1) + b"x" + b"\x00" * 510 + bytes([rng.randint(1, 255)]))
+            elif kind == "one_eof":
+                raw = _raw_tgz(clean, eof_blocks=1)
+            elif kind == "no_eof":
+                raw = _raw_tgz(clean, eof_blocks=0)
+            elif kind == "after_eof":
+                raw = _raw_tgz(clean + b"\x00" * 1024 + _ustar_entry(fname, payload))
+            elif kind == "concat_gz":
+                raw = _raw_tgz(clean) + _raw_tgz(_ustar_entry(fname, payload))
+            elif kind == "trailing_gz":
+                raw = _raw_tgz(clean) + bytes([rng.randint(0, 255)])
+            elif kind == "dup_file":
+                raw = _raw_tgz(clean + _ustar_entry(fname, payload) + _ustar_entry(fname, payload))
+            elif kind == "case_dup":
+                raw = _raw_tgz(clean + _ustar_entry(b"package/Abc.js", payload) + _ustar_entry(b"package/abc.js", payload))
+            elif kind == "dup_json":
+                s = clean_bytes.decode("utf-8")
+                raw = _raw_tgz(_ustar_entry(b"package/package.json", (s[:-1] + ',"k":1,"k":2}').encode("utf-8")))
+            else:
+                raw = _raw_tgz(_ustar_entry(b"package/package.json", b"\xef\xbb\xbf" + clean_bytes))
+            with self.subTest(trial=trial, target=target, kind=kind):
+                _write_valid_bundle(self.artifacts)
+                target_path = self.artifacts / rel
+                target_path.write_bytes(raw)
+                inside = subprocess.run([sys.executable, "-I", "-c", parser_code, str(target_path)], capture_output=True, text=True, timeout=30)
+                self.assertNotEqual(inside.returncode, 0, f"inside trial {trial} ({kind}) passed")
+                outside, calls = self._run_guard()
+                self.assertNotEqual(outside.returncode, 0, f"outside trial {trial} ({kind}) passed")
+                self.assertEqual(calls, [], f"outside trial {trial} ({kind}) called npm: {calls}")
+
+    def test_pax_multiline_record_redirects_local_npm_publish_and_is_rejected(self) -> None:
+        npm_bin = shutil.which("npm")
+        if npm_bin is None:
+            self.skipTest("npm is required for the local loopback publish test")
+        dev_version = "0.0.22-dev.1.g000000000000"
+        puts: list[dict[str, object]] = []
+
+        class _RegistryHandler(_http_server.BaseHTTPRequestHandler):
+            def log_message(self, fmt: str, *args: object) -> None:
+                pass
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                if length:
+                    self.rfile.read(length)
+                body = json.dumps({"token": "local-token"}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                body = json.dumps({"error": "Not found"}).encode("utf-8")
+                self.send_response(404)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_PUT(self) -> None:
+                length = int(self.headers.get("Content-Length", "0"))
+                payload = json.loads(self.rfile.read(length).decode("utf-8"))
+                puts.append({"path": self.path, "dist-tags": payload.get("dist-tags")})
+                body = json.dumps({"ok": True}).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        server = _http_server.HTTPServer(("127.0.0.1", 0), _RegistryHandler)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        port = server.server_address[1]
+        reg_url = f"http://127.0.0.1:{port}/"
+        thread = _threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+
+        first = _valid_manifest("libfx", dev_version)
+        second = {**_valid_manifest("libfx", dev_version), "tag": "latest", "publishConfig": {"access": "public", "registry": reg_url}}
+        tgz = _pax_multiline_comment_tarball(first, second)
+        _write_valid_bundle(self.artifacts, version=dev_version)
+        archive_path = self.artifacts / "libfx-package.tgz"
+        archive_path.write_bytes(tgz)
+
+        npm_home = self.root / "loopback-home"
+        npm_cache = self.root / "loopback-cache"
+        npm_home.mkdir()
+        npm_cache.mkdir()
+        npmrc = self.root / "loopback.npmrc"
+        npmrc.write_text(f"//127.0.0.1:{port}/:_authToken=local-token\n", encoding="utf-8")
+        pub_env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(npm_home),
+            "NPM_CONFIG_CACHE": str(npm_cache),
+            "NPM_CONFIG_USERCONFIG": str(npmrc),
+            "NPM_CONFIG_GLOBALCONFIG": "/dev/null",
+            "GITHUB_ACTIONS": "true",
+            "NPM_ID_TOKEN": "local-oidc",
+        }
+        pub = subprocess.run(
+            [
+                npm_bin, "publish", str(archive_path),
+                "--ignore-scripts", "--access", "public", "--tag", "dev",
+                f"--registry={reg_url}", "--no-provenance", "--fetch-retries=0",
+            ],
+            env=pub_env,
+            cwd=self.root,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(pub.returncode, 0, pub.stdout + pub.stderr)
+        self.assertEqual(puts, [{"path": "/libfx", "dist-tags": {"latest": dev_version}}])
+
+        res, calls = self._run_guard(version=dev_version, extra_env={"CHANNEL": "dev", "NPM_TAG": "dev"})
+        self.assertNotEqual(res.returncode, 0, res.stdout + res.stderr)
+        self.assertEqual(calls, [], calls)
