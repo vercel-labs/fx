@@ -192,7 +192,6 @@ test "empty reply notice names the provider's reason and the next step" {
 // (`tests/tla/agent_runtime/MalformedToolCall.tla` EveryStallGetsFeedback,
 // FeedbackRightAway, EndsAfterThird).
 const malformed_tool_call_max_feedbacks = 2;
-const malformed_tool_call_asking = "Asking it to try again.";
 
 /// What fx tells the model after its `attempt`-th malformed tool call in a
 /// step. `tool_name` is a registered tool the call named, or null.
@@ -208,11 +207,16 @@ fn malformedToolCallFeedback(arena: Allocator, attempt: usize, tool_name: ?[]con
     );
 }
 
-/// What fx shows when it asks the model again after a malformed tool call.
-const malformed_tool_call_retry_notice = std.fmt.comptimePrint(
-    "The model's tool call could not be read (provider reason: {s}). {s}",
-    .{ types.malformed_function_call_reason, malformed_tool_call_asking },
-);
+/// What fx shows when a model's tool call could not be read: once per retry,
+/// and once the feedback budget is spent. Only maps to fixed family labels so
+/// untrusted model IDs cannot reach the terminal. Caller owns the result.
+noinline fn malformedToolCallNotice(arena: Allocator, model: []const u8, retries: bool) ![]const u8 {
+    const bare = if (std.mem.findScalarLast(u8, model, '/')) |i| model[i + 1 ..] else model;
+    const family = for ([_][2][]const u8{ .{ "gemini", "Gemini" }, .{ "claude", "Claude" }, .{ "gpt", "GPT" }, .{ "grok", "Grok" } }) |f| {
+        if (std.ascii.startsWithIgnoreCase(bare, f[0]) and (bare.len == f[0].len or bare[f[0].len] == '-' or bare[f[0].len] == '_')) break f[1];
+    } else "The model";
+    return std.mem.concat(arena, u8, &.{ family, if (retries) " sent a broken tool call · asking again" else std.fmt.comptimePrint(" sent a broken tool call {d} times in a row. Send a message to try again.", .{malformed_tool_call_max_feedbacks + 1}) });
+}
 
 /// What fx shows once in a chat for a model that takes no tools, with the model id.
 const toolless_notice_format = "{s} can't use tools, so it replies in text only. Choose a model that supports tools to read or edit files.";
@@ -220,13 +224,6 @@ const toolless_notice_format = "{s} can't use tools, so it replies in text only.
 /// What fx shows when it cannot send images to a model that takes no tools
 /// and has no image input, with the model id.
 const toolless_image_line_format = "{s} can't read images or use tools, so fx didn't send this message. Choose a model that supports images.";
-
-/// What fx shows once the feedback is spent: the turn failed, and the next
-/// step is the user's.
-const malformed_tool_call_failed_notice = std.fmt.comptimePrint(
-    "The model's tool call could not be read {d} times in a row (provider reason: {s}). {s}",
-    .{ malformed_tool_call_max_feedbacks + 1, types.malformed_function_call_reason, empty_reply_follow_up },
-);
 
 /// The tool a malformed reply's call named, when it is one fx knows; a name
 /// the provider made up stays out of the feedback.
@@ -249,14 +246,27 @@ test "malformed tool call feedback names the tool, then asks for smaller calls" 
         "Your tool call could not be read again (MALFORMED_FUNCTION_CALL), and fx did not run it. Long or deeply nested arguments often cause this: make smaller calls with short arguments, such as writing a large file in several steps, or answer in text.",
         try malformedToolCallFeedback(arena, 2, null),
     );
-    try std.testing.expectEqualStrings(
-        "The model's tool call could not be read (provider reason: MALFORMED_FUNCTION_CALL). Asking it to try again.",
-        malformed_tool_call_retry_notice,
-    );
-    try std.testing.expectEqualStrings(
-        "The model's tool call could not be read 3 times in a row (provider reason: MALFORMED_FUNCTION_CALL). Continue with a follow-up prompt if needed.",
-        malformed_tool_call_failed_notice,
-    );
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "google/gemini-4-neon", "Gemini" },
+        .{ "google/gemini-2.5-pro", "Gemini" },
+        .{ "gemini-4-hydrogen", "Gemini" },
+        .{ "GOOGLE/GEMINI_4", "Gemini" },
+        .{ "anthropic/claude-opus-4-8", "Claude" },
+        .{ "openai/gpt-5", "GPT" },
+        .{ "xai/grok-4", "Grok" },
+        .{ "custom/geminix", "The model" },
+        .{ "my-org/custom-model", "The model" },
+        .{ "", "The model" },
+        .{ "google/gemini-4\x1b[31m", "Gemini" },
+        .{ "custom/bad\x1b[31m", "The model" },
+    };
+    for (cases) |c| {
+        const expected_retry = try std.mem.concat(arena, u8, &.{ c[1], " sent a broken tool call · asking again" });
+        const expected_fail = try std.mem.concat(arena, u8, &.{ c[1], " sent a broken tool call 3 times in a row. Send a message to try again." });
+        try std.testing.expectEqualStrings(expected_retry, try malformedToolCallNotice(arena, c[0], true));
+        try std.testing.expectEqualStrings(expected_fail, try malformedToolCallNotice(arena, c[0], false));
+    }
+    try std.testing.expectEqualStrings("Gemini sent a broken tool call \xc2\xb7 asking again", try malformedToolCallNotice(arena, "google/gemini-4-neon", true));
 }
 
 // A reply that goes on as the next message: fx keeps the model's own part and
@@ -17928,6 +17938,7 @@ fn processQueuedPromptLoop(
                 .provider_attempt_owner = .agent,
                 .relaxed_repetition_limit = repetition_retry.relaxed,
             };
+            var settled_record: types.ModelCallRecord = undefined;
             send: while (true) {
                 request_recovery.beginSend();
                 // Each send's trace record names its try, so a trace links a
@@ -18266,7 +18277,8 @@ fn processQueuedPromptLoop(
                     return err;
                 };
                 stream_result_set = true;
-                noteSettledCall(deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start), &request_recovery));
+                settled_record = settledCallRecord(arena, model_request.credential.secret(), &job.provider, gateway_model, gateway_wait_started_ms, &stream_result, config.cancel_flag, request_cost_for_attempt, compaction_history, stream_ctx.saw_provider_tool_start);
+                if (stream_result == .failed) @call(.never_inline, noteSettledCall, .{ deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settled_record, &request_recovery) });
                 const first_failure = streamFailure(stream_result);
                 const renews_on_replay = first_failure != null and first_failure.?.renews_credential_on_replay;
                 const auth_replay = auth_transition.decideAuthReplay(.{
@@ -18338,6 +18350,9 @@ fn processQueuedPromptLoop(
                 .completed => |*completed| stream_ctx.own_reply.cut = try keepOwnReply(arena, deps.agent_stream_provider, .{ .provider = job.provider, .model = gateway_model }, completed, &stream_ctx.own_reply),
                 .failed => {},
             }
+            // Classify and record completed calls after keepOwnReply (which may clear tool_calls) and before persistRecoveryCheckpoint.
+            if (stream_result == .completed and settled_record.outcome == .failed and !config.cancel_flag.load(.seq_cst) and recovery_strategy != .reconcile_tool and types.isMalformedToolCallFinish(streamCompletion(stream_result).finish_reason, streamCompletion(stream_result).finish_reason_raw) and @call(.never_inline, settledAttemptToolEvidence, .{ deps.tool_registry, preserved_tool_evidence, streamCompletion(stream_result), .provider_failure, &stream_ctx }) != .uncertain) settled_record.failure = types.malformed_function_call_reason;
+            if (stream_result == .completed) @call(.never_inline, noteSettledCall, .{ deps, finalization, &held_live_call, &call_rows, stream_ctx.raw_text.items.len > 0, call_rows.withTries(settled_record, &request_recovery) });
             if (stream_ctx.own_reply.cut) debug_trace.eventf("agent", "imitated_message_removed", step_ctx, "model={s} own_bytes={d}", .{ gateway_model, stream_ctx.raw_text.items.len });
             if (streamCompletionPtr(&stream_result)) |completion| {
                 if (job.agent_settings.ultrafast_mode) {
@@ -19184,9 +19199,10 @@ fn processQueuedPromptLoop(
                             tool_name orelse "",
                             attempt_completion.tool_calls.len,
                         });
-                        // The streamed rows settle as calls that never ran.
-                        if (stream_ctx.saw_tool_start) recovery_has_unexecuted_tool_start = true;
+                        // Drop this attempt's streamed rows instead of settling them as interrupted.
+                        if (stream_ctx.saw_tool_start) try stream_ctx.provisional_statuses.finishUnmatchedStarts(deps, stream_ctx.alloc, arena, turn_id, &.{}, "");
                         try breakOpenStreamLine(deps, &stream_ctx);
+                        const notice = try malformedToolCallNotice(arena, attempt_completion.routed_model orelse attempt_completion.served_model orelse gateway_model, feedback);
                         if (!feedback) {
                             try finishFailedTurnWithNotice(
                                 deps,
@@ -19197,13 +19213,13 @@ fn processQueuedPromptLoop(
                                 &summary_accumulator,
                                 stop_state,
                                 &finish_trace,
-                                malformed_tool_call_failed_notice,
+                                notice,
                                 "malformed_tool_call",
                                 null,
                             );
                             return;
                         }
-                        try deps.push_text(deps.ctx, .{ .operational = malformed_tool_call_retry_notice });
+                        try deps.push_text(deps.ctx, .{ .operational = notice });
                         try deps.push_text(deps.ctx, .{ .operational = "\n" });
                         // The feedback stays in the turn, so a later request
                         // in it still explains the earlier stall.

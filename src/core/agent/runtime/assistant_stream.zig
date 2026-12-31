@@ -369,6 +369,7 @@ pub const StreamChunkContext = struct {
         self.answer_after_tool_pending = false;
         self.paragraph_break_pending = false;
         self.tool_starts.clear();
+        for (self.provisional_statuses.tracked.items) |*status| status.prior = true;
         self.saw_provider_tool_start = false;
         self.saw_unrepeatable_provider_tool_start = false;
         self.saw_blocking_tool_start = false;

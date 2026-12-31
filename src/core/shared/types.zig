@@ -3484,6 +3484,12 @@ pub fn isMalformedToolCallFinish(
         std.mem.eql(u8, finish_reason_raw.slice(), malformed_function_call_reason);
 }
 
+/// Whether a saved or live model call record represents a handled malformed tool
+/// call whose notice was already emitted separately.
+pub noinline fn isMalformedToolCallRecord(record: ModelCallRecord) bool {
+    return record.outcome == .failed and std.mem.eql(u8, record.failure orelse "", malformed_function_call_reason);
+}
+
 test "only a provider error named MALFORMED_FUNCTION_CALL is a malformed tool call" {
     const malformed = ProviderFinishRaw.init("MALFORMED_FUNCTION_CALL");
     try std.testing.expect(isMalformedToolCallFinish(.provider_error, malformed));
@@ -3494,6 +3500,11 @@ test "only a provider error named MALFORMED_FUNCTION_CALL is a malformed tool ca
     try std.testing.expect(!isMalformedToolCallFinish(.provider_error, ProviderFinishRaw.init("malformed_function_call")));
     try std.testing.expect(!isMalformedToolCallFinish(.provider_error, ProviderFinishRaw.init("MALFORMED_FUNCTION_CALL_X")));
     try std.testing.expect(!isMalformedToolCallFinish(.provider_error, ProviderFinishRaw.init("")));
+    try std.testing.expect(isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = malformed_function_call_reason }));
+    try std.testing.expect(!isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .completed, .provider = "gateway", .model = "m", .failure = malformed_function_call_reason }));
+    try std.testing.expect(!isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .cancelled, .provider = "gateway", .model = "m", .failure = malformed_function_call_reason }));
+    try std.testing.expect(!isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "provider_error" }));
+    try std.testing.expect(!isMalformedToolCallRecord(.{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = null }));
 }
 
 test "provider finish raw keeps a bounded printable copy" {

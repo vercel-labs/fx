@@ -292,6 +292,7 @@ pub fn writeModelCallNotice(
     record: types.ModelCallRecord,
     of_stopped_turn: bool,
 ) !void {
+    if (types.isMalformedToolCallRecord(record)) return;
     var body: std.Io.Writer.Allocating = .init(std.heap.c_allocator);
     defer body.deinit();
     try full_transcript_metadata.writeModelCallText(&body.writer, record);
@@ -5225,10 +5226,13 @@ test "a failed call fx sends again shows as a warning in Ctrl+O, and only a fina
     Capture.count = 0;
     var ctx: u8 = 0;
     const failed: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = "ReadFailed" };
+    const malformed: types.ModelCallRecord = .{ .at_ms = 1, .outcome = .failed, .provider = "gateway", .model = "m", .failure = types.malformed_function_call_reason };
     var retried = failed;
     retried.next_try = 2;
     try writeModelCallNotice(&ctx, Capture.write, retried, false);
+    try writeModelCallNotice(&ctx, Capture.write, malformed, false);
     try writeModelCallNotice(&ctx, Capture.write, failed, false);
+    try std.testing.expectEqual(@as(usize, 2), Capture.count);
     try std.testing.expectEqual(types.NoticeTone.warning, Capture.tones[0]);
     try std.testing.expectEqual(types.NoticeTone.@"error", Capture.tones[1]);
 }
