@@ -195,6 +195,16 @@ pub fn repoFilters(alloc: Allocator, workspace_root: []const u8) RepoFiltersErro
     };
 }
 
+/// Whether `git_dir/index` holds a mode-160000 gitlink (submodule): `null` when
+/// the index is absent, `true` when a gitlink is present or the index cannot be
+/// read or parsed as plain SHA-1 data, and `false` otherwise. Scratch memory
+/// belongs to `arena`.
+pub fn indexHasGitlink(arena: Allocator, git_dir: []const u8) Allocator.Error!?bool {
+    const out = try @import("git_index.zig").readBounded(arena, arena, try std.Io.Dir.path.join(arena, &.{ git_dir, "index" }), .sha1, std.math.maxInt(usize));
+    for (if (out == .index) out.index.entries else return if (out == .missing) null else true) |e| if (e.gitlink) return true;
+    return false;
+}
+
 test {
     _ = @import("bounded_read.zig");
     _ = @import("wildmatch.zig");
@@ -286,4 +296,36 @@ test "git config null byte sets has_null_byte with git_dir unless mixed with oth
     const mixed_wt = try std.Io.Dir.path.join(alloc, &.{ root, "mixed-wt" });
     defer alloc.free(mixed_wt);
     try std.testing.expectError(error.RepoConfigUnavailable, repoFilters(alloc, mixed_wt));
+}
+
+test "indexHasGitlink returns null when missing, false when plain, and true for gitlinks or unreadable indexes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const git_index = @import("git_index.zig");
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const root = try io_mod.dirRealpathAlloc(arena, tmp.dir, ".");
+
+    try std.testing.expectEqual(@as(?bool, null), try indexHasGitlink(arena, root));
+
+    const plain = try git_index.buildForTest(arena, 2, .sha1, &.{.{ .path = "a.txt" }}, "");
+    try writeTestFile(tmp.dir, "index", plain);
+    try std.testing.expectEqual(@as(?bool, false), try indexHasGitlink(arena, root));
+
+    const linked = try git_index.buildForTest(arena, 2, .sha1, &.{.{ .path = "lib", .mode = 0o160000 }}, "");
+    try writeTestFile(tmp.dir, "index", linked);
+    try std.testing.expectEqual(@as(?bool, true), try indexHasGitlink(arena, root));
+
+    const split = try git_index.buildForTest(arena, 2, .sha1, &.{.{ .path = "a.txt" }}, "link\x00\x00\x00\x00");
+    try writeTestFile(tmp.dir, "index", split);
+    try std.testing.expectEqual(@as(?bool, true), try indexHasGitlink(arena, root));
+
+    try writeTestFile(tmp.dir, "index", "corrupt");
+    try std.testing.expectEqual(@as(?bool, true), try indexHasGitlink(arena, root));
+
+    try writeTestFile(tmp.dir, "target", plain);
+    try tmp.dir.deleteFile(std.testing.io, "index");
+    try tmp.dir.symLink(std.testing.io, "target", "index", .{});
+    try std.testing.expectEqual(@as(?bool, true), try indexHasGitlink(arena, root));
 }

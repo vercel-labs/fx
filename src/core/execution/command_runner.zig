@@ -73,6 +73,9 @@ pub const Config = struct {
     process_observer_ctx: ?*anyopaque = null,
     on_process_started: ?*const fn (ctx: ?*anyopaque, pid: std.posix.pid_t, include_root: bool) void = null,
     on_process_exited: ?*const fn (ctx: ?*anyopaque) void = null,
+    /// When true, injects safe git env overrides (`child_env.applyAutoGit`) for local
+    /// auto-classifier-approved shells.
+    safe_git_env: bool = false,
 };
 
 pub const EnvironmentVariable = struct {
@@ -96,6 +99,7 @@ fn applyCommandEnvironment(environment: *std.process.Environ.Map, cfg: Config) !
     }
     try child_env.apply(environment, cfg.identity, .{ .identity = experiments.on(.child_cooperation) });
     for (cfg.extra_environment) |variable| try environment.put(variable.name, variable.value);
+    if (cfg.safe_git_env) try child_env.applyAutoGit(environment);
     if (cfg.secrets != .keep_all and environment.get("PYTHONUNBUFFERED") == null) {
         try environment.put("PYTHONUNBUFFERED", "1");
     }
@@ -173,6 +177,22 @@ test "captured command environment sets PYTHONUNBUFFERED only when unset under a
     const extra = [_]EnvironmentVariable{.{ .name = "PYTHONUNBUFFERED", .value = "0" }};
     try applyCommandEnvironment(&environment, .{ .max_command_output_bytes = 1, .extra_environment = &extra });
     try std.testing.expectEqualStrings("0", environment.get("PYTHONUNBUFFERED").?);
+}
+
+test "applyCommandEnvironment sets safe git overrides only when safe_git_env is true" {
+    var env = std.process.Environ.Map.init(std.testing.allocator);
+    defer env.deinit();
+    try env.put("GIT_CONFIG_PARAMETERS", "'user.name=Alice'");
+    try applyCommandEnvironment(&env, .{ .max_command_output_bytes = 1, .safe_git_env = false });
+    try std.testing.expect(env.get("GIT_PAGER") == null);
+    try std.testing.expectEqualStrings("'user.name=Alice'", env.get("GIT_CONFIG_PARAMETERS").?);
+
+    try applyCommandEnvironment(&env, .{ .max_command_output_bytes = 1, .safe_git_env = true });
+    try std.testing.expectEqualStrings("cat", env.get("GIT_PAGER").?);
+    try std.testing.expectEqualStrings(
+        "'user.name=Alice' " ++ child_env.auto_git_config_parameters,
+        env.get("GIT_CONFIG_PARAMETERS").?,
+    );
 }
 
 const CallbackProjection = enum {
