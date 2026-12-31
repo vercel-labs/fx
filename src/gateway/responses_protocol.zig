@@ -19,6 +19,7 @@ pub fn selectReplayParts(alloc: std.mem.Allocator, replay: ?types.ProviderReplay
     if (text and reasoning) return source;
     if (!text and !reasoning) return null;
     if (source.parts_json.len > types.ProviderReplay.max_bytes) return error.ProviderStateTooLarge;
+    if (json_depth.exceeds(source.parts_json)) return error.InvalidProviderState;
     var parsed = std.json.parseFromSlice(std.json.Value, alloc, source.parts_json, .{}) catch |err| switch (err) {
         error.OutOfMemory => return err,
         else => return error.InvalidProviderState,
@@ -393,6 +394,7 @@ fn validateReplayMessage(alloc: std.mem.Allocator, message: types.ChatMessage, l
     if (message.provider_replay) |replay| {
         const state_json = replay.parts_json;
         if (state_json.len > limits.provider_state_bytes) return error.ProviderStateTooLarge;
+        if (json_depth.exceeds(state_json)) return error.InvalidProviderState;
     }
     if (message.tool_calls.len > limits.tool_calls) return error.ToolCallLimitExceeded;
     for (message.tool_calls) |call| {
@@ -3086,4 +3088,126 @@ test "Responses reports complete added calls once per request with arguments bef
         "c1={\"path\":\"a.txt\"};c2={\"path\":\"b.txt\"};",
         capture.progress.items,
     );
+}
+
+test "responses provider replay nesting depth rejects deeply nested parts" {
+    const alloc = std.testing.allocator;
+    const nested = text_utils.repeat("[", 300) ++ text_utils.repeat("]", 300);
+    const limits = ReplayLimits{
+        .tool_calls = 4,
+        .tool_identity_bytes = 256,
+        .tool_arguments_bytes = 4096,
+        .provider_state_bytes = 64 * 1024,
+    };
+
+    const replay = types.ProviderReplay{
+        .source = .{ .provider = .codex, .model = "gpt-6.1-sol" },
+        .parts_json = "[{\"type\":\"reasoning\",\"encrypted_content\":\"enc\",\"extra\":" ++ nested ++ "},{\"type\":\"message\",\"phase\":\"commentary\"}]",
+    };
+    const messages = [_]types.ChatMessage{.{ .role = .assistant, .content = "ok", .provider_replay = replay }};
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    defer out.deinit();
+    try std.testing.expectError(error.InvalidProviderState, writeInput(&out.writer, alloc, &messages, null, limits, .{}));
+    try std.testing.expectEqual(@as(usize, 0), out.written().len);
+
+    try std.testing.expectError(error.InvalidProviderState, selectReplayParts(alloc, replay, &.{}, false, true));
+    try std.testing.expectError(error.InvalidProviderState, selectReplayParts(alloc, replay, &.{}, true, false));
+}
+
+test "responses provider replay nesting depth allows the limit and brackets in strings" {
+    const alloc = std.testing.allocator;
+    const at_limit = text_utils.repeat("[", json_depth.max_depth - 2) ++ text_utils.repeat("]", json_depth.max_depth - 2);
+    const over_limit = text_utils.repeat("[", json_depth.max_depth - 1) ++ text_utils.repeat("]", json_depth.max_depth - 1);
+    const quoted = "\"" ++ text_utils.repeat("[{", 200) ++ "\\\"\"";
+    const limits = ReplayLimits{
+        .tool_calls = 4,
+        .tool_identity_bytes = 256,
+        .tool_arguments_bytes = 4096,
+        .provider_state_bytes = 64 * 1024,
+    };
+
+    inline for (.{
+        .{ .val = at_limit, .ok = true },
+        .{ .val = quoted, .ok = true },
+        .{ .val = over_limit, .ok = false },
+    }) |case| {
+        const replay = types.ProviderReplay{
+            .source = .{ .provider = .codex, .model = "gpt-6.1-sol" },
+            .parts_json = "[{\"type\":\"reasoning\",\"encrypted_content\":\"enc\",\"extra\":" ++ case.val ++ "},{\"type\":\"message\",\"phase\":\"commentary\"}]",
+        };
+        const messages = [_]types.ChatMessage{.{ .role = .assistant, .content = "ok", .provider_replay = replay }};
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        defer out.deinit();
+        const wrote = writeInput(&out.writer, alloc, &messages, null, limits, .{});
+        const selected = selectReplayParts(alloc, replay, &.{}, false, true);
+        if (case.ok) {
+            try wrote;
+            try std.testing.expect(std.mem.find(u8, out.written(), "\"reasoning\"") != null);
+            const kept = (try selected).?;
+            defer alloc.free(kept.parts_json);
+            try std.testing.expect(std.mem.find(u8, kept.parts_json, "\"reasoning\"") != null);
+        } else {
+            try std.testing.expectError(error.InvalidProviderState, wrote);
+            try std.testing.expectError(error.InvalidProviderState, selected);
+        }
+    }
+}
+
+test "responses provider replay nesting depth handles fuzzed nested replay JSON" {
+    var prng = std.Random.DefaultPrng.init(0x5e1ec702);
+    const random = prng.random();
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const limits = ReplayLimits{
+        .tool_calls = 4,
+        .tool_identity_bytes = 256,
+        .tool_arguments_bytes = 4096,
+        .provider_state_bytes = 64 * 1024,
+    };
+
+    for (0..400) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const alloc = arena_state.allocator();
+        const depth = random.intRangeAtMost(usize, 1, 400);
+        var buf: std.Io.Writer.Allocating = .init(alloc);
+        const wrapped = random.boolean();
+        if (wrapped) try buf.writer.writeAll("[{\"type\":\"reasoning\",\"encrypted_content\":\"enc\",\"extra\":");
+        var kinds: [400]u8 = undefined;
+        for (0..depth) |i| {
+            if (random.boolean()) {
+                kinds[i] = ']';
+                try buf.writer.writeByte('[');
+            } else {
+                kinds[i] = '}';
+                try buf.writer.writeAll("{\"a\":");
+            }
+        }
+        try buf.writer.writeAll(if (random.boolean()) "0" else "\"[{[[\\\"\"");
+        var i = depth;
+        while (i > 0) {
+            i -= 1;
+            try buf.writer.writeByte(kinds[i]);
+        }
+        if (wrapped) try buf.writer.writeAll("},{\"type\":\"message\",\"phase\":\"commentary\"}]");
+
+        const parts_json = buf.written();
+        const replay = types.ProviderReplay{
+            .source = .{ .provider = .codex, .model = "gpt-6.1-sol" },
+            .parts_json = parts_json,
+        };
+        const messages = [_]types.ChatMessage{.{ .role = .assistant, .content = "ok", .provider_replay = replay }};
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        const wrote = writeInput(&out.writer, alloc, &messages, null, limits, .{});
+        const selected = selectReplayParts(alloc, replay, &.{}, false, true);
+        if (json_depth.exceeds(parts_json)) {
+            try std.testing.expectError(error.InvalidProviderState, wrote);
+            try std.testing.expectError(error.InvalidProviderState, selected);
+        } else if (wrapped) {
+            try wrote;
+            try std.testing.expect((try selected) != null);
+        } else {
+            if (wrote) |_| {} else |err| try std.testing.expect(err != error.OutOfMemory);
+            if (selected) |_| {} else |err| try std.testing.expect(err != error.OutOfMemory);
+        }
+    }
 }

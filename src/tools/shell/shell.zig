@@ -700,6 +700,10 @@ fn boundedYieldTime(action: Action, requested_ms: u32) u32 {
     };
 }
 
+pub fn clampYield(ms: u32, limit: ?u32) u32 {
+    return if (limit) |cap| @min(ms, cap) else ms;
+}
+
 fn effective_interact_yield_time(
     backend: managed_contract.Backend,
     has_input: bool,
@@ -1359,7 +1363,7 @@ fn runInputFor(ctx: tool_dispatch.DispatchContext, input: Input) Input {
         @max(input.yield_time_ms, managed_contract.min_captured_run_yield_time_ms)
     else
         input.yield_time_ms;
-    result.yield_time_ms = runYieldTimeFor(ctx.terminal_transport_role, requested_ms);
+    result.yield_time_ms = clampYield(runYieldTimeFor(ctx.terminal_transport_role, requested_ms), ctx.max_wait_ms);
     return result;
 }
 
@@ -1902,10 +1906,10 @@ fn callInteract(
     }
     const backend = runtime.backendFor(session_id);
     if (backend == .tty) {
-        return callTtyInteract(ctx, input, effective_interact_yield_time(.tty, chars.len != 0, input.yield_time_ms));
+        return callTtyInteract(ctx, input, clampYield(effective_interact_yield_time(.tty, chars.len != 0, input.yield_time_ms), ctx.max_wait_ms));
     }
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
-    const yield_time_ms = effective_interact_yield_time(.captured, false, input.yield_time_ms);
+    const yield_time_ms = clampYield(effective_interact_yield_time(.captured, false, input.yield_time_ms), ctx.max_wait_ms);
     if (backend == .captured and yield_time_ms > input.yield_time_ms) {
         debug_trace.logf(
             "shell",
@@ -2209,7 +2213,7 @@ fn callTtyRun(
         configured,
         shell,
     ) catch |err| return runtimeFailure(ctx, err);
-    requireTtyShellAuthority(ctx, .{
+    const tty_source = requireTtyShellAuthority(ctx, .{
         .command = command,
         .resolved_cwd = cwd,
         .target_os = builtin.target.os.tag,
@@ -2244,7 +2248,14 @@ fn callTtyRun(
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var end_notice_attached = false;
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| if (!end_notice_attached) mcp_call_bridge.commandEnded(mcp_call_bridge.commandId(registration));
-    var bridge_variables: [child_env.bridge_variable_names.len]terminal_contracts.EnvironmentVariable = undefined;
+    var tty_variables: [child_env.bridge_variable_names.len + 2]terminal_contracts.EnvironmentVariable = undefined;
+    var tty_len: usize = if (bridge_registration) |registration| terminalBridgeVariables(registration, tty_variables[0..child_env.bridge_variable_names.len]).len else 0;
+    if (tty_source == .auto_classifier and placed.placement == .local) {
+        const merged = try child_env.mergeAutoGitConfigParameters(shell_arena_state.allocator(), io_mod.getenv(child_env.git_config_parameters_name));
+        tty_variables[tty_len] = .{ .name = child_env.git_pager_name, .value = "cat" };
+        tty_variables[tty_len + 1] = .{ .name = child_env.git_config_parameters_name, .value = merged orelse child_env.auto_git_config_parameters };
+        tty_len += 2;
+    }
     const request = terminal_contracts.ActionRequest{ .start = .{
         .cwd = cwd,
         .command = command,
@@ -2255,7 +2266,7 @@ fn callTtyRun(
         .timeout_ms = input.timeout_ms,
         .persistence = persistence.view(),
         .identity = ctx.program_identity,
-        .environment = if (bridge_registration) |registration| terminalBridgeVariables(registration, &bridge_variables) else &.{},
+        .environment = tty_variables[0..tty_len],
         .retain_in_flight = true,
     } };
     var executed = executeTerminal(ctx, request) catch |err|
@@ -2551,7 +2562,7 @@ fn ttyShell(
 fn requireTtyShellAuthority(
     ctx: tool_dispatch.DispatchContext,
     command_ctx: command_admission.CommandContext,
-) !void {
+) !command_admission.ShellAuthorizationSource {
     const execution_authority = ctx.execution_authority orelse
         return error.CommandAuthorityContextMismatch;
     const command_authority = switch (execution_authority) {
@@ -2565,6 +2576,7 @@ fn requireTtyShellAuthority(
     if (!shell_allowed.fingerprint.matches(command_ctx)) {
         return error.CommandAuthorityContextMismatch;
     }
+    return shell_allowed.source;
 }
 
 /// Test builds only: a test sets it to hold a tty `run` call after its start
@@ -5306,13 +5318,16 @@ test "TTY execution requires matching shell authority" {
         }, command_ctx),
     );
 
-    try requireTtyShellAuthority(.{
-        .allocator = std.testing.allocator,
-        .execution_authority = .{ .run_command = .{ .shell_allowed = .{
-            .fingerprint = .init(command_ctx),
-            .source = .auto_classifier,
-        } } },
-    }, command_ctx);
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        try requireTtyShellAuthority(.{
+            .allocator = std.testing.allocator,
+            .execution_authority = .{ .run_command = .{ .shell_allowed = .{
+                .fingerprint = .init(command_ctx),
+                .source = .auto_classifier,
+            } } },
+        }, command_ctx),
+    );
 
     var changed = command_ctx;
     changed.environment = .{ .user = "/bin/bash" };
@@ -5684,6 +5699,54 @@ test "runInputFor applies the 10 s floor only to solo waiting captured runs" {
             try std.testing.expect(withoutSteeringYield(ctx, out.yield_time_ms).tool_yield_flag == &flag);
         }
     }
+}
+
+test "runInputFor and clampYield enforce max_wait_ms after floors" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(u32, 30_000), clampYield(30_000, null));
+    try std.testing.expectEqual(@as(u32, 0), clampYield(30_000, 0));
+    try std.testing.expectEqual(@as(u32, 2_500), clampYield(30_000, 2_500));
+    try std.testing.expectEqual(@as(u32, 30_000), clampYield(30_000, 120_000));
+    const run_cases = [_]struct {
+        role: terminal_contracts.TransportRole = .interactive,
+        tty: bool = false,
+        trailing: bool = false,
+        requested_ms: u32,
+        max_wait_ms: ?u32,
+        expected_ms: u32,
+    }{
+        .{ .requested_ms = 500, .max_wait_ms = null, .expected_ms = 10_000 },
+        .{ .requested_ms = 500, .max_wait_ms = 120_000, .expected_ms = 10_000 },
+        .{ .requested_ms = 500, .max_wait_ms = 2_500, .expected_ms = 2_500 },
+        .{ .requested_ms = 500, .max_wait_ms = 0, .expected_ms = 0 },
+        .{ .trailing = true, .requested_ms = 500, .max_wait_ms = 2_500, .expected_ms = 500 },
+        .{ .requested_ms = 0, .max_wait_ms = 2_500, .expected_ms = 0 },
+        .{ .tty = true, .requested_ms = 30_000, .max_wait_ms = 2_500, .expected_ms = 2_500 },
+        .{ .tty = true, .requested_ms = 30_000, .max_wait_ms = 0, .expected_ms = 0 },
+        .{ .role = .acp, .requested_ms = 60_000, .max_wait_ms = 120_000, .expected_ms = 30_000 },
+        .{ .role = .acp, .requested_ms = 60_000, .max_wait_ms = 5_000, .expected_ms = 5_000 },
+    };
+    for (run_cases) |c| {
+        const out = runInputFor(.{
+            .allocator = alloc,
+            .terminal_transport_role = c.role,
+            .has_trailing_ready_call = c.trailing,
+            .max_wait_ms = c.max_wait_ms,
+        }, .{
+            .action = .run,
+            .command = "true",
+            .tty = c.tty,
+            .yield_time_ms = c.requested_ms,
+            .timeout_ms = 2_000,
+        });
+        try std.testing.expectEqual(c.expected_ms, out.yield_time_ms);
+    }
+    try std.testing.expectEqual(@as(u32, 0), clampYield(effective_interact_yield_time(.captured, false, 30_000), 0));
+    try std.testing.expectEqual(@as(u32, 2_500), clampYield(effective_interact_yield_time(.captured, false, 1_000), 2_500));
+    try std.testing.expectEqual(@as(u32, 30_000), clampYield(effective_interact_yield_time(.captured, false, 1_000), 120_000));
+    try std.testing.expectEqual(@as(u32, 0), clampYield(effective_interact_yield_time(.tty, false, 10_000), 0));
+    try std.testing.expectEqual(@as(u32, 2_500), clampYield(effective_interact_yield_time(.tty, false, 1_000), 2_500));
+    try std.testing.expectEqual(@as(u32, 0), clampYield(effective_interact_yield_time(.tty, true, 5_000), 0));
 }
 
 test "shell wait cap bounds run and interact at 120000 ms with quiet crossing" {

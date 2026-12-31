@@ -220,7 +220,13 @@ async function resolveNativeBackend(nativeAddon) {
   if (nativeAddon !== undefined) {
     return loadAndValidateNativeCandidate(nativeAddon, await nativeArtifactMissing(nativeAddon));
   }
-  nativeBackendPromise ??= discoverNativeBackend();
+  if (!nativeBackendPromise) {
+    const pending = discoverNativeBackend().catch((error) => {
+      if (nativeBackendPromise === pending) nativeBackendPromise = null;
+      throw error;
+    });
+    nativeBackendPromise = pending;
+  }
   return nativeBackendPromise;
 }
 
@@ -361,13 +367,14 @@ function createNativeCoreRuntime(addon, options) {
     error.code = "LIBFX_NATIVE_CAPABILITY_UNAVAILABLE";
     throw error;
   }
+  const resolveCorePath = (value) => (typeof value === "string" && value.length > 0 ? resolve(value) : value);
   const core = addon.createCore({
     ...(apiKey === undefined ? {} : { apiKey }),
     ...(provider === undefined ? {} : { provider }),
     ...(googlePlan === undefined ? {} : { googlePlan }),
     ...(customProvider === undefined ? {} : { configuredProviders: customProvider.json }),
-    home: options.home ?? homedir(),
-    workspaceRoot: options.workspaceRoot ?? process.cwd(),
+    home: resolveCorePath(options.home ?? homedir()),
+    workspaceRoot: resolveCorePath(options.workspaceRoot ?? process.cwd()),
     ...(model === undefined ? {} : { model }),
     ...(effort === undefined ? {} : { effort }),
     ...(fast === undefined ? {} : { fast }),
@@ -390,7 +397,9 @@ function createNativeCoreRuntime(addon, options) {
   let exitedResolve;
   let lineHandler = null;
   const output = new CoreOutput((message, size) => lineHandler(message, size));
+  const controlOutput = new CoreOutput((message, size) => lineHandler(message, size));
   let draining = false;
+  let paused = false;
   let outputError;
   let settled = false;
   let fetchState = null;
@@ -440,6 +449,7 @@ function createNativeCoreRuntime(addon, options) {
     }
     settled = true;
     outputError = error;
+    controlOutput.close();
     output.close();
     const destroy = () => {
       try { addon.destroyCore(core); } catch {}
@@ -469,12 +479,12 @@ function createNativeCoreRuntime(addon, options) {
     void aborted.catch(() => {});
     const wait = task => Promise.race([task, aborted]);
     try {
-      const responseTask = Promise.resolve().then(() => (options.fetch ?? globalThis.fetch)(request.url, {
-        method: request.method,
-        headers: new Headers(JSON.parse(request.headers).map(({ name, value }) => [name, value])),
-        body: body.length ? body : undefined,
-        signal: controller.signal,
-      })).then(response => {
+      const responseTask = Promise.resolve().then(() => {
+        if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
+        const headers = new Headers(JSON.parse(request.headers).map(({ name, value }) => [name, value]));
+        const init = { method: request.method, headers, body: body.length ? body : undefined, signal: controller.signal };
+        return (options.fetch ?? globalThis.fetch)(request.url, init);
+      }).then(response => {
         if (controller.signal.aborted) {
           void response.body?.cancel().catch(() => {});
           throw new DOMException("Aborted", "AbortError");
@@ -552,6 +562,7 @@ function createNativeCoreRuntime(addon, options) {
       if (fetchState === state) { fetchState = null; queueMicrotask(drainReady); }
     }
   };
+  const drainControl = () => { for (let chunk; !settled && typeof addon.drainCoreControl === "function" && (chunk = addon.drainCoreControl(core)).length;) controlOutput.write(chunk); };
   function drainReady() {
     if (settled) return;
     try {
@@ -569,6 +580,7 @@ function createNativeCoreRuntime(addon, options) {
         finish(1, new Error("native output delivery failed"));
         return;
       }
+      if (paused || controlOutput.bytes) drainControl();
       void drainOutput();
     } catch (error) {
       finish(1, error);
@@ -579,12 +591,14 @@ function createNativeCoreRuntime(addon, options) {
     draining = true;
     try {
       while (!settled) {
+        if (controlOutput.bytes) { drainControl(); if (controlOutput.bytes) { if (!addon.coreExited(core)) return; drainControl(); if (controlOutput.bytes) break; } }
         const chunk = addon.drainCore(core);
         if (!chunk.length) break;
         const pending = output.write(chunk);
-        if (pending) await pending;
+        if (pending) { paused = true; drainControl(); await pending; paused = false; }
       }
       if (!settled && addon.coreExited(core)) {
+        controlOutput.finish();
         output.finish();
         finish(addon.coreExitCode(core));
       }
@@ -617,7 +631,7 @@ function createNativeCoreRuntime(addon, options) {
     },
     takeAttachment(id) { return addon.takeCoreAttachment(core, id); },
     discardAttachments() { addon.discardCoreAttachments(core); },
-    closeStdin() { addon.closeCore(core); },
+    closeStdin() { if (settled) return; addon.closeCore(core); },
     abortHostEffects,
     abort(error) {
       if (error) finish(1, error);
@@ -658,6 +672,8 @@ async function createWithFallback(surface, nativeMethod, options) {
         nativeError = error;
         if (backend === "native" || error?.code === "LIBFX_MODEL_UNSUPPORTED_FAST" ||
           error?.code === "LIBFX_MODEL_UNSUPPORTED_EFFORT" ||
+          error?.code === "LIBFX_MODEL_UNSUPPORTED_ULTRAFAST" ||
+          error?.code === "LIBFX_INVALID_ARGUMENT" ||
           typeof error?.code === "string" && error.code.startsWith("LIBFX_MODEL_METADATA_")) throw error;
       }
     }
@@ -746,6 +762,7 @@ const sigtermHandOffMs = 250;
 // The agents that hand off on SIGTERM, each with its bound; one process
 // listener serves them all.
 const sigtermAgents = new Map();
+let sigtermListening = false;
 let sigtermHandingOff = false;
 
 /**
@@ -775,14 +792,22 @@ function sigtermBound(option) {
   return checkHandOffBound(within, "createFxAgent() handOffOnSigterm within");
 }
 
+function setSigtermListening(on) {
+  if (sigtermListening === on) return;
+  sigtermListening = on;
+  if (on) process.on("SIGTERM", handOffAll);
+  else process.removeListener("SIGTERM", handOffAll);
+}
+
 // The agent hands off on SIGTERM until it closes.
 function watchSigterm(agent, within) {
-  if (sigtermAgents.size === 0) process.on("SIGTERM", handOffAll);
+  if (!sigtermHandingOff) setSigtermListening(true);
   sigtermAgents.set(agent, within);
+  if (sigtermHandingOff) void agent.handOff({ within }).catch(() => {});
   const close = agent.close.bind(agent);
   agent.close = () => {
     sigtermAgents.delete(agent);
-    if (sigtermAgents.size === 0 && !sigtermHandingOff) process.removeListener("SIGTERM", handOffAll);
+    if (sigtermAgents.size === 0 && !sigtermHandingOff) setSigtermListening(false);
     return close();
   };
 }
@@ -794,8 +819,14 @@ function watchSigterm(agent, within) {
 async function handOffAll() {
   if (sigtermHandingOff) return;
   sigtermHandingOff = true;
-  await Promise.allSettled([...sigtermAgents].map(([agent, within]) => agent.handOff({ within })));
-  process.removeListener("SIGTERM", handOffAll);
+  const handedOff = new Set();
+  for (;;) {
+    const pending = [...sigtermAgents].filter(([agent]) => !handedOff.has(agent));
+    if (pending.length === 0) break;
+    for (const [agent] of pending) handedOff.add(agent);
+    await Promise.allSettled(pending.map(([agent, within]) => agent.handOff({ within })));
+  }
+  setSigtermListening(false);
   process.kill(process.pid, "SIGTERM");
 }
 

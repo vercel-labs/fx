@@ -37,6 +37,7 @@ pub const Writer = struct {
     };
 
     mutex: std.Io.Mutex = .init,
+    serialized: if (host_target.is_wasm) void else bool = if (host_target.is_wasm) {} else true,
     stdout: std.Io.File,
     callback: ?Callback = null,
 
@@ -92,6 +93,7 @@ pub const Writer = struct {
         const slice = try out.toOwnedSlice();
         defer alloc.free(slice);
 
+        if (comptime !host_target.is_wasm) if (!self.serialized) if (self.callback) |callback| return callback.write_fn(callback.context, slice);
         const io = io_mod.getIo();
         self.mutex.lockUncancelable(io);
         defer self.mutex.unlock(io);

@@ -162,6 +162,8 @@ _JT_ADD_RE = re.compile(
 )
 _JT_BR_RE = re.compile(rf"^br\s+x{_REG_NUM}$")
 _PROLOG_STP_RE = re.compile(r"^stp\s+x29\s*,\s*x30\s*,\s*\[\s*sp\s*,\s*#-(0[xX][0-9a-fA-F]+|[0-9]+)\s*\]!$")
+_PROLOG_FP_ADD_RE = re.compile(r"^add\s+x29\s*,\s*sp\s*,\s*#(0[xX][0-9a-fA-F]+|0|[1-9][0-9]{0,3})$")
+_PROLOG_FP_MOV_RE = re.compile(r"^mov\s+x29\s*,\s*sp$")
 _SUB_SP_IMM_RE = re.compile(
     r"^sub\s+sp\s*,\s*sp\s*,\s*#(0[xX][0-9a-fA-F]+|[0-9]+)(?:\s*,\s*lsl\s+#(?:12|0[xX][cC]))?$"
 )
@@ -768,8 +770,10 @@ def _plan_rewrites(clean: dict[str, tuple[str, ...]], references: _References) -
 
 
 def _is_safe_prolog_helper(lines: list[str], start: int, end: int, *, is_macos: bool) -> bool:
-    """Return True if a homogeneous prologue helper only saves registers and returns
-    without touching `x16`/`w16`, labels, branches, or unsafe directives."""
+    """Return True if a homogeneous prologue helper only saves registers,
+    optionally sets `x29` from `sp` via `add x29, sp, #imm` or `mov x29, sp`,
+    and returns without touching `x16`/`w16`, `x30`/`lr`, labels, branches, or
+    unsafe directives."""
     saw_ret = False
     insn_count = 0
     for idx in range(start + 1, end):
@@ -813,6 +817,11 @@ def _is_safe_prolog_helper(lines: list[str], start: int, end: int, *, is_macos: 
         elif op in ("stp", "str") and (_contains_outside_quotes(rest, "[") if has_quote else "[" in rest):
             if _LOCAL_LABEL_RE.search(rest):
                 return False
+            insn_count += 1
+        elif (
+            (fp_add := _PROLOG_FP_ADD_RE.fullmatch(code)) is not None
+            and int(fp_add.group(1), 0) <= 0xFFF
+        ) or _PROLOG_FP_MOV_RE.fullmatch(code) is not None:
             insn_count += 1
         else:
             return False

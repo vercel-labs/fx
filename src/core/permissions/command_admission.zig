@@ -234,7 +234,7 @@ pub fn defaultForRunCommandWithUserGit(alloc: std.mem.Allocator, command_ctx: Co
     defer admission.deinit(alloc);
 
     return switch (admission) {
-        .direct_read_only => |direct| if (user_git_only and !allStagesGitReadOnly(direct)) .{ .approval_required = .dynamic_shell } else .{ .direct_only = .init(command_ctx) },
+        .direct_read_only => |direct| if (user_git_only and (!allStagesGitReadOnly(direct) or direct.has_git_filter)) .{ .approval_required = .dynamic_shell } else .{ .direct_only = .init(command_ctx) },
         .approval_required => |reason| .{ .approval_required = reason },
     };
 }

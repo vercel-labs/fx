@@ -254,6 +254,7 @@ test {
     _ = @import("core/config/startup_state.zig");
     _ = @import("core/config/tool_placement.zig");
     _ = @import("core/continuation/continuation.zig");
+    _ = @import("core/execution/child_env_fuzz_test.zig");
     _ = @import("core/execution/command_contract.zig");
     _ = @import("core/execution/command_environment.zig");
     _ = @import("core/execution/command_runner.zig");

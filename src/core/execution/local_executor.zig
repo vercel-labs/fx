@@ -22,6 +22,7 @@ pub const PreparedCommand = union(enum) {
         run_command: ?[]const u8 = null,
         /// How long a stop waits after SIGTERM. Null keeps the runner's grace.
         termination_grace_ms: ?i64 = null,
+        safe_git_env: bool = false,
     },
 
     pub fn deinit(self: *PreparedCommand, alloc: std.mem.Allocator) void {
@@ -50,14 +51,11 @@ pub fn foregroundResultComparisonLimit(
     };
 }
 
-fn shellConfig(
-    cfg: command_runner.Config,
-    grant_epoch: ?u64,
-    termination_grace_ms: ?i64,
-) command_runner.Config {
+fn shellConfig(cfg: command_runner.Config, grant_epoch: ?u64, termination_grace_ms: ?i64, safe_git_env: bool) command_runner.Config {
     var bound = cfg;
     bound.shell_grant_epoch = grant_epoch;
     bound.termination_grace_ms = termination_grace_ms;
+    bound.safe_git_env = safe_git_env;
     return bound;
 }
 
@@ -74,20 +72,9 @@ pub fn executePreparedCommand(
         .approved_shell => |shell| blk: {
             var result = if (shell.run_command) |launch_text|
                 // A placed command starts its runner as a local command (spec L3).
-                try command_runner.executeRunnerLaunch(
-                    shellConfig(cfg, shell.grant_epoch, shell.termination_grace_ms),
-                    alloc,
-                    launch_text,
-                    shell.command_ctx.resolved_cwd,
-                )
+                try command_runner.executeRunnerLaunch(shellConfig(cfg, shell.grant_epoch, shell.termination_grace_ms, false), alloc, launch_text, shell.command_ctx.resolved_cwd)
             else
-                try command_runner.executeCommandInEnvironment(
-                    shellConfig(cfg, shell.grant_epoch, shell.termination_grace_ms),
-                    alloc,
-                    shell.command_ctx.command,
-                    shell.command_ctx.resolved_cwd,
-                    shell.command_ctx.environment,
-                );
+                try command_runner.executeCommandInEnvironment(shellConfig(cfg, shell.grant_epoch, shell.termination_grace_ms, shell.safe_git_env), alloc, shell.command_ctx.command, shell.command_ctx.resolved_cwd, shell.command_ctx.environment);
             // The runner records the text it executed. A placed command reports
             // the command the user asked for, not its launch text.
             if (shell.run_command != null) {
@@ -193,7 +180,8 @@ test "local executor runs a placed command through its provider and names the us
 }
 
 test "approved shell hands its termination grace to the runner config" {
-    const bound = shellConfig(.{ .max_command_output_bytes = 1 }, 7, 1500);
+    const bound = shellConfig(.{ .max_command_output_bytes = 1 }, 7, 1500, true);
     try std.testing.expectEqual(@as(?u64, 7), bound.shell_grant_epoch);
     try std.testing.expectEqual(@as(?i64, 1500), bound.termination_grace_ms);
+    try std.testing.expect(bound.safe_git_env);
 }
