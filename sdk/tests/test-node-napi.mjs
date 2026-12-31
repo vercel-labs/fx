@@ -33,6 +33,7 @@ const scripts = [
   "test-native-core-fetch-failure.mjs",
   "test-native-core-take-fetch-props.mjs",
   "test-native-core-image-framing.mjs",
+  "test-native-core-input-control-lane.mjs",
   "test-native-core-frame-depth.mjs",
   "test-native-core-blocked-tool-intent.mjs",
   "test-native-core-image-caps.mjs",
