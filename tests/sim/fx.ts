@@ -16,7 +16,7 @@ export type Setup = Options & { settings?: object; mode?: "ask" | "auto" | "full
   recordResults?: boolean;
   /// Writes each non-ping model request body to /box/run/req-<n>.json.
   saveRequests?: boolean };
-export type AnswerOptions = { inputTokens?: number; encryptedReasoningBytes?: number };
+export type AnswerOptions = { inputTokens?: number; encryptedReasoningBytes?: number; after?: string };
 export type ModelSpec = string | { id: string; contextWindow?: number; maxTokens?: number; tags?: string[] };
 export type Seen = { at: number; room: string; name: string; data: Record<string, any>; log?: string };
 const quote = (s: string) => `'${s.replaceAll("'", `'\\''`)}'`;

@@ -44,10 +44,15 @@ export default cases.map((c): Story => ({
       raw: "refusal",
       providerMetadata: { anthropic: { stopDetails: { type: "refusal", category: c.category } } },
     });
-    fx.model.says(c.reply);
+    const gate = "/box/run/opus-fallback-go";
+    fx.model.says(c.reply, 0, { after: gate });
 
+    await fx.box.run(`rm -f ${gate}`);
     await fx.open();
     await fx.type("Test category fallback.");
+    await fx.until("trace.refusal_fallback", 1, 15);
+    await fx.shows("Opus 5\\.6 refused .* trying Opus ", 15);
+    await fx.box.run(`touch ${gate}`);
     check.way("the turn finished", await fx.until("trace.prompt_finish", 1, 30));
     await fx.shows(c.reply, 15);
     await fx.look();

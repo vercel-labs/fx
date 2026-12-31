@@ -128,7 +128,7 @@ test "refusal fallback category minIndex and chain alignment fixed-seed fuzz" {
     };
     comptime {
         if (recovery.opus_chain.len != 4) @compileError("expected 4-model Opus chain");
-        if (std.meta.fields(types.RefusalFallback).len != 7) @compileError("expected 7 RefusalFallback variants");
+        if (@typeInfo(types.RefusalFallback).@"enum".field_names.len != 7) @compileError("expected 7 RefusalFallback variants");
         if (types.RefusalFallback.allow.minIndex().? != 0) @compileError("allow");
         if (types.RefusalFallback.frontier_llm.minIndex().? != 1) @compileError("frontier_llm");
         if (types.RefusalFallback.cryptanalysis.minIndex().? != 1) @compileError("cryptanalysis");
