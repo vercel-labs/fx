@@ -6394,6 +6394,321 @@ describe("cli: status", () => {
     }
   }, TIMEOUT);
 
+  test("FX_HOME rejects root, home, ancestors, and symlinks to them without changing permissions", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-guard-")));
+    const modeOf = (p: string) => lstatSync(p).mode & 0o777;
+    try {
+      chmodSync(root, 0o755);
+      const home = join(root, "home");
+      const sub = join(home, "sub");
+      const workspace = join(root, "workspace");
+      const traceLog = join(workspace, "trace.log");
+      const linkToHome = join(root, "link-to-home");
+      const linkToRoot = join(root, "link-to-root");
+      const linkToRootFs = join(root, "link-to-root-fs");
+      const realOther = join(root, "real-other");
+      const linkToOther = join(root, "link-to-other");
+      mkdirSync(sub, { recursive: true, mode: 0o755 });
+      mkdirSync(workspace, { mode: 0o755 });
+      mkdirSync(realOther, { mode: 0o755 });
+      chmodSync(home, 0o755);
+      chmodSync(sub, 0o755);
+      chmodSync(realOther, 0o755);
+      symlinkSync(home, linkToHome);
+      symlinkSync(root, linkToRoot);
+      symlinkSync("/", linkToRootFs);
+      symlinkSync(realOther, linkToOther);
+
+      const baseEnv = {
+        ...NO_GATEWAY_AUTH,
+        ...NO_SETTING_ENV,
+        HOME: home,
+        FX_DISABLE_KEYCHAIN: "1",
+        FX_TRACE_LOG: traceLog,
+      };
+      const homeErr = "fx: FX_HOME can't be your home folder or a folder above it; fx keeps its folder private\n";
+      const rootErr = "fx: FX_HOME can't be the root folder\n";
+      const unresolvableErr = "fx: can't find the folder in FX_HOME; check the path\n";
+      const homeEntriesBefore = readdirSync(home).sort();
+
+      const loopLink = join(root, "loop");
+      symlinkSync("loop", loopLink);
+
+      const rejected: Array<[string, string]> = [
+        [`${home}/.`, homeErr],
+        [`${home}/sub/..`, homeErr],
+        [`${home}/missing/..`, homeErr],
+        [`${home}/..`, homeErr],
+        [root, homeErr],
+        ["/.", rootErr],
+        [linkToHome, homeErr],
+        [`${linkToHome}/.`, homeErr],
+        [`${linkToHome}/missing/..`, homeErr],
+        [`${linkToRoot}/home`, homeErr],
+        [linkToRoot, homeErr],
+        [linkToRootFs, rootErr],
+        [loopLink, unresolvableErr],
+      ];
+
+      for (const [fxHome, expectedErr] of rejected) {
+        for (const args of [
+          ["status"],
+          ["mcp", "add", "probe", "--", "/bin/echo", "hi"],
+          ["config", "set", "theme", "light"],
+        ]) {
+          const res = await runFx(args, { cwd: workspace, env: { ...baseEnv, FX_HOME: fxHome } });
+          expect({ fxHome, args, code: res.code, stderr: res.stderr }).toEqual({
+            fxHome,
+            args,
+            code: 1,
+            stderr: expectedErr,
+          });
+          expect(modeOf(home)).toBe(0o755);
+          expect(modeOf(root)).toBe(0o755);
+          expect(readdirSync(home).sort()).toEqual(homeEntriesBefore);
+          expect(existsSync(join(root, "mcp.json"))).toBe(false);
+          expect(existsSync(join(root, "settings.json"))).toBe(false);
+          expect(existsSync(traceLog)).toBe(false);
+        }
+      }
+
+      // Symlinked HOME matches real home and its ancestors too.
+      const viaLinkedHome = await runFx(["status"], {
+        cwd: workspace,
+        env: { ...baseEnv, HOME: linkToHome, FX_HOME: home },
+      });
+      expect(viaLinkedHome.code).toBe(1);
+      expect(viaLinkedHome.stderr).toBe(homeErr);
+
+      // Trailing "/." on a symlinked custom profile normalizes to the symlink, so it is refused.
+      const linkedLeaf = await runFx(["config", "set", "theme", "light"], {
+        cwd: workspace,
+        env: { ...baseEnv, FX_HOME: `${linkToOther}/.` },
+      });
+      expect(linkedLeaf.code).toBe(1);
+      expect(modeOf(realOther)).toBe(0o755);
+
+      // Allowed: sibling prefix, child under symlinked parent, and normalized child with "/.".
+      const sibling = join(root, "home-other");
+      const viaLink = join(linkToRoot, "home-fx");
+      const withDotBase = join(home, "my-fx");
+      for (const [fxHome, expectedDisplay] of [
+        [sibling, sibling],
+        [viaLink, viaLink],
+        [`${withDotBase}/.`, withDotBase],
+      ] as const) {
+        const st = await runFx(["status", "--json"], { cwd: workspace, env: { ...baseEnv, FX_HOME: fxHome } });
+        expect(st.code).toBe(0);
+        expect(JSON.parse(st.stdout).fx_home).toBe(expectedDisplay);
+        const add = await runFx(["mcp", "add", "probe", "--", "/bin/echo", "hi"], {
+          cwd: workspace,
+          env: { ...baseEnv, FX_HOME: fxHome },
+        });
+        expect(add.code).toBe(0);
+      }
+
+      // Unset HOME with a valid FX_HOME remains allowed.
+      const noHomeFx = join(root, "no-home-fx");
+      const noHomeSt = await runFx(["status", "--json"], {
+        cwd: workspace,
+        env: { ...baseEnv, HOME: undefined, FX_HOME: noHomeFx },
+      });
+      expect(noHomeSt.code).toBe(0);
+      expect(JSON.parse(noHomeSt.stdout).fx_home).toBe(noHomeFx);
+
+      if (platform() === "darwin") {
+        const dataHome = `/System/Volumes/Data${home}`;
+        const dataRoot = `/System/Volumes/Data${root}`;
+        const dataLink = join(root, "fl");
+        symlinkSync(dataRoot, dataLink);
+        for (const [envHome, fxHome] of [
+          [home, dataHome],
+          [home, `${dataHome}/.`],
+          [home, `${dataHome}/missing/..`],
+          [home, dataRoot],
+          [dataHome, home],
+          [home, join(dataLink, "home")],
+        ] as const) {
+          const res = await runFx(["config", "set", "theme", "light"], {
+            cwd: workspace,
+            env: { ...baseEnv, HOME: envHome, FX_HOME: fxHome },
+          });
+          expect({ envHome, fxHome, code: res.code, stderr: res.stderr }).toEqual({
+            envHome,
+            fxHome,
+            code: 1,
+            stderr: homeErr,
+          });
+          expect(modeOf(home)).toBe(0o755);
+          expect(modeOf(root)).toBe(0o755);
+        }
+
+        const dataOk = `/System/Volumes/Data${join(root, "data-ok")}`;
+        const dataOkSt = await runFx(["status", "--json"], {
+          cwd: workspace,
+          env: { ...baseEnv, FX_HOME: dataOk },
+        });
+        expect(dataOkSt.code).toBe(0);
+
+        // Exact PATH_MAX (1024 B) path fails closed both directly and through a short symlink.
+        let cur = root;
+        const targetCurLen = 1022;
+        while (cur.length < targetCurLen) {
+          const rem = targetCurLen - cur.length;
+          const segLen = rem <= 65 ? rem - 1 : rem === 66 ? 63 : 64;
+          cur = join(cur, "d".repeat(segLen));
+        }
+        mkdirSync(cur, { recursive: true, mode: 0o755 });
+        const shortDeep = join(root, "s");
+        symlinkSync(cur, shortDeep);
+        const mk = spawnSync("/bin/mkdir", ["-m", "755", "h"], { cwd: cur, encoding: "utf8" });
+        expect(mk.status).toBe(0);
+        const deepHomeViaLink = join(shortDeep, "h");
+        const deepMode = () => spawnSync("/usr/bin/stat", ["-f", "%Lp", "h"], { cwd: cur, encoding: "utf8" }).stdout.trim();
+        try {
+          for (const [envHome, fxHome] of [
+            [`${cur}/h`, `${cur}/H`],
+            [deepHomeViaLink, join(shortDeep, "H")],
+          ] as const) {
+            const res = await runFx(["config", "set", "theme", "light"], {
+              cwd: workspace,
+              env: { ...baseEnv, HOME: envHome, FX_HOME: fxHome },
+            });
+            expect({ envHome, fxHome, code: res.code, stderr: res.stderr }).toEqual({
+              envHome,
+              fxHome,
+              code: 1,
+              stderr: unresolvableErr,
+            });
+            expect(deepMode()).toBe("755");
+          }
+        } finally {
+          spawnSync("/bin/rm", ["-rf", "h"], { cwd: cur });
+        }
+      }
+
+      expect(modeOf(home)).toBe(0o755);
+      expect(modeOf(root)).toBe(0o755);
+    } finally {
+      chmodSync(root, 0o755);
+      if (existsSync(join(root, "home"))) chmodSync(join(root, "home"), 0o755);
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("FX_HOME and ~/.fx preserve 0.0.21 saved profiles with 0755 folder mode", async () => {
+    const root = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-compat-")));
+    try {
+      for (const kind of ["default", "custom"] as const) {
+        const caseRoot = join(root, kind);
+        const home = join(caseRoot, "home");
+        const workspace = join(caseRoot, "workspace");
+        const profileDir = kind === "default" ? join(home, ".fx") : join(caseRoot, "custom-021");
+        mkdirSync(home, { recursive: true, mode: 0o755 });
+        mkdirSync(workspace, { recursive: true, mode: 0o755 });
+        mkdirSync(profileDir, { recursive: true, mode: 0o755 });
+        chmodSync(profileDir, 0o755);
+
+        const authBytes =
+          JSON.stringify({
+            version: 1,
+            issuer: "https://vercel.com",
+            client_id: "test-client",
+            access_token: SEEDED_GATEWAY_TOKEN,
+            refresh_token: "seeded-refresh-token",
+            expires_at_ms: Date.now() + 60 * 60 * 1000,
+            scope: "openid",
+            token_type: "Bearer",
+          }) + "\n";
+        const apiKeyBytes = "fx-compat-api-key\n";
+        const geminiKeyBytes = "fx-compat-gemini-key\n";
+        const settingsBytes = JSON.stringify({ theme: "dark" }) + "\n";
+        writeFileSync(join(profileDir, "auth.json"), authBytes, { mode: 0o600 });
+        writeFileSync(join(profileDir, "api-key"), apiKeyBytes, { mode: 0o600 });
+        writeFileSync(join(profileDir, "gemini-api-key"), geminiKeyBytes, { mode: 0o600 });
+        writeFileSync(join(profileDir, "settings.json"), settingsBytes, { mode: 0o600 });
+        for (const name of ["auth.json", "api-key", "gemini-api-key", "settings.json"]) {
+          chmodSync(join(profileDir, name), 0o600);
+        }
+
+        const env = {
+          ...NO_GATEWAY_AUTH,
+          ...NO_SETTING_ENV,
+          HOME: home,
+          FX_HOME: kind === "custom" ? profileDir : undefined,
+          FX_DISABLE_KEYCHAIN: "1",
+        };
+        const st = await runFx(["status", "--json"], { cwd: workspace, env });
+        expect(st.code).toBe(0);
+        expect(JSON.parse(st.stdout).fx_home).toBe(profileDir);
+
+        const add = await runFx(["mcp", "add", "probe", "--", "/bin/echo", "hi"], { cwd: workspace, env });
+        expect(add.code).toBe(0);
+        expect(lstatSync(profileDir).mode & 0o777).toBe(0o700);
+        expect(readFileSync(join(profileDir, "auth.json"), "utf8")).toBe(authBytes);
+        expect(readFileSync(join(profileDir, "api-key"), "utf8")).toBe(apiKeyBytes);
+        expect(readFileSync(join(profileDir, "gemini-api-key"), "utf8")).toBe(geminiKeyBytes);
+        expect(readFileSync(join(profileDir, "settings.json"), "utf8")).toBe(settingsBytes);
+      }
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
+  test("FX_HOME fixed-seed fuzz never changes home or ancestor permissions", async () => {
+    const outer = realpathSync(mkdtempSync(join(tmpdir(), "fx-home-fuzz-")));
+    const root = join(outer, "a", "b", "r");
+    const seed = 0x2026_1230;
+    let state = seed >>> 0;
+    const next = () => {
+      state = (Math.imul(state, 1664525) + 1013904223) >>> 0;
+      return state;
+    };
+    const steps: string[] = [];
+    try {
+      const home = join(root, "home");
+      const workspace = join(outer, "workspace");
+      mkdirSync(join(home, "sub"), { recursive: true, mode: 0o755 });
+      mkdirSync(workspace, { mode: 0o755 });
+      chmodSync(outer, 0o755);
+      chmodSync(root, 0o755);
+      chmodSync(home, 0o755);
+      symlinkSync(home, join(root, "lh"));
+      symlinkSync(root, join(root, "lr"));
+
+      const bases = [home, root, join(root, "lh"), join(root, "lr"), join(root, "home-sib")];
+      const parts = [".", "..", "sub", "missing", "home", "fx", "home-sib", ""];
+      for (let i = 0; i < 24; i++) {
+        let candidate = bases[next() % bases.length];
+        const depth = next() % 3;
+        for (let d = 0; d < depth; d++) {
+          const sepStr = next() % 3 === 0 ? "//" : "/";
+          candidate += sepStr + parts[next() % parts.length];
+        }
+        steps.push(candidate);
+        await runFx(["config", "set", "theme", "light"], {
+          cwd: workspace,
+          env: {
+            ...NO_GATEWAY_AUTH,
+            ...NO_SETTING_ENV,
+            HOME: home,
+            FX_HOME: candidate,
+            FX_DISABLE_KEYCHAIN: "1",
+          },
+        });
+        expect(lstatSync(home).mode & 0o777).toBe(0o755);
+        expect(lstatSync(root).mode & 0o777).toBe(0o755);
+      }
+    } catch (err) {
+      throw new Error(`seed=0x${seed.toString(16)} steps=${JSON.stringify(steps)}`, { cause: err });
+    } finally {
+      chmodSync(outer, 0o755);
+      if (existsSync(root)) chmodSync(root, 0o755);
+      if (existsSync(join(root, "home"))) chmodSync(join(root, "home"), 0o755);
+      rmSync(outer, { recursive: true, force: true });
+    }
+  }, TIMEOUT);
+
   test("fresh and resumed asks retain an unavailable exact login with an environment key", async () => {
     const root = mkdtempSync(join(tmpdir(), "fx-ask-exact-source-"));
     const gateway = startFakeGateway([
