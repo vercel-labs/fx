@@ -2230,6 +2230,228 @@ describe("Vision route fake Gateway", () => {
     TIMEOUT,
   );
 
+  function variedVisionPayload(targetBytes: number, seed: number, marker: string): string {
+    const prefix = `{"images":[{"image_id":1,"status":"ok","summary":"${marker}`;
+    const suffix = `","visible_text":[],"details":[]}]}`;
+    const fillLen = targetBytes - prefix.length - suffix.length;
+    if (fillLen < 1) {
+      throw new Error(`targetBytes ${targetBytes} is too small for marker length ${marker.length}`);
+    }
+    const alphabet = "abcdefghijklmnopqrstuvwxyz0123456789";
+    let state = seed >>> 0;
+    if (state === 0) state = 0x9e3779b9;
+    const chunks: string[] = [prefix];
+    let row = 0;
+    let remaining = fillLen;
+    while (remaining > 0) {
+      state ^= state << 13;
+      state ^= state >>> 17;
+      state ^= state << 5;
+      let piece = `row-${String(row).padStart(5, "0")}-${(state >>> 0).toString(16).padStart(8, "0")}-`;
+      for (let i = 0; i < 8; i += 1) {
+        state ^= state << 13;
+        state ^= state >>> 17;
+        state ^= state << 5;
+        piece += alphabet[(state >>> 0) % alphabet.length]!;
+      }
+      piece += ";";
+      const take = Math.min(piece.length, remaining);
+      chunks.push(take === piece.length ? piece : piece.slice(0, take));
+      remaining -= take;
+      row += 1;
+    }
+    chunks.push(suffix);
+    const payload = chunks.join("");
+    expect(Buffer.byteLength(payload, "utf8")).toBe(targetBytes);
+    return payload;
+  }
+
+  test(
+    "vision default output budget accepts 34 KiB and 64 KiB and rejects 64 KiB + 1",
+    async () => {
+      const cases = [
+        {
+          bytes: 34_281,
+          limitArgs: [] as string[],
+          accepted: true,
+          expectedBudget: 65_536,
+          seed: 0x101,
+        },
+        {
+          bytes: 65_536,
+          limitArgs: [] as string[],
+          accepted: true,
+          expectedBudget: 65_536,
+          seed: 0x202,
+        },
+        {
+          bytes: 65_537,
+          limitArgs: [] as string[],
+          accepted: false,
+          expectedBudget: 65_536,
+          seed: 0x303,
+        },
+        {
+          bytes: 34_281,
+          limitArgs: ["--context-limit", "image_adapter_output_bytes=20480"],
+          accepted: false,
+          expectedBudget: 20_480,
+          seed: 0x404,
+        },
+      ];
+
+      for (const [index, entry] of cases.entries()) {
+        const root = createIsolatedRoot();
+        const fixture = createScopedImageFixture(root);
+        const tracePath = join(root.root, `trace-${index}.log`);
+        const callId = `vision_budget_${index}`;
+        const marker = `VISION_MARKER_${entry.bytes}_${index}_`;
+        const payload = variedVisionPayload(entry.bytes, entry.seed, marker);
+        const finalAnswer = entry.accepted ? `accepted ${marker}` : `rejected ${marker}`;
+        const gateway = startImageGateway([
+          sseToolCall("vision", { image_ids: [1], focus: "extract all visible text" }, callId),
+          sseText(payload),
+          sseText(finalAnswer),
+        ]);
+        try {
+          const result = await runFx(
+            [
+              ...entry.limitArgs,
+              "ask",
+              "--json",
+              "--no-save",
+              "--no-color",
+              "--image",
+              fixture.imagePath,
+              "Describe the attached image.",
+            ],
+            {
+              cwd: root.workspace,
+              env: {
+                ...fakeGatewayEnv(root, gateway, GLM_MODEL),
+                FX_TRACE_LOG: tracePath,
+              },
+              timeoutMs: TIMEOUT,
+            },
+          );
+
+          const json = parseFxJson(result);
+          const visionCalls = gateway.chatRequests.filter(
+            (request) => request.headers.get("ai-language-model-id") === GEMINI_MODEL,
+          );
+          expect(visionCalls, `bytes=${entry.bytes} trace=${tracePath}`).toHaveLength(1);
+          expect(gateway.chatRequests, `bytes=${entry.bytes} trace=${tracePath}`).toHaveLength(3);
+          const resultText = toolResultText(gateway.chatRequests[2]!.body, callId);
+          const diag = `bytes=${entry.bytes} limitArgs=${entry.limitArgs.join(" ")} trace=${tracePath} toolResult=${resultText.slice(0, 320)}`;
+          if (entry.accepted) {
+            expect(withoutCallDetails(json.tool_calls), diag).toContainEqual({
+              name: "vision",
+              status: "success",
+            });
+            expect(resultText, diag).not.toContain("output_limit_exceeded");
+            expect(resultText, diag).toContain(marker);
+            expect(json.output, diag).toContain(marker);
+          } else {
+            expect(withoutCallDetails(json.tool_calls), diag).toContainEqual({
+              name: "vision",
+              status: "error",
+            });
+            expect(resultText, diag).toContain('"code":"output_limit_exceeded"');
+            expect(resultText, diag).toContain(
+              `Vision produced ${entry.bytes} bytes; the configured budget is ${entry.expectedBudget} bytes.`,
+            );
+          }
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 4,
+  );
+
+  test(
+    "vision default output budget fuzz across seeded payload sizes",
+    async () => {
+      const seed = 0x20261242;
+      const defaultBudget = 65_536;
+      const sizes: number[] = [20_481, 40_000, 65_536, 65_537];
+      let state = seed >>> 0;
+      while (sizes.length < 10) {
+        state ^= state << 13;
+        state ^= state >>> 17;
+        state ^= state << 5;
+        const candidate = 1024 + ((state >>> 0) % (80 * 1024 - 1024 + 1));
+        if (!sizes.includes(candidate)) sizes.push(candidate);
+      }
+
+      for (const [index, bytes] of sizes.entries()) {
+        const root = createIsolatedRoot();
+        const fixture = createScopedImageFixture(root);
+        const tracePath = join(root.root, `fuzz-trace-${index}.log`);
+        const callId = `vision_fuzz_${index}`;
+        const marker = `VISION_FUZZ_${bytes}_${index}_`;
+        const payload = variedVisionPayload(bytes, (seed ^ ((index + 1) * 0x9e3779b1)) >>> 0, marker);
+        const gateway = startImageGateway([
+          sseToolCall("vision", { image_ids: [1], focus: "extract all visible text" }, callId),
+          sseText(payload),
+          sseText(`done ${marker}`),
+        ]);
+        try {
+          const result = await runFx(
+            [
+              "ask",
+              "--json",
+              "--no-save",
+              "--no-color",
+              "--image",
+              fixture.imagePath,
+              "Describe the attached image.",
+            ],
+            {
+              cwd: root.workspace,
+              env: {
+                ...fakeGatewayEnv(root, gateway, GLM_MODEL),
+                FX_TRACE_LOG: tracePath,
+              },
+              timeoutMs: TIMEOUT,
+            },
+          );
+
+          const json = parseFxJson(result);
+          const visionCalls = gateway.chatRequests.filter(
+            (request) => request.headers.get("ai-language-model-id") === GEMINI_MODEL,
+          );
+          expect(visionCalls, `bytes=${bytes} trace=${tracePath}`).toHaveLength(1);
+          expect(gateway.chatRequests, `bytes=${bytes} trace=${tracePath}`).toHaveLength(3);
+          const resultText = toolResultText(gateway.chatRequests[2]!.body, callId);
+          const diag = `bytes=${bytes} trace=${tracePath} toolResult=${resultText.slice(0, 320)}`;
+          if (bytes <= defaultBudget) {
+            expect(withoutCallDetails(json.tool_calls), diag).toContainEqual({
+              name: "vision",
+              status: "success",
+            });
+            expect(resultText, diag).not.toContain("output_limit_exceeded");
+            expect(resultText, diag).toContain(marker);
+          } else {
+            expect(withoutCallDetails(json.tool_calls), diag).toContainEqual({
+              name: "vision",
+              status: "error",
+            });
+            expect(resultText, diag).toContain('"code":"output_limit_exceeded"');
+            expect(resultText, diag).toContain(
+              `Vision produced ${bytes} bytes; the configured budget is ${defaultBudget} bytes.`,
+            );
+          }
+        } finally {
+          gateway.stop();
+          rmSync(root.root, { recursive: true, force: true });
+        }
+      }
+    },
+    TIMEOUT * 4,
+  );
+
   test(
     "text-only GLM ask resolves context capacity and exposes Vision without Vision IO",
     async () => {
