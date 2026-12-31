@@ -454,7 +454,7 @@ pub noinline fn spanAt(
         const host = body[0 .. std.mem.findAny(u8, body, "/?#") orelse body.len];
         const mask_whole = !is_uri or tr.glued or tr.end <= after or
             std.mem.find(u8, body, "//") != null or
-            (b_end > 0 and !isPlainUri(scheme, body[host.len..b_end], host)) or
+            (b_end > 0 and !isPlainUri(body[host.len..b_end], host)) or
             text_utils.hostHoldsKey(host) or hasSecret(slice[start..tr.end]);
         break :blk if (mask_whole) .{ .end = raw_end, .first = .{ start, raw_end } } else .{ .end = tr.end };
     };
@@ -559,18 +559,18 @@ noinline fn nestedCut(val: []const u8, depth: u8) ?usize {
     return if (c.whole or c.ui_end > 0) 0 else if (c.tail < sub.len) (if (pct) 0 else c.tail) else null;
 }
 
-/// Whether a non-http(s) URI's host/port (or empty host for `file:`) and remaining
+/// Whether a non-http(s) URI's host/port (or empty host for `scheme:///path`) and remaining
 /// path/query/fragment (trimmed of trailing `/[redacted]`) are all plain and safe.
-noinline fn isPlainUri(scheme: []const u8, rest: []const u8, host: []const u8) bool {
-    const ok_host = if (host.len == 0) std.ascii.eqlIgnoreCase(scheme, "file") else switch (hostEnd(host)) {
-        .end => |he| he == host.len or isPort(host[he + 1 ..]),
+noinline fn isPlainUri(rest: []const u8, host: []const u8) bool {
+    const ok_host = host.len == 0 or switch (hostEnd(host)) {
+        .end => |he| he == host.len or (he + 1 < host.len and isPort(host[he + 1 ..])),
         .unreadable => false,
     };
     const p = std.mem.findAny(u8, rest, "?#") orelse rest.len;
     const h = std.mem.findScalarPos(u8, rest, p, '#') orelse rest.len;
     return ok_host and std.mem.findNone(u8, rest[0..p], "/" ++ plain_ascii) == null and
-        (p == h or scanPairs(rest, p + 1, h, rest.len, 2) == rest.len) and
-        (h == rest.len or isSemver(rest[h + 1 ..]) or scanPairs(rest, h + 1, rest.len, rest.len, 2) == rest.len);
+        (p == h or scanPairs(rest, p + 1, h, rest.len + 1, 2) > rest.len) and
+        (h == rest.len or isSemver(rest[h + 1 ..]) or scanPairs(rest, h + 1, rest.len, rest.len + 1, 2) > rest.len);
 }
 
 /// Whether a fragment is a tight `semver:` constraint (`0-9A-Za-z.+-^~`) with no secret token.
@@ -593,9 +593,7 @@ noinline fn isSafePath(part: []const u8, allow_at: bool) bool {
         if (e and buf[n] < 0x80 and std.mem.findScalar(u8, " ()", buf[n]) == null) return false;
         i += if (e) 3 else 1;
     }
-    if (!isPlain(buf[0..n], true, allow_at) or text_utils.hasSecretTokenCutShort(buf[0..n])) return false;
-    for (buf[0..n], 0..) |c, j| if (std.mem.findScalar(u8, "-_.", c) != null and text_utils.hasSecretTokenCutShort(buf[j + 1 .. n])) return false;
-    return true;
+    return isPlain(buf[0..n], true, allow_at) and !text_utils.hasSecretTokenCutShort(buf[0..n]);
 }
 
 // `allow_space` is true only from `isSafePath` (after rejecting raw `' '`), enabling decoded `%20` and balanced parens.
@@ -2238,6 +2236,10 @@ test "single_url_rule: balanced path parens, UTF-8 escapes, and plain non-http U
         "https://registry.npmjs.org/left-pad/-/left-pad-1.3.0.tgz#0123456789abcdef0123456789abcdef01234567",
         "https://example.com/p?next=https%3A%2F%2Fde.wikipedia.org%2Fwiki%2FK%25C3%25A4se",
         "https://example.com/p/a%20" ++ text_utils.repeat("b", 260),
+        "https://example.com/wiki/foo-sk-programming-guide_(1)",
+        // Parity with raw UTF-8 and plain ASCII paths under text_utils.startsToken (`-` and `_` are token bytes).
+        "https://example.com/wiki/K%C3%A4se-sk-proj-0123456789abcdef",
+        "https://example.com/wiki/K%C3%A4se_vck_0123456789abcdef0123",
     };
     for (visible_http) |u| {
         errdefer std.debug.print("visible_http: {s}\n", .{u});
@@ -2276,9 +2278,15 @@ test "single_url_rule: balanced path parens, UTF-8 escapes, and plain non-http U
         "git+https://github.com/user/repo.git#v1.2.3",
         "git+https://github.com/user/repo.git#semver:~1.2.3-alpha.1+build.4",
         "file:///etc/passwd",
+        "unix:///tmp/rex.sock",
+        "sqlite:///tmp/test.db",
+        "postgres:///mydb",
         "s3://bucket/[redacted]",
         "redis://localhost:6379/[redacted]",
         "s3://[redacted]",
+        "s3://bucket/path?token=[redacted]",
+        "s3://bucket/path?",
+        "s3://bucket/path#",
     };
     for (visible_free) |t| {
         for (fns) |entry| {
@@ -2336,11 +2344,8 @@ test "single_url_rule: balanced path parens, UTF-8 escapes, and plain non-http U
         .{ .in = "https://example.com/wiki/a(sk-proj-0123456789abcdef)", .want = "https://example.com/wiki/[redacted]" },
         .{ .in = "https://example.com/wiki/a%28sk-proj-0123456789abcdef%29", .want = "https://example.com/wiki/[redacted]" },
         .{ .in = "https://example.com/wiki/a(Bearer%20sk-proj-0123456789abcdef)", .want = "https://example.com/wiki/[redacted]" },
-        .{ .in = "https://example.com/wiki/K%C3%A4se-sk-proj-0123456789abcdef", .want = "https://example.com/wiki/[redacted]" },
-        .{ .in = "https://example.com/wiki/K%C3%A4se_vck_0123456789abcdef0123", .want = "https://example.com/wiki/[redacted]" },
-        .{ .in = "https://example.com/wiki/K%C3%A4se.sk-proj-0123456789abcdef", .want = "https://example.com/wiki/[redacted]" },
-        .{ .in = "https://example.com/wiki/a(Kase-sk-proj-0123456789abcdef)", .want = "https://example.com/wiki/[redacted]" },
-        .{ .in = "https://example.com/wiki/K%C3%A4se-sk-proj-0123%E2%80%A6", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/K%C3%A4se(sk-proj-0123456789abcdef)", .want = "https://example.com/wiki/[redacted]" },
+        .{ .in = "https://example.com/wiki/K%C3%A4se%20sk-proj-0123456789abcdef", .want = "https://example.com/wiki/[redacted]" },
         .{ .in = "https://example.com/wiki/sk-proj-0123%E2%80%A6", .want = "https://example.com/wiki/[redacted]" },
         .{ .in = "https://example.com/wiki/a(b;token=x)", .want = "https://example.com/wiki/[redacted]" },
         .{ .in = "https://example.com/wiki/a(password=foo)", .want = "https://example.com/wiki/[redacted]" },
@@ -2385,12 +2390,22 @@ test "single_url_rule: balanced path parens, UTF-8 escapes, and plain non-http U
         .{ .in = "https://example.com/wiki/a%28b)", .want = "https://example.com/wiki/[redacted])" },
         .{ .in = "redis://:6379", .want = "[redacted]" },
         .{ .in = "redis://localhost:99999", .want = "[redacted]" },
+        .{ .in = "postgres://user:", .want = "[redacted]" },
+        .{ .in = "redis://localhost:", .want = "[redacted]" },
+        .{ .in = "postgres://@h/db", .want = "[redacted]" },
         .{ .in = "file://:80/etc/passwd", .want = "[redacted]" },
         .{ .in = "s3://bucket//path", .want = "[redacted]" },
+        .{ .in = "s3://my_bucket/path", .want = "[redacted]" },
         .{ .in = "s3://bucket/path(1)", .want = "[redacted]" },
         .{ .in = "s3://bucket/K%C3%A4se", .want = "[redacted]" },
         .{ .in = "s3://bucket/path?next=https://a.com/x", .want = "[redacted]" },
         .{ .in = "s3://bucket?a=1/[redacted]", .want = "[redacted]" },
+        .{ .in = "s3://bucket/path?password=!!!", .want = "[redacted]" },
+        .{ .in = "s3://bucket/path?password=\\\\", .want = "[redacted]" },
+        .{ .in = "s3://bucket/path?password=)))", .want = "[redacted]" },
+        .{ .in = "redis://localhost:6379?password=!!!", .want = "[redacted]" },
+        .{ .in = "s3://bucket/p#password=!!!", .want = "[redacted]" },
+        .{ .in = "s3://bucket/path?token=#top", .want = "[redacted]" },
     };
     for (free_exact) |c| {
         for (fns) |entry| {
@@ -2470,6 +2485,18 @@ test "single_url_rule: balanced path parens, UTF-8 escapes, and plain non-http U
         .{ .in = "https://h/verify/" ++ jwt, .secret = "t2tfdGVzd" },
         .{ .in = "https://api.telegram.org/bot123456:tok_test_TG/send", .secret = "tok_test_TG" },
         .{ .in = "https://example.com/wiki/a(Bearer 1234567890abcdef)", .secret = "1234567890abcdef" },
+        .{ .in = "s3://bucket/path?token=\"tok_test_LEAK1\"", .secret = "tok_test_LEAK1" },
+        .{ .in = "s3://bucket/path?token='tok_test_LEAK2'", .secret = "tok_test_LEAK2" },
+        .{ .in = "s3://bucket/path?password=\"tok_test_LEAK3\"", .secret = "tok_test_LEAK3" },
+        .{ .in = "s3://bucket/path?api_key=\"tok_test_LEAK4\"", .secret = "tok_test_LEAK4" },
+        .{ .in = "s3://bucket/path?token=<tok_test_LEAK8>", .secret = "tok_test_LEAK8" },
+        .{ .in = "s3://bucket/path?token=`tok_test_LEAK9`", .secret = "tok_test_LEAK9" },
+        .{ .in = "s3://bucket/path?token=\\\"tok_test_LEAK10\\\"", .secret = "tok_test_LEAK10" },
+        .{ .in = "{\"u\":\"s3://bucket/path?token=\\\"tok_test_LEAK11\\\"\"}", .secret = "tok_test_LEAK11" },
+        .{ .in = "redis://localhost:6379?password=\"tok_test_LEAK12\"", .secret = "tok_test_LEAK12" },
+        .{ .in = "postgres://localhost:5432/db?password=\"tok_test_LEAK13\"", .secret = "tok_test_LEAK13" },
+        .{ .in = "git+https://github.com/user/repo.git#token=\"tok_test_LEAK14\"", .secret = "tok_test_LEAK14" },
+        .{ .in = "file:///tmp/a?token=\"tok_test_LEAK15\"", .secret = "tok_test_LEAK15" },
     };
     for (hidden_cases) |c| {
         const shown = try displayAlloc(alloc, c.in);
@@ -2555,8 +2582,8 @@ test "single_url_rule: seeded fuzz checks path parens, percent escapes, secrets,
             const wrap = rng.uintLessThan(usize, 4);
             const url = switch (wrap) {
                 0 => try std.mem.concat(a, u8, &.{ "https://example.com/wiki/a(", sec, ")" }),
-                1 => try std.mem.concat(a, u8, &.{ "https://example.com/wiki/K%C3%A4se-", sec }),
-                2 => try std.mem.concat(a, u8, &.{ "https://example.com/wiki/a%20", sec }),
+                1 => try std.mem.concat(a, u8, &.{ "https://example.com/wiki/K%C3%A4se(", sec, ")" }),
+                2 => try std.mem.concat(a, u8, &.{ "https://example.com/wiki/K%C3%A4se%20", sec }),
                 else => try std.mem.concat(a, u8, &.{ "https://example.com/wiki/", sec[0..12], "%E2%80%A6" }),
             };
             const shown = try displayAlloc(a, url);
@@ -2571,12 +2598,13 @@ test "single_url_rule: seeded fuzz checks path parens, percent escapes, secrets,
             // Random non-http(s) URIs with credentials/bad ports/secret params must hide tag.
             const sc = schemes[rng.uintLessThan(usize, schemes.len)];
             const tag = "tok_test_FZ";
-            const shape = rng.uintLessThan(usize, 5);
+            const shape = rng.uintLessThan(usize, 6);
             const url = switch (shape) {
                 0 => try std.mem.concat(a, u8, &.{ sc, "://u:", tag, "@host:6379/db" }),
                 1 => try std.mem.concat(a, u8, &.{ sc, "://host:", tag, "/db" }),
                 2 => try std.mem.concat(a, u8, &.{ sc, "://host/p?token=", tag }),
                 3 => try std.mem.concat(a, u8, &.{ sc, "://host/p#semver:^1.0&sig=", tag }),
+                4 => try std.mem.concat(a, u8, &.{ sc, "://host/p?token=\"", tag, "\"" }),
                 else => try std.mem.concat(a, u8, &.{ sc, "://host/p?ref=%61", tag }),
             };
             const masked = try maskForDisplay(a, url);

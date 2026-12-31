@@ -7276,9 +7276,16 @@ test("single_url_rule: outside paths with parens, UTF-8 escapes, and plain non-h
     "s3://bucket/path/to/file?versionId=abc",
     "git+https://github.com/user/repo.git#semver:^5.0",
     "https://github.com/user/repo.git#semver:^5.0",
+    "unix:///tmp/rex.sock",
+    "sqlite:///tmp/test.db",
+    "postgres:///mydb",
+    "s3://bucket/path?token=[redacted]",
+    "https://example.com/wiki/foo-sk-programming-guide_(1)",
   ];
   const maskFree = [
     { in: "https://example.com/wiki/%73k-proj-0123456789abcdef", hide: "0123456789abcdef" },
+    { in: "https://example.com/wiki/K%C3%A4se(sk-proj-0123456789abcdef)", hide: "0123456789abcdef" },
+    { in: "https://example.com/wiki/K%C3%A4se%20sk-proj-0123456789abcdef", hide: "0123456789abcdef" },
     { in: "https://example.com/wiki/a(b", hide: "a(b" },
     { in: "https://example.com/wiki/a%C2%A0b", hide: "%C2%A0" },
     { in: "https://example.com/wiki/a%E2%80%AEb", hide: "%E2%80%AE" },
@@ -7287,7 +7294,11 @@ test("single_url_rule: outside paths with parens, UTF-8 escapes, and plain non-h
     { in: "https://example.com/p?ref=\\u0061bc&x=1", hide: "\\u0061bc" },
     { in: "redis://:tok_test_E1@h:6379", hide: "tok_test_E1" },
     { in: "redis://localhost:99999", hide: "99999" },
+    { in: "postgres://user:", hide: "user:" },
     { in: "s3://bucket/path?X-Amz-Signature=tok_test_E2", hide: "tok_test_E2" },
+    { in: 's3://bucket/path?token="tok_test_LEAK1"', hide: "tok_test_LEAK1" },
+    { in: 'redis://localhost:6379?password="tok_test_LEAK12"', hide: "tok_test_LEAK12" },
+    { in: "s3://bucket/path?password=!!!", hide: "password=!!!" },
     { in: "git+https://sam:tok_test_E3@h/r.git#semver:^5.0", hide: "tok_test_E3" },
     { in: "git+https://h/r.git#semver:^5.0&token=tok_test_E4", hide: "tok_test_E4" },
   ];
@@ -7302,9 +7313,9 @@ test("single_url_rule: outside paths with parens, UTF-8 escapes, and plain non-h
     { in: "https://example.com/p?key=name&sort=asc", want: "https://example.com/p?key=[redacted]" },
     { in: "https://example.com/p?sig=none", want: "https://example.com/p?sig=[redacted]" },
   ];
+  const keepChunks = [keepFree.slice(0, 5), keepFree.slice(5, 11), keepFree.slice(11)];
   const srv = startFakeGateway([
-    badRequest(keepFree.slice(0, 6).join(" ")),
-    badRequest(keepFree.slice(6).join(" ")),
+    ...keepChunks.map((c) => badRequest(c.join(" "))),
     ...maskFree.map((c) => badRequest(`m ${c.in}`)),
     ...keepDisplay.map(() => fakeGatewayFinalText("ok\n")),
     ...maskDisplay.map(() => fakeGatewayFinalText("ok\n")),
@@ -7318,7 +7329,7 @@ test("single_url_rule: outside paths with parens, UTF-8 escapes, and plain non-h
   gateways.push(srv);
   const env = { ...gatewayEnv(home, srv), FX_SOUND: "0", FX_TRACE_LOG: tracePath };
 
-  for (const chunk of [keepFree.slice(0, 6), keepFree.slice(6)]) {
+  for (const chunk of keepChunks) {
     const r = await runFx(["ask", "--no-save", "--no-color", "hi"], { cwd: workspace, env, timeoutMs: TIMEOUT });
     expect(r.code, `trace: ${tracePath}`).toBe(1);
     for (const item of chunk) expect(r.stderr, `missing ${item}; trace: ${tracePath}`).toContain(item);
@@ -7378,8 +7389,9 @@ test("single_url_rule: outside seeded fuzz checks random path escapes, parens, a
         `${sc}://u:${tag}@h:${port}/db`,
         `${sc}://h:${tag}/db`,
         `s3://bucket/p?X-Amz-Signature=${tag}`,
+        `${sc}://bucket/p?token="${tag}"`,
         `git+https://h/r.git#semver:^1.0&token=${tag}`,
-      ][i % 6]!,
+      ][i % 7]!,
     );
     goodItems.push(
       [
