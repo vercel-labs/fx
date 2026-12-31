@@ -245,7 +245,7 @@ const GitTargetCollector = struct {
                 self.incomplete = true;
                 return;
             }
-            base = if (std.mem.findScalar(u8, tok.value[0 .. std.mem.findScalar(u8, tok.value, '/') orelse tok.value.len], '=') != null) tok.value else std.Io.Dir.path.basename(tok.value);
+            base = if (std.mem.findScalar(u8, tok.value[0 .. std.mem.findScalar(u8, tok.value, '/') orelse tok.value.len], '=') != null and std.mem.findAny(u8, tok.raw[0 .. std.mem.findScalar(u8, tok.raw, '=') orelse 0], "'\"\\") == null) tok.value else std.Io.Dir.path.basename(tok.value);
             if (!packed_words.contains(&wrappers, base)) break;
             const is_env = std.mem.eql(u8, base, "env");
             while (nextWord(toks, &i)) |a| {
@@ -3464,6 +3464,7 @@ test "collectGitTargetDirs taints indexed, wrapper-basename, attached-flag, prom
         "declare -a HOME=(/blocked); git -C ~ status",
         // Wrapper-basename and git-basename assignment values.
         "HOME[0]=/blocked/env; git -C ~ status",
+        "HOME[0]='/blocked/env'; git -C ~ status",
         "HOME+=/env; git -C ~ status",
         "HOME[0]+=/env; git -C ~ status",
         "HOME[1,99]=/blocked/env; git -C ~ status",
@@ -3508,11 +3509,14 @@ test "collectGitTargetDirs taints indexed, wrapper-basename, attached-flag, prom
     // Paths containing '=' inside a parent directory still resolve their basename.
     try expectTargets("/tmp/a=b/git -C /blocked status", &.{"/blocked"});
     try expectTargets("./a=b/git -C /blocked status", &.{"/blocked"});
+    try expectTargets("'a=b/git' -C /blocked status", &.{"/blocked"});
+    try expectTargets("a\\=b/git -C /blocked status", &.{"/blocked"});
     try expectTargets("/tmp/a=b/sh -c 'git -C /blocked status'", &.{"/blocked"});
     try expectTargets("/tmp/a=b/env -C /blocked git status", &.{"/blocked"});
 
     // Assignment words ending in /git or /env do not trigger git target collection or wrappers.
     try expectTargets("HOME[0]=/blocked/git", &.{});
+    try expectTargets("HOME[0]='/blocked/env'", &.{});
     try expectTargets("'FOO=1' git status", &.{});
     try expectTargets("env 'FOO=1' git status", &.{"/ws"});
 

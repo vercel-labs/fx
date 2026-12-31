@@ -4113,6 +4113,7 @@ describe("auto-mode git routing wrappers and paths", () => {
 
         // Parent-dir '=' in executable path, dynamic command words, split nameref, and dynamic assignment targets.
         { id: "cmd-path-eq-git", command: `'${repo.base}/a=b/git' -C '${blocked}' status`, expect: "refused" },
+        { id: "cmd-path-quoted-eq-git", command: `'a=b/git' -C '${blocked}' status`, expect: "refused" },
         { id: "cmd-path-eq-sh", command: `'${repo.base}/a=b/sh' -c "git -C '${blocked}' status"`, expect: "refused" },
         { id: "cmd-path-eq-env", command: `'${repo.base}/a=b/env' -C '${blocked}' git status`, expect: "refused" },
         { id: "home-dyn-cmd-printf-v", home: cleanHome, fxHome: cleanFxHome, command: `P=printf; $P -vHOME %s '${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
