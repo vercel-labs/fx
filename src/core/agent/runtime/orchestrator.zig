@@ -3118,10 +3118,10 @@ fn projectLargeShellOutput(arena: Allocator, source: []const ChatMessage) Alloca
         if (message.role != .tool) continue;
         const memory = message.tool_result_memory orelse continue;
         const replay = switch (memory.command_output_replay orelse continue) {
-            .available => |descriptor| artifact_digest.shortHandle(descriptor.handle),
+            .available => |descriptor| descriptor,
             .unavailable => continue,
         };
-        const view = try text_utils.shell_result.largeOutputView(arena, message.content orelse continue, replay) orelse continue;
+        const view = try text_utils.shell_result.largeOutputView(arena, message.content orelse continue, artifact_digest.shortHandle(replay.handle), replay.framed_bytes) orelse continue;
         if (projected == null) projected = try arena.dupe(ChatMessage, source);
         projected.?[index].content = view;
     }

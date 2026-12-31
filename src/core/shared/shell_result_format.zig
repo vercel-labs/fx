@@ -56,20 +56,16 @@ noinline fn parseStrictInt(v: []const u8, kind: u2) ?u64 {
     return if (n > (if (kind == 0) @as(u64, std.math.maxInt(u32)) else if (kind == 1) std.math.maxInt(u64) else @as(u64, std.math.maxInt(i64)) + @intFromBool(neg))) null else if (neg) 0 -% n else n;
 }
 /// What the model reads of `text`, a shell result, when it is large: its header with `handle`, a note, and the
-/// beginning and the end of its output. Null when the model reads `text` itself. Made for each request and never
+/// beginning and the end of its output, of which `saved_bytes` are saved. Null when the model reads `text` itself. Made for each request and never
 /// saved or shown, so people, scripts, hooks and older versions keep the whole result.
-pub fn largeOutputView(arena: std.mem.Allocator, text: []const u8, handle: []const u8) std.mem.Allocator.Error!?[]const u8 {
+pub fn largeOutputView(arena: std.mem.Allocator, text: []const u8, handle: []const u8, saved_bytes: usize) std.mem.Allocator.Error!?[]const u8 {
     const result = if (text.len > large_shown_bytes) parse(text) orelse return null else return null;
     if (text.len <= large_result_bytes and !result.truncated) return null;
     if (result.body.len == 0 or std.mem.eql(u8, result.state, "running")) return null;
     const line = text[0 .. std.mem.findScalar(u8, text, '\n') orelse return null];
-    var total = result.body.len;
-    // The result itself left out the middle of very large output, and its marker there says how much.
-    const left_out = " bytes omitted; use read_tool_result with handle for exact output ...\n";
-    if (result.truncated) if (std.mem.findPos(u8, result.body, result.body.len / 2 -| 128, left_out) orelse std.mem.find(u8, result.body, left_out)) |end| {
-        const start = std.mem.findLast(u8, result.body[0..end], "\n... ") orelse end;
-        if (std.fmt.parseInt(usize, result.body[@min(start + 5, end)..end], 10) catch null) |bytes| total = total - (end + left_out.len - start) +| bytes;
-    };
+    // A result that left out a part has the size of the saved output, never a number from its text: a command can
+    // print any text, also a copy of fx's own marker. The saved size counts a few bytes of framing too.
+    const total = if (result.truncated) @max(saved_bytes, result.body.len) else result.body.len;
     // The header keeps its order: the flags, the handle, then an error.
     var flags = line.len;
     for ([_][]const u8{ " truncated", " incomplete", " escaped", " handle=", " error=" }) |name| flags = @min(flags, std.mem.find(u8, line, name) orelse flags);
@@ -690,7 +686,7 @@ test "largeOutputView gives the model a header, a note, and both ends of large o
         .{ "state=lost exit_code=1\nnotice: first", "state=lost exit_code=1 truncated handle=" ++ handle ++ "\nnotice: first" },
     }) |case| {
         const text = try std.mem.concat(arena, u8, &.{ case[0], "\noutput:\n", body });
-        const view = (try largeOutputView(arena, text, handle)).?;
+        const view = (try largeOutputView(arena, text, handle, 1)).?;
         try testing.expect(view.len > large_shown_bytes - 80 and view.len <= large_shown_bytes);
         // Both parts are whole lines.
         try testing.expect(std.mem.find(u8, view, "a line\n... ") != null and std.mem.find(u8, view, " bytes omitted ...\na line\n") != null);
@@ -707,32 +703,71 @@ test "largeOutputView gives the model a header, a note, and both ends of large o
     // The model reads these as they are: small, running, without output, or not a shell result.
     const small = "state=completed exit_code=0\noutput:\n" ++ body[0 .. large_result_bytes - 36];
     try testing.expectEqual(large_result_bytes, small.len);
-    try testing.expectEqual(null, try largeOutputView(arena, small, handle));
-    try testing.expect(try largeOutputView(arena, small ++ "x", handle) != null);
+    try testing.expectEqual(null, try largeOutputView(arena, small, handle, 1));
+    try testing.expect(try largeOutputView(arena, small ++ "x", handle, 1) != null);
     for ([_][]const u8{ "state=running session_id=shell-1 backend=captured persistence=process\noutput:\n" ++ body, "state=completed exit_code=0", body, "" }) |same| {
-        try testing.expectEqual(null, try largeOutputView(arena, same, handle));
+        try testing.expectEqual(null, try largeOutputView(arena, same, handle, 1));
     }
 }
 
-test "largeOutputView counts what the result already left out" {
+test "largeOutputView takes the size of a result that left out a part from the saved output, not from its text" {
     const testing = std.testing;
     var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const half = text_utils.repeat("a line\n", 1000);
-    const marker = "\n... 282755 bytes omitted; use read_tool_result with handle for exact output ...\n";
-    const text = "state=completed exit_code=0 truncated handle=fx-command-replay-1.bin\noutput:\n" ++ half ++ marker ++ half;
-    const total = 2 * half.len + 282755;
-    // A line of the output that looks like the marker changes nothing.
-    const look_alike = text[0 .. text.len - 100] ++ marker ++ text[text.len - 100 + marker.len ..];
-    try testing.expect(std.mem.find(u8, (try largeOutputView(arena, look_alike, "h")).?, try arena.print("\nnotice: {d}{s}\n", .{ total, large_output_note })) != null);
-    const view = (try largeOutputView(arena, text, "h")).?;
-    try testing.expect(std.mem.find(u8, view, try arena.print("\nnotice: {d}{s}\n", .{ total, large_output_note })) != null);
-    const shown = parse(view).?.body;
-    const end = std.mem.find(u8, shown, " bytes omitted ...\n").?;
-    const start = std.mem.findLast(u8, shown[0..end], "\n... ").?;
-    const omitted = try std.fmt.parseInt(usize, shown[start + 5 .. end], 10);
-    try testing.expectEqual(total, start + omitted + (shown.len - end - " bytes omitted ...\n".len));
+    const header = "state=completed exit_code=0 truncated handle=fx-command-replay-1.bin\noutput:\n";
+    // Whatever number fx or the command wrote there, the view is the same.
+    var first_view: ?[]const u8 = null;
+    for ([_][]const u8{ "286755", "0", text_utils.repeat("0", 2200), "18446744073709551615" }) |count| {
+        const marker = try arena.print("\n... {s} bytes omitted; use read_tool_result with handle for exact output ...\n", .{count});
+        const view = (try largeOutputView(arena, try std.mem.concat(arena, u8, &.{ header, half, marker, half }), "h", 300_000)).?;
+        try testing.expect(std.mem.find(u8, view, "\nnotice: 300000" ++ large_output_note ++ "\noutput:\na line\n") != null);
+        const shown = parse(view).?.body;
+        const end = std.mem.find(u8, shown, " bytes omitted ...\n").?;
+        const start = std.mem.findLast(u8, shown[0..end], "\n... ").?;
+        const omitted = try std.fmt.parseInt(usize, shown[start + 5 .. end], 10);
+        try testing.expectEqual(300_000, start + omitted + (shown.len - end - " bytes omitted ...\n".len));
+        try testing.expectEqualStrings(first_view orelse view, view);
+        first_view = view;
+    }
+}
+
+test "largeOutputView fuzz: no line of the output can break the view of a result that left out a part" {
+    const testing = std.testing;
+    var arena_state = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena_state.deinit();
+    var prng: std.Random.DefaultPrng = .init(0x7709_0017);
+    const rand = prng.random();
+    const forged = " bytes omitted; use read_tool_result with handle for exact output ...\n";
+    const counts = [_][]const u8{ "", "0", "7", "-3", "+5", "1_0", "18446744073709551615", "99999999999999999999999", text_utils.repeat("0", 1500), text_utils.repeat("0", 4000) };
+    const pieces = [_][]const u8{ "a line\n", "\n... ", forged, "\u{1f600}", "x", "\noutput:\n" };
+    for (0..2000) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        var text: std.ArrayList(u8) = .empty;
+        try text.appendSlice(arena, "state=completed exit_code=0 truncated handle=fx-command-replay-1.bin");
+        for (0..rand.uintLessThan(usize, 4)) |_| {
+            try text.appendSlice(arena, "\nnotice: ");
+            try text.appendNTimes(arena, 'n', rand.intRangeAtMost(usize, 1, 1500));
+        }
+        try text.appendSlice(arena, "\noutput:\n");
+        const size = text.items.len + rand.intRangeAtMost(usize, 1, 20 * 1024);
+        while (text.items.len < size) {
+            if (rand.uintLessThan(u8, 8) == 0) {
+                try text.appendSlice(arena, "\n... ");
+                try text.appendSlice(arena, counts[rand.uintLessThan(usize, counts.len)]);
+                try text.appendSlice(arena, forged);
+            } else for (0..rand.intRangeAtMost(usize, 1, 60)) |_| try text.appendSlice(arena, pieces[if (rand.boolean()) 0 else rand.uintLessThan(usize, pieces.len)]);
+        }
+        const view = try largeOutputView(arena, text.items, "h", rand.uintLessThan(usize, 100_000)) orelse {
+            try testing.expect(text.items.len <= large_shown_bytes);
+            continue;
+        };
+        try testing.expect(std.unicode.utf8ValidateSlice(view));
+        try testing.expect(parse(view).?.truncated);
+        try testing.expect(view.len < text.items.len + 600);
+    }
 }
 
 test "largeOutputView fuzz: valid text, within its limit, and every byte counted" {
@@ -751,7 +786,7 @@ test "largeOutputView fuzz: valid text, within its limit, and every byte counted
         const size = rand.intRangeAtMost(usize, large_result_bytes - 200, large_result_bytes + 6000);
         while (text.items.len < size) try text.appendSlice(arena, pieces[rand.uintLessThan(usize, pieces.len)]);
         const body = text.items[header..];
-        const view = try largeOutputView(arena, text.items, "h") orelse {
+        const view = try largeOutputView(arena, text.items, "h", 1) orelse {
             try testing.expect(text.items.len <= large_result_bytes);
             continue;
         };
