@@ -7525,6 +7525,23 @@ fn appendRunningToolCalls(
     if (count > 0) try saveRunningCalls(deps, finalization, job, current_turn_messages, running[0..count], issuing.content);
 }
 
+/// Answers each local call of the newest step that an error left without a
+/// result, as the reader of the saved chat does after a crash, so a failed
+/// turn never forgets a command that ran (RULES D5). Returns whether it
+/// answered any.
+fn answerUnfinishedCalls(arena: Allocator, messages: *std.ArrayList(ChatMessage)) !bool {
+    const step = for (0..messages.items.len) |back| {
+        const index = messages.items.len - 1 - back;
+        if (messages.items[index].role == .assistant) break index;
+    } else return false;
+    const held = messages.items.len;
+    for (messages.items[step].tool_calls) |call| {
+        if (call.executionProvenance() != .fx_local or hasToolResult(messages.items[step + 1 ..], call.id)) continue;
+        try messages.append(arena, try runtime_tool_batch.toolResultMessage(arena, call, continuation.unfinished_call_output, null, .failure));
+    }
+    return messages.items.len > held;
+}
+
 fn saveRunningCalls(
     deps: *const AgentRuntimeDeps,
     finalization: *TurnFinalizationGuard,
@@ -8213,6 +8230,224 @@ test "each write of a turn's pieces to a session log marks the turn saved" {
         persistPromptAtStart(&deps, &finalization, &job, &.{});
         try std.testing.expectError(error.SessionCommitFailed, appendRunningToolCalls(&deps, &finalization, &job, &messages, std.testing.allocator, &prepared_running));
         try std.testing.expect(!finalization.turn_saved);
+    }
+}
+
+test "answerUnfinishedCalls fills unanswered local calls in newest step only" {
+    const alloc = std.testing.allocator;
+    const local_c0: ToolCall = .{ .id = "c0", .name = "shell", .arguments_json = "{}" };
+    const local_c1: ToolCall = .{ .id = "c1", .name = "shell", .arguments_json = "{}" };
+    const local_old: ToolCall = .{ .id = "old_c0", .name = "shell", .arguments_json = "{}" };
+    const provider_c: ToolCall = .{ .id = "p0", .name = "exa_search", .arguments_json = "{}", .provenance = .provider_executed, .provider_result = "{}" };
+
+    // Empty messages.
+    {
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 0), messages.items.len);
+    }
+
+    // No assistant message.
+    {
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.appendSlice(alloc, &.{
+            .{ .role = .system, .content = "sys" },
+            .{ .role = .user, .content = "hi" },
+        });
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 2), messages.items.len);
+    }
+
+    // Assistant with 0 calls.
+    {
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.append(alloc, .{ .role = .assistant, .content = "done" });
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 1), messages.items.len);
+    }
+
+    // All calls answered.
+    {
+        const calls = [_]ToolCall{local_c0};
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.appendSlice(alloc, &.{
+            .{ .role = .assistant, .tool_calls = &calls },
+            .{ .role = .tool, .tool_call_id = "c0", .content = "ok", .tool_result_status = .success },
+        });
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 2), messages.items.len);
+    }
+
+    // Partial: c0 answered, c1 unanswered .fx_local; idempotent on 2nd call.
+    {
+        const calls = [_]ToolCall{ local_c0, local_c1 };
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.appendSlice(alloc, &.{
+            .{ .role = .assistant, .tool_calls = &calls },
+            .{ .role = .tool, .tool_call_id = "c0", .content = "ok", .tool_result_status = .success },
+        });
+        try std.testing.expect(try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 3), messages.items.len);
+        try std.testing.expectEqualStrings("c0", messages.items[1].tool_call_id.?);
+        try std.testing.expectEqualStrings("ok", messages.items[1].content.?);
+        try std.testing.expectEqual(@as(?types.PersistedToolStatus, .success), messages.items[1].tool_result_status);
+        try std.testing.expectEqual(types.ChatRole.tool, messages.items[2].role);
+        try std.testing.expectEqualStrings("c1", messages.items[2].tool_call_id.?);
+        try std.testing.expectEqualStrings(continuation.unfinished_call_output, messages.items[2].content.?);
+        try std.testing.expectEqual(@as(?types.PersistedToolStatus, .failure), messages.items[2].tool_result_status);
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 3), messages.items.len);
+    }
+
+    // Unanswered .provider_executed call is skipped.
+    {
+        const calls = [_]ToolCall{provider_c};
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.append(alloc, .{ .role = .assistant, .tool_calls = &calls });
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 1), messages.items.len);
+    }
+
+    // Multiple assistant steps: only newest step is inspected/answered.
+    {
+        const earlier_calls = [_]ToolCall{local_old};
+        const newest_calls = [_]ToolCall{local_c0};
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.appendSlice(alloc, &.{
+            .{ .role = .assistant, .tool_calls = &earlier_calls },
+            .{ .role = .assistant, .tool_calls = &newest_calls },
+        });
+        try std.testing.expect(try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 3), messages.items.len);
+        try std.testing.expectEqualStrings("c0", messages.items[2].tool_call_id.?);
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 3), messages.items.len);
+    }
+    {
+        const earlier_calls = [_]ToolCall{local_old};
+        const newest_calls = [_]ToolCall{local_c1};
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.appendSlice(alloc, &.{
+            .{ .role = .assistant, .tool_calls = &earlier_calls },
+            .{ .role = .tool, .tool_call_id = "old_c0", .content = "old_ok", .tool_result_status = .success },
+            .{ .role = .assistant, .tool_calls = &newest_calls },
+        });
+        try std.testing.expect(try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 4), messages.items.len);
+        try std.testing.expectEqualStrings("old_ok", messages.items[1].content.?);
+        try std.testing.expectEqualStrings("c1", messages.items[3].tool_call_id.?);
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 4), messages.items.len);
+    }
+
+    // Trailing .user steering message after .tool still answers remaining calls in newest step.
+    {
+        const calls = [_]ToolCall{ local_c0, local_c1 };
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+        try messages.appendSlice(alloc, &.{
+            .{ .role = .assistant, .tool_calls = &calls },
+            .{ .role = .tool, .tool_call_id = "c0", .content = "ok", .tool_result_status = .success },
+            .{ .role = .user, .content = "steer" },
+        });
+        try std.testing.expect(try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 4), messages.items.len);
+        try std.testing.expectEqualStrings("c1", messages.items[3].tool_call_id.?);
+        try std.testing.expectEqualStrings(continuation.unfinished_call_output, messages.items[3].content.?);
+        try std.testing.expectEqual(@as(?types.PersistedToolStatus, .failure), messages.items[3].tool_result_status);
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(@as(usize, 4), messages.items.len);
+    }
+}
+
+test "answerUnfinishedCalls fixed-seed fuzz matches reference oracle" {
+    const alloc = std.testing.allocator;
+    const call_ids = [3][4][]const u8{
+        .{ "s0c0", "s0c1", "s0c2", "s0c3" },
+        .{ "s1c0", "s1c1", "s1c2", "s1c3" },
+        .{ "s2c0", "s2c1", "s2c2", "s2c3" },
+    };
+    var prng = std.Random.DefaultPrng.init(0x5eed_f702_0001_0001);
+    const rng = prng.random();
+
+    for (0..500) |_| {
+        var step_calls: [3][4]ToolCall = undefined;
+        var messages: std.ArrayList(ChatMessage) = .empty;
+        defer messages.deinit(alloc);
+
+        const steps = rng.intRangeAtMost(usize, 1, 3);
+        var expected_ids: [4][]const u8 = undefined;
+        var expected_len: usize = 0;
+
+        for (0..steps) |s| {
+            if (rng.boolean()) {
+                try messages.append(alloc, .{
+                    .role = if (rng.boolean()) .user else .system,
+                    .content = "note",
+                });
+            }
+            const n = rng.intRangeAtMost(usize, 0, 4);
+            var is_local: [4]bool = undefined;
+            var answered: [4]bool = undefined;
+            for (0..n) |i| {
+                is_local[i] = rng.boolean();
+                answered[i] = rng.boolean();
+                step_calls[s][i] = if (is_local[i])
+                    .{ .id = call_ids[s][i], .name = "shell", .arguments_json = "{}" }
+                else
+                    .{ .id = call_ids[s][i], .name = "exa_search", .arguments_json = "{}", .provenance = .provider_executed, .provider_result = "{}" };
+            }
+            try messages.append(alloc, .{
+                .role = .assistant,
+                .tool_calls = step_calls[s][0..n],
+            });
+            for (0..n) |i| {
+                if (answered[i]) {
+                    try messages.append(alloc, .{
+                        .role = .tool,
+                        .tool_call_id = call_ids[s][i],
+                        .content = "done",
+                        .tool_result_status = .success,
+                    });
+                }
+                if (rng.intRangeAtMost(u8, 0, 2) == 0) {
+                    try messages.append(alloc, .{
+                        .role = if (rng.boolean()) .user else .system,
+                        .content = "interleaved",
+                    });
+                }
+            }
+            if (s == steps - 1) {
+                for (0..n) |i| {
+                    if (is_local[i] and !answered[i]) {
+                        expected_ids[expected_len] = call_ids[s][i];
+                        expected_len += 1;
+                    }
+                }
+            }
+        }
+
+        const before_len = messages.items.len;
+        const changed = try answerUnfinishedCalls(alloc, &messages);
+        try std.testing.expectEqual(expected_len > 0, changed);
+        try std.testing.expectEqual(before_len + expected_len, messages.items.len);
+        for (0..expected_len) |i| {
+            const appended = messages.items[before_len + i];
+            try std.testing.expectEqual(types.ChatRole.tool, appended.role);
+            try std.testing.expectEqualStrings(expected_ids[i], appended.tool_call_id.?);
+            try std.testing.expectEqualStrings(continuation.unfinished_call_output, appended.content.?);
+            try std.testing.expectEqual(@as(?types.PersistedToolStatus, .failure), appended.tool_result_status);
+        }
+        try std.testing.expect(!try answerUnfinishedCalls(alloc, &messages));
+        try std.testing.expectEqual(before_len + expected_len, messages.items.len);
     }
 }
 
@@ -13725,6 +13960,12 @@ fn processQueuedPromptInner(
             finish_trace.finish("interrupted");
             return;
         }
+        // A turn stopped inside a step ends as interrupted, so the model also
+        // reads that it must not go on with it by itself.
+        const stopped_in_step = !sessionWriteFailure(err) and
+            endsSavedTurnAsFailed(finalization, finalization.request_closed) and
+            // On allocation failure, fall back to the existing failed-turn path, like `sessionWriteFailure` (RULES S6).
+            (answerUnfinishedCalls(arena, &within_turn_suffix) catch false);
         if (stop_state.retained_candidate != null and
             !stop_state.terminal_materializing and
             finalization.state == .open)
@@ -13759,7 +14000,7 @@ fn processQueuedPromptInner(
         } else if (!stop_state.terminal_materializing and
             finalization.state == .open)
         {
-            const committed = runtime_finalization.finishExecutionOnlyFailureIfNeeded(
+            const committed = if (stopped_in_step) false else runtime_finalization.finishExecutionOnlyFailureIfNeeded(
                 deps,
                 finalization,
                 arena,
