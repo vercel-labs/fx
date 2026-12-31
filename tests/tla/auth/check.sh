@@ -197,6 +197,11 @@
 #   mutant-overwrite-unread  a change writes over a file it cannot read
 #                            as if it were empty                  KeptAtStart
 #
+# Model-check refresh persistence against an optimistic-revision host OAuth
+# store (HostSessionRefresh.tla, src/core/auth/oauth_session.zig HostMutation
+# and src/core/auth/credentials.zig). HostSessionRefresh.cfg is the design and
+# must pass; current and each mutant must break the invariant it names.
+#
 # Needs Java 11+ and tla2tools.jar, as ../README.md describes.
 #
 # With --ci <set> it checks the LoginPerTeam configs CI checks: "pr" is the
@@ -411,6 +416,14 @@ LoginRoutes LoginRoutes-simulate-nonideal simulate -simulate num=20000 -depth 40
 StoreUpdate StoreUpdate -
 StoreUpdate StoreUpdate-mutant-unlocked NoLostAnswer
 StoreUpdate StoreUpdate-mutant-overwrite-unread KeptAtStart
+HostSessionRefresh HostSessionRefresh -
+HostSessionRefresh HostSessionRefresh-current NoLostTokenOnSingleRace
+HostSessionRefresh HostSessionRefresh-mutant-clobber-team TeamPreserved
+HostSessionRefresh HostSessionRefresh-mutant-skip-owner NoOverwriteForeign
+HostSessionRefresh HostSessionRefresh-mutant-overwrite-rot NoOverwriteOtherRot
+HostSessionRefresh HostSessionRefresh-mutant-adopt-first NoLostTokenOnSingleRace
+HostSessionRefresh HostSessionRefresh-mutant-resurrect NoResurrection
+HostSessionRefresh HostSessionRefresh-mutant-unbounded BoundedSaves
 VERDICTS
 login_routes_unreached || status=1
 exit "$status"
