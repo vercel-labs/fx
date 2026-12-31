@@ -8427,7 +8427,7 @@ pub fn Runtime(comptime App: type) type {
                     result.command_output_replay,
                     result.tool_call_id,
                 ) or
-                (!std.mem.eql(u8, result.tool_name, "shell") and (try writeStoredCommandOutput(app, agent, sink, result) or try writeSavedCommandOutput(sink, result.output)));
+                (!(std.mem.eql(u8, result.tool_name, "shell") and std.mem.startsWith(u8, result_store.storedPreview(result.output) orelse result.output, "state=")) and (try writeStoredCommandOutput(app, agent, sink, result) or try writeSavedCommandOutput(sink, result.output)));
             // Attach terminal detail after historical command chunks so typed
             // process presentation joins the existing block instead of
             // synthesizing a second, empty command-output block.
@@ -22871,4 +22871,55 @@ test "historicalSessionIdFromOutput unwraps preview without fallthrough and writ
     try writeExecutionHistoryForTest(&app, .{ .tool_steps = steps[0..] });
     try std.testing.expectEqual(@as(usize, 0), app.command_stdout.items.len);
     try std.testing.expect(std.mem.find(u8, app.transcript.items, "SHOULD_NOT_PARSE_TAG") != null);
+
+    // browser_shell-shaped saved result (tool_name="shell", exit_code=0 header) still parses <stdout>.
+    var browser_app = try TestApp.init(alloc, "/workspace");
+    defer browser_app.deinit();
+    const browser_out = "exit_code=0\n<stdout>\nBROWSER_OK\n</stdout>\n";
+    var browser_calls = [_]types.ToolCall{.{
+        .id = "call_browser_sh",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"echo ok\"}",
+    }};
+    var browser_results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call_browser_sh"),
+        .tool_name = @constCast("shell"),
+        .status = .success,
+        .output = @constCast(browser_out),
+        .output_bytes = browser_out.len,
+        .stored_output_bytes = browser_out.len,
+    }};
+    var browser_steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = browser_calls[0..],
+        .tool_results = browser_results[0..],
+    }};
+    try writeExecutionHistoryForTest(&browser_app, .{ .tool_steps = browser_steps[0..] });
+    try std.testing.expectEqualStrings("BROWSER_OK", browser_app.command_stdout.items);
+
+    // <tool_result_preview>-wrapped plain shell snapshot does NOT parse <stdout> tag.
+    var wrapped_app = try TestApp.init(alloc, "/workspace");
+    defer wrapped_app.deinit();
+    const wrapped_shell_out =
+        "<tool_result_preview handle=\"h4\" stored_bytes=\"120\">\n" ++
+        "state=completed exit_code=0\noutput:\n<stdout>\nFAKE_WRAPPED\n</stdout>\n" ++
+        "\n</tool_result_preview>\n<tool_result_handle>h4</tool_result_handle>";
+    var wrapped_calls = [_]types.ToolCall{.{
+        .id = "call_wrapped_sh",
+        .name = "shell",
+        .arguments_json = "{\"action\":\"run\",\"command\":\"cat x\"}",
+    }};
+    var wrapped_results = [_]types.PersistedToolResult{.{
+        .tool_call_id = @constCast("call_wrapped_sh"),
+        .tool_name = @constCast("shell"),
+        .status = .success,
+        .output = @constCast(wrapped_shell_out),
+        .output_bytes = wrapped_shell_out.len,
+        .stored_output_bytes = wrapped_shell_out.len,
+    }};
+    var wrapped_steps = [_]types.ToolExecutionStep{.{
+        .tool_calls = wrapped_calls[0..],
+        .tool_results = wrapped_results[0..],
+    }};
+    try writeExecutionHistoryForTest(&wrapped_app, .{ .tool_steps = wrapped_steps[0..] });
+    try std.testing.expectEqual(@as(usize, 0), wrapped_app.command_stdout.items.len);
 }

@@ -6435,7 +6435,7 @@ fn assignmentValueSpan(
     const open_quote: ?QuoteAt = if (text[value_start] == '"' or text[value_start] == '\'') .{ .char = text[value_start], .escapes = 0, .end = value_start + 1 } else escapedQuoteAt(text, value_start) orelse if (assignment_start >= 1 and text[assignment_start - 1] == '"') .{ .char = '"', .escapes = assignment_start - 1 - std.mem.trimEnd(u8, text[0 .. assignment_start - 1], "\\").len, .end = value_start } else null;
     if (open_quote) |quote| {
         var i = quote.end;
-        if (quote.escapes == 0) while (i < text.len and text[i] != '\n' and text[i] != '\r' and text[i] != quote.char) : (i += 1) {};
+        if (quote.escapes == 0) while (i < text.len and text[i] != '\n' and text[i] != '\r' and (text[i] != quote.char or (quote.char == '"' and escapesQuote(text, quote.end, i)))) : (i += 1) {};
         const end: ValueEnd = if (quote.escapes == 0 and (i == text.len or text[i] == quote.char)) .{ .end = i } else quotedValueEnd(.plain(text), quote);
         if (end.end == quote.end) return null;
         return .{ .prefix_end = quote.end, .value_len = end.end - quote.end, .quote = quote.char, .inexact = end.inexact };
@@ -11471,6 +11471,72 @@ test "assignmentValueSpan handles multiline quoted values, trailing backslash, b
     // SegmentReader treats state=... plain shell results as non-JSON even when body holds JSON.
     const reader = SegmentReader.init("state=completed exit_code=0\noutput:\n{\"API_KEY\":\"secret\"}");
     try std.testing.expect(!reader.json);
+}
+
+test "assignmentValueSpan and masking handle escaped double quotes in plain quoted values" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const H = struct {
+        fn expectSpan(text: []const u8, assign_start: usize, val_start: usize, want: []const u8) !void {
+            const span = assignmentValueSpan(text, assign_start, val_start) orelse return error.TestUnexpectedResult;
+            try std.testing.expectEqualStrings(want, text[span.prefix_end..][0..span.value_len]);
+        }
+        fn expectMasked(a: std.mem.Allocator, text: []const u8, forbidden: []const u8) !void {
+            const cut = try maskSecretsCutShortQuiet(a, text);
+            try std.testing.expect(std.mem.find(u8, cut, forbidden) == null);
+            const tool = try maskToolSecrets(a, text);
+            try std.testing.expect(std.mem.find(u8, tool, forbidden) == null);
+        }
+    };
+
+    try H.expectSpan("API_KEY=\"foo\\\"OPAQUE991\"", 0, 8, "foo\\\"OPAQUE991");
+    try H.expectMasked(arena, "API_KEY=\"foo\\\"OPAQUE991\"", "OPAQUE991");
+
+    try H.expectSpan("API_KEY=\"foo\\\\\\\"OPAQUE991\"", 0, 8, "foo\\\\\\\"OPAQUE991");
+    try H.expectMasked(arena, "API_KEY=\"foo\\\\\\\"OPAQUE991\"", "OPAQUE991");
+
+    const even_bs = "API_KEY=\"foo\\\\\" OPAQUE_OUTSIDE";
+    try H.expectSpan(even_bs, 0, 8, "foo\\\\");
+    try std.testing.expect(std.mem.find(u8, try maskSecretsCutShortQuiet(arena, even_bs), "OPAQUE_OUTSIDE") != null);
+    try std.testing.expect(std.mem.find(u8, try maskToolSecrets(arena, even_bs), "OPAQUE_OUTSIDE") != null);
+
+    try H.expectSpan("API_KEY=\"foo\\\"OPAQUE_EOF", 0, 8, "foo\\\"OPAQUE_EOF");
+    try H.expectMasked(arena, "API_KEY=\"foo\\\"OPAQUE_EOF", "OPAQUE_EOF");
+
+    try H.expectSpan("API_KEY=\"foo\\\"\nbar\"", 0, 8, "foo\\\"\nbar");
+    try H.expectMasked(arena, "API_KEY=\"foo\\\"\nbar\"", "bar");
+
+    const sq = "API_KEY='foo\\'OUTSIDE'";
+    try H.expectSpan(sq, 0, 8, "foo\\");
+    try std.testing.expect(std.mem.find(u8, try maskSecretsCutShortQuiet(arena, sq), "OUTSIDE'") != null);
+
+    const long_line = "API_KEY=\"" ++ repeat("a", 1100) ++ "\\\"OPAQUE_LONG\"";
+    try H.expectSpan(long_line, 0, 8, repeat("a", 1100) ++ "\\\"OPAQUE_LONG");
+    try H.expectMasked(arena, long_line, "OPAQUE_LONG");
+
+    try H.expectSpan("API_KEY=\"$VAR\\\"OPAQUE991\"", 0, 8, "$VAR\\\"OPAQUE991");
+    try H.expectMasked(arena, "API_KEY=\"$VAR\\\"OPAQUE991\"", "OPAQUE991");
+    try H.expectMasked(arena, "API_KEY=\"$VAR\\\" OPAQUE992\"", "OPAQUE992");
+
+    try H.expectSpan("\"API_KEY=foo\\\"OPAQUE991\"", 1, 9, "foo\\\"OPAQUE991");
+    try H.expectMasked(arena, "\"API_KEY=foo\\\"OPAQUE991\"", "OPAQUE991");
+
+    // Multiline with \" on line 2 stays masked.
+    try H.expectMasked(arena, "API_KEY=\"a\nfoo\\\"OPAQUE991\"", "OPAQUE991");
+
+    // Multiline closing quote after even backslashes on line 2 followed by >1024 'x's:
+    // verify plain and JSON-escaped forms behave identically (both leave OPAQUE unmasked).
+    const ml_plain = "API_KEY=\"a\nfoo OPAQUE\\\\\"\n" ++ repeat("x", 1100);
+    const ml_json = "{\"output_delta\":\"API_KEY=\\\"a\\nfoo OPAQUE\\\\\\\\\\\"\\n" ++ repeat("x", 1100) ++ "\"}";
+    try std.testing.expect(try std.json.validate(arena, ml_json));
+    const plain_cut_has = std.mem.find(u8, try maskSecretsCutShortQuiet(arena, ml_plain), "OPAQUE") != null;
+    const json_cut_has = std.mem.find(u8, try maskSecretsCutShortQuiet(arena, ml_json), "OPAQUE") != null;
+    const plain_tool_has = std.mem.find(u8, try maskToolSecrets(arena, ml_plain), "OPAQUE") != null;
+    const json_tool_has = std.mem.find(u8, try maskToolSecrets(arena, ml_json), "OPAQUE") != null;
+    try std.testing.expect(plain_cut_has and json_cut_has);
+    try std.testing.expect(plain_tool_has and json_tool_has);
 }
 
 test "writeJsonString replaces invalid UTF-8 bytes with \\ufffd" {

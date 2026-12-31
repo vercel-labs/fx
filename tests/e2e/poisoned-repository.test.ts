@@ -2732,7 +2732,8 @@ describe("auto-mode git environment and command regressions", () => {
         Buffer.from([0xc2, 0x9b]),
         Buffer.from("31mGIT_C1\n"),
       ]);
-      const bigGitPayload = Buffer.concat(Array.from({ length: 1200 }, () => gitLine));
+      // > 64 KiB raw so plain-header output (without JSON control escaping) still truncates to a replay handle.
+      const bigGitPayload = Buffer.concat(Array.from({ length: 2000 }, () => gitLine));
       const evilCommit = Buffer.from("title \x1b]52;c;ZGF0YQ==\x07 COMMIT_OK\n");
       for (const mode of ["redir", "pipe", "json"] as const) {
         const { repo, r } = makeGitRepo(`esc-git-${mode}`, bigGitPayload, evilCommit);

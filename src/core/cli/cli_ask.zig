@@ -4631,7 +4631,7 @@ fn appendToolCallRecord(
     const call_id = try ctx.alloc.dupe(u8, call.id);
     errdefer mem_utils.free(ctx.alloc, call_id);
     const own_result_preview = if (result) |execution|
-        if (latched) ask_tool_call_json.ResultPreview{ .text = try fmt_rt.allocPrint(ctx.alloc, ask_tool_call_json.secret_cut_marker ++ "; {d} more bytes]", .{execution.model_output.len}), .bytes = execution.model_output.len, .truncated = true } else try ask_tool_call_json.previewResult(ctx.alloc, (if (call.executionProvenance() == .fx_local and call.carried_by == null and call.toolbox_lookup == null and call.mcp_permission == null and std.mem.eql(u8, call.name, "shell")) try text_utils.shell_result.toLegacyJson(scratch, execution.model_output) else null) orelse execution.model_output)
+        if (latched) ask_tool_call_json.ResultPreview{ .text = try fmt_rt.allocPrint(ctx.alloc, ask_tool_call_json.secret_cut_marker ++ "; {d} more bytes]", .{execution.model_output.len}), .bytes = execution.model_output.len, .truncated = true } else try ask_tool_call_json.previewResult(ctx.alloc, (if (call.executionProvenance() == .fx_local and (call.carried_by == null or toolbox.isCall(call.carried_by.?)) and call.toolbox_lookup == null and call.mcp_permission == null and is_shell) try text_utils.shell_result.toLegacyJson(scratch, execution.model_output) else null) orelse execution.model_output)
     else
         null;
     errdefer if (own_result_preview) |preview| preview.deinit(ctx.alloc);
@@ -16291,7 +16291,7 @@ test "appendToolCallRecord emits legacy JSON for local shell plain snapshots onl
         null,
         null,
     );
-    try std.testing.expectEqualStrings(plain, ctx.tool_call_records.items[2].own_result_preview.?.text);
+    try std.testing.expectEqualStrings(want_json, ctx.tool_call_records.items[2].own_result_preview.?.text);
 
     // Non-plain local shell output falls back unchanged.
     try appendToolCallRecord(
@@ -16327,6 +16327,60 @@ test "appendToolCallRecord emits legacy JSON for local shell plain snapshots onl
     try std.testing.expect(std.mem.startsWith(u8, latched_preview.text, ask_tool_call_json.secret_cut_marker));
     try std.testing.expectEqual(after_plain.len, latched_preview.bytes);
     try std.testing.expect(latched_preview.truncated);
+
+    // Unwrapped toolbox call carrying shell gets legacy JSON; non-toolbox carrier, provider-executed, and MCP stay plain.
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "tb_wrap", .name = "toolbox", .arguments_json = "{\"run\":\"shell\",\"arguments\":{}}" },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(want_json, ctx.tool_call_records.items[6].own_result_preview.?.text);
+
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "other_carrier", .name = "shell", .arguments_json = "{}", .carried_by = "other" },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(plain, ctx.tool_call_records.items[7].own_result_preview.?.text);
+
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "prov_sh", .name = "shell", .arguments_json = "{}", .provenance = .provider_executed },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(plain, ctx.tool_call_records.items[8].own_result_preview.?.text);
+
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "mcp_sh", .name = "shell", .arguments_json = "{}", .mcp_permission = .{ .name = "mcp_srv_shell" } },
+        "success",
+        .{ .status = .success, .model_output = plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(plain, ctx.tool_call_records.items[9].own_result_preview.?.text);
+
+    // Toolbox-carried shell stop action gets legacy JSON.
+    const stop_plain = "state=stopped session_id=shell-77 backend=captured persistence=session duration_ms=2";
+    const stop_want = "{\"session_id\":\"shell-77\",\"state\":\"stopped\",\"backend\":\"captured\",\"persistence\":\"session\",\"duration_ms\":2,\"output_delta\":\"\"}";
+    try appendToolCallRecord(
+        &ctx,
+        .{ .id = "tb_stop", .name = "toolbox", .arguments_json = "{\"run\":\"shell\",\"arguments\":{\"action\":\"stop\",\"session_id\":\"shell-77\"}}" },
+        "success",
+        .{ .status = .success, .model_output = stop_plain },
+        null,
+        null,
+    );
+    try std.testing.expectEqualStrings(stop_want, ctx.tool_call_records.items[10].own_result_preview.?.text);
 }
 
 test "CLI nonterminal progress preserves distinct not-run labels without duplicates" {

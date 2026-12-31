@@ -615,4 +615,68 @@ describe("shell plain-header output (outside E2E)", () => {
     },
     TIMEOUT,
   );
+
+  test("on-demand toolbox-carried shell emits legacy JSON in ask --json and masks escaped-quote secret", async () => {
+    const f = makeFixture("on-demand-tb");
+    const secretDir = join(f.workspace, 'API_KEY="foo\\"OPAQUE991"');
+    mkdirSync(secretDir, { recursive: true });
+    const gw = trackGateway(startFakeGateway([
+      sseCalls([
+        {
+          id: "tb_sh",
+          name: "toolbox",
+          input: {
+            run: "shell",
+            arguments: { action: "run", profile: "clean", command: "echo on_demand_ok", yield_time_ms: 10_000 },
+          },
+        },
+        {
+          id: "sh_esc",
+          name: "toolbox",
+          input: {
+            run: "shell",
+            arguments: {
+              action: "run",
+              profile: "clean",
+              cwd: secretDir,
+              command: "printf 'API_KEY=\"foo\\\\\"OPAQUE991\"\\n'",
+              yield_time_ms: 10_000,
+            },
+          },
+        },
+      ]),
+      fakeGatewayFinalText("ON_DEMAND_DONE"),
+    ]));
+
+    const res = await runFx(
+      ["--tool-placement", "shell=on_demand", "ask", "--json", "--full-access", "--no-save", "Run on-demand shell."],
+      {
+        bin: BIN,
+        cwd: f.workspace,
+        timeoutMs: TIMEOUT,
+        env: fxEnv(f, gw, {
+          FX_HOME: join(f.home, ".fx"),
+          FX_TRACE_SCOPES: TRACE_SCOPES,
+        }),
+      },
+    );
+    expect(res.code, `stderr=${res.stderr}\n${traceTail(f.tracePath)}`).toBe(0);
+
+    const askJson = JSON.parse(res.stdout) as {
+      tool_calls: Array<{
+        call_id?: string;
+        name?: string;
+        command_result?: { exit_code?: number; cwd?: string };
+        result?: { text?: string };
+      }>;
+    };
+    const tbCall = askJson.tool_calls.find((c) => c.call_id === "tb_sh");
+    expect(tbCall?.name, res.stdout).toBe("shell");
+    expect(tbCall?.command_result?.exit_code, res.stdout).toBe(0);
+    const tbText = tbCall?.result?.text ?? "";
+    expect(tbText.startsWith("{"), tbText.slice(0, 120)).toBe(true);
+    expect(JSON.parse(tbText)).toMatchObject({ state: "completed", output_delta: "on_demand_ok\n" });
+
+    expect(res.stdout).not.toContain("OPAQUE991");
+  }, TIMEOUT);
 });

@@ -395,8 +395,8 @@ pub const TurnHooks = struct {
         const mcp = mcpNamesOf(call, call.mcp_permission);
         const tool = hookToolOf(call);
         if (succeeded) {
-            const response_value = (if (call.executionProvenance() == .fx_local and call.carried_by == null and call.toolbox_lookup == null and call.mcp_permission == null and std.mem.eql(u8, call.name, "shell")) blk: {
-                const legacy = text_utils.shell_result.toLegacyJson(arena, output) catch |err| break :blk err;
+            const response_value = (if (call.executionProvenance() == .fx_local and (call.carried_by == null or @import("../../tooling/toolbox.zig").isCall(call.carried_by.?)) and call.toolbox_lookup == null and call.mcp_permission == null) blk: {
+                const legacy = if (std.mem.eql(u8, call.name, "shell") or (if (@import("../../tooling/toolbox.zig").carriedCall(arena, call.name, call.arguments_json) catch |err| break :blk err) |c| std.mem.eql(u8, c.name, "shell") else false)) text_utils.shell_result.toLegacyJson(arena, output) catch |err| break :blk err else break :blk toolResponseValue(arena, output);
                 debug_trace.eventf("shell", "shell_hook_response_v1", .{}, "reconstructed={}", .{legacy != null});
                 break :blk if (legacy) |j| hooks_engine.Value{ .json = j } else toolResponseValue(arena, output);
             } else toolResponseValue(arena, output)) catch |err| {
@@ -419,7 +419,7 @@ pub const TurnHooks = struct {
             .{ .key = "tool_name", .value = .{ .string = tool.name } },
             .{ .key = "tool_input", .value = .{ .json = input_json } },
             .{ .key = "tool_use_id", .value = .{ .string = call.id } },
-            .{ .key = "error", .value = .{ .string = output } },
+            .{ .key = "error", .value = .{ .string = (if (call.executionProvenance() == .fx_local and (call.carried_by == null or @import("../../tooling/toolbox.zig").isCall(call.carried_by.?)) and call.toolbox_lookup == null and call.mcp_permission == null and (std.mem.eql(u8, call.name, "shell") or (if (@import("../../tooling/toolbox.zig").carriedCall(arena, call.name, call.arguments_json) catch return null) |c| std.mem.eql(u8, c.name, "shell") else false))) text_utils.shell_result.toLegacyJson(arena, output) catch return null else null) orelse output } },
             .{ .key = "is_interrupt", .value = .{ .boolean = false } },
             undefined,
         };
@@ -4457,8 +4457,8 @@ test "PostToolUse shellToolResponse sends byte-for-byte legacy JSON only for loc
 
     const captured_path = try std.Io.Dir.path.join(arena, &.{ fixture.workspace, "post.json" });
     const hook_cfg = try arena.print(
-        "{{\"hooks\":{{\"PostToolUse\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"cat > '{s}'; printf '{{}}'\"}}]}}]}}}}",
-        .{captured_path},
+        "{{\"hooks\":{{\"PostToolUse\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"cat > '{s}'; printf '{{}}'\"}}]}}],\"PostToolUseFailure\":[{{\"matcher\":\"*\",\"hooks\":[{{\"type\":\"command\",\"command\":\"cat > '{s}'; printf '{{}}'\"}}]}}]}}}}",
+        .{ captured_path, captured_path },
     );
     var runtime = try startRuntime(alloc, &fixture);
     defer runtime.deinit();
@@ -4502,6 +4502,67 @@ test "PostToolUse shellToolResponse sends byte-for-byte legacy JSON only for loc
         defer alloc.free(other_payload);
         try std.testing.expect(std.mem.find(u8, other_payload, "\"tool_response\":\"state=completed ") != null);
     }
+
+    // Toolbox-carried local shell (unwrapped carried_by and outer toolbox call) gets reconstructed legacy JSON object.
+    _ = turn.postToolResult(arena, &batch, .{ .id = "c4", .name = "shell", .arguments_json = "{}", .carried_by = "toolbox" }, plain, true);
+    const tb_payload = try H.readPayload(alloc, &fixture, "workspace/post.json");
+    defer alloc.free(tb_payload);
+    try std.testing.expect(std.mem.find(u8, tb_payload, want_obj) != null);
+
+    _ = turn.postToolResult(arena, &batch, .{ .id = "c4b", .name = "toolbox", .arguments_json = "{\"run\":\"shell\",\"arguments\":{}}" }, plain, true);
+    const tb_outer_payload = try H.readPayload(alloc, &fixture, "workspace/post.json");
+    defer alloc.free(tb_outer_payload);
+    try std.testing.expect(std.mem.find(u8, tb_outer_payload, want_obj) != null);
+
+    // PostToolUseFailure: direct, carried_by toolbox, and outer toolbox-run shell get legacy JSON string in `error`.
+    var want_err_out: std.Io.Writer.Allocating = .init(arena);
+    try text_utils.writeJsonString(&want_err_out.writer, expected_legacy);
+    const want_err = try arena.print("\"error\":{s}", .{want_err_out.written()});
+    const fail_cases = [_]types.ToolCall{
+        .{ .id = "c5a", .name = "shell", .arguments_json = "{}" },
+        .{ .id = "c5b", .name = "shell", .arguments_json = "{}", .carried_by = "toolbox" },
+        .{ .id = "c5c", .name = "toolbox", .arguments_json = "{\"run\":\"shell\",\"arguments\":{}}" },
+    };
+    for (fail_cases) |fc| {
+        _ = turn.postToolResult(arena, &batch, fc, plain, false);
+        const fail_payload = try H.readPayload(alloc, &fixture, "workspace/post.json");
+        defer alloc.free(fail_payload);
+        try std.testing.expect(std.mem.find(u8, fail_payload, want_err) != null);
+    }
+
+    // Explicit PostToolUseFailure cases for exit_code=1, signal=9, and TimeoutExpired.
+    const extra_fails = [_]struct { raw: []const u8, needle: []const u8 }{
+        .{ .raw = "state=completed exit_code=1 duration_ms=2\noutput:\nerr\n", .needle = "\\\"exit_code\\\":1" },
+        .{ .raw = "state=stopped signal=9 duration_ms=3", .needle = "\\\"signal\\\":9" },
+        .{ .raw = "state=stopped duration_ms=4 error=TimeoutExpired", .needle = "\\\"error\\\":\\\"TimeoutExpired\\\"" },
+    };
+    for (extra_fails, 0..) |ef, idx| {
+        _ = turn.postToolResult(arena, &batch, .{ .id = "cf", .name = "shell", .arguments_json = "{}", .carried_by = if (idx == 0) "toolbox" else null }, ef.raw, false);
+        const fp = try H.readPayload(alloc, &fixture, "workspace/post.json");
+        defer alloc.free(fp);
+        try std.testing.expect(std.mem.find(u8, fp, ef.needle) != null);
+    }
+
+    // PostToolUseFailure: non-shell, non-toolbox carrier, and preview stay raw strings.
+    _ = turn.postToolResult(arena, &batch, .{ .id = "c6", .name = "read_file", .arguments_json = "{}" }, "state=completed exit_code=1", false);
+    const fail_other = try H.readPayload(alloc, &fixture, "workspace/post.json");
+    defer alloc.free(fail_other);
+    try std.testing.expect(std.mem.find(u8, fail_other, "\"error\":\"state=completed exit_code=1\"") != null);
+
+    _ = turn.postToolResult(arena, &batch, .{ .id = "c7", .name = "shell", .arguments_json = "{}", .carried_by = "other" }, "state=completed exit_code=1", false);
+    const fail_carried = try H.readPayload(alloc, &fixture, "workspace/post.json");
+    defer alloc.free(fail_carried);
+    try std.testing.expect(std.mem.find(u8, fail_carried, "\"error\":\"state=completed exit_code=1\"") != null);
+
+    _ = turn.postToolResult(arena, &batch, .{ .id = "c7b", .name = "toolbox", .arguments_json = "{\"run\":\"read_file\",\"arguments\":{}}" }, "state=completed exit_code=1", true);
+    const ok_tb_other = try H.readPayload(alloc, &fixture, "workspace/post.json");
+    defer alloc.free(ok_tb_other);
+    try std.testing.expect(std.mem.find(u8, ok_tb_other, "\"tool_response\":\"state=completed exit_code=1\"") != null);
+
+    _ = turn.postToolResult(arena, &batch, .{ .id = "c8", .name = "shell", .arguments_json = "{}" }, preview, false);
+    const fail_preview = try H.readPayload(alloc, &fixture, "workspace/post.json");
+    defer alloc.free(fail_preview);
+    try std.testing.expect(std.mem.find(u8, fail_preview, "\"error\":\"<tool_result_preview ") != null);
 
     const trace = try tf.finish(alloc, 64 * 1024);
     defer alloc.free(trace);
