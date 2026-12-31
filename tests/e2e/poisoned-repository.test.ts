@@ -2158,23 +2158,117 @@ describe("auto-mode git environment and command regressions", () => {
       expect(toolOutputEntry(holdLast, "st_sym").text, holdDiag).toContain(HOLD_TEXT);
       expect(toolOutputEntry(holdLast, "add_sym").text, holdDiag).toContain(HOLD_TEXT);
 
-      // Restore regular config and add a global filter: plain git status routes to review.
+      // Restore regular config and install a global git-lfs-style filter.
       rmSync(join(cleanRepo, ".git", "config"));
       writeFileSync(join(cleanRepo, ".git", "config"), readFileSync(outsideCfg, "utf8"));
-      writeFileSync(join(fixture.home, ".gitconfig"), '[filter "lfs"]\n\tprocess = git-lfs filter-process\n');
-      const globalGw = startReviewGateway(
-        [shellCall("st_global", "git status --short"), fakeGatewayFinalText("global done")],
+      const fakeLfs = join(fixture.base, "fake-lfs.sh");
+      writeFileSync(fakeLfs, "#!/bin/sh\ncat\n");
+      chmodSync(fakeLfs, 0o755);
+      writeFileSync(
+        join(fixture.home, ".gitconfig"),
+        `[filter "lfs"]\n\tclean = ${fakeLfs}\n\tsmudge = ${fakeLfs}\n\trequired = true\n`,
+      );
+      writeFileSync(join(cleanRepo, ".gitattributes"), "*.txt diff=x\n* text=auto\n");
+
+      // Without any tracked file matching filter=lfs, plain git status and git diff take 0 reviews
+      // and still do not fire the repo-local diff.external / diff.x.textconv sentinel.
+      expect(runGitIn(cleanRepo, fixture.home, ["config", "--get", "diff.external"]).trim()).toBe(extDiffSentinel);
+      const unusedGw = startReviewGateway(
+        [
+          shellCall("st_unused", "git status --short"),
+          shellCall("diff_unused", "git diff"),
+          fakeGatewayFinalText("unused done"),
+        ],
         "clear",
       );
-      const globalRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect with global filter."], {
+      const unusedRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect repo without active LFS."], {
         cwd: cleanRepo,
-        env: envFor(repo, globalGw),
+        env: envFor(repo, unusedGw),
         timeoutMs: TIMEOUT,
       });
-      const globalDiag = `code=${globalRes.code} stderr=${globalRes.stderr.slice(0, 400)}`;
-      expect(globalRes.code, globalDiag).toBe(0);
-      expect(globalGw.classifierRequests.length, globalDiag).toBe(1);
-      expect(toolOutputEntry(globalGw.requests.at(-1)!.body as string, "st_global").text, globalDiag).toContain("M a.txt");
+      const unusedDiag = `code=${unusedRes.code} stderr=${unusedRes.stderr.slice(0, 400)}`;
+      expect(unusedRes.code, unusedDiag).toBe(0);
+      expect(unusedGw.classifierRequests.length, unusedDiag).toBe(0);
+      const unusedLast = unusedGw.requests.at(-1)!.body as string;
+      expect(toolOutputEntry(unusedLast, "st_unused").text, unusedDiag).toContain("M a.txt");
+      expect(toolOutputEntry(unusedLast, "diff_unused").text, unusedDiag).toContain("+two");
+      expect(existsSync(fixture.log), unusedDiag).toBe(false);
+
+      // Tracked file matching filter=lfs via nested .gitattributes, .git/info/attributes, or core.attributesFile -> 1 review.
+      mkdirSync(join(cleanRepo, "sub"), { recursive: true });
+      writeFileSync(join(cleanRepo, "sub", "a.bin"), "blob\n");
+      runGitIn(cleanRepo, fixture.home, ["add", "sub/a.bin"]);
+      const nestedAttrs = join(cleanRepo, "sub", ".gitattributes");
+      const infoAttrs = join(cleanRepo, ".git", "info", "attributes");
+      const globalAttrs = join(fixture.base, "custom-attrs");
+      const attrCases: Array<{ label: string; setup: () => void; teardown: () => void }> = [
+        {
+          label: "nested",
+          setup: () => writeFileSync(nestedAttrs, "*.bin filter=lfs\n"),
+          teardown: () => rmSync(nestedAttrs, { force: true }),
+        },
+        {
+          label: "info",
+          setup: () => {
+            mkdirSync(join(cleanRepo, ".git", "info"), { recursive: true });
+            writeFileSync(infoAttrs, "*.bin filter=lfs\n");
+          },
+          teardown: () => rmSync(infoAttrs, { force: true }),
+        },
+        {
+          label: "core_attributesFile",
+          setup: () => {
+            writeFileSync(globalAttrs, "*.bin filter=lfs\n");
+            runGitIn(cleanRepo, fixture.home, ["config", "core.attributesFile", globalAttrs]);
+          },
+          teardown: () => {
+            runGitIn(cleanRepo, fixture.home, ["config", "--unset", "core.attributesFile"]);
+            rmSync(globalAttrs, { force: true });
+          },
+        },
+      ];
+      for (const attrCase of attrCases) {
+        attrCase.setup();
+        try {
+          const activeGw = startReviewGateway(
+            [shellCall(`st_${attrCase.label}`, "git status --short"), fakeGatewayFinalText("active done")],
+            "clear",
+          );
+          const activeRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect active LFS repo."], {
+            cwd: cleanRepo,
+            env: envFor(repo, activeGw),
+            timeoutMs: TIMEOUT,
+          });
+          const activeDiag = `case=${attrCase.label} code=${activeRes.code} stderr=${activeRes.stderr.slice(0, 400)}`;
+          expect(activeRes.code, activeDiag).toBe(0);
+          expect(activeGw.classifierRequests.length, activeDiag).toBe(1);
+          const activeOut = toolOutputEntry(activeGw.requests.at(-1)!.body as string, `st_${attrCase.label}`).text;
+          expect(activeOut, activeDiag).not.toContain(HOLD_TEXT);
+          expect(activeOut, activeDiag).toContain('"exit_code":0');
+          expect(activeOut, activeDiag).toContain("M a.txt");
+        } finally {
+          attrCase.teardown();
+        }
+      }
+
+      // Symlinked .git/config is still refused with 0 reviews even when a global filter is configured.
+      rmSync(join(cleanRepo, ".git", "config"));
+      symlinkSync(outsideCfg, join(cleanRepo, ".git", "config"));
+      const globalHoldGw = startReviewGateway(
+        [shellCall("st_global_sym", "git status"), fakeGatewayFinalText("global hold done")],
+        "clear",
+      );
+      const globalHoldRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect symlinked repo with LFS."], {
+        cwd: cleanRepo,
+        env: envFor(repo, globalHoldGw),
+        timeoutMs: TIMEOUT,
+      });
+      const globalHoldDiag = `code=${globalHoldRes.code} stderr=${globalHoldRes.stderr.slice(0, 400)}`;
+      expect(globalHoldRes.code, globalHoldDiag).toBe(0);
+      expect(globalHoldGw.classifierRequests.length, globalHoldDiag).toBe(0);
+      expect(toolOutputEntry(globalHoldGw.requests.at(-1)!.body as string, "st_global_sym").text, globalHoldDiag).toContain(
+        HOLD_TEXT,
+      );
     },
     TIMEOUT * 2,
   );
