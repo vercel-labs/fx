@@ -76,8 +76,11 @@ pub fn largeOutputView(arena: std.mem.Allocator, text: []const u8, handle: []con
     const failed = if (std.mem.find(u8, line, " error=")) |at| line[at..] else "";
     const head = try arena.print("{s} truncated{s}{s} handle={s}{s}{s}{s}\nnotice: {d}{s}\noutput:\n", .{ line[0..flags], kept[0], kept[1], handle, failed, if (result.prose.len > 0) "\n" else "", result.prose, total, large_output_note });
     const room = (large_shown_bytes -| (head.len + "\n... 18446744073709551615 bytes omitted ...\n".len)) / 2;
-    const first = text_utils.utf8PrefixByBytes(result.body, room);
-    const last = result.body[text_utils.utf8ForwardBoundary(result.body, result.body.len - room)..];
+    var first = text_utils.utf8PrefixByBytes(result.body, room);
+    var last = result.body[text_utils.utf8ForwardBoundary(result.body, result.body.len - room)..];
+    // Whole lines when a line ends near the cut: easier to read, and a command stays with its arguments.
+    if (std.mem.findScalarLast(u8, first[first.len -| 512..], '\n')) |end| first = first[0 .. first.len -| 512 + end];
+    if (std.mem.findScalar(u8, last[0..@min(512, last.len)], '\n')) |end| last = last[end + 1 ..];
     return try arena.print("{s}{s}\n... {d} bytes omitted ...\n{s}", .{ head, first, total - first.len - last.len, last });
 }
 pub noinline fn leadingSessionId(text: []const u8) ?[]const u8 {
@@ -687,7 +690,9 @@ test "largeOutputView gives the model a header, a note, and both ends of large o
     }) |case| {
         const text = try std.mem.concat(arena, u8, &.{ case[0], "\noutput:\n", body });
         const view = (try largeOutputView(arena, text, handle)).?;
-        try testing.expect(view.len > large_shown_bytes - 64 and view.len <= large_shown_bytes);
+        try testing.expect(view.len > large_shown_bytes - 80 and view.len <= large_shown_bytes);
+        // Both parts are whole lines.
+        try testing.expect(std.mem.find(u8, view, "a line\n... ") != null and std.mem.find(u8, view, " bytes omitted ...\na line\n") != null);
         const want = if (std.mem.endsWith(u8, case[1], "notice: first"))
             "state=lost exit_code=1 truncated handle=" ++ handle ++ "\nnotice: first"
         else
@@ -749,7 +754,7 @@ test "largeOutputView fuzz: valid text, within its limit, and every byte counted
             try testing.expect(text.items.len <= large_result_bytes);
             continue;
         };
-        try testing.expect(text.items.len > large_result_bytes and view.len <= large_shown_bytes and view.len > large_shown_bytes - 64);
+        try testing.expect(text.items.len > large_result_bytes and view.len <= large_shown_bytes and view.len > large_shown_bytes - 2 * 512 - 64);
         try testing.expect(std.unicode.utf8ValidateSlice(view));
         const result = parse(view).?;
         try testing.expectEqual(3, result.exit_code.?);
@@ -758,8 +763,12 @@ test "largeOutputView fuzz: valid text, within its limit, and every byte counted
         const first = std.mem.findDiff(u8, body, result.body).?;
         var last: usize = 0;
         while (body[body.len - 1 - last] == result.body[result.body.len - 1 - last]) last += 1;
-        const room = (large_shown_bytes - (view.len - result.body.len)) / 2;
-        try testing.expect(first + 40 > room and last + 40 > room);
+        const end = std.mem.findPos(u8, result.body, first -| 8, " bytes omitted ...\n").?;
+        const start = std.mem.findLast(u8, result.body[0..end], "\n... ").?;
+        const omitted = try std.fmt.parseInt(usize, result.body[start + 5 .. end], 10);
+        const shown_last = result.body.len - end - " bytes omitted ...\n".len;
+        try testing.expect(first >= start and last >= shown_last);
+        try testing.expectEqual(body.len, start + omitted + shown_last);
         try testing.expect(std.mem.find(u8, result.prose, try arena.print("{d}{s}", .{ body.len, large_output_note })) != null);
     }
 }

@@ -10482,7 +10482,8 @@ printf '%s' ${JSON.stringify(trailingMarker)} > ${JSON.stringify(effectPath)}
           if (expectTruncated) {
             expect(res.output_truncated).toBe(true);
             expect(res.output_delta).toContain("bytes omitted");
-            expect(res.notice).toBe(largeOutputNotice(large.length));
+            // Each of its 4 unsafe bytes is written as 4 characters, such as \x1b.
+            expect(res.notice).toBe(largeOutputNotice(large.length + 4 * 3));
           } else {
             expect(res.output_truncated).toBeUndefined();
           }
