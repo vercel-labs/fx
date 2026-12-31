@@ -6230,27 +6230,33 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
   }, TIMEOUT);
 
   test.skipIf(!tmuxAvailable()).each([
-    [true, 100, 24],
-    [true, 48, 24],
-    [false, 100, 24],
-    [false, 48, 24],
+    ["null ok 100x24", null, true, 100, 24],
+    ["null ok 48x24", null, true, 48, 24],
+    ["null fail 100x24", null, false, 100, 24],
+    ["null fail 48x24", null, false, 48, 24],
+    ["cyber ok 100x24", "cyber", true, 100, 24],
+    ["cyber fail 100x24", "cyber", false, 100, 24],
   ] as const)(
-    "Opus refusal cascade shows notice only when answered and keeps waiting line above input box (succeeds=%s %dx%d)",
-    async (succeeds, width, height) => {
+    "Opus refusal cascade shows notice only when answered and keeps waiting line above input box (%s)",
+    async (_label, category, succeeds, width, height) => {
       const o56 = "anthropic/claude-opus-5.6";
       const o55 = "anthropic/claude-opus-5.5";
       const o5 = "anthropic/claude-opus-5";
       const o48 = "anthropic/claude-opus-4.8";
+      const direct = category === "cyber";
+      const cascade = direct ? [o56, o56, o48] : [o56, o56, o55, o5, o48];
       const notice = "» Opus 5.6 refused this. fx uses Opus 4.8 for this turn.";
       const expl = "All fallback models declined this request.";
       const ref = (explanation?: string) => () => fakeGatewaySse([{
         type: "finish",
         finishReason: { unified: "content-filter", raw: "refusal" },
-        providerMetadata: { anthropic: { stopDetails: { type: "refusal", category: "cyber", ...(explanation ? { explanation } : {}) } } },
+        providerMetadata: { anthropic: { stopDetails: { type: "refusal", category, ...(explanation ? { explanation } : {}) } } },
       }]);
       const { queuedGateway, tracePath } = await launchRouteRecoveryTui(
         "fx-tui-opus-refusal-",
-        [ref(), ref(), ref(), ref(), ...(succeeds ? [fakeGatewayFinalText("TUI_48_OK"), fakeGatewayFinalText("TUI_56_NEXT")] : [ref(expl)])],
+        succeeds
+          ? [...Array.from({ length: direct ? 2 : 4 }, () => ref()), fakeGatewayFinalText("TUI_48_OK"), fakeGatewayFinalText("TUI_56_NEXT")]
+          : Array.from({ length: 5 }, (_, i) => (i >= (direct ? 2 : 4) ? ref(expl) : ref())),
         { model: o56, models: [o56, o55, o5, o48].map((id) => ({ id, type: "language", tags: ["tool-use"] })), width, height, traceScopes: "agent,recovery,gateway,stream" },
       );
       await session!.sendText("Trigger Opus refusal.");
@@ -6259,7 +6265,7 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         await session!.waitForReplyAndTurnEnd("TUI_48_OK", TIMEOUT);
         await session!.sendText("Second turn.");
         await session!.waitForReplyAndTurnEnd("TUI_56_NEXT", TIMEOUT);
-        expect(queuedGateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([o56, o56, o55, o5, o48, o56]);
+        expect(queuedGateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([...cascade, o56]);
         const scroll = await session!.captureFullScrollback();
         expect(norm(scroll).split(notice).length - 1).toBe(1);
         if (width >= 100) expect(scroll.split("\n").filter((l) => l.trimEnd() === notice)).toHaveLength(1);
@@ -6281,12 +6287,12 @@ describe.skipIf(!tmuxAvailable())("TUI gateway stream lifecycle", () => {
         expect(afterWait.every((l) => !/^[!⚠»✗]/.test(l.trimStart()))).toBe(true);
         if (width >= 100) expect(afterWait).toHaveLength(0);
         expect(pane.toLowerCase()).toContain("opus 5.6");
-        expect(queuedGateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual([o56, o56, o55, o5, o48]);
+        expect(queuedGateway.requests.map((r) => r.headers.get("ai-language-model-id"))).toEqual(cascade);
         await session!.sendKeys("Escape");
         await session!.waitForComposer(TIMEOUT);
       }
       const trace = readFileSync(tracePath, "utf8");
-      expect(trace.split("event=refusal_fallback ").length - 1).toBe(3);
+      expect(trace.split("event=refusal_fallback ").length - 1).toBe(direct ? 1 : 3);
       expect(trace.split("event=content_filter_resend ").length - 1).toBe(1);
     },
     TIMEOUT * 2,

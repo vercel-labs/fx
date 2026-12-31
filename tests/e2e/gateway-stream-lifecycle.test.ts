@@ -19537,26 +19537,42 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     FX_TRACE_SCOPES: "agent,recovery,gateway,stream",
   });
   const countLines = (s: string, needle: string) => s.split("\n").filter((l) => l.includes(needle)).length;
-  const uRef = (i: number, cat: string | null = "cyber") => refusalSse(cat, undefined, "refusal", { in: i * 10, out: i });
+  const uRef = (i: number, cat: string | null | undefined = null) => refusalSse(cat, undefined, "refusal", { in: i * 10, out: i });
 
   test.each([
     ["5.6 -> 5.5", OPUS_56, OPUS_CHAIN, "json", [uRef(1), uRef(2), fakeGatewayFinalText("OK_55")], [OPUS_56, OPUS_56, OPUS_55], 0, 1, 1, opusNotice(0, 1), "", { in: 33, out: 8 }],
-    ["5.6 -> 5", OPUS_56, OPUS_CHAIN, "text", [uRef(1), uRef(2, null), uRef(3, "bio"), fakeGatewayFinalText("OK_TXT")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5], 0, 1, 2, opusNotice(0, 2), "", undefined],
+    ["5.6 -> 5", OPUS_56, OPUS_CHAIN, "text", [uRef(1, "cyber"), uRef(2, null), uRef(3, "bio"), fakeGatewayFinalText("OK_TXT")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5], 0, 1, 2, opusNotice(0, 2), "", undefined],
     ["5.6 -> 4.8 json + resume", OPUS_56, OPUS_CHAIN, "json", [uRef(1), uRef(2), uRef(3), uRef(4), fakeGatewayFinalText("OK_48")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 0, 1, 3, opusNotice(0, 3), "", { in: 103, out: 15 }],
-    ["5.6 -> all refuse", OPUS_56, OPUS_CHAIN, "json", [uRef(1), uRef(2), uRef(3), uRef(4), refusalSse("cyber", "All declined.", "refusal", { in: 50, out: 5 })], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 1, 1, 3, null, "All declined.", { in: 150, out: 15 }],
-    ["5.6 skip 5.5", OPUS_56, [OPUS_56, OPUS_5, OPUS_48], "json", [uRef(1), uRef(2), fakeGatewayFinalText("OK_SKIP1")], [OPUS_56, OPUS_56, OPUS_5], 0, 1, 1, opusNotice(0, 2), "", undefined],
+    ["5.6 -> all refuse", OPUS_56, OPUS_CHAIN, "json", [uRef(1), uRef(2), uRef(3), uRef(4), refusalSse(null, "All declined.", "refusal", { in: 50, out: 5 })], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 1, 1, 3, null, "All declined.", { in: 150, out: 15 }],
+    ["5.6 skip 5.5", OPUS_56, [OPUS_56, OPUS_5, OPUS_48], "json", [refusalSse(undefined), refusalSse(undefined), fakeGatewayFinalText("OK_SKIP1")], [OPUS_56, OPUS_56, OPUS_5], 0, 1, 1, opusNotice(0, 2), "", undefined],
     ["5.6 skip 5.5+5", OPUS_56, [OPUS_56, OPUS_48], "json", [uRef(1), uRef(2), fakeGatewayFinalText("OK_SKIP2")], [OPUS_56, OPUS_56, OPUS_48], 0, 1, 1, opusNotice(0, 3), "", undefined],
-    ["5.5 -> 5", OPUS_55, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_55_5")], [OPUS_55, OPUS_55, OPUS_5], 0, 1, 1, opusNotice(1, 2), "", undefined],
-    ["5.5 -> 4.8", OPUS_55, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_55_48")], [OPUS_55, OPUS_55, OPUS_5, OPUS_48], 0, 1, 2, opusNotice(1, 3), "", undefined],
-    ["5.5 all refuse", OPUS_55, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber", "End 5.5.")], [OPUS_55, OPUS_55, OPUS_5, OPUS_48], 1, 1, 2, null, "End 5.5.", undefined],
-    ["5 -> 4.8", OPUS_5, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_5_48")], [OPUS_5, OPUS_5, OPUS_48], 0, 1, 1, opusNotice(2, 3), "", undefined],
-    ["5 all refuse", OPUS_5, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber", "End 5.")], [OPUS_5, OPUS_5, OPUS_48], 1, 1, 1, null, "End 5.", undefined],
-    ["4.8 all refuse", OPUS_48, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber", "End 4.8.")], [OPUS_48, OPUS_48], 1, 1, 0, null, "End 4.8.", undefined],
+    ["5.5 -> 5", OPUS_55, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null), fakeGatewayFinalText("OK_55_5")], [OPUS_55, OPUS_55, OPUS_5], 0, 1, 1, opusNotice(1, 2), "", undefined],
+    ["5.5 -> 4.8", OPUS_55, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null), refusalSse(null), fakeGatewayFinalText("OK_55_48")], [OPUS_55, OPUS_55, OPUS_5, OPUS_48], 0, 1, 2, opusNotice(1, 3), "", undefined],
+    ["5.5 all refuse", OPUS_55, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null), refusalSse(null), refusalSse(null, "End 5.5.")], [OPUS_55, OPUS_55, OPUS_5, OPUS_48], 1, 1, 2, null, "End 5.5.", undefined],
+    ["5 -> 4.8", OPUS_5, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null), fakeGatewayFinalText("OK_5_48")], [OPUS_5, OPUS_5, OPUS_48], 0, 1, 1, opusNotice(2, 3), "", undefined],
+    ["5 all refuse", OPUS_5, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null), refusalSse(null, "End 5.")], [OPUS_5, OPUS_5, OPUS_48], 1, 1, 1, null, "End 5.", undefined],
+    ["4.8 all refuse", OPUS_48, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null, "End 4.8.")], [OPUS_48, OPUS_48], 1, 1, 0, null, "End 4.8.", undefined],
+    ["5.6 cyber -> 4.8", OPUS_56, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_CYBER_48")], [OPUS_56, OPUS_56, OPUS_48], 0, 1, 1, opusNotice(0, 3), "", undefined],
+    ["5.6 cyber 4.8 unlisted", OPUS_56, [OPUS_56, OPUS_55, OPUS_5], "json", [refusalSse("cyber"), refusalSse("cyber", "No 4.8.")], [OPUS_56, OPUS_56], 1, 1, 0, null, "No 4.8.", undefined],
+    ["5.6 cyber all refuse", OPUS_56, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber", "Cyber 4.8 declined.")], [OPUS_56, OPUS_56, OPUS_48], 1, 1, 1, null, "Cyber 4.8 declined.", undefined],
+    ["5.5 cyber -> 4.8", OPUS_55, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_55_CYBER_48")], [OPUS_55, OPUS_55, OPUS_48], 0, 1, 1, opusNotice(1, 3), "", undefined],
+    ["5 cyber -> 4.8", OPUS_5, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), fakeGatewayFinalText("OK_5_CYBER_48")], [OPUS_5, OPUS_5, OPUS_48], 0, 1, 1, opusNotice(2, 3), "", undefined],
+    ["4.8 cyber all refuse", OPUS_48, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber", "End 4.8 cyber.")], [OPUS_48, OPUS_48], 1, 1, 0, null, "End 4.8 cyber.", undefined],
+    ["5.6 bio -> 5", OPUS_56, OPUS_CHAIN, "json", [refusalSse("bio"), refusalSse("bio"), fakeGatewayFinalText("OK_BIO_5")], [OPUS_56, OPUS_56, OPUS_5], 0, 1, 1, opusNotice(0, 2), "", undefined],
+    ["5.6 bio -> 5 -> 4.8", OPUS_56, OPUS_CHAIN, "json", [refusalSse("bio"), refusalSse("bio"), refusalSse("bio"), fakeGatewayFinalText("OK_BIO_48")], [OPUS_56, OPUS_56, OPUS_5, OPUS_48], 0, 1, 2, opusNotice(0, 3), "", undefined],
+    ["5.6 bio 5 unlisted", OPUS_56, [OPUS_56, OPUS_55, OPUS_48], "json", [refusalSse("bio"), refusalSse("bio"), fakeGatewayFinalText("OK_BIO_SKIP5")], [OPUS_56, OPUS_56, OPUS_48], 0, 1, 1, opusNotice(0, 3), "", undefined],
+    ["5.5 bio -> 5", OPUS_55, OPUS_CHAIN, "json", [refusalSse("bio"), refusalSse("bio"), fakeGatewayFinalText("OK_55_BIO_5")], [OPUS_55, OPUS_55, OPUS_5], 0, 1, 1, opusNotice(1, 2), "", undefined],
+    ["5.6 frontier_llm -> 5.5", OPUS_56, OPUS_CHAIN, "json", [refusalSse("frontier_llm"), refusalSse("frontier_llm"), fakeGatewayFinalText("OK_FL_55")], [OPUS_56, OPUS_56, OPUS_55], 0, 1, 1, opusNotice(0, 1), "", undefined],
+    ["5.6 frontier_llm -> 4.8", OPUS_56, OPUS_CHAIN, "json", [refusalSse("frontier_llm"), refusalSse("frontier_llm"), refusalSse("frontier_llm"), refusalSse("frontier_llm"), fakeGatewayFinalText("OK_FL_48")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 0, 1, 3, opusNotice(0, 3), "", undefined],
+    ["5.5 frontier_llm -> 5", OPUS_55, OPUS_CHAIN, "json", [refusalSse("frontier_llm"), refusalSse("frontier_llm"), fakeGatewayFinalText("OK_55_FL_5")], [OPUS_55, OPUS_55, OPUS_5], 0, 1, 1, opusNotice(1, 2), "", undefined],
+    ["5.6 cryptanalysis -> 5.5", OPUS_56, OPUS_CHAIN, "json", [refusalSse("cryptanalysis"), refusalSse("cryptanalysis"), fakeGatewayFinalText("OK_CR_55")], [OPUS_56, OPUS_56, OPUS_55], 0, 1, 1, opusNotice(0, 1), "", undefined],
+    ["5.6 cryptanalysis -> 5", OPUS_56, OPUS_CHAIN, "json", [refusalSse("cryptanalysis"), refusalSse("cryptanalysis"), refusalSse("cryptanalysis"), fakeGatewayFinalText("OK_CR_5")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5], 0, 1, 2, opusNotice(0, 2), "", undefined],
+    ["unknown category future_cat", OPUS_56, OPUS_CHAIN, "json", [refusalSse("future_cat"), refusalSse("future_cat", "Unknown declined.")], [OPUS_56, OPUS_56], 1, 1, 0, null, "Unknown declined.", undefined],
     ["reasoning_extraction", OPUS_56, OPUS_CHAIN, "json", [refusalSse("reasoning_extraction", "Blocked reasoning.")], [OPUS_56], 1, 0, 0, null, "Blocked reasoning.", undefined],
     ["general_harms", OPUS_56, OPUS_CHAIN, "json", [refusalSse("general_harms", "Blocked harms.")], [OPUS_56], 1, 0, 0, null, "Blocked harms.", undefined],
     ["Gemini SAFETY", "google/gemini-4-neon", OPUS_CHAIN, "json", Array.from({ length: 4 }, () => refusalSse(undefined, undefined, "SAFETY")), Array(4).fill("google/gemini-4-neon"), 1, 3, 0, null, "", undefined],
     ["Opus 5.6 SAFETY", OPUS_56, OPUS_CHAIN, "json", Array.from({ length: 4 }, () => refusalSse(undefined, undefined, "SAFETY")), Array(4).fill(OPUS_56), 1, 3, 0, null, "", undefined],
-    ["mid-stream text 5.5 -> 4.8", OPUS_56, OPUS_CHAIN, "json", [refusalSse("cyber"), refusalSse("cyber"), refusalSse("cyber", undefined, "refusal", undefined, "text"), refusalSse("cyber"), fakeGatewayFinalText("OK_MID")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 0, 1, 3, opusNotice(0, 3), "", undefined],
+    ["mid-stream text 5.5 -> 4.8", OPUS_56, OPUS_CHAIN, "json", [refusalSse(null), refusalSse(null), refusalSse(null, undefined, "refusal", undefined, "text"), refusalSse(null), fakeGatewayFinalText("OK_MID")], [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48], 0, 1, 3, opusNotice(0, 3), "", undefined],
   ] as const)("Opus refusal cascade matrix: %s", async (name, model, listed, mode, queue, wantModels, wantCode, wantResends, wantFb, wantNotice, wantExpl, wantUsage) => {
     const root = createFixtureRoot("opus-refusal");
     const tracePath = join(root.root, "trace.log");
@@ -19616,7 +19632,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     const seen: Array<string | null> = [];
     const gateway = startDynamicFakeGateway(() => {
       seen.push(gateway.requests.at(-1)!.headers.get("ai-language-model-id"));
-      if (seen.length <= 2) return refusalSse("cyber");
+      if (seen.length <= 2) return refusalSse(null);
       onHold();
       return held.response;
     }, { models: opusModels(OPUS_CHAIN) });
@@ -19633,17 +19649,24 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     }
   }, 15_000);
 
-  test.each([true, false] as const)("headless subagent Opus refusal cascade reports model_fallback only when answered (succeeds=%s)", async (succeeds) => {
+  test.each([
+    ["null ok", null, true],
+    ["null fail", null, false],
+    ["cyber ok", "cyber", true],
+    ["cyber fail", "cyber", false],
+  ] as const)("headless subagent Opus refusal cascade reports model_fallback only when answered (%s)", async (_label, category, succeeds) => {
     const root = createFixtureRoot("opus-subagent-refusal");
     const tracePath = join(root.root, "trace.log");
+    const direct = category === "cyber";
+    const wantModels = direct ? [OPUS_56, OPUS_56, OPUS_48] : [OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48];
     const workerModels: Array<string | null> = [];
     let rawReport = "";
     const gateway = startDynamicFakeGateway((raw) => {
       const user = latestUserText(raw);
       if (user.includes("OPUS_CHILD_TASK")) {
         workerModels.push(gateway.requests.at(-1)!.headers.get("ai-language-model-id"));
-        if (workerModels.length <= 4) return refusalSse("cyber");
-        return succeeds ? fakeGatewayFinalText("CHILD_48_OK") : refusalSse("cyber", "Child 4.8 refused.");
+        if (workerModels.length <= (direct ? 2 : 4)) return refusalSse(category);
+        return succeeds ? fakeGatewayFinalText("CHILD_48_OK") : refusalSse(category, "Child 4.8 refused.");
       }
       if (latestUserIsReport(raw)) {
         const text = withoutContextUpdates(contentText(JSON.parse(raw).prompt.filter((e: any) => e.role === "user").at(-1).content));
@@ -19656,7 +19679,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     try {
       const res = await runFx(["ask", "--json", "--full-access", "Delegate to worker."], { cwd: root.workspace, env: opusEnv(root, gateway, tracePath), timeoutMs: 25_000 });
       expect(res.code).toBe(0);
-      expect(workerModels).toEqual([OPUS_56, OPUS_56, OPUS_55, OPUS_5, OPUS_48]);
+      expect(workerModels).toEqual(wantModels);
       const parsed = JSON.parse(rawReport);
       expect(parsed.outcome).toBe(succeeds ? "completed" : "failed");
       if (succeeds) {
@@ -19667,7 +19690,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
       }
       const trace = readFileSync(tracePath, "utf8");
       expect(countLines(trace, "event=content_filter_resend")).toBe(1);
-      expect(countLines(trace, "event=refusal_fallback ")).toBe(3);
+      expect(countLines(trace, "event=refusal_fallback ")).toBe(direct ? 1 : 3);
     } finally {
       gateway.stop();
       rmSync(root.root, { recursive: true, force: true });
@@ -19678,28 +19701,33 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     let st = 0x5f42c1a9 >>> 0;
     const rng = () => { st = (st + 0x6d2b79f5) >>> 0; let t = Math.imul(st ^ (st >>> 15), 1 | st); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
     const pick = (r: number) => r < 0.28 ? "elig" : r < 0.44 ? "mid-text" : r < 0.58 ? "mid-tool" : r < 0.72 ? "ok" : r < 0.8 ? "block" : r < 0.87 ? "e500" : r < 0.93 ? "e429" : "drop";
+    const cats = ["cyber", "bio", "frontier_llm", "cryptanalysis", null, undefined, "future_cat"] as const;
+    type FuzzCat = (typeof cats)[number];
+    const minIndexOf = (cat: FuzzCat): number | null => cat === "future_cat" ? null : cat === "cyber" ? 3 : cat === "bio" ? 2 : cat === "frontier_llm" || cat === "cryptanalysis" ? 1 : 0;
     const isRef = (k: string) => k === "elig" || k === "mid-text" || k === "mid-tool";
     let switches = 0, cancels = 0, unlistedHits = 0, midStreamHits = 0;
     const startsSeen = new Set<number>();
+    const catsSeen = new Set<FuzzCat>();
     for (let trial = 0; trial < 24; trial++) {
       const startIdx = trial % 4;
       startsSeen.add(startIdx);
       const mask = Math.floor(rng() * 8);
       const listed = OPUS_CHAIN.filter((_, i) => i <= startIdx || (i === 1 && (mask & 1) !== 0) || (i === 2 && (mask & 2) !== 0) || (i === 3 && (mask & 4) !== 0));
       const cancelAt = (trial === 3 || trial === 7 || trial === 11 || trial === 15) ? 1 + (trial % 3) : 0;
-      const script = Array.from({ length: 8 }, () => pick(rng()));
+      const script = Array.from({ length: 8 }, () => ({ kind: pick(rng()), cat: cats[Math.floor(rng() * cats.length)]! }));
       const root = createFixtureRoot(`opus-fuzz-${trial}`), tracePath = join(root.root, "trace.log"), held = heldFakeGatewayFinalText();
       let onHold!: () => void, didCancel = false;
       const holdReady = new Promise<void>((r) => { onHold = r; });
-      const served: Array<{ kind: string; model: string | null }> = [];
+      const served: Array<{ kind: string; model: string | null; cat?: FuzzCat }> = [];
       const gateway = startDynamicFakeGateway(() => {
         const idx = served.length, model = gateway.requests.at(-1)!.headers.get("ai-language-model-id");
         if (cancelAt === idx + 1) { didCancel = true; served.push({ kind: "hold", model }); onHold(); return held.response; }
-        const kind = script[idx] ?? "ok";
-        served.push({ kind, model });
-        if (kind === "elig") return refusalSse(idx % 2 === 0 ? "cyber" : null);
-        if (kind === "mid-text") return refusalSse("cyber", undefined, "refusal", undefined, "text");
-        if (kind === "mid-tool") return refusalSse("cyber", undefined, "refusal", undefined, idx % 2 === 0 ? "tool" : "tool-call");
+        const step = script[idx] ?? { kind: "ok", cat: undefined };
+        const { kind, cat } = step;
+        served.push({ kind, model, ...(isRef(kind) ? { cat } : {}) });
+        if (kind === "elig") return refusalSse(cat);
+        if (kind === "mid-text") return refusalSse(cat, undefined, "refusal", undefined, "text");
+        if (kind === "mid-tool") return refusalSse(cat, undefined, "refusal", undefined, idx % 2 === 0 ? "tool" : "tool-call");
         if (kind === "block") return refusalSse(idx % 2 === 0 ? "reasoning_extraction" : "general_harms", "No.");
         if (kind === "e500") return new Response("err", { status: 500 });
         if (kind === "e429") return new Response("slow", { status: 429, headers: { "retry-after": "0" } });
@@ -19725,7 +19753,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
         const expectedEvents: string[] = [];
         let sw = 0, streak = 0, prevIdx = startIdx;
         for (let i = 0; i < served.length; i++) {
-          const { kind, model } = served[i]!;
+          const { kind, model, cat } = served[i]!;
           const mIdx = OPUS_CHAIN.indexOf(model as any);
           expect(mIdx, tag).toBeGreaterThanOrEqual(startIdx);
           expect(listed, tag).toContain(model);
@@ -19737,28 +19765,11 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
           if (kind === "mid-text" || kind === "mid-tool") midStreamHits += 1;
           if (kind === "block" || kind === "ok") expect(i, tag).toBe(served.length - 1);
           if (isRef(kind)) {
-            if (sw === 0) {
-              streak += 1;
-              if (streak === 1) {
-                if (i + 1 < served.length) {
-                  expect(served[i + 1]!.model, tag).toBe(model);
-                  expectedEvents.push("content_filter_resend");
-                }
-              } else {
-                const nextListed = OPUS_CHAIN.findIndex((m, j) => j > mIdx && listed.includes(m));
-                if (nextListed >= 0) {
-                  if (!didCancel) {
-                    expect(served.length, tag).toBeGreaterThan(i + 1);
-                    expect(served[i + 1]!.model, tag).toBe(OPUS_CHAIN[nextListed]);
-                  }
-                  if (i + 1 < served.length) expectedEvents.push("refusal_fallback");
-                } else {
-                  expect(i, tag).toBe(served.length - 1);
-                  unlistedHits += 1;
-                }
-              }
-            } else {
-              const nextListed = OPUS_CHAIN.findIndex((m, j) => j > mIdx && listed.includes(m));
+            catsSeen.add(cat);
+            const checkFallback = () => {
+              const minIdx = minIndexOf(cat);
+              const floor = minIdx === null ? OPUS_CHAIN.length : Math.max(mIdx + 1, minIdx);
+              const nextListed = OPUS_CHAIN.findIndex((m, j) => j >= floor && listed.includes(m));
               if (nextListed >= 0) {
                 if (!didCancel) {
                   expect(served.length, tag).toBeGreaterThan(i + 1);
@@ -19767,8 +19778,21 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
                 if (i + 1 < served.length) expectedEvents.push("refusal_fallback");
               } else {
                 expect(i, tag).toBe(served.length - 1);
-                unlistedHits += 1;
+                if (minIdx !== null) unlistedHits += 1;
               }
+            };
+            if (sw === 0) {
+              streak += 1;
+              if (streak === 1) {
+                if (i + 1 < served.length) {
+                  expect(served[i + 1]!.model, tag).toBe(model);
+                  expectedEvents.push("content_filter_resend");
+                }
+              } else {
+                checkFallback();
+              }
+            } else {
+              checkFallback();
             }
           } else if (kind !== "hold") {
             streak = 0;
@@ -19797,6 +19821,7 @@ async function typeTaskOnSubagent(session: TmuxSession, agent: string, ready: st
     expect(unlistedHits).toBeGreaterThanOrEqual(1);
     expect(midStreamHits).toBeGreaterThanOrEqual(1);
     expect(startsSeen.size).toBe(4);
+    expect(catsSeen.size).toBe(cats.length);
   }, 90_000);
 
   test("content filter blocks twice, then the resend's answer finishes the turn", async () => {

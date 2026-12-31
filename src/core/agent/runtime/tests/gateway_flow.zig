@@ -19595,6 +19595,98 @@ test "processQueuedPrompt applies Opus refusal cascade, capability updates, usag
     }
 }
 
+test "processQueuedPrompt routes Opus refusal fallback by category" {
+    const alloc = std.testing.allocator;
+    const o56 = "anthropic/claude-opus-5.6";
+    const o55 = "anthropic/claude-opus-5.5";
+    const o5 = "anthropic/claude-opus-5";
+    const o48 = "anthropic/claude-opus-4.8";
+    const chain = [_][]const u8{ o56, o55, o5, o48 };
+    comptime {
+        if (recovery.opus_chain.len != 4) @compileError("expected 4-model Opus chain");
+        if (types.RefusalFallback.allow.minIndex().? != 0) @compileError("allow minIndex");
+        if (types.RefusalFallback.frontier_llm.minIndex().? != 1) @compileError("frontier_llm minIndex");
+        if (types.RefusalFallback.cryptanalysis.minIndex().? != 1) @compileError("cryptanalysis minIndex");
+        if (types.RefusalFallback.bio.minIndex().? != 2) @compileError("bio minIndex");
+        if (types.RefusalFallback.cyber.minIndex().? != 3) @compileError("cyber minIndex");
+        if (types.RefusalFallback.stop.minIndex() != null) @compileError("stop minIndex");
+        if (types.RefusalFallback.no_fallback.minIndex() != null) @compileError("no_fallback minIndex");
+    }
+    for (chain, recovery.opus_chain) |want_id, entry| try std.testing.expectEqualStrings(want_id, entry.id);
+
+    const refWith = struct {
+        fn f(fb: types.RefusalFallback) FakeCompletion {
+            return .{ .finish_reason = .content_filter, .finish_reason_raw = "refusal", .refusal_fallback = fb };
+        }
+    }.f;
+    const mkCap = struct {
+        fn f(m: []const u8, listed: bool) ModelCapabilityOverride {
+            var c = model_capabilities.resolveCapabilities(m, .{});
+            c.catalog_listed = listed;
+            return .{ .model = m, .capabilities = c };
+        }
+    }.f;
+    const ok: FakeCompletion = .{ .content = "Done" };
+    const allow = refWith(.allow);
+    const cyber = refWith(.cyber);
+    const bio = refWith(.bio);
+    const fl = refWith(.frontier_llm);
+    const cr = refWith(.cryptanalysis);
+    const nofb = refWith(.no_fallback);
+    const stop = refWith(.stop);
+    const all = [_]bool{ true, true, true, true };
+    const cases = [_]struct {
+        model: []const u8 = o56,
+        listed: [4]bool = all,
+        replies: []const FakeCompletion,
+        want: []const []const u8,
+        err: bool = false,
+        notice: ?[]const u8 = null,
+    }{
+        .{ .replies = &.{ cyber, cyber, ok }, .want = &.{ o56, o56, o48 }, .notice = "Opus 5.6 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .replies = &.{ bio, bio, ok }, .want = &.{ o56, o56, o5 }, .notice = "Opus 5.6 refused this. fx uses Opus 5 for this turn." },
+        .{ .replies = &.{ bio, bio, bio, ok }, .want = &.{ o56, o56, o5, o48 }, .notice = "Opus 5.6 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .replies = &.{ fl, fl, ok }, .want = &.{ o56, o56, o55 }, .notice = "Opus 5.6 refused this. fx uses Opus 5.5 for this turn." },
+        .{ .replies = &.{ cr, cr, cr, ok }, .want = &.{ o56, o56, o55, o5 }, .notice = "Opus 5.6 refused this. fx uses Opus 5 for this turn." },
+        .{ .replies = &.{ cyber, allow, ok }, .want = &.{ o56, o56, o55 }, .notice = "Opus 5.6 refused this. fx uses Opus 5.5 for this turn." },
+        .{ .model = o55, .replies = &.{ cyber, cyber, ok }, .want = &.{ o55, o55, o48 }, .notice = "Opus 5.5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o55, .replies = &.{ fl, fl, ok }, .want = &.{ o55, o55, o5 }, .notice = "Opus 5.5 refused this. fx uses Opus 5 for this turn." },
+        .{ .model = o5, .replies = &.{ cyber, cyber, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o5, .replies = &.{ bio, bio, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o5, .replies = &.{ fl, fl, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o5, .replies = &.{ cr, cr, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o5, .replies = &.{ allow, allow, ok }, .want = &.{ o5, o5, o48 }, .notice = "Opus 5 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .model = o48, .replies = &.{ cyber, cyber }, .want = &.{ o48, o48 }, .err = true },
+        .{ .model = o48, .replies = &.{ bio, bio }, .want = &.{ o48, o48 }, .err = true },
+        .{ .listed = .{ true, true, true, false }, .replies = &.{ cyber, cyber }, .want = &.{ o56, o56 }, .err = true },
+        .{ .listed = .{ true, true, false, true }, .replies = &.{ bio, bio, ok }, .want = &.{ o56, o56, o48 }, .notice = "Opus 5.6 refused this. fx uses Opus 4.8 for this turn." },
+        .{ .listed = .{ true, true, false, false }, .replies = &.{ bio, bio }, .want = &.{ o56, o56 }, .err = true },
+        .{ .replies = &.{ nofb, nofb }, .want = &.{ o56, o56 }, .err = true },
+        .{ .replies = &.{stop}, .want = &.{o56}, .err = true },
+    };
+    for (cases, 0..) |c, ci| {
+        errdefer std.debug.print("opus category routing case={d}\n", .{ci});
+        var ov: [4]ModelCapabilityOverride = undefined;
+        for (chain, 0..) |m, i| ov[i] = mkCap(m, c.listed[i]);
+        var gw = FakeGateway.init(alloc, c.replies);
+        defer gw.deinit();
+        var hooks = FakeAgentRuntimeDeps.init(alloc);
+        defer hooks.deinit();
+        hooks.capability_overrides = &ov;
+        hooks.available_capability_overrides = &ov;
+        var fx = PromptFixture{};
+        var job = fx.job();
+        job.model = @constCast(c.model);
+        const res = runFakePrompt(&gw, &hooks, fx.config(), job);
+        if (c.err) try std.testing.expectError(error.ModelError, res) else try res;
+        try expectRequestModels(&gw, c.want);
+        if (c.notice) |want_notice| {
+            try std.testing.expectEqual(@as(usize, 1), hooks.system_notices.items.len);
+            try std.testing.expectEqualStrings(want_notice, hooks.system_notices.items[0]);
+        } else try std.testing.expectEqual(@as(usize, 0), hooks.system_notices.items.len);
+    }
+}
+
 test "a subagent's request fx could not send goes on at once on the model the person picked" {
     const alloc = std.testing.allocator;
     const completions = [_]FakeCompletion{
