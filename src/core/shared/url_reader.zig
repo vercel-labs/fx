@@ -299,12 +299,12 @@ fn spanEnd(slice: []const u8, start: usize, auth_s: usize, is_json: bool, cache:
             i += if (esc) @min(2, slice.len - i) else 1;
             continue;
         }
+        if (esc and slice[i + 1] != '"') break;
         const ws = findCached(slice, i, &cache.ws, trimmed_bytes, .any);
         const at = findCached(slice[0..ws], i, &cache.at, "@", .any);
         if (at < ws) {
-            i = at + 1;
-        } else if ((!esc or slice[i + 1] == '"') and
-            findCached(slice, auth_s, &cache.colon, ":", .any) < i and
+            i += if (esc) 2 else 1;
+        } else if (findCached(slice, auth_s, &cache.colon, ":", .any) < i and
             findCached(slice, auth_s, &cache.sep, "/?@#", .any) >= i and
             findCached(slice[0..ws], i, &cache.cut, "", .cut) < ws)
         {
@@ -2611,6 +2611,167 @@ test "single_url_rule: seeded fuzz checks path parens, percent escapes, secrets,
             errdefer std.debug.print("fuzz uri leaked url={s} -> {s}\n", .{ url, masked });
             try std.testing.expect(std.mem.find(u8, masked, tag) == null);
             try std.testing.expectEqualStrings(masked, try maskForDisplay(a, masked));
+        }
+    }
+}
+
+test "single_url_rule: JSON escaped whitespace ends URL spans without hiding later lines or leaking same-line credentials" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const Pair = struct { in: []const u8, want: []const u8 };
+
+    // Lockfile hashes and escaped-quote URLs followed by JSON-escaped whitespace
+    // must not swallow `@scope/pkg` or later lines.
+    const preserved = [_][]const u8{
+        \\{"output_delta":"foo@^1.0.0:\n  version \"1.0.0\"\n  integrity sha512-AAAA//BBBB==\n\n\"@scope/pkg@^2.0.0\":\n  version \"2.0.0\"\n\nbar@^1.0.0:\n  integrity \"sha512-CCCC//DDDD==\"\n\n\"@scope/pkg2@^3.0.0\":\n  version \"3.0.0\"\n"}
+        ,
+        \\{"s":"//AAAA//BBBB==\n\n\"@scope/pkg\""}
+        ,
+        \\{"s":"\"sha512-CCCC//DDDD==\"\n\n\"@scope/pkg2\""}
+        ,
+        \\{"s":"//AAAA//BBBB==\r\n\"@scope/pkg\""}
+        ,
+        \\{"s":"//AAAA//BBBB==\t\"@scope/pkg\""}
+        ,
+        \\{"s":"'sha512-EEEE//FFFF=='\n'@scope/pkg3'"}
+        ,
+        \\{"s":"https://example.com/p\"\nbar@baz"}
+        ,
+        \\{"s":"\"https://example.com/p\""}
+        ,
+        \\{"s":"//u:tok_test_5\nfoo@example.com"}
+        ,
+    };
+    for (preserved) |input| {
+        _ = arena_state.reset(.retain_capacity);
+        const a = arena_state.allocator();
+        const got = try maskForDisplay(a, input);
+        errdefer std.debug.print("unexpected mask:\n in={s}\ngot={s}\n", .{ input, got });
+        try std.testing.expectEqualStrings(input, got);
+        try std.testing.expectEqualStrings(input, try text_utils.maskSecrets(a, input));
+    }
+
+    // Direct spanAt check: JSON string with escaped newline returns null for `//` hash.
+    {
+        const s = "//AAAA//BBBB==\\n\\n\\\"@scope/pkg\\\"";
+        var cache: SpanCache = .{};
+        try std.testing.expect(spanAt(s, 0, s.len, 0, true, &cache) == null);
+    }
+    {
+        const s = "//DDDD==\\\"\\n\\n\\\"@scope/pkg2\\\"";
+        var cache: SpanCache = .{};
+        try std.testing.expect(spanAt(s, 0, s.len, 0, true, &cache) == null);
+    }
+
+    // Raw text with literal newline matches JSON with escaped newline for `//`.
+    {
+        _ = arena_state.reset(.retain_capacity);
+        const raw = "//u:tok_test_5\nfoo@example.com";
+        try std.testing.expectEqualStrings(raw, try maskForDisplay(arena_state.allocator(), raw));
+    }
+
+    // Same-line credentials and escaped quotes without an intervening line break stay masked.
+    const masked_cases = [_]Pair{
+        .{ .in = "{\"s\":\"//u:tok_test_1@host/path\"}", .want = "tok_test_1" },
+        .{ .in = "{\"s\":\"//u:tok_test_1\\\\n@host/path\"}", .want = "tok_test_1" },
+        .{ .in = "{\"s\":\"postgres://\\\"user:tok_test_S\\\"@host\"}", .want = "tok_test_S" },
+        .{ .in = "{\"s\":\"https://u:tok_test_2\\\"@example.com/p\"}", .want = "tok_test_2" },
+        .{ .in = "{\"s\":\"https://u:tok_test_3\\n@example.com\"}", .want = "tok_test_3" },
+        .{ .in = "https://u:tok_test_4\"foo@example.com", .want = "tok_test_4" },
+    };
+    for (masked_cases) |c| {
+        _ = arena_state.reset(.retain_capacity);
+        const a = arena_state.allocator();
+        const got = try maskForDisplay(a, c.in);
+        errdefer std.debug.print("leaked {s}:\n in={s}\ngot={s}\n", .{ c.want, c.in, got });
+        try std.testing.expect(std.mem.find(u8, got, c.want) == null);
+        try std.testing.expectEqualStrings(got, try maskForDisplay(a, got));
+        if (c.in[0] == '{') try std.testing.expect(try std.json.validate(a, got));
+    }
+
+    // Newline after bad-port http URL keeps the next line's `@example.com` visible.
+    {
+        _ = arena_state.reset(.retain_capacity);
+        const a = arena_state.allocator();
+        const got = try maskForDisplay(a, "{\"s\":\"https://u:tok_test_3\\n@example.com\"}");
+        try std.testing.expectEqualStrings("{\"s\":\"[redacted]\\n@example.com\"}", got);
+    }
+
+    // Non-URI scheme stops at JSON escaped newline without swallowing `@scope`.
+    {
+        _ = arena_state.reset(.retain_capacity);
+        const a = arena_state.allocator();
+        const got = try maskForDisplay(a, "{\"s\":\"foo:bar://baz\\n@scope\"}");
+        try std.testing.expect(std.mem.find(u8, got, "\\n@scope") != null);
+        try std.testing.expect(try std.json.validate(a, got));
+    }
+
+    // Quoted URL with non-trailing char before escaped newline still stops at `\n`.
+    {
+        _ = arena_state.reset(.retain_capacity);
+        const a = arena_state.allocator();
+        const got = try maskForDisplay(a, "{\"s\":\"https://example.com/p\\\"a\\nb@c\"}");
+        try std.testing.expect(std.mem.find(u8, got, "\\nb@c") != null);
+        try std.testing.expect(try std.json.validate(a, got));
+    }
+
+    // Linear scan when many escaped quotes precede `@` or `\n@`.
+    {
+        _ = arena_state.reset(.retain_capacity);
+        const a = arena_state.allocator();
+        var many_q: std.ArrayList(u8) = .empty;
+        try many_q.appendSlice(a, "{\"s\":\"//");
+        for (0..2000) |_| try many_q.appendSlice(a, "\\\"");
+        try many_q.appendSlice(a, "\\n@scope\"}");
+        try std.testing.expectEqualStrings(many_q.items, try maskForDisplay(a, many_q.items));
+
+        var many_sec: std.ArrayList(u8) = .empty;
+        try many_sec.appendSlice(a, "{\"s\":\"https://u:tok_test_LIN");
+        for (0..2000) |_| try many_sec.appendSlice(a, "\\\"");
+        try many_sec.appendSlice(a, "@host/p\"}");
+        const masked = try maskForDisplay(a, many_sec.items);
+        try std.testing.expect(std.mem.find(u8, masked, "tok_test_LIN") == null);
+    }
+
+    // Seeded fuzz: random JSON-escaped whitespace/quotes around `//` hashes and credentials.
+    var prng = std.Random.DefaultPrng.init(0x20261232);
+    const rng = prng.random();
+    const breaks = [_][]const u8{ "\\n", "\\r", "\\t", "\\r\\n", "\\n\\n" };
+    const quotes = [_][]const u8{ "", "\\\"", "'", "`", "\\\"\\\"", "'," };
+    for (0..400) |iter| {
+        _ = arena_state.reset(.retain_capacity);
+        const a = arena_state.allocator();
+        const brk = breaks[rng.uintLessThan(usize, breaks.len)];
+        const q = quotes[rng.uintLessThan(usize, quotes.len)];
+        const tag = "tok_test_JLZ";
+        if (iter % 2 == 0) {
+            const payload = try std.mem.concat(a, u8, &.{
+                "{\"s\":\"sha512-AA//BB==",
+                q,
+                brk,
+                "\\\"@scope/pkg\\\"\"}",
+            });
+            const got = try maskForDisplay(a, payload);
+            errdefer std.debug.print("fuzz keep failed: in={s} got={s}\n", .{ payload, got });
+            try std.testing.expectEqualStrings(payload, got);
+            try std.testing.expect(try std.json.validate(a, got));
+        } else {
+            const sep = if (iter % 4 == 1) "\\\\n" else "\\\"";
+            const payload = try std.mem.concat(a, u8, &.{
+                "{\"s\":\"https://u:",
+                tag,
+                sep,
+                "@host/p",
+                brk,
+                "@scope/after\"}",
+            });
+            const got = try maskForDisplay(a, payload);
+            errdefer std.debug.print("fuzz mask failed: in={s} got={s}\n", .{ payload, got });
+            try std.testing.expect(std.mem.find(u8, got, tag) == null);
+            try std.testing.expect(std.mem.find(u8, got, "@scope/after") != null);
+            try std.testing.expectEqualStrings(got, try maskForDisplay(a, got));
+            try std.testing.expect(try std.json.validate(a, got));
         }
     }
 }
