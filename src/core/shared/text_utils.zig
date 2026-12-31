@@ -3729,6 +3729,66 @@ noinline fn maskSecretsCutShortWith(
     return writer.out.items;
 }
 
+/// Marks every byte of `text` that `maskSecretsCutShort` replaces with
+/// `redaction_marker` by setting its entry in `mask` to `true`, clearing all
+/// other entries. `mask.len` must equal `text.len`.
+pub noinline fn markSecretsCutShort(arena: std.mem.Allocator, text: []const u8, mask: []bool) std.mem.Allocator.Error!void {
+    @branchHint(.cold);
+    std.debug.assert(mask.len == text.len);
+    @memset(mask, false);
+    var spans: SecretSpans = .{ .text = text };
+    var span_count: usize = 0;
+    while (spans.next()) |span| : (span_count += 1) {
+        @memset(mask[span.prefix_end..][0..span.value_len], true);
+    }
+    if (findCutMarkerPos(text, 0) == null) return;
+    const gaps = try arena.alloc(MaskedGap, span_count + 1);
+    const scan = maskSecretsIntoScanWithGaps(try arena.alloc(u8, text.len + span_count * redaction_marker.len), text, gaps);
+    var cut: CutShortSpans = .{ .text = scan.masked, .orig = text, .orig_map = .{ .gaps = .{ .items = gaps[0..scan.gaps_len] } } };
+    while (cut.next()) |span| @memset(mask[cut.orig_map.origIndex(span.start).?..cut.orig_map.origIndex(span.end).?], true);
+}
+
+test "markSecretsCutShort matches maskSecretsCutShort across cut-short and mixed inputs" {
+    const H = struct {
+        fn expectMatches(arena: std.mem.Allocator, input: []const u8) !void {
+            const want = try maskSecretsCutShortQuiet(arena, input);
+            const mask = try arena.alloc(bool, input.len);
+            @memset(mask, true);
+            try markSecretsCutShort(arena, input, mask);
+            var got: std.ArrayList(u8) = .empty;
+            var i: usize = 0;
+            while (i < input.len) {
+                const is_masked = mask[i];
+                const start = i;
+                while (i < input.len and mask[i] == is_masked) : (i += 1) {}
+                try got.appendSlice(arena, if (is_masked) redaction_marker else input[start..i]);
+            }
+            try std.testing.expectEqualStrings(want, got.items);
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (cut_short_cases) |case| try H.expectMatches(arena, case.text);
+    const mixed = [_][]const u8{
+        "vck_12345678901234567890 and ghp_SplitValue123456...",
+        "https://u:sk-proj-0123456789abcdef+suffix...",
+        "sk-0123456789abcdef.more...",
+        "TOKEN=\"a\x1b[\"&Vsk_live_H...",
+        "https://u:TOKEN=\"x\"p...",
+        "{\"password\":\"https://u:p\",\"note\":\"wait...\"}",
+        "sk-0123456789abcdef ghp_123456789012345678901234567890123456 Bearer abc...",
+        "Bearer eyJabcde1234567.eyJdefgh1234567... tail",
+        "no secrets and no markers",
+        "sk-0123456789abcdef",
+        // A JSON-looking input whose shrinking assignment only appears after a
+        // late invalid byte triggers plain-text fallback must still scan the
+        // full input during the cut-short replay.
+        "{\"TOKEN=\":" ++ repeat(" ", 80) ++ "\x1b[\"&Vsk_live_H...",
+    };
+    for (mixed) |input| try H.expectMatches(arena, input);
+}
+
 /// Next cut marker (`...` or UTF-8 `…`, `E2 80 A6`) in `text[from..]`, or null.
 pub fn findCutMarkerPos(text: []const u8, from: usize) ?usize {
     var pos = from;

@@ -3535,6 +3535,97 @@ describe("fx ask presentation", () => {
     TIMEOUT,
   );
 
+  test(
+    "unicode-escaped secrets in a plain-text HTTP 400 error are masked while benign escapes stay",
+    async () => {
+      const decodeAsciiEscapes = (text: string) =>
+        text.replace(/\\u00([0-9a-fA-F]{2})/g, (m, hex) => {
+          const code = Number.parseInt(hex, 16);
+          return code >= 0x20 && code <= 0x7e ? String.fromCharCode(code) : m;
+        });
+      const root = createRoot();
+      const tracePath = join(root.home, "trace.log");
+      const gateway = startFakeGateway([
+        () =>
+          new Response(
+            "refused tok\\u005fheldEscMark91 and \\u0076\\u0063\\u0072_CanaryEsc1234567890 keep \\u0041",
+            { status: 400, headers: { "content-type": "text/plain" } },
+          ),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", "--json", "--no-save", "Say hi."], {
+        cwd: root.workspace,
+        env: {
+          ...gatewayEnv(root.home, gateway),
+          AI_GATEWAY_API_KEY: "tok_heldEscMark91",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "gateway,core",
+        },
+        timeoutMs: TIMEOUT,
+      });
+
+      const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      const parsed = JSON.parse(result.stdout) as { output: string };
+      expect({ code: result.code, tracePath }).toEqual({ code: 1, tracePath });
+      for (const surface of [result.stdout, result.stderr, parsed.output, traceText]) {
+        for (const view of [surface, decodeAsciiEscapes(surface)]) {
+          expect({ view, tracePath }.view).not.toContain("heldEscMark91");
+          expect({ view, tracePath }.view).not.toContain("CanaryEsc1234567890");
+        }
+      }
+      expect(parsed.output).toContain("\\u0041");
+    },
+    TIMEOUT,
+  );
+
+  test(
+    "unicode-escaped secrets in a double-escaped JSON HTTP 400 error are masked while benign escapes stay",
+    async () => {
+      const decodeAsciiEscapes = (text: string) =>
+        text.replace(/\\u00([0-9a-fA-F]{2})/g, (m, hex) => {
+          const code = Number.parseInt(hex, 16);
+          return code >= 0x20 && code <= 0x7e ? String.fromCharCode(code) : m;
+        });
+      const root = createRoot();
+      const tracePath = join(root.home, "trace.log");
+      const gateway = startFakeGateway([
+        () =>
+          Response.json(
+            {
+              error: {
+                type: "invalid_request_error",
+                message: "refused \\u0076ck_CanaryJsonEsc1234567 and tok\\u005fheldEscMark91 keep \\u0041",
+              },
+            },
+            { status: 400 },
+          ),
+      ]);
+      gateways.push(gateway);
+      const result = await runFx(["ask", "--json", "--no-save", "Say hi."], {
+        cwd: root.workspace,
+        env: {
+          ...gatewayEnv(root.home, gateway),
+          AI_GATEWAY_API_KEY: "tok_heldEscMark91",
+          FX_TRACE_LOG: tracePath,
+          FX_TRACE_SCOPES: "gateway,core",
+        },
+        timeoutMs: TIMEOUT,
+      });
+
+      const traceText = existsSync(tracePath) ? readFileSync(tracePath, "utf8") : "";
+      const parsed = JSON.parse(result.stdout) as { output: string };
+      expect({ code: result.code, tracePath }).toEqual({ code: 1, tracePath });
+      for (const surface of [result.stdout, result.stderr, parsed.output, traceText]) {
+        for (const view of [surface, decodeAsciiEscapes(surface)]) {
+          expect({ view, tracePath }.view).not.toContain("heldEscMark91");
+          expect({ view, tracePath }.view).not.toContain("CanaryJsonEsc1234567");
+        }
+      }
+      expect(parsed.output).toContain("\\u0041");
+    },
+    TIMEOUT,
+  );
+
   test.skipIf(!tmuxAvailable())(
     "a gateway error in terminal mode prints on its own row",
     async () => {
