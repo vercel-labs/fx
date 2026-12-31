@@ -2569,6 +2569,91 @@ describe("lean auto mode reliability", () => {
     TIMEOUT,
   );
 
+  // A reviewer that answers after `answerMs`, and what fx did with it.
+  async function runSlowReview(
+    answerMs: (send: number) => number,
+    env: Record<string, string> = {},
+  ) {
+    const root = createIsolatedRoot();
+    const marker = join(root.workspace, "slow-review-ran");
+    const sentAt: number[] = [];
+    let answered = 0;
+    let ranBeforeAnswer = false;
+    const review = async () => {
+      sentAt.push(performance.now());
+      await Bun.sleep(answerMs(sentAt.length));
+      ranBeforeAnswer ||= existsSync(marker);
+      answered += 1;
+      return fakeGatewayPermissionDecision("clear");
+    };
+    const gateway = startGateway(
+      [
+        commandCall(`printf x >> ${JSON.stringify(marker)}`, "slow_review"),
+        fakeGatewayFinalText("After the slow review."),
+      ],
+      Array.from({ length: 6 }, () => review),
+    );
+    const result = await runFx(["ask", "--json", "--no-save", "Run the marker command."], {
+      cwd: root.workspace,
+      env: { ...gatewayEnv(root, gateway), ...env },
+      timeoutMs: TIMEOUT * 2,
+    });
+    return {
+      result,
+      gaps: sentAt.slice(1).map((at, index) => at - sentAt[index]!),
+      sends: sentAt.length,
+      answered,
+      ranBeforeAnswer,
+      ran: existsSync(marker) ? readFileSync(marker, "utf8") : "",
+      followUp: gateway.requests[1]?.body ?? "",
+    };
+  }
+
+  test(
+    "fx ask gives up on a silent safety review after five seconds and runs the command on the second answer",
+    async () => {
+      const run = await runSlowReview((send) => (send === 1 ? 20_000 : 0));
+
+      expect(run.result.code, run.result.stderr).toBe(0);
+      expect(run.sends).toBe(2);
+      // Five seconds for the first try, then the wait of about one second.
+      expect(run.gaps[0]).toBeGreaterThan(5_000);
+      expect(run.gaps[0]).toBeLessThan(9_000);
+      expect(run.ranBeforeAnswer).toBe(false);
+      expect(run.ran).toBe("x");
+      expect(run.result.stderr).toContain("Waiting for safety review · in 1s (try 2)");
+      expect(run.result.stderr).toContain("Waiting for safety review · retrying (try 2)");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "fx ask lets a safety review that always needs six seconds finish on its second try",
+    async () => {
+      const run = await runSlowReview(() => 6_000);
+
+      expect(run.result.code, run.result.stderr).toBe(0);
+      expect(run.sends).toBe(2);
+      expect(run.ranBeforeAnswer).toBe(false);
+      expect(run.ran).toBe("x");
+    },
+    TIMEOUT * 2,
+  );
+
+  test(
+    "fx ask never runs a command whose safety review gives no answer",
+    async () => {
+      const run = await runSlowReview(() => 25_000, { FX_TEST_REVIEW_RETRY_BUDGET_MS: "1500" });
+
+      expect(run.result.code, run.result.stderr).toBe(0);
+      expect(run.sends).toBeGreaterThanOrEqual(2);
+      expect(run.answered).toBe(0);
+      expect(run.ran).toBe("");
+      expect(run.followUp).toContain("review_unavailable");
+    },
+    TIMEOUT * 2,
+  );
+
   test(
     "fx ask does not send a review again after a sign-in failure",
     async () => {
