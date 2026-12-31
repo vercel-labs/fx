@@ -49,6 +49,72 @@ const omitOidcDebugHeader = {
   },
 };
 
+// zod's z.compile() JITs every World schema via new Function() twice during
+// module import (145 calls / ~744 KB in world-vercel@5.2.1), adding significant
+// cold-start latency. Returning the schema unchanged when !options?.strict uses
+// zod's runtime parser directly (documented contract in zod/v4/core/compile.js).
+const zodCompileEsmMarker = "export function compile(schema, options) {";
+const zodCompileCjsMarker = "function compile(schema, options) {";
+const skipZodCompile = {
+  name: "skip-eager-zod-compile",
+  setup(build) {
+    build.onLoad({ filter: /[\\/]zod[\\/]v4[\\/]core[\\/]compile\.c?js$/ }, async ({ path }) => {
+      const source = await Bun.file(path).text();
+      const markerText = path.endsWith(".cjs") ? zodCompileCjsMarker : zodCompileEsmMarker;
+      if (source.split(markerText).length !== 2) throw new Error(`zod compile() marker changed in ${path}; update skipZodCompile`);
+      return {
+        contents: source.replace(markerText, `${markerText}\n    if (!options?.strict) return schema;`),
+        loader: "js",
+      };
+    });
+  },
+};
+
+// undici is CommonJS, so Bun cannot tree-shake its root index.js (web fetch,
+// WebSocket, EventSource, mock agents, cache store, proxy agents). The bundled
+// Worlds import only Agent, DecoratorHandler, RetryAgent, and request.
+const undiciRootMarker = "Object.assign(Dispatcher.prototype, api)";
+const slimUndici = {
+  name: "slim-undici-barrel",
+  setup(build) {
+    build.onLoad({ filter: /[\\/]undici[\\/]index\.js$/ }, async ({ path }) => {
+      const source = await Bun.file(path).text();
+      if (source.split(undiciRootMarker).length !== 2) throw new Error("undici root index.js changed; update slimUndici");
+      return {
+        contents: [
+          "'use strict'",
+          "const Dispatcher = require('./lib/dispatcher/dispatcher')",
+          "const Agent = require('./lib/dispatcher/agent')",
+          "const RetryAgent = require('./lib/dispatcher/retry-agent')",
+          "const DecoratorHandler = require('./lib/handler/decorator-handler')",
+          "const api = require('./lib/api')",
+          "const util = require('./lib/core/util')",
+          "const { InvalidArgumentError } = require('./lib/core/errors')",
+          "const { getGlobalDispatcher, setGlobalDispatcher } = require('./lib/global')",
+          "Object.assign(Dispatcher.prototype, api)",
+          "function request(url, opts, handler) {",
+          "  if (typeof opts === 'function') { handler = opts; opts = null }",
+          "  if (!url || (typeof url !== 'string' && typeof url !== 'object' && !(url instanceof URL))) throw new InvalidArgumentError('invalid url')",
+          "  if (opts != null && typeof opts !== 'object') throw new InvalidArgumentError('invalid opts')",
+          "  if (opts && opts.path != null) {",
+          "    if (typeof opts.path !== 'string') throw new InvalidArgumentError('invalid opts.path')",
+          "    url = new URL(util.parseOrigin(url).origin + (opts.path.startsWith('/') ? opts.path : '/' + opts.path))",
+          "  } else {",
+          "    if (!opts) opts = typeof url === 'object' ? url : {}",
+          "    url = util.parseURL(url)",
+          "  }",
+          "  const { agent, dispatcher = getGlobalDispatcher() } = opts",
+          "  if (agent) throw new InvalidArgumentError('unsupported opts.agent. Did you mean opts.client?')",
+          "  return api.request.call(dispatcher, { ...opts, origin: url.origin, path: url.search ? url.pathname + url.search : url.pathname, method: opts.method || (opts.body ? 'PUT' : 'GET') }, handler)",
+          "}",
+          "module.exports = { Dispatcher, Agent, RetryAgent, DecoratorHandler, request, getGlobalDispatcher, setGlobalDispatcher }",
+        ].join("\n"),
+        loader: "js",
+      };
+    });
+  },
+};
+
 // `world` carries no World; `local` and `vercel` inline it.
 for (const name of ["local", "vercel", "world"]) {
   const result = await Bun.build({
@@ -64,7 +130,7 @@ for (const name of ["local", "vercel", "world"]) {
     sourcemap: "linked",
     // cbor-x prefers an optional native addon and falls back without it.
     external: ["cbor-extract"],
-    plugins: [pinWorldVersion, omitOidcDebugHeader],
+    plugins: [pinWorldVersion, omitOidcDebugHeader, skipZodCompile, slimUndici],
   });
   if (!result.success) {
     for (const log of result.logs) console.error(log);
