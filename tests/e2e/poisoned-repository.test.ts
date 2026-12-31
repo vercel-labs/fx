@@ -4110,6 +4110,24 @@ describe("auto-mode git routing wrappers and paths", () => {
           expect: "reviewed",
           verify: (p) => (p?.exit_code === 0 ? null : `expected exit_code=0, got ${JSON.stringify(p)}`),
         },
+
+        // Parent-dir '=' in executable path, dynamic command words, split nameref, and dynamic assignment targets.
+        { id: "cmd-path-eq-git", command: `'${repo.base}/a=b/git' -C '${blocked}' status`, expect: "refused" },
+        { id: "cmd-path-eq-sh", command: `'${repo.base}/a=b/sh' -c "git -C '${blocked}' status"`, expect: "refused" },
+        { id: "cmd-path-eq-env", command: `'${repo.base}/a=b/env' -C '${blocked}' git status`, expect: "refused" },
+        { id: "home-dyn-cmd-printf-v", home: cleanHome, fxHome: cleanFxHome, command: `P=printf; $P -vHOME %s '${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-dyn-cmd-nameref", home: cleanHome, fxHome: cleanFxHome, command: `D=declare; $D -n ref=HOME; ref='${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-declare-nameref-split", home: cleanHome, fxHome: cleanFxHome, command: `declare -n ref; ref=HOME; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-export-dyn-lhs", home: cleanHome, fxHome: cleanFxHome, command: `x=HO; export \${x}ME='${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        { id: "home-printf-dyn-target", home: cleanHome, fxHome: cleanFxHome, command: `v=HOME; printf -v $v %s '${blockedParent}'; git -C ~/blocked status`, expect: "refused" },
+        {
+          id: "home-export-dyn-rhs-clean",
+          home: cleanHome,
+          fxHome: cleanFxHome,
+          command: `BAR=ok; export FOO="$BAR" && git -C ~/work/app status`,
+          expect: "reviewed",
+          verify: (p) => (p?.exit_code === 0 ? null : `expected exit_code=0, got ${JSON.stringify(p)}`),
+        },
       ];
 
       const failures: string[] = [];

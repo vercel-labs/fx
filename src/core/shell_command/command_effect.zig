@@ -239,13 +239,13 @@ const GitTargetCollector = struct {
                 continue;
             }
             if (hasDyn(tok.raw)) {
-                for (toks[i - 1 ..]) |a| outer_ht = outer_ht or (std.mem.startsWith(u8, a.value, "HOME") and (a.value.len == 4 or std.mem.findScalar(u8, "=+?[", a.value[4]) != null)) or (std.mem.startsWith(u8, a.raw, "HOME") and (a.raw.len == 4 or std.mem.findScalar(u8, "=+?[", a.raw[4]) != null));
+                for (toks[i - 1 ..]) |a| outer_ht = outer_ht or (std.mem.startsWith(u8, a.value, "HOME") and (a.value.len == 4 or std.mem.findScalar(u8, "=+?[", a.value[4]) != null)) or (std.mem.startsWith(u8, a.raw, "HOME") and (a.raw.len == 4 or std.mem.findScalar(u8, "=+?[", a.raw[4]) != null)) or (std.mem.startsWith(u8, a.value, "-") and (std.mem.find(u8, a.value, "vHOME") != null or std.mem.findScalar(u8, a.value, 'n') != null)) or std.mem.find(u8, a.value, "=HOME") != null;
                 for (self.s.cwds) |d| self.add(d);
                 if (cmd_unc) self.add(self.resolved_cwd);
                 self.incomplete = true;
                 return;
             }
-            base = if (std.mem.findScalar(u8, tok.value, '=') != null) tok.value else std.Io.Dir.path.basename(tok.value);
+            base = if (std.mem.findScalar(u8, tok.value[0 .. std.mem.findScalar(u8, tok.value, '/') orelse tok.value.len], '=') != null) tok.value else std.Io.Dir.path.basename(tok.value);
             if (!packed_words.contains(&wrappers, base)) break;
             const is_env = std.mem.eql(u8, base, "env");
             while (nextWord(toks, &i)) |a| {
@@ -279,7 +279,7 @@ const GitTargetCollector = struct {
             in_env = is_env;
             base = "";
         }
-        for (if (base.len > 0) toks[i - 1 ..] else @as([]const command_lex.ArgvToken, &.{})) |a| outer_ht = outer_ht or (std.mem.startsWith(u8, a.value, "HOME") and (a.value.len == 4 or std.mem.findScalar(u8, "=+?[", a.value[4]) != null)) or ((std.mem.eql(u8, base, "printf") or std.mem.eql(u8, base, "print")) and std.mem.startsWith(u8, a.value, "-") and std.mem.find(u8, a.value, "vHOME") != null) or ((std.mem.eql(u8, base, "declare") or std.mem.eql(u8, base, "typeset") or std.mem.eql(u8, base, "local")) and std.mem.find(u8, a.value, "=HOME") != null);
+        for (if (base.len > 0) toks[i - 1 ..] else @as([]const command_lex.ArgvToken, &.{}), 0..) |a, j| outer_ht = outer_ht or (std.mem.startsWith(u8, a.value, "HOME") and (a.value.len == 4 or std.mem.findScalar(u8, "=+?[", a.value[4]) != null)) or ((std.mem.eql(u8, base, "printf") or std.mem.eql(u8, base, "print")) and ((std.mem.startsWith(u8, a.value, "-") and (std.mem.find(u8, a.value, "vHOME") != null or (hasDyn(a.raw) and std.mem.findScalar(u8, a.value, 'v') != null))) or (j > 0 and hasDyn(a.raw) and std.mem.startsWith(u8, toks[i - 1 + j - 1].value, "-") and std.mem.endsWith(u8, toks[i - 1 + j - 1].value, "v")))) or ((std.mem.eql(u8, base, "declare") or std.mem.eql(u8, base, "typeset") or std.mem.eql(u8, base, "local")) and (std.mem.find(u8, a.value, "=HOME") != null or (std.mem.startsWith(u8, a.value, "-") and std.mem.findScalar(u8, a.value, 'n') != null))) or (packed_words.contains(&packed_words.pack(.{ "export", "unset", "readonly", "read", "declare", "typeset", "local", "mapfile", "readarray", "getopts", "select" }), base) and hasDyn(a.raw[0 .. std.mem.findScalar(u8, a.raw, '=') orelse a.raw.len]));
         if (std.mem.eql(u8, base, "cd") or std.mem.eql(u8, base, "pushd")) {
             var target: ?command_lex.ArgvToken = null;
             while (nextWord(toks, &i)) |a| if (std.mem.eql(u8, a.value, "--") or (!std.mem.eql(u8, a.value, "-L") and !std.mem.eql(u8, a.value, "-P") and !std.mem.eql(u8, a.value, "-n"))) {
@@ -3480,6 +3480,22 @@ test "collectGitTargetDirs taints indexed, wrapper-basename, attached-flag, prom
         "typeset -n ref=HOME; ref=/blocked; git -C ~ status",
         "local -n ref=HOME; ref=/blocked; git -C ~ status",
         "declare -n ref=HOME[0]; ref=/blocked; git -C ~ status",
+        "declare -n ref; ref=HOME; git -C ~ status",
+        "typeset -rn ref; git -C ~ status",
+        "local -n ref; git -C ~ status",
+        // Dynamic command word with attached target flag or nameref flag.
+        "$P -vHOME %s /blocked; git -C ~ status",
+        "$(echo printf) -vHOME %s /blocked; git -C ~ status",
+        "$D -n ref=HOME; git -C ~ status",
+        "$D -n ref; ref=HOME; git -C ~ status",
+        // Dynamic variable-name LHS and dynamic printf/print -v target.
+        "export ${x}ME=/blocked; git -C ~ status",
+        "export \"${x}ME=/blocked\"; git -C ~ status",
+        "unset \"$v\"; git -C ~ status",
+        "read -r \"$v\"; git -C ~ status",
+        "printf -v $v %s /blocked; git -C ~ status",
+        "printf -rv \"$v\" %s /blocked; git -C ~ status",
+        "printf -v$v %s /blocked; git -C ~ status",
     }) |cmd| {
         const scan = try collectGitTargetDirs(arena, cmd, "/ws");
         var found = false;
@@ -3489,13 +3505,23 @@ test "collectGitTargetDirs taints indexed, wrapper-basename, attached-flag, prom
         try std.testing.expect(found);
     }
 
+    // Paths containing '=' inside a parent directory still resolve their basename.
+    try expectTargets("/tmp/a=b/git -C /blocked status", &.{"/blocked"});
+    try expectTargets("./a=b/git -C /blocked status", &.{"/blocked"});
+    try expectTargets("/tmp/a=b/sh -c 'git -C /blocked status'", &.{"/blocked"});
+    try expectTargets("/tmp/a=b/env -C /blocked git status", &.{"/blocked"});
+
     // Assignment words ending in /git or /env do not trigger git target collection or wrappers.
     try expectTargets("HOME[0]=/blocked/git", &.{});
     try expectTargets("'FOO=1' git status", &.{});
     try expectTargets("env 'FOO=1' git status", &.{"/ws"});
 
-    // Benign reads and unrelated variables do not taint HOME.
-    try expectTargets("printf '%s' \"$HOME\"; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
+    // Benign reads, dynamic RHS, and unrelated variables do not taint HOME.
+    try expectTargets("export FOO=\"$BAR\"; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
+    try expectTargets("export FOO=$(echo bar); git -C ~/work/app status", &.{"/Users/example/home/work/app"});
+    try expectTargets("read -r var; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
+    try expectTargets("printf '%s\\n' \"$HOME\"; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
+    try expectTargets("printf -v foo \"$BAR\"; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
     try expectTargets("echo $HOME; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
     try expectTargets("HOMEBREW_PREFIX=1; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
     try expectTargets("HOMEDIR=1; git -C ~/work/app status", &.{"/Users/example/home/work/app"});
