@@ -270,10 +270,10 @@ pub const State = struct {
         if (comptime !experiment_build.included) return "";
         const pending = self.pending orelse return "";
         return switch (pending.change) {
-            .permission_mode => "Checking hooks for the permission mode… Esc twice stops it",
-            .setting => "Checking hooks for the setting change… Esc twice stops it",
-            .model => "Checking hooks for the model change… Esc twice stops it",
-            .model_switched => "Running the model switch hooks… Esc twice stops them",
+            .permission_mode => "Checking hooks for the permission mode… esc twice stops it",
+            .setting => "Checking hooks for the setting change… esc twice stops it",
+            .model => "Checking hooks for the model change… esc twice stops it",
+            .model_switched => "Running the model switch hooks… esc twice stops them",
         };
     }
 
@@ -423,7 +423,7 @@ test "a refusing ConfigChange hook answers a waiting change as refused, with its
     const lifecycle = testLifecycle(hooks.home, &hooks.runtime.?);
     try testing.expect(try state.begin(lifecycle, autoChange(), 7, "s-1"));
     try testing.expect(state.isPending());
-    try testing.expectEqualStrings("Checking hooks for the permission mode… Esc twice stops it", state.statusText());
+    try testing.expectEqualStrings("Checking hooks for the permission mode… esc twice stops it", state.statusText());
 
     var taken = try waitTaken(&state);
     defer taken.deinit();
@@ -494,7 +494,7 @@ test "a refusing PreModelSwitch hook answers a waiting model change as refused, 
     // The caller's buffers may go away once begin returns, so the pending change must hold its own copies.
     @memset(&from_buf, 'x');
     @memset(&to_buf, 'x');
-    try testing.expectEqualStrings("Checking hooks for the model change… Esc twice stops it", state.statusText());
+    try testing.expectEqualStrings("Checking hooks for the model change… esc twice stops it", state.statusText());
 
     var taken = try waitTaken(&state);
     defer taken.deinit();
@@ -519,7 +519,7 @@ test "an observed PostModelSwitch check gives its notices and framed context whe
     defer state.deinit();
     const change: Change = .{ .model_switched = .{ .from = "acme/thinker", .to = "acme/other" } };
     try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), change, 1, "s-3"));
-    try testing.expectEqualStrings("Running the model switch hooks… Esc twice stops them", state.statusText());
+    try testing.expectEqualStrings("Running the model switch hooks… esc twice stops them", state.statusText());
 
     var taken = try waitTaken(&state);
     defer taken.deinit();
@@ -588,7 +588,7 @@ test "a refusing ConfigChange hook answers a waiting effort change as refused, a
     try testing.expect(try state.begin(testLifecycle(hooks.home, &hooks.runtime.?), change, 5, "s-4"));
     @memset(&old_buf, 'x');
     @memset(&new_buf, 'x');
-    try testing.expectEqualStrings("Checking hooks for the setting change… Esc twice stops it", state.statusText());
+    try testing.expectEqualStrings("Checking hooks for the setting change… esc twice stops it", state.statusText());
 
     var taken = try waitTaken(&state);
     defer taken.deinit();

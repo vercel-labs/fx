@@ -19,6 +19,7 @@ const oauth_session = @import("oauth_session.zig");
 const oauth_transport = @import("oauth_transport.zig");
 const pending_revocation = @import("pending_revocation.zig");
 const secret = @import("secret.zig");
+const session_presence = @import("session_presence.zig");
 const text_utils = @import("../shared/text_utils.zig");
 const types = @import("../shared/types.zig");
 const terminal_env = @import("../shared/terminal_env.zig");
@@ -2500,7 +2501,7 @@ fn logoutLocallyImpl(alloc: Allocator, forget_token_pass: bool) LogoutError!Loca
     const delete_result = blk: {
         var mutation = (oauth_session.beginExistingMutation(alloc) catch {
             return LogoutError.SessionDeleteFailed;
-        }) orelse return .{};
+        }) orelse break :blk oauth_session.DeleteResult{};
         defer mutation.deinit();
         session = mutation.load(alloc) catch |err| switch (err) {
             error.InvalidAuthSession => null,
@@ -2523,6 +2524,7 @@ fn logoutLocallyImpl(alloc: Allocator, forget_token_pass: bool) LogoutError!Loca
         }
         break :blk deleted;
     };
+    session_presence.bumpAuthStamp(null);
     // The Token Pass answer is saved under the login's account and its
     // gateway team, the team id or else the slug.
     if (forget_token_pass and delete_result.session_deleted) if (session) |gone| if (io_mod.homeDir()) |home| {
@@ -2532,6 +2534,12 @@ fn logoutLocallyImpl(alloc: Allocator, forget_token_pass: bool) LogoutError!Loca
         // The login is still saved, so its tokens must not be revoked later.
         pending_revocation.forget(alloc, .fx_login, session.?.refresh_token);
         kept = null;
+    }
+    if (!delete_result.session_deleted and !delete_result.local_cleanup_failed) {
+        if (session) |*gone| {
+            gone.deinit(alloc);
+            session = null;
+        }
     }
     return .{
         .result = .{
@@ -7170,4 +7178,20 @@ test "picker_close_signals action mask blocks SIGTERM, SIGHUP, and SIGINT" {
     try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.TERM));
     try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.HUP));
     try std.testing.expect(std.posix.sigismember(&mask, std.posix.SIG.INT));
+}
+
+test "logoutLocally clears fx-refresh-retired even when no login remains" {
+    const t = std.testing;
+    const slt = @import("stored_login_testing.zig");
+    var home: slt.StoredLoginHome = undefined;
+    try home.install(t.allocator);
+    defer home.deinit();
+    home.tmp.dir.createDir(t.io, ".fx", .fromMode(0o700)) catch {};
+    session_presence.noteFxLoginVerified(session_presence.authStamp(true, true));
+    session_presence.bumpAuthStamp("tok-logout-clear");
+    try t.expect(session_presence.fxLoginRetiredByRefresh("tok-logout-clear"));
+    var out = try logoutLocally(t.allocator);
+    if (out.session) |*s| s.deinit(t.allocator);
+    try t.expect(!out.result.session_deleted);
+    try t.expect(!session_presence.fxLoginRetiredByRefresh("tok-logout-clear"));
 }

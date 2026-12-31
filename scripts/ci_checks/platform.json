@@ -200,6 +200,7 @@
         "tests/e2e/tui-resume-history-fill.test.ts",
         "tests/e2e/tui-resume.test.ts",
         "tests/e2e/tui-slash-extra.test.ts",
+        "tests/e2e/tui-startup.test.ts",
         "tests/e2e/tui-terminal-tool.test.ts",
         "tests/e2e/tui-tool-story.test.ts",
         "tests/e2e/tui-wait-wakeups.test.ts",
@@ -435,7 +436,6 @@
         "src/core/tool_repair/tool_repair.zig",
         "src/core/tooling/command_output_content.zig",
         "src/core/tooling/command_policy.zig",
-        "src/core/tooling/edit_range.zig",
         "src/core/tooling/file_mutation.zig",
         "src/core/tooling/tool_mcp_registry.zig",
         "src/core/tooling/tool_presentation.zig",
@@ -504,29 +504,6 @@
         "fuzz-search"
       ],
       "why": "PR fuzz search: runs 1 round for each changed decoder target selected by fuzz:<target>, or all targets when fuzzing setup changes."
-    },
-    "pgso-stale": {
-      "covers": [
-        "src/core/shared/pgso_inflate.zig"
-      ],
-      "own": [
-        "scripts/__init__.py",
-        "scripts/child_process.py",
-        "scripts/clean_git.py",
-        "scripts/pgso/",
-        "scripts/release_dry_run.py",
-        "scripts/smoke-binary.sh",
-        "scripts/split_opt/",
-        "scripts/zig_imports.py",
-        "scripts/zig_verbose.py"
-      ],
-      "labels": [
-        "ci:pgso-stale"
-      ],
-      "jobs": [
-        "pgso-stale-linux-arm64"
-      ],
-      "why": "Linux arm64 stale-profile PGSO candidate check when PGSO pipeline files change."
     },
     "split-opt-ir": {
       "covers": [
@@ -1174,19 +1151,6 @@
       },
       "why": "Fuzz target edit_failure_hints covering src/core/tooling/file_mutation.zig."
     },
-    "fuzz:edit_range": {
-      "covers": [
-        "src/core/tooling/edit_range.zig"
-      ],
-      "own": [
-        "tests/fuzz/corpus/edit_range/"
-      ],
-      "jobs": [],
-      "measure": {
-        "zig-test": "edit_range"
-      },
-      "why": "Fuzz target edit_range covering src/core/tooling/edit_range.zig."
-    },
     "fuzz:effort_update_refusal": {
       "covers": [
         "src/core/shared/gateway_error_format.zig"
@@ -1199,6 +1163,19 @@
         "zig-test": "effort_update_refusal"
       },
       "why": "Fuzz target effort_update_refusal covering src/core/shared/gateway_error_format.zig."
+    },
+    "fuzz:error_text_light_redaction": {
+      "covers": [
+        "src/gateway/chat_completions_protocol.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/error_text_light_redaction/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "error_text_light_redaction"
+      },
+      "why": "Fuzz target error_text_light_redaction covering src/gateway/chat_completions_protocol.zig."
     },
     "fuzz:fast_talker": {
       "covers": [
@@ -2435,6 +2412,19 @@
         "zig-test": "oauth_signin_url_validation"
       },
       "why": "Fuzz target oauth_signin_url_validation covering src/core/auth/oauth.zig."
+    },
+    "fuzz:oauth_terminal_error_classification": {
+      "covers": [
+        "src/core/auth/oauth_transport.zig"
+      ],
+      "own": [
+        "tests/fuzz/corpus/oauth_terminal_error_classification/"
+      ],
+      "jobs": [],
+      "measure": {
+        "zig-test": "oauth_terminal_error_classification"
+      },
+      "why": "Fuzz target oauth_terminal_error_classification covering src/core/auth/oauth_transport.zig."
     },
     "fuzz:old_login_swap_digest": {
       "covers": [

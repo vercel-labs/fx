@@ -87,3 +87,36 @@ test("a content filter resend shows under the step that resends", () => {
       turn ends
   `)).toBeUndefined();
 });
+
+test("a hanging Fx.start ends at SIM_LIMIT_MS, retries once, and reports ERROR", () => {
+  const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require("node:fs"), { tmpdir } = require("node:os"), { join } = require("node:path");
+  const dir = mkdtempSync(join(tmpdir(), "sim-hang-")), log = join(dir, "log"), preload = join(dir, "p.ts");
+  try {
+    writeFileSync(preload, `import { appendFileSync } from "node:fs"; import { Fx } from ${JSON.stringify(join(import.meta.dir, "fx"))};
+      Fx.start = (async (_s: any, id = "") => { appendFileSync(${JSON.stringify(log)}, id + "\\n"); await new Promise(() => {}); }) as any;`);
+    const r = Bun.spawnSync([process.execPath, "--preload", preload, "run.ts", "PERM-1", "--fx", "pr", "--jobs", "1"], { cwd: import.meta.dir, env: { ...process.env, SIM_LIMIT_MS: "60" }, timeout: 2_000 });
+    const out = r.stdout.toString() + r.stderr.toString(), ids = readFileSync(log, "utf8").trim().split("\n");
+    expect(r.exitCode).toBe(2);
+    expect(ids.length).toBe(2);
+    expect(ids[1]).toBe(`${ids[0]}-again`);
+    expect(out).toContain("ERROR");
+    expect(out).not.toContain("BROKEN");
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a hanging makeReady times out, kills its QEMU, and is removed from the cache so the next start retries", async () => {
+  const { Box } = await import("./box");
+  const orig = (Box as any).makeReady, prev = process.env.SIM_READY_TIMEOUT_MS;
+  let calls = 0, killed = 0;
+  process.env.SIM_READY_TIMEOUT_MS = "50";
+  (Box as any).makeReady = async (_r: string, _m: number, _d: number, _f: string, maker?: any) => {
+    if (++calls === 1) { if (maker) maker.qemu = { kill: () => { killed += 1; }, exited: Promise.resolve(0) }; await new Promise(() => {}); }
+    throw new Error("second");
+  };
+  try {
+    await expect(Box.start({ memoryMb: 12345, diskMb: 67, fx: "pr" }, "m1")).rejects.toThrow(/makeReady timed out/);
+    expect(killed).toBe(1);
+    await expect(Box.start({ memoryMb: 12345, diskMb: 67, fx: "pr" }, "m2")).rejects.toThrow("second");
+    expect(calls).toBe(2);
+  } finally { (Box as any).makeReady = orig; if (prev === undefined) delete process.env.SIM_READY_TIMEOUT_MS; else process.env.SIM_READY_TIMEOUT_MS = prev; }
+}, 1_500);

@@ -7,9 +7,11 @@
 //! startup text that `shell_resolver.buildBootstrapWithPathRestore` writes from `variables`.
 //! Each one says through `Tell` whether the program learns where it runs.
 //!
-//! It also decides which of fx's variables a program loses when the
-//! `remove_env_secrets` experiment is on (`secretVerdict`, `removeSecrets`).
-//! The caller hands in the rule (`Secrets`).
+//! It also owns fx's built-in credential variable names and removes the stripped
+//! ones from a child's environment (`own_credential_names`, `removeOwnCredentials`,
+//! intentionally preserving `VERCEL_OIDC_TOKEN`), and decides which of fx's
+//! variables a program loses when the `remove_env_secrets` experiment is on
+//! (`secretVerdict`, `removeSecrets`). The caller hands in the rule (`Secrets`).
 //!
 //! Outside code imports only this file, and this file imports only `std`
 //! (`scripts/check-child-env-boundary.sh`).
@@ -133,6 +135,22 @@ pub const token_name = "FX_TOKEN";
 pub const mcp_call_socket_name = "FX_MCP_CALL_SOCKET";
 /// The variable `fx mcp call` read the token from before `FX_TOKEN`.
 pub const mcp_call_token_name = "FX_MCP_CALL_TOKEN";
+
+/// The variable that holds the Vercel AI Gateway API key.
+pub const ai_gateway_api_key_name = "AI_GATEWAY_API_KEY";
+/// The variable that holds the Vercel OIDC token.
+pub const vercel_oidc_token_name = "VERCEL_OIDC_TOKEN";
+/// The variable that holds the Gemini API key.
+pub const gemini_api_key_name = "GEMINI_API_KEY";
+
+/// Built-in credential environment variables owned by fx that
+/// `removeOwnCredentials` strips from child environments. `VERCEL_OIDC_TOKEN`
+/// is intentionally preserved so workload-identity federation helpers continue
+/// to receive it.
+pub const own_credential_names = [_][]const u8{
+    ai_gateway_api_key_name,
+    gemini_api_key_name,
+};
 
 /// Every name of `bridge_names`, each socket before its token.
 pub const bridge_variable_names: [bridge_names.len * 2][]const u8 = names: {
@@ -265,6 +283,52 @@ pub fn removeBridgeNames(environment: *std.process.Environ.Map, tell: Tell) void
     for (bridge_variable_names, held) |name, flag| {
         if (flag) _ = environment.swapRemove(name);
     }
+}
+
+pub const git_pager_name = "GIT_PAGER";
+pub const git_config_parameters_name = "GIT_CONFIG_PARAMETERS";
+pub const auto_git_config_parameters = "'core.fsmonitor=false' 'log.showSignature=false'";
+
+/// Appends `auto_git_config_parameters` to `existing` when `existing` matches
+/// Git's `sq_dequote_to_argv` syntax (non-empty single-quoted entries, no leading
+/// whitespace or NUL); else returns null so callers use the constant. Caller frees.
+pub fn mergeAutoGitConfigParameters(alloc: std.mem.Allocator, existing: ?[]const u8) std.mem.Allocator.Error!?[]u8 {
+    const s = existing orelse return null;
+    if (s.len == 0 or std.mem.findScalar(u8, s, 0) != null) return null;
+    var i: usize = 0;
+    while (i < s.len) {
+        const entry_start = i;
+        while (true) {
+            if (i >= s.len or s[i] != '\'') return null;
+            i = (std.mem.findScalarPos(u8, s, i + 1, '\'') orelse return null) + 1;
+            if (i == s.len or std.mem.findScalar(u8, " \t\n\r", s[i]) != null) break;
+            if (i + 1 >= s.len or s[i] != '\\' or (s[i + 1] != '\'' and s[i + 1] != '!')) return null;
+            i += 2;
+        }
+        if (i - entry_start == 2) return null;
+        while (i < s.len and std.mem.findScalar(u8, " \t\n\r", s[i]) != null) i += 1;
+    }
+    return try std.mem.concat(alloc, u8, &.{ std.mem.trimEnd(u8, s, " \t\n\r"), " ", auto_git_config_parameters });
+}
+
+/// Sets `GIT_PAGER=cat` and appends `auto_git_config_parameters` to a valid
+/// `GIT_CONFIG_PARAMETERS` value (or replaces an absent/malformed one).
+pub fn applyAutoGit(environment: *std.process.Environ.Map) std.mem.Allocator.Error!void {
+    const merged = try mergeAutoGitConfigParameters(environment.allocator, environment.get(git_config_parameters_name));
+    defer if (merged) |buf| environment.allocator.free(buf);
+    try environment.put(git_pager_name, "cat");
+    try environment.put(git_config_parameters_name, merged orelse auto_git_config_parameters);
+}
+
+/// Removes every variable in `own_credential_names` from `environment`
+/// (including empty values) without preserving order, and returns how many
+/// were removed. `VERCEL_OIDC_TOKEN` is intentionally preserved.
+pub fn removeOwnCredentials(environment: *std.process.Environ.Map) usize {
+    var removed: usize = 0;
+    for (own_credential_names) |name| {
+        if (environment.swapRemove(name)) removed += 1;
+    }
+    return removed;
 }
 
 /// The person's rule for secrets in a program's environment. Off, a program
@@ -764,4 +828,194 @@ test "removing secrets before apply leaves fx's own variables in place" {
     try std.testing.expectEqualStrings("chat-1", environment.get(session_id_name).?);
     try std.testing.expectEqualStrings("fx", environment.get("AI_AGENT").?);
     try std.testing.expectEqualStrings("/usr/bin", environment.get("PATH").?);
+}
+
+const own_cred_near_misses = [_][]const u8{
+    "ai_gateway_api_key",      "Ai_Gateway_Api_Key",   "AI_GATEWAY_API_KEY_EXTRA", "MY_AI_GATEWAY_API_KEY",
+    "gemini_api_key",          "GEMINI_API_KEY_EXTRA", "MY_GEMINI_API_KEY",        "vercel_oidc_token",
+    "VERCEL_OIDC_TOKEN_EXTRA", "MY_VERCEL_OIDC_TOKEN",
+};
+
+fn isOwnCredentialName(name: []const u8) bool {
+    for (own_credential_names) |cred| if (std.mem.eql(u8, name, cred)) return true;
+    return false;
+}
+
+fn expectSameMap(want: *const std.process.Environ.Map, got: *const std.process.Environ.Map) !void {
+    try std.testing.expectEqual(want.count(), got.count());
+    var it = want.iterator();
+    while (it.next()) |e| try std.testing.expectEqualStrings(e.value_ptr.*, got.get(e.key_ptr.*).?);
+}
+
+fn putBoth(a: *std.process.Environ.Map, b: *std.process.Environ.Map, k: []const u8, v: []const u8) !void {
+    try a.put(k, v);
+    try b.put(k, v);
+}
+
+test "removeOwnCredentials strips exact built-in API keys and keeps VERCEL_OIDC_TOKEN" {
+    const want = [_][]const u8{ "AI_GATEWAY_API_KEY", "GEMINI_API_KEY" };
+    try std.testing.expectEqual(@as(usize, 2), own_credential_names.len);
+    for (own_credential_names, want) |g, w| try std.testing.expectEqualStrings(w, g);
+    const Map = std.process.Environ.Map;
+    for ([_][]const u8{ "", "AI_GATEWAY_API_KEY\x00", "AI_GATEWAY_API_KEY=", "=VAL" }) |bad| {
+        try std.testing.expect(!Map.validateKeyForPut(bad));
+    }
+    const rounds = [_][3][]const u8{
+        .{ "fxsentinel-gw-alpha01", "", "fxsentinel-oidc-beta2" },
+        .{ "", "fxsentinel-gem-gamma3", "" },
+    };
+    for (rounds) |vals| {
+        var env = Map.init(std.testing.allocator);
+        defer env.deinit();
+        var kept = Map.init(std.testing.allocator);
+        defer kept.deinit();
+        for (want, vals[0..2]) |k, v| try env.put(k, v);
+        try putBoth(&env, &kept, vercel_oidc_token_name, vals[2]);
+        for ([_]struct { []const u8, []const u8 }{
+            .{ "PATH", "/usr/bin:/bin" },
+            .{ "AWS_PROFILE", "dev" },
+            .{ "CHILD_ENV_TEST_KEEP", "keep-val" },
+            .{ "CHILD_ENV_TEST_EMPTY", "" },
+        }) |p| try putBoth(&env, &kept, p[0], p[1]);
+        for (own_cred_near_misses ++ bridge_variable_names) |name| try putBoth(&env, &kept, name, "kept");
+        try std.testing.expectEqual(@as(usize, 2), removeOwnCredentials(&env));
+        try std.testing.expectEqual(@as(usize, 0), removeOwnCredentials(&env));
+        for (own_credential_names) |name| try std.testing.expect(env.get(name) == null);
+        try std.testing.expectEqualStrings(vals[2], env.get(vercel_oidc_token_name).?);
+        try expectSameMap(&kept, &env);
+    }
+}
+
+test "removeOwnCredentials fuzz preserves non-target entries" {
+    const seed: u64 = 0x5eed_c0de_4f5e_6d7c;
+    var prng = std.Random.DefaultPrng.init(seed);
+    const rng = prng.random();
+    const alloc = std.testing.allocator;
+    const Map = std.process.Environ.Map;
+    const vals = [_][]const u8{ "", "plain", "a=b=c", "caf\xc3\xa9", "with\x00nul" };
+    for (0..512) |trial| {
+        errdefer std.debug.print("removeOwnCredentials fuzz seed=0x{x} trial={d}\n", .{ seed, trial });
+        var map = Map.init(alloc);
+        defer map.deinit();
+        var expected = Map.init(alloc);
+        defer expected.deinit();
+        var saw_own: [own_credential_names.len]bool = @splat(false);
+        for (own_credential_names, 0..) |name, idx| if (rng.boolean()) {
+            try map.put(name, vals[rng.uintLessThan(usize, vals.len)]);
+            saw_own[idx] = true;
+        };
+        for ([_][]const u8{vercel_oidc_token_name} ++ own_cred_near_misses ++ bridge_variable_names) |name| if (rng.boolean()) {
+            try putBoth(&map, &expected, name, vals[rng.uintLessThan(usize, vals.len)]);
+        };
+        // Single mutation of a built-in name: lowercase, digit suffix, prefix, or truncation.
+        const base = own_credential_names[rng.uintLessThan(usize, own_credential_names.len)];
+        var mbuf: [64]u8 = undefined;
+        @memcpy(mbuf[0..base.len], base);
+        const mkey: []const u8 = switch (rng.int(u2)) {
+            0 => blk: {
+                const pos = rng.uintLessThan(usize, base.len);
+                mbuf[pos] = if (std.ascii.isUpper(mbuf[pos])) std.ascii.toLower(mbuf[pos]) else 'x';
+                break :blk mbuf[0..base.len];
+            },
+            1 => blk: {
+                mbuf[base.len] = '0' + rng.uintLessThan(u8, 10);
+                break :blk mbuf[0 .. base.len + 1];
+            },
+            2 => blk: {
+                @memmove(mbuf[1 .. 1 + base.len], mbuf[0..base.len]);
+                mbuf[0] = 'X';
+                break :blk mbuf[0 .. base.len + 1];
+            },
+            3 => base[0 .. base.len - 1],
+        };
+        if (Map.validateKeyForPut(mkey) and !isOwnCredentialName(mkey)) {
+            try putBoth(&map, &expected, mkey, vals[rng.uintLessThan(usize, vals.len)]);
+        }
+        for (0..rng.uintLessThan(usize, 9)) |_| {
+            var kbuf: [24]u8 = undefined;
+            const key = kbuf[0..rng.uintLessThan(usize, kbuf.len + 1)];
+            rng.bytes(key);
+            if (!Map.validateKeyForPut(key)) continue;
+            const val = vals[rng.uintLessThan(usize, vals.len)];
+            if (isOwnCredentialName(key)) {
+                try map.put(key, val);
+                for (own_credential_names, 0..) |n, idx| if (std.mem.eql(u8, key, n)) {
+                    saw_own[idx] = true;
+                };
+            } else try putBoth(&map, &expected, key, val);
+        }
+        var want_removed: usize = 0;
+        for (saw_own) |present| want_removed += @intFromBool(present);
+        try std.testing.expectEqual(want_removed, removeOwnCredentials(&map));
+        for (own_credential_names) |name| try std.testing.expect(map.get(name) == null);
+        try expectSameMap(&expected, &map);
+        try std.testing.expectEqual(@as(usize, 0), removeOwnCredentials(&map));
+        try expectSameMap(&expected, &map);
+    }
+}
+
+test "mergeAutoGitConfigParameters and applyAutoGit handle valid, escaped, and malformed inputs" {
+    const alloc = std.testing.allocator;
+    const suffix = auto_git_config_parameters;
+    for ([_]?[]const u8{
+        null,
+        "",
+        "   \t ",
+        " 'user.name=Alice'",
+        "''",
+        "'user.name=a''b'",
+        "'user.name=unclosed",
+        "user.name=unquoted",
+        "'user.name=a'\\'",
+        "'user.name=a'\\x'b'",
+        "'user.name=a'\\",
+        "'user.name=a\x00b'",
+        "'user.name=A'\x0b'user.email=b@c'",
+        "'user.name=A'\x0c'user.email=b@c'",
+        "'user.name=A'\x0b",
+        "'user.name=A'\x0c",
+    }) |bad| {
+        try std.testing.expectEqual(@as(?[]u8, null), try mergeAutoGitConfigParameters(alloc, bad));
+    }
+    const valid_cases = [_]struct { in: []const u8, want: []const u8 }{
+        .{ .in = "'user.name=Alice'", .want = "'user.name=Alice' " ++ suffix },
+        .{ .in = "'a.b=1'  'c.d=2' ", .want = "'a.b=1'  'c.d=2' " ++ suffix },
+        .{ .in = "'user.name=O'\\''Brien'", .want = "'user.name=O'\\''Brien' " ++ suffix },
+        .{ .in = "'user.name=Hi'\\!'there'", .want = "'user.name=Hi'\\!'there' " ++ suffix },
+        .{ .in = "'core.fsmonitor=true'", .want = "'core.fsmonitor=true' " ++ suffix },
+    };
+    for (valid_cases) |case| {
+        const merged = (try mergeAutoGitConfigParameters(alloc, case.in)).?;
+        defer alloc.free(merged);
+        try std.testing.expectEqualStrings(case.want, merged);
+    }
+
+    var env = std.process.Environ.Map.init(alloc);
+    defer env.deinit();
+    try env.put(git_pager_name, "less");
+    try env.put(git_config_parameters_name, "'user.name=O'\\''Brien'");
+    try applyAutoGit(&env);
+    try std.testing.expectEqualStrings("cat", env.get(git_pager_name).?);
+    try std.testing.expectEqualStrings("'user.name=O'\\''Brien' " ++ suffix, env.get(git_config_parameters_name).?);
+
+    for ([_][]const u8{ "'unclosed", "'user.name=A'\x0b'user.email=b@c'", "'user.name=A'\x0c" }) |bad_env| {
+        try env.put(git_config_parameters_name, bad_env);
+        try applyAutoGit(&env);
+        try std.testing.expectEqualStrings(suffix, env.get(git_config_parameters_name).?);
+    }
+
+    // Fixed-seed fuzz: arbitrary bytes never panic and always produce non-empty output.
+    var prng = std.Random.DefaultPrng.init(0x2026_1231);
+    const rng = prng.random();
+    const alphabet = "'\\! ab=\t\n\r\x0b\x0c\x00";
+    var buf: [32]u8 = undefined;
+    for (0..500) |_| {
+        const n = rng.uintLessThan(usize, buf.len + 1);
+        for (buf[0..n]) |*b| b.* = alphabet[rng.uintLessThan(usize, alphabet.len)];
+        if (try mergeAutoGitConfigParameters(alloc, buf[0..n])) |out| {
+            defer alloc.free(out);
+            try std.testing.expect(std.mem.endsWith(u8, out, suffix));
+            try std.testing.expect(std.mem.findScalar(u8, out, 0) == null);
+        }
+    }
 }

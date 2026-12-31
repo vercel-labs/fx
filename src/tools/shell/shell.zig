@@ -154,6 +154,15 @@ noinline fn completePreparedRun(ctx: *const tool_dispatch.DispatchContext, reque
     };
 }
 
+noinline fn stashPendingCall(ctx: *const tool_dispatch.DispatchContext, runtime: *managed_execution.Runtime, run: *managed_execution.PendingRun, reason_line: ?[]const u8, bridge: ?*anyopaque) Allocator.Error!void {
+    const owned_id = try ctx.allocator.dupe(u8, run.execution_id);
+    const owned_reason = if (reason_line) |line| try ctx.allocator.dupe(u8, line) else null;
+    run.execution_id = owned_id;
+    const slot = try ctx.allocator.create(tool_dispatch.PendingCall);
+    slot.* = .{ .handle_id = owned_id, .change_seq = runtime.waitAnyChanged(0, 0), .run = run.*, .reason_line = owned_reason, .bridge_registration = bridge };
+    ctx.pending_call_sink.?.* = slot;
+}
+
 pub noinline fn awaitDeferred(ctx: *const tool_dispatch.DispatchContext, await_call: *const tool_dispatch.AwaitCall) !tool_dispatch.ToolResult {
     const runtime = ctx.managed_executions orelse return unavailable(ctx.*);
     const pending = await_call.call;
@@ -168,12 +177,16 @@ pub noinline fn awaitDeferred(ctx: *const tool_dispatch.DispatchContext, await_c
         pending.bridge_registration = null;
         mcp_call_bridge.unfollow(@ptrCast(@alignCast(p)));
     };
+    const is_wait = pending.run.waiter_id != 0;
     if (await_call.action == .cancel) {
-        runtime.cancelUnpublished(pending.run.execution_id);
+        if (is_wait) runtime.cancelPendingWait(pending.run.execution_id, pending.run.waiter_id) else runtime.cancelUnpublished(pending.run.execution_id);
         return .{ .failure = ctx.allocator.dupe(u8, "command cancelled\n") catch &.{} }; // Empty body on OOM after cancelling.
     }
     const seq_before = runtime.waitAnyChanged(0, 0);
-    const polled = try runtime.pollPendingRun(ctx.allocator, &pending.run, ctx.cancel_flag, ctx.tool_yield_flag);
+    const polled = runtime.pollPendingRun(ctx.allocator, &pending.run, ctx.cancel_flag, ctx.tool_yield_flag, ctx.mail_yield_since_ms) catch |err| {
+        if (is_wait) return runtimeFailure(ctx.*, err);
+        return err;
+    };
     if (polled == .still_running) {
         unfollow = false;
         pending.change_seq = seq_before;
@@ -183,6 +196,7 @@ pub noinline fn awaitDeferred(ctx: *const tool_dispatch.DispatchContext, await_c
     if (polled == .cancelled) return error.Cancelled;
     var prepared = polled.ready;
     defer prepared.deinit(ctx.allocator);
+    if (is_wait) return finishPrepared(withoutSteeringYield(ctx.*, pending.run.yield_time_ms), runtime, &prepared, .command);
     return completePreparedRun(ctx, ctx.allocator, runtime, pending.run.execution_id, pending.run.yield_time_ms, pending.reason_line, &prepared);
 }
 
@@ -690,6 +704,10 @@ fn boundedYieldTime(action: Action, requested_ms: u32) u32 {
     };
 }
 
+pub fn clampYield(ms: u32, limit: ?u32) u32 {
+    return if (limit) |cap| @min(ms, cap) else ms;
+}
+
 fn effective_interact_yield_time(
     backend: managed_contract.Backend,
     has_input: bool,
@@ -1169,6 +1187,7 @@ fn callRun(
         .yield_time_ms = input.yield_time_ms,
         .cancel_flag = ctx.cancel_flag,
         .tool_yield_flag = ctx.tool_yield_flag,
+        .mail_yield_since_ms = ctx.mail_yield_since_ms,
         .steer_yield_immediate = ctx.steer_yield_immediate,
     };
     const start_res: anyerror!managed_execution.PreparedSnapshot = if (ctx.defer_wait and input.yield_time_ms > 0 and ctx.pending_call_sink != null) blk: {
@@ -1176,12 +1195,8 @@ fn callRun(
         if (deferred != .pending) break :blk deferred.existing;
         var run = deferred.pending;
         errdefer runtime.cancelUnpublished(run.execution_id);
-        const owned_id = try ctx.allocator.dupe(u8, run.execution_id);
-        const owned_reason = if (reason_line) |line| try ctx.allocator.dupe(u8, line) else null;
-        run.execution_id = owned_id;
-        const slot = try ctx.allocator.create(tool_dispatch.PendingCall);
-        slot.* = .{ .handle_id = owned_id, .change_seq = runtime.waitAnyChanged(0, 0), .run = run, .reason_line = owned_reason, .bridge_registration = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |reg| @ptrCast(reg) else null) else null };
-        ctx.pending_call_sink.?.* = slot;
+        const bridge: ?*anyopaque = if (comptime mcp_call_bridge.supported) (if (bridge_registration) |reg| @ptrCast(reg) else null) else null;
+        try stashPendingCall(&ctx, runtime, &run, reason_line, bridge);
         bridge_handed_off = true;
         return .{ .success = &.{} };
     } else runtime.startCaptured(ctx.allocator, start_input);
@@ -1395,8 +1410,9 @@ const steering_notice = "New steering arrived, so this call returned while the c
     "Read the steering first. The session stays yours: use interact with this session_id to follow it, or stop to end it.";
 
 fn steerYieldRequested(ctx: tool_dispatch.DispatchContext) bool {
-    const flag = ctx.tool_yield_flag orelse return false;
-    return flag.load(.seq_cst);
+    const grace_ms = if (ctx.steer_yield_immediate) 0 else managed_execution.steerYieldGraceMs();
+    const now_ms = io_mod.awakeMilliTimestamp();
+    return managed_execution.steerYieldDue(ctx.tool_yield_flag, ctx.mail_yield_since_ms, now_ms -| grace_ms, now_ms, grace_ms);
 }
 
 const SteeringYield = struct {
@@ -1468,6 +1484,7 @@ fn noteTimeoutYield(
 fn withoutSteeringYield(ctx: tool_dispatch.DispatchContext, yield_time_ms: u32) tool_dispatch.DispatchContext {
     var result = ctx;
     if (yield_time_ms == 0) result.tool_yield_flag = null;
+    if (yield_time_ms == 0) result.mail_yield_since_ms = null;
     return result;
 }
 
@@ -1492,7 +1509,7 @@ fn runInputFor(ctx: tool_dispatch.DispatchContext, input: Input) Input {
         @max(input.yield_time_ms, managed_contract.min_captured_run_yield_time_ms)
     else
         input.yield_time_ms;
-    result.yield_time_ms = runYieldTimeFor(ctx.terminal_transport_role, requested_ms);
+    result.yield_time_ms = clampYield(runYieldTimeFor(ctx.terminal_transport_role, requested_ms), ctx.max_wait_ms);
     return result;
 }
 
@@ -2035,10 +2052,10 @@ fn callInteract(
     }
     const backend = runtime.backendFor(session_id);
     if (backend == .tty) {
-        return callTtyInteract(ctx, input, effective_interact_yield_time(.tty, chars.len != 0, input.yield_time_ms));
+        return callTtyInteract(ctx, input, clampYield(effective_interact_yield_time(.tty, chars.len != 0, input.yield_time_ms), ctx.max_wait_ms));
     }
     if (chars.len != 0) return runtimeFailure(ctx, error.InvalidBackend);
-    const yield_time_ms = effective_interact_yield_time(.captured, false, input.yield_time_ms);
+    const yield_time_ms = clampYield(effective_interact_yield_time(.captured, false, input.yield_time_ms), ctx.max_wait_ms);
     if (backend == .captured and yield_time_ms > input.yield_time_ms) {
         debug_trace.logf(
             "shell",
@@ -2048,14 +2065,24 @@ fn callInteract(
     }
     // While this call waits, the rows of the command's `fx mcp call` requests
     // show in its group. They run whether or not it follows the command.
+    var follower_handed_off = false;
     const follower = followCommand(ctx, runtime.endNoticeId(session_id));
-    defer if (comptime mcp_call_bridge.supported) if (follower) |registration| mcp_call_bridge.unfollow(registration);
+    defer if (comptime mcp_call_bridge.supported) if (!follower_handed_off) if (follower) |registration| mcp_call_bridge.unfollow(registration);
+    if (ctx.defer_wait and yield_time_ms > 0 and ctx.pending_call_sink != null) {
+        var run = runtime.beginWaitDeferred(session_id, yield_time_ms, ctx.steer_yield_immediate) catch |err| return runtimeFailure(ctx, err);
+        errdefer runtime.cancelPendingWait(session_id, run.waiter_id);
+        const bridge: ?*anyopaque = if (comptime mcp_call_bridge.supported) (if (follower) |reg| @ptrCast(reg) else null) else null;
+        try stashPendingCall(&ctx, runtime, &run, null, bridge);
+        follower_handed_off = true;
+        return .{ .success = &.{} };
+    }
     var prepared = runtime.waitOrYield(
         ctx.allocator,
         session_id,
         yield_time_ms,
         ctx.cancel_flag,
         ctx.tool_yield_flag,
+        ctx.mail_yield_since_ms,
         ctx.steer_yield_immediate,
     ) catch |err| return runtimeFailure(ctx, err);
     defer prepared.deinit(ctx.allocator);
@@ -2332,7 +2359,7 @@ fn callTtyRun(
         configured,
         shell,
     ) catch |err| return runtimeFailure(ctx, err);
-    requireTtyShellAuthority(ctx, .{
+    const tty_source = requireTtyShellAuthority(ctx, .{
         .command = command,
         .resolved_cwd = cwd,
         .target_os = builtin.target.os.tag,
@@ -2367,7 +2394,14 @@ fn callTtyRun(
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| mcp_call_bridge.unfollow(registration);
     var end_notice_attached = false;
     defer if (comptime mcp_call_bridge.supported) if (bridge_registration) |registration| if (!end_notice_attached) mcp_call_bridge.commandEnded(mcp_call_bridge.commandId(registration));
-    var bridge_variables: [child_env.bridge_variable_names.len]terminal_contracts.EnvironmentVariable = undefined;
+    var tty_variables: [child_env.bridge_variable_names.len + 2]terminal_contracts.EnvironmentVariable = undefined;
+    var tty_len: usize = if (bridge_registration) |registration| terminalBridgeVariables(registration, tty_variables[0..child_env.bridge_variable_names.len]).len else 0;
+    if (tty_source == .auto_classifier and placed.placement == .local) {
+        const merged = try child_env.mergeAutoGitConfigParameters(shell_arena_state.allocator(), io_mod.getenv(child_env.git_config_parameters_name));
+        tty_variables[tty_len] = .{ .name = child_env.git_pager_name, .value = "cat" };
+        tty_variables[tty_len + 1] = .{ .name = child_env.git_config_parameters_name, .value = merged orelse child_env.auto_git_config_parameters };
+        tty_len += 2;
+    }
     const request = terminal_contracts.ActionRequest{ .start = .{
         .cwd = cwd,
         .command = command,
@@ -2378,7 +2412,7 @@ fn callTtyRun(
         .timeout_ms = input.timeout_ms,
         .persistence = persistence.view(),
         .identity = ctx.program_identity,
-        .environment = if (bridge_registration) |registration| terminalBridgeVariables(registration, &bridge_variables) else &.{},
+        .environment = tty_variables[0..tty_len],
         .retain_in_flight = true,
     } };
     var executed = executeTerminal(ctx, request) catch |err|
@@ -2427,6 +2461,7 @@ fn callTtyRun(
         .replay_output = observed.replay_output,
         .next_cursor = observed.next_cursor,
         .output_incomplete = observed.output_incomplete,
+        .output_truncated = observed.output_truncated,
         .error_name = if (observed.timed_out) "TimeoutExpired" else null,
         .max_output_bytes = ctx.max_command_output_bytes,
         .published_running = observed.state == .running,
@@ -2570,6 +2605,7 @@ fn callTtyInteract(
         .replay_output = observed.replay_output,
         .next_cursor = observed.next_cursor,
         .output_incomplete = observed.output_incomplete,
+        .output_truncated = observed.output_truncated,
         .error_name = if (observed.timed_out) "TimeoutExpired" else null,
         .max_output_bytes = ctx.max_command_output_bytes,
         .published_running = true,
@@ -2649,6 +2685,7 @@ fn callTtyStop(
         .replay_output = observed.replay_output,
         .next_cursor = observed.next_cursor,
         .output_incomplete = observed.output_incomplete,
+        .output_truncated = observed.output_truncated,
         .error_name = if (observed.timed_out) "TimeoutExpired" else null,
         .max_output_bytes = ctx.max_command_output_bytes,
         .published_running = true,
@@ -2676,7 +2713,7 @@ fn ttyShell(
 fn requireTtyShellAuthority(
     ctx: tool_dispatch.DispatchContext,
     command_ctx: command_admission.CommandContext,
-) !void {
+) !command_admission.ShellAuthorizationSource {
     const execution_authority = ctx.execution_authority orelse
         return error.CommandAuthorityContextMismatch;
     const command_authority = switch (execution_authority) {
@@ -2690,6 +2727,7 @@ fn requireTtyShellAuthority(
     if (!shell_allowed.fingerprint.matches(command_ctx)) {
         return error.CommandAuthorityContextMismatch;
     }
+    return shell_allowed.source;
 }
 
 /// Test builds only: a test sets it to hold a tty `run` call after its start
@@ -2774,13 +2812,16 @@ fn waitTtyExitOrYield(
     var authority = reloadTerminalAuthority(ctx, session_id) catch |err|
         return .{ .failure = try runtimeFailure(ctx, err) };
     defer authority.deinit();
+    var yielded = false;
     var waited: ParsedTerminalExecution = .{ .result = terminal_action_executor.execute(.{
         .alloc = ctx.allocator,
         .lifecycle_allocator = ctx.lifecycle_allocator,
         .runtime = ctx.terminal_client orelse return .{ .failure = try unavailable(ctx) },
         .cancel_flag = ctx.cancel_flag,
         .yield_flag = ctx.tool_yield_flag,
+        .mail_yield_since_ms = ctx.mail_yield_since_ms,
         .yield_grace_ms = if (ctx.steer_yield_immediate) 0 else managed_execution.steerYieldGraceMs(),
+        .yielded = &yielded,
     }, .{ .wait = .{
         .session_id = session_id,
         .return_when = .exit,
@@ -2791,7 +2832,7 @@ fn waitTtyExitOrYield(
     switch (waited.result.view()) {
         .failure => |failure| {
             const user_cancelled = if (ctx.cancel_flag) |flag| flag.load(.seq_cst) else false;
-            if (failure.code == .cancelled and !user_cancelled and steerYieldRequested(ctx)) {
+            if (failure.code == .cancelled and !user_cancelled and yielded) {
                 debug_trace.logf("shell", "tty wait yielded for steering session={s} grace_ms={d}", .{ session_id, if (ctx.steer_yield_immediate) @as(i64, 0) else managed_execution.steerYieldGraceMs() });
                 return .{ .state = .running };
             }
@@ -5445,13 +5486,16 @@ test "TTY execution requires matching shell authority" {
         }, command_ctx),
     );
 
-    try requireTtyShellAuthority(.{
-        .allocator = std.testing.allocator,
-        .execution_authority = .{ .run_command = .{ .shell_allowed = .{
-            .fingerprint = .init(command_ctx),
-            .source = .auto_classifier,
-        } } },
-    }, command_ctx);
+    try std.testing.expectEqual(
+        command_admission.ShellAuthorizationSource.auto_classifier,
+        try requireTtyShellAuthority(.{
+            .allocator = std.testing.allocator,
+            .execution_authority = .{ .run_command = .{ .shell_allowed = .{
+                .fingerprint = .init(command_ctx),
+                .source = .auto_classifier,
+            } } },
+        }, command_ctx),
+    );
 
     var changed = command_ctx;
     changed.environment = .{ .user = "/bin/bash" };
@@ -5650,6 +5694,26 @@ test "a command returned for steering tells the model it still runs" {
     try std.testing.expect(!steerYieldRequested(.{ .allocator = alloc, .tool_yield_flag = &flag }));
     flag.store(true, .seq_cst);
     try std.testing.expect(steerYieldRequested(.{ .allocator = alloc, .tool_yield_flag = &flag }));
+
+    const grace = managed_execution.steerYieldGraceMs();
+    const now = io_mod.awakeMilliTimestamp();
+    var since = std.atomic.Value(i64).init(0);
+    try std.testing.expect(!steerYieldRequested(.{ .allocator = alloc, .mail_yield_since_ms = &since }));
+    try std.testing.expect(!steerYieldRequested(.{ .allocator = alloc, .mail_yield_since_ms = &since, .steer_yield_immediate = true }));
+    since.store(now +| 60_000, .seq_cst);
+    try std.testing.expect(!steerYieldRequested(.{ .allocator = alloc, .mail_yield_since_ms = &since }));
+    since.store(@max(@as(i64, 1), now), .seq_cst);
+    const fresh = steerYieldRequested(.{ .allocator = alloc, .mail_yield_since_ms = &since });
+    if (io_mod.awakeMilliTimestamp() -| now < grace) try std.testing.expect(!fresh);
+    try std.testing.expect(steerYieldRequested(.{ .allocator = alloc, .mail_yield_since_ms = &since, .steer_yield_immediate = true }));
+    if (now > grace +| 50) {
+        since.store(@max(@as(i64, 1), now -| grace -| 50), .seq_cst);
+        try std.testing.expect(steerYieldRequested(.{ .allocator = alloc, .mail_yield_since_ms = &since }));
+    }
+    const zero_ctx = withoutSteeringYield(.{ .allocator = alloc, .tool_yield_flag = &flag, .mail_yield_since_ms = &since }, 0);
+    try std.testing.expect(zero_ctx.tool_yield_flag == null and zero_ctx.mail_yield_since_ms == null);
+    const wait_ctx = withoutSteeringYield(.{ .allocator = alloc, .tool_yield_flag = &flag, .mail_yield_since_ms = &since }, 1);
+    try std.testing.expect(wait_ctx.tool_yield_flag == &flag and wait_ctx.mail_yield_since_ms == &since);
 }
 
 test "shell interaction wait bounds empty observations without delaying writes" {
@@ -5799,6 +5863,54 @@ test "runInputFor applies the 10 s floor only to solo waiting captured runs" {
     }
 }
 
+test "runInputFor and clampYield enforce max_wait_ms after floors" {
+    const alloc = std.testing.allocator;
+    try std.testing.expectEqual(@as(u32, 30_000), clampYield(30_000, null));
+    try std.testing.expectEqual(@as(u32, 0), clampYield(30_000, 0));
+    try std.testing.expectEqual(@as(u32, 2_500), clampYield(30_000, 2_500));
+    try std.testing.expectEqual(@as(u32, 30_000), clampYield(30_000, 120_000));
+    const run_cases = [_]struct {
+        role: terminal_contracts.TransportRole = .interactive,
+        tty: bool = false,
+        trailing: bool = false,
+        requested_ms: u32,
+        max_wait_ms: ?u32,
+        expected_ms: u32,
+    }{
+        .{ .requested_ms = 500, .max_wait_ms = null, .expected_ms = 10_000 },
+        .{ .requested_ms = 500, .max_wait_ms = 120_000, .expected_ms = 10_000 },
+        .{ .requested_ms = 500, .max_wait_ms = 2_500, .expected_ms = 2_500 },
+        .{ .requested_ms = 500, .max_wait_ms = 0, .expected_ms = 0 },
+        .{ .trailing = true, .requested_ms = 500, .max_wait_ms = 2_500, .expected_ms = 500 },
+        .{ .requested_ms = 0, .max_wait_ms = 2_500, .expected_ms = 0 },
+        .{ .tty = true, .requested_ms = 30_000, .max_wait_ms = 2_500, .expected_ms = 2_500 },
+        .{ .tty = true, .requested_ms = 30_000, .max_wait_ms = 0, .expected_ms = 0 },
+        .{ .role = .acp, .requested_ms = 60_000, .max_wait_ms = 120_000, .expected_ms = 30_000 },
+        .{ .role = .acp, .requested_ms = 60_000, .max_wait_ms = 5_000, .expected_ms = 5_000 },
+    };
+    for (run_cases) |c| {
+        const out = runInputFor(.{
+            .allocator = alloc,
+            .terminal_transport_role = c.role,
+            .has_trailing_ready_call = c.trailing,
+            .max_wait_ms = c.max_wait_ms,
+        }, .{
+            .action = .run,
+            .command = "true",
+            .tty = c.tty,
+            .yield_time_ms = c.requested_ms,
+            .timeout_ms = 2_000,
+        });
+        try std.testing.expectEqual(c.expected_ms, out.yield_time_ms);
+    }
+    try std.testing.expectEqual(@as(u32, 0), clampYield(effective_interact_yield_time(.captured, false, 30_000), 0));
+    try std.testing.expectEqual(@as(u32, 2_500), clampYield(effective_interact_yield_time(.captured, false, 1_000), 2_500));
+    try std.testing.expectEqual(@as(u32, 30_000), clampYield(effective_interact_yield_time(.captured, false, 1_000), 120_000));
+    try std.testing.expectEqual(@as(u32, 0), clampYield(effective_interact_yield_time(.tty, false, 10_000), 0));
+    try std.testing.expectEqual(@as(u32, 2_500), clampYield(effective_interact_yield_time(.tty, false, 1_000), 2_500));
+    try std.testing.expectEqual(@as(u32, 0), clampYield(effective_interact_yield_time(.tty, true, 5_000), 0));
+}
+
 test "shell wait cap bounds run and interact at 120000 ms with quiet crossing" {
     const alloc = std.testing.allocator;
     try std.testing.expectEqual(@as(u32, 30_000), defaultYieldTime(.run));
@@ -5832,7 +5944,7 @@ test "shell wait cap bounds run and interact at 120000 ms with quiet crossing" {
     const auth: command_admission.CommandExecutionAuthority = .{ .shell_allowed = .{ .fingerprint = .init(.{ .command = "true", .resolved_cwd = "/tmp", .target_os = builtin.target.os.tag, .environment = .legacy }), .source = .yolo } };
     const over: managed_execution.StartCapturedInput = .{ .execution_id = "cap-over", .command = "true", .cwd = "/tmp", .environment = .legacy, .authority = auth, .max_output_bytes = 4096, .timeout_ms = 600_000, .command_artifact_dir = null, .yield_time_ms = 120_001, .cancel_flag = &cancel };
     const start_res = runtime.startCaptured(alloc, over);
-    const wait_res = runtime.waitOrYield(alloc, "cap-over", 120_001, null, null, false);
+    const wait_res = runtime.waitOrYield(alloc, "cap-over", 120_001, null, null, null, false);
     const trace = try readTraceForTest(alloc, trace_path);
     defer alloc.free(trace);
     _ = try traceLineWith(trace, "[shell] event=quiet_crossing", "quiet_ms=120000");
@@ -9158,6 +9270,79 @@ test "a turn-end lease release runs again while the terminal client is full" {
     const refilled = try t.fill(steered, &fillers);
     defer t.release(fillers[0..refilled]);
     try std.testing.expectError(error.TerminalLeaseCleanupFailed, releaseAgentWriteLease(t.context(), steered));
+}
+
+test "waitTtyExitOrYield stays running when mail or tool yield flag clears between cancel and completion" {
+    if (comptime builtin.target.os.tag == .wasi or builtin.single_threaded) return;
+    var t: TtySteeringCancelTest = undefined;
+    try t.init();
+    defer t.deinit();
+
+    const session_id = try t.startSteeredTty("sleep 30", 5);
+    defer t.alloc.free(session_id);
+
+    const Hook = struct {
+        var vtable: std.Io.VTable = undefined;
+        var waiter_tid: ?std.Thread.Id = null;
+        var mail_ptr: ?*std.atomic.Value(i64) = null;
+        var flag_ptr: ?*std.atomic.Value(bool) = null;
+        var cleared: std.atomic.Value(bool) = .init(false);
+
+        fn onPoll(_: ?*anyopaque, _: std.Io.Timeout) std.Io.Cancelable!void {
+            if (waiter_tid) |tid| if (std.Thread.getCurrentId() == tid and !cleared.swap(true, .seq_cst)) {
+                if (mail_ptr) |m| m.store(0, .seq_cst);
+                if (flag_ptr) |f| f.store(false, .seq_cst);
+            };
+            std.Thread.yield() catch {};
+        }
+    };
+
+    for ([_]bool{ true, false }) |use_mail| {
+        var cancel = std.atomic.Value(bool).init(false);
+        var mail_since = std.atomic.Value(i64).init(if (use_mail) 1 else 0);
+        var yield_flag = std.atomic.Value(bool).init(!use_mail);
+        var ctx = t.context();
+        ctx.cancel_flag = &cancel;
+        ctx.mail_yield_since_ms = &mail_since;
+        ctx.tool_yield_flag = &yield_flag;
+        ctx.steer_yield_immediate = true;
+
+        const base = io_mod.getIo();
+        Hook.vtable = base.vtable.*;
+        Hook.vtable.sleep = Hook.onPoll;
+        Hook.waiter_tid = std.Thread.getCurrentId();
+        Hook.mail_ptr = &mail_since;
+        Hook.flag_ptr = &yield_flag;
+        Hook.cleared.store(false, .seq_cst);
+        const prev = io_mod.replaceIoForTest(.{ .userdata = base.userdata, .vtable = &Hook.vtable });
+        const outcome = waitTtyExitOrYield(ctx, session_id, 30_000);
+        io_mod.restoreIoForTest(prev);
+
+        try std.testing.expect(Hook.cleared.load(.seq_cst));
+        try std.testing.expectEqual(@as(i64, 0), mail_since.load(.seq_cst));
+        try std.testing.expect(!yield_flag.load(.seq_cst));
+        switch (try outcome) {
+            .state => |state| try std.testing.expectEqual(managed_execution.SnapshotState.running, state),
+            .failure => |res| {
+                defer res.deinit(t.alloc);
+                std.debug.print("unexpected failure (use_mail={}): {s}\n", .{ use_mail, switch (res) {
+                    .failure, .success => |b| b,
+                    .rich => |r| r.text,
+                } });
+                return error.TestUnexpectedResult;
+            },
+        }
+    }
+
+    var authority = try reloadTerminalAuthority(t.context(), session_id);
+    defer authority.deinit();
+    var inspected = try terminal_action_executor.execute(.{
+        .alloc = t.alloc,
+        .lifecycle_allocator = t.alloc,
+        .runtime = &t.client,
+    }, .{ .inspect = .{ .session_id = session_id, .authority = authority.view() } });
+    defer inspected.deinit(t.alloc);
+    try std.testing.expect(inspected.view().success.inspect.session.lifecycle == .running);
 }
 
 test "an unpublished tty close runs again while the terminal client is full" {

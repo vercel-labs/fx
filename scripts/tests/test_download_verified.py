@@ -26,7 +26,7 @@ SCRIPT = REPO_ROOT / "scripts" / "download-verified.sh"
 TLA_SCRIPT = REPO_ROOT / "scripts" / "download-tla2tools.sh"
 # Every CI step that fetches tla2tools.jar calls scripts/download-tla2tools.sh.
 # A new model check job adds one; change this number with it.
-TLA_DOWNLOAD_SITES = 59
+TLA_DOWNLOAD_SITES = 62
 # A call of the script with its output, not its name in the Shellcheck list.
 TLA_CALL = re.compile(r"scripts/download-tla2tools\.sh[ \t]+\S")
 # The pin, read from the script, so this file holds no copy of it.
@@ -49,7 +49,6 @@ TLA_PIN_READERS = {
     "tests/tla/session_manager/check.sh",
 }
 BENCH = REPO_ROOT / ".github" / "workflows" / "pr.yml"
-SETUP_PGSO = REPO_ROOT / ".github" / "actions" / "setup-pgso" / "action.yml"
 URL = "https://example.com/tool.deb"
 PAYLOAD = b"pinned payload\n"
 DIGEST = hashlib.sha256(PAYLOAD).hexdigest()
@@ -251,15 +250,6 @@ class BenchWorkflowTests(unittest.TestCase):
         bench = BENCH.read_text(encoding="utf-8")
         self.assertRegex(bench, r"scripts/download-verified\.sh \\\n\s+\S+hyperfine\S+\.deb \\\n\s+[0-9a-f]{64} \\\n")
         self.assertIsNone(re.search(r"(?m)^[ \t]*wget\b.*hyperfine", bench))
-
-    def test_the_pgso_runners_install_hyperfine_through_the_verified_download(self) -> None:
-        action = SETUP_PGSO.read_text(encoding="utf-8")
-        steps = re.findall(r"(?ms)^    - name: Install pinned Hyperfine\n.*?(?=^    - name: |\Z)", action)
-        self.assertEqual(2, len(steps), "one step for macOS and one for Linux")
-        for step in steps:
-            with self.subTest(step=step.splitlines()[2].strip()):
-                self.assertIn('"$GITHUB_WORKSPACE/scripts/download-verified.sh"', step)
-                self.assertIsNone(re.search(r"(?m)^[ \t]*curl\b", step))
 
 
 class TlaToolsDownloadTests(unittest.TestCase):

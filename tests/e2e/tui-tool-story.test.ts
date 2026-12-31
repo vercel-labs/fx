@@ -3896,21 +3896,17 @@ test.skipIf(!tmuxAvailable())(
       "Denied [redacted] · example.com",
       "Couldn't fetch p · docs.example.org",
       "Couldn't fetch [redacted URL]",
-      "Denied n · example.com",
       "Denied s · example.com",
-      "Denied q · example.com",
     ];
-    // Each Ctrl+O line keeps the rest of its URL, query and fragment included.
+    // Each Ctrl+O line shows the URL cut at the first redacted segment or parameter.
     const fullLines = [
-      "Denied https://example.com/p?a&token=[redacted]&b=1#x&y",
-      "Denied https://example.com/cb#access_token=[redacted]&state=x",
+      "Denied https://example.com/p?a&token=[redacted]",
+      "Denied https://example.com/cb#access_token=[redacted]",
       "Denied https://example.com/v1/[redacted]",
       "Couldn't fetch https://[redacted]@docs.example.org/p",
       "Couldn't fetch [redacted URL]",
-      "Denied https://example.com/n?next=https://[redacted]@other.com/x",
+      "Denied https://example.com/[redacted]",
       "Denied https://example.com/s?a=[redacted]",
-      "Denied https://example.com/q?next=https://[redacted]@other.com/x",
-      "Denied https://example.com/r/[redacted]",
     ];
     const expectNoToken = (screen: string, lines: string[]) => {
       if (screen.includes("tok_test_")) throw new Error(`the screen shows a tok_test_ value:\n${screen}`);
@@ -5449,7 +5445,9 @@ test.skipIf(!tmuxAvailable())(
           "▪ Cancelled · What can fx do differently?",
         ],
         expectCtrlO: ["sleep 8", "sleep 9", "sleep 10"],
-        forbiddenModelIds: ["p1_c2", "p1_c3"],
+        // Deferred shell(run) calls in yolo mode start concurrently, so every started call must be reported as "aborted by user".
+        forbiddenModelIds: [] as string[],
+        abortedModelIds: ["p1_c1", "p1_c2", "p1_c3"],
       },
       {
         name: "cancel mid-group with queued sibling (expanded)",
@@ -5471,7 +5469,9 @@ test.skipIf(!tmuxAvailable())(
           "▪ Cancelled · What can fx do differently?",
         ],
         expectCtrlO: ["echo ok", "sleep 8", "sleep 9"],
-        forbiddenModelIds: ["p2_c3"],
+        // Deferred shell(run) calls in yolo mode start concurrently, so every started call must be reported as "aborted by user".
+        forbiddenModelIds: [] as string[],
+        abortedModelIds: ["p2_c2", "p2_c3"],
       },
       {
         name: "cancel mid-group with queued sibling (collapsed)",
@@ -5490,7 +5490,9 @@ test.skipIf(!tmuxAvailable())(
           "▪ Cancelled · What can fx do differently?",
         ],
         expectCtrlO: ["echo ok", "sleep 8", "sleep 9"],
-        forbiddenModelIds: ["p2c_c3"],
+        // Deferred shell(run) calls in yolo mode start concurrently, so every started call must be reported as "aborted by user".
+        forbiddenModelIds: [] as string[],
+        abortedModelIds: ["p2c_c2", "p2c_c3"],
       },
       {
         name: "cancel during approval prompt",
@@ -5513,6 +5515,7 @@ test.skipIf(!tmuxAvailable())(
         ],
         expectCtrlO: ["echo approved", "echo pending", "sleep 8"],
         forbiddenModelIds: ["p5_c2", "p5_c3"],
+        abortedModelIds: ["p5_c1"],
       },
     ];
 
@@ -5581,12 +5584,35 @@ test.skipIf(!tmuxAvailable())(
       await resumed.sendKeys("Escape");
       await resumed.waitForComposer(TIMEOUT);
 
-      // Follow-up turn must succeed with valid model context (no fake tool results for queued siblings).
+      // Follow-up turn must succeed with valid model context (1:1 paired calls/results, no fake results for queued siblings).
       await resumed.sendText("continue now");
       await resumed.waitForText("FOLLOWUP_OK", TIMEOUT);
       const followupBody = gateway.requests[gateway.requests.length - 1]?.body ?? "";
       for (const forbiddenId of c.forbiddenModelIds) {
         expect(followupBody).not.toContain(forbiddenId);
+      }
+      const prompt = (JSON.parse(followupBody) as {
+        prompt?: Array<{
+          role?: string;
+          content?: Array<{ type?: string; toolCallId?: string; output?: { type?: string; value?: string } }>;
+        }>;
+      }).prompt ?? [];
+      const toolCallIds = prompt.flatMap((m) =>
+        m.role === "assistant" && Array.isArray(m.content)
+          ? m.content.filter((p) => p.type === "tool-call").map((p) => p.toolCallId)
+          : [],
+      );
+      const toolResults = prompt.flatMap((m) =>
+        m.role === "tool" && Array.isArray(m.content)
+          ? m.content.filter((p) => p.type === "tool-result")
+          : [],
+      );
+      expect(toolResults.map((p) => p.toolCallId)).toEqual(toolCallIds);
+      for (const abortedId of c.abortedModelIds) {
+        expect(toolResults.find((p) => p.toolCallId === abortedId)?.output).toEqual({
+          type: "error-text",
+          value: "aborted by user",
+        });
       }
     }
   },

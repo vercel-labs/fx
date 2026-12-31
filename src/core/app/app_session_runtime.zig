@@ -23,6 +23,7 @@ const host_capability = @import("../hosts/host.zig");
 const host_target = @import("../hosts/target.zig");
 const diff = @import("../output/diff.zig");
 const app_lifecycle = @import("app_lifecycle.zig");
+const app_monitor_runtime = @import("app_monitor_runtime.zig");
 const app_permission_runtime = @import("app_permission_runtime.zig");
 const provider_runtime = @import("provider_runtime.zig");
 const token_pass_team = @import("../gateway/token_pass_team.zig");
@@ -79,6 +80,7 @@ const subagent_authority = @import("../subagent/authority.zig");
 const tool_set_contract = @import("../tooling/tool_set.zig");
 const builtin_tools = @import("../../builtins/tools.zig");
 const types = @import("../shared/types.zig");
+const monitor = @import("../monitor/monitor.zig");
 const entity_spans = @import("../shared/entity_spans.zig");
 const full_transcript_metadata = @import("../output/full_transcript_metadata.zig");
 const history_range = @import("../shared/history_range.zig");
@@ -483,6 +485,11 @@ const CheckpointAction = union(enum) {
         turn: session_persistence.SavedTurnKey,
     },
 };
+
+fn clearRecoveryCheckpoint(alloc: Allocator, slot: *?session_codec.RecoveryCheckpoint) void {
+    if (slot.*) |*checkpoint| checkpoint.deinit(alloc);
+    slot.* = null;
+}
 
 /// The checkpoint for a turn whose prompt and finished steps are `user` and
 /// `execution`, as the agent loop saves them before a model request. Owned by
@@ -2176,6 +2183,11 @@ pub fn Runtime(comptime App: type) type {
                     }
                 }
                 if (!freshSessionResizeReady(app)) return error.SessionScrollbackHandoffUnavailable;
+                if (comptime @hasField(App, "shell") and @hasDecl(@TypeOf(app.shell), "flushPendingTurnSummary")) {
+                    if (app.shell.has_committed_frame and (try app.shell.flushPendingTurnSummary(app.alloc))) {
+                        return error.SessionScrollbackHandoffUnavailable;
+                    }
+                }
                 // The handoff's frame keeps the terminal's background while a
                 // read of it waits to ask, as every frame does
                 // (`tests/tla/theme/ThemeReads.tla` FrameBg).
@@ -2619,8 +2631,6 @@ pub fn Runtime(comptime App: type) type {
             };
             loaded_owned = false;
             loaded = undefined;
-            if (agent.session_persistence.launch_choices.any()) commitJsHostSnapshot(app, agent, "preferences", .keep);
-            try app.commitStartupResumeReplayAnchor();
             if (resend) {
                 // A reload here reads as a close: this host keeps no session log to count crashes in.
                 agent.session_persistence.pending_request_resume = .{
@@ -2628,11 +2638,16 @@ pub fn Runtime(comptime App: type) type {
                     .continues = false,
                 };
             }
+            errdefer {
+                if (resend) agent.session_persistence.pending_request_resume = null;
+            }
+            if (agent.session_persistence.launch_choices.any()) commitJsHostSnapshot(app, agent, "preferences", .keep);
+            try app.commitStartupResumeReplayAnchor();
         }
 
-        /// Appends the turn a reload stopped, built from the checkpoint, and
-        /// clears the checkpoint, so the turn is history and its request can
-        /// be sent again. The turn copies the checkpoint; the checkpoint is freed.
+        /// Appends the turn a reload stopped, built from the checkpoint, so
+        /// the turn is in history while the checkpoint stays until the resumed
+        /// turn is cleared or replaced. The turn copies the checkpoint.
         fn appendCheckpointInterruptedTurn(app: *App, state: *session_codec.DurableSessionState) !void {
             if (state.recovery_checkpoint == null) return;
             const checkpoint = &state.recovery_checkpoint.?;
@@ -2648,8 +2663,6 @@ pub fn Runtime(comptime App: type) type {
             grown[state.history.len] = turn;
             app.alloc.free(state.history);
             state.history = grown;
-            checkpoint.deinit(app.alloc);
-            state.recovery_checkpoint = null;
         }
 
         /// A resume this host cannot open, or a bare --resume with no picker,
@@ -4258,6 +4271,11 @@ pub fn Runtime(comptime App: type) type {
             debug_trace.logf("recovery", "event=resume_start yielded={}", .{yielded});
             const stop: continuation.Stop = if (yielded) .yielded else .interrupted;
             continueStoppedTurn(app, agent, resumed, stop) catch |err| {
+                {
+                    agent.session_persistence.write_mutex.lockUncancelable(io_mod.getIo());
+                    defer agent.session_persistence.write_mutex.unlock(io_mod.getIo());
+                    if (agent.session_persistence.js_host_session) |*owner| clearRecoveryCheckpoint(app.alloc, &owner.state.recovery_checkpoint);
+                }
                 debug_trace.logf("recovery", "event=resume_dropped reason=continue_failed stop={s} err={t}", .{ @tagName(stop), err });
                 noteResumeDropped(app, err);
             };
@@ -4494,6 +4512,18 @@ pub fn Runtime(comptime App: type) type {
             forgetRoutedModel(agent);
         }
 
+        fn mayRestoreMonitorsOnResume(app: *App, agent: *AppAgent, notice: ResumeNotice) bool {
+            if (comptime !monitor.supported) return false;
+            if (notice == .fork) return false;
+            const enabled = if (comptime @hasField(App, "monitor_enabled")) app.monitor_enabled else false;
+            const role: agents.Role = if (comptime @hasField(AppAgent, "role")) agent.role else return false;
+            const first_open = if (comptime @hasField(App, "instances")) app.instances.first_open else true;
+            if (!app_monitor_runtime.agentRunsMonitors(enabled, role, agent == &app.main_agent, first_open)) return false;
+            const home = io_mod.homeDir() orelse return false;
+            const id = activeSessionId(agent) orelse return false;
+            return monitor.saved.hasRecord(app.alloc, home, id);
+        }
+
         fn hydrateResumedSession(
             app: *App,
             agent: *AppAgent,
@@ -4512,6 +4542,7 @@ pub fn Runtime(comptime App: type) type {
             if (agent.session_persistence.history_ran_here) historical_labels.file_links = &targets;
             defer historical_labels.deinit(app.alloc);
 
+            const hold_last_summary = mayRestoreMonitorsOnResume(app, agent, notice);
             if (comptime @hasDecl(App, "beginResumeProjection")) {
                 const projection_started_ns = io_mod.nanoTimestamp();
                 var projection = try app.beginResumeProjection(agent);
@@ -4522,6 +4553,7 @@ pub fn Runtime(comptime App: type) type {
                     .labels = &historical_labels,
                     .agent = agent,
                     .resumed_edits = resumedEditsOf(agent),
+                    .hold_last_summary = hold_last_summary,
                 };
                 const visit = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
                 const projection_finished_ns = io_mod.nanoTimestamp();
@@ -4541,7 +4573,7 @@ pub fn Runtime(comptime App: type) type {
                     },
                 );
             } else {
-                var sink = LiveHistorySink(App){ .app = app, .agent = agent, .resumed_edits = resumedEditsOf(agent) };
+                var sink = LiveHistorySink(App){ .app = app, .agent = agent, .resumed_edits = resumedEditsOf(agent), .hold_last_summary = hold_last_summary };
                 _ = try replayWithResumeNotice(app, agent, &sink, display, notice, state.history, &historical_labels);
             }
             if (comptime @hasDecl(App, "restoreSessionCredential")) {
@@ -6597,6 +6629,8 @@ pub fn Runtime(comptime App: type) type {
                 /// Keeps the paths of the edits replayed, when this replay
                 /// opens the session (see `recordResumedEdit`).
                 resumed_edits: ?*change_tracker.ChangeTracker = null,
+                hold_last_summary: bool = false,
+                deferred_summary: ?types.TurnSummary = null,
 
                 const Self = @This();
 
@@ -6610,11 +6644,34 @@ pub fn Runtime(comptime App: type) type {
                     return true;
                 }
 
+                fn writeTurnSummary(self: *Self, summary: types.TurnSummary) !void {
+                    if (comptime @hasField(SinkApp, "shell") and @hasDecl(@TypeOf(self.app.shell), "appendTurnSummaryEntry")) {
+                        _ = try self.app.shell.appendTurnSummaryEntry(self.app.alloc, summary);
+                    }
+                }
+
                 fn appendTurnSummary(self: *Self, summary: types.TurnSummary) !void {
-                    if (comptime @hasField(SinkApp, "shell")) {
-                        if (comptime @hasDecl(@TypeOf(self.app.shell), "appendTurnSummaryEntry")) {
-                            _ = try self.app.shell.appendTurnSummaryEntry(self.app.alloc, summary);
-                        }
+                    if (self.hold_last_summary) {
+                        try self.flushDeferredTurnSummary();
+                        self.deferred_summary = summary;
+                        return;
+                    }
+                    try self.writeTurnSummary(summary);
+                }
+
+                fn flushDeferredTurnSummary(self: *Self) !void {
+                    const summary = self.deferred_summary orelse return;
+                    self.deferred_summary = null;
+                    try self.writeTurnSummary(summary);
+                }
+
+                fn finishDeferredTurnSummary(self: *Self) !void {
+                    const summary = self.deferred_summary orelse return;
+                    self.deferred_summary = null;
+                    if (comptime @hasField(SinkApp, "shell") and @hasDecl(@TypeOf(self.app.shell), "holdTurnSummary")) {
+                        try self.app.shell.holdTurnSummary(self.app.alloc, summary, true);
+                    } else {
+                        try self.writeTurnSummary(summary);
                     }
                 }
 
@@ -6815,6 +6872,8 @@ pub fn Runtime(comptime App: type) type {
                 /// Keeps the paths of the edits replayed, when this replay
                 /// opens the session (see `recordResumedEdit`).
                 resumed_edits: ?*change_tracker.ChangeTracker = null,
+                hold_last_summary: bool = false,
+                deferred_summary: ?types.TurnSummary = null,
 
                 const Self = @This();
 
@@ -6893,7 +6952,28 @@ pub fn Runtime(comptime App: type) type {
                 }
 
                 fn appendTurnSummary(self: *Self, summary: types.TurnSummary) !void {
+                    if (self.hold_last_summary) {
+                        try self.flushDeferredTurnSummary();
+                        self.deferred_summary = summary;
+                        return;
+                    }
                     try self.projection.appendTurnSummary(summary);
+                }
+
+                fn flushDeferredTurnSummary(self: *Self) !void {
+                    const summary = self.deferred_summary orelse return;
+                    self.deferred_summary = null;
+                    try self.projection.appendTurnSummary(summary);
+                }
+
+                fn finishDeferredTurnSummary(self: *Self) !void {
+                    const summary = self.deferred_summary orelse return;
+                    self.deferred_summary = null;
+                    if (comptime @hasDecl(Projection, "holdTurnSummary")) {
+                        try self.projection.holdTurnSummary(summary, true);
+                    } else {
+                        try self.projection.appendTurnSummary(summary);
+                    }
                 }
 
                 fn appendUserTurn(self: *Self, user: types.UserTurn, _: bool) !void {
@@ -7097,6 +7177,8 @@ pub fn Runtime(comptime App: type) type {
             /// Calls whose saved output later `read_tool_result` rows read, so
             /// those rows name them as the live session did.
             saved_output_sources: tool_presentation.ReplayedSavedOutputSources = .{},
+            in_cancelled_turn: bool = false,
+            wrote_cancelled_call: bool = false,
 
             fn deinit(self: *HistoricalSessionLabels, alloc: Allocator) void {
                 var it = self.map.iterator();
@@ -7575,6 +7657,7 @@ pub fn Runtime(comptime App: type) type {
                 .fork => {},
             }
             const visit = try replayResumedHistoryToSink(app, agent, sink, history, labels);
+            try sink.finishDeferredTurnSummary();
             switch (notice) {
                 .session => {},
                 .upgrade => {
@@ -7663,6 +7746,7 @@ pub fn Runtime(comptime App: type) type {
             labels: *HistoricalSessionLabels,
         ) !void {
             for (history) |turn| {
+                try sink.flushDeferredTurnSummary();
                 switch (turn) {
                     .compacted_summary => {},
                     .assistant => |entry| {
@@ -7687,6 +7771,9 @@ pub fn Runtime(comptime App: type) type {
                         if (promptTime(entry.user, entry.execution.turn_summary)) |at| sink.setCreatedAtMs(at);
                         try appendHistoryUserTurn(sink, entry.user, has_prior_turns.*);
                         has_prior_turns.* = true;
+                        labels.in_cancelled_turn = entry.terminal_reason == .cancelled and entry.cancellation_origin == .turn and !entry.steering_handoff and !entry.yielded;
+                        labels.wrote_cancelled_call = false;
+                        defer labels.in_cancelled_turn = false;
                         try writeExecutionHistoryToSink(app, agent, sink, entry.execution, labels);
                         if (entry.execution.turn_summary) |summary| {
                             sink.setCreatedAtMs(summary.completed_at_ms);
@@ -7699,11 +7786,11 @@ pub fn Runtime(comptime App: type) type {
                             }
                         }
                         try writeModelCallNotices(sink, final_calls, .after);
-                        var wrote_cancelled_call = false;
+                        var wrote_cancelled_call = labels.wrote_cancelled_call;
                         if (entry.cancelled_command) |presentation| {
                             try writeCancelledCommandPresentation(app, agent, sink, entry.tool_call.?, presentation, labels);
                         } else if (try cancelledCallOf(app, agent, entry)) |call| {
-                            wrote_cancelled_call = try writeCancelledCallPresentation(app, agent, sink, call, entry.cancelled_wait, labels);
+                            if (try writeCancelledCallPresentation(app, agent, sink, call, entry.cancelled_wait, labels)) wrote_cancelled_call = true;
                         } else if (try legacyOverwrittenCancelledCommandOf(app, agent, entry)) |call| {
                             try writeCancelledCommandPresentation(app, agent, sink, call, .{}, labels);
                             wrote_cancelled_call = true;
@@ -8188,6 +8275,10 @@ pub fn Runtime(comptime App: type) type {
             call.toolbox_entry = toolbox.savedEntry(call, result);
             if (try writeAnsweredQuestionResult(app, sink, call, result)) return;
             if (try writeCommittedFilePresentation(app, agent, sink, call, result)) return;
+            if (labels.in_cancelled_turn and result.status == .failure and result.command_process_presentation == null and std.mem.eql(u8, result.output, session_runtime.aborted_tool_output)) {
+                if (try writeCancelledPendingCallPresentation(app, agent, sink, model_call, labels)) labels.wrote_cancelled_call = true;
+                return;
+            }
 
             const is_command = try captured_command.isToolCall(
                 app.alloc,
@@ -9235,9 +9326,13 @@ pub fn Runtime(comptime App: type) type {
                     types.freeHistoryTurnSlice(app.alloc, next.history);
                     next.history = history;
                     next.context_history_start = 0;
-                    const revision = try agent.session_persistence.js_host_store.commit(app.alloc, next, owner.revision);
-                    owner.replaceCommitted(app.alloc, next, revision);
-                    next_owned = false;
+                    if (agent.session_persistence.js_host_store.commit(app.alloc, next, owner.revision)) |revision| {
+                        owner.replaceCommitted(app.alloc, next, revision);
+                        next_owned = false;
+                    } else |err| {
+                        if (err != error.SessionStoreUnavailable or owner.revision != null) return err;
+                        debug_trace.logf("session", "event=js_host_session_commit outcome=dropped boundary=compaction id={s} err={t}", .{ owner.state.id, err });
+                    }
                 }
             }
             agent.session.commitCompactedHistory(app.alloc, prepared);
@@ -9301,8 +9396,12 @@ pub fn Runtime(comptime App: type) type {
                 value
             else
                 return;
-            // A failed turn-end commit must not make the next turn skip its first save.
-            if (std.meta.activeTag(checkpoint) == .clear) owner.saved_turn = null;
+            // A failed turn-end commit must not make the next turn skip its first save
+            // or leave a stale checkpoint for a later .keep snapshot to persist.
+            if (std.meta.activeTag(checkpoint) == .clear) {
+                owner.saved_turn = null;
+                clearRecoveryCheckpoint(app.alloc, &owner.state.recovery_checkpoint);
+            }
             var next = snapshotCurrentState(
                 app,
                 agent,
@@ -9368,7 +9467,14 @@ pub fn Runtime(comptime App: type) type {
                 var value = owned_preferences;
                 value.deinit(app.alloc);
             }
-            const history = try agent.session.snapshotHistory(app.alloc);
+            // While the checkpoint's interrupted turn awaits `startPendingResume`,
+            // exclude that trailing copy when keeping the checkpoint so a reload
+            // does not append it twice.
+            const history = if (checkpoint == .keep and base_state.recovery_checkpoint != null and agent.session_persistence.pending_request_resume != null) blk: {
+                const items = agent.session.agent.history.items;
+                const len = if (items.len > 0 and items[items.len - 1] == .interrupted) items.len - 1 else items.len;
+                break :blk try session_runtime.snapshotOwnedContextHistory(app.alloc, items[0..len], 0, 0);
+            } else try agent.session.snapshotHistory(app.alloc);
             errdefer session_runtime.freeHistoryTurnSlice(app.alloc, history);
             const permission_state = try agent.session.snapshotPermissionState(app.alloc);
             errdefer {
@@ -11110,6 +11216,167 @@ test "js-host compaction store failure preserves live history and revision" {
     try std.testing.expectEqualStrings("revision-next", app.agent().session_persistence.js_host_session.?.revision.?);
     try std.testing.expectEqualStrings("revision-1", fake.expected_revision.?);
     try std.testing.expectEqualStrings(summary.summary, fake.committed_state.?.history[0].compacted_summary.summary);
+}
+
+test "js-host compaction succeeds without a session store and rejects conflicts and saved-session outages" {
+    const alloc = std.testing.allocator;
+    const summary: types.CompactedSummaryHistoryTurn = .{
+        .summary = @constCast("<context_handoff>new summary</context_handoff>"),
+        .removed_turn_count = 1,
+        .compaction_count = 1,
+    };
+    const turn = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("old request") }, .assistant = @constCast("old reply") } });
+    defer session_runtime.freeHistoryTurn(alloc, turn);
+
+    {
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        try configureTestPreferences(&app);
+        try Runtime(TestApp).beginFreshJsHostSession(&app, app.agent(), null);
+        try Runtime(TestApp).appendHistoryTurn(&app, app.agent(), turn);
+        try Runtime(TestApp).commitContextCompaction(&app, app.agent(), summary, null, null);
+        try std.testing.expectEqual(@as(usize, 1), app.agent().session.historyLen());
+        try std.testing.expect(app.agent().session.agent.history.items[0] == .compacted_summary);
+        try std.testing.expect(app.agent().session_persistence.js_host_session.?.revision == null);
+    }
+
+    {
+        var fake: FakeJsHostSessionStore = .{ .commit_error = error.SessionRevisionConflict };
+        defer fake.deinit(alloc);
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        try configureTestPreferences(&app);
+        app.agent().session_persistence.js_host_store = fake.store();
+        try Runtime(TestApp).beginFreshJsHostSession(&app, app.agent(), null);
+        try Runtime(TestApp).appendHistoryTurn(&app, app.agent(), turn);
+        try std.testing.expectError(error.SessionRevisionConflict, Runtime(TestApp).commitContextCompaction(&app, app.agent(), summary, null, null));
+        try std.testing.expect(app.agent().session.agent.history.items[0] == .assistant);
+    }
+
+    {
+        var fake: FakeJsHostSessionStore = .{
+            .state = try makeJsHostTestState(alloc, "saved-session", "old request", "old reply"),
+            .commit_error = error.SessionStoreUnavailable,
+        };
+        defer fake.deinit(alloc);
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        try configureTestPreferences(&app);
+        app.agent().session_persistence.js_host_store = fake.store();
+        app.requested_resume = .last;
+        try Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app, app.agent(), .session);
+        try std.testing.expectError(error.SessionStoreUnavailable, Runtime(TestApp).commitContextCompaction(&app, app.agent(), summary, null, null));
+        try std.testing.expectEqualStrings("old reply", app.agent().session.agent.history.items[0].assistant.assistant);
+        try std.testing.expectEqualStrings("revision-1", app.agent().session_persistence.js_host_session.?.revision.?);
+    }
+}
+
+test "js-host mid-turn resume keeps checkpoint across early preference save without duplicating history" {
+    const alloc = std.testing.allocator;
+    var fake: FakeJsHostSessionStore = .{
+        .state = try makeJsHostTestState(alloc, "reloaded-session", "old prompt", "old reply"),
+        .updated_at_ms = 99,
+    };
+    defer fake.deinit(alloc);
+    fake.state.?.recovery_checkpoint = try session_codec.unsentTurnCheckpoint(
+        .{ .text = @constCast("reloaded work") },
+        .{},
+        .gateway,
+        "test/model",
+    ).dupe(alloc);
+
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    app.agent().session_persistence.js_host_store = fake.store();
+    app.requested_resume = .last;
+
+    try Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app, app.agent(), .session);
+    try std.testing.expect(app.agent().session_persistence.pending_request_resume != null);
+    try std.testing.expect(app.agent().session_persistence.js_host_session.?.state.recovery_checkpoint != null);
+
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, app.agent(), "preferences", .keep);
+    const saved = fake.committed_state orelse return error.TestExpectedCommittedSnapshot;
+    try std.testing.expectEqual(@as(usize, 1), saved.history.len);
+    try std.testing.expectEqualStrings("reloaded work", saved.recovery_checkpoint.?.user.text);
+
+    var fake2: FakeJsHostSessionStore = .{ .state = try saved.dupe(alloc), .updated_at_ms = 100 };
+    defer fake2.deinit(alloc);
+    var app2 = try TestApp.init(alloc, "/workspace");
+    defer app2.deinit();
+    try configureTestPreferences(&app2);
+    app2.agent().session_persistence.js_host_store = fake2.store();
+    app2.requested_resume = .last;
+    try Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app2, app2.agent(), .session);
+    Runtime(TestApp).startPendingResume(&app2, app2.agent());
+    try std.testing.expectEqual(@as(usize, 1), app2.continued_count);
+    try std.testing.expectEqualStrings("reloaded work", app2.continued.?.user.text);
+    try std.testing.expectEqual(@as(usize, 1), app2.agent().session.historyLen());
+
+    // A preference save after queueing the continued turn (before its first turn_piece commit) still keeps the checkpoint.
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app2, app2.agent(), "preferences", .keep);
+    try std.testing.expectEqual(@as(usize, 1), fake2.committed_state.?.history.len);
+    try std.testing.expectEqualStrings("reloaded work", fake2.committed_state.?.recovery_checkpoint.?.user.text);
+
+    // Dropping the pending resume on continuation failure clears the checkpoint so later saves keep only the interrupted turn.
+    app.continue_error = error.OutOfMemory;
+    Runtime(TestApp).startPendingResume(&app, app.agent());
+    try std.testing.expect(app.agent().session_persistence.js_host_session.?.state.recovery_checkpoint == null);
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, app.agent(), "preferences", .keep);
+    try std.testing.expectEqual(@as(usize, 2), fake.committed_state.?.history.len);
+    try std.testing.expect(fake.committed_state.?.recovery_checkpoint == null);
+
+    // Failing to commit the replay anchor does not leave a pending resume behind.
+    var app3 = try TestApp.init(alloc, "/workspace");
+    defer app3.deinit();
+    try configureTestPreferences(&app3);
+    app3.agent().session_persistence.js_host_store = fake2.store();
+    app3.requested_resume = .last;
+    app3.fail_startup_resume_anchor = true;
+    try std.testing.expectError(error.TestStartupResumeAnchorFailure, Runtime(TestApp).resumeRequestedJsHostSessionWithNotice(&app3, app3.agent(), .session));
+    try std.testing.expect(app3.agent().session_persistence.pending_request_resume == null);
+}
+
+test "js-host failed turn-end commit clears recovery checkpoint so later saves stay clean" {
+    const alloc = std.testing.allocator;
+    var fake: FakeJsHostSessionStore = .{};
+    defer fake.deinit(alloc);
+    var app = try TestApp.init(alloc, "/workspace");
+    defer app.deinit();
+    try configureTestPreferences(&app);
+    app.agent().session_persistence.js_host_store = fake.store();
+    try Runtime(TestApp).beginFreshJsHostSession(&app, app.agent(), null);
+
+    const checkpoint = session_codec.unsentTurnCheckpoint(
+        .{ .text = @constCast("in-flight prompt") },
+        .{},
+        .gateway,
+        "test/model",
+    );
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, app.agent(), "turn_piece", .{
+        .set = .{ .checkpoint = &checkpoint, .turn = .{ .tool_steps = 0, .steering = 0, .context_notes = 0 } },
+    });
+    try std.testing.expect(app.agent().session_persistence.js_host_session.?.state.recovery_checkpoint != null);
+
+    // A failed .set must keep the existing checkpoint intact.
+    fake.commit_error = error.SessionStoreUnavailable;
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, app.agent(), "turn_piece", .{
+        .set = .{ .checkpoint = &checkpoint, .turn = .{ .tool_steps = 1, .steering = 0, .context_notes = 0 } },
+    });
+    try std.testing.expect(app.agent().session_persistence.js_host_session.?.state.recovery_checkpoint != null);
+
+    const finished = try session_runtime.dupeHistoryTurn(alloc, .{ .assistant = .{ .user = .{ .text = @constCast("in-flight prompt") }, .assistant = @constCast("done reply") } });
+    defer session_runtime.freeHistoryTurn(alloc, finished);
+    try Runtime(TestApp).appendHistoryTurn(&app, app.agent(), finished);
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, app.agent(), "history_turn", .clear);
+    try std.testing.expect(app.agent().session_persistence.js_host_session.?.state.recovery_checkpoint == null);
+    try std.testing.expect(app.agent().session_persistence.js_host_session.?.saved_turn == null);
+    try std.testing.expectEqualStrings("revision-next", app.agent().session_persistence.js_host_session.?.revision.?);
+
+    fake.commit_error = null;
+    Runtime(TestApp).commitJsHostSnapshotEnabled(&app, app.agent(), "preferences", .keep);
+    try std.testing.expectEqual(@as(usize, 1), fake.committed_state.?.history.len);
+    try std.testing.expect(fake.committed_state.?.recovery_checkpoint == null);
 }
 
 test "js-host resume store failures and missing records fall back to fresh sessions" {
@@ -15935,6 +16202,80 @@ test "replay renders cancelled sibling calls in call order for new and pre-fix m
         try std.testing.expectEqualStrings("sleep 9", details[1].command_display.?);
         try std.testing.expectEqualStrings("read_file", details[2].tool_name);
         try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, details[2].outcome.?);
+    }
+}
+
+test "replay renders aborted execution tool results as cancelled only in cancelled turns" {
+    const alloc = std.testing.allocator;
+    const c1: types.ToolCall = .{ .id = "c1", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 6\"}" };
+    const c2: types.ToolCall = .{ .id = "c2", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"echo ok\"}" };
+    const c3: types.ToolCall = .{ .id = "c3", .name = "shell", .arguments_json = "{\"action\":\"run\",\"command\":\"sleep 6\"}" };
+    const aborted = session_runtime.aborted_tool_output;
+    const ok_out = "{\"state\":\"completed\",\"exit_code\":0,\"duration_ms\":10,\"output_delta\":\"ok\\n\"}";
+    var calls = [_]types.ToolCall{ c1, c2, c3 };
+    var results = [_]types.PersistedToolResult{
+        .{ .tool_call_id = @constCast("c1"), .tool_name = @constCast("shell"), .status = .failure, .output = @constCast(aborted), .output_bytes = aborted.len, .stored_output_bytes = aborted.len },
+        .{ .tool_call_id = @constCast("c2"), .tool_name = @constCast("shell"), .status = .success, .output = @constCast(ok_out), .output_bytes = ok_out.len, .stored_output_bytes = ok_out.len, .command_process_presentation = .{ .exit_code = 0 } },
+        .{ .tool_call_id = @constCast("c3"), .tool_name = @constCast("shell"), .status = .failure, .output = @constCast(aborted), .output_bytes = aborted.len, .stored_output_bytes = aborted.len },
+    };
+    var steps = [_]types.ToolExecutionStep{.{ .assistant = @constCast("Running tools."), .tool_calls = &calls, .tool_results = &results }};
+    const cancelled_history = [_]types.HistoryTurn{.{ .interrupted = .{
+        .user = .{ .text = @constCast("run three") },
+        .execution = .{ .tool_steps = &steps },
+        .terminal_reason = .cancelled,
+    } }};
+    {
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        var source_runtime: transcript_runtime.TranscriptRuntime = .{};
+        defer source_runtime.deinit(alloc);
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(app.alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){ .app = &app, .projection = &projection, .labels = &labels };
+        try Runtime(TestApp).replayHistoryToSink(&app, (&app).agent(), &sink, &cancelled_history, &labels);
+        try std.testing.expect(labels.wrote_cancelled_call);
+        try std.testing.expect(!labels.in_cancelled_turn);
+        const details = projection.runtime.notebook.tool_details.items;
+        try std.testing.expectEqual(@as(usize, 3), details.len);
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, details[0].outcome.?);
+        try std.testing.expectEqual(types.ToolOutcomeKind.completed, details[1].outcome.?);
+        try std.testing.expectEqual(types.ToolOutcomeKind.cancelled, details[2].outcome.?);
+    }
+    {
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        try replayHistoryForTest(&app, &cancelled_history);
+        try std.testing.expectEqual(@as(usize, 2), app.cancelled_command_detail_count);
+        for (app.raw_transcript_classes.items) |class| {
+            try std.testing.expect(class != .turn_cancellation);
+        }
+    }
+    {
+        var single_calls = [_]types.ToolCall{c1};
+        var single_results = [_]types.PersistedToolResult{results[0]};
+        var single_steps = [_]types.ToolExecutionStep{.{ .tool_calls = &single_calls, .tool_results = &single_results }};
+        const non_cancelled = [_]types.HistoryTurn{
+            .{ .assistant = .{ .user = .{ .text = @constCast("normal") }, .assistant = @constCast("done"), .execution = .{ .tool_steps = &single_steps } } },
+            .{ .interrupted = .{ .user = .{ .text = @constCast("failed") }, .execution = .{ .tool_steps = &single_steps }, .terminal_reason = .failed } },
+        };
+        var app = try TestApp.init(alloc, "/workspace");
+        defer app.deinit();
+        var source_runtime: transcript_runtime.TranscriptRuntime = .{};
+        defer source_runtime.deinit(alloc);
+        var projection = try resume_projection.ResumeProjection.initEmpty(alloc, &source_runtime, 0, 1);
+        defer projection.deinit();
+        var labels = Runtime(TestApp).HistoricalSessionLabels{ .workspace_root = app.workspace_root };
+        defer labels.deinit(app.alloc);
+        var sink = Runtime(TestApp).DetachedHistorySink(@TypeOf(projection)){ .app = &app, .projection = &projection, .labels = &labels };
+        try Runtime(TestApp).replayHistoryToSink(&app, (&app).agent(), &sink, &non_cancelled, &labels);
+        try std.testing.expect(!labels.wrote_cancelled_call);
+        try std.testing.expect(!labels.in_cancelled_turn);
+        const details = projection.runtime.notebook.tool_details.items;
+        try std.testing.expectEqual(@as(usize, 2), details.len);
+        try std.testing.expectEqual(types.ToolOutcomeKind.failed, details[0].outcome.?);
+        try std.testing.expectEqual(types.ToolOutcomeKind.failed, details[1].outcome.?);
     }
 }
 

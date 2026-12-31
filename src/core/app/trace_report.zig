@@ -494,7 +494,7 @@
 //!   of the footer, the one the keys go to, when a frame changed it, as
 //!   `surface=<name> was=<name> cols=<n> rows=<n>`. A name is `composer`,
 //!   `full_transcript`, `file_approval`, `approval`, `question`,
-//!   `wait_card`, `compact_command`, or a picker, such as `models`, `slash`,
+//!   `compact_command`, or a picker, such as `models`, `slash`,
 //!   or `file`. `status` events record footer worker status transitions using
 //!   only enum tags and attempt counts (such as `waiting attempt=2 cause=offline`,
 //!   `retrying attempt=2`, `api_status`, or `cleared`). They never hold keys or text the person typed.
@@ -764,17 +764,22 @@ const Records = struct {
 
     /// A string inside an array.
     noinline fn itemText(self: *Records, value: []const u8) !void {
-        try self.json.write(try validUtf8(self.arena, value));
+        try self.json.write(try text_utils.maskSecretsCutShort(self.arena, try validUtf8(self.arena, value)));
     }
 
-    noinline fn text(self: *Records, name: []const u8, value: []const u8) !void {
+    /// Writes an already-masked string field after checking UTF-8.
+    noinline fn rawText(self: *Records, name: []const u8, value: []const u8) !void {
         try self.json.objectField(name);
         try self.json.write(try validUtf8(self.arena, value));
     }
 
+    noinline fn text(self: *Records, name: []const u8, value: []const u8) !void {
+        try self.rawText(name, try text_utils.maskSecretsCutShort(self.arena, try validUtf8(self.arena, value)));
+    }
+
     /// Text with obvious secrets replaced by `[redacted]`.
     noinline fn masked(self: *Records, name: []const u8, value: []const u8) !void {
-        try self.text(name, try text_utils.maskSecretsCutShort(self.arena, value));
+        try self.text(name, value);
     }
 
     /// Text that is left out when it is empty.
@@ -789,7 +794,7 @@ const Records = struct {
 
     /// A tool payload masked as `maskToolText` masks it.
     noinline fn maskedTool(self: *Records, name: []const u8, value: []const u8) !void {
-        try self.text(name, try maskToolText(self.arena, value));
+        try self.rawText(name, try maskToolText(self.arena, value));
     }
 
     /// A masked tool payload that is left out when it is empty.
@@ -3211,7 +3216,7 @@ noinline fn writeToolPayload(r: *Records, name: []const u8, body: []const u8, bo
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return;
     var key_buf: [64]u8 = undefined;
-    try r.text(name, trimmed);
+    try r.rawText(name, trimmed);
     try r.uint(joinKey(&key_buf, name, "_bytes"), total_bytes);
     if (total_bytes > kept.len) try r.uint(joinKey(&key_buf, name, "_omitted_bytes"), total_bytes - kept.len);
 }
@@ -3321,7 +3326,8 @@ fn writeToolResultPreview(r: *Records, body: []const u8, total_bytes: u32) !void
     const masked = try maskToolText(r.arena, std.mem.trim(u8, body, " \t\r\n"));
     const trimmed = std.mem.trim(u8, masked, " \t\r\n");
     if (trimmed.len == 0) return;
-    try r.text("result_preview", text_utils.utf8PrefixByBytes(firstUsefulPreviewLine(trimmed), result_preview_max_bytes));
+    const preview = text_utils.utf8PrefixByBytes(firstUsefulPreviewLine(trimmed), result_preview_max_bytes);
+    try r.rawText("result_preview", preview);
     try r.number("result_bytes", total_bytes);
 }
 
@@ -7492,13 +7498,13 @@ fn checkSubagentText(fuzzed: []const u8) !void {
             if (name.len == 0) {
                 try expectAbsent(record, field);
             } else {
-                try std.testing.expectEqualStrings(try text_utils.dupeValidUtf8(ta, name), try testString(record, field));
+                try std.testing.expectEqualStrings(try text_utils.maskSecretsCutShort(ta, try text_utils.dupeValidUtf8(ta, name)), try testString(record, field));
             }
         }
         const masked = try text_utils.maskSecretsCutShort(ta, text);
         const kept = text_utils.utf8PrefixByBytes(masked, subagent_text_max_bytes);
         inline for (.{ "last_reason", "title", "status" }) |field| {
-            try std.testing.expectEqualStrings(try text_utils.dupeValidUtf8(ta, kept), try testString(record, field));
+            try std.testing.expectEqualStrings(try text_utils.maskSecretsCutShort(ta, try text_utils.dupeValidUtf8(ta, kept)), try testString(record, field));
             if (kept.len < masked.len) {
                 try std.testing.expectEqual(@as(i64, @intCast(masked.len)), try testInt(record, field ++ "_bytes"));
             } else try expectAbsent(record, field ++ "_bytes");
@@ -7508,7 +7514,7 @@ fn checkSubagentText(fuzzed: []const u8) !void {
             // The ring kept nothing, such as a first word that holds a URL.
             try expectAbsent(record, "task");
         } else {
-            try std.testing.expectEqualStrings(try text_utils.dupeValidUtf8(ta, task), try testString(record, "task"));
+            try std.testing.expectEqualStrings(try text_utils.maskSecretsCutShort(ta, try text_utils.dupeValidUtf8(ta, task)), try testString(record, "task"));
         }
         try std.testing.expectEqual(@as(i64, @intCast(prompt.len)), try testInt(record, "task_bytes"));
         try std.testing.expectEqual(@as(i64, 1), try testInt(try trace.one("subagent_turn"), "subagent_id"));
@@ -7805,6 +7811,70 @@ test "trace tool payloads mask a secret that a line break splits" {
     const preview = try testString(try trace.nth("tool_call", 0), "result_preview");
     try std.testing.expect(std.mem.find(u8, preview, " ok") != null);
     try std.testing.expect(std.mem.find(u8, preview, " end") != null);
+}
+
+test "trace export masks newline-split standalone tokens inside curl user values" {
+    diagnostics.resetForTest();
+    defer diagnostics.resetForTest();
+    const sk = "sk-proj-" ++ text_utils.repeat("aB1c", 8);
+    const vck = "vck_" ++ text_utils.repeat("xY2z", 8);
+    const ghp = "ghp_" ++ text_utils.repeat("mN3p", 9);
+    const pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+
+    diagnostics.recordToolCallResult(.{
+        .name = "shell",
+        .arguments_json = "{\"command\":\"echo hi\\ncurl -u user:" ++ sk ++ "\\nSPLITESC2 ok\"}",
+        .model_output = "curl -u " ++ sk ++ "\nSPLITREAL1 ok",
+        .outcome = .command_failed,
+        .started_at_ms = io_mod.milliTimestamp(),
+    });
+    diagnostics.recordToolCallResult(.{
+        .name = "shell",
+        .arguments_json = "{\"command\":\"echo hi\\ncurl --user=" ++ vck ++ "\\nSPLITVCK3 ok\"}",
+        .model_output = "curl -u alice:secret\nKEEPSAFE4",
+        .outcome = .command_failed,
+        .started_at_ms = io_mod.milliTimestamp(),
+    });
+    diagnostics.recordToolCallResult(.{
+        .name = "shell",
+        .arguments_json = "{\"command\":\"curl -u '-----BEGIN PRIVATE KEY-----\\n" ++ pem_body ++ "\\n-----END PRIVATE KEY-----'\\nKEEPPEM5\"}",
+        .model_output = "ok",
+        .outcome = .succeeded,
+        .started_at_ms = io_mod.milliTimestamp(),
+    });
+
+    var user_msg = ("curl -u " ++ sk ++ "\nSPLITTR1 ok").*;
+    var dq_msg = "curl -u \"API_KEY=foo bar\nSPLITTR4\" ok".*;
+    var dq_pw_msg = "curl -u \"password=foo bar\nSPLITTR5\" ok".*;
+    var entries = [_]TestTranscriptEntry{
+        .{ .user_turn = .{ .id = 1, .turn = .{ .text = &user_msg } } },
+        .{ .raw_bytes = .{ .id = 2, .bytes = "curl -u user:" ++ ghp ++ "\nSPLITTR2 ok" } },
+        .{ .raw_bytes = .{ .id = 3, .bytes = "curl -u \"" ++ sk ++ "\nSPLITTR3\" ok" } },
+        .{ .raw_bytes = .{ .id = 4, .bytes = "curl -u alice:secret\nKEEPTR4" } },
+        .{ .user_turn = .{ .id = 5, .turn = .{ .text = &dq_msg } } },
+        .{ .raw_bytes = .{ .id = 6, .bytes = "curl -u \"API_KEY=foo\"bar\nKEEPTR5" } },
+        .{ .raw_bytes = .{ .id = 7, .bytes = "curl -u \"API_KEY=foo bar\"\nKEEPTR6" } },
+        .{ .user_turn = .{ .id = 8, .turn = .{ .text = &dq_pw_msg } } },
+    };
+
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try writeToolCalls(&w.records, &.{}, null, 0, false);
+    var command_lines: CommandLines = .empty;
+    var secrets: text_utils.SecretValues = .{};
+    var masking: PieceMasking = .{};
+    try writeTranscript(&w.records, try prepareTranscript(&w.records, &entries, &command_lines, &secrets, &masking));
+
+    const written = w.out.written();
+    for ([_][]const u8{ "SPLITREAL1", "SPLITESC2", "SPLITVCK3", "SPLITTR1", "SPLITTR2", "SPLITTR3", "SPLITTR4", "SPLITTR5", pem_body }) |hidden| {
+        try expectNotIn(written, hidden);
+    }
+    try std.testing.expect(secrets.seen.contains("API_KEY=foo barSPLITTR4"));
+    try std.testing.expect(secrets.seen.contains("password=foo barSPLITTR5"));
+    try std.testing.expect(!secrets.seen.contains("API_KEY=foo\"barKEEPTR5"));
+    for ([_][]const u8{ "KEEPSAFE4", "KEEPPEM5", "KEEPTR4", "KEEPTR6" }) |kept| {
+        try std.testing.expect(std.mem.find(u8, written, kept) != null);
+    }
 }
 
 test "trace tool payloads cut at the ring's bound keep whole characters" {
@@ -10742,14 +10812,12 @@ fn checkTextRoundTrip(input: []const u8) !void {
     defer trace.deinit();
     const a = trace.arena.allocator();
     const record = try trace.one("probe");
-    const plain = try text_utils.dupeValidUtf8(a, input);
-    try std.testing.expectEqualStrings(plain, try testString(record, "plain"));
-    try std.testing.expectEqualStrings(plain, record.get("items").?.array.items[0].string);
-    const masked = try text_utils.dupeValidUtf8(a, try text_utils.maskSecretsCutShort(a, input));
+    const masked = try text_utils.maskSecretsCutShort(a, try text_utils.dupeValidUtf8(a, input));
+    try std.testing.expectEqualStrings(masked, try testString(record, "plain"));
+    try std.testing.expectEqualStrings(masked, record.get("items").?.array.items[0].string);
     try std.testing.expectEqualStrings(masked, try testString(record, "masked"));
     const neutral = try testString(record, "neutral");
     try std.testing.expect(std.mem.count(u8, neutral, "web_search") >= std.mem.count(u8, input, "web_search"));
-    if (std.unicode.utf8ValidateSlice(input)) try std.testing.expectEqualStrings(input, try testString(record, "plain"));
 }
 
 /// The most bytes of an input that `fuzzRecordText` reads. A saved input past it
@@ -11579,4 +11647,24 @@ test "the trace's settings come from the home its snapshot took, not the one the
     defer trace.deinit();
     const settings = try trace.one("settings");
     try expectEndsWith(try testString(settings, "unreadable"), "settings.json");
+}
+
+test "single_url_rule: Records.text and itemText mask URLs" {
+    const w = try TestWriter.create();
+    defer w.destroy();
+    try w.records.begin("probe");
+    try w.records.text("t", "https://tok_test_TR1@example.com/y");
+    try w.records.beginArray("items");
+    try w.records.itemText("https://tok_test_TR2@example.com/z");
+    try w.records.endArray();
+    try w.records.end();
+    var trace = try w.trace();
+    defer trace.deinit();
+    const probe = try trace.one("probe");
+    const t = try testString(probe, "t");
+    const item = probe.get("items").?.array.items[0].string;
+    try std.testing.expect(std.mem.find(u8, t, "https://[redacted]@example.com/") != null);
+    try std.testing.expect(std.mem.find(u8, item, "https://[redacted]@example.com/") != null);
+    try std.testing.expect(std.mem.find(u8, t, "tok_test_TR1") == null);
+    try std.testing.expect(std.mem.find(u8, item, "tok_test_TR2") == null);
 }

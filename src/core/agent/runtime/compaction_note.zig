@@ -22,7 +22,7 @@ const CancelHint = enum {
 
     fn sentence(self: CancelHint) []const u8 {
         return switch (self) {
-            .escape_key => "Press Esc to cancel.",
+            .escape_key => "Press esc to cancel.",
             .stop_prompt => "Stop this prompt to cancel.",
         };
     }
@@ -53,7 +53,7 @@ test "a manual compaction on an OpenAI or Anthropic model notes that their saved
     const alloc = std.testing.allocator;
     const terminal = (try manualCompactionNote(alloc, TestRoute.route, "anthropic/claude-fable-5.2", .escape_key)).?;
     defer alloc.free(terminal);
-    try std.testing.expectEqualStrings("Compaction can drop the saved thinking of anthropic/claude-fable-5.2, so the next reply may miss some context. Press Esc to cancel.", terminal);
+    try std.testing.expectEqualStrings("Compaction can drop the saved thinking of anthropic/claude-fable-5.2, so the next reply may miss some context. Press esc to cancel.", terminal);
     const editor = (try manualCompactionNote(alloc, TestRoute.route, "openai/gpt-6.1-sol", .stop_prompt)).?;
     defer alloc.free(editor);
     try std.testing.expectEqualStrings("Compaction can drop the saved thinking of openai/gpt-6.1-sol, so the next reply may miss some context. Stop this prompt to cancel.", editor);

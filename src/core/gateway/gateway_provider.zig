@@ -3389,3 +3389,42 @@ test "CapabilityResolver.loadWithin and startLoad still fetch live over a saved 
         try std.testing.expectEqual(@as(usize, 0), gated.calls.load(.seq_cst));
     }
 }
+
+test "CapabilityResolver.holdsCatalogFor and CatalogLoad.serves isolate fx login accounts and teams" {
+    defer token_pass_team.clear();
+    token_pass_team.clear();
+    const alloc = std.testing.allocator;
+    const acct_a = credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_1", "team_1", "acct_a");
+    const acct_a_renewed = credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_2", "team_1", "acct_a");
+    const acct_b = credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_1", "team_1", "acct_b");
+    const team_b = credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_1", "team_2", "acct_a");
+    const accountless = credentials.catalogAccessForCredentialAndAccount(.fx_login, "tok_1", "team_1", null);
+
+    var fake: FakeCatalog = .{ .outcome = .ready };
+    const provider = fake.provider();
+    var resolver: CapabilityResolver = .{};
+    defer resolver.deinit(alloc);
+    var owned = try testCatalogOf(alloc, &.{"provider/alpha"});
+    resolver.adoptOwnedCatalog(alloc, provider, acct_a, &owned);
+
+    try std.testing.expect(resolver.holdsCatalogFor(provider, acct_a, .live));
+    try std.testing.expect(resolver.holdsCatalogFor(provider, acct_a_renewed, .live));
+    try std.testing.expect(resolver.holdsCatalogFor(provider, acct_a.withExplicitAuthority(), .live));
+    try std.testing.expect(!resolver.holdsCatalogFor(provider, acct_b, .any));
+    try std.testing.expect(!resolver.holdsCatalogFor(provider, team_b, .any));
+    try std.testing.expect(!resolver.holdsCatalogFor(provider, accountless, .any));
+
+    const load: CatalogLoad = .{
+        .provider = provider,
+        .input = .{ .access = acct_a, .endpoint = "/v1/models" },
+        .started_ms = 0,
+        .generation = 1,
+        .ended_fd = null,
+    };
+    try std.testing.expect(load.serves(provider, acct_a));
+    try std.testing.expect(load.serves(provider, acct_a_renewed));
+    try std.testing.expect(load.serves(provider, acct_a.withExplicitAuthority()));
+    try std.testing.expect(!load.serves(provider, acct_b));
+    try std.testing.expect(!load.serves(provider, team_b));
+    try std.testing.expect(!load.serves(provider, accountless));
+}

@@ -474,10 +474,11 @@ fn consumeSseCallbacks(
     var reducer = try responses_protocol.Reducer.init(alloc, conversation);
     defer reducer.deinit(alloc);
     reducer.secrets = secrets;
-    var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .progress = progress };
+    var sse: sse_stream.Reader = .{ .max_event_bytes = max_sse_line_bytes, .max_total_bytes = limits.aggregate_bytes, .progress = progress };
     defer sse.deinit(alloc);
     const stream_limits = responses_protocol.StreamLimits{
         .aggregate_bytes = limits.aggregate_bytes,
+        .count_json_bytes = false,
         .events = limits.events,
         .tool_calls = limits.tool_calls,
         .tool_identity_bytes = limits.tool_identity_bytes,
@@ -502,6 +503,7 @@ fn consumeSseCallbacks(
 fn mapReducerError(err: anyerror) anyerror {
     return switch (err) {
         error.EventTooLarge => error.OpenAICodexSseEventTooLarge,
+        error.StreamTooLarge => error.OpenAICodexResourceLimitExceeded,
         error.InvalidEvent => error.InvalidOpenAICodexSseEvent,
         error.MalformedEvent => error.MalformedOpenAICodexSseEvent,
         error.StreamIncomplete => error.OpenAICodexStreamIncomplete,
@@ -581,6 +583,49 @@ test "OpenAI Codex omits reasoning when effort is auto" {
     defer std.testing.allocator.free(auto_body);
     try std.testing.expectEqualStrings(omitted, auto_body);
     try std.testing.expect(std.mem.find(u8, auto_body, "\"reasoning\"") == null);
+}
+
+test "codex request ignores omit reasoning summary" {
+    const alloc = std.testing.allocator;
+    const messages = [_]types.ChatMessage{.{ .role = .user, .content = "Hello." }};
+    const base_default = try buildRequest(alloc, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .omit_reasoning_summary = false },
+    });
+    defer alloc.free(base_default);
+    const omit_default = try buildRequest(alloc, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .none,
+        .provider_options = .{ .omit_reasoning_summary = true },
+    });
+    defer alloc.free(omit_default);
+    try std.testing.expectEqualStrings(base_default, omit_default);
+    try std.testing.expect(std.mem.find(u8, omit_default, "reasoningSummary") == null);
+
+    const base_reasoning = try buildRequest(alloc, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .auto,
+        .provider_options = .{ .reasoning = types.ReasoningEffort.literal("high"), .fast = true, .omit_reasoning_summary = false },
+    });
+    defer alloc.free(base_reasoning);
+    const omit_reasoning = try buildRequest(alloc, .{
+        .model = "gpt-5.4",
+        .instructions = &.{},
+        .messages = &messages,
+        .tool_choice = .auto,
+        .provider_options = .{ .reasoning = types.ReasoningEffort.literal("high"), .fast = true, .omit_reasoning_summary = true },
+    });
+    defer alloc.free(omit_reasoning);
+    try std.testing.expectEqualStrings(base_reasoning, omit_reasoning);
+    try std.testing.expect(std.mem.find(u8, omit_reasoning, "\"summary\":\"auto\"") != null);
+    try std.testing.expect(std.mem.find(u8, omit_reasoning, "reasoningSummary") == null);
 }
 
 test "OpenAI Codex sends the instructions as one developer item first in input" {
@@ -1281,7 +1326,7 @@ test "OpenAI Codex rejects cumulative event and byte limits" {
     const terminal_event = "data: " ++ terminal_json ++ "\n\n";
     const completion = try consumeOpenAICodexTestSse(
         terminal_event,
-        .{ .events = 1, .aggregate_bytes = terminal_json.len },
+        .{ .events = 1, .aggregate_bytes = terminal_event.len },
     );
     defer freeOpenAICodexTestCompletion(completion);
 
@@ -1294,8 +1339,214 @@ test "OpenAI Codex rejects cumulative event and byte limits" {
     try expectOpenAICodexSseError(
         error.OpenAICodexResourceLimitExceeded,
         terminal_event,
-        .{ .aggregate_bytes = terminal_json.len - 1 },
+        .{ .aggregate_bytes = terminal_event.len - 1 },
     );
+}
+
+test "OpenAI Codex caps total SSE bytes including ignored comment lines" {
+    const terminal = "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+    const pad = ": pad\n\n";
+
+    // A normal stream under the default cap still succeeds.
+    {
+        const normal = try consumeOpenAICodexTestSse(
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"hello\"}\n\n" ++ terminal,
+            .{},
+        );
+        defer freeOpenAICodexTestCompletion(normal);
+        try std.testing.expectEqualStrings("hello", normal.content.?);
+    }
+
+    // Stream of `: pad\n\n` comments exceeding a bounded limit while the single
+    // `data:` JSON payload stays far below the limit.
+    {
+        var wire: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer wire.deinit();
+        for (0..32) |_| try wire.writer.writeAll(pad);
+        try wire.writer.writeAll(terminal);
+        const bytes = wire.written();
+
+        const exact = try consumeOpenAICodexTestSse(bytes, .{ .aggregate_bytes = bytes.len });
+        freeOpenAICodexTestCompletion(exact);
+        try expectOpenAICodexSseError(
+            error.OpenAICodexResourceLimitExceeded,
+            bytes,
+            .{ .aggregate_bytes = bytes.len - 1 },
+        );
+    }
+
+    // Default `completeFromStream` cap (`max_sse_aggregate_bytes`) accepts exact
+    // 64 MiB of ignored wire bytes plus terminal event and rejects 64 MiB + 1
+    // (stopping before draining an extra 1 MiB tail).
+    {
+        const CommentStream = struct {
+            interface: std.Io.Reader,
+            buf: [64 * 1024]u8 = undefined,
+            pattern: []const u8,
+            repeat_end: usize,
+            prefix_end: usize,
+            tail: []const u8,
+            pos: usize = 0,
+
+            fn init(self: *@This(), pattern: []const u8, prefix_bytes: usize, tail: []const u8) void {
+                self.* = .{
+                    .interface = .{
+                        .vtable = &.{ .stream = std.Io.Reader.failing.vtable.stream, .readVec = readVec },
+                        .buffer = &self.buf,
+                        .seek = 0,
+                        .end = 0,
+                    },
+                    .pattern = pattern,
+                    .repeat_end = (prefix_bytes / pattern.len) * pattern.len,
+                    .prefix_end = prefix_bytes,
+                    .tail = tail,
+                };
+            }
+
+            fn fill(self: *@This(), dest: []u8) std.Io.Reader.Error!usize {
+                const total = self.prefix_end + self.tail.len;
+                if (self.pos >= total) return error.EndOfStream;
+                if (self.pos < self.repeat_end) {
+                    const offset = self.pos % self.pattern.len;
+                    const n = @min(dest.len, @min(self.pattern.len - offset, self.repeat_end - self.pos));
+                    @memcpy(dest[0..n], self.pattern[offset .. offset + n]);
+                    self.pos += n;
+                    return n;
+                }
+                if (self.pos < self.prefix_end) {
+                    const rem = self.prefix_end - self.repeat_end;
+                    const offset = self.pos - self.repeat_end;
+                    const n = @min(dest.len, rem - offset);
+                    for (0..n) |i| {
+                        const idx = offset + i;
+                        dest[i] = if (idx == rem - 1) '\n' else if (idx == 0) ':' else 'a';
+                    }
+                    self.pos += n;
+                    return n;
+                }
+                const offset = self.pos - self.prefix_end;
+                const n = @min(dest.len, self.tail.len - offset);
+                @memcpy(dest[0..n], self.tail[offset .. offset + n]);
+                self.pos += n;
+                return n;
+            }
+
+            fn readVec(reader: *std.Io.Reader, data: [][]u8) std.Io.Reader.Error!usize {
+                const self: *@This() = @alignCast(@fieldParentPtr("interface", reader));
+                for (data) |dest| if (dest.len > 0) return self.fill(dest);
+                const dest = reader.buffer[reader.end..];
+                if (dest.len == 0) return 0;
+                reader.end += try self.fill(dest);
+                return 0;
+            }
+        };
+
+        const runDefault = struct {
+            fn call(pattern: []const u8, total_bytes: usize, tail: []const u8, read_out: *usize) !void {
+                var stream: CommentStream = undefined;
+                stream.init(pattern, total_bytes - tail.len, tail);
+                defer read_out.* = stream.pos;
+                var cancel = std.atomic.Value(bool).init(false);
+                var delivery = stream_provider.DeliveryCertainty.init();
+                var evidence: stream_provider.AttemptEvidence = .{};
+                var ctx: u8 = 0;
+                var result = try completeFromStream(std.testing.allocator, .{
+                    .credential = .{ .direct = .{ .source = .chatgpt_subscription } },
+                    .model = "gpt-5.4",
+                    .retry_count = 0,
+                    .messages = &.{},
+                    .tool_choice = .auto,
+                    .provider_options = .{},
+                    .trace_ctx = .{},
+                    .content_capture_limit = null,
+                    .delivery = &delivery,
+                    .attempt_evidence = &evidence,
+                    .events = .{
+                        .context = &ctx,
+                        .emit_fn = struct {
+                            fn ignore(_: *anyopaque, _: stream_provider.Event) void {}
+                        }.ignore,
+                    },
+                    .cancel_flag = &cancel,
+                }, &stream.interface, null);
+                result.deinit(std.testing.allocator);
+            }
+        }.call;
+
+        var long_comment: [64 * 1024]u8 = @splat('a');
+        long_comment[0] = ':';
+        long_comment[long_comment.len - 1] = '\n';
+
+        var read_bytes: usize = 0;
+        try runDefault(&long_comment, max_sse_aggregate_bytes, terminal, &read_bytes);
+        try std.testing.expectEqual(max_sse_aggregate_bytes, read_bytes);
+
+        try std.testing.expectError(
+            error.OpenAICodexResourceLimitExceeded,
+            runDefault(&long_comment, max_sse_aggregate_bytes + 1, terminal, &read_bytes),
+        );
+
+        try std.testing.expectError(
+            error.OpenAICodexResourceLimitExceeded,
+            runDefault(&long_comment, max_sse_aggregate_bytes + 1024 * 1024, terminal, &read_bytes),
+        );
+        try std.testing.expect(read_bytes <= max_sse_aggregate_bytes + long_comment.len);
+        try std.testing.expect(gateway_client.networkFailureEvidence(error.OpenAICodexResourceLimitExceeded, .possibly_sent) == null);
+    }
+
+    // Fixed-seed check across varied comment padding lengths, ignored SSE fields,
+    // and split read-buffer sizes.
+    {
+        var prng = std.Random.DefaultPrng.init(0x636f6465_78535345);
+        const random = prng.random();
+        var wire: std.Io.Writer.Allocating = .init(std.testing.allocator);
+        defer wire.deinit();
+        var read_buf: [64]u8 = undefined;
+
+        for (0..64) |_| {
+            wire.clearRetainingCapacity();
+            const line_count = random.intRangeAtMost(usize, 1, 24);
+            for (0..line_count) |_| {
+                switch (random.intRangeAtMost(u8, 0, 4)) {
+                    0 => try wire.writer.writeAll(pad),
+                    1 => {
+                        try wire.writer.writeByte(':');
+                        try wire.writer.splatByteAll('x', random.intRangeAtMost(usize, 0, 128));
+                        try wire.writer.writeAll(if (random.boolean()) "\r\n" else "\n");
+                    },
+                    2 => try wire.writer.writeAll("event: ping\n"),
+                    3 => try wire.writer.writeAll("retry: 1000\r\n"),
+                    else => try wire.writer.writeByte('\n'),
+                }
+            }
+            const delta_event = "data: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":\"ok\"}\n\n";
+            if (random.boolean()) try wire.writer.writeAll(delta_event);
+            try wire.writer.writeAll(terminal);
+
+            const bytes = wire.written();
+            const chunk_len = random.intRangeAtMost(usize, 1, read_buf.len);
+            var cancelled = std.atomic.Value(bool).init(false);
+            var ctx: u8 = 0;
+            const callbacks: responses_protocol.StreamCallbacks = .{
+                .context = &ctx,
+                .on_content = struct {
+                    fn ignore(_: *anyopaque, _: []const u8) void {}
+                }.ignore,
+            };
+
+            var exact_fixed: std.Io.Reader = .fixed(bytes);
+            var exact_limited = exact_fixed.limited(.unlimited, read_buf[0..chunk_len]);
+            const ok = try consumeSseCallbacks(std.testing.allocator, &exact_limited.interface, callbacks, &cancelled, null, .{ .aggregate_bytes = bytes.len }, null, .{}, &.{});
+            freeOpenAICodexTestCompletion(ok);
+
+            var over_fixed: std.Io.Reader = .fixed(bytes);
+            var over_limited = over_fixed.limited(.unlimited, read_buf[0..chunk_len]);
+            try std.testing.expectError(
+                error.OpenAICodexResourceLimitExceeded,
+                consumeSseCallbacks(std.testing.allocator, &over_limited.interface, callbacks, &cancelled, null, .{ .aggregate_bytes = bytes.len - 1 }, null, .{}, &.{}),
+            );
+        }
+    }
 }
 
 test "OpenAI Codex gives an oversized call id an fx id and rejects an oversized tool name" {

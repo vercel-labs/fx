@@ -301,6 +301,9 @@ pub const ActiveSessionState = struct {
     credential_source: ?types.CredentialSource = null,
     credential_refresh_after_ms: ?i64 = null,
     account_id: ?[]const u8 = null,
+    bound_source: ?types.CredentialSource = null,
+    bound_account_id: ?[]u8 = null,
+    bound_gateway_team: ?[]u8 = null,
     agent_step_limit: usize,
     /// The settings this session's turns run with: the server's, with the
     /// session's own speeds and effort. Its lists borrow the server's, which
@@ -344,10 +347,9 @@ pub const ActiveSessionState = struct {
     /// Images the host staged from its store for the journal it opens next.
     /// Owned by the server allocator; cleared once the journal opens.
     staged_images: session_codec.StagedImages = .{},
-    /// What the last open that found images missing needs staged, all told:
-    /// an open turn's tool images can take a session past one window and one
-    /// prompt, and what a running session held must reopen.
-    staging_needed: StagedTotals = .{},
+    /// The missing image names the last open reported, eligible to stage past
+    /// `max_staged_images` up to `max_open_staged_images`. Owned by `state.alloc`.
+    staging_needed: std.array_hash_map.Auto(session_codec.ImageName, void) = .empty,
 
     pub fn retainGrant(self: *ActiveSessionState, alloc: Allocator, tool_name: []const u8, target_path: []const u8, shell_epoch: u64) !void {
         for (self.session_grants) |*grant| {
@@ -682,7 +684,7 @@ pub const ServerState = struct {
     }
 };
 
-fn credentialMatchesProvider(
+noinline fn credentialMatchesProvider(
     source: ?types.CredentialSource,
     provider: model_provider.ProviderId,
 ) bool {
@@ -720,7 +722,7 @@ fn optionalBytesEqual(a: ?[]const u8, b: ?[]const u8) bool {
     return std.mem.eql(u8, left, right);
 }
 
-fn sameCredentialAuthority(
+noinline fn sameCredentialAuthority(
     source_a: ?types.CredentialSource,
     account_a: ?[]const u8,
     team_a: ?[]const u8,
@@ -731,11 +733,23 @@ fn sameCredentialAuthority(
     return source_a == source_b and optionalBytesEqual(account_a, account_b) and optionalBytesEqual(team_a, team_b);
 }
 
+fn refreshableAuthorityMatches(
+    expected_source: types.CredentialSource,
+    expected_account: ?[]const u8,
+    expected_team: ?[]const u8,
+    allow_missing_account: bool,
+    cred: *const credentials.Credential,
+) bool {
+    const account = if (allow_missing_account and expected_account == null) cred.accountId() else expected_account;
+    const team = if (expected_source != .fx_login or expected_team == null) cred.gatewayTeam() else expected_team;
+    return sameCredentialAuthority(expected_source, account, team, cred.source, cred.accountId(), cred.gatewayTeam());
+}
+
 /// Transfers credential storage after the caller has stopped its prior borrowers.
 /// Makes `credential` the server's and the active session's. It frees the
 /// credential it replaces, which a subagent's turn reads from its own copy
 /// (`ModelRoute`); call it with `subagent_authority_mutex` held.
-pub fn adoptServerCredential(state: *ServerState, credential: *credentials.Credential) void {
+pub noinline fn adoptServerCredential(state: *ServerState, credential: *credentials.Credential) void {
     const previous_key = state.api_key;
     const previous_team = state.gateway_team;
     const previous_account = state.account_id;
@@ -768,6 +782,7 @@ pub fn adoptServerCredential(state: *ServerState, credential: *credentials.Crede
         credential.team_slug = null;
     }
     if (state.active_session) |*active| {
+        clearActiveSessionBinding(state.alloc, active);
         active.api_key = state.api_key;
         active.credential_source = state.credential_source;
         active.credential_refresh_after_ms = state.credential_refresh_after_ms;
@@ -781,36 +796,219 @@ pub fn adoptServerCredential(state: *ServerState, credential: *credentials.Crede
     if (previous_account) |account_id| state.alloc.free(account_id);
 }
 
+noinline fn lockAuthority(state: *ServerState) void {
+    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
+}
+
+noinline fn unlockAuthority(state: *ServerState) void {
+    state.subagent_authority_mutex.unlock(io_mod.getIo());
+}
+
+noinline fn deinitCredential(alloc: Allocator, credential: *credentials.Credential) void {
+    credential.deinit(alloc);
+}
+
+noinline fn traceAdmit(provider: model_provider.ProviderId, outcome: []const u8) void {
+    debug_trace.logf("auth", "event=auth.admit.v1 provider={t} outcome={s}", .{ provider, outcome });
+}
+
+noinline fn clearActiveSessionBinding(alloc: Allocator, active: *ActiveSessionState) void {
+    if (active.bound_account_id) |account_id| alloc.free(account_id);
+    if (active.bound_gateway_team) |team| alloc.free(team);
+    active.bound_source = null;
+    active.bound_account_id = null;
+    active.bound_gateway_team = null;
+}
+
+noinline fn isTerminalCredentialError(err: anyerror) bool {
+    if (err == error.ProviderCredentialUnavailable or err == error.StartupCredentialMissing or
+        auth_runtime.isGoogleSessionDamagedError(err)) return true;
+    return switch (auth_runtime.classifyCredentialFailure(.fx_login, err).reason) {
+        .invalid_credential, .authority_changed => true,
+        else => false,
+    };
+}
+
+noinline fn matchesClearTarget(
+    target_provider: ?model_provider.ProviderId,
+    target_source: ?types.CredentialSource,
+    expected_account_id: ?[]const u8,
+    source: ?types.CredentialSource,
+    account_id: ?[]const u8,
+) bool {
+    const src = source orelse return false;
+    if (target_provider) |provider| return src != .host_managed and credentialMatchesProvider(src, provider);
+    return src == target_source and (expected_account_id == null or optionalBytesEqual(account_id, expected_account_id));
+}
+
+noinline fn clearServerCredentialLocked(
+    state: *ServerState,
+    provider: model_provider.ProviderId,
+    clear_state: bool,
+    clear_active_in: bool,
+) void {
+    var clear_active = clear_active_in;
+    if (clear_state) if (state.active_session) |*active| {
+        const alias_key = state.api_key.len > 0 and active.api_key.len > 0 and active.api_key.ptr == state.api_key.ptr;
+        const alias_acct = if (state.account_id) |sa|
+            (if (active.account_id) |aa| aa.ptr == sa.ptr else false)
+        else
+            false;
+        if (alias_key or alias_acct) clear_active = true;
+    };
+    const prev_source = state.credential_source;
+    const prev_key = state.api_key;
+    var prev_team = state.gateway_team;
+    var prev_account = state.account_id;
+    const had_state = clear_state and (prev_key.len > 0 or prev_source != null);
+    const active_ptr = if (clear_active) (if (state.active_session) |*active| active else null) else null;
+    const prev_active_source = if (active_ptr) |active| active.credential_source else null;
+    const had_active = if (active_ptr) |active| active.api_key.len > 0 or prev_active_source != null else false;
+    if (clear_state) {
+        state.api_key = &.{};
+        state.credential_source = null;
+        state.credential_refresh_after_ms = null;
+        state.account_id = null;
+        state.gateway_team = null;
+    }
+    if (active_ptr) |active| {
+        const same_owner = clear_state and active.credential_source == prev_source;
+        if (active.bound_source == null and active.credential_source != null and (active.account_id == null or same_owner)) {
+            active.bound_source = active.credential_source;
+            if (same_owner) {
+                if (active.account_id != null and prev_account != null) {
+                    active.bound_account_id = prev_account;
+                    prev_account = null;
+                }
+                active.bound_gateway_team = prev_team;
+                prev_team = null;
+            }
+        }
+        active.api_key = &.{};
+        active.credential_source = null;
+        active.credential_refresh_after_ms = null;
+        active.account_id = null;
+        if (had_active) active.session_rt.invalidateCacheWarming("credential_changed", true);
+        if (clear_state) pointWebSearchAtSession(state) else configureWebSearch(state, &.{}, null, null, active.model);
+    } else if (had_state) {
+        if (state.active_session) |*active| {
+            if (active.credential_source == null or active.credential_source == prev_source) {
+                configureWebSearch(state, &.{}, null, null, active.model);
+            }
+        } else {
+            configureWebSearch(state, &.{}, null, null, "");
+        }
+    }
+    if (clear_state) {
+        if (prev_key.len > 0) secret.zeroAndFree(state.alloc, prev_key);
+        if (prev_team) |team| state.alloc.free(team);
+        if (prev_account) |account_id| state.alloc.free(account_id);
+        if (prev_source) |source| auth_runtime.invalidateRequestPathCredentialVerification(source);
+    }
+    if (prev_active_source) |source| {
+        if (!clear_state or prev_source != source) auth_runtime.invalidateRequestPathCredentialVerification(source);
+    }
+    if (had_state or had_active) traceAdmit(provider, "cleared");
+}
+
+noinline fn clearServerCredential(
+    state: *ServerState,
+    target_provider: ?model_provider.ProviderId,
+    target_source: ?types.CredentialSource,
+    expected_account_id: ?[]const u8,
+) void {
+    lockAuthority(state);
+    defer unlockAuthority(state);
+    const active_ptr = if (state.active_session) |*active| active else null;
+    const state_matches = matchesClearTarget(target_provider, target_source, expected_account_id, state.credential_source, state.account_id);
+    const active_matches = if (active_ptr) |active|
+        matchesClearTarget(target_provider, target_source, expected_account_id, active.credential_source, active.account_id)
+    else
+        false;
+    if (!state_matches and !active_matches) return;
+    const provider = target_provider orelse if (active_ptr) |active| active.provider else state.provider;
+    clearServerCredentialLocked(state, provider, state_matches, active_matches);
+}
+
+noinline fn rejectIfAuthorityChangedLocked(
+    state: *ServerState,
+    provider: model_provider.ProviderId,
+    credential: *const credentials.Credential,
+) bool {
+    const active = if (state.active_session) |*session| session else return false;
+    const expected_source = active.credential_source orelse active.bound_source orelse return false;
+    if (!credentialMatchesProvider(expected_source, provider)) return false;
+    if (!credentials.sourceRefreshable(expected_source)) return false;
+    const expected_account = if (active.credential_source != null) active.account_id else active.bound_account_id;
+    const expected_team = if (active.credential_source != null) state.gateway_team else active.bound_gateway_team;
+    if (refreshableAuthorityMatches(expected_source, expected_account, expected_team, expected_source == .fx_login, credential)) {
+        return false;
+    }
+    auth_runtime.invalidateRequestPathCredentialVerification(credential.source);
+    clearServerCredentialLocked(state, provider, state.credential_source == expected_source, true);
+    traceAdmit(provider, "authority_changed");
+    return true;
+}
+
+noinline fn prepareForAdmission(
+    state: *ServerState,
+    provider: model_provider.ProviderId,
+) RouteCredentialError!?credentials.Credential {
+    var prepared = (prepareCredentialForProviderWithPolicy(state, provider, false) catch |err| {
+        if (isTerminalCredentialError(err)) clearServerCredential(state, provider, null, null);
+        return err;
+    }) orelse return null;
+    lockAuthority(state);
+    const rejected = rejectIfAuthorityChangedLocked(state, provider, &prepared);
+    unlockAuthority(state);
+    if (rejected) {
+        deinitCredential(state.alloc, &prepared);
+        return error.CredentialAuthorityChanged;
+    }
+    return prepared;
+}
+
+fn configureWebSearch(
+    state: *ServerState,
+    api_key: []const u8,
+    credential_source: ?types.CredentialSource,
+    gateway_team: ?[]const u8,
+    worker_model: []const u8,
+) void {
+    state.web_search_runtime.configure(.{
+        .api_key = api_key,
+        .credential_source = credential_source,
+        .gateway_team = gateway_team,
+        .worker_model = worker_model,
+        .gateway_retry_count = state.cfg.gateway_retry_count,
+        .gateway_chat_url = state.cfg.gateway_chat_url,
+    });
+}
+
 /// Points the web search runtime at the active session's credential and
 /// worker model again. The runtime borrows them, and a switch of the model or
 /// of the credential frees what it borrowed. Call with
 /// `subagent_authority_mutex` held.
 fn pointWebSearchAtSession(state: *ServerState) void {
     const session = if (state.active_session) |*active| active else return;
-    state.web_search_runtime.configure(.{
-        .api_key = session.api_key,
-        .credential_source = session.credential_source,
-        .gateway_team = state.gateway_team,
-        .worker_model = session.model,
-        .gateway_retry_count = state.cfg.gateway_retry_count,
-        .gateway_chat_url = state.cfg.gateway_chat_url,
-    });
+    configureWebSearch(state, session.api_key, session.credential_source, state.gateway_team, session.model);
 }
 
 /// Ensures the process and active ACP session use a credential authorized for
 /// the final model route. Returns false when that route has no credential.
-pub fn selectCredentialForProvider(
+pub noinline fn selectCredentialForProvider(
     state: *ServerState,
     provider: model_provider.ProviderId,
 ) !bool {
     if (state.cfg.auth_mode == .host_managed) {
-        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+        lockAuthority(state);
+        defer unlockAuthority(state);
         state.credential_source = .host_managed;
         state.credential_refresh_after_ms = null;
         state.account_id = null;
         state.gateway_team = null;
         if (state.active_session) |*active| {
+            clearActiveSessionBinding(state.alloc, active);
             const changed = active.credential_source != .host_managed;
             active.credential_source = .host_managed;
             active.credential_refresh_after_ms = null;
@@ -820,16 +1018,38 @@ pub fn selectCredentialForProvider(
         }
         return true;
     }
-    var prepared = prepareCredentialForProvider(state, provider) catch |err| {
-        if (err == error.ProviderCredentialUnavailable) return false;
+    var prepared = (prepareForAdmission(state, provider) catch |err| {
+        if (err == error.ProviderCredentialUnavailable) {
+            traceAdmit(provider, "missing");
+            return false;
+        }
         return err;
-    };
-    defer if (prepared) |*credential| credential.deinit(state.alloc);
-    if (prepared) |*credential| {
-        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        adoptServerCredential(state, credential);
+    }) orelse return true;
+    defer deinitCredential(state.alloc, &prepared);
+    lockAuthority(state);
+    defer unlockAuthority(state);
+    if (rejectIfAuthorityChangedLocked(state, provider, &prepared)) return error.CredentialAuthorityChanged;
+    if (sameCredentialAuthority(
+        state.credential_source,
+        state.account_id,
+        state.gateway_team,
+        prepared.source,
+        prepared.accountId(),
+        prepared.gatewayTeam(),
+    ) and std.mem.eql(u8, state.api_key, prepared.token) and
+        state.credential_refresh_after_ms == prepared.refresh_after_ms and
+        (if (state.active_session) |*active|
+            active.bound_source == null and
+                active.credential_source == prepared.source and
+                active.api_key.ptr == state.api_key.ptr
+        else
+            true))
+    {
+        traceAdmit(provider, "revalidated_unchanged");
+        return true;
     }
+    adoptServerCredential(state, &prepared);
+    traceAdmit(provider, "adopted");
     return true;
 }
 
@@ -856,9 +1076,21 @@ const CredentialInUse = subagent_agent_adapter.CredentialInUse;
 /// Stages authorization without changing any in-flight credential storage.
 /// The caller owns a non-null credential; null retains the current authorization.
 pub fn prepareCredentialForProvider(state: *ServerState, provider: model_provider.ProviderId) RouteCredentialError!?credentials.Credential {
+    return prepareCredentialForProviderWithPolicy(state, provider, true);
+}
+
+noinline fn prepareCredentialForProviderWithPolicy(
+    state: *ServerState,
+    provider: model_provider.ProviderId,
+    allow_verified_stamp: bool,
+) RouteCredentialError!?credentials.Credential {
     if (hostDecision(state.cfg, provider)) |decision| return decision.credential();
-    if (liveCredentialFits(state, provider)) return null;
-    return try makeCredentialForRoute(state, state.alloc, state.cfg.gateway_provider.oauth_transport, provider, state.credential_source);
+    var in_use_source: ?types.CredentialSource = null;
+    if (liveCredentialFits(state, provider, allow_verified_stamp, &in_use_source)) {
+        traceAdmit(provider, "reused_live");
+        return null;
+    }
+    return try makeCredentialForRoute(state, state.alloc, state.cfg.gateway_provider.oauth_transport, provider, in_use_source);
 }
 
 /// A subagent's credential for `provider`, by the main agent's rule, except
@@ -866,7 +1098,7 @@ pub fn prepareCredentialForProvider(state: *ServerState, provider: model_provide
 /// session's, which a client's switch can change after the copy was taken.
 /// The caller owns a non-null credential, allocated with `alloc`; null keeps
 /// `copy`. A sign-in it refreshes goes through `transport`.
-pub fn prepareChildCredentialForRoute(
+pub noinline fn prepareChildCredentialForRoute(
     state: *ServerState,
     alloc: Allocator,
     transport: @import("../core/auth/oauth_transport.zig").Provider,
@@ -874,8 +1106,39 @@ pub fn prepareChildCredentialForRoute(
     copy: CredentialInUse,
 ) RouteCredentialError!?credentials.Credential {
     if (hostDecision(state.cfg, provider)) |decision| return decision.credential();
-    if (credentialFits(copy, provider, io_mod.milliTimestamp())) return null;
-    return try makeCredentialForRoute(state, alloc, transport, provider, copy.source);
+    if (credentialFits(&copy, provider, io_mod.milliTimestamp(), false)) return null;
+    var route_source = copy.source;
+    var check_bound = false;
+    if (copy.source == null) {
+        lockAuthority(state);
+        defer unlockAuthority(state);
+        if (state.active_session) |*active| if (active.bound_source) |bs| {
+            if (credentialMatchesProvider(bs, provider) and credentials.sourceRefreshable(bs)) {
+                route_source = bs;
+                check_bound = true;
+            }
+        };
+    }
+    var prepared = try makeCredentialForRoute(state, alloc, transport, provider, route_source);
+    const rejected = if (check_bound) blk: {
+        lockAuthority(state);
+        defer unlockAuthority(state);
+        const active = if (state.active_session) |*session| session else break :blk false;
+        const bs = active.bound_source orelse break :blk false;
+        break :blk credentialMatchesProvider(bs, provider) and credentials.sourceRefreshable(bs) and
+            !refreshableAuthorityMatches(bs, active.bound_account_id, active.bound_gateway_team, bs == .fx_login, &prepared);
+    } else if (copy.source) |src|
+        credentialMatchesProvider(src, provider) and credentials.sourceRefreshable(src) and
+            !refreshableAuthorityMatches(src, copy.account_id, copy.gateway_team, src == .fx_login, &prepared)
+    else
+        false;
+    if (rejected) {
+        const source = prepared.source;
+        deinitCredential(alloc, &prepared);
+        auth_runtime.invalidateRequestPathCredentialVerification(source);
+        return error.CredentialAuthorityChanged;
+    }
+    return prepared;
 }
 
 /// What the host decides for a route before fx looks at a credential of its own.
@@ -901,38 +1164,78 @@ fn hostDecision(cfg: Config, provider: model_provider.ProviderId) ?HostDecision 
 }
 
 /// True when `in_use` fits `provider`'s route and needs no refresh. A
-/// configured provider's credential is always made again.
-fn credentialFits(in_use: CredentialInUse, provider: model_provider.ProviderId, now_ms: i64) bool {
-    return provider != .configured and credentialMatchesProvider(in_use.source, provider) and
-        credentialReadyAt(in_use.source, in_use.token, in_use.refresh_after_ms, now_ms);
+/// configured provider's credential is always made again. Refreshable sources
+/// revalidate unless `allow_verified_stamp` is true and the stamp is fresh.
+noinline fn credentialFits(
+    in_use: *const CredentialInUse,
+    provider: model_provider.ProviderId,
+    now_ms: i64,
+    allow_verified_stamp: bool,
+) bool {
+    if (provider == .configured or !credentialMatchesProvider(in_use.source, provider) or
+        !credentialReadyAt(in_use.source, in_use.token, in_use.refresh_after_ms, now_ms))
+    {
+        return false;
+    }
+    if (in_use.source) |source| {
+        if (credentials.sourceRefreshable(source) and
+            !(allow_verified_stamp and auth_runtime.requestPathCredentialVerifiedRecently(source)))
+        {
+            return false;
+        }
+    }
+    return true;
 }
 
 /// The main agent's check: the active session's credential, then the server's.
-fn liveCredentialFits(state: *ServerState, provider: model_provider.ProviderId) bool {
+fn liveCredentialFits(
+    state: *ServerState,
+    provider: model_provider.ProviderId,
+    allow_verified_stamp: bool,
+    in_use_source: *?types.CredentialSource,
+) bool {
     const now_ms = io_mod.milliTimestamp();
     // The credential in use is read under the lock a subagent's refresh publishes under.
-    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-    defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+    lockAuthority(state);
+    defer unlockAuthority(state);
+    const active_ptr = if (state.active_session) |*active| active else null;
+    var live_source: ?types.CredentialSource = null;
+    for ([3]?types.CredentialSource{
+        state.credential_source,
+        if (active_ptr) |active| active.credential_source else null,
+        if (active_ptr) |active| active.bound_source else null,
+    }) |candidate| {
+        if (credentialMatchesProvider(candidate, provider)) {
+            live_source = candidate;
+            break;
+        }
+    }
     // Through a pointer: a copy would read the session's cancel flags,
     // which the reader stores without this lock on `session/cancel`.
-    if (state.active_session) |*active| {
-        if (credentialFits(.{
+    if (active_ptr) |active| {
+        const active_in_use: CredentialInUse = .{
             .source = active.credential_source,
             .token = active.api_key,
             .refresh_after_ms = active.credential_refresh_after_ms,
-        }, provider, now_ms)) return true;
+        };
+        if (credentialFits(&active_in_use, provider, now_ms, allow_verified_stamp)) {
+            in_use_source.* = active.credential_source;
+            return true;
+        }
     }
-    return credentialFits(.{
+    in_use_source.* = live_source;
+    const state_in_use: CredentialInUse = .{
         .source = state.credential_source,
         .token = state.api_key,
         .refresh_after_ms = state.credential_refresh_after_ms,
-    }, provider, now_ms);
+    };
+    return credentialFits(&state_in_use, provider, now_ms, allow_verified_stamp);
 }
 
 /// A new credential for `provider`'s route: the host's Gateway key, or a
 /// sign-in, which prefers `in_use_source` when it fits the route. Owned by
 /// the caller, allocated with `alloc`.
-fn makeCredentialForRoute(
+noinline fn makeCredentialForRoute(
     state: *ServerState,
     alloc: Allocator,
     transport: @import("../core/auth/oauth_transport.zig").Provider,
@@ -943,17 +1246,18 @@ fn makeCredentialForRoute(
         .token = try alloc.dupe(u8, state.cfg.credential_override.?),
         .source = .ai_gateway_api_key,
     };
+    if (state.cfg.minimalKernel()) return error.ProviderCredentialUnavailable;
+    const matching = if (credentialMatchesProvider(in_use_source, provider)) in_use_source else null;
+    const preferred: ?types.CredentialSource = if (provider == .gateway)
+        state.gateway_source_preference orelse if (matching) |src| (if (credentials.sourceRefreshable(src)) src else null) else null
+    else
+        matching;
     return (try auth_runtime.prepareCredential(
         alloc,
         transport,
         state.cfg.secret_store,
         provider,
-        if (provider == .gateway)
-            state.gateway_source_preference
-        else if (model_provider.authorizesCredential(provider, in_use_source))
-            in_use_source
-        else
-            null,
+        preferred,
     )) orelse error.ProviderCredentialUnavailable;
 }
 
@@ -1050,7 +1354,7 @@ fn catalogProviderFor(
     return state.cfg.provider_set.select(provider).model_catalog;
 }
 
-pub fn refreshModelCredential(
+pub noinline fn refreshModelCredential(
     raw: *anyopaque,
     alloc: Allocator,
     source: types.CredentialSource,
@@ -1059,28 +1363,33 @@ pub fn refreshModelCredential(
     rejected_token: ?[]const u8,
 ) !?[]u8 {
     const state: *ServerState = @ptrCast(@alignCast(raw));
-    if (mode == .if_needed and auth_runtime.requestPathCredentialVerifiedRecently(source)) {
-        debug_trace.logf("auth", "credential refresh skipped source={t} reason=verified_recently", .{source});
-        return null;
-    }
-    var refreshed = (try auth_runtime.refreshCredentialForAccount(
+    var refreshed = (auth_runtime.refreshRequestPathCredential(
         state.cfg.gateway_provider.oauth_transport,
         state.alloc,
         source,
         mode,
         expected_account_id,
         rejected_token,
-    )) orelse return null;
-    defer refreshed.deinit(state.alloc);
+    ) catch |err| {
+        if (isTerminalCredentialError(err)) clearServerCredential(state, null, source, expected_account_id);
+        return err;
+    }) orelse return null;
+    defer deinitCredential(state.alloc, &refreshed);
 
     const worker_token = try alloc.dupe(u8, refreshed.token);
     errdefer secret.zeroAndFree(alloc, worker_token);
-    try publishRefreshedCredential(
+    publishRefreshedCredential(
         state,
         &refreshed,
         expected_account_id,
         source == .fx_login,
-    );
+    ) catch |err| {
+        if (isTerminalCredentialError(err)) {
+            auth_runtime.invalidateRequestPathCredentialVerification(source);
+            clearServerCredential(state, null, source, expected_account_id);
+        }
+        return err;
+    };
     return worker_token;
 }
 
@@ -1093,8 +1402,8 @@ fn publishRefreshedCredential(
     // A subagent's turn refreshes from its own thread, and the server's credential, team and
     // account are what a switch of the provider replaces, so the checks, the reads of the team
     // included, and the adoption are one step under the lock.
-    state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-    defer state.subagent_authority_mutex.unlock(io_mod.getIo());
+    lockAuthority(state);
+    defer unlockAuthority(state);
     if (state.credential_source != refreshed.source) {
         debug_trace.logf("auth", "ACP credential publication rejected stage=state_source", .{});
         return error.CredentialAuthorityChanged;
@@ -1115,6 +1424,11 @@ fn publishRefreshedCredential(
         if (!std.mem.eql(u8, expected, state_account)) {
             debug_trace.logf("auth", "ACP credential publication rejected stage=state_account_changed", .{});
             return error.ChatGptAccountChanged;
+        }
+    } else if (state.account_id) |state_account| {
+        if (!optionalBytesEqual(state_account, refreshed.accountId())) {
+            debug_trace.logf("auth", "ACP credential publication rejected stage=state_account_changed", .{});
+            return error.CredentialAuthorityChanged;
         }
     }
     if (check_team) {
@@ -1282,6 +1596,7 @@ fn destroyActiveSession(state: *ServerState) void {
     active.tool_identities.deinit(state.alloc);
     active.steering.deinit(state.alloc);
     active.staged_images.deinit(state.alloc);
+    active.staging_needed.deinit(state.alloc);
     types.freePermissionGrantSlice(state.alloc, active.session_grants);
     if (comptime !host_target.is_wasm) {
         if (state.cfg.allowsAcpMcp()) if (active.mcp_host) |h| {
@@ -1293,6 +1608,7 @@ fn destroyActiveSession(state: *ServerState) void {
     // Before the session closes: a start capture still running uses it.
     active.turn_capture.deinit();
     active.sink.close();
+    clearActiveSessionBinding(state.alloc, active);
     state.active_session = null;
 }
 
@@ -1991,7 +2307,9 @@ fn parsePermissionDecision(root: std.json.Value) ?types.ToolPermissionDecision {
 fn outboundRefusedLocked(state: *const ServerState) bool {
     if (state.outbound_closed) return true;
     const session = if (state.active_session) |*active| active else return false;
-    return session.cancel_flag.load(.seq_cst);
+    // A steering interrupt sets only `cancel_flag`; only a real turn cancel
+    // stops outbound requests such as journal barrier flushes.
+    return session.turn_cancel.load(.seq_cst);
 }
 
 fn closeOutboundOnEof(state: *ServerState) void {
@@ -3170,6 +3488,8 @@ fn handleKernelJournalOpen(
         .code = ErrorCode.invalid_params,
         .message = "Invalid libfx journal params",
     });
+    active.staging_needed.deinit(state.alloc);
+    active.staging_needed = .empty;
     var images: session_codec.ImageResolver = .{ .alloc = alloc, .staged = &active.staged_images };
     defer images.deinit();
     const opened = active.sink.openJournal(
@@ -3188,12 +3508,14 @@ fn handleKernelJournalOpen(
         error.OutOfMemory => return error.OutOfMemory,
         // The host stages them from its store, then opens again.
         error.ImagesMissing => {
-            var needed: StagedTotals = .{ .images = active.staged_images.images.count(), .bytes = active.staged_images.bytes };
-            for (images.missing.values()) |size| {
-                needed.images +|= 1;
-                needed.bytes +|= size;
+            var missing_bytes: usize = 0;
+            for (images.missing.values()) |size| missing_bytes +|= size;
+            if (active.staged_images.images.count() +| images.missing.count() > max_open_staged_images or
+                active.staged_images.bytes +| missing_bytes > max_staged_image_bytes)
+            {
+                return state.writer.writeError(alloc, msg.id, too_large);
             }
-            active.staging_needed = needed;
+            for (images.missing.keys()) |name| try active.staging_needed.put(state.alloc, name, {});
             return writeImagesNeeded(state, alloc, msg.id, images.missing.keys());
         },
         error.AgentNotFresh => return state.writer.writeError(alloc, msg.id, .{
@@ -3217,9 +3539,10 @@ fn handleKernelJournalOpen(
         error.SessionHasStore => return err,
     };
     defer opened.checkpoint_meta.free(alloc);
+    defer types.freeRuntimeContext(alloc, opened.open_input_ids);
+    try active.steering.seedInputIds(state.alloc, opened.open_input_ids);
     // The history holds its own copies of every staged image it named.
     active.staged_images.clear(state.alloc);
-    active.staging_needed = .{};
     // The host runs the follow-ups the journal held, after any resume.
     const follow_ups = active.sink.takeHeldFollowUps();
     defer journal_events.freePendingInputs(state.alloc, follow_ups);
@@ -3265,6 +3588,14 @@ fn handleKernelJournalOpen(
         }
         try response.writer.writeByte(']');
     }
+    if (opened.open_input_ids.len > 0) {
+        try response.writer.writeAll(",\"openInputIds\":[");
+        for (opened.open_input_ids, 0..) |id, index| {
+            if (index > 0) try response.writer.writeByte(',');
+            try writeJsonStr(id, &response.writer);
+        }
+        try response.writer.writeByte(']');
+    }
     try response.writer.writeAll(",\"followUps\":[");
     for (follow_ups, 0..) |follow_up, index| {
         if (index > 0) try response.writer.writeByte(',');
@@ -3297,12 +3628,12 @@ fn writeImagesNeeded(state: *ServerState, alloc: Allocator, id: ?jsonrpc.Request
 /// the open turn, which the window leaves out and which holds one prompt's
 /// images at most.
 /// An open that needs more, because its open turn's tools returned images
-/// beyond one prompt's, may stage what it reported missing
-/// (`ActiveSessionState.staging_needed`).
+/// beyond one prompt's, may stage the exact names it reported missing
+/// (`ActiveSessionState.staging_needed`) up to `max_open_staged_images` and
+/// within `max_staged_image_bytes`.
 const max_staged_images = (session_codec.ImageWindow{}).max_images + image_attachments.max_libfx_prompt_images;
-const max_staged_image_bytes = (session_codec.ImageWindow{}).max_bytes + image_attachments.max_libfx_prompt_images_bytes;
-
-const StagedTotals = struct { images: usize = 0, bytes: usize = 0 };
+const max_open_staged_images = max_staged_images * 2;
+const max_staged_image_bytes = session_codec.max_staged_image_bytes;
 
 /// The image window an open asks for, `{images, bytes}`, each at most the
 /// default: a host may keep fewer images, never more than an open stages.
@@ -3370,13 +3701,16 @@ fn handleKernelJournalImages(
         const name = session_codec.imageName(name_value.string) orelse return state.writer.writeError(alloc, msg.id, invalid);
         const reference = item.object.get("attachment") orelse return state.writer.writeError(alloc, msg.id, invalid);
         const attachment = host_attachments.idFromJson(reference) orelse return state.writer.writeError(alloc, msg.id, invalid);
-        if (active.staged_images.images.count() >= @max(max_staged_images, active.staging_needed.images)) return state.writer.writeError(alloc, msg.id, too_large);
+        const staged_count = active.staged_images.images.count();
+        if (staged_count >= max_staged_images and (staged_count >= max_open_staged_images or !active.staging_needed.contains(name))) {
+            return state.writer.writeError(alloc, msg.id, too_large);
+        }
         const bytes = store.take(state.alloc, attachment, image_attachments.max_image_bytes) catch |err| switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.AttachmentUnavailable => return state.writer.writeError(alloc, msg.id, invalid),
             error.AttachmentTooLarge => return state.writer.writeError(alloc, msg.id, too_large),
         };
-        if (bytes.len > @max(max_staged_image_bytes, active.staging_needed.bytes) -| active.staged_images.bytes) {
+        if (bytes.len > max_staged_image_bytes -| active.staged_images.bytes) {
             state.alloc.free(bytes);
             return state.writer.writeError(alloc, msg.id, too_large);
         }
@@ -3656,7 +3990,11 @@ fn startPromptWithInputId(
         debug_trace.logf("session", "event=libfx_yield_request_cleared session={s} reason=new_prompt", .{session.session_id});
     }
     if (accepts_steering) {
-        session.steering.open(state.alloc);
+        const has_left = session.sink.leftTurn() != null;
+        const parsed = if (has_left) try std.json.parseFromSlice(std.json.Value, alloc, msg.params_raw.?, .{}) else null;
+        defer if (parsed) |p| mem_utils.deinitParsed(p);
+        const resuming = if (parsed) |p| p.value == .object and (acp_types.fxMetaBool(p.value.object, "continueRecovery") orelse false) else false;
+        session.steering.openWith(state.alloc, has_left, !has_left or resuming);
     }
     if (comptime host_target.is_wasm) {
         unused_v2_input_id = null;
@@ -3790,6 +4128,18 @@ fn promptWorkerMain(active: *ActivePrompt) void {
                     debug_trace.logf("session", "event=input_withdrawn_batch_failed surface=acp count={d} err={t}", .{ ids.len, err });
                 };
             }
+        }
+        if (session.sink.keeps(.input_placement)) {
+            if (outcome == .stop_reason and outcome.stop_reason == .yielded) {
+                var items: [libfx_steering.max_messages]journal_events.PendingInput = undefined;
+                var count: usize = 0;
+                while (session.steering.takeUnplacedInput()) |pair| : (count += 1) items[count] = .{ .id = pair[0], .text = pair[1] };
+                session.sink.keepYieldedInputs(items[0..count]) catch |err| debug_trace.logf("session", "event=yielded_inputs_drop_failed surface=acp err={t}", .{err});
+                for (items[0..count]) |item| {
+                    active.state.alloc.free(item.id);
+                    active.state.alloc.free(item.text);
+                }
+            } else prompt_handler.handBackUnplacedSteersLocked(active.alloc, active.state.alloc, session) catch |err| debug_trace.logf("session", "event=input_withdrawn_failed surface=acp err={t}", .{err});
         }
         break :blk session.steering.finishTurn(active.state.alloc, active.alloc, "turn_finished") catch |err| {
             debug_trace.logf("acp", "failed to collect steering prompts at turn end err={t}", .{err});
@@ -5084,13 +5434,29 @@ pub fn missingSignInError(alloc: Allocator, provider: model_provider.ProviderId)
 
 /// `missingSignInError`, or a Google sign-in that must be made again, when
 /// `err` says the route has no usable sign-in; null for any other error.
-pub fn signInRequiredError(alloc: Allocator, err: anyerror, provider: model_provider.ProviderId) ?jsonrpc.RpcError {
+pub noinline fn signInRequiredError(alloc: Allocator, err: anyerror, provider: model_provider.ProviderId) ?jsonrpc.RpcError {
+    if (auth_runtime.isGoogleSessionDamagedError(err)) {
+        return .{ .code = ErrorCode.authentication_required, .message = credentials.google_session_damaged_message };
+    }
     const message = switch (err) {
-        error.ProviderCredentialUnavailable, error.StartupCredentialMissing => return missingSignInError(alloc, provider),
+        error.ProviderCredentialUnavailable,
+        error.StartupCredentialMissing,
+        error.CredentialRefreshUnavailable,
+        error.CredentialRefreshRejected,
+        error.InvalidGrant,
+        error.ExpiredToken,
+        error.InvalidClient,
+        error.NoRefreshToken,
+        => return missingSignInError(alloc, provider),
+        error.CredentialAuthorityChanged,
+        error.ChatGptAccountChanged,
+        error.GrokAccountChanged,
+        error.GoogleAccountChanged,
+        error.SessionChanged,
+        => auth_runtime.preparationFailureNotice(error.CredentialAuthorityChanged).?,
         error.GoogleSignInRequired => credentials.google_sign_in_required_message,
         // The account signed out with no account active: choosing one is a sign-in.
         error.GoogleNoActiveAccount => credentials.no_active_google_account_message,
-        error.GoogleSessionDamaged => credentials.google_session_damaged_message,
         // An older fx changed the fx login this one shares, and fx could not
         // check it is still the person's account: a sign-in confirms it.
         error.OldFxLoginChanged => credentials.older_fx_changed_login_message,
@@ -5140,16 +5506,22 @@ fn handleAuthenticate(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Messa
     }
     // The sign-in runs in another process, so the launch's read is stale.
     supersedeStartupCredential(state);
-    const prepared = prepareCredentialForProvider(state, state.provider) catch |err|
-        return state.writer.writeError(alloc, msg.id, signInRequiredError(alloc, err, state.provider) orelse return err);
-    // A live credential already fits the route; nothing else to take.
-    if (prepared == null) return state.writer.writeResponse(alloc, msg.id, "{}");
-    var credential = prepared.?;
-    defer credential.deinit(alloc);
+    var credential = (prepareForAdmission(state, state.provider) catch |err|
+        return state.writer.writeError(alloc, msg.id, signInRequiredError(alloc, err, state.provider) orelse return err)) orelse
+        return state.writer.writeResponse(alloc, msg.id, "{}");
+    defer deinitCredential(state.alloc, &credential);
     if (!adoptFirstSignIn(state, state.provider, &credential)) {
-        state.subagent_authority_mutex.lockUncancelable(io_mod.getIo());
-        defer state.subagent_authority_mutex.unlock(io_mod.getIo());
-        adoptServerCredential(state, &credential);
+        const rejected = blk: {
+            lockAuthority(state);
+            defer unlockAuthority(state);
+            if (rejectIfAuthorityChangedLocked(state, state.provider, &credential)) break :blk true;
+            adoptServerCredential(state, &credential);
+            break :blk false;
+        };
+        if (rejected) {
+            const rpc_err = signInRequiredError(alloc, error.CredentialAuthorityChanged, state.provider).?;
+            return state.writer.writeError(alloc, msg.id, rpc_err);
+        }
     }
     return state.writer.writeResponse(alloc, msg.id, "{}");
 }
@@ -6282,6 +6654,8 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .token = try alloc.dupe(u8, state.cfg.credential_override.?),
                     .source = .ai_gateway_api_key,
                 }
+            else if (state.cfg.minimalKernel() and target == .gateway)
+                return state.writer.writeError(alloc, msg.id, missingSignInError(alloc, target))
             else credential: {
                 const prepared = auth_runtime.prepareCredential(
                     alloc,
@@ -6359,7 +6733,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
                     .message = "Provider returned no supported models",
                 });
             }
-            var settings = try loadMergedSettings(state, alloc, state.workspace_root);
+            var settings: config_runtime.Settings = if (state.cfg.minimalKernel()) .{} else try loadMergedSettings(state, alloc, state.workspace_root);
             defer settings.deinit(alloc);
             const saved_model = settings.models.get(target);
             var selected_model = if (target == .configured)
@@ -6388,6 +6762,7 @@ fn handleSetConfigOption(state: *ServerState, alloc: Allocator, msg: *jsonrpc.Me
             };
             state.capability_resolver.adoptOwnedCatalog(alloc, catalog_provider, access, &catalog);
             supersedeStartupCredential(state);
+            clearActiveSessionBinding(state.alloc, session);
             if (staged_credential) |*credential| {
                 adoptServerCredential(state, credential);
                 // The switch loaded the catalog with this sign-in; when it is
@@ -9728,6 +10103,7 @@ test "ACP session cancel_flag blocks new outbound requests until a new prompt cl
     try std.testing.expectEqual(types.ToolPermissionDecision.deny, awaitPermissionDecision(&state, before_cancel));
 
     state.active_session.?.cancel_flag.store(false, .seq_cst);
+    state.active_session.?.turn_cancel.store(false, .seq_cst);
     try std.testing.expect(!outboundClosedOrCancelled(&state));
     const after_reset = (try beginOutboundRequest(&state, .permission)).?;
     handleClientResponse(&state, alloc, &.{
@@ -9736,6 +10112,47 @@ test "ACP session cancel_flag blocks new outbound requests until a new prompt cl
     });
     try std.testing.expectEqual(types.ToolPermissionDecision.once, awaitPermissionDecision(&state, after_reset));
     try std.testing.expectEqual(@as(usize, 0), state.pending_outbound.count());
+}
+
+test "ACP steering-only interrupt does not block outbound journal requests" {
+    const alloc = std.testing.allocator;
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.init(),
+    };
+    state.cfg.minimal_kernel = true;
+    defer state.pending_outbound.deinit(alloc);
+    state.active_session = .{
+        .session_id = @constCast("session"),
+        .model = @constCast("model"),
+        .mode = "ask",
+        .workspace_root = "/tmp/workspace",
+        .api_key = "",
+        .agent_step_limit = 0,
+        .turn_settings = .{ .max_tool_result_bytes = 0 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = .{ .max_history_turns = 0 },
+        .cancel_flag = std.atomic.Value(bool).init(false),
+    };
+    const session = &state.active_session.?;
+    session.steering.open(alloc);
+    defer session.steering.deinit(alloc);
+    _ = session.steering.noteToolsPhaseEnded(1, &session.cancel_flag);
+    try session.steering.enqueueInput(alloc, "keep going", "steer-1");
+    try std.testing.expect(session.steering.claimInterrupt(&session.cancel_flag));
+    try std.testing.expect(session.cancel_flag.load(.seq_cst));
+    try std.testing.expect(!session.turn_cancel.load(.seq_cst));
+    try std.testing.expect(!outboundClosedOrCancelled(&state));
+
+    const journal_id = (try beginOutboundRequest(&state, .journal)).?;
+    handleCancel(&state, false);
+    try std.testing.expect(outboundClosedOrCancelled(&state));
+    try std.testing.expect((try beginOutboundRequest(&state, .journal)) == null);
+    var response = awaitOutboundResponse(&state, journal_id, .journal).?;
+    defer response.deinit(alloc);
+    try std.testing.expect(response.cancelled);
 }
 
 test "ACP legacy URL publication owns partial allocations" {
@@ -10096,6 +10513,9 @@ test "ACP publishes an account-bound refreshed Codex token for later prompts" {
     active.account_id = state.account_id;
     active.credential_source = .chatgpt_subscription;
     active.credential_refresh_after_ms = 1;
+    active.bound_source = null;
+    active.bound_account_id = null;
+    active.bound_gateway_team = null;
     active.model = &.{};
     active.session_rt = .{ .max_history_turns = 8 };
     state.active_session = active;
@@ -10674,6 +11094,94 @@ test "ACP setConfigOption provider=google reports Google guidance when no creden
     try std.testing.expect(std.mem.find(u8, capture.buf.items, "Vercel AI Gateway") == null);
 }
 
+test "ACP setConfigOption provider=gateway in minimal kernel ignores ambient tokens without credential override" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    try env_map.put("VERCEL_OIDC_TOKEN", "ambient-oidc-placeholder");
+    try env_map.put("AI_GATEWAY_API_KEY", "ambient-gateway-placeholder");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    const Capture = struct {
+        buf: std.ArrayList(u8) = .empty,
+        alloc: Allocator,
+
+        fn write(raw: ?*anyopaque, frame: []const u8) !void {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            try self.buf.appendSlice(self.alloc, frame);
+        }
+    };
+    const StubCatalog = struct {
+        called: bool = false,
+
+        fn fetch(raw: ?*anyopaque, _: Allocator, _: model_catalog.FetchInput) Allocator.Error!model_catalog.ProviderResult {
+            const self: *@This() = @ptrCast(@alignCast(raw.?));
+            self.called = true;
+            return .{ .failure = .{ .category = .transport } };
+        }
+    };
+    const StubChatUrl = struct {
+        fn resolve(_: ?*anyopaque, fallback: []const u8) []const u8 {
+            return fallback;
+        }
+    };
+    var capture = Capture{ .alloc = alloc };
+    defer capture.buf.deinit(alloc);
+    var catalog = StubCatalog{};
+
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = undefined,
+        .writer = jsonrpc.Writer.initCallback(&capture, Capture.write),
+    };
+    state.cfg.auth_mode = .local;
+    state.cfg.provider_auth_mode = .host_managed;
+    state.cfg.credential_override = null;
+    state.cfg.minimal_kernel = true;
+    state.cfg.gateway_models_path = "/models";
+    state.cfg.gateway_provider = .{
+        .oauth_transport = @import("../core/auth/oauth_transport.zig").unavailable_provider,
+        .chat_url = .{ .resolve_fn = StubChatUrl.resolve },
+    };
+    state.cfg.provider_set = @import("../core/gateway/provider_set.zig").gateway_only(.{
+        .model_catalog = .{ .context = &catalog, .fetch_fn = StubCatalog.fetch },
+    });
+    state.cfg.secret_store = @import("../core/hosts/host.zig").unavailable_secret_store;
+    state.active_session = .{
+        .session_id = try alloc.dupe(u8, "s-minimal-gw"),
+        .provider = .codex,
+        .model = try alloc.dupe(u8, "gpt-6.1-sol"),
+        .mode = "default",
+        .workspace_root = home,
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(10),
+        .cancel_flag = std.atomic.Value(bool).init(false),
+    };
+    defer destroyActiveSession(&state);
+
+    var msg = jsonrpc.Message{
+        .id = .{ .integer = 9 },
+        .method = "session/set_config_option",
+        .params_raw = "{\"sessionId\":\"s-minimal-gw\",\"configId\":\"provider\",\"value\":\"gateway\"}",
+    };
+    try handleSetConfigOption(&state, alloc, &msg);
+
+    try std.testing.expect(!catalog.called);
+    try std.testing.expect(std.mem.find(u8, capture.buf.items, "-32000") != null);
+}
+
 test "ACP setConfigOption model on a provider with its own catalog answers cancelled, and changes nothing, when EOF ends its catalog wait" {
     if (@import("builtin").single_threaded) return error.SkipZigTest;
     const alloc = std.testing.allocator;
@@ -10765,20 +11273,177 @@ test "ACP missingCredentialMessage returns provider-specific guidance for every 
 }
 
 test "ACP answers every missing or expired sign-in with auth_required, and no other error" {
+    const changed = auth_runtime.preparationFailureNotice(error.CredentialAuthorityChanged).?;
     const cases = [_]struct { err: anyerror, message: []const u8 }{
         .{ .err = error.ProviderCredentialUnavailable, .message = credentials.missing_chatgpt_credential_message },
         .{ .err = error.StartupCredentialMissing, .message = credentials.missing_chatgpt_credential_message },
         .{ .err = error.GoogleSignInRequired, .message = credentials.google_sign_in_required_message },
         .{ .err = error.GoogleSessionDamaged, .message = credentials.google_session_damaged_message },
         .{ .err = error.GoogleNoActiveAccount, .message = credentials.no_active_google_account_message },
+        .{ .err = error.CredentialRefreshUnavailable, .message = credentials.missing_chatgpt_credential_message },
+        .{ .err = error.CredentialRefreshRejected, .message = credentials.missing_chatgpt_credential_message },
+        .{ .err = error.InvalidGrant, .message = credentials.missing_chatgpt_credential_message },
+        .{ .err = error.InvalidGoogleSession, .message = credentials.google_session_damaged_message },
+        .{ .err = error.CredentialAuthorityChanged, .message = changed },
+        .{ .err = error.ChatGptAccountChanged, .message = changed },
+        .{ .err = error.GoogleAccountChanged, .message = changed },
+        .{ .err = error.GrokAccountChanged, .message = changed },
+        .{ .err = error.SessionChanged, .message = changed },
     };
     for (cases) |case| {
-        const answer = signInRequiredError(std.testing.allocator, case.err, .codex).?;
+        const answer = signInRequiredError(std.testing.allocator, case.err, .codex) orelse
+            return error.TestUnexpectedResult;
         try std.testing.expectEqual(ErrorCode.authentication_required, answer.code);
         try std.testing.expectEqualStrings(case.message, answer.message);
     }
     try std.testing.expect(signInRequiredError(std.testing.allocator, error.CredentialStorageUnavailable, .gateway) == null);
     try std.testing.expect(signInRequiredError(std.testing.allocator, error.OutOfMemory, .gateway) == null);
+}
+
+fn makeTestSession(a: Allocator, p: model_provider.ProviderId) !ActiveSessionState {
+    return .{
+        .session_id = try a.dupe(u8, "s1"),
+        .model = try a.dupe(u8, "gpt-5.6-sol"),
+        .provider = p,
+        .mode = "default",
+        .workspace_root = "/tmp",
+        .api_key = &.{},
+        .agent_step_limit = 1,
+        .turn_settings = .{ .max_tool_result_bytes = 1024 },
+        .permission_mode = .ask,
+        .permission_rules = .{},
+        .session_rt = session_runtime.SessionRuntime.init(4),
+        .cancel_flag = .init(false),
+    };
+}
+
+fn writeAcpSub(dir: std.Io.Dir, codex: bool, b: u1, tok: []const u8) !void {
+    const jwt = [2][]const u8{
+        "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1hIn19",
+        "eyJodHRwczovL2FwaS5vcGVuYWkuY29tL2F1dGgiOnsiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjdC1iIn19",
+    };
+    var ab: [200]u8 = undefined;
+    var jb: [512]u8 = undefined;
+    const at = if (codex) try std.mem.print(&ab, "h.{s}.{s}", .{ jwt[b], tok }) else tok;
+    const fmt = "{{\"version\":1,\"access_token\":\"{s}\",\"refresh_token\":\"rt\"," ++
+        "\"expires_at_ms\":4102444800000,\"account_id\":\"{s}\"}}";
+    const p = if (codex) ".fx/chatgpt-auth.json" else ".fx/grok-auth.json";
+    const f = try dir.createFile(io_mod.getIo(), p, .{ .permissions = .fromMode(0o600) });
+    defer f.close(io_mod.getIo());
+    try f.writeStreamingAll(io_mod.getIo(), try std.mem.print(&jb, fmt, .{ at, if (b == 1) "acct-b" else "acct-a" }));
+}
+
+test "ACP admission revalidates and clears stale credentials" {
+    const t = std.testing;
+    const sel = selectCredentialForProvider;
+    const chk = struct {
+        fn run(tr: *debug_trace.TestTraceFile, cur: *usize, no: []const u8, yes: []const []const u8) !void {
+            const b = try tr.read(t.allocator, 65536);
+            defer t.allocator.free(b);
+            const slice = b[cur.*..];
+            for ([_][]const u8{ no, "verified_recently", "tok-a", "tok-b" }) |bad| {
+                try t.expect(std.mem.find(u8, slice, bad) == null);
+            }
+            for (yes) |s| try t.expect(std.mem.find(u8, slice, s) != null);
+            cur.* = b.len;
+        }
+    }.run;
+    var home: @import("../core/auth/stored_login_testing.zig").StoredLoginHome = undefined;
+    try home.install(t.allocator);
+    defer home.deinit();
+    defer auth_runtime.invalidateRequestPathCredentialVerification(.chatgpt_subscription);
+    defer auth_runtime.invalidateRequestPathCredentialVerification(.grok_subscription);
+    const a = t.allocator;
+    const w = jsonrpc.Writer.initCallback(null, discardReply);
+    var st = ServerState{ .alloc = a, .cfg = prompt_handler.testServerConfig(), .writer = w };
+    st.cfg.auth_mode = .local;
+    defer {
+        destroyActiveSession(&st);
+        st.capability_resolver.deinit(t.allocator);
+        st.web_search_runtime.deinit();
+        if (st.api_key.len > 0) secret.zeroAndFree(t.allocator, st.api_key);
+        if (st.account_id) |v| t.allocator.free(v);
+        if (st.gateway_team) |v| t.allocator.free(v);
+    }
+    var tr = try debug_trace.TestTraceFile.start(a, "acp.log", "auth");
+    defer tr.deinit(t.allocator);
+    var cur: usize = 0;
+    const chg_err = error.CredentialAuthorityChanged;
+    const unavail = error.CredentialRefreshUnavailable;
+    const trp = st.cfg.gateway_provider.oauth_transport;
+    const io = io_mod.getIo();
+    for ([_]struct { p: model_provider.ProviderId, s: types.CredentialSource, f: []const u8 }{
+        .{ .p = .codex, .s = .chatgpt_subscription, .f = ".fx/chatgpt-auth.json" },
+        .{ .p = .grok, .s = .grok_subscription, .f = ".fx/grok-auth.json" },
+    }) |r| {
+        try writeAcpSub(home.tmp.dir, r.p == .codex, 0, "tok-a");
+        try t.expect(try sel(&st, r.p));
+        st.web_search_runtime.configure(.{
+            .api_key = st.api_key,
+            .credential_source = r.s,
+            .worker_model = "m",
+            .gateway_retry_count = 0,
+            .gateway_chat_url = "",
+        });
+        const ptr = st.api_key.ptr;
+        try home.tmp.dir.deleteFile(io, r.f);
+        try t.expectError(error.ProviderCredentialUnavailable, prepareCredentialForProvider(&st, r.p));
+        const exp = st.credential_refresh_after_ms;
+        const cp: CredentialInUse = .{ .source = r.s, .token = st.api_key, .refresh_after_ms = exp };
+        try t.expectError(error.ProviderCredentialUnavailable, prepareChildCredentialForRoute(&st, a, trp, r.p, cp));
+        try t.expect(st.api_key.ptr == ptr and !(try sel(&st, r.p)));
+        try t.expect(st.api_key.len == 0 and st.credential_source == null);
+        try t.expectEqual(@as(usize, 0), st.web_search_runtime.api_key_text.len);
+        try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=missing", "outcome=cleared" });
+    }
+    try writeAcpSub(home.tmp.dir, true, 0, "tok-a");
+    try t.expect(try sel(&st, .codex));
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=adopted" });
+    try home.tmp.dir.deleteFile(io, ".fx/chatgpt-auth.json");
+    const rr = refreshModelCredential(@ptrCast(&st), a, .chatgpt_subscription, .if_needed, "acct-a", null);
+    try t.expectError(unavail, rr);
+    try t.expectEqual(@as(usize, 0), st.api_key.len);
+    try chk(&tr, &cur, "outcome=skipped_verified", &.{ "event=auth.refresh.v1", "outcome=unavailable" });
+
+    st.active_session = try makeTestSession(a, .codex);
+    try writeAcpSub(home.tmp.dir, true, 0, "tok-a");
+    try t.expect(try sel(&st, .codex));
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=adopted" });
+    const sw_ptr = st.api_key.ptr;
+    const sw_exp = st.credential_refresh_after_ms;
+    var cp_b: CredentialInUse = .{ .source = .chatgpt_subscription, .token = st.api_key, .refresh_after_ms = sw_exp };
+    cp_b.account_id = "acct-a";
+    try writeAcpSub(home.tmp.dir, true, 1, "tok-b");
+    try t.expectError(chg_err, prepareChildCredentialForRoute(&st, a, trp, .codex, cp_b));
+    try t.expect(st.api_key.ptr == sw_ptr);
+    try chk(&tr, &cur, "outcome=reused_live", &.{});
+    try t.expectError(chg_err, sel(&st, .codex));
+    try t.expectEqual(@as(usize, 0), st.api_key.len);
+    try chk(&tr, &cur, "outcome=reused_live", &.{
+        "event=auth.admit.v1",
+        "outcome=cleared",
+        "outcome=authority_changed",
+    });
+    try t.expectError(chg_err, sel(&st, .codex));
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=authority_changed" });
+
+    try writeAcpSub(home.tmp.dir, true, 0, "tok-a");
+    try t.expect(try sel(&st, .codex));
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=adopted" });
+    try home.tmp.dir.deleteFile(io, ".fx/chatgpt-auth.json");
+    try t.expect(!(try sel(&st, .codex)));
+    try t.expect(st.api_key.len == 0 and st.active_session.?.bound_source == .chatgpt_subscription);
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=missing", "outcome=cleared" });
+    try writeAcpSub(home.tmp.dir, true, 1, "tok-b");
+    try t.expectError(chg_err, sel(&st, .codex));
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=authority_changed" });
+    const cp_null: CredentialInUse = .{ .source = null, .token = &.{}, .refresh_after_ms = null };
+    try t.expectError(chg_err, prepareChildCredentialForRoute(&st, a, trp, .codex, cp_null));
+    try chk(&tr, &cur, "outcome=reused_live", &.{});
+    try writeAcpSub(home.tmp.dir, true, 0, "tok-a2");
+    try t.expect(try sel(&st, .codex));
+    try t.expect(std.mem.endsWith(u8, st.api_key, ".tok-a2"));
+    try chk(&tr, &cur, "outcome=reused_live", &.{ "event=auth.admit.v1", "outcome=adopted" });
 }
 
 test "cache warming stop: ACP credential and config commits stop stale warming" {
@@ -11481,4 +12146,58 @@ test "cancelAndReapActivePrompt aborts host fetch only when a prompt is active" 
     try std.testing.expect(probe.cancelled_at_abort);
     try std.testing.expectEqual(@as(?*ActivePrompt, null), state.active_prompt);
     try std.testing.expect(worker.exited.load(.acquire));
+}
+
+test "makeCredentialForRoute uses only explicit override in minimal kernel" {
+    const alloc = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const home = try io_mod.dirRealpathAlloc(alloc, tmp.dir, ".");
+    defer alloc.free(home);
+
+    var env_map = std.process.Environ.Map.init(alloc);
+    defer env_map.deinit();
+    try env_map.put("HOME", home);
+    try env_map.put("FX_DISABLE_KEYCHAIN", "1");
+    try env_map.put("VERCEL_OIDC_TOKEN", "ambient-oidc-placeholder");
+    try env_map.put("AI_GATEWAY_API_KEY", "ambient-gateway-placeholder");
+    io_mod.setEnvironMap(&env_map);
+    defer io_mod.resetEnvironForTest();
+
+    var state = ServerState{
+        .alloc = alloc,
+        .cfg = prompt_handler.testServerConfig(),
+        .writer = jsonrpc.Writer.initCallback(null, discardReply),
+    };
+    state.cfg.auth_mode = .local;
+    state.cfg.provider_auth_mode = .host_managed;
+    const transport = state.cfg.gateway_provider.oauth_transport;
+
+    state.cfg.minimal_kernel = true;
+    state.cfg.credential_override = null;
+    try std.testing.expectError(error.ProviderCredentialUnavailable, makeCredentialForRoute(&state, alloc, transport, .gateway, null));
+    try std.testing.expectError(error.ProviderCredentialUnavailable, makeCredentialForRoute(&state, alloc, transport, .gateway, .ai_gateway_api_key));
+
+    state.cfg.credential_override = "explicit-gateway-placeholder";
+    var explicit = try makeCredentialForRoute(&state, alloc, transport, .gateway, null);
+    defer explicit.deinit(alloc);
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, explicit.source);
+    try std.testing.expectEqualStrings("explicit-gateway-placeholder", explicit.token);
+
+    state.cfg.minimal_kernel = false;
+    state.cfg.credential_override = null;
+    var oidc = try makeCredentialForRoute(&state, alloc, transport, .gateway, null);
+    defer oidc.deinit(alloc);
+    try std.testing.expectEqual(types.CredentialSource.vercel_oidc_token, oidc.source);
+    try std.testing.expectEqualStrings("ambient-oidc-placeholder", oidc.token);
+
+    _ = env_map.swapRemove("VERCEL_OIDC_TOKEN");
+    state.cfg.minimal_kernel = true;
+    try std.testing.expectError(error.ProviderCredentialUnavailable, makeCredentialForRoute(&state, alloc, transport, .gateway, null));
+
+    state.cfg.minimal_kernel = false;
+    var api_key = try makeCredentialForRoute(&state, alloc, transport, .gateway, null);
+    defer api_key.deinit(alloc);
+    try std.testing.expectEqual(types.CredentialSource.ai_gateway_api_key, api_key.source);
+    try std.testing.expectEqualStrings("ambient-gateway-placeholder", api_key.token);
 }

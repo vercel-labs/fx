@@ -3,19 +3,71 @@ const builtin = @import("builtin");
 const debug_trace = @import("debug_trace.zig");
 const display_width = @import("display_width.zig");
 const ascii_case = @import("ascii_case.zig");
+const sort_utils = @import("sort_utils.zig");
 const testing_allocator = @import("testing_allocator.zig");
+const url_reader = @import("url_reader.zig");
 
 pub const containsIgnoreCase = ascii_case.containsIgnoreCase;
 pub const hasMajorVersionAtLeast = ascii_case.hasMajorVersionAtLeast;
 pub const hasWordIgnoreCase = ascii_case.hasWordIgnoreCase;
 
+/// Writes `value` as a JSON string, replacing each byte outside a valid UTF-8
+/// sequence with `\ufffd` so the output stays valid UTF-8 (RFC 8259 section 8.1).
 pub noinline fn writeJsonString(writer: *std.Io.Writer, value: []const u8) std.Io.Writer.Error!void {
-    return std.json.Stringify.encodeJsonString(value, .{}, writer);
+    if (std.unicode.utf8ValidateSlice(value)) {
+        return std.json.Stringify.encodeJsonString(value, .{}, writer);
+    }
+    try writer.writeByte('"');
+    var start: usize = 0;
+    var index: usize = 0;
+    while (index < value.len) {
+        if (validUtf8SequenceLength(value, index)) |sequence_len| {
+            index += sequence_len;
+            continue;
+        }
+        if (index > start) {
+            try std.json.Stringify.encodeJsonStringChars(value[start..index], .{}, writer);
+        }
+        try writer.writeAll("\\ufffd");
+        index += 1;
+        start = index;
+    }
+    if (start < value.len) {
+        try std.json.Stringify.encodeJsonStringChars(value[start..], .{}, writer);
+    }
+    return writer.writeByte('"');
 }
 
 noinline fn writeJsonOptionalString(writer: *std.Io.Writer, value: ?[]const u8) std.Io.Writer.Error!void {
     if (value) |s| return writeJsonString(writer, s);
     return writer.writeAll("null");
+}
+
+/// Writes `value` as compact JSON with object keys sorted, so key order and spacing do not change the bytes; callers must bound nesting with `json_depth` or `server_json_depth.within`.
+pub noinline fn writeSortedJson(arena: std.mem.Allocator, out: *std.Io.Writer, value: std.json.Value) (std.mem.Allocator.Error || std.Io.Writer.Error)!void {
+    switch (value) {
+        .object => |object| {
+            const keys = try arena.dupe([]const u8, object.keys());
+            sort_utils.sort([]const u8, keys, {}, sort_utils.lessThanBytes);
+            try out.writeByte('{');
+            for (keys, 0..) |key, index| {
+                if (index > 0) try out.writeByte(',');
+                try writeJsonCompact(key, out);
+                try out.writeByte(':');
+                try writeSortedJson(arena, out, object.get(key).?);
+            }
+            try out.writeByte('}');
+        },
+        .array => |array| {
+            try out.writeByte('[');
+            for (array.items, 0..) |item, index| {
+                if (index > 0) try out.writeByte(',');
+                try writeSortedJson(arena, out, item);
+            }
+            try out.writeByte(']');
+        },
+        else => try writeJsonCompact(value, out),
+    }
 }
 
 /// Appends arbitrary `bytes` as a quoted JSON string, escaping non-printable-ASCII
@@ -958,7 +1010,7 @@ pub fn isTerminalSafe(raw: []const u8) bool {
 
 /// Returns true when `raw` draws as it is under `appendTerminalSafeText`:
 /// line breaks and tabs are its only control bytes, and the rest is valid
-/// UTF-8 with no C1 control.
+/// UTF-8 with no C1 or bidirectional formatting control.
 pub fn isTerminalSafeText(raw: []const u8) bool {
     var index: usize = 0;
     while (index < raw.len) {
@@ -977,11 +1029,12 @@ pub fn isTerminalSafeText(raw: []const u8) bool {
 
 /// Appends prose of any number of lines, such as a prompt or a model's reply,
 /// ready to draw: line breaks and tabs stay, a carriage return before a line
-/// break is dropped, and every other control byte, C1 control, and invalid
-/// UTF-8 byte becomes the visible escape `encodeTerminalSafe` writes. Unlike
-/// `appendTerminalSafeLine`, it keeps zero-width joiners, direction marks,
-/// and other invisible format characters, which emoji sequences and some
-/// scripts need.
+/// break is dropped, and every other control byte, C1 control, bidirectional
+/// formatting control (U+202A to U+202E, U+2066 to U+2069), and invalid UTF-8
+/// byte becomes the visible escape `encodeTerminalSafe` writes. Unlike
+/// `appendTerminalSafeLine`, it keeps zero-width joiners, direction marks
+/// (U+061C, U+200E, U+200F), and other invisible format characters that emoji
+/// sequences and some scripts need.
 pub fn appendTerminalSafeText(
     alloc: std.mem.Allocator,
     out: *std.ArrayList(u8),
@@ -1172,14 +1225,86 @@ test "terminal-safe text keeps its lines and tabs and shows every other control 
 
     try std.testing.expect(isTerminalSafeText("one\ttwo\nthree caf\xc3\xa9"));
 
-    // A joined emoji, a zero-width non-joiner, and a right-to-left mark stay.
-    const joined = "team \u{1f469}\u{200d}\u{1f4bb} \u{200c}\u{200f}";
+    // A joined emoji, a zero-width non-joiner, directional marks, and RTL/CJK text stay.
+    const joined = "team \u{1f469}\u{200d}\u{1f4bb} \u{200c}\u{061c}\u{200e}\u{200f} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{05e9}\u{05dc}\u{05d5}\u{05dd} \u{65e5}\u{672c}\u{8a9e}";
     try std.testing.expect(isTerminalSafeText(joined));
     out.clearRetainingCapacity();
     try appendTerminalSafeText(alloc, &out, joined);
     try std.testing.expectEqualStrings(joined, out.items);
-    for ([_][]const u8{ "a\x1bb", "a\xc2\x9bb", "a\r\nb", "a\x7fb", "a\xffb" }) |raw| {
+    for ([_][]const u8{ "a\x1bb", "a\xc2\x9bb", "a\r\nb", "a\x7fb", "a\xffb", "a\u{202e}b", "a\u{2066}b" }) |raw| {
         try std.testing.expect(!isTerminalSafeText(raw));
+    }
+}
+
+test "terminal-safe text escapes bidirectional formatting controls and keeps directional marks" {
+    const alloc = std.testing.allocator;
+    const raw = "a\u{061c}b\u{200e}\u{200f}c\u{202a}\u{202b}\u{202c}\u{202d}\u{202e}d\u{2066}\u{2067}\u{2068}\u{2069}e";
+    const escaped = "a\u{061c}b\u{200e}\u{200f}c\\u{202a}\\u{202b}\\u{202c}\\u{202d}\\u{202e}d\\u{2066}\\u{2067}\\u{2068}\\u{2069}e";
+    try std.testing.expect(!isTerminalSafeText(raw));
+    for ([_][]const u8{ "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}" }) |ctrl| {
+        try std.testing.expect(!isTerminalSafeText(ctrl));
+        try std.testing.expect(!isTerminalSafe(ctrl));
+    }
+    for ([_][]const u8{ "\u{061c}", "\u{200e}", "\u{200f}" }) |mark| {
+        try std.testing.expect(isTerminalSafeText(mark));
+        try std.testing.expect(!isTerminalSafe(mark));
+    }
+    const text = try dupeTerminalSafeText(alloc, raw);
+    defer alloc.free(text);
+    try std.testing.expectEqualStrings(escaped, text);
+    try std.testing.expect(isTerminalSafeText(text));
+
+    const line = try alloc.print("{f}", .{terminalSafeTextLine(raw)});
+    defer alloc.free(line);
+    try std.testing.expectEqualStrings(escaped, line);
+
+    const kept = "\u{061b}\u{061c}\u{061d}\u{200b}\u{200c}\u{200d}\u{200e}\u{200f}\u{2010}\u{2029}\u{202f}\u{2065}\u{206a} \u{1f469}\u{200d}\u{1f4bb} \u{0645}\u{0631}\u{062d}\u{0628}\u{0627} \u{05e9}\u{05dc}\u{05d5}\u{05dd}";
+    try std.testing.expect(isTerminalSafeText(kept));
+    const kept_text = try dupeTerminalSafeText(alloc, kept);
+    defer alloc.free(kept_text);
+    try std.testing.expectEqualStrings(kept, kept_text);
+}
+
+test "seeded fuzz appendTerminalSafeText escapes all bidi formatting controls and preserves directional marks" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7460_f022);
+    const rng = prng.random();
+    const tokens = [_][]const u8{
+        "a",        "Z",        "0",        " ",        "\t",        "\n",
+        "\r\n",     "\r",       "\x1b",     "\u{009b}", "\u{061c}",  "\u{200b}",
+        "\u{200c}", "\u{200d}", "\u{200e}", "\u{200f}", "\u{202a}",  "\u{202b}",
+        "\u{202c}", "\u{202d}", "\u{202e}", "\u{2066}", "\u{2067}",  "\u{2068}",
+        "\u{2069}", "\u{0645}", "\u{05e9}", "\u{65e5}", "\u{1f469}", "&#x202e;",
+        "\xff",
+    };
+    const forbidden = [_][]const u8{
+        "\u{202a}", "\u{202b}", "\u{202c}", "\u{202d}", "\u{202e}",
+        "\u{2066}", "\u{2067}", "\u{2068}", "\u{2069}",
+    };
+
+    for (0..1000) |_| {
+        var raw: std.ArrayList(u8) = .empty;
+        defer raw.deinit(alloc);
+        var has_forbidden = false;
+        const n = rng.intRangeAtMost(usize, 0, 24);
+        for (0..n) |_| {
+            const tok = tokens[rng.uintLessThan(usize, tokens.len)];
+            try raw.appendSlice(alloc, tok);
+            for (forbidden) |f| {
+                if (std.mem.eql(u8, tok, f)) has_forbidden = true;
+            }
+        }
+        if (has_forbidden) try std.testing.expect(!isTerminalSafeText(raw.items));
+        const safe = try dupeTerminalSafeText(alloc, raw.items);
+        defer alloc.free(safe);
+        try std.testing.expect(isTerminalSafeText(safe));
+        for (forbidden) |f| {
+            try std.testing.expect(std.mem.find(u8, safe, f) == null);
+        }
+        // Idempotent: encoding an already terminal-safe string returns it unchanged.
+        const again = try dupeTerminalSafeText(alloc, safe);
+        defer alloc.free(again);
+        try std.testing.expectEqualStrings(safe, again);
     }
 }
 
@@ -1314,23 +1439,12 @@ fn writeMaskedSecrets(
         if (values) |collected| try collected.putSpan(arena, text, span);
         try writer.writeAll(text[written..span.prefix_end]);
         try writer.writeAll(redaction_marker);
-        debug_trace.logf("core", "secret redacted kind={s} bytes={d}", .{ span.kind, span.value_len });
+        debug_trace.eventf("core", "secret_redacted_v1", .{}, "kind={s} bytes={d}", .{ span.kind, span.value_len });
         written = span.prefix_end + span.value_len;
     }
     if (!modified) return false;
     try writer.writeAll(text[written..]);
     return true;
-}
-
-/// Whether `maskSecrets` masks the byte at `index` of `text` as part of a
-/// secret value that starts at or before it, such as the value of an
-/// `API_KEY=` that ends at `index`.
-pub fn secretValueCovers(text: []const u8, index: usize) bool {
-    var spans: SecretSpans = .{ .text = text };
-    while (spans.nextBefore(index + 1)) |span| {
-        if (span.prefix_end <= index and index < span.prefix_end + span.value_len) return true;
-    }
-    return false;
 }
 
 /// The text that replaces each secret span in masked output.
@@ -1683,6 +1797,9 @@ const SecretSpans = struct {
     /// Where the last span returned ends: a text that stops reading as JSON
     /// is read again as plain text from there.
     returned_end: usize = 0,
+    url_tail: usize = 0,
+    url_end: usize = 0,
+    url_cache: url_reader.SpanCache = .{},
 
     fn next(self: *SecretSpans) ?SecretSpan {
         return self.nextBefore(self.text.len);
@@ -1699,23 +1816,63 @@ const SecretSpans = struct {
         }
         while (self.at < end) {
             const reader = &self.reader.?;
-            if (!reader.advanceTo(self.at)) {
-                // No span starts in JSON text between the last span and here,
-                // so it is read again as plain text from that span's end.
-                self.at = self.returned_end;
-                self.reader = .plainAt(self.text, self.at);
+            if (self.at < self.url_end and self.url_tail >= self.url_end) {
+                self.at = self.url_end;
                 continue;
             }
-            const span = reader.memberValue() orelse
-                findKnownSecretSpan(self.text, self.at) orelse
-                if (insideWord(self.text, self.at)) null else if (reader.ruleAt()) |rule| matchesPasswordOrCookie(rule) else null;
+            const queued = self.at < self.url_end;
+            if (queued and self.url_tail >= end) return null;
+            const target = if (queued) self.url_tail else self.at;
+            if (!reader.advanceTo(target)) {
+                self.at = self.returned_end;
+                self.reader = .plainAt(self.text, self.at);
+                self.url_tail = 0;
+                self.url_end = 0;
+                self.url_cache = .{};
+                continue;
+            }
+            if (queued) self.url_tail = self.url_end;
+            var from_url_ui = false;
+            var span: ?SecretSpan = if (queued)
+                .{ .prefix_end = target, .value_len = self.url_end - target, .kind = "url_credentials" }
+            else
+                reader.memberValue() orelse
+                    findKnownSecretSpan(self.text, self.at) orelse
+                    if (insideWord(self.text, self.at))
+                        null
+                    else if (reader.ruleAt()) |rule|
+                        matchesPasswordOrCookie(rule)
+                    else
+                        null;
+            if (!queued and span == null and (!reader.json or reader.in_string)) {
+                const seg = reader.seg;
+                const seg_end = if (reader.json) seg.end else self.text.len;
+                const found = url_reader.spanAt(self.text, seg.begin, seg_end, self.at, reader.json, &self.url_cache);
+                if (found) |f| {
+                    self.url_end = f.end;
+                    self.url_tail = f.tail orelse f.end;
+                    from_url_ui = f.ui;
+                    if (f.first) |r| {
+                        span = .{ .prefix_end = r[0], .value_len = r[1] - r[0], .kind = "url_credentials" };
+                    }
+                }
+            }
+            if (span == null and self.at < self.url_end) {
+                self.at = self.url_end;
+                continue;
+            }
             if (span) |whole| {
                 // Between a JSON document's strings `inJsonString` keeps no
                 // span, so none is covered there.
-                const covered = if (reader.context()) |from| coverSecrets(reader.seg, from, whole) else whole;
+                var covered = if (reader.context()) |from| coverSecrets(reader.seg, from, whole) else whole;
+                if (from_url_ui and covered.prefix_end + covered.value_len > whole.prefix_end + whole.value_len) {
+                    covered.value_len += covered.prefix_end - self.at;
+                    covered.prefix_end = self.at;
+                }
                 if (reader.inJsonString(covered)) |kept| {
                     self.at = kept.prefix_end + kept.value_len;
                     self.returned_end = self.at;
+                    if (self.url_tail < self.at) self.url_tail = @min(self.url_end, self.at);
                     return kept;
                 }
             }
@@ -2335,6 +2492,10 @@ fn secretEndsLine(line: []const u8, after: []const u8) bool {
         else
             span.in_string;
         last_end = if (open_at_end) span.prefix_end + span.value_len else null;
+        // A curl user value can wrap a standalone token or URL secret that ends at the break;
+        // keep a single immediately preceding `"` so double-quoted assignment rules see it.
+        const inner = tail[span.prefix_end - @intFromBool(span.prefix_end > 0 and tail[span.prefix_end - 1] == '"') ..];
+        if (last_end == null and span.prefix_end + span.value_len == tail.len and std.mem.eql(u8, span.kind, "curl_user") and knownSecretEnds(inner, 0, inner.len, inner.len)) return true;
     }
     if (last_end == tail.len) return true;
     // A line no longer than the window was read whole.
@@ -2355,11 +2516,17 @@ fn secretEndsLine(line: []const u8, after: []const u8) bool {
     // or after a terminal escape sequence, whose `ESC` is such a byte: every
     // match rejects a start right after one that can (`insideKeyWord`).
     const walk_end = @min(line.len, if (key_break_in_run) window_start + secret_prefix_room_bytes else run_start + 1);
-    var at = run_start -| secret_prefix_room_bytes;
-    while (at < walk_end) : (at += 1) {
-        if (at > run_start and insideKeyWord(line, at)) continue;
-        const span = findKnownSecretSpan(line, at) orelse continue;
-        if (span.prefix_end + span.value_len == line.len) return true;
+    return knownSecretEnds(line, run_start -| secret_prefix_room_bytes, walk_end, run_start);
+}
+
+/// Whether a standalone key, token, assignment, or URL secret starting in
+/// `text[from..walk_end]` ends at `text.len`. Positions strictly after
+/// `skip_after` inside a keyword run are skipped.
+noinline fn knownSecretEnds(text: []const u8, from: usize, walk_end: usize, skip_after: usize) bool {
+    var url_cache: url_reader.SpanCache = .{};
+    for (from..@max(from, walk_end)) |at| {
+        const span = (if (at > skip_after and insideKeyWord(text, at)) null else findKnownSecretSpan(text, at)) orelse urlSpan(text, 0, text.len, at, false, &url_cache, 0) orelse continue;
+        if (span.prefix_end + span.value_len == text.len) return true;
     }
     return false;
 }
@@ -2410,6 +2577,141 @@ test "joinLinesInsideSecrets stops joining past the longest secret it needs whol
     const first_break = std.mem.findScalar(u8, joined, '\n').?;
     try std.testing.expect(first_break > max_cut_short_secret_len);
     try std.testing.expect(first_break < 2 * max_cut_short_secret_len);
+}
+
+test "curl user values preserve split-token continuation for inner standalone secrets" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const sk = "sk-proj-" ++ repeat("aB1c", 8);
+    const vck = "vck_" ++ repeat("xY2z", 8);
+    const ghp = "ghp_" ++ repeat("mN3p", 9);
+    const pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7";
+
+    // Unquoted, attached, long-flag, quoted, joined, URL, escaped-newline, and
+    // JSON-wrapped curl user credentials holding a standalone secret ending at
+    // the break must keep masking the opaque continuation run on the next line.
+    const split_cases = [_]struct { input: []const u8, suffix: []const u8, keep: ?[]const u8 = " ok" }{
+        .{ .input = "curl -u " ++ sk ++ "\nSUF_UNQ1 ok", .suffix = "SUF_UNQ1" },
+        .{ .input = "curl -u " ++ vck ++ "\nSUF_VCK1 ok", .suffix = "SUF_VCK1" },
+        .{ .input = "curl -u " ++ ghp ++ "\nSUF_GHP1 ok", .suffix = "SUF_GHP1" },
+        .{ .input = "curl -u user:" ++ sk ++ "\nSUF_USER1 ok", .suffix = "SUF_USER1" },
+        .{ .input = "curl -u :" ++ sk ++ "\nSUF_COL1 ok", .suffix = "SUF_COL1" },
+        .{ .input = "curl -u" ++ sk ++ "\nSUF_ATT1 ok", .suffix = "SUF_ATT1" },
+        .{ .input = "curl --user=" ++ sk ++ "\nSUF_EQ1 ok", .suffix = "SUF_EQ1" },
+        .{ .input = "curl --user " ++ sk ++ "\nSUF_SP1 ok", .suffix = "SUF_SP1" },
+        .{ .input = "curl -u 'user':" ++ sk ++ "\nSUF_JOIN1 ok", .suffix = "SUF_JOIN1" },
+        .{ .input = "curl -u \"" ++ sk ++ "\nSUF_DQ1\" ok", .suffix = "SUF_DQ1" },
+        .{ .input = "curl -u \"API_KEY=foo bar\nSUF_DQ2\" ok", .suffix = "SUF_DQ2" },
+        .{ .input = "curl -u \"password=foo bar\nSUF_DQ3\" ok", .suffix = "SUF_DQ3" },
+        .{ .input = "curl -u \"API_KEY=$VAR\nSUF_DQ4\" ok", .suffix = "SUF_DQ4" },
+        .{ .input = "curl -u '" ++ sk ++ "\nSUF_SQ1' ok", .suffix = "SUF_SQ1" },
+        .{ .input = "curl -u \"curl -u " ++ sk ++ "\nSUF_NEST1\" ok", .suffix = "SUF_NEST1" },
+        .{ .input = "curl -u " ++ sk ++ "\\nSUF_ESC1 ok", .suffix = "SUF_ESC1" },
+        .{ .input = "curl -u user:" ++ sk ++ "\\nSUF_ESC2 ok", .suffix = "SUF_ESC2" },
+        .{ .input = "{\"command\":\"curl -u " ++ sk ++ "\\nSUF_JSON1 ok\"}", .suffix = "SUF_JSON1" },
+        .{ .input = "{\"command\":\"echo hi\\ncurl -u " ++ sk ++ "\\nSUF_JSON2 ok\"}", .suffix = "SUF_JSON2" },
+        .{ .input = "{\"command\":\"echo hi\\ncurl -u \\\"" ++ sk ++ "\\nSUF_JSON3\\\" ok\"}", .suffix = "SUF_JSON3" },
+        .{ .input = "curl -u https://user:pw@example.com/p?token=" ++ vck ++ "\nSUF_URL1 ok", .suffix = "SUF_URL1" },
+        .{ .input = "curl -u https://user:pw\nSUF_URL2@example.com ok", .suffix = "SUF_URL2" },
+        .{ .input = "echo " ++ repeat("x", 1100) ++ " && curl -u " ++ sk ++ "\nSUF_WIN1 ok", .suffix = "SUF_WIN1" },
+        .{ .input = "curl -u sk-proj-" ++ repeat("A", 1100) ++ "\nSUF_LONG1 ok", .suffix = "SUF_LONG1" },
+        .{ .input = "curl -u " ++ sk ++ "\r\n  SUF_IND1 ok", .suffix = "SUF_IND1" },
+        .{ .input = "curl -u \"" ++ "-----BEGIN PRIVATE KEY-----\n" ++ pem_body ++ "\nSUF_PEM1\"", .suffix = "SUF_PEM1", .keep = null },
+    };
+    for (split_cases) |case| {
+        errdefer std.debug.print("split case failed: {s}\n", .{case.suffix});
+        const masked = try maskToolSecrets(arena, case.input);
+        try std.testing.expect(std.mem.find(u8, masked, case.suffix) == null);
+        if (case.keep) |keep| try std.testing.expect(std.mem.find(u8, masked, keep) != null);
+        if (try std.json.validate(arena, case.input)) try std.testing.expect(try std.json.validate(arena, masked));
+    }
+
+    // `joinLinesInsideSecrets` also rejoins split standalone keys inside curl user values.
+    try std.testing.expectEqualStrings(
+        "curl -u " ++ sk ++ "SUF_J1 ok",
+        try joinLinesInsideSecrets(arena, "curl -u " ++ sk ++ "\nSUF_J1 ok"),
+    );
+    try std.testing.expectEqualStrings(
+        "curl -u \"" ++ sk ++ "SUF_J2\" ok",
+        try joinLinesInsideSecrets(arena, "curl -u \"" ++ sk ++ "\nSUF_J2\" ok"),
+    );
+    try std.testing.expectEqualStrings(
+        "curl -u \"API_KEY=foo barSUF_J3\" ok",
+        try joinLinesInsideSecrets(arena, "curl -u \"API_KEY=foo bar\nSUF_J3\" ok"),
+    );
+    try std.testing.expectEqualStrings(
+        "curl -u \"password=foo barSUF_J4\" ok",
+        try joinLinesInsideSecrets(arena, "curl -u \"password=foo bar\nSUF_J4\" ok"),
+    );
+    try std.testing.expectEqualStrings(
+        "curl -u \"API_KEY=$VARSUF_J5\" ok",
+        try joinLinesInsideSecrets(arena, "curl -u \"API_KEY=$VAR\nSUF_J5\" ok"),
+    );
+
+    // Plain credentials, closed quotes, trailing colons, and PEM blocks that close
+    // on the line must NOT mask the following line.
+    const keep_cases = [_]struct { input: []const u8, keep: []const u8 }{
+        .{ .input = "curl -u alice:secret\necho done", .keep = "echo done" },
+        .{ .input = "curl -u alice:plainpass\necho ok", .keep = "echo ok" },
+        .{ .input = "curl -u \"alice:secret\"\necho done", .keep = "echo done" },
+        .{ .input = "curl -u \"API_KEY=foo\"bar\nKEEP", .keep = "KEEP" },
+        .{ .input = "curl -u \"API_KEY=$VAR\"\nKEEP", .keep = "KEEP" },
+        .{ .input = "curl -u \"API_KEY=foo bar\"\nKEEP", .keep = "KEEP" },
+        .{ .input = "curl -u \"" ++ sk ++ "\"\necho done", .keep = "echo done" },
+        .{ .input = "curl -u " ++ sk ++ ":\necho done", .keep = "echo done" },
+        .{ .input = "curl -u https://user:secret@example.com\necho done", .keep = "echo done" },
+        .{ .input = "{\"command\":\"echo hi\\ncurl -u alice:secret\\necho done\"}", .keep = "echo done" },
+        .{ .input = "curl -u '-----BEGIN PRIVATE KEY-----\n" ++ pem_body ++ "\n-----END PRIVATE KEY-----'\necho done", .keep = "echo done" },
+    };
+    for (keep_cases) |case| {
+        errdefer std.debug.print("keep case failed: {s}\n", .{case.input});
+        const masked = try maskToolSecrets(arena, case.input);
+        try std.testing.expect(std.mem.find(u8, masked, case.keep) != null);
+        try std.testing.expect(std.mem.find(u8, masked, pem_body) == null);
+    }
+    for ([_][]const u8{
+        "curl -u alice:secret\necho done",
+        "curl -u \"API_KEY=foo\"bar\nKEEP",
+        "curl -u \"alice:secret\nKEEP\"",
+        "curl -u \"API_KEY=$VAR\"\nKEEP",
+        "curl -u \"API_KEY=foo bar\"\nKEEP",
+        "curl -u 'API_KEY=foo bar\nKEEP'",
+    }) |unjoined| {
+        errdefer std.debug.print("unexpected join: {s}\n", .{unjoined});
+        try std.testing.expectEqual(unjoined.ptr, (try joinLinesInsideSecrets(arena, unjoined)).ptr);
+    }
+}
+
+test "seeded fuzz curl user split tokens always redact opaque next-line suffixes" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    var prng = std.Random.DefaultPrng.init(0x2026_1230);
+    const rng = prng.random();
+    const flags = [_][]const u8{ "-u ", "-u", "--user ", "--user=" };
+    const heads = [_][]const u8{
+        "sk-proj-" ++ repeat("aB1c", 6),
+        "vck_" ++ repeat("xY2z", 6),
+        "ghp_" ++ repeat("mN3p", 9),
+    };
+    const breaks = [_][]const u8{ "\n", "\r\n", "\\n", "\\r\\n" };
+    for (0..80) |iter| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const fl = flags[rng.uintLessThan(usize, flags.len)];
+        const head = heads[rng.uintLessThan(usize, heads.len)];
+        const br = breaks[rng.uintLessThan(usize, breaks.len)];
+        const suffix = try arena.print("SUFFUZZ{d}X{x}", .{ iter, rng.int(u16) });
+        const user_prefix = if (rng.boolean()) "svc:" else "";
+        const input = if (br[0] == '\\' and rng.boolean())
+            try arena.print("{{\"command\":\"echo ok\\ncurl {s}{s}{s}{s}{s} keep{d}\"}}", .{ fl, user_prefix, head, br, suffix, iter })
+        else
+            try arena.print("curl {s}{s}{s}{s}{s} keep{d}", .{ fl, user_prefix, head, br, suffix, iter });
+        const masked = try maskToolSecrets(arena, input);
+        try std.testing.expect(std.mem.find(u8, masked, suffix) == null);
+        const keep = try arena.print("keep{d}", .{iter});
+        try std.testing.expect(std.mem.find(u8, masked, keep) != null);
+    }
 }
 
 /// `text` with the parts of secrets that start a line after a break masked. A
@@ -2490,7 +2792,7 @@ fn secretTails(arena: std.mem.Allocator, text: []const u8, ranges: ?*std.ArrayLi
             if (chain_break == 0 or masked_bytes > max_cut_short_secret_len) break;
             const chain_next = indentEnd(text, run_end + chain_break);
             if (chain_next >= text.len or !inSecretRun(text[chain_next]) or
-                secretValueAt(text, chain_next, line_ends.of(chain_next), line_ends.json) != null) break;
+                secretValueAt(&line_ends, chain_next) != null) break;
             run_start = chain_next;
         }
         i = copied;
@@ -2764,7 +3066,7 @@ fn maskedExtent(line_ends: *RealLineEnds, from: usize, to: usize, closing: ?u8) 
                 if (!mayLeaveValue(text, at, run_end)) continue;
             }
         }
-        const value = secretValueAt(text, at, line_ends.of(at), line_ends.json) orelse continue;
+        const value = secretValueAt(line_ends, at) orelse continue;
         if (value.end > extent.end) extent = .{ .end = value.end, .closing_quote = value.quote };
         if (value.assignment and (cover == null or value.end > cover.?.end)) cover = value;
     }
@@ -2785,7 +3087,7 @@ fn maskedExtent(line_ends: *RealLineEnds, from: usize, to: usize, closing: ?u8) 
 /// `secretValueAt` reads one, and after a `"`, whose assignment reads its
 /// value to the next `"`.
 fn mayLeaveValue(text: []const u8, at: usize, run_end: usize) bool {
-    if (credentialUrlScheme(text, at) != null or std.mem.startsWith(u8, text[at..], "Bearer ")) return true;
+    if (url_reader.hasSchemeAt(text, at) or std.mem.startsWith(u8, text[at..], "Bearer ")) return true;
     if (insideKeyWord(text, at) and !afterEscape(text, at)) return false;
     var eq = at;
     while (eq < text.len and isAssignmentKeyChar(text[eq])) eq += 1;
@@ -2826,21 +3128,27 @@ const SecretValue = struct {
 /// and past it only for such a value that reaches it or opens at it, or a
 /// URL that starts at `at`; that value then ends at the next quote of its
 /// kind and a URL at the next `/`, so each byte is read about twice.
-fn secretValueAt(text: []const u8, at: usize, line_end: usize, json: bool) ?SecretValue {
+fn secretValueAt(line_ends: *RealLineEnds, at: usize) ?SecretValue {
+    const text = line_ends.text;
+    const line_end = line_ends.of(at);
+    const json = line_ends.json;
     // No secret starts at a line break.
     if (at >= line_end) return null;
     const view_start = if (afterEscape(text, at)) at else 0;
-    const in_line = findKnownSecretSpan(text[view_start..line_end], at - view_start);
+    const in_line = findKnownSecretSpan(text[view_start..line_end], at - view_start) orelse
+        urlSpan(text, view_start, line_end, at, json, &line_ends.url_cache, view_start);
     var span = in_line;
     const read_on = if (in_line) |found|
         view_start + found.prefix_end + found.value_len == line_end and found.quote != null
     else
         (line_end > at and (text[line_end - 1] == '\'' or text[line_end - 1] == '"')) or
-            credentialUrlScheme(text, at) != null or
+            url_reader.hasSchemeAt(text, at) or
             // A `"KEY=` that ends its line: its value starts on the next.
             (at > view_start and text[at - 1] == '"' and text[line_end - 1] == '=');
     if (read_on) {
-        if (findKnownSecretSpan(text[view_start..], at - view_start)) |whole| {
+        const full = findKnownSecretSpan(text[view_start..], at - view_start) orelse
+            urlSpan(text, view_start, text.len, at, json, &line_ends.url_cache_full, view_start);
+        if (full) |whole| {
             if (whole.quote != null or std.mem.eql(u8, whole.kind, "url_credentials")) span = whole;
         }
     }
@@ -2878,6 +3186,8 @@ const RealLineEnds = struct {
     ranges: ?*std.ArrayList(MaskRange) = null,
     from: usize = 1,
     end: usize = 0,
+    url_cache: url_reader.SpanCache = .{},
+    url_cache_full: url_reader.SpanCache = .{},
 
     fn of(self: *RealLineEnds, at: usize) usize {
         if (at < self.from or at > self.end) {
@@ -2971,7 +3281,7 @@ const MaskedValue = struct {
 /// `text` (`secretValueAt`), with every secret that starts in it
 /// (`maskedExtent`).
 fn lineStartSecretValue(line_ends: *RealLineEnds, at: usize) ?MaskedValue {
-    const value = secretValueAt(line_ends.text, at, line_ends.of(at), line_ends.json) orelse return null;
+    const value = secretValueAt(line_ends, at) orelse return null;
     const extent = maskedExtent(line_ends, value.start, value.end, value.quote);
     return .{ .start = value.start, .end = extent.end, .closing_quote = extent.closing_quote };
 }
@@ -3096,7 +3406,7 @@ test "a quoted value or a URL's credentials stay whole across an escaped break" 
     }
     // A URL's credentials read on to their `@` over what reads as a break.
     try std.testing.expectEqualStrings(
-        "{\"command\":\"echo ok # [redacted]\\nhttps://[redacted]@example.com\"}",
+        "{\"command\":\"echo ok # [redacted]\\n[redacted]\"}",
         try maskToolSecrets(arena, "{\"command\":\"echo ok # " ++ head ++ "\\nhttps://user:pass\\\\nLEAKURL555@example.com\"}"),
     );
     // In transcript text a backslash and an `n` are two bytes, not a break,
@@ -3262,9 +3572,9 @@ test "a URL's credentials never take in the next line's secret" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
-    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nPASSWORD=p@sswordLEAKED999\"}"), &.{"LEAKED999"}, "https://");
-    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nAPI_KEY='user@LEAKED_API999'\"}"), &.{"LEAKED_API999"}, "https://");
-    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://user:LEAKE2\\nPASSWORD=p@host.example\"}"), &.{ "LEAKE2", "host.example" }, "https://");
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nPASSWORD=p@sswordLEAKED999\"}"), &.{"LEAKED999"}, "echo ok");
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com:8080\\nAPI_KEY='user@LEAKED_API999'\"}"), &.{"LEAKED_API999"}, "echo ok");
+    try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://user:LEAKE2\\nPASSWORD=p@host.example\"}"), &.{ "LEAKE2", "host.example" }, "echo ok");
     try expectMaskedForTest(try maskPayloadForTest(arena, "{\"command\":\"echo ok\\nhttps://example.com\\nPASSWORD=p:1@LEAK_COLON_AT\"}"), &.{"LEAK_COLON_AT"}, "echo ok");
 }
 
@@ -3387,10 +3697,19 @@ const max_cut_short_secret_len = 512;
 /// shortened unmasked. Returns `text` when nothing is masked; otherwise the
 /// result is allocated in `arena`.
 pub fn maskSecretsCutShort(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
-    return maskSecretsCutShortWith(arena, text, null);
+    return maskSecretsCutShortWith(arena, text, null, true);
 }
 
-fn maskSecretsCutShortWith(arena: std.mem.Allocator, text: []const u8, values: ?*SecretValues) std.mem.Allocator.Error![]const u8 {
+pub fn maskSecretsCutShortQuiet(arena: std.mem.Allocator, text: []const u8) std.mem.Allocator.Error![]const u8 {
+    return maskSecretsCutShortWith(arena, text, null, false);
+}
+
+noinline fn maskSecretsCutShortWith(
+    arena: std.mem.Allocator,
+    text: []const u8,
+    values: ?*SecretValues,
+    log: bool,
+) std.mem.Allocator.Error![]const u8 {
     var spans: SecretSpans = .{ .text = text };
     var writer: CutShortWriter = .{ .orig = text };
     var written: usize = 0;
@@ -3400,7 +3719,9 @@ fn maskSecretsCutShortWith(arena: std.mem.Allocator, text: []const u8, values: ?
         if (values) |collected| try collected.putSpan(arena, text, span);
         try writer.appendUnmasked(arena, written, span.prefix_end);
         try writer.appendRedaction(arena);
-        debug_trace.logf("core", "secret redacted kind={s} bytes={d}", .{ span.kind, span.value_len });
+        if (log) {
+            debug_trace.eventf("core", "secret_redacted_v1", .{}, "kind={s} bytes={d}", .{ span.kind, span.value_len });
+        }
         written = span.prefix_end + span.value_len;
     }
     if (!modified) return maskCutShortMarkers(arena, text);
@@ -3408,8 +3729,68 @@ fn maskSecretsCutShortWith(arena: std.mem.Allocator, text: []const u8, values: ?
     return writer.out.items;
 }
 
+/// Marks every byte of `text` that `maskSecretsCutShort` replaces with
+/// `redaction_marker` by setting its entry in `mask` to `true`, clearing all
+/// other entries. `mask.len` must equal `text.len`.
+pub noinline fn markSecretsCutShort(arena: std.mem.Allocator, text: []const u8, mask: []bool) std.mem.Allocator.Error!void {
+    @branchHint(.cold);
+    std.debug.assert(mask.len == text.len);
+    @memset(mask, false);
+    var spans: SecretSpans = .{ .text = text };
+    var span_count: usize = 0;
+    while (spans.next()) |span| : (span_count += 1) {
+        @memset(mask[span.prefix_end..][0..span.value_len], true);
+    }
+    if (findCutMarkerPos(text, 0) == null) return;
+    const gaps = try arena.alloc(MaskedGap, span_count + 1);
+    const scan = maskSecretsIntoScanWithGaps(try arena.alloc(u8, text.len + span_count * redaction_marker.len), text, gaps);
+    var cut: CutShortSpans = .{ .text = scan.masked, .orig = text, .orig_map = .{ .gaps = .{ .items = gaps[0..scan.gaps_len] } } };
+    while (cut.next()) |span| @memset(mask[cut.orig_map.origIndex(span.start).?..cut.orig_map.origIndex(span.end).?], true);
+}
+
+test "markSecretsCutShort matches maskSecretsCutShort across cut-short and mixed inputs" {
+    const H = struct {
+        fn expectMatches(arena: std.mem.Allocator, input: []const u8) !void {
+            const want = try maskSecretsCutShortQuiet(arena, input);
+            const mask = try arena.alloc(bool, input.len);
+            @memset(mask, true);
+            try markSecretsCutShort(arena, input, mask);
+            var got: std.ArrayList(u8) = .empty;
+            var i: usize = 0;
+            while (i < input.len) {
+                const is_masked = mask[i];
+                const start = i;
+                while (i < input.len and mask[i] == is_masked) : (i += 1) {}
+                try got.appendSlice(arena, if (is_masked) redaction_marker else input[start..i]);
+            }
+            try std.testing.expectEqualStrings(want, got.items);
+        }
+    };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    for (cut_short_cases) |case| try H.expectMatches(arena, case.text);
+    const mixed = [_][]const u8{
+        "vck_12345678901234567890 and ghp_SplitValue123456...",
+        "https://u:sk-proj-0123456789abcdef+suffix...",
+        "sk-0123456789abcdef.more...",
+        "TOKEN=\"a\x1b[\"&Vsk_live_H...",
+        "https://u:TOKEN=\"x\"p...",
+        "{\"password\":\"https://u:p\",\"note\":\"wait...\"}",
+        "sk-0123456789abcdef ghp_123456789012345678901234567890123456 Bearer abc...",
+        "Bearer eyJabcde1234567.eyJdefgh1234567... tail",
+        "no secrets and no markers",
+        "sk-0123456789abcdef",
+        // A JSON-looking input whose shrinking assignment only appears after a
+        // late invalid byte triggers plain-text fallback must still scan the
+        // full input during the cut-short replay.
+        "{\"TOKEN=\":" ++ repeat(" ", 80) ++ "\x1b[\"&Vsk_live_H...",
+    };
+    for (mixed) |input| try H.expectMatches(arena, input);
+}
+
 /// Next cut marker (`...` or UTF-8 `…`, `E2 80 A6`) in `text[from..]`, or null.
-fn findCutMarkerPos(text: []const u8, from: usize) ?usize {
+pub fn findCutMarkerPos(text: []const u8, from: usize) ?usize {
     var pos = from;
     while (pos + cut_marker_bytes <= text.len) {
         const hit = std.mem.findAnyPos(u8, text, pos, &.{ '.', 0xe2 }) orelse return null;
@@ -3635,7 +4016,8 @@ fn cutShortSecretStart(text: []const u8, orig: ?[]const u8, orig_map: *OrigMap, 
     var orig_base_resolved = false;
     var orig_base: ?usize = null;
     var earliest: ?usize = null;
-    for (token_prefixes) |prefix| {
+    for (0..token_prefixes.len + 1) |idx| {
+        const prefix: []const u8 = if (idx < token_prefixes.len) token_prefixes[idx] else "eyJ";
         var search = run_start;
         while (std.mem.find(u8, text[search..end], prefix)) |relative| {
             const at = search + relative;
@@ -3650,7 +4032,7 @@ fn cutShortSecretStart(text: []const u8, orig: ?[]const u8, orig_map: *OrigMap, 
                 const orig_at = base +| (at - run_start);
                 break :blk if (orig_at <= orig_text.len) startsToken(orig_text, orig_at) else startsToken(text, at);
             } else startsToken(text, at);
-            if (is_start) {
+            if (is_start and (idx < token_prefixes.len or jwtEnd(text[0..end], at, true) != null)) {
                 if (earliest == null or at < earliest.?) earliest = at;
                 break;
             }
@@ -3716,7 +4098,7 @@ const TerminalSafeToken = struct {
 };
 
 /// The code points a token writes as an escape: every non-printing one, or
-/// only the C1 controls a terminal acts on.
+/// only the C1 and bidirectional formatting controls a terminal acts on.
 const EscapedCodepoints = enum { non_printing, controls };
 
 fn terminalSafeToken(raw: []const u8, index: usize, buf: *[12]u8) TerminalSafeToken {
@@ -3750,7 +4132,7 @@ fn escapedToken(
     };
     const escape = switch (codepoints) {
         .non_printing => isNonPrintingCodepoint(codepoint),
-        .controls => isC1Control(codepoint),
+        .controls => isC1Control(codepoint) or isBidiFormattingControl(codepoint),
     };
     if (escape) {
         return .{ .source_len = sequence_len, .bytes = writeCodepointEscape(buf, codepoint) };
@@ -3800,12 +4182,21 @@ fn isC1Control(codepoint: u21) bool {
     return codepoint >= 0x80 and codepoint <= 0x9f;
 }
 
+/// Unicode bidirectional formatting controls that embed, override, or isolate
+/// text: U+202A to U+202E and U+2066 to U+2069. Ordinary directional marks
+/// (U+061C, U+200E, U+200F) stay outside this set so prose in scripts such as
+/// Arabic and Hebrew keeps them intact.
+pub fn isBidiFormattingControl(codepoint: u21) bool {
+    return (codepoint >= 0x202a and codepoint <= 0x202e) or
+        (codepoint >= 0x2066 and codepoint <= 0x2069);
+}
+
 /// The tags block (U+E0000 to U+E007F) and the supplementary variation
 /// selectors (U+E0100 to U+E01EF) draw nothing, so text can hide words in
 /// them, such as in an approval's command; they show as escapes too. The
 /// Arabic letter mark (U+061C) is a bidirectional control like the marks
 /// from U+200E, so it shows as an escape with them.
-fn isNonPrintingCodepoint(codepoint: u21) bool {
+pub fn isNonPrintingCodepoint(codepoint: u21) bool {
     return isC1Control(codepoint) or
         codepoint == 0x061c or
         (codepoint >= 0x200b and codepoint <= 0x200f) or
@@ -3908,13 +4299,31 @@ test "terminal-safe text shows tag characters and supplementary variation select
 fn findSecretSpan(text: []const u8, start: usize) ?SecretSpan {
     const seg: Segment = .plain(text);
     const from: UnitContext = .plainAt(text, start);
-    const span = findKnownSecretSpan(text, start) orelse matchesPasswordOrCookie(from.ruleAt(seg)) orelse return null;
+    var url_cache: url_reader.SpanCache = .{};
+    const span = findKnownSecretSpan(text, start) orelse
+        urlSpan(text, 0, text.len, start, false, &url_cache, 0) orelse
+        matchesPasswordOrCookie(from.ruleAt(seg)) orelse return null;
     return coverSecrets(seg, from, span);
+}
+
+fn urlSpan(
+    text: []const u8,
+    seg_start: usize,
+    seg_end: usize,
+    at: usize,
+    json: bool,
+    cache: *url_reader.SpanCache,
+    base: usize,
+) ?SecretSpan {
+    const f = url_reader.spanAt(text, seg_start, seg_end, at, json, cache) orelse return null;
+    const r = f.first orelse return null;
+    const span_end = if (f.tail != null) f.end else r[1];
+    return .{ .prefix_end = r[0] - base, .value_len = span_end - r[0], .kind = "url_credentials" };
 }
 
 /// The keys, tokens, and URL credentials that need no context around them.
 fn findKnownSecretSpan(text: []const u8, start: usize) ?SecretSpan {
-    if (matchesBasicAuthUrl(text, start)) |span| return span;
+    if (text[start] == '-') if (matchesPemPrivateKey(text, start)) |span| return span;
     if (start >= 2 and text[start - 1] == '/' and text[start - 2] == '/') {
         if (matchesKeyHost(text, start)) |span| return span;
     }
@@ -3974,6 +4383,7 @@ fn coverSecrets(span_seg: Segment, from: UnitContext, span: SecretSpan) SecretSp
     // shell joins after it.
     var at_close: ?UnitContext = null;
     var joined_read = false;
+    var url_cache: url_reader.SpanCache = .{};
     while (true) {
         while (unit.at < covered.prefix_end + covered.value_len and unit.at < seg.end) {
             if (at_close == null and unit.at >= own_end) at_close = unit;
@@ -3983,7 +4393,8 @@ fn coverSecrets(span_seg: Segment, from: UnitContext, span: SecretSpan) SecretSp
             const unit_end = unit.at + seg.unitAt(unit.at).len;
             var at = unit.at;
             while (at < unit_end) : (at += 1) {
-                const found = findKnownSecretSpan(text, at) orelse continue;
+                const found = findKnownSecretSpan(text, at) orelse
+                    urlSpan(text, seg.begin, seg.end, at, seg.json, &url_cache, 0) orelse continue;
                 if (!payForFound(seg, &covered, at, found)) return covered;
                 if (own_close) |close| {
                     if (close.readAsOwn(at, found)) continue;
@@ -4504,7 +4915,8 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
     const b = text[start];
     const range = inline_key_first_bytes[b];
     const is_github = b == 'g';
-    if (range.len == 0 and !is_github) return null;
+    const is_jwt = b == 'e' and std.mem.startsWith(u8, text[start..], "eyJ");
+    if (range.len == 0 and !is_github and !is_jwt) return null;
     if (!startsToken(text, start)) return null;
     for (inline_key_shapes[range.start..][0..range.len]) |shape| {
         if (start + shape.prefix.len < text.len and std.mem.startsWith(u8, text[start..], shape.prefix)) {
@@ -4512,6 +4924,7 @@ fn matchesInlineKey(text: []const u8, start: usize) ?SecretSpan {
         }
     }
     if (is_github) if (matchesGithubToken(text, start)) |span| return throughAssignment(text, span);
+    if (is_jwt) if (jwtEnd(text, start, false)) |end| return throughAssignment(text, .{ .prefix_end = start, .value_len = end - start, .kind = "jwt" });
     return null;
 }
 
@@ -4550,6 +4963,24 @@ fn matchesGithubToken(text: []const u8, start: usize) ?SecretSpan {
     return .{ .prefix_end = start, .value_len = end - start, .kind = "github_token" };
 }
 
+/// End of a compact 3-part JWT starting at `start` (`eyJ` header and payload
+/// of at least 7 base64url bytes, signature of at least 8, no 4th segment), or
+/// `text.len` when `cut` is true and the token stops mid-payload or signature.
+noinline fn jwtEnd(text: []const u8, start: usize, cut: bool) ?usize {
+    var i = start;
+    for ([_]usize{ 7, 7, 8 }, 0..) |need, seg| {
+        if (seg < 2 and !std.mem.startsWith(u8, text[i..], "eyJ")) return null;
+        const from = i;
+        while (i < text.len and isTokenBodyChar(.random, text[i])) : (i += 1) {}
+        if (cut and seg > 0 and i == text.len) return i;
+        if (i - from < need) return null;
+        if (seg == 2) return if (i + 1 < text.len and text[i] == '.' and isTokenBodyChar(.random, text[i + 1])) null else i;
+        if (i >= text.len or text[i] != '.') return null;
+        i += 1;
+    }
+    unreachable;
+}
+
 /// How many bytes an AWS access key ID takes, its prefix included.
 const aws_access_key_bytes = 20;
 
@@ -4563,33 +4994,6 @@ fn matchesAwsAccessKey(text: []const u8, start: usize) ?SecretSpan {
         if (!startsToken(text, start)) return null;
         if (start + aws_access_key_bytes < text.len and isTokenChar(text[start + aws_access_key_bytes])) return null;
         return throughAssignment(text, .{ .prefix_end = start, .value_len = aws_access_key_bytes, .kind = "aws_access_key" });
-    }
-    return null;
-}
-
-/// The scheme at `at` in `text` of a URL that can hold a user and password
-/// before its `@`, in any case (RFC 3986 3.1), or null.
-fn credentialUrlScheme(text: []const u8, at: usize) ?[]const u8 {
-    for ([_][]const u8{ "https://", "http://" }) |scheme| {
-        if (std.ascii.startsWithIgnoreCase(text[at..], scheme)) return scheme;
-    }
-    return null;
-}
-
-fn matchesBasicAuthUrl(text: []const u8, start: usize) ?SecretSpan {
-    const prefix = credentialUrlScheme(text, start) orelse return null;
-    const credential_start = start + prefix.len;
-    var i = credential_start;
-    var colon: ?usize = null;
-    while (i < text.len and text[i] != '\n' and text[i] != '\r' and !std.ascii.isWhitespace(text[i])) : (i += 1) {
-        if (text[i] == '/' or text[i] == '?' or text[i] == '#') return null;
-        if (text[i] == ':' and colon == null) colon = i;
-        if (text[i] == '@') {
-            if (colon != null and i > credential_start) {
-                return .{ .prefix_end = credential_start, .value_len = i - credential_start, .kind = "url_credentials" };
-            }
-            return null;
-        }
     }
     return null;
 }
@@ -4622,6 +5026,11 @@ fn sensitiveAssignmentFrom(text: []const u8, start: usize) ?SecretSpan {
 
     const value_start = eq + 1;
     if (secretAssignmentValueSpan(text, start, value_start)) |value| {
+        if (isCountKey(key) and value.quote == null) {
+            const raw = text[value.prefix_end..][0..value.value_len];
+            const is_digits = raw.len >= 1 and raw.len <= 20 and std.mem.findNone(u8, raw, "0123456789") == null;
+            if (std.mem.eql(u8, raw, "null") or is_digits) return null;
+        }
         return .{ .prefix_end = value.prefix_end, .value_len = value.value_len, .kind = "assignment", .quote = value.quote, .inexact = value.inexact };
     }
     return null;
@@ -4738,7 +5147,7 @@ const Segment = struct {
 
     /// The bytes that the units in `text[from..to]` stand for, in `buf`, cut
     /// at `buf.len` bytes.
-    fn decode(self: Segment, from: usize, to: usize, buf: []u8) []const u8 {
+    noinline fn decode(self: Segment, from: usize, to: usize, buf: []u8) []const u8 {
         var len: usize = 0;
         var i = from;
         while (i < to and len < buf.len) {
@@ -4856,7 +5265,7 @@ fn matchesPasswordOrCookie(rule: RuleAt) ?SecretSpan {
     if (rule.prev == '\\') return null;
     const first = rule.seg.unitAt(rule.at).byte;
     switch (first) {
-        '-' => return matchesPasswordFlag(rule) orelse matchesMysqlPassword(rule),
+        '-' => return matchesPasswordFlag(rule) orelse matchesMysqlPassword(rule) orelse matchesCurlUser(rule),
         'c', 'C' => if (matchesCookieHeader(rule)) |span| return span,
         else => {},
     }
@@ -4890,7 +5299,7 @@ fn matchesPasswordFlag(rule: RuleAt) ?SecretSpan {
 /// Where the spaces and tabs at `at` end, with the shell line continuations
 /// among them: a backslash right before a line break, which a shell takes
 /// out, so the next word is on the next line.
-fn skipShellSpace(seg: Segment, at: usize) usize {
+noinline fn skipShellSpace(seg: Segment, at: usize) usize {
     var i = at;
     while (i < seg.end) {
         const unit = seg.unitAt(i);
@@ -4940,6 +5349,102 @@ fn lineRunsMysqlClient(line: []const u8) bool {
         }
     }
     return false;
+}
+
+/// The first PEM private-key boundary (`-----BEGIN ` or `-----END `) range in `text`.
+pub noinline fn findPemPrivateKeyTag(text: []const u8, tag: []const u8) ?struct { start: usize, end: usize } {
+    var at: usize = 0;
+    while (std.mem.findPos(u8, text, at, tag)) |pos| : (at = pos + 1)
+        if (pemPrivateKeyLabel(text, pos, tag)) |lbl| return .{ .start = pos, .end = pos + tag.len + lbl.len + 5 };
+    return null;
+}
+
+noinline fn pemPrivateKeyLabel(text: []const u8, start: usize, tag: []const u8) ?[]const u8 {
+    if (!std.mem.startsWith(u8, text[start..], tag)) return null;
+    const from = start + tag.len;
+    const close = std.mem.find(u8, text[from..@min(text.len, from +| 53)], "-----") orelse return null;
+    const label = text[from .. from + close];
+    for (label) |c| if (!(std.ascii.isUpper(c) or std.ascii.isDigit(c) or c == ' ' or c == '-')) return null;
+    return if (std.mem.find(u8, label, "PRIVATE KEY") != null) label else null;
+}
+
+noinline fn skipPemBreak(slice: []const u8, at: usize) ?usize {
+    const i = Segment.plain(slice).skipLineSpace(at);
+    if (std.mem.startsWith(u8, slice[i..], "\\\\r\\\\n")) return i + 6;
+    const slash: usize = @intFromBool(i + 1 < slice.len and slice[i] == '\\' and lineBreakLen(slice, i) == 0);
+    const n = lineBreakLen(slice, i + slash);
+    return if (n > 0) i + slash + n else null;
+}
+
+/// A PEM private key block (multi-line, escaped-newline, or truncated) up to `max_secret_lookback`.
+noinline fn matchesPemPrivateKey(text: []const u8, start: usize) ?SecretSpan {
+    const label = pemPrivateKeyLabel(text, start, "-----BEGIN ") orelse return null;
+    const slice = text[0..@min(text.len, start +| max_secret_lookback)];
+    const header_end = start + 16 + label.len;
+    var i = header_end;
+    var end = header_end;
+    var state: enum { start, hdr, body } = if (std.mem.eql(u8, label, "PGP PRIVATE KEY BLOCK")) .hdr else .start;
+    while (i < slice.len) {
+        i = indentEnd(slice, skipPemBreak(slice, i) orelse break);
+        if (state == .hdr) if (skipPemBreak(slice, i)) |next| {
+            i = indentEnd(slice, next);
+            state = .body;
+        };
+        if (pemPrivateKeyLabel(slice, i, "-----END ")) |close| if (std.mem.eql(u8, close, label))
+            return .{ .prefix_end = start, .value_len = i + 14 + close.len - start, .kind = "pem_private_key" };
+        var h = i;
+        while (state != .body and h < slice.len and (std.ascii.isAlphabetic(slice[h]) or slice[h] == '-')) : (h += 1) {}
+        const is_hdr = h > i and h < slice.len and slice[h] == ':';
+        const body_start = i;
+        while (i < slice.len) : (i += 1) {
+            const c = slice[i];
+            if (is_hdr and ((c < 0x20 and c != '\t') or c == 0x7f or (c == '\\' and skipPemBreak(slice, i) != null))) break;
+            if (!is_hdr and !(std.ascii.isAlphanumeric(c) or c == '+' or c == '/' or c == '=')) break;
+        }
+        if (i == body_start) break;
+        state = if (is_hdr) .hdr else .body;
+        if (!is_hdr) end = i;
+    }
+    return if (end > header_end) .{ .prefix_end = start, .value_len = end - start, .kind = "pem_private_key" } else null;
+}
+
+/// The credential passed to `curl -u` or `--user` in the current unquoted
+/// shell command segment. Non-`curl` `-u` flags, `--user-agent`, `-u -flag`,
+/// and unquoted/double-quoted pure shell variable references stay intact.
+noinline fn matchesCurlUser(rule: RuleAt) ?SecretSpan {
+    const seg = rule.seg;
+    const prev = rule.prev orelse return null;
+    if (!isWordGap(prev) and !escapeSequenceEndsAt(seg.text, rule.at)) return null;
+    const long = seg.matchWord(rule.at, "--user", false);
+    const flag_end = long orelse seg.matchWord(rule.at, "-u", false) orelse return null;
+    const after_eq = if (long != null) seg.matchWord(flag_end, "=", false) else null;
+    const value_start = after_eq orelse skipShellSpace(seg, flag_end);
+    if ((long != null and after_eq == null and value_start == flag_end) or value_start >= seg.end) return null;
+    if (after_eq == null and value_start > flag_end and seg.unitAt(value_start).byte == '-') return null;
+    const line_start = rule.line_start orelse return null;
+    var buf: [max_field_line_bytes]u8 = undefined;
+    if (!commandRunsCurl(seg.decode(rule.command_start orelse line_start, rule.at, &buf))) return null;
+    const span = valueSpan(seg, value_start, openQuoteAt(seg, line_start, rule.at), "curl_user", true) orelse return null;
+    if (span.quote == '\'' or span.value_len > buf.len) return span;
+    const val = seg.decode(span.prefix_end, span.prefix_end + span.value_len, &buf);
+    const c = std.mem.findScalar(u8, val, ':') orelse val.len;
+    return if (isPureShellVariableReference(val[0..c]) and (c == val.len or isPureShellVariableReference(val[c + 1 ..]))) null else span;
+}
+
+fn commandRunsCurl(line: []const u8) bool {
+    var quote: u8 = 0;
+    var found = false;
+    var i: usize = 0;
+    while (i < line.len) : (i += 1) {
+        switch (line[i]) {
+            '\\' => i += @intFromBool(quote != '\'' and i + 1 < line.len and line[i + 1] != 'c'),
+            '\'', '"' => |c| quote = if (quote == c) 0 else if (quote == 0 and (c == '"' or i == 0 or !std.ascii.isAlphanumeric(line[i - 1]))) c else quote,
+            ';', '|', '&', '(', '`' => found = found and quote != 0,
+            'c' => found = found or (i + 4 < line.len and std.mem.startsWith(u8, line[i..], "curl") and (i == 0 or isWordGap(line[i - 1]) or line[i - 1] == '/' or line[i - 1] == '\\' or escapeSequenceEndsAt(line, i)) and (isWordGap(line[i + 4]) or line[i + 4] == '\\' or line[i + 4] == esc)),
+            else => {},
+        }
+    }
+    return found;
 }
 
 /// The value after the `password` token of a netrc entry: on a line that
@@ -5023,7 +5528,7 @@ fn endsString(open: OpenQuote, quote: QuoteAt) bool {
 /// it, as `'` does in `sh -c "echo 'password x'"` and `\"` does in a source
 /// file's `"{\"password\":\"x\"}"`. So in `Enter the "old" password` no
 /// string is open at `password`.
-fn openQuoteAt(seg: Segment, line_start: usize, to: usize) ?OpenQuote {
+noinline fn openQuoteAt(seg: Segment, line_start: usize, to: usize) ?OpenQuote {
     var stack: [max_quote_depth]OpenQuote = undefined;
     var depth: usize = 0;
     var prev: ?u8 = null;
@@ -5260,7 +5765,7 @@ fn decodedValue(seg: Segment, span: SecretSpan, buf: []u8) DecodedValue {
 /// value with no closing quote, as when a cut ends the text inside it, runs
 /// to the end of its line or segment. Each run of backslashes is read once,
 /// so a long run costs time in proportion to its length.
-fn valueSpan(seg: Segment, start: usize, open: ?OpenQuote, kind: []const u8, shell_word: bool) ?SecretSpan {
+noinline fn valueSpan(seg: Segment, start: usize, open: ?OpenQuote, kind: []const u8, shell_word: bool) ?SecretSpan {
     if (start >= seg.end) return null;
     if (quoteAt(seg, start)) |quote| {
         if (open) |string| {
@@ -5899,7 +6404,7 @@ fn isShellWordBoundary(text: []const u8, index: usize) bool {
     };
 }
 
-fn isPureShellVariableReference(value: []const u8) bool {
+noinline fn isPureShellVariableReference(value: []const u8) bool {
     if (value.len < 2 or value[0] != '$') return false;
     if (value[1] == '{') {
         if (value.len < 4 or value[value.len - 1] != '}') return false;
@@ -5973,7 +6478,8 @@ fn assignmentValueSpan(
 /// Where the unquoted value that starts at `start` in `text` ends, as
 /// `assignmentValueSpan` reads one: at whitespace, a line break, or a quote.
 fn unquotedRunEnd(text: []const u8, start: usize) usize {
-    var end = start;
+    const is_unreadable = std.mem.startsWith(u8, text[start..], url_reader.unreadable_text);
+    var end = if (is_unreadable) start + url_reader.unreadable_text.len else start;
     while (end < text.len and !std.ascii.isWhitespace(text[end]) and text[end] != '"' and text[end] != '\'') end += 1;
     return end;
 }
@@ -6026,7 +6532,7 @@ pub fn isSecretKey(key: []const u8) bool {
         if (eqlIgnoreCase(key, name)) return true;
     }
     for (secret_key_parts) |part| {
-        if (containsIgnoreCase(key, part)) return true;
+        if (containsIgnoreCase(key, part)) return !secretKeyClearedByBenignWords(key);
     }
     return false;
 }
@@ -6049,25 +6555,77 @@ test "isCountKey names counts, not words that end in count" {
     for ([_][]const u8{ "account", "account_pin", "token", "secretcount", "Count" }) |key| try std.testing.expect(!isCountKey(key));
 }
 
+pub const max_benign_key_bytes = 256;
+
+/// Whether `word` matches `secret_key_words` before benign-word clearing.
+pub noinline fn hasRawSecretKeyPart(word: []const u8) bool {
+    for (secret_key_words) |part| if (containsIgnoreCase(word, part)) return true;
+    return false;
+}
+
 /// Whether `word` holds a name or a part of the one key rule (`isSecretKey`),
 /// also written with `-` or with no separator in place of `_`, such as
 /// `x-api-key` or `privateKey`. Compared in any case. `fx ask --json` cuts
 /// free text before the first line that holds such a word.
-pub fn hasSecretKeyPart(word: []const u8) bool {
-    inline for (secret_key_words) |part| {
-        if (containsIgnoreCase(word, part)) return true;
+pub noinline fn hasSecretKeyPart(word: []const u8) bool {
+    var i: usize = 0;
+    while (i < word.len) : (i += 1) {
+        const start = i;
+        while (i < word.len and isTokenChar(word[i])) i += 1;
+        if (hasRawSecretKeyPart(word[start..i]) and !secretKeyClearedByBenignWords(word[start..i])) return true;
     }
     return false;
 }
 
-/// Whether `text` ends with a name or a part of the key rule, as
-/// `hasSecretKeyPart` reads them; a scan that feeds a word one byte at a
-/// time asks this after each byte.
-pub fn endsWithSecretKeyPart(text: []const u8) bool {
-    if (text.len == 0 or !secret_key_word_last_bytes[std.ascii.toLower(text[text.len - 1])]) return false;
-    inline for (secret_key_words) |part| {
-        if (std.ascii.endsWithIgnoreCase(text, part)) return true;
+noinline fn secretKeyClearedByBenignWords(text: []const u8) bool {
+    if (text.len > max_benign_key_bytes) return false;
+    var buf: [max_benign_key_bytes]u8 = undefined;
+    var len: usize, var i: usize = .{ 0, 0 };
+    while (i < text.len) : (len += 1) {
+        const skip = secretKeyBenignLenAt(text[i..]);
+        buf[len] = if (skip > 0) 0 else text[i];
+        i += @max(skip, 1);
     }
+    const rest = buf[0..len];
+    if (len == text.len or hasRawSecretKeyPart(rest)) return false;
+    var it = std.mem.splitScalar(u8, "creds|auth|pass|cred|key|sig|pwd|otp|pin|tok", '|');
+    while (it.next()) |w| if (w.len <= len) for (0..len - w.len + 1) |at| {
+        if (eqlIgnoreCase(rest[at..][0..w.len], w) and isAlphaWordEdge(rest, at, true) and
+            isAlphaWordEdge(rest, at + w.len, false)) return false;
+    };
+    return true;
+}
+
+noinline fn secretKeyBenignLenAt(tail: []const u8) usize {
+    if (tail.len <= 6) return 0;
+    const is_tok = eqlIgnoreCase(tail[0..6], "tokeni") and ((tail[6] | 0x20) == 'z' or (tail[6] | 0x20) == 's');
+    if (!is_tok and !eqlIgnoreCase(tail[0..6], "secret")) return 0;
+    const stem: usize = if (is_tok) 7 else 6;
+    const list = if (is_tok) "ations|ation|able|ers|ing|er|ed|es|e" else "ariats|arial|ariat|aries|ions|ary|ion|ory";
+    var it = std.mem.splitScalar(u8, list, '|');
+    next: while (it.next()) |suf| {
+        const end = stem + suf.len;
+        if (end > tail.len or !eqlIgnoreCase(tail[stem..end], suf) or !isAlphaWordEdge(tail, end, false)) continue;
+        const upper = std.ascii.isUpper(tail[1]);
+        for (tail[0..end], 0..) |ch, j| if (std.ascii.isUpper(ch) != upper and (j > 0 or upper)) continue :next;
+        return end;
+    }
+    return 0;
+}
+
+noinline fn isAlphaWordEdge(s: []const u8, i: usize, left: bool) bool {
+    if (i == if (left) @as(usize, 0) else s.len) return true;
+    const a, const b = .{ s[i - 1], s[i] };
+    return !std.ascii.isAlphabetic(if (left) a else b) or (std.ascii.isLower(a) and std.ascii.isUpper(b)) or
+        (left and std.ascii.isUpper(a) and std.ascii.isUpper(b) and i + 1 < s.len and std.ascii.isLower(s[i + 1]));
+}
+
+/// Whether `text` ends with a name or a part of the key rule, as
+/// `hasRawSecretKeyPart` reads them; a scan that feeds a word one byte at a
+/// time asks this after each byte.
+pub noinline fn endsWithSecretKeyPart(text: []const u8) bool {
+    if (text.len == 0 or !secret_key_word_last_bytes[std.ascii.toLower(text[text.len - 1])]) return false;
+    for (secret_key_words) |part| if (std.ascii.endsWithIgnoreCase(text, part)) return true;
     return false;
 }
 
@@ -6140,6 +6698,365 @@ test "hasSecretKeyPart finds the key rule's names and parts with any separator a
     for (secret) |word| try std.testing.expect(hasSecretKeyPart(word));
     const plain = [_][]const u8{ "name", "owner", "region", "api", "key", "private", "pass" };
     for (plain) |word| try std.testing.expect(!hasSecretKeyPart(word));
+}
+
+test "benign_secret_words: benign words stay visible and real secrets stay hidden" {
+    const hidden = [_][]const u8{
+        "api_token",
+        "accessToken",
+        "GITHUB_TOKEN2",
+        "token",
+        "apitoken",
+        "authtoken",
+        "mytoken",
+        "bottoken",
+        "dbpassword",
+        "clientsecret",
+        "secretkey",
+        "apikey",
+        "userpassword",
+        "PGPASSWORD",
+        "SECRET_KEY",
+        "tokensecret",
+        "tokenizer_token",
+        "tokenizer_secret",
+        "tokenizer_api_key",
+        "detokenizer_auth_token",
+        "secretary_password",
+        "secretary_token",
+        "tokenizertoken",
+        "tokenizersecret",
+        "tokentokenizer",
+        "secrettokenizer",
+        "tokenIzer",
+        "secretAry",
+        "secretArn",
+        "SECRETARN",
+        "secretEnv",
+        "SECRETENV",
+        "secretEd25519",
+        "SECRETED25519",
+        "SECRETE",
+        "SECRETES",
+        "secretEndsLine",
+        "tokenIssuer",
+        "TOKENISSUER",
+        "TOKENIZERCONFIG",
+        "passwordless",
+        "passwordless_otp",
+        "passwordless_code",
+        "totoken",
+        "atoken",
+        "tokenx",
+        "tiktoken_tokenizer",
+        "tokenizer_passwd",
+        "tokenizer_database_url",
+        "tokenizer_key",
+        "my_tokenizer_key",
+        "x-tokenizer-key",
+        "tokenizerKey",
+        "auth_tokenizer",
+        "tokenizer_auth",
+        "tokenizer_sig",
+        "tokenizer_pass",
+        "tokenizer_pwd",
+        "tokenizer_cred",
+        "secretary_key",
+        "secretary_auth",
+        "tok_tokenizer_en",
+        "TOKENizer",
+        "SECRETary",
+        "SECRETion",
+        "TOKENIzer",
+        "SECRETAry",
+        "tOKENIZER",
+        "TOkenizer",
+        "tokenizer_OAuth",
+        "OAuthTokenizer",
+        "tokenizerSSHKey",
+        "tokenizerTLSKey",
+        "tokenizerAWSKey",
+        "tokenizerJWTAuth",
+        "tokenizerDBPass",
+    };
+    for (hidden) |word| {
+        std.testing.expect(isSecretKey(word)) catch |err| {
+            std.debug.print("expected isSecretKey({s}) == true\n", .{word});
+            return err;
+        };
+        std.testing.expect(hasSecretKeyPart(word)) catch |err| {
+            std.debug.print("expected hasSecretKeyPart({s}) == true\n", .{word});
+            return err;
+        };
+    }
+
+    for ([_][]const u8{ "x-api-key", "privateKey" }) |word| {
+        std.testing.expect(hasSecretKeyPart(word)) catch |err| {
+            std.debug.print("expected hasSecretKeyPart({s}) == true\n", .{word});
+            return err;
+        };
+    }
+
+    const counts = [_][]const u8{
+        "max_tokens",
+        "token_count",
+        "token-count",
+        "tokenCount",
+        "INPUT_TOKEN_COUNT",
+        "input_tokens",
+        "output_tokens",
+        "maxOutputTokens",
+    };
+    for (counts) |word| {
+        try std.testing.expect(isSecretKey(word));
+        try std.testing.expect(hasSecretKeyPart(word));
+        try std.testing.expect(isCountKey(word));
+    }
+
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+    const alloc = arena.allocator();
+
+    const masked_keys = [_][]const u8{
+        "api_token",
+        "apitoken",
+        "authtoken",
+        "tokenizer_token",
+        "tokenizer_key",
+        "dbpassword",
+        "clientsecret",
+    };
+    for (masked_keys) |key| {
+        const input = try alloc.print("{s}=foo", .{key});
+        const expected = try alloc.print("{s}=[redacted]", .{key});
+        const actual = try maskSecrets(alloc, input);
+        try std.testing.expectEqualStrings(expected, actual);
+    }
+
+    const benign = [_][]const u8{
+        "detokenizer",
+        "detokenizer.py",
+        "tokenizer",
+        "tokenizer.json",
+        "tokenizer_config",
+        "tokenize",
+        "tokenization",
+        "tokenizing",
+        "tokenized",
+        "tokenizes",
+        "tokenizable",
+        "tokenizers",
+        "retokenize",
+        "untokenized",
+        "pretokenize",
+        "subtokenizer",
+        "bpe_tokenizer",
+        "fast_tokenizer",
+        "TOKENIZERS_PARALLELISM",
+        "TOKENIZER",
+        "Tokenizer",
+        "DeTokenizer",
+        "Detokenizer",
+        "DETOKENIZER",
+        "deTokenizer",
+        "TokenizerConfig",
+        "tokenizer2",
+        "tokeniser",
+        "detokeniser",
+        "tokenisation",
+        "secretary",
+        "secretaries",
+        "secretarial",
+        "secretariat",
+        "secretariats",
+        "undersecretary",
+        "SECRETARY_NAME",
+        "secretion",
+        "secretions",
+        "secretory",
+        "tokenize_argv",
+        "tokenizeAny",
+        "tokenizeScalar",
+    };
+    for (benign) |word| {
+        std.testing.expect(!isSecretKey(word)) catch |err| {
+            std.debug.print("expected isSecretKey({s}) == false\n", .{word});
+            return err;
+        };
+        std.testing.expect(!hasSecretKeyPart(word)) catch |err| {
+            std.debug.print("expected hasSecretKeyPart({s}) == false\n", .{word});
+            return err;
+        };
+    }
+
+    try std.testing.expectEqualStrings("detokenizer_path=foo", try maskSecrets(alloc, "detokenizer_path=foo"));
+}
+
+test "benign_secret_words: differential fuzz never exposes a secret hidden by the old rule" {
+    const OldRule = struct {
+        const names = [_][]const u8{ "passwd", "database_url" };
+        const parts = [_][]const u8{ "password", "api_key", "apikey", "secret", "token", "private_key", "access_key" };
+        const words = [_][]const u8{
+            "passwd",
+            "database_url",
+            "database-url",
+            "databaseurl",
+            "password",
+            "api_key",
+            "api-key",
+            "apikey",
+            "secret",
+            "token",
+            "private_key",
+            "private-key",
+            "privatekey",
+            "access_key",
+            "access-key",
+            "accesskey",
+        };
+
+        fn oldIsSecretKey(key: []const u8) bool {
+            for (names) |name| {
+                if (eqlIgnoreCase(key, name)) return true;
+            }
+            for (parts) |part| {
+                if (containsIgnoreCase(key, part)) return true;
+            }
+            return false;
+        }
+
+        fn oldHasSecretKeyPart(word: []const u8) bool {
+            inline for (words) |part| {
+                if (containsIgnoreCase(word, part)) return true;
+            }
+            return false;
+        }
+
+        fn randomizeCase(rng: std.Random, buf: []u8) void {
+            for (buf) |*ch| {
+                if (std.ascii.isAlphabetic(ch.*)) {
+                    ch.* = if (rng.boolean()) std.ascii.toUpper(ch.*) else std.ascii.toLower(ch.*);
+                }
+            }
+        }
+    };
+
+    const secret_keys = [_][]const u8{
+        "token",          "api_token",      "access_token",   "refresh_token",
+        "id_token",       "auth_token",     "session_token",  "bearer_token",
+        "csrf_token",     "oauth_token",    "github_token",   "npm_token",
+        "bot_token",      "apitoken",       "authtoken",      "accesstoken",
+        "refreshtoken",   "bottoken",       "mytoken",        "secret",
+        "client_secret",  "api_secret",     "app_secret",     "jwt_secret",
+        "cookie_secret",  "webhook_secret", "signing_secret", "shared_secret",
+        "session_secret", "clientsecret",   "secretkey",      "api_key",
+        "apikey",         "x-api-key",      "private_key",    "privateKey",
+        "access_key",     "access_key_id",  "password",       "db_password",
+        "user_password",  "dbpassword",     "pgpassword",     "passwd",
+        "database_url",
+    };
+    const prefixes = [_][]const u8{ "", "my", "app", "svc", "prod", "dev", "db", "aws", "gh", "x", "user", "client", "auth", "edge", "v2" };
+    const suffixes = [_][]const u8{ "", "1", "2", "id", "val", "raw", "hex", "hash", "v1", "v2", "data", "str", "out", "cfg", "key", "url", "prod", "new", "old" };
+    const seps = [_][]const u8{ "", "_", "-", "." };
+    const adjacent = [_][]const u8{ "detokenizer", "tokenizer", "secretary" };
+
+    var prng = std.Random.DefaultPrng.init(0x2026_6019);
+    const rng = prng.random();
+    var arena: std.heap.ArenaAllocator = .init(std.testing.allocator);
+    defer arena.deinit();
+
+    var buf: [256]u8 = undefined;
+    var assign_buf: [256]u8 = undefined;
+
+    for (0..5_000) |iter| {
+        _ = arena.reset(.retain_capacity);
+        const alloc = arena.allocator();
+        const key = secret_keys[rng.uintLessThan(usize, secret_keys.len)];
+        const prefix = prefixes[rng.uintLessThan(usize, prefixes.len)];
+        const suffix = suffixes[rng.uintLessThan(usize, suffixes.len)];
+        const psep = if (prefix.len > 0) seps[rng.uintLessThan(usize, seps.len)] else "";
+        const ssep = if (suffix.len > 0) seps[rng.uintLessThan(usize, seps.len)] else "";
+        const adj_mode = rng.uintLessThan(u8, 3);
+        const adj = adjacent[rng.uintLessThan(usize, adjacent.len)];
+        const asep = seps[rng.uintLessThan(usize, seps.len)];
+
+        const slice = switch (adj_mode) {
+            0 => try std.mem.print(&buf, "{s}{s}{s}{s}{s}", .{ prefix, psep, key, ssep, suffix }),
+            1 => try std.mem.print(&buf, "{s}{s}{s}{s}{s}{s}{s}", .{ adj, asep, prefix, psep, key, ssep, suffix }),
+            else => try std.mem.print(&buf, "{s}{s}{s}{s}{s}{s}{s}", .{ prefix, psep, key, ssep, suffix, asep, adj }),
+        };
+        OldRule.randomizeCase(rng, slice);
+
+        if (OldRule.oldHasSecretKeyPart(slice)) {
+            std.testing.expect(hasSecretKeyPart(slice)) catch |err| {
+                std.debug.print("fuzz iter={d} exposed hasSecretKeyPart({s})\n", .{ iter, slice });
+                return err;
+            };
+        }
+        if (OldRule.oldIsSecretKey(slice)) {
+            std.testing.expect(isSecretKey(slice)) catch |err| {
+                std.debug.print("fuzz iter={d} exposed isSecretKey({s})\n", .{ iter, slice });
+                return err;
+            };
+        }
+
+        for (slice, 0..) |ch, idx| {
+            assign_buf[idx] = if (isAssignmentKeyChar(ch)) ch else '_';
+        }
+        const assign_key = assign_buf[0..slice.len];
+        if (OldRule.oldIsSecretKey(assign_key)) {
+            const line = try alloc.print("{s}=tok_test_D", .{assign_key});
+            const masked = try maskSecrets(alloc, line);
+            std.testing.expect(std.mem.find(u8, masked, "tok_test_D") == null) catch |err| {
+                std.debug.print("fuzz iter={d} maskSecrets leaked for {s}: {s}\n", .{ iter, assign_key, masked });
+                return err;
+            };
+        }
+    }
+
+    const benign_roots = [_][]const u8{
+        "detokenizer",
+        "tokenizer",
+        "tokenization",
+        "secretary",
+        "secretariat",
+        "secretion",
+        "secretory",
+    };
+    const benign_prefixes = [_][]const u8{ "", "bpe_", "fast_", "my_", "app_", "default_", "custom_", "v2_", "core-" };
+    const benign_suffixes = [_][]const u8{ "", "_config", "_path", "_name", "_dir", "_file", "_mode", "_state", "_list", "_map", "_model", "-config", "-path", ".py", ".json", ".txt", ".ts", "2", "Config", "Path", "Name", "File", "Mode" };
+
+    for (0..1_000) |iter| {
+        const root = benign_roots[rng.uintLessThan(usize, benign_roots.len)];
+        const prefix = benign_prefixes[rng.uintLessThan(usize, benign_prefixes.len)];
+        const suffix = benign_suffixes[rng.uintLessThan(usize, benign_suffixes.len)];
+        const upper_ok = suffix.len == 0 or !std.ascii.isAlphabetic(suffix[0]);
+        const case_mode = rng.uintLessThan(u8, if (upper_ok) 4 else 3);
+
+        var root_buf: [32]u8 = undefined;
+        @memcpy(root_buf[0..root.len], root);
+        const root_slice = root_buf[0..root.len];
+        switch (case_mode) {
+            0 => {},
+            1 => root_slice[0] = std.ascii.toUpper(root_slice[0]),
+            2 => if (std.mem.eql(u8, root, "detokenizer")) {
+                root_slice[2] = 'T';
+            },
+            else => _ = std.ascii.upperString(root_slice, root_slice),
+        }
+
+        const slice = try std.mem.print(&buf, "{s}{s}{s}", .{ prefix, root_slice, suffix });
+        if (case_mode == 3) _ = std.ascii.upperString(slice, slice);
+
+        std.testing.expect(!hasSecretKeyPart(slice)) catch |err| {
+            std.debug.print("benign fuzz iter={d} unexpected hasSecretKeyPart({s})\n", .{ iter, slice });
+            return err;
+        };
+        std.testing.expect(!isSecretKey(slice)) catch |err| {
+            std.debug.print("benign fuzz iter={d} unexpected isSecretKey({s})\n", .{ iter, slice });
+            return err;
+        };
+    }
 }
 
 fn isAssignmentKeyChar(c: u8) bool {
@@ -6723,12 +7640,206 @@ test "a key that never holds a dot ends at one, so a host name that starts like 
     for ([_][]const u8{ "eyJhbGciOi", "eyJzdWIiOiIx", "c2lnbmF0dXJl" }) |piece| try std.testing.expect(std.mem.find(u8, bearer, piece) == null);
 }
 
+test "jwt_mask: bare and cut-short JWTs are masked and non-JWTs stay intact" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJ0b2tfdGVzdF8xMjM0In0.tok_test_sig_1234567890";
+    const span = findSecretSpan(jwt, 0) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(@as(usize, 0), span.prefix_end);
+    try std.testing.expectEqual(jwt.len, span.value_len);
+    try std.testing.expectEqualStrings("jwt", span.kind);
+
+    const whole_cases = [_]struct { raw: []const u8, want: []const u8 }{
+        .{ .raw = jwt, .want = "[redacted]" },
+        .{ .raw = "eyJaaaa.eyJbbbb.cccccccc", .want = "[redacted]" },
+        .{ .raw = "{\"x-grafana-id\":\"" ++ jwt ++ "\"}", .want = "{\"x-grafana-id\":\"[redacted]\"}" },
+        .{ .raw = "bearer " ++ jwt, .want = "bearer [redacted]" },
+        .{ .raw = jwt ++ ".", .want = "[redacted]." },
+        .{ .raw = jwt ++ ",", .want = "[redacted]," },
+        .{ .raw = "(" ++ jwt ++ ")", .want = "([redacted])" },
+        .{ .raw = "\"" ++ jwt ++ "\"", .want = "\"[redacted]\"" },
+        .{ .raw = jwt ++ "...", .want = "[redacted]..." },
+        .{ .raw = "\x1b[1m" ++ jwt ++ "\x1b[0m", .want = "\x1b[1m[redacted]\x1b[0m" },
+    };
+    for (whole_cases) |case| {
+        try std.testing.expectEqualStrings(case.want, try maskSecrets(arena, case.raw));
+        try std.testing.expectEqualStrings(case.want, try maskSecretsCutShort(arena, case.raw));
+        try expectCutShortIntoWithin(arena, case.raw);
+    }
+
+    const bearer = try maskSecrets(arena, "Bearer " ++ jwt);
+    try std.testing.expectEqualStrings("[redacted]", bearer);
+
+    const url_query = try maskSecrets(arena, "https://example.com/cb?state=" ++ jwt ++ "&ok=1");
+    try std.testing.expect(std.mem.find(u8, url_query, "eyJzdWIi") == null);
+    try std.testing.expect(std.mem.find(u8, url_query, "tok_test_sig") == null);
+    try std.testing.expect(std.mem.find(u8, url_query, "[redacted]") != null);
+
+    const url_path = try maskSecrets(arena, "https://example.com/v1/" ++ jwt ++ "/info");
+    try std.testing.expect(std.mem.find(u8, url_path, "eyJzdWIi") == null);
+    try std.testing.expect(std.mem.find(u8, url_path, "tok_test_sig") == null);
+    try std.testing.expect(std.mem.find(u8, url_path, "[redacted]") != null);
+
+    const cut_cases = [_]struct { raw: []const u8, want: []const u8 }{
+        .{ .raw = "eyJaaaa.eyJabc...", .want = "[redacted]..." },
+        .{ .raw = "eyJaaaa.eyJ...", .want = "[redacted]..." },
+        .{ .raw = "eyJaaaa.eyJabcd.ab...", .want = "[redacted]..." },
+        .{ .raw = "eyJaaaa.eyJabcd.abcdefg...", .want = "[redacted]..." },
+        .{ .raw = "eyJaaaa.eyJabcd.ab....", .want = "[redacted]...." },
+        .{ .raw = "eyJaaaa.eyJabc\u{2026}", .want = "[redacted]\u{2026}" },
+        .{ .raw = "eyJaaaa.eyJabcd.ab\u{2026}", .want = "[redacted]\u{2026}" },
+        .{ .raw = "eyJaaaa.eyJabcd.\u{2026}", .want = "[redacted]\u{2026}" },
+        .{ .raw = "{\"x-grafana-id\":\"eyJaaaa.eyJabc...\"}", .want = "{\"x-grafana-id\":\"[redacted]...\"}" },
+        .{ .raw = "bearer eyJaaaa.eyJabc...", .want = "bearer [redacted]..." },
+        .{ .raw = "\x1b[1meyJaaaa.eyJabc...", .want = "\x1b[1m[redacted]..." },
+    };
+    for (cut_cases) |case| {
+        try std.testing.expectEqualStrings(case.raw, try maskSecrets(arena, case.raw));
+        try std.testing.expectEqualStrings(case.want, try maskSecretsCutShort(arena, case.raw));
+        try expectCutShortIntoWithin(arena, case.raw);
+    }
+
+    const url_cut = try maskSecretsCutShort(arena, "https://example.com/cb?state=eyJaaaa.eyJabc...");
+    try std.testing.expectEqualStrings("https://example.com/cb?[redacted]", url_cut);
+    try expectCutShortIntoWithin(arena, "https://example.com/cb?state=eyJaaaa.eyJabc...");
+
+    const split_cut = "TOKEN=\"a\"'b\n\x1b['&VeyJaaaa.eyJabc...";
+    try std.testing.expectEqualStrings("TOKEN=\"[redacted]&V[redacted]...", try maskSecretsCutShort(arena, split_cut));
+    try expectCutShortIntoWithin(arena, split_cut);
+
+    const negatives = [_][]const u8{
+        "eyJhbGci...",
+        "eyJhbGci\u{2026}",
+        "eyJaaaa.\u{2026}",
+        "eyJaaaa.ey...",
+        "eyJsb2NhdGlvbiI6Ik5ldyBZb3JrIn0...",
+        "eyJwYWdlIjogMn0=",
+        "eyJaaaa.eyJbbbb",
+        "eyJaaaa.eyJbbbb.cccccccc.dddd",
+        "eyJaaaa.eyJbbbb.eyJcccc.dddd",
+        "eyJaaaa.eyJbbbb.cccccccc.dddd...",
+        "eyJaaaa.eyJbbbb.cc.dd...",
+        "eyJa.eyJb.ab1",
+        "eyJaaa.eyJbbbb.cccccccc",
+        "eyJaaaa.eyJbbb.cccccccc",
+        "eyJaaaa.eyJbbbb.ccccccc",
+        "eyJaaa.eyJabc...",
+        "eyJaaaa.eyJ.ab...",
+        "foo_" ++ jwt,
+        "foo." ++ jwt,
+        "x-" ++ jwt,
+        "a" ++ jwt,
+        "foo_eyJaaaa.eyJabc...",
+        "foo.eyJaaaa.eyJabc...",
+        "x-eyJaaaa.eyJabc...",
+        "eyKaaaa.eyJbbbb.cccccccc",
+        "eyJaaaa.eyKbbbb.cccccccc",
+        "abcdaaa.efghbbb.cccccccc",
+        "eyJaaaa.eyKabc...",
+        "eyJaaaa.eyJbbbb/foo...",
+        "eyJaaaa.eyJbbbb&x=1...",
+    };
+    for (negatives) |plain| {
+        try std.testing.expectEqualStrings(plain, try maskSecrets(arena, plain));
+        try std.testing.expectEqualStrings(plain, try maskSecretsCutShort(arena, plain));
+        try std.testing.expect(!hasSecretTokenCutShort(plain));
+    }
+}
+
+test "jwt_mask: seeded fuzz preserves masking invariants for JWT-like strings" {
+    var prng = std.Random.DefaultPrng.init(0x4a57_545f_2026_1229);
+    const rng = prng.random();
+    const b64url = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-";
+    const safe_pre = [_][]const u8{ "", " ", "val=", "\"", "(", "id:", "x/" };
+    const safe_post = [_][]const u8{ "", " ", ",", "\"", ")", ".", "/y" };
+    const joiners = [_]u8{ 'a', '9', '_', '-', '.' };
+    const markers = [_][]const u8{ "...", "\u{2026}" };
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+
+    const fill = struct {
+        fn run(r: std.Random, alphabet: []const u8, buf: []u8) []const u8 {
+            for (buf) |*c| c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+            return buf;
+        }
+    }.run;
+
+    for (0..400) |_| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const pre = safe_pre[rng.uintLessThan(usize, safe_pre.len)];
+        const post = safe_post[rng.uintLessThan(usize, safe_post.len)];
+        var s1_buf: [20]u8 = undefined;
+        var s2_buf: [20]u8 = undefined;
+        var s3_buf: [28]u8 = undefined;
+        var s4_buf: [8]u8 = undefined;
+
+        switch (rng.uintLessThan(u8, 4)) {
+            0 => {
+                const s1 = fill(rng, b64url, s1_buf[0..rng.intRangeAtMost(usize, 4, 20)]);
+                const s2 = fill(rng, b64url, s2_buf[0..rng.intRangeAtMost(usize, 4, 20)]);
+                const s3 = fill(rng, b64url, s3_buf[0..rng.intRangeAtMost(usize, 8, 28)]);
+                const raw = try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1, s2, s3, post });
+                const want = try arena.print("{s}[redacted]{s}", .{ pre, post });
+                const masked = try maskSecrets(arena, raw);
+                try std.testing.expectEqualStrings(want, masked);
+                try std.testing.expectEqualStrings(want, try maskSecretsCutShort(arena, raw));
+                try std.testing.expect(std.mem.find(u8, masked, s3) == null);
+                try expectCutShortIntoWithin(arena, raw);
+            },
+            1 => {
+                const s1 = fill(rng, b64url, s1_buf[0..rng.intRangeAtMost(usize, 4, 16)]);
+                const marker = markers[rng.uintLessThan(usize, markers.len)];
+                const post_cut = if (post.len > 0 and post[0] == '.') " " else post;
+                const raw = if (rng.boolean()) blk: {
+                    const s2 = fill(rng, b64url, s2_buf[0..rng.intRangeAtMost(usize, 0, 16)]);
+                    break :blk try arena.print("{s}eyJ{s}.eyJ{s}{s}{s}", .{ pre, s1, s2, marker, post_cut });
+                } else blk: {
+                    const s2 = fill(rng, b64url, s2_buf[0..rng.intRangeAtMost(usize, 4, 16)]);
+                    const s3_min: usize = if (marker[0] == '.') 1 else 0;
+                    const s3 = fill(rng, b64url, s3_buf[0..rng.intRangeAtMost(usize, s3_min, 7)]);
+                    break :blk try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}{s}", .{ pre, s1, s2, s3, marker, post_cut });
+                };
+                const want = try arena.print("{s}[redacted]{s}{s}", .{ pre, marker, post_cut });
+                try std.testing.expectEqualStrings(raw, try maskSecrets(arena, raw));
+                try std.testing.expectEqualStrings(want, try maskSecretsCutShort(arena, raw));
+                try expectCutShortIntoWithin(arena, raw);
+            },
+            2 => {
+                const s1 = fill(rng, b64url, s1_buf[0..rng.intRangeAtMost(usize, 4, 12)]);
+                const s2 = fill(rng, b64url, s2_buf[0..rng.intRangeAtMost(usize, 4, 12)]);
+                const s3 = fill(rng, b64url, s3_buf[0..rng.intRangeAtMost(usize, 8, 16)]);
+                const s4 = fill(rng, b64url, s4_buf[0..rng.intRangeAtMost(usize, 1, 8)]);
+                const raw = switch (rng.uintLessThan(u8, 6)) {
+                    0 => try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1[0..rng.intRangeAtMost(usize, 0, 3)], s2, s3, post }),
+                    1 => try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1, s2[0..rng.intRangeAtMost(usize, 0, 3)], s3, post }),
+                    2 => try arena.print("{s}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, s1, s2, s3[0..rng.intRangeAtMost(usize, 0, 7)], post }),
+                    3 => try arena.print("{s}eyJ{s}.eyJ{s}.{s}.{s}{s}", .{ pre, s1, s2, s3, s4, if (rng.boolean()) "..." else post }),
+                    4 => try arena.print("{s}eyJ{s}{s}{s}", .{ pre, s1, markers[rng.uintLessThan(usize, markers.len)], if (post.len > 0 and post[0] == '.') " " else post }),
+                    else => try arena.print("{s}x{c}eyJ{s}.eyJ{s}.{s}{s}", .{ pre, joiners[rng.uintLessThan(usize, joiners.len)], s1, s2, s3, post }),
+                };
+                try std.testing.expectEqualStrings(raw, try maskSecrets(arena, raw));
+                try std.testing.expectEqualStrings(raw, try maskSecretsCutShort(arena, raw));
+            },
+            else => {
+                const chaos = "eyJab01_-..\"'/:?&=\x1b[1m ";
+                const len = rng.intRangeAtMost(usize, 0, 96);
+                const buf = try arena.alloc(u8, len);
+                const raw = fill(rng, chaos, buf);
+                try expectCutShortIntoWithin(arena, raw);
+            },
+        }
+    }
+}
+
 test "the text mask hides a URL host that holds a key in any label, after any //" {
     var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
     const text = "upstream refused https://api.sk-proj-abc.../v1 and https://AKIAIOSFODNN7EXAMPLE.example.com/v1 and https://user@ya29.a0AfBfakeAccessToken0123456789.example.com:443/v1 and https://example.com//api.ghp_SplitValue123456\u{2026}/x";
-    const want = "upstream refused https://[redacted]/v1 and https://[redacted]/v1 and https://[redacted]/v1 and https://example.com//[redacted]/x";
+    const want = "upstream refused [redacted] and [redacted] and [redacted] and https://example.com/[redacted]";
     try std.testing.expectEqualStrings(want, try maskSecrets(arena, text));
     try std.testing.expectEqualStrings(want, try maskSecretsCutShort(arena, text));
     var buf: [512]u8 = undefined;
@@ -6736,7 +7847,7 @@ test "the text mask hides a URL host that holds a key in any label, after any //
     // User info before such a host hides with it, a token used as a user name too.
     const user_token = "clone https://ghp_" ++ repeat("A", 36) ++ "@sk-production-server.example.com/r.git now";
     for ([_][]const u8{ try maskSecrets(arena, user_token), try maskSecretsCutShort(arena, user_token) }) |masked| {
-        try std.testing.expectEqualStrings("clone https://[redacted]/r.git now", masked);
+        try std.testing.expectEqualStrings("clone [redacted] now", masked);
     }
     // A host that only starts like a key, and a `//` that starts no host, stay.
     for ([_][]const u8{"see https://sk-docs.example.com/v1 and a // comment and //docs.example.com"}) |plain| {
@@ -6988,7 +8099,7 @@ test "cut-short masking inspects original text when an earlier span splits or tr
     for (split_cases) |case| {
         try std.testing.expectEqualStrings(case.want, try maskSecretsCutShort(arena, case.text));
         var collected: SecretValues = .{};
-        try std.testing.expectEqualStrings(case.want, try maskSecretsCutShortWith(arena, case.text, &collected));
+        try std.testing.expectEqualStrings(case.want, try maskSecretsCutShortWith(arena, case.text, &collected, true));
         try std.testing.expectEqualStrings(case.want, try maskToolSecrets(arena, case.text));
         var budget: usize = 1024;
         try std.testing.expectEqualStrings(case.want, try maskSecretsAndPieces(arena, case.text, &.{}, &budget, null));
@@ -7042,8 +8153,8 @@ test "cut-short masking inspects original text when an earlier span splits or tr
     try std.testing.expect(std.mem.find(u8, maskSecretsCutShortInto(json_out.len, &json_out, json_fallback), "V[redacted]...") != null);
 
     // Cross-gap URL credentials, JSON structure, trailing undotted suffix, and non-cut escapes stay unchanged.
-    try std.testing.expectEqualStrings("https://[redacted]...", try maskSecretsCutShort(arena, "https://user:sk-proj-0123456789abcdef+suffix..."));
-    try std.testing.expectEqualStrings("https://[redacted]...", try maskSecretsCutShort(arena, "https://u:TOKEN=\"x\"p..."));
+    try std.testing.expectEqualStrings("[redacted]", try maskSecretsCutShort(arena, "https://user:sk-proj-0123456789abcdef+suffix..."));
+    try std.testing.expectEqualStrings("[redacted]", try maskSecretsCutShort(arena, "https://u:TOKEN=\"x\"p..."));
     try std.testing.expectEqualStrings("{\"password\":\"[redacted]\",\"note\":\"wait...\"}", try maskSecretsCutShort(arena, "{\"password\":\"https://u:p\",\"note\":\"wait...\"}"));
     try std.testing.expectEqualStrings("[redacted].more...", try maskSecretsCutShort(arena, "sk-0123456789abcdef.more..."));
     try std.testing.expectEqualStrings("TOKEN=\"[redacted]\" echo hi", try maskSecretsCutShort(arena, "TOKEN=\"a\x1b[\" echo hi"));
@@ -7179,13 +8290,12 @@ test "maskSecrets masks the user and password of an http URL as of an https one"
     const cases = [_]struct { input: []const u8, masked: []const u8 }{
         .{ .input = "url=http://alice:hunter2@example.com/a", .masked = "url=http://[redacted]@example.com/a" },
         .{ .input = "curl http://alice:hunter2@example.com", .masked = "curl http://[redacted]@example.com" },
-        // No password, or no user part at all, holds no credential.
-        .{ .input = "http://alice@example.com/a", .masked = "http://alice@example.com/a" },
-        .{ .input = "http://example.com/a?b=c@d", .masked = "http://example.com/a?b=c@d" },
+        .{ .input = "http://alice@example.com/a", .masked = "http://[redacted]@example.com/a" },
+        .{ .input = "http://example.com/a?b=c@d", .masked = "http://example.com/[redacted]" },
         // A scheme is the same in any case (RFC 3986 3.1).
         .{ .input = "HTTP://bob:hunter2@example.com/b", .masked = "HTTP://[redacted]@example.com/b" },
         .{ .input = "url=Https://bob:hunter2@example.com", .masked = "url=Https://[redacted]@example.com" },
-        .{ .input = "HTTP://bob@example.com/b", .masked = "HTTP://bob@example.com/b" },
+        .{ .input = "HTTP://bob@example.com/b", .masked = "HTTP://[redacted]@example.com/b" },
     };
     for (cases) |case| {
         const masked = try maskSecrets(alloc, case.input);
@@ -7387,7 +8497,7 @@ test "maskSecrets masks a quoted cookie value and the token assignment inside it
         try std.testing.expect(std.mem.find(u8, masked, token) == null);
         try std.testing.expectEqualStrings(masked, maskSecretsIntoScanWithGaps(&buf, input, null).masked);
         var values: SecretValues = .{};
-        const collected = try maskSecretsCutShortWith(arena, input, &values);
+        const collected = try maskSecretsCutShortWith(arena, input, &values, true);
         try std.testing.expect(std.mem.find(u8, collected, token) == null);
         var holds_token = false;
         for (values.values.items) |value| holds_token = holds_token or std.mem.find(u8, value, token) != null;
@@ -8512,7 +9622,7 @@ const cut_short_cases = [_]struct { text: []const u8, masked: []const u8 }{
     },
     .{
         .text = "clone https://admin:P\u{e4}ss...",
-        .masked = "clone https://[redacted]...",
+        .masked = "clone [redacted]",
     },
     .{ .text = "aws AKIA1234\u{2026} done", .masked = "aws [redacted]\u{2026} done" },
     .{
@@ -9110,7 +10220,7 @@ test "maskSecretsCutShortCollect matches maskSecretsCutShort and collects each w
         var values: SecretValues = .{};
         try std.testing.expectEqualStrings(
             try maskSecretsCutShort(arena, case.text),
-            try maskSecretsCutShortWith(arena, case.text, &values),
+            try maskSecretsCutShortWith(arena, case.text, &values, true),
         );
     }
 
@@ -9119,7 +10229,7 @@ test "maskSecretsCutShortCollect matches maskSecretsCutShort and collects each w
     const bearer = "Bearer " ++ repeat("B", 20);
     const text = "push " ++ token ++ " then API_KEY=" ++ assignment ++ " and Authorization: " ++ bearer ++ " done";
     var values: SecretValues = .{};
-    const masked = try maskSecretsCutShortWith(arena, text, &values);
+    const masked = try maskSecretsCutShortWith(arena, text, &values, true);
     try std.testing.expectEqualStrings(
         "push [redacted] then API_KEY=[redacted] and Authorization: [redacted] done",
         masked,
@@ -9141,7 +10251,7 @@ test "SecretValues notes a quoted value whose closing quote is past the search's
     try far.collect(arena, long);
     try std.testing.expect(far.inexact);
     var masked: SecretValues = .{};
-    _ = try maskSecretsCutShortWith(arena, long, &masked);
+    _ = try maskSecretsCutShortWith(arena, long, &masked, true);
     try std.testing.expect(masked.inexact);
     // A closing quote within the bound, and a value that a cut ends within
     // it, leave the set exact.
@@ -10347,4 +11457,361 @@ test "writeJsonCompact matches std.json.Stringify.value across string and value 
     );
     defer parsed.deinit();
     try expectSame(alloc, parsed.value);
+}
+
+test "writeJsonString replaces invalid UTF-8 bytes with \\ufffd" {
+    const alloc = std.testing.allocator;
+    const Case = struct {
+        input: []const u8,
+        expected_json: []const u8,
+        expected_decoded: []const u8,
+    };
+    const cases = [_]Case{
+        .{ .input = "", .expected_json = "\"\"", .expected_decoded = "" },
+        .{ .input = "hello \"world\"\nΩ界\u{fffd}", .expected_json = "\"hello \\\"world\\\"\\nΩ界\u{fffd}\"", .expected_decoded = "hello \"world\"\nΩ界\u{fffd}" },
+        .{ .input = "\xff", .expected_json = "\"\\ufffd\"", .expected_decoded = "\u{fffd}" },
+        .{ .input = "\xfe", .expected_json = "\"\\ufffd\"", .expected_decoded = "\u{fffd}" },
+        .{ .input = "\xff\xfe", .expected_json = "\"\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}" },
+        .{ .input = "\x80", .expected_json = "\"\\ufffd\"", .expected_decoded = "\u{fffd}" },
+        .{ .input = "\xc3", .expected_json = "\"\\ufffd\"", .expected_decoded = "\u{fffd}" },
+        .{ .input = "\xe2\x82", .expected_json = "\"\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}" },
+        .{ .input = "\xc0\xaf", .expected_json = "\"\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}" },
+        .{ .input = "\xe0\x80\xaf", .expected_json = "\"\\ufffd\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}\u{fffd}" },
+        .{ .input = "\xed\xa0\x80", .expected_json = "\"\\ufffd\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}\u{fffd}" },
+        .{ .input = "\xf4\x90\x80\x80", .expected_json = "\"\\ufffd\\ufffd\\ufffd\\ufffd\"", .expected_decoded = "\u{fffd}\u{fffd}\u{fffd}\u{fffd}" },
+        .{ .input = "a\xff\"b\n\xc3", .expected_json = "\"a\\ufffd\\\"b\\n\\ufffd\"", .expected_decoded = "a\u{fffd}\"b\n\u{fffd}" },
+        .{ .input = "caf\xc3\xa9\xff\x00Ω", .expected_json = "\"caf\xc3\xa9\\ufffd\\u0000Ω\"", .expected_decoded = "caf\xc3\xa9\u{fffd}\x00Ω" },
+    };
+
+    for (cases) |case| {
+        var actual: std.Io.Writer.Allocating = .init(alloc);
+        defer actual.deinit();
+        try writeJsonString(&actual.writer, case.input);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(actual.written()));
+        try std.testing.expectEqualStrings(case.expected_json, actual.written());
+
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, actual.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expectEqualStrings(case.expected_decoded, parsed.value.string);
+
+        var compact: std.Io.Writer.Allocating = .init(alloc);
+        defer compact.deinit();
+        try writeJsonCompact(case.input, &compact.writer);
+        try std.testing.expectEqualStrings(case.expected_json, compact.written());
+
+        if (std.unicode.utf8ValidateSlice(case.input)) {
+            var expected: std.Io.Writer.Allocating = .init(alloc);
+            defer expected.deinit();
+            try std.json.Stringify.value(case.input, .{}, &expected.writer);
+            try std.testing.expectEqualStrings(expected.written(), actual.written());
+        }
+    }
+}
+
+test "seeded fuzz writeJsonString always emits valid UTF-8 JSON matching std for valid UTF-8" {
+    const alloc = std.testing.allocator;
+    var prng = std.Random.DefaultPrng.init(0x7461_f022);
+    const rng = prng.random();
+    const interesting = [_]u8{ 0x00, 0x08, 0x0a, 0x0d, 0x1f, '"', '\\', '/', 0x7f, 0x80, 0xbf, 0xc0, 0xc2, 0xc3, 0xa9, 0xe0, 0xe2, 0x82, 0xac, 0xed, 0xa0, 0xf0, 0x9f, 0x98, 0x80, 0xf4, 0x90, 0xfe, 0xff };
+    var buf: [64]u8 = undefined;
+
+    for (0..2000) |_| {
+        const len = rng.intRangeAtMost(usize, 0, buf.len);
+        for (buf[0..len]) |*b| {
+            b.* = if (rng.boolean()) interesting[rng.uintLessThan(usize, interesting.len)] else rng.int(u8);
+        }
+        const input = buf[0..len];
+        var actual: std.Io.Writer.Allocating = .init(alloc);
+        defer actual.deinit();
+        try writeJsonString(&actual.writer, input);
+        try std.testing.expect(std.unicode.utf8ValidateSlice(actual.written()));
+        const parsed = try std.json.parseFromSlice(std.json.Value, alloc, actual.written(), .{});
+        defer parsed.deinit();
+        try std.testing.expect(parsed.value == .string);
+
+        var expected_decoded: std.ArrayList(u8) = .empty;
+        defer expected_decoded.deinit(alloc);
+        var i: usize = 0;
+        while (i < input.len) {
+            if (validUtf8SequenceLength(input, i)) |seq_len| {
+                try expected_decoded.appendSlice(alloc, input[i .. i + seq_len]);
+                i += seq_len;
+            } else {
+                try expected_decoded.appendSlice(alloc, "\u{fffd}");
+                i += 1;
+            }
+        }
+        try std.testing.expectEqualStrings(expected_decoded.items, parsed.value.string);
+        if (std.unicode.utf8ValidateSlice(input)) {
+            var expected: std.Io.Writer.Allocating = .init(alloc);
+            defer expected.deinit();
+            try std.json.Stringify.encodeJsonString(input, .{}, &expected.writer);
+            try std.testing.expectEqualStrings(expected.written(), actual.written());
+        }
+    }
+}
+
+test "maskSecrets redacts PEM private keys while keeping public blocks and prose" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const labels = [_][]const u8{
+        "PRIVATE KEY",
+        "RSA PRIVATE KEY",
+        "EC PRIVATE KEY",
+        "DSA PRIVATE KEY",
+        "OPENSSH PRIVATE KEY",
+        "ENCRYPTED PRIVATE KEY",
+        "PGP PRIVATE KEY BLOCK",
+    };
+    const beg = "-----" ++ "BEGIN ";
+    const end_tag = "-----" ++ "END ";
+    for (labels) |label| {
+        _ = arena_state.reset(.retain_capacity);
+        const multi = try arena.print("pre\n{s}{s}-----\nMIIFakeBodyOne111+/=\nMIIFakeBodyTwo222==\n{s}{s}-----\npost", .{ beg, label, end_tag, label });
+        try std.testing.expectEqualStrings("pre\n[redacted]\npost", try maskSecrets(arena, multi));
+        const escaped = try arena.print("{{\"k\":\"{s}{s}-----\\nMIIFakeEsc333==\\n{s}{s}-----\",\"ok\":true}}", .{ beg, label, end_tag, label });
+        try std.testing.expectEqualStrings("{\"k\":\"[redacted]\",\"ok\":true}", try maskSecrets(arena, escaped));
+        const dbl = try arena.print("echo '{{\"k\":\"{s}{s}-----\\\\nMIIFakeDbl334==\\\\n{s}{s}-----\"}}'", .{ beg, label, end_tag, label });
+        try std.testing.expect(std.mem.find(u8, try maskSecrets(arena, dbl), "MIIFakeDbl334") == null);
+        const trunc = try arena.print("{s}{s}-----\nMIIFakeTrunc444", .{ beg, label });
+        try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, trunc));
+        const trunc_json = try arena.print("err: {{\"k\":\"{s}{s}-----\\nMIIFakeTrunc555\",\"next\":\"keep\"}}", .{ beg, label });
+        const masked_tj = try maskSecrets(arena, trunc_json);
+        try std.testing.expect(std.mem.find(u8, masked_tj, "MIIFakeTrunc555") == null);
+        try std.testing.expect(std.mem.find(u8, masked_tj, "\"next\":\"keep\"") != null);
+    }
+    const big_pem = beg ++ "RSA " ++ "PRIVATE KEY-----\n" ++ repeat("MIIFakeChunk1234", 40) ++ "\n" ++ end_tag ++ "RSA " ++ "PRIVATE KEY-----\ntail_keep";
+    try std.testing.expect(std.mem.find(u8, big_pem[secretSafeSuffixStart(big_pem, 80)..], "MIIFakeChunk1234") == null);
+    const enc = beg ++ "RSA " ++ "PRIVATE KEY-----\nProc-Type: 4,ENCRYPTED\nDEK-Info: AES-128-CBC,0011223344556677\n\nMIIFakeEnc666==\n" ++ end_tag ++ "RSA " ++ "PRIVATE KEY-----";
+    try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, enc));
+    const trunc_dot = beg ++ "EC " ++ "PRIVATE KEY-----\nMIIFakeDot777...";
+    try std.testing.expectEqualStrings("[redacted]...", try maskSecretsCutShort(arena, trunc_dot));
+    const trunc_prose = beg ++ "PRIVATE KEY-----\nMIIFakeProse888\n\nhello world";
+    try std.testing.expectEqualStrings("[redacted]\n\nhello world", try maskSecrets(arena, trunc_prose));
+    const blank_prose = "See " ++ beg ++ "PRIVATE KEY-----\n\nhello world";
+    try std.testing.expectEqualStrings(blank_prose, try maskSecrets(arena, blank_prose));
+    const pgp_blank = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\n\nlQOYFakePgp111+/=\n=abcd\n" ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----";
+    try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, pgp_blank));
+    const pgp_hdr = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\nComment: test\n\nlQOYFakePgp222+/=\n=abcd\n" ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----";
+    try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, pgp_hdr));
+    const pgp_rich = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\nComment: Bob's key\nComment: café\nComment: \"prod\"\nComment:\ta\\b\n\nlQOYFakePgpRich1==\n" ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----";
+    try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, pgp_rich));
+    const pgp_rich_json = "{\"k\":\"" ++ beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\\nComment: Bob's key\\n\\nlQOYFake123\\n" ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----\"}";
+    try std.testing.expectEqualStrings("{\"k\":\"[redacted]\"}", try maskSecrets(arena, pgp_rich_json));
+    const pgp_rich_json_trunc = "{\"k\":\"" ++ beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\\nComment: Bob's key\\n\\nlQOYFake124\",\"ok\":true}";
+    try std.testing.expectEqualStrings("{\"k\":\"[redacted]\",\"ok\":true}", try maskSecrets(arena, pgp_rich_json_trunc));
+    const hdr_only = beg ++ "PRIVATE KEY-----\nNote: see docs\nstatus: invalid";
+    try std.testing.expectEqualStrings(hdr_only, try maskSecrets(arena, hdr_only));
+    const pgp_trunc = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYFakePgpTrunc333";
+    try std.testing.expectEqualStrings("[redacted]", try maskSecrets(arena, pgp_trunc));
+    const pgp_trunc_prose = beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\nVersion: GnuPG v2\n\nlQOYFakePgp555\n\nhello world";
+    try std.testing.expectEqualStrings("[redacted]\n\nhello world", try maskSecrets(arena, pgp_trunc_prose));
+    const pgp_dbl_blank = "See " ++ beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\n\n\nhello world";
+    try std.testing.expectEqualStrings(pgp_dbl_blank, try maskSecrets(arena, pgp_dbl_blank));
+    const dbl_crlf = "echo '{\"k\":\"" ++ beg ++ "RSA " ++ "PRIVATE KEY-----\\\\r\\\\nMIIFakeDblCrlf1==\\\\r\\\\n" ++ end_tag ++ "RSA " ++ "PRIVATE KEY-----\"}'";
+    try std.testing.expectEqualStrings("echo '{\"k\":\"[redacted]\"}'", try maskSecrets(arena, dbl_crlf));
+    const esc_tab = "{\"k\":\"" ++ beg ++ "PRIVATE KEY-----\\n\\tMIIFakeEscTab1==\\n\\t" ++ end_tag ++ "PRIVATE KEY-----\"}";
+    try std.testing.expectEqualStrings("{\"k\":\"[redacted]\"}", try maskSecrets(arena, esc_tab));
+    const ruled = "│ " ++ beg ++ "PGP " ++ "PRIVATE KEY BLOCK-----\n│ \n│ lQOYFakeRule1==\n│ " ++ end_tag ++ "PGP " ++ "PRIVATE KEY BLOCK-----";
+    try std.testing.expectEqualStrings("│ [redacted]", try maskSecrets(arena, ruled));
+    const pub_labels = [_][]const u8{
+        "CERTIFICATE",
+        "PUBLIC KEY",
+        "RSA PUBLIC KEY",
+        "CERTIFICATE REQUEST",
+        "PGP PUBLIC KEY BLOCK",
+        "PGP SIGNATURE",
+        "X509 CRL",
+    };
+    for (pub_labels) |label| {
+        const block = try arena.print("{s}{s}-----\nMIIPublicKeep999==\n{s}{s}-----", .{ beg, label, end_tag, label });
+        try std.testing.expectEqualStrings(block, try maskSecrets(arena, block));
+    }
+    const prose = "look for " ++ beg ++ "PRIVATE KEY----- in docs";
+    try std.testing.expectEqualStrings(prose, try maskSecrets(arena, prose));
+    var tf = try debug_trace.TestTraceFile.start(alloc, "pem-trace.log", "core");
+    defer tf.deinit(alloc);
+    _ = try maskSecretsCutShort(arena, beg ++ "PRIVATE KEY-----\nMIIFakeTrace123\n" ++ end_tag ++ "PRIVATE KEY-----");
+    const log = try tf.finish(alloc, 16384);
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.find(u8, log, "event=secret_redacted_v1") != null);
+    try std.testing.expect(std.mem.find(u8, log, "kind=pem_private_key") != null);
+    try std.testing.expect(std.mem.find(u8, log, "MIIFakeTrace123") == null);
+}
+
+test "maskSecrets seeded fuzz covers PEM private keys and sibling non-HTTP URIs" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var prng = std.Random.DefaultPrng.init(0x2026_1229);
+    const rng = prng.random();
+    const pem_labels = [_][]const u8{ "PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY", "OPENSSH PRIVATE KEY", "ENCRYPTED PRIVATE KEY", "PGP PRIVATE KEY BLOCK" };
+    const pub_labels = [_][]const u8{ "CERTIFICATE", "PUBLIC KEY", "RSA PUBLIC KEY" };
+    const schemes = [_][]const u8{ "postgres", "postgresql", "mysql", "redis", "rediss", "amqp", "amqps", "mongodb", "mongodb+srv" };
+    const beg = "-----" ++ "BEGIN ";
+    const end_tag = "-----" ++ "END ";
+    for (0..120) |iter| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const tag = try arena.print("toktestF{d}X{x}", .{ iter, rng.int(u16) });
+        const label = pem_labels[rng.uintLessThan(usize, pem_labels.len)];
+        const br: []const u8 = if (rng.boolean()) "\n" else "\\n";
+        const trunc = rng.boolean();
+        const pad = if (std.mem.eql(u8, label, "PGP PRIVATE KEY BLOCK"))
+            (if (rng.boolean()) try arena.print("Version: GnuPG v2{s}{s}", .{ br, br }) else br)
+        else
+            "";
+        const pem = if (trunc)
+            try arena.print("before {s}{s}-----{s}{s}MII{s}{s}MIISecond{s}", .{ beg, label, br, pad, tag, br, tag })
+        else
+            try arena.print("before {s}{s}-----{s}{s}MII{s}{s}MIISecond{s}{s}{s}{s}----- after", .{ beg, label, br, pad, tag, br, tag, br, end_tag, label });
+        const m_pem = try maskSecretsCutShort(arena, pem);
+        try std.testing.expect(std.mem.find(u8, m_pem, tag) == null);
+        if (!trunc) try std.testing.expect(std.mem.find(u8, m_pem, "after") != null);
+        const pub_lbl = pub_labels[rng.uintLessThan(usize, pub_labels.len)];
+        const pub_blk = try arena.print("{s}{s}-----{s}Pub{s}{s}{s}{s}-----", .{ beg, pub_lbl, br, tag, br, end_tag, pub_lbl });
+        try std.testing.expectEqualStrings(pub_blk, try maskSecretsCutShort(arena, pub_blk));
+
+        const sc = schemes[rng.uintLessThan(usize, schemes.len)];
+        const uri = try arena.print("conn {s}://u:{s}@db.example:5432/app", .{ sc, tag });
+        try std.testing.expect(std.mem.find(u8, try maskSecretsCutShort(arena, uri), tag) == null);
+    }
+}
+
+test "maskSecrets redacts curl user flags and keeps non-curl flags and pure shell vars" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    const arena = arena_state.allocator();
+    const masked_cases = [_][2][]const u8{
+        .{ "curl -u alice:tok_test_1 https://example.com", "curl -u [redacted] https://example.com" },
+        .{ "curl -ualice:tok_test_2 https://example.com", "curl -u[redacted] https://example.com" },
+        .{ "curl --user alice:tok_test_3 https://example.com", "curl --user [redacted] https://example.com" },
+        .{ "curl --user=alice:tok_test_4 https://example.com", "curl --user=[redacted] https://example.com" },
+        .{ "curl -u tok_test_5: https://example.com", "curl -u [redacted] https://example.com" },
+        .{ "curl -u :tok_test_6 https://example.com", "curl -u [redacted] https://example.com" },
+        .{ "curl -utok_test_7: https://example.com", "curl -u[redacted] https://example.com" },
+        .{ "curl -u:tok_test_8 https://example.com", "curl -u[redacted] https://example.com" },
+        .{ "curl -u 'alice:p@ss_9' https://example.com", "curl -u '[redacted]' https://example.com" },
+        .{ "curl -u \"alice:p@ss_10\" https://example.com", "curl -u \"[redacted]\" https://example.com" },
+        .{ "curl -s -u alice:tok_test_11 https://example.com", "curl -s -u [redacted] https://example.com" },
+        .{ "/usr/bin/curl -u alice:tok_test_12 https://example.com", "/usr/bin/curl -u [redacted] https://example.com" },
+        .{ "curl -u '$VAR' https://example.com", "curl -u '[redacted]' https://example.com" },
+        .{ "curl -u '$USER:$PASS' https://example.com", "curl -u '[redacted]' https://example.com" },
+        .{ "curl -u $USER:tok_test_13 https://example.com", "curl -u [redacted] https://example.com" },
+        .{ "curl 'https://example.com?a=1&b=2' -u alice:tok_test_14", "curl 'https://example.com?a=1&b=2' -u [redacted]" },
+        .{ "curl -s \\\n  -u alice:tok_test_15 https://example.com", "curl -s \\\n  -u [redacted] https://example.com" },
+        .{ "curl -s \\\r\n  -u alice:tok_test_15b https://example.com", "curl -s \\\r\n  -u [redacted] https://example.com" },
+        .{ "{\"command\":\"curl -u \\\"alice:tok_test_16\\\" https://example.com\"}", "{\"command\":\"curl -u \\\"[redacted]\\\" https://example.com\"}" },
+        .{ "echo 'curl -s -u frank:tok_test_E4 https://example.com | sort -u KEEP_E4'", "echo 'curl -s -u [redacted] https://example.com | sort -u [redacted]'" },
+        .{ "{\"command\":\"echo 'curl -s -u frank:tok_test_J1 https://example.com | sort -u KEEP_J1'\"}", "{\"command\":\"echo 'curl -s -u [redacted] https://example.com | sort -u [redacted]'\"}" },
+        .{ "echo \"can't curl; sort -u KEEP_APOS2\"", "echo \"can't curl; sort -u [redacted]\"" },
+        .{ "sh -c \"curl https://example.com && git push -u KEEP_SH_1\"", "sh -c \"curl https://example.com && git push -u [redacted]\"" },
+        .{ "bash -lc 'curl https://example.com | sort -u KEEP_SH_2'", "bash -lc 'curl https://example.com | sort -u [redacted]'" },
+        .{ "echo \"curl; sort -u KEEP_E3\"", "echo \"curl; sort -u [redacted]\"" },
+        .{ "curl 'https://a?x=1&y=2' -u alice:tok_test_Q", "curl 'https://a?x=1&y=2' -u [redacted]" },
+        .{ "curl --data a\\&b -u alice:tok_test_AMP", "curl --data a\\&b -u [redacted]" },
+        .{ "\\\"curl\\\" -u alice:tok_test_B1", "\\\"curl\\\" -u [redacted]" },
+        .{ "\\\"curl\\\" -u alice:tok_test_B4 && git push -u KEEP_B4", "\\\"curl\\\" -u [redacted] && git push -u KEEP_B4" },
+        .{ "\\curl -u alice:tok_test_B2", "\\curl -u [redacted]" },
+        .{ "curl\\\n -u alice:tok_test_B3", "curl\\\n -u [redacted]" },
+        .{ "\x1b[32mcurl\x1b[0m -u alice:tok_test_A1", "\x1b[32mcurl\x1b[0m -u [redacted]" },
+        .{ "curl\x1b[0m -u alice:tok_test_A2", "curl\x1b[0m -u [redacted]" },
+        .{ "curl -u \"$USER:tok_test_M\"", "curl -u \"[redacted]\"" },
+        .{ "curl -u \"user:$PASS\"", "curl -u \"[redacted]\"" },
+        .{ "FOO=1 /usr/bin/curl -u alice:tok_test_F", "FOO=1 /usr/bin/curl -u [redacted]" },
+        .{ "$(curl -u alice:tok_test_S https://a)", "$(curl -u [redacted] https://a)" },
+        .{ "sh -c \"curl \\\"https://example.com?a=1&b=2\\\" -u alice:tok_test_L1\"", "sh -c \"curl \\\"https://example.com?a=1&b=2\\\" -u [redacted]\"" },
+        .{ "sh -c \"curl -H \\\"Content-Type: a; b\\\" -u alice:tok_test_L1b https://example.com\"", "sh -c \"curl -H \\\"Content-Type: a; b\\\" -u [redacted] https://example.com\"" },
+        .{ "sh -c \"curl -A \\\"Mozilla/5.0 (Mac)\\\" -u alice:tok_test_L1c https://example.com\"", "sh -c \"curl -A \\\"Mozilla/5.0 (Mac)\\\" -u [redacted] https://example.com\"" },
+        .{ "sh -c 'curl -s '\\''x'\\'' -u alice:tok_test_L2a'", "sh -c 'curl -s '\\''x'\\'' -u [redacted]'" },
+        .{ "sh -c 'curl -d '\\''{\"a\":1}'\\'' -u alice:tok_test_L2a2'", "sh -c 'curl -d '\\''{\"a\":1}'\\'' -u [redacted]'" },
+        .{ "curl -d \"foo\\\\\" -u alice:tok_test_L2b1", "curl -d \"foo\\\\\" -u [redacted]" },
+        .{ "curl -d \"C:\\\\\" -u alice:tok_test_L2b2", "curl -d \"C:\\\\\" -u [redacted]" },
+        .{ "curl -d \\\" -u alice:tok_test_L2b3", "curl -d \\\" -u [redacted]" },
+        .{ "curl -H \"X: \\\"v\" -u alice:tok_test_L2b4", "curl -H \"X: \\\"v\" -u [redacted]" },
+        .{ "curl -d foo\"${BAR}\" -u alice:tok_test_L2c1", "curl -d foo\"${BAR}\" -u [redacted]" },
+        .{ "curl https://example.com/v1\"${SUFFIX}\" -u alice:tok_test_L2c2", "curl https://example.com/v1\"${SUFFIX}\" -u [redacted]" },
+    };
+    for (masked_cases) |c| {
+        errdefer std.debug.print("in={s}\n", .{c[0]});
+        try std.testing.expectEqualStrings(c[1], try maskSecrets(arena, c[0]));
+    }
+    const kept_cases = [_][]const u8{
+        "git push -u origin main",
+        "sort -u file.txt",
+        "env -u MYVAR cmd",
+        "id -u",
+        "diff -u a.txt b.txt",
+        "python -u script.py",
+        "libcurl -u foo",
+        "curl-config -u foo",
+        "curlify -u foo",
+        "curl https://example.com | sort -u file.txt",
+        "curl https://example.com && git push -u origin main",
+        "echo \"curl\" && git push -u KEEP_UNQ",
+        "curl --user-agent Mozilla/5.0 https://example.com",
+        "curl -u -v https://example.com",
+        "curl -u $VAR https://example.com",
+        "curl -u ${VAR} https://example.com",
+        "curl -u \"$VAR\" https://example.com",
+        "curl -u $USER:$PASS https://example.com",
+        "curl -u \"$USER:$PASS\" https://example.com",
+        "curl -u \"$USER:$PASS\"",
+        "curl -u \"\"",
+        "curl --user",
+        "don't run curl; git push -u KEEP_APOS",
+    };
+    for (kept_cases) |c| {
+        errdefer std.debug.print("kept={s}\n", .{c});
+        try std.testing.expectEqualStrings(c, try maskSecrets(arena, c));
+    }
+    var tf = try debug_trace.TestTraceFile.start(alloc, "curl-trace.log", "core");
+    defer tf.deinit(alloc);
+    _ = try maskSecretsCutShort(arena, "curl -u bob:tok_test_TRACE9 https://example.com");
+    const log = try tf.finish(alloc, 16384);
+    defer alloc.free(log);
+    try std.testing.expect(std.mem.find(u8, log, "event=secret_redacted_v1") != null);
+    try std.testing.expect(std.mem.find(u8, log, "kind=curl_user") != null);
+    try std.testing.expect(std.mem.find(u8, log, "tok_test_TRACE9") == null);
+}
+
+test "maskSecrets seeded fuzz covers curl user flags and pipeline boundaries" {
+    const alloc = std.testing.allocator;
+    var arena_state = std.heap.ArenaAllocator.init(alloc);
+    defer arena_state.deinit();
+    var prng = std.Random.DefaultPrng.init(0x2026_1229);
+    const rng = prng.random();
+    const flags = [_][]const u8{ "-u ", "-u", "--user ", "--user=" };
+    const seps = [_][]const u8{ " | ", " && ", "; " };
+    const non_curl = [_][]const u8{ "git push -u", "sort -u", "env -u", "diff -u", "libcurl -u", "curl-config -u" };
+    for (0..120) |iter| {
+        _ = arena_state.reset(.retain_capacity);
+        const arena = arena_state.allocator();
+        const tag = try arena.print("toktestF{d}X{x}", .{ iter, rng.int(u16) });
+        const fl = flags[rng.uintLessThan(usize, flags.len)];
+        const mode = rng.uintLessThan(u8, 5);
+        const arg = switch (mode) {
+            0 => try arena.print("u:{s}", .{tag}),
+            1 => try arena.print("{s}:", .{tag}),
+            2 => try arena.print(":{s}", .{tag}),
+            3 => try arena.print("'u:p@{s}'", .{tag}),
+            else => try arena.print("$U:{s}", .{tag}),
+        };
+        const sep = seps[rng.uintLessThan(usize, seps.len)];
+        const other = non_curl[rng.uintLessThan(usize, non_curl.len)];
+        const cmd = try arena.print("curl -s {s}{s} https://example.com{s}{s} keep{d}", .{ fl, arg, sep, other, iter });
+        const m_cmd = try maskSecretsCutShort(arena, cmd);
+        try std.testing.expect(std.mem.find(u8, m_cmd, tag) == null);
+        const keep = try arena.print("keep{d}", .{iter});
+        try std.testing.expect(std.mem.find(u8, m_cmd, keep) != null);
+
+        const sym = if (rng.boolean())
+            try arena.print("curl -u $U_{d}:$P_{d} https://example.com", .{ iter, iter })
+        else
+            try arena.print("curl -u \"$U_{d}:$P_{d}\" https://example.com", .{ iter, iter });
+        try std.testing.expectEqualStrings(sym, try maskSecretsCutShort(arena, sym));
+    }
 }

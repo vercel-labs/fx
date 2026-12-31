@@ -273,6 +273,7 @@ pub const TurnPresentationOutcome = enum {
     paused,
 };
 
+pub const OpusFallback = recovery.OpusFallback;
 pub const TurnFinished = struct {
     turn_id: u64,
     outcome: TurnPresentationOutcome,
@@ -285,6 +286,7 @@ pub const TurnFinished = struct {
     failure: ?ModelFailureDiagnostic = null,
     /// True when a completed turn recovered from at least one automatic retry.
     recovered_from_retry: bool = false,
+    refusal_fallback: OpusFallback = .{},
 };
 
 /// Why a turn failed when its reply was cut off at the output limit, in the
@@ -1022,6 +1024,8 @@ pub const RouteRecoveryStatus = struct {
     failure: ?recovery.Failure.Kind = null,
     cause: ?ModelRecoveryCause = null,
     diagnostic: ?ModelFailureDiagnostic = null,
+    /// A terminal content-filter diagnostic the provider supplied for display.
+    has_refusal_explanation: bool = false,
     /// Set with `retrying` for a send the module made on its own after a
     /// failure (`recovery.nextAutomaticTry`). Not reported.
     own_resend: bool = false,
@@ -1986,6 +1990,7 @@ pub const target_changed_tool_result_output = "Not executed: the target of this 
 pub const target_unavailable_tool_result_output = "Not executed: the target of this call was deleted or can no longer be resolved after this step was prepared. Reissue the call if you still want to run it.";
 pub const file_mutation_target_changed_tool_result_output = "Not executed: the file target of this mutation changed after this step was prepared. Reissue the call to prepare and run it on the current target.";
 pub const non_file_mutation_tool_result_output = "Not executed: this tool does not use built-in file-mutation target verification.";
+pub const stale_concurrent_read_tool_result_output = "File changed while an earlier call in this step was running; call read_file again.";
 
 pub fn isContextDeferredToolResult(result: PersistedToolResult) bool {
     return result.status == .failure and
@@ -2234,6 +2239,7 @@ pub const RequestEstimate = struct {
     /// later request that only adds images. Null when an fx from before it
     /// saved the estimate, or the request had too many images to order.
     image_order: ?ImageOrderDigest = null,
+    opaque_bytes: ?u64 = null,
 
     /// An image identity is a hash, which is seldom UTF-8, so `std.json`
     /// writes it as an array of numbers, which the session log's text-only
@@ -2248,6 +2254,7 @@ pub const RequestEstimate = struct {
             image_identity: ?[32]u8 = null,
             compaction_count: ?u64 = null,
             image_order: ?ImageOrderDigest = null,
+            opaque_bytes: ?u64 = null,
         };
         const wire = try json_decode.innerParse(Wire, alloc, source, options);
         var estimate: RequestEstimate = undefined;
@@ -3585,6 +3592,7 @@ test "Provider service tier parser recognizes Gateway tiers" {
     }
 }
 
+pub const RefusalFallback = enum { allow, stop, no_fallback };
 pub const ModelCompletion = struct {
     content: ?[]const u8 = null,
     tool_calls: []const ToolCall = &.{},
@@ -3613,6 +3621,9 @@ pub const ModelCompletion = struct {
     /// The provider's own words for the failure, at most
     /// `provider_failure_detail_max_bytes`.
     provider_failure_detail: ?[]const u8 = null,
+    /// The detail is the provider's user-facing refusal explanation, not an earlier error.
+    has_refusal_explanation: bool = false,
+    refusal_fallback: RefusalFallback = .allow,
     /// Provider-owned opaque response items for the next stateless request in this turn.
     provider_state_json: ?[]const u8 = null,
     finish_reason: ?ProviderFinishReason = null,

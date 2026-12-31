@@ -3,7 +3,7 @@
 // happened on disk, or in the gateway's log of requests.
 import { afterEach, expect, test } from "bun:test";
 import { spawnSync } from "node:child_process";
-import { chmodSync, closeSync, constants, copyFileSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, closeSync, constants, copyFileSync, cpSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, FX_BIN, makeSkillFixtureRoot, runFx, runTeardown, runTeardownSync } from "../evals/eval-helpers";
 import { processAlive, processGroupAlive } from "./process-alive";
@@ -389,6 +389,174 @@ test.skipIf(!tmuxAvailable())(
     await session.waitForText("The hooks changed since /trust listed them. Run /trust to review them again.", TIMEOUT);
     await session.waitForComposer(TIMEOUT);
     expect(existsSync(join(fixture.home, ".fx", "hooks-trust.json"))).toBe(false);
+  },
+  TEST_TIMEOUT,
+);
+
+const MCP_CHANGED_NOTICE = "This folder's .mcp.json changed since /trust ran. Run /trust again.";
+const TRUSTED_HOOKS_NOTICE = "Trusted this folder. Its hooks run from now on.";
+const TRUST_PROMPT_NOTICE = "Run /trust yes to trust this folder.";
+
+async function waitForNoticeCount(
+  session: TmuxSession,
+  needle: string,
+  expected: number,
+  label: string,
+  tracePath: string,
+  failOn?: { needle: string; baseline: number; label: string },
+): Promise<void> {
+  const deadline = Date.now() + TIMEOUT;
+  while (true) {
+    const scrollback = await session.captureFullScrollback();
+    if (count(scrollback, needle) >= expected) return;
+    if (failOn && count(scrollback, failOn.needle) > failOn.baseline) {
+      throw new Error(`expected ${label}, got unexpected ${failOn.label} (trace: ${tracePath})`);
+    }
+    if (Date.now() > deadline) throw new Error(`timed out waiting for ${expected}x ${label} (trace: ${tracePath})`);
+    await Bun.sleep(50);
+  }
+}
+
+test.skipIf(!tmuxAvailable())(
+  "/trust yes refuses .mcp.json added or edited after /trust listed hooks, and saves nothing until re-run",
+  async () => {
+    const fixture = makeFixture();
+    const mcpPath = join(fixture.workspace, ".mcp.json");
+    const trustFile = join(fixture.home, ".fx", "hooks-trust.json");
+    const settingsFile = join(fixture.home, ".fx", "settings.json");
+    const tracePath = join(fixture.home, ".fx", "trace.log");
+    writeProjectHooks(fixture, guardHooks(fixture.workspace));
+    const { session } = await launchGateway(fixture, startFakeGateway([], { models: () => catalog }), {
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "mcp,hooks,config",
+    });
+
+    // Absent at /trust, then added before /trust yes.
+    await session.sendText("/trust");
+    await waitForNoticeCount(session, TRUST_PROMPT_NOTICE, 1, "trust prompt", tracePath);
+    writeFileSync(mcpPath, JSON.stringify({ mcpServers: { added: { command: "true" } } }));
+    await session.sendText("/trust yes");
+    await waitForNoticeCount(session, MCP_CHANGED_NOTICE, 1, "mcp changed notice", tracePath, {
+      needle: TRUSTED_HOOKS_NOTICE,
+      baseline: 0,
+      label: "trusted notice",
+    });
+    await session.waitForComposer(TIMEOUT);
+    expect(existsSync(trustFile)).toBe(false);
+    expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces).toBeUndefined();
+
+    // Edited from v1 to v2 between /trust and /trust yes.
+    writeFileSync(mcpPath, JSON.stringify({ mcpServers: { docs: { command: "true", args: ["v1"] } } }));
+    await session.sendText("/trust");
+    await waitForNoticeCount(session, TRUST_PROMPT_NOTICE, 2, "second trust prompt", tracePath);
+    expect((await session.captureFullScrollback()).includes("It also trusts the servers in .mcp.json.")).toBe(true);
+    writeFileSync(mcpPath, JSON.stringify({ mcpServers: { docs: { command: "true", args: ["v2"] } } }));
+    await session.sendText("/trust yes");
+    await waitForNoticeCount(session, MCP_CHANGED_NOTICE, 2, "second mcp changed notice", tracePath, {
+      needle: TRUSTED_HOOKS_NOTICE,
+      baseline: 0,
+      label: "trusted notice",
+    });
+    await session.waitForComposer(TIMEOUT);
+    expect(existsSync(trustFile)).toBe(false);
+    expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces).toBeUndefined();
+
+    // Re-running /trust then /trust yes with v2 unchanged succeeds and pins docs.
+    await session.sendText("/trust");
+    await waitForNoticeCount(session, TRUST_PROMPT_NOTICE, 3, "third trust prompt", tracePath);
+    await session.sendText("/trust yes");
+    await waitForNoticeCount(session, TRUSTED_HOOKS_NOTICE, 1, "trusted notice", tracePath);
+    await session.waitForComposer(TIMEOUT);
+    expect(existsSync(trustFile)).toBe(true);
+    const saved = JSON.parse(readFileSync(settingsFile, "utf8")).workspaces?.[fixture.workspace]?.enabledMcpjsonServers;
+    expect(Array.isArray(saved)).toBe(true);
+    expect(saved).toHaveLength(1);
+    expect(saved[0]).toMatch(/^docs\t[0-9a-f]{16}$/);
+    expect((await session.captureFullScrollback()).includes("Trusted this folder. Approved its MCP servers: docs")).toBe(true);
+  },
+  TEST_TIMEOUT,
+);
+
+test.skipIf(!tmuxAvailable())(
+  "/trust yes refuses randomized .mcp.json mutations and commits only when unchanged",
+  async () => {
+    const fixture = makeFixture();
+    const mcpPath = join(fixture.workspace, ".mcp.json");
+    const targetPath = join(fixture.root, "target-mcp.json");
+    const trustFile = join(fixture.home, ".fx", "hooks-trust.json");
+    const settingsFile = join(fixture.home, ".fx", "settings.json");
+    const tracePath = join(fixture.home, ".fx", "trace.log");
+    writeFileSync(targetPath, JSON.stringify({ mcpServers: { linked: { command: "true" } } }));
+    writeProjectHooks(fixture, guardHooks(fixture.workspace));
+    const { session } = await launchGateway(fixture, startFakeGateway([], { models: () => catalog }), {
+      FX_TRACE_LOG: tracePath,
+      FX_TRACE_SCOPES: "mcp,hooks,config",
+    });
+
+    type Mutation = "unchanged" | "added" | "edited" | "deleted" | "symlink";
+    const kinds: Mutation[] = ["unchanged", "added", "edited", "deleted", "symlink"];
+    let seed = 0x20260419;
+    const next = () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return seed;
+    };
+    const rounds: Mutation[] = [...kinds, kinds[next() % kinds.length]!, kinds[next() % kinds.length]!, kinds[next() % kinds.length]!];
+    for (let i = rounds.length - 1; i > 0; i--) {
+      const j = next() % (i + 1);
+      [rounds[i], rounds[j]] = [rounds[j]!, rounds[i]!];
+    }
+
+    let prompts = 0;
+    let refused = 0;
+    let trusted = 0;
+    for (let i = 0; i < rounds.length; i++) {
+      const kind = rounds[i]!;
+      rmSync(mcpPath, { force: true });
+      if (kind !== "added") {
+        writeFileSync(mcpPath, JSON.stringify({ mcpServers: { docs: { command: "true", args: [`v1-${i}`] } } }));
+      }
+      await session.sendText("/trust");
+      prompts += 1;
+      await waitForNoticeCount(session, TRUST_PROMPT_NOTICE, prompts, `prompt ${i} (${kind})`, tracePath);
+
+      if (kind === "added") {
+        writeFileSync(mcpPath, JSON.stringify({ mcpServers: { added: { command: "true", args: [`r${i}`] } } }));
+      } else if (kind === "edited") {
+        writeFileSync(mcpPath, JSON.stringify({ mcpServers: { docs: { command: "true", args: [`v2-${i}`] } } }));
+      } else if (kind === "deleted") {
+        rmSync(mcpPath, { force: true });
+      } else if (kind === "symlink") {
+        rmSync(mcpPath, { force: true });
+        symlinkSync(targetPath, mcpPath);
+      }
+
+      await session.sendText("/trust yes");
+      if (kind === "unchanged") {
+        trusted += 1;
+        await waitForNoticeCount(session, TRUSTED_HOOKS_NOTICE, trusted, `trusted ${i}`, tracePath, {
+          needle: MCP_CHANGED_NOTICE,
+          baseline: refused,
+          label: "mcp changed notice",
+        });
+        await session.waitForComposer(TIMEOUT);
+        expect(existsSync(trustFile)).toBe(true);
+        const saved = JSON.parse(readFileSync(settingsFile, "utf8")).workspaces?.[fixture.workspace]?.enabledMcpjsonServers;
+        expect(saved).toHaveLength(1);
+        expect(saved[0]).toMatch(/^docs\t[0-9a-f]{16}$/);
+        rmSync(trustFile, { force: true });
+        writeFileSync(settingsFile, JSON.stringify({ experimental: { hooks: true } }));
+      } else {
+        refused += 1;
+        await waitForNoticeCount(session, MCP_CHANGED_NOTICE, refused, `refused ${i} (${kind})`, tracePath, {
+          needle: TRUSTED_HOOKS_NOTICE,
+          baseline: trusted,
+          label: "trusted notice",
+        });
+        await session.waitForComposer(TIMEOUT);
+        expect(existsSync(trustFile)).toBe(false);
+        expect(JSON.parse(readFileSync(settingsFile, "utf8")).workspaces).toBeUndefined();
+      }
+    }
   },
   TEST_TIMEOUT,
 );
@@ -819,9 +987,9 @@ test.skipIf(!tmuxAvailable())(
       await session.waitForPane((pane) => pane.includes("┃ draft"), 5_000);
       expect(footerStatus(await session.capturePane())).toContain("No assistant reply to copy.");
       await session.sendHexBytes(["07"]);
-      await session.waitForText("fx restarts for the update when idle; Ctrl+G cancels", TIMEOUT);
+      await session.waitForText("fx restarts for the update when idle; ctrl+g cancels", TIMEOUT);
       await session.sendHexBytes(["07"]);
-      await session.waitForText("restart cancelled; Ctrl+G restarts for the update later", TIMEOUT);
+      await session.waitForText("restart cancelled; ctrl+g restarts for the update later", TIMEOUT);
     } finally {
       release.stop();
     }
@@ -858,7 +1026,7 @@ test.skipIf(!tmuxAvailable())(
     await session.sendKeys("BTab");
     await session.waitForText("Checking hooks for the permission mode", 5_000);
     await session.sendKeys("BTab");
-    await session.waitForText("A hook check is still running. Press Esc twice to stop it.", 5_000);
+    await session.waitForText("A hook check is still running. Press esc twice to stop it.", 5_000);
 
     // Esc twice stops the first check, so the test ends with no hook left running.
     await session.sendKeys("Escape");

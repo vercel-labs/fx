@@ -23,11 +23,15 @@ const app_mcp_runtime = @import("app_mcp_runtime.zig");
 /// The one step a job runs: list what `/trust yes` turns on, or record it.
 const Step = enum { review, apply };
 
+const ApplyError = folder_trust.ApplyError || error{McpChanged};
+/// The hook review and `.mcp.json` snapshot captured together by `/trust`. All `mcp` slices live in `review.arena`.
+const Pending = struct { review: folder_trust.Review, mcp: app_mcp_runtime.TrustSnapshot = .{} };
+
 /// What a finished job found. The review belongs to the job until the tick takes it.
 const Result = union(enum) {
     none,
     review: std.mem.Allocator.Error!folder_trust.Review,
-    apply: folder_trust.ApplyError!bool,
+    apply: ApplyError!bool,
 };
 
 /// One `/trust` step off the UI thread. It owns copies of what it reads, and, for `apply`, the review it records.
@@ -37,8 +41,8 @@ const Job = struct {
     step: Step,
     home: []u8,
     workspace_root: []u8,
-    /// For `apply`, the review the person answered yes to.
-    listed: ?folder_trust.Review = null,
+    /// For `apply`, the review and `.mcp.json` snapshot the person answered yes to.
+    listed: ?Pending = null,
     result: Result = .none,
     /// Set by the job's task when it returns. The UI thread reads `result` only after this is set.
     done: std.atomic.Value(bool) = .init(false),
@@ -55,19 +59,24 @@ const Job = struct {
         return job;
     }
 
+    fn applyPending(alloc: std.mem.Allocator, home: []const u8, pending: *const Pending) ApplyError!bool {
+        if (app_mcp_runtime.projectStamp(alloc, pending.review.workspace_root) != pending.mcp.stamp) return error.McpChanged;
+        return folder_trust.apply(alloc, home, &pending.review);
+    }
+
     /// The job's task: the step's result, then `done` tells the UI thread it may read it.
     fn run(self: *Job) void {
         defer self.done.store(true, .release);
         self.result = switch (self.step) {
             .review => .{ .review = folder_trust.review(self.alloc, .{ .home = self.home, .workspace_root = self.workspace_root }) },
-            .apply => .{ .apply = folder_trust.apply(self.alloc, self.home, &self.listed.?) },
+            .apply => .{ .apply = applyPending(self.alloc, self.home, &self.listed.?) },
         };
     }
 
     /// Frees the job and what it still owns: its review, unless the tick took it.
     fn destroy(self: *Job) void {
         const a = self.alloc;
-        if (self.listed) |*listed| listed.deinit();
+        if (self.listed) |*listed| listed.review.deinit();
         switch (self.result) {
             .review => |found| if (found) |review_value| {
                 var listed = review_value;
@@ -84,7 +93,7 @@ const Job = struct {
 /// What the last `/trust` listed, kept for `/trust yes`, and the step that runs now. The App owns it; free it with
 /// deinit.
 pub const State = struct {
-    pending: ?folder_trust.Review = null,
+    pending: ?Pending = null,
     /// The running or finished step, or null. Only the UI thread sets it.
     job: ?*Job = null,
 
@@ -111,12 +120,12 @@ pub const State = struct {
     }
 
     fn drop(self: *State) void {
-        if (self.pending) |*listed| listed.deinit();
+        if (self.pending) |*listed| listed.review.deinit();
         self.pending = null;
     }
 
     /// Takes the pending review out of the state. The caller frees it.
-    fn take(self: *State) ?folder_trust.Review {
+    fn take(self: *State) ?Pending {
         const listed = self.pending orelse return null;
         self.pending = null;
         return listed;
@@ -124,7 +133,7 @@ pub const State = struct {
 
     /// Starts `step` as an `std.Io` task that allocates with `alloc`, which must be thread-safe. For `apply`, the job
     /// takes `listed`; on a failure the caller still owns it.
-    fn start(self: *State, alloc: std.mem.Allocator, home: []const u8, workspace_root: []const u8, step: Step, listed: ?folder_trust.Review) !void {
+    fn start(self: *State, alloc: std.mem.Allocator, home: []const u8, workspace_root: []const u8, step: Step, listed: ?Pending) !void {
         if (comptime builtin.single_threaded) return error.ThreadsUnsupported;
         const job = try Job.create(alloc, home, workspace_root, step);
         // Set before the task starts, since the task reads it.
@@ -154,6 +163,7 @@ pub const State = struct {
 const listed_last_line = "Run /trust yes to trust this folder.";
 const trusted_line = "Trusted this folder. Its hooks run from now on.";
 const changed_line = "The hooks changed since /trust listed them. Run /trust to review them again.";
+const mcp_changed_line = "This folder's .mcp.json changed since /trust ran. Run /trust again.";
 const nothing_line = "Nothing in this folder waits for trust.";
 const no_list_line = "Run /trust first: it lists the hooks that /trust yes turns on.";
 const usage_line = "/trust takes no words but yes: run /trust to list what it trusts, then /trust yes.";
@@ -191,11 +201,11 @@ fn list(app: anytype, state: *State, job_alloc: std.mem.Allocator, hooks_enabled
 fn confirm(app: anytype, state: *State, job_alloc: std.mem.Allocator) !void {
     var listed = state.take() orelse return notice(app, .neutral, no_list_line);
     const home = io_mod.homeDir() orelse {
-        listed.deinit();
+        listed.review.deinit();
         return notice(app, .warning, "fx can't find your home folder, so /trust changes nothing.");
     };
     state.start(job_alloc, home, app.workspace_root, .apply, listed) catch |err| {
-        listed.deinit();
+        listed.review.deinit();
         return err;
     };
 }
@@ -217,7 +227,7 @@ pub fn collect(app: anytype, state: *State) !bool {
             job.result = .none;
             try showReview(app, state, listed);
         },
-        .apply => |applied| try showApply(app, applied),
+        .apply => |applied| try showApply(app, &job.listed.?, applied),
     }
     return true;
 }
@@ -232,8 +242,10 @@ fn showReview(app: anytype, state: *State, listed_value: folder_trust.Review) !v
         return notice(app, .warning, "fx can't read its trust file, so /trust changes nothing. Run fx hook list to see why.");
     }
     if (!listed.isEmpty()) {
-        try writeListing(app, &listed, app_mcp_runtime.hasProjectServers(app));
-        state.pending = listed;
+        _ = app.refreshMcpHostFromFiles(app.screenAgent());
+        const mcp = try app_mcp_runtime.prepareTrust(listed.arena.allocator(), listed.workspace_root);
+        try writeListing(app, &listed, mcp.has_servers);
+        state.pending = .{ .review = listed, .mcp = mcp };
         kept = true;
         return;
     }
@@ -257,13 +269,14 @@ fn writeListing(app: anytype, listed: *const folder_trust.Review, has_servers: b
 }
 
 /// The end of `/trust yes`: why nothing was recorded, or the .mcp.json servers and the confirmation.
-fn showApply(app: anytype, applied: folder_trust.ApplyError!bool) !void {
+fn showApply(app: anytype, pending: *const Pending, applied: ApplyError!bool) !void {
     _ = applied catch |err| {
         const body = switch (err) {
             error.OutOfMemory => return error.OutOfMemory,
             error.TrustRefused => "fx can't read its trust file, so /trust changes nothing. Run fx hook list to see why.",
             error.TrustFileBusy => "Another fx is saving the trust file. Run /trust again.",
             error.HooksChanged => changed_line,
+            error.McpChanged => mcp_changed_line,
             error.TrustFileNotSaved => {
                 const message = try fmt_rt.allocPrint(
                     app.alloc,
@@ -276,7 +289,7 @@ fn showApply(app: anytype, applied: folder_trust.ApplyError!bool) !void {
         };
         return notice(app, .warning, body);
     };
-    if (app_mcp_runtime.hasProjectServers(app)) try app_mcp_runtime.trustProjectServers(app);
+    if (pending.mcp.has_servers) try app_mcp_runtime.trustProjectSnapshot(app, pending.review.workspace_root, pending.mcp);
     try notice(app, .neutral, trusted_line);
 }
 
@@ -347,6 +360,13 @@ const TestApp = struct {
     fn last(self: *const TestApp) []const u8 {
         return self.notices.items[self.notices.items.len - 1];
     }
+
+    fn hasNotice(self: *const TestApp, needle: []const u8) bool {
+        for (self.notices.items) |body| {
+            if (std.mem.eql(u8, body, needle)) return true;
+        }
+        return false;
+    }
 };
 
 /// A home and a workspace whose `.fx/hooks.json` holds one hook, with HOME set to the home.
@@ -388,6 +408,40 @@ const TestFolder = struct {
     fn settingsFileExists(self: *const TestFolder) bool {
         self.tmp.dir.access(io_mod.getIo(), "home/.fx/settings.json", .{}) catch return false;
         return true;
+    }
+
+    const McpState = enum { absent, empty, valid_a, valid_b, valid_ab, symlink, malformed };
+
+    fn setMcpState(self: *TestFolder, kind: McpState) !void {
+        const io = io_mod.getIo();
+        self.tmp.dir.deleteFile(io, "workspace/.mcp.json") catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => return err,
+        };
+        const data: []const u8 = switch (kind) {
+            .absent => return,
+            .empty => "",
+            .valid_a => "{\"mcpServers\":{\"docs\":{\"command\":\"true\",\"args\":[\"v1\"]}}}",
+            .valid_b => "{\"mcpServers\":{\"docs\":{\"command\":\"true\",\"args\":[\"v2\"]}}}",
+            .valid_ab => "{\"mcpServers\":{\"docs\":{\"command\":\"true\",\"args\":[\"v1\"]},\"added\":{\"command\":\"true\"}}}",
+            .malformed => "{bad",
+            .symlink => {
+                try self.tmp.dir.writeFile(io, .{ .sub_path = "target-mcp.json", .data = "{\"mcpServers\":{\"linked\":{\"command\":\"true\"}}}" });
+                try self.tmp.dir.symLink(io, "../target-mcp.json", "workspace/.mcp.json", .{ .is_directory = false });
+                return;
+            },
+        };
+        try self.tmp.dir.writeFile(io, .{ .sub_path = "workspace/.mcp.json", .data = data });
+    }
+
+    fn resetSavedTrust(self: *TestFolder) !void {
+        const io = io_mod.getIo();
+        for ([_][]const u8{ "home/.fx/hooks-trust.json", "home/.fx/settings.json" }) |sub| {
+            self.tmp.dir.deleteFile(io, sub) catch |err| switch (err) {
+                error.FileNotFound => {},
+                else => return err,
+            };
+        }
     }
 
     fn deinit(self: *TestFolder, alloc: std.mem.Allocator) void {
@@ -598,4 +652,162 @@ test "exit awaits a running /trust step and frees it" {
     // deinit joins the task, then frees the job and the review it found.
     state.deinit();
     try testing.expect(!state.running());
+}
+
+fn expectMcpTransition(folder: *TestFolder, app: *TestApp, state: *State, before: TestFolder.McpState, after: TestFolder.McpState) !void {
+    const want_changed = "This folder's .mcp.json changed since /trust ran. Run /trust again.";
+    const also_line = "It also trusts the servers in .mcp.json.";
+    const before_has_servers = before == .valid_a or before == .valid_b or before == .valid_ab;
+
+    try folder.resetSavedTrust();
+    try folder.setMcpState(before);
+    app.clear();
+    try trustStep(app, state, "", true);
+    try testing.expectEqualStrings(listed_last_line, app.last());
+    try testing.expectEqual(before_has_servers, app.hasNotice(also_line));
+    try testing.expect(!folder.trustFileExists());
+    try testing.expect(!folder.settingsFileExists());
+
+    try folder.setMcpState(after);
+    app.clear();
+    try trustStep(app, state, "yes", true);
+    if (before == after) {
+        try testing.expectEqualStrings(trusted_line, app.last());
+        try testing.expect(folder.trustFileExists());
+        try testing.expectEqual(before_has_servers, folder.settingsFileExists());
+        if (before_has_servers) {
+            const raw = try folder.tmp.dir.readFileAlloc(io_mod.getIo(), "home/.fx/settings.json", testing.allocator, .limited(1 << 16));
+            defer testing.allocator.free(raw);
+            try testing.expect(std.mem.find(u8, raw, "docs\\t") != null);
+            try testing.expectEqual(before == .valid_ab, std.mem.find(u8, raw, "added\\t") != null);
+        }
+    } else {
+        try testing.expectEqualStrings(want_changed, app.last());
+        try testing.expectEqual(types.NoticeTone.warning, app.tones.items[app.tones.items.len - 1]);
+        try testing.expect(!folder.trustFileExists());
+        try testing.expect(!folder.settingsFileExists());
+        try testing.expect(state.pending == null);
+    }
+}
+
+test "/trust yes refuses .mcp.json changes and commits only when unchanged" {
+    const alloc = testing.allocator;
+    var folder = try TestFolder.init(alloc);
+    defer folder.deinit(alloc);
+    io_mod.setEnvironMap(&folder.env);
+    defer io_mod.resetEnvironForTest();
+    var app: TestApp = .{ .alloc = alloc, .workspace_root = folder.workspace };
+    defer app.deinit();
+    var state: State = .{};
+    defer state.deinit();
+
+    const cases = [_][2]TestFolder.McpState{
+        .{ .absent, .valid_a },
+        .{ .valid_a, .valid_b },
+        .{ .valid_a, .valid_ab },
+        .{ .valid_a, .absent },
+        .{ .valid_a, .symlink },
+        .{ .malformed, .valid_a },
+        .{ .symlink, .valid_a },
+        .{ .valid_a, .valid_a },
+        .{ .absent, .absent },
+    };
+    for (cases) |pair| {
+        try expectMcpTransition(&folder, &app, &state, pair[0], pair[1]);
+    }
+}
+
+test "/trust yes fuzzes .mcp.json state transitions with a fixed seed" {
+    const alloc = testing.allocator;
+    var folder = try TestFolder.init(alloc);
+    defer folder.deinit(alloc);
+    io_mod.setEnvironMap(&folder.env);
+    defer io_mod.resetEnvironForTest();
+    var app: TestApp = .{ .alloc = alloc, .workspace_root = folder.workspace };
+    defer app.deinit();
+    var state: State = .{};
+    defer state.deinit();
+
+    const states = std.enums.values(TestFolder.McpState);
+    for (states) |before| {
+        for (states) |after| {
+            try expectMcpTransition(&folder, &app, &state, before, after);
+        }
+    }
+    var prng: std.Random.DefaultPrng = .init(0x2026_0419_7a31_9c55);
+    const rand = prng.random();
+    for (0..100) |_| {
+        const before = states[rand.uintLessThan(usize, states.len)];
+        const after = states[rand.uintLessThan(usize, states.len)];
+        try expectMcpTransition(&folder, &app, &state, before, after);
+    }
+}
+
+test "/trust review frees its MCP snapshot on every allocation failure" {
+    const alloc = testing.allocator;
+    var folder = try TestFolder.init(alloc);
+    defer folder.deinit(alloc);
+    try folder.setMcpState(.valid_ab);
+    io_mod.setEnvironMap(&folder.env);
+    defer io_mod.resetEnvironForTest();
+
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing = testing.FailingAllocator.init(testing_allocator.no_resize, .{ .fail_index = fail_index });
+        var app: TestApp = .{ .alloc = alloc, .workspace_root = folder.workspace };
+        defer app.deinit();
+        var state: State = .{};
+        defer {
+            state.deinit();
+            std.debug.assert(failing.allocated_bytes == failing.freed_bytes);
+        }
+        const listed = folder_trust.review(failing.allocator(), .{ .home = folder.home, .workspace_root = folder.workspace }) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        showReview(&app, &state, listed) catch |err| {
+            try testing.expectEqual(error.OutOfMemory, err);
+            continue;
+        };
+        try testing.expect(state.pending != null);
+        break;
+    }
+    try testing.expect(fail_index > 0);
+}
+
+test "/trust apply commits the captured MCP snapshot without re-reading .mcp.json or using app.workspace_root" {
+    const alloc = testing.allocator;
+    var folder = try TestFolder.init(alloc);
+    defer folder.deinit(alloc);
+    try folder.setMcpState(.valid_a);
+    io_mod.setEnvironMap(&folder.env);
+    defer io_mod.resetEnvironForTest();
+    var app: TestApp = .{ .alloc = alloc, .workspace_root = folder.workspace };
+    defer app.deinit();
+    var state: State = .{};
+    defer state.deinit();
+
+    try trustStep(&app, &state, "", true);
+    var pending = state.take().?;
+    defer pending.review.deinit();
+    try testing.expect(pending.mcp.has_servers);
+    try testing.expectEqual(@as(usize, 1), pending.mcp.entries.len);
+    const v1_entry = try alloc.dupe(u8, pending.mcp.entries[0]);
+    defer alloc.free(v1_entry);
+
+    // Replace .mcp.json and point app.workspace_root elsewhere after apply's stamp check already passed.
+    try folder.setMcpState(.valid_ab);
+    app.workspace_root = "/nonexistent-other-workspace";
+    try showApply(&app, &pending, true);
+    try testing.expectEqualStrings(trusted_line, app.last());
+
+    const raw = try folder.tmp.dir.readFileAlloc(io_mod.getIo(), "home/.fx/settings.json", alloc, .limited(1 << 16));
+    defer alloc.free(raw);
+    try testing.expect(std.mem.find(u8, raw, folder.workspace) != null);
+    try testing.expect(std.mem.find(u8, raw, "/nonexistent-other-workspace") == null);
+    const tab = std.mem.findScalar(u8, v1_entry, '\t').?;
+    const escaped = try fmt_rt.allocPrint(alloc, "{s}\\t{s}", .{ v1_entry[0..tab], v1_entry[tab + 1 ..] });
+    defer alloc.free(escaped);
+    try testing.expect(std.mem.find(u8, raw, escaped) != null);
+    try testing.expect(std.mem.find(u8, raw, "added\\t") == null);
 }

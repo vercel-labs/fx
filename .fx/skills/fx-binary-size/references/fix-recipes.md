@@ -52,7 +52,7 @@ Step-by-step remedies for every binary-size CI gate. Never disable runtime safet
 
 **Trigger:** `check_forbidden_symbols --require-symbols` (enabled by default) emits `empty_symtab` (`0 defined symbols` or `0 local defined symbols`), `binary_size_attribution.py` reports a missing `.symtab`, a final release binary is unexpectedly unstripped, or manual `strip` grew a macOS binary by ~88 KiB.
 
-1. For symbol inspection, pass the unstripped artifact (`zig build -Doptimize=ReleaseSafe -Dstrip=false`; on Linux `stable`, run `strip --strip-debug` before `check_stable` so DWARF does not trip raw-byte scans while `.symtab`/`.strtab` stay intact), the pre-strip linked binary saved with `scripts/split_opt_build.py --keep-pre-strip`, or the compiled object saved with `--keep-obj <dir>/fx.o`. If an ELF `.o` shows only synthetic local symbols (`OUTLINED_FUNCTION_*`, `_pgso.*`, `.LCPI*`), run `scripts.pgso.ir_size name-functions` before `llc` (done automatically by `split_opt_build.py` on Linux).
+1. For symbol inspection, pass the unstripped artifact (`zig build -Doptimize=ReleaseSafe -Dstrip=false`; on Linux `stable`, run `strip --strip-debug` before `check_stable` so DWARF does not trip raw-byte scans while `.symtab`/`.strtab` stay intact), the pre-strip linked binary saved with `scripts/split_opt_build.py --keep-pre-strip`, or the compiled object saved with `--keep-obj <dir>/fx.o`. If an ELF `.o` shows only synthetic local symbols (`OUTLINED_FUNCTION_*`, `_pgso.*`, `.LCPI*`), run `scripts.split_opt.ir_size name-functions` before `llc` (done automatically by `split_opt_build.py` on Linux).
 2. For a final release binary reported as *unstripped*, build through `scripts/split_opt_build.py` (which runs `strip -S -x` on macOS) or plain `zig build -Doptimize=ReleaseSafe` (default `-Dstrip=true`).
 3. If you ran `strip` manually on macOS, re-sign with 16 KiB pages so `CodeDirectory` does not revert to 4 KiB pages:
    ```sh
@@ -126,7 +126,7 @@ Step-by-step remedies for every binary-size CI gate. Never disable runtime safet
    - Use `std.c.clock_gettime(.REALTIME, &ts)` instead of `io_mod` clocks.
    - Use direct `std.os.linux.futex_3arg` (Linux) and `std.c.__ulock_wake` (Darwin) instead of `io_mod.getIo().futexWake`.
    - Avoid logging via `debug_trace` inside panic/signal/post-fork code.
-3. Also check whether a newly named function ended up matching `scripts/pgso/ir_size.py` `_is_fork_callee` (only OS/std prefixes like `c.`, `posix.`, `os.`, `Io.Threaded.`, `process.Child.` should match).
+3. Also check whether a newly named function ended up matching `scripts/split_opt/ir_size.py` `_is_fork_callee` (only OS/std prefixes like `c.`, `posix.`, `os.`, `Io.Threaded.`, `process.Child.` should match).
 4. **Verify:** Re-run `scripts/split_opt_build.py` and confirm `skipped_sink_auto_reachable == 0` in the `compress-cold-rodata` summary and `check_split_opt_artifact`.
 
 ---

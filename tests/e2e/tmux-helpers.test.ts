@@ -1639,9 +1639,6 @@ const PASSED_FX_ENV_KEYS = new Map<string, string>([
 /// FX_ names that only fx's unit tests read, from an environment each test
 /// builds itself.
 const UNIT_ONLY_FX_ENV_KEYS = new Set<string>([
-  "FX_IO_LIVE_ENV_0",
-  "FX_IO_LIVE_ENV_199",
-  "FX_IO_LIVE_ENV_MISSING",
   "FX_IO_TEST",
   "FX_SECRET_SCAN_KEYCHAIN_BYTES",
   "FX_SECRET_SCAN_KEYCHAIN_FIRST",

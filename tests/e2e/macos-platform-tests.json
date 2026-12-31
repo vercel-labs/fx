@@ -24,6 +24,7 @@
   "tui-resume-history-fill.test.ts",
   "tui-resume.test.ts",
   "tui-slash-extra.test.ts",
+  "tui-startup.test.ts",
   "tui-terminal-tool.test.ts",
   "tui-tool-story.test.ts",
   "tui-wait-wakeups.test.ts",
