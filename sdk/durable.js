@@ -3487,13 +3487,13 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
                 throw error;
               }
               seeded = true;
-              return { started };
+              return { started, before };
             }
           }
           await created.queue.send(queued, { idempotencyKey });
           if (message.type === "steer") await readRunningSteers(created, sessionId);
           seeded = true;
-          return { started };
+          return { started, before };
         } finally {
           if (worker) letGo(worker, sessionId);
         }
@@ -3545,15 +3545,10 @@ export function createDurableAgentFactory({ harness, defaultDurability, defaultS
               // already ran.
               if (retried && !fresh) from = await log.ui.length();
               if (retried && !fresh && !aborted()) {
-                // The log, for that answer, is read alongside the one queue
-                // send.
-                const [state, { started }] = await Promise.all([
-                  log.read().then(foldSessionLog),
-                  queue().then((sent) => {
-                    accept.resolve({ messageId, sessionId });
-                    return sent;
-                  }),
-                ]);
+                // Reuse the folded pre-write snapshot returned by send() instead
+                // of issuing a second concurrent identical log.read().
+                const { started, before: state } = await queue();
+                accept.resolve({ messageId, sessionId });
                 // A turn that had taken this id before this call wrote anything
                 // is one an earlier send started, so its outcome is a repeat,
                 // also while it still runs. Otherwise the turn may be this
