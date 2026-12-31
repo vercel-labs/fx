@@ -1872,9 +1872,11 @@ test "shell max_wait_ms zero returns immediate snapshots for captured run and in
     }, reg, toolCall("b-run", "shell", try shellRunArgs(a, cmd, ws, 30_000, 30_000)));
     defer run_res.deinit(alloc);
     try std.testing.expect(io_mod.awakeMilliTimestamp() - t0 < 2_000);
-    try std.testing.expectEqualStrings("running", parseJsonString(a, run_res.body, "state") orelse "");
+    const shell_result = @import("../../../shared/text_utils.zig").shell_result;
+    const run_parsed = shell_result.parse(run_res.body) orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqualStrings("running", run_parsed.state);
     try std.testing.expect(std.mem.find(u8, run_res.body, "steering_notice") == null);
-    const sid = parseJsonString(a, run_res.body, "session_id") orelse return error.TestUnexpectedResult;
+    const sid = run_parsed.session_id orelse return error.TestUnexpectedResult;
 
     const interact_args = try a.print("{{\"action\":\"interact\",\"session_id\":\"{s}\",\"yield_time_ms\":30000}}", .{sid});
     const t1 = io_mod.awakeMilliTimestamp();
@@ -1888,7 +1890,7 @@ test "shell max_wait_ms zero returns immediate snapshots for captured run and in
     }, reg, toolCall("b-int-0", "shell", interact_args));
     defer int_res.deinit(alloc);
     try std.testing.expect(io_mod.awakeMilliTimestamp() - t1 < 2_000);
-    try std.testing.expectEqualStrings("running", parseJsonString(a, int_res.body, "state") orelse "");
+    try std.testing.expectEqualStrings("running", (shell_result.parse(int_res.body) orelse return error.TestUnexpectedResult).state);
 
     const t2 = io_mod.awakeMilliTimestamp();
     const int_small = try tool_dispatch.dispatchAuthorizedToolCall(.{
@@ -1901,7 +1903,7 @@ test "shell max_wait_ms zero returns immediate snapshots for captured run and in
     }, reg, toolCall("b-int-50", "shell", interact_args));
     defer int_small.deinit(alloc);
     try std.testing.expect(io_mod.awakeMilliTimestamp() - t2 < 2_000);
-    try std.testing.expectEqualStrings("running", parseJsonString(a, int_small.body, "state") orelse "");
+    try std.testing.expectEqualStrings("running", (shell_result.parse(int_small.body) orelse return error.TestUnexpectedResult).state);
 
     const stop_res = try tool_dispatch.dispatchAuthorizedToolCall(.{
         .allocator = alloc,
@@ -2101,10 +2103,11 @@ test "mail yield debits only elapsed step wait budget, finished command stays co
     try std.testing.expectEqual(@as(usize, 0), countNeedle(trace, "ExecutionBusy"));
     try std.testing.expect(std.mem.find(u8, trace, "wait yielded for steering") != null);
     try std.testing.expect(hasGraceMsZero(trace));
+    const shell_result = @import("../../../shared/text_utils.zig").shell_result;
     const step2_res = h.hooks.history_turns.items[0].assistant.execution.tool_steps[1].tool_results;
     try std.testing.expectEqual(@as(usize, 2), step2_res.len);
     for (step2_res) |r| {
-        try std.testing.expectEqualStrings("running", parseJsonString(h.arena(), r.output, "state") orelse "");
+        try std.testing.expectEqualStrings("running", (shell_result.parse(r.output) orelse return error.TestUnexpectedResult).state);
     }
     try std.testing.expect(probe.perm_waited);
     try std.testing.expectEqual(@as(?u32, budget), probe.cmd_b_max);
@@ -2133,7 +2136,7 @@ test "mail yield debits only elapsed step wait budget, finished command stays co
         .max_wait_ms = 0,
     }, reg, toolCall("done-int-0", "shell", "{\"action\":\"interact\",\"session_id\":\"shell-1\",\"yield_time_ms\":30000}"));
     defer done_res.deinit(alloc);
-    try std.testing.expectEqualStrings("completed", parseJsonString(h.arena(), done_res.body, "state") orelse "");
+    try std.testing.expectEqualStrings("completed", (shell_result.parse(done_res.body) orelse return error.TestUnexpectedResult).state);
     try std.testing.expect(std.mem.find(u8, done_res.body, "FIN_OUT") != null);
     try std.testing.expect(std.mem.find(u8, done_res.body, "steering_notice") == null);
 }

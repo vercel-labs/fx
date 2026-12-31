@@ -5908,6 +5908,7 @@ const HeldCommandOutput = struct {
 };
 
 noinline fn jsonShellSessionId(scratch: Allocator, raw: []const u8, unwrap: bool) Allocator.Error!?[]const u8 {
+    if (!unwrap and std.mem.startsWith(u8, raw, "state=")) return if (text_utils.shell_result.leadingSessionId(raw)) |s| (if (s.len <= 255 and !tool_args.isNullPlaceholderText(s)) s else null) else null;
     const parsed = if (raw.len == 0) return null else if (json_depth.exceeds(raw)) return error.OutOfMemory else std.json.parseFromSliceLeaky(std.json.Value, scratch, raw, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else null;
     const obj = if (parsed != .object) return null else if (unwrap) (try tool_args.unwrapRequest(scratch, parsed.object)) orelse return null else parsed.object;
     const sid = tool_args.nullablePlaceholderStringArg(obj, "session_id") orelse return null;
@@ -16186,6 +16187,24 @@ test "CLI ask held output and session cut latch fuzz preserves fail-closed invar
             try std.testing.expect(std.mem.find(u8, stderr_capture.bytes.items, needle) == null);
         }
     }
+}
+
+test "jsonShellSessionId parses plain-header shell snapshots and skips json_depth on stdout" {
+    var arena_state = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena_state.deinit();
+    const scratch = arena_state.allocator();
+
+    try std.testing.expectEqualStrings(
+        "shell-42",
+        (try jsonShellSessionId(scratch, "state=running session_id=shell-42 backend=captured persistence=session\n\nok", false)).?,
+    );
+    try std.testing.expect((try jsonShellSessionId(scratch, "state=running session_id=null backend=captured persistence=session", false)) == null);
+    try std.testing.expect((try jsonShellSessionId(scratch, "state=running session_id=" ++ text_utils.repeat("a", 256) ++ " backend=captured persistence=session", false)) == null);
+    try std.testing.expect((try jsonShellSessionId(scratch, "state=completed exit_code=0 duration_ms=1\n\n" ++ text_utils.repeat("[", 200), false)) == null);
+    // Arguments (unwrap=true) remain JSON-only; legacy JSON outputs still parse when unwrap=false.
+    try std.testing.expect((try jsonShellSessionId(scratch, "state=running session_id=shell-42 backend=captured persistence=session", true)) == null);
+    try std.testing.expectEqualStrings("shell-9", (try jsonShellSessionId(scratch, "{\"session_id\":\"shell-9\"}", false)).?);
+    try std.testing.expectEqualStrings("shell-7", (try jsonShellSessionId(scratch, "{\"request\":{\"session_id\":\"shell-7\"}}", true)).?);
 }
 
 test "CLI nonterminal progress preserves distinct not-run labels without duplicates" {

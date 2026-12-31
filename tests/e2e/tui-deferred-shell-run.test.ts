@@ -1478,9 +1478,9 @@ describe("step wait budget and mail yield interaction", () => {
 
   function parseShellJson(rawOutput: unknown, label: string): Record<string, unknown> {
     try {
-      return parseToolResultJson<Record<string, unknown>>(rawOutput);
+      return parseShellResult(rawOutput) as unknown as Record<string, unknown>;
     } catch (err) {
-      throw new Error(`${label}: expected JSON shell result, got ${JSON.stringify(contentText(rawOutput))} (${String(err)})`);
+      throw new Error(`${label}: expected shell result, got ${JSON.stringify(contentText(rawOutput))} (${String(err)})`);
     }
   }
 
@@ -1919,7 +1919,7 @@ describe("step wait budget and mail yield interaction", () => {
           for (const r of gwToolResults(raw)) {
             if (r.toolName !== "shell" || r.outputType === "error-text" || r.outputType === "execution-denied") continue;
             try {
-              const parsed = parseToolResultJson<Record<string, unknown>>(r.rawOutput);
+              const parsed = parseShellResult(r.rawOutput);
               const sid = typeof parsed.session_id === "string" ? parsed.session_id : targetSidByCallId.get(r.toolCallId);
               if (sid && typeof parsed.state === "string") latestStateBySid.set(sid, parsed.state);
             } catch {}

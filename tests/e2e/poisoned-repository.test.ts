@@ -1849,7 +1849,7 @@ describe("auto-mode git environment and command regressions", () => {
 
       const initOut = toolOutputEntry(last, "init_missing");
       expect(initOut.text, `${diag} init=${initOut.text}`).not.toContain(HOLD_TEXT);
-      expect(initOut.text, `${diag} init=${initOut.text}`).toContain('"exit_code":0');
+      expect(parseShellResult(initOut.text).exit_code, `${diag} init=${initOut.text}`).toBe(0);
       expect(existsSync(join(fixture.workspace, "x", ".git")), diag).toBe(true);
 
       const missingOut = toolOutputEntry(last, "missing_c");
@@ -1858,11 +1858,11 @@ describe("auto-mode git environment and command regressions", () => {
 
       const tildeCOut = toolOutputEntry(last, "tilde_c");
       expect(tildeCOut.text, `${diag} tilde_c=${tildeCOut.text}`).not.toContain(HOLD_TEXT);
-      expect(tildeCOut.text, `${diag} tilde_c=${tildeCOut.text}`).toContain('"exit_code":0');
+      expect(parseShellResult(tildeCOut.text).exit_code, `${diag} tilde_c=${tildeCOut.text}`).toBe(0);
 
       const tildeGdOut = toolOutputEntry(last, "tilde_gd");
       expect(tildeGdOut.text, `${diag} tilde_gd=${tildeGdOut.text}`).not.toContain(HOLD_TEXT);
-      expect(tildeGdOut.text, `${diag} tilde_gd=${tildeGdOut.text}`).toContain('"exit_code":0');
+      expect(parseShellResult(tildeGdOut.text).exit_code, `${diag} tilde_gd=${tildeGdOut.text}`).toBe(0);
 
       const heredocOut = toolOutputEntry(last, "heredoc_git");
       expect(heredocOut.text, `${diag} heredoc=${heredocOut.text}`).not.toContain(HOLD_TEXT);
@@ -1952,20 +1952,20 @@ describe("auto-mode git environment and command regressions", () => {
 
       const stCwd = toolOutputEntry(last, "st_cwd").text;
       expect(stCwd, `${diag} st_cwd=${stCwd}`).not.toContain(HOLD_TEXT);
-      expect(stCwd, `${diag} st_cwd=${stCwd}`).toContain('"exit_code":0');
+      expect(parseShellResult(stCwd).exit_code, `${diag} st_cwd=${stCwd}`).toBe(0);
       expect(stCwd, `${diag} st_cwd=${stCwd}`).not.toContain("note.up");
       expect(stCwd, `${diag} st_cwd=${stCwd}`).not.toContain("blob.lfs");
 
       const diffClean = toolOutputEntry(last, "diff_clean").text;
-      expect(diffClean, `${diag} diff=${diffClean}`).toContain('"exit_code":0');
+      expect(parseShellResult(diffClean).exit_code, `${diag} diff=${diffClean}`).toBe(0);
       expect(diffClean, `${diag} diff=${diffClean}`).not.toContain("note.up");
 
       const commitOut = toolOutputEntry(last, "add_commit").text;
-      expect(commitOut, `${diag} commit=${commitOut}`).toContain('"exit_code":0');
+      expect(parseShellResult(commitOut).exit_code, `${diag} commit=${commitOut}`).toBe(0);
       expect(existsSync(hookMarker) ? readFileSync(hookMarker, "utf8") : "", diag).toContain("pre-commit");
 
-      expect(toolOutputEntry(last, "copy_st").text, diag).toContain('"exit_code":0');
-      expect(toolOutputEntry(last, "log_cap").text, diag).toContain('"exit_code":0');
+      expect(parseShellResult(toolOutputEntry(last, "copy_st").text).exit_code, diag).toBe(0);
+      expect(parseShellResult(toolOutputEntry(last, "log_cap").text).exit_code, diag).toBe(0);
       expect(toolOutputEntry(last, "cfg_user").text, diag).toContain("O'Brien");
 
       // 2. Captured `cd r` and `git -C r` from the clean non-repo parent `fixture.workspace`.
@@ -1986,8 +1986,8 @@ describe("auto-mode git environment and command regressions", () => {
       expect(parentRes.code, parentDiag).toBe(0);
       expect(parentGw.classifierRequests.length, parentDiag).toBe(2);
       const parentLast = parentGw.requests.at(-1)!.body as string;
-      expect(toolOutputEntry(parentLast, "st_cd").text, parentDiag).toContain('"exit_code":0');
-      expect(toolOutputEntry(parentLast, "st_c").text, parentDiag).toContain('"exit_code":0');
+      expect(parseShellResult(toolOutputEntry(parentLast, "st_cd").text).exit_code, parentDiag).toBe(0);
+      expect(parseShellResult(toolOutputEntry(parentLast, "st_c").text).exit_code, parentDiag).toBe(0);
 
       // 3. TTY commands inside a saved `fx ask` session (no `--no-save`).
       const ttyCmds = [
@@ -2006,9 +2006,10 @@ describe("auto-mode git environment and command regressions", () => {
             const entry = toolOutputEntry(body, activeTty.lastCallId);
             let parsed: TtyPayload;
             try {
-              parsed = JSON.parse(entry.text) as TtyPayload;
+              const res = parseShellResult(entry.text);
+              parsed = { ...res, exit_code: res.exit_code ?? null };
             } catch (err) {
-              throw new Error(`TTY call ${activeTty.lastCallId} returned non-JSON (${entry.kind}): ${entry.text} (${String(err)})`);
+              throw new Error(`TTY call ${activeTty.lastCallId} returned non-shell result (${entry.kind}): ${entry.text} (${String(err)})`);
             }
             activeTty.output += parsed.output_delta ?? "";
             if (parsed.state === "running") {
@@ -2246,7 +2247,7 @@ describe("auto-mode git environment and command regressions", () => {
           expect(activeGw.classifierRequests.length, activeDiag).toBe(1);
           const activeOut = toolOutputEntry(activeGw.requests.at(-1)!.body as string, `st_${attrCase.label}`).text;
           expect(activeOut, activeDiag).not.toContain(HOLD_TEXT);
-          expect(activeOut, activeDiag).toContain('"exit_code":0');
+          expect(parseShellResult(activeOut).exit_code, activeDiag).toBe(0);
           expect(activeOut, activeDiag).toContain("M a.txt");
           expect(existsSync(lfsMarker), `${activeDiag} fakeLfs did not execute`).toBe(true);
         } finally {

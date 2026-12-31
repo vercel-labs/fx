@@ -6,12 +6,15 @@
 //           └── total virtual step wait stays near 120 s (< 150 s),
 //               all three return state="running" without ExecutionBusy  BUDGET-1
 //   step 3: shell stop shell-1 (force=true)
+import { tryParseShellResult } from "../../e2e/tool-result-json";
 import type { Story } from "../run";
 
 type ToolResultSummary = { callId: string; toolName: string; outputType: string; value: string };
 
 const parseJson = (raw: string | undefined): Record<string, unknown> | null => {
   if (!raw) return null;
+  const plain = tryParseShellResult(raw);
+  if (plain) return plain as unknown as Record<string, unknown>;
   try { return JSON.parse(raw) as Record<string, unknown>; } catch { return null; }
 };
 

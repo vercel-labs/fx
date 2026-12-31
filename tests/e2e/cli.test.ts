@@ -19984,7 +19984,7 @@ describe("cli: ask stream events", () => {
       const msg = messages[i];
       if (msg?.role !== "tool" || !Array.isArray(msg.content)) continue;
       for (const part of msg.content) {
-        if (part?.toolCallId === callId) return parseToolResultJson<T>(part.output);
+        if (part?.toolCallId === callId) return parseShellResult(part.output) as unknown as T;
       }
     }
     return undefined;
