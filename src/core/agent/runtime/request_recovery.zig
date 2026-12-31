@@ -1042,10 +1042,19 @@ pub const RequestRecovery = struct {
             return;
         }
         if (!self.ticker_enabled or self.ticker != null) return;
+        // Skip spawning when the host discards recovery statuses (in-flight
+        // ticks only refresh elapsed text for the same kind and attempt) or
+        // when nothing is polling or shown (neither can turn on mid-send).
+        if (self.deps.push_route_recovery_status == runtime_deps.discardRouteRecoveryStatus) return;
+        const io = io_mod.getIo();
+        self.mutex.lockUncancelable(io);
+        const needs_ticker = self.state.polling or self.state.shown != 0;
+        self.mutex.unlock(io);
+        if (!needs_ticker) return;
         self.ticker_stop = false;
         // An Io task reuses a worker of the process Io instead of starting a
         // thread for each send (RULES D7).
-        self.ticker = io_mod.getIo().concurrent(tickerMain, .{self}) catch |err| {
+        self.ticker = io.concurrent(tickerMain, .{self}) catch |err| {
             // The status then refreshes at the next event instead.
             debug_trace.logf("recovery", "status ticker unavailable err={t}", .{err});
             return;
@@ -1994,6 +2003,98 @@ test "Esc and then the request's close while a resend is on the wire stop the ti
     closed = true;
     try std.testing.expect(io_mod.awakeMilliTimestamp() - closed_from_ms < 1_000);
     try std.testing.expect(request.ticker == null);
+}
+
+test "beginSend skips the ticker for a first send with nothing shown or polling" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    const deps = fake.deps();
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+    request.ticker_enabled = true;
+
+    _ = (try request.start(false, null)).?;
+    request.beginSend();
+    try std.testing.expect(request.ticker == null);
+    const sink = request.stageSink();
+    sink.emit_fn(sink.context, .connecting);
+    try std.testing.expect(request.ticker == null);
+    try std.testing.expectEqual(@as(usize, 0), fake.route_recovery_statuses.items.len);
+    request.endSend();
+    try std.testing.expect(request.ticker == null);
+}
+
+test "beginSend skips the ticker when the host discards recovery statuses" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    var deps = fake.deps();
+    deps.push_route_recovery_status = runtime_deps.discardRouteRecoveryStatus;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+    request.ticker_enabled = true;
+
+    _ = (try request.start(false, null)).?;
+    _ = try request.failed(.{ .kind = .dropped });
+    _ = (try request.waitForSend()).?;
+    const saved_before_send = fake.saved_route_recovery_statuses.items.len;
+    request.beginSend();
+    try std.testing.expect(request.ticker == null);
+    const sink = request.stageSink();
+    sink.emit_fn(sink.context, .connecting);
+    try std.testing.expectEqual(saved_before_send, fake.saved_route_recovery_statuses.items.len);
+    request.endSend();
+    try request.succeeded();
+    try std.testing.expectEqual(saved_before_send + 1, fake.saved_route_recovery_statuses.items.len);
+    try std.testing.expectEqual(types.RouteRecoveryStatus.Kind.recovered, fake.saved_route_recovery_statuses.items[saved_before_send].kind);
+
+    var closed_flag = std.atomic.Value(bool).init(false);
+    var polling = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer polling.deinit();
+    polling.sign_in_closed_flag = &closed_flag;
+    polling.ticker_enabled = true;
+    _ = (try polling.start(false, null)).?;
+    try std.testing.expect(try polling.failed(.{ .kind = .sign_in }) == null);
+    closed_flag.store(true, .seq_cst);
+    _ = (try polling.waitForSend()).?;
+    polling.beginSend();
+    try std.testing.expect(polling.ticker == null);
+    polling.endSend();
+}
+
+test "beginSend runs the ticker for an active retry on a host that displays statuses" {
+    if (comptime builtin.single_threaded) return error.SkipZigTest;
+    var fake = support.FakeAgentRuntimeDeps.init(std.testing.allocator);
+    defer fake.deinit();
+    var deps = fake.deps();
+    StatusSignal.forward = deps.push_route_recovery_status;
+    deps.push_route_recovery_status = StatusSignal.push;
+    var cancel_flag = std.atomic.Value(bool).init(false);
+    var request = RequestRecovery.init(&deps, &cancel_flag, .{});
+    defer request.deinit();
+    request.ticker_enabled = true;
+
+    _ = (try request.start(false, null)).?;
+    _ = try request.failed(.{ .kind = .dropped });
+    _ = (try request.waitForSend()).?;
+    request.beginSend();
+    try std.testing.expect(request.ticker != null);
+
+    const sink = request.stageSink();
+    sink.emit_fn(sink.context, .connecting);
+    const io = io_mod.getIo();
+    StatusSignal.shown.reset();
+    _ = request.virtual_now_ms.fetchAdd(5_000, .seq_cst);
+    StatusSignal.shown.waitTimeout(io, .{ .duration = .{ .raw = .fromSeconds(5), .clock = .awake } }) catch {};
+    try std.testing.expect(StatusSignal.shown.isSet());
+
+    request.endSend();
+    try std.testing.expect(request.ticker == null);
+    const latest = fake.route_recovery_statuses.items[fake.route_recovery_statuses.items.len - 1];
+    try std.testing.expectEqualStrings("Connecting (5s) · try 2", latest.text.slice());
 }
 
 test "a failure tells its hook whether fx sends the request again on its own" {

@@ -173,7 +173,7 @@ pub const ToolActivityRecorder = struct {
 
 fn acknowledgePromptFinalization(_: *anyopaque, _: types.TurnFinished) !void {}
 fn discardToolLifecycle(_: *anyopaque, _: types.ToolLifecycleEvent) !void {}
-fn discardRouteRecoveryStatus(_: *anyopaque, _: types.RouteRecoveryStatus) !void {}
+pub fn discardRouteRecoveryStatus(_: *anyopaque, _: types.RouteRecoveryStatus) !void {}
 fn localAvailableModelCapabilities(_: *anyopaque, model: []const u8) model_capabilities.Capabilities {
     return model_capabilities.capabilitiesForModel(model);
 }
