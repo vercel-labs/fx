@@ -1,14 +1,18 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import { createServer, type AddressInfo, type Server, type Socket } from "node:net";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { cleanupIsolatedTestHome, createIsolatedTestHome, runFx } from "../evals/eval-helpers";
+import { waitForCondition } from "./fixtures/shared-helpers";
+import { spawnFx } from "./fx-spawn";
 import { childLines, childWork, rootSessionIds } from "./saved-sessions";
 import {
   fakeGatewayFinalText,
   fakeGatewaySse,
   fakeGatewayToolCall,
+  heldFakeGatewayFinalText,
   startDynamicFakeGateway,
 } from "./tmux-helpers";
 
@@ -836,6 +840,311 @@ describe("fx ask subagent retry budget", () => {
 
     expect(seenModes.size).toBe(4);
   }, 90_000);
+});
+
+function matchTraceField(tracePath: string, pattern: RegExp): string[] {
+  if (!existsSync(tracePath)) return [];
+  const text = readFileSync(tracePath, "utf8");
+  return Array.from(text.matchAll(pattern), (match) => match[1]!);
+}
+
+function parseReapedChildIds(tracePath: string): string[] {
+  return matchTraceField(tracePath, /event=slot_reaped\b[^\n]*?\bchild_id=(\S+)/g);
+}
+
+function parseAdmittedChildIds(tracePath: string): string[] {
+  return matchTraceField(tracePath, /child turn admitted\b[^\n]*?\bchild_id=(\S+)/g);
+}
+
+function darwinUnjoinedStackDelta(pid: number): number | null {
+  if (process.platform !== "darwin") return null;
+  const out = execFileSync("vmmap", ["-summary", String(pid)], {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 10_000,
+  });
+  const stack = out.match(/^Stack\s+(?!Guard)\d[^\n]*?\s(\d+)\s*$/im);
+  const guard = out.match(/^Stack Guard\s+[^\n]*?\s(\d+)\s*$/im);
+  if (!stack || !guard) {
+    const stackLines = out.split("\n").filter((line) => /stack/i.test(line)).join("\n");
+    throw new Error(`unexpected vmmap summary (stack lines:\n${stackLines}\n):\n${out.slice(0, 1200)}`);
+  }
+  return Number(stack[1]) - Number(guard[1]);
+}
+
+function subagentToolCalls(calls: ReadonlyArray<{ id: string; input: object }>): Response {
+  return fakeGatewaySse([
+    ...calls.map((call) => ({
+      type: "tool-call",
+      toolCallId: call.id,
+      toolName: "subagent",
+      input: { request: call.input },
+    })),
+    { type: "finish", finishReason: { unified: "tool-calls", raw: "tool-calls" } },
+  ]);
+}
+
+async function runSlotReapAsk(opts: {
+  prompt: string;
+  expectedReaped: number;
+  handler: (body: string, holdFinal: () => Response) => Response | Promise<Response>;
+  releaseAll?: () => void;
+  timeoutMs?: number;
+}) {
+  const held = heldFakeGatewayFinalText();
+  let holdEntered = false;
+  let resolveHold!: () => void;
+  const holdReady = new Promise<void>((resolve) => {
+    resolveHold = resolve;
+  });
+  const holdFinal = () => {
+    if (!holdEntered) {
+      holdEntered = true;
+      resolveHold();
+    }
+    return held.response;
+  };
+  const fixture = await createFixture(
+    (body) => opts.handler(body, holdFinal),
+    () => {
+      held.dispose();
+      opts.releaseAll?.();
+    },
+  );
+  const tracePath = join(fixture.home, ".fx", "slot-reap.log");
+  const child = spawnFx(["ask", "--full-access", "--json", opts.prompt], {
+    cwd: fixture.workspace,
+    env: isolatedEnv(fixture, { FX_TRACE_LOG: tracePath, FX_TRACE_SCOPES: "subagent" }),
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let stdout = "";
+  let stderr = "";
+  child.stdout?.setEncoding("utf8");
+  child.stderr?.setEncoding("utf8");
+  child.stdout?.on("data", (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stderr?.on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  const exitPromise = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>((resolve) => {
+    child.once("exit", (code, signal) => resolve({ code, signal }));
+  });
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    held.dispose();
+    opts.releaseAll?.();
+    if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL");
+  }, opts.timeoutMs ?? 20_000);
+  let stackDelta: number | null = null;
+  try {
+    await Promise.race([holdReady, exitPromise]);
+    if (holdEntered && child.pid !== undefined && child.exitCode === null && child.signalCode === null) {
+      const reached = await waitForCondition(
+        () => parseReapedChildIds(tracePath).length >= opts.expectedReaped || child.exitCode !== null,
+        2_000,
+        15,
+      );
+      if (process.platform === "darwin" && child.exitCode === null) {
+        if (reached) {
+          await waitForCondition(
+            () => {
+              if (child.exitCode !== null) return true;
+              stackDelta = darwinUnjoinedStackDelta(child.pid!);
+              return stackDelta !== null && stackDelta <= 1;
+            },
+            3_000,
+            25,
+          );
+        } else {
+          stackDelta = darwinUnjoinedStackDelta(child.pid);
+        }
+      }
+      held.release("SLOT_REAP_DONE");
+    }
+    const { code, signal } = await exitPromise;
+    const reaped = parseReapedChildIds(tracePath);
+    const admitted = parseAdmittedChildIds(tracePath);
+    const diag =
+      `code=${code} signal=${signal} timedOut=${timedOut} holdEntered=${holdEntered} ` +
+      `admitted=${admitted.length} reaped=${reaped.length}/${opts.expectedReaped} ` +
+      `stackDelta=${stackDelta} trace=${tracePath} stderr=${stderr.slice(0, 400)}`;
+    expect(fixture.proxy.tried, diag).toEqual([]);
+    expect(timedOut, diag).toBe(false);
+    expect(signal, diag).toBeNull();
+    expect(code, diag).toBe(0);
+    expect(holdEntered, diag).toBe(true);
+    expect(stderr, diag).not.toMatch(/panic:|unreachable|SIGABRT|SIGSEGV/);
+    expect(parseAskJson(stdout).exit_code, diag).toBe(0);
+    return { reaped, admitted, stackDelta, diag };
+  } finally {
+    clearTimeout(timer);
+    held.dispose();
+    opts.releaseAll?.();
+    if (child.exitCode === null && child.signalCode === null) {
+      child.kill("SIGKILL");
+      await exitPromise;
+    }
+  }
+}
+
+describe("fx ask subagent slot reaping", () => {
+  test("reaps completed slots across sequential close and message churn", async () => {
+    const count = 20;
+    const res = await runSlotReapAsk({
+      prompt: "Run sequential close and message churn.",
+      expectedReaped: count - 1,
+      handler(body, holdFinal) {
+        if (isChildRequest(body, "SLOT_CHURN_")) return fakeGatewayFinalText("OK");
+        const reports = allReports(body).length;
+        if (reports > 0 && !hasToolResultAnywhere(body, `churn_close_${reports - 1}`)) {
+          return fakeGatewayToolCall(`churn_close_${reports - 1}`, "subagent", {
+            request: { action: "close", agent: "w" },
+          });
+        }
+        if (reports >= count) return holdFinal();
+        if (!hasToolResultAnywhere(body, `churn_msg_${reports}`)) {
+          return fakeGatewayToolCall(`churn_msg_${reports}`, "subagent", {
+            request: { action: "message", agent: "w", message: `SLOT_CHURN_${reports}` },
+          });
+        }
+        return fakeGatewayFinalText(`WAIT_CHURN_${reports}`);
+      },
+    });
+    expect(res.admitted.length, res.diag).toBe(count);
+    expect(new Set(res.admitted).size, res.diag).toBe(count);
+    expect(res.reaped.length, res.diag).toBe(count - 1);
+    expect(new Set(res.reaped).size, res.diag).toBe(count - 1);
+    if (process.platform === "darwin") expect(res.stackDelta!, res.diag).toBeLessThanOrEqual(1);
+  }, 30_000);
+
+  test("reaps completed slots after a parallel burst with no subsequent start", async () => {
+    const count = 20;
+    const childHolds: Array<ReturnType<typeof heldFakeGatewayFinalText>> = [];
+    let burstSent = false;
+    let seenReports = 0;
+    const res = await runSlotReapAsk({
+      prompt: "Run a parallel subagent burst.",
+      expectedReaped: count - 1,
+      releaseAll() {
+        for (const hold of childHolds) hold.dispose();
+      },
+      handler(body, holdFinal) {
+        if (isChildRequest(body, "SLOT_BURST_")) {
+          const hold = heldFakeGatewayFinalText();
+          childHolds.push(hold);
+          if (childHolds.length >= count) {
+            for (const item of childHolds) item.release("BURST_OK");
+          }
+          return hold.response;
+        }
+        seenReports = allReports(body).length;
+        if (seenReports >= count) return holdFinal();
+        if (!burstSent) {
+          burstSent = true;
+          return subagentToolCalls(
+            Array.from({ length: count }, (_, i) => ({
+              id: `burst_msg_${i}`,
+              input: { action: "message", agent: `w-${i + 1}`, message: `SLOT_BURST_${i}` },
+            })),
+          );
+        }
+        return fakeGatewayFinalText(`WAIT_BURST_${seenReports}`);
+      },
+    });
+    expect(seenReports, res.diag).toBe(count);
+    expect(res.admitted.length, res.diag).toBe(count);
+    expect(new Set(res.admitted).size, res.diag).toBe(count);
+    expect(res.reaped.length, res.diag).toBe(count - 1);
+    expect(new Set(res.reaped).size, res.diag).toBe(count - 1);
+    if (process.platform === "darwin") expect(res.stackDelta!, res.diag).toBeLessThanOrEqual(1);
+  }, 30_000);
+
+  test("reaps completed slots across a randomized mix of churn, reuse, and parallel bursts", async () => {
+    const rng = mulberry32(0x5107_2ea9);
+    const pool = ["a", "b", "c", "d", "e", "f"];
+    const open = new Set<string>();
+    const batches: Array<{ calls: Array<{ id: string; input: object }>; reports: number }> = [];
+    let callSeq = 0;
+    let totalStarted = 0;
+    for (let step = 0; step < 24; step++) {
+      const roll = rng();
+      if (open.size > 0 && roll < 0.35) {
+        const name = pick(rng, Array.from(open));
+        batches.push({
+          calls: [{ id: `fuzz_${callSeq++}`, input: { action: "close", agent: name } }],
+          reports: 0,
+        });
+        batches.push({
+          calls: [{ id: `fuzz_${callSeq++}`, input: { action: "message", agent: name, message: `SLOT_FUZZ_${totalStarted}` } }],
+          reports: 1,
+        });
+        totalStarted += 1;
+      } else if (open.size > 0 && roll < 0.7) {
+        const name = pick(rng, Array.from(open));
+        batches.push({
+          calls: [{ id: `fuzz_${callSeq++}`, input: { action: "message", agent: name, message: `SLOT_FUZZ_${totalStarted}` } }],
+          reports: 1,
+        });
+        totalStarted += 1;
+      } else {
+        const size = randInt(rng, 2, 4);
+        const remaining = [...pool];
+        const calls: Array<{ id: string; input: object }> = [];
+        for (let k = 0; k < size; k++) {
+          const idx = Math.floor(rng() * remaining.length);
+          const name = remaining.splice(idx, 1)[0]!;
+          open.add(name);
+          calls.push({
+            id: `fuzz_${callSeq++}`,
+            input: { action: "message", agent: name, message: `SLOT_FUZZ_${totalStarted}` },
+          });
+          totalStarted += 1;
+        }
+        batches.push({ calls, reports: size });
+      }
+    }
+    let nextBatch = 0;
+    let expectedReports = 0;
+    let lastCallId: string | null = null;
+    let finalReports = 0;
+    const res = await runSlotReapAsk({
+      prompt: "Run randomized subagent lifecycle actions.",
+      expectedReaped: totalStarted - 1,
+      timeoutMs: 30_000,
+      handler(body, holdFinal) {
+        if (isChildRequest(body, "SLOT_FUZZ_")) return fakeGatewayFinalText("FUZZ_OK");
+        const reports = allReports(body).length;
+        finalReports = reports;
+        const prevDone = lastCallId === null || hasToolResultAnywhere(body, lastCallId);
+        if (reports < expectedReports || !prevDone) {
+          return fakeGatewayFinalText(`WAIT_FUZZ_${nextBatch}_${reports}`);
+        }
+        if (nextBatch >= batches.length) return holdFinal();
+        const batch = batches[nextBatch++]!;
+        expectedReports += batch.reports;
+        lastCallId = batch.calls.at(-1)!.id;
+        return subagentToolCalls(batch.calls);
+      },
+    });
+    expect(finalReports, res.diag).toBe(totalStarted);
+    expect(res.admitted.length, res.diag).toBe(totalStarted);
+    expect(new Set(res.admitted).size, res.diag).toBeLessThan(totalStarted);
+    expect(res.reaped.length, res.diag).toBe(totalStarted - 1);
+    const admittedCounts = new Map<string, number>();
+    const reapedCounts = new Map<string, number>();
+    for (const id of res.admitted) admittedCounts.set(id, (admittedCounts.get(id) ?? 0) + 1);
+    for (const id of res.reaped) reapedCounts.set(id, (reapedCounts.get(id) ?? 0) + 1);
+    let remaining = 0;
+    for (const [id, started] of admittedCounts) {
+      const reaped = reapedCounts.get(id) ?? 0;
+      expect(reaped, `${res.diag} child_id=${id}`).toBeLessThanOrEqual(started);
+      remaining += started - reaped;
+    }
+    expect(remaining, res.diag).toBe(1);
+    if (process.platform === "darwin") expect(res.stackDelta!, res.diag).toBeLessThanOrEqual(1);
+  }, 45_000);
 });
 
 function mulberry32(seed: number): () => number {

@@ -593,41 +593,37 @@ pub const Owner = struct {
         // slot threads, and its subagent tool is off, so no child is started.
         if (comptime builtin.single_threaded) return error.ThreadSpawnFailed;
         start_attempt: while (true) {
-            const finished = blk: {
-                self.mutex.lockUncancelable(io_mod.getIo());
-                defer self.mutex.unlock(io_mod.getIo());
-                if (self.closed) return error.OwnerClosed;
-                for (self.slots.items, 0..) |slot, index| {
-                    if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
-                    if (slot.completion == .running and slot.ending) {
-                        self.waiters_changed.waitUncancelable(io_mod.getIo(), &self.mutex);
-                        continue :start_attempt;
-                    }
-                    if (slot.completion == .running) return;
-                    if (slot.waiters != 0) {
-                        self.waiters_changed.waitUncancelable(io_mod.getIo(), &self.mutex);
-                        continue :start_attempt;
-                    }
-                    break :blk self.slots.swapRemove(index);
+            self.mutex.lockUncancelable(io_mod.getIo());
+            defer self.mutex.unlock(io_mod.getIo());
+            self.reapCompletedLocked();
+            if (self.closed) return error.OwnerClosed;
+            for (self.slots.items) |slot| {
+                if (!std.mem.eql(u8, slot.child_id, child_id)) continue;
+                if (slot.completion == .running and slot.ending) {
+                    self.waiters_changed.waitUncancelable(io_mod.getIo(), &self.mutex);
+                    continue :start_attempt;
                 }
-                self.dropSettledFeedbackLocked(child_id);
-                const slot = try self.alloc.create(Slot);
-                errdefer self.alloc.destroy(slot);
-                slot.* = .{
-                    .owner = self,
-                    .child_id = try self.alloc.dupe(u8, child_id),
-                    .unstarted = unstarted,
-                    .continues_yielded = continues_yielded,
-                };
-                errdefer self.alloc.free(slot.child_id);
-                try self.slots.append(self.alloc, slot);
-                errdefer _ = self.slots.pop();
-                if (start_test_controls.spawnFails()) return error.ThreadSpawnFailed;
-                slot.thread = std.Thread.spawn(.{}, slotMain, .{slot}) catch
-                    return error.ThreadSpawnFailed;
-                return;
+                if (slot.completion == .running) return;
+                std.debug.assert(slot.waiters != 0);
+                self.waiters_changed.waitUncancelable(io_mod.getIo(), &self.mutex);
+                continue :start_attempt;
+            }
+            self.dropSettledFeedbackLocked(child_id);
+            const slot = try self.alloc.create(Slot);
+            errdefer self.alloc.destroy(slot);
+            slot.* = .{
+                .owner = self,
+                .child_id = try self.alloc.dupe(u8, child_id),
+                .unstarted = unstarted,
+                .continues_yielded = continues_yielded,
             };
-            destroySlot(self, finished);
+            errdefer self.alloc.free(slot.child_id);
+            try self.slots.append(self.alloc, slot);
+            errdefer _ = self.slots.pop();
+            if (start_test_controls.spawnFails()) return error.ThreadSpawnFailed;
+            slot.thread = std.Thread.spawn(.{}, slotMain, .{slot}) catch
+                return error.ThreadSpawnFailed;
+            return;
         }
     }
 
@@ -1085,6 +1081,35 @@ pub const Owner = struct {
             }
         }
         return false;
+    }
+
+    fn takeCompletedBatchLocked(self: *Owner, out: []*Slot) usize {
+        var index = self.slots.items.len;
+        var count: usize = 0;
+        while (index > 0 and count < out.len) {
+            index -= 1;
+            const slot = self.slots.items[index];
+            if (slot.completion != .running and slot.waiters == 0) {
+                out[count] = self.slots.swapRemove(index);
+                count += 1;
+            }
+        }
+        return count;
+    }
+
+    /// Requires `self.mutex` held on entry; temporarily releases and reacquires it whenever `count > 0`, so callers must re-check `self.closed` on return.
+    noinline fn reapCompletedLocked(self: *Owner) void {
+        while (!self.closed) {
+            var batch: [32]*Slot = undefined;
+            const count = self.takeCompletedBatchLocked(&batch);
+            if (count == 0) break;
+            self.mutex.unlock(io_mod.getIo());
+            for (batch[0..count]) |slot| {
+                debug_trace.eventf("subagent", "slot_reaped", .{}, "child_id={s}", .{slot.child_id});
+                destroySlot(self, slot);
+            }
+            self.mutex.lockUncancelable(io_mod.getIo());
+        }
     }
 
     fn observe(self: *Owner, child_id: []const u8) WaitError!Observation {
@@ -1950,6 +1975,7 @@ fn slotMain(slot: *Slot) void {
             owner.mutex.unlock(io_mod.getIo());
             continue;
         }
+        owner.reapCompletedLocked();
         slot.completion = if (finished.observation) |value| .{ .published = value } else .unpublished;
         // A start that waited for this slot to finish goes on.
         owner.waiters_changed.broadcast(io_mod.getIo());
@@ -3548,4 +3574,484 @@ test "phaseTransition is a no-op when child is already in the target phase" {
         try std.testing.expectEqual(gen_initial + 1, after_repeat.generation);
         try std.testing.expectEqual(child_state.Phase.awaiting_approval, after_repeat.findById("child").?.phase);
     }
+}
+
+test "reapCompletedLocked covers edge cases, sequential, parallel burst, concurrency, and seeded fuzz" {
+    const H = struct {
+        const published_ok: @FieldType(Slot, "completion") = .{ .published = .{ .phase = .finished, .outcome = .completed } };
+
+        fn appendSyntheticSlot(owner: *Owner, child_id: []const u8, completion: @FieldType(Slot, "completion"), waiters: usize) !*Slot {
+            const slot = try owner.alloc.create(Slot);
+            errdefer owner.alloc.destroy(slot);
+            slot.* = .{ .owner = owner, .child_id = try owner.alloc.dupe(u8, child_id), .completion = completion, .waiters = waiters };
+            errdefer owner.alloc.free(slot.child_id);
+            try owner.slots.append(owner.alloc, slot);
+            return slot;
+        }
+
+        fn slotCounts(owner: *Owner) struct { total: usize, settled_free: usize } {
+            owner.mutex.lockUncancelable(io_mod.getIo());
+            defer owner.mutex.unlock(io_mod.getIo());
+            var settled_free: usize = 0;
+            for (owner.slots.items) |slot| {
+                if (slot.completion != .running and slot.waiters == 0) settled_free += 1;
+            }
+            return .{ .total = owner.slots.items.len, .settled_free = settled_free };
+        }
+
+        fn waitAllSlotsSettled(owner: *Owner) !usize {
+            const io = io_mod.getIo();
+            const deadline = test_wait_limit.toDeadline(io);
+            owner.mutex.lockUncancelable(io);
+            defer owner.mutex.unlock(io);
+            while (true) {
+                var any_running = false;
+                for (owner.slots.items) |slot| {
+                    if (slot.completion == .running) {
+                        any_running = true;
+                        break;
+                    }
+                }
+                if (!any_running) return owner.slots.items.len;
+                owner.waiters_changed.waitTimeout(io, &owner.mutex, deadline) catch
+                    return waitRanOut(error.SlotNeverEnded, "all slots settled");
+            }
+        }
+
+        fn expectUniqueReapedTrace(text: []const u8, prefix: []const u8, seen: []bool, expected_remaining: []const u8) !void {
+            @memset(seen, false);
+            var count: usize = 0;
+            var lines = std.mem.splitScalar(u8, text, '\n');
+            while (lines.next()) |line| {
+                const marker = std.mem.find(u8, line, "event=slot_reaped") orelse continue;
+                const key = "child_id=";
+                const pos = std.mem.find(u8, line[marker..], key) orelse return error.MissingChildId;
+                const val = line[marker + pos + key.len ..];
+                var end: usize = 0;
+                while (end < val.len and val[end] != ' ' and val[end] != '\r') : (end += 1) {}
+                const id = val[0..end];
+                try std.testing.expect(std.mem.startsWith(u8, id, prefix));
+                const idx = try std.fmt.parseInt(usize, id[prefix.len..], 10);
+                try std.testing.expect(idx < seen.len);
+                try std.testing.expect(!seen[idx]);
+                seen[idx] = true;
+                count += 1;
+            }
+            try std.testing.expectEqual(seen.len - 1, count);
+            try std.testing.expect(std.mem.startsWith(u8, expected_remaining, prefix));
+            const rem_idx = try std.fmt.parseInt(usize, expected_remaining[prefix.len..], 10);
+            try std.testing.expect(!seen[rem_idx]);
+        }
+
+        const Fixture = struct {
+            alloc: Allocator,
+            parent: child_state.TestParent,
+            approvals: approval_registry.Registry,
+            cache: authority.ProfileCache,
+            resolver: authority.Resolver,
+            owner: Owner,
+            owner_deinited: bool = false,
+            gate_enabled: bool = false,
+            gate: std.Io.Event = .unset,
+            started: std.atomic.Value(usize) = .init(0),
+            target_started: usize = 0,
+            all_started: std.Io.Event = .unset,
+            check_settled_on_run: bool = false,
+            saw_settled_during_run: std.atomic.Value(usize) = .init(0),
+            work_seq: std.atomic.Value(usize) = .init(1),
+
+            fn init(self: *Fixture, alloc: Allocator) !void {
+                _ = io_mod.getIo();
+                self.alloc = alloc;
+                try self.parent.init(alloc);
+                errdefer self.parent.deinit();
+                self.approvals = .{ .alloc = alloc };
+                self.cache = .{ .alloc = alloc, .roots = .{ .home = null, .workspace_root = null } };
+                self.resolver = .{ .children = &self.parent.children, .host = undefined, .profiles = &self.cache };
+                self.owner = .{
+                    .alloc = alloc,
+                    .children = &self.parent.children,
+                    .state_store = self.parent.stateStore(),
+                    .services = .{ .context = self, .capture_fn = ContinueSlotTest.capture, .run_fn = run },
+                    .on_end = .{ .context = self, .end_fn = ended },
+                    .authority_resolver = &self.resolver,
+                    .approvals = &self.approvals,
+                };
+                self.owner_deinited = false;
+                self.gate_enabled = false;
+                self.gate = .unset;
+                self.started = .init(0);
+                self.target_started = 0;
+                self.all_started = .unset;
+                self.check_settled_on_run = false;
+                self.saw_settled_during_run = .init(0);
+                self.work_seq = .init(1);
+                var registry = try child_state.Registry.init(alloc, self.parent.parent.id());
+                defer registry.deinit(alloc);
+                try self.owner.state_store.save(alloc, registry);
+            }
+
+            fn deinit(self: *Fixture) void {
+                self.gate.set(io_mod.getIo());
+                if (!self.owner_deinited) {
+                    self.owner.deinit();
+                    self.owner_deinited = true;
+                }
+                self.cache.deinit();
+                self.approvals.deinit();
+                self.parent.deinit();
+            }
+
+            fn armGate(self: *Fixture, target: usize) void {
+                self.gate_enabled = true;
+                self.gate = .unset;
+                self.started.store(0, .seq_cst);
+                self.target_started = target;
+                self.all_started = .unset;
+            }
+
+            fn startChild(self: *Fixture, child_id: []const u8) !void {
+                const seq = self.work_seq.fetchAdd(1, .seq_cst);
+                var work_buf: [32]u8 = undefined;
+                const work_id = try std.mem.print(&work_buf, "work-{d}", .{seq});
+                {
+                    var lock = self.owner.state_store.acquireLock();
+                    defer lock.release();
+                    var registry = try self.owner.state_store.load(self.alloc);
+                    defer registry.deinit(self.alloc);
+                    const work: child_state.ActiveWork = .{
+                        .id = @constCast(work_id),
+                        .message = @constCast("ping"),
+                        .created_at_ms = @intCast(seq),
+                    };
+                    if (registry.findById(child_id)) |existing| {
+                        if (existing.active == null) {
+                            _ = try registry.startPersistentWork(self.alloc, child_id, null, work);
+                        }
+                    } else {
+                        try registry.appendPersistent(self.alloc, child_id, child_id, "", work);
+                    }
+                    try self.owner.state_store.save(self.alloc, registry);
+                }
+                try self.owner.start(child_id, 0);
+            }
+
+            fn run(raw: ?*anyopaque, _: *execution.TurnContext, _: domain.QueuedMessage, _: domain.AdmissionSnapshot, cancel: *std.atomic.Value(bool)) execution.ServiceError!execution.RunOutcome {
+                const self: *Fixture = @ptrCast(@alignCast(raw.?));
+                if (self.check_settled_on_run) {
+                    const counts = slotCounts(&self.owner);
+                    if (counts.settled_free > 0) _ = self.saw_settled_during_run.fetchAdd(counts.settled_free, .seq_cst);
+                }
+                const count = self.started.fetchAdd(1, .seq_cst) + 1;
+                if (self.target_started > 0 and count >= self.target_started) self.all_started.set(io_mod.getIo());
+                if (self.gate_enabled and !cancel.load(.seq_cst)) self.gate.waitUncancelable(io_mod.getIo());
+                return if (cancel.load(.seq_cst)) error.Cancelled else .completed;
+            }
+
+            fn ended(raw: *anyopaque, end: WorkEnd) bool {
+                const self: *Fixture = @ptrCast(@alignCast(raw));
+                self.owner.markEnding(end.child_id);
+                return false;
+            }
+        };
+
+        fn edgeCases() !void {
+            _ = io_mod.getIo();
+            const alloc = std.testing.allocator;
+            var owner = Owner{
+                .alloc = alloc,
+                .children = undefined,
+                .state_store = undefined,
+                .services = undefined,
+                .authority_resolver = undefined,
+                .approvals = undefined,
+            };
+            defer owner.deinit();
+
+            var batch: [4]*Slot = undefined;
+            var empty: [0]*Slot = .{};
+            owner.mutex.lockUncancelable(io_mod.getIo());
+            try std.testing.expectEqual(@as(usize, 0), owner.takeCompletedBatchLocked(&batch));
+            _ = try appendSyntheticSlot(&owner, "a", published_ok, 0);
+            try std.testing.expectEqual(@as(usize, 0), owner.takeCompletedBatchLocked(&empty));
+            try std.testing.expectEqual(@as(usize, 1), owner.slots.items.len);
+            owner.mutex.unlock(io_mod.getIo());
+
+            // startSlot reaps dead slots even when ThreadSpawnFailed is injected.
+            {
+                owner.mutex.lockUncancelable(io_mod.getIo());
+                _ = try appendSyntheticSlot(&owner, "b", published_ok, 0);
+                _ = try appendSyntheticSlot(&owner, "c", published_ok, 0);
+                owner.mutex.unlock(io_mod.getIo());
+                start_test_controls.test_fail_spawn = true;
+                defer start_test_controls.test_fail_spawn = false;
+                try std.testing.expectError(error.ThreadSpawnFailed, owner.start("new-child", 0));
+                try std.testing.expectEqual(@as(usize, 0), slotCounts(&owner).total);
+            }
+
+            // Settled slot with waiters == 1 is skipped by reapCompletedLocked and freed by stopAndJoin.
+            {
+                var hold: std.Io.Event = .unset;
+                const Hold = struct {
+                    fn main(ev: *std.Io.Event) void {
+                        ev.waitUncancelable(io_mod.getIo());
+                    }
+                    fn join(o: *Owner) void {
+                        o.stopAndJoin("held", .cancelled);
+                    }
+                };
+                const held_slot = try appendSyntheticSlot(&owner, "held", published_ok, 0);
+                _ = try appendSyntheticSlot(&owner, "free", published_ok, 0);
+                held_slot.thread = try std.Thread.spawn(.{}, Hold.main, .{&hold});
+                const joiner = try std.Thread.spawn(.{}, Hold.join, .{&owner});
+                errdefer {
+                    hold.set(io_mod.getIo());
+                    joiner.join();
+                }
+                const io = io_mod.getIo();
+                const deadline = test_wait_limit.toDeadline(io);
+                owner.mutex.lockUncancelable(io);
+                while (held_slot.waiters == 0) {
+                    owner.waiters_changed.waitTimeout(io, &owner.mutex, deadline) catch return error.WaiterNeverArrived;
+                }
+                owner.reapCompletedLocked();
+                const remaining_len = owner.slots.items.len;
+                const remaining_held = remaining_len == 1 and std.mem.eql(u8, owner.slots.items[0].child_id, "held");
+                owner.mutex.unlock(io);
+                try std.testing.expectEqual(@as(usize, 1), remaining_len);
+                try std.testing.expect(remaining_held);
+                hold.set(io);
+                joiner.join();
+                try std.testing.expectEqual(@as(usize, 0), slotCounts(&owner).total);
+            }
+
+            // Closed owner does not reap settled slots.
+            owner.mutex.lockUncancelable(io_mod.getIo());
+            _ = try appendSyntheticSlot(&owner, "after-close", published_ok, 0);
+            owner.closed = true;
+            owner.reapCompletedLocked();
+            const after_close = owner.slots.items.len;
+            owner.mutex.unlock(io_mod.getIo());
+            try std.testing.expectEqual(@as(usize, 1), after_close);
+            try std.testing.expectError(error.OwnerClosed, owner.start("another", 0));
+            try std.testing.expectEqual(@as(usize, 1), slotCounts(&owner).total);
+        }
+
+        fn sequential() !void {
+            const alloc = std.testing.allocator;
+            const total = 20;
+            var fixture: Fixture = undefined;
+            try fixture.init(alloc);
+            defer fixture.deinit();
+            fixture.check_settled_on_run = true;
+
+            const trace_supported = comptime builtin.target.os.tag != .wasi and builtin.target.os.tag != .windows;
+            var trace = if (trace_supported) try debug_trace.TestTraceFile.start(alloc, "slot-reap-seq.log", "subagent") else {};
+            defer if (trace_supported) trace.deinit(alloc);
+
+            for (0..total) |i| {
+                var id_buf: [16]u8 = undefined;
+                const id = try std.mem.print(&id_buf, "seq-{d}", .{i});
+                try fixture.startChild(id);
+                try std.testing.expectEqual(@as(usize, 1), try waitAllSlotsSettled(&fixture.owner));
+            }
+            try std.testing.expectEqual(@as(usize, 0), fixture.saw_settled_during_run.load(.seq_cst));
+            if (trace_supported) {
+                const text = try trace.finish(alloc, 256 * 1024);
+                defer alloc.free(text);
+                var seen: [total]bool = undefined;
+                try expectUniqueReapedTrace(text, "seq-", &seen, "seq-19");
+            }
+        }
+
+        fn parallelBurst() !void {
+            const alloc = std.testing.allocator;
+            const total = 40;
+            var fixture: Fixture = undefined;
+            try fixture.init(alloc);
+            defer fixture.deinit();
+            fixture.armGate(total);
+
+            const trace_supported = comptime builtin.target.os.tag != .wasi and builtin.target.os.tag != .windows;
+            var trace = if (trace_supported) try debug_trace.TestTraceFile.start(alloc, "slot-reap-burst.log", "subagent") else {};
+            defer if (trace_supported) trace.deinit(alloc);
+
+            for (0..total) |i| {
+                var id_buf: [16]u8 = undefined;
+                const id = try std.mem.print(&id_buf, "par-{d}", .{i});
+                try fixture.startChild(id);
+            }
+            try fixture.all_started.waitTimeout(io_mod.getIo(), test_wait_limit);
+            fixture.gate.set(io_mod.getIo());
+            try std.testing.expectEqual(@as(usize, 1), try waitAllSlotsSettled(&fixture.owner));
+
+            var rem_buf: [16]u8 = undefined;
+            const remaining_id = blk: {
+                fixture.owner.mutex.lockUncancelable(io_mod.getIo());
+                defer fixture.owner.mutex.unlock(io_mod.getIo());
+                const id = fixture.owner.slots.items[0].child_id;
+                @memcpy(rem_buf[0..id.len], id);
+                break :blk rem_buf[0..id.len];
+            };
+            if (trace_supported) {
+                const text = try trace.finish(alloc, 256 * 1024);
+                defer alloc.free(text);
+                var seen: [total]bool = undefined;
+                try expectUniqueReapedTrace(text, "par-", &seen, remaining_id);
+            }
+        }
+
+        fn concurrency() !void {
+            const alloc = std.testing.allocator;
+            {
+                var fixture: Fixture = undefined;
+                try fixture.init(alloc);
+                defer fixture.deinit();
+                const Worker = struct {
+                    fn run(f: *Fixture, worker_idx: usize, failed: *std.atomic.Value(bool)) void {
+                        for (0..8) |step| {
+                            var id_buf: [24]u8 = undefined;
+                            const id = if (step % 2 == 0)
+                                std.mem.print(&id_buf, "shared-{d}", .{step % 4}) catch {
+                                    failed.store(true, .seq_cst);
+                                    return;
+                                }
+                            else
+                                std.mem.print(&id_buf, "w-{d}-{d}", .{ worker_idx, step }) catch {
+                                    failed.store(true, .seq_cst);
+                                    return;
+                                };
+                            f.startChild(id) catch {
+                                failed.store(true, .seq_cst);
+                                return;
+                            };
+                        }
+                    }
+                };
+                var failed = std.atomic.Value(bool).init(false);
+                var threads: [4]std.Thread = undefined;
+                var spawned: usize = 0;
+                defer for (threads[0..spawned]) |thread| thread.join();
+                for (0..threads.len) |i| {
+                    threads[i] = try std.Thread.spawn(.{}, Worker.run, .{ &fixture, i, &failed });
+                    spawned += 1;
+                }
+                for (threads[0..spawned]) |thread| thread.join();
+                spawned = 0;
+                try std.testing.expect(!failed.load(.seq_cst));
+                try std.testing.expect(try waitAllSlotsSettled(&fixture.owner) <= 1);
+            }
+
+            for (0..6) |_| {
+                var fixture: Fixture = undefined;
+                try fixture.init(alloc);
+                defer fixture.deinit();
+                fixture.armGate(8);
+                for (0..8) |i| {
+                    var id_buf: [16]u8 = undefined;
+                    const id = try std.mem.print(&id_buf, "race-{d}", .{i});
+                    try fixture.startChild(id);
+                }
+                try fixture.all_started.waitTimeout(io_mod.getIo(), test_wait_limit);
+                fixture.gate.set(io_mod.getIo());
+                fixture.owner_deinited = true;
+                fixture.owner.deinit();
+            }
+        }
+
+        fn seededFuzz() !void {
+            const alloc = std.testing.allocator;
+            const seeds = [_]u64{
+                0x1111_2222_3333_4444,
+                0x5555_6666_7777_8888,
+                0x9999_aaaa_bbbb_cccc,
+                0xdead_beef_cafe_f00d,
+            };
+            const pool = [_][]const u8{ "r0", "r1", "r2", "r3", "r4", "r5" };
+            for (seeds, 0..) |seed, seed_idx| {
+                var prng = std.Random.DefaultPrng.init(seed);
+                const rng = prng.random();
+                var fixture: Fixture = undefined;
+                try fixture.init(alloc);
+                defer fixture.deinit();
+                var unique_seq: usize = 0;
+
+                for (0..24) |_| {
+                    const op = rng.uintLessThan(u8, 4);
+                    if (op == 0) {
+                        var id_buf: [24]u8 = undefined;
+                        const id = if (rng.boolean()) pool[rng.uintLessThan(usize, pool.len)] else blk: {
+                            unique_seq += 1;
+                            break :blk try std.mem.print(&id_buf, "u-{d}", .{unique_seq});
+                        };
+                        fixture.gate_enabled = false;
+                        try fixture.startChild(id);
+                        _ = try waitAllSlotsSettled(&fixture.owner);
+                        try std.testing.expect(slotCounts(&fixture.owner).settled_free <= 1);
+                    } else if (op == 1 or op == 2) {
+                        const burst = rng.intRangeAtMost(usize, 2, 5);
+                        fixture.armGate(burst);
+                        var first_buf: [24]u8 = undefined;
+                        var first_id: []const u8 = "";
+                        var used_pool: u8 = 0;
+                        for (0..burst) |k| {
+                            var id_buf: [24]u8 = undefined;
+                            const id = blk: {
+                                if (rng.boolean()) {
+                                    const idx = rng.uintLessThan(usize, pool.len);
+                                    const bit = @as(u8, 1) << @intCast(idx);
+                                    if (used_pool & bit == 0) {
+                                        used_pool |= bit;
+                                        break :blk pool[idx];
+                                    }
+                                }
+                                unique_seq += 1;
+                                break :blk try std.mem.print(&id_buf, "b-{d}", .{unique_seq});
+                            };
+                            if (k == 0) {
+                                @memcpy(first_buf[0..id.len], id);
+                                first_id = first_buf[0..id.len];
+                            }
+                            try fixture.startChild(id);
+                        }
+                        try fixture.all_started.waitTimeout(io_mod.getIo(), test_wait_limit);
+                        fixture.gate.set(io_mod.getIo());
+                        if (op == 2 and first_id.len > 0) fixture.owner.stopAndJoin(first_id, .cancelled);
+                        _ = try waitAllSlotsSettled(&fixture.owner);
+                        try std.testing.expect(slotCounts(&fixture.owner).settled_free <= 1);
+                    } else {
+                        fixture.owner.mutex.lockUncancelable(io_mod.getIo());
+                        if (rng.boolean() and fixture.owner.slots.items.len > 0) {
+                            var id_buf: [24]u8 = undefined;
+                            const id = fixture.owner.slots.items[0].child_id;
+                            @memcpy(id_buf[0..id.len], id);
+                            fixture.owner.mutex.unlock(io_mod.getIo());
+                            fixture.owner.stopAndJoin(id_buf[0..id.len], .cancelled);
+                        } else {
+                            fixture.owner.reapCompletedLocked();
+                            fixture.owner.mutex.unlock(io_mod.getIo());
+                        }
+                        try std.testing.expectEqual(@as(usize, 0), slotCounts(&fixture.owner).settled_free);
+                    }
+                }
+
+                if (seed_idx % 2 == 1) {
+                    fixture.gate_enabled = false;
+                    for (0..3) |_| {
+                        unique_seq += 1;
+                        var id_buf: [24]u8 = undefined;
+                        const id = try std.mem.print(&id_buf, "tail-{d}", .{unique_seq});
+                        try fixture.startChild(id);
+                    }
+                }
+                fixture.owner_deinited = true;
+                fixture.owner.deinit();
+            }
+        }
+    };
+    try H.edgeCases();
+    try H.sequential();
+    try H.parallelBurst();
+    try H.concurrency();
+    try H.seededFuzz();
 }
