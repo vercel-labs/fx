@@ -3,11 +3,11 @@ const display_width = @import("display_width.zig");
 const mem_utils = @import("mem_utils.zig");
 const text_utils = @import("text_utils.zig");
 const state_names = "running\x00completed\x00stopped\x00lost";
-/// A finished command's result over this size is large: the model reads `large_shown_bytes` of it and can read the rest.
+/// A finished command's result over this size, or one that left out a part, is large: the model reads `large_shown_bytes` of it and can read the rest.
 const large_result_bytes = 16 * 1024;
 const large_shown_bytes = 4 * 1024;
 /// What the model reads above large output, after its byte count.
-pub const large_output_note = " bytes of output: only its beginning and its end are below, and all of it is saved. Read more with read_tool_result and the handle above: query for the lines with a text you know, start_byte and byte_count (up to 65536) for a part. When the answer depends on all lines (a total, an order, the largest), read all of it, or run the command again with a filter if that is safe.";
+const large_output_note = " bytes of output: only its beginning and its end are below, and all of it is saved. Read more with read_tool_result and the handle above: query for the lines with a text you know, start_byte and byte_count (up to 65536) for a part. When the answer depends on all lines (a total, an order, the largest), read all of it, or run the command again with a filter if that is safe.";
 const ShellResult = struct { state: []const u8, session_id: ?[]const u8 = null, exit_code: ?i64 = null, truncated: bool = false, prose: []const u8, body: []const u8 };
 pub noinline fn isToken(v: []const u8) bool {
     for (v) |c| if (!std.ascii.isAlphanumeric(c) and c != '.' and c != '_' and c != '-') return false;
@@ -58,7 +58,8 @@ noinline fn parseStrictInt(v: []const u8, kind: u2) ?u64 {
 /// beginning and the end of its output. Null when the model reads `text` itself. Made for each request and never
 /// saved or shown, so people, scripts, hooks and older versions keep the whole result.
 pub fn largeOutputView(arena: std.mem.Allocator, text: []const u8, handle: []const u8) std.mem.Allocator.Error!?[]const u8 {
-    const result = if (text.len > large_result_bytes) parse(text) orelse return null else return null;
+    const result = if (text.len > large_shown_bytes) parse(text) orelse return null else return null;
+    if (text.len <= large_result_bytes and !result.truncated) return null;
     if (result.body.len == 0 or std.mem.eql(u8, result.state, "running")) return null;
     const line = text[0 .. std.mem.findScalar(u8, text, '\n') orelse return null];
     var total = result.body.len;
