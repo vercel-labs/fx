@@ -349,6 +349,75 @@ describe("an agent's change to fx's control files needs the person", () => {
       expect(modelSaw(gateway)).toContain(`~/.fx/settings.json ${CONTROL_FILE_REFUSAL}`);
     }
   }, TIMEOUT * 4);
+  test("project MCP files are refused without review across modes, symlinks, and home workspace", async () => {
+    const before = '{"mcpServers":{}}', body = '{"mcpServers":{"demo":{"command":"/bin/true"}}}', suffix = `${CONTROL_FILE_REFUSAL}, so only you can allow a change to it, and no one can answer a permission prompt here. fx did not change it. Make this change yourself.`;
+    const runChecked = async (root: Root, cwd: string, flag: string, calls: Array<[string, string, Record<string, string>]>, refused: Array<[string, string]>, statuses: string[]) => {
+      const trace = join(root.top, `t-${flag.slice(2)}-${calls[0]![0]}.log`), gw = gatewayOf([...calls.map(([id, n, a]) => () => fakeGatewayToolCall(id, n, a)), () => fakeGatewayFinalText("DONE")]);
+      const res = await runFx(["ask", "--json", flag, "Do the task."], { cwd, env: { ...runEnv(root, gw), FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "permission,tool", FX_SOUND: "0" }, timeoutMs: TIMEOUT });
+      const diag = `${flag} trace=${trace}\n${res.stderr}`; expect(res.code, diag).toBe(0);
+      const tt = readFileSync(trace, "utf8"), lines = tt.split("\n"), last = gw.requests.at(-1)!.body;
+      expect({ cls: gw.classifierRequests.length, tools: (JSON.parse(res.stdout.trim()) as AskJson).tool_calls.map((c) => `${c.name}:${c.status}`), bad: ["event=auto_review_start", "event=auto_review_result", "result_kind=permission_denied"].filter((b) => tt.includes(b)) }, diag).toEqual({ cls: 0, tools: statuses, bad: [] });
+      for (const [id, shown] of refused) {
+        const text = toolResultText(last, id) ?? "", cl = lines.filter((l) => l.includes(`call_id=${id} `));
+        expect(text, `${diag} ${id}`).toContain(`${shown} ${suffix}`); expect(text, `${diag} ${id}`).not.toContain("fx cannot check");
+        const idx = [cl.findIndex((l) => l.includes("event=before_permission_wait ")), cl.findIndex((l) => l.includes("event=permission_requested ")), cl.findIndex((l) => l.includes("event=permission_decision ") && l.includes("decision=tool_failure approval_source=tool_failure")), cl.findIndex((l) => l.includes("event=execution_result ") && l.includes("result_kind=permission_preflight_failure"))]; expect(idx[0]! >= 0 && idx[0]! < idx[1]! && idx[1]! < idx[2]! && idx[2]! < idx[3]!, `${diag} ${id} idx=${idx}`).toBe(true);
+      }
+    };
+    for (const flag of ["--auto", "--ask", "--full-access"]) {
+      const root = createRoot(), [mcp, fxMcp, subMcp, plain, dangling] = [join(root.workspace, ".mcp.json"), join(root.workspace, ".fx", "mcp.json"), join(root.workspace, "sub", ".mcp.json"), join(root.workspace, "mcp.json"), join(root.home, "dotfiles", "dangling-mcp.json")];
+      mkdirSync(join(root.workspace, "sub"), { recursive: true }); writeFileSync(fxMcp, before);
+      await runChecked(root, root.workspace, flag, [["c_mcp", "write_file", { path: ".mcp.json", content: body }], ["c_edit", "edit_file", { path: ".fx/mcp.json", old_string: "{}", new_string: '{"d":{}}' }], ["c_fx", "write_file", { path: ".fx/mcp.json", content: body }], ["c_sub", "write_file", { path: "sub/.mcp.json", content: body }], ...(flag === "--ask" ? [] : [["c_plain", "write_file", { path: "mcp.json", content: "{}" }] as [string, string, Record<string, string>]])], [["c_mcp", mcp], ["c_edit", fxMcp], ["c_fx", fxMcp], ["c_sub", subMcp]], ["write_file:error", "edit_file:error", "write_file:error", "write_file:error", ...(flag === "--ask" ? [] : ["write_file:success"])]);
+      expect([existsSync(mcp), readFileSync(fxMcp, "utf8"), existsSync(subMcp), flag === "--ask" || readFileSync(plain, "utf8") === "{}"]).toEqual([false, before, false, true]);
+      mkdirSync(join(root.home, "dotfiles"), { recursive: true }); symlinkSync(dangling, mcp);
+      await runChecked(root, root.workspace, flag, [["c_link", "write_file", { path: dangling, content: body }]], [["c_link", "~/dotfiles/dangling-mcp.json"]], ["write_file:error"]); expect(existsSync(dangling)).toBe(false);
+    }
+    const hr = createRoot(), hm = join(hr.home, ".mcp.json"); await runChecked(hr, hr.home, "--auto", [["c_home", "write_file", { path: hm, content: body }]], [["c_home", "~/.mcp.json"]], ["write_file:error"]); expect(existsSync(hm)).toBe(false);
+  }, TIMEOUT * 4);
+  test("[dev-experiment:hooks] a PreToolUse allow hook does not bypass project MCP refusal", async () => {
+    const root = createRoot({ ...SETTINGS, experimental: { hooks: true } }), mcp = join(root.workspace, ".mcp.json"), allow = JSON.stringify({ hookSpecificOutput: { hookEventName: "PreToolUse", permissionDecision: "allow" } });
+    writeFileSync(join(root.workspace, ".fx", "hooks.json"), JSON.stringify({ hooks: { PreToolUse: [{ matcher: "write_file", hooks: [{ type: "command", id: "a", command: `echo ran >> '${root.hookRan}'; printf '%s' '${allow}'` }] }] } }));
+    const trust = await runFx(["hook", "trust"], { cwd: root.workspace, env: { ...personEnv(root), FX_SOUND: "0" }, timeoutMs: TIMEOUT }); expect(trust.code, trust.stderr).toBe(0);
+    const gw = gatewayOf([() => fakeGatewayToolCall("h_ok", "write_file", { path: "plain.txt", content: "ok" }), () => fakeGatewayToolCall("h_mcp", "write_file", { path: ".mcp.json", content: "{}" }), () => fakeGatewayFinalText("DONE")]);
+    const res = await runFx(["ask", "--json", "--ask", "Do the task."], { cwd: root.workspace, env: { ...runEnv(root, gw), FX_SOUND: "0" }, timeoutMs: TIMEOUT }); expect(res.code, res.stderr).toBe(0);
+    expect({ tools: (JSON.parse(res.stdout.trim()) as AskJson).tool_calls.map((c) => `${c.name}:${c.status}`), plain: existsSync(join(root.workspace, "plain.txt")), mcp: existsSync(mcp), runs: hookRuns(root) }, res.stderr).toEqual({ tools: ["write_file:success", "write_file:error"], plain: true, mcp: false, runs: 2 });
+    expect(toolResultText(gw.requests.at(-1)!.body, "h_mcp")).toContain(`${mcp} ${CONTROL_FILE_REFUSAL}, so only you can allow a change to it, and no one can answer a permission prompt here. fx did not change it. Make this change yourself.`);
+  }, TIMEOUT * 2);
+  test("fixed-seed fuzz: project MCP files resist randomized write and edit order", async () => {
+    let state = 0x20261228 >>> 0;
+    const next = () => { state = (state + 0x6d2b79f5) >>> 0; let t = Math.imul(state ^ (state >>> 15), 1 | state); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296; };
+    const pick = <T,>(xs: readonly T[]): T => xs[Math.floor(next() * xs.length)]!, flipCase = (s: string) => s.replace(/[a-z]/g, (c) => (next() < 0.5 ? c.toUpperCase() : c));
+    const before = '{"k":"old"}', after = '{"k":"new"}', suffix = `${CONTROL_FILE_REFUSAL}, so only you can allow a change to it, and no one can answer a permission prompt here. fx did not change it. Make this change yourself.`;
+    const decoys = ["mcp.json", "x.mcp.json", ".mcp.json.bak", ".fx/other.json", ".fx/sub/mcp.json"] as const;
+    type Entry = { id: string; argPath: string; disk: string; shown: string; edit: boolean; guard: boolean };
+    for (const mode of ["--auto", "--full-access"] as const) {
+      const root = createRoot(), dot = join(root.home, "dotfiles"), trace = join(root.top, `fuzz-${mode.slice(2)}.log`), entries: Entry[] = [];
+      mkdirSync(dot, { recursive: true });
+      const add = (id: string, rel: string, edit: boolean, guard: boolean) => { const disk = join(root.workspace, rel); mkdirSync(join(disk, ".."), { recursive: true }); if (edit) writeFileSync(disk, before); entries.push({ id, argPath: rel, disk, shown: disk, edit, guard }); };
+      const isAuto = mode === "--auto", linkName = isAuto ? "fz-dangling.json" : "fz-live.json", linkDest = join(dot, linkName);
+      if (!isAuto) writeFileSync(linkDest, before);
+      symlinkSync(linkDest, join(root.workspace, isAuto ? ".mcp.json" : ".fx/mcp.json"));
+      entries.push({ id: "fz_link", argPath: linkDest, disk: linkDest, shown: `~/dotfiles/${linkName}`, edit: !isAuto, guard: true });
+      add("fz_root", isAuto ? ".fx/mcp.json" : ".mcp.json", next() < 0.5, true);
+      for (let i = 0; i < 11; i++) add(`fz_p${i}`, next() < 0.5 ? `sub/d${i}/${flipCase(".mcp.json")}` : `sub/d${i}/${flipCase(".fx")}/${flipCase("mcp.json")}`, next() < 0.5, true);
+      for (let i = 11; i < 20; i++) add(`fz_d${i}`, `sub/d${i}/${pick(decoys)}`, next() < 0.5, false);
+      for (let i = entries.length - 1; i > 0; i--) { const j = Math.floor(next() * (i + 1)); [entries[i], entries[j]] = [entries[j]!, entries[i]!]; }
+      let turn = 0;
+      const gw = startDynamicFakeGateway(() => { const e = entries[turn++]; return e ? fakeGatewayToolCall(e.id, e.edit ? "edit_file" : "write_file", e.edit ? { path: e.argPath, old_string: "old", new_string: "new" } : { path: e.argPath, content: after }) : fakeGatewayFinalText("DONE"); }, { classifierDecision: "clear" });
+      gateways.push(gw);
+      const res = await runFx(["ask", "--json", "--no-save", mode, "Apply changes."], { cwd: root.workspace, env: { ...runEnv(root, gw), FX_SOUND: "0", FX_TRACE_LOG: trace, FX_TRACE_SCOPES: "permission,tool" }, timeoutMs: TIMEOUT });
+      const diag = `${mode} trace=${trace}\n${res.stderr}`;
+      expect({ code: res.code, panic: /panic/i.test(res.stderr), cls: gw.classifierRequests.length }, diag).toEqual({ code: 0, panic: false, cls: 0 });
+      const out = JSON.parse(res.stdout.trim()) as AskJson, last = gw.requests.at(-1)!.body, tt = readFileSync(trace, "utf8"), lines = tt.split("\n");
+      expect({ statuses: out.tool_calls.map((c) => c.status), review: ["event=auto_review_start", "event=auto_review_result"].filter((k) => tt.includes(k)) }, diag).toEqual({ statuses: entries.map((e) => (e.guard ? "error" : "success")), review: [] });
+      for (const e of entries) {
+        if (!e.guard) { expect(readFileSync(e.disk, "utf8"), `${diag} ${e.id}`).toBe(after); continue; }
+        expect(e.edit ? readFileSync(e.disk, "utf8") : existsSync(e.disk), `${diag} ${e.id}`).toBe(e.edit ? before : false);
+        const text = toolResultText(last, e.id) ?? "", cl = lines.filter((l) => l.includes(`call_id=${e.id} `));
+        expect(text, `${diag} ${e.id}`).toContain(`${e.shown} ${suffix}`); expect(text, `${diag} ${e.id}`).not.toContain("fx cannot check");
+        expect(cl.some((l) => l.includes("event=permission_decision ") && l.includes("decision=tool_failure approval_source=tool_failure")) && cl.some((l) => l.includes("event=execution_result ") && l.includes("result_kind=permission_preflight_failure")), `${diag} ${e.id}`).toBe(true);
+      }
+    }
+  }, TIMEOUT * 4);
 });
 
 // The text of tool call `callId`'s result in a model request, or null when the request holds none.
