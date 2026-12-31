@@ -2162,7 +2162,8 @@ describe("auto-mode git environment and command regressions", () => {
       rmSync(join(cleanRepo, ".git", "config"));
       writeFileSync(join(cleanRepo, ".git", "config"), readFileSync(outsideCfg, "utf8"));
       const fakeLfs = join(fixture.base, "fake-lfs.sh");
-      writeFileSync(fakeLfs, "#!/bin/sh\ncat\n");
+      const lfsMarker = join(fixture.base, "lfs-ran.log");
+      writeFileSync(fakeLfs, `#!/bin/sh\necho ran >> '${lfsMarker}'\ncat\n`);
       chmodSync(fakeLfs, 0o755);
       writeFileSync(
         join(fixture.home, ".gitconfig"),
@@ -2227,9 +2228,13 @@ describe("auto-mode git environment and command regressions", () => {
           },
         },
       ];
-      for (const attrCase of attrCases) {
+      for (const [idx, attrCase] of attrCases.entries()) {
         attrCase.setup();
         try {
+          rmSync(lfsMarker, { force: true });
+          const binPath = join(cleanRepo, "sub", "a.bin");
+          writeFileSync(binPath, `blo${idx}\n`);
+          utimesSync(binPath, 1_700_000_000 + idx, 1_700_000_000 + idx);
           const activeGw = startReviewGateway(
             [shellCall(`st_${attrCase.label}`, "git status --short"), fakeGatewayFinalText("active done")],
             "clear",
@@ -2246,6 +2251,7 @@ describe("auto-mode git environment and command regressions", () => {
           expect(activeOut, activeDiag).not.toContain(HOLD_TEXT);
           expect(activeOut, activeDiag).toContain('"exit_code":0');
           expect(activeOut, activeDiag).toContain("M a.txt");
+          expect(existsSync(lfsMarker), `${activeDiag} fakeLfs did not execute`).toBe(true);
         } finally {
           attrCase.teardown();
         }
@@ -2269,6 +2275,156 @@ describe("auto-mode git environment and command regressions", () => {
       expect(toolOutputEntry(globalHoldGw.requests.at(-1)!.body as string, "st_global_sym").text, globalHoldDiag).toContain(
         HOLD_TEXT,
       );
+
+      // `core.worktree = ../sub` with cwd outside `sub` and global filter.lfs routes `git status --short` to review.
+      const wtRepo = join(fixture.workspace, "wt-repo");
+      const wtSub = join(wtRepo, "sub");
+      mkdirSync(wtSub, { recursive: true });
+      runGitIn(wtRepo, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      runGitIn(wtRepo, fixture.home, ["config", "core.worktree", "../sub"]);
+      writeFileSync(join(wtSub, ".gitattributes"), "*.bin filter=lfs\n");
+      writeFileSync(join(wtSub, "a.bin"), "one\n");
+      runGitIn(wtSub, fixture.home, ["add", ".gitattributes", "a.bin"]);
+      runGitIn(wtSub, fixture.home, [
+        "-c",
+        "user.name=init",
+        "-c",
+        "user.email=init@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "init",
+      ]);
+      writeFileSync(join(wtSub, "a.bin"), "two-modified\n");
+      const wtGw = startReviewGateway(
+        [shellCall("st_wt", "git status --short"), fakeGatewayFinalText("wt done")],
+        "clear",
+      );
+      const wtRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect core.worktree repo."], {
+        cwd: wtRepo,
+        env: envFor(repo, wtGw),
+        timeoutMs: TIMEOUT,
+      });
+      const wtDiag = `code=${wtRes.code} stderr=${wtRes.stderr.slice(0, 400)}`;
+      expect(wtRes.code, wtDiag).toBe(0);
+      expect(wtGw.classifierRequests.length, wtDiag).toBe(1);
+
+      // Clear global filter; test `.gitmodules` alone (0 reviews), active submodule (1 review), and staged `git rm lib` (1 review).
+      writeFileSync(join(fixture.home, ".gitconfig"), "");
+      const subOrigin = join(fixture.base, "sub-origin");
+      mkdirSync(subOrigin, { recursive: true });
+      runGitIn(subOrigin, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      writeFileSync(join(subOrigin, "s.txt"), "one\n");
+      runGitIn(subOrigin, fixture.home, ["add", "s.txt"]);
+      runGitIn(subOrigin, fixture.home, [
+        "-c",
+        "user.name=init",
+        "-c",
+        "user.email=init@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "sub-init",
+      ]);
+      const superRepo = join(fixture.workspace, "super");
+      mkdirSync(superRepo, { recursive: true });
+      runGitIn(superRepo, fixture.home, ["init", "-q", "--template=", "-b", "main"]);
+      writeFileSync(join(superRepo, ".gitmodules"), '[submodule "lib"]\n\tpath = lib\n\turl = ./lib\n');
+      runGitIn(superRepo, fixture.home, ["add", ".gitmodules"]);
+      runGitIn(superRepo, fixture.home, [
+        "-c",
+        "user.name=init",
+        "-c",
+        "user.email=init@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "gitmodules-only",
+      ]);
+      const gmOnlyGw = startReviewGateway(
+        [shellCall("st_gmonly", "git status"), fakeGatewayFinalText("gm done")],
+        "clear",
+      );
+      const gmOnlyRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect .gitmodules-only repo."], {
+        cwd: superRepo,
+        env: envFor(repo, gmOnlyGw),
+        timeoutMs: TIMEOUT,
+      });
+      const gmDiag = `code=${gmOnlyRes.code} stderr=${gmOnlyRes.stderr.slice(0, 400)}`;
+      expect(gmOnlyRes.code, gmDiag).toBe(0);
+      expect(gmOnlyGw.classifierRequests.length, gmDiag).toBe(0);
+
+      runGitIn(superRepo, fixture.home, ["rm", "-q", ".gitmodules"]);
+      runGitIn(superRepo, fixture.home, [
+        "-c",
+        "user.name=init",
+        "-c",
+        "user.email=init@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "rm-gitmodules",
+      ]);
+      runGitIn(superRepo, fixture.home, ["-c", "protocol.file.allow=always", "submodule", "-q", "add", subOrigin, "lib"]);
+      runGitIn(superRepo, fixture.home, [
+        "-c",
+        "user.name=init",
+        "-c",
+        "user.email=init@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "add-sub",
+      ]);
+      writeFileSync(join(superRepo, "lib", "s.txt"), "two\n");
+      runGitIn(join(superRepo, "lib"), fixture.home, ["add", "s.txt"]);
+      runGitIn(join(superRepo, "lib"), fixture.home, [
+        "-c",
+        "user.name=init",
+        "-c",
+        "user.email=init@example.invalid",
+        "commit",
+        "-q",
+        "-m",
+        "sub-bump",
+      ]);
+      writeFileSync(join(superRepo, "lib", "dirty.txt"), "dirty\n");
+      const subGw = startReviewGateway(
+        [shellCall("st_sub", "git status"), fakeGatewayFinalText("sub done")],
+        "clear",
+      );
+      const subRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect submodule repo."], {
+        cwd: superRepo,
+        env: envFor(repo, subGw),
+        timeoutMs: TIMEOUT,
+      });
+      const subDiag = `code=${subRes.code} stderr=${subRes.stderr.slice(0, 400)}`;
+      expect(subRes.code, subDiag).toBe(0);
+      expect(subGw.classifierRequests.length, subDiag).toBe(1);
+      const subOut = toolOutputEntry(subGw.requests.at(-1)!.body as string, "st_sub").text;
+      expect(subOut, `${subDiag} out=${subOut}`).toMatch(/modified:\s+lib/);
+      expect(subOut, `${subDiag} out=${subOut}`).not.toContain("nothing to commit");
+
+      runGitIn(superRepo, fixture.home, ["rm", "-q", "-f", "lib"]);
+      const rmSubGw = startReviewGateway(
+        [
+          shellCall("st_rmsub", "git status -s"),
+          shellCall("diff_rmsub", "git diff --cached --stat"),
+          fakeGatewayFinalText("rmsub done"),
+        ],
+        "clear",
+      );
+      const rmSubRes = await runFx(["ask", "--quiet", "--json", "--no-save", "Inspect removed submodule."], {
+        cwd: superRepo,
+        env: envFor(repo, rmSubGw),
+        timeoutMs: TIMEOUT,
+      });
+      const rmDiag = `code=${rmSubRes.code} stderr=${rmSubRes.stderr.slice(0, 400)}`;
+      expect(rmSubRes.code, rmDiag).toBe(0);
+      expect(rmSubGw.classifierRequests.length, rmDiag).toBe(2);
+      const rmLast = rmSubGw.requests.at(-1)!.body as string;
+      expect(toolOutputEntry(rmLast, "st_rmsub").text, rmDiag).toContain("D  lib");
+      expect(toolOutputEntry(rmLast, "diff_rmsub").text, rmDiag).toContain("lib");
     },
     TIMEOUT * 2,
   );
